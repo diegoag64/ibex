@@ -18,6 +18,7 @@ use ibex_aot::{
 };
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{HostConsole, RunOutcome, Vm, VmConfig, VmError};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,7 +41,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -231,7 +232,7 @@ console.log(out.join("|"));
     assert!(interp_out.contains("bound=8"), "got: {interp_out}");
 
     let td = TempDir::new("truthy_instof");
-    let bin = td.path().join("bin_ubsan");
+    let bin = td.path().join("bin_ubsan").with_extension(EXE_EXTENSION);
     compile_aot_binary_with_emit(
         &ibc,
         &bin,
@@ -358,7 +359,7 @@ big.split(/\s+/).length + (big.match(/[a-z0-9]+/g) || []).length;
 
     // AOT + UBSan + GC stress parity.
     let td = TempDir::new("dfa_regexp");
-    let bin = td.path().join("bin_ubsan");
+    let bin = td.path().join("bin_ubsan").with_extension(EXE_EXTENSION);
     compile_aot_binary_with_emit(
         &ibc,
         &bin,
@@ -518,7 +519,10 @@ console.log(r0 + "||" + r1);
 
     // 3. Compile selective AOT (128 KiB cap) + UBSan WITH PGO feedback and verify parity under GC stress!
     let td = TempDir::new("pgo_feedback");
-    let bin = td.path().join("bin_pgo_ubsan");
+    let bin = td
+        .path()
+        .join("bin_pgo_ubsan")
+        .with_extension(EXE_EXTENSION);
     let base_emit = EmitOptions {
         pgo_feedback: Some(fb),
         ..Default::default()

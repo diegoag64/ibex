@@ -10,6 +10,7 @@ use ibex_aot::{
 use std::collections::{BTreeMap, BTreeSet};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{RunOutcome, Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,7 +27,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -158,7 +159,7 @@ fn verify_aot_parity(tag: &str, src: &str, step_slice: u64) -> String {
 
     let dir = TempDir::new(tag);
     let rt = ensure_aot_rt_lib();
-    let bin_ub = dir.path().join("bin_ubsan");
+    let bin_ub = dir.path().join("bin_ubsan").with_extension(EXE_EXTENSION);
     compile_aot_binary_with_emit(
         &ibc,
         &bin_ub,
@@ -182,7 +183,7 @@ fn verify_aot_parity(tag: &str, src: &str, step_slice: u64) -> String {
     assert_eq!(aot_step_fuel, exp_fuel, "{tag}: AOT step-fuel fuel mismatch");
 
     // Also verify optimized (-O2) binary parity.
-    let bin_opt = dir.path().join("bin_opt");
+    let bin_opt = dir.path().join("bin_opt").with_extension(EXE_EXTENSION);
     compile_aot_binary_with_emit(
         &ibc,
         &bin_opt,
@@ -413,7 +414,7 @@ console.log(addMidBlock(o, o));
         });
         let dir = TempDir::new("cse_pgo");
         let rt = ensure_aot_rt_lib();
-        let bin = dir.path().join("bin_pgo");
+        let bin = dir.path().join("bin_pgo").with_extension(EXE_EXTENSION);
         compile_aot_binary_with_emit(
             &pgo_ibc,
             &bin,
@@ -786,7 +787,7 @@ console.log(acc);
     let dir = TempDir::new("selective_pgo_large_mod");
     let rt = ensure_aot_rt_lib();
     for (name, emit_opts) in [("bin_sel_sharded", &sel_opts), ("bin_pgo", &pgo_opts)] {
-        let bin = dir.path().join(name);
+        let bin = dir.path().join(name).with_extension(EXE_EXTENSION);
         compile_aot_binary_with_emit(
             &ibc,
             &bin,
@@ -1115,7 +1116,7 @@ print(d.x + ":" + d.y + ":" + err);
     let d_ibc = compile_js(derived_src);
     let (d_exp, _) = run_interpreted(&d_ibc, false);
     let d_dir = TempDir::new("construct_derived_edges");
-    let d_bin = d_dir.path().join("bin_ub");
+    let d_bin = d_dir.path().join("bin_ub").with_extension(EXE_EXTENSION);
     compile_aot_binary_with_emit(
         &d_ibc,
         &d_bin,
@@ -1187,7 +1188,10 @@ print(out.join(","));
     let s_ibc = compile_js(&sharded_src);
     let (s_exp, s_fuel) = run_interpreted(&s_ibc, false);
     let s_dir = TempDir::new("sharded_fast_ctor");
-    let s_bin = s_dir.path().join("bin_sharded");
+    let s_bin = s_dir
+        .path()
+        .join("bin_sharded")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary_with_emit(
         &s_ibc,
         &s_bin,
@@ -1268,7 +1272,7 @@ console.log(wide(traps));
 "#
     );
     let dir = TempDir::new("cached_accessor_throw");
-    let bin = dir.path().join("bin");
+    let bin = dir.path().join("bin").with_extension(EXE_EXTENSION);
     let opts = CompileAotOptions { rt_lib_path: Some(ensure_aot_rt_lib()), ubsan: true, ..CompileAotOptions::default() };
     compile_aot_binary_with_emit(&compile_js(&src), &bin, &opts, &EmitOptions::default()).expect("AOT compile failed");
     for gc_stress in [false, true] {

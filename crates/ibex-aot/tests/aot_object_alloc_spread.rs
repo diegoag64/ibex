@@ -5,6 +5,7 @@
 use ibex_aot::{CompileAotOptions, compile_aot_binary};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{RunOutcome, Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,7 +22,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -222,7 +223,10 @@ print([
     let rt = ensure_aot_rt_lib();
     let dir = TempDir::new("all");
     for ubsan in [false, true] {
-        let bin = dir.path().join(if ubsan { "obj_ubsan" } else { "obj_o2" });
+        let bin = dir
+            .path()
+            .join(if ubsan { "obj_ubsan" } else { "obj_o2" })
+            .with_extension(EXE_EXTENSION);
         compile_aot_binary(
             &ibc,
             &bin,

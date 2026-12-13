@@ -2,6 +2,7 @@
 //! and `LLP 0026.003` (hardened two-tier content-addressed `.ibx.ts` leaf cache).
 
 use std::collections::BTreeSet;
+use std::env::consts::EXE_EXTENSION;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,11 +50,16 @@ fn ibex_bin() -> PathBuf {
 
 fn ensure_standalone_aot_rt() -> PathBuf {
     let root = workspace_root();
-    let cand_rel = root.join("target/release/libibex_standalone_aot_rt.a");
+    let name = if cfg!(target_env = "msvc") {
+        "ibex_standalone_aot_rt.lib"
+    } else {
+        "libibex_standalone_aot_rt.a"
+    };
+    let cand_rel = root.join("target/release").join(name);
     if cand_rel.is_file() {
         return cand_rel;
     }
-    let cand_dbg = root.join("target/debug/libibex_standalone_aot_rt.a");
+    let cand_dbg = root.join("target/debug").join(name);
     if cand_dbg.is_file() {
         return cand_dbg;
     }
@@ -104,7 +110,7 @@ fn llp0026_003_leaf_cache_hit_reorder_invalidate_corrupt_and_no_cache() {
     .unwrap();
 
     let build_with = |out_name: &str, extra_args: &[&str], cdir: &Path| -> PathBuf {
-        let out_bin = td.path().join(out_name);
+        let out_bin = td.path().join(out_name).with_extension(EXE_EXTENSION);
         let mut cmd = Command::new(ibex_bin());
         cmd.env("IBEX_LEAF_CACHE_DIR", cdir);
         cmd.args([

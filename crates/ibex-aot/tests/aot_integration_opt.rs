@@ -11,6 +11,7 @@ use ibex_aot::{
 };
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -33,7 +34,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -317,7 +318,10 @@ fn aot_speculative_fast_leaf_hits_fallbacks_fuel_and_gc_stress() {
 
     let (interp_out, interp_fuel) = run_interpreted(&ibc);
 
-    let bin = dir.path().join("fast_leaf_bin");
+    let bin = dir
+        .path()
+        .join("fast_leaf_bin")
+        .with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(
         &ibc,
         &bin,
@@ -380,7 +384,10 @@ fn aot_speculative_fast_leaf_hits_fallbacks_fuel_and_gc_stress() {
     "#;
     let se_ibc = compile_js(side_effect_src);
     let (se_interp_out, _) = run_interpreted(&se_ibc);
-    let bin_ubsan = dir.path().join("fast_leaf_ubsan");
+    let bin_ubsan = dir
+        .path()
+        .join("fast_leaf_ubsan")
+        .with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(
         &se_ibc,
         &bin_ubsan,
@@ -528,7 +535,7 @@ fn aot_get_by_id_cse_and_cold_pic_soundness() {
 
     let (interp_out, interp_fuel) = run_interpreted(&ibc);
 
-    let bin = dir.path().join("cse_pic_bin");
+    let bin = dir.path().join("cse_pic_bin").with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(
         &ibc,
         &bin,
@@ -557,7 +564,10 @@ fn aot_get_by_id_cse_and_cold_pic_soundness() {
     }
 
     // UBSan + GC stress build.
-    let bin_ubsan = dir.path().join("cse_pic_ubsan");
+    let bin_ubsan = dir
+        .path()
+        .join("cse_pic_ubsan")
+        .with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(
         &ibc,
         &bin_ubsan,
@@ -607,7 +617,10 @@ console.log(acc + "," + getterCalls + "," + depthHit);
     let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(c_src.contains("_fast_leaf_"), "expected fast-leaf helpers in emitted C");
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("rollback_depth_bin");
+    let bin = dir
+        .path()
+        .join("rollback_depth_bin")
+        .with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(
         &ibc,
         &bin,
@@ -646,7 +659,8 @@ const fnTj = function () {}; fnTj.toJSON = function (k) { return "fn:" + k; };
 console.log(holeErr + "|" + sumDense(dense) + "|" + JSON.stringify({ inh, f: fnTj }));"#;
     let ibc = compile_js(src);
     assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains("L_dar_bail_"));
-    let ((interp_out, _), bin) = (run_interpreted(&ibc), dir.path().join("dar_bin"));
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("dar_bin").with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(&ibc, &bin, &CompileAotOptions { rt_lib_path: Some(rt), ubsan: true, ..Default::default() }).unwrap();
     for args in [&[][..], &["--step-fuel", "7"][..]] {
         let out = Command::new(&bin).args(args).output().unwrap();

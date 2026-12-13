@@ -3,6 +3,7 @@
 use ibex_aot::{CompileAotOptions, EmitOptions, compile_aot_binary_with_emit};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{HostConsole, Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,7 +20,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -105,7 +106,7 @@ fn a5_compact_construct_derived_bad_return_caught_inside_try_catch() {
     // AOT + UBSan + GC stress
     let td = TempDir::new("a5");
     let rt_lib = ensure_aot_rt_lib();
-    let bin = td.path().join("a5_bin");
+    let bin = td.path().join("a5_bin").with_extension(EXE_EXTENSION);
     compile_aot_binary_with_emit(
         &ibc,
         &bin,

@@ -5,6 +5,7 @@ use ibex_aot::{CompileAotOptions, compile_aot_binary, find_aot_rt_lib};
 use ibex_bc::verify::verify_module_header;
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -50,8 +51,8 @@ fn ensure_aot_rt_lib() -> PathBuf {
         .current_dir(&root)
         .status()
         .expect("cargo build ibex-aot-rt");
-    assert!(status.success(), "building libibex_aot_rt.a failed");
-    root.join("target/release/libibex_aot_rt.a")
+    assert!(status.success(), "building ibex-aot-rt failed");
+    root.join("target/release").join(ibex_aot::AOT_RT_LIB_NAME)
 }
 
 fn compile_js(src: &str) -> Vec<u8> {
@@ -83,7 +84,7 @@ fn assert_aot_ubsan_parity(tag: &str, src: &str, expected: &str) {
 
     let rt_lib = ensure_aot_rt_lib();
     let td = TempDir::new(tag);
-    let bin = td.path().join(tag);
+    let bin = td.path().join(tag).with_extension(EXE_EXTENSION);
     let opts = CompileAotOptions {
         rt_lib_path: Some(rt_lib),
         ubsan: true,
