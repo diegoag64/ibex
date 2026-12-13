@@ -2,21 +2,6 @@
 
 use super::*;
 
-#[cfg(windows)]
-fn native_stack_low() -> bool {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
-    }
-    let (mut low, mut high) = (0, 0);
-    // SAFETY: both outputs point to writable ULONG_PTRs for the duration of the call.
-    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-    let here = std::ptr::addr_of!(low) as usize;
-    // A circular bound getter uses ~66 KiB per debug re-entry on x64 MSVC.
-    // Leave room for another slow path, RangeError construction and unwinding.
-    (low..high).contains(&here) && here - low < 256 * 1024
-}
-
 impl Vm {
     /// Invoke any callable JS `Value` via `[[Call]]` (rejecting class constructors).
     #[inline]
@@ -224,12 +209,7 @@ impl Vm {
                 + (top.num_regs as usize)
         };
         let frame_regs = num_regs.max(args.len());
-        #[cfg(windows)]
-        let stack_low = prev_active != 0 && native_stack_low();
-        #[cfg(not(windows))]
-        let stack_low = false;
-        if stack_low
-            || frame_regs > u16::MAX as usize
+        if frame_regs > u16::MAX as usize
             || reg_offset + frame_regs > self.roots.reg_stack.len()
             || prev_active >= self.roots.frames.len()
         {
