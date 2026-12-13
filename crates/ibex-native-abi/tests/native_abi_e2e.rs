@@ -905,13 +905,14 @@ fn fail_closed_validation_and_multi_target_codegen() {
     assert!(swift.content.contains("public protocol AudioModule: Sendable"));
     assert!(swift.content.contains("@MainActor func showToast"));
     assert!(swift.content.contains("@_cdecl(\"ibex_audio_invoke_sync\")"));
-    assert!(swift.content.contains("ibex_inbox_retain"));
+    assert!(swift.content.contains("IbexInboxLease(inbox)"));
     assert!(!swift.content.contains("[String: Any]"), "Swift 6 codegen must never use [String: Any]");
 
     let kotlin = generate_kotlin_bridge(&schema, "com.example.audio").expect("kotlin codegen");
     assert_eq!(kotlin.filename, "AudioBridge.kt");
     assert!(kotlin.content.contains(&expected_hash));
     assert!(kotlin.content.contains("suspend fun computeAsync"));
+    assert!(kotlin.content.contains("`val`: IbexDynamicValue"));
     assert!(kotlin.content.contains("input.use { owned ->"));
     assert!(kotlin.content.contains("@JvmInline value class PlayerHandle"));
 
@@ -938,7 +939,9 @@ fn fail_closed_validation_and_multi_target_codegen() {
         "public struct IbexWireReader",
         "public struct IbexWireWriter",
         "Data(",
-        "bytesNoCopy:",
+        "func copyData()",
+        "ibex_inbox_retain(inbox)",
+        "ibex_inbox_release(pointer)",
     ] {
         assert!(swift_rt.contains(sym), "Swift 6 runtime missing symbol {sym}");
     }

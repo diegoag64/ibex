@@ -11,6 +11,10 @@ use crate::schema::{
 };
 use std::fmt::Write as _;
 
+#[path = "rows_codegen.rs"]
+mod rows;
+pub use rows::generate_c_bridge;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GeneratedArtifact {
     pub filename: String,
@@ -61,11 +65,13 @@ fn swift_type(ty: &NativeType) -> String {
     match ty {
         NativeType::Unit => "Void".into(),
         NativeType::Bool => "Bool".into(),
+        NativeType::U32 => "UInt32".into(),
+        NativeType::Rows(r) => format!("{r}Batch"),
         NativeType::I32 => "Int32".into(),
         NativeType::I64 => "Int64".into(),
         NativeType::F64 => "Double".into(),
         NativeType::String => "String".into(),
-        NativeType::Bytes => "IbexBytes".into(),
+        NativeType::Bytes | NativeType::SharedBytes => "IbexBytes".into(),
         NativeType::Slab => "IbexOpaqueSlab".into(),
         NativeType::Frame => "IbexOpaqueFrame".into(),
         NativeType::Handle(c) => format!("{c}Handle"),
@@ -85,6 +91,12 @@ fn emit_swift_decode(out: &mut String, indent: &str, ty: &NativeType, var: &str,
         NativeType::Bool => {
             let _ = writeln!(out, "{indent}let {var} = try {r_var}.readBool()");
         }
+        NativeType::U32 => {
+            let _ = writeln!(out, "{indent}let {var} = try {r_var}.readU32()");
+        }
+        NativeType::Rows(r) => {
+            let _ = writeln!(out, "{indent}let {var} = try {r}Batch({r_var}.readSlab())");
+        }
         NativeType::I32 => {
             let _ = writeln!(out, "{indent}let {var} = try {r_var}.readI32()");
         }
@@ -97,7 +109,7 @@ fn emit_swift_decode(out: &mut String, indent: &str, ty: &NativeType, var: &str,
         NativeType::String => {
             let _ = writeln!(out, "{indent}let {var} = try {r_var}.readString()");
         }
-        NativeType::Bytes => {
+        NativeType::Bytes | NativeType::SharedBytes => {
             let _ = writeln!(out, "{indent}let {var} = try {r_var}.readBytes()");
         }
         NativeType::Slab => {
@@ -141,6 +153,12 @@ fn emit_swift_encode(out: &mut String, indent: &str, ty: &NativeType, expr: &str
         NativeType::Bool => {
             let _ = writeln!(out, "{indent}writer.writeBool({expr})");
         }
+        NativeType::U32 => {
+            let _ = writeln!(out, "{indent}writer.writeU32({expr})");
+        }
+        NativeType::Rows(_) => {
+            let _ = writeln!(out, "{indent}writer.writeSlab({expr}.storage.owner)");
+        }
         NativeType::I32 => {
             let _ = writeln!(out, "{indent}writer.writeI32({expr})");
         }
@@ -153,7 +171,7 @@ fn emit_swift_encode(out: &mut String, indent: &str, ty: &NativeType, expr: &str
         NativeType::String => {
             let _ = writeln!(out, "{indent}writer.writeString({expr})");
         }
-        NativeType::Bytes => {
+        NativeType::Bytes | NativeType::SharedBytes => {
             let _ = writeln!(out, "{indent}writer.writeBytes({expr})");
         }
         NativeType::Slab => {
@@ -222,6 +240,8 @@ pub fn generate_swift6_bridge(schema: &NativeModuleSchema) -> Result<GeneratedAr
         let _ = writeln!(out, "    func encode(to writer: inout IbexWireWriter) {{ writer.writeU16(self.rawValue) }}");
         let _ = writeln!(out, "}}\n");
     }
+
+    rows::swift(&mut out, schema)?;
 
     // Records
     for r in &schema.records {
@@ -358,7 +378,7 @@ pub fn generate_swift6_bridge(schema: &NativeModuleSchema) -> Result<GeneratedAr
     }
     let _ = writeln!(out, "            default: throw IbexWireError.unknownOp(opId)");
     let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "            writer.flush(into: out)");
+    let _ = writeln!(out, "            try writer.flush(into: out)");
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "        }} catch {{");
     let _ = writeln!(out, "            IbexWireWriter.writeError(error, into: out)");
@@ -371,41 +391,73 @@ pub fn generate_swift6_bridge(schema: &NativeModuleSchema) -> Result<GeneratedAr
         out,
         "    fileprivate func dispatchAsync(opId: UInt16, ctx: IbexCallContextC, token: IbexAsyncTokenC, cancelToken: UInt64, inbox: OpaquePointer, slice: IbexWireSliceC) -> Int32 {{"
     );
-    let _ = writeln!(out, "        let ownedInbox = ibex_inbox_retain(inbox)");
-    let _ = writeln!(out, "        let ownedSlice = IbexOwnedWireInput(borrowing: slice)");
-    let _ = writeln!(out, "        let moduleImpl = self.impl");
-    let _ = writeln!(out, "        let task = Task {{ [weak self] in");
-    let _ = writeln!(out, "            defer {{ ibex_inbox_release(ownedInbox); self?.removeTask(cancelToken) }}");
-    let _ = writeln!(out, "            do {{");
-    let _ = writeln!(out, "                var reader = ownedSlice.makeReader()");
-    let _ = writeln!(out, "                var writer = IbexWireWriter()");
-    let _ = writeln!(out, "                switch opId {{");
-    for op in schema.ops.iter().filter(|o| o.is_async) {
-        let _ = writeln!(out, "                case {}:", op.op_id);
-        for p in &op.params {
-            emit_swift_decode(&mut out, "                    ", &p.ty, &format!("arg_{}", p.name), "reader");
+    if !schema.ops.iter().any(|op| op.is_async) {
+        out.push_str("        return -1\n");
+    } else {
+        let _ = writeln!(out, "        let lease = IbexInboxLease(inbox)");
+        let _ = writeln!(
+            out,
+            "        let ownedSlice = IbexOwnedWireInput(borrowing: slice)"
+        );
+        let _ = writeln!(out, "        let moduleImpl = self.impl");
+        let _ = writeln!(out, "        let task = Task {{ [weak self] in");
+        let _ = writeln!(
+            out,
+            "            defer {{ withExtendedLifetime(lease) {{}}; self?.removeTask(cancelToken) }}"
+        );
+        let _ = writeln!(out, "            do {{");
+        let _ = writeln!(out, "                var reader = ownedSlice.makeReader()");
+        let _ = writeln!(out, "                var writer = IbexWireWriter()");
+        let _ = writeln!(out, "                switch opId {{");
+        for op in schema.ops.iter().filter(|o| o.is_async) {
+            let _ = writeln!(out, "                case {}:", op.op_id);
+            for p in &op.params {
+                emit_swift_decode(
+                    &mut out,
+                    "                    ",
+                    &p.ty,
+                    &format!("arg_{}", p.name),
+                    "reader",
+                );
+            }
+            let call_args = swift_call_args(op);
+            if op.ret == NativeType::Unit {
+                let _ = writeln!(
+                    out,
+                    "                    try await moduleImpl.{}({call_args})",
+                    op.name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "                    let _res = try await moduleImpl.{}({call_args})",
+                    op.name
+                );
+                emit_swift_encode(&mut out, "                    ", &op.ret, "_res");
+            }
         }
-        let call_args = swift_call_args(op);
-        if op.ret == NativeType::Unit {
-            let _ = writeln!(out, "                    try await moduleImpl.{}({call_args})", op.name);
-        } else {
-            let _ = writeln!(
-                out,
-                "                    let _res = try await moduleImpl.{}({call_args})",
-                op.name
-            );
-            emit_swift_encode(&mut out, "                    ", &op.ret, "_res");
-        }
+        let _ = writeln!(
+            out,
+            "                default: throw IbexWireError.unknownOp(opId)"
+        );
+        let _ = writeln!(out, "                }}");
+        let _ = writeln!(
+            out,
+            "                writer.resolveAsync(inbox: lease.pointer, token: token)"
+        );
+        let _ = writeln!(out, "            }} catch {{");
+        let _ = writeln!(
+            out,
+            "                IbexWireWriter.rejectAsync(inbox: lease.pointer, token: token, error: error)"
+        );
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(
+            out,
+            "        lock.lock(); tasks[cancelToken] = task; lock.unlock()"
+        );
+        let _ = writeln!(out, "        return 0");
     }
-    let _ = writeln!(out, "                default: throw IbexWireError.unknownOp(opId)");
-    let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "                writer.resolveAsync(inbox: ownedInbox, token: token)");
-    let _ = writeln!(out, "            }} catch {{");
-    let _ = writeln!(out, "                IbexWireWriter.rejectAsync(inbox: ownedInbox, token: token, error: error)");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "        lock.lock(); tasks[cancelToken] = task; lock.unlock()");
-    let _ = writeln!(out, "        return 0");
     let _ = writeln!(out, "    }}\n");
 
     let _ = writeln!(out, "    fileprivate func cancel(cancelToken: UInt64) {{");
@@ -493,15 +545,28 @@ fn swift_call_args(op: &OpDecl) -> String {
 // 2. Kotlin AOT Codegen (Pure Kotlin + Generic JNI Dispatcher, zero C++)
 // ===========================================================================
 
+// Schemas are shared across languages. For example, audio.echoDynamic uses "val".
+fn kotlin_ident(name: &str) -> String {
+    match name {
+        "as" | "break" | "class" | "continue" | "do" | "else" | "false" | "for" | "fun"
+        | "if" | "in" | "interface" | "is" | "null" | "object" | "package" | "return"
+        | "super" | "this" | "throw" | "true" | "try" | "typealias" | "typeof" | "val"
+        | "var" | "when" | "while" => format!("`{name}`"),
+        _ => name.to_owned(),
+    }
+}
+
 fn kotlin_type(ty: &NativeType) -> String {
     match ty {
         NativeType::Unit => "Unit".into(),
         NativeType::Bool => "Boolean".into(),
+        NativeType::U32 => "UInt".into(),
+        NativeType::Rows(r) => format!("{r}Batch"),
         NativeType::I32 => "Int".into(),
         NativeType::I64 => "Long".into(),
         NativeType::F64 => "Double".into(),
         NativeType::String => "String".into(),
-        NativeType::Bytes => "IbexBytes".into(),
+        NativeType::Bytes | NativeType::SharedBytes => "IbexBytes".into(),
         NativeType::Slab => "IbexSlab".into(),
         NativeType::Frame => "IbexFrame".into(),
         NativeType::Handle(c) => format!("{c}Handle"),
@@ -521,6 +586,12 @@ fn emit_kotlin_decode(out: &mut String, indent: &str, ty: &NativeType, var: &str
         NativeType::Bool => {
             let _ = writeln!(out, "{indent}val {var} = reader.readBool()");
         }
+        NativeType::U32 => {
+            let _ = writeln!(out, "{indent}val {var} = reader.readU32().toUInt()");
+        }
+        NativeType::Rows(r) => {
+            let _ = writeln!(out, "{indent}val {var} = {r}Batch(reader.readSlab())");
+        }
         NativeType::I32 => {
             let _ = writeln!(out, "{indent}val {var} = reader.readI32()");
         }
@@ -533,7 +604,7 @@ fn emit_kotlin_decode(out: &mut String, indent: &str, ty: &NativeType, var: &str
         NativeType::String => {
             let _ = writeln!(out, "{indent}val {var} = reader.readString()");
         }
-        NativeType::Bytes => {
+        NativeType::Bytes | NativeType::SharedBytes => {
             let _ = writeln!(out, "{indent}val {var} = reader.readBytes()");
         }
         NativeType::Slab => {
@@ -575,6 +646,12 @@ fn emit_kotlin_encode(out: &mut String, indent: &str, ty: &NativeType, expr: &st
         NativeType::Bool => {
             let _ = writeln!(out, "{indent}writer.writeBool({expr})");
         }
+        NativeType::U32 => {
+            let _ = writeln!(out, "{indent}writer.writeU32({expr}.toInt())");
+        }
+        NativeType::Rows(_) => {
+            let _ = writeln!(out, "{indent}writer.writeSlab({expr}.owner)");
+        }
         NativeType::I32 => {
             let _ = writeln!(out, "{indent}writer.writeI32({expr})");
         }
@@ -587,7 +664,7 @@ fn emit_kotlin_encode(out: &mut String, indent: &str, ty: &NativeType, expr: &st
         NativeType::String => {
             let _ = writeln!(out, "{indent}writer.writeString({expr})");
         }
-        NativeType::Bytes => {
+        NativeType::Bytes | NativeType::SharedBytes => {
             let _ = writeln!(out, "{indent}writer.writeBytes({expr})");
         }
         NativeType::Slab => {
@@ -638,9 +715,20 @@ pub fn generate_kotlin_bridge(
     let _ = writeln!(out, "import java.util.concurrent.ConcurrentHashMap\n");
 
     let _ = writeln!(out, "object {pascal}SchemaInfo {{");
-    let _ = writeln!(out, "    const val ABI_VERSION: Int = {IBEX_NATIVE_ABI_VERSION}");
-    let _ = writeln!(out, "    const val MODULE_NAME: String = {:?}", schema.module_name);
-    let _ = writeln!(out, "    const val SCHEMA_HASH: Long = 0x{hash:016x}uL.toLong()");
+    let _ = writeln!(
+        out,
+        "    const val ABI_VERSION: Int = {IBEX_NATIVE_ABI_VERSION}"
+    );
+    let _ = writeln!(
+        out,
+        "    const val MODULE_NAME: String = {:?}",
+        schema.module_name
+    );
+    let _ = writeln!(
+        out,
+        "    const val SCHEMA_HASH: Long = {}L // 0x{hash:016x}",
+        hash as i64
+    );
     let _ = writeln!(out, "}}\n");
 
     // Enums
@@ -660,17 +748,19 @@ pub fn generate_kotlin_bridge(
         let _ = writeln!(out, "}}\n");
     }
 
+    rows::kotlin(&mut out, schema)?;
+
     // Records
     for r in &schema.records {
         let fields: Vec<String> = r
             .fields
             .iter()
-            .map(|f| format!("val {}: {}", f.name, kotlin_type(&f.ty)))
+            .map(|f| format!("val {}: {}", kotlin_ident(&f.name), kotlin_type(&f.ty)))
             .collect();
         let _ = writeln!(out, "data class {}({}) {{", r.name, fields.join(", "));
         let _ = writeln!(out, "    fun encode(writer: IbexWireWriter) {{");
         for f in &r.fields {
-            emit_kotlin_encode(&mut out, "        ", &f.ty, &f.name);
+            emit_kotlin_encode(&mut out, "        ", &f.ty, &format!("this.{}", kotlin_ident(&f.name)));
         }
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    companion object {{");
@@ -697,14 +787,14 @@ pub fn generate_kotlin_bridge(
         let suspend_kw = if op.is_async { "suspend " } else { "" };
         let mut params = vec!["ctx: IbexCallContext".to_owned()];
         for p in &op.params {
-            params.push(format!("{}: {}", p.name, kotlin_type(&p.ty)));
+            params.push(format!("{}: {}", kotlin_ident(&p.name), kotlin_type(&p.ty)));
         }
         let ret = if op.ret == NativeType::Unit {
             String::new()
         } else {
             format!(": {}", kotlin_type(&op.ret))
         };
-        let _ = writeln!(out, "    {suspend_kw}fun {}({}){ret}", op.name, params.join(", "));
+        let _ = writeln!(out, "    {suspend_kw}fun {}({}){ret}", kotlin_ident(&op.name), params.join(", "));
     }
     for cls in &schema.classes {
         let _ = writeln!(out, "    fun destroy{}(handle: {}Handle)", cls.name, cls.name);
@@ -738,9 +828,9 @@ pub fn generate_kotlin_bridge(
             call_args.push(format!("arg_{}", p.name));
         }
         if op.ret == NativeType::Unit {
-            let _ = writeln!(out, "                impl.{}({})", op.name, call_args.join(", "));
+            let _ = writeln!(out, "                impl.{}({})", kotlin_ident(&op.name), call_args.join(", "));
         } else {
-            let _ = writeln!(out, "                val _res = impl.{}({})", op.name, call_args.join(", "));
+            let _ = writeln!(out, "                val _res = impl.{}({})", kotlin_ident(&op.name), call_args.join(", "));
             emit_kotlin_encode(&mut out, "                ", &op.ret, "_res");
         }
         let _ = writeln!(out, "            }}");
@@ -767,12 +857,12 @@ pub fn generate_kotlin_bridge(
             call_args.push(format!("arg_{}", p.name));
         }
         if op.ret == NativeType::Unit {
-            let _ = writeln!(out, "                            impl.{}({})", op.name, call_args.join(", "));
+            let _ = writeln!(out, "                            impl.{}({})", kotlin_ident(&op.name), call_args.join(", "));
         } else {
             let _ = writeln!(
                 out,
                 "                            val _res = impl.{}({})",
-                op.name,
+                kotlin_ident(&op.name),
                 call_args.join(", ")
             );
             emit_kotlin_encode(&mut out, "                            ", &op.ret, "_res");
@@ -823,8 +913,10 @@ fn ts_type(ty: &NativeType) -> String {
     match ty {
         NativeType::Unit => "void".into(),
         NativeType::Bool => "boolean".into(),
-        NativeType::I32 | NativeType::I64 | NativeType::F64 => "number".into(),
+        NativeType::U32 | NativeType::I32 | NativeType::I64 | NativeType::F64 => "number".into(),
         NativeType::String => "string".into(),
+        NativeType::SharedBytes => "SharedBytes".into(),
+        NativeType::Rows(r) => format!("{r}Batch"),
         NativeType::Bytes | NativeType::Slab | NativeType::Frame => "Uint8Array".into(),
         NativeType::Handle(c) => c.clone(),
         NativeType::Enum(e) => e.clone(),
@@ -845,6 +937,17 @@ pub fn generate_ts_dts(schema: &NativeModuleSchema) -> Result<GeneratedArtifact,
     let _ = writeln!(out, "// schema_hash: 0x{hash:016x}, abi_version: {IBEX_NATIVE_ABI_VERSION}");
     let _ = writeln!(out, "declare module \"exact:mod/{}\" {{", schema.module_name);
 
+    if schema.has_shared_bytes() {
+        out.push_str("  export type SharedBytes = Readonly<Omit<Uint8Array, \"copyWithin\" | \"fill\" | \"reverse\" | \"set\" | \"sort\">> & { readonly __ibexShared: true };\n  export function copySharedBytes(input: Uint8Array | SharedBytes): SharedBytes;\n");
+    }
+    for r in rows::records(schema) {
+        let name = &r.name;
+        let id = schema.row_layout(name)?.schema_id;
+        let _ = writeln!(
+            out,
+            "  export interface {name}Batch {{ readonly __ibexLayout: \"{id:016x}\"; readonly length: number; rows(start: number, end: number): {name}[]; dispose(): void; }}"
+        );
+    }
     for e in &schema.enums {
         let vars: Vec<String> = e.variants.iter().map(|v| format!("{v:?}")).collect();
         let _ = writeln!(out, "  export type {} = {};", e.name, vars.join(" | "));
@@ -863,7 +966,14 @@ pub fn generate_ts_dts(schema: &NativeModuleSchema) -> Result<GeneratedArtifact,
         let mut params: Vec<String> = op
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, ts_type(&p.ty)))
+            .map(|p| {
+                let ty = if schema.has_shared_bytes() && p.ty == NativeType::Bytes {
+                    "Uint8Array | SharedBytes".to_owned()
+                } else {
+                    ts_type(&p.ty)
+                };
+                format!("{}: {ty}", p.name)
+            })
             .collect();
         if op.is_async {
             params.push("options?: { signal?: AbortSignal }".into());

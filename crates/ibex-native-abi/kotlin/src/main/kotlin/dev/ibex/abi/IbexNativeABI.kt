@@ -4,7 +4,7 @@
 // - Pure Kotlin, zero per-module C++ or Rust glue.
 // - Small positional IBW1 wire payloads cross JNI as plain `ByteArray` (zero global-ref churn).
 // - Large LLP 0007 attachments (`IbexBytes`, `IbexSlab`, `IbexFrame`) wrap native handles in
-//   `AutoCloseable` with zero-copy `ByteBuffer` (`NewDirectByteBuffer`) views.
+//   `AutoCloseable` with private direct buffers. Only values or copies escape.
 package dev.ibex.abi
 
 import java.io.ByteArrayOutputStream
@@ -38,69 +38,44 @@ data class IbexAsyncToken(
     val opId: Long,
 )
 
-/** AutoCloseable zero-copy byte buffer backed by either a retained native handle or a ByteArray. */
-class IbexBytes private constructor(
-    internal val nativePtr: Long,
-    private val backingBuffer: ByteBuffer,
-) : AutoCloseable {
-    private val closed = AtomicBoolean(false)
+/** Reads and transfers finish before close can end the native borrow. */
+class IbexBytes private constructor(private val ptr: Long, private var buffer: ByteBuffer?) : AutoCloseable {
+    private fun live() = checkNotNull(buffer) { "closed bytes" }
+    @Synchronized operator fun get(i: Int): Byte = live().get(i)
+    val size: Int @Synchronized get() = live().limit()
 
-    fun asByteBuffer(): ByteBuffer {
-        check(!closed.get()) { "IbexBytes has been closed" }
-        return backingBuffer.asReadOnlyBuffer()
+    @Synchronized fun toByteArray(): ByteArray {
+        val src = live().duplicate()
+        return ByteArray(src.remaining()).also { src.get(it) }
     }
-
-    fun toByteArray(): ByteArray {
-        val dup = asByteBuffer()
-        val out = ByteArray(dup.remaining())
-        dup.get(out)
-        return out
+    @Synchronized internal fun push(out: Long) {
+        live()
+        if (ptr != 0L) NativePages.push(out, 0, ptr)
+        else NativePages.write(out, live().array(), true)
     }
-
-    override fun close() {
-        if (closed.compareAndSet(false, true) && nativePtr != 0L) {
-            IbexJniBridge.nativeReleaseBytes(nativePtr)
-        }
-    }
+    @Synchronized override fun close() { buffer = null }
 
     companion object {
         fun copyOf(bytes: ByteArray): IbexBytes = IbexBytes(0L, ByteBuffer.wrap(bytes.copyOf()))
-        fun fromNative(ptr: Long, directBuf: ByteBuffer): IbexBytes = IbexBytes(ptr, directBuf)
+        internal fun borrow(ptr: Long) = IbexBytes(ptr, NativePages.view(ptr, 0).asReadOnlyBuffer())
     }
 }
 
-class IbexSlab(
-    internal val nativePtr: Long,
-    private val buffer: ByteBuffer,
-) : AutoCloseable {
-    private val closed = AtomicBoolean(false)
-    fun asByteBuffer(): ByteBuffer {
-        check(!closed.get()) { "IbexSlab has been closed" }
-        return buffer.asReadOnlyBuffer()
-    }
-    override fun close() {
-        if (closed.compareAndSet(false, true) && nativePtr != 0L) {
-            IbexJniBridge.nativeReleaseSlab(nativePtr)
-        }
-    }
-}
-
-class IbexFrame(
-    internal val nativePtr: Long,
-    private val buffer: ByteBuffer,
+class IbexFrame internal constructor(
+    private val ptr: Long,
     val usedElements: Int,
     val elemKind: Int,
 ) : AutoCloseable {
-    private val closed = AtomicBoolean(false)
-    fun asByteBuffer(): ByteBuffer {
-        check(!closed.get()) { "IbexFrame has been closed" }
-        return buffer.asReadOnlyBuffer()
+    private var buffer: ByteBuffer? = NativePages.view(ptr, 2).asReadOnlyBuffer()
+    @Synchronized fun toByteArray(): ByteArray {
+        val src = checkNotNull(buffer).duplicate()
+        return ByteArray(src.remaining()).also { src.get(it) }
     }
-    override fun close() {
-        if (closed.compareAndSet(false, true) && nativePtr != 0L) {
-            IbexJniBridge.nativeReleaseFrame(nativePtr)
-        }
+    @Synchronized internal fun push(out: Long) {
+        checkNotNull(buffer)
+        NativePages.push(out, 2, ptr)
     }
+    @Synchronized override fun close() { buffer = null }
 }
 
 sealed class IbexDynamicValue {
@@ -323,23 +298,32 @@ object IbexJniBridge {
         adapters[adapter.moduleName] = adapter
     }
 
+    // Metadata contains the context, four counts, then bytes, slabs, frame triples and handle tuples.
     @JvmStatic
-    fun dispatchSyncFromNative(
-        moduleName: String,
-        opId: Int,
-        sessionId: Long,
-        sessionGen: Long,
-        revocationEpoch: Long,
-        requestId: Long,
-        origin: Int,
-        userActivation: Boolean,
-        foreground: Boolean,
-        wireData: ByteArray,
-    ): ByteArray {
-        val adapter = requireNotNull(adapters[moduleName]) { "unregistered Kotlin module $moduleName" }
-        val ctx = IbexCallContext(sessionId, sessionGen, revocationEpoch, requestId, origin, userActivation, foreground)
-        return IbexWireInput(wireData).use { input ->
-            adapter.dispatchSync(opId, ctx, input).data
+    private fun dispatchSyncFromNative(
+        adapter: IbexKotlinModuleAdapter, opId: Int, meta: LongArray, wire: ByteArray, out: Long,
+    ) {
+        val ctx = IbexCallContext(meta[0], meta[1], meta[2], meta[3], meta[4].toInt(), meta[5] != 0L, meta[6] != 0L)
+        var at = 11
+        fun next() = meta[at++]
+        val input = IbexWireInput(wire,
+            List(meta[7].toInt()) { IbexBytes.borrow(next()) },
+            List(meta[8].toInt()) { IbexSlab.borrow(next()) },
+            List(meta[9].toInt()) { IbexFrame(next(), next().toInt(), next().toInt()) },
+            List(meta[10].toInt()) { IbexHandle(next().toInt(), next().toInt(), next().toInt(), next().toInt()) })
+        input.use {
+            val result = adapter.dispatchSync(opId, ctx, input)
+            try {
+                result.bytes.forEach { it.push(out) }
+                result.slabs.forEach { it.push(out) }
+                result.frames.forEach { it.push(out) }
+                result.handles.forEach { NativePages.handle(out, it.id, it.generation, it.tag, it.accountPartitionEpoch) }
+                NativePages.write(out, result.data, false)
+            } finally {
+                result.bytes.forEach { it.close() }
+                result.slabs.forEach { it.close() }
+                result.frames.forEach { it.close() }
+            }
         }
     }
 
@@ -349,15 +333,15 @@ object IbexJniBridge {
     }
 
     @JvmStatic
-    fun destroyHandleFromNative(
-        moduleName: String,
+    private fun destroyHandleFromNative(
+        adapter: IbexKotlinModuleAdapter,
         classId: Int,
         id: Int,
         generation: Int,
         tag: Int,
         accountPartitionEpoch: Int,
     ) {
-        adapters[moduleName]?.destroyHandle(classId, IbexHandle(id, generation, tag, accountPartitionEpoch))
+        adapter.destroyHandle(classId, IbexHandle(id, generation, tag, accountPartitionEpoch))
     }
 
     @JvmStatic
@@ -365,9 +349,6 @@ object IbexJniBridge {
         adapters[moduleName]?.observeEvent(eventId, active)
     }
 
-    @JvmStatic external fun nativeReleaseBytes(ptr: Long)
-    @JvmStatic external fun nativeReleaseSlab(ptr: Long)
-    @JvmStatic external fun nativeReleaseFrame(ptr: Long)
     @JvmStatic external fun nativeReleaseInbox(ptr: Long)
     @JvmStatic external fun nativeAsyncResolve(
         inboxPtr: Long,

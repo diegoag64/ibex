@@ -1,38 +1,59 @@
 ---
 name: panel
-description: Take a hard directional decision, or an RFC/LLP that needs refining, to the panel — five frontier models across four families in order of weighted importance (Neon, Fable, Astra, Opus, Grok), mutually blind, one pass (two at most), asked only about fundamental and directional issues. Use instead of llp-super-refine in almost every case. Use when the user says "take it to the panel," "ask the panel," or when a fork in direction is too consequential to decide alone.
+description: Get independent reviews from Astra, Fable and Neon on a hard directional decision or an RFC/LLP. Use when the user says "take it to the panel" or "ask the panel", or when a fork in direction is too consequential to decide alone. Opus is a substitute only.
 ---
 
 # panel
 
-Five models across four families, asked the same question, blind to each other, in order of
-weighted importance: **Neon, Fable, Astra, Opus, Grok**. You go to the panel to get the
-**direction** right — not to finish the design.
+Ask three reviewers the same question about the direction of a proposal. Run them in
+parallel as tracked tasks, each with the same revision and no access to the others'
+answers. Include the relevant text and context in the prompt so every reviewer sees it.
 
 ## Who sits on it
 
-Seats are listed in descending order of weighted importance (**Neon > Fable > Astra > Opus > Grok**):
+Use **Astra > Fable > Neon** in descending order of weight. Resolve the latest models
+on each pass. In the commands below, `$prompt_file` holds the shared prompt.
 
-| Weight | Seat | Command |
-|---|---|---|
-| 1 | Neon, xhigh | `agy -p "<prompt>" --model gemini-4-neon-xhigh --effort xhigh --mode plan --sandbox` |
-| 2 | Fable, xhigh | `claude -p --model fable --effort xhigh "<prompt>"` |
-| 3 | Astra, max | `codex exec -s read-only -m gpt-6.2-astra -c model_reasoning_effort="max" "<prompt>"` |
-| 4 | Opus, xhigh | `claude -p --model opus --effort xhigh "<prompt>"` |
-| 5 | Grok, xhigh | `grok -p "<prompt>" -m grok-4.7 --effort xhigh` |
+**1. Astra via Codex.** Select the highest numeric Astra version listed by Codex.
+If the catalog naming changes, inspect `codex debug models` for the latest Astra.
+Never let an empty selection fall through to the default model.
 
-Each seat runs the latest model in its family. `--model fable` and `--model opus` always
-resolve to the latest of each. Antigravity, Codex and Grok take an exact version, so before
-a pass check `agy models`, `codex debug models` and `grok models` (or
-[xAI's model list](https://docs.x.ai/docs/models)); if any names a newer model in the seat's
-family, use it and update the row.
+```bash
+astra=$(codex debug models | jq -er '
+  [.models[] | select(.visibility == "list").slug
+   | select(test("^gpt-[0-9]+([.][0-9]+)*-astra$"))]
+  | max_by(split("-")[1] | split(".") | map(tonumber)) // empty') &&
+codex exec -s read-only -m "$astra" -c 'model_reasoning_effort="max"' - < "$prompt_file"
+```
 
-All five seats sit by default. If a seat fails to start or is out of quota, never silently
-substitute another model: say which seat is unavailable (noting its weight on the panel)
-and ask whether to proceed short.
+**2. Fable via Claude Code CLI.** The `fable` alias selects the latest Fable.
 
-Run all seats in parallel, as harness-tracked background tasks, on the same revision of the
-same text. No seat sees another's answer.
+```bash
+claude -p --model fable --effort xhigh --tools "" < "$prompt_file"
+```
+
+**3. Neon via OpenRouter.** Use the [Gemini Neon Latest alias](https://openrouter.ai/~google/gemini-neon-latest)
+through [Chat Completions](https://openrouter.ai/docs/quickstart). This example uses
+curl 8.3+ and reads `OPENROUTER_API_KEY` from the environment.
+
+```bash
+set -o pipefail
+jq -Rs '{model:"~google/gemini-neon-latest", reasoning:{effort:"xhigh"},
+         messages:[{role:"user", content:.}]}' < "$prompt_file" |
+  curl -fsS https://openrouter.ai/api/v1/chat/completions \
+    --variable '%OPENROUTER_API_KEY' --expand-header 'Authorization: Bearer {{OPENROUTER_API_KEY}}' \
+    -H 'Content-Type: application/json' --data-binary @- |
+  jq -er '.choices[0] | select(.finish_reason == "stop").message.content | strings | select(length > 0)'
+```
+
+**Substitution.** If a primary is unavailable or out of quota, run Opus via Claude
+Code CLI once in that seat using the same prompt. Record which reviewer it replaced
+and why. Opus inherits the seat's weight. Never add a fourth review or count Opus
+twice. If a seat still cannot be filled, report the gap and ask whether to proceed short.
+
+```bash
+claude -p --model opus --effort xhigh --tools "" < "$prompt_file"
+```
 
 ## When to go
 
@@ -40,8 +61,7 @@ same text. No seat sees another's answer.
   course mid-program. The kind of fork where being wrong wastes the work built on top of it.
 - **Refining an RFC or LLP.** One pass before implementation starts.
 
-Not for code review — that is orchestrate's blind multi-family review, on a diff. Not for anything
-you would decide above ~80% confidence on your own.
+Skip the panel for code review or decisions you can make with over ~80% confidence.
 
 **The panel replaces `llp-super-refine` in almost every case.** Super-refine iterates until
 two families agree a document is ready, which spends rounds polishing details that are
@@ -59,7 +79,7 @@ Nitpicks are explicitly out of scope. Naming, edge cases, API details, missing e
 they get worked out during implementation, where they are concrete and easier to judge.
 Resolving them in prose first is effort spent twice.
 
-Every seat gets the same prompt, scoped like this:
+Use the same prompt for every seat.
 
 ```
 You are one reviewer on a panel. Do not spawn agents, clone anything, run remote
@@ -67,37 +87,32 @@ commands, or edit files. Read only.
 
 <the document, or the decision with its context and the options>
 
-Report only fundamental issues: wrong problem, wrong approach, a load-bearing
-assumption that does not hold, a materially simpler design, a constraint that
-breaks it. At most five, most serious first. For each: the issue, why it is
-fundamental, and what you would do instead.
+Report up to five fundamental issues, most serious first. Look for a mistaken
+goal, a flawed approach, a critical assumption that fails, a materially simpler
+design or a constraint that breaks the proposal. Explain why each issue matters
+and what you would do instead.
 
 Do not report nitpicks, naming, edge cases, or details that implementation will
 surface. If you have no fundamental concerns, say so — that is a useful answer.
-For a decision: state which option you would choose and your confidence as a
+For a decision, state which option you would choose and your confidence as a
 number.
 ```
 
 ## Passes
 
-**One pass by default.** Run a second only when the first changed the direction — the
-revised direction deserves a look of its own. Never a third: if two passes have not
-converged, the disagreement is the finding, and it goes to the user.
+**One pass by default.** Run a second only when the first changed the direction.
+After two passes, bring any remaining disagreement to the user.
 
 ## Reading the results
 
-- **Agreement across families is signal.** Fable and Opus are both Anthropic; three or more
-  distinct families raising the same fundamental issue is close to a fact, and cross-family
-  agreement carries more weight than two seats from the same family.
-- **Weight informs how to read splits and lone flags.** Seats carry weight in panel order:
-  **Neon > Fable > Astra > Opus > Grok**. Weigh higher-ranked seats more heavily when seats
-  diverge or when deciding which concerns matter most.
+- **Agreement across families is signal.** Give more weight to independent families
+  raising the same issue. When Fable and Opus both sit, they represent one family.
+- **Weight informs how to read splits and lone flags.** Give higher-ranked seats more
+  weight when reviewers diverge or when deciding which concerns matter most.
 - **A concern only one seat raises is a hypothesis.** Check it yourself before acting on it,
   starting with higher-weight seats.
-- **A split on direction is not a mechanical vote to count.** Bring it to the user with each
-  side's strongest argument and which seats hold it.
-- Anything a seat raises that is below the bar goes on a list for implementation, not into
-  another round.
+- **Report splits on direction** with each side's strongest argument and which seats hold it.
+- Save lower-priority details for implementation.
 
 For an LLP, record each review actually received — one provenance-tracked artifact per seat,
 never fabricated, never summarized into one — following the repository's own review-artifact
@@ -105,7 +120,7 @@ and privacy rules where it declares them (otherwise as `llp-review` does).
 
 ## Report
 
-List seats in panel order (`Neon, Fable, Astra, Opus, Grok`):
+Report in seat order (Astra, Fable, Neon). Label any substitution in place.
 
 ```
 PANEL: <question or document>        <seats that sat> · pass <N>
@@ -117,6 +132,3 @@ SPLIT         <where seats disagreed on direction, each side's best argument>
 DEFERRED      <below-the-bar items, left for implementation>
 NEXT          <revise and implement / second pass / needs you>
 ```
-
-Then move. The point of the panel is to start implementation pointed the right way, not
-to start it later.

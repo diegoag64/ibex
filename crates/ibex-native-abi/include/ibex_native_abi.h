@@ -161,6 +161,9 @@ void ibex_bytes_release(IbexSharedBytes* h);
 const uint8_t* ibex_bytes_ptr(const IbexSharedBytes* h);
 size_t ibex_bytes_len(const IbexSharedBytes* h);
 
+/* Seal borrowed rows and UTF-8 pool. Release the returned owner with ibex_slab_release. */
+IbexTypedSlab* ibex_rows_pack(uint64_t layout, uint32_t stride, const uint8_t* rows,
+                             size_t rows_len, const uint8_t* pool, size_t pool_len);
 IbexTypedSlab* ibex_slab_retain(const IbexTypedSlab* h);
 void ibex_slab_release(IbexTypedSlab* h);
 const uint8_t* ibex_slab_bytes_ptr(const IbexTypedSlab* h);

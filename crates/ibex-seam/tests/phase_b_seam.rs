@@ -220,14 +220,22 @@ fn opaque_handle_unforgeable_partition_fenced_and_zero_byte_pipeline() {
     let big_payload = SharedBytes::from_vec(vec![b'X'; 256 * 1024]);
     let raw_ptr = big_payload.as_ptr();
     let hid = table.insert(TAG_BLOB, big_payload);
-    let charged_before = vm.heap.charged_bytes();
+    // Warm the same global slot and compare live heaps after equivalent collections.
+    vm.set_global("__blobHandle", h_high).unwrap();
+    let live_bytes = |vm: &mut Vm| {
+        vm.sync_heap_from_state();
+        vm.heap.collect_major(&mut vm.roots).unwrap();
+        vm.sync_state_from_heap();
+        vm.heap.charged_bytes()
+    };
+    let charged_before = live_bytes(&mut vm);
 
     let js_handle = mint_opaque_handle_js(&mut vm, brand, hid).unwrap();
     let g = Value::from_object(vm.roots.intrinsics.global_obj);
     set_plain_prop(&mut vm, g, "__blobHandle", js_handle).unwrap();
 
     // Confirm the 256 KiB payload did NOT enter the JS heap (only the tiny 32-byte frozen handle cell).
-    assert!(vm.heap.charged_bytes() <= charged_before + 1024);
+    assert!(live_bytes(&mut vm) <= charged_before + 1024);
 
     // Guest JS sees a frozen, null-prototype, zero-property opaque token and CANNOT forge it!
     let reflection = eval_js(

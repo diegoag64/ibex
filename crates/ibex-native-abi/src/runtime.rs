@@ -185,6 +185,8 @@ pub(crate) struct HostState {
     pub(crate) listeners: HashMap<(u32, u16), Vec<EventListenerEntry>>,
     pub(crate) minted_caps: Vec<CapSlot>,
     pub(crate) principal_caps: HashMap<String, Vec<CapSlot>>,
+    pub(crate) pages: Vec<crate::pages::Page>,
+    pub(crate) page_proto: Option<HostRoot>,
     pub(crate) sub_proto: Option<HostRoot>,
     pub(crate) sub_atoms: Option<(u32, u32, u32)>,
     pub(crate) max_listeners_per_principal: usize,
@@ -299,6 +301,8 @@ impl NativeModuleHost {
                 listeners: HashMap::new(),
                 minted_caps: Vec::new(),
                 principal_caps: HashMap::new(),
+                pages: Vec::new(),
+                page_proto: None,
                 sub_proto: None,
                 sub_atoms: None,
                 max_listeners_per_principal: crate::helpers::DEFAULT_MAX_LISTENERS_PER_PRINCIPAL,
@@ -442,6 +446,11 @@ impl NativeModuleHost {
                 vm.pop_roots(r_ns);
                 VmError::OutOfMemory
             })?;
+        }
+
+        if schema.has_shared_bytes() {
+            self.install_copy(vm, r_ns, principal)
+                .inspect_err(|_| vm.pop_roots(r_ns))?;
         }
 
         // 3. Event subscription APIs (`addListener` / `removeAllListeners`) scoped to `principal`.

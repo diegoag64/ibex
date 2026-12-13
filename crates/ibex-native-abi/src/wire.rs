@@ -310,8 +310,29 @@ impl<'a> WireReader<'a> {
 
 /// Callback interface for wrapping/unwrapping JS class handles during wire encoding/decoding.
 pub trait HandleCodec {
-    fn unwrap_handle(&mut self, vm: &mut Vm, val: Value, class_name: &str)
-    -> Result<OpaqueHandleId, Value>;
+    fn unwrap_page(
+        &mut self,
+        vm: &mut Vm,
+        _: Value,
+        _: &ibex_seam::TypedSlabSchema,
+    ) -> Result<TypedSlab, Value> {
+        Err(vm.make_type_error("Rows require a native module host"))
+    }
+    fn wrap_page(
+        &mut self,
+        vm: &mut Vm,
+        _: TypedSlab,
+        _: ibex_seam::TypedSlabSchema,
+    ) -> Result<Value, Value> {
+        Err(vm.make_type_error("Rows require a native module host"))
+    }
+
+    fn unwrap_handle(
+        &mut self,
+        vm: &mut Vm,
+        val: Value,
+        class_name: &str,
+    ) -> Result<OpaqueHandleId, Value>;
     fn wrap_handle(
         &mut self,
         vm: &mut Vm,
@@ -408,6 +429,15 @@ pub fn encode_js_value(
             let b = unsafe { value_to_bool(vm.heap.cage_base(), val) };
             writer.write_u8(u8::from(b)).map_err(|e| wire_err_to_js(vm, e))
         }
+        NativeType::U32 => {
+            let n = to_number(vm, val)?;
+            if n.fract() != 0.0 || !(0.0..=u32::MAX as f64).contains(&n) {
+                return Err(vm.make_range_error("expected U32"));
+            }
+            writer
+                .write_u32(n as u32)
+                .map_err(|e| wire_err_to_js(vm, e))
+        }
         NativeType::I32 => {
             let n = to_number(vm, val)?;
             writer.write_i32(n as i32).map_err(|e| wire_err_to_js(vm, e))
@@ -427,6 +457,25 @@ pub fn encode_js_value(
         NativeType::Bytes => {
             let sb = js_buffer_to_shared_bytes(vm, val)?;
             let idx = writer.push_bytes(sb).map_err(|e| wire_err_to_js(vm, e))?;
+            writer.write_u16(idx).map_err(|e| wire_err_to_js(vm, e))
+        }
+        NativeType::SharedBytes => {
+            let bytes = SharedBytes::from_shared_uint8(vm, val)
+                .ok_or_else(|| vm.make_type_error("expected a full immutable Uint8Array"))?;
+            if bytes.len() > DEFAULT_WIRE_MAX_BYTES {
+                return Err(vm.make_range_error("shared byte limit exceeded"));
+            }
+            let idx = writer
+                .push_bytes(bytes)
+                .map_err(|e| wire_err_to_js(vm, e))?;
+            writer.write_u16(idx).map_err(|e| wire_err_to_js(vm, e))
+        }
+        NativeType::Rows(name) => {
+            let layout = schema
+                .row_layout(name)
+                .map_err(|e| vm.make_type_error(&e))?;
+            let slab = handles.unwrap_page(vm, val, &layout)?;
+            let idx = writer.push_slab(slab).map_err(|e| wire_err_to_js(vm, e))?;
             writer.write_u16(idx).map_err(|e| wire_err_to_js(vm, e))
         }
         NativeType::Slab | NativeType::Frame => {
@@ -598,6 +647,9 @@ pub fn decode_wire_to_js(
         NativeType::Bool => Ok(Value::from_bool(
             reader.read_u8().map_err(|e| wire_err_to_js(vm, e))? != 0,
         )),
+        NativeType::U32 => Ok(Value::from_f64(
+            reader.read_u32().map_err(|e| wire_err_to_js(vm, e))? as f64,
+        )),
         NativeType::I32 => Ok(Value::from_f64(
             reader.read_i32().map_err(|e| wire_err_to_js(vm, e))? as f64,
         )),
@@ -625,6 +677,27 @@ pub fn decode_wire_to_js(
             let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, len)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             Ok(Value::from_object(ta))
+        }
+        NativeType::SharedBytes | NativeType::Rows(_) => {
+            let idx = reader.read_u16().map_err(|e| wire_err_to_js(vm, e))?;
+            if idx != 0 || reader.remaining() != 0 || reader.attachments.total_count() != 1 {
+                return Err(vm.make_type_error("invalid shared result"));
+            }
+            if let NativeType::Rows(name) = ty {
+                let slab = reader
+                    .attachments
+                    .slabs
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| vm.make_type_error("expected slab attachment"))?;
+                let layout = schema
+                    .row_layout(name)
+                    .map_err(|e| vm.make_type_error(&e))?;
+                handles.wrap_page(vm, slab, layout)
+            } else {
+                let sb = reader.get_bytes(idx).map_err(|e| wire_err_to_js(vm, e))?;
+                crate::pages::shared_view(vm, sb)
+            }
         }
         NativeType::Slab => {
             let idx = reader.read_u16().map_err(|e| wire_err_to_js(vm, e))?;

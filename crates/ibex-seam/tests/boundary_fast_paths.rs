@@ -262,20 +262,19 @@ fn leaf_nan_bits(_a: f64) -> f64 {
 fn fast_host_cap_stateless_coercion_revocation_slot0_and_gc_sweep() {
     let mut vm = new_vm(16 * 1024 * 1024);
     let (f1, c1) = vm.mint_fast_host_cap_f64_1("f1", leaf_1).unwrap();
+    vm.set_global("f1", f1).unwrap();
     assert_eq!(c1.slot, 0, "first cap MUST exercise slot 0!");
     let (f2, c2) = vm.mint_fast_host_cap_f64_2("f2", leaf_2).unwrap();
+    vm.set_global("f2", f2).unwrap();
     let (f3, _c3) = vm.mint_fast_host_cap_f64_3("f3", leaf_3).unwrap();
+    vm.set_global("f3", f3).unwrap();
     let (f4, _c4) = vm.mint_fast_host_cap_f64_4("f4", leaf_4).unwrap();
+    vm.set_global("f4", f4).unwrap();
     let (fnan, _cnan) = vm.mint_fast_host_cap_f64_1("fnan", leaf_nan_bits).unwrap();
+    vm.set_global("fnan", fnan).unwrap();
 
     // Unreachable cap that should be swept by major GC.
     let (_dead_fn, dead_cap) = vm.mint_fast_host_cap_f64_1("dead", leaf_1).unwrap();
-
-    vm.set_global("f1", f1).unwrap();
-    vm.set_global("f2", f2).unwrap();
-    vm.set_global("f3", f3).unwrap();
-    vm.set_global("f4", f4).unwrap();
-    vm.set_global("fnan", fnan).unwrap();
 
     // Trigger major GC: reachable fast caps survive, unreachable cap is swept.
     vm.sync_heap_from_state();
