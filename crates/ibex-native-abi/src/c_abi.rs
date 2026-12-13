@@ -7,7 +7,9 @@
 
 use crate::inbox::{IbexAsyncTokenC, NativeInbox};
 use crate::schema::{CallOrigin, IBEX_NATIVE_ABI_VERSION, NativeModuleSchema};
-use crate::wire::{WireAttachments, WirePayload};
+use crate::wire::{
+    DEFAULT_WIRE_MAX_ATTACHMENTS, DEFAULT_WIRE_MAX_BYTES, WireAttachments, WirePayload,
+};
 use core::ffi::c_void;
 use ibex_seam::ffi::{
     IbexPublishedFrame, IbexSharedBytes, IbexTypedSlab, clone_ffi_bytes, clone_ffi_frame,
@@ -334,7 +336,12 @@ pub unsafe extern "C" fn ibex_wire_out_write(
         return 0;
     }
     let o = unsafe { &mut *out };
-    if !data.is_null() && len > 0 {
+    if (data.is_null() && len != 0)
+        || len.saturating_add(o.payload.data.len()) > DEFAULT_WIRE_MAX_BYTES
+    {
+        return 0;
+    }
+    if len > 0 {
         o.payload
             .data
             .extend_from_slice(unsafe { core::slice::from_raw_parts(data, len) });
@@ -375,7 +382,7 @@ pub unsafe extern "C" fn ibex_wire_out_push_bytes_copy(
     data: *const u8,
     len: usize,
 ) -> u16 {
-    if out.is_null() {
+    if out.is_null() || (data.is_null() && len != 0) || len > DEFAULT_WIRE_MAX_BYTES {
         return u16::MAX;
     }
     let slice = if data.is_null() || len == 0 {
@@ -384,6 +391,9 @@ pub unsafe extern "C" fn ibex_wire_out_push_bytes_copy(
         unsafe { core::slice::from_raw_parts(data, len) }
     };
     let o = unsafe { &mut *out };
+    if o.payload.attachments.total_count() >= DEFAULT_WIRE_MAX_ATTACHMENTS {
+        return u16::MAX;
+    }
     let idx = o.payload.attachments.bytes.len() as u16;
     o.payload.attachments.bytes.push(SharedBytes::from_slice(slice));
     idx
@@ -401,6 +411,9 @@ pub unsafe extern "C" fn ibex_wire_out_push_bytes_ref(
         return u16::MAX;
     };
     let o = unsafe { &mut *out };
+    if o.payload.attachments.total_count() >= DEFAULT_WIRE_MAX_ATTACHMENTS {
+        return u16::MAX;
+    }
     let idx = o.payload.attachments.bytes.len() as u16;
     o.payload.attachments.bytes.push(sb);
     idx
@@ -418,6 +431,9 @@ pub unsafe extern "C" fn ibex_wire_out_push_slab_ref(
         return u16::MAX;
     };
     let o = unsafe { &mut *out };
+    if o.payload.attachments.total_count() >= DEFAULT_WIRE_MAX_ATTACHMENTS {
+        return u16::MAX;
+    }
     let idx = o.payload.attachments.slabs.len() as u16;
     o.payload.attachments.slabs.push(sl);
     idx
@@ -435,6 +451,9 @@ pub unsafe extern "C" fn ibex_wire_out_push_frame_ref(
         return u16::MAX;
     };
     let o = unsafe { &mut *out };
+    if o.payload.attachments.total_count() >= DEFAULT_WIRE_MAX_ATTACHMENTS {
+        return u16::MAX;
+    }
     let idx = o.payload.attachments.frames.len() as u16;
     o.payload.attachments.frames.push(fr);
     idx
@@ -449,6 +468,9 @@ pub unsafe extern "C" fn ibex_wire_out_push_handle(
         return u16::MAX;
     }
     let o = unsafe { &mut *out };
+    if o.payload.attachments.total_count() >= DEFAULT_WIRE_MAX_ATTACHMENTS {
+        return u16::MAX;
+    }
     let idx = o.payload.attachments.handles.len() as u16;
     o.payload
         .attachments
@@ -537,4 +559,38 @@ pub unsafe extern "C" fn ibex_bytes_from_copy(
         unsafe { core::slice::from_raw_parts(data, len) }
     };
     into_ffi_bytes(SharedBytes::from_slice(slice))
+}
+
+/// Seal one page without a VM. The two slices are borrowed only during this call.
+/// # Safety
+/// Nonempty slices must be readable for their entire stated length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_rows_pack(
+    layout: u64,
+    stride: u32,
+    rows: *const u8,
+    rows_len: usize,
+    pool: *const u8,
+    pool_len: usize,
+) -> *mut IbexTypedSlab {
+    if rows_len.saturating_add(pool_len) > ibex_seam::DEFAULT_DECODE_BUDGET_BYTES
+        || (rows.is_null() && rows_len != 0)
+        || (pool.is_null() && pool_len != 0)
+    {
+        return core::ptr::null_mut();
+    }
+    let rows = if rows_len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(rows, rows_len) }
+    };
+    let pool = if pool_len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(pool, pool_len) }
+    };
+    core::str::from_utf8(pool)
+        .ok()
+        .and_then(|s| ibex_seam::TypedSlab::pack_rows(layout, stride, rows, s).ok())
+        .map_or(core::ptr::null_mut(), into_ffi_slab)
 }

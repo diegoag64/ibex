@@ -45,11 +45,16 @@ pub enum NativeType {
     Unit,
     Bool,
     I32,
+    U32,
     I64,
     F64,
     String,
-    /// Zero-copy `ibex_seam::SharedBytes` (`Uint8Array` in JS, `Data`/`IbexBytes` in Swift/Kotlin).
+    /// Writable JS snapshot.
     Bytes,
+    /// Full, immutable byte owner.
+    SharedBytes,
+    /// Typed page of a declared non-null, flat record.
+    Rows(String),
     /// Zero-copy `ibex_seam::TypedSlab`.
     Slab,
     /// Zero-copy `ibex_seam::PublishedFrame`.
@@ -131,6 +136,9 @@ impl NativeModuleSchema {
         if self.module_name.is_empty() {
             return Err("module_name must not be empty".into());
         }
+        if self.has_shared_bytes() && self.ops.iter().any(|o| o.name == "copySharedBytes") {
+            return Err("reserved operation copySharedBytes".into());
+        }
         for op in &self.ops {
             if !op.is_async && op.affinity == ExecutionAffinity::Main {
                 return Err(format!(
@@ -144,9 +152,9 @@ impl NativeModuleSchema {
                 return Err(format!("operation '{}' references unknown class_id {cid}", op.name));
             }
             for p in &op.params {
-                self.validate_type(&p.ty)?;
+                self.validate_op_type(&p.ty, op)?;
             }
-            self.validate_type(&op.ret)?;
+            self.validate_op_type(&op.ret, op)?;
         }
         for rec in &self.records {
             for f in &rec.fields {
@@ -162,8 +170,61 @@ impl NativeModuleSchema {
         Ok(())
     }
 
+    pub(crate) fn has_shared_bytes(&self) -> bool {
+        self.ops.iter().any(|o| {
+            o.ret == NativeType::SharedBytes
+                || o.params.iter().any(|p| p.ty == NativeType::SharedBytes)
+        })
+    }
+
+    fn validate_op_type(&self, ty: &NativeType, op: &OpDecl) -> Result<(), String> {
+        if !op.is_async && op.affinity == ExecutionAffinity::Sync && op.class_id.is_none() {
+            match ty {
+                NativeType::Rows(r) => return self.row_layout(r).map(|_| ()),
+                NativeType::SharedBytes => return Ok(()),
+                _ => {}
+            }
+        }
+        self.validate_type(ty)
+    }
+
+    /// @ref LLP 0011.000#wire-and-layout — layout identity is independent of the module.
+    pub fn row_layout(&self, name: &str) -> Result<ibex_seam::TypedSlabSchema, String> {
+        use ibex_seam::SlabFieldKind as Kind;
+        let rec = self
+            .find_record(name)
+            .ok_or_else(|| format!("unknown row record {name}"))?;
+        if rec.fields.is_empty() || self.records.iter().filter(|r| r.name == name).count() != 1 {
+            return Err(format!("empty or ambiguous row record {name}"));
+        }
+        let mut h = Fnv64::new();
+        h.str("IBSL");
+        h.u32(ibex_seam::SLAB_VERSION);
+        h.str(name);
+        let mut fields = Vec::new();
+        for field in &rec.fields {
+            h.str(&field.name);
+            hash_type(&mut h, &field.ty);
+            let kind = match &field.ty {
+                NativeType::U32 => Kind::U32,
+                NativeType::Bool => Kind::Bool,
+                NativeType::I64 => Kind::I64,
+                NativeType::F64 => Kind::F64,
+                NativeType::String => Kind::Str,
+                _ => return Err(format!("unsupported row field {name}.{}", field.name)),
+            };
+            fields.push((field.name.clone(), kind, false));
+        }
+        ibex_seam::TypedSlabSchema::new(h.finish(), fields).map_err(|e| e.to_string())
+    }
+
     fn validate_type(&self, ty: &NativeType) -> Result<(), String> {
         match ty {
+            NativeType::SharedBytes | NativeType::Rows(_) => {
+                return Err(
+                    "shared values require a top-level synchronous module operation".into(),
+                );
+            }
             NativeType::Handle(c) => {
                 if !self.classes.iter().any(|d| d.name == *c) {
                     return Err(format!("unknown native class handle '{c}'"));
@@ -327,5 +388,12 @@ fn hash_type(h: &mut Fnv64, ty: &NativeType) {
             hash_type(h, inner);
         }
         NativeType::Dynamic => h.u8(14),
+        NativeType::U32 => h.u8(15),
+        NativeType::SharedBytes => h.u8(16),
+        NativeType::Rows(r) => {
+            h.u8(17);
+            h.u32(ibex_seam::SLAB_VERSION);
+            h.str(r);
+        }
     }
 }

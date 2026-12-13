@@ -28,6 +28,24 @@ pub(crate) struct HostHandleCodec<'a> {
 }
 
 impl HandleCodec for HostHandleCodec<'_> {
+    fn unwrap_page(
+        &mut self,
+        vm: &mut Vm,
+        value: Value,
+        layout: &ibex_seam::TypedSlabSchema,
+    ) -> Result<ibex_seam::TypedSlab, Value> {
+        self.page_input(vm, value, layout)
+    }
+
+    fn wrap_page(
+        &mut self,
+        vm: &mut Vm,
+        slab: ibex_seam::TypedSlab,
+        layout: ibex_seam::TypedSlabSchema,
+    ) -> Result<Value, Value> {
+        self.page_output(vm, slab, layout)
+    }
+
     fn unwrap_handle(
         &mut self,
         vm: &mut Vm,
@@ -474,6 +492,7 @@ impl NativeModuleHost {
     ///
     /// @ref LLP 0013.000#25-security-audit-hardening-pass-post-7754afb-panel-findings-closed — per-principal revocation
     pub fn revoke_principal(&self, vm: &mut Vm, principal: &str) {
+        self.revoke_pages(vm, Some(principal));
         let (caps, pending, handles, mut to_destroy, unpin_cbs, notify_events, vtables) = {
             let mut st = self.state.borrow_mut();
             let caps = st.principal_caps.remove(principal).unwrap_or_default();

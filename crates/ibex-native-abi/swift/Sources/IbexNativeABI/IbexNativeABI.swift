@@ -3,7 +3,7 @@
 // Guarantees:
 // - Strict Swift 6 concurrency (`-swift-version 6`), zero Objective-C++.
 // - Positional little-endian `IBW1` wire reader/writer matching `crates/ibex-native-abi/src/wire.rs`.
-// - Zero-copy refcounted LLP 0007 attachments (`IbexBytes` -> `Data(bytesNoCopy:)`, `IbexOpaqueSlab`,
+// - Zero-copy refcounted LLP 0007 attachments (`IbexBytes`, `IbexOpaqueSlab`,
 //   `IbexOpaqueFrame`) with deterministic `deinit` release.
 
 @_exported import CIbexNativeABI
@@ -48,6 +48,21 @@ public enum IbexDynamicValue: Sendable, Equatable {
     case bytes(IbexBytes)
     case array([IbexDynamicValue])
     case object([(String, IbexDynamicValue)])
+
+    // Swift cannot synthesize Equatable for an array of key/value tuples.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.undefined, .undefined), (.null, .null): true
+        case let (.bool(a), .bool(b)): a == b
+        case let (.i32(a), .i32(b)): a == b
+        case let (.f64(a), .f64(b)): a == b
+        case let (.string(a), .string(b)): a == b
+        case let (.bytes(a), .bytes(b)): a == b
+        case let (.array(a), .array(b)): a == b
+        case let (.object(a), .object(b)): a.elementsEqual(b, by: ==)
+        default: false
+        }
+    }
 }
 
 /// Immutable, refcounted, Sendable zero-copy byte buffer backed by `IbexSharedBytes`.
@@ -93,31 +108,32 @@ public final class IbexBytes: @unchecked Sendable, Equatable {
         return Int(ibex_bytes_len(raw))
     }
 
-    /// Borrow a zero-copy `Data` view valid while `self` is alive (or retained via deallocator).
-    public func asDataNoCopy() -> Data {
-        guard let raw else { return Data() }
-        let len = Int(ibex_bytes_len(raw))
-        guard len > 0, let ptr = ibex_bytes_ptr(raw) else { return Data() }
-        let retained = ibex_bytes_retain(raw)
-        return Data(
-            bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr),
-            count: len,
-            deallocator: .custom { _, _ in
-                if let retained {
-                    ibex_bytes_release(retained)
-                }
-            }
-        )
+    /// Data permits mutation. Give it a private copy.
+    public func copyData() -> Data {
+        withExtendedLifetime(self) {
+            guard let raw, let ptr = ibex_bytes_ptr(raw) else { return Data() }
+            return Data(bytes: ptr, count: Int(ibex_bytes_len(raw)))
+        }
+    }
+
+    public subscript(index: Int) -> UInt8 {
+        withExtendedLifetime(self) {
+            precondition(index >= 0 && index < count)
+            return ibex_bytes_ptr(raw)![index]
+        }
     }
 
     public static func == (lhs: IbexBytes, rhs: IbexBytes) -> Bool {
-        lhs.asDataNoCopy() == rhs.asDataNoCopy()
+        withExtendedLifetime((lhs, rhs)) {
+            guard lhs.count == rhs.count else { return false }
+            return lhs.count == 0 || memcmp(ibex_bytes_ptr(lhs.raw)!, ibex_bytes_ptr(rhs.raw)!, lhs.count) == 0
+        }
     }
 }
 
 /// Immutable, refcounted, Sendable `LLP 0007` TypedSlab handle.
 public final class IbexOpaqueSlab: @unchecked Sendable, Equatable {
-    fileprivate let raw: OpaquePointer?
+    let raw: OpaquePointer?
 
     public init(retaining borrowed: OpaquePointer?) {
         self.raw = borrowed.flatMap { ibex_slab_retain($0) }
@@ -459,15 +475,16 @@ public struct IbexWireWriter {
     }
 
     /// Flush encoded bytes and attachments into a synchronous `IbexWireOut*`.
-    public func flush(into out: OpaquePointer) {
-        for b in bytes { _ = ibex_wire_out_push_bytes_ref(out, b.raw) }
-        for s in slabs { _ = ibex_wire_out_push_slab_ref(out, s.raw) }
-        for f in frames { _ = ibex_wire_out_push_frame_ref(out, f.raw) }
-        for h in handles { _ = ibex_wire_out_push_handle(out, h) }
+    public func flush(into out: OpaquePointer) throws {
+        defer { withExtendedLifetime(self) {} }
+        let failure = IbexWireError.custom(code: "WireError", message: "Invalid attachment or wire limit")
+        for b in bytes where ibex_wire_out_push_bytes_ref(out, b.raw) == UInt16.max { throw failure }
+        for s in slabs where ibex_wire_out_push_slab_ref(out, s.raw) == UInt16.max { throw failure }
+        for f in frames where ibex_wire_out_push_frame_ref(out, f.raw) == UInt16.max { throw failure }
+        for h in handles where ibex_wire_out_push_handle(out, h) == UInt16.max { throw failure }
         if !data.isEmpty {
-            data.withUnsafeBufferPointer { buf in
-                _ = ibex_wire_out_write(out, buf.baseAddress, buf.count)
-            }
+            let ok = data.withUnsafeBufferPointer { ibex_wire_out_write(out, $0.baseAddress, $0.count) }
+            if ok == 0 { throw failure }
         }
     }
 
@@ -488,6 +505,7 @@ public struct IbexWireWriter {
     }
 
     private func withWireSlice<R>(_ body: (IbexWireSliceC) -> R) -> R {
+        defer { withExtendedLifetime(self) {} }
         let bPtrs: [OpaquePointer?] = bytes.map(\.raw)
         let sPtrs: [OpaquePointer?] = slabs.map(\.raw)
         let fPtrs: [OpaquePointer?] = frames.map(\.raw)
@@ -547,4 +565,11 @@ public struct IbexWireWriter {
         }
         return ("NativeError", String(describing: error))
     }
+}
+
+/// Only the retained, thread-safe inbox may cross a task boundary.
+public final class IbexInboxLease: @unchecked Sendable {
+    public let pointer: OpaquePointer?
+    public init(_ inbox: OpaquePointer) { pointer = ibex_inbox_retain(inbox) }
+    deinit { ibex_inbox_release(pointer) }
 }

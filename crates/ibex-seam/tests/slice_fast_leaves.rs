@@ -464,11 +464,10 @@ fn register_abi_str_cap_fast_leaves_utf8_gc_and_revocation() {
                     .as_f64()
                     .unwrap();
                 let after = vm.slow_call_cnt;
-                assert_eq!(
-                    after, before,
-                    "expected ZERO slow calls for CAP_FAST_STR_* leaves (ASCII, marked old-space, Latin-1, UTF-16, lone surrogate, StringSlice), got {}",
-                    after - before
-                );
+                // Stress mode disables the String.slice allocation fast path in
+                // dispatch_native.c. The scalar host leaves must still all stay fast.
+                let slices = u64::from(vm.heap.gc_stress);
+                assert_eq!(after - before, slices, "unexpected slow scalar string call");
                 // Coercion slow-path parity (non-string arg0 / non-number arg1..2)
                 let coerced = eval_num(
                     vm,
@@ -621,11 +620,11 @@ fn cap_fast_str_ret_1_zst_capturing_and_revoke_guard_overflow() {
                     .as_f64()
                     .unwrap();
                 let after = vm.slow_call_cnt;
-                assert_eq!(
-                    after, before,
-                    "expected ZERO slow calls for CAP_FAST_STR_RET_1 + ZST/capturing caps, got {}",
-                    after - before
-                );
+                // Under forced GC, dispatch_native.c falls back for the single slice
+                // and fast_host_str.rs falls back before every string-returning leaf
+                // (3 lookupReg + 6 kvLookup + 1 echoOwned). Numeric calls stay fast.
+                let expected = if vm.heap.gc_stress { 1 + 16 * (3 + 6 + 1) } else { 0 };
+                assert_eq!(after - before, expected, "unexpected slow string-return call");
                 // Non-ASCII return rollback/stash must invoke closure EXACTLY ONCE + return valid UTF-16.
                 let non_ascii = eval_num(
                     vm,

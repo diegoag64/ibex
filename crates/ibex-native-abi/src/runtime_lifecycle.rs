@@ -331,7 +331,7 @@ impl NativeModuleHost {
                 }
             }
         }
-        let mut reclaimed = 0usize;
+        let mut reclaimed = self.sweep_pages(vm);
         for key in to_reclaim {
             let removed = {
                 let mut st = self.state.borrow_mut();
@@ -369,6 +369,7 @@ impl NativeModuleHost {
     /// Advance `revocation_epoch`, revoke all minted native module `HostCap`s, cancel all
     /// in-flight async calls, destroy all live native handles, and detach event listeners.
     pub fn revoke_all(&self, vm: &mut Vm) {
+        self.revoke_pages(vm, None);
         let (caps, pending, handles, unique_native, listeners, modules_vtable) = {
             let mut st = self.state.borrow_mut();
             st.revocation_epoch = st.revocation_epoch.wrapping_add(1).max(1);

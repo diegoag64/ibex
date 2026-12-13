@@ -87,12 +87,12 @@ Verbatim reviews recorded in `llp/reviews/0011-direct-swift-kotlin-native-module
 4. **Generic Android JNI Bridge (`jni_bridge.rs`, Cargo feature `jni`):**
    - Single generic JNI entry surface (zero hand-written C/C++ per Kotlin module!):
      - Small `IBW1` wire payloads cross as plain `byte[]` (zero `DirectByteBuffer` Cleaner churn).
-     - Large `LLP 0007` attachments (`SharedBytes`, `TypedSlab`, `PublishedFrame`) cross via `NewDirectByteBuffer` wrapped in deterministic `AutoCloseable` Kotlin handles (`IbexBytes`, `IbexSlab`, `IbexFrame`) whose `.close()` invokes `ibex_*_release`.
+     - Large LLP 0007 attachments cross through private direct buffers. Synchronous inputs borrow through dispatch. Owned pages close explicitly. [LLP 0011.000](./0011.000-swift-kotlin-c-data-sharing.rfc.md) implements the synchronous dispatcher, typed pages and shared byte contract. The async JNI path below remains proposed.
      - Async Kotlin `suspend fun` results and events call back via one static JNI native method (`IbexNativeBridge.nativeResolve` / `nativeReject` / `nativeEmitEvent`) into the closable `Arc<NativeInbox>`.
 
 5. **Multi-Target AOT Codegen (`codegen.rs` — Pure Swift 6, Pure Kotlin, TypeScript `.d.ts`):**
    - Emits from any `NativeModuleSchema`:
-     - **Swift 6 (`-swift-version 6`, zero Obj-C++, zero reflection):** `public protocol <Name>Module: Sendable`, typed structs/enums, `IbexWireReader`/`IbexWireWriter` positional marshaling, `public final class <Name>SwiftAdapter` with `@_cdecl` static vtable trampolines + `Task` async dispatch + `AbortSignal` `Task.cancel()`, and zero-copy `Data(bytesNoCopy:)` / `IbexBytes` wrapper.
+     - **Swift 6 (`-swift-version 6`, zero Obj-C++, zero reflection):** `public protocol <Name>Module: Sendable`, typed structs/enums, `IbexWireReader`/`IbexWireWriter` positional marshaling, `public final class <Name>SwiftAdapter` with `@_cdecl` static vtable trampolines + `Task` async dispatch + `AbortSignal` `Task.cancel()`, and an immutable `IbexBytes` owner with `copyData()` for writable data.
      - **Kotlin (zero C++, zero hand-written JNI):** `interface <Name>Module` with `suspend fun` for async ops, typed `data class`/enums, positional `IbexWireReader`/`IbexWireWriter`, `AutoCloseable` `IbexBytes`/`IbexSlab`/`IbexFrame` wrappers, `CoroutineScope` async dispatch + `Job.cancel()`, and generated `IbexKotlinDispatcher` registered into `IbexNativeRegistry`.
      - **TypeScript (`.d.ts`):** Exact module declaration (`declare module "exact:mod/<name>" { ... }`) including classes with `[Symbol.dispose]()` and typed `addListener`/`EventTarget` signatures.
 

@@ -99,7 +99,7 @@ impl From<SeamError> for SlabError {
 }
 
 /// Immutable, refcounted native byte buffer (`Arc<[u8]>`) safe to share across Rust, `ibex3`,
-/// Swift (`Data(bytesNoCopy:)`), Kotlin (`NewDirectByteBuffer`), and Web (`ArrayBuffer` transfer).
+/// Swift (`IbexBytes`), Kotlin (private direct view), and Web (`ArrayBuffer` transfer).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SharedBytes {
     inner: Arc<[u8]>,
@@ -172,6 +172,16 @@ impl SharedBytes {
         ownership: BufferOwnership,
     ) -> Result<Value, SlabError> {
         Ok(scope.alloc_shared_uint8_array(Arc::clone(&self.inner), ownership)?)
+    }
+
+    /// @ref LLP 0011.000#wire-and-layout — sharing never silently copies a view.
+    pub fn from_shared_uint8(vm: &Vm, val: Value) -> Option<Self> {
+        let arc = shared_arc_if_full_view(vm, val)?;
+        let ptr = val.as_ptr()?;
+        let hdr = unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<ibex_heap::CellHeader>() };
+        (hdr.kind() == Some(ibex_heap::CellKind::TypedArray)
+            && hdr.aux() == ibex_heap::TypedArrayKind::Uint8 as u16)
+            .then(|| Self::from_arc(arc.clone()))
     }
 
     /// Extract a JS `Uint8Array`/`TypedArray`/`ArrayBuffer` as `SharedBytes`.
@@ -836,6 +846,11 @@ impl TypedSlab {
                 }
                 SlabFieldKind::I64 => {
                     let v = view.get_i64(i).unwrap_or(0);
+                    if !(JS_MIN_SAFE_INT..=JS_MAX_SAFE_INT).contains(&v) {
+                        return Err(SlabError::SafeIntegerRange {
+                            path: field.name.clone(),
+                        });
+                    }
                     writer.set_f64(i, v as f64)?;
                 }
                 SlabFieldKind::U32 => {
@@ -1333,8 +1348,72 @@ impl<'a> TypedSlabBuilder<'a> {
         if self.active_row_start.is_some() {
             return Err(SlabError::InvalidSlab("unclosed row in builder"));
         }
+        SlabParts {
+            schema_id: self.schema.schema_id,
+            row_stride: self.schema.row_stride,
+            has_null_mask: self.schema.has_null_mask,
+            slab_id: self.slab_id,
+            mode: self.mode,
+            max_bytes: self.max_bytes,
+            dir: Some(&self.dir),
+            rows: &self.rows,
+            pool: &self.pool,
+            pool_utf16_len: self.pool_utf16_len,
+            ascii_only: self.ascii_only,
+            row_count: self.row_count,
+        }
+        .pack()
+    }
+}
+
+// @ref LLP 0011.000#wire-and-layout — one packer for native staging and Rust.
+struct SlabParts<'a> {
+    schema_id: u64,
+    row_stride: u32,
+    has_null_mask: bool,
+    slab_id: u64,
+    mode: StringOffsetMode,
+    max_bytes: usize,
+    dir: Option<&'a [u8]>,
+    rows: &'a [u8],
+    pool: &'a [u8],
+    pool_utf16_len: u32,
+    ascii_only: bool,
+    row_count: u32,
+}
+
+impl TypedSlab {
+    /// Seal staged non-null rows. Field spans are checked lazily by readers.
+    pub fn pack_rows(id: u64, stride: u32, rows: &[u8], pool: &str) -> Result<Self, SlabError> {
+        if stride == 0
+            || !stride.is_multiple_of(8)
+            || !rows.len().is_multiple_of(stride as usize)
+            || rows.len().saturating_add(pool.len()) > DEFAULT_DECODE_BUDGET_BYTES
+        {
+            return Err(SlabError::InvalidSlab("invalid row stride or size"));
+        }
+        SlabParts {
+            schema_id: id,
+            row_stride: stride,
+            has_null_mask: false,
+            slab_id: 0,
+            mode: StringOffsetMode::Utf8Bytes,
+            max_bytes: DEFAULT_DECODE_BUDGET_BYTES,
+            dir: None,
+            rows,
+            pool: pool.as_bytes(),
+            pool_utf16_len: pool.encode_utf16().count() as u32,
+            ascii_only: pool.is_ascii(),
+            row_count: (rows.len() / stride as usize) as u32,
+        }
+        .pack()
+    }
+}
+
+impl SlabParts<'_> {
+    fn pack(self) -> Result<TypedSlab, SlabError> {
         let dir_offset = SLAB_HEADER_BYTES;
-        let rows_offset = align8(dir_offset + self.dir.len());
+        let rows_offset = align8(dir_offset + self.row_count as usize * SLAB_DIR_ENTRY_BYTES);
         let string_pool_offset = align8(rows_offset + self.rows.len());
         let total_bytes = align8(string_pool_offset + self.pool.len());
         if total_bytes > self.max_bytes {
@@ -1343,7 +1422,11 @@ impl<'a> TypedSlabBuilder<'a> {
                 limit: self.max_bytes,
             });
         }
-        let mut out = vec![0u8; total_bytes];
+        // Zero-initialize padding and the optional directory in the final allocation.
+        let backing = Arc::<[u8]>::new_zeroed_slice(total_bytes);
+        // SAFETY: every byte was initialized above, and the Arc has no aliases.
+        let mut backing = unsafe { backing.assume_init() };
+        let out = Arc::get_mut(&mut backing).unwrap();
         let mut flags = 0u32;
         if self.ascii_only {
             flags |= SLAB_FLAG_ASCII_ONLY;
@@ -1351,34 +1434,36 @@ impl<'a> TypedSlabBuilder<'a> {
         if self.mode == StringOffsetMode::Utf16CodeUnits {
             flags |= SLAB_FLAG_STRING_OFFSETS_UTF16_CU;
         }
-        if self.schema.has_null_mask {
+        if self.has_null_mask {
             flags |= SLAB_FLAG_HAS_NULL_MASK;
         }
 
         out[0..4].copy_from_slice(&SLAB_MAGIC);
-        write_u32_le(&mut out, 4, SLAB_VERSION);
-        write_u64_le(&mut out, 8, self.schema.schema_id);
-        write_u64_le(&mut out, 16, self.slab_id);
-        write_u32_le(&mut out, 24, self.row_count);
-        write_u32_le(&mut out, 28, self.schema.row_stride);
-        write_u32_le(&mut out, 32, flags);
-        write_u32_le(&mut out, 36, dir_offset as u32);
-        write_u32_le(&mut out, 40, rows_offset as u32);
-        write_u32_le(&mut out, 44, string_pool_offset as u32);
-        write_u32_le(&mut out, 48, self.pool.len() as u32);
-        write_u32_le(&mut out, 52, self.pool_utf16_len);
-        write_u64_le(&mut out, 56, total_bytes as u64);
+        write_u32_le(out, 4, SLAB_VERSION);
+        write_u64_le(out, 8, self.schema_id);
+        write_u64_le(out, 16, self.slab_id);
+        write_u32_le(out, 24, self.row_count);
+        write_u32_le(out, 28, self.row_stride);
+        write_u32_le(out, 32, flags);
+        write_u32_le(out, 36, dir_offset as u32);
+        write_u32_le(out, 40, rows_offset as u32);
+        write_u32_le(out, 44, string_pool_offset as u32);
+        write_u32_le(out, 48, self.pool.len() as u32);
+        write_u32_le(out, 52, self.pool_utf16_len);
+        write_u64_le(out, 56, total_bytes as u64);
 
-        out[dir_offset..dir_offset + self.dir.len()].copy_from_slice(&self.dir);
-        out[rows_offset..rows_offset + self.rows.len()].copy_from_slice(&self.rows);
-        out[string_pool_offset..string_pool_offset + self.pool.len()].copy_from_slice(&self.pool);
+        if let Some(dir) = self.dir {
+            out[dir_offset..dir_offset + dir.len()].copy_from_slice(dir);
+        }
+        out[rows_offset..rows_offset + self.rows.len()].copy_from_slice(self.rows);
+        out[string_pool_offset..string_pool_offset + self.pool.len()].copy_from_slice(self.pool);
 
         Ok(TypedSlab {
-            bytes: SharedBytes::from_vec(out),
-            schema_id: self.schema.schema_id,
+            bytes: SharedBytes::from_arc(backing),
+            schema_id: self.schema_id,
             slab_id: self.slab_id,
             row_count: self.row_count,
-            row_stride: self.schema.row_stride,
+            row_stride: self.row_stride,
             flags,
             dir_offset,
             rows_offset,

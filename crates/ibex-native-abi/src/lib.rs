@@ -9,6 +9,7 @@ pub mod c_abi;
 pub mod codegen;
 mod helpers;
 pub mod inbox;
+mod pages;
 pub mod runtime;
 pub mod schema;
 pub mod wire;
@@ -18,7 +19,8 @@ pub use c_abi::{
     MarshaledWireSlice, NativeModuleBinding, wire_slice_to_owned,
 };
 pub use codegen::{
-    GeneratedArtifact, generate_kotlin_bridge, generate_swift6_bridge, generate_ts_dts,
+    GeneratedArtifact, generate_c_bridge, generate_kotlin_bridge, generate_swift6_bridge,
+    generate_ts_dts,
 };
 pub use inbox::{IbexAsyncTokenC, NativeInbound, NativeInbox};
 pub use runtime::{NativeCallDecision, NativeHostHooks, NativeModuleHost};
