@@ -21,7 +21,7 @@ use crate::{CompileError, Result, debug_info::LineIndex, ir::Ir, pool::Pools};
 
 /// Convert a filesystem path (canonicalized when available) into a canonical `file://` URL
 /// matching Node.js's `import.meta.url` format with RFC 3986 UTF-8 percent-encoding.
-pub(crate) fn path_to_file_url(path: &Path) -> String {
+pub fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if raw.starts_with("file://") {
         return raw.into_owned();

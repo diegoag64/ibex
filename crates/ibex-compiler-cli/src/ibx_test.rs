@@ -18,6 +18,7 @@ use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use ibex_compile::path_to_file_url;
 use ibex_ts::{
     CEmitOptions, ContractMode, JsEmitOptions, check_and_certify_path_with_report,
     compile_c_to_binary, emit_c, emit_js, format_diagnostics_human, format_diagnostics_json,
@@ -654,25 +655,6 @@ fn node_supports_ts_stripping(ver: &str) -> bool {
     let major = parts.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
     major > 22 || (major == 22 && minor >= 6)
-}
-
-fn path_to_file_url(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let mut url = String::from("file://");
-    if !s.starts_with('/') {
-        url.push('/');
-    }
-    for b in s.as_bytes() {
-        match *b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                url.push(*b as char);
-            }
-            other => {
-                let _ = write!(url, "%{other:02X}");
-            }
-        }
-    }
-    url
 }
 
 fn json_quote(s: &str) -> String {
