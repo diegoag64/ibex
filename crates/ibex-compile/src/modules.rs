@@ -1362,13 +1362,13 @@ mod tests {
             Path::new("/repo/src/main.ts"),
             Path::new("/repo/src/sub.ts"),
         );
-        assert_eq!(rel_display, "src/sub.ts");
+        assert_eq!(Path::new(&rel_display), Path::new("src/sub.ts"));
         let sibling_display = display_module_path(
             Path::new("src/main.ts"),
             Path::new("/repo/src/main.ts"),
             Path::new("/repo/lib/util.ts"),
         );
-        assert_eq!(sibling_display, "lib/util.ts");
+        assert_eq!(Path::new(&sibling_display), Path::new("lib/util.ts"));
 
         // Genuinely missing export must STILL be rejected!
         std::fs::write(
