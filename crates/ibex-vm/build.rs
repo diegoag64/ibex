@@ -134,6 +134,15 @@ fn main() {
     } else {
         "-std=c11"
     };
+    // clang-cl ignores GCC-style `-O`/`-f` flags and reads `-Wall` as `-Weverything`.
+    let clang_cl = compiler.is_like_clang_cl();
+    let gnu = |flag: &str| {
+        if clang_cl {
+            format!("/clang:{flag}")
+        } else {
+            flag.to_owned()
+        }
+    };
 
     let pgo_gen = env::var("IBEX_PGO_GEN").ok().filter(|s| !s.is_empty());
     let pgo_use = env::var("IBEX_PGO_USE").ok().filter(|s| !s.is_empty());
@@ -147,30 +156,30 @@ fn main() {
 
     let configure_common = |build: &mut cc::Build, opt_flag: &str| {
         build.include(&out_dir);
-        build.flag_if_supported(opt_flag);
-        build.flag_if_supported("-ffp-contract=off");
-        build.flag_if_supported("-fno-unwind-tables");
-        build.flag_if_supported("-fno-asynchronous-unwind-tables");
-        build.flag_if_supported("-ffunction-sections");
-        build.flag_if_supported("-fdata-sections");
-        build.flag_if_supported("-Wall");
-        build.flag_if_supported("-Wextra");
-        build.flag_if_supported("-Wshadow");
-        build.flag_if_supported("-Wimplicit-fallthrough");
-        build.flag_if_supported("-Wundef");
-        build.flag_if_supported("-Wstrict-prototypes");
-        build.flag_if_supported("-Werror=return-type");
-        build.flag_if_supported("-Werror=implicit-function-declaration");
-        build.flag_if_supported("-Wno-unused-parameter");
-        build.flag_if_supported("-Wno-initializer-overrides");
+        build.flag_if_supported(gnu(opt_flag));
+        build.flag_if_supported(gnu("-ffp-contract=off"));
+        build.flag_if_supported(gnu("-fno-unwind-tables"));
+        build.flag_if_supported(gnu("-fno-asynchronous-unwind-tables"));
+        build.flag_if_supported(gnu("-ffunction-sections"));
+        build.flag_if_supported(gnu("-fdata-sections"));
+        build.flag_if_supported(gnu("-Wall"));
+        build.flag_if_supported(gnu("-Wextra"));
+        build.flag_if_supported(gnu("-Wshadow"));
+        build.flag_if_supported(gnu("-Wimplicit-fallthrough"));
+        build.flag_if_supported(gnu("-Wundef"));
+        build.flag_if_supported(gnu("-Wstrict-prototypes"));
+        build.flag_if_supported(gnu("-Werror=return-type"));
+        build.flag_if_supported(gnu("-Werror=implicit-function-declaration"));
+        build.flag_if_supported(gnu("-Wno-unused-parameter"));
+        build.flag_if_supported(gnu("-Wno-initializer-overrides"));
         let is_fuzzing = env::var_os("CARGO_CFG_FUZZING").is_some();
         if is_fuzzing {
-            build.flag_if_supported("-fno-omit-frame-pointer");
+            build.flag_if_supported(gnu("-fno-omit-frame-pointer"));
             if compiler.is_like_clang() || compiler.is_like_clang_cl() {
                 build.flag("-fsanitize=fuzzer-no-link,address");
             }
         } else {
-            build.flag_if_supported("-fomit-frame-pointer");
+            build.flag_if_supported(gnu("-fomit-frame-pointer"));
         }
         // @ref LLP 0028.000#22-__cprover__-aware-ibex_assert-for-kernel-owned-state-only-dispatch_cell_layouth — enable IBEX_ASSERT in debug or IBEX_C_ASSERTS=1
         let enable_c_asserts = env::var("PROFILE").as_deref() == Ok("debug")
@@ -192,8 +201,8 @@ fn main() {
         if laser_arith {
             build.include("src/laser");
             build.define("IBEX_LASER_ARITH_DISPATCH", "1");
-            build.flag_if_supported("-Wno-parentheses-equality");
-            build.flag_if_supported("-Wno-unused-function");
+            build.flag_if_supported(gnu("-Wno-parentheses-equality"));
+            build.flag_if_supported(gnu("-Wno-unused-function"));
         }
         if let Some(ref gen_path) = pgo_gen {
             if gen_path.ends_with(".profraw") {
@@ -203,8 +212,8 @@ fn main() {
             }
         } else if let Some(ref use_path) = pgo_use {
             build.flag(format!("-fprofile-instr-use={use_path}"));
-            build.flag_if_supported("-Wno-profile-instr-unprofiled");
-            build.flag_if_supported("-Wno-profile-instr-out-of-date");
+            build.flag_if_supported(gnu("-Wno-profile-instr-unprofiled"));
+            build.flag_if_supported(gnu("-Wno-profile-instr-out-of-date"));
         }
     };
 
@@ -249,10 +258,10 @@ fn main() {
         configure_common(&mut simd_build, "-O3");
         simd_build
             .flag_if_supported(c11)
-            .flag_if_supported("-fno-strict-aliasing")
-            .flag_if_supported("-fno-fast-math")
-            .flag_if_supported("-Wno-parentheses-equality")
-            .flag_if_supported("-Wno-unused-function");
+            .flag_if_supported(gnu("-fno-strict-aliasing"))
+            .flag_if_supported(gnu("-fno-fast-math"))
+            .flag_if_supported(gnu("-Wno-parentheses-equality"))
+            .flag_if_supported(gnu("-Wno-unused-function"));
         simd_build.compile("ibex_vm_simd_laser");
 
         if target_arch == "x86_64" {
@@ -263,10 +272,10 @@ fn main() {
             configure_common(&mut avx2_build, "-O3");
             avx2_build
                 .flag_if_supported(c11)
-                .flag_if_supported("-fno-strict-aliasing")
-                .flag_if_supported("-fno-fast-math")
-                .flag_if_supported("-Wno-parentheses-equality")
-                .flag_if_supported("-Wno-unused-function");
+                .flag_if_supported(gnu("-fno-strict-aliasing"))
+                .flag_if_supported(gnu("-fno-fast-math"))
+                .flag_if_supported(gnu("-Wno-parentheses-equality"))
+                .flag_if_supported(gnu("-Wno-unused-function"));
             if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
                 avx2_build.flag("/arch:AVX2");
             } else {

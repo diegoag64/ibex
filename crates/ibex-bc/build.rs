@@ -50,10 +50,20 @@ fn main() {
             _ => "-O3",
         };
 
-        let c11 = if build.get_compiler().is_like_msvc() {
+        let compiler = build.get_compiler();
+        let c11 = if compiler.is_like_msvc() {
             "/std:c11"
         } else {
             "-std=c11"
+        };
+        // clang-cl ignores GCC-style `-O`/`-f` flags and reads `-Wall` as `-Weverything`.
+        let clang_cl = compiler.is_like_clang_cl();
+        let gnu = |flag: &str| {
+            if clang_cl {
+                format!("/clang:{flag}")
+            } else {
+                flag.to_owned()
+            }
         };
         build
             .file("src/laser/std.utf8.c")
@@ -69,18 +79,18 @@ fn main() {
         build
             .include("src/laser")
             .flag_if_supported(c11)
-            .flag_if_supported(opt_flag)
-            .flag_if_supported("-fno-strict-aliasing")
-            .flag_if_supported("-ffp-contract=off")
-            .flag_if_supported("-fno-fast-math")
-            .flag_if_supported("-Wall")
-            .flag_if_supported("-Wextra")
-            .flag_if_supported("-Wshadow")
-            .flag_if_supported("-Wundef")
-            .flag_if_supported("-Wstrict-prototypes")
-            .flag_if_supported("-Wno-parentheses-equality")
-            .flag_if_supported("-Wno-unused-function")
-            .flag_if_supported("-Wno-unused-parameter");
+            .flag_if_supported(gnu(opt_flag))
+            .flag_if_supported(gnu("-fno-strict-aliasing"))
+            .flag_if_supported(gnu("-ffp-contract=off"))
+            .flag_if_supported(gnu("-fno-fast-math"))
+            .flag_if_supported(gnu("-Wall"))
+            .flag_if_supported(gnu("-Wextra"))
+            .flag_if_supported(gnu("-Wshadow"))
+            .flag_if_supported(gnu("-Wundef"))
+            .flag_if_supported(gnu("-Wstrict-prototypes"))
+            .flag_if_supported(gnu("-Wno-parentheses-equality"))
+            .flag_if_supported(gnu("-Wno-unused-function"))
+            .flag_if_supported(gnu("-Wno-unused-parameter"));
 
         if is_fuzzing {
             build.flag("-fsanitize=fuzzer-no-link,address");
