@@ -9,6 +9,17 @@ use crate::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// Rust staticlib dependencies from cargo rustc -p ibex-aot-rt -- --print native-static-libs.
+#[cfg(target_env = "msvc")]
+pub(crate) fn link_msvc_runtime(cmd: &mut Command) {
+    cmd.args([
+        "-Wl,kernel32.lib,ntdll.lib,userenv.lib,ws2_32.lib,dbghelp.lib",
+        // Recursive AOT calls use native frames up to the VM's 4096-frame limit.
+        "-Wl,/stack:8388608",
+        "-fms-runtime-lib=dll",
+    ]);
+}
+
 type CacheKeyEntry = ([u8; 32], String);
 type CompiledLeafItem = (usize, PathBuf, TempFileGuard, Option<CacheKeyEntry>);
 
@@ -241,6 +252,8 @@ fn link_driver_inner(
         cmd.arg(cc_safe_path(obj));
     }
     cmd.arg(&safe_rt).arg("-o").arg(&safe_tmp);
+    #[cfg(target_env = "msvc")]
+    crate::leaf_link::link_msvc_runtime(&mut cmd);
     #[cfg(target_os = "linux")]
     {
         cmd.arg("-Wl,--gc-sections");

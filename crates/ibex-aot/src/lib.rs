@@ -686,12 +686,18 @@ fn pick_fresh_rt_pair(pgo: PathBuf, rel: PathBuf) -> Option<PathBuf> {
     }
 }
 
-/// Locate `libibex_aot_rt.a` from env var or relative to current executable / workspace target dirs.
+/// Cargo static library filename for the host AOT runtime.
+#[cfg(target_env = "msvc")]
+pub const AOT_RT_LIB_NAME: &str = "ibex_aot_rt.lib";
+#[cfg(not(target_env = "msvc"))]
+pub const AOT_RT_LIB_NAME: &str = "libibex_aot_rt.a";
+
+/// Locate the runtime from env var or relative to current executable / workspace target dirs.
 pub fn find_aot_rt_lib() -> Option<PathBuf> {
     find_aot_rt_lib_with_size(false)
 }
 
-/// Locate `libibex_aot_rt.a`, preferring `release-size` when `optimize_size == true`.
+/// Locate the runtime, preferring `release-size` when `optimize_size == true`.
 pub fn find_aot_rt_lib_with_size(optimize_size: bool) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("IBEX_AOT_RT_LIB") {
         let pb = PathBuf::from(p);
@@ -704,18 +710,18 @@ pub fn find_aot_rt_lib_with_size(optimize_size: bool) -> Option<PathBuf> {
             && let Some(dir) = exe.parent()
             && let Some(p1) = dir.parent()
         {
-            let c1 = p1.join("release-size/libibex_aot_rt.a");
+            let c1 = p1.join("release-size").join(AOT_RT_LIB_NAME);
             if c1.is_file() {
                 return Some(c1);
             }
             if let Some(p2) = p1.parent() {
-                let c2 = p2.join("release-size/libibex_aot_rt.a");
+                let c2 = p2.join("release-size").join(AOT_RT_LIB_NAME);
                 if c2.is_file() {
                     return Some(c2);
                 }
             }
         }
-        let ws = PathBuf::from("target/release-size/libibex_aot_rt.a");
+        let ws = PathBuf::from("target/release-size").join(AOT_RT_LIB_NAME);
         if ws.is_file() {
             return Some(ws);
         }
@@ -725,32 +731,33 @@ pub fn find_aot_rt_lib_with_size(optimize_size: bool) -> Option<PathBuf> {
     {
         if let Some(p1) = dir.parent() {
             if let Some(p) = pick_fresh_rt_pair(
-                p1.join("pgo-release/libibex_aot_rt.a"),
-                p1.join("release/libibex_aot_rt.a"),
+                p1.join("pgo-release").join(AOT_RT_LIB_NAME),
+                p1.join("release").join(AOT_RT_LIB_NAME),
             ) {
                 return Some(p);
             }
             if let Some(p2) = p1.parent()
                 && let Some(p) = pick_fresh_rt_pair(
-                    p2.join("pgo-release/libibex_aot_rt.a"),
-                    p2.join("release/libibex_aot_rt.a"),
+                    p2.join("pgo-release").join(AOT_RT_LIB_NAME),
+                    p2.join("release").join(AOT_RT_LIB_NAME),
                 )
             {
                 return Some(p);
             }
         }
-        let adj = dir.join("libibex_aot_rt.a");
+        let adj = dir.join(AOT_RT_LIB_NAME);
         if adj.is_file() {
             return Some(adj);
         }
         if let Some(p1) = dir.parent() {
-            for c in [p1.join("libibex_aot_rt.a"), p1.join("debug/libibex_aot_rt.a")] {
+            let debug = p1.join("debug").join(AOT_RT_LIB_NAME);
+            for c in [p1.join(AOT_RT_LIB_NAME), debug] {
                 if c.is_file() {
                     return Some(c);
                 }
             }
             if let Some(p2) = p1.parent() {
-                let c = p2.join("debug/libibex_aot_rt.a");
+                let c = p2.join("debug").join(AOT_RT_LIB_NAME);
                 if c.is_file() {
                     return Some(c);
                 }
@@ -758,12 +765,12 @@ pub fn find_aot_rt_lib_with_size(optimize_size: bool) -> Option<PathBuf> {
         }
     }
     if let Some(p) = pick_fresh_rt_pair(
-        PathBuf::from("target/pgo-release/libibex_aot_rt.a"),
-        PathBuf::from("target/release/libibex_aot_rt.a"),
+        PathBuf::from("target/pgo-release").join(AOT_RT_LIB_NAME),
+        PathBuf::from("target/release").join(AOT_RT_LIB_NAME),
     ) {
         return Some(p);
     }
-    let dbg = PathBuf::from("target/debug/libibex_aot_rt.a");
+    let dbg = PathBuf::from("target/debug").join(AOT_RT_LIB_NAME);
     dbg.is_file().then_some(dbg)
 }
 
@@ -1151,6 +1158,8 @@ fn compile_aot_sharded(
         cmd.arg(cc_safe_path(op));
     }
     cmd.arg(&safe_rt).arg("-o").arg(&safe_tmp);
+    #[cfg(target_env = "msvc")]
+    crate::leaf_link::link_msvc_runtime(&mut cmd);
     #[cfg(target_os = "linux")]
     {
         cmd.arg("-Wl,--gc-sections");
@@ -1201,7 +1210,7 @@ pub fn compile_aot_binary_with_emit(
         .clone()
         .or_else(|| find_aot_rt_lib_with_size(opts.optimize_size))
         .ok_or_else(|| {
-            "cannot locate libibex_aot_rt.a (build with `cargo build --release -p ibex-aot-rt` or set IBEX_AOT_RT_LIB)".to_owned()
+            "cannot locate the ibex-aot-rt static library (build with `cargo build --release -p ibex-aot-rt` or set IBEX_AOT_RT_LIB)".to_owned()
         })?;
 
     if prep.compiled_fns.len() > 64

@@ -52,7 +52,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -296,7 +296,9 @@ try {
     .into_iter()
     .enumerate()
     {
-        let bin = dir.path().join(format!("stack_aot_{idx}"));
+        let bin = dir
+            .path()
+            .join(format!("stack_aot_{idx}{}", std::env::consts::EXE_SUFFIX));
         if mask.is_none() {
             compile_aot_binary(
                 &ibc,
