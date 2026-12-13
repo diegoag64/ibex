@@ -44,12 +44,17 @@ fn main() {
             _ => "-O3",
         };
 
+        let c11 = if build.get_compiler().is_like_msvc() {
+            "/std:c11"
+        } else {
+            "-std=c11"
+        };
         build
             .file("src/laser/std.utf8.c")
             .file("src/laser/ascii_simd.c")
             .file("src/laser/ibsl_v1.c")
             .include("src/laser")
-            .flag_if_supported("-std=c11")
+            .flag_if_supported(c11)
             .flag_if_supported(opt_flag)
             .flag_if_supported("-fno-strict-aliasing")
             .flag_if_supported("-ffp-contract=off")
