@@ -73,7 +73,7 @@ export function init(host, handle) {
   }
   function bindHandle(target, id) {
     target._id = id;
-    handles.set(id, target);
+    handles.set(id, handle._ctx.bindContext((kind,value) => deliver(target,id,kind,value)));
     if (!target._refed) host.tcpRef(id, false);
   }
   function watchAbort(target, signal, fn) {
@@ -231,7 +231,7 @@ export function init(host, handle) {
     setNoDelay(value = true) { this._noDelay = !!value; this._options(); return this; }
     setKeepAlive(value = false, delay = 0) {
       this._keepAlive = !!value;
-      this._keepAliveDelay = Math.max(0, delay);
+      this._keepAliveDelay = Number.isFinite(delay) ? Math.max(0,delay) : 0;
       this._options();
       return this;
     }
@@ -565,10 +565,10 @@ export function init(host, handle) {
     return new Socket(opts).connect(...args);
   }
   Object.assign(net, {Socket, Stream:Socket, Server, createServer, connect, createConnection:connect});
+  handle._ctx.SocketImpl = SocketImpl;
 
-  handle.onTcp = (id, kind, value) => {
-    const target = handles.get(id);
-    if (!target) return;
+  handle.onTcp = (id, kind, value) => handles.get(id)?.(kind,value);
+  function deliver(target, id, kind, value) {
     if (kind === "close") {
       handles.delete(id);
       if (id !== target._id) return;
@@ -603,5 +603,5 @@ export function init(host, handle) {
         }
         target.destroy(value);
     }
-  };
+  }
 }

@@ -445,9 +445,10 @@ export function init(host, handle) {
   function submit(op, args, cb, signal) {
     if (signal?.aborted) { proc.nextTick(cb, abortError(signal)); return; }
     const id = ++sequence;
+    const complete = handle._ctx.captureCallback?.(cb,"FSREQCALLBACK") || cb;
     // Registration can follow submission because only the VM loop delivers replies.
     host.fsAsync(op, id, ...args);
-    pending.set(id, signal ? (err, val) => cb(signal.aborted ? abortError(signal) : err, val) : cb);
+    pending.set(id, signal ? (err, val) => complete(signal.aborted ? abortError(signal) : err, val) : complete);
   }
   function run(op, args, cb, decode, signal) {
     if (!cb) {

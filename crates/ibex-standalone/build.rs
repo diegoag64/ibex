@@ -43,6 +43,8 @@ fn main() {
     }
     compile_shim(&out_dir, "js/cli_console.js", "cli_console.ibc");
     compile_shim(&out_dir, "js/cli_stack.js", "cli_stack.ibc");
+    compile_shim(&out_dir, "js/cli_diagnostics.js", "cli_diagnostics.ibc");
+    compile_shim(&out_dir, "js/cli_async.js", "cli_async.ibc");
     compile_shim(&out_dir, "js/cli_core.js", "cli_core.ibc");
     compile_shim(&out_dir, "js/cli_fs_path.js", "cli_fs_path.ibc");
     compile_shim(&out_dir, "js/cli_utils.js", "cli_utils.ibc");

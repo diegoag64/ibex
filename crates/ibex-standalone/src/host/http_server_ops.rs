@@ -54,6 +54,7 @@ pub const OP_HTTP_SRV_RESP_END: u16 = 96;
 pub const OP_HTTP_SRV_RESP_ABORT: u16 = 97;
 pub const OP_HTTP_SRV_MAKE_REQUEST: u16 = 98;
 pub const OP_HTTP_SRV_TAKE_RESPONSE: u16 = 99;
+pub const OP_HTTP_SRV_CLOSE_CONNECTION: u16 = 118;
 
 const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -62,13 +63,24 @@ const MAX_PENDING_DISPATCH: usize = 64;
 const OUTBOUND_CHUNK_CHANNEL_CAP: usize = 16;
 
 static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROMISE_ID: AtomicU64 = AtomicU64::new(1);
+
+// @ref LLP 0019.003#5-http-server — Hyper owns the stream for the entire keep-alive session.
+pub struct HttpConnection {
+    id: u64,
+    local: SocketAddr,
+    peer: SocketAddr,
+    dispatched: AtomicBool,
+    close: tokio::sync::Notify,
+}
 
 /// Events posted from the Tokio HTTP server tasks into the single-threaded VM `EventLoop`.
 pub enum HttpServerEvent {
     Request {
         server_id: u64,
+        connection: Option<Arc<HttpConnection>>,
         req_id: u64,
         method: String,
         url: String,
@@ -83,6 +95,9 @@ pub enum HttpServerEvent {
     },
     ClientClosed {
         req_id: u64,
+    },
+    ConnectionClosed {
+        id: u64,
     },
     ResponseFlushed {
         server_id: u64,
@@ -110,6 +125,7 @@ impl HttpServerControl {
 }
 
 struct ServerConfig {
+    node_http: bool,
     server_id: u64,
     bound_addr: SocketAddr,
     is_loopback: bool,
@@ -289,6 +305,7 @@ struct PendingReqChannels {
 }
 
 thread_local! {
+    static HTTP_CONNECTIONS: RefCell<HashMap<u64, Arc<HttpConnection>>> = RefCell::new(HashMap::new());
     static PENDING_REQS: RefCell<HashMap<u64, PendingReqChannels>> = RefCell::new(HashMap::new());
     static PENDING_CHUNK_PROMISES: RefCell<HashMap<u64, HostPromise>> = RefCell::new(HashMap::new());
     static PENDING_REQ_HANDLES: RefCell<Arc<Mutex<HashMap<u64, PendingReqChannels>>>> =
@@ -301,6 +318,11 @@ fn shared_pending_map() -> Arc<Mutex<HashMap<u64, PendingReqChannels>>> {
 
 /// Reset per-VM HTTP server thread-local maps (called on `install_cli_host` / `EventLoop::reset`).
 pub fn reset_http_server_state() {
+    HTTP_CONNECTIONS.with(|m| {
+        for (_, connection) in m.borrow_mut().drain() {
+            connection.close.notify_one();
+        }
+    });
     PENDING_REQS.with(|m| m.borrow_mut().clear());
     PENDING_CHUNK_PROMISES.with(|m| m.borrow_mut().clear());
     PENDING_REQ_HANDLES.with(|m| {
@@ -443,6 +465,7 @@ impl hyper::rt::Sleep for TokioSleep {}
 async fn handle_hyper_request(
     req: hyper::Request<Incoming>,
     cfg: Arc<ServerConfig>,
+    connection: Option<Arc<HttpConnection>>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
 ) -> Result<hyper::Response<HyperRespBody>, Infallible> {
@@ -613,9 +636,13 @@ async fn handle_hyper_request(
         },
     );
 
+    if let Some(conn) = &connection {
+        conn.dispatched.store(true, Ordering::Release);
+    }
     if event_tx
         .send(HostEvent::HttpServer(HttpServerEvent::Request {
             server_id: cfg.server_id,
+            connection,
             req_id,
             method,
             url: full_url,
@@ -701,7 +728,7 @@ async fn run_server_loop(
                 break res.unwrap_or(true);
             }
             accepted = listener.accept() => {
-                let (stream, _peer) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
@@ -720,6 +747,13 @@ async fn run_server_loop(
                 cfg.active_conns.fetch_add(1, Ordering::AcqRel);
                 tokio::task::spawn_local(async move {
                     let _permit = permit;
+                    let connection = cfg_c.node_http.then(|| Arc::new(HttpConnection {
+                        id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+                        local: stream.local_addr().unwrap_or(cfg_c.bound_addr),
+                        peer,
+                        dispatched: AtomicBool::new(false),
+                        close: tokio::sync::Notify::new(),
+                    }));
                     let io = TokioIo::new(stream);
                     let mut builder = http1::Builder::new();
                     builder.timer(TokioHttpTimer);
@@ -731,16 +765,30 @@ async fn run_server_loop(
                     let cfg_svc = cfg_c.clone();
                     let tx_svc = tx_c.clone();
                     let pm_svc = pm_c.clone();
+                    let conn_svc = connection.clone();
                     let svc = service_fn(move |req| {
-                        handle_hyper_request(req, cfg_svc.clone(), tx_svc.clone(), pm_svc.clone())
+                        handle_hyper_request(req, cfg_svc.clone(), conn_svc.clone(), tx_svc.clone(), pm_svc.clone())
                     });
                     let conn = builder.serve_connection(io, svc);
                     tokio::pin!(conn);
                     tokio::select! {
                         _ = &mut conn => {}
+                        _ = async {
+                            if let Some(c) = &connection {
+                                c.close.notified().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
                         _ = abort_c.notified() => {
                             conn.as_mut().graceful_shutdown();
                         }
+                    }
+                    // A rejected request never creates a JS socket or queues a close event.
+                    if let Some(c) = connection && c.dispatched.load(Ordering::Acquire) {
+                        let _ = tx_c.send(HostEvent::HttpServer(HttpServerEvent::ConnectionClosed {
+                            id: c.id,
+                        }));
                     }
                     cfg_c.active_conns.fetch_sub(1, Ordering::AcqRel);
                 });
@@ -783,6 +831,15 @@ async fn run_server_loop(
 
 pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        OP_HTTP_SRV_CLOSE_CONNECTION => {
+            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            HTTP_CONNECTIONS.with(|m| {
+                if let Some(connection) = m.borrow().get(&id) {
+                    connection.close.notify_one();
+                }
+            });
+            Ok(Value::UNDEFINED)
+        }
         OP_HTTP_SRV_LISTEN => {
             let hostname = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let port = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as u16;
@@ -843,6 +900,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 None
             };
             let cfg = Arc::new(ServerConfig {
+                node_http: args.get(7).and_then(|v| v.as_bool()).unwrap_or(false),
                 server_id,
                 bound_addr,
                 is_loopback: is_loopback_ip(bound_addr.ip()),
@@ -1050,6 +1108,7 @@ pub fn handle_http_server_event(
     match ev {
         HttpServerEvent::Request {
             server_id,
+            connection,
             req_id,
             method,
             url,
@@ -1064,7 +1123,28 @@ pub fn handle_http_server_event(
                 return Ok(());
             };
             let mut scope = vm.root_scope();
-            let m_s = scope.vm().alloc_str(&method).map_err(|_| VmError::OutOfMemory)?;
+            let connection_id = connection.as_ref().map_or(0, |c| c.id);
+            let endpoints = if let Some(c) = connection
+                && HTTP_CONNECTIONS.with(|m| m.borrow_mut().insert(c.id, c.clone()).is_none())
+            {
+                let local = scope
+                    .vm()
+                    .alloc_str(&c.local.ip().to_string())
+                    .map_err(|_| VmError::OutOfMemory)?;
+                let local = scope.root(Value::from_string(local));
+                let peer = scope
+                    .vm()
+                    .alloc_str(&c.peer.ip().to_string())
+                    .map_err(|_| VmError::OutOfMemory)?;
+                let peer = scope.root(Value::from_string(peer));
+                Some((local, c.local.port(), peer, c.peer.port()))
+            } else {
+                None
+            };
+            let m_s = scope
+                .vm()
+                .alloc_str(&method)
+                .map_err(|_| VmError::OutOfMemory)?;
             let h_m = scope.root(Value::from_string(m_s));
             let u_s = scope.vm().alloc_str(&url).map_err(|_| VmError::OutOfMemory)?;
             let h_u = scope.root(Value::from_string(u_s));
@@ -1098,14 +1178,25 @@ pub fn handle_http_server_event(
             let a_fn = scope.vm().roots.atoms.intern("onHttpRequest");
             let fn_val = get_prop_by_atom(scope.vm(), srv_obj, a_fn);
             if fn_val.is_object() {
-                let args = [
+                let mut args = [
                     Value::from_f64(server_id as f64),
                     Value::from_f64(req_id as f64),
                     scope.get(h_m),
                     scope.get(h_u),
                     scope.get(h_hdrs),
                     scope.get(h_body),
+                    Value::from_f64(connection_id as f64),
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
                 ];
+                if let Some((local, local_port, peer, peer_port)) = endpoints {
+                    args[7] = scope.get(local);
+                    args[8] = Value::from_f64(local_port as f64);
+                    args[9] = scope.get(peer);
+                    args[10] = Value::from_f64(peer_port as f64);
+                }
                 let _ = scope.vm().call_value(fn_val, Value::UNDEFINED, &args);
             }
         }
@@ -1122,7 +1213,20 @@ pub fn handle_http_server_event(
                 let a_fn = vm.roots.atoms.intern("onHttpClientClosed");
                 let fn_val = get_prop_by_atom(vm, srv_obj, a_fn);
                 if fn_val.is_object() {
-                    let _ = vm.call_value(fn_val, Value::UNDEFINED, &[Value::from_f64(req_id as f64)]);
+                    let _ =
+                        vm.call_value(fn_val, Value::UNDEFINED, &[Value::from_f64(req_id as f64)]);
+                }
+            }
+        }
+        HttpServerEvent::ConnectionClosed { id } => {
+            HTTP_CONNECTIONS.with(|m| m.borrow_mut().remove(&id));
+            if let Some(root_idx) = server_handle_root {
+                let srv_obj = vm.root_at(root_idx);
+                let key = vm.roots.atoms.intern("onHttpConnectionClosed");
+                let callback = get_prop_by_atom(vm, srv_obj, key);
+                if callback.is_object() {
+                    let _ =
+                        vm.call_value(callback, Value::UNDEFINED, &[Value::from_f64(id as f64)]);
                 }
             }
         }

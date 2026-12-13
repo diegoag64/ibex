@@ -21,11 +21,13 @@ pub use host as cli_host;
 pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:assert",
     "node:assert/strict",
+    "node:async_hooks",
     "node:buffer",
     "node:child_process",
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:diagnostics_channel",
     "node:events",
     "node:fs",
     "node:fs/promises",

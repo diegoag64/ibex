@@ -717,6 +717,9 @@ pub struct VmState {
     pub int32_array_proto: HeapPtr32,
     /// Intrinsic `Float64Array.prototype` for zero-FFI `Float64Array.prototype.subarray` (`155`).
     pub float64_array_proto: HeapPtr32,
+    /// Private realm slot name, or zero while context propagation is inactive.
+    #[cfg(feature = "host-async-context")]
+    pub async_context_atom: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).

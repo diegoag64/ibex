@@ -83,6 +83,9 @@ pub struct EmbeddedHostConfig {
 
 static CLI_CONSOLE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_console.ibc"));
 static CLI_STACK_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_stack.ibc"));
+static CLI_ASYNC_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_async.ibc"));
+static CLI_DIAGNOSTICS_IBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cli_diagnostics.ibc"));
 static CLI_CORE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_core.ibc"));
 static CLI_FS_PATH_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc"));
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
@@ -838,6 +841,9 @@ fn install_cli_host_inner(
     ];
 
     ops.extend_from_slice(fs_ops::OPS);
+    if standalone {
+        ops.push(("asyncContext", proc_ops::OP_ASYNC_CONTEXT));
+    }
     #[cfg(unix)]
     ops.extend_from_slice(&[
         ("getuid", proc_ops::OP_GETUID),
@@ -892,6 +898,7 @@ fn install_cli_host_inner(
                 ("tcpRef", tcp_ops::SET_REF),
                 ("tcpOptions", tcp_ops::OPTIONS),
                 ("httpParseHead", http_client_ops::PARSE_HEAD),
+                ("httpSrvCloseConnection", http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION),
             ]);
         }
         ops.extend_from_slice(&[
@@ -931,6 +938,10 @@ fn install_cli_host_inner(
         let args = [vm.root_at(r_b), vm.root_at(r_h)];
         run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
     };
+    if standalone {
+        install(vm, CLI_ASYNC_IBC)?;
+    }
+    install(vm, CLI_DIAGNOSTICS_IBC)?;
     install(vm, CLI_FS_PATH_IBC)?;
     #[cfg(any(feature = "zlib", feature = "crypto"))]
     install(vm, CLI_EXTRAS_IBC)?;
@@ -986,7 +997,7 @@ fn dispatch_cli_host(
         | 45..=46
         | 48
         | proc_ops::OP_INSPECT
-        | proc_ops::OP_CALL_SITES => proc_ops::dispatch_proc(vm, args, op),
+        | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT => proc_ops::dispatch_proc(vm, args, op),
         #[cfg(unix)]
         proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS | proc_ops::OP_UMASK => {
             proc_ops::dispatch_proc(vm, args, op)
@@ -1005,7 +1016,9 @@ fn dispatch_cli_host(
         #[cfg(feature = "net")]
         http_client_ops::PARSE_HEAD => http_client_ops::parse_head(vm, args),
         #[cfg(feature = "net")]
-        90..=99 => http_server_ops::dispatch_http_server(vm, args, op),
+        90..=99 | http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION => {
+            http_server_ops::dispatch_http_server(vm, args, op)
+        }
         _ => Ok(Value::UNDEFINED),
     }
 }

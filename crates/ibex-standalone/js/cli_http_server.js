@@ -162,7 +162,7 @@ export function init(host, handle) {
     }
   }
 
-  function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull) {
+  function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull, ...connection) {
     const srv = servers.get(serverId);
     if (!srv || !srv.onRequest) {
       handleRequest(serverId, reqId, method, url, headerPairs, bodyOrNull);
@@ -173,7 +173,7 @@ export function init(host, handle) {
     activeReqs.set(reqId, state);
     srv.pending++;
     try {
-      srv.onRequest(reqId, method, url, headerPairs, bodyOrNull, state, () => finishReq(reqId, state));
+      srv.onRequest(reqId, method, url, headerPairs, bodyOrNull, state, () => finishReq(reqId, state), connection);
     } catch (err) {
       if (state.response && state.response.headersSent) state.response.destroy();
       else sendFallback500(reqId, state, err);
@@ -234,6 +234,7 @@ export function init(host, handle) {
       maxConns,
       allowedHosts,
       allowedOrigins,
+      !!onRequest && !!host.httpSrvCloseConnection,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
@@ -274,7 +275,7 @@ export function init(host, handle) {
     return api;
   }
 
-  installNodeHttp(host, handle._ctx, listen);
+  const onHttpConnectionClosed = installNodeHttp(host, handle._ctx, listen);
   function serve(options) { return listen(options, null); }
   const ibexNs = Object.freeze({ serve });
   globalThis.Ibex = ibexNs;
@@ -282,13 +283,48 @@ export function init(host, handle) {
   return {
     onHttpRequest,
     onHttpClientClosed,
+    onHttpConnectionClosed,
   };
 }
 
 // @ref LLP 0019.003#5-http-server — a second consumer of the bounded HTTP/1 transport.
 function installNodeHttp(host, ctx, listen) {
   const { EventEmitter, Readable, Writable, Buffer, modules, proc } = ctx;
+  const {channel} = modules["node:diagnostics_channel"];
+  const created = channel("http.server.response.created");
+  const started = channel("http.server.request.start");
+  const finished = channel("http.server.response.finish");
   const error = (code, message) => Object.assign(new Error(message), { code });
+
+  // Hyper owns the descriptor. Never pass these connection IDs to the TCP operations.
+  const connections = new Map();
+  class HttpSocket extends (ctx.SocketImpl || EventEmitter) {
+    constructor(server, id, local, port, peer, peerPort) {
+      super();
+      this.server = server;
+      this._connectionId = id;
+      this.localAddress = local;
+      this.localPort = port;
+      this.localFamily = local.includes(":") ? "IPv6" : "IPv4";
+      this.remoteAddress = peer;
+      this.remotePort = peerPort;
+      this.remoteFamily = peer.includes(":") ? "IPv6" : "IPv4";
+    }
+    get pending() { return this.destroyed; }
+    connect() { throw error("ERR_SOCKET_ALREADY_BOUND", "HTTP socket is already connected"); }
+    write() { throw error("ERR_NOT_IMPLEMENTED", "Raw writes on HTTP sockets are unsupported"); }
+    end(chunk) {
+      if (chunk != null) this.write(chunk);
+      return this.destroy();
+    }
+    _pull() {}
+    _flush() {}
+    _options() { throw error("ERR_NOT_IMPLEMENTED", "HTTP socket options are unsupported"); }
+    destroy(err) {
+      if (!this.destroyed && this._connectionId) host.httpSrvCloseConnection(this._connectionId);
+      return super.destroy(err);
+    }
+  }
 
   // Node v26.7.0 spellings. Routers use these to enumerate routes and
   // supply a response body when no handler accepted the request.
@@ -458,6 +494,7 @@ function installNodeHttp(host, ctx, listen) {
     constructor(req, id, done) {
       super();
       this.req = req;
+      this.socket = null;
       this.statusCode = 200;
       this._id = id;
       this._done = done;
@@ -553,6 +590,9 @@ function installNodeHttp(host, ctx, listen) {
       this._done();
       this.writableFinished = true;
       proc.nextTick(() => {
+        if (finished.hasSubscribers) finished.publish({
+          request:this.req, response:this, server:this._server, socket:this.req.socket,
+        });
         this.emit("finish");
         this.emit("close");
       });
@@ -580,6 +620,7 @@ function installNodeHttp(host, ctx, listen) {
       this.listening = false;
       if (listener) this.on("request", listener);
     }
+    _disconnected(socket) { connections.delete(socket._connectionId); }
     listen(port, hostname, callback) {
       if (this._server) throw error("ERR_SERVER_ALREADY_LISTEN", "Server is already listening");
       if (typeof hostname === "function") { callback = hostname; hostname = undefined; }
@@ -596,8 +637,16 @@ function installNodeHttp(host, ctx, listen) {
         throw error("ERR_SOCKET_BAD_PORT", "Invalid TCP port " + port);
       }
       try {
-        this._server = listen({ port, hostname }, (id, method, url, pairs, body, state, done) => {
-          const req = new IncomingMessage(null);
+        const request = (id, method, url, pairs, body, state, done, connection) => {
+          const cid = connection[0];
+          let socket = connections.get(cid);
+          if (cid && !socket) {
+            socket = new HttpSocket(this, ...connection);
+            connections.set(cid, socket);
+            this.emit("connection", socket);
+          }
+          socket?._touch();
+          const req = new IncomingMessage(socket || null);
           req.method = method;
           req.url = url.slice(url.indexOf("/", "http://".length));
           for (const pair of pairs) req._addHeaderLines(pair);
@@ -606,8 +655,15 @@ function installNodeHttp(host, ctx, listen) {
           req.push(null);
           const res = new ServerResponse(req, id, done);
           state.response = res;
+          res._server = this;
+          if (created.hasSubscribers) created.publish({request:req, response:res});
+          if (started.hasSubscribers) started.publish({
+            request:req, response:res, server:this, socket:req.socket,
+          });
+          res.socket = req.socket;
           this.emit("request", req, res);
-        });
+        };
+        this._server = listen({ port, hostname }, ctx.bindContext ? ctx.bindContext(request) : request);
       } catch (e) {
         proc.nextTick(() => this.emit("error", e));
         return this;
@@ -647,5 +703,13 @@ function installNodeHttp(host, ctx, listen) {
   modules["node:http"] = {
     METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
     createServer, Server, IncomingMessage, ServerResponse, OutgoingMessage,
+  };
+  return id => {
+    const socket = connections.get(id);
+    if (socket) {
+      connections.delete(id);
+      socket._connectionId = 0;
+      socket.destroy();
+    }
   };
 }

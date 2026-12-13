@@ -280,6 +280,10 @@ export function init(host) {
     }
     toJSON() { return { type: "Buffer", data: Array.from(this) }; }
   }
+  // Packages such as safer-buffer copy Node's enumerable static methods.
+  for (const key of ["from", "alloc", "allocUnsafe", "isBuffer", "compare", "isEncoding", "concat", "byteLength"]) {
+    Object.defineProperty(Buffer, key, { enumerable: true });
+  }
 
   const _tdFatal = new TextDecoder("utf-8", { fatal: true });
   function isUtf8(input) {
@@ -848,26 +852,33 @@ export function init(host) {
 
   function _setTimeout(fn, delay = 0, ...args) {
     if (typeof fn !== "function") throw new TypeError("setTimeout callback must be a function");
+    return scheduleTimer(fn, delay, args, false, "Timeout");
+  }
+  function scheduleTimer(fn, delay, args, repeat, type) {
     const ms = Math.max(0, Number(delay) || 0);
-    const id = host.timerSchedule(ms, false);
-    timerCallbacks.set(id, { fn, args, repeat: false });
-    return new TimeoutHandle(id, false);
+    const run = handle._ctx.captureCallback?.(fn,type,repeat) || fn;
+    const id = host.timerSchedule(ms, repeat);
+    const timer = new TimeoutHandle(id, repeat);
+    timerCallbacks.set(id, { fn:run, args, repeat, timer, cleanup:run !== fn ? run.destroy : undefined });
+    return timer;
   }
   function _setInterval(fn, delay = 0, ...args) {
     if (typeof fn !== "function") throw new TypeError("setInterval callback must be a function");
     const ms = Math.max(1, Number(delay) || 1);
-    const id = host.timerSchedule(ms, true);
-    timerCallbacks.set(id, { fn, args, repeat: true });
-    return new TimeoutHandle(id, true);
+    return scheduleTimer(fn,ms,args,true,"Timeout");
   }
   function _clearTimer(handle) {
     if (handle == null) return;
     const id = typeof handle === "object" ? handle._id : Number(handle);
     if (!Number.isFinite(id)) return;
+    timerCallbacks.get(id)?.cleanup?.();
     timerCallbacks.delete(id);
     host.timerCancel(id);
   }
-  function _setImmediate(fn, ...args) { return _setTimeout(fn, 0, ...args); }
+  function _setImmediate(fn, ...args) {
+    if (typeof fn !== "function") throw new TypeError("setImmediate callback must be a function");
+    return scheduleTimer(fn,0,args,false,"Immediate");
+  }
 
   const timersPromises = {
     setTimeout(delay = 0, value) {
@@ -1074,7 +1085,7 @@ export function init(host) {
       err.code = "ERR_INVALID_ARG_TYPE";
       throw err;
     }
-    ticks.push({ fn, args });
+    ticks.push({ fn:handle._ctx.captureCallback?.(fn,"TickObject") || fn, args });
   };
   function drainTicks() {
     if (ticks.length === 0) return false;
@@ -1086,7 +1097,18 @@ export function init(host) {
     return true;
   }
   globalThis.__ibex_drain_ticks = drainTicks;
-  proc.emitWarning = (msg) => { stderrStream.write("Warning: " + String(msg) + "\n"); };
+  proc.emitWarning = (msg, options, code) => {
+    const warning = msg instanceof Error ? msg : new Error(String(msg));
+    if (warning !== msg) {
+      warning.name = typeof options === "string" ? options : options?.type || "Warning";
+      if (options?.code || code) warning.code = options?.code || code;
+      if (options?.detail) warning.detail = options.detail;
+    }
+    proc.nextTick(() => {
+      stderrStream.write(warning.name + ": " + warning.message + "\n");
+      proc.emit("warning", warning);
+    });
+  };
   proc.hrtime = function hrtime(prev) {
     const ns = BigInt(Math.floor(host.hrTimeNs()));
     const sec = Number(ns / 1000000000n);
@@ -1107,7 +1129,7 @@ export function init(host) {
     const entry = timerCallbacks.get(id);
     if (!entry) return;
     if (!entry.repeat) timerCallbacks.delete(id);
-    entry.fn(...entry.args);
+    entry.fn.apply(entry.timer,entry.args);
   }
   function onStdinChunk(raw) {
     const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -1162,6 +1184,7 @@ export function init(host) {
   }
 
   function refreshRuntime() {
+    handle._ctx.restoreContext?.();
     osInfo = host.osInfo();
     proc.argv = host.getArgv();
     proc.argv0 = proc.argv[0] || "ibex";

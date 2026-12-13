@@ -408,6 +408,8 @@ impl Vm {
             uint8_array_proto: HeapPtr32::NULL,
             int32_array_proto: HeapPtr32::NULL,
             float64_array_proto: HeapPtr32::NULL,
+            #[cfg(feature = "host-async-context")]
+            async_context_atom: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);

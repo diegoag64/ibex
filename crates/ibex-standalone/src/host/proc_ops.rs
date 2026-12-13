@@ -43,6 +43,7 @@ pub const OP_STDIN_SET_RAW_MODE: u16 = 46;
 pub const OP_TUI_INVALIDATE: u16 = 48;
 pub const OP_INSPECT: u16 = 105;
 pub const OP_CALL_SITES: u16 = 107;
+pub const OP_ASYNC_CONTEXT: u16 = 117;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 
@@ -224,6 +225,12 @@ fn call_sites(
 
 pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        OP_ASYNC_CONTEXT => {
+            let dispatch = args.first().copied().unwrap_or(Value::UNDEFINED);
+            ibex_vm::promise::set_async_context(vm, dispatch)
+                .map_err(|_| throw_io(vm, "Cannot capture async context"))?;
+            Ok(Value::UNDEFINED)
+        }
         OP_CALL_SITES => call_sites(
             vm,
             args.first()

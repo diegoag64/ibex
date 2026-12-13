@@ -867,17 +867,37 @@ fn node_http_client_post_get_head_with_connection_reuse() {
     check_http_client(
         "ping-client.mjs",
         r#"import http, {request, Agent, IncomingMessage, ClientRequest, OutgoingMessage} from 'node:http';
+import {Socket} from "node:net";
+import {channel} from "node:diagnostics_channel";
 import {once} from "node:events";
 import assert from "node:assert";
 setTimeout(()=>{throw Error('timeout')},4000).unref();
 const agent = new Agent({keepAlive:true,maxSockets:1});
+let accepted, starts = 0, closed;
+channel("http.server.request.start").subscribe(({request, response, socket}) => {
+  assert.strictEqual(request.socket, accepted);
+  assert.strictEqual(response.socket, null);
+  assert.strictEqual(socket, accepted);
+  starts++;
+});
 const server = http.createServer((req,res)=>{
+  assert.strictEqual(req.connection, accepted);
+  assert.strictEqual(res.connection, accepted);
+  assert.strictEqual(accepted.server, server);
+  assert.strictEqual(accepted.remoteAddress, "127.0.0.1");
+  assert.strictEqual(accepted.address().port, server.address().port);
+  assert(accepted instanceof Socket && accepted.readable && accepted.writable);
   const data=[]; req.on('data',b=>data.push(b));
   req.on('end',()=>{
     res.writeHead(201,{'X-From':'api','Set-Cookie':['a=1','b=2']});
     res.write(req.method+' '+req.url+' '+req.headers['x-req']+' ');
     res.end(Buffer.concat(data));
   });
+});
+server.on("connection", socket => {
+  assert.strictEqual(accepted, undefined);
+  accepted = socket;
+  closed = once(socket, "close");
 });
 server.listen(0,'127.0.0.1',async()=>{
   try {
@@ -889,10 +909,15 @@ server.listen(0,'127.0.0.1',async()=>{
       if (method==='POST') {req.write('hë');req.end(Buffer.from([0,255,127]));}
       else req.end();
       const [response]=await p;
+      assert.strictEqual(req.socket.localPort, accepted.remotePort);
       const parts=[];
       for await(const chunk of response) parts.push(chunk);
       console.log('reply',req.reusedSocket,response instanceof IncomingMessage,response.statusCode,response.headers['x-from'],response.headers['set-cookie'].join('/'),Buffer.concat(parts).toString('hex'),response.complete);
     }
+    assert.strictEqual(starts, 3);
+    agent.destroy();
+    await closed;
+    assert(accepted.destroyed);
   } catch(e){console.error(e.stack);process.exitCode=1;} finally {
     agent.destroy();server.close(()=>console.log('closed'));
   }

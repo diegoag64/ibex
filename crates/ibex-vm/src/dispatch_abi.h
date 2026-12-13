@@ -336,6 +336,9 @@ struct VmState {
     uint32_t uint8_array_proto;
     uint32_t int32_array_proto;
     uint32_t float64_array_proto;
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    uint32_t async_context_atom;
+#endif
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)

@@ -143,6 +143,33 @@ fn run_node_fixture(dir: &TempDir, entry: &str, args: &[&str]) -> String {
 }
 
 #[test]
+fn node_async_context_survives_interleaved_io_and_collection() {
+    let dir = TempDir::new("async_context");
+    let entry = dir.path().join("context.cjs");
+    let exe = dir.path().join("context");
+    std::fs::write(&entry, include_str!("fixtures/context.cjs")).unwrap();
+    let build = Command::new(ibex_bin())
+        .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut source = Command::new(ibex_bin());
+    source.arg(&entry);
+    for mut command in [source, Command::new(&exe)] {
+        let out = command
+            .current_dir(dir.path())
+            .env("IBEX_GC_STRESS", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, b"ok\n");
+    }
+}
+
+#[test]
 fn node_builtins_keep_identity_across_require_and_import() {
     let dir = TempDir::new("builtins");
     std::fs::write(
@@ -482,14 +509,23 @@ fn node_snapshot_uses_the_selected_profile_and_finishes_ticks() {
     std::fs::write(
         &script,
         r#"import {isBuiltin} from "node:module";
+import {AsyncLocalStorage} from "node:async_hooks";
+const storage = new AsyncLocalStorage();
+storage.enterWith("snapshot");
 let installed;
 process.nextTick(() => { installed = ["crypto", "http", "node:sqlite"].map(isBuiltin); });
-export function main() { console.log(installed.join(",")); }"#,
+export function main() {
+  const saved = storage.getStore();
+  storage.run("live", async () => {
+    await 1;
+    console.log(installed.join(","), saved, storage.getStore());
+  });
+}"#,
     )
     .unwrap();
     for (profile, expected) in [
-        ("cli", "false,false,false\n"),
-        ("sqlite", "true,true,true\n"),
+        ("cli", "false,false,false snapshot live\n"),
+        ("sqlite", "true,true,true snapshot live\n"),
     ] {
         let exe = dir.path().join(profile);
         let build = Command::new(ibex_bin())

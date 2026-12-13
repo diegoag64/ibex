@@ -3,6 +3,11 @@ export function init(host, handle) {
   const { modules, proc, Buffer, EventEmitter } = handle._ctx;
   const net = modules["node:net"];
   const http = modules["node:http"];
+  const {channel} = modules["node:diagnostics_channel"];
+  const created = channel("http.client.request.created");
+  const started = channel("http.client.request.start");
+  const failed = channel("http.client.request.error");
+  const finished = channel("http.client.response.finish");
   const { IncomingMessage, OutgoingMessage, validateHeaderName, validateHeaderValue } = http;
   const maxHeaderSize = 16384;
   const error = (code, message, Type = Error) => Object.assign(new Type(message), {code});
@@ -246,6 +251,9 @@ export function init(host, handle) {
       if (opts.auth && !Array.isArray(opts.headers) && !this.hasHeader("authorization"))
         this.setHeader("Authorization", "Basic " + Buffer.from(opts.auth).toString("base64"));
       if (callback) this.once("response", callback);
+      // The agent may assign a pooled socket in an unrelated request's context.
+      this.onSocket = handle._ctx.bindContext(this.onSocket);
+      if (created.hasSubscribers) created.publish({request:this});
       if (opts.signal) {
         const abort = () => {
           const err = error("ABORT_ERR", "The operation was aborted");
@@ -274,24 +282,25 @@ export function init(host, handle) {
       if (err) { proc.nextTick(() => this.destroy(err)); return; }
       if (this.destroyed) { socket.destroy(); return; }
       this._assigned = socket;
-      this._onError = err => this._fail(err);
+      const bind = handle._ctx.bindContext;
+      this._onError = bind(err => this._fail(err));
       socket.on("error", this._onError);
       proc.nextTick(() => {
         if (this.destroyed) return;
         this.socket = socket;
         this._parser = new ResponseParser(this);
-        this._data = data => this._parser.receive(data);
-        this._end = () => this._parser.eof();
-        this._closed = () => {
+        this._data = bind(data => this._parser.receive(data));
+        this._end = bind(() => this._parser.eof());
+        this._closed = bind(() => {
           if (!this.destroyed && !this.res?.complete) this._fail(hangup());
-        };
-        this._timeout = () => {
+        });
+        this._timeout = bind(() => {
           if (this.res) this.res.emit("timeout");
           else if (!this._timedOut) {
             this._timedOut = true;
             this.emit("timeout");
           }
-        };
+        });
         socket.on("data", this._data).on("end", this._end).on("close", this._closed)
           .on("timeout", this._timeout);
         const timeout = this._options.timeout ?? this.agent?.options?.timeout ?? 0;
@@ -300,6 +309,7 @@ export function init(host, handle) {
         if (this._noDelay !== undefined) socket.setNoDelay(this._noDelay);
         if (this._keepAlive) socket.setKeepAlive(...this._keepAlive);
         this.emit("socket", socket);
+        if (started.hasSubscribers) started.publish({request:this});
         this._flush();
       });
     }
@@ -479,7 +489,10 @@ export function init(host, handle) {
       if (!err && !this.aborted && !this.res) err = hangup();
       proc.nextTick(() => {
         for (const item of this._queue.splice(0)) if (item.cb) item.cb(err || hangup());
-        if (err) this.emit("error", err);
+        if (err) {
+          if (failed.hasSubscribers) failed.publish({request:this,error:err});
+          this.emit("error", err);
+        }
         this._close();
       });
       return this;
@@ -596,6 +609,7 @@ export function init(host, handle) {
         req.shouldKeepAlive = false;
       }
       req.res = res;
+      if (finished.hasSubscribers) finished.publish({request:req,response:res});
       if (!req.emit("response", res)) res.resume();
       if (req.destroyed) return false;
       if (this.state === "fixed" && this.remaining === 0) {
