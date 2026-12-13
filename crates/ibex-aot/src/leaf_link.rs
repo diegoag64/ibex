@@ -9,6 +9,12 @@ use crate::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Cargo static library filename for the host AOT runtime.
+#[cfg(target_env = "msvc")]
+pub const AOT_RT_LIB_NAME: &str = "ibex_aot_rt.lib";
+#[cfg(not(target_env = "msvc"))]
+pub const AOT_RT_LIB_NAME: &str = "libibex_aot_rt.a";
+
 // Rust staticlib dependencies from cargo rustc -p ibex-aot-rt -- --print native-static-libs.
 #[cfg(target_env = "msvc")]
 pub(crate) fn link_msvc_runtime(cmd: &mut Command) {

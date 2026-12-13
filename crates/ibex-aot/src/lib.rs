@@ -2,7 +2,7 @@
 //!
 //! Lower verified `.ibc` bytecode modules directly to strict-aliasing-clean GNU C11 sharing
 //! `crates/ibex-vm/src/dispatch_abi.h` verbatim, compiled with Clang (`-O3 -ffp-contract=off
-//! -fno-fast-math`) and linked against `libibex_aot_rt.a`.
+//! -fno-fast-math`) and linked against the AOT runtime staticlib ([`AOT_RT_LIB_NAME`]).
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — ibex-aot C11 backend & build pipeline
 
@@ -30,7 +30,7 @@ pub mod trim;
 pub use pgo_feedback::{IcFeedbackKind, PgoFeedback, load_pgo_feedback, parse_pgo_feedback};
 pub use report::{AotFuncReport, AotLoopEntry, AotModuleReport, analyze_module_report};
 
-pub use leaf_link::link_driver_and_objs_with_ibx_leaves;
+pub use leaf_link::{AOT_RT_LIB_NAME, link_driver_and_objs_with_ibx_leaves};
 pub use select::{
     AotTextReport, FnTextEntry, MeasuredObjectText, ProfileFrameKey, SelectionManifest,
     auto_select_manifest, is_cold_runtime_glue, load_selection_manifest, measure_aot_object_text,
@@ -653,7 +653,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
 
 #[derive(Clone, Debug, Default)]
 pub struct CompileAotOptions {
-    /// Path to `libibex_aot_rt.a`. If `None`, searches `IBEX_AOT_RT_LIB` and adjacent build dirs.
+    /// Path to the AOT runtime staticlib. If `None`, searches `IBEX_AOT_RT_LIB` and adjacent build dirs.
     pub rt_lib_path: Option<PathBuf>,
     /// Optional path to keep the generated `.c` source file.
     pub emit_c_path: Option<PathBuf>,
@@ -671,7 +671,7 @@ pub struct CompileAotOptions {
     pub no_cache: bool,
 }
 
-/// Prefer `pgo-release/libibex_aot_rt.a` over `release/libibex_aot_rt.a` only when it exists and
+/// Prefer the `pgo-release` AOT runtime over the `release` one only when it exists and
 /// is at least as fresh (so a newer non-PGO rebuild is never shadowed by a stale PGO archive).
 fn pick_fresh_rt_pair(pgo: PathBuf, rel: PathBuf) -> Option<PathBuf> {
     match (pgo.is_file(), rel.is_file()) {
@@ -685,12 +685,6 @@ fn pick_fresh_rt_pair(pgo: PathBuf, rel: PathBuf) -> Option<PathBuf> {
         (false, false) => None,
     }
 }
-
-/// Cargo static library filename for the host AOT runtime.
-#[cfg(target_env = "msvc")]
-pub const AOT_RT_LIB_NAME: &str = "ibex_aot_rt.lib";
-#[cfg(not(target_env = "msvc"))]
-pub const AOT_RT_LIB_NAME: &str = "libibex_aot_rt.a";
 
 /// Locate the runtime from env var or relative to current executable / workspace target dirs.
 pub fn find_aot_rt_lib() -> Option<PathBuf> {
@@ -775,7 +769,7 @@ pub fn find_aot_rt_lib_with_size(optimize_size: bool) -> Option<PathBuf> {
 }
 
 /// Compile an `.ibc` module via GNU C11 + Clang (`-O3 -ffp-contract=off -fno-fast-math`)
-/// linked against `libibex_aot_rt.a` into a standalone native executable at `output`.
+/// linked against the AOT runtime staticlib into a standalone native executable at `output`.
 pub fn compile_aot_binary(
     ibc_bytes: &[u8],
     output: &Path,
@@ -1146,7 +1140,7 @@ fn compile_aot_sharded(
         return Err(err);
     }
 
-    // 5. Link all shard `.o` files + `libibex_aot_rt.a` into `output` atomically.
+    // 5. Link all shard `.o` files + the AOT runtime staticlib into `output` atomically.
     let (tmp_out, mut tmp_guard) = create_unique_sibling_temp(output)?;
     let safe_rt = cc_safe_path(rt_lib);
     let safe_tmp = cc_safe_path(&tmp_out);
