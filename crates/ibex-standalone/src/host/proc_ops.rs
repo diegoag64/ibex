@@ -42,6 +42,7 @@ pub const OP_SIGNAL_WATCH: u16 = 45;
 pub const OP_STDIN_SET_RAW_MODE: u16 = 46;
 pub const OP_TUI_INVALIDATE: u16 = 48;
 pub const OP_INSPECT: u16 = 105;
+pub const OP_CALL_SITES: u16 = 107;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 
@@ -143,8 +144,68 @@ pub(super) fn read_js_string_array(vm: &mut Vm, val: Value) -> Result<Vec<String
     Ok(out)
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — resolve the caller in its original source file.
+fn call_sites(vm: &mut Vm, count: usize) -> Result<Value, Value> {
+    use ibex_heap::ElementsKind;
+    use ibex_value::HeapPtr32;
+    use ibex_vm::array::{alloc_array, array_push};
+
+    let mut frames = Vec::new();
+    vm.capture_raw_stack(&mut frames);
+    let arr = alloc_array(vm, count, ElementsKind::PackedValues)
+        .map_err(|_| throw_io(vm, "Cannot allocate call sites"))?;
+    let root = vm.push_root(Value::from_object(arr));
+    let result = (|| {
+        // The innermost JS frame is the public getCallSites wrapper.
+        for raw in frames.into_iter().rev().skip(1).take(count) {
+            let frame = vm.resolve_frame(raw);
+            let source = vm.modules[raw.mod_id as usize]
+                .view()
+                .debug_func_source_file(raw.fn_id)
+                .unwrap_or(frame.source_file);
+            let obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 6)
+                .map_err(|_| throw_io(vm, "Cannot allocate call site"))?;
+            let site = vm.push_root(Value::from_object(obj));
+            let name = match frame.fn_name.as_str() {
+                "<module>" | "<anonymous>" | "<ibex-module-graph>" => "",
+                name => name,
+            };
+            let id = raw.mod_id.to_string();
+            for (key, val) in [
+                ("functionName", name),
+                ("scriptId", &id),
+                ("scriptName", &source),
+            ] {
+                let string = alloc_str_val(vm, val)?;
+                set_prop(vm, site, key, string)?;
+            }
+            for (key, n) in [
+                ("lineNumber", frame.line),
+                ("columnNumber", frame.col),
+                ("column", frame.col),
+            ] {
+                set_prop(vm, site, key, Value::from_f64(n as f64))?;
+            }
+            let ptr = vm.root_at(root).as_ptr().unwrap();
+            array_push(vm, ptr, vm.root_at(site))
+                .map_err(|_| throw_io(vm, "Cannot store call site"))?;
+            vm.pop_roots(site);
+        }
+        Ok(vm.root_at(root))
+    })();
+    vm.pop_roots(root);
+    result
+}
+
 pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        OP_CALL_SITES => call_sites(
+            vm,
+            args.first()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(10.)
+                .clamp(1., 200.) as usize,
+        ),
         OP_GET_ARGV => {
             let argv = CLI_ARGV.with(|c| c.borrow().clone());
             alloc_str_array(vm, &argv)
@@ -183,7 +244,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             }
             let _ = EVENT_LOOP.try_with(|el| {
                 if let Ok(mut el) = el.try_borrow_mut() {
-                    el.shutdown_http_servers();
+                    el.shutdown_network();
                 }
             });
             restore_tty_on_exit();

@@ -380,41 +380,101 @@ export function init(host) {
   class Readable extends Stream {
     constructor() { super(); this._encoding = null; this._ended = false; this._paused = false; }
     setEncoding(enc) { this._encoding = normEnc(enc); return this; }
-    resume() { this._paused = false; return this; }
+    resume() { if (this._paused) { this._paused = false; this.emit("resume"); } return this; }
     pause() { this._paused = true; return this; }
     destroy(err) {
       if (err) this.emit("error", err);
       this.emit("close");
       return this;
     }
-    pipe(dest) {
-      this.on("data", (chunk) => dest.write(chunk));
-      this.on("end", () => { if (typeof dest.end === "function") dest.end(); });
+    // @ref LLP 0019.003#51-duplex-tcp — wait for every blocked destination before reading again.
+    pipe(dest, options) {
+      const pipes = this._pipes ||= new Set();
+      const link = {dest, blocked:false};
+      pipes.add(link);
+      const canResume = () => {
+        for (const pipe of pipes) if (pipe.blocked) return false;
+        return true;
+      };
+      const drain = () => {
+        if (!link.blocked) return;
+        link.blocked = false;
+        if (canResume()) this.resume();
+      };
+      const data = chunk => {
+        if (dest.write(chunk) === false && pipes.has(link)) {
+          link.blocked = true;
+          this.pause();
+        }
+      };
+      const end = () => {
+        if (options?.end !== false && typeof dest.end === "function") dest.end();
+        unlink();
+      };
+      const unlink = link.unlink = () => {
+        if (!pipes.delete(link)) return;
+        this.off("data", data).off("end", end).off("close", unlink);
+        dest.off("drain", drain).off("close", unlink).off("finish", unlink);
+        if (!this.listenerCount("data") && !this._ended) this.pause();
+        else if (link.blocked && canResume() && !this._ended) this.resume();
+        dest.emit("unpipe", this);
+      };
+      dest.on("drain", drain).once("close", unlink).once("finish", unlink);
+      this.on("data", data).once("end", end).once("close", unlink);
+      dest.emit("pipe", this);
+      if (this._ended) proc.nextTick(end);
+      else if (canResume()) this.resume();
       return dest;
     }
+    unpipe(dest) {
+      if (this._pipes) {
+        for (const pipe of this._pipes) {
+          if (!dest || pipe.dest === dest) pipe.unlink();
+        }
+      }
+      return this;
+    }
     [Symbol.asyncIterator]() {
-      const queue = [];
-      let done = this._ended;
-      let err = null;
-      let waiting = null;
+      const stream = this;
+      const queue = [], waiting = [];
+      let done = this._ended || this.destroyed, err;
       const wake = () => {
-        if (!waiting) return;
-        const w = waiting;
-        waiting = null;
-        if (err) w.reject(err);
-        else if (queue.length > 0) w.resolve({ value: queue.shift(), done: false });
-        else if (done) w.resolve({ value: undefined, done: true });
+        while (waiting.length && (queue.length || done)) {
+          const {resolve,reject} = waiting.shift();
+          if (err) reject(err);
+          else if (queue.length) resolve({ value:queue.shift(), done:false });
+          else resolve({ value:undefined, done:true });
+        }
       };
-      this.on("data", (chunk) => { queue.push(chunk); wake(); });
-      this.on("end", () => { done = true; wake(); });
-      this.on("close", () => { done = true; wake(); });
-      this.on("error", (e) => { err = e; done = true; wake(); });
+      const data = chunk => {
+        queue.push(chunk);
+        wake();
+        // Pull-based sources can stop reading while the consumer processes a chunk.
+        if (!waiting.length && typeof stream.read === "function") stream.pause();
+      };
+      const end = () => {
+        done = true;
+        stream.off("data", data).off("end", end).off("close", end).off("error", fail);
+        wake();
+      };
+      const fail = e => { err = e; end(); };
+      if (!done) this.on("data", data).on("end", end).on("close", end).on("error", fail);
       return {
+        [Symbol.asyncIterator]() { return this; },
         next() {
-          if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false });
-          if (err) return Promise.reject(err);
-          if (done) return Promise.resolve({ value: undefined, done: true });
-          return new Promise((resolve, reject) => { waiting = { resolve, reject }; });
+          return new Promise((resolve, reject) => {
+            waiting.push({resolve, reject});
+            wake();
+            if (waiting.length && stream._paused) stream.resume();
+          });
+        },
+        async return() {
+          if (!done) {
+            queue.length = 0;
+            end();
+            stream.destroy();
+          }
+          return { value:undefined, done:true };
         },
       };
     }
@@ -423,7 +483,10 @@ export function init(host) {
     const r = new Readable();
     Promise.resolve().then(async () => {
       try {
-        for await (const item of iterable) r.emit("data", item);
+        for await (const item of iterable) {
+          if (r._paused) await new Promise(resolve => r.once("resume", resolve));
+          r.emit("data", item);
+        }
         r._ended = true;
         r.emit("end");
         r.emit("close");
@@ -435,6 +498,10 @@ export function init(host) {
   };
 
   class Writable extends Stream {
+    static [Symbol.hasInstance](value) {
+      return Function.prototype[Symbol.hasInstance].call(this, value)
+        || (this === Writable && value instanceof Duplex);
+    }
     write(chunk, enc, cb) {
       const fn = typeof enc === "function" ? enc : cb;
       if (typeof fn === "function") fn();

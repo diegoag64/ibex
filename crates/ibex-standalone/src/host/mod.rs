@@ -18,6 +18,8 @@ pub mod net_ops;
 pub mod proc_ops;
 #[cfg(feature = "builder")]
 mod source_loader;
+#[cfg(feature = "net")]
+mod tcp_ops;
 #[cfg(feature = "builder")]
 pub use source_loader::install_source_loader;
 #[cfg(feature = "sqlite")]
@@ -85,7 +87,10 @@ static CLI_EXTRAS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_ext
 #[cfg(feature = "sqlite")]
 static CLI_SQLITE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_sqlite.ibc"));
 #[cfg(feature = "net")]
-static CLI_HTTP_SERVER_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc"));
+static CLI_NET_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_net.ibc"));
+#[cfg(feature = "net")]
+static CLI_HTTP_SERVER_IBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc"));
 
 thread_local! {
     pub(crate) static CLI_ARGV: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -137,7 +142,7 @@ impl Drop for CliHostHandle {
     fn drop(&mut self) {
         let _ = EVENT_LOOP.try_with(|el| {
             if let Ok(mut el) = el.try_borrow_mut() {
-                el.shutdown_http_servers();
+                el.shutdown_network();
             }
         });
     }
@@ -154,7 +159,7 @@ impl CliHostHandle {
     }
 
     /// Drive the unified single-threaded EventLoop until all `ref`'d timers, streaming `stdin`,
-    /// async child processes, and in-flight `fetch()` requests complete.
+    /// async child processes, sockets, servers and in-flight `fetch()` requests complete.
     pub fn run_until_idle(&self, vm: &mut Vm) -> Result<(), VmError> {
         const IDLE_RECLAIM_DELAY: Duration = Duration::from_millis(250);
         const IDLE_RECLAIM_THRESHOLD_BYTES: usize = 256 * 1024;
@@ -171,10 +176,13 @@ impl CliHostHandle {
                 self.drain_jobs(vm)?;
             }
 
-            // 3. Drain all queued HostEvents without blocking.
+            // 3. Bound each burst so continuously ready sockets cannot starve timers.
             // Pull one event at a time so each chunk/message runs its microtask handler
             // (and releases short-lived external buffers) before allocating the next chunk.
-            while let Some(ev) = EVENT_LOOP.with(|el| el.borrow().try_recv_event()) {
+            for _ in 0..64 {
+                let Some(ev) = EVENT_LOOP.with(|el| el.borrow().try_recv_event()) else {
+                    break;
+                };
                 progressed = true;
                 self.dispatch_event(vm, ev)?;
                 self.drain_jobs(vm)?;
@@ -293,6 +301,8 @@ impl CliHostHandle {
                 let v = alloc_str_val(vm, sig).map_err(|_| VmError::OutOfMemory)?;
                 self.call_hook(vm, "onSignal", &[v])
             }
+            #[cfg(feature = "net")]
+            HostEvent::Tcp(ev) => tcp_ops::deliver(self, vm, ev),
             #[cfg(feature = "net")]
             HostEvent::Net(net_ev) => net_ops::handle_net_event(vm, net_ev),
             #[cfg(feature = "net")]
@@ -791,6 +801,7 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
+        ("callSites", proc_ops::OP_CALL_SITES),
         ("hrTimeNs", proc_ops::OP_HR_TIME_NS),
         ("pid", proc_ops::OP_PID),
         ("timerSchedule", proc_ops::OP_TIMER_SCHEDULE),
@@ -872,6 +883,18 @@ fn install_cli_host_inner(
 
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {
+        // @ref LLP 0019.003#51-duplex-tcp — keep raw TCP out of embedded terminal hosts.
+        if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+            ops.extend_from_slice(&[
+                ("tcpListen", tcp_ops::LISTEN),
+                ("tcpConnect", tcp_ops::CONNECT),
+                ("tcpRead", tcp_ops::READ),
+                ("tcpWrite", tcp_ops::WRITE),
+                ("tcpClose", tcp_ops::CLOSE),
+                ("tcpRef", tcp_ops::SET_REF),
+                ("tcpOptions", tcp_ops::OPTIONS),
+            ]);
+        }
         ops.extend_from_slice(&[
             ("ipFamily", net_ops::OP_IP_FAMILY),
             ("httpSrvListen", http_server_ops::OP_HTTP_SRV_LISTEN),
@@ -918,6 +941,7 @@ fn install_cli_host_inner(
     }
     #[cfg(feature = "net")]
     let http_server_root = if enable_web_fetch && enable_net {
+        install(vm, CLI_NET_IBC)?;
         let server = install(vm, CLI_HTTP_SERVER_IBC)?;
         let root = vm.push_root(server);
         let atom = vm.roots.atoms.intern("__ibex_http_server_handle");
@@ -954,9 +978,13 @@ fn dispatch_cli_host(
 ) -> Result<Value, Value> {
     match op {
         constants::OP_CONSTANTS => constants::get(vm, args),
-        1..=9 | 22..=24 | 29..=39 | 45..=46 | 48 | proc_ops::OP_INSPECT => {
-            proc_ops::dispatch_proc(vm, args, op)
-        }
+        1..=9
+        | 22..=24
+        | 29..=39
+        | 45..=46
+        | 48
+        | proc_ops::OP_INSPECT
+        | proc_ops::OP_CALL_SITES => proc_ops::dispatch_proc(vm, args, op),
         #[cfg(unix)]
         proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS | proc_ops::OP_UMASK => {
             proc_ops::dispatch_proc(vm, args, op)
@@ -969,7 +997,9 @@ fn dispatch_cli_host(
         #[cfg(feature = "sqlite")]
         70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),
         #[cfg(feature = "net")]
-        80..=89 => net_ops::dispatch_net(vm, args, op),
+        80..=81 => net_ops::dispatch_net(vm, args, op),
+        #[cfg(feature = "net")]
+        tcp_ops::LISTEN..=tcp_ops::OPTIONS => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
         90..=99 => http_server_ops::dispatch_http_server(vm, args, op),
         _ => Ok(Value::UNDEFINED),

@@ -1,0 +1,616 @@
+//! @ref LLP 0019.003#51-duplex-tcp — TCP handles live in the standalone event loop.
+//! Tokio owns the I/O. Only bytes, addresses and handle IDs cross the VM boundary.
+
+use super::event_loop::HostEvent;
+use super::net_ops::net_runtime_spawn;
+use super::{
+    CliHostHandle, EVENT_LOOP, alloc_str_val, alloc_u8_array, extract_bytes, set_prop, throw_io,
+};
+use ibex_value::Value;
+use ibex_vm::{Vm, VmError, coerce::to_string_val, object::alloc_object_with_proto};
+use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener as StdListener, ToSocketAddrs};
+use std::sync::{Arc, mpsc::Sender};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+pub(super) const LISTEN: u16 = 82;
+pub(super) const CONNECT: u16 = 83;
+pub(super) const READ: u16 = 84;
+pub(super) const WRITE: u16 = 85;
+pub(super) const CLOSE: u16 = 86;
+pub(super) const SET_REF: u16 = 87;
+pub(super) const OPTIONS: u16 = 88;
+
+const CHUNK: usize = 64 * 1024;
+const MAX_ACCEPTED: usize = 1024;
+
+pub struct TcpEvent(u64, Notice);
+
+enum Notice {
+    Accept(TcpStream, OwnedSemaphorePermit),
+    Lookup(IpAddr),
+    Connected(Arc<TcpStream>),
+    Data(Vec<u8>),
+    Written,
+    End,
+    Finish,
+    Error(&'static str, io::Error),
+    Closed,
+}
+
+enum Request {
+    Read(usize),
+    Write(Vec<u8>),
+    Finish,
+}
+
+struct Handle {
+    refed: bool,
+    // Idle, paused or read-ended sockets alone do not keep Node running.
+    reading: bool,
+    writing: bool,
+    cancel: Option<oneshot::Sender<()>>,
+    requests: Option<mpsc::Sender<Request>>,
+    stream: Option<Arc<TcpStream>>,
+}
+
+#[derive(Default)]
+pub(super) struct TcpHandles {
+    next: u64,
+    entries: HashMap<u64, Handle>,
+}
+
+impl TcpHandles {
+    pub(super) fn clear(&mut self) {
+        // Dropping the cancellation senders also interrupts connect, DNS and idle accepts.
+        self.entries.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.entries.values().any(|h| {
+            h.cancel.is_none()
+                || h.writing
+                || (h.refed && (h.requests.is_none() || h.stream.is_none() || h.reading))
+        })
+    }
+}
+
+struct Task {
+    id: u64,
+    tx: Sender<HostEvent>,
+    cancel: oneshot::Receiver<()>,
+}
+
+impl Task {
+    fn register(requests: Option<mpsc::Sender<Request>>, stream: Option<Arc<TcpStream>>) -> Self {
+        let (stop, cancel) = oneshot::channel();
+        EVENT_LOOP.with(|el| {
+            let mut el = el.borrow_mut();
+            el.tcp.next += 1;
+            let id = el.tcp.next;
+            el.tcp.entries.insert(
+                id,
+                Handle {
+                    refed: true,
+                    reading: false,
+                    writing: false,
+                    cancel: Some(stop),
+                    requests,
+                    stream,
+                },
+            );
+            Self {
+                id,
+                tx: el.sender(),
+                cancel,
+            }
+        })
+    }
+
+    fn spawn<F>(self, syscall: &'static str, work: F)
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let Self { id, tx, cancel } = self;
+        net_runtime_spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancel => Ok(()),
+                result = work => result,
+            };
+            if let Err(e) = result {
+                let _ = tx.send(HostEvent::Tcp(TcpEvent(id, Notice::Error(syscall, e))));
+            }
+            let _ = tx.send(HostEvent::Tcp(TcpEvent(id, Notice::Closed)));
+        });
+    }
+}
+
+fn post(tx: &Sender<HostEvent>, id: u64, notice: Notice) -> io::Result<()> {
+    tx.send(HostEvent::Tcp(TcpEvent(id, notice)))
+        .map_err(|_| io::ErrorKind::Interrupted.into())
+}
+
+fn bind(host: &str, port: u16, backlog: i32, only_v6: bool) -> io::Result<StdListener> {
+    fn listen(addr: SocketAddr, backlog: i32, only_v6: bool) -> io::Result<StdListener> {
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
+        if addr.is_ipv6() {
+            socket.set_only_v6(only_v6)?;
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(backlog)?;
+        Ok(socket.into())
+    }
+    if host.is_empty() {
+        return listen(([0u16; 8], port).into(), backlog, only_v6).or_else(|err| {
+            if only_v6 || err.kind() == io::ErrorKind::AddrInUse {
+                Err(err)
+            } else {
+                listen(([0u8; 4], port).into(), backlog, false)
+            }
+        });
+    }
+    let addr = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or(io::ErrorKind::NotFound)?;
+    listen(addr, backlog, only_v6)
+}
+
+async fn accept(tx: Sender<HostEvent>, id: u64, listener: StdListener) -> io::Result<()> {
+    let listener = TcpListener::from_std(listener)?;
+    let slots = Arc::new(Semaphore::new(MAX_ACCEPTED));
+    loop {
+        let slot = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| io::ErrorKind::Interrupted)?;
+        let (stream, _) = listener.accept().await?;
+        post(&tx, id, Notice::Accept(stream, slot))?;
+    }
+}
+
+struct Connect {
+    host: String,
+    resolved: Option<Vec<String>>,
+    port: u16,
+    family: u8,
+    local: String,
+    local_port: u16,
+    auto_family: bool,
+    timeout: Duration,
+}
+
+impl Connect {
+    async fn open(self, tx: &Sender<HostEvent>, id: u64) -> io::Result<TcpStream> {
+        let local = if self.local.is_empty() {
+            None
+        } else {
+            Some(
+                self.local
+                    .parse::<IpAddr>()
+                    .map_err(|_| io::ErrorKind::AddrNotAvailable)?,
+            )
+        };
+        // A caller-supplied lookup must never fall through to system DNS.
+        let notify_lookup = self.resolved.is_none() && self.host.parse::<IpAddr>().is_err();
+        let addresses = match self.resolved {
+            Some(ips) => ips
+                .into_iter()
+                .map(|s| {
+                    s.parse::<IpAddr>()
+                        .map(|ip| SocketAddr::new(ip, self.port))
+                        .map_err(|_| io::ErrorKind::InvalidInput)
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => lookup_host((self.host.as_str(), self.port))
+                .await
+                .map_err(|_| io::ErrorKind::NotFound)?
+                .collect(),
+        };
+        let mut candidates = Vec::new();
+        for addr in addresses {
+            if (self.family == 4 && addr.is_ipv6())
+                || (self.family == 6 && addr.is_ipv4())
+                || local.is_some_and(|ip| ip.is_ipv4() != addr.is_ipv4())
+                || candidates.contains(&addr)
+            {
+                continue;
+            }
+            if notify_lookup {
+                post(tx, id, Notice::Lookup(addr.ip()))?;
+            }
+            candidates.push(addr);
+            if !self.auto_family || local.is_some() || self.family != 0 {
+                break;
+            }
+        }
+        let mut last = io::ErrorKind::NotFound.into();
+        // Alternate families in resolver preference order. The final attempt
+        // gets the OS timeout, even when earlier addresses timed out.
+        let mut ipv6 = candidates.first().is_some_and(SocketAddr::is_ipv6);
+        while !candidates.is_empty() {
+            let pos = candidates
+                .iter()
+                .position(|a| a.is_ipv6() == ipv6)
+                .unwrap_or(0);
+            let addr = candidates.remove(pos);
+            ipv6 = !addr.is_ipv6();
+            let socket = if addr.is_ipv6() {
+                TcpSocket::new_v6()
+            } else {
+                TcpSocket::new_v4()
+            }?;
+            if local.is_some() || self.local_port != 0 {
+                let ip = local.unwrap_or_else(|| {
+                    if addr.is_ipv4() {
+                        IpAddr::from([0; 4])
+                    } else {
+                        IpAddr::from([0; 8])
+                    }
+                });
+                socket.bind(SocketAddr::new(ip, self.local_port))?;
+            }
+            if candidates.is_empty() {
+                return socket.connect(addr).await;
+            }
+            match tokio::time::timeout(self.timeout, socket.connect(addr)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => last = e,
+                Err(_) => last = io::ErrorKind::TimedOut.into(),
+            }
+        }
+        Err(last)
+    }
+}
+
+// One pending read and one pending write. A single write_all().await here
+// would starve reads when both peers fill their kernel send buffers.
+async fn transfer(
+    tx: Sender<HostEvent>,
+    id: u64,
+    stream: Arc<TcpStream>,
+    mut requests: mpsc::Receiver<Request>,
+) -> io::Result<()> {
+    let mut read_size = 0;
+    let mut pending = Vec::new();
+    let mut offset = 0;
+    loop {
+        tokio::select! {
+            cmd = requests.recv() => match cmd {
+                Some(Request::Read(size)) => read_size = size,
+                Some(Request::Write(bytes)) => {
+                    if bytes.is_empty() {
+                        post(&tx, id, Notice::Written)?;
+                    } else {
+                        pending = bytes;
+                        offset = 0;
+                    }
+                }
+                Some(Request::Finish) => {
+                    if let Err(e) = SockRef::from(&*stream).shutdown(Shutdown::Write) {
+                        return post(&tx, id, Notice::Error("shutdown", e));
+                    }
+                    post(&tx, id, Notice::Finish)?;
+                }
+                None => return Ok(()),
+            },
+            ready = stream.readable(), if read_size > 0 => {
+                ready?;
+                let mut bytes = vec![0; read_size];
+                match stream.try_read(&mut bytes) {
+                    Ok(0) => post(&tx, id, Notice::End)?,
+                    Ok(n) => {
+                        bytes.truncate(n);
+                        post(&tx, id, Notice::Data(bytes))?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+                read_size = 0;
+            }
+            ready = stream.writable(), if !pending.is_empty() => {
+                match ready.and_then(|_| stream.try_write(&pending[offset..])) {
+                    Ok(0) => return post(&tx, id, Notice::Error("write", io::ErrorKind::WriteZero.into())),
+                    Ok(n) => offset += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return post(&tx, id, Notice::Error("write", e)),
+                }
+                if offset == pending.len() {
+                    pending = Vec::new();
+                    post(&tx, id, Notice::Written)?;
+                }
+            }
+        }
+    }
+}
+
+fn connect(options: Connect) -> u64 {
+    let (requests, rx) = mpsc::channel(2);
+    let task = Task::register(Some(requests), None);
+    let id = task.id;
+    let tx = task.tx.clone();
+    task.spawn("connect", async move {
+        let stream = Arc::new(options.open(&tx, id).await?);
+        post(&tx, id, Notice::Connected(stream.clone()))?;
+        if let Err(e) = transfer(tx.clone(), id, stream, rx).await {
+            post(&tx, id, Notice::Error("read", e))?;
+        }
+        Ok(())
+    });
+    id
+}
+
+fn accepted(stream: Arc<TcpStream>, slot: OwnedSemaphorePermit) -> u64 {
+    let (requests, rx) = mpsc::channel(2);
+    let task = Task::register(Some(requests), Some(stream.clone()));
+    let id = task.id;
+    let tx = task.tx.clone();
+    task.spawn("read", async move {
+        let _slot = slot;
+        transfer(tx, id, stream, rx).await
+    });
+    id
+}
+
+fn addresses(
+    vm: &mut Vm,
+    id: u64,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Result<Value, Value> {
+    let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 5)
+        .map_err(|_| throw_io(vm, "Cannot allocate TCP address"))?;
+    let root = vm.push_root(Value::from_object(obj));
+    let result = (|| {
+        set_prop(vm, root, "id", Value::from_f64(id as f64))?;
+        let ip = alloc_str_val(vm, &local.ip().to_string())?;
+        set_prop(vm, root, "address", ip)?;
+        set_prop(vm, root, "port", Value::from_f64(local.port() as f64))?;
+        if let Some(remote) = remote {
+            let peer = alloc_str_val(vm, &remote.ip().to_string())?;
+            set_prop(vm, root, "remoteAddress", peer)?;
+            set_prop(
+                vm,
+                root,
+                "remotePort",
+                Value::from_f64(remote.port() as f64),
+            )?;
+        }
+        Ok(vm.root_at(root))
+    })();
+    vm.pop_roots(root);
+    result
+}
+
+fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value {
+    let code = match err.kind() {
+        io::ErrorKind::NotFound => "ENOTFOUND",
+        io::ErrorKind::PermissionDenied => "EACCES",
+        io::ErrorKind::AddrInUse => "EADDRINUSE",
+        io::ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
+        io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
+        io::ErrorKind::ConnectionReset => "ECONNRESET",
+        io::ErrorKind::ConnectionAborted => "ECONNABORTED",
+        io::ErrorKind::NetworkUnreachable => "ENETUNREACH",
+        io::ErrorKind::HostUnreachable => "EHOSTUNREACH",
+        io::ErrorKind::NotConnected => "ENOTCONN",
+        io::ErrorKind::TimedOut => "ETIMEDOUT",
+        io::ErrorKind::BrokenPipe => "EPIPE",
+        io::ErrorKind::InvalidInput => "EINVAL",
+        _ => "EIO",
+    };
+    let syscall = if code == "ENOTFOUND" {
+        "getaddrinfo"
+    } else {
+        syscall
+    };
+    let error = throw_io(vm, &format!("{syscall} {code}: {err}"));
+    let root = vm.push_root(error);
+    for (key, text) in [("code", code), ("syscall", syscall)] {
+        if let Ok(s) = alloc_str_val(vm, text) {
+            let _ = set_prop(vm, root, key, s);
+        }
+    }
+    let errno = if code == "ENOTFOUND" {
+        -3008
+    } else {
+        -err.raw_os_error().unwrap_or(5)
+    };
+    let _ = set_prop(vm, root, "errno", Value::from_f64(errno as f64));
+    let result = vm.root_at(root);
+    vm.pop_roots(root);
+    result
+}
+
+pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+    let number = |i| arg(i).as_f64().unwrap_or(0.0);
+    let boolean = |i| arg(i).as_bool().unwrap_or(false);
+    let id = number(0) as u64;
+    match op {
+        LISTEN => {
+            let host = to_string_val(vm, arg(0))?;
+            let listener = bind(&host, number(1) as u16, number(2) as i32, boolean(3))
+                .map_err(|e| error_value(vm, "listen", &e))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| error_value(vm, "getsockname", &e))?;
+            let task = Task::register(None, None);
+            let id = task.id;
+            let future = accept(task.tx.clone(), id, listener);
+            task.spawn("accept", future);
+            addresses(vm, id, addr, None)
+        }
+        CONNECT => {
+            let options = Connect {
+                host: to_string_val(vm, arg(0))?,
+                resolved: if arg(7).is_object() {
+                    Some(super::proc_ops::read_js_string_array(vm, arg(7))?)
+                } else {
+                    None
+                },
+                port: number(1) as u16,
+                family: number(2) as u8,
+                local: to_string_val(vm, arg(3))?,
+                local_port: number(4) as u16,
+                auto_family: boolean(5),
+                timeout: Duration::from_millis(number(6).clamp(10.0, i32::MAX as f64) as u64),
+            };
+            Ok(Value::from_f64(connect(options) as f64))
+        }
+        READ | WRITE => {
+            let cmd = if op == READ {
+                Request::Read((number(1) as usize).clamp(1, CHUNK))
+            } else if arg(1).is_null() {
+                Request::Finish
+            } else {
+                Request::Write(extract_bytes(vm, arg(1))?)
+            };
+            let ok = EVENT_LOOP.with(|el| {
+                let mut el = el.borrow_mut();
+                let Some(h) = el.tcp.entries.get_mut(&id) else {
+                    return false;
+                };
+                let active = if op == READ {
+                    &mut h.reading
+                } else {
+                    &mut h.writing
+                };
+                if *active || h.cancel.is_none() {
+                    return false;
+                }
+                *active = h
+                    .requests
+                    .as_ref()
+                    .is_some_and(|tx| tx.try_send(cmd).is_ok());
+                *active
+            });
+            Ok(Value::from_bool(ok))
+        }
+        CLOSE | SET_REF | OPTIONS => {
+            let result = EVENT_LOOP.with(|el| -> io::Result<()> {
+                let mut el = el.borrow_mut();
+                let Some(handle) = el.tcp.entries.get_mut(&id) else {
+                    return Ok(());
+                };
+                if op == SET_REF {
+                    handle.refed = boolean(1);
+                } else if op == CLOSE {
+                    let _cancel = handle.cancel.take();
+                    if let Some(stream) = handle.stream.take()
+                        && boolean(1)
+                    {
+                        SockRef::from(&*stream).set_linger(Some(Duration::ZERO))?;
+                    }
+                } else if let Some(stream) = &handle.stream {
+                    stream.set_nodelay(boolean(1))?;
+                    let socket = SockRef::from(&**stream);
+                    socket.set_keepalive(boolean(2))?;
+                    if boolean(2) && number(3) >= 1000.0 {
+                        let secs = (number(3) / 1000.0).min(i32::MAX as f64) as u64;
+                        socket.set_tcp_keepalive(
+                            &TcpKeepalive::new().with_time(Duration::from_secs(secs)),
+                        )?;
+                    }
+                }
+                Ok(())
+            });
+            result.map_err(|e| error_value(vm, "setsockopt", &e))?;
+            Ok(Value::UNDEFINED)
+        }
+        _ => Ok(Value::UNDEFINED),
+    }
+}
+
+pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Result<(), VmError> {
+    let TcpEvent(id, notice) = event;
+    let live = EVENT_LOOP.with(|el| {
+        let mut el = el.borrow_mut();
+        if matches!(notice, Notice::Closed) {
+            return el.tcp.entries.remove(&id).is_some();
+        }
+        let Some(h) = el.tcp.entries.get_mut(&id) else {
+            return false;
+        };
+        match notice {
+            Notice::Written | Notice::Finish => h.writing = false,
+            Notice::Data(_) | Notice::End => h.reading = false,
+            _ => {}
+        }
+        h.cancel.is_some()
+    });
+    if !live {
+        return Ok(());
+    }
+    let (kind, value) = match notice {
+        Notice::Accept(stream, slot) => {
+            let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) else {
+                return Ok(());
+            };
+            let child = accepted(Arc::new(stream), slot);
+            (
+                "accept",
+                addresses(vm, child, local, Some(peer)).map_err(|_| VmError::OutOfMemory)?,
+            )
+        }
+        Notice::Lookup(ip) => (
+            "lookup",
+            alloc_str_val(vm, &ip.to_string()).map_err(|_| VmError::OutOfMemory)?,
+        ),
+        Notice::Connected(stream) => {
+            let (local, peer) = match (stream.local_addr(), stream.peer_addr()) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => {
+                    let error = error_value(vm, "getpeername", &e);
+                    return emit(host, vm, id, "error", error);
+                }
+            };
+            EVENT_LOOP.with(|el| {
+                if let Some(h) = el.borrow_mut().tcp.entries.get_mut(&id) {
+                    h.stream = Some(stream);
+                }
+            });
+            (
+                "connect",
+                addresses(vm, id, local, Some(peer)).map_err(|_| VmError::OutOfMemory)?,
+            )
+        }
+        Notice::Data(bytes) => (
+            "data",
+            alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?,
+        ),
+        Notice::Written => ("written", Value::UNDEFINED),
+        Notice::End => ("end", Value::UNDEFINED),
+        Notice::Finish => ("finish", Value::UNDEFINED),
+        Notice::Closed => ("close", Value::UNDEFINED),
+        Notice::Error(syscall, e) => ("error", error_value(vm, syscall, &e)),
+    };
+    emit(host, vm, id, kind, value)
+}
+
+fn emit(
+    host: &CliHostHandle,
+    vm: &mut Vm,
+    id: u64,
+    kind: &str,
+    value: Value,
+) -> Result<(), VmError> {
+    let mut scope = vm.root_scope();
+    let data = scope.root(value);
+    let name = alloc_str_val(scope.vm(), kind).map_err(|_| VmError::OutOfMemory)?;
+    let args = [Value::from_f64(id as f64), name, scope.get(data)];
+    host.call_hook(scope.vm(), "onTcp", &args)
+}

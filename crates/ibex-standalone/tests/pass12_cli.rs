@@ -374,25 +374,27 @@ process.on("beforeExit", () => {
 }
 
 #[test]
-fn node_http_requires_an_enabled_network_host() {
-    let dir = TempDir::new("node_http");
+fn node_http_and_tcp_require_an_enabled_network_host() {
+    let dir = TempDir::new("node_network");
     let file = dir.path().join("server.cjs");
-    std::fs::write(
-        &file,
-        "const http = require('http'); console.log(typeof http);",
-    )
-    .unwrap();
-    let mut cmd = Command::new(ibex_bin());
-    cmd.arg("run");
-    if cfg!(feature = "net") {
-        cmd.arg("--no-web");
+    for name in ["http", "net"] {
+        std::fs::write(
+            &file,
+            format!("const api = require('{name}'); console.log(typeof api);"),
+        )
+        .unwrap();
+        let mut cmd = Command::new(ibex_bin());
+        cmd.arg("run");
+        if cfg!(feature = "net") {
+            cmd.arg("--no-web");
+        }
+        let out = cmd.arg(&file).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!("node:{name}")),
+            "{out:?}"
+        );
     }
-    let out = cmd.arg(file).output().unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("node:http"),
-        "{out:?}"
-    );
 }
 
 // @ref LLP 0019.003#6-source-loader — late discovery, shared partial exports and retry.
@@ -960,4 +962,33 @@ if (process.argv[2]) {
     assert_eq!(out.stdout, b"true true\ntrue true\n");
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(err.matches("DEP0025").count(), 1, "{err}");
+}
+
+#[test]
+fn node_util_call_sites_use_the_callers_source_locations() {
+    let dir = TempDir::new("call_sites");
+    std::fs::write(
+        dir.path().join("trace.mjs"),
+        r#"import {getCallSites} from 'node:util';
+function inner() {
+  const sites = getCallSites(2);
+  console.log(sites.length, Object.getPrototypeOf(sites[0]) === null, typeof sites[0].scriptId);
+  for (const s of sites) console.log(s.functionName, s.scriptName.endsWith('trace.mjs'),
+    s.lineNumber, s.columnNumber > 0 && s.column === s.columnNumber);
+}
+function outer() { inner(); }
+outer();
+for (const n of [0, 201, 1.5, '1', null, {sourceMap:42}]) {
+  try { getCallSites(n); } catch (err) { console.log(err.code); }
+}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_node_fixture(&dir, "trace.mjs", &[]),
+        concat!(
+            "2 true string\ninner true 3 true\nouter true 8 true\n",
+            "ERR_OUT_OF_RANGE\nERR_OUT_OF_RANGE\nERR_OUT_OF_RANGE\n",
+            "ERR_INVALID_ARG_TYPE\nERR_INVALID_ARG_TYPE\nERR_INVALID_ARG_TYPE\n"
+        )
+    );
 }

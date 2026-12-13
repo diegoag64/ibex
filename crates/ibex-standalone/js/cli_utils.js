@@ -294,7 +294,32 @@ export function init(host, handle) {
     return { values, positionals };
   }
 
+  function getCallSites(frameCount = 10, options) {
+    if (typeof frameCount === "object" && !Array.isArray(frameCount)) {
+      options = frameCount;
+      frameCount = 10;
+    }
+    function invalid(name, type) {
+      const err = new TypeError('The "' + name + '" argument must be of type ' + type);
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (typeof frameCount !== "number") invalid("frameCount", "number");
+    if (!Number.isInteger(frameCount) || frameCount < 1 || frameCount > 200) {
+      const err = new RangeError('The value of "frameCount" must be an integer between 1 and 200');
+      err.code = "ERR_OUT_OF_RANGE";
+      throw err;
+    }
+    if (options !== undefined) {
+      if (!options || typeof options !== "object" || Array.isArray(options)) invalid("options", "object");
+      if (options.sourceMap !== undefined && typeof options.sourceMap !== "boolean")
+        invalid("options.sourceMap", "boolean");
+    }
+    return host.callSites(frameCount);
+  }
+
   const utilMod = {
+    getCallSites,
     format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate: (fn) => fn,
     stripVTControlCharacters, styleText, parseArgs, isDeepStrictEqual,
     inherits(ctor, superCtor) { Object.setPrototypeOf(ctor.prototype, superCtor.prototype); },

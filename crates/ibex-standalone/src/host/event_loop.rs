@@ -39,6 +39,8 @@ pub enum HostEvent {
     #[cfg(feature = "net")]
     Net(NetEvent),
     #[cfg(feature = "net")]
+    Tcp(super::tcp_ops::TcpEvent),
+    #[cfg(feature = "net")]
     Ws(WsEvent),
     #[cfg(feature = "net")]
     HttpServer(HttpServerEvent),
@@ -98,6 +100,8 @@ pub struct EventLoop {
     pub children: HashMap<u64, ChildControl>,
     active_net_handles: usize,
     #[cfg(feature = "net")]
+    pub(super) tcp: super::tcp_ops::TcpHandles,
+    #[cfg(feature = "net")]
     pub http_servers: HashMap<u64, HttpServerControl>,
     #[cfg(feature = "net")]
     pub in_flight_http_requests: usize,
@@ -122,10 +126,18 @@ impl EventLoop {
             children: HashMap::new(),
             active_net_handles: 0,
             #[cfg(feature = "net")]
+            tcp: Default::default(),
+            #[cfg(feature = "net")]
             http_servers: HashMap::new(),
             #[cfg(feature = "net")]
             in_flight_http_requests: 0,
         }
+    }
+
+    pub(super) fn shutdown_network(&mut self) {
+        #[cfg(feature = "net")]
+        self.tcp.clear();
+        self.shutdown_http_servers();
     }
 
     pub fn shutdown_http_servers(&mut self) {
@@ -139,7 +151,7 @@ impl EventLoop {
     }
 
     pub fn reset(&mut self) {
-        self.shutdown_http_servers();
+        self.shutdown_network();
         *self = Self::new();
     }
 
@@ -319,31 +331,34 @@ impl EventLoop {
         // event loop on its own — it intercepts signals while timers, stdin, children,
         // or network handles are active, and exits cleanly once real work finishes.
         #[cfg(feature = "net")]
-        let has_http_srv = self.http_servers.values().any(|s| s.refed)
+        let has_net_server = self.tcp.is_active()
+            || self.http_servers.values().any(|s| s.refed)
             || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]
-        let has_http_srv = false;
+        let has_net_server = false;
         self.ref_timers > 0
             || self.stdin_refed
             || !self.children.is_empty()
             || self.active_net_handles > 0
-            || has_http_srv
+            || has_net_server
     }
 
     /// Reject `--snapshot` capture if any live timer, stdin stream, child, or net handle is open.
     pub fn check_snapshot_clean(&self) -> Result<(), String> {
         #[cfg(feature = "net")]
-        let has_http_srv = !self.http_servers.is_empty() || self.in_flight_http_requests > 0;
+        let has_net_server = !self.tcp.is_empty()
+            || !self.http_servers.is_empty()
+            || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]
-        let has_http_srv = false;
+        let has_net_server = false;
         if !self.timers.is_empty()
             || self.stdin_started
             || !self.children.is_empty()
             || self.active_net_handles > 0
-            || has_http_srv
+            || has_net_server
         {
             return Err(
-                "cannot capture --snapshot while timers, stdin, child processes, HTTP servers, or network requests are active"
+                "cannot capture --snapshot while timers, stdin, child processes, HTTP servers, TCP sockets, or network requests are active"
                     .to_string(),
             );
         }
@@ -385,7 +400,7 @@ impl EventLoop {
 
 impl Drop for EventLoop {
     fn drop(&mut self) {
-        self.shutdown_http_servers();
+        self.shutdown_network();
     }
 }
 

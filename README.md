@@ -78,6 +78,10 @@ cargo build --locked --release -p ibex-standalone --features net,sqlite --bins
 ./target/release/ibex app.js
 ```
 
+The [TCP example](./llp/0019.003-node-compatibility.rfc.md#51-duplex-tcp)
+uses `127.0.0.1` to stay local. Omitting the host in `net.Server.listen()`
+can expose the service on other interfaces.
+
 The [tested workflows and gaps](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
 include separate results for source and packaged execution. Native addons remain unsupported.
 

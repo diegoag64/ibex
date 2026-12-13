@@ -694,3 +694,140 @@ for (const fn of [() => validateHeaderName("bad name"), () => validateHeaderValu
         "true true Not Found\nTypeError ERR_INVALID_HTTP_TOKEN\nTypeError ERR_HTTP_INVALID_HEADER_VALUE\nTypeError ERR_INVALID_CHAR\nTypeError ERR_INVALID_CHAR\n"
     );
 }
+
+// @ref LLP 0019.003#51-duplex-tcp — a paused half-open echo, queued writes during lookup and FIN.
+#[test]
+fn node_tcp_duplex_flow_source_and_packaged() {
+    let dir = TempDir::new("tcp_duplex");
+    let file = dir.path().join("flow.mjs");
+    std::fs::write(
+        &file,
+        r#"import {connect, createServer, Socket, Server} from 'node:net';
+import {Duplex, Writable} from 'node:stream';
+import assert from 'node:assert';
+setTimeout(() => {throw Error("timeout")}, 6000).unref();
+const server = createServer({allowHalfOpen:true, pauseOnConnect:true}, socket => {
+  assert(socket instanceof Socket && socket instanceof Duplex && socket instanceof Writable);
+  assert(socket.isPaused());
+  socket.setNoDelay().setKeepAlive(true, 2000);
+  server.close(() => {
+    assert(socket.destroyed);
+    console.log("server", socket.bytesRead, socket.bytesWritten);
+  });
+  setTimeout(() => {
+    assert(socket.isPaused());
+    socket.pipe(socket);
+  }, 20);
+});
+assert(server instanceof Server);
+server.listen(0, '127.0.0.1', () => {
+  const c = connect({host:'test.invalid', port:server.address().port,
+    highWaterMark:4096, lookup(name, opts, cb) {
+      assert.strictEqual(name, 'test.invalid');
+      assert.strictEqual(opts.all, true);
+      process.nextTick(() => cb(null, [{address:'127.0.0.1',family:4}]));
+    }});
+  let lookups = 0, drains = 0, writes = 0;
+  c.on('lookup', (err, address, family, host) => {
+    assert(!err && address === '127.0.0.1' && family === 4 && host === 'test.invalid');
+    lookups++;
+  });
+  c.on('drain', () => { drains++; c.end(Buffer.from([0,255,127])); });
+  const payload = Buffer.alloc(262144, 65);
+  c.cork();
+  assert.strictEqual(c.write(payload, () => writes++), false);
+  c.uncork();
+  (async () => {
+    const parts = [];
+    for await (const part of c) {
+      assert(Buffer.isBuffer(part));
+      parts.push(part);
+    }
+    const all = Buffer.concat(parts);
+    assert.strictEqual(all.length, 262147);
+    assert.strictEqual(all.slice(0, 262144).toString(), 'A'.repeat(262144));
+    console.log("client", lookups, drains, writes, all.slice(-3).toString('hex'));
+  })().catch(err => { console.error(err); process.exitCode = 1; });
+});
+"#,
+    )
+    .unwrap();
+    let exe = dir.path().join("flow");
+    let build = Command::new(ibex_bin())
+        .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
+        .arg(&file)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    for result in [
+        Command::new(ibex_bin()).arg(&file).output(),
+        Command::new(&exe).output(),
+    ] {
+        let out = result.unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        // Either endpoint can finish first.
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let mut lines: Vec<_> = stdout.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["client 1 1 1 00ff7f", "server 262147 262147"]);
+    }
+}
+
+#[test]
+fn node_tcp_errors_and_shutdown() {
+    let dir = TempDir::new("tcp_errors");
+    let file = dir.path().join("error.cjs");
+    std::fs::write(
+        &file,
+        r#"const net = require('net');
+const assert = require('assert');
+setTimeout(() => {throw Error('timeout')}, 5000).unref();
+const server = net.createServer();
+server.listen(0,'127.0.0.1', () => {
+  const port = server.address().port;
+  const other = net.createServer();
+  other.on('error', err => {
+    assert.strictEqual(err.code, 'EADDRINUSE');
+    server.close(() => {
+      const client = net.connect(port, '127.0.0.1');
+      let code;
+      client.on('error', e => { code = e.code; assert.strictEqual(e.syscall, 'connect'); });
+      client.on('close', hadError => console.log(err.code, code, hadError, client.destroyed));
+    });
+  });
+  other.listen(port, '127.0.0.1');
+});
+"#,
+    )
+    .unwrap();
+    let out = Command::new(ibex_bin()).arg(file).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"EADDRINUSE ECONNREFUSED true true\n");
+}
+
+#[test]
+fn node_tcp_unref_allows_exit_but_prevents_snapshot() {
+    let dir = TempDir::new("tcp_snapshot");
+    let file = dir.path().join("entry.mjs");
+    std::fs::write(
+        &file,
+        r#"import {createServer} from 'node:net';
+createServer().listen(0,'127.0.0.1').unref();
+export function main() {}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(ibex_bin()).arg(&file).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let build = Command::new(ibex_bin())
+        .args(["build", "--snapshot", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
+        .arg(file)
+        .arg("-o")
+        .arg(dir.path().join("snapshot"))
+        .output()
+        .unwrap();
+    assert!(!build.status.success(), "{build:?}");
+    assert!(String::from_utf8_lossy(&build.stderr).contains("TCP sockets"), "{build:?}");
+}
