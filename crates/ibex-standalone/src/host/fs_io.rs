@@ -1,0 +1,491 @@
+//! @ref LLP 0019.003#41-file-io — all blocking work runs on owned Rust data.
+//! Synchronous and queued calls share the same operations. No VM pointers cross threads.
+
+use crate::vfs::EmbeddedVfs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+pub(super) enum Descriptor {
+    Disk(File),
+    Asset {
+        vfs: Arc<EmbeddedVfs>,
+        path: String,
+        cursor: Mutex<usize>,
+    },
+}
+
+pub(super) type Entry = (String, String, bool, bool, bool);
+
+pub(super) enum Output {
+    Done,
+    Count(usize),
+    Exists(bool),
+    Bytes(Vec<u8>, bool),
+    Path(String),
+    File(Descriptor),
+    Stat(fs::Metadata),
+    AssetStat(u64, bool),
+    Entries(Vec<Entry>, bool),
+}
+
+pub(super) enum FileOp {
+    Read(usize, Option<u64>),
+    ReadAll(bool),
+    Write(Vec<u8>, Option<u64>),
+    WriteAll(Vec<u8>, bool),
+    Stat,
+    Sync(bool),
+    Truncate(u64),
+    Chmod(u32),
+    Close,
+}
+
+fn bad_fd() -> io::Error {
+    io::Error::from_raw_os_error(libc::EBADF)
+}
+
+impl Descriptor {
+    fn run(&self, op: FileOp) -> io::Result<Output> {
+        if let Self::Asset { vfs, path, cursor } = self {
+            let bytes = vfs.read_file(path).ok_or_else(bad_fd)?;
+            let (len, pos, text) = match op {
+                FileOp::Read(n, pos) => (n, pos, false),
+                FileOp::ReadAll(text) => (bytes.len(), None, text),
+                FileOp::Stat => return Ok(Output::AssetStat(bytes.len() as u64, false)),
+                FileOp::Close => return Ok(Output::Done),
+                _ => return Err(bad_fd()),
+            };
+            let mut cursor = cursor.lock().unwrap();
+            let start = pos.map_or(*cursor, |n| n as usize).min(bytes.len());
+            let end = start + len.min(bytes.len() - start);
+            if pos.is_none() {
+                *cursor = end;
+            }
+            return Ok(Output::Bytes(bytes[start..end].to_vec(), text));
+        }
+        let Self::Disk(file) = self else {
+            unreachable!()
+        };
+        let mut file = file;
+        match op {
+            FileOp::Stat => return file.metadata().map(Output::Stat),
+            FileOp::ReadAll(text) => {
+                const MAX: u64 = i32::MAX as u64;
+                let meta = file.metadata()?;
+                if meta.is_file() && meta.len() > MAX {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                return Ok(Output::Bytes(bytes, text));
+            }
+            FileOp::Read(size, pos) => {
+                let mut bytes = vec![0; size];
+                let count = match pos {
+                    None => file.read(&mut bytes)?,
+                    #[cfg(unix)]
+                    Some(pos) => std::os::unix::fs::FileExt::read_at(file, &mut bytes, pos)?,
+                    #[cfg(windows)]
+                    Some(pos) => std::os::windows::fs::FileExt::seek_read(file, &mut bytes, pos)?,
+                    #[cfg(not(any(unix, windows)))]
+                    Some(_) => return Err(io::ErrorKind::Unsupported.into()),
+                };
+                bytes.truncate(count);
+                return Ok(Output::Bytes(bytes, false));
+            }
+            FileOp::Write(bytes, pos) => {
+                let count = match pos {
+                    None => file.write(&bytes)?,
+                    #[cfg(unix)]
+                    Some(pos) => std::os::unix::fs::FileExt::write_at(file, &bytes, pos)?,
+                    #[cfg(windows)]
+                    Some(pos) => std::os::windows::fs::FileExt::seek_write(file, &bytes, pos)?,
+                    #[cfg(not(any(unix, windows)))]
+                    Some(_) => return Err(io::ErrorKind::Unsupported.into()),
+                };
+                return Ok(Output::Count(count));
+            }
+            FileOp::WriteAll(bytes, flush) => {
+                file.write_all(&bytes)?;
+                if flush {
+                    file.sync_all()?;
+                }
+            }
+            FileOp::Sync(true) => file.sync_data()?,
+            FileOp::Sync(false) => file.sync_all()?,
+            FileOp::Truncate(len) => file.set_len(len)?,
+            #[cfg(unix)]
+            FileOp::Chmod(mode) => {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            #[cfg(not(unix))]
+            FileOp::Chmod(_) => return Err(io::ErrorKind::Unsupported.into()),
+            FileOp::Close => {}
+        }
+        Ok(Output::Done)
+    }
+}
+
+pub(super) enum Operation {
+    Descriptor(Option<Arc<Descriptor>>, FileOp),
+    Open(i32, u32),
+    ReadFile(bool, i32),
+    ReadStdin(bool),
+    WriteFile(Vec<u8>, i32, u32, bool),
+    Exists,
+    Stat(bool),
+    ReadDir(bool, bool),
+    Mkdir(bool, u32),
+    Mkdtemp,
+    Remove(bool, bool),
+    Unlink,
+    Rmdir,
+    Realpath,
+    Rename,
+    Copy(bool),
+    Link,
+    Access(i32),
+    Chmod(u32),
+    Truncate(u64),
+    Symlink,
+    Readlink,
+}
+
+pub(super) struct Request {
+    pub op: Operation,
+    pub path: Option<String>,
+    pub dest: Option<String>,
+    pub syscall: &'static str,
+    pub vfs: Arc<EmbeddedVfs>,
+}
+
+pub(super) struct Failure {
+    pub error: io::Error,
+    pub syscall: &'static str,
+    pub path: Option<String>,
+    pub dest: Option<String>,
+}
+
+pub(super) type Completion = Result<Output, Failure>;
+
+impl Request {
+    pub fn run(self) -> Completion {
+        let path = self.path.as_deref().unwrap_or("");
+        let dest = self.dest.as_deref().unwrap_or("");
+        let mut syscall = self.syscall;
+        let result = self.op.execute(path, dest, &self.vfs, &mut syscall);
+        result.map_err(|error| Failure {
+            error,
+            syscall,
+            path: if matches!(syscall, "read" | "write") {
+                None
+            } else {
+                self.path
+            },
+            dest: self.dest,
+        })
+    }
+}
+
+fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    let access = flags & (libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR);
+    opts.read(access == libc::O_RDONLY || access == libc::O_RDWR)
+        .write(access == libc::O_WRONLY || access == libc::O_RDWR);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(flags).mode(mode);
+    }
+    #[cfg(not(unix))]
+    opts.create(flags & libc::O_CREAT != 0)
+        .create_new(flags & libc::O_CREAT != 0 && flags & libc::O_EXCL != 0)
+        .append(flags & libc::O_APPEND != 0)
+        .truncate(flags & libc::O_TRUNC != 0);
+    opts.open(path)
+}
+
+impl Operation {
+    fn execute(
+        self,
+        path: &str,
+        dest: &str,
+        vfs: &Arc<EmbeddedVfs>,
+        syscall: &mut &'static str,
+    ) -> io::Result<Output> {
+        match self {
+            Self::Descriptor(file, op) => return file.ok_or_else(bad_fd)?.run(op),
+            Self::Open(flags, mode) => {
+                if vfs.read_file(path).is_some() {
+                    if flags & (libc::O_RDWR | libc::O_WRONLY | libc::O_TRUNC) != 0 {
+                        return Err(io::Error::from_raw_os_error(libc::EROFS));
+                    }
+                    return Ok(Output::File(Descriptor::Asset {
+                        vfs: Arc::clone(vfs),
+                        path: path.to_owned(),
+                        cursor: Mutex::new(0),
+                    }));
+                }
+                return Ok(Output::File(Descriptor::Disk(open(path, flags, mode)?)));
+            }
+            Self::ReadStdin(allowed) => {
+                let mut bytes = Vec::new();
+                if allowed {
+                    io::stdin().read_to_end(&mut bytes)?;
+                }
+                return Ok(Output::Bytes(bytes, false));
+            }
+            Self::ReadFile(text, flags) => {
+                if let Some(bytes) = vfs.read_file(path) {
+                    return Ok(Output::Bytes(bytes.to_vec(), text));
+                }
+                if matches!(vfs.stat(path), Some((_, true))) {
+                    *syscall = "read";
+                    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                }
+                let file = open(path, flags, 0o666)?;
+                *syscall = "read";
+                return Descriptor::Disk(file).run(FileOp::ReadAll(text));
+            }
+            Self::WriteFile(bytes, flags, mode, flush) => {
+                let file = open(path, flags, mode)?;
+                *syscall = "write";
+                return Descriptor::Disk(file).run(FileOp::WriteAll(bytes, flush));
+            }
+            Self::Exists => {
+                return Ok(Output::Exists(vfs.exists(path) || Path::new(path).exists()));
+            }
+            Self::Stat(link) => {
+                if let Some((size, dir)) = vfs.stat(path) {
+                    return Ok(Output::AssetStat(size, dir));
+                }
+                let meta = if link {
+                    fs::symlink_metadata(path)
+                } else {
+                    fs::metadata(path)
+                };
+                return meta.map(Output::Stat);
+            }
+            Self::ReadDir(types, recursive) => {
+                let mut entries = Vec::new();
+                if let Some(list) = vfs.readdir(path, recursive) {
+                    entries = list
+                        .into_iter()
+                        .map(|(n, p, f, d)| (n, p, f, d, false))
+                        .collect();
+                } else if vfs.read_file(path).is_some() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                } else {
+                    let root = Path::new(path);
+                    collect_readdir(root, root, recursive, &mut entries)?;
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                if types && recursive {
+                    for entry in &mut entries {
+                        if let Some((_, name)) = entry.0.rsplit_once('/') {
+                            entry.0 = name.to_owned();
+                        }
+                    }
+                }
+                return Ok(Output::Entries(entries, types));
+            }
+            Self::Mkdir(recursive, mode) => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(mode);
+                }
+                let first = if recursive {
+                    Path::new(path)
+                        .ancestors()
+                        .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+                        .last()
+                } else {
+                    None
+                };
+                if path.is_empty() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                }
+                builder.recursive(recursive).create(path)?;
+                if let Some(first) = first {
+                    return Ok(Output::Path(first.to_string_lossy().into_owned()));
+                }
+            }
+            Self::Mkdtemp => return mkdtemp(path).map(Output::Path),
+            Self::Remove(recursive, force) => {
+                let res = match fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_dir() && recursive => fs::remove_dir_all(path),
+                    Ok(meta) if meta.is_dir() => {
+                        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                    }
+                    Ok(_) => fs::remove_file(path),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = res
+                    && !(force && e.kind() == io::ErrorKind::NotFound)
+                {
+                    return Err(e);
+                }
+            }
+            Self::Unlink => fs::remove_file(path)?,
+            Self::Rmdir => fs::remove_dir(path)?,
+            Self::Realpath => {
+                if vfs.exists(path) {
+                    return Ok(Output::Path(EmbeddedVfs::normalize_path(path)));
+                }
+                return Ok(Output::Path(
+                    fs::canonicalize(path)?.to_string_lossy().into_owned(),
+                ));
+            }
+            Self::Rename => fs::rename(path, dest)?,
+            Self::Copy(exclusive) => {
+                let mut src = File::open(path)?;
+                let info = src.metadata()?;
+                if info.is_dir() {
+                    return Err(io::ErrorKind::IsADirectory.into());
+                }
+                let mut dst = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .create_new(exclusive)
+                    .truncate(false)
+                    .open(dest)?;
+                // Check the opened handles, including hard-link aliases, before truncation.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let target = dst.metadata()?;
+                    if (info.dev(), info.ino()) == (target.dev(), target.ino()) {
+                        return Ok(Output::Done);
+                    }
+                    if target.is_file() {
+                        dst.set_len(0)?;
+                    }
+                }
+                #[cfg(not(unix))]
+                if fs::canonicalize(path)? == fs::canonicalize(dest)? {
+                    return Ok(Output::Done);
+                } else {
+                    dst.set_len(0)?;
+                }
+                io::copy(&mut src, &mut dst)?;
+                if dst.metadata()?.is_file() {
+                    dst.set_permissions(info.permissions())?;
+                }
+            }
+            Self::Link => fs::hard_link(path, dest)?,
+            Self::Access(mode) => {
+                if vfs.exists(path) {
+                    return Ok(Output::Done);
+                }
+                #[cfg(unix)]
+                {
+                    let name = std::ffi::CString::new(path)?;
+                    // SAFETY: the nul-terminated allocation outlives this call.
+                    if unsafe { libc::access(name.as_ptr(), mode) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                #[cfg(not(unix))]
+                fs::metadata(path)?;
+            }
+            Self::Chmod(mode) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+                }
+            }
+            Self::Truncate(len) => OpenOptions::new().write(true).open(path)?.set_len(len)?,
+            Self::Symlink => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(path, dest)?;
+                #[cfg(not(unix))]
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            Self::Readlink => {
+                return Ok(Output::Path(
+                    fs::read_link(path)?.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        Ok(Output::Done)
+    }
+}
+
+static MKDTEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn collect_readdir(
+    root: &Path,
+    dir: &Path,
+    recursive: bool,
+    out: &mut Vec<Entry>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let parent = path.parent().unwrap_or(root).to_string_lossy().into_owned();
+        let name = if recursive {
+            rel
+        } else {
+            entry.file_name().to_string_lossy().into_owned()
+        };
+        out.push((name, parent, ft.is_file(), ft.is_dir(), ft.is_symlink()));
+        if recursive && ft.is_dir() && !ft.is_symlink() {
+            collect_readdir(root, &path, true, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn mkdtemp(prefix: &str) -> io::Result<String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = MKDTEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut rnd_val = 0u64;
+        #[cfg(unix)]
+        {
+            if let Ok(mut f) = File::open("/dev/urandom") {
+                let mut b = [0u8; 8];
+                if f.read_exact(&mut b).is_ok() {
+                    rnd_val = u64::from_le_bytes(b);
+                }
+            }
+        }
+        if rnd_val == 0 {
+            let ts = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            rnd_val = ts ^ ((pid as u64).wrapping_mul(2654435761)) ^ seq;
+        }
+        let cand = format!("{prefix}{:06x}", (rnd_val ^ seq) & 0xffffff);
+        let mut db = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            db.mode(0o700);
+        }
+        match db.create(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}

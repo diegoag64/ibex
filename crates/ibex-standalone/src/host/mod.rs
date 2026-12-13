@@ -10,6 +10,7 @@ pub(crate) mod constants;
 #[cfg(feature = "crypto")]
 pub mod crypto_ops;
 pub mod event_loop;
+mod fs_io;
 pub mod fs_ops;
 #[cfg(feature = "net")]
 mod http_client_ops;
@@ -102,13 +103,13 @@ thread_local! {
     pub(crate) static START_INSTANT: RefCell<Option<Instant>> = const { RefCell::new(None) };
     pub(crate) static EXPLICIT_EXIT: RefCell<Option<i32>> = const { RefCell::new(None) };
     pub(crate) static EVENT_LOOP: RefCell<EventLoop> = RefCell::new(EventLoop::new());
-    pub(crate) static EMBEDDED_VFS: RefCell<EmbeddedVfs> = RefCell::new(EmbeddedVfs::new());
+    pub(crate) static EMBEDDED_VFS: RefCell<Arc<EmbeddedVfs>> = RefCell::new(Arc::new(EmbeddedVfs::new()));
     pub(crate) static EMBEDDED_CONFIG: RefCell<Option<EmbeddedHostConfig>> = const { RefCell::new(None) };
 }
 
 /// Mount an [`EmbeddedVfs`] for transparent `node:fs` reads inside this process.
 pub fn set_embedded_vfs(vfs: EmbeddedVfs) {
-    EMBEDDED_VFS.with(|cell| *cell.borrow_mut() = vfs);
+    EMBEDDED_VFS.with(|cell| *cell.borrow_mut() = Arc::new(vfs));
 }
 
 /// Return freed small/medium malloc magazines back to OS footprint accounting on sustained idle
@@ -261,6 +262,7 @@ impl CliHostHandle {
                 let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
                 self.call_hook(vm, "onStdinChunk", &[v])
             }
+            HostEvent::Fs(event) => fs_ops::deliver(self, vm, *event),
             HostEvent::StdinEof => {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
                 self.call_hook(vm, "onStdinEof", &[])
@@ -821,30 +823,10 @@ fn install_cli_host_inner(
         ("childStdinWrite", proc_ops::OP_CHILD_STDIN_WRITE),
         ("childStdinEnd", proc_ops::OP_CHILD_STDIN_END),
         ("childKill", proc_ops::OP_CHILD_KILL),
-        ("fsReadFile", fs_ops::OP_FS_READ_FILE),
-        ("fsReadFileUtf8", fs_ops::OP_FS_READ_FILE_UTF8),
-        ("fsWriteFile", fs_ops::OP_FS_WRITE_FILE),
-        ("fsAppendFile", fs_ops::OP_FS_APPEND_FILE),
-        ("fsExists", fs_ops::OP_FS_EXISTS),
-        ("fsStat", fs_ops::OP_FS_STAT),
-        ("fsReaddir", fs_ops::OP_FS_READDIR),
-        ("fsMkdir", fs_ops::OP_FS_MKDIR),
-        ("fsMkdtemp", fs_ops::OP_FS_MKDTEMP),
-        ("fsRm", fs_ops::OP_FS_RM),
-        ("fsRealpath", fs_ops::OP_FS_REALPATH),
-        ("fsRename", fs_ops::OP_FS_RENAME),
-        ("fsCopyFile", fs_ops::OP_FS_COPY_FILE),
-        ("fsAccess", fs_ops::OP_FS_ACCESS),
-        ("fsChmod", fs_ops::OP_FS_CHMOD),
-        ("fsSymlink", fs_ops::OP_FS_SYMLINK),
-        ("fsReadlink", fs_ops::OP_FS_READLINK),
-        ("fsOpen", fs_ops::OP_FS_OPEN),
-        ("fsReadFd", fs_ops::OP_FS_READ_FD),
-        ("fsWriteFd", fs_ops::OP_FS_WRITE_FD),
-        ("fsCloseFd", fs_ops::OP_FS_CLOSE_FD),
-        ("fsFstat", fs_ops::OP_FS_FSTAT),
+        ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
 
+    ops.extend_from_slice(fs_ops::OPS);
     #[cfg(unix)]
     ops.extend_from_slice(&[
         ("getuid", proc_ops::OP_GETUID),
@@ -998,7 +980,7 @@ fn dispatch_cli_host(
         proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS | proc_ops::OP_UMASK => {
             proc_ops::dispatch_proc(vm, args, op)
         }
-        10..=21 | 25..=28 | 40..=44 | 47 => fs_ops::dispatch_fs(vm, args, op),
+        10..=21 | 25..=28 | 40..=44 | 47 | 108..=116 => fs_ops::dispatch_fs(vm, args, op),
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
         #[cfg(feature = "crypto")]
@@ -1036,11 +1018,17 @@ pub(crate) fn throw_errno(
         io::ErrorKind::PermissionDenied => ("EACCES", -13),
         io::ErrorKind::AlreadyExists => ("EEXIST", -17),
         io::ErrorKind::InvalidInput => ("EINVAL", -22),
+        io::ErrorKind::FileTooLarge if syscall == "read" => ("ERR_FS_FILE_TOO_LARGE", -libc::EFBIG),
         io::ErrorKind::BrokenPipe => ("EPIPE", -32),
         io::ErrorKind::IsADirectory => ("EISDIR", -21),
         io::ErrorKind::NotADirectory => ("ENOTDIR", -20),
         io::ErrorKind::DirectoryNotEmpty => ("ENOTEMPTY", -39),
         _ => match err.raw_os_error() {
+            Some(libc::EBADF) => ("EBADF", -libc::EBADF),
+            Some(libc::EMFILE) => ("EMFILE", -libc::EMFILE),
+            Some(libc::ENOSPC) => ("ENOSPC", -libc::ENOSPC),
+            Some(libc::EROFS) => ("EROFS", -libc::EROFS),
+            Some(libc::ESPIPE) => ("ESPIPE", -libc::ESPIPE),
             Some(2) => ("ENOENT", -2),
             Some(13) => ("EACCES", -13),
             Some(17) => ("EEXIST", -17),
@@ -1053,9 +1041,23 @@ pub(crate) fn throw_errno(
             None => ("EIO", -5),
         },
     };
+    let errno = err.raw_os_error().map_or(errno, |n| -n);
+    let desc = match code {
+        "ENOENT" => "no such file or directory",
+        "EEXIST" => "file already exists",
+        "EISDIR" => "illegal operation on a directory",
+        "ENOTDIR" => "not a directory",
+        "ENOTEMPTY" => "directory not empty",
+        "EBADF" => "bad file descriptor",
+        "EACCES" => "permission denied",
+        "EINVAL" => "invalid argument",
+        "EPIPE" => "broken pipe",
+        "ESPIPE" => "invalid seek",
+        _ => &err.to_string(),
+    };
     let msg = match path {
-        Some(p) => format!("{code}: {err}, {syscall} '{p}'"),
-        None => format!("{code}: {err}, {syscall}"),
+        Some(p) => format!("{code}: {desc}, {syscall} '{p}'"),
+        None => format!("{code}: {desc}, {syscall}"),
     };
     let proto = vm.roots.intrinsics.error_proto;
     let err_val = make_error_with_proto(vm, proto, "Error", &msg);

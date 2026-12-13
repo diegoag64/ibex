@@ -339,15 +339,15 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
 
 #[rustfmt::skip]
 const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
-    ("node:assert", &["ok","equal","notEqual","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail","strict"]),
-    ("node:assert/strict", &["strict","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail"]),
+    ("node:assert", &["ok","ifError","match","doesNotMatch","equal","notEqual","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail","strict"]),
+    ("node:assert/strict", &["strict","ifError","match","doesNotMatch","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail"]),
     ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["spawnSync","execFileSync","spawn"]),
     ("node:console", &["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"]),
     ("node:crypto", &["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
     ("node:events", &["EventEmitter","once"]),
-    ("node:fs", &["constants","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","mkdirSync","mkdtempSync","rmSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","symlinkSync","readlinkSync","openSync","readSync","writeSync","closeSync","fstatSync","createReadStream","createWriteStream","promises"]),
-    ("node:fs/promises", &["constants","readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"]),
+    ("node:fs", &["constants","Stats","Dir","Dirent","ReadStream","WriteStream","readFile","writeFile","appendFile","exists","stat","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","access","chmod","link","symlink","readlink","truncate","open","read","write","close","fstat","fsync","fdatasync","fchmod","ftruncate","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","opendirSync","mkdirSync","mkdtempSync","rmSync","rmdirSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","linkSync","symlinkSync","readlinkSync","truncateSync","openSync","readSync","writeSync","closeSync","fstatSync","fsyncSync","fdatasyncSync","fchmodSync","ftruncateSync","createReadStream","createWriteStream","promises"]),
+    ("node:fs/promises", &["constants","readFile","writeFile","appendFile","stat","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","access","chmod","link","symlink","readlink","truncate","open"]),
     ("node:http", &["METHODS","STATUS_CODES","Agent","ClientRequest","OutgoingMessage","get","request","globalAgent","maxHeaderSize","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
     ("node:https", &["Agent","request","get","globalAgent"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin"]),
@@ -362,7 +362,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:readline", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:readline/promises", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:sqlite", &["DatabaseSync","StatementSync"]),
-    ("node:stream", &["promises","finished","Stream","Readable","Writable","Duplex","Transform","PassThrough"]),
+    ("node:stream", &["promises","finished","pipeline","Stream","Readable","Writable","Duplex","Transform","PassThrough"]),
     ("node:stream/promises", &["pipeline","finished"]),
     ("node:stream/web", &["ReadableStream","WritableStream","TransformStream","TextDecoderStream","TextEncoderStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),
     ("node:string_decoder", &["StringDecoder"]),

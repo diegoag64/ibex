@@ -316,12 +316,14 @@ export function init(host) {
     getMaxListeners() { return this._maxListeners; }
     on(type, fn) {
       if (typeof fn !== "function") throw new TypeError("listener must be a function");
+      if (!this._events) initEmitter(this);
       (this._events[type] ||= []).push(fn);
       return this;
     }
     addListener(type, fn) { return this.on(type, fn); }
     prependListener(type, fn) {
       if (typeof fn !== "function") throw new TypeError("listener must be a function");
+      if (!this._events) initEmitter(this);
       (this._events[type] ||= []).unshift(fn);
       return this;
     }
@@ -338,7 +340,7 @@ export function init(host) {
       return this.prependListener(type, wrap);
     }
     off(type, fn) {
-      const list = this._events[type];
+      const list = this._events?.[type];
       if (!list) return this;
       const idx = list.findIndex((f) => f === fn || f._orig === fn);
       if (idx !== -1) list.splice(idx, 1);
@@ -348,15 +350,15 @@ export function init(host) {
     removeListener(type, fn) { return this.off(type, fn); }
     removeAllListeners(type) {
       if (type === undefined) this._events = Object.create(null);
-      else delete this._events[type];
+      else if (this._events) delete this._events[type];
       return this;
     }
-    listeners(type) { return (this._events[type] || []).map((f) => f._orig || f); }
-    rawListeners(type) { return (this._events[type] || []).slice(); }
-    listenerCount(type) { return (this._events[type] || []).length; }
-    eventNames() { return Object.keys(this._events); }
+    listeners(type) { return (this._events?.[type] || []).map((f) => f._orig || f); }
+    rawListeners(type) { return (this._events?.[type] || []).slice(); }
+    listenerCount(type) { return (this._events?.[type] || []).length; }
+    eventNames() { return Object.keys(this._events || {}); }
     emit(type, ...args) {
-      const list = this._events[type];
+      const list = this._events?.[type];
       if (!list || list.length === 0) {
         if (type === "error") {
           const err = args[0] instanceof Error ? args[0] : new Error(String(args[0] || "Unhandled error"));
@@ -387,7 +389,8 @@ export function init(host) {
       this.readableEnded = false;
       this.readableFlowing = null;
       this.readableLength = 0;
-      this.readableHighWaterMark = options.highWaterMark ?? 65536;
+      this.readableObjectMode = !!options.objectMode;
+      this.readableHighWaterMark = options.highWaterMark ?? (this.readableObjectMode ? 16 : 65536);
       this._chunks = [];
       if (options.read) this._read = options.read;
     }
@@ -437,7 +440,7 @@ export function init(host) {
         }
         while (this.readableFlowing && !this.destroyed && this._chunks.length) {
           const data = this._chunks.shift();
-          this.readableLength -= data.length;
+          this.readableLength -= this.readableObjectMode ? 1 : data.length;
           this.emit("data", data);
         }
         if (this.destroyed) return;
@@ -445,7 +448,7 @@ export function init(host) {
           this._needsDrain = false;
           this.emit("drain");
         }
-        if (this._eof && !this.readableLength) {
+        if (this._eof && !this.readableLength && !this.readableEnded) {
           this.readable = false;
           this._ended = this.readableEnded = true;
           this._onConsumed?.();
@@ -467,15 +470,15 @@ export function init(host) {
     push(chunk, enc) {
       this._reading = false;
       this._queuedStream = true;
-      if (typeof chunk === "string") chunk = Buffer.from(chunk, enc);
+      if (typeof chunk === "string" && !this.readableObjectMode) chunk = Buffer.from(chunk, enc);
       if (this.destroyed || this._eof) return false;
       if (chunk === null) {
         this._eof = true;
         chunk = this._decoder?.end();
       } else if (this._decoder) chunk = this._decoder.write(chunk);
-      if (chunk?.length) {
+      if (this.readableObjectMode ? !this._eof : chunk?.length) {
         this._chunks.push(chunk);
-        this.readableLength += chunk.length;
+        this.readableLength += this.readableObjectMode ? 1 : chunk.length;
       }
       this._schedule(true);
       return !this._paused && this.readableLength < this.readableHighWaterMark;
@@ -485,6 +488,11 @@ export function init(host) {
       if (!this.readableLength || size === 0) {
         this._requestRead();
         return null;
+      }
+      if (this.readableObjectMode) {
+        this.readableLength--;
+        this._schedule(false);
+        return this._chunks.shift();
       }
       if (size > this.readableLength && !this._eof) {
         this.readableHighWaterMark = Math.max(this.readableHighWaterMark, size);
@@ -606,42 +614,150 @@ export function init(host) {
       };
     }
   }
-  Readable.from = function (iterable) {
-    const r = new Readable();
-    Promise.resolve().then(async () => {
+  Readable.from = function (iterable, opts) {
+    if (typeof iterable === "string" || Buffer.isBuffer(iterable)) iterable = [iterable];
+    const iterator = iterable[Symbol.asyncIterator]?.() || iterable[Symbol.iterator]();
+    const r = new Readable({objectMode:true, highWaterMark:1, ...opts});
+    r._read = async () => {
       try {
-        for await (const item of iterable) {
-          if (r._paused) await new Promise(resolve => r.once("resume", resolve));
-          r.emit("data", item);
-        }
-        r._ended = true;
-        r.emit("end");
-        r.emit("close");
+        const {value,done} = await iterator.next();
+        if (!done && value === null) throw Object.assign(new TypeError("Invalid null chunk"), {code:"ERR_STREAM_NULL_VALUES"});
+        r.push(done ? null : await value);
       } catch (e) {
-        r.emit("error", e);
+        r.destroy(e);
       }
-    });
+    };
+    r.destroy = function (err) {
+      if (!this.destroyed && !this._eof && iterator.return)
+        Promise.resolve().then(() => iterator.return()).catch(e => this.emit("error", e));
+      return Readable.prototype.destroy.call(this, err);
+    };
     return r;
   };
 
+  // @ref LLP 0019.003#41-file-io — serialize writes and account for the in-flight chunk.
+  function initWritable(s, opts = {}) {
+    s._writes = [];
+    s.writableLength = s.writableCorked = 0;
+    s.writableObjectMode = !!opts.objectMode;
+    s.writableHighWaterMark = opts.highWaterMark ?? (s.writableObjectMode ? 16 : 65536);
+    s.writableEnded = s.writableFinished = s.writableNeedDrain = false;
+    s.closed = s.destroyed = false;
+    s.errored = null;
+    s._defaultEncoding = opts.defaultEncoding || "utf8";
+    s._decodeStrings = opts.decodeStrings !== false;
+    s._autoDestroy = opts.autoDestroy !== false;
+    s._emitClose = opts.emitClose !== false;
+    if (opts.write) s._write = opts.write;
+    if (opts.final) s._final = opts.final;
+    if (opts.destroy) s._destroy = opts.destroy;
+  }
+  function closeWritable(s, err) {
+    const finish = error => proc.nextTick(() => {
+      s.closed = true;
+      if (error) s.emit("error", error);
+      if (s._emitClose) s.emit("close");
+    });
+    if (s._destroy) s._destroy(err, finish);
+    else finish(err);
+  }
   class WritableImpl extends Stream {
-    write(chunk, enc, cb) {
-      const fn = typeof enc === "function" ? enc : cb;
-      if (typeof fn === "function") fn();
-      return true;
-    }
-    end(chunk, enc, cb) {
-      if (chunk !== undefined && typeof chunk !== "function") this.write(chunk, enc);
-      this.emit("finish");
-      const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
-      if (typeof fn === "function") fn();
+    constructor(opts) { super(); initWritable(this, opts); }
+    get writable() { return !this.destroyed && !this.writableEnded; }
+    setDefaultEncoding(enc) {
+      if (!Buffer.isEncoding(enc)) throw Object.assign(new TypeError("Unknown encoding: " + enc), {code:"ERR_UNKNOWN_ENCODING"});
+      this._defaultEncoding = enc;
       return this;
     }
-    destroy(err) { if (err) this.emit("error", err); this.emit("close"); return this; }
+    cork() { this.writableCorked++; }
+    uncork() { if (this.writableCorked && !--this.writableCorked) this._pumpWrites(); }
+    write(chunk, enc, cb) {
+      if (typeof enc === "function") { cb = enc; enc = undefined; }
+      if (!this.writable) {
+        const err = this.writableEnded
+          ? Object.assign(new Error("write after end"), {code:"ERR_STREAM_WRITE_AFTER_END"})
+          : Object.assign(new Error("Cannot call write after a stream was destroyed"), {code:"ERR_STREAM_DESTROYED"});
+        if (cb) proc.nextTick(cb, err);
+        if (!this.destroyed) this.destroy(err);
+        return false;
+      }
+      enc ||= this._defaultEncoding;
+      if (chunk === null || (!this.writableObjectMode && typeof chunk !== "string" && !ArrayBuffer.isView(chunk)))
+        throw Object.assign(new TypeError("Invalid stream chunk"), {code:"ERR_INVALID_ARG_TYPE"});
+      if (!this.writableObjectMode && (this._decodeStrings || typeof chunk !== "string")) {
+        if (!Buffer.isBuffer(chunk)) chunk = typeof chunk === "string" ? Buffer.from(chunk, enc)
+          : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        enc = "buffer";
+      }
+      const len = this.writableObjectMode ? 1 : chunk.length;
+      this._writes.push({chunk, enc, cb, len});
+      this.writableLength += len;
+      if (this.writableLength >= this.writableHighWaterMark) this.writableNeedDrain = true;
+      this._pumpWrites();
+      return !this.writableNeedDrain && !this.destroyed;
+    }
+    _pumpWrites() {
+      if (this._writing || this._opening || this.destroyed || this.writableCorked || this.writableFinished) return;
+      const item = this._writes.shift();
+      if (!item && !this.writableEnded) return;
+      this._writing = true;
+      let sync = true;
+      const done = err => {
+        if (sync) return proc.nextTick(done, err);
+        if (item) {
+          this.writableLength -= item.len;
+          if (!err && !this.writableLength && this.writableNeedDrain && this.writable) {
+            this.writableNeedDrain = false;
+            this.emit("drain");
+          }
+          if (item.cb) item.cb(err ?? null);
+        }
+        this._writing = false;
+        if (this.destroyed) return closeWritable(this, this.errored || err);
+        if (err) return this.destroy(err);
+        if (item) return this._pumpWrites();
+        this.writableFinished = true;
+        this.writableNeedDrain = false;
+        this.emit("prefinish");
+        this.emit("finish");
+        if (this._autoDestroy) this.destroy();
+      };
+      if (item) this._write(item.chunk, item.enc, done);
+      else if (this._final) this._final(done);
+      else done();
+      sync = false;
+    }
+    end(chunk, enc, cb) {
+      if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
+      else if (typeof enc === "function") { cb = enc; enc = undefined; }
+      if (chunk != null) this.write(chunk, enc);
+      if (cb) {
+        if (this.writableFinished) proc.nextTick(cb);
+        else {
+          const complete = err => { this.off("error", complete).off("finish", complete); cb(err); };
+          this.once("finish", complete).once("error", complete);
+        }
+      }
+      this.writableEnded = true;
+      this.writableCorked = 0;
+      this._pumpWrites();
+      return this;
+    }
+    destroy(err) {
+      if (this.destroyed) return this;
+      this.destroyed = true;
+      this.errored = err ?? null;
+      for (const item of this._writes.splice(0)) {
+        this.writableLength -= item.len;
+        if (item.cb) proc.nextTick(item.cb, err || Object.assign(new Error("Stream destroyed"), {code:"ERR_STREAM_DESTROYED"}));
+      }
+      if (!this._writing) closeWritable(this, err);
+      return this;
+    }
   }
   // Older stream subclasses initialize the emitter with Writable.call(this).
   function Writable(options) {
-    if (!new.target && this instanceof Writable) { initEmitter(this); return this; }
+    if (!new.target && this instanceof Writable) { initEmitter(this); initWritable(this, options); return this; }
     return Reflect.construct(WritableImpl, [options], new.target || Writable);
   }
   Object.setPrototypeOf(Writable, Stream);

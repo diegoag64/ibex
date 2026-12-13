@@ -218,12 +218,14 @@ export function init(host, handle) {
     return parts.join(" ");
   }
   function promisify(fn) {
+    if (typeof fn[promisify.custom] === "function") return fn[promisify.custom];
     return function (...args) {
       return new Promise((resolve, reject) => {
         fn.call(this, ...args, (err, val) => (err ? reject(err) : resolve(val)));
       });
     };
   }
+  promisify.custom = Symbol.for("nodejs.util.promisify.custom");
   function parseArgs(config = {}) {
     const args = Array.isArray(config.args) ? config.args.slice() : proc.argv.slice(2);
     const options = config.options || {};
@@ -352,6 +354,19 @@ export function init(host, handle) {
   function assertFn(cond, msg) { if (!cond) failure(cond, true, "==", msg); }
   assertFn.AssertionError = AssertionError;
   assertFn.ok = assertFn;
+  assertFn.ifError = err => {
+    if (err != null) failure(err, null, "ifError", "ifError got unwanted exception: " + (err.message || err));
+  };
+  for (const op of ["match", "doesNotMatch"]) {
+    assertFn[op] = (value, pattern, msg) => {
+      if (!(pattern instanceof RegExp))
+        throw Object.assign(new TypeError("Expected a RegExp"), {code:"ERR_INVALID_ARG_TYPE"});
+      const index = pattern.lastIndex;
+      const matches = typeof value === "string" && pattern.test(value);
+      pattern.lastIndex = index;
+      if (typeof value !== "string" || matches !== (op === "match")) failure(value, pattern, op, msg);
+    };
+  }
   assertFn.equal = (a, b, msg) => {
     if (a != b && !(Number.isNaN(a) && Number.isNaN(b))) failure(a, b, "==", msg);
   };
@@ -641,11 +656,16 @@ export function init(host, handle) {
       if (err) cb.call(stream, err);
       else cb.call(stream);
     }
-    const check = () => { if (!reading && !writing) done(); };
+    const check = () => {
+      if (reading || writing) return;
+      if (stream.autoClose && stream._emitClose && !stream.closed) return;
+      done();
+    };
     const end = () => { reading = false; check(); };
     const finish = () => { writing = false; check(); };
     const close = () => {
-      if (reading || writing) done(Object.assign(new Error("Premature close"), {code:"ERR_STREAM_PREMATURE_CLOSE"}));
+      if (stream.errored) done(stream.errored);
+      else if (reading || writing) done(Object.assign(new Error("Premature close"), {code:"ERR_STREAM_PREMATURE_CLOSE"}));
       else done();
     };
     const fail = err => done(err);
@@ -662,15 +682,32 @@ export function init(host, handle) {
   function finishedPromise(stream, opts) {
     return new Promise((resolve, reject) => finished(stream, opts, err => err ? reject(err) : resolve()));
   }
-  async function pipeline(...streams) {
-    for (let i = 0; i < streams.length - 1; i++) streams[i].pipe(streams[i + 1]);
-    const last = streams[streams.length - 1];
-    return new Promise((resolve, reject) => {
-      for (const s of streams) s.once("error", reject);
-      last.once("finish", () => resolve());
-      last.once("end", () => resolve());
-      last.once("close", () => resolve());
+  function pipeStreams(streams, cb, opts) {
+    if (Array.isArray(streams[0])) streams = streams[0].slice();
+    if (streams.length < 2 || typeof cb !== "function")
+      throw Object.assign(new TypeError("Expected streams and a callback"), {code:"ERR_INVALID_ARG_TYPE"});
+    if (!streams[0]?.pipe) streams[0] = modules["node:stream"].Readable.from(streams[0]);
+    const last = streams.length - 1;
+    let remaining = streams.length, error;
+    streams.forEach((s, i) => {
+      finished(s, {readable:i < last, writable:i > 0, signal:opts?.signal}, err => {
+        if (err && !error) {
+          error = err;
+          for (const other of streams) if (!other.destroyed) other.destroy?.();
+        }
+        if (!--remaining) cb(error);
+      });
     });
+    for (let i = 0; i < last; i++) streams[i].pipe(streams[i+1]);
+    return streams[last];
+  }
+  function pipeline(...streams) {
+    const cb = streams.pop();
+    return pipeStreams(streams, cb);
+  }
+  function pipelinePromise(...streams) {
+    const opts = streams.length > 1 && !streams[streams.length-1]?.write ? streams.pop() : undefined;
+    return new Promise((resolve, reject) => pipeStreams(streams, err => err ? reject(err) : resolve(), opts));
   }
   const streamWeb = {
     ReadableStream: globalThis.ReadableStream,
@@ -817,7 +854,8 @@ export function init(host, handle) {
   modules["node:perf_hooks"] = perfHooks;
   modules["node:stream/web"] = streamWeb;
   modules["node:stream"].finished = finished;
-  modules["node:stream/promises"] = modules["node:stream"].promises = { pipeline, finished:finishedPromise };
+  modules["node:stream"].pipeline = pipeline;
+  modules["node:stream/promises"] = modules["node:stream"].promises = { pipeline:pipelinePromise, finished:finishedPromise };
   modules["node:string_decoder"] = { StringDecoder };
   modules["node:tty"] = ttyMod;
   modules["node:console"] = globalThis.console;

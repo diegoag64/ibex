@@ -29,6 +29,7 @@ use crate::host::ws_ops::WsEvent;
 
 /// Events delivered from background helper threads into the single-threaded VM turn loop.
 pub enum HostEvent {
+    Fs(Box<super::fs_ops::FsEvent>),
     StdinChunk(Vec<u8>),
     StdinEof,
     ChildStdout(u64, Vec<u8>),
@@ -98,6 +99,7 @@ pub struct EventLoop {
     stdin_eof: bool,
     next_child_id: u64,
     pub children: HashMap<u64, ChildControl>,
+    pub(super) pending_fs: usize,
     active_net_handles: usize,
     #[cfg(feature = "net")]
     pub(super) tcp: super::tcp_ops::TcpHandles,
@@ -124,6 +126,7 @@ impl EventLoop {
             stdin_eof: false,
             next_child_id: 1,
             children: HashMap::new(),
+            pending_fs: 0,
             active_net_handles: 0,
             #[cfg(feature = "net")]
             tcp: Default::default(),
@@ -339,6 +342,7 @@ impl EventLoop {
         self.ref_timers > 0
             || self.stdin_refed
             || !self.children.is_empty()
+            || self.pending_fs > 0
             || self.active_net_handles > 0
             || has_net_server
     }
@@ -351,6 +355,9 @@ impl EventLoop {
             || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]
         let has_net_server = false;
+        if self.pending_fs > 0 || super::fs_ops::has_open_files() {
+            return Err("cannot capture --snapshot with pending filesystem operations or open files".to_string());
+        }
         if !self.timers.is_empty()
             || self.stdin_started
             || !self.children.is_empty()

@@ -1116,3 +1116,231 @@ Promise.resolve().then(async () => {
         "xn--maana-pta.xn--uh8h mañana.🌱\nlocalhost 123 u:p /abc?test=42 http://u:p@localhost:123/other\nready\nbody\n"
     );
 }
+
+// @ref LLP 0019.003#41-file-io — the same callbacks, handles and streams run in both hosts.
+#[test]
+fn node_file_operations_streams_and_embedded_descriptors() {
+    let dir = TempDir::new("file_operations");
+    let entry = dir.path().join("files.cjs");
+    let asset = dir.path().join("asset.txt");
+    let exe = dir.path().join("files");
+    std::fs::write(&asset, "asset").unwrap();
+    std::fs::write(
+        &entry,
+        r#"'use strict';
+const fs = require("node:fs"), fsp = require("node:fs/promises");
+const {pipeline} = require("node:stream/promises");
+const {Readable, Writable} = require("node:stream");
+const {promisify} = require("node:util");
+const assert = require("node:assert/strict");
+async function main() {
+  const turns = [];
+  const ready = new Promise((resolve,reject) => {
+    fs.writeFile("data", "abcdef", {flag:"wx"}, function(err) {
+      if (err) return reject(err);
+      assert.equal(this, undefined);
+      turns.push("write");
+      resolve();
+    });
+  });
+  Promise.resolve().then(() => turns.push("promise"));
+  process.nextTick(() => turns.push("tick"));
+  await ready;
+  assert.equal(turns.join(), "tick,promise,write");
+  await assert.rejects(fsp.writeFile("data", "bad", {flag:"wx"}), {code:"EEXIST"});
+  await assert.rejects(fsp.readFile("missing"), {code:"ENOENT",syscall:"open",path:"missing"});
+  const ctrl = new AbortController();
+  ctrl.abort();
+  await assert.rejects(fsp.readFile("data",{signal:ctrl.signal}), {code:"ABORT_ERR"});
+  const st = await promisify(fs.stat)("data");
+  assert(st instanceof fs.Stats && st.isFile() && st.size === 6);
+  const fh = await fsp.open("data","r+");
+  const buf = Buffer.alloc(3, 45);
+  assert.equal((await fh.read(buf,1,1,3)).bytesRead, 1);
+  assert.equal(buf.toString(), "-d-");
+  assert.equal((await fh.write("X",4)).bytesWritten, 1);
+  assert.equal((await fh.read(buf)).bytesRead, 3);
+  assert.equal(buf.toString(), "abc");
+  const pending = fh.readFile("utf8");
+  const closing = fh.close();
+  assert.equal(await pending, "dXf");
+  await closing;
+  assert.equal(fh.fd,-1);
+  await assert.rejects(fh.stat(), {code:"EBADF"});
+  const fd = fs.openSync("data","r");
+  const res = await promisify(fs.read)(fd,buf,0,2,2);
+  assert.equal(res.bytesRead,2);
+  assert.equal(res.buffer,buf);
+  assert.equal(fs.readFileSync(fd,"utf8"),"abcdXf");
+  fs.closeSync(fd);
+  await fsp.mkdir("sub");
+  await fsp.link("data","sub/alias");
+  await fsp.copyFile("data","sub/alias");
+  const dir = await fsp.opendir("sub");
+  const names = [];
+  for await (const entry of dir) {
+    assert(entry instanceof fs.Dirent && entry.isFile());
+    names.push(entry.name);
+  }
+  assert.equal(names.join(), "alias");
+  assert.throws(() => dir.readSync(), {code:"ERR_DIR_CLOSED"});
+  assert.equal(await fsp.readFile("sub/alias","utf8"), "abcdXf");
+  await fsp.rm("sub",{recursive:true});
+  await fsp.unlink("data");
+  console.log("files ok");
+  await fsp.writeFile("utf", Readable.from(["-","A","日","B","-"]));
+  const input = fs.createReadStream("utf",{start:1,end:5,encoding:"utf8",highWaterMark:1});
+  const output = fs.createWriteStream("copy",{highWaterMark:1,flush:true});
+  assert(input instanceof fs.ReadStream && output instanceof fs.WriteStream);
+  let drains = 0;
+  output.on("drain", () => drains++);
+  await pipeline(input,output);
+  assert(drains > 0 && input.closed && output.closed);
+  assert.equal(input.bytesRead,5);
+  assert.equal(output.bytesWritten,5);
+  assert.equal(fs.readFileSync("copy","utf8"),"A日B");
+  const file = await fsp.open("copy","r");
+  let text = "";
+  for await (const part of file.createReadStream({start:1,end:3,highWaterMark:2,encoding:"utf8"})) text += part;
+  assert.equal(text,"日");
+  await file.close();
+  const writer = fs.createWriteStream("copy",{flags:"r+",start:4,highWaterMark:1});
+  const done = new Promise((resolve,reject) => writer.once("close",resolve).once("error",reject));
+  assert.equal(writer.write("!"),false);
+  writer.end("?");
+  await done;
+  assert.equal(fs.readFileSync("copy","utf8"),"A日!?");
+  const dest = new Writable({write(b,enc,next){next();}});
+  await assert.rejects(pipeline(fs.createReadStream("missing"),dest), {code:"ENOENT"});
+  assert(dest.destroyed);
+  const asset = await fsp.open("/$ibex/asset.txt","r");
+  const bytes = Buffer.alloc(3);
+  assert.equal((await asset.read(bytes,0,3,2)).bytesRead,3);
+  assert.equal(bytes.toString(),"set");
+  assert.equal(await asset.readFile("utf8"),"asset");
+  await asset.close();
+  console.log("streams ok");
+}
+main().catch(err => {console.error(err.stack);process.exitCode=1;});"#,
+    )
+    .unwrap();
+    let build = Command::new(ibex_bin())
+        .args([
+            "build",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+            "--embed",
+        ])
+        .arg(&asset)
+        .arg(&entry)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut source = Command::new(ibex_bin());
+    source
+        .args(["run", "--bundler", "native", "--embed"])
+        .arg(&asset)
+        .arg(&entry);
+    for mut cmd in [source, Command::new(&exe)] {
+        let cwd = TempDir::new("file_operations_cwd");
+        let result = cmd.current_dir(cwd.path()).output().unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        assert_eq!(result.stdout, b"files ok\nstreams ok\n");
+        assert_eq!(
+            std::fs::read(cwd.path().join("copy")).unwrap(),
+            "A日!?".as_bytes()
+        );
+    }
+}
+
+#[test]
+fn node_file_snapshots_reject_pending_requests_and_live_descriptors() {
+    let dir = TempDir::new("fs_snapshot");
+    let entry = dir.path().join("entry.mjs");
+    for start in [
+        "fs.readFile('entry.mjs', () => {});",
+        "fs.openSync('entry.mjs', 'r');",
+    ] {
+        std::fs::write(
+            &entry,
+            format!("import fs from 'node:fs'; {start}\nexport function main() {{}}"),
+        )
+        .unwrap();
+        let result = Command::new(ibex_bin())
+            .current_dir(dir.path())
+            .args([
+                "build",
+                "--snapshot",
+                "--bundler",
+                "native",
+                "--stub",
+                env!("CARGO_BIN_EXE_ibex-stub"),
+            ])
+            .arg(&entry)
+            .arg("-o")
+            .arg(dir.path().join("snapshot"))
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("pending filesystem operations or open files"),
+            "{result:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn node_file_read_allows_another_turn_to_open_the_fifo_writer() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("fs_fifo");
+    let pipe = dir.path().join("pipe");
+    let entry = dir.path().join("fifo.cjs");
+    assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    std::fs::write(
+        &entry,
+        r#"const fs = require('node:fs');
+fs.readFile('pipe', 'utf8', (err, data) => {
+  if (err) throw err;
+  console.log(data);
+});
+setImmediate(() => fs.writeFile('pipe', 'received', err => {
+  if (err) throw err;
+}));"#,
+    )
+    .unwrap();
+    // A synchronous read, even from a microtask, would block its own writer.
+    let mut child = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .args(["run", "--bundler", "native"])
+        .arg(entry)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("file I/O stalled waiting for the writer");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    assert_eq!(result.stdout, b"received\n");
+}

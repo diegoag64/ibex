@@ -1,21 +1,27 @@
 //! Tier 1 OS filesystem host operations with faithful Node `err.code` (`LLP 0019`).
 
 use super::{
-    EMBEDDED_VFS, alloc_str_array, alloc_str_val, alloc_u8_array, extract_bytes, set_prop,
-    throw_errno, throw_io,
+    CliHostHandle, EMBEDDED_CONFIG, EMBEDDED_VFS, EVENT_LOOP, alloc_str_array, alloc_str_val,
+    alloc_u8_array,
+    event_loop::HostEvent,
+    extract_bytes,
+    fs_io::{Completion, Descriptor, Entry, FileOp, Operation, Output, Request},
+    set_prop, throw_errno, throw_io,
 };
 use ibex_heap::ElementsKind;
 use ibex_value::Value;
-use ibex_vm::Vm;
 use ibex_vm::array::{alloc_array, array_push};
 use ibex_vm::coerce::to_string_val;
 use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked};
+use ibex_vm::{Vm, VmError};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs;
+use std::io;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    mpsc::{self, Sender},
+};
 use std::time::UNIX_EPOCH;
 
 pub const OP_FS_READ_FILE: u16 = 10;
@@ -41,8 +47,51 @@ pub const OP_FS_CLOSE_FD: u16 = 43;
 pub const OP_FS_FSTAT: u16 = 44;
 pub const OP_FS_READ_FILE_UTF8: u16 = 47;
 
+pub const OP_FS_ASYNC: u16 = 108;
+const UNLINK: u16 = 109;
+const RMDIR: u16 = 110;
+const LINK: u16 = 111;
+const FSYNC: u16 = 112;
+const FDATASYNC: u16 = 113;
+const FCHMOD: u16 = 114;
+const TRUNCATE: u16 = 115;
+const FTRUNCATE: u16 = 116;
+
+pub(super) const OPS: &[(&str, u16)] = &[
+    ("fsReadFile", OP_FS_READ_FILE),
+    ("fsReadFileUtf8", OP_FS_READ_FILE_UTF8),
+    ("fsWriteFile", OP_FS_WRITE_FILE),
+    ("fsAppendFile", OP_FS_APPEND_FILE),
+    ("fsExists", OP_FS_EXISTS),
+    ("fsStat", OP_FS_STAT),
+    ("fsReaddir", OP_FS_READDIR),
+    ("fsMkdir", OP_FS_MKDIR),
+    ("fsMkdtemp", OP_FS_MKDTEMP),
+    ("fsRm", OP_FS_RM),
+    ("fsRealpath", OP_FS_REALPATH),
+    ("fsRename", OP_FS_RENAME),
+    ("fsCopyFile", OP_FS_COPY_FILE),
+    ("fsAccess", OP_FS_ACCESS),
+    ("fsChmod", OP_FS_CHMOD),
+    ("fsSymlink", OP_FS_SYMLINK),
+    ("fsReadlink", OP_FS_READLINK),
+    ("fsOpen", OP_FS_OPEN),
+    ("fsReadFd", OP_FS_READ_FD),
+    ("fsWriteFd", OP_FS_WRITE_FD),
+    ("fsCloseFd", OP_FS_CLOSE_FD),
+    ("fsFstat", OP_FS_FSTAT),
+    ("fsUnlink", UNLINK),
+    ("fsRmdir", RMDIR),
+    ("fsLink", LINK),
+    ("fsFsync", FSYNC),
+    ("fsFdatasync", FDATASYNC),
+    ("fsFchmod", FCHMOD),
+    ("fsTruncate", TRUNCATE),
+    ("fsFtruncate", FTRUNCATE),
+];
+
 thread_local! {
-    static FD_TABLE: RefCell<(i32, HashMap<i32, File>)> = RefCell::new((10, HashMap::new()));
+    static FD_TABLE: RefCell<(i32, HashMap<i32, Arc<Descriptor>>)> = RefCell::new((10, HashMap::new()));
 }
 
 pub fn reset_fd_table() {
@@ -51,37 +100,6 @@ pub fn reset_fd_table() {
         t.0 = 10;
         t.1.clear();
     });
-}
-
-static MKDTEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn collect_readdir(
-    root: &Path,
-    dir: &Path,
-    recursive: bool,
-    out: &mut Vec<(String, String, bool, bool, bool)>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let ft = entry.file_type()?;
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        let parent = path.parent().unwrap_or(root).to_string_lossy().into_owned();
-        let name = if recursive {
-            rel
-        } else {
-            entry.file_name().to_string_lossy().into_owned()
-        };
-        out.push((name, parent, ft.is_file(), ft.is_dir(), ft.is_symlink()));
-        if recursive && ft.is_dir() && !ft.is_symlink() {
-            collect_readdir(root, &path, true, out)?;
-        }
-    }
-    Ok(())
 }
 
 fn stat_value(vm: &mut Vm, meta: &fs::Metadata) -> Result<Value, Value> {
@@ -112,6 +130,31 @@ fn stat_value(vm: &mut Vm, meta: &fs::Metadata) -> Result<Value, Value> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            for (name, value) in [
+                ("dev", meta.dev() as f64),
+                ("ino", meta.ino() as f64),
+                ("rdev", meta.rdev() as f64),
+                ("nlink", meta.nlink() as f64),
+                ("blocks", meta.blocks() as f64),
+                ("blksize", meta.blksize() as f64),
+                (
+                    "ctimeMs",
+                    meta.ctime() as f64 * 1000.0 + meta.ctime_nsec() as f64 / 1e6,
+                ),
+                (
+                    "atimeMs",
+                    meta.atime() as f64 * 1000.0 + meta.atime_nsec() as f64 / 1e6,
+                ),
+                (
+                    "birthtimeMs",
+                    meta.created()
+                        .ok()
+                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0., |time| time.as_secs_f64() * 1000.0),
+                ),
+            ] {
+                set_prop(vm, r_o, name, Value::from_f64(value))?;
+            }
             set_prop(vm, r_o, "uid", Value::from_f64(meta.uid() as f64))?;
             set_prop(vm, r_o, "gid", Value::from_f64(meta.gid() as f64))?;
         }
@@ -131,485 +174,362 @@ fn stat_value(vm: &mut Vm, meta: &fs::Metadata) -> Result<Value, Value> {
     Ok(out)
 }
 
-pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
-    match op {
-        OP_FS_READ_FILE => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            if let Some(vfs_bytes) =
-                EMBEDDED_VFS.with(|v| v.borrow().read_file(&path).map(|b| b.to_vec()))
-            {
-                return alloc_u8_array(vm, vfs_bytes);
-            }
-            if EMBEDDED_VFS.with(|v| matches!(v.borrow().stat(&path), Some((_, true)))) {
-                return Err(throw_errno(
-                    vm,
-                    &io::Error::from_raw_os_error(libc::EISDIR),
-                    "read",
-                    Some(&path),
-                ));
-            }
-            let bytes = fs::read(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
-            alloc_u8_array(vm, bytes)
+fn dir_values(
+    vm: &mut Vm,
+    entries: Vec<Entry>,
+    with_types: bool,
+    proto: Option<Value>,
+) -> Result<Value, Value> {
+    if !with_types {
+        let names: Vec<String> = entries.into_iter().map(|e| e.0).collect();
+        return alloc_str_array(vm, &names);
+    }
+    let a_name = vm.roots.atoms.intern("name");
+    let a_parent = vm.roots.atoms.intern("parentPath");
+    let a_path = vm.roots.atoms.intern("path");
+    let a_is_f = vm.roots.atoms.intern("_f");
+    let a_is_d = vm.roots.atoms.intern("_d");
+    let a_is_s = vm.roots.atoms.intern("_s");
+    let proto = proto
+        .filter(|v| v.is_object())
+        .and_then(|v| v.as_ptr())
+        .unwrap_or(vm.roots.intrinsics.object_proto);
+    let r_proto = vm.push_root(Value::from_object(proto));
+    let arr = alloc_array(vm, entries.len(), ElementsKind::PackedValues).map_err(|_| {
+        vm.pop_roots(r_proto);
+        throw_io(vm, "OOM")
+    })?;
+    let r_arr = vm.push_root(Value::from_object(arr));
+    let r_par = vm.push_root(Value::UNDEFINED);
+    let mut last_par_str = String::new();
+    let mut has_par = false;
+    for (name, parent, is_f, is_d, is_s) in entries {
+        if !has_par || parent != last_par_str {
+            let vp = alloc_str_val(vm, &parent).inspect_err(|_| vm.pop_roots(r_proto))?;
+            vm.set_root(r_par, vp);
+            last_par_str = parent;
+            has_par = true;
         }
-        OP_FS_READ_FILE_UTF8 => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            if let Some(res) = EMBEDDED_VFS.with(|v| {
-                v.borrow().read_file(&path).map(|b| {
-                    if b.is_ascii() {
-                        Ok(b.to_vec())
-                    } else {
-                        Err(String::from_utf8_lossy(b).into_owned())
-                    }
-                })
-            }) {
-                return match res {
-                    Ok(ascii) => vm
-                        .alloc_ascii_owned(ascii)
-                        .map(Value::from_string)
-                        .map_err(|_| throw_io(vm, "Out of memory allocating string")),
-                    Err(s) => alloc_str_val(vm, &s),
-                };
-            }
-            if EMBEDDED_VFS.with(|v| matches!(v.borrow().stat(&path), Some((_, true)))) {
-                return Err(throw_errno(
-                    vm,
-                    &io::Error::from_raw_os_error(libc::EISDIR),
-                    "read",
-                    Some(&path),
-                ));
-            }
-            let bytes = fs::read(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
-            if bytes.is_ascii() {
-                return vm
-                    .alloc_ascii_owned(bytes)
-                    .map(Value::from_string)
-                    .map_err(|_| throw_io(vm, "Out of memory allocating string"));
-            }
-            match String::from_utf8(bytes) {
-                Ok(s) => alloc_str_val(vm, &s),
-                Err(e) => {
-                    let s = String::from_utf8_lossy(e.as_bytes());
-                    alloc_str_val(vm, &s)
-                }
-            }
-        }
-        OP_FS_WRITE_FILE => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            fs::write(&path, &bytes).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_FS_APPEND_FILE => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
-            f.write_all(&bytes)
-                .map_err(|e| throw_errno(vm, &e, "write", Some(&path)))?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_FS_EXISTS => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            if EMBEDDED_VFS.with(|v| v.borrow().exists(&path)) {
-                return Ok(Value::TRUE);
-            }
-            Ok(Value::from_bool(Path::new(&path).exists()))
-        }
-        OP_FS_STAT => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let lstat = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-            if let Some((size, is_dir)) = EMBEDDED_VFS.with(|v| v.borrow().stat(&path)) {
-                let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
-                    .map_err(|_| throw_io(vm, "OOM"))?;
-                let r_o = vm.push_root(Value::from_object(obj));
-                let set_res = (|| -> Result<(), Value> {
-                    set_prop(vm, r_o, "size", Value::from_f64(size as f64))?;
-                    set_prop(
-                        vm,
-                        r_o,
-                        "mode",
-                        Value::from_f64(if is_dir {
-                            0o40555 as f64
-                        } else {
-                            0o100444 as f64
-                        }),
-                    )?;
-                    set_prop(vm, r_o, "mtimeMs", Value::from_f64(0.0))?;
-                    set_prop(vm, r_o, "isFile", Value::from_bool(!is_dir))?;
-                    set_prop(vm, r_o, "isDirectory", Value::from_bool(is_dir))?;
-                    set_prop(vm, r_o, "isSymlink", Value::FALSE)
-                })();
-                let out = vm.root_at(r_o);
-                vm.pop_roots(r_o);
-                set_res?;
-                return Ok(out);
-            }
-            let meta = if lstat {
-                fs::symlink_metadata(&path)
-            } else {
-                fs::metadata(&path)
-            }
-            .map_err(|e| throw_errno(vm, &e, if lstat { "lstat" } else { "stat" }, Some(&path)))?;
-            stat_value(vm, &meta)
-        }
-        OP_FS_READDIR => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let with_types = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-            let recursive = args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut entries: Vec<(String, String, bool, bool, bool)> = Vec::new();
-            if let Some(vfs_entries) = EMBEDDED_VFS.with(|v| v.borrow().readdir(&path, recursive)) {
-                entries = vfs_entries
-                    .into_iter()
-                    .map(|(n, p, f, d)| (n, p, f, d, false))
-                    .collect();
-            } else if EMBEDDED_VFS.with(|v| matches!(v.borrow().stat(&path), Some((_, false)))) {
-                return Err(throw_errno(
-                    vm,
-                    &io::Error::from_raw_os_error(libc::ENOTDIR),
-                    "scandir",
-                    Some(&path),
-                ));
-            } else {
-                let root = Path::new(&path);
-                collect_readdir(root, root, recursive, &mut entries)
-                    .map_err(|e| throw_errno(vm, &e, "scandir", Some(&path)))?;
-            }
-            if !with_types {
-                let names: Vec<String> = entries.into_iter().map(|e| e.0).collect();
-                return alloc_str_array(vm, &names);
-            }
-            let a_name = vm.roots.atoms.intern("name");
-            let a_parent = vm.roots.atoms.intern("parentPath");
-            let a_path = vm.roots.atoms.intern("path");
-            let a_is_f = vm.roots.atoms.intern("_f");
-            let a_is_d = vm.roots.atoms.intern("_d");
-            let a_is_s = vm.roots.atoms.intern("_s");
-            let proto = args
-                .get(3)
-                .copied()
-                .filter(|v| v.is_object())
-                .and_then(|v| v.as_ptr())
-                .unwrap_or(vm.roots.intrinsics.object_proto);
-            let r_proto = vm.push_root(Value::from_object(proto));
-            let arr = alloc_array(vm, entries.len(), ElementsKind::PackedValues)
-                .map_err(|_| {
-                    vm.pop_roots(r_proto);
-                    throw_io(vm, "OOM")
-                })?;
-            let r_arr = vm.push_root(Value::from_object(arr));
-            let r_par = vm.push_root(Value::UNDEFINED);
-            let mut last_par_str = String::new();
-            let mut has_par = false;
-            for (name, parent, is_f, is_d, is_s) in entries {
-                if !has_par || parent != last_par_str {
-                    let vp = alloc_str_val(vm, &parent).inspect_err(|_| vm.pop_roots(r_proto))?;
-                    vm.set_root(r_par, vp);
-                    last_par_str = parent;
-                    has_par = true;
-                }
-                let p_cur = vm.root_at(r_proto).as_ptr().unwrap();
-                let obj = alloc_object_with_proto(vm, p_cur, 6).map_err(|_| {
-                    vm.pop_roots(r_proto);
-                    throw_io(vm, "OOM")
-                })?;
-                let r_o = vm.push_root(Value::from_object(obj));
-                let v_name = alloc_str_val(vm, &name).inspect_err(|_| vm.pop_roots(r_proto))?;
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_name, v_name)
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let v_par = vm.root_at(r_par);
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_parent, v_par)
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let v_par = vm.root_at(r_par);
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_path, v_par)
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_is_f, Value::from_bool(is_f))
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_is_d, Value::from_bool(is_d))
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_is_s, Value::from_bool(is_s))
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let o_val = vm.root_at(r_o);
-                vm.pop_roots(r_o);
-                let arr_ptr = vm.root_at(r_arr).as_ptr().unwrap();
-                array_push(vm, arr_ptr, o_val).map_err(|_| {
-                    vm.pop_roots(r_proto);
-                    throw_io(vm, "OOM")
-                })?;
-            }
-            let out = vm.root_at(r_arr);
+        let p_cur = vm.root_at(r_proto).as_ptr().unwrap();
+        let obj = alloc_object_with_proto(vm, p_cur, 6).map_err(|_| {
             vm.pop_roots(r_proto);
-            Ok(out)
-        }
-        OP_FS_MKDIR => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let recursive = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-            let res = if recursive {
-                fs::create_dir_all(&path)
+            throw_io(vm, "OOM")
+        })?;
+        let r_o = vm.push_root(Value::from_object(obj));
+        let v_name = alloc_str_val(vm, &name).inspect_err(|_| vm.pop_roots(r_proto))?;
+        let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, o_ptr, a_name, v_name).map_err(|_| {
+            vm.pop_roots(r_proto);
+            throw_io(vm, "OOM")
+        })?;
+        let v_par = vm.root_at(r_par);
+        let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, o_ptr, a_parent, v_par).map_err(|_| {
+            vm.pop_roots(r_proto);
+            throw_io(vm, "OOM")
+        })?;
+        let v_par = vm.root_at(r_par);
+        let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, o_ptr, a_path, v_par).map_err(|_| {
+            vm.pop_roots(r_proto);
+            throw_io(vm, "OOM")
+        })?;
+        let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, o_ptr, a_is_f, Value::from_bool(is_f)).map_err(|_| {
+            vm.pop_roots(r_proto);
+            throw_io(vm, "OOM")
+        })?;
+        let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, o_ptr, a_is_d, Value::from_bool(is_d)).map_err(|_| {
+            vm.pop_roots(r_proto);
+            throw_io(vm, "OOM")
+        })?;
+        let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, o_ptr, a_is_s, Value::from_bool(is_s)).map_err(|_| {
+            vm.pop_roots(r_proto);
+            throw_io(vm, "OOM")
+        })?;
+        let o_val = vm.root_at(r_o);
+        vm.pop_roots(r_o);
+        let arr_ptr = vm.root_at(r_arr).as_ptr().unwrap();
+        array_push(vm, arr_ptr, o_val).map_err(|_| {
+            vm.pop_roots(r_proto);
+            throw_io(vm, "OOM")
+        })?;
+    }
+    let out = vm.root_at(r_arr);
+    vm.pop_roots(r_proto);
+    Ok(out)
+}
+
+fn asset_stat(vm: &mut Vm, size: u64, is_dir: bool) -> Result<Value, Value> {
+    let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
+        .map_err(|_| throw_io(vm, "OOM"))?;
+    let r_o = vm.push_root(Value::from_object(obj));
+    let set_res = (|| -> Result<(), Value> {
+        set_prop(vm, r_o, "size", Value::from_f64(size as f64))?;
+        set_prop(
+            vm,
+            r_o,
+            "mode",
+            Value::from_f64(if is_dir {
+                0o40555 as f64
             } else {
-                fs::create_dir(&path)
-            };
-            res.map_err(|e| throw_errno(vm, &e, "mkdir", Some(&path)))?;
-            Ok(Value::UNDEFINED)
+                0o100444 as f64
+            }),
+        )?;
+        set_prop(vm, r_o, "mtimeMs", Value::from_f64(0.0))?;
+        set_prop(vm, r_o, "isFile", Value::from_bool(!is_dir))?;
+        set_prop(vm, r_o, "isDirectory", Value::from_bool(is_dir))?;
+        set_prop(vm, r_o, "isSymlink", Value::FALSE)
+    })();
+    let out = vm.root_at(r_o);
+    vm.pop_roots(r_o);
+    set_res?;
+    Ok(out)
+}
+
+pub(super) fn has_open_files() -> bool {
+    FD_TABLE.with(|table| !table.borrow().1.is_empty())
+}
+
+fn descriptor(id: i32, op: FileOp) -> Operation {
+    // Take an owned reference at submission, before close can remove this number.
+    let file = FD_TABLE.with(|table| {
+        if matches!(op, FileOp::Close) {
+            table.borrow_mut().1.remove(&id)
+        } else {
+            table.borrow().1.get(&id).cloned()
         }
-        OP_FS_MKDTEMP => {
-            let prefix = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let pid = std::process::id();
-            for _ in 0..64 {
-                let seq = MKDTEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let mut rnd_val = 0u64;
-                #[cfg(unix)]
-                {
-                    if let Ok(mut f) = File::open("/dev/urandom") {
-                        let mut b = [0u8; 8];
-                        if f.read_exact(&mut b).is_ok() {
-                            rnd_val = u64::from_le_bytes(b);
-                        }
-                    }
-                }
-                if rnd_val == 0 {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0);
-                    rnd_val = ts ^ ((pid as u64).wrapping_mul(2654435761)) ^ seq;
-                }
-                let cand = format!("{prefix}{:06x}", (rnd_val ^ seq) & 0xffffff);
-                let mut db = fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    db.mode(0o700);
-                }
-                match db.create(&cand) {
-                    Ok(()) => return alloc_str_val(vm, &cand),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(throw_errno(vm, &e, "mkdtemp", Some(&cand))),
-                }
+    });
+    Operation::Descriptor(file, op)
+}
+
+fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+    let flag = |i| arg(i).as_bool().unwrap_or(false);
+    let int = |i, fallback: i32| arg(i).as_f64().map_or(fallback, |n| n as i32);
+    let pos = |vm: &mut Vm| match arg(2).as_f64() {
+        Some(n) if !n.is_finite() || n < 0.0 => Err(throw_io(vm, "Invalid file position")),
+        Some(n) => Ok(Some(n as u64)),
+        None => Ok(None),
+    };
+    let fd = int(0, -1);
+    let text = op == OP_FS_READ_FILE_UTF8;
+    let (syscall, action) = match op {
+        OP_FS_OPEN => ("open", Operation::Open(int(1, 0), int(2, 0o666) as u32)),
+        OP_FS_CLOSE_FD => ("close", descriptor(fd, FileOp::Close)),
+        OP_FS_FSTAT => ("fstat", descriptor(fd, FileOp::Stat)),
+        OP_FS_READ_FD => {
+            let size = arg(1).as_f64().unwrap_or(0.0);
+            if !(0.0..=67108864.0).contains(&size) {
+                return Err(throw_io(vm, "fs.read: length out of range (0..=64 MiB)"));
             }
-            Err(throw_io(vm, "mkdtemp: failed to create unique directory"))
+            (
+                "read",
+                descriptor(fd, FileOp::Read(size as usize, pos(vm)?)),
+            )
         }
-        OP_FS_RM => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let recursive = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-            let force = args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
-            let p = Path::new(&path);
-            let res = match fs::symlink_metadata(p) {
-                Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(p),
-                Ok(meta) if meta.is_dir() && recursive => fs::remove_dir_all(p),
-                Ok(meta) if meta.is_dir() => fs::remove_dir(p),
-                Ok(_) => fs::remove_file(p),
-                Err(e) => Err(e),
-            };
-            match res {
-                Ok(()) => Ok(Value::UNDEFINED),
-                Err(e) if force && e.kind() == io::ErrorKind::NotFound => Ok(Value::UNDEFINED),
-                Err(e) => Err(throw_errno(vm, &e, "rm", Some(&path))),
+        OP_FS_WRITE_FD => (
+            "write",
+            descriptor(fd, FileOp::Write(extract_bytes(vm, arg(1))?, pos(vm)?)),
+        ),
+        FSYNC | FDATASYNC => (
+            if op == FSYNC { "fsync" } else { "fdatasync" },
+            descriptor(fd, FileOp::Sync(op == FDATASYNC)),
+        ),
+        FCHMOD => ("fchmod", descriptor(fd, FileOp::Chmod(int(1, 0) as u32))),
+        FTRUNCATE => (
+            "ftruncate",
+            descriptor(fd, FileOp::Truncate(arg(1).as_f64().unwrap_or(0.0) as u64)),
+        ),
+        TRUNCATE => (
+            "truncate",
+            Operation::Truncate(arg(1).as_f64().unwrap_or(0.0) as u64),
+        ),
+        OP_FS_READ_FILE | OP_FS_READ_FILE_UTF8 if fd == 0 => {
+            let allowed =
+                EMBEDDED_CONFIG.with(|c| c.borrow().as_ref().is_none_or(|cfg| cfg.allow_stdin));
+            ("read", Operation::ReadStdin(allowed))
+        }
+        OP_FS_READ_FILE | OP_FS_READ_FILE_UTF8 if arg(0).as_f64().is_some() => {
+            ("read", descriptor(fd, FileOp::ReadAll(text)))
+        }
+        OP_FS_READ_FILE | OP_FS_READ_FILE_UTF8 => {
+            ("open", Operation::ReadFile(text, int(1, libc::O_RDONLY)))
+        }
+        OP_FS_WRITE_FILE | OP_FS_APPEND_FILE => {
+            let bytes = extract_bytes(vm, arg(1))?;
+            if arg(0).as_f64().is_some() {
+                ("write", descriptor(fd, FileOp::WriteAll(bytes, flag(4))))
+            } else {
+                let default = libc::O_WRONLY
+                    | libc::O_CREAT
+                    | if op == OP_FS_WRITE_FILE {
+                        libc::O_TRUNC
+                    } else {
+                        libc::O_APPEND
+                    };
+                (
+                    "open",
+                    Operation::WriteFile(bytes, int(2, default), int(3, 0o666) as u32, flag(4)),
+                )
             }
         }
-        OP_FS_REALPATH => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            if let Some(norm) = crate::vfs::EmbeddedVfs::normalize_lookup_path(&path)
-                && EMBEDDED_VFS.with(|v| v.borrow().exists(&norm))
-            {
-                return alloc_str_val(vm, &norm);
+        OP_FS_STAT => (
+            if flag(1) { "lstat" } else { "stat" },
+            Operation::Stat(flag(1)),
+        ),
+        OP_FS_READDIR => ("scandir", Operation::ReadDir(flag(1), flag(2))),
+        OP_FS_EXISTS => ("access", Operation::Exists),
+        OP_FS_ACCESS => ("access", Operation::Access(int(1, 0))),
+        OP_FS_MKDIR => ("mkdir", Operation::Mkdir(flag(1), int(2, 0o777) as u32)),
+        OP_FS_MKDTEMP => ("mkdtemp", Operation::Mkdtemp),
+        OP_FS_RM => ("rm", Operation::Remove(flag(1), flag(2))),
+        UNLINK => ("unlink", Operation::Unlink),
+        RMDIR => ("rmdir", Operation::Rmdir),
+        OP_FS_RENAME => ("rename", Operation::Rename),
+        OP_FS_REALPATH => ("realpath", Operation::Realpath),
+        OP_FS_COPY_FILE => ("copyfile", Operation::Copy(int(2, 0) & 1 != 0)),
+        OP_FS_CHMOD => ("chmod", Operation::Chmod(int(1, 0o644) as u32)),
+        OP_FS_READLINK => ("readlink", Operation::Readlink),
+        LINK => ("link", Operation::Link),
+        OP_FS_SYMLINK => ("symlink", Operation::Symlink),
+        _ => return Err(throw_io(vm, "Invalid filesystem operation")),
+    };
+    let path = if matches!(action, Operation::Descriptor(..) | Operation::ReadStdin(_)) {
+        None
+    } else {
+        Some(to_string_val(vm, arg(0))?)
+    };
+    let dest = if matches!(
+        action,
+        Operation::Rename | Operation::Copy(_) | Operation::Link | Operation::Symlink
+    ) {
+        Some(to_string_val(vm, arg(1))?)
+    } else {
+        None
+    };
+    Ok(Request {
+        op: action,
+        path,
+        dest,
+        syscall,
+        vfs: EMBEDDED_VFS.with(|v| Arc::clone(&v.borrow())),
+    })
+}
+
+fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value, Value> {
+    let output = result.map_err(|f| {
+        let err = throw_errno(vm, &f.error, f.syscall, f.path.as_deref());
+        if let Some(dest) = f.dest {
+            let root = vm.push_root(err);
+            if let Ok(d) = alloc_str_val(vm, &dest) {
+                let _ = set_prop(vm, root, "dest", d);
             }
-            let canon = fs::canonicalize(&path)
-                .map_err(|e| throw_errno(vm, &e, "realpath", Some(&path)))?;
-            alloc_str_val(vm, &canon.to_string_lossy())
+            let err = vm.root_at(root);
+            vm.pop_roots(root);
+            err
+        } else {
+            err
         }
-        OP_FS_RENAME => {
-            let old_p = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let new_p = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            fs::rename(&old_p, &new_p).map_err(|e| throw_errno(vm, &e, "rename", Some(&old_p)))?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_FS_COPY_FILE => {
-            let src = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let dst = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            fs::copy(&src, &dst).map_err(|e| throw_errno(vm, &e, "copyfile", Some(&src)))?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_FS_ACCESS => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            if EMBEDDED_VFS.with(|v| v.borrow().exists(&path)) {
-                return Ok(Value::UNDEFINED);
-            }
-            #[cfg(unix)]
-            {
-                let mode = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
-                let name = std::ffi::CString::new(path.as_bytes())
-                    .map_err(|_| throw_io(vm, "Invalid file path"))?;
-                // SAFETY: the nul-terminated allocation outlives this call.
-                if unsafe { libc::access(name.as_ptr(), mode) } != 0 {
-                    return Err(throw_errno(
-                        vm,
-                        &io::Error::last_os_error(),
-                        "access",
-                        Some(&path),
-                    ));
-                }
-            }
-            #[cfg(not(unix))]
-            fs::metadata(&path).map_err(|e| throw_errno(vm, &e, "access", Some(&path)))?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_FS_CHMOD => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let mode = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0o644 as f64) as u32;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode))
-                    .map_err(|e| throw_errno(vm, &e, "chmod", Some(&path)))?;
-            }
-            #[cfg(not(unix))]
-            let _ = (path, mode);
-            Ok(Value::UNDEFINED)
-        }
-        OP_FS_SYMLINK => {
-            let target = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let link = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target, &link)
-                    .map_err(|e| throw_errno(vm, &e, "symlink", Some(&link)))?;
-            }
-            #[cfg(not(unix))]
-            return Err(throw_io(vm, "symlink not supported on this platform"));
-            Ok(Value::UNDEFINED)
-        }
-        OP_FS_READLINK => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let target =
-                fs::read_link(&path).map_err(|e| throw_errno(vm, &e, "readlink", Some(&path)))?;
-            alloc_str_val(vm, &target.to_string_lossy())
-        }
-        OP_FS_OPEN => {
-            let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let flags = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
-            let mut opts = OpenOptions::new();
-            // The string and numeric APIs share the target's flag values.
-            let access = flags & (libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR);
-            opts.read(access == libc::O_RDONLY || access == libc::O_RDWR)
-                .write(access == libc::O_WRONLY || access == libc::O_RDWR);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mode = args.get(2).and_then(|v| v.as_f64()).unwrap_or(0o666 as f64) as u32;
-                opts.custom_flags(flags).mode(mode);
-            }
-            #[cfg(not(unix))]
-            opts.create(flags & libc::O_CREAT != 0)
-                .create_new(flags & libc::O_CREAT != 0 && flags & libc::O_EXCL != 0)
-                .append(flags & libc::O_APPEND != 0)
-                .truncate(flags & libc::O_TRUNC != 0);
-            let file = opts
-                .open(&path)
-                .map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
-            let fd = FD_TABLE.with(|t| {
-                let mut t = t.borrow_mut();
-                let id = t.0;
-                t.0 += 1;
-                t.1.insert(id, file);
+    })?;
+    match output {
+        Output::Done => Ok(Value::UNDEFINED),
+        Output::Count(n) => Ok(Value::from_f64(n as f64)),
+        Output::Exists(exists) => Ok(Value::from_bool(exists)),
+        Output::File(file) => {
+            let id = FD_TABLE.with(|table| {
+                let mut table = table.borrow_mut();
+                let id = table.0;
+                table.0 += 1;
+                table.1.insert(id, Arc::new(file));
                 id
             });
-            Ok(Value::from_f64(fd as f64))
+            Ok(Value::from_f64(id as f64))
         }
-        OP_FS_READ_FD => {
-            const MAX_READ_FD_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
-            let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
-            let raw_max_len = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if !raw_max_len.is_finite() || !(0.0..=MAX_READ_FD_BYTES).contains(&raw_max_len) {
-                return Err(throw_io(
-                    vm,
-                    "fs.readSync: length out of range (0..=64 MiB)",
-                ));
-            }
-            let max_len = raw_max_len as usize;
-            let pos = match args.get(2).and_then(|v| v.as_f64()) {
-                Some(n) if !n.is_finite() || n < 0.0 => {
-                    return Err(throw_io(vm, "fs.readSync: negative or non-finite position"));
-                }
-                Some(n) => Some(n as u64),
-                None => None,
-            };
-            let res: io::Result<Vec<u8>> = FD_TABLE.with(|t| {
-                let mut t = t.borrow_mut();
-                let f =
-                    t.1.get_mut(&fd)
-                        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
-                if let Some(off) = pos {
-                    f.seek(SeekFrom::Start(off))?;
-                }
-                let mut buf = vec![0u8; max_len];
-                let n = f.read(&mut buf)?;
-                buf.truncate(n);
-                Ok(buf)
-            });
-            let bytes = res.map_err(|e| throw_errno(vm, &e, "read", None))?;
-            alloc_u8_array(vm, bytes)
-        }
-        OP_FS_WRITE_FD => {
-            let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
-            let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let pos = match args.get(2).and_then(|v| v.as_f64()) {
-                Some(n) if !n.is_finite() || n < 0.0 => {
-                    return Err(throw_io(
-                        vm,
-                        "fs.writeSync: negative or non-finite position",
-                    ));
-                }
-                Some(n) => Some(n as u64),
-                None => None,
-            };
-            let res: io::Result<usize> = FD_TABLE.with(|t| {
-                let mut t = t.borrow_mut();
-                let f =
-                    t.1.get_mut(&fd)
-                        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
-                if let Some(off) = pos {
-                    f.seek(SeekFrom::Start(off))?;
-                }
-                f.write(&bytes)
-            });
-            let written = res.map_err(|e| throw_errno(vm, &e, "write", None))?;
-            Ok(Value::from_f64(written as f64))
-        }
-        OP_FS_CLOSE_FD => {
-            let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
-            let removed = FD_TABLE.with(|t| t.borrow_mut().1.remove(&fd));
-            if removed.is_none() {
-                return Err(throw_errno(
-                    vm,
-                    &io::Error::from_raw_os_error(libc::EBADF),
-                    "close",
-                    None,
-                ));
-            }
-            Ok(Value::UNDEFINED)
-        }
-        OP_FS_FSTAT => {
-            let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
-            let meta = FD_TABLE
-                .with(|t| {
-                    let t = t.borrow();
-                    let f =
-                        t.1.get(&fd)
-                            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
-                    f.metadata()
-                })
-                .map_err(|e| throw_errno(vm, &e, "fstat", None))?;
-            stat_value(vm, &meta)
-        }
-        _ => Ok(Value::UNDEFINED),
+        Output::Stat(meta) => stat_value(vm, &meta),
+        Output::AssetStat(size, dir) => asset_stat(vm, size, dir),
+        Output::Entries(entries, types) => dir_values(vm, entries, types, proto),
+        Output::Path(s) => alloc_str_val(vm, &s),
+        Output::Bytes(bytes, false) => alloc_u8_array(vm, bytes),
+        Output::Bytes(bytes, true) if bytes.is_ascii() => vm
+            .alloc_ascii_owned(bytes)
+            .map(Value::from_string)
+            .map_err(|_| throw_io(vm, "Out of memory allocating string")),
+        Output::Bytes(bytes, true) => alloc_str_val(vm, &String::from_utf8_lossy(&bytes)),
     }
+}
+
+// @ref LLP 0019.003#41-file-io — a blocking syscall never owns the receiver lock.
+// The reply channel belongs to the submitting loop, even if the host is reset.
+struct Job {
+    id: u64,
+    reply: Sender<HostEvent>,
+    request: Request,
+}
+
+fn start_pool() -> io::Result<Sender<Job>> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..4 {
+        let rx = Arc::clone(&rx);
+        std::thread::Builder::new()
+            .name("ibex-fs".into())
+            .spawn(move || {
+                loop {
+                    let job = rx.lock().unwrap().recv();
+                    let Ok(job) = job else { break };
+                    let result = job.request.run();
+                    let _ = job
+                        .reply
+                        .send(HostEvent::Fs(Box::new(FsEvent { id: job.id, result })));
+                }
+            })?;
+    }
+    Ok(tx)
+}
+
+pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op != OP_FS_ASYNC {
+        let request = prepare(vm, args, op)?;
+        return finish(vm, request.run(), args.get(3).copied());
+    }
+    static POOL: OnceLock<io::Result<Sender<Job>>> = OnceLock::new();
+    let tx = POOL
+        .get_or_init(start_pool)
+        .as_ref()
+        .map_err(|e| throw_io(vm, &e.to_string()))?;
+    let [name, id, args @ ..] = args else {
+        return Err(throw_io(vm, "Invalid file request"));
+    };
+    let name = to_string_val(vm, *name)?;
+    let Some(&(_, op)) = OPS.iter().find(|(key, _)| *key == name) else {
+        return Err(throw_io(vm, "Unknown file operation"));
+    };
+    let request = prepare(vm, args, op)?;
+    let id = id.as_f64().unwrap_or(0.0) as u64;
+    let reply = EVENT_LOOP.with(|el| el.borrow().sender());
+    tx.send(Job { id, reply, request })
+        .map_err(|_| throw_io(vm, "Filesystem worker stopped"))?;
+    EVENT_LOOP.with(|el| el.borrow_mut().pending_fs += 1);
+    Ok(Value::UNDEFINED)
+}
+
+pub struct FsEvent {
+    id: u64,
+    result: Completion,
+}
+
+pub(super) fn deliver(
+    host: &CliHostHandle,
+    vm: &mut Vm,
+    FsEvent { id, result }: FsEvent,
+) -> Result<(), VmError> {
+    EVENT_LOOP.with(|el| el.borrow_mut().pending_fs -= 1);
+    let (err, value) = match finish(vm, result, None) {
+        Ok(value) => (Value::NULL, value),
+        Err(err) => (err, Value::UNDEFINED),
+    };
+    host.call_hook(vm, "onFs", &[Value::from_f64(id as f64), err, value])
 }
