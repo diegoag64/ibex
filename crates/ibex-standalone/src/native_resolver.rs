@@ -461,6 +461,40 @@ impl ModuleResolver for StandaloneResolver {
     }
 
     fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
+        self.resolve_edge(req, false)
+    }
+
+    fn resolve_guarded_require(
+        &mut self,
+        req: ResolveRequest<'_>,
+    ) -> Result<ResolvedModule, ResolveError> {
+        self.resolve_edge(req, true)
+    }
+}
+
+// Only package roots, including @scope/name. Missing paths and package
+// subpaths remain build errors even when a catch clause surrounds the call.
+fn is_package_root(spec: &str) -> bool {
+    let component = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    match spec.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, name)| component(scope) && component(name)),
+        None => component(spec),
+    }
+}
+
+impl StandaloneResolver {
+    fn resolve_edge(
+        &mut self,
+        req: ResolveRequest<'_>,
+        guarded: bool,
+    ) -> Result<ResolvedModule, ResolveError> {
         let spec = req.specifier;
 
         // 1. Entry module
@@ -619,6 +653,27 @@ impl ModuleResolver for StandaloneResolver {
                 };
                 match fallback.resolve(importer_dir, spec) {
                     Ok(r) => r,
+                    // @ref LLP 0019.003#6-source-loader — bind an absent optional package
+                    // at build time. The executable has no filesystem loader to retry it.
+                    Err(oxc_resolver::ResolveError::NotFound(missing))
+                        if guarded
+                            && missing == spec
+                            && matches!(&e, oxc_resolver::ResolveError::NotFound(name) if name == spec)
+                            && is_package_root(spec) =>
+                    {
+                        return Ok(ResolvedModule {
+                            id: format!("__ibex_missing/{spec}.cjs"),
+                            source: format!(
+                                r#"const err = new Error("Cannot find module '{spec}'");
+err.code = "MODULE_NOT_FOUND";
+throw err;"#
+                            ),
+                            format: ModuleFormat::Cjs,
+                            package_id: "node".into(),
+                            side_effects: true,
+                            inject_globals: Vec::new(),
+                        });
+                    }
                     Err(_) => {
                         self.unresolved_reason = Some(format!("cannot resolve {spec:?}: {e}"));
                         return Err(ResolveError::new(format!("cannot resolve {spec:?}: {e}")));

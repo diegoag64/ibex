@@ -19,6 +19,12 @@ use crate::{
     scope::{CjsDepKind, SynthId},
 };
 
+pub(crate) struct RequireSite {
+    pub span: Span,
+    pub specifier: String,
+    pub guarded: bool,
+}
+
 /// Collect all static string-literal `require("spec")` calls in a CJS module, rejecting
 /// non-static uses unless the host explicitly binds a loader in this graph.
 pub(crate) fn collect_cjs_requires(
@@ -26,7 +32,7 @@ pub(crate) fn collect_cjs_requires(
     line_index: &LineIndex<'_>,
     file_label: &str,
     host_require: bool,
-) -> Result<Vec<(Span, String)>> {
+) -> Result<Vec<RequireSite>> {
     let scoping = semantic.scoping();
     let nodes = semantic.nodes();
     let mut out = Vec::new();
@@ -56,7 +62,28 @@ pub(crate) fn collect_cjs_requires(
         {
             // @ref LLP 0019.003#3-built-in-identity-and-discovery — require("x") and
             // require("x").method() start at the same offset. Only lower the inner call.
-            out.push((call.span, lit.value.display().to_string()));
+            // @ref LLP 0019.003#6-source-loader — a catch can handle exceptions from its
+            // try block, but a function or class defined there can run much later.
+            let guarded = !host_require
+                && nodes
+                    .ancestors(parent.id())
+                    .take_while(|n| {
+                        !matches!(
+                            n.kind(),
+                            AstKind::Function(_)
+                                | AstKind::ArrowFunctionExpression(_)
+                                | AstKind::Class(_)
+                        )
+                    })
+                    .any(|n| {
+                        matches!(n.kind(), AstKind::TryStatement(stmt)
+                        if stmt.handler.is_some() && stmt.block.span.contains_inclusive(call.span))
+                    });
+            out.push(RequireSite {
+                span: call.span,
+                specifier: lit.value.display().to_string(),
+                guarded,
+            });
             continue;
         }
         if host_require {

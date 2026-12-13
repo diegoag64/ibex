@@ -589,6 +589,91 @@ process.nextTick(() => console.log(module.loaded));"#,
 }
 
 #[test]
+fn node_packaged_optional_dependencies_are_fixed_at_build_time() {
+    let dir = TempDir::new("optional_bundle");
+    let entry = dir.path().join("main.cjs");
+    let exe = dir.path().join("optional");
+    let modules = dir.path().join("node_modules");
+    std::fs::create_dir_all(modules.join("installed")).unwrap();
+    std::fs::write(
+        modules.join("installed/index.js"),
+        "module.exports = 'bundled';",
+    )
+    .unwrap();
+    std::fs::write(
+        &entry,
+        r#"try { console.log(require("installed")); } catch { console.log("wrong branch"); }
+function optional() {
+  try { return require("@ibex-test/absent").value; }
+  catch (err) { return err.code; }
+}
+console.log(optional(), optional());
+try { require("missing-optional-package"); } catch (e) {
+  console.log(e.message.includes("Cannot find module 'missing-optional-package'"));
+}"#,
+    )
+    .unwrap();
+    let build = Command::new(ibex_bin())
+        .args([
+            "build",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+        ])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    std::fs::remove_dir_all(modules.join("installed")).unwrap();
+    std::fs::create_dir_all(modules.join("@ibex-test/absent")).unwrap();
+    std::fs::write(
+        modules.join("@ibex-test/absent/index.js"),
+        "exports.value = 'installed too late';",
+    )
+    .unwrap();
+    let output = Command::new(exe).current_dir(dir.path()).output().unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    assert_eq!(
+        output.stdout,
+        b"bundled\nMODULE_NOT_FOUND MODULE_NOT_FOUND\ntrue\n"
+    );
+}
+
+#[test]
+fn node_optional_package_handling_preserves_closed_graph_errors() {
+    let dir = TempDir::new("required_bundle");
+    let entry = dir.path().join("main.cjs");
+    let pkg = dir.path().join("node_modules/broken-dep");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("index.js"), "require('ibex-test-missing')").unwrap();
+    for source in [
+        "require('ibex-test-missing')",
+        "try { require('broken-dep') } catch {}",
+        "try { require('ibex-test-missing') } finally {}",
+        "try {} catch { require('ibex-test-missing') }",
+        "try {} catch {} finally { require('ibex-test-missing') }",
+        "try { const later = () => require('ibex-test-missing') } catch {}",
+        "try { require('ibex-test-missing/subpath') } catch {}",
+        "try { require('node:ibex-unknown') } catch {}",
+        "try { require(process.argv[2]) } catch {}",
+    ] {
+        std::fs::write(&entry, source).unwrap();
+        let out = Command::new(ibex_bin())
+            .args(["build", "--no-emit", "--bundler", "native"])
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(7), "{source} {out:?}");
+    }
+}
+
+#[test]
 fn node_source_cache_invalidation_and_json_identity_across_graphs() {
     let dir = TempDir::new("reload");
     let write = |name: &str, data: &str| std::fs::write(dir.path().join(name), data).unwrap();

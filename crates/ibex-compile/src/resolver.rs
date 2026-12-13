@@ -131,6 +131,15 @@ pub trait ModuleResolver {
         None
     }
 
+    /// Resolve a literal CommonJS call within a try block with a catch clause.
+    /// A closed graph still needs a concrete module for every such call.
+    fn resolve_guarded_require(
+        &mut self,
+        req: ResolveRequest<'_>,
+    ) -> std::result::Result<ResolvedModule, ResolveError> {
+        self.resolve(req)
+    }
+
     fn resolve(
         &mut self,
         req: ResolveRequest<'_>,
@@ -664,14 +673,21 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 &resolved.id,
                 resolver.source_loader().is_some(),
             )?;
-            for (span, spec) in reqs {
+            for site in reqs {
+                let span = site.span;
+                let spec = site.specifier;
                 let (l, c) = line_index.line_col(span.start);
-                let target = resolver.resolve(ResolveRequest {
+                let request = ResolveRequest {
                     specifier: &spec,
                     importer_id: Some(&resolved.id),
                     importer_package: Some(&resolved.package_id),
                     import_kind: ImportKind::CjsRequire,
-                });
+                };
+                let target = if site.guarded {
+                    resolver.resolve_guarded_require(request)
+                } else {
+                    resolver.resolve(request)
+                };
                 // @ref LLP 0019.003#6-source-loader — preserve the original call so
                 // a try block can catch the miss and an unused branch stays inert.
                 if resolver.source_loader().is_some()
