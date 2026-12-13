@@ -56,7 +56,7 @@ ibex-compile = { path = "../ibex-compile", optional = true }
 ibex-heap = { path = "../ibex-heap" }
 ibex-ts = { path = "../ibex-ts", optional = true }
 ibex-value = { path = "../ibex-value" }
-ibex-vm = { path = "../ibex-vm" }
+ibex-vm = { path = "../ibex-vm", features = ["host-error-stack"] }
 ibex-web-core = { path = "../ibex-web-core", features = ["compressed-shims"] }
 ibex-web-data = { path = "../ibex-web-data", optional = true }
 libc = "0.2"

@@ -1146,14 +1146,21 @@ pub(crate) fn builtin_error_ctor(
         def_non_enum_data(vm, vm.root_at(r_obj), "message", Value::from_string(ms))
             .inspect_err(|_| vm.pop_roots(r_proto))?;
     }
-    let stack_str =
-        crate::stack_trace::format_stack_trace(vm, name, msg_opt.as_deref().unwrap_or(""), None);
-    let ss = vm.alloc_str(&stack_str).map_err(|_| {
-        vm.pop_roots(r_proto);
-        vm.make_range_error("oom")
-    })?;
-    def_non_enum_data(vm, vm.root_at(r_obj), "stack", Value::from_string(ss))
+    #[cfg(feature = "host-error-stack")]
+    let captured = crate::stack_trace::capture_error(vm, vm.root_at(r_obj))
         .inspect_err(|_| vm.pop_roots(r_proto))?;
+    #[cfg(not(feature = "host-error-stack"))]
+    let captured = false;
+    if !captured {
+        let stack_str =
+            crate::stack_trace::format_stack_trace(vm, name, msg_opt.as_deref().unwrap_or(""), None);
+        let ss = vm.alloc_str(&stack_str).map_err(|_| {
+            vm.pop_roots(r_proto);
+            vm.make_range_error("oom")
+        })?;
+        def_non_enum_data(vm, vm.root_at(r_obj), "stack", Value::from_string(ss))
+            .inspect_err(|_| vm.pop_roots(r_proto))?;
+    }
     // ES2022 InstallErrorCause(O, options)
     let opts_v = vm.root_at(r_opts);
     if opts_v.is_object() {

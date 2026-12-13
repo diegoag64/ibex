@@ -82,6 +82,7 @@ pub struct EmbeddedHostConfig {
 }
 
 static CLI_CONSOLE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_console.ibc"));
+static CLI_STACK_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_stack.ibc"));
 static CLI_CORE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_core.ibc"));
 static CLI_FS_PATH_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc"));
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
@@ -714,6 +715,7 @@ fn install_cli_host_inner(
     } = features;
     #[cfg(not(feature = "sqlite"))]
     let _ = enable_sqlite;
+    let standalone = embedded.is_none();
     let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
@@ -778,11 +780,20 @@ fn install_cli_host_inner(
     if vm.host_env.console.is_none() && vm.print_sink.is_none() {
         run_shim_init(vm, CLI_CONSOLE_IBC, &[])?;
     }
+    let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — install the standalone
+    // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
+    if standalone {
+        let sites = alloc_external_native_fn(vm, "callSites", mod_id, proc_ops::OP_CALL_SITES)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let capture = run_shim_init(vm, CLI_STACK_IBC, &[Value::from_object(sites)])?;
+        if capture.is_object() {
+            ibex_vm::stack_trace::install_error_capture(vm, capture)?;
+        }
+    }
     if lockdown {
         ibex_web_core::lockdown_web_core(vm);
     }
-
-    let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
 
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {

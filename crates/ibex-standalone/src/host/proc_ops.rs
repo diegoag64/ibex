@@ -145,19 +145,34 @@ pub(super) fn read_js_string_array(vm: &mut Vm, val: Value) -> Result<Vec<String
 }
 
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — resolve the caller in its original source file.
-fn call_sites(vm: &mut Vm, count: usize) -> Result<Value, Value> {
+fn call_sites(
+    vm: &mut Vm,
+    count: usize,
+    skip: Option<Value>,
+    structured: bool,
+) -> Result<Value, Value> {
     use ibex_heap::ElementsKind;
     use ibex_value::HeapPtr32;
     use ibex_vm::array::{alloc_array, array_push};
 
     let mut frames = Vec::new();
     vm.capture_raw_stack(&mut frames);
+    // Compare the actual closures before allocating. No function or receiver
+    // references escape into the records, even across native reentry.
+    let live = &vm.roots.frames[..vm.roots.active_frames];
+    let start = match skip {
+        None => 1, // the getCallSites or captureStackTrace wrapper
+        Some(ctor) => live
+            .iter()
+            .rev()
+            .position(|f| f.closure == ctor)
+            .map_or(frames.len(), |depth| depth + 1),
+    };
     let arr = alloc_array(vm, count, ElementsKind::PackedValues)
         .map_err(|_| throw_io(vm, "Cannot allocate call sites"))?;
     let root = vm.push_root(Value::from_object(arr));
     let result = (|| {
-        // The innermost JS frame is the public getCallSites wrapper.
-        for raw in frames.into_iter().rev().skip(1).take(count) {
+        for (depth, raw) in frames.into_iter().rev().enumerate().skip(start).take(count) {
             let frame = vm.resolve_frame(raw);
             let source = vm.modules[raw.mod_id as usize]
                 .view()
@@ -166,6 +181,16 @@ fn call_sites(vm: &mut Vm, count: usize) -> Result<Value, Value> {
             let obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 6)
                 .map_err(|_| throw_io(vm, "Cannot allocate call site"))?;
             let site = vm.push_root(Value::from_object(obj));
+            if structured {
+                let index = vm.roots.active_frames - depth - 1;
+                let frame = &vm.roots.frames[index];
+                let construct = ibex_vm::stack_trace::is_constructor_frame(vm, index);
+                let toplevel = frame.this_val.is_undefined()
+                    || frame.this_val.is_null()
+                    || frame.this_val.as_ptr() == Some(vm.roots.intrinsics.global_obj);
+                set_prop(vm, site, "construct", Value::from_bool(construct))?;
+                set_prop(vm, site, "toplevel", Value::from_bool(toplevel))?;
+            }
             let name = match frame.fn_name.as_str() {
                 "<module>" | "<anonymous>" | "<ibex-module-graph>" => "",
                 name => name,
@@ -204,7 +229,9 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             args.first()
                 .and_then(|v| v.as_f64())
                 .unwrap_or(10.)
-                .clamp(1., 200.) as usize,
+                .clamp(0., 200.) as usize,
+            args.get(1).copied().filter(|v| v.is_object()),
+            args.get(2).and_then(|v| v.as_bool()).unwrap_or(false),
         ),
         OP_GET_ARGV => {
             let argv = CLI_ARGV.with(|c| c.borrow().clone());

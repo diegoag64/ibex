@@ -8,6 +8,7 @@ license.workspace = true
 default = ["laser-vm-simd"]
 intl = ["dep:ibex-intl"]
 web-apis = []
+host-error-stack = []
 shared-memory = ["ibex-heap/shared-memory"]
 laser-arith-dispatch = []
 laser-vm-simd = []

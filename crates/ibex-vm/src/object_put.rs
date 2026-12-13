@@ -334,6 +334,18 @@ pub fn put_prop_with_ic(
                 .map_err(|_| vm.make_range_error("out of memory"))
         }
         Some(CellKind::NativeFn) => {
+            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
+            // Freeze preserves an own accessor's setter. Invoke it without changing
+            // the constructor, its property descriptors or its prototype.
+            if hdr.is_frozen_cell() && !props.is_null() {
+                let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                if let Some(desc) = vm.shapes.lookup(sh, atom)
+                    && (desc.attrs & PROP_ACCESSOR) != 0
+                {
+                    let pair = read_own_slot(vm, props, desc.slot);
+                    return crate::descriptor::invoke_setter(vm, receiver, pair, val);
+                }
+            }
             if hdr.is_frozen_cell() {
                 if ptr == vm.roots.intrinsics.error_ctor
                     && vm.roots.atoms.get_str(atom) == "stackTraceLimit"
@@ -342,7 +354,6 @@ pub fn put_prop_with_ic(
                 }
                 return Err(vm.make_type_error("cannot mutate frozen function"));
             }
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
             if !props.is_null() {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
                 if vm.shapes.is_frozen(sh) || vm.shapes.is_immutable_proto(sh) {

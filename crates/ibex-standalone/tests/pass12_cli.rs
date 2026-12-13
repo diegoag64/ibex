@@ -1344,3 +1344,95 @@ setImmediate(() => fs.writeFile('pipe', 'received', err => {
     );
     assert_eq!(result.stdout, b"received\n");
 }
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — standalone stack formatting
+// stays lazy across a snapshot, and frame exclusion is by identity, not by name.
+#[test]
+fn node_stack_formatter_and_frame_exclusion() {
+    let dir = TempDir::new("stack_trace");
+    let file = dir.path().join("capture.mjs");
+    std::fs::write(
+        &file,
+        r#"import assert from "node:assert/strict";
+const original = Error.prepareStackTrace;
+assert.equal(typeof original, "function");
+assert.equal(Error.stackTraceLimit, 10);
+assert(Object.isFrozen(Error));
+assert.throws(() => { Error.captureStackTrace = () => {}; }, TypeError);
+Error.stackTraceLimit = 2;
+function inner() {
+  const target = {};
+  Error.captureStackTrace(target, inner);
+  return [target, new TypeError("bad")];
+}
+function other() { return inner(); }
+function outer() { return other(); }
+const [target, error] = outer();
+export function main() {
+  let calls = 0;
+  Error.prepareStackTrace = function(err, sites) {
+    assert.equal(this, Error);
+    calls++;
+    return sites;
+  };
+  assert.equal(calls, 0);
+  const frames = target.stack;
+  assert.equal(target.stack, frames);
+  assert.equal(frames.map(s=>s.getFunctionName()).join(), "other,outer");
+  assert(frames[0].getFileName().endsWith("capture.mjs"));
+  assert.equal(frames[0].getLineNumber(), 13);
+  assert(frames[0].getColumnNumber() > 0);
+  assert.equal(error.stack[0].getFunctionName(), "inner");
+  assert.equal(error.stack[0].getThis(), undefined);
+  assert.equal(error.stack[0].getFunction(), undefined);
+  assert.equal(calls, 2);
+  function Example() { Error.captureStackTrace(this); }
+  assert.equal(new Example().stack[0].isConstructor(), true);
+  const missing = {};
+  Error.captureStackTrace(missing, function outer() {});
+  assert.equal(missing.stack.length, 0);
+  const manual = new Error();
+  manual.stack = "override";
+  assert.equal(manual.stack, "override");
+  assert.equal(calls, 4);
+  Error.prepareStackTrace = original;
+  Error.stackTraceLimit = 0;
+  assert.equal(new Error("hello").stack, "Error: hello");
+  console.log("stack ok");
+}
+"#,
+    )
+    .unwrap();
+    let exe = dir.path().join("stack");
+    let entry = dir.path().join("entry.mjs");
+    std::fs::write(&entry, "import {main} from './capture.mjs'; main();").unwrap();
+    for snapshot in [true, false] {
+        let mut build = Command::new(ibex_bin());
+        build.args([
+            "build",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+        ]);
+        if snapshot {
+            build.arg("--snapshot");
+        }
+        let output = build
+            .arg(if snapshot { &file } else { &entry })
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result = Command::new(&exe)
+            .env("IBEX_GC_STRESS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        assert_eq!(result.stdout, b"stack ok\n");
+    }
+}

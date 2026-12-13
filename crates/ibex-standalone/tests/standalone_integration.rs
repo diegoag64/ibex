@@ -401,6 +401,7 @@ fn embedded_host_mode_routes_output_and_tui_invalidate_and_soft_exit() {
 
     let js = r#"
 const net = process.getBuiltinModule("net");
+if (Error.prepareStackTrace !== undefined) throw Error("standalone stack hook in embedded terminal");
 if (net && (net.createServer || net.connect)) throw Error("raw TCP in embedded terminal");
 if (process.getBuiltinModule("tls") || process.getBuiltinModule("https") ||
     process.getBuiltinModule("http")?.request) throw Error("HTTP client in embedded terminal");
