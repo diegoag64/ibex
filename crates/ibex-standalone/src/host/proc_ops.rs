@@ -42,6 +42,8 @@ pub const OP_SIGNAL_WATCH: u16 = 45;
 pub const OP_STDIN_SET_RAW_MODE: u16 = 46;
 pub const OP_TUI_INVALIDATE: u16 = 48;
 pub const OP_INSPECT: u16 = 105;
+#[cfg(unix)]
+pub const OP_UMASK: u16 = 106;
 
 #[cfg(unix)]
 pub const OP_GETUID: u16 = 100;
@@ -303,6 +305,25 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_GETEGID => Ok(Value::from_f64(unsafe { libc::getegid() } as f64)),
         #[cfg(unix)]
         OP_GETGROUPS => getgroups(vm),
+        #[cfg(unix)]
+        OP_UMASK => {
+            // @ref LLP 0019.001#31-process--tty-ownership-exact-terminal-is-sole-owner — never change a parent's mask.
+            if EMBEDDED_CONFIG.with(|config| config.borrow().is_some()) {
+                return Err(throw_io(vm, "umask unavailable in embedded mode"));
+            }
+            let requested = args.first().and_then(|v| v.as_f64());
+            // POSIX has no portable read-only query. Serialize our calls and
+            // use a restrictive temporary mask so a racing create cannot widen access.
+            static UMASK: Mutex<()> = Mutex::new(());
+            let _guard = UMASK.lock().unwrap_or_else(|e| e.into_inner());
+            let mask = requested.map_or(0o777, |n| n as u32 as libc::mode_t);
+            // SAFETY: umask accepts every mode_t and takes no pointers.
+            let previous = unsafe { libc::umask(mask) };
+            if requested.is_none() {
+                unsafe { libc::umask(previous) };
+            }
+            Ok(Value::from_f64(previous as f64))
+        }
         OP_OS_INFO => {
             let platform = match env::consts::OS {
                 "macos" => "darwin",
@@ -319,7 +340,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 .unwrap_or_else(|_| "/".to_string());
             let tmpdir = env::temp_dir().to_string_lossy().into_owned();
             let eol = if cfg!(windows) { "\r\n" } else { "\n" };
-            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 6)
+            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 7)
                 .map_err(|_| throw_io(vm, "OOM"))?;
             let r_o = vm.push_root(Value::from_object(obj));
             let set_res = (|| -> Result<(), Value> {
@@ -327,6 +348,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 set_prop(vm, r_o, "platform", s_plat)?;
                 let s_arch = alloc_str_val(vm, arch)?;
                 set_prop(vm, r_o, "arch", s_arch)?;
+                set_prop(vm, r_o, "debug", Value::from_bool(cfg!(debug_assertions)))?;
                 let s_home = alloc_str_val(vm, &homedir)?;
                 set_prop(vm, r_o, "homedir", s_home)?;
                 let s_tmp = alloc_str_val(vm, &tmpdir)?;

@@ -31,6 +31,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:fs/promises",
     "node:http",
     "node:module",
+    "node:net",
     "node:os",
     "node:path",
     "node:path/posix",
@@ -44,12 +45,14 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:stream/promises",
     "node:stream/web",
     "node:string_decoder",
+    "node:sys",
     "node:timers",
     "node:timers/promises",
     "node:tty",
     "node:url",
     "node:util",
     "node:util/types",
+    "node:worker_threads",
     "node:zlib",
 ];
 

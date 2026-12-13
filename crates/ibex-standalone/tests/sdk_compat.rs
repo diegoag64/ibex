@@ -60,11 +60,11 @@ exports.default = Validator;
     )
     .unwrap();
 
-    // 2. Lazy dynamic-import module that statically imports an unsupported `node:worker_threads` built-in
+    // 2. Lazy dynamic-import module that statically imports an unsupported `node:vm` built-in
     std::fs::write(
-        tmp.path().join("optional_worker.mjs"),
-        r#"import { Worker } from "node:worker_threads";
-export function makeWorker() { return new Worker(""); }
+        tmp.path().join("optional_vm.mjs"),
+        r#"import { Script } from "node:vm";
+export function makeScript() { return new Script(""); }
 "#,
     )
     .unwrap();
@@ -79,9 +79,9 @@ const trigger = process.env.TRIGGER_DYN === "1";
 let dynRejected = false;
 if (trigger) {
   try {
-    await import("./optional_worker.mjs");
+    await import("./optional_vm.mjs");
   } catch (e: any) {
-    dynRejected = String(e?.message || e).includes("node:worker_threads");
+    dynRejected = String(e?.message || e).includes("node:vm");
   }
 }
 console.log(JSON.stringify({ val: Validator(21), dynRejected }));
@@ -120,11 +120,11 @@ console.log(JSON.stringify({ val: Validator(21), dynRejected }));
         r#"{"val":42,"dynRejected":true}"#
     );
 
-    // Static import of unsupported `node:worker_threads` MUST still fail closed at compile time!
+    // Static import of unsupported `node:vm` MUST still fail closed at compile time!
     let bad_entry = tmp.path().join("static_bad.ts");
     std::fs::write(
         &bad_entry,
-        "import { Worker } from 'node:worker_threads';\nconsole.log(Worker);\n",
+        "import { Script } from 'node:vm';\nconsole.log(Script);\n",
     )
     .unwrap();
     let out_bad = Command::new(ibex_bin())
@@ -137,7 +137,7 @@ console.log(JSON.stringify({ val: Validator(21), dynRejected }));
     );
     let err_bad = String::from_utf8_lossy(&out_bad.stderr);
     assert!(
-        err_bad.contains("node:worker_threads") && err_bad.contains("LLP 0019"),
+        err_bad.contains("node:vm") && err_bad.contains("LLP 0019"),
         "unexpected error: {err_bad}"
     );
 }

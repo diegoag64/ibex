@@ -299,7 +299,7 @@ export function init(host) {
   }
   const bufferConstants = { MAX_LENGTH: 0x7fffffff, MAX_STRING_LENGTH: 0x1fffffe8 };
   const bufferMod = {
-    Buffer, isUtf8, isAscii,
+    Buffer, isUtf8, isAscii, atob, btoa,
     kMaxLength: bufferConstants.MAX_LENGTH,
     constants: bufferConstants,
     get Blob() { return globalThis.Blob; },
@@ -672,6 +672,41 @@ export function init(host) {
   proc.arch = osInfo.arch;
   proc.version = "v22.0.0";
   proc.versions = { node: "22.0.0", ibex: "0.1.0" };
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — report the host's capabilities.
+  proc.config = Object.freeze({
+    variables: Object.freeze({target_arch: osInfo.arch, node_shared: false}),
+    target_defaults: Object.freeze({default_configuration: osInfo.debug ? "Debug" : "Release"}),
+  });
+  proc.features = Object.freeze({
+    inspector: false, debug: osInfo.debug, uv: false, ipv6: !!host.ipFamily,
+    tls_alpn: false, tls_sni: false, tls_ocsp: false, tls: false,
+    openssl_is_boringssl: false, cached_builtins: true, require_module: false,
+    quic: false, typescript: false,
+  });
+  if (host.umask) {
+    proc.umask = function umask(mask) {
+      if (mask === undefined) return host.umask();
+      if (typeof mask === "string") {
+        if (!/^[0-7]+$/.test(mask)) {
+          const err = new TypeError("The argument 'mask' must be a 32-bit unsigned integer or an octal string");
+          err.code = "ERR_INVALID_ARG_VALUE";
+          throw err;
+        }
+        mask = parseInt(mask, 8);
+      }
+      if (typeof mask !== "number") {
+        const err = new TypeError('The "mask" argument must be of type number or string');
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      if (!Number.isInteger(mask) || mask < 0 || mask > 0xffffffff) {
+        const err = new RangeError('The value of "mask" is out of range');
+        err.code = "ERR_OUT_OF_RANGE";
+        throw err;
+      }
+      return host.umask(mask);
+    };
+  }
   proc.title = "ibex";
   proc.exitCode = undefined;
   proc.stdin = stdinStream;
@@ -684,7 +719,8 @@ export function init(host) {
   proc.exit = (code) => {
     const c = code !== undefined ? (code | 0) : (proc.exitCode !== undefined ? (proc.exitCode | 0) : 0);
     proc.exitCode = c;
-    host.exit(c);
+    onExit(c);
+    host.exit(getExitCode());
   };
   // @ref LLP 0019.003#4-scheduling — drain ticks added by ticks before touching promises.
   let ticks = [];
@@ -774,7 +810,12 @@ export function init(host) {
     proc.emit(sig, sig);
   }
   function onBeforeExit(code) { proc.emit("beforeExit", code); }
-  function onExit(code) { proc.emit("exit", code); }
+  let exiting = false;
+  function onExit(code) {
+    if (exiting) return;
+    exiting = true;
+    proc.emit("exit", code);
+  }
 
   function refreshRuntime() {
     osInfo = host.osInfo();
@@ -796,6 +837,7 @@ export function init(host) {
     stdinRefed = false;
     stdinStream._ended = false;
     proc.exitCode = undefined;
+    exiting = false;
   }
 
   function getExitCode() { return proc.exitCode === undefined ? 0 : (proc.exitCode | 0); }
@@ -812,6 +854,20 @@ export function init(host) {
       setImmediate: _setImmediate, clearImmediate: _clearTimer, promises: timersPromises,
     },
     "node:timers/promises": timersPromises,
+  };
+
+  // Main-thread metadata and environment data are local to this VM. Do
+  // not expose a Worker constructor until the host can start another VM.
+  const environmentData = new Map();
+  modules["node:worker_threads"] = {
+    isMainThread: true, isInternalThread: false, threadId: 0, threadName: "",
+    parentPort: null, workerData: null, resourceLimits: {},
+    SHARE_ENV: Symbol.for("nodejs.worker_threads.SHARE_ENV"),
+    getEnvironmentData(key) { return environmentData.get(key); },
+    setEnvironmentData(key, value) {
+      if (value === undefined) environmentData.delete(key);
+      else environmentData.set(key, value);
+    },
   };
 
   if (typeof globalThis.global === "undefined") globalThis.global = globalThis;

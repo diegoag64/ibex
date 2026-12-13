@@ -8,6 +8,38 @@
 // @ref LLP 0019.002#43-outbound-streaming-backpressure-deadlock-free-non-blocking — non-blocking streaming pump
 
 export function init(host, handle) {
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — share defaults across import spellings.
+  let autoFamily = true;
+  let attemptTimeout = 500;
+  handle._ctx.modules["node:net"] = {
+    isIP(input) { return host.ipFamily(input); },
+    isIPv4(input) { return host.ipFamily(input) === 4; },
+    isIPv6(input) { return host.ipFamily(input) === 6; },
+    getDefaultAutoSelectFamily() { return autoFamily; },
+    setDefaultAutoSelectFamily(value) {
+      if (typeof value !== "boolean") {
+        const err = new TypeError('The "value" argument must be of type boolean');
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      autoFamily = value;
+    },
+    getDefaultAutoSelectFamilyAttemptTimeout() { return attemptTimeout; },
+    setDefaultAutoSelectFamilyAttemptTimeout(value) {
+      if (typeof value !== "number") {
+        const err = new TypeError('The "value" argument must be of type number');
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+      if (!Number.isInteger(value) || value < 1 || value > 0x7fffffff) {
+        const err = new RangeError('The value of "value" is out of range');
+        err.code = "ERR_OUT_OF_RANGE";
+        throw err;
+      }
+      attemptTimeout = Math.max(10, value);
+    },
+  };
+
   const servers = new Map();       // serverId -> serverState
   const activeReqs = new Map();    // reqId -> { server, ac, reader, closed }
 

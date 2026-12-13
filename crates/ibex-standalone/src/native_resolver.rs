@@ -539,7 +539,7 @@ impl ModuleResolver for StandaloneResolver {
                 if in_dynamic_subgraph {
                     // Defer unsupported Node built-in errors inside lazy `import("...")` subgraphs
                     // until the dynamic import actually executes at runtime, so SDKs that guard
-                    // optional Node-only modules (e.g. `node:worker_threads`) behind dynamic
+                    // optional Node-only modules (e.g. `node:vm`) behind dynamic
                     // `import()` still compile cleanly while remaining fail-closed if reached.
                     let msg = format!(
                         "ibex: unsupported Node built-in {norm} (dynamically imported by {imp}; fail-closed per LLP 0019)"
@@ -559,7 +559,7 @@ impl ModuleResolver for StandaloneResolver {
                     .push(format!("{norm} (imported by {imp})"));
                 return Err(ResolveError::new(format!("unsupported Node built-in {norm}")));
             }
-            if norm == "node:http" {
+            if matches!(norm.as_str(), "node:http" | "node:net") {
                 self.needs_net = true;
             }
             if norm == "node:crypto" {

@@ -188,13 +188,14 @@ impl CliHostHandle {
             let active = EVENT_LOOP.with(|el| el.borrow().has_active_work());
             if !active {
                 let code = self.exit_code(vm);
-                let _ = self.call_hook(vm, "onBeforeExit", &[Value::from_f64(code as f64)]);
+                self.call_hook(vm, "onBeforeExit", &[Value::from_f64(code as f64)])?;
                 self.drain_jobs(vm)?;
                 let still_active = EVENT_LOOP.with(|el| el.borrow().has_active_work());
                 if !still_active {
                     let final_code = self.exit_code(vm);
-                    let _ = self.call_hook(vm, "onExit", &[Value::from_f64(final_code as f64)]);
-                    return Ok(());
+                    // Exit listeners often perform final assertions. Surface a throw
+                    // just like a failure in any other synchronous host callback.
+                    return self.call_hook(vm, "onExit", &[Value::from_f64(final_code as f64)]);
                 }
                 continue;
             }
@@ -836,6 +837,10 @@ fn install_cli_host_inner(
         ("getegid", proc_ops::OP_GETEGID),
         ("getgroups", proc_ops::OP_GETGROUPS),
     ]);
+    #[cfg(unix)]
+    if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+        ops.push(("umask", proc_ops::OP_UMASK));
+    }
 
     #[cfg(feature = "zlib")]
     ops.push(("zlibOp", zlib_ops::OP_ZLIB_OP));
@@ -868,6 +873,7 @@ fn install_cli_host_inner(
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {
         ops.extend_from_slice(&[
+            ("ipFamily", net_ops::OP_IP_FAMILY),
             ("httpSrvListen", http_server_ops::OP_HTTP_SRV_LISTEN),
             ("httpSrvStop", http_server_ops::OP_HTTP_SRV_STOP),
             ("httpSrvSetRef", http_server_ops::OP_HTTP_SRV_SET_REF),
@@ -952,7 +958,9 @@ fn dispatch_cli_host(
             proc_ops::dispatch_proc(vm, args, op)
         }
         #[cfg(unix)]
-        proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS => proc_ops::dispatch_proc(vm, args, op),
+        proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS | proc_ops::OP_UMASK => {
+            proc_ops::dispatch_proc(vm, args, op)
+        }
         10..=21 | 25..=28 | 40..=44 | 47 => fs_ops::dispatch_fs(vm, args, op),
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),

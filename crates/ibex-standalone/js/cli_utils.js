@@ -607,6 +607,17 @@ export function init(host, handle) {
   const perfHooks = { performance: globalThis.performance, Performance: globalThis.Performance };
 
   modules["node:util"] = utilMod;
+  let warnedSys = false;
+  Object.defineProperty(modules, "node:sys", {
+    enumerable: true,
+    get() {
+      if (!warnedSys) {
+        warnedSys = true;
+        proc.nextTick(() => proc.emitWarning("[DEP0025] sys is deprecated. Use `node:util` instead."));
+      }
+      return utilMod;
+    },
+  });
   modules["node:util/types"] = utilMod.types;
   function strict(...args) { return assertFn(...args); }
   assertFn.strict = Object.assign(strict, assertFn, {
@@ -716,6 +727,11 @@ export function init(host, handle) {
   Object.assign(Module, { Module, createRequire, isBuiltin });
   modules["node:module"] = Module;
   // Optional shims have already registered. Freeze the name table, keeping exports mutable.
+  for (const key of ["process", "Buffer", "Ibex", "__ibex_drain_ticks", "__ibex_node_modules",
+    "__ibex_http_server_handle", "__ibex_main_url", "__ibex_cli_handle"]) {
+    if (Object.getOwnPropertyDescriptor(globalThis, key)?.configurable)
+      Object.defineProperty(globalThis, key, {enumerable: false});
+  }
   Object.freeze(modules);
   Module.builtinModules = Object.freeze(Object.keys(modules)
     .map((key) => key === "node:sqlite" ? key : key.slice(5)).sort());

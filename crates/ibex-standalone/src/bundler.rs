@@ -314,7 +314,9 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
     if used_node.iter().any(|m| m == "node:sqlite") {
         return StubProfile::Sqlite;
     }
-    let needs_net = used_node.iter().any(|m| m == "node:http")
+    let needs_net = used_node
+        .iter()
+        .any(|m| matches!(m.as_str(), "node:http" | "node:net"))
         || bundle_src.contains("fetch(")
         || bundle_src.contains("globalThis.fetch")
         || bundle_src.contains("new WebSocket")
@@ -337,7 +339,7 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
 const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:assert", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail","strict"]),
     ("node:assert/strict", &["strict","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail"]),
-    ("node:buffer", &["Buffer","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
+    ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["spawnSync","execFileSync","spawn"]),
     ("node:console", &["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"]),
     ("node:crypto", &["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
@@ -346,11 +348,12 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:fs/promises", &["constants","readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"]),
     ("node:http", &["METHODS","STATUS_CODES","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin"]),
+    ("node:net", &["isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
     ("node:os", &["constants","EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"]),
     ("node:path", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
     ("node:path/posix", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
     ("node:perf_hooks", &["performance","Performance"]),
-    ("node:process", &["getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","argv","argv0","execPath","execArgv","env","pid","platform","arch","version","versions","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
+    ("node:process", &["getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","platform","arch","version","versions","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
     ("node:querystring", &["parse","stringify","escape","unescape","decode","encode"]),
     ("node:readline", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:readline/promises", &["Interface","createInterface","emitKeypressEvents"]),
@@ -365,6 +368,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:url", &["URL","URLSearchParams","fileURLToPath","pathToFileURL"]),
     ("node:util", &["format","formatWithOptions","inspect","promisify","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &["isUint8Array","isDate","isRegExp","isPromise","isArrayBuffer"]),
+    ("node:worker_threads", &["isMainThread","isInternalThread","threadName","threadId","resourceLimits","parentPort","workerData","SHARE_ENV","getEnvironmentData","setEnvironmentData"]),
     ("node:zlib", &["gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"]),
 ];
 
@@ -373,7 +377,7 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
     let mut src = format!("const __m = globalThis.__ibex_node_modules[{name:?}];\n");
     if matches!(
         name,
-        "node:http" | "node:sqlite" | "node:crypto" | "node:zlib"
+        "node:http" | "node:net" | "node:sqlite" | "node:crypto" | "node:zlib"
     ) {
         src.push_str(&format!(
             "if (__m === undefined) throw new Error('ibex: {name} is disabled in this host');\n"
@@ -390,6 +394,7 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
         }
         return src;
     }
+    let name = if name == "node:sys" { "node:util" } else { name };
     let (_, exports) = NODE_NAMED_EXPORTS
         .iter()
         .find(|(key, _)| *key == name)

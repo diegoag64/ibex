@@ -48,6 +48,7 @@ use tokio::sync::{Notify, mpsc as tokio_mpsc, oneshot};
 use tokio_rustls::TlsConnector;
 
 pub const OP_GLOBAL_FETCH: u16 = 80;
+pub const OP_IP_FAMILY: u16 = 81;
 const MAX_REDIRECTS: usize = 20;
 const MAX_COMPRESSED_FETCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECOMPRESSED_FETCH_BYTES: usize = 128 * 1024 * 1024;
@@ -379,7 +380,33 @@ pub fn install_net_fetch(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Node accepts a zone on an IPv6 address, but not on IPv4.
+fn ip_family(address: &str) -> u8 {
+    let (ip, zone) = match address.split_once('%') {
+        Some((ip, zone)) => (ip, Some(zone)),
+        None => (address, None),
+    };
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) if zone.is_none() => 4,
+        Ok(std::net::IpAddr::V6(_)) => {
+            if let Some(zone) = zone
+                && (zone.is_empty()
+                    || !zone.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b':' | b'-')))
+            {
+                return 0;
+            }
+            6
+        }
+        _ => 0,
+    }
+}
+
 pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == OP_IP_FAMILY {
+        let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let address = ibex_vm::coerce::to_string_val(vm, value)?;
+        return Ok(Value::from_f64(ip_family(&address) as f64));
+    }
     if op != OP_GLOBAL_FETCH {
         return Ok(Value::UNDEFINED);
     }

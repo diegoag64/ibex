@@ -290,5 +290,5 @@ export function init(load, entry) {
     return load(path, Object.keys(cache).concat(Object.keys(pending)));
   }
 
-  globalThis.__ibex_link_source = link;
+  Object.defineProperty(globalThis, "__ibex_link_source", {value: link, configurable: true, writable: true});
 }

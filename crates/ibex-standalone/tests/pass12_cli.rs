@@ -263,7 +263,7 @@ fn node_discovery_matches_compiled_features() {
     std::fs::write(
         dir.path().join("discover.cjs"),
         r#"const { builtinModules, isBuiltin } = require("module");
-const enabled = ["crypto", "zlib", "node:sqlite", "sqlite", "http"];
+const enabled = ["crypto", "zlib", "node:sqlite", "sqlite", "http", "net", "worker_threads"];
 for (const key of enabled) {
   if (isBuiltin(key) !== builtinModules.includes(key) ||
       isBuiltin(key) !== (process.getBuiltinModule(key) !== undefined)) throw Error(key);
@@ -274,10 +274,11 @@ console.log(enabled.map(isBuiltin).join(","));"#,
     assert_eq!(
         run_node_fixture(&dir, "discover.cjs", &[]),
         format!(
-            "{},{},{},false,{}\n",
+            "{},{},{},false,{},{},true\n",
             cfg!(feature = "crypto"),
             cfg!(feature = "zlib"),
             cfg!(feature = "sqlite"),
+            cfg!(feature = "net"),
             cfg!(feature = "net")
         )
     );
@@ -802,4 +803,161 @@ console.log(formatWithOptions({}, "%s %d", privateName, 42),
         );
         assert_eq!(out.stdout, b"module 42 true true false\n", "{bundler}");
     }
+}
+
+#[test]
+fn node_main_thread_environment_buffer_and_global_descriptors() {
+    let dir = TempDir::new("main_thread");
+    std::fs::write(
+        dir.path().join("main.mjs"),
+        r#"import {isMainThread, isInternalThread, setEnvironmentData, getEnvironmentData, threadId, threadName, parentPort, workerData} from 'node:worker_threads';
+import { atob, btoa } from 'node:buffer';
+import { config, features } from 'node:process';
+const workers = process.getBuiltinModule("worker_threads");
+const value = {number:1};
+setEnvironmentData("key",value);
+console.log(isMainThread, isInternalThread, threadId, threadName === "", parentPort, workerData);
+console.log(workers.getEnvironmentData("key") === value, workers.SHARE_ENV === Symbol.for("nodejs.worker_threads.SHARE_ENV"));
+workers.setEnvironmentData("key",undefined);
+console.log(getEnvironmentData("key"), Object.isFrozen(config), Object.isFrozen(config.variables), typeof features.ipv6);
+console.log(globalThis.atob === atob, globalThis.btoa === btoa, atob(btoa("check")));
+console.log(Object.keys(globalThis).filter(k=>k.startsWith("__ibex_") || ["process","Buffer","console","URL","TextEncoder"].includes(k)).length);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_node_fixture(&dir, "main.mjs", &[]),
+        "true false 0 true null null\ntrue true\nundefined true true boolean\ntrue true check\n0\n"
+    );
+    let file = dir.path().join("worker.mjs");
+    std::fs::write(
+        &file,
+        "import { Worker } from 'node:worker_threads'; console.log(Worker);",
+    )
+    .unwrap();
+    let out = Command::new(ibex_bin())
+        .args(["run", "--bundler", "native"])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("worker_threads") && err.contains("Worker"),
+        "{err}"
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn node_ip_literals_scopes_and_network_defaults() {
+    let dir = TempDir::new("net_ip");
+    std::fs::write(
+        dir.path().join("entry.mjs"),
+        r#"import net, { isIP, isIPv4, isIPv6, setDefaultAutoSelectFamily, getDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
+const n = process.getBuiltinModule("net");
+console.log(net === n, isIPv4("192.0.2.1"), isIPv6("fe80::1%eth0.0"),
+  isIP("127.00.0.1"), isIP("::1%"), isIP("::ffff:192.0.2.1"), isIP({toString:()=>"127.0.0.1"}));
+console.log(n.getDefaultAutoSelectFamily(), getDefaultAutoSelectFamilyAttemptTimeout());
+setDefaultAutoSelectFamily(false);
+n.setDefaultAutoSelectFamilyAttemptTimeout(1);
+console.log(net.getDefaultAutoSelectFamily(), getDefaultAutoSelectFamilyAttemptTimeout());
+for(const fn of [()=>setDefaultAutoSelectFamily(1),...["5", 0, 1.5, 2147483648].map(x=>()=>n.setDefaultAutoSelectFamilyAttemptTimeout(x))]) {
+  try { fn(); } catch(e) { console.log(e.code); }
+}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_node_fixture(&dir, "entry.mjs", &[]),
+        concat!(
+            "true true true 0 0 6 4\ntrue 500\nfalse 10\n",
+            "ERR_INVALID_ARG_TYPE\nERR_INVALID_ARG_TYPE\n",
+            "ERR_OUT_OF_RANGE\nERR_OUT_OF_RANGE\nERR_OUT_OF_RANGE\n"
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn node_umask_roundtrips_and_changes_file_permissions_in_the_child() {
+    let dir = TempDir::new("umask");
+    std::fs::write(
+        dir.path().join("mode.cjs"),
+        r#"const fs = require("node:fs");
+const before = process.umask();
+try {
+  console.log(process.umask("0077") === before, process.umask(), process.umask());
+  const file = process.argv[2];
+  const fd = fs.openSync(file, "wx", 0o666);
+  fs.closeSync(fd);
+  console.log((fs.statSync(file).mode & 0o777).toString(8));
+  for(const bad of [null, "", "078", -1, 1.2, 2**32]) {
+    try { process.umask(bad); } catch(e) { console.log(e.code); }
+  }
+} finally {
+  console.log(process.umask(before), process.umask() === before);
+}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_node_fixture(
+            &dir,
+            "mode.cjs",
+            &[dir.path().join("file").to_str().unwrap()]
+        ),
+        concat!(
+            "true 63 63\n600\nERR_INVALID_ARG_TYPE\nERR_INVALID_ARG_VALUE\nERR_INVALID_ARG_VALUE\n",
+            "ERR_OUT_OF_RANGE\nERR_OUT_OF_RANGE\nERR_OUT_OF_RANGE\n63 true\n"
+        )
+    );
+}
+
+#[test]
+fn node_exit_listener_exceptions_fail_the_process() {
+    let dir = TempDir::new("exit_listeners");
+    let file = dir.path().join("exit.cjs");
+    for event in ["beforeExit", "exit"] {
+        std::fs::write(&file, format!(
+            "process.on('{event}', () => {{ require('node:assert').fail('listener failure'); }});"
+        )).unwrap();
+        let out = Command::new(ibex_bin()).arg(&file).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{event}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("listener failure"), "{event}: {err}");
+    }
+    std::fs::write(
+        &file,
+        r#"process.on("beforeExit", () => console.log("unexpected"));
+process.on("exit", code => { console.log("exiting", code); process.exitCode = 6; });
+process.exit(4);"#,
+    )
+    .unwrap();
+    let out = Command::new(ibex_bin()).arg(&file).output().unwrap();
+    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(out.stdout, b"exiting 4\n");
+}
+
+#[test]
+fn node_sys_warns_only_when_loaded_and_reuses_util() {
+    let dir = TempDir::new("legacy_sys");
+    let entry = dir.path().join("sys.cjs");
+    std::fs::write(
+        &entry,
+        r#"const mod = require("module");
+console.log(mod.builtinModules.includes("sys"), mod.isBuiltin("sys"));
+if (process.argv[2]) {
+  const util = require("util");
+  console.log(require("sys") === util, process.getBuiltinModule("node:sys") === util);
+}"#,
+    )
+    .unwrap();
+    assert_eq!(run_node_fixture(&dir, "sys.cjs", &[]), "true true\n");
+    let out = Command::new(ibex_bin())
+        .arg(entry)
+        .arg("load")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"true true\ntrue true\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.matches("DEP0025").count(), 1, "{err}");
 }
