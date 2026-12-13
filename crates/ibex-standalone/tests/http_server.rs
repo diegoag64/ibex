@@ -670,3 +670,27 @@ server.listen({port:0,host:'127.0.0.1'}, () => console.log(server.address().port
         "{trace}"
     );
 }
+
+#[test]
+fn node_http_route_metadata_and_header_errors() {
+    let dir = TempDir::new("node_http_metadata");
+    let file = dir.path().join("metadata.mjs");
+    std::fs::write(
+        &file,
+        r#"import http, {METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue} from 'node:http';
+console.log(METHODS === http.METHODS, METHODS.includes("PATCH"), STATUS_CODES[404]);
+validateHeaderName("X-Trace");
+validateHeaderValue("X-Trace", "ok\tÅ");
+for (const fn of [() => validateHeaderName("bad name"), () => validateHeaderValue("x", undefined),
+    () => validateHeaderValue("x", "lf\n"), () => validateHeaderValue("x", "\u0100")]) {
+  try { fn(); } catch (e) { console.log(e.name, e.code); }
+}"#,
+    )
+    .unwrap();
+    let out = Command::new(ibex_bin()).arg(file).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "true true Not Found\nTypeError ERR_INVALID_HTTP_TOKEN\nTypeError ERR_HTTP_INVALID_HEADER_VALUE\nTypeError ERR_INVALID_CHAR\nTypeError ERR_INVALID_CHAR\n"
+    );
+}

@@ -871,7 +871,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         } else if symbol.is_none() && self.analysis.is_cjs && name == "module" {
             self.load_synth(dst, SynthId::CjsModule)?;
         } else if symbol.is_none()
-            && self.analysis.cjs_registration.is_some()
+            && self.analysis.is_cjs
+            && self.analysis.source_loader.is_some()
             && matches!(name, "require" | "__filename" | "__dirname")
         {
             let prop = match name {
@@ -1418,6 +1419,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     pub(crate) fn init_import_meta(&mut self) -> Result<()> {
         let meta_reg = self.synth_locals[&SynthId::ImportMeta];
         let mark = self.mark();
+        // @ref LLP 0019.003#6-source-loader — only the host knows the process entry.
+        if let Some(hook) = self.analysis.source_loader {
+            let create = self.alloc()?;
+            self.get_global(create, hook)?;
+            self.get_id(create, create, "importMeta")?;
+            let url = self.alloc()?;
+            self.string(url, &self.analysis.module_url);
+            self.emit(Opcode::Call1, &[meta_reg, create, url]);
+            self.release(mark);
+            return Ok(());
+        }
         let obj_ctor = self.alloc()?;
         self.get_global(obj_ctor, "Object")?;
         let create_fn = self.alloc()?;

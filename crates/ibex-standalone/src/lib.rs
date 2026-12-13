@@ -24,6 +24,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:buffer",
     "node:child_process",
     "node:console",
+    "node:constants",
     "node:crypto",
     "node:events",
     "node:fs",

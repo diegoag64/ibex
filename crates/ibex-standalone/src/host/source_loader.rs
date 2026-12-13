@@ -15,7 +15,7 @@ pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
         .canonicalize()
         .map_err(|e| VmError::Thrown(e.to_string()))?;
     let module = register_named_external_native(vm, "ibex-standalone/source", dispatch);
-    let loader = alloc_external_native_fn(vm, "loadCommonJS", module, 0)
+    let loader = alloc_external_native_fn(vm, "loadSourceFile", module, 0)
         .map_err(|_| VmError::OutOfMemory)?;
     let root = vm.push_root(Value::from_object(loader));
     let filename = alloc_str_val(vm, &entry.to_string_lossy()).map_err(|_| {
@@ -36,17 +36,29 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
     let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     if let Some(&spec) = args.get(1).filter(|arg| arg.is_string()) {
         let spec = to_string_val(vm, spec)?;
-        if crate::normalize_node_specifier(&spec).is_some() {
+        if let Some(name) = crate::normalize_node_specifier(&spec) {
+            // Distinguish a reserved Node API missing in this binary from a
+            // missing package. Neither may fall through to a shadow package.
+            let bare = name.trim_start_matches("node:");
+            if crate::ALL_NODE_BARE.contains(&bare) || name == "node:sqlite" {
+                return Ok(Value::NULL);
+            }
             return Ok(Value::UNDEFINED);
         }
-        let (_, resolver) = build_resolvers();
+        let (esm, cjs) = build_resolvers();
+        let resolver = if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
+            esm
+        } else {
+            cjs
+        };
         let Ok(found) = resolver.resolve(Path::new(&path), &spec) else {
             return Ok(Value::UNDEFINED);
         };
         return alloc_str_val(vm, &found.path().to_string_lossy());
     }
 
-    // This is a nested VM call, so no microtask checkpoint runs inside require().
+    // Source imports and requires use nested VM calls. Only the outer entry
+    // owns the end-of-turn checkpoint.
     let names = super::proc_ops::read_js_string_array(
         vm,
         args.get(1).copied().unwrap_or(Value::UNDEFINED),
@@ -56,7 +68,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
         true,
         IbxLinkMode::Js,
         false,
-        GraphMode::Require(names.into_iter().collect()),
+        GraphMode::Runtime(names.into_iter().collect()),
     )
     .map_err(|e| throw_io(vm, &e.message))?;
     let NativeCompileResult::Compiled(out) = graph else {

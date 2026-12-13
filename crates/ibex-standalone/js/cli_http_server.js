@@ -290,6 +290,57 @@ function installNodeHttp(host, ctx, listen) {
   const { EventEmitter, Readable, Writable, Buffer, modules, proc } = ctx;
   const error = (code, message) => Object.assign(new Error(message), { code });
 
+  // Node v26.7.0 spellings. Routers use these to enumerate routes and
+  // supply a response body when no handler accepted the request.
+  const METHODS = [
+    "ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD", "LINK",
+    "LOCK", "M-SEARCH", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL", "MOVE", "NOTIFY",
+    "OPTIONS", "PATCH", "POST", "PROPFIND", "PROPPATCH", "PURGE", "PUT", "QUERY",
+    "REBIND", "REPORT", "SEARCH", "SOURCE", "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK",
+    "UNLOCK", "UNSUBSCRIBE",
+  ];
+  const STATUS_CODES = {
+    100: "Continue", 101: "Switching Protocols", 102: "Processing", 103: "Early Hints",
+    200: "OK", 201: "Created", 202: "Accepted", 203: "Non-Authoritative Information",
+    204: "No Content", 205: "Reset Content", 206: "Partial Content", 207: "Multi-Status",
+    208: "Already Reported", 226: "IM Used",
+    300: "Multiple Choices", 301: "Moved Permanently", 302: "Found", 303: "See Other",
+    304: "Not Modified", 305: "Use Proxy", 307: "Temporary Redirect", 308: "Permanent Redirect",
+    400: "Bad Request", 401: "Unauthorized", 402: "Payment Required", 403: "Forbidden",
+    404: "Not Found", 405: "Method Not Allowed", 406: "Not Acceptable",
+    407: "Proxy Authentication Required", 408: "Request Timeout", 409: "Conflict",
+    410: "Gone", 411: "Length Required", 412: "Precondition Failed", 413: "Payload Too Large",
+    414: "URI Too Long", 415: "Unsupported Media Type", 416: "Range Not Satisfiable",
+    417: "Expectation Failed", 418: "I'm a Teapot", 421: "Misdirected Request",
+    422: "Unprocessable Entity", 423: "Locked", 424: "Failed Dependency", 425: "Too Early",
+    426: "Upgrade Required", 428: "Precondition Required", 429: "Too Many Requests",
+    431: "Request Header Fields Too Large", 451: "Unavailable For Legal Reasons",
+    500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway",
+    503: "Service Unavailable", 504: "Gateway Timeout", 505: "HTTP Version Not Supported",
+    506: "Variant Also Negotiates", 507: "Insufficient Storage", 508: "Loop Detected",
+    509: "Bandwidth Limit Exceeded", 510: "Not Extended", 511: "Network Authentication Required",
+  };
+
+  function validateHeaderName(name, label = "Header name") {
+    if (typeof name !== "string" || !/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name)) {
+      const e = new TypeError(label + ' must be a valid HTTP token ["' + name + '"]');
+      e.code = "ERR_INVALID_HTTP_TOKEN";
+      throw e;
+    }
+  }
+  function validateHeaderValue(name, value) {
+    if (value === undefined) {
+      const e = new TypeError('Invalid value "undefined" for header "' + name + '"');
+      e.code = "ERR_HTTP_INVALID_HEADER_VALUE";
+      throw e;
+    }
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(String(value))) {
+      const e = new TypeError('Invalid character in header content ["' + name + '"]');
+      e.code = "ERR_INVALID_CHAR";
+      throw e;
+    }
+  }
+
   class IncomingMessage extends Readable {
     constructor(method, url, pairs, body) {
       super();
@@ -353,14 +404,8 @@ function installNodeHttp(host, ctx, listen) {
     }
     setHeader(name, value) {
       this._checkHeaders();
-      if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name)) {
-        throw error("ERR_INVALID_HTTP_TOKEN", "Invalid HTTP header name");
-      }
-      for (const v of Array.isArray(value) ? value : [value]) {
-        if (v === undefined || /[\r\n\0]/.test(String(v))) {
-          throw error("ERR_INVALID_CHAR", "Invalid HTTP header value");
-        }
-      }
+      validateHeaderName(name);
+      validateHeaderValue(name, value);
       this._headers[name.toLowerCase()] = value;
       return this;
     }
@@ -394,7 +439,8 @@ function installNodeHttp(host, ctx, listen) {
         for (const value of Array.isArray(v) ? v : [v]) pairs.push([name, String(value)]);
       }
       this.headersSent = true;
-      if (!host.httpSrvRespHead(this._id, status, this.statusMessage || "", pairs)) this.destroy();
+      if (this.statusMessage === undefined) this.statusMessage = STATUS_CODES[status] || "unknown";
+      if (!host.httpSrvRespHead(this._id, status, this.statusMessage, pairs)) this.destroy();
     }
     write(chunk, encoding, callback) {
       if (this.writableEnded) throw error("ERR_STREAM_WRITE_AFTER_END", "write after end");
@@ -536,5 +582,8 @@ function installNodeHttp(host, ctx, listen) {
     unref() { if (this._server) this._server.unref(); return this; }
   }
   function createServer(options, listener) { return new Server(options, listener); }
-  modules["node:http"] = { createServer, Server, IncomingMessage, ServerResponse };
+  modules["node:http"] = {
+    METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
+    createServer, Server, IncomingMessage, ServerResponse,
+  };
 }

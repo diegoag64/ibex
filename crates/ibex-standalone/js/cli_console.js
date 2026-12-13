@@ -12,8 +12,7 @@ export function init() {
           process[stream].write(first + "\n");
           return;
         }
-        if (first.includes("%") && args.every(x => x === null ||
-            (typeof x !== "object" && typeof x !== "function"))) {
+        if (first.includes("%")) {
           const line = globalThis.__ibex_node_modules["node:util"].format(...args);
           process[stream].write(line + "\n");
           return;

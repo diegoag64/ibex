@@ -6,6 +6,7 @@
 //! - `#[cfg(feature = "crypto")]`: `crypto_ops` (`node:crypto` + `ibex-web-core/subtle-crypto`)
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
+pub(crate) mod constants;
 #[cfg(feature = "crypto")]
 pub mod crypto_ops;
 pub mod event_loop;
@@ -787,6 +788,8 @@ fn install_cli_host_inner(
         ("ttySize", proc_ops::OP_TTY_SIZE),
         ("readStdinAll", proc_ops::OP_READ_STDIN_ALL),
         ("osInfo", proc_ops::OP_OS_INFO),
+        ("constants", constants::OP_CONSTANTS),
+        ("inspect", proc_ops::OP_INSPECT),
         ("hrTimeNs", proc_ops::OP_HR_TIME_NS),
         ("pid", proc_ops::OP_PID),
         ("timerSchedule", proc_ops::OP_TIMER_SCHEDULE),
@@ -944,7 +947,10 @@ fn dispatch_cli_host(
     op: u16,
 ) -> Result<Value, Value> {
     match op {
-        1..=9 | 22..=24 | 29..=39 | 45..=46 | 48 => proc_ops::dispatch_proc(vm, args, op),
+        constants::OP_CONSTANTS => constants::get(vm, args),
+        1..=9 | 22..=24 | 29..=39 | 45..=46 | 48 | proc_ops::OP_INSPECT => {
+            proc_ops::dispatch_proc(vm, args, op)
+        }
         #[cfg(unix)]
         proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS => proc_ops::dispatch_proc(vm, args, op),
         10..=21 | 25..=28 | 40..=44 | 47 => fs_ops::dispatch_fs(vm, args, op),

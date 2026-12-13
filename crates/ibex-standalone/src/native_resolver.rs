@@ -118,7 +118,7 @@ impl From<String> for NativeCompileError {
 pub(crate) enum GraphMode {
     Closed,
     Source,
-    Require(std::collections::HashSet<String>),
+    Runtime(std::collections::HashSet<String>),
 }
 
 struct StandaloneResolver {
@@ -395,7 +395,7 @@ fn preprocess_source(raw: &str, path: &Path, is_entry: bool, mode: &GraphMode) -
         raw.to_string()
     };
 
-    if src.contains("import.meta.main") {
+    if matches!(mode, GraphMode::Closed) && src.contains("import.meta.main") {
         let repl = if is_entry {
             "(!globalThis.__ibex_snapshotting)"
         } else {
@@ -451,13 +451,13 @@ fn classify_module_format(path: &Path, module_type: Option<ModuleType>, raw: &st
 
 impl ModuleResolver for StandaloneResolver {
     // @ref LLP 0019.003#6-source-loader — opt in only from trusted file execution.
-    fn cjs_registration(&self) -> Option<&'static str> {
-        (!matches!(self.mode, GraphMode::Closed)).then_some("__ibex_register_cjs")
+    fn source_loader(&self) -> Option<&'static str> {
+        (!matches!(self.mode, GraphMode::Closed)).then_some("__ibex_link_source")
     }
 
     // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
     fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
-        (!matches!(self.mode, GraphMode::Require(_))).then_some("__ibex_drain_ticks")
+        (!matches!(self.mode, GraphMode::Runtime(_))).then_some("__ibex_drain_ticks")
     }
 
     fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
@@ -524,8 +524,17 @@ impl ModuleResolver for StandaloneResolver {
                 .is_some_and(|imp| self.dynamic_subgraphs.contains(imp));
 
         // 2. Node built-in (`node:*` or bare Node built-in name)
+        let can_defer = matches!(
+            req.import_kind,
+            ImportKind::CjsRequire | ImportKind::DynamicImport
+        ) && self.source_loader().is_some();
         if let Some(norm) = normalize_node_specifier(spec) {
             if !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
+                if can_defer && req.import_kind == ImportKind::CjsRequire {
+                    return Err(ResolveError::deferred_load(format!(
+                        "unsupported Node built-in {norm}"
+                    )));
+                }
                 let imp = req.importer_id.unwrap_or("entry");
                 if in_dynamic_subgraph {
                     // Defer unsupported Node built-in errors inside lazy `import("...")` subgraphs
@@ -566,8 +575,11 @@ impl ModuleResolver for StandaloneResolver {
             } else {
                 ("mjs", ModuleFormat::Esm)
             };
+            // Only a bare require can be shadowed by a require.cache entry.
+            // Its export value still comes from the canonical built-in object.
+            let key = if commonjs && can_defer { spec } else { &norm };
             return Ok(ResolvedModule {
-                id: format!("__ibex_node/{norm}.{ext}"),
+                id: format!("__ibex_node/{key}.{ext}"),
                 source: node_bridge(&norm, commonjs),
                 format,
                 package_id: "node".into(),
@@ -592,6 +604,9 @@ impl ModuleResolver for StandaloneResolver {
 
         let resolution = match resolver.resolve(importer_dir, spec) {
             Ok(r) => r,
+            Err(e @ oxc_resolver::ResolveError::NotFound(_)) if can_defer => {
+                return Err(ResolveError::deferred_load(e.to_string()));
+            }
             Err(e) => {
                 // Retry with opposite resolver (e.g. CJS-only package imported from ESM)
                 let fallback = if req.import_kind == ImportKind::CjsRequire {
@@ -624,18 +639,22 @@ impl ModuleResolver for StandaloneResolver {
             self.dynamic_subgraphs.remove(&resolved_id);
         }
 
-        // A nested graph may reach an already executing parent. Emit just the
-        // registration prologue, without re-reading or recompiling its source.
-        if let GraphMode::Require(cached) = &self.mode
+        // A nested graph can import an executing parent or a precompiled sibling.
+        // Keep only a filename slot. The source host supplies the actual module.
+        if let GraphMode::Runtime(cached) = &self.mode
             && cached.contains(&resolved_id)
-            && resolved_path
-                .extension()
-                .is_some_and(|ext| ext == "js" || ext == "cjs")
         {
+            // A JSON slot still needs a valid initializer for the bytecode
+            // verifier. The live host always supplies the existing object.
+            let json = resolved_path.extension().is_some_and(|ext| ext == "json");
             return Ok(ResolvedModule {
                 id: resolved_id,
-                source: String::new(),
-                format: ModuleFormat::Cjs,
+                source: if json { "null".into() } else { String::new() },
+                format: if json {
+                    ModuleFormat::Json
+                } else {
+                    ModuleFormat::Cjs
+                },
                 package_id,
                 side_effects: true,
                 inject_globals: Vec::new(),

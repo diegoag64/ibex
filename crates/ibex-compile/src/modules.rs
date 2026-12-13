@@ -485,6 +485,7 @@ impl<'a> Graph<'a> {
             false,
             options.return_module_namespace,
             None,
+            None,
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);

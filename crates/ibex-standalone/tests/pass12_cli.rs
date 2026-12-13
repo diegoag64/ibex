@@ -531,3 +531,275 @@ console.log(isAbsolute(process.argv[1]), req('./peer.cjs'), req('./peer.json').n
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"true 42 31\n");
 }
+
+// @ref LLP 0019.003#6-source-loader — Node v26.7.0 observed results, including
+// cleanup of both the failed leaf and its otherwise-valid parent.
+#[test]
+fn node_source_optional_requires_are_catchable_and_failures_retry() {
+    let dir = TempDir::new("optional");
+    let write = |name: &str, data: &str| std::fs::write(dir.path().join(name), data).unwrap();
+    write("outer.cjs", "module.exports = require('./inner.cjs');");
+    write(
+        "inner.cjs",
+        r#"if (!globalThis.retried) {
+  globalThis.retried = true;
+  require('missing-optional-package');
+}
+module.exports = { parent: module.parent, during: module.loaded };"#,
+    );
+    write(
+        "main.cjs",
+        r#"const {Module} = require('node:module');
+const path = require('path');
+function never() { require('./unreachable.cjs'); }
+console.log(this === exports, module instanceof Module, require.main === module,
+  module.loaded, module.parent, Module._cache === require.cache);
+try { require('./outer.cjs'); }
+catch (e) {
+  console.log(e.code, e.requireStack.map(p => path.basename(p)).join(','),
+    module.children.length, Object.keys(require.cache).length);
+}
+const value = require('./outer.cjs');
+console.log(value.parent === module.children[0], value.during, value.parent.loaded,
+  value.parent.children[0].loaded, require('./outer.cjs') === value, module.children.length);
+process.nextTick(() => console.log(module.loaded));"#,
+    );
+    assert_eq!(
+        run_node_fixture(&dir, "main.cjs", &[]),
+        "true true true false null true\nMODULE_NOT_FOUND inner.cjs,outer.cjs,main.cjs 0 1\ntrue false true true true 1\ntrue\n"
+    );
+
+    // Only trusted source require can retry a missing file. Keep static links closed.
+    write("missing.cjs", "try { require('./absent.cjs'); } catch {}");
+    write("missing.mjs", "import './absent.cjs';");
+    for (command, file) in [("build", "missing.cjs"), ("run", "missing.mjs")] {
+        let output = Command::new(ibex_bin())
+            .args([command, "--bundler", "native"])
+            .arg(dir.path().join(file))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("absent.cjs"));
+    }
+}
+
+#[test]
+fn node_source_cache_invalidation_and_json_identity_across_graphs() {
+    let dir = TempDir::new("reload");
+    let write = |name: &str, data: &str| std::fs::write(dir.path().join(name), data).unwrap();
+    write("config.json", r#"{"count":1}"#);
+    write("plugin.cjs", "module.exports = require('./config.json');");
+    write(
+        "state.cjs",
+        "module.exports = { n: 1, get lazy() { throw Error('unused getter'); } };",
+    );
+    write(
+        "entry.mjs",
+        r#"import config from './config.json' with { type: 'json' };
+import {createRequire} from 'node:module';
+const req = createRequire(import.meta.url);
+const run = req('./run.cjs');
+console.log(req.main === undefined, req('./config.json') === config, run === config);
+config.count++;
+console.log(req(process.argv[2]).count, req('./run.cjs') === run);"#,
+    );
+    write(
+        "run.cjs",
+        r#"const fs = require('node:fs');
+const other = require('module').createRequire(__filename);
+const filename = require.resolve('./state.cjs');
+const state = other('./state.cjs');
+console.log(require('./state.cjs') === state, state.n, require.cache[filename].loaded);
+require.cache[filename] = { exports: 42 };
+console.log(require('./state.cjs'), other('./state.cjs'));
+delete require.cache[filename];
+fs.writeFileSync(filename, 'module.exports=43;');
+console.log(require('./state.cjs'));
+module.exports = require('./config.json');"#,
+    );
+    assert_eq!(
+        run_node_fixture(&dir, "entry.mjs", &["./plugin.cjs"]),
+        "true 1 true\n42 42\n43\ntrue true true\n2 true\n"
+    );
+}
+
+// @ref LLP 0019.003#6-source-loader — literal and computed imports share one ESM evaluation.
+#[test]
+fn node_source_imports_reuse_namespaces_and_wait_for_tla() {
+    let dir = TempDir::new("dynamic_import");
+    let write = |name: &str, data: &str| std::fs::write(dir.path().join(name), data).unwrap();
+    write(
+        "shared.mjs",
+        r#"globalThis.evals = (globalThis.evals || 0) + 1;
+export const instance = { calls: 0 };"#,
+    );
+    write(
+        "plugin.mjs",
+        r#"import { instance } from "./shared.mjs";
+export const info = import.meta;
+await Promise.resolve();
+instance.calls++;
+export { instance };"#,
+    );
+    write("config.json", r#"{"value":42}"#);
+    write("cjs.cjs", "exports.config = require('./config.json');");
+    write(
+        "main.mjs",
+        r#"import {instance} from "./shared.mjs";
+import * as fs from "node:fs";
+const plugin = process.argv[2];
+const [a,b] = await Promise.all([import(plugin),import(plugin)]);
+console.log(import.meta.main, a.info.main, a.info.filename === a.info.dirname + "/plugin.mjs",
+  import.meta.resolve(plugin) === a.info.url, a.info.resolve("fs"), Object.getPrototypeOf(a.info));
+const shared = await import("./shared." + "mjs");
+const cjs = await import("./cjs." + "cjs");
+const builtin = "fs";
+console.log(a === b, a.instance === instance, shared.instance === instance,
+  instance.calls, globalThis.evals, fs === await import(builtin));
+const json = await import("./config." + "json",{with:{type:"json"}});
+console.log(json.default === cjs.default.config);
+for (const file of ["./missing.cjs", "./config.json"]) {
+  try { await import(file); } catch(e) { console.log(e.code); }
+}
+try { await import("./never-installed.mjs"); } catch(e) { console.log(e.code); }"#,
+    );
+    assert_eq!(
+        run_node_fixture(&dir, "main.mjs", &["./plugin.mjs"]),
+        "true false true true node:fs null\ntrue true true 1 1 true\ntrue\nERR_MODULE_NOT_FOUND\nERR_IMPORT_ATTRIBUTE_MISSING\nERR_MODULE_NOT_FOUND\n"
+    );
+    write("lazy.mjs", "console.log('imported'); export default 4;");
+    write(
+        "caller.cjs",
+        r#"const p = import("./lazy.mjs");
+process.nextTick(() => console.log("tick"));
+Promise.resolve().then(() => console.log("promise"));
+console.log("after");
+Promise.all([p, import("./lazy.mjs")]).then(([a,b]) => console.log(a === b, a.default));"#,
+    );
+    assert_eq!(
+        run_node_fixture(&dir, "caller.cjs", &[]),
+        "after\ntick\npromise\nimported\ntrue 4\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn node_constants_drive_real_fs_operations() {
+    let dir = TempDir::new("fs_constants");
+    std::fs::write(
+        dir.path().join("flags.mjs"),
+        r#"import c, {O_CREAT, O_EXCL, O_RDWR, R_OK, W_OK, S_IFREG, X_OK} from "node:constants";
+import fs from "node:fs";
+import {constants, open} from "fs/promises";
+import os from "os";
+const filename = process.argv[2];
+console.log(c === process.getBuiltinModule("constants"), fs.constants === constants,
+  c.ENOENT === os.constants.errno.ENOENT, c.SIGINT === os.constants.signals.SIGINT,
+  Object.getOwnPropertyDescriptor(constants, "O_CREAT").writable);
+const flags = O_CREAT | O_EXCL | O_RDWR;
+const fd = fs.openSync(filename, flags, "600");
+fs.writeSync(fd, "hi");
+const st = fs.fstatSync(fd);
+console.log(st.mode & 0o777, (st.mode & c.S_IFMT) === S_IFREG, st.size);
+fs.closeSync(fd);
+fs.accessSync(filename, R_OK | W_OK);
+for (const check of [() => fs.accessSync(filename, X_OK),
+  () => fs.openSync(filename, flags), () => fs.openSync(filename, "not-a-flag")]) {
+  try { check(); } catch (e) { console.log(e.code); }
+}
+const h = await open(filename, constants.O_WRONLY | constants.O_APPEND);
+await h.write("!");
+await h.close();
+console.log(fs.readFileSync(filename, "utf8"));"#,
+    )
+    .unwrap();
+    let tmp = dir.path().join("data");
+    assert_eq!(
+        run_node_fixture(&dir, "flags.mjs", &[tmp.to_str().unwrap()]),
+        "true true true true false\n384 true 2\nEACCES\nEEXIST\nERR_INVALID_ARG_VALUE\nhi!\n"
+    );
+}
+
+#[test]
+fn node_format_with_options_preserves_values_and_avoids_getters() {
+    let dir = TempDir::new("format");
+    std::fs::write(
+        dir.path().join("format.mjs"),
+        r#"import { format, inspect, formatWithOptions } from 'node:util';
+console.log(formatWithOptions({depth:0}, '%O', { x: { value: 1 } }));
+console.log(formatWithOptions({}, '%d %i %s %% %j', -0, '42.5', 7n, 'ok'));
+console.log(format('a', [1, 2], false, undefined), inspect('hi'));
+console.log(inspect({ get trap() { throw Error("unused"); } }));
+const cyclic = {};
+cyclic.self = cyclic;
+console.log(format('%j', cyclic));
+try { formatWithOptions(null, 'a'); } catch (e) { console.log(e.code); }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_node_fixture(&dir, "format.mjs", &[]),
+        "{ x: [Object] }\n-0 42 7n % \"ok\"\na [ 1, 2 ] false undefined 'hi'\n{ trap: [Getter] }\n[Circular]\nERR_INVALID_ARG_TYPE\n"
+    );
+}
+
+#[test]
+fn node_require_cache_only_shadows_bare_builtins_and_error_matchers_check_properties() {
+    let dir = TempDir::new("shadow");
+    std::fs::write(
+        dir.path().join("test.cjs"),
+        r#"const assert = require("node:assert/strict");
+const native = require("fs");
+const other = require("node:module").createRequire(__filename);
+require.cache.fs = {exports:42};
+require.cache["node:fs"] = {exports:0};
+console.log(require("fs"), other("fs"), native === require("node:fs"), native === other("node:fs"));
+delete require.cache.fs;
+console.log(require("fs") === native);
+const fail = () => { throw Object.assign(new TypeError("boom"), {code:"MY_ERROR"}); };
+assert.throws(fail, {name:"TypeError", message:/boom/, code:"MY_ERROR"});
+assert.throws(fail, TypeError);
+for (const expected of [{code:"OTHER"}, /wrong/, RangeError, () => false]) {
+  try { assert.throws(fail, expected); }
+  catch (error) { console.log(error instanceof assert.AssertionError, error.code, error.operator); }
+}
+assert.rejects(Promise.reject(new Error("boom")), /boom/).then(() => console.log("checked"));"#,
+    )
+    .unwrap();
+    let expected = "true ERR_ASSERTION throws\n".repeat(4);
+    assert_eq!(
+        run_node_fixture(&dir, "test.cjs", &[]),
+        format!("42 42 true true\ntrue\n{expected}checked\n")
+    );
+}
+
+#[test]
+fn bundled_builtin_exports_and_user_vars_are_module_local() {
+    let dir = TempDir::new("local_bindings");
+    let entry = dir.path().join("entry.mjs");
+    std::fs::write(
+        &entry,
+        r#"import { formatWithOptions, TextEncoder } from "node:util";
+import { URL } from "node:url";
+var privateName = "module";
+console.log(formatWithOptions({}, "%s %d", privateName, 42),
+  TextEncoder === globalThis.TextEncoder, URL === globalThis.URL,
+  Object.hasOwn(globalThis, "privateName"));"#,
+    )
+    .unwrap();
+    for bundler in ["native", "bun"] {
+        if bundler == "bun" && Command::new("bun").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = Command::new(ibex_bin())
+            .args(["run", "--bundler", bundler])
+            .arg(&entry)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{bundler}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"module 42 true true false\n", "{bundler}");
+    }
+}

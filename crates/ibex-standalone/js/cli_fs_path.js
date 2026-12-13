@@ -117,7 +117,44 @@ export function init(host, handle) {
   pathMod.posix = pathMod;
 
   // --- node:os (reads live refreshed osInfo — safe across IBS0 snapshots!) ---
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — share target values
+  // without allocating hundreds of properties on every CLI startup.
+  function readOnly(raw) {
+    for (const key of Object.keys(raw)) {
+      Object.defineProperty(raw, key, { writable: false, configurable: false });
+    }
+    return raw;
+  }
+  let fsConstants, osConstants, legacyConstants;
+  function getFsConstants() {
+    if (!fsConstants) fsConstants = readOnly(host.constants("fs"));
+    return fsConstants;
+  }
+  function getOsConstants() {
+    if (!osConstants) {
+      const values = Object.create(null);
+      values.UV_UDP_REUSEADDR = 4;
+      values.dlopen = readOnly(host.constants("dlopen"));
+      values.errno = readOnly(host.constants("errno"));
+      values.signals = Object.freeze(host.constants("signals"));
+      values.priority = readOnly(host.constants("priority"));
+      osConstants = readOnly(values);
+    }
+    return osConstants;
+  }
+  Object.defineProperty(modules, "node:constants", {
+    enumerable: true,
+    get() {
+      if (!legacyConstants) {
+        const os = getOsConstants();
+        legacyConstants = Object.freeze(Object.assign({}, os.dlopen, os.errno, os.signals,
+          os.priority, getFsConstants()));
+      }
+      return legacyConstants;
+    },
+  });
   const osMod = {
+    get constants() { return getOsConstants(); },
     get EOL() { return getOsInfo().eol; },
     platform: () => getOsInfo().platform,
     arch: () => getOsInfo().arch,
@@ -260,11 +297,54 @@ export function init(host, handle) {
   function realpathSync(path) { return host.fsRealpath(toPathStr(path)); }
   function renameSync(oldPath, newPath) { host.fsRename(toPathStr(oldPath), toPathStr(newPath)); }
   function copyFileSync(src, dest) { host.fsCopyFile(toPathStr(src), toPathStr(dest)); }
-  function accessSync(path) { host.fsAccess(toPathStr(path)); }
-  function chmodSync(path, mode) { host.fsChmod(toPathStr(path), Number(mode) | 0); }
+  function accessSync(path, mode) {
+    mode = mode ?? 0;
+    if (typeof mode !== "number" || mode < 0 || mode > 7) {
+      const numeric = typeof mode === "number";
+      const err = numeric ? new RangeError("Access mode must be between 0 and 7") : new TypeError("Expected numeric mode");
+      err.code = numeric ? "ERR_OUT_OF_RANGE" : "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    host.fsAccess(toPathStr(path), mode | 0);
+  }
+  function fileMode(mode) {
+    if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0xffffffff) {
+      const err = new TypeError("Invalid file mode");
+      err.code = "ERR_INVALID_ARG_VALUE";
+      throw err;
+    }
+    return mode;
+  }
+  function chmodSync(path, mode) { host.fsChmod(toPathStr(path), fileMode(mode)); }
   function symlinkSync(target, path) { host.fsSymlink(toPathStr(target), toPathStr(path)); }
   function readlinkSync(path) { return host.fsReadlink(toPathStr(path)); }
-  function openSync(path, flags = "r") { return host.fsOpen(toPathStr(path), String(flags)); }
+  function openSync(path, flags = "r", mode = 0o666) {
+    const c = getFsConstants();
+    const f = flags ?? "r";
+    let bits;
+    switch (f) {
+      case "r": bits = c.O_RDONLY; break;
+      case "rs": case "sr": bits = c.O_RDONLY | c.O_SYNC; break;
+      case "r+": bits = c.O_RDWR; break;
+      case "rs+": case "sr+": bits = c.O_RDWR | c.O_SYNC; break;
+      case "w": case "wx": case "xw": case "w+": case "wx+": case "xw+":
+      case "a": case "ax": case "xa": case "a+": case "ax+": case "xa+":
+      case "as": case "sa": case "as+": case "sa+":
+        bits = c.O_CREAT | (f.includes("+") ? c.O_RDWR : c.O_WRONLY)
+          | (f.includes("a") ? c.O_APPEND : c.O_TRUNC)
+          | (f.includes("x") ? c.O_EXCL : 0) | (f.includes("s") ? c.O_SYNC : 0);
+        break;
+      default:
+        if (!Number.isInteger(f) || f < -2147483648 || f > 2147483647) {
+          const err = new TypeError("Invalid file open flags");
+          err.code = "ERR_INVALID_ARG_VALUE";
+          throw err;
+        }
+        bits = f;
+    }
+    return host.fsOpen(toPathStr(path), bits, fileMode(mode ?? 0o666));
+  }
   function readSync(fd, buffer, offset = 0, length = buffer.byteLength - offset, position = null) {
     const reqLen = Number(length);
     const raw = host.fsReadFd(fd | 0, reqLen, position == null ? undefined : Number(position));
@@ -387,11 +467,12 @@ export function init(host, handle) {
       if (!this._closed) { this._closed = true; closeSync(this.fd); }
     }
   }
-  async function openPromise(path, flags = "r") {
-    return new FileHandle(openSync(path, flags));
+  async function openPromise(path, flags, mode) {
+    return new FileHandle(openSync(path, flags, mode));
   }
 
   const fsPromises = {
+    get constants() { return getFsConstants(); },
     readFile: asyncify(readFileSync),
     writeFile: asyncify(writeFileSync),
     appendFile: asyncify(appendFileSync),
@@ -413,7 +494,7 @@ export function init(host, handle) {
   };
 
   const fsMod = {
-    constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
+    get constants() { return getFsConstants(); },
     readFileSync, writeFileSync, appendFileSync, existsSync, statSync, lstatSync,
     readdirSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, realpathSync,
     renameSync, copyFileSync, accessSync, chmodSync, symlinkSync, readlinkSync,

@@ -1260,12 +1260,19 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::GetByVal, &[loader, mods, fn_idx]);
             let id_reg = self.alloc()?;
             self.number(id_reg, target_mod_id as f64)?;
-            self.emit(Opcode::Call1, &[dst, loader, id_reg]);
+            if let Some(hook) = self.analysis.source_loader {
+                let defer = self.alloc()?;
+                self.get_global(defer, hook)?;
+                self.get_id(defer, defer, "deferImport")?;
+                self.emit(Opcode::Call2, &[dst, defer, loader, id_reg]);
+            } else {
+                self.emit(Opcode::Call1, &[dst, loader, id_reg]);
+            }
             self.release(mark);
             return Ok(());
         }
-        // Non-literal or unbundled dynamic import(expr): evaluate specifier inside try/catch,
-        // then reject with TypeError per capability-safe mode.
+        // @ref LLP 0019.003#6-source-loader — only a source host can discover
+        // a new file here. Specifier evaluation errors reject in either mode.
         let mark = self.mark();
         let try_start = self.ir.label();
         let try_end = self.ir.label();
@@ -1275,10 +1282,26 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir.bind(try_start);
         let spec_reg = self.alloc()?;
         self.expr_into(&ie.source, spec_reg)?;
-        self.throw_error(
-            "TypeError",
-            "dynamic runtime module loading is disabled in capability-safe mode",
-        )?;
+        let done = self.ir.label();
+        if let Some(hook) = self.analysis.source_loader {
+            let importer = self.alloc()?;
+            self.string(importer, &self.analysis.module_url);
+            let loader = self.alloc()?;
+            self.get_global(loader, hook)?;
+            self.get_id(loader, loader, "importFile")?;
+            if let Some(opts) = &ie.options {
+                let options = self.expr(opts)?;
+                self.emit(Opcode::Call3, &[dst, loader, importer, spec_reg, options]);
+            } else {
+                self.emit(Opcode::Call2, &[dst, loader, importer, spec_reg]);
+            }
+            self.ir.jump(done);
+        } else {
+            self.throw_error(
+                "TypeError",
+                "dynamic runtime module loading is disabled in capability-safe mode",
+            )?;
+        }
         self.ir.bind(try_end);
 
         self.ir.bind(catch_lbl);
@@ -1287,6 +1310,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let rej_fn = self.alloc()?;
         self.get_id(rej_fn, p_ctor, "reject")?;
         self.call_registers(dst, rej_fn, Some(p_ctor), &[err_reg])?;
+        self.ir.bind(done);
         self.ir.handler(try_start, try_end, catch_lbl, err_reg);
         self.release(mark);
         Ok(())

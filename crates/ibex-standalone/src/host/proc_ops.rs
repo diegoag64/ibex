@@ -41,6 +41,7 @@ pub const OP_CHILD_KILL: u16 = 39;
 pub const OP_SIGNAL_WATCH: u16 = 45;
 pub const OP_STDIN_SET_RAW_MODE: u16 = 46;
 pub const OP_TUI_INVALIDATE: u16 = 48;
+pub const OP_INSPECT: u16 = 105;
 
 #[cfg(unix)]
 pub const OP_GETUID: u16 = 100;
@@ -220,6 +221,26 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let mut err = io::stderr().lock();
             let _ = err.write_all(&bytes).and_then(|()| err.flush());
             Ok(Value::TRUE)
+        }
+        // @ref LLP 0014.000#24-shared-cycle-safe-formatter-inspect_fmtrs-shapetable-type-sketches--complete-console
+        // Keep inspection inert and bounded even when Node options request unlimited output.
+        OP_INSPECT => {
+            let limit = |index: usize, default: usize, max: usize| {
+                args.get(index)
+                    .and_then(|v| v.as_f64())
+                    .map_or(default, |n| (n as usize).min(max))
+            };
+            let opts = ibex_vm::InspectFormatOptions {
+                max_depth: limit(1, 3, 64),
+                color: args.get(2).and_then(|v| v.as_bool()).unwrap_or(false),
+                max_array_items: limit(3, 100, 10_000),
+                max_collection_items: limit(3, 100, 10_000),
+                max_string_len: limit(4, 10_000, 32_768),
+                ..Default::default()
+            };
+            let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let text = ibex_vm::format_inspect(vm, value, &opts);
+            alloc_str_val(vm, &text)
         }
         OP_IS_TTY => {
             let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;

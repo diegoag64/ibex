@@ -83,23 +83,6 @@ impl<'a> Lower<'_, '_, 'a> {
         self.number(mod_idx, self.analysis.module_id as f64)?;
         let mod_obj = self.alloc()?;
         self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, mod_idx]);
-        // @ref LLP 0019.003#6-source-loader — reuse the same live module across graphs.
-        // A cycle crossing a runtime load must see the parent's partial exports.
-        if let Some((hook, filename)) = &self.analysis.cjs_registration {
-            let register = self.alloc()?;
-            self.get_global(register, hook)?;
-            let path = self.alloc()?;
-            self.string(path, filename);
-            let cached = self.alloc()?;
-            self.emit(Opcode::Call2, &[cached, register, mod_obj, path]);
-            let fresh = self.ir.label();
-            self.ir.branch(Opcode::JStrictEq, &[mod_obj, cached], fresh);
-            self.emit(Opcode::PutByVal, &[cjs_arr, mod_idx, cached]);
-            self.store_synth(SynthId::CjsModule, cached)?;
-            self.emit_cjs_export_bridge()?;
-            self.emit(Opcode::RetUndef, &[]);
-            self.ir.bind(fresh);
-        }
         self.store_synth(SynthId::CjsModule, mod_obj)?;
         let exp_obj = self.alloc()?;
         self.get_id(exp_obj, mod_obj, "exports")?;
@@ -112,6 +95,11 @@ impl<'a> Lower<'_, '_, 'a> {
     /// `cjs_mods[mod_id].exports` so `import * as ns from "cjs"` and `return_module_namespace`
     /// observe all own enumerable properties of `module.exports` plus `default`.
     pub(crate) fn emit_cjs_export_bridge(&mut self) -> Result<()> {
+        // A source host constructs a facade only for an actual ESM import.
+        // Enumerating exports here would invoke getters on ordinary require().
+        if self.analysis.source_loader.is_some() && !self.analysis.freeze_cjs_exports {
+            return Ok(());
+        }
         let mark = self.mark();
         let mods = self.synth_reg(SynthId::ModulesArray)?;
         let mod_idx = self.alloc()?;
@@ -162,6 +150,13 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::GetByVal, &[run_dep, mods, run_idx]);
         let id_reg = self.alloc()?;
         self.number(id_reg, dep_mod as f64)?;
+        if self.analysis.source_loader.is_some() && !matches!(dep_kind, CjsDepKind::EsmNamespace) {
+            let parent = self.alloc()?;
+            self.load_synth(parent, SynthId::CjsModule)?;
+            self.emit(Opcode::Call2, &[dst, run_dep, id_reg, parent]);
+            self.release(mark);
+            return Ok(());
+        }
         let ign = self.alloc()?;
         self.emit(Opcode::Call1, &[ign, run_dep, id_reg]);
 

@@ -71,7 +71,7 @@ Ibex is built for coding agents from the ground up. Instead of Chrome DevTools, 
 
 The standalone runner has [experimental Node compatibility](./llp/0019.003-node-compatibility.rfc.md).
 Use trusted programs with their dependencies already installed. The runner can
-read files, load CommonJS plugins and open network listeners with the flags below.
+read files, load CommonJS and ESM plugins, and open network listeners with the flags below.
 
 ```sh
 cargo build --locked --release -p ibex-standalone --features net,sqlite --bins

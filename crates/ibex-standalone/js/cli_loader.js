@@ -1,49 +1,74 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
 export function init(load, entry) {
-  const { modules, pathDirname, fileURLToPath, proc, readFileSync } = globalThis.__ibex_cli_handle._ctx;
-  const cache = Object.create(null);
+  const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = globalThis.__ibex_cli_handle._ctx;
+  const Module = modules["node:module"];
+  const lookup = proc.getBuiltinModule;
+  const cache = Module._cache = Object.create(null);
+  // Consume each precompiled initializer once. After eviction a real file may have changed.
+  const pending = Object.create(null);
   let main;
-  function createRequire(base) {
-    const filename = base instanceof URL || String(base).startsWith("file:")
-      ? fileURLToPath(base) : String(base);
-    const dir = pathDirname(filename);
-    function resolve(spec) {
-      if (proc.getBuiltinModule(spec) !== undefined) return spec;
-      if (spec.startsWith("node:")) {
+  let request;
+
+  function searchPaths(dir) {
+    const paths = [];
+    for (;;) {
+      if (!dir.endsWith("/node_modules")) paths.push(pathResolve(dir, "node_modules"));
+      const up = pathDirname(dir);
+      if (up === dir) return paths;
+      dir = up;
+    }
+  }
+
+  function missing(spec, parent) {
+    const stack = [];
+    const seen = new Set();
+    for (let mod = parent; mod && !seen.has(mod); mod = mod.parent) {
+      seen.add(mod);
+      stack.push(mod.filename || mod.id);
+    }
+    const reason = "Cannot find module '" + spec + "'";
+    const err = new Error(stack.length ? reason + "\nRequire stack:\n- " + stack.join("\n- ") : reason);
+    err.code = "MODULE_NOT_FOUND";
+    err.requireStack = stack;
+    return err;
+  }
+
+  function bindRequire(parent) {
+    const dir = parent.path;
+    function resolveFile(spec, forRequire) {
+      const path = load(dir, spec);
+      if (path === null) {
+        const name = spec.startsWith("node:") ? spec : "node:" + spec;
+        const err = new Error("ibex: unsupported Node built-in " + name);
+        err.code = "ERR_NOT_IMPLEMENTED";
+        throw err;
+      }
+      if (forRequire && spec.startsWith("node:")) {
         const err = new Error("No such built-in module: " + spec);
         err.code = "ERR_UNKNOWN_BUILTIN_MODULE";
         throw err;
       }
-      const path = load(dir, spec);
-      if (path === undefined) {
-        const err = new Error("Cannot find module '" + spec + "'");
-        err.code = "MODULE_NOT_FOUND";
-        throw err;
-      }
+      if (path === undefined) throw missing(spec, parent);
       return path;
     }
+    function resolve(spec) {
+      return lookup(spec) !== undefined ? spec : resolveFile(spec, false);
+    }
+    resolve.paths = spec => {
+      if (lookup(spec) !== undefined) return null;
+      return spec.startsWith("./") || spec.startsWith("../") ? [dir] : parent.paths.slice();
+    };
     function require(spec) {
-      const builtin = proc.getBuiltinModule(spec);
-      if (builtin !== undefined) return builtin;
-      const path = resolve(spec);
-      if (cache[path]) return cache[path].exports;
-      if (path.endsWith(".json")) {
-        const exports = JSON.parse(readFileSync(path, "utf8"));
-        cache[path] = { filename: path, exports };
-        return exports;
+      const builtin = lookup(spec);
+      if (builtin !== undefined) {
+        return !spec.startsWith("node:") && cache[spec] ? cache[spec].exports : builtin;
       }
-      if (!/\.(cjs|js)$/.test(path)) {
-        const err = new Error("Unsupported runtime module: " + path);
-        err.code = "ERR_NOT_IMPLEMENTED";
+      if (spec === "") {
+        const err = new TypeError("The argument 'id' must be a non-empty string");
+        err.code = "ERR_INVALID_ARG_VALUE";
         throw err;
       }
-      try {
-        const ns = load(path, Object.keys(cache));
-        return cache[path] ? cache[path].exports : ns;
-      } catch (err) {
-        delete cache[path];
-        throw err;
-      }
+      return requireFile(resolveFile(spec, true), parent);
     }
     require.resolve = resolve;
     require.cache = cache;
@@ -51,16 +76,219 @@ export function init(load, entry) {
     return require;
   }
 
-  modules["node:module"].createRequire = createRequire;
-  globalThis.__ibex_register_cjs = (mod, filename) => {
-    if (filename.startsWith("__ibex_node/")) return mod;
-    if (cache[filename]) return cache[filename];
-    cache[filename] = mod;
-    if (filename === entry) main = mod;
-    mod.id = mod === main ? "." : filename;
-    mod.filename = filename;
-    mod.path = pathDirname(filename);
-    mod.require = createRequire(filename);
-    return mod;
+  Module.createRequire = function createRequire(base) {
+    let name = base;
+    if (base instanceof URL || (typeof base === "string" && base.startsWith("file:"))) {
+      try { name = fileURLToPath(base); } catch { name = null; }
+    }
+    if (typeof name !== "string" || !name.startsWith("/")) {
+      const err = new TypeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string. Received " +
+        modules["node:util"].inspect(base));
+      err.code = "ERR_INVALID_ARG_VALUE";
+      throw err;
+    }
+    const filename = name.endsWith("/") ? name + "noop.js" : name;
+    const parent = new Module(filename);
+    parent.filename = filename;
+    parent.paths = searchPaths(parent.path);
+    return bindRequire(parent);
   };
+
+  function requireFile(path, parent) {
+    const cached = cache[path];
+    if (cached) {
+      if (parent && !parent.children.includes(cached)) parent.children.push(cached);
+      return cached.exports;
+    }
+    const init = pending[path];
+    if (!init && !path.endsWith(".json")) {
+      if (!/\.(cjs|js)$/.test(path)) {
+        const err = new Error("Unsupported runtime module: " + path);
+        err.code = "ERR_NOT_IMPLEMENTED";
+        throw err;
+      }
+      // The nested bootstrap runs synchronously. Only its entry inherits this parent.
+      const previous = request;
+      request = { path, parent };
+      try {
+        const ns = load(path, Object.keys(cache).concat(Object.keys(pending)));
+        return cache[path] ? cache[path].exports : ns;
+      } finally {
+        request = previous;
+      }
+    }
+    delete pending[path];
+    const mod = new Module(path, parent);
+    if (path === entry && !main) {
+      main = mod;
+      mod.id = ".";
+    }
+    cache[path] = mod;
+    try {
+      mod.filename = path;
+      mod.paths = searchPaths(mod.path);
+      Object.defineProperty(mod, "require", { value: bindRequire(mod), writable: true, configurable: true });
+      if (init) init(mod);
+      else mod.exports = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+      mod.loaded = true;
+      return mod.exports;
+    } catch (err) {
+      delete cache[path];
+      if (parent) {
+        const index = parent.children.indexOf(mod);
+        if (index !== -1) parent.children.splice(index, 1);
+      }
+      throw err;
+    }
+  }
+
+  // An ESM evaluation and its namespace survive require.cache eviction.
+  // Keep the original graph's promise state machine for modules with top-level await.
+  const esm = new Map();
+  const namespaces = new Map();
+  const imports = new Map();
+  const immediate = globalThis.setImmediate;
+  const nextTurn = () => new Promise(resolve => immediate(resolve));
+
+  function namespace(path, value, ns) {
+    if (namespaces.has(path)) return namespaces.get(path);
+    if (!ns) ns = Object.create(null);
+    if (!Object.isFrozen(ns)) {
+      if (!path.endsWith(".json")) {
+        if (value != null && (typeof value === "object" || typeof value === "function")) {
+          Object.assign(ns, value);
+        }
+        ns["module.exports"] = value;
+      }
+      ns.default = value;
+      Object.freeze(ns);
+    }
+    namespaces.set(path, ns);
+    return ns;
+  }
+
+  function link(paths, initializers, mods) {
+    const count = paths.length;
+    const original = mods[count];
+    const root = request;
+    for (let id = 0; id < count; id++) {
+      const path = paths[id];
+      if (!path || path.startsWith("__ibex_")) continue;
+      if (path.startsWith("file:")) {
+        const file = fileURLToPath(path);
+        const prefix = "/__ibex_node/";
+        const key = file.startsWith(prefix) ? file.slice(prefix.length, -".mjs".length) : file;
+        let record = esm.get(key);
+        if (record) mods[id] = record.ns;
+        else {
+          record = { ns: mods[id], evaluate: () => original(id) };
+          esm.set(key, record);
+        }
+        paths[id] = record;
+        continue;
+      }
+      if (cache[path] || pending[path]) continue;
+      pending[path] = mod => {
+        if (path.endsWith(".json")) {
+          initializers[id](mods);
+          mod.exports = mods[id].default;
+        } else {
+          mods[count + 2][id] = mod;
+          initializers[id].call(mod.exports, mods);
+        }
+      };
+    }
+
+    return function run(id, parent) {
+      const path = paths[id];
+      if (path && typeof path === "object") return path.evaluate();
+      if (!path || path.startsWith("__ibex_")) {
+        if (parent && path && path.startsWith("__ibex_node/")) {
+          const spec = path.slice("__ibex_node/".length, -".cjs".length);
+          if (!spec.startsWith("node:") && cache[spec]) return cache[spec].exports;
+        }
+        const result = original(id);
+        return parent ? mods[count + 2][id].exports : result;
+      }
+      if (parent) return requireFile(path, parent);
+      if (path === entry || (root && path === root.path)) {
+        requireFile(path, root ? root.parent : null);
+        return;
+      }
+      if (!namespaces.has(path)) {
+        const value = requireFile(path, undefined);
+        namespace(path, value, mods[id]);
+      }
+      mods[id] = namespaces.get(path);
+      if (!path.endsWith(".json")) mods[count + 2][id] = cache[path] || { exports: mods[id].default };
+    };
+  }
+
+  link.importMeta = url => {
+    const filename = fileURLToPath(url);
+    const dirname = pathDirname(filename);
+    function resolve(specifier) {
+      const spec = String(specifier);
+      if (spec.startsWith("node:")) return spec;
+      if (lookup(spec) !== undefined) return "node:" + spec;
+      if (/^(?:\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(spec)) return new URL(spec, url).href;
+      const path = load(dirname, spec, true);
+      if (path === null) return "node:" + spec;
+      if (path === undefined) {
+        const err = new Error("Cannot find package '" + spec + "' imported from " + filename);
+        err.code = "ERR_MODULE_NOT_FOUND";
+        throw err;
+      }
+      return modules["node:url"].pathToFileURL(path).href;
+    }
+    return Object.assign(Object.create(null), { dirname, filename, main: filename === entry, resolve, url });
+  };
+
+  // A dynamic import always crosses an asynchronous boundary, even if its
+  // initializer was bundled. A synchronous require still finishes in this turn.
+  link.deferImport = (loader, id) => nextTurn().then(() => loader(id));
+  link.importFile = async (base, specifier, options) => {
+    const spec = `${specifier}`;
+    await nextTurn();
+    const builtin = lookup(spec);
+    const dir = pathDirname(fileURLToPath(base));
+    const path = builtin !== undefined ? (spec.startsWith("node:") ? spec : "node:" + spec)
+      : load(dir, spec.startsWith("file:") ? fileURLToPath(spec) : spec, true);
+    if (!path) {
+      const err = new Error("Cannot find module '" + spec + "' imported from " + base);
+      err.code = path === null ? "ERR_NOT_IMPLEMENTED"
+        : spec.startsWith("node:") ? "ERR_UNKNOWN_BUILTIN_MODULE" : "ERR_MODULE_NOT_FOUND";
+      throw err;
+    }
+    if (path.endsWith(".json") && options?.with?.type !== "json") {
+      const err = new TypeError("JSON module requires an import attribute of type json");
+      err.code = "ERR_IMPORT_ATTRIBUTE_MISSING";
+      throw err;
+    }
+    if (imports.has(path)) return imports.get(path);
+    const result = importResolved(path, builtin);
+    imports.set(path, result);
+    return result;
+  };
+
+  async function importResolved(path, builtin) {
+    const record = esm.get(path);
+    if (record) {
+      await record.evaluate();
+      return record.ns;
+    }
+    if (namespaces.has(path)) return namespaces.get(path);
+    if (builtin !== undefined) return namespace(path, builtin);
+    if (cache[path] || pending[path] || path.endsWith(".json")) {
+      return namespace(path, requireFile(path, undefined));
+    }
+    if (!/\.(mjs|js|cjs|ts|mts|cts)$/.test(path)) {
+      const err = new TypeError("Unsupported import extension: " + path);
+      err.code = "ERR_UNKNOWN_FILE_EXTENSION";
+      throw err;
+    }
+    return load(path, Object.keys(cache).concat(Object.keys(pending)));
+  }
+
+  globalThis.__ibex_link_source = link;
 }

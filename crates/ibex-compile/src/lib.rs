@@ -71,7 +71,7 @@ pub use limits::CompileLimits;
 pub use modules::{compile_file, compile_file_with_boundary_report};
 pub use resolver::{
     ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
-    compile_with_resolver,
+    compile_module, compile_with_resolver,
 };
 
 /// JSX lowering mode (`LLP 0006.003`).
@@ -255,7 +255,7 @@ pub fn compile_source(
     opts: &CompileOptions,
 ) -> std::result::Result<Vec<u8>, CompileError> {
     if opts.return_module_namespace {
-        return resolver::compile_single_module_with_exports(source, opts);
+        return compile_module(source, opts);
     }
     compile(source, opts).map_err(|mut error| {
         error.message = format!("{}: {}", opts.filename, error.message);
@@ -269,7 +269,9 @@ pub fn compile_module_with_exports(
     source: &str,
     opts: &CompileOptions,
 ) -> std::result::Result<Vec<u8>, CompileError> {
-    resolver::compile_single_module_with_exports(source, opts)
+    let mut cloned = opts.clone();
+    cloned.return_module_namespace = true;
+    compile_module(source, &cloned)
 }
 
 /// Compile a file (and its relative module graph) whose entry function directly returns its
@@ -294,7 +296,7 @@ pub fn compile_source_with_boundary_report(
     let mut cloned = opts.clone();
     cloned.check_boundaries = true;
     if cloned.return_module_namespace {
-        return resolver::compile_single_module_with_exports_and_report(source, &cloned);
+        return resolver::compile_module_with_report(source, &cloned);
     }
     compile_with_report(source, &cloned)
 }

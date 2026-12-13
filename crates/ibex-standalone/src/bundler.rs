@@ -5,7 +5,7 @@ use crate::native_resolver::{
     CompiledIbxLeaf, GraphMode, IbxLinkMode, NativeCompileError, NativeCompileResult, compile_graph,
 };
 use crate::{ALL_NODE_BARE, SUPPORTED_NODE_BUILTINS};
-use ibex_compile::{CompileDiagnostic, CompileLimits, CompileOptions, compile_source};
+use ibex_compile::{CompileDiagnostic, CompileLimits, CompileOptions, compile_module};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -57,7 +57,7 @@ impl From<NativeCompileError> for BundleError {
 /// - `Auto`: uses the zero-`bun` Oxc multi-file native resolver first, falling back to `Bun.build`
 ///   only for bare `node_modules` packages or cyclic ESM imports.
 /// - `Native`: forces zero-`bun` native multi-file compilation (no `bun` subprocess ever).
-/// - `Bun`: forces `Bun.build` followed by `ibex_compile::compile_source`.
+/// - `Bun`: forces `Bun.build` followed by `ibex_compile::compile_module`.
 pub fn compile_entry(
     entry: &Path,
     minify: bool,
@@ -195,7 +195,9 @@ fn compile_with_mode(
         },
         ..CompileOptions::default()
     };
-    let ibc_bytes = compile_source(&bundle_src, &compile_opts).map_err(|e| BundleError {
+    // Bun lowers even unused built-in exports to top-level var declarations.
+    // Keep them module-local so TextEncoder, URL, etc. cannot overwrite host globals.
+    let ibc_bytes = compile_module(&bundle_src, &compile_opts).map_err(|e| BundleError {
         message: format!("ibex: compile error: {e}"),
         diagnostics: e.diagnostics,
     })?;
@@ -333,18 +335,18 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
 
 #[rustfmt::skip]
 const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
-    ("node:assert", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail","strict"]),
-    ("node:assert/strict", &["strict","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail"]),
+    ("node:assert", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail","strict"]),
+    ("node:assert/strict", &["strict","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail"]),
     ("node:buffer", &["Buffer","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["spawnSync","execFileSync","spawn"]),
     ("node:console", &["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"]),
     ("node:crypto", &["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
     ("node:events", &["EventEmitter","once"]),
     ("node:fs", &["constants","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","mkdirSync","mkdtempSync","rmSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","symlinkSync","readlinkSync","openSync","readSync","writeSync","closeSync","fstatSync","createReadStream","createWriteStream","promises"]),
-    ("node:fs/promises", &["readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"]),
-    ("node:http", &["createServer","Server","IncomingMessage","ServerResponse"]),
-    ("node:module", &["createRequire","builtinModules","isBuiltin"]),
-    ("node:os", &["EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"]),
+    ("node:fs/promises", &["constants","readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"]),
+    ("node:http", &["METHODS","STATUS_CODES","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
+    ("node:module", &["Module","createRequire","builtinModules","isBuiltin"]),
+    ("node:os", &["constants","EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"]),
     ("node:path", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
     ("node:path/posix", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
     ("node:perf_hooks", &["performance","Performance"]),
@@ -361,7 +363,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:timers/promises", &["setTimeout","setImmediate"]),
     ("node:tty", &["isatty"]),
     ("node:url", &["URL","URLSearchParams","fileURLToPath","pathToFileURL"]),
-    ("node:util", &["format","inspect","promisify","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
+    ("node:util", &["format","formatWithOptions","inspect","promisify","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &["isUint8Array","isDate","isRegExp","isPromise","isArrayBuffer"]),
     ("node:zlib", &["gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"]),
 ];
@@ -381,11 +383,17 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
         src.push_str("module.exports = __m;");
         return src;
     }
+    src.push_str("export default __m;\n");
+    if name == "node:constants" {
+        for key in crate::host::constants::exports() {
+            src.push_str(&format!("export const {key} = __m.{key};\n"));
+        }
+        return src;
+    }
     let (_, exports) = NODE_NAMED_EXPORTS
         .iter()
         .find(|(key, _)| *key == name)
         .expect("supported Node built-in needs export metadata");
-    src.push_str("export default __m;\n");
     for export in *exports {
         src.push_str(&format!("export const {export} = __m.{export};\n"));
     }

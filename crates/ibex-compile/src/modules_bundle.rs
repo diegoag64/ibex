@@ -131,6 +131,7 @@ pub(crate) fn build_bundle_entry(
     has_cjs: bool,
     return_module_namespace: bool,
     checkpoint: Option<&str>,
+    host_files: Option<(&str, Vec<Option<String>>)>,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
     let mut num_ics = 0u16;
@@ -208,6 +209,27 @@ pub(crate) fn build_bundle_entry(
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 4, errors]);
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 5, is_async_arr]);
     ir.emit(Opcode::ArrayPush, &[mods_arr, run_dep]);
+
+    // @ref LLP 0019.003#6-source-loader — the standalone loader owns require.cache.
+    // Capture its runner in both static dependencies and lazy imports. Preserve the
+    // original state machine for ESM, including rejected promises.
+    if let Some((hook, paths)) = host_files {
+        let files = call_base;
+        ir.emit(Opcode::NewArray, &[files, nlo, nhi]);
+        for path in paths {
+            if let Some(name) = path {
+                let [a, b, c, d] = module.intern_string(&name).to_le_bytes();
+                ir.emit(Opcode::LoadStr, &[tmp, a, b, c, d]);
+            } else {
+                ir.emit(Opcode::LoadUndef, &[tmp]);
+            }
+            ir.emit(Opcode::ArrayPush, &[files, tmp]);
+        }
+        emit_get_global(&mut ir, module, &mut num_ics, tmp, hook)?;
+        ir.emit(Opcode::Call3, &[run_dep, tmp, files, init_fns, mods_arr]);
+        emit_int(&mut ir, module, pools, tmp, m)?;
+        ir.emit(Opcode::PutByVal, &[mods_arr, tmp, run_dep]);
+    }
 
     // import_lazy = closure(helpers.import_lazy, [mods_arr, run_dep, import_promises, states, errors])
     let [ia, ib] = helpers.import_lazy.to_le_bytes();

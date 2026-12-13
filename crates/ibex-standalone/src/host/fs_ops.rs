@@ -443,6 +443,22 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             if EMBEDDED_VFS.with(|v| v.borrow().exists(&path)) {
                 return Ok(Value::UNDEFINED);
             }
+            #[cfg(unix)]
+            {
+                let mode = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
+                let name = std::ffi::CString::new(path.as_bytes())
+                    .map_err(|_| throw_io(vm, "Invalid file path"))?;
+                // SAFETY: the nul-terminated allocation outlives this call.
+                if unsafe { libc::access(name.as_ptr(), mode) } != 0 {
+                    return Err(throw_errno(
+                        vm,
+                        &io::Error::last_os_error(),
+                        "access",
+                        Some(&path),
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
             fs::metadata(&path).map_err(|e| throw_errno(vm, &e, "access", Some(&path)))?;
             Ok(Value::UNDEFINED)
         }
@@ -479,45 +495,23 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         }
         OP_FS_OPEN => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let flags = args
-                .get(1)
-                .copied()
-                .map(|v| to_string_val(vm, v))
-                .transpose()?
-                .unwrap_or_else(|| "r".to_string());
+            let flags = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
             let mut opts = OpenOptions::new();
-            match flags.as_str() {
-                "r" | "rs" | "sr" => {
-                    opts.read(true);
-                }
-                "r+" | "rs+" | "sr+" => {
-                    opts.read(true).write(true);
-                }
-                "w" => {
-                    opts.write(true).create(true).truncate(true);
-                }
-                "wx" | "xw" => {
-                    opts.write(true).create_new(true);
-                }
-                "w+" => {
-                    opts.read(true).write(true).create(true).truncate(true);
-                }
-                "wx+" | "xw+" => {
-                    opts.read(true).write(true).create_new(true);
-                }
-                "a" => {
-                    opts.append(true).create(true);
-                }
-                "ax" | "xa" => {
-                    opts.append(true).create_new(true);
-                }
-                "a+" => {
-                    opts.read(true).append(true).create(true);
-                }
-                _ => {
-                    opts.read(true);
-                }
+            // The string and numeric APIs share the target's flag values.
+            let access = flags & (libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR);
+            opts.read(access == libc::O_RDONLY || access == libc::O_RDWR)
+                .write(access == libc::O_WRONLY || access == libc::O_RDWR);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mode = args.get(2).and_then(|v| v.as_f64()).unwrap_or(0o666 as f64) as u32;
+                opts.custom_flags(flags).mode(mode);
             }
+            #[cfg(not(unix))]
+            opts.create(flags & libc::O_CREAT != 0)
+                .create_new(flags & libc::O_CREAT != 0 && flags & libc::O_EXCL != 0)
+                .append(flags & libc::O_APPEND != 0)
+                .truncate(flags & libc::O_TRUNC != 0);
             let file = opts
                 .open(&path)
                 .map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;

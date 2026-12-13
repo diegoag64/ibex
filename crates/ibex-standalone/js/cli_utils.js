@@ -159,27 +159,63 @@ export function init(host, handle) {
     return String(str).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
   }
   function styleText(_fmt, str) { return String(str); }
-  function utilFormat(f, ...args) {
-    if (typeof f !== "string") return [f, ...args].map((x) => (typeof x === "string" ? x : String(x))).join(" ");
-    if (args.length === 0) return f;
-    let i = 0;
-    let out = f.replace(/%[sdifjoO%]/g, (m) => {
-      if (m === "%%") return "%";
-      if (i >= args.length) return m;
-      const v = args[i++];
-      if (m === "%s") return String(v);
-      if (m === "%d") return String(Number(v));
-      if (m === "%i") return String(parseInt(v));
-      if (m === "%f") return String(parseFloat(v));
-      if (m === "%j" || m === "%o" || m === "%O") { try { return JSON.stringify(v); } catch { return String(v); } }
-      return String(v);
-    });
-    while (i < args.length) out += " " + String(args[i++]);
-    return out;
+  function utilInspect(val, opts, depth, colors) {
+    if (opts && typeof opts === "object") {
+      depth = opts.depth;
+      colors = opts.colors;
+    }
+    const items = opts?.maxArrayLength;
+    const length = opts?.maxStringLength;
+    return host.inspect(val, depth === null ? Infinity : (depth ?? 2) + 1, !!colors,
+      items === null ? Infinity : items, length === null ? Infinity : length);
   }
-  function utilInspect(val) {
-    if (typeof val === "string") return val;
-    try { return JSON.stringify(val, null, 2); } catch { return String(val); }
+  utilInspect.custom = Symbol.for("nodejs.util.inspect.custom");
+  function utilFormat(...args) {
+    return formatWithOptions({}, ...args);
+  }
+  function formatWithOptions(opts, ...args) {
+    if (opts === null || typeof opts !== "object" || Array.isArray(opts)) {
+      const err = new TypeError('The "inspectOptions" argument must be an object');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (args.length === 0) return "";
+    let i = 0;
+    const parts = [];
+    if (typeof args[0] === "string") {
+      const first = args[i++];
+      if (args.length === 1) return first;
+      parts.push(first.replace(/%[sdifjoOc%]/g, token => {
+        if (token === "%%") return "%";
+        if (i >= args.length) return token;
+        const v = args[i++];
+        if (token === "%c") return "";
+        if (token === "%j") {
+          try { return String(JSON.stringify(v)); }
+          catch (err) {
+            if (err instanceof TypeError && /circular|cyclic/i.test(err.message)) return "[Circular]";
+            throw err;
+          }
+        }
+        if (token === "%o") return utilInspect(v, { ...opts, depth: 4 });
+        if (token === "%O") return utilInspect(v, opts);
+        if (token === "%s") {
+          if (v !== null && typeof v === "object") {
+            return utilInspect(v, { ...opts, colors: false, depth: 0 });
+          }
+          if (typeof v === "bigint") return String(v) + "n";
+          return Object.is(v, -0) ? "-0" : String(v);
+        }
+        if (typeof v === "symbol") return "NaN";
+        if (typeof v === "bigint" && token !== "%f") return String(v) + "n";
+        const n = token === "%d" ? Number(v) : token === "%i" ? parseInt(v) : parseFloat(v);
+        return Object.is(n, -0) ? "-0" : String(n);
+      }));
+    }
+    for (; i < args.length; i++) {
+      parts.push(typeof args[i] === "string" ? args[i] : utilInspect(args[i], opts));
+    }
+    return parts.join(" ");
   }
   function promisify(fn) {
     return function (...args) {
@@ -259,7 +295,7 @@ export function init(host, handle) {
   }
 
   const utilMod = {
-    format: utilFormat, inspect: utilInspect, promisify, deprecate: (fn) => fn,
+    format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate: (fn) => fn,
     stripVTControlCharacters, styleText, parseArgs, isDeepStrictEqual,
     inherits(ctor, superCtor) { Object.setPrototypeOf(ctor.prototype, superCtor.prototype); },
     TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder,
@@ -273,14 +309,73 @@ export function init(host, handle) {
   };
 
   // --- node:assert ---
-  function assertFn(cond, msg) { if (!cond) throw new Error(msg || "Assertion failed"); }
+  class AssertionError extends Error {
+    constructor({ actual, expected, operator, message }) {
+      super(message || "Expected " + utilInspect(actual) + " " + operator + " " + utilInspect(expected));
+      this.name = "AssertionError";
+      this.code = "ERR_ASSERTION";
+      this.actual = actual;
+      this.expected = expected;
+      this.operator = operator;
+      this.generatedMessage = !message;
+    }
+  }
+  function failure(actual, expected, operator, message) {
+    if (message instanceof Error) throw message;
+    throw new AssertionError({actual, expected, operator, message});
+  }
+  function assertFn(cond, msg) { if (!cond) failure(cond, true, "==", msg); }
+  assertFn.AssertionError = AssertionError;
   assertFn.ok = assertFn;
-  assertFn.strictEqual = (a, b, m) => { if (!Object.is(a, b)) throw new Error(m || `Expected ${a} === ${b}`); };
-  assertFn.notStrictEqual = (a, b, m) => { if (Object.is(a, b)) throw new Error(m || `Expected ${a} !== ${b}`); };
-  assertFn.deepStrictEqual = (a, b, m) => { if (!isDeepStrictEqual(a, b)) throw new Error(m || "deepStrictEqual failed"); };
-  assertFn.notDeepStrictEqual = (a, b, m) => { if (isDeepStrictEqual(a, b)) throw new Error(m || "notDeepStrictEqual failed"); };
-  assertFn.throws = (fn, m) => { let threw = false; try { fn(); } catch { threw = true; } if (!threw) throw new Error(m || "Expected function to throw"); };
-  assertFn.fail = (m) => { throw new Error(m || "Assertion failed"); };
+  assertFn.strictEqual = (a, b, m) => { if (!Object.is(a, b)) failure(a, b, "strictEqual", m); };
+  assertFn.notStrictEqual = (a, b, m) => { if (Object.is(a, b)) failure(a, b, "notStrictEqual", m); };
+  assertFn.deepStrictEqual = (a, b, m) => { if (!isDeepStrictEqual(a, b)) failure(a, b, "deepStrictEqual", m); };
+  assertFn.notDeepStrictEqual = (a, b, m) => { if (isDeepStrictEqual(a, b)) failure(a, b, "notDeepStrictEqual", m); };
+  const noError = Symbol();
+  function expectError(actual, expected, operator, message) {
+    if (typeof expected === "string") { message = expected; expected = undefined; }
+    if (actual === noError) failure(undefined, expected, operator, message);
+    if (expected === undefined) return;
+    if (expected instanceof RegExp) {
+      if (expected.test(String(actual))) return;
+    } else if (typeof expected === "function") {
+      if (expected.prototype && actual instanceof expected) return;
+      if (expected !== Error && !(expected.prototype instanceof Error) && expected(actual) === true) return;
+    } else if (expected !== null && typeof expected === "object") {
+      const keys = Object.keys(expected);
+      if (expected instanceof Error) keys.push("name", "message");
+      if (keys.length === 0) {
+        const err = new TypeError("Expected a non-empty error matcher");
+        err.code = "ERR_INVALID_ARG_VALUE";
+        throw err;
+      }
+      if (actual !== null && typeof actual === "object" && keys.every(key => {
+        if (!(key in actual)) return false;
+        const value = expected[key];
+        return value instanceof RegExp && typeof actual[key] === "string"
+          ? value.test(actual[key]) : isDeepStrictEqual(actual[key], value);
+      })) return;
+    }
+    failure(actual, expected, operator, message);
+  }
+  assertFn.throws = (fn, expected, message) => {
+    if (typeof fn !== "function") throw Object.assign(new TypeError("Expected a function"), {code:"ERR_INVALID_ARG_TYPE"});
+    let actual = noError;
+    try { fn(); } catch (error) { actual = error; }
+    expectError(actual, expected, "throws", message);
+  };
+  assertFn.rejects = async (fn, expected, message) => {
+    const promise = typeof fn === "function" ? fn() : fn;
+    if (!promise || typeof promise.then !== "function") {
+      const err = new TypeError("Expected a promise");
+      err.code = typeof fn === "function" ? "ERR_INVALID_RETURN_VALUE" : "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    let actual = noError;
+    try { await promise; } catch (error) { actual = error; }
+    expectError(actual, expected, "rejects", message);
+  };
+  assertFn.fail = m => failure(undefined, undefined, "fail", m || "Failed");
 
   // --- node:readline & node:readline/promises (live line-by-line over streaming stdin/Readable) ---
   class Interface extends EventEmitter {
@@ -605,10 +700,23 @@ export function init(host, handle) {
     }
     return req;
   }
-  const moduleMod = { createRequire, isBuiltin };
-  modules["node:module"] = moduleMod;
+  function Module(id = "", parent) {
+    this.id = id;
+    this.path = pathDirname(id);
+    this.exports = {};
+    this.filename = null;
+    this.loaded = false;
+    this.children = [];
+    Object.defineProperty(this, "parent", { value: parent, writable: true, configurable: true });
+    if (parent && parent.children) parent.children.push(this);
+  }
+  Module.prototype.require = function(spec) {
+    return Module.createRequire(this.filename || pathResolve(this.id))(spec);
+  };
+  Object.assign(Module, { Module, createRequire, isBuiltin });
+  modules["node:module"] = Module;
   // Optional shims have already registered. Freeze the name table, keeping exports mutable.
   Object.freeze(modules);
-  moduleMod.builtinModules = Object.freeze(Object.keys(modules)
+  Module.builtinModules = Object.freeze(Object.keys(modules)
     .map((key) => key === "node:sqlite" ? key : key.slice(5)).sort());
 }

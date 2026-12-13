@@ -86,12 +86,23 @@ pub struct ResolvedModule {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolveError {
     pub message: String,
+    defer_loading: bool,
 }
 
 impl ResolveError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            defer_loading: false,
+        }
+    }
+
+    /// A file host may retry a missing require or lazy import when it executes.
+    /// Never defer static ESM links or errors in a closed graph.
+    pub fn deferred_load(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            defer_loading: true,
         }
     }
 }
@@ -106,9 +117,11 @@ impl std::error::Error for ResolveError {}
 
 /// Host-supplied module resolver decoupling `ibex-compile` from filesystem & NPM policy.
 pub trait ModuleResolver {
-    /// Only a host with its own loader may bind non-literal require and register
-    /// CommonJS modules by filename. The default graph stays closed.
-    fn cjs_registration(&self) -> Option<&'static str> {
+    /// Optional source host hook (paths, initializers, module table) -> runDependency.
+    /// ESM files are identified by URL, CommonJS and JSON by filename. The host
+    /// binds require and provides deferImport and importFile for import expressions.
+    /// The default graph stays closed.
+    fn source_loader(&self) -> Option<&'static str> {
         None
     }
 
@@ -140,20 +153,17 @@ pub fn compile_with_resolver(
         None
     };
     graph
-        .compile_with_report(entry_idx, checkpoint, resolver.cjs_registration())
+        .compile_with_report(entry_idx, checkpoint, resolver.source_loader())
         .map(|(b, _)| b)
 }
 
-/// Compile a single in-memory ES/TS module returning its exports namespace object directly
-/// (with live-binding getters and zero `globalThis` pollution).
-pub(crate) fn compile_single_module_with_exports(
-    source: &str,
-    opts: &CompileOptions,
-) -> Result<Vec<u8>> {
-    compile_single_module_with_exports_and_report(source, opts).map(|(b, _)| b)
+/// Compile an in-memory ES/TS module with module-scoped bindings, even when
+/// the caller does not need its exports. Imports must already be bundled.
+pub fn compile_module(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
+    compile_module_with_report(source, opts).map(|(b, _)| b)
 }
 
-pub(crate) fn compile_single_module_with_exports_and_report(
+pub(crate) fn compile_module_with_report(
     source: &str,
     opts: &CompileOptions,
 ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
@@ -187,11 +197,9 @@ pub(crate) fn compile_single_module_with_exports_and_report(
         id: opts.filename.clone(),
         source: source.to_string(),
     };
-    let mut cloned = opts.clone();
-    cloned.return_module_namespace = true;
-    cloned.check_cancelled(CancelPoint::Entry)?;
+    opts.check_cancelled(CancelPoint::Entry)?;
     let allocator = Allocator::default();
-    let mut graph = ResolverGraph::new(&allocator, &cloned);
+    let mut graph = ResolverGraph::new(&allocator, opts);
     let entry_idx = graph.load_entry(&opts.filename, &mut r)?;
     graph.compile_with_report(entry_idx, None, None)
 }
@@ -272,29 +280,32 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             } else {
                 self.nodes[from_id].source
             };
-            let target = resolver
-                .resolve(ResolveRequest {
-                    specifier: &spec,
-                    importer_id: Some(&importer_id),
-                    importer_package: Some(&importer_pkg),
-                    import_kind: ImportKind::DynamicImport,
-                })
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    CompileError::with_diagnostics(
-                        format!("{importer_id}:{line}:{col}: {msg}"),
-                        vec![crate::CompileDiagnostic {
-                            file: importer_id.clone(),
-                            line,
-                            col,
-                            end_line: None,
-                            end_col: None,
-                            code: "E_RESOLVE".to_owned(),
-                            message: msg,
-                            source_line: crate::limits::extract_source_line(raw_src, line),
-                        }],
-                    )
-                })?;
+            let target = resolver.resolve(ResolveRequest {
+                specifier: &spec,
+                importer_id: Some(&importer_id),
+                importer_package: Some(&importer_pkg),
+                import_kind: ImportKind::DynamicImport,
+            });
+            if resolver.source_loader().is_some() && target.as_ref().is_err_and(|e| e.defer_loading)
+            {
+                continue;
+            }
+            let target = target.map_err(|e| {
+                let msg = e.to_string();
+                CompileError::with_diagnostics(
+                    format!("{importer_id}:{line}:{col}: {msg}"),
+                    vec![crate::CompileDiagnostic {
+                        file: importer_id.clone(),
+                        line,
+                        col,
+                        end_line: None,
+                        end_col: None,
+                        code: "E_RESOLVE".to_owned(),
+                        message: msg,
+                        source_line: crate::limits::extract_source_line(raw_src, line),
+                    }],
+                )
+            })?;
             let target_id = self.load_resolved(
                 target,
                 Some((&importer_id, &importer_pkg, &spec)),
@@ -651,36 +662,42 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 &built.semantic,
                 &line_index,
                 &resolved.id,
-                resolver.cjs_registration().is_some(),
+                resolver.source_loader().is_some(),
             )?;
             for (span, spec) in reqs {
                 let (l, c) = line_index.line_col(span.start);
-                let target = resolver
-                    .resolve(ResolveRequest {
-                        specifier: &spec,
-                        importer_id: Some(&resolved.id),
-                        importer_package: Some(&resolved.package_id),
-                        import_kind: ImportKind::CjsRequire,
-                    })
-                    .map_err(|e| {
-                        let msg = e.to_string();
-                        CompileError::with_diagnostics(
-                            format!("{}:{l}:{c}: {msg}", resolved.id),
-                            vec![crate::CompileDiagnostic {
-                                file: resolved.id.clone(),
-                                line: l,
-                                col: c,
-                                end_line: None,
-                                end_col: None,
-                                code: "E_RESOLVE".to_owned(),
-                                message: msg,
-                                source_line: crate::limits::extract_source_line(
-                                    entry_raw_source.unwrap_or(source),
-                                    l,
-                                ),
-                            }],
-                        )
-                    })?;
+                let target = resolver.resolve(ResolveRequest {
+                    specifier: &spec,
+                    importer_id: Some(&resolved.id),
+                    importer_package: Some(&resolved.package_id),
+                    import_kind: ImportKind::CjsRequire,
+                });
+                // @ref LLP 0019.003#6-source-loader — preserve the original call so
+                // a try block can catch the miss and an unused branch stays inert.
+                if resolver.source_loader().is_some()
+                    && target.as_ref().is_err_and(|e| e.defer_loading)
+                {
+                    continue;
+                }
+                let target = target.map_err(|e| {
+                    let msg = e.to_string();
+                    CompileError::with_diagnostics(
+                        format!("{}:{l}:{c}: {msg}", resolved.id),
+                        vec![crate::CompileDiagnostic {
+                            file: resolved.id.clone(),
+                            line: l,
+                            col: c,
+                            end_line: None,
+                            end_col: None,
+                            code: "E_RESOLVE".to_owned(),
+                            message: msg,
+                            source_line: crate::limits::extract_source_line(
+                                entry_raw_source.unwrap_or(source),
+                                l,
+                            ),
+                        }],
+                    )
+                })?;
                 let dep_id = self.load_resolved(
                     target,
                     Some((&resolved.id, &resolved.package_id, &spec)),
@@ -766,10 +783,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             }
             self.visiting_esm.remove(&resolved.id);
             self.visiting_tla.pop();
-
-            for (span_start, spec) in collect_literal_dynamic_imports(&built.semantic) {
-                self.pending_dynamic.push((my_id, span_start, spec));
-            }
+        }
+        // @ref LLP 0005.005#1-static-bundle-lazy-import-acyclic-top-level-await-and-importmeta
+        // A CommonJS caller can import ESM with the same deferred evaluation.
+        for (span_start, spec) in collect_literal_dynamic_imports(&built.semantic) {
+            self.pending_dynamic.push((my_id, span_start, spec));
         }
 
         let node = &mut self.nodes[my_id];
@@ -885,10 +903,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     &is_async,
                     &live_exports,
                 )?;
-                if plan.is_cjs {
-                    plan.cjs_registration =
-                        registration.map(|hook| (hook, live_nodes[id].id.clone()));
-                }
+                plan.source_loader = registration;
                 plan.freeze_cjs_exports = self
                     .opts
                     .package_policy
@@ -978,6 +993,19 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         crate::limits::check_function_count(&entry_label, cursor, &self.opts.limits)?;
 
         // 7. Emit fn#0 (bundle bootstrap) and helpers.
+        // @ref LLP 0019.003#6-source-loader — bind precompiled initializers by
+        // filename before any module can require a sibling via a computed path.
+        let host_files = registration.map(|hook| {
+            let paths = live_nodes
+                .iter()
+                .map(|node| match node.format {
+                    ModuleFormat::Cjs | ModuleFormat::Json => Some(node.id.clone()),
+                    ModuleFormat::Esm => Some(crate::modules_bundle::filename_to_url(&node.id)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (hook, paths)
+        });
         let bootstrap = build_bundle_entry(
             &mut module,
             &mut pools,
@@ -988,6 +1016,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             has_cjs,
             self.opts.return_module_namespace,
             checkpoint,
+            host_files,
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
