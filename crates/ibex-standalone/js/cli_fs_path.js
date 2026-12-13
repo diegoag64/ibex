@@ -201,7 +201,108 @@ export function init(host, handle) {
     const encoded = resolved.split("/").map(encodeFilePathSegment).join("/");
     return new URL("file://" + encoded);
   }
-  const urlMod = { URL: globalThis.URL, URLSearchParams: globalThis.URLSearchParams, fileURLToPath, pathToFileURL };
+  // @ref LLP 0019.003#52-http-client — support both URL objects and legacy options used by HTTP packages.
+  function urlToHttpOptions(url) {
+    const opts = Object.assign(Object.create(null), url);
+    opts.protocol = url.protocol;
+    opts.hostname = url.hostname.replace(/^\[|\]$/g, "");
+    opts.hash = url.hash;
+    opts.search = url.search;
+    opts.pathname = url.pathname;
+    opts.path = url.pathname + url.search;
+    opts.href = url.href;
+    if (url.port) opts.port = Number(url.port);
+    if (url.username || url.password)
+      opts.auth = decodeURIComponent(url.username) + ":" + decodeURIComponent(url.password);
+    return opts;
+  }
+  function formatUrl(input, options = {}) {
+    if (typeof input === "string") input = parseUrl(input);
+    if (input instanceof URL) {
+      const copy = new URL(input.href);
+      if (options.auth === false) copy.username = copy.password = "";
+      if (options.fragment === false) copy.hash = "";
+      if (options.search === false) copy.search = "";
+      return copy.href;
+    }
+    let protocol = input.protocol || "";
+    if (protocol && !protocol.endsWith(":")) protocol += ":";
+    let hostname = input.hostname || "";
+    if (hostname.includes(":") && !hostname.startsWith("[")) hostname = "[" + hostname + "]";
+    const host = input.host || (hostname ? hostname + (input.port ? ":" + input.port : "") : "");
+    const auth = input.auth ? encodeURIComponent(input.auth).replace(/%3A/ig, ":") + "@" : "";
+    let path = (input.pathname || "").replace(/\?/g, "%3F").replace(/#/g, "%23");
+    let search = input.search || "";
+    if (!search && input.query && typeof input.query === "object")
+      search = modules["node:querystring"].stringify(input.query);
+    if (search && !search.startsWith("?")) search = "?" + search;
+    let hash = input.hash || "";
+    if (hash && !hash.startsWith("#")) hash = "#" + hash;
+    const slashes = input.slashes || host || protocol === "file:";
+    if (slashes && path && !path.startsWith("/")) path = "/" + path;
+    return protocol + (slashes ? "//" : "") + auth + host + path + search.replace(/#/g, "%23") + hash;
+  }
+  class Url {
+    constructor() {
+      this.protocol = this.slashes = this.auth = this.host = this.port = this.hostname = null;
+      this.hash = this.search = this.query = this.pathname = this.path = this.href = null;
+    }
+    parse(input, parseQueryString, slashesDenoteHost) {
+      if (typeof input !== "string") throw Object.assign(new TypeError("Expected a URL string"), {code:"ERR_INVALID_ARG_TYPE"});
+      let source = input.trim();
+      const authority = slashesDenoteHost && source.startsWith("//");
+      if (authority || /^[a-z][a-z0-9+.-]*:\/\//i.test(source)) {
+        const url = new URL(authority ? "http:" + source : source);
+        this.protocol = authority ? null : url.protocol;
+        this.slashes = true;
+        this.hostname = url.hostname.replace(/^\[|\]$/g, "");
+        this.host = url.host;
+        this.port = url.port || null;
+        if (url.username || url.password)
+          this.auth = decodeURIComponent(url.username) + (url.password ? ":" + decodeURIComponent(url.password) : "");
+        source = url.pathname + url.search + url.hash;
+        if (!url.search && url.href.endsWith("?")) source += "?";
+      } else if (/^[a-z][a-z0-9+.-]*:/i.test(source)) {
+        const i = source.indexOf(":") + 1;
+        this.protocol = source.slice(0,i).toLowerCase();
+        source = source.slice(i);
+      }
+      const fragment = source.indexOf("#");
+      if (fragment >= 0) {
+        this.hash = source.slice(fragment);
+        source = source.slice(0,fragment);
+      }
+      const index = source.indexOf("?");
+      if (index >= 0) {
+        this.search = source.slice(index);
+        this.query = this.search.slice(1);
+        source = source.slice(0,index);
+      }
+      if (parseQueryString) this.query = modules["node:querystring"].parse(this.query || "");
+      this.pathname = source || null;
+      this.path = (source + (this.search || "")) || null;
+      this.href = formatUrl(this);
+      return this;
+    }
+    format() { return formatUrl(this); }
+    resolve(relative) { return resolveUrl(this.href, relative); }
+    resolveObject(relative) { return parseUrl(this.resolve(relative)); }
+  }
+  function parseUrl(input, parseQueryString, slashesDenoteHost) {
+    if (input instanceof Url) return input;
+    return new Url().parse(input, parseQueryString, slashesDenoteHost);
+  }
+  function resolveUrl(base, relative) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(base)) return new URL(relative, base).href;
+    const origin = "http://localhost";
+    const result = new URL(relative, new URL(base, origin)).href;
+    return result.startsWith(origin + "/") ? result.slice(origin.length + (base.startsWith("/") ? 0 : 1)) : result;
+  }
+  const urlMod = {
+    URL: globalThis.URL, URLSearchParams: globalThis.URLSearchParams, fileURLToPath, pathToFileURL,
+    Url, parse:parseUrl, format:formatUrl, resolve:resolveUrl, urlToHttpOptions,
+    resolveObject(base, relative) { return parseUrl(resolveUrl(base, relative)); },
+  };
 
   // --- node:fs ---
   function parseEncodingOpt(opts) {

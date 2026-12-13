@@ -352,6 +352,12 @@ export function init(host, handle) {
   function assertFn(cond, msg) { if (!cond) failure(cond, true, "==", msg); }
   assertFn.AssertionError = AssertionError;
   assertFn.ok = assertFn;
+  assertFn.equal = (a, b, msg) => {
+    if (a != b && !(Number.isNaN(a) && Number.isNaN(b))) failure(a, b, "==", msg);
+  };
+  assertFn.notEqual = (a, b, msg) => {
+    if (a == b || (Number.isNaN(a) && Number.isNaN(b))) failure(a, b, "!=", msg);
+  };
   assertFn.strictEqual = (a, b, m) => { if (!Object.is(a, b)) failure(a, b, "strictEqual", m); };
   assertFn.notStrictEqual = (a, b, m) => { if (Object.is(a, b)) failure(a, b, "notStrictEqual", m); };
   assertFn.deepStrictEqual = (a, b, m) => { if (!isDeepStrictEqual(a, b)) failure(a, b, "deepStrictEqual", m); };
@@ -493,6 +499,91 @@ export function init(host, handle) {
     return rl;
   }
 
+  // @ref LLP 0019.003#52-http-client — whatwg-url and tr46 use the low-level RFC 3492 codec.
+  const ucs2 = {
+    decode(text) { return Array.from(text, c => c.codePointAt(0)); },
+    encode(points) { return Array.from(points, n => String.fromCodePoint(n)).join(""); },
+  };
+  const digits = "abcdefghijklmnopqrstuvwxyz0123456789";
+  function threshold(k, bias) { return Math.max(1, Math.min(26, k - bias)); }
+  function adapt(delta, size, first) {
+    let value = Math.floor(delta / (first ? 700 : 2));
+    value += Math.floor(value / size);
+    let bias = 0;
+    while (value > 455) {
+      value = Math.floor(value / 35);
+      bias += 36;
+    }
+    return bias + Math.floor(36 * value / (value + 38));
+  }
+  function bounded(value) {
+    if (value > 2147483647) throw new RangeError("Overflow: input needs wider integers to process");
+    return value;
+  }
+  function encodeLabel(text) {
+    const points = ucs2.decode(text);
+    const basic = points.filter(n => n < 128);
+    let result = basic.length ? ucs2.encode(basic) + "-" : "";
+    let handled = basic.length, bias = 72, delta = 0, start = 128;
+    while (handled < points.length) {
+      let next = Infinity;
+      for (const n of points) if (n >= start && n < next) next = n;
+      delta = bounded(delta + (next - start) * (handled + 1));
+      for (const n of points) {
+        if (n < next) delta = bounded(delta + 1);
+        if (n !== next) continue;
+        let q = delta;
+        for (let k = 36; ; k += 36) {
+          const t = threshold(k, bias);
+          if (q < t) break;
+          result += digits[t + (q-t) % (36-t)];
+          q = Math.floor((q-t) / (36-t));
+        }
+        result += digits[q];
+        bias = adapt(delta, handled + 1, handled === basic.length);
+        handled++;
+        delta = 0;
+      }
+      start = next + 1;
+      delta++;
+    }
+    return result;
+  }
+  function decodeLabel(text) {
+    const split = text.lastIndexOf("-");
+    const out = split > 0 ? ucs2.decode(text.slice(0,split)) : [];
+    if (out.some(n => n >= 128)) throw new RangeError("Illegal input >= 0x80");
+    let pos = split > 0 ? split + 1 : 0, bias = 72, index = 0, point = 128;
+    while (pos < text.length) {
+      const prev = index;
+      let weight = 1;
+      for (let k = 36; ; k += 36) {
+        if (pos >= text.length) throw new RangeError("Invalid input");
+        const digit = digits.indexOf(text[pos++].toLowerCase());
+        if (digit < 0) throw new RangeError("Invalid input");
+        index = bounded(index + digit * weight);
+        const t = threshold(k, bias);
+        if (digit < t) break;
+        weight = bounded(weight * (36 - t));
+      }
+      const count = out.length + 1;
+      bias = adapt(index - prev, count, prev === 0);
+      point += Math.floor(index / count);
+      index %= count;
+      out.splice(index++, 0, point);
+    }
+    return ucs2.encode(out);
+  }
+  function mapLabels(value, fn) {
+    const offset = value.lastIndexOf("@") + 1;
+    return value.slice(0, offset) + value.slice(offset).split(/[.\u3002\uff0e\uff61]/).map(fn).join(".");
+  }
+  modules["node:punycode"] = {
+    ucs2, encode:encodeLabel, decode:decodeLabel,
+    toASCII(value) { return mapLabels(value, label => /[^\x00-\x7f]/.test(label) ? "xn--" + encodeLabel(label) : label); },
+    toUnicode(value) { return mapLabels(value, label => /^xn--/i.test(label) ? decodeLabel(label.slice(4).toLowerCase()) : label); },
+  };
+
   // --- node:querystring ---
   const qsMod = {
     parse(str, sep = "&", eq = "=") {
@@ -530,6 +621,47 @@ export function init(host, handle) {
   qsMod.encode = qsMod.stringify;
 
   // --- node:stream/promises & node:stream/web ---
+  function finished(stream, opts, cb) {
+    if (typeof opts === "function") { cb = opts; opts = {}; }
+    if (typeof cb !== "function") throw Object.assign(new TypeError("Expected a callback"), {code:"ERR_INVALID_ARG_TYPE"});
+    const {Readable, Writable} = modules["node:stream"];
+    let reading = opts?.readable ?? (stream instanceof Readable);
+    let writing = opts?.writable ?? (stream instanceof Writable);
+    if (stream.readableEnded || stream._ended) reading = false;
+    if (stream.writableFinished) writing = false;
+    let called = false;
+    function cleanup() {
+      stream.off("error", fail).off("end", end).off("finish", finish).off("close", close);
+      opts?.signal?.removeEventListener("abort", abort);
+    }
+    function done(err) {
+      if (called) return;
+      called = true;
+      if (opts?.cleanup || opts?.signal) cleanup();
+      if (err) cb.call(stream, err);
+      else cb.call(stream);
+    }
+    const check = () => { if (!reading && !writing) done(); };
+    const end = () => { reading = false; check(); };
+    const finish = () => { writing = false; check(); };
+    const close = () => {
+      if (reading || writing) done(Object.assign(new Error("Premature close"), {code:"ERR_STREAM_PREMATURE_CLOSE"}));
+      else done();
+    };
+    const fail = err => done(err);
+    const abort = () => done(Object.assign(new Error("The operation was aborted"),
+      {name:"AbortError",code:"ABORT_ERR",cause:opts.signal.reason}));
+    stream.on("end", end).on("finish", finish).on("close", close);
+    if (opts?.error !== false) stream.on("error", fail);
+    if (opts?.signal?.aborted) proc.nextTick(abort);
+    else opts?.signal?.addEventListener("abort", abort, {once:true});
+    if (stream.closed) proc.nextTick(close);
+    else if (!reading && !writing) proc.nextTick(check);
+    return cleanup;
+  }
+  function finishedPromise(stream, opts) {
+    return new Promise((resolve, reject) => finished(stream, opts, err => err ? reject(err) : resolve()));
+  }
   async function pipeline(...streams) {
     for (let i = 0; i < streams.length - 1; i++) streams[i].pipe(streams[i + 1]);
     const last = streams[streams.length - 1];
@@ -684,7 +816,8 @@ export function init(host, handle) {
   modules["node:querystring"] = qsMod;
   modules["node:perf_hooks"] = perfHooks;
   modules["node:stream/web"] = streamWeb;
-  modules["node:stream/promises"] = modules["node:stream"].promises = { pipeline };
+  modules["node:stream"].finished = finished;
+  modules["node:stream/promises"] = modules["node:stream"].promises = { pipeline, finished:finishedPromise };
   modules["node:string_decoder"] = { StringDecoder };
   modules["node:tty"] = ttyMod;
   modules["node:console"] = globalThis.console;

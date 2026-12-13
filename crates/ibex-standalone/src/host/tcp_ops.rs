@@ -12,8 +12,11 @@ use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener as StdListener, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::{Arc, mpsc::Sender};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -276,21 +279,103 @@ impl Connect {
     }
 }
 
-// One pending read and one pending write. A single write_all().await here
-// would starve reads when both peers fill their kernel send buffers.
-async fn transfer(
+// @ref LLP 0019.003#52-http-client — share a single descriptor between
+// Rustls/cleartext I/O on Tokio and the VM thread's socket option calls.
+struct Transport(Arc<TcpStream>);
+
+impl AsyncRead for Transport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            ready!(self.0.poll_read_ready(cx))?;
+            match self.0.try_read_buf(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return Poll::Ready(result.map(|_| ())),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for Transport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            ready!(self.0.poll_write_ready(cx))?;
+            match self.0.try_write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return Poll::Ready(result),
+            }
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(SockRef::from(&*self.0).shutdown(Shutdown::Write))
+    }
+}
+
+struct TlsOptions {
+    name: String,
+    ca: Option<String>,
+}
+
+impl TlsOptions {
+    async fn handshake(
+        self,
+        stream: Transport,
+    ) -> io::Result<tokio_rustls::client::TlsStream<Transport>> {
+        use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
+        let name = ServerName::try_from(self.name).map_err(io::Error::other)?;
+        let config = if let Some(pem) = self.ca {
+            let mut store = rustls::RootCertStore::empty();
+            for der in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                store
+                    .add(der.map_err(io::Error::other)?)
+                    .map_err(io::Error::other)?;
+            }
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(io::Error::other)?
+                    .with_root_certificates(store)
+                    .with_no_client_auth(),
+            )
+        } else {
+            super::net_ops::tls_config().map_err(io::Error::other)?
+        };
+        tokio_rustls::TlsConnector::from(config)
+            .connect(name, stream)
+            .await
+    }
+}
+
+// The writer can stall while a peer is filling our read window. Select
+// cancellation-safe single reads and writes, keeping partial progress across
+// calls. Acknowledge only after flushing Rustls' own encrypted buffers.
+async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
     tx: Sender<HostEvent>,
     id: u64,
-    stream: Arc<TcpStream>,
+    stream: S,
     mut requests: mpsc::Receiver<Request>,
 ) -> io::Result<()> {
-    let mut read_size = 0;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut incoming = Vec::new();
     let mut pending = Vec::new();
     let mut offset = 0;
+    let mut finishing = false;
     loop {
         tokio::select! {
             cmd = requests.recv() => match cmd {
-                Some(Request::Read(size)) => read_size = size,
+                Some(Request::Read(size)) => incoming.resize(size, 0),
                 Some(Request::Write(bytes)) => {
                     if bytes.is_empty() {
                         post(&tx, id, Notice::Written)?;
@@ -299,53 +384,60 @@ async fn transfer(
                         offset = 0;
                     }
                 }
-                Some(Request::Finish) => {
-                    if let Err(e) = SockRef::from(&*stream).shutdown(Shutdown::Write) {
-                        return post(&tx, id, Notice::Error("shutdown", e));
-                    }
-                    post(&tx, id, Notice::Finish)?;
-                }
+                Some(Request::Finish) => finishing = true,
                 None => return Ok(()),
             },
-            ready = stream.readable(), if read_size > 0 => {
-                ready?;
-                let mut bytes = vec![0; read_size];
-                match stream.try_read(&mut bytes) {
-                    Ok(0) => post(&tx, id, Notice::End)?,
-                    Ok(n) => {
-                        bytes.truncate(n);
-                        post(&tx, id, Notice::Data(bytes))?;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(e) => return Err(e),
-                }
-                read_size = 0;
+            result = reader.read(&mut incoming), if !incoming.is_empty() => {
+                let n = result?;
+                incoming.truncate(n);
+                let notice = if n == 0 { Notice::End } else { Notice::Data(std::mem::take(&mut incoming)) };
+                post(&tx, id, notice)?;
             }
-            ready = stream.writable(), if !pending.is_empty() => {
-                match ready.and_then(|_| stream.try_write(&pending[offset..])) {
-                    Ok(0) => return post(&tx, id, Notice::Error("write", io::ErrorKind::WriteZero.into())),
-                    Ok(n) => offset += n,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(e) => return post(&tx, id, Notice::Error("write", e)),
+            result = async {
+                if finishing {
+                    writer.shutdown().await.map(|_| None)
+                } else if offset == pending.len() {
+                    writer.flush().await.map(|_| None)
+                } else {
+                    writer.write(&pending[offset..]).await.map(Some)
                 }
-                if offset == pending.len() {
+            }, if finishing || !pending.is_empty() => match result {
+                Ok(Some(0)) => return post(&tx, id, Notice::Error("write", io::ErrorKind::WriteZero.into())),
+                Ok(Some(n)) => offset += n,
+                Ok(None) if finishing => {
+                    finishing = false;
+                    post(&tx, id, Notice::Finish)?;
+                }
+                Ok(None) => {
                     pending = Vec::new();
                     post(&tx, id, Notice::Written)?;
                 }
+                Err(e) => return post(&tx, id, Notice::Error(if finishing { "shutdown" } else { "write" }, e)),
             }
         }
     }
 }
 
-fn connect(options: Connect) -> u64 {
+fn connect(options: Connect, tls: Option<TlsOptions>) -> u64 {
     let (requests, rx) = mpsc::channel(2);
     let task = Task::register(Some(requests), None);
     let id = task.id;
     let tx = task.tx.clone();
     task.spawn("connect", async move {
         let stream = Arc::new(options.open(&tx, id).await?);
-        post(&tx, id, Notice::Connected(stream.clone()))?;
-        if let Err(e) = transfer(tx.clone(), id, stream, rx).await {
+        let io = Transport(stream.clone());
+        let result = if let Some(tls) = tls {
+            let secure = match tls.handshake(io).await {
+                Ok(conn) => conn,
+                Err(e) => return post(&tx, id, Notice::Error("tls", e)),
+            };
+            post(&tx, id, Notice::Connected(stream))?;
+            transfer(tx.clone(), id, secure, rx).await
+        } else {
+            post(&tx, id, Notice::Connected(stream))?;
+            transfer(tx.clone(), id, io, rx).await
+        };
+        if let Err(e) = result {
             post(&tx, id, Notice::Error("read", e))?;
         }
         Ok(())
@@ -360,7 +452,7 @@ fn accepted(stream: Arc<TcpStream>, slot: OwnedSemaphorePermit) -> u64 {
     let tx = task.tx.clone();
     task.spawn("read", async move {
         let _slot = slot;
-        transfer(tx, id, stream, rx).await
+        transfer(tx, id, Transport(stream), rx).await
     });
     id
 }
@@ -397,6 +489,7 @@ fn addresses(
 
 fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value {
     let code = match err.kind() {
+        _ if syscall == "tls" => "ERR_TLS_HANDSHAKE_FAILED",
         io::ErrorKind::NotFound => "ENOTFOUND",
         io::ErrorKind::PermissionDenied => "EACCES",
         io::ErrorKind::AddrInUse => "EADDRINUSE",
@@ -469,7 +562,19 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 auto_family: boolean(5),
                 timeout: Duration::from_millis(number(6).clamp(10.0, i32::MAX as f64) as u64),
             };
-            Ok(Value::from_f64(connect(options) as f64))
+            let tls = if arg(8).is_string() {
+                Some(TlsOptions {
+                    name: to_string_val(vm, arg(8))?,
+                    ca: if arg(9).is_string() {
+                        Some(to_string_val(vm, arg(9))?)
+                    } else {
+                        None
+                    },
+                })
+            } else {
+                None
+            };
+            Ok(Value::from_f64(connect(options, tls) as f64))
         }
         READ | WRITE => {
             let cmd = if op == READ {

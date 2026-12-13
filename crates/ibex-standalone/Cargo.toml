@@ -26,6 +26,7 @@ net = [
     "dep:tokio",
     "dep:socket2",
     "dep:hyper",
+    "dep:httparse",
     "dep:hyper-util",
     "dep:http",
     "dep:http-body-util",
@@ -72,6 +73,7 @@ subtle = { version = "2.6", optional = true }
 # Optional `+net` feature: B1-tokio/hyper + rustls (ring) + OS CA store (`rustls-platform-verifier`)
 socket2 = { version = "0.6", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util", "macros"], optional = true }
+httparse = { version = "1", optional = true }
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"], optional = true }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"], optional = true }
 http = { version = "1", optional = true }

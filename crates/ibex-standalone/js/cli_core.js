@@ -306,11 +306,12 @@ export function init(host) {
     get File() { return globalThis.File; },
   };
 
+  function initEmitter(target) {
+    target._events = Object.create(null);
+    target._maxListeners = 10;
+  }
   class EventEmitter {
-    constructor() {
-      this._events = Object.create(null);
-      this._maxListeners = 10;
-    }
+    constructor() { initEmitter(this); }
     setMaxListeners(n) { this._maxListeners = n; return this; }
     getMaxListeners() { return this._maxListeners; }
     on(type, fn) {
@@ -378,13 +379,139 @@ export function init(host) {
 
   class Stream extends EventEmitter { static Stream = Stream; }
   class Readable extends Stream {
-    constructor() { super(); this._encoding = null; this._ended = false; this._paused = false; }
-    setEncoding(enc) { this._encoding = normEnc(enc); return this; }
-    resume() { if (this._paused) { this._paused = false; this.emit("resume"); } return this; }
-    pause() { this._paused = true; return this; }
+    constructor(options = {}) {
+      super();
+      this._encoding = null;
+      this._ended = this._paused = this.destroyed = this.closed = false;
+      this.readable = true;
+      this.readableEnded = false;
+      this.readableFlowing = null;
+      this.readableLength = 0;
+      this.readableHighWaterMark = options.highWaterMark ?? 65536;
+      this._chunks = [];
+      if (options.read) this._read = options.read;
+    }
+    // @ref LLP 0019.003#52-http-client — buffer bytes until consumers attach and propagate read demand.
+    setEncoding(enc) {
+      this._encoding = normEnc(enc);
+      this._decoder = new modules["node:string_decoder"].StringDecoder(this._encoding);
+      if (this._chunks.length) {
+        let text = "";
+        for (const chunk of this._chunks) text += this._decoder.write(chunk);
+        if (this._eof) text += this._decoder.end();
+        this._chunks = text ? [text] : [];
+        this.readableLength = text.length;
+      }
+      return this;
+    }
+    on(name, fn) {
+      super.on(name, fn);
+      if (name === "data" && this.readableFlowing === null) this.resume();
+      if (name === "readable") this._schedule(!!this.readableLength || this._eof);
+      return this;
+    }
+    pause() {
+      if (this.readableFlowing !== false) this.emit("pause");
+      this._paused = true;
+      this.readableFlowing = false;
+      return this;
+    }
+    isPaused() { return this.readableFlowing === false; }
+    resume() {
+      if (this.destroyed) return this;
+      this.readableFlowing = true;
+      if (this._paused) { this._paused = false; this.emit("resume"); }
+      this._schedule(false);
+      return this;
+    }
+    _schedule(readable) {
+      if (readable) this._notifyReadable = true;
+      if (this._scheduled || this.destroyed) return;
+      this._scheduled = true;
+      proc.nextTick(() => {
+        this._scheduled = false;
+        if (this.destroyed) return;
+        if (this._notifyReadable) {
+          this._notifyReadable = false;
+          this.emit("readable");
+        }
+        while (this.readableFlowing && !this.destroyed && this._chunks.length) {
+          const data = this._chunks.shift();
+          this.readableLength -= data.length;
+          this.emit("data", data);
+        }
+        if (this.destroyed) return;
+        if (this._needsDrain && this.readableLength < this.readableHighWaterMark) {
+          this._needsDrain = false;
+          this.emit("drain");
+        }
+        if (this._eof && !this.readableLength) {
+          this.readable = false;
+          this._ended = this.readableEnded = true;
+          this._onConsumed?.();
+          this.emit("end");
+          this._close();
+        } else if (!this._paused && this.readableLength < this.readableHighWaterMark) {
+          this._requestRead();
+        }
+      });
+    }
+    _requestRead() {
+      if (this.destroyed || this._eof || this._reading) return;
+      if (this._pullBody) this._pullBody();
+      else if (this._read) {
+        this._reading = true;
+        this._read(this.readableHighWaterMark);
+      }
+    }
+    push(chunk, enc) {
+      this._reading = false;
+      this._queuedStream = true;
+      if (typeof chunk === "string") chunk = Buffer.from(chunk, enc);
+      if (this.destroyed || this._eof) return false;
+      if (chunk === null) {
+        this._eof = true;
+        chunk = this._decoder?.end();
+      } else if (this._decoder) chunk = this._decoder.write(chunk);
+      if (chunk?.length) {
+        this._chunks.push(chunk);
+        this.readableLength += chunk.length;
+      }
+      this._schedule(true);
+      return !this._paused && this.readableLength < this.readableHighWaterMark;
+    }
+    read(size) {
+      if (this.destroyed) return null;
+      if (!this.readableLength || size === 0) {
+        this._requestRead();
+        return null;
+      }
+      if (size > this.readableLength && !this._eof) {
+        this.readableHighWaterMark = Math.max(this.readableHighWaterMark, size);
+        this._requestRead();
+        return null;
+      }
+      const data = this._decoder ? this._chunks.join("") : Buffer.concat(this._chunks);
+      const n = Math.min(size ?? data.length, data.length);
+      this._chunks = n < data.length ? [data.slice(n)] : [];
+      this.readableLength -= n;
+      this._schedule(false);
+      return data.slice(0, n);
+    }
+    _close() {
+      this.destroyed = true;
+      this.readable = false;
+      proc.nextTick(() => {
+        if (this.closed) return;
+        this.closed = true;
+        this.emit("close");
+      });
+    }
     destroy(err) {
-      if (err) this.emit("error", err);
-      this.emit("close");
+      if (this.destroyed) return this;
+      this._chunks.length = this.readableLength = 0;
+      if (err) proc.nextTick(() => this.emit("error", err));
+      this._close();
       return this;
     }
     // @ref LLP 0019.003#51-duplex-tcp — wait for every blocked destination before reading again.
@@ -450,7 +577,7 @@ export function init(host) {
         queue.push(chunk);
         wake();
         // Pull-based sources can stop reading while the consumer processes a chunk.
-        if (!waiting.length && typeof stream.read === "function") stream.pause();
+        if (!waiting.length && stream._queuedStream) stream.pause();
       };
       const end = () => {
         done = true;
@@ -497,11 +624,7 @@ export function init(host) {
     return r;
   };
 
-  class Writable extends Stream {
-    static [Symbol.hasInstance](value) {
-      return Function.prototype[Symbol.hasInstance].call(this, value)
-        || (this === Writable && value instanceof Duplex);
-    }
+  class WritableImpl extends Stream {
     write(chunk, enc, cb) {
       const fn = typeof enc === "function" ? enc : cb;
       if (typeof fn === "function") fn();
@@ -516,9 +639,27 @@ export function init(host) {
     }
     destroy(err) { if (err) this.emit("error", err); this.emit("close"); return this; }
   }
+  // Older stream subclasses initialize the emitter with Writable.call(this).
+  function Writable(options) {
+    if (!new.target && this instanceof Writable) { initEmitter(this); return this; }
+    return Reflect.construct(WritableImpl, [options], new.target || Writable);
+  }
+  Object.setPrototypeOf(Writable, Stream);
+  Writable.prototype = WritableImpl.prototype;
+  Object.defineProperty(Writable.prototype, "constructor", {value:Writable});
+  Object.defineProperty(Writable, Symbol.hasInstance, {
+    value(value) {
+      return Function.prototype[Symbol.hasInstance].call(this, value)
+        || (this === Writable && value instanceof Duplex);
+    },
+  });
   class Duplex extends Readable {
     write(chunk, enc, cb) {
       const fn = typeof enc === "function" ? enc : cb;
+      if (typeof this._write === "function") {
+        this._write(chunk, typeof enc === "string" ? enc : "buffer", fn || (()=>{}));
+        return true;
+      }
       if (typeof fn === "function") fn();
       return true;
     }
@@ -553,7 +694,27 @@ export function init(host) {
       return this;
     }
   }
-  class PassThrough extends Transform {}
+  class PassThrough extends Transform {
+    write(chunk, enc, cb) {
+      const ok = this.push(chunk, typeof enc === "string" ? enc : undefined);
+      if (!ok) this._needsDrain = true;
+      const fn = typeof enc === "function" ? enc : cb;
+      if (fn) proc.nextTick(fn);
+      return ok;
+    }
+    end(chunk, enc, cb) {
+      if (chunk != null && typeof chunk !== "function") this.write(chunk, typeof enc === "string" ? enc : undefined);
+      this.writableEnded = true;
+      this.push(null);
+      proc.nextTick(() => {
+        this.writableFinished = true;
+        this.emit("finish");
+        const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
+        if (fn) fn();
+      });
+      return this;
+    }
+  }
 
   // --- Real timers backed by Rust EventLoop min-heap ---
   const timerCallbacks = new Map();

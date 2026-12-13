@@ -341,79 +341,129 @@ function installNodeHttp(host, ctx, listen) {
     }
   }
 
+  // @ref LLP 0019.003#52-http-client — one public message type for both halves of HTTP.
+  const singleHeaders = new Set(["age", "authorization", "content-length", "content-type",
+    "etag", "expires", "from", "host", "if-modified-since", "if-unmodified-since",
+    "last-modified", "location", "max-forwards", "proxy-authorization", "referer",
+    "retry-after", "server", "user-agent"]);
+
   class IncomingMessage extends Readable {
-    constructor(method, url, pairs, body) {
+    constructor(socket) {
       super();
-      this.method = method;
-      this.url = url.slice(url.indexOf("/", "http://".length));
+      this.socket = socket;
+      this.method = this.statusCode = this.statusMessage = null;
+      this.url = "";
       this.headers = Object.create(null);
+      this.headersDistinct = Object.create(null);
+      this.trailers = Object.create(null);
+      this.trailersDistinct = Object.create(null);
       this.rawHeaders = [];
-      for (const [key, value] of pairs) {
-        this.rawHeaders.push(key, value);
-        if (key === "set-cookie") (this.headers[key] ||= []).push(value);
-        else if (this.headers[key] === undefined) this.headers[key] = value;
-        else this.headers[key] += (key === "cookie" ? "; " : ", ") + value;
-      }
-      this.complete = true;
-      this._body = body;
+      this.rawTrailers = [];
+      this.complete = this.aborted = this.destroyed = this.closed = false;
+      this.readableHighWaterMark = socket?.readableHighWaterMark || 65536;
     }
-    on(name, fn) {
-      super.on(name, fn);
-      if (name === "data" && !this._paused) this.resume();
+    get connection() { return this.socket; }
+    set connection(socket) { this.socket = socket; }
+    get readableEncoding() { return this._encoding; }
+    get signal() {
+      if (!this._ac) {
+        this._ac = new AbortController();
+        if (this.aborted) this._ac.abort();
+      }
+      return this._ac.signal;
+    }
+    _addHeaderLines(lines, trailers = false) {
+      const headers = trailers ? this.trailers : this.headers;
+      const distinct = trailers ? this.trailersDistinct : this.headersDistinct;
+      const raw = trailers ? this.rawTrailers : this.rawHeaders;
+      for (let i = 0; i < lines.length; i += 2) {
+        const name = lines[i], value = lines[i+1], key = name.toLowerCase();
+        raw.push(name, value);
+        (distinct[key] ||= []).push(value);
+        if (key === "set-cookie") (headers[key] ||= []).push(value);
+        else if (headers[key] === undefined) headers[key] = value;
+        else if (this.joinDuplicateHeaders || !singleHeaders.has(key))
+          headers[key] += (key === "cookie" ? "; " : ", ") + value;
+      }
+    }
+    setTimeout(ms, callback) {
+      if (callback) this.on("timeout", callback);
+      this.socket?.setTimeout(ms);
       return this;
     }
-    resume() {
-      super.resume();
-      if (this._ended || this._scheduled) return this;
-      this._scheduled = true;
-      proc.nextTick(() => {
-        this._scheduled = false;
-        if (this._paused || this._ended) return;
-        const bytes = this._body;
-        this._body = null;
-        if (bytes && bytes.length) {
-          const data = Buffer.from(bytes);
-          this.emit("data", this._encoding ? data.toString(this._encoding) : data);
-        }
-        this._ended = true;
-        this.emit("end");
-        this.emit("close");
-      });
+    destroy(err) {
+      if (this.destroyed) return this;
+      this.destroyed = true;
+      if (!this.complete || !this.readableEnded) {
+        this.aborted = true;
+        this._ac?.abort();
+        this.emit("aborted");
+      }
+      this._chunks.length = this.readableLength = 0;
+      this._cancelBody?.();
+      if (err && this.listenerCount("error")) proc.nextTick(() => this.emit("error", err));
+      this._close();
       return this;
     }
   }
 
-  class ServerResponse extends Writable {
-    constructor(req, id, done) {
+  class OutgoingMessage extends Writable {
+    constructor() {
       super();
-      this.req = req;
-      this.statusCode = 200;
-      this.headersSent = false;
-      this.writableEnded = false;
-      this.writableFinished = false;
-      this.writableNeedDrain = false;
-      this.destroyed = false;
-      this._id = id;
-      this._done = done;
+      this.headersSent = this.writableEnded = this.writableFinished = false;
+      this.writableNeedDrain = this.destroyed = this.closed = false;
       this._headers = Object.create(null);
-      this._queue = [];
-      this._queuedBytes = 0;
+      this._names = Object.create(null);
     }
+    get finished() { return this.writableEnded; }
+    get writable() { return !this.destroyed && !this.writableEnded; }
+    get connection() { return this.socket; }
+    set connection(socket) { this.socket = socket; }
     _checkHeaders() {
       if (this.headersSent) throw error("ERR_HTTP_HEADERS_SENT", "Headers already sent");
     }
     setHeader(name, value) {
       this._checkHeaders();
       validateHeaderName(name);
-      validateHeaderValue(name, value);
-      this._headers[name.toLowerCase()] = value;
+      if (Array.isArray(value)) {
+        for (const item of value) validateHeaderValue(name, item);
+      } else validateHeaderValue(name, value);
+      const key = name.toLowerCase();
+      this._names[key] = name;
+      this._headers[key] = value;
+      return this;
+    }
+    appendHeader(name, value) {
+      const current = this.getHeader(name);
+      return this.setHeader(name, current === undefined ? value : [].concat(current, value));
+    }
+    setHeaders(headers) {
+      for (const [key, value] of headers) this.setHeader(key, value);
       return this;
     }
     getHeader(name) { return this._headers[name.toLowerCase()]; }
     getHeaderNames() { return Object.keys(this._headers); }
+    getRawHeaderNames() { return Object.values(this._names); }
     getHeaders() { return Object.assign(Object.create(null), this._headers); }
     hasHeader(name) { return Object.hasOwn(this._headers, name.toLowerCase()); }
-    removeHeader(name) { this._checkHeaders(); delete this._headers[name.toLowerCase()]; }
+    removeHeader(name) {
+      this._checkHeaders();
+      const key = name.toLowerCase();
+      delete this._names[key];
+      delete this._headers[key];
+    }
+  }
+
+  class ServerResponse extends OutgoingMessage {
+    constructor(req, id, done) {
+      super();
+      this.req = req;
+      this.statusCode = 200;
+      this._id = id;
+      this._done = done;
+      this._queue = [];
+      this._queuedBytes = 0;
+    }
     writeHead(status, reason, headers) {
       this._checkHeaders();
       if (typeof reason === "string") this.statusMessage = reason;
@@ -511,6 +561,7 @@ function installNodeHttp(host, ctx, listen) {
       if (this.destroyed || this.writableFinished) return this;
       this.destroyed = true;
       this._queue.length = 0;
+      this.req.destroy();
       host.httpSrvRespAbort(this._id);
       this._done();
       if (err) this.emit("error", err);
@@ -519,7 +570,7 @@ function installNodeHttp(host, ctx, listen) {
     }
   }
 
-  class Server extends EventEmitter {
+  class ServerImpl extends EventEmitter {
     constructor(options, listener) {
       super();
       if (typeof options === "function") listener = options;
@@ -546,7 +597,13 @@ function installNodeHttp(host, ctx, listen) {
       }
       try {
         this._server = listen({ port, hostname }, (id, method, url, pairs, body, state, done) => {
-          const req = new IncomingMessage(method, url, pairs, body);
+          const req = new IncomingMessage(null);
+          req.method = method;
+          req.url = url.slice(url.indexOf("/", "http://".length));
+          for (const pair of pairs) req._addHeaderLines(pair);
+          req.complete = true;
+          if (body?.length) req.push(Buffer.from(body));
+          req.push(null);
           const res = new ServerResponse(req, id, done);
           state.response = res;
           this.emit("request", req, res);
@@ -581,9 +638,14 @@ function installNodeHttp(host, ctx, listen) {
     ref() { if (this._server) this._server.ref(); return this; }
     unref() { if (this._server) this._server.unref(); return this; }
   }
+  function Server(options, listener) {
+    return Reflect.construct(ServerImpl, [options, listener], new.target || Server);
+  }
+  Server.prototype = ServerImpl.prototype;
+  Object.defineProperty(Server.prototype, "constructor", {value:Server});
   function createServer(options, listener) { return new Server(options, listener); }
   modules["node:http"] = {
     METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
-    createServer, Server, IncomingMessage, ServerResponse,
+    createServer, Server, IncomingMessage, ServerResponse, OutgoingMessage,
   };
 }

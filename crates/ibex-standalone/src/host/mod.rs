@@ -12,6 +12,8 @@ pub mod crypto_ops;
 pub mod event_loop;
 pub mod fs_ops;
 #[cfg(feature = "net")]
+mod http_client_ops;
+#[cfg(feature = "net")]
 pub mod http_server_ops;
 #[cfg(feature = "net")]
 pub mod net_ops;
@@ -88,6 +90,9 @@ static CLI_EXTRAS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_ext
 static CLI_SQLITE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_sqlite.ibc"));
 #[cfg(feature = "net")]
 static CLI_NET_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_net.ibc"));
+#[cfg(feature = "net")]
+static CLI_HTTP_CLIENT_IBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_client.ibc"));
 #[cfg(feature = "net")]
 static CLI_HTTP_SERVER_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc"));
@@ -893,6 +898,7 @@ fn install_cli_host_inner(
                 ("tcpClose", tcp_ops::CLOSE),
                 ("tcpRef", tcp_ops::SET_REF),
                 ("tcpOptions", tcp_ops::OPTIONS),
+                ("httpParseHead", http_client_ops::PARSE_HEAD),
             ]);
         }
         ops.extend_from_slice(&[
@@ -944,6 +950,9 @@ fn install_cli_host_inner(
         install(vm, CLI_NET_IBC)?;
         let server = install(vm, CLI_HTTP_SERVER_IBC)?;
         let root = vm.push_root(server);
+        if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+            install(vm, CLI_HTTP_CLIENT_IBC)?;
+        }
         let atom = vm.roots.atoms.intern("__ibex_http_server_handle");
         let global = vm.roots.intrinsics.global_obj;
         put_own_prop_unchecked(vm, global, atom, vm.root_at(root)).map_err(|_| {
@@ -1000,6 +1009,8 @@ fn dispatch_cli_host(
         80..=81 => net_ops::dispatch_net(vm, args, op),
         #[cfg(feature = "net")]
         tcp_ops::LISTEN..=tcp_ops::OPTIONS => tcp_ops::dispatch(vm, args, op),
+        #[cfg(feature = "net")]
+        http_client_ops::PARSE_HEAD => http_client_ops::parse_head(vm, args),
         #[cfg(feature = "net")]
         90..=99 => http_server_ops::dispatch_http_server(vm, args, op),
         _ => Ok(Value::UNDEFINED),

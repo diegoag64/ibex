@@ -314,10 +314,12 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
     if used_node.iter().any(|m| m == "node:sqlite") {
         return StubProfile::Sqlite;
     }
-    let needs_net = used_node
-        .iter()
-        .any(|m| matches!(m.as_str(), "node:http" | "node:net"))
-        || bundle_src.contains("fetch(")
+    let needs_net = used_node.iter().any(|m| {
+        matches!(
+            m.as_str(),
+            "node:http" | "node:https" | "node:net" | "node:tls"
+        )
+    }) || bundle_src.contains("fetch(")
         || bundle_src.contains("globalThis.fetch")
         || bundle_src.contains("new WebSocket")
         || bundle_src.contains("globalThis.WebSocket")
@@ -337,7 +339,7 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
 
 #[rustfmt::skip]
 const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
-    ("node:assert", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail","strict"]),
+    ("node:assert", &["ok","equal","notEqual","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail","strict"]),
     ("node:assert/strict", &["strict","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail"]),
     ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["spawnSync","execFileSync","spawn"]),
@@ -346,7 +348,8 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:events", &["EventEmitter","once"]),
     ("node:fs", &["constants","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","mkdirSync","mkdtempSync","rmSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","symlinkSync","readlinkSync","openSync","readSync","writeSync","closeSync","fstatSync","createReadStream","createWriteStream","promises"]),
     ("node:fs/promises", &["constants","readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"]),
-    ("node:http", &["METHODS","STATUS_CODES","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
+    ("node:http", &["METHODS","STATUS_CODES","Agent","ClientRequest","OutgoingMessage","get","request","globalAgent","maxHeaderSize","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
+    ("node:https", &["Agent","request","get","globalAgent"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin"]),
     ("node:net", &["Server","Socket","Stream","createServer","createConnection","connect","isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
     ("node:os", &["constants","EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"]),
@@ -354,18 +357,20 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:path/posix", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
     ("node:perf_hooks", &["performance","Performance"]),
     ("node:process", &["getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","platform","arch","version","versions","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
+    ("node:punycode", &["ucs2","encode","decode","toASCII","toUnicode"]),
     ("node:querystring", &["parse","stringify","escape","unescape","decode","encode"]),
     ("node:readline", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:readline/promises", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:sqlite", &["DatabaseSync","StatementSync"]),
-    ("node:stream", &["promises","Stream","Readable","Writable","Duplex","Transform","PassThrough"]),
-    ("node:stream/promises", &["pipeline"]),
+    ("node:stream", &["promises","finished","Stream","Readable","Writable","Duplex","Transform","PassThrough"]),
+    ("node:stream/promises", &["pipeline","finished"]),
     ("node:stream/web", &["ReadableStream","WritableStream","TransformStream","TextDecoderStream","TextEncoderStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),
     ("node:string_decoder", &["StringDecoder"]),
     ("node:timers", &["setTimeout","clearTimeout","setInterval","clearInterval","setImmediate","clearImmediate","promises"]),
     ("node:timers/promises", &["setTimeout","setImmediate"]),
+    ("node:tls", &["TLSSocket","connect"]),
     ("node:tty", &["isatty"]),
-    ("node:url", &["URL","URLSearchParams","fileURLToPath","pathToFileURL"]),
+    ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions","fileURLToPath","pathToFileURL"]),
     ("node:util", &["format","formatWithOptions","inspect","getCallSites","promisify","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &["isUint8Array","isDate","isRegExp","isPromise","isArrayBuffer"]),
     ("node:worker_threads", &["isMainThread","isInternalThread","threadName","threadId","resourceLimits","parentPort","workerData","SHARE_ENV","getEnvironmentData","setEnvironmentData"]),
@@ -377,7 +382,13 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
     let mut src = format!("const __m = globalThis.__ibex_node_modules[{name:?}];\n");
     if matches!(
         name,
-        "node:http" | "node:net" | "node:sqlite" | "node:crypto" | "node:zlib"
+        "node:http"
+            | "node:https"
+            | "node:net"
+            | "node:tls"
+            | "node:sqlite"
+            | "node:crypto"
+            | "node:zlib"
     ) {
         src.push_str(&format!(
             "if (__m === undefined) throw new Error('ibex: {name} is disabled in this host');\n"

@@ -263,7 +263,7 @@ fn node_discovery_matches_compiled_features() {
     std::fs::write(
         dir.path().join("discover.cjs"),
         r#"const { builtinModules, isBuiltin } = require("module");
-const enabled = ["crypto", "zlib", "node:sqlite", "sqlite", "http", "net", "worker_threads"];
+const enabled = ["crypto", "zlib", "node:sqlite", "sqlite", "http", "net", "https", "tls", "worker_threads"];
 for (const key of enabled) {
   if (isBuiltin(key) !== builtinModules.includes(key) ||
       isBuiltin(key) !== (process.getBuiltinModule(key) !== undefined)) throw Error(key);
@@ -274,10 +274,12 @@ console.log(enabled.map(isBuiltin).join(","));"#,
     assert_eq!(
         run_node_fixture(&dir, "discover.cjs", &[]),
         format!(
-            "{},{},{},false,{},{},true\n",
+            "{},{},{},false,{},{},{},{},true\n",
             cfg!(feature = "crypto"),
             cfg!(feature = "zlib"),
             cfg!(feature = "sqlite"),
+            cfg!(feature = "net"),
+            cfg!(feature = "net"),
             cfg!(feature = "net"),
             cfg!(feature = "net")
         )
@@ -377,7 +379,7 @@ process.on("beforeExit", () => {
 fn node_http_and_tcp_require_an_enabled_network_host() {
     let dir = TempDir::new("node_network");
     let file = dir.path().join("server.cjs");
-    for name in ["http", "net"] {
+    for name in ["http", "https", "net", "tls"] {
         std::fs::write(
             &file,
             format!("const api = require('{name}'); console.log(typeof api);"),
@@ -990,5 +992,42 @@ for (const n of [0, 201, 1.5, '1', null, {sourceMap:42}]) {
             "ERR_OUT_OF_RANGE\nERR_OUT_OF_RANGE\nERR_OUT_OF_RANGE\n",
             "ERR_INVALID_ARG_TYPE\nERR_INVALID_ARG_TYPE\nERR_INVALID_ARG_TYPE\n"
         )
+    );
+}
+
+#[test]
+fn node_http_dependencies_handle_urls_unicode_and_delayed_stream_consumption() {
+    let dir = TempDir::new("http_deps");
+    std::fs::write(
+        dir.path().join("deps.cjs"),
+        r#"const assert = require("assert");
+const url = require("url");
+const punycode = require("punycode");
+const {Writable, PassThrough} = require("stream");
+const name = 'mañana.🌱';
+assert.equal(2, '2');
+assert.notEqual(1, '2');
+assert.throws(() => assert.strict.equal(2, '2'), assert.AssertionError);
+console.log(punycode.toASCII(name), punycode.toUnicode(punycode.toASCII(name)));
+const address = url.parse("http://u:p@localhost:123/abc?test=42");
+console.log(address.hostname, address.port, address.auth, address.path,
+  url.resolve(url.format(address), "../other"));
+function Wrapper() { Writable.call(this); }
+Wrapper.prototype = Object.create(Writable.prototype);
+const w = new Wrapper();
+w.once("ready", () => console.log("ready"));
+w.emit("ready");
+const stream = new PassThrough();
+stream.end("body");
+Promise.resolve().then(async () => {
+  let result = "";
+  for await (const chunk of stream) result += chunk;
+  console.log(result);
+});"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_node_fixture(&dir, "deps.cjs", &[]),
+        "xn--maana-pta.xn--uh8h mañana.🌱\nlocalhost 123 u:p /abc?test=42 http://u:p@localhost:123/other\nready\nbody\n"
     );
 }

@@ -402,6 +402,8 @@ fn embedded_host_mode_routes_output_and_tui_invalidate_and_soft_exit() {
     let js = r#"
 const net = process.getBuiltinModule("net");
 if (net && (net.createServer || net.connect)) throw Error("raw TCP in embedded terminal");
+if (process.getBuiltinModule("tls") || process.getBuiltinModule("https") ||
+    process.getBuiltinModule("http")?.request) throw Error("HTTP client in embedded terminal");
 console.log("hello-console");
 process.stdout.write("hello-stdout\n");
 process.stderr.write("hello-stderr\n");

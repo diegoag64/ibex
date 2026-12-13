@@ -831,3 +831,210 @@ export function main() {}
     assert!(!build.status.success(), "{build:?}");
     assert!(String::from_utf8_lossy(&build.stderr).contains("TCP sockets"), "{build:?}");
 }
+
+// @ref LLP 0019.003#52-http-client — run the same applications against the standalone source and stub hosts.
+fn check_http_client(name: &str, script: &str, expected: &str) {
+    let dir = TempDir::new("http_client");
+    let entry = dir.path().join(name);
+    let exe = dir.path().join("client");
+    std::fs::write(&entry, script).unwrap();
+    let build = Command::new(ibex_bin())
+        .args([
+            "build",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+        ])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    for result in [
+        Command::new(ibex_bin()).arg(&entry).output(),
+        Command::new(&exe).output(),
+    ] {
+        let out = result.unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    }
+}
+
+#[test]
+fn node_http_client_post_get_head_with_connection_reuse() {
+    check_http_client(
+        "ping-client.mjs",
+        r#"import http, {request, Agent, IncomingMessage, ClientRequest, OutgoingMessage} from 'node:http';
+import {once} from "node:events";
+import assert from "node:assert";
+setTimeout(()=>{throw Error('timeout')},4000).unref();
+const agent = new Agent({keepAlive:true,maxSockets:1});
+const server = http.createServer((req,res)=>{
+  const data=[]; req.on('data',b=>data.push(b));
+  req.on('end',()=>{
+    res.writeHead(201,{'X-From':'api','Set-Cookie':['a=1','b=2']});
+    res.write(req.method+' '+req.url+' '+req.headers['x-req']+' ');
+    res.end(Buffer.concat(data));
+  });
+});
+server.listen(0,'127.0.0.1',async()=>{
+  try {
+    const url = new URL('http://127.0.0.1:'+server.address().port+'/hi?a=1');
+    for(const method of ['POST','GET','HEAD']) {
+      const req=request(url,{method,agent,headers:{'x-req':'ibex'}});
+      console.log('request',req instanceof ClientRequest,req instanceof OutgoingMessage, req.getHeader('X-REQ'));
+      const p=once(req,'response');
+      if (method==='POST') {req.write('hë');req.end(Buffer.from([0,255,127]));}
+      else req.end();
+      const [response]=await p;
+      const parts=[];
+      for await(const chunk of response) parts.push(chunk);
+      console.log('reply',req.reusedSocket,response instanceof IncomingMessage,response.statusCode,response.headers['x-from'],response.headers['set-cookie'].join('/'),Buffer.concat(parts).toString('hex'),response.complete);
+    }
+  } catch(e){console.error(e.stack);process.exitCode=1;} finally {
+    agent.destroy();server.close(()=>console.log('closed'));
+  }
+});
+"#,
+        concat!(
+            "request true true ibex\n",
+            "reply false true 201 api a=1/b=2 504f5354202f68693f613d3120696265782068c3ab00ff7f true\n",
+            "request true true ibex\n",
+            "reply true true 201 api a=1/b=2 474554202f68693f613d31206962657820 true\n",
+            "request true true ibex\nreply true true 201 api a=1/b=2  true\nclosed\n"
+        ),
+    );
+}
+
+#[test]
+fn node_http_agent_queued_origin_can_get_the_last_socket_slot() {
+    check_http_client(
+        "queue.cjs",
+        r#"const http = require("node:http");
+const agent = new http.Agent({keepAlive:true, maxTotalSockets:1});
+const a = http.createServer((req,res) => res.end("a"));
+const b = http.createServer((req,res) => res.end("b"));
+setTimeout(() => {throw Error("starved socket queue")},4000).unref();
+a.listen(0,"127.0.0.1",() => b.listen(0,"127.0.0.1",() => {
+  for (const server of [a,b]) {
+    http.get({agent, host:"127.0.0.1", port:server.address().port}, res => {
+      res.on("data", data => console.log(data.toString(), agent.totalSocketCount));
+      res.on("end", () => {
+        if (server === b) { agent.destroy(); a.close(); b.close(); }
+      });
+    });
+  }
+}));
+"#,
+        "a 1\nb 1\n",
+    );
+}
+
+#[test]
+fn node_http_client_split_chunked_messages_and_trailers() {
+    check_http_client(
+        "http-frame.cjs",
+        r#"const http = require("node:http");
+const net = require("node:net");
+const assert = require("node:assert");
+const {finished} = require("node:stream/promises");
+setTimeout(() => { throw Error("timeout"); }, 5000).unref();
+const server = net.createServer(socket => {
+  socket.once("data", () => {
+    socket.write("HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\nHTTP/1.1 200 Fine\r\nX-A:");
+    setTimeout(() => socket.write(" one\r\nX-A: two\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n", () => {
+      socket.write(Buffer.from([195,13,10,49,13,10,169,13]));
+      setTimeout(() => socket.end("\n0\r\nX-Trailer: done\r\n\r\n"), 5);
+    }), 5);
+  });
+});
+server.listen(0, "127.0.0.1", () => {
+  const req = http.get({host:"127.0.0.1", port:server.address().port}, res => {
+    const data = [];
+    res.setEncoding("utf8");
+    res.on("data", text => data.push(text));
+    res.on("end", () => {
+      assert.strictEqual(res.headersDistinct["x-a"].length, 2);
+      console.log(res.statusMessage, res.headers["x-a"], data.join(""), res.complete, res.trailers["x-trailer"]);
+    });
+    finished(res).then(() => server.close(() => console.log("closed")));
+  });
+  req.on("information", info => console.log(info.statusCode, info.headers.link));
+});
+"#,
+        "103 </style.css>\nFine one, two é true done\nclosed\n",
+    );
+}
+
+#[test]
+fn node_http_client_bounds_disconnect_and_abort() {
+    check_http_client(
+        "http-errors.cjs",
+        r#"const http = require("http");
+const net = require("net");
+const assert = require("assert");
+setTimeout(() => { throw Error("timeout"); }, 5000).unref();
+const server = net.createServer(socket => {
+  socket.once("data", bytes => {
+    if (bytes.toString().startsWith("GET /partial "))
+      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nhi");
+    else socket.end("HTTP/1.1 200 OK\r\nX-Header: " + "b".repeat(1024) + "\r\n\r\n");
+  });
+});
+server.listen(0, "127.0.0.1", async () => {
+  const opts = {host:"127.0.0.1", port:server.address().port};
+  const abort = new AbortController();
+  const results = [];
+  function wait(options) {
+    return new Promise(resolve => {
+      const req = http.get({...opts, ...options}, res => {
+        res.on("error", err => results.push(err.code));
+        res.on("aborted", () => results.push("aborted"));
+        res.resume();
+      });
+      req.on("error", err => results.push(err.code));
+      req.on("close", () => { assert(req.destroyed); resolve(); });
+    });
+  }
+  await wait({maxHeaderSize:64});
+  await wait({path:"/partial"});
+  const canceled = wait({signal:abort.signal});
+  abort.abort();
+  await canceled;
+  server.close(() => console.log(results.sort().join(" ")));
+});
+"#,
+        "ABORT_ERR ECONNRESET HPE_HEADER_OVERFLOW aborted\n",
+    );
+}
+
+#[test]
+fn node_https_rejects_cleartext_and_reports_one_request_error() {
+    check_http_client(
+        "no-tls.mjs",
+        r#"import https, {Agent} from "node:https";
+import {TLSSocket} from "node:tls";
+import {createServer} from "node:net";
+import assert from "node:assert";
+setTimeout(() => {throw Error("timeout")}, 5000).unref();
+const server = createServer(socket => {
+  socket.once("data", data => {
+    assert.strictEqual(data[0], 22);
+    socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  });
+});
+server.listen(0, "127.0.0.1", () => {
+  const req = https.request({host:"127.0.0.1",port:server.address().port,method:"POST",agent:new Agent()},
+    () => assert.fail("accepted cleartext"));
+  let errors = 0;
+  req.on("socket", s => assert(s instanceof TLSSocket && s.encrypted));
+  req.on("error", e => {assert(e.code); errors++;});
+  req.on("close", () => server.close(() => console.log("errors", errors)));
+  req.end("payload");
+});
+"#,
+        "errors 1\n",
+    );
+}

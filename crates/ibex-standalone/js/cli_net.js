@@ -98,6 +98,7 @@ export function init(host, handle) {
       this.allowHalfOpen = !!opts.allowHalfOpen;
       this.readableHighWaterMark = waterMark(opts.highWaterMark ?? opts.readableHighWaterMark);
       this.writableHighWaterMark = waterMark(opts.highWaterMark ?? opts.writableHighWaterMark);
+      this._queuedStream = true;
       this._refed = true;
       this._noDelay = !!opts.noDelay;
       this._keepAlive = !!opts.keepAlive;
@@ -174,7 +175,7 @@ export function init(host, handle) {
       if (opts.keepAlive !== undefined) this._keepAlive = !!opts.keepAlive;
       if (opts.timeout) this.setTimeout(opts.timeout);
       const start = addresses => bindHandle(this, host.tcpConnect(hostname, port, family,
-        opts.localAddress || "", localPort, auto, limit, addresses));
+        opts.localAddress || "", localPort, auto, limit, addresses, this._tlsName, this._tlsCa));
       if (!lookup) {
         start();
         return this;
@@ -216,7 +217,9 @@ export function init(host, handle) {
       this._options();
       this._touch();
       if (!accepted) {
+        if (this.encrypted) this.authorized = true;
         this.emit("connect");
+        if (!this.destroyed && this.encrypted) this.emit("secureConnect");
         if (!this.destroyed) this.emit("ready");
       }
       this._flush();
@@ -249,7 +252,7 @@ export function init(host, handle) {
         this._timer = setTimeout(() => this.emit("timeout"), this.timeout).unref();
     }
     on(type, fn) {
-      super.on(type, fn);
+      EventEmitter.prototype.on.call(this, type, fn);
       if (type === "data" && this.readableFlowing === null) this.resume();
       if (type === "readable") {
         if (this.readableFlowing === null) this.readableFlowing = false;

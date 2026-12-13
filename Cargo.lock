@@ -714,6 +714,7 @@ dependencies = [
  "hmac",
  "http",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "ibex-aot",
