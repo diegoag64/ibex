@@ -1,0 +1,73 @@
+//! @ref LLP 0019.003#6-source-loader — the compiler stays out of stubs and embedded hosts.
+
+use super::{alloc_str_val, run_shim_init, throw_io};
+use crate::native_resolver::{
+    GraphMode, IbxLinkMode, NativeCompileResult, build_resolvers, compile_graph,
+};
+use ibex_value::Value;
+use ibex_vm::coerce::to_string_val;
+use ibex_vm::{Vm, VmError, alloc_external_native_fn, register_named_external_native};
+use std::path::Path;
+
+/// Install only for a trusted source file, after installing the normal CLI host.
+pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
+    let entry = entry
+        .canonicalize()
+        .map_err(|e| VmError::Thrown(e.to_string()))?;
+    let module = register_named_external_native(vm, "ibex-standalone/source", dispatch);
+    let loader = alloc_external_native_fn(vm, "loadCommonJS", module, 0)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let root = vm.push_root(Value::from_object(loader));
+    let filename = alloc_str_val(vm, &entry.to_string_lossy()).map_err(|_| {
+        vm.pop_roots(root);
+        VmError::OutOfMemory
+    })?;
+    let args = [vm.root_at(root), filename];
+    let result = run_shim_init(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_loader.ibc")),
+        &args,
+    );
+    vm.pop_roots(root);
+    result.map(|_| ())
+}
+
+fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
+    let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    if let Some(&spec) = args.get(1).filter(|arg| arg.is_string()) {
+        let spec = to_string_val(vm, spec)?;
+        if crate::normalize_node_specifier(&spec).is_some() {
+            return Ok(Value::UNDEFINED);
+        }
+        let (_, resolver) = build_resolvers();
+        let Ok(found) = resolver.resolve(Path::new(&path), &spec) else {
+            return Ok(Value::UNDEFINED);
+        };
+        return alloc_str_val(vm, &found.path().to_string_lossy());
+    }
+
+    // This is a nested VM call, so no microtask checkpoint runs inside require().
+    let names = super::proc_ops::read_js_string_array(
+        vm,
+        args.get(1).copied().unwrap_or(Value::UNDEFINED),
+    )?;
+    let graph = compile_graph(
+        Path::new(&path),
+        true,
+        IbxLinkMode::Js,
+        false,
+        GraphMode::Require(names.into_iter().collect()),
+    )
+    .map_err(|e| throw_io(vm, &e.message))?;
+    let NativeCompileResult::Compiled(out) = graph else {
+        return Err(throw_io(
+            vm,
+            "ibex: this runtime dependency requires bundling",
+        ));
+    };
+    match vm.run_module(out.ibc_bytes) {
+        Ok(namespace) => Ok(namespace),
+        Err(VmError::Thrown(_)) => Err(vm.roots.pending_exception),
+        Err(e) => Err(throw_io(vm, &e.to_string())),
+    }
+}

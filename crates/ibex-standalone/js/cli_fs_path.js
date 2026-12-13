@@ -179,6 +179,8 @@ export function init(host, handle) {
     return {
       size: raw.size,
       mode: raw.mode,
+      uid: raw.uid,
+      gid: raw.gid,
       mtimeMs: raw.mtimeMs,
       mtime: new Date(raw.mtimeMs),
       isFile: () => !!raw.isFile,
@@ -501,13 +503,13 @@ export function init(host, handle) {
 
   const childProcessMod = { spawnSync, execFileSync, spawn };
 
-  modules["node:path"] = Object.assign({}, pathMod, { default: pathMod });
-  modules["node:path/posix"] = Object.assign({}, pathMod, { default: pathMod });
-  modules["node:os"] = Object.assign({}, osMod, { default: osMod });
-  modules["node:url"] = Object.assign({}, urlMod, { default: urlMod });
-  modules["node:fs"] = Object.assign({}, fsMod, { default: fsMod });
-  modules["node:fs/promises"] = Object.assign({}, fsPromises, { default: fsPromises });
-  modules["node:child_process"] = Object.assign({}, childProcessMod, { default: childProcessMod });
+  modules["node:path"] = pathMod;
+  modules["node:path/posix"] = pathMod;
+  modules["node:os"] = osMod;
+  modules["node:url"] = urlMod;
+  modules["node:fs"] = fsMod;
+  modules["node:fs/promises"] = fsPromises;
+  modules["node:child_process"] = childProcessMod;
 
   handle._ctx.pathDirname = pathDirname;
   handle._ctx.pathResolve = pathResolve;

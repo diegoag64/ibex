@@ -7,7 +7,7 @@
 use ibex_bc::{FuncBuild, LiteralConst, ModuleBuilder, Opcode};
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::Semantic;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
 
 use crate::{
     CompileError, Result,
@@ -20,12 +20,13 @@ use crate::{
 };
 
 /// Collect all static string-literal `require("spec")` calls in a CJS module, rejecting
-/// any dynamic `require(expr)` or escaping `require` reference with exact `file:line:col`.
+/// non-static uses unless the host explicitly binds a loader in this graph.
 pub(crate) fn collect_cjs_requires(
     semantic: &Semantic<'_>,
     line_index: &LineIndex<'_>,
     file_label: &str,
-) -> Result<Vec<(u32, String)>> {
+    host_require: bool,
+) -> Result<Vec<(Span, String)>> {
     let scoping = semantic.scoping();
     let nodes = semantic.nodes();
     let mut out = Vec::new();
@@ -48,19 +49,18 @@ pub(crate) fn collect_cjs_requires(
         let parent = nodes.parent_node(node.id());
         if let AstKind::CallExpression(call) = parent.kind()
             && call.callee.without_parentheses().span() == id.span
+            && call.arguments.len() == 1
+            && let Some(Expression::StringLiteral(lit)) = call.arguments[0]
+                .as_expression()
+                .map(|e| e.without_parentheses())
         {
-            if call.arguments.len() == 1
-                && let Some(Expression::StringLiteral(lit)) = call.arguments[0]
-                    .as_expression()
-                    .map(|e| e.without_parentheses())
-            {
-                out.push((call.span.start, lit.value.display().to_string()));
-                continue;
-            }
-            let (line, col) = line_index.line_col(call.span.start);
-            return Err(CompileError::new(format!(
-                "{file_label}:{line}:{col}: dynamic require() is disabled in capability-safe mode"
-            )));
+            // @ref LLP 0019.003#3-built-in-identity-and-discovery — require("x") and
+            // require("x").method() start at the same offset. Only lower the inner call.
+            out.push((call.span, lit.value.display().to_string()));
+            continue;
+        }
+        if host_require {
+            continue;
         }
         let (line, col) = line_index.line_col(id.span.start);
         return Err(CompileError::new(format!(
@@ -83,6 +83,23 @@ impl<'a> Lower<'_, '_, 'a> {
         self.number(mod_idx, self.analysis.module_id as f64)?;
         let mod_obj = self.alloc()?;
         self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, mod_idx]);
+        // @ref LLP 0019.003#6-source-loader — reuse the same live module across graphs.
+        // A cycle crossing a runtime load must see the parent's partial exports.
+        if let Some((hook, filename)) = &self.analysis.cjs_registration {
+            let register = self.alloc()?;
+            self.get_global(register, hook)?;
+            let path = self.alloc()?;
+            self.string(path, filename);
+            let cached = self.alloc()?;
+            self.emit(Opcode::Call2, &[cached, register, mod_obj, path]);
+            let fresh = self.ir.label();
+            self.ir.branch(Opcode::JStrictEq, &[mod_obj, cached], fresh);
+            self.emit(Opcode::PutByVal, &[cjs_arr, mod_idx, cached]);
+            self.store_synth(SynthId::CjsModule, cached)?;
+            self.emit_cjs_export_bridge()?;
+            self.emit(Opcode::RetUndef, &[]);
+            self.ir.bind(fresh);
+        }
         self.store_synth(SynthId::CjsModule, mod_obj)?;
         let exp_obj = self.alloc()?;
         self.get_id(exp_obj, mod_obj, "exports")?;

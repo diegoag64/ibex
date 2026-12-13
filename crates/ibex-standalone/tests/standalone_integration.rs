@@ -21,6 +21,10 @@ fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
     )
     .expect("compile_source failed");
 
+    run_cli_bytecode(ibc, argv)
+}
+
+fn run_cli_bytecode(ibc: Vec<u8>, argv: Vec<String>) -> (String, i32) {
     let cfg = VmConfig {
         lockdown: false,
         ..VmConfig::default()
@@ -467,7 +471,7 @@ globalThis.__rawOk = rawOk;
 
 #[test]
 fn native_zero_bun_bundler_and_elf_stub_format_detection() {
-    use ibex_standalone::bundler::{BundlerMode, bundle_entry, detect_stub_format};
+    use ibex_standalone::bundler::{BundlerMode, StubProfile, compile_entry, detect_stub_format};
 
     let dir = std::env::temp_dir().join(format!("ibex-native-it-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -481,22 +485,27 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     )
     .unwrap();
 
-    let (bundled, imports, backend) =
-        bundle_entry(&script, true, BundlerMode::Native).expect("native bundle");
-    assert_eq!(backend, "native");
-    assert_eq!(
-        imports,
-        vec!["node:fs".to_string(), "node:path".to_string()]
+    let entry = compile_entry(&script, true, BundlerMode::Native, false).expect("native compile");
+    assert_eq!(entry.bundler_used, "native");
+    assert_eq!(entry.used_node, ["node:fs", "node:path"]);
+    let (out, code) = run_cli_bytecode(
+        entry.ibc_bytes,
+        vec!["ibex".into(), script.to_string_lossy().into_owned()],
     );
-    let (out, code) = run_cli_js(&bundled, vec!["ibex".into(), "/tmp/cli.mjs".into()]);
     assert_eq!(code, 0);
     assert_eq!(out, "a/function");
 
     // 2. Fail-closed on unsupported Node built-in even in native zero-bun mode
     let bad = dir.join("bad.mjs");
-    fs::write(&bad, "import http from 'node:http';\nconsole.log(http);\n").unwrap();
-    let err = bundle_entry(&bad, true, BundlerMode::Native).unwrap_err();
-    assert!(err.contains("node:http"), "unexpected err: {err}");
+    fs::write(
+        &bad,
+        "import http2 from 'node:http2';\nconsole.log(http2);\n",
+    )
+    .unwrap();
+    let err = compile_entry(&bad, true, BundlerMode::Native, false)
+        .err()
+        .expect("unsupported built-in");
+    assert!(err.contains("node:http2"), "unexpected err: {err}");
 
     // 3. Container format detection for cross-target stubs
     let elf = dir.join("stub-linux-x64");
@@ -507,7 +516,6 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     assert_eq!(detect_stub_format(&macho), "Mach-O");
 
     // 4. Multi-file zero-bun native Oxc resolver (TS + subdir index + JSON + CJS + node:*)
-    use ibex_standalone::bundler::{StubProfile, compile_entry};
     let sub = dir.join("util");
     fs::create_dir_all(&sub).unwrap();
     fs::write(

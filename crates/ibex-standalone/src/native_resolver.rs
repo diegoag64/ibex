@@ -5,8 +5,8 @@
 //! `node_modules` packages (ESM + CJS), and Tier 1 `node:*` built-ins completely in-process
 //! with zero external `bun` or `node` subprocesses.
 
-use crate::SUPPORTED_NODE_BUILTINS;
-use crate::bundler::{ALL_NODE_BARE, NODE_NAMED_EXPORTS, StubProfile};
+use crate::bundler::{StubProfile, node_bridge};
+use crate::{SUPPORTED_NODE_BUILTINS, normalize_node_specifier};
 use ibex_aot::leaf_cache::{self, Sha256Hasher, TrustedCacheDir};
 use ibex_compile::{
     CompileDiagnostic, CompileLimits, CompileOptions, ImportKind, ModuleFormat, ModuleResolver,
@@ -53,7 +53,7 @@ pub enum NativeCompileResult {
     NeedsBun(String),
 }
 
-fn build_resolvers() -> (Resolver, Resolver) {
+pub(crate) fn build_resolvers() -> (Resolver, Resolver) {
     let extensions: Vec<String> = vec![
         ".ts".into(),
         ".tsx".into(),
@@ -115,7 +115,14 @@ impl From<String> for NativeCompileError {
     }
 }
 
+pub(crate) enum GraphMode {
+    Closed,
+    Source,
+    Require(std::collections::HashSet<String>),
+}
+
 struct StandaloneResolver {
+    mode: GraphMode,
     entry_canon: PathBuf,
     inline_entry: Option<(String, String)>,
     ibx_mode: IbxLinkMode,
@@ -146,6 +153,7 @@ impl StandaloneResolver {
             TrustedCacheDir::open(false)
         };
         Self {
+            mode: GraphMode::Closed,
             entry_canon,
             inline_entry: None,
             ibx_mode,
@@ -376,30 +384,7 @@ impl StandaloneResolver {
     }
 }
 
-fn build_node_bridge_module(norm: &str) -> String {
-    if norm == "node:module" {
-        return [
-            r#"export function createRequire(u) { return globalThis.__ibex_node_modules["node:module"].createRequire(u); }"#,
-            r#"export const builtinModules = globalThis.__ibex_node_modules["node:module"].builtinModules;"#,
-            r#"export default globalThis.__ibex_node_modules["node:module"];"#,
-        ]
-        .join("\n");
-    }
-    let names = NODE_NAMED_EXPORTS
-        .iter()
-        .find(|(k, _)| *k == norm)
-        .map(|(_, v)| *v)
-        .unwrap_or(&[]);
-    let mut lines = Vec::with_capacity(names.len() + 2);
-    lines.push(format!("const __m = globalThis.__ibex_node_modules[{norm:?}];"));
-    lines.push("export default __m.default !== undefined ? __m.default : __m;".to_string());
-    for n in names {
-        lines.push(format!("export const {n} = __m[{n:?}];"));
-    }
-    lines.join("\n")
-}
-
-fn preprocess_source(raw: &str, path: &Path, is_entry: bool) -> String {
+fn preprocess_source(raw: &str, path: &Path, is_entry: bool, mode: &GraphMode) -> String {
     // Strip leading shebang while preserving line count for stack traces
     let mut src = if raw.starts_with("#!") {
         match raw.find('\n') {
@@ -418,7 +403,9 @@ fn preprocess_source(raw: &str, path: &Path, is_entry: bool) -> String {
         };
         src = src.replace("import.meta.main", repl);
     }
-    if src.contains("import.meta.url") {
+    // @ref LLP 0019.003#6-source-loader — source files use the compiler's real file
+    // URLs, so createRequire(import.meta.url) resolves relative to nested ESM callers.
+    if matches!(mode, GraphMode::Closed) && src.contains("import.meta.url") {
         let repl = if is_entry {
             "globalThis.__ibex_main_url".to_string()
         } else {
@@ -433,65 +420,46 @@ fn preprocess_source(raw: &str, path: &Path, is_entry: bool) -> String {
     src
 }
 
-fn looks_like_esm(src: &str) -> bool {
-    for line in src.lines() {
-        let t = line.trim_start();
-        if t.starts_with("import ")
-            || t.starts_with("import{")
-            || t.starts_with("import\"")
-            || t.starts_with("import'")
-            || t.starts_with("export ")
-            || t.starts_with("export{")
-            || t.starts_with("export*")
-        {
-            return true;
-        }
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — let the compiler decide from
+// syntax unless preprocess_source will erase the only ESM marker.
+fn ambiguous_format(raw: &str) -> ModuleFormat {
+    if raw.contains("import.meta.url") || raw.contains("import.meta.main") {
+        ModuleFormat::Esm
+    } else {
+        ModuleFormat::Unambiguous
     }
-    false
 }
 
-fn classify_module_format(
-    path: &Path,
-    module_type: Option<ModuleType>,
-    import_kind: ImportKind,
-    raw: &str,
-) -> ModuleFormat {
+fn classify_module_format(path: &Path, module_type: Option<ModuleType>, raw: &str) -> ModuleFormat {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
+        .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("json") => return ModuleFormat::Json,
         Some("mjs" | "mts" | "ts" | "tsx") => return ModuleFormat::Esm,
         Some("cjs" | "cts") => return ModuleFormat::Cjs,
         _ => {}
     }
-
     match module_type {
-        Some(ModuleType::Module) => return ModuleFormat::Esm,
-        Some(ModuleType::CommonJs) => {
-            if !looks_like_esm(raw) {
-                return ModuleFormat::Cjs;
-            }
-            return ModuleFormat::Esm;
-        }
-        Some(ModuleType::Json) => return ModuleFormat::Json,
-        _ => {}
+        Some(ModuleType::Module) => ModuleFormat::Esm,
+        Some(ModuleType::CommonJs) => ModuleFormat::Cjs,
+        Some(ModuleType::Json) => ModuleFormat::Json,
+        _ => ambiguous_format(raw),
     }
-
-    if import_kind == ImportKind::CjsRequire {
-        return ModuleFormat::Cjs;
-    }
-    if looks_like_esm(raw) {
-        return ModuleFormat::Esm;
-    }
-    if raw.contains("module.exports") || raw.contains("exports.") {
-        return ModuleFormat::Cjs;
-    }
-    ModuleFormat::Esm
 }
 
 impl ModuleResolver for StandaloneResolver {
+    // @ref LLP 0019.003#6-source-loader — opt in only from trusted file execution.
+    fn cjs_registration(&self) -> Option<&'static str> {
+        (!matches!(self.mode, GraphMode::Closed)).then_some("__ibex_register_cjs")
+    }
+
+    // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
+    fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
+        (!matches!(self.mode, GraphMode::Require(_))).then_some("__ibex_drain_ticks")
+    }
+
     fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
         let spec = req.specifier;
 
@@ -506,18 +474,17 @@ impl ModuleResolver for StandaloneResolver {
                 self.ibx_error = Some(NativeCompileError::from(msg.clone()));
                 return Err(ResolveError::new(msg));
             }
-            if let Some((id, src)) = self
-                .inline_entry
-                .as_ref()
-                .map(|(id, raw)| (id.clone(), preprocess_source(raw, &self.entry_canon, true)))
-            {
+            if let Some((id, raw)) = &self.inline_entry {
+                let id = id.clone();
+                let format = ambiguous_format(raw);
+                let src = preprocess_source(raw, &self.entry_canon, true, &self.mode);
                 self.total_source_bytes += src.len();
                 self.local_modules += 1;
                 self.scan_source_features(&src);
                 return Ok(ResolvedModule {
                     id,
+                    format,
                     source: src,
-                    format: ModuleFormat::Esm,
                     package_id: "app".into(),
                     side_effects: true,
                     inject_globals: Vec::new(),
@@ -525,8 +492,18 @@ impl ModuleResolver for StandaloneResolver {
             }
             let raw = fs::read_to_string(&self.entry_canon)
                 .map_err(|e| ResolveError::new(format!("cannot read entry: {e}")))?;
-            let fmt = classify_module_format(&self.entry_canon, None, ImportKind::Esm, &raw);
-            let src = preprocess_source(&raw, &self.entry_canon, true);
+            // Resolve the entry's package type too, without redirecting an explicit .js
+            // entry to a .ts sibling via the import resolver's extension aliases.
+            let module_type = if self.entry_canon.extension().is_some_and(|e| e == "js") {
+                self.esm_resolver
+                    .resolve_file(&self.entry_canon, spec)
+                    .ok()
+                    .and_then(|r| r.module_type())
+            } else {
+                None
+            };
+            let fmt = classify_module_format(&self.entry_canon, module_type, &raw);
+            let src = preprocess_source(&raw, &self.entry_canon, true, &self.mode);
             self.total_source_bytes += src.len();
             self.local_modules += 1;
             self.scan_source_features(&src);
@@ -547,14 +524,7 @@ impl ModuleResolver for StandaloneResolver {
                 .is_some_and(|imp| self.dynamic_subgraphs.contains(imp));
 
         // 2. Node built-in (`node:*` or bare Node built-in name)
-        let node_norm = if spec.starts_with("node:") {
-            Some(spec.to_string())
-        } else if ALL_NODE_BARE.contains(&spec) {
-            Some(format!("node:{spec}"))
-        } else {
-            None
-        };
-        if let Some(norm) = node_norm {
+        if let Some(norm) = normalize_node_specifier(spec) {
             if !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
                 let imp = req.importer_id.unwrap_or("entry");
                 if in_dynamic_subgraph {
@@ -580,6 +550,9 @@ impl ModuleResolver for StandaloneResolver {
                     .push(format!("{norm} (imported by {imp})"));
                 return Err(ResolveError::new(format!("unsupported Node built-in {norm}")));
             }
+            if norm == "node:http" {
+                self.needs_net = true;
+            }
             if norm == "node:crypto" {
                 self.needs_crypto = true;
             }
@@ -587,10 +560,16 @@ impl ModuleResolver for StandaloneResolver {
                 self.needs_sqlite = true;
             }
             self.used_node.insert(norm.clone());
+            let commonjs = req.import_kind == ImportKind::CjsRequire;
+            let (ext, format) = if commonjs {
+                ("cjs", ModuleFormat::Cjs)
+            } else {
+                ("mjs", ModuleFormat::Esm)
+            };
             return Ok(ResolvedModule {
-                id: format!("__ibex_node/{norm}.mjs"),
-                source: build_node_bridge_module(&norm),
-                format: ModuleFormat::Esm,
+                id: format!("__ibex_node/{norm}.{ext}"),
+                source: node_bridge(&norm, commonjs),
+                format,
                 package_id: "node".into(),
                 side_effects: false,
                 inject_globals: Vec::new(),
@@ -645,6 +624,24 @@ impl ModuleResolver for StandaloneResolver {
             self.dynamic_subgraphs.remove(&resolved_id);
         }
 
+        // A nested graph may reach an already executing parent. Emit just the
+        // registration prologue, without re-reading or recompiling its source.
+        if let GraphMode::Require(cached) = &self.mode
+            && cached.contains(&resolved_id)
+            && resolved_path
+                .extension()
+                .is_some_and(|ext| ext == "js" || ext == "cjs")
+        {
+            return Ok(ResolvedModule {
+                id: resolved_id,
+                source: String::new(),
+                format: ModuleFormat::Cjs,
+                package_id,
+                side_effects: true,
+                inject_globals: Vec::new(),
+            });
+        }
+
         // Certified `.ibx.ts` kernel import (`LLP 0020.027 §2.2`): certify + check embeddable in-process.
         if is_ibx_ts_path(&resolved_path) {
             let is_first_party = !is_third_party_leaf(resolution.path(), &resolved_path, &self.entry_canon);
@@ -664,8 +661,7 @@ impl ModuleResolver for StandaloneResolver {
         let raw = fs::read_to_string(&resolved_path).map_err(|e| {
             ResolveError::new(format!("cannot read {}: {e}", resolved_path.display()))
         })?;
-        let format =
-            classify_module_format(&resolved_path, resolution.module_type(), req.import_kind, &raw);
+        let format = classify_module_format(&resolved_path, resolution.module_type(), &raw);
         let side_effects = resolution
             .package_json()
             .and_then(|pj| pj.side_effects())
@@ -675,7 +671,7 @@ impl ModuleResolver for StandaloneResolver {
             raw
         } else {
             let is_entry = resolved_path == self.entry_canon;
-            let s = preprocess_source(&raw, &resolved_path, is_entry);
+            let s = preprocess_source(&raw, &resolved_path, is_entry, &self.mode);
             self.scan_source_features(&s);
             s
         };
@@ -731,10 +727,27 @@ pub fn compile_entry_native_with_mode_opts(
     ibx_mode: IbxLinkMode,
     no_cache: bool,
 ) -> Result<NativeCompileResult, NativeCompileError> {
+    compile_graph(
+        entry,
+        return_module_namespace,
+        ibx_mode,
+        no_cache,
+        GraphMode::Closed,
+    )
+}
+
+pub(crate) fn compile_graph(
+    entry: &Path,
+    return_module_namespace: bool,
+    ibx_mode: IbxLinkMode,
+    no_cache: bool,
+    mode: GraphMode,
+) -> Result<NativeCompileResult, NativeCompileError> {
     let entry_canon = fs::canonicalize(entry)
         .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?;
     let entry_id = entry_canon.to_string_lossy().into_owned();
     let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode, no_cache);
+    resolver.mode = mode;
     let opts = CompileOptions {
         filename: entry_id.clone(),
         return_module_namespace,

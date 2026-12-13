@@ -15,6 +15,10 @@ pub mod http_server_ops;
 #[cfg(feature = "net")]
 pub mod net_ops;
 pub mod proc_ops;
+#[cfg(feature = "builder")]
+mod source_loader;
+#[cfg(feature = "builder")]
+pub use source_loader::install_source_loader;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_ops;
 #[cfg(feature = "net")]
@@ -71,6 +75,7 @@ pub struct EmbeddedHostConfig {
     pub on_invalidate: Option<InvalidateHook>,
 }
 
+static CLI_CONSOLE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_console.ibc"));
 static CLI_CORE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_core.ibc"));
 static CLI_FS_PATH_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc"));
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
@@ -154,15 +159,15 @@ impl CliHostHandle {
         const IDLE_RECLAIM_THRESHOLD_BYTES: usize = 256 * 1024;
 
         loop {
-            // 1. Drain microtasks first
-            vm.drain_microtasks()?;
+            // 1. Finish the previous turn before selecting timers.
+            self.drain_jobs(vm)?;
 
             // 2. Fire all due timers
             let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
             let mut progressed = !due.is_empty();
             for id in due {
                 self.call_hook(vm, "onTimer", &[Value::from_f64(id as f64)])?;
-                vm.drain_microtasks()?;
+                self.drain_jobs(vm)?;
             }
 
             // 3. Drain all queued HostEvents without blocking.
@@ -171,7 +176,7 @@ impl CliHostHandle {
             while let Some(ev) = EVENT_LOOP.with(|el| el.borrow().try_recv_event()) {
                 progressed = true;
                 self.dispatch_event(vm, ev)?;
-                vm.drain_microtasks()?;
+                self.drain_jobs(vm)?;
             }
 
             if progressed {
@@ -183,7 +188,7 @@ impl CliHostHandle {
             if !active {
                 let code = self.exit_code(vm);
                 let _ = self.call_hook(vm, "onBeforeExit", &[Value::from_f64(code as f64)]);
-                vm.drain_microtasks()?;
+                self.drain_jobs(vm)?;
                 let still_active = EVENT_LOOP.with(|el| el.borrow().has_active_work());
                 if !still_active {
                     let final_code = self.exit_code(vm);
@@ -229,7 +234,7 @@ impl CliHostHandle {
                 if let Some(ev) = ev {
                     self.idle_since.set(None);
                     self.dispatch_event(vm, ev)?;
-                    vm.drain_microtasks()?;
+                    self.drain_jobs(vm)?;
                 }
             }
         }
@@ -308,7 +313,7 @@ impl CliHostHandle {
     ///
     /// Returns `Ok(true)` if any timer, microtask, or event was processed.
     pub fn pump_once(&self, vm: &mut Vm, wait: Option<Duration>) -> Result<bool, VmError> {
-        vm.drain_microtasks()?;
+        self.drain_jobs(vm)?;
 
         let mut progressed = false;
         let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
@@ -316,7 +321,7 @@ impl CliHostHandle {
             progressed = true;
             for id in due {
                 self.call_hook(vm, "onTimer", &[Value::from_f64(id as f64)])?;
-                vm.drain_microtasks()?;
+                self.drain_jobs(vm)?;
             }
         }
 
@@ -325,7 +330,7 @@ impl CliHostHandle {
             progressed = true;
             for ev in queued {
                 self.dispatch_event(vm, ev)?;
-                vm.drain_microtasks()?;
+                self.drain_jobs(vm)?;
             }
         }
 
@@ -335,21 +340,36 @@ impl CliHostHandle {
         {
             progressed = true;
             self.dispatch_event(vm, ev)?;
-            vm.drain_microtasks()?;
+            self.drain_jobs(vm)?;
         }
 
         Ok(progressed)
     }
 
+    /// @ref LLP 0019.003#4-scheduling — each host callback ends a turn. A promise
+    /// reaction can enqueue ticks, and those ticks can in turn schedule more jobs.
+    pub fn drain_jobs(&self, vm: &mut Vm) -> Result<(), VmError> {
+        self.call_hook(vm, "drainTicks", &[])?;
+        loop {
+            vm.drain_microtasks()?;
+            if self.invoke_hook(vm, "drainTicks", &[])?.as_bool() != Some(true) {
+                return Ok(());
+            }
+        }
+    }
+
     fn call_hook(&self, vm: &mut Vm, name: &str, args: &[Value]) -> Result<(), VmError> {
+        self.invoke_hook(vm, name, args).map(|_| ())
+    }
+
+    fn invoke_hook(&self, vm: &mut Vm, name: &str, args: &[Value]) -> Result<Value, VmError> {
         let obj = vm.root_at(self.root_idx);
         let atom = vm.roots.atoms.intern(name);
         let fn_val = get_prop_by_atom(vm, obj, atom);
         if !fn_val.is_object() {
-            return Ok(());
+            return Ok(Value::UNDEFINED);
         }
         vm.call_value(fn_val, Value::UNDEFINED, args)
-            .map(|_| ())
             .map_err(|exc| VmError::Thrown(vm.format_value(exc)))
     }
 
@@ -543,8 +563,7 @@ pub fn install_cli_host(
     )
 }
 
-/// Install CLI host matching a specific target stub profile (used by `ibex-build --snapshot` so
-/// captured `IBS0` snapshots only reference dispatchers compiled into the chosen target stub).
+/// Install the compiled-in features of the local runner with optional crypto.
 pub fn install_cli_host_with_profile(
     vm: &mut Vm,
     argv: Vec<String>,
@@ -552,19 +571,43 @@ pub fn install_cli_host_with_profile(
     enable_crypto: bool,
     lockdown: bool,
 ) -> Result<CliHostHandle, VmError> {
-    install_cli_host_inner(
+    install_cli_host_with_net_profile(
         vm,
         argv,
         enable_web_fetch,
         enable_crypto,
         cfg!(feature = "net") && enable_web_fetch,
         lockdown,
-        None,
     )
 }
 
-/// Like [`install_cli_host_with_profile`], explicitly gating `+net` (`fetch`, `WebSocket`,
-/// `Ibex.serve`) so `--profile cli|crypto` snapshots never leak `+net` globals (`LLP 0019.002` §4.4).
+struct HostFeatures {
+    crypto: bool,
+    net: bool,
+    sqlite: bool,
+}
+
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — snapshot only the target stub's built-ins.
+#[cfg(feature = "builder")]
+pub fn install_snapshot_host(
+    vm: &mut Vm,
+    enable_web_fetch: bool,
+    profile: crate::bundler::StubProfile,
+    lockdown: bool,
+) -> Result<CliHostHandle, VmError> {
+    use crate::bundler::StubProfile;
+    let features = HostFeatures {
+        crypto: matches!(
+            profile,
+            StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
+        ),
+        net: matches!(profile, StubProfile::Net | StubProfile::Sqlite),
+        sqlite: profile == StubProfile::Sqlite,
+    };
+    install_cli_host_inner(vm, Vec::new(), enable_web_fetch, features, lockdown, None)
+}
+
+/// Like [`install_cli_host_with_profile`], explicitly gating networking.
 pub fn install_cli_host_with_net_profile(
     vm: &mut Vm,
     argv: Vec<String>,
@@ -577,8 +620,11 @@ pub fn install_cli_host_with_net_profile(
         vm,
         argv,
         enable_web_fetch,
-        enable_crypto,
-        enable_net,
+        HostFeatures {
+            crypto: enable_crypto,
+            net: enable_net,
+            sqlite: cfg!(feature = "sqlite"),
+        },
         lockdown,
         None,
     )
@@ -598,8 +644,11 @@ pub fn install_cli_host_embedded(
         vm,
         argv,
         enable_web_fetch,
-        enable_crypto,
-        cfg!(feature = "net") && enable_web_fetch,
+        HostFeatures {
+            crypto: enable_crypto,
+            net: cfg!(feature = "net") && enable_web_fetch,
+            sqlite: cfg!(feature = "sqlite"),
+        },
         lockdown,
         Some(embedded),
     )
@@ -635,11 +684,17 @@ fn install_cli_host_inner(
     vm: &mut Vm,
     argv: Vec<String>,
     enable_web_fetch: bool,
-    enable_crypto: bool,
-    enable_net: bool,
+    features: HostFeatures,
     lockdown: bool,
     embedded: Option<EmbeddedHostConfig>,
 ) -> Result<CliHostHandle, VmError> {
+    let HostFeatures {
+        crypto: enable_crypto,
+        net: enable_net,
+        sqlite: enable_sqlite,
+    } = features;
+    #[cfg(not(feature = "sqlite"))]
+    let _ = enable_sqlite;
     let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
@@ -699,6 +754,11 @@ fn install_cli_host_inner(
     #[cfg(not(feature = "crypto"))]
     let _ = enable_crypto;
 
+    // Wrap only the default stdio sink before console is frozen. Embedders keep
+    // the VM's structured logging contract and diagnostic limits.
+    if vm.host_env.console.is_none() && vm.print_sink.is_none() {
+        run_shim_init(vm, CLI_CONSOLE_IBC, &[])?;
+    }
     if lockdown {
         ibex_web_core::lockdown_web_core(vm);
     }
@@ -765,6 +825,15 @@ fn install_cli_host_inner(
         ("fsFstat", fs_ops::OP_FS_FSTAT),
     ];
 
+    #[cfg(unix)]
+    ops.extend_from_slice(&[
+        ("getuid", proc_ops::OP_GETUID),
+        ("geteuid", proc_ops::OP_GETEUID),
+        ("getgid", proc_ops::OP_GETGID),
+        ("getegid", proc_ops::OP_GETEGID),
+        ("getgroups", proc_ops::OP_GETGROUPS),
+    ]);
+
     #[cfg(feature = "zlib")]
     ops.push(("zlibOp", zlib_ops::OP_ZLIB_OP));
 
@@ -782,14 +851,16 @@ fn install_cli_host_inner(
     }
 
     #[cfg(feature = "sqlite")]
-    ops.extend_from_slice(&[
-        ("sqliteOpen", sqlite_ops::OP_SQLITE_OPEN),
-        ("sqliteClose", sqlite_ops::OP_SQLITE_CLOSE),
-        ("sqliteExec", sqlite_ops::OP_SQLITE_EXEC),
-        ("sqliteRun", sqlite_ops::OP_SQLITE_RUN),
-        ("sqliteGet", sqlite_ops::OP_SQLITE_GET),
-        ("sqliteAll", sqlite_ops::OP_SQLITE_ALL),
-    ]);
+    if enable_sqlite {
+        ops.extend_from_slice(&[
+            ("sqliteOpen", sqlite_ops::OP_SQLITE_OPEN),
+            ("sqliteClose", sqlite_ops::OP_SQLITE_CLOSE),
+            ("sqliteExec", sqlite_ops::OP_SQLITE_EXEC),
+            ("sqliteRun", sqlite_ops::OP_SQLITE_RUN),
+            ("sqliteGet", sqlite_ops::OP_SQLITE_GET),
+            ("sqliteAll", sqlite_ops::OP_SQLITE_ALL),
+        ]);
+    }
 
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {
@@ -824,54 +895,41 @@ fn install_cli_host_inner(
     let handle_val = run_shim_init(vm, CLI_CORE_IBC, &[b_live]).inspect_err(|_| vm.pop_roots(r_b))?;
     let r_h = vm.push_root(handle_val);
 
-    let b1 = vm.root_at(r_b);
-    let h1 = vm.root_at(r_h);
-    run_shim_init(vm, CLI_FS_PATH_IBC, &[b1, h1]).inspect_err(|_| vm.pop_roots(r_b))?;
-
-    let b2 = vm.root_at(r_b);
-    let h2 = vm.root_at(r_h);
-    run_shim_init(vm, CLI_UTILS_IBC, &[b2, h2]).inspect_err(|_| vm.pop_roots(r_b))?;
-
+    // Each installer can move both arguments during GC. Re-read both roots for every call.
+    let install = |vm: &mut Vm, bytes: &[u8]| {
+        let args = [vm.root_at(r_b), vm.root_at(r_h)];
+        run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
+    };
+    install(vm, CLI_FS_PATH_IBC)?;
     #[cfg(any(feature = "zlib", feature = "crypto"))]
-    {
-        let b3 = vm.root_at(r_b);
-        let h3 = vm.root_at(r_h);
-        run_shim_init(vm, CLI_EXTRAS_IBC, &[b3, h3]).inspect_err(|_| vm.pop_roots(r_b))?;
-    }
-
+    install(vm, CLI_EXTRAS_IBC)?;
     #[cfg(feature = "sqlite")]
-    {
-        let b4 = vm.root_at(r_b);
-        let h4 = vm.root_at(r_h);
-        run_shim_init(vm, CLI_SQLITE_IBC, &[b4, h4]).inspect_err(|_| vm.pop_roots(r_b))?;
+    if enable_sqlite {
+        install(vm, CLI_SQLITE_IBC)?;
     }
-
-    #[allow(unused_mut)]
-    let mut http_server_val = Value::UNDEFINED;
     #[cfg(feature = "net")]
-    if enable_web_fetch && enable_net {
-        let b5 = vm.root_at(r_b);
-        http_server_val =
-            run_shim_init(vm, CLI_HTTP_SERVER_IBC, &[b5]).inspect_err(|_| vm.pop_roots(r_b))?;
-        let r_srv = vm.push_root(http_server_val);
-        let a_srv = vm.roots.atoms.intern("__ibex_http_server_handle");
-        let g = vm.roots.intrinsics.global_obj;
-        let sv = vm.root_at(r_srv);
-        put_own_prop_unchecked(vm, g, a_srv, sv).map_err(|_| {
+    let http_server_root = if enable_web_fetch && enable_net {
+        let server = install(vm, CLI_HTTP_SERVER_IBC)?;
+        let root = vm.push_root(server);
+        let atom = vm.roots.atoms.intern("__ibex_http_server_handle");
+        let global = vm.roots.intrinsics.global_obj;
+        put_own_prop_unchecked(vm, global, atom, vm.root_at(root)).map_err(|_| {
             vm.pop_roots(r_b);
             VmError::OutOfMemory
         })?;
-        http_server_val = vm.root_at(r_srv);
-    }
-
-    let final_h = vm.root_at(r_h);
-    vm.pop_roots(r_b);
-    let root_idx = vm.push_root(final_h);
-    let http_server_root_idx = if http_server_val.is_object() {
-        Some(vm.push_root(http_server_val))
+        Some(root)
     } else {
         None
     };
+    #[cfg(not(feature = "net"))]
+    let http_server_root: Option<usize> = None;
+    // Finalize node:module.builtinModules only after optional modules register.
+    install(vm, CLI_UTILS_IBC)?;
+    let final_h = vm.root_at(r_h);
+    let server = http_server_root.map(|root| vm.root_at(root));
+    vm.pop_roots(r_b);
+    let root_idx = vm.push_root(final_h);
+    let http_server_root_idx = server.map(|value| vm.push_root(value));
     if has_invalidate {
         install_tui_global(vm, mod_id)?;
     }
@@ -887,6 +945,8 @@ fn dispatch_cli_host(
 ) -> Result<Value, Value> {
     match op {
         1..=9 | 22..=24 | 29..=39 | 45..=46 | 48 => proc_ops::dispatch_proc(vm, args, op),
+        #[cfg(unix)]
+        proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS => proc_ops::dispatch_proc(vm, args, op),
         10..=21 | 25..=28 | 40..=44 | 47 => fs_ops::dispatch_fs(vm, args, op),
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),

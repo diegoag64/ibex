@@ -492,17 +492,10 @@ pub(super) fn capture_snapshot_payload(
         ..VmConfig::default()
     };
     let mut vm = Vm::new(cfg).map_err(|e| format!("snapshot VM init failed: {e}"))?;
-    let snap_crypto = matches!(
-        chosen_profile,
-        StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
-    );
-    let snap_net = matches!(chosen_profile, StubProfile::Net | StubProfile::Sqlite);
-    ibex_standalone::cli_host::install_cli_host_with_net_profile(
+    let handle = ibex_standalone::cli_host::install_snapshot_host(
         &mut vm,
-        Vec::new(),
         opts.web_fetch,
-        snap_crypto,
-        snap_net,
+        chosen_profile,
         !opts.no_lockdown,
     )
     .map_err(|e| format!("snapshot CLI host init failed: {e}"))?;
@@ -514,6 +507,9 @@ pub(super) fn capture_snapshot_payload(
         .run_module(ibc_bytes.to_vec())
         .map_err(|e| format!("snapshot module init failed: {e}"))?;
     let r_ns = vm.push_root(ns);
+    handle
+        .drain_jobs(&mut vm)
+        .map_err(|e| format!("snapshot initialization jobs failed: {e}"))?;
     let g = vm.roots.intrinsics.global_obj;
     let _ = put_own_prop_unchecked(&mut vm, g, a_snap, ibex_value::Value::from_bool(false));
     let entry_fn = if let Some(ref name) = opts.snapshot_entry {

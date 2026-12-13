@@ -563,7 +563,8 @@ impl Inspector<'_> {
 
         self.seen.remove(&ptr.raw());
         let joined = items.join(", ");
-        if joined.len() <= 80 && !joined.contains('\n') {
+        // Include indentation and the enclosing "[ " and " ]" in the line budget.
+        if depth * 2 + 4 + joined.len() <= 80 && !joined.contains('\n') {
             format!("[ {joined} ]")
         } else {
             let indent = "  ".repeat(depth + 1);
@@ -813,7 +814,8 @@ impl Inspector<'_> {
             }
         } else {
             let joined = props.join(", ");
-            if joined.len() <= 80 && !joined.contains('\n') {
+            let prefix = if tag.is_empty() { 0 } else { tag.len() + 1 };
+            if depth * 2 + prefix + 4 + joined.len() <= 80 && !joined.contains('\n') {
                 if tag.is_empty() {
                     format!("{{ {joined} }}")
                 } else {

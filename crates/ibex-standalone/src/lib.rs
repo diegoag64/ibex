@@ -28,6 +28,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:events",
     "node:fs",
     "node:fs/promises",
+    "node:http",
     "node:module",
     "node:os",
     "node:path",
@@ -47,18 +48,84 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:tty",
     "node:url",
     "node:util",
+    "node:util/types",
     "node:zlib",
 ];
 
-/// Normalize a Node built-in specifier (`"fs"` -> `"node:fs"`), returning `None` if it is not
-/// a known bare Node specifier or `node:`-prefixed specifier.
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — reserve even unsupported Node names.
+// Node v26.7.0 module.builtinModules excluding the prefix-only entries.
+pub(crate) const ALL_NODE_BARE: &[&str] = &[
+    "_http_agent",
+    "_http_client",
+    "_http_common",
+    "_http_incoming",
+    "_http_outgoing",
+    "_http_server",
+    "_tls_common",
+    "_tls_wrap",
+    "assert",
+    "assert/strict",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "dns/promises",
+    "domain",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "inspector/promises",
+    "module",
+    "net",
+    "os",
+    "path",
+    "path/posix",
+    "path/win32",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "readline/promises",
+    "repl",
+    "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "sys",
+    "timers",
+    "timers/promises",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "util/types",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
+/// Normalize reserved specifiers without claiming that the host implements them.
 pub fn normalize_node_specifier(spec: &str) -> Option<String> {
-    if let Some(rest) = spec.strip_prefix("node:") {
-        return Some(format!("node:{rest}"));
+    if spec.starts_with("node:") {
+        Some(spec.to_owned())
+    } else if ALL_NODE_BARE.contains(&spec) {
+        Some(format!("node:{spec}"))
+    } else {
+        None
     }
-    let candidate = format!("node:{spec}");
-    if SUPPORTED_NODE_BUILTINS.contains(&candidate.as_str()) {
-        return Some(candidate);
-    }
-    None
 }

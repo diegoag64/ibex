@@ -7,7 +7,7 @@
 // @ref LLP 0019.002#3-public-api-globalthisibexserveoptions — Ibex.serve Web-standard API
 // @ref LLP 0019.002#43-outbound-streaming-backpressure-deadlock-free-non-blocking — non-blocking streaming pump
 
-export function init(host) {
+export function init(host, handle) {
   const servers = new Map();       // serverId -> serverState
   const activeReqs = new Map();    // reqId -> { server, ac, reader, closed }
 
@@ -163,24 +163,42 @@ export function init(host) {
   }
 
   function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull) {
-    handleRequest(serverId, reqId, method, url, headerPairs, bodyOrNull);
+    const srv = servers.get(serverId);
+    if (!srv || !srv.onRequest) {
+      handleRequest(serverId, reqId, method, url, headerPairs, bodyOrNull);
+      return;
+    }
+    // Share the transport and lifecycle, preserving the raw path, header pairs and body.
+    const state = { server: srv, closed: false };
+    activeReqs.set(reqId, state);
+    srv.pending++;
+    try {
+      srv.onRequest(reqId, method, url, headerPairs, bodyOrNull, state, () => finishReq(reqId, state));
+    } catch (err) {
+      if (state.response && state.response.headersSent) state.response.destroy();
+      else sendFallback500(reqId, state, err);
+    }
   }
 
   function onHttpClientClosed(reqId) {
     const state = activeReqs.get(reqId);
     if (!state || state.closed) return;
     state.closed = true;
+    if (state.response) {
+      state.response.destroy();
+      return;
+    }
     try { state.ac.abort(new DOMException("Client disconnected", "AbortError")); } catch (_) {}
     if (state.reader) {
       try { state.reader.cancel("client disconnected"); } catch (_) {}
     }
   }
 
-  function serve(options) {
+  function listen(options, onRequest) {
     if (!options || typeof options !== "object") {
       throw new TypeError("Ibex.serve(options) requires an options object");
     }
-    if (typeof options.fetch !== "function") {
+    if (!onRequest && typeof options.fetch !== "function") {
       throw new TypeError("Ibex.serve: options.fetch must be a function");
     }
     if (options.error !== undefined && typeof options.error !== "function") {
@@ -225,6 +243,7 @@ export function init(host) {
 
     const srvState = {
       id: serverId,
+      onRequest,
       fetchFn: options.fetch,
       errorFn: options.error,
       pending: 0,
@@ -255,6 +274,8 @@ export function init(host) {
     return api;
   }
 
+  installNodeHttp(host, handle._ctx, listen);
+  function serve(options) { return listen(options, null); }
   const ibexNs = Object.freeze({ serve });
   globalThis.Ibex = ibexNs;
 
@@ -262,4 +283,258 @@ export function init(host) {
     onHttpRequest,
     onHttpClientClosed,
   };
+}
+
+// @ref LLP 0019.003#5-http-server — a second consumer of the bounded HTTP/1 transport.
+function installNodeHttp(host, ctx, listen) {
+  const { EventEmitter, Readable, Writable, Buffer, modules, proc } = ctx;
+  const error = (code, message) => Object.assign(new Error(message), { code });
+
+  class IncomingMessage extends Readable {
+    constructor(method, url, pairs, body) {
+      super();
+      this.method = method;
+      this.url = url.slice(url.indexOf("/", "http://".length));
+      this.headers = Object.create(null);
+      this.rawHeaders = [];
+      for (const [key, value] of pairs) {
+        this.rawHeaders.push(key, value);
+        if (key === "set-cookie") (this.headers[key] ||= []).push(value);
+        else if (this.headers[key] === undefined) this.headers[key] = value;
+        else this.headers[key] += (key === "cookie" ? "; " : ", ") + value;
+      }
+      this.complete = true;
+      this._body = body;
+    }
+    on(name, fn) {
+      super.on(name, fn);
+      if (name === "data" && !this._paused) this.resume();
+      return this;
+    }
+    resume() {
+      super.resume();
+      if (this._ended || this._scheduled) return this;
+      this._scheduled = true;
+      proc.nextTick(() => {
+        this._scheduled = false;
+        if (this._paused || this._ended) return;
+        const bytes = this._body;
+        this._body = null;
+        if (bytes && bytes.length) {
+          const data = Buffer.from(bytes);
+          this.emit("data", this._encoding ? data.toString(this._encoding) : data);
+        }
+        this._ended = true;
+        this.emit("end");
+        this.emit("close");
+      });
+      return this;
+    }
+  }
+
+  class ServerResponse extends Writable {
+    constructor(req, id, done) {
+      super();
+      this.req = req;
+      this.statusCode = 200;
+      this.headersSent = false;
+      this.writableEnded = false;
+      this.writableFinished = false;
+      this.writableNeedDrain = false;
+      this.destroyed = false;
+      this._id = id;
+      this._done = done;
+      this._headers = Object.create(null);
+      this._queue = [];
+      this._queuedBytes = 0;
+    }
+    _checkHeaders() {
+      if (this.headersSent) throw error("ERR_HTTP_HEADERS_SENT", "Headers already sent");
+    }
+    setHeader(name, value) {
+      this._checkHeaders();
+      if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name)) {
+        throw error("ERR_INVALID_HTTP_TOKEN", "Invalid HTTP header name");
+      }
+      for (const v of Array.isArray(value) ? value : [value]) {
+        if (v === undefined || /[\r\n\0]/.test(String(v))) {
+          throw error("ERR_INVALID_CHAR", "Invalid HTTP header value");
+        }
+      }
+      this._headers[name.toLowerCase()] = value;
+      return this;
+    }
+    getHeader(name) { return this._headers[name.toLowerCase()]; }
+    getHeaderNames() { return Object.keys(this._headers); }
+    getHeaders() { return Object.assign(Object.create(null), this._headers); }
+    hasHeader(name) { return Object.hasOwn(this._headers, name.toLowerCase()); }
+    removeHeader(name) { this._checkHeaders(); delete this._headers[name.toLowerCase()]; }
+    writeHead(status, reason, headers) {
+      this._checkHeaders();
+      if (typeof reason === "string") this.statusMessage = reason;
+      else headers = reason;
+      if (Array.isArray(headers)) {
+        for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
+      } else if (headers) {
+        for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
+      }
+      this.statusCode = Number(status);
+      this.flushHeaders();
+      return this;
+    }
+    flushHeaders() {
+      if (this.headersSent || this.destroyed) return;
+      const status = this.statusCode;
+      if (!Number.isInteger(status) || status < 200 || status > 999) {
+        throw error("ERR_HTTP_INVALID_STATUS_CODE", "Invalid status code " + status);
+      }
+      const pairs = [];
+      for (const name of Object.keys(this._headers)) {
+        const v = this._headers[name];
+        for (const value of Array.isArray(v) ? v : [v]) pairs.push([name, String(value)]);
+      }
+      this.headersSent = true;
+      if (!host.httpSrvRespHead(this._id, status, this.statusMessage || "", pairs)) this.destroy();
+    }
+    write(chunk, encoding, callback) {
+      if (this.writableEnded) throw error("ERR_STREAM_WRITE_AFTER_END", "write after end");
+      if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+      if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected string or Uint8Array");
+      this.flushHeaders();
+      if (this.destroyed) return false;
+      if (!bytes.length || this.req.method === "HEAD" || this.statusCode === 204 || this.statusCode === 304) {
+        if (callback) proc.nextTick(callback);
+        return true;
+      }
+      // One pending reservation per response. Bound the backlog if a writer ignores false.
+      if (this.writableNeedDrain) {
+        if (this._queue.length >= 1024 || this._queuedBytes + bytes.length > 4194304) {
+          this.destroy();
+          throw error("ERR_STREAM_BUFFER_FULL", "Wait for drain before writing more data");
+        }
+        this._queue.push({ bytes, callback });
+        this._queuedBytes += bytes.length;
+        return false;
+      }
+      return this._send(bytes, callback);
+    }
+    _send(bytes, callback) {
+      const ack = host.httpSrvRespChunk(this._id, bytes);
+      if (ack === false) { this.destroy(); return false; }
+      if (ack === true) {
+        if (callback) proc.nextTick(callback);
+        return true;
+      }
+      this.writableNeedDrain = true;
+      ack.then(ok => {
+        if (!ok || this.destroyed) { this.destroy(); return; }
+        if (callback) proc.nextTick(callback);
+        while (this._queue.length) {
+          const next = this._queue.shift();
+          this._queuedBytes -= next.bytes.length;
+          if (!this._send(next.bytes, next.callback)) return;
+        }
+        this.writableNeedDrain = false;
+        if (this.writableEnded) this._finish();
+        else this.emit("drain");
+      });
+      return false;
+    }
+    end(chunk, encoding, callback) {
+      if (this.writableEnded || this.destroyed) return this;
+      if (typeof chunk === "function") { callback = chunk; chunk = undefined; }
+      if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
+      if (callback) this.once("finish", callback);
+      if (chunk != null) this.write(chunk, encoding);
+      else this.flushHeaders();
+      this.writableEnded = true;
+      if (!this.writableNeedDrain && !this.destroyed) this._finish();
+      return this;
+    }
+    _finish() {
+      host.httpSrvRespEnd(this._id);
+      this._done();
+      this.writableFinished = true;
+      proc.nextTick(() => {
+        this.emit("finish");
+        this.emit("close");
+      });
+    }
+    destroy(err) {
+      if (this.destroyed || this.writableFinished) return this;
+      this.destroyed = true;
+      this._queue.length = 0;
+      host.httpSrvRespAbort(this._id);
+      this._done();
+      if (err) this.emit("error", err);
+      this.emit("close");
+      return this;
+    }
+  }
+
+  class Server extends EventEmitter {
+    constructor(options, listener) {
+      super();
+      if (typeof options === "function") listener = options;
+      else if (options && Object.keys(options).length) {
+        throw error("ERR_NOT_IMPLEMENTED", "HTTP server options are unsupported");
+      }
+      this.listening = false;
+      if (listener) this.on("request", listener);
+    }
+    listen(port, hostname, callback) {
+      if (this._server) throw error("ERR_SERVER_ALREADY_LISTEN", "Server is already listening");
+      if (typeof hostname === "function") { callback = hostname; hostname = undefined; }
+      if (typeof port === "function") { callback = port; port = 0; }
+      if (port && typeof port === "object") {
+        if (Object.keys(port).some(k => k !== "port" && k !== "host")) {
+          throw error("ERR_NOT_IMPLEMENTED", "Only TCP host and port are supported");
+        }
+        hostname = port.host;
+        port = port.port;
+      }
+      if (port === undefined) port = 0;
+      if (!Number.isInteger(Number(port)) || port < 0 || port > 65535) {
+        throw error("ERR_SOCKET_BAD_PORT", "Invalid TCP port " + port);
+      }
+      try {
+        this._server = listen({ port, hostname }, (id, method, url, pairs, body, state, done) => {
+          const req = new IncomingMessage(method, url, pairs, body);
+          const res = new ServerResponse(req, id, done);
+          state.response = res;
+          this.emit("request", req, res);
+        });
+      } catch (e) {
+        proc.nextTick(() => this.emit("error", e));
+        return this;
+      }
+      this.listening = true;
+      if (callback) this.once("listening", callback);
+      proc.nextTick(() => { if (this.listening) this.emit("listening"); });
+      return this;
+    }
+    address() {
+      if (!this.listening) return null;
+      const { hostname, port } = this._server;
+      return { address: hostname, family: hostname.includes(":") ? "IPv6" : "IPv4", port };
+    }
+    close(callback) {
+      if (!this.listening) {
+        if (callback) proc.nextTick(callback, error("ERR_SERVER_NOT_RUNNING", "Server is not running"));
+        return this;
+      }
+      this.listening = false;
+      if (callback) this.once("close", callback);
+      this._server.stop().then(() => {
+        this._server = null;
+        this.emit("close");
+      });
+      return this;
+    }
+    ref() { if (this._server) this._server.ref(); return this; }
+    unref() { if (this._server) this._server.unref(); return this; }
+  }
+  function createServer(options, listener) { return new Server(options, listener); }
+  modules["node:http"] = { createServer, Server, IncomingMessage, ServerResponse };
 }

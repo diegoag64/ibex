@@ -72,7 +72,7 @@ export function init(host, handle) {
       createDeflateRaw: () => makeZlibStream(4),
       createInflateRaw: () => makeZlibStream(5),
     };
-    modules["node:zlib"] = Object.assign({}, zlibMod, { default: zlibMod });
+    modules["node:zlib"] = zlibMod;
   }
 
   // --- node:crypto (when Rust crypto ops are linked) ---
@@ -168,6 +168,6 @@ export function init(host, handle) {
       webcrypto: globalThis.crypto,
       getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
     };
-    modules["node:crypto"] = Object.assign({}, cryptoMod, { default: cryptoMod });
+    modules["node:crypto"] = cryptoMod;
   }
 }

@@ -369,7 +369,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit_private_in(dst, obj, class_id, priv_idx)?;
             }
             Expression::CallExpression(e) => {
-                if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span.start) {
+                if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span) {
                     self.emit_cjs_require(dst, dep_mod, dep_kind)?;
                 } else if e.arguments.is_empty()
                     && !e.optional
@@ -638,7 +638,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         && !self.analysis.module_imports.contains_key(&s)
                 })
                 .unwrap_or(true)
-                && !(self.analysis.is_cjs && (id.name == "module" || id.name == "exports"))
+                && self.analysis.cjs_binding(id.name.as_str()).is_none()
                 && !self
                     .analysis
                     .injected_globals

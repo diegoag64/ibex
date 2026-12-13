@@ -130,6 +130,7 @@ pub(crate) fn build_bundle_entry(
     helpers: BundleHelperIds,
     has_cjs: bool,
     return_module_namespace: bool,
+    checkpoint: Option<&str>,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
     let mut num_ics = 0u16;
@@ -239,19 +240,19 @@ pub(crate) fn build_bundle_entry(
 
     // Evaluate entry module and return either its exports namespace (LLP 0006.001) or undefined/Promise.
     emit_int(&mut ir, module, pools, tmp, entry_idx)?;
-    if return_module_namespace {
-        if is_async[entry_idx] {
-            ir.emit(Opcode::Call1, &[null_reg, import_lazy, tmp]);
-            ir.emit(Opcode::Ret, &[null_reg]);
-        } else {
-            ir.emit(Opcode::Call1, &[null_reg, run_dep, tmp]);
-            ir.emit(Opcode::GetByVal, &[null_reg, mods_arr, tmp]);
-            ir.emit(Opcode::Ret, &[null_reg]);
-        }
+    if return_module_namespace && is_async[entry_idx] {
+        ir.emit(Opcode::Call1, &[null_reg, import_lazy, tmp]);
     } else {
         ir.emit(Opcode::Call1, &[null_reg, run_dep, tmp]);
-        ir.emit(Opcode::Ret, &[null_reg]);
+        if return_module_namespace {
+            ir.emit(Opcode::GetByVal, &[null_reg, mods_arr, tmp]);
+        }
+        if let Some(name) = checkpoint {
+            emit_get_global(&mut ir, module, &mut num_ics, tmp, name)?;
+            ir.emit(Opcode::Call0, &[obj_ctor, tmp]);
+        }
     }
+    ir.emit(Opcode::Ret, &[null_reg]);
 
     let mut max_regs = 16u16;
     let empty = LineIndex::new("");

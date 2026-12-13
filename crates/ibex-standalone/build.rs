@@ -38,6 +38,10 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     println!("cargo:rerun-if-changed=build.rs");
 
+    if env::var_os("CARGO_FEATURE_BUILDER").is_some() {
+        compile_shim(&out_dir, "js/cli_loader.js", "cli_loader.ibc");
+    }
+    compile_shim(&out_dir, "js/cli_console.js", "cli_console.ibc");
     compile_shim(&out_dir, "js/cli_core.js", "cli_core.ibc");
     compile_shim(&out_dir, "js/cli_fs_path.js", "cli_fs_path.ibc");
     compile_shim(&out_dir, "js/cli_utils.js", "cli_utils.ibc");

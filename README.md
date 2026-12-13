@@ -67,6 +67,20 @@ Ibex is built for coding agents from the ground up. Instead of Chrome DevTools, 
 - Deterministic **fuel** instead of wall-clock timeouts
 - Hard control over memory caps
 
+## Trying a Node application
+
+The standalone runner has [experimental Node compatibility](./llp/0019.003-node-compatibility.rfc.md).
+Use trusted programs with their dependencies already installed. The runner can
+read files, load CommonJS plugins and open network listeners with the flags below.
+
+```sh
+cargo build --locked --release -p ibex-standalone --features net,sqlite --bins
+./target/release/ibex app.js
+```
+
+The [tested workflows and gaps](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
+include separate results for source and packaged execution. Native addons remain unsupported.
+
 ## In Practice
 
 Ibex will be the JS VM powering **Exact** — and we've already found a bunch of other uses for it. Hopefully this gives some relief to all the computers out there on fire from compiling agentic Rust rewrites 24/7.

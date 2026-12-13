@@ -161,13 +161,16 @@ export function init(host, handle) {
   function styleText(_fmt, str) { return String(str); }
   function utilFormat(f, ...args) {
     if (typeof f !== "string") return [f, ...args].map((x) => (typeof x === "string" ? x : String(x))).join(" ");
+    if (args.length === 0) return f;
     let i = 0;
     let out = f.replace(/%[sdifjoO%]/g, (m) => {
       if (m === "%%") return "%";
       if (i >= args.length) return m;
       const v = args[i++];
       if (m === "%s") return String(v);
-      if (m === "%d" || m === "%i" || m === "%f") return String(Number(v));
+      if (m === "%d") return String(Number(v));
+      if (m === "%i") return String(parseInt(v));
+      if (m === "%f") return String(parseFloat(v));
       if (m === "%j" || m === "%o" || m === "%O") { try { return JSON.stringify(v); } catch { return String(v); } }
       return String(v);
     });
@@ -508,9 +511,15 @@ export function init(host, handle) {
   const ttyMod = { isatty: (fd) => host.isTty(fd | 0) };
   const perfHooks = { performance: globalThis.performance, Performance: globalThis.Performance };
 
-  modules["node:util"] = Object.assign({}, utilMod, { default: utilMod });
-  modules["node:assert"] = Object.assign(assertFn, { default: assertFn, strict: assertFn });
-  modules["node:assert/strict"] = Object.assign(assertFn, { default: assertFn });
+  modules["node:util"] = utilMod;
+  modules["node:util/types"] = utilMod.types;
+  function strict(...args) { return assertFn(...args); }
+  assertFn.strict = Object.assign(strict, assertFn, {
+    equal: assertFn.strictEqual, notEqual: assertFn.notStrictEqual,
+    deepEqual: assertFn.deepStrictEqual, notDeepEqual: assertFn.notDeepStrictEqual, strict,
+  });
+  modules["node:assert"] = assertFn;
+  modules["node:assert/strict"] = strict;
   function emitKeypressEvents(stream) {
     if (!stream || stream._keypressAttached) return;
     stream._keypressAttached = true;
@@ -539,15 +548,32 @@ export function init(host, handle) {
     });
   }
 
-  modules["node:readline"] = { Interface, createInterface, emitKeypressEvents, default: { Interface, createInterface, emitKeypressEvents } };
-  modules["node:readline/promises"] = { Interface, createInterface: createPromiseInterface, emitKeypressEvents, default: { Interface, createInterface: createPromiseInterface, emitKeypressEvents } };
-  modules["node:querystring"] = Object.assign({}, qsMod, { default: qsMod });
-  modules["node:perf_hooks"] = Object.assign({}, perfHooks, { default: perfHooks });
-  modules["node:stream/web"] = Object.assign({}, streamWeb, { default: streamWeb });
-  modules["node:stream/promises"] = { pipeline, default: { pipeline } };
-  modules["node:string_decoder"] = { StringDecoder, default: { StringDecoder } };
-  modules["node:tty"] = Object.assign({}, ttyMod, { default: ttyMod });
-  modules["node:console"] = Object.assign({}, globalThis.console, { default: globalThis.console });
+  modules["node:readline"] = { Interface, createInterface, emitKeypressEvents };
+  modules["node:readline/promises"] = { Interface, createInterface: createPromiseInterface, emitKeypressEvents };
+  modules["node:querystring"] = qsMod;
+  modules["node:perf_hooks"] = perfHooks;
+  modules["node:stream/web"] = streamWeb;
+  modules["node:stream/promises"] = modules["node:stream"].promises = { pipeline };
+  modules["node:string_decoder"] = { StringDecoder };
+  modules["node:tty"] = ttyMod;
+  modules["node:console"] = globalThis.console;
+
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — discovery sees only installed modules.
+  function isBuiltin(id) {
+    if (typeof id !== "string" || id === "sqlite") return false;
+    return Object.hasOwn(modules, id.startsWith("node:") ? id : "node:" + id);
+  }
+
+  function getBuiltinModule(id) {
+    if (typeof id !== "string") {
+      const err = new TypeError('The "id" argument must be of type string');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (!isBuiltin(id)) return undefined;
+    return modules[id.startsWith("node:") ? id : "node:" + id];
+  }
+  proc.getBuiltinModule = getBuiltinModule;
 
   function createRequire(baseUrl) {
     const basePath = baseUrl
@@ -555,12 +581,19 @@ export function init(host, handle) {
       : null;
     const baseDir = basePath ? pathDirname(basePath) : host.cwd();
     function req(spec) {
-      const key = spec.startsWith("node:") ? spec : "node:" + spec;
-      if (Object.hasOwn(modules, key)) return modules[key];
+      const builtin = getBuiltinModule(spec);
+      if (builtin !== undefined) return builtin;
+      if (spec.startsWith("node:")) {
+        const err = new Error("No such built-in module: " + spec);
+        err.code = "ERR_UNKNOWN_BUILTIN_MODULE";
+        throw err;
+      }
       if (spec.endsWith(".json")) {
         return JSON.parse(readFileSync(pathResolve(baseDir, spec), "utf8"));
       }
-      throw new Error(`Unsupported dynamic require(${JSON.stringify(spec)}) in ibex-standalone`);
+      const err = new Error("Cannot find module '" + spec + "'");
+      err.code = "MODULE_NOT_FOUND";
+      throw err;
     }
     if (globalThis.__ibex_snapshotting) {
       req.main = null;
@@ -572,9 +605,10 @@ export function init(host, handle) {
     }
     return req;
   }
-  const moduleMod = {
-    createRequire,
-    get builtinModules() { return Object.keys(modules).map((k) => k.slice(5)); },
-  };
-  modules["node:module"] = Object.assign({}, moduleMod, { default: moduleMod });
+  const moduleMod = { createRequire, isBuiltin };
+  modules["node:module"] = moduleMod;
+  // Optional shims have already registered. Freeze the name table, keeping exports mutable.
+  Object.freeze(modules);
+  moduleMod.builtinModules = Object.freeze(Object.keys(modules)
+    .map((key) => key === "node:sqlite" ? key : key.slice(5)).sort());
 }

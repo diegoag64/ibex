@@ -1,13 +1,11 @@
 //! Reusable TypeScript/JS bundler & profile auto-detector for `ibex` and embedders
 //! such as `exact tui build` (`LLP 0019`, `LLP 0019.001`).
 
-use crate::SUPPORTED_NODE_BUILTINS;
 use crate::native_resolver::{
-    CompiledIbxLeaf, IbxLinkMode, NativeCompileError, NativeCompileResult,
-    compile_entry_native_with_mode_opts,
+    CompiledIbxLeaf, GraphMode, IbxLinkMode, NativeCompileError, NativeCompileResult, compile_graph,
 };
+use crate::{ALL_NODE_BARE, SUPPORTED_NODE_BUILTINS};
 use ibex_compile::{CompileDiagnostic, CompileLimits, CompileOptions, compile_source};
-use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -113,13 +111,47 @@ pub fn compile_entry_detailed_with_opts(
     ibx_mode: IbxLinkMode,
     no_cache: bool,
 ) -> Result<CompiledEntry, BundleError> {
+    compile_with_mode(
+        entry,
+        minify,
+        mode,
+        return_module_namespace,
+        ibx_mode,
+        no_cache,
+        GraphMode::Closed,
+    )
+}
+
+/// Compile a trusted source file for immediate execution with the standalone loader.
+pub fn compile_for_run(entry: &Path, mode: BundlerMode) -> Result<CompiledEntry, BundleError> {
+    compile_with_mode(
+        entry,
+        false,
+        mode,
+        false,
+        IbxLinkMode::Js,
+        false,
+        GraphMode::Source,
+    )
+}
+
+fn compile_with_mode(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+    return_module_namespace: bool,
+    ibx_mode: IbxLinkMode,
+    no_cache: bool,
+    graph_mode: GraphMode,
+) -> Result<CompiledEntry, BundleError> {
     if mode != BundlerMode::Bun {
         let t0 = Instant::now();
-        match compile_entry_native_with_mode_opts(
+        match compile_graph(
             entry,
             return_module_namespace,
             ibx_mode,
             no_cache,
+            graph_mode,
         )? {
             NativeCompileResult::Compiled(out) => {
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
@@ -153,7 +185,8 @@ pub fn compile_entry_detailed_with_opts(
 
     let t_compile = Instant::now();
     let compile_opts = CompileOptions {
-        filename: entry.to_string_lossy().into_owned(),
+        // Bun emits ESM even for a .cjs entry. Parse the output in module mode.
+        filename: entry.with_extension("mjs").to_string_lossy().into_owned(),
         return_module_namespace,
         limits: CompileLimits {
             max_source_bytes: 16 * 1024 * 1024,
@@ -184,10 +217,9 @@ pub fn compile_entry_detailed_with_opts(
 /// Bundler selection mode for `ibex-build` and `exact-tui-build`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BundlerMode {
-    /// Use fast zero-dependency native Rust bundling when the entry only imports supported
-    /// `node:*` built-ins (no `node_modules` / relative graph); automatically fall back to `bun`.
+    /// Try the native module graph first, then Bun for unsupported graphs.
     Auto,
-    /// Force native zero-`bun` bundling (fails if npm / relative imports are present).
+    /// Require native compilation without a Bun subprocess.
     Native,
     /// Always use `Bun.build`.
     Bun,
@@ -280,7 +312,8 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
     if used_node.iter().any(|m| m == "node:sqlite") {
         return StubProfile::Sqlite;
     }
-    let needs_net = bundle_src.contains("fetch(")
+    let needs_net = used_node.iter().any(|m| m == "node:http")
+        || bundle_src.contains("fetch(")
         || bundle_src.contains("globalThis.fetch")
         || bundle_src.contains("new WebSocket")
         || bundle_src.contains("globalThis.WebSocket")
@@ -298,88 +331,10 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
     StubProfile::Cli
 }
 
-/// Bundle an entrypoint using `mode` (`Auto` tries zero-`bun` native single-file bundling first,
-/// falling back to `Bun.build` when npm packages or multi-file relative imports are present).
-pub fn bundle_entry(
-    entry: &Path,
-    minify: bool,
-    mode: BundlerMode,
-) -> Result<(String, Vec<String>, &'static str), String> {
-    if mode != BundlerMode::Bun {
-        match try_bundle_native_single_file(entry) {
-            Ok(Some((src, imports))) => return Ok((src, imports, "native")),
-            Ok(None) => {
-                if mode == BundlerMode::Native {
-                    return Err(format!(
-                        "native bundler only supports single-file entries with `node:*` imports ({} imports local/npm modules; use `--bundler auto` or `--bundler bun`)",
-                        entry.display()
-                    ));
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let (src, imports) = bundle_with_bun(entry, minify)?;
-    Ok((src, imports, "bun"))
-}
-
-pub(crate) const ALL_NODE_BARE: &[&str] = &[
-    "assert",
-    "assert/strict",
-    "async_hooks",
-    "buffer",
-    "child_process",
-    "cluster",
-    "console",
-    "constants",
-    "crypto",
-    "dgram",
-    "diagnostics_channel",
-    "dns",
-    "domain",
-    "events",
-    "fs",
-    "fs/promises",
-    "http",
-    "http2",
-    "https",
-    "inspector",
-    "module",
-    "net",
-    "os",
-    "path",
-    "path/posix",
-    "path/win32",
-    "perf_hooks",
-    "process",
-    "punycode",
-    "querystring",
-    "readline",
-    "readline/promises",
-    "repl",
-    "sqlite",
-    "stream",
-    "stream/promises",
-    "stream/web",
-    "string_decoder",
-    "sys",
-    "timers",
-    "timers/promises",
-    "tls",
-    "trace_events",
-    "tty",
-    "url",
-    "util",
-    "v8",
-    "vm",
-    "wasi",
-    "worker_threads",
-    "zlib",
-];
-
-pub(crate) const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
+#[rustfmt::skip]
+const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:assert", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail","strict"]),
-    ("node:assert/strict", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail"]),
+    ("node:assert/strict", &["strict","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail"]),
     ("node:buffer", &["Buffer","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["spawnSync","execFileSync","spawn"]),
     ("node:console", &["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"]),
@@ -387,17 +342,18 @@ pub(crate) const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:events", &["EventEmitter","once"]),
     ("node:fs", &["constants","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","mkdirSync","mkdtempSync","rmSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","symlinkSync","readlinkSync","openSync","readSync","writeSync","closeSync","fstatSync","createReadStream","createWriteStream","promises"]),
     ("node:fs/promises", &["readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"]),
-    ("node:module", &["createRequire","builtinModules"]),
+    ("node:http", &["createServer","Server","IncomingMessage","ServerResponse"]),
+    ("node:module", &["createRequire","builtinModules","isBuiltin"]),
     ("node:os", &["EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"]),
     ("node:path", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
     ("node:path/posix", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
     ("node:perf_hooks", &["performance","Performance"]),
-    ("node:process", &["argv","argv0","execPath","execArgv","env","pid","platform","arch","version","versions","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
+    ("node:process", &["getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","argv","argv0","execPath","execArgv","env","pid","platform","arch","version","versions","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
     ("node:querystring", &["parse","stringify","escape","unescape","decode","encode"]),
     ("node:readline", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:readline/promises", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:sqlite", &["DatabaseSync","StatementSync"]),
-    ("node:stream", &["Stream","Readable","Writable","Duplex","Transform","PassThrough"]),
+    ("node:stream", &["promises","Stream","Readable","Writable","Duplex","Transform","PassThrough"]),
     ("node:stream/promises", &["pipeline"]),
     ("node:stream/web", &["ReadableStream","WritableStream","TransformStream","TextDecoderStream","TextEncoderStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),
     ("node:string_decoder", &["StringDecoder"]),
@@ -406,126 +362,34 @@ pub(crate) const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:tty", &["isatty"]),
     ("node:url", &["URL","URLSearchParams","fileURLToPath","pathToFileURL"]),
     ("node:util", &["format","inspect","promisify","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
+    ("node:util/types", &["isUint8Array","isDate","isRegExp","isPromise","isArrayBuffer"]),
     ("node:zlib", &["gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"]),
 ];
 
-/// Fast zero-`bun` single-file rewriter for entries whose static `import` statements only
-/// reference supported Tier 1 `node:*` built-ins (no relative imports, no `node_modules`).
-/// Returns `Ok(None)` if the file uses relative/npm imports or multi-line/complex import syntax
-/// so `bundle_entry` falls back cleanly to `Bun.build`.
-fn try_bundle_native_single_file(entry: &Path) -> Result<Option<(String, Vec<String>)>, String> {
-    let raw = fs::read_to_string(entry)
-        .map_err(|e| format!("cannot read entry {}: {e}", entry.display()))?;
-    // Strip leading shebang (`#!/usr/bin/env ...`)
-    let body = if raw.starts_with("#!") {
-        raw.find('\n').map_or("", |nl| &raw[nl + 1..])
-    } else {
-        raw.as_str()
-    };
-
-    // Quick bail-out for dynamic require() / re-exports from other files / multi-line imports
-    if body.contains("require(") || body.contains("export * from") || body.contains("export {") && body.contains(" from ") {
-        return Ok(None);
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — require returns the value, never its namespace.
+pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
+    let mut src = format!("const __m = globalThis.__ibex_node_modules[{name:?}];\n");
+    if matches!(
+        name,
+        "node:http" | "node:sqlite" | "node:crypto" | "node:zlib"
+    ) {
+        src.push_str(&format!(
+            "if (__m === undefined) throw new Error('ibex: {name} is disabled in this host');\n"
+        ));
     }
-
-    let mut out = String::with_capacity(body.len() + 256);
-    let mut used = BTreeSet::new();
-    let mut unsupported = Vec::new();
-    let mut idx = 0usize;
-
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("import ") || trimmed.starts_with("import{") {
-            // Skip TypeScript `import type ...`
-            if trimmed.starts_with("import type ") || trimmed.starts_with("import type{") {
-                out.push('\n');
-                continue;
-            }
-            // Multi-line import -> let Bun handle it cleanly
-            let Some(from_pos) = trimmed.rfind(" from ") else {
-                return Ok(None);
-            };
-            let clause = trimmed["import".len()..from_pos].trim();
-            let spec_raw = trimmed[from_pos + 6..].trim().trim_end_matches(';').trim();
-            let spec = if (spec_raw.starts_with('"') && spec_raw.ends_with('"'))
-                || (spec_raw.starts_with('\'') && spec_raw.ends_with('\''))
-            {
-                &spec_raw[1..spec_raw.len() - 1]
-            } else {
-                return Ok(None);
-            };
-
-            let norm = if spec.starts_with("node:") {
-                spec.to_string()
-            } else if ALL_NODE_BARE.contains(&spec) {
-                format!("node:{spec}")
-            } else {
-                // Relative or npm package import -> hand off to Bun.build
-                return Ok(None);
-            };
-
-            if !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
-                unsupported.push(format!("{norm} (imported by {})", entry.display()));
-                continue;
-            }
-            used.insert(norm.clone());
-            let mod_var = format!("__ibex_m{idx}");
-            idx += 1;
-            out.push_str(&format!(
-                "const {mod_var} = globalThis.__ibex_node_modules[{norm:?}];\n"
-            ));
-
-            if let Some(rest) = clause.strip_prefix('*') {
-                let Some(alias) = rest.trim().strip_prefix("as ") else {
-                    return Ok(None);
-                };
-                out.push_str(&format!("const {} = {mod_var};\n", alias.trim()));
-            } else if clause.starts_with('{') && clause.ends_with('}') {
-                let inner = &clause[1..clause.len() - 1];
-                let mut bindings = Vec::new();
-                for part in inner.split(',') {
-                    let p = part.trim();
-                    if p.is_empty() {
-                        continue;
-                    }
-                    let p = p.strip_prefix("type ").unwrap_or(p).trim();
-                    if let Some((orig, alias)) = p.split_once(" as ") {
-                        bindings.push(format!("{}: {}", orig.trim(), alias.trim()));
-                    } else {
-                        bindings.push(p.to_string());
-                    }
-                }
-                out.push_str(&format!("const {{ {} }} = {mod_var};\n", bindings.join(", ")));
-            } else if !clause.contains(',') && !clause.contains('{') {
-                out.push_str(&format!(
-                    "const {clause} = {mod_var}.default !== undefined ? {mod_var}.default : {mod_var};\n"
-                ));
-            } else {
-                // Combined default + named import -> let Bun handle it cleanly
-                return Ok(None);
-            }
-            continue;
-        }
-
-        // Rewrite `import.meta.main` and `import.meta.url` for entry execution
-        let rewritten = line
-            .replace("import.meta.main", "(!globalThis.__ibex_snapshotting)")
-            .replace("import.meta.url", "globalThis.__ibex_main_url");
-        out.push_str(&rewritten);
-        out.push('\n');
+    if commonjs {
+        src.push_str("module.exports = __m;");
+        return src;
     }
-
-    if !unsupported.is_empty() {
-        let mut msg = String::from(
-            "ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0019):\n",
-        );
-        for u in unsupported {
-            msg.push_str(&format!("  - {u}\n"));
-        }
-        return Err(msg);
+    let (_, exports) = NODE_NAMED_EXPORTS
+        .iter()
+        .find(|(key, _)| *key == name)
+        .expect("supported Node built-in needs export metadata");
+    src.push_str("export default __m;\n");
+    for export in *exports {
+        src.push_str(&format!("export const {export} = __m.{export};\n"));
     }
-
-    Ok(Some((out, used.into_iter().collect())))
+    src
 }
 
 /// Bundle an entrypoint TypeScript/JS module via `Bun.build`, bridging all supported Tier 1
@@ -565,63 +429,23 @@ pub fn bundle_with_bun(entry: &Path, minify: bool) -> Result<(String, Vec<String
     let imports_out = tmp_dir.join("imports.json");
     let driver = tmp_dir.join("driver.mjs");
 
-    let supported_json = format!(
-        "[{}]",
-        SUPPORTED_NODE_BUILTINS
-            .iter()
-            .map(|s| format!("{s:?}"))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    // Emit the same bridge sources for Bun and the native resolver. All keys are constants.
+    let bridges = SUPPORTED_NODE_BUILTINS
+        .iter()
+        .map(|name| {
+            let esm = node_bridge(name, false);
+            let cjs = node_bridge(name, true);
+            format!("[{name:?}, {{esm: {esm:?}, cjs: {cjs:?}}}]")
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
 
     let driver_src = format!(
         r#"import {{ readFileSync, writeFileSync }} from "node:fs";
 import {{ basename }} from "node:path";
 const ENTRY_ABS = {entry_path:?};
-const SUPPORTED = new Set({supported_json});
-const BARE_MAP = new Map();
-for (const s of SUPPORTED) BARE_MAP.set(s.slice(5), s);
-
-const ALL_NODE_BUILTINS = new Set([
-  "assert","assert/strict","async_hooks","buffer","child_process","cluster","console","constants",
-  "crypto","dgram","diagnostics_channel","dns","domain","events","fs","fs/promises","http","http2",
-  "https","inspector","module","net","os","path","path/posix","path/win32","perf_hooks","process",
-  "punycode","querystring","readline","readline/promises","repl","sqlite","stream","stream/promises",
-  "stream/web","string_decoder","sys","timers","timers/promises","tls","trace_events","tty","url",
-  "util","v8","vm","wasi","worker_threads","zlib"
-]);
-
-const NAMED_EXPORTS = {{
-  "node:assert": ["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail","strict"],
-  "node:assert/strict": ["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail"],
-  "node:buffer": ["Buffer","isUtf8","isAscii","kMaxLength","constants","Blob","File"],
-  "node:child_process": ["spawnSync","execFileSync","spawn"],
-  "node:console": ["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"],
-  "node:crypto": ["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"],
-  "node:events": ["EventEmitter","once"],
-  "node:fs": ["constants","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","mkdirSync","mkdtempSync","rmSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","symlinkSync","readlinkSync","openSync","readSync","writeSync","closeSync","fstatSync","createReadStream","createWriteStream","promises"],
-  "node:fs/promises": ["readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"],
-  "node:module": ["createRequire","builtinModules"],
-  "node:os": ["EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"],
-  "node:path": ["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"],
-  "node:path/posix": ["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"],
-  "node:perf_hooks": ["performance","Performance"],
-  "node:process": ["argv","argv0","execPath","execArgv","env","pid","platform","arch","version","versions","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"],
-  "node:querystring": ["parse","stringify","escape","unescape","decode","encode"],
-  "node:readline": ["Interface","createInterface","emitKeypressEvents"],
-  "node:readline/promises": ["Interface","createInterface","emitKeypressEvents"],
-  "node:sqlite": ["DatabaseSync","StatementSync"],
-  "node:stream": ["Stream","Readable","Writable","Duplex","Transform","PassThrough"],
-  "node:stream/promises": ["pipeline"],
-  "node:stream/web": ["ReadableStream","WritableStream","TransformStream","TextDecoderStream","TextEncoderStream","ByteLengthQueuingStrategy","CountQueuingStrategy"],
-  "node:string_decoder": ["StringDecoder"],
-  "node:timers": ["setTimeout","clearTimeout","setInterval","clearInterval","setImmediate","clearImmediate","promises"],
-  "node:timers/promises": ["setTimeout","setImmediate"],
-  "node:tty": ["isatty"],
-  "node:url": ["URL","URLSearchParams","fileURLToPath","pathToFileURL"],
-  "node:util": ["format","inspect","promisify","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"],
-  "node:zlib": ["gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"],
-}};
+const BRIDGES = new Map([{bridges}]);
+const ALL_NODE_BUILTINS = new Set({ALL_NODE_BARE:?});
 
 const usedNode = new Set();
 const unsupported = [];
@@ -664,10 +488,14 @@ const res = await Bun.build({{
 
         const dynamicSubgraph = new Set();
         build.onResolve({{ filter: /.*/ }}, (args) => {{
+          // Bun loads its own createRequire before declaring __esm/__commonJS.
+          // Give that import a separate, dependency-free module.
+          if (args.importer === "runtime" && args.path === "node:module") {{
+            return {{ path: "runtime-module", namespace: "ibex-runtime" }};
+          }}
           const inDyn = args.kind === "dynamic-import" || (args.importer && dynamicSubgraph.has(args.importer));
           let norm = null;
           if (args.path.startsWith("node:")) norm = args.path;
-          else if (BARE_MAP.has(args.path)) norm = BARE_MAP.get(args.path);
           else if (ALL_NODE_BUILTINS.has(args.path)) norm = "node:" + args.path;
           if (!norm) {{
             if (inDyn && (args.path.startsWith(".") || args.path.startsWith("/"))) {{
@@ -681,7 +509,7 @@ const res = await Bun.build({{
             return;
           }}
 
-          if (!SUPPORTED.has(norm)) {{
+          if (!BRIDGES.has(norm)) {{
             if (inDyn) {{
               return {{ path: norm, namespace: "ibex-unsupported-dynamic" }};
             }}
@@ -689,7 +517,8 @@ const res = await Bun.build({{
             return {{ path: norm, external: true }};
           }}
           usedNode.add(norm);
-          return {{ path: norm, namespace: "ibex-node" }};
+          const kind = args.kind === "require-call" ? "cjs" : "esm";
+          return {{ path: kind + ":" + norm, namespace: "ibex-node" }};
         }});
 
         build.onLoad({{ filter: /.*/, namespace: "ibex-unsupported-dynamic" }}, (args) => {{
@@ -697,27 +526,14 @@ const res = await Bun.build({{
           return {{ contents: `module.exports = new Proxy({{}}, {{ get() {{ throw new Error(${{JSON.stringify(msg)}}); }} }}); throw new Error(${{JSON.stringify(msg)}});\n`, loader: "js" }};
         }});
 
+        build.onLoad({{ filter: /.*/, namespace: "ibex-runtime" }}, () => ({{
+          contents: 'export const createRequire = globalThis.__ibex_node_modules["node:module"].createRequire;',
+          loader: "js",
+        }}));
         build.onLoad({{ filter: /.*/, namespace: "ibex-node" }}, (args) => {{
-          const key = args.path;
-          if (key === "node:module") {{
-            return {{
-              contents: [
-                `export function createRequire(u) {{ return globalThis.__ibex_node_modules["node:module"].createRequire(u); }}`,
-                `export const builtinModules = globalThis.__ibex_node_modules["node:module"].builtinModules;`,
-                `export default globalThis.__ibex_node_modules["node:module"];`,
-              ].join("\n"),
-              loader: "js",
-            }};
-          }}
-          const names = NAMED_EXPORTS[key] || [];
-          const lines = [
-            `const __m = globalThis.__ibex_node_modules[${{JSON.stringify(key)}}];`,
-            `export default __m.default !== undefined ? __m.default : __m;`,
-          ];
-          for (const n of names) {{
-            lines.push(`export const ${{n}} = __m[${{JSON.stringify(n)}}];`);
-          }}
-          return {{ contents: lines.join("\n"), loader: "js" }};
+          const kind = args.path.slice(0, 3);
+          const name = args.path.slice(4);
+          return {{ contents: BRIDGES.get(name)[kind], loader: "js" }};
         }});
       }},
     }},

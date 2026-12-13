@@ -151,10 +151,11 @@ pub(crate) struct ModulePlan {
     pub is_async: bool,
     /// True if this module is lowered as strict CommonJS (`ModuleFormat::Cjs`).
     pub is_cjs: bool,
+    pub cjs_registration: Option<(&'static str, String)>,
     /// When true, freeze CJS `module.exports` and `module` on export bridge completion.
     pub freeze_cjs_exports: bool,
-    /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span.start -> `(dep_mod, kind)`).
-    pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
+    /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span -> `(dep_mod, kind)`).
+    pub cjs_requires: HashMap<Span, (usize, CjsDepKind)>,
     /// Optional `<import_source>/jsx-runtime` dependency module ID for automatic JSX (`LLP 0006.003`).
     pub jsx_runtime_mod: Option<usize>,
     /// Per-package lexical global injections (`ident_name -> (cap_mod_id, prop_name)`) (`LLP 0006.005`).
@@ -326,8 +327,9 @@ pub(crate) struct Analysis<'a> {
     pub uses_import_meta: bool,
     pub has_module_default_synth: bool,
     pub is_cjs: bool,
+    pub cjs_registration: Option<(&'static str, String)>,
     pub freeze_cjs_exports: bool,
-    pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
+    pub cjs_requires: HashMap<Span, (usize, CjsDepKind)>,
     pub jsx_runtime_mod: Option<usize>,
     pub injected_globals: HashMap<String, (usize, String)>,
     pub owners: FxHashMap<SymbolId, u16>,
@@ -364,6 +366,17 @@ pub(crate) struct Analysis<'a> {
 }
 
 impl<'a> Analysis<'a> {
+    pub(crate) fn cjs_binding(&self, name: &str) -> Option<SynthId> {
+        match name {
+            "exports" if self.is_cjs => Some(SynthId::CjsExports),
+            "module" if self.is_cjs => Some(SynthId::CjsModule),
+            "require" | "__filename" | "__dirname" if self.cjs_registration.is_some() => {
+                Some(SynthId::CjsModule)
+            }
+            _ => None,
+        }
+    }
+
     pub fn new_single(
         program: &'a Program<'a>,
         semantic: Semantic<'a>,
@@ -389,6 +402,7 @@ impl<'a> Analysis<'a> {
             module_dynamic_imports,
             plan_is_async,
             is_cjs,
+            cjs_registration,
             freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
@@ -404,6 +418,7 @@ impl<'a> Analysis<'a> {
                 p.dynamic_imports,
                 p.is_async,
                 p.is_cjs,
+                p.cjs_registration,
                 p.freeze_cjs_exports,
                 p.cjs_requires,
                 p.jsx_runtime_mod,
@@ -419,6 +434,7 @@ impl<'a> Analysis<'a> {
                 HashMap::new(),
                 false,
                 false,
+                None,
                 false,
                 HashMap::new(),
                 None,
@@ -572,6 +588,7 @@ impl<'a> Analysis<'a> {
             uses_import_meta: false,
             has_module_default_synth: false,
             is_cjs,
+            cjs_registration,
             freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
@@ -1029,6 +1046,9 @@ impl<'a> Analysis<'a> {
             "exports",
         ]);
         if self.is_cjs {
+            if let Some((hook, _)) = &self.cjs_registration {
+                self.add_atoms([*hook, "require", "path", "filename"]);
+            }
             self.add_synth(SynthId::CjsModule, 0, true);
             self.add_synth(SynthId::CjsExports, 0, true);
         }
@@ -1077,17 +1097,21 @@ impl<'a> Analysis<'a> {
                         if f != 0 && self.injected_globals.contains_key(name) {
                             import_users.insert(f);
                         }
-                        if self.is_cjs && f != 0 {
-                            if name == "module" {
-                                cjs_mod_users.insert(f);
-                            } else if name == "exports" {
-                                cjs_exp_users.insert(f);
+                        if f != 0 {
+                            match self.cjs_binding(name) {
+                                Some(SynthId::CjsModule) => {
+                                    cjs_mod_users.insert(f);
+                                }
+                                Some(SynthId::CjsExports) => {
+                                    cjs_exp_users.insert(f);
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
                 AstKind::CallExpression(call)
-                    if self.cjs_requires.contains_key(&call.span.start) =>
+                    if self.cjs_requires.contains_key(&call.span) =>
                 {
                     let f = self.owner(node.scope_id());
                     if f != 0 {

@@ -870,6 +870,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         } else if symbol.is_none() && self.analysis.is_cjs && name == "module" {
             self.load_synth(dst, SynthId::CjsModule)?;
+        } else if symbol.is_none()
+            && self.analysis.cjs_registration.is_some()
+            && matches!(name, "require" | "__filename" | "__dirname")
+        {
+            let prop = match name {
+                "__filename" => "filename",
+                "__dirname" => "path",
+                _ => "require",
+            };
+            self.load_synth(dst, SynthId::CjsModule)?;
+            self.get_id(dst, dst, prop)?;
         } else if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
             self.load_synth(dst, SynthId::CjsExports)?;
         } else if symbol.is_none()

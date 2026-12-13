@@ -526,3 +526,147 @@ console.log(JSON.stringify(data));
         }
     }
 }
+
+// @ref LLP 0019.003#5-http-server — the same unmodified application runs under Node v26.7.0.
+#[test]
+fn node_http_binary_post_source_and_packaged() {
+    let dir = TempDir::new("node_post");
+    let file = dir.path().join("server.cjs");
+    std::fs::write(
+        &file,
+        r#"const http = require('http');
+const server = http.createServer((req,res) => {
+  const chunks = [];
+  req.on('data', b => chunks.push(b));
+  req.on('end', () => {
+    const info = [req instanceof http.IncomingMessage, res instanceof http.ServerResponse, req.method, req.url, req.headers['x-test'], Buffer.concat(chunks).toString('hex')];
+    res.setHeader('x-reply','yes');
+    res.writeHead(201, { 'content-type':'text/plain' });
+    res.write(JSON.stringify(info));
+    res.end('!');
+  });
+});
+server.listen(0, '127.0.0.1', async () => {
+  try {
+    const {address,port,family} = server.address();
+    const url = 'http://' + address + ':' + port + '/a%2Fb?x=3';
+    const response = await fetch(url,{method:'POST',headers:{'x-test':'pass'},body:Buffer.from([0,65,254])});
+    console.log(family, server.listening, response.status, response.headers.get('x-reply'), await response.text());
+  } catch(e) {console.error(e); process.exitCode=1;} finally {
+    server.close(() => console.log("closed",server.listening,server.address()));
+  }
+});
+"#,
+    )
+    .unwrap();
+    let exe = dir.path().join("node-post");
+    let build = Command::new(ibex_bin())
+        .args([
+            "build",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+        ])
+        .arg(&file)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    for result in [
+        Command::new(ibex_bin()).arg(&file).output(),
+        Command::new(&exe).output(),
+    ] {
+        let out = result.unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "IPv4 true 201 yes [true,true,\"POST\",\"/a%2Fb?x=3\",\"pass\",\"0041fe\"]!\nclosed false null\n"
+        );
+    }
+}
+
+#[test]
+fn node_http_esm_streams_to_a_slow_reader() {
+    use std::io::{BufRead, BufReader};
+    let dir = TempDir::new("node_stream");
+    let file = dir.path().join("server.mjs");
+    std::fs::write(
+        &file,
+        r#"import http, {createServer, Server} from 'node:http';
+import {once} from 'node:events';
+const bytes = Buffer.alloc(65536, 65);
+const server = createServer(async (req,res) => {
+  res.setHeader('Content-Length', bytes.length * 160 + 1);
+  let stalled = false;
+  for (let i=0;i<160;i++) {
+    if (!res.write(bytes)) {
+      stalled = true;
+      await once(res, 'drain');
+    }
+  }
+  res.end('!');
+  console.log('wrote',stalled);
+  server.close(() => console.log('closed'));
+});
+if (!(server instanceof Server) || http.createServer !== createServer) throw Error('identity');
+server.listen({port:0,host:'127.0.0.1'}, () => console.log(server.address().port));
+"#,
+    )
+    .unwrap();
+    // No fetch or Ibex.serve references. The import alone selects the network profile.
+    let build = Command::new(ibex_bin())
+        .args(["build", "--no-emit", "--json"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    assert!(String::from_utf8_lossy(&build.stdout).contains(r#""profile":"net""#));
+
+    let mut server = Command::new(ibex_bin())
+        .arg(&file)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let port = line.trim().parse::<u16>().unwrap();
+    let rejected = send_raw_http(
+        port,
+        b"GET / HTTP/1.1\r\nHost: example.invalid\r\nConnection: close\r\n\r\n",
+    );
+    assert!(rejected.starts_with("HTTP/1.1 403"), "{rejected}");
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let mut data = Vec::new();
+    let result = client.read_to_end(&mut data);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if server.try_wait().unwrap().is_none() {
+        let _ = server.kill();
+    }
+    let status = server.wait().unwrap();
+    result.unwrap();
+    assert!(status.success(), "{status}");
+    let body = &data[data.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4..];
+    assert_eq!(body.len(), 65536 * 160 + 1);
+    assert!(body[..body.len() - 1].iter().all(|&b| b == b'A'));
+    assert_eq!(body.last(), Some(&b'!'));
+    let mut trace = String::new();
+    stdout.read_to_string(&mut trace).unwrap();
+    // Kernel buffering varies. If the transport fills, the JS loop must resume on drain.
+    assert!(
+        trace.starts_with("wrote ") && trace.ends_with("closed\n"),
+        "{trace}"
+    );
+}

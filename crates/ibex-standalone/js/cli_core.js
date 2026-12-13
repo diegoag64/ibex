@@ -305,7 +305,6 @@ export function init(host) {
     get Blob() { return globalThis.Blob; },
     get File() { return globalThis.File; },
   };
-  bufferMod.default = bufferMod;
 
   class EventEmitter {
     constructor() {
@@ -377,7 +376,7 @@ export function init(host) {
     });
   };
 
-  class Stream extends EventEmitter {}
+  class Stream extends EventEmitter { static Stream = Stream; }
   class Readable extends Stream {
     constructor() { super(); this._encoding = null; this._ended = false; this._paused = false; }
     setEncoding(enc) { this._encoding = normEnc(enc); return this; }
@@ -661,6 +660,13 @@ export function init(host) {
   proc.execPath = proc.argv[0] || "ibex";
   proc.execArgv = [];
   proc.env = envObj;
+  if (host.getuid) {
+    proc.getuid = host.getuid;
+    proc.geteuid = host.geteuid;
+    proc.getgid = host.getgid;
+    proc.getegid = host.getegid;
+    proc.getgroups = host.getgroups;
+  }
   proc.pid = host.pid();
   proc.platform = osInfo.platform;
   proc.arch = osInfo.arch;
@@ -680,7 +686,26 @@ export function init(host) {
     proc.exitCode = c;
     host.exit(c);
   };
-  proc.nextTick = (fn, ...args) => { Promise.resolve().then(() => fn(...args)); };
+  // @ref LLP 0019.003#4-scheduling — drain ticks added by ticks before touching promises.
+  let ticks = [];
+  proc.nextTick = (fn, ...args) => {
+    if (typeof fn !== "function") {
+      const err = new TypeError('The "callback" argument must be of type function');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    ticks.push({ fn, args });
+  };
+  function drainTicks() {
+    if (ticks.length === 0) return false;
+    while (ticks.length !== 0) {
+      const batch = ticks;
+      ticks = [];
+      for (const { fn, args } of batch) fn(...args);
+    }
+    return true;
+  }
+  globalThis.__ibex_drain_ticks = drainTicks;
   proc.emitWarning = (msg) => { stderrStream.write("Warning: " + String(msg) + "\n"); };
   proc.hrtime = function hrtime(prev) {
     const ns = BigInt(Math.floor(host.hrTimeNs()));
@@ -775,13 +800,18 @@ export function init(host) {
 
   function getExitCode() { return proc.exitCode === undefined ? 0 : (proc.exitCode | 0); }
 
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — only ESM creates a namespace wrapper.
   const modules = {
     "node:buffer": bufferMod,
-    "node:events": Object.assign(EventEmitter, { EventEmitter, default: EventEmitter }),
-    "node:process": Object.assign(proc, { default: proc }),
-    "node:stream": { Stream, Readable, Writable, Duplex, Transform, PassThrough, default: { Stream, Readable, Writable, Duplex, Transform, PassThrough } },
-    "node:timers": { setTimeout: _setTimeout, clearTimeout: _clearTimer, setInterval: _setInterval, clearInterval: _clearTimer, setImmediate: _setImmediate, clearImmediate: _clearTimer, promises: timersPromises, default: { setTimeout: _setTimeout, clearTimeout: _clearTimer, setInterval: _setInterval, clearInterval: _clearTimer, setImmediate: _setImmediate, clearImmediate: _clearTimer, promises: timersPromises } },
-    "node:timers/promises": Object.assign({}, timersPromises, { default: timersPromises }),
+    "node:events": Object.assign(EventEmitter, { EventEmitter }),
+    "node:process": proc,
+    "node:stream": Object.assign(Stream, { Readable, Writable, Duplex, Transform, PassThrough }),
+    "node:timers": {
+      setTimeout: _setTimeout, clearTimeout: _clearTimer,
+      setInterval: _setInterval, clearInterval: _clearTimer,
+      setImmediate: _setImmediate, clearImmediate: _clearTimer, promises: timersPromises,
+    },
+    "node:timers/promises": timersPromises,
   };
 
   if (typeof globalThis.global === "undefined") globalThis.global = globalThis;
@@ -799,7 +829,7 @@ export function init(host) {
 
   const handle = {
     onTimer, onStdinChunk, onStdinEof, onChildEvent, onSignal, onBeforeExit, onExit,
-    refreshRuntime, getExitCode,
+    refreshRuntime, getExitCode, drainTicks,
     _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, getOsInfo: () => osInfo, activeChildren, modules },
   };
   globalThis.__ibex_cli_handle = handle;

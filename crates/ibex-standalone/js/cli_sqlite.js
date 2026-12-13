@@ -99,6 +99,5 @@ export function init(bridge, _handle) {
     DatabaseSync,
     StatementSync,
   };
-  sqliteMod.default = sqliteMod;
   mods["node:sqlite"] = sqliteMod;
 }

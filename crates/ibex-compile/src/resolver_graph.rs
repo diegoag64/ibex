@@ -683,6 +683,7 @@ pub(crate) fn build_node_plan(
         let mut cjs_reqs = HashMap::new();
         for (&span, &dep) in &node.cjs_requires {
             let kind = match formats[dep] {
+                ModuleFormat::Unambiguous => unreachable!("syntax determined during load"),
                 ModuleFormat::Cjs => CjsDepKind::Cjs,
                 ModuleFormat::Json | ModuleFormat::Text | ModuleFormat::Bytes => {
                     CjsDepKind::AssetDefault
@@ -706,6 +707,7 @@ pub(crate) fn build_node_plan(
             dynamic_imports: HashMap::new(),
             is_async: false,
             is_cjs: true,
+            cjs_registration: None,
             freeze_cjs_exports: false,
             cjs_requires: cjs_reqs,
             jsx_runtime_mod: node.jsx_runtime_mod,
@@ -1019,6 +1021,7 @@ pub(crate) fn build_node_plan(
         dynamic_imports: node.dynamic_imports.clone(),
         is_async: is_async_table[id],
         is_cjs: false,
+        cjs_registration: None,
         freeze_cjs_exports: false,
         cjs_requires: HashMap::new(),
         jsx_runtime_mod: node.jsx_runtime_mod,

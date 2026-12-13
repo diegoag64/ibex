@@ -13,8 +13,8 @@
 use ibex_aot::{CompileAotOptions, EmitOptions, emit_c_module_with_options, fnv1a64};
 use ibex_compile::CompileDiagnostic;
 use ibex_standalone::bundler::{
-    BundlerMode, CompiledEntry, StubProfile, compile_entry_detailed,
-    compile_entry_detailed_with_opts, detect_stub_format,
+    BundlerMode, CompiledEntry, StubProfile, compile_entry_detailed_with_opts, compile_for_run,
+    detect_stub_format,
 };
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, proc_ops::restore_tty_on_exit, set_embedded_vfs,
@@ -585,7 +585,7 @@ fn check_in_process_features(profile: StubProfile) -> Result<(), String> {
             "script requires `node:sqlite`, but this `ibex` binary was built without the `sqlite` feature; rebuild with:\n  {REBUILD_HINT}"
         )),
         StubProfile::Net if !cfg!(feature = "net") => Err(format!(
-            "script requires `net` (`fetch`/`WebSocket`), but this `ibex` binary was built without the `net` feature; rebuild with:\n  {REBUILD_HINT}"
+            "script requires `net` (`fetch`/`WebSocket`/`node:http`), but this `ibex` binary was built without the `net` feature; rebuild with:\n  {REBUILD_HINT}"
         )),
         StubProfile::Crypto if !cfg!(feature = "crypto") => Err(format!(
             "script requires `crypto`, but this `ibex` binary was built without the `crypto` feature; rebuild with:\n  {REBUILD_HINT}"
@@ -625,6 +625,7 @@ fn report_vm_error(vm: &Vm, err: &VmError) {
 
 fn execute_run(opts: RunOpts) -> i32 {
     let mut print_result = false;
+    let mut source_entry = None;
     let (ibc_bytes, required_profile, script_label) = match opts.source {
         RunSource::File(ref path) => {
             let meta = match fs::metadata(path) {
@@ -638,7 +639,10 @@ fn execute_run(opts: RunOpts) -> i32 {
                 eprintln!("ibex: {}: is a directory", path.display());
                 return EXIT_USAGE_OR_IO;
             }
-            let label = path.to_string_lossy().into_owned();
+            let label = std::path::absolute(path)
+                .unwrap_or_else(|_| path.clone())
+                .to_string_lossy()
+                .into_owned();
             if !meta.is_file() {
                 // Non-regular input (FIFO / process substitution): read once bounded.
                 let mut raw = Vec::new();
@@ -683,8 +687,13 @@ fn execute_run(opts: RunOpts) -> i32 {
                         }
                     }
                 } else {
-                    match compile_entry_detailed(path, false, opts.bundler, false) {
-                        Ok(c) => (c.ibc_bytes, c.required_profile, label),
+                    match compile_for_run(path, opts.bundler) {
+                        Ok(c) => {
+                            if c.bundler_used == "native" {
+                                source_entry = Some(path);
+                            }
+                            (c.ibc_bytes, c.required_profile, label)
+                        }
                         Err(e) => {
                             eprintln!("{}", e.message);
                             return EXIT_COMPILE_ERROR;
@@ -796,6 +805,13 @@ fn execute_run(opts: RunOpts) -> i32 {
             return EXIT_RUNTIME_ERROR;
         }
     };
+
+    if let Some(path) = source_entry
+        && let Err(e) = ibex_standalone::cli_host::install_source_loader(&mut vm, path)
+    {
+        eprintln!("ibex: failed to install source loader: {e}");
+        return EXIT_RUNTIME_ERROR;
+    }
 
     match vm.run_module(ibc_bytes) {
         Ok(v) => {

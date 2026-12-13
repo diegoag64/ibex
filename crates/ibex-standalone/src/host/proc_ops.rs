@@ -43,6 +43,66 @@ pub const OP_STDIN_SET_RAW_MODE: u16 = 46;
 pub const OP_TUI_INVALIDATE: u16 = 48;
 
 #[cfg(unix)]
+pub const OP_GETUID: u16 = 100;
+#[cfg(unix)]
+pub const OP_GETEUID: u16 = 101;
+#[cfg(unix)]
+pub const OP_GETGID: u16 = 102;
+#[cfg(unix)]
+pub const OP_GETEGID: u16 = 103;
+#[cfg(unix)]
+pub const OP_GETGROUPS: u16 = 104;
+
+#[cfg(unix)]
+fn getgroups(vm: &mut Vm) -> Result<Value, Value> {
+    use ibex_heap::ElementsKind;
+    use ibex_vm::array::{alloc_array, array_push};
+
+    // SAFETY: size zero queries the count. The second call can write at most
+    // that many gid_t values, and we use only the count actually returned.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(throw_errno(
+            vm,
+            &io::Error::last_os_error(),
+            "getgroups",
+            None,
+        ));
+    }
+    let mut ids = vec![0; count as usize];
+    if count > 0 {
+        let n = unsafe { libc::getgroups(count, ids.as_mut_ptr()) };
+        if n < 0 {
+            return Err(throw_errno(
+                vm,
+                &io::Error::last_os_error(),
+                "getgroups",
+                None,
+            ));
+        }
+        ids.truncate(n as usize);
+    }
+    // POSIX leaves this unspecified. Node always includes the effective group.
+    let effective = unsafe { libc::getegid() };
+    if !ids.contains(&effective) {
+        ids.push(effective);
+    }
+    let arr = alloc_array(vm, ids.len(), ElementsKind::PackedValues)
+        .map_err(|_| throw_io(vm, "Out of memory allocating group IDs"))?;
+    let root = vm.push_root(Value::from_object(arr));
+    for gid in ids {
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        array_push(vm, ptr, Value::from_f64(gid as f64)).map_err(|_| {
+            vm.pop_roots(root);
+            throw_io(vm, "Out of memory storing group IDs")
+        })?;
+    }
+    let out = vm.root_at(root);
+    vm.pop_roots(root);
+    Ok(out)
+}
+
+#[cfg(unix)]
 static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
 
 /// Restore stdin TTY attributes on exit if raw mode was enabled.
@@ -57,7 +117,7 @@ pub fn restore_tty_on_exit() {
     }
 }
 
-fn read_js_string_array(vm: &mut Vm, val: Value) -> Result<Vec<String>, Value> {
+pub(super) fn read_js_string_array(vm: &mut Vm, val: Value) -> Result<Vec<String>, Value> {
     const MAX_JS_STR_ARRAY: usize = 65_536;
     let mut out = Vec::new();
     if !val.is_object() {
@@ -211,6 +271,17 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             alloc_u8_array(vm, buf)
         }
         OP_PID => Ok(Value::from_f64(std::process::id() as f64)),
+        // Read live IDs so a snapshot never captures its builder's process identity.
+        #[cfg(unix)]
+        OP_GETUID => Ok(Value::from_f64(unsafe { libc::getuid() } as f64)),
+        #[cfg(unix)]
+        OP_GETEUID => Ok(Value::from_f64(unsafe { libc::geteuid() } as f64)),
+        #[cfg(unix)]
+        OP_GETGID => Ok(Value::from_f64(unsafe { libc::getgid() } as f64)),
+        #[cfg(unix)]
+        OP_GETEGID => Ok(Value::from_f64(unsafe { libc::getegid() } as f64)),
+        #[cfg(unix)]
+        OP_GETGROUPS => getgroups(vm),
         OP_OS_INFO => {
             let platform = match env::consts::OS {
                 "macos" => "darwin",

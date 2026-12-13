@@ -84,6 +84,53 @@ fn collect_readdir(
     Ok(())
 }
 
+fn stat_value(vm: &mut Vm, meta: &fs::Metadata) -> Result<Value, Value> {
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.mode() as f64
+    };
+    #[cfg(not(unix))]
+    let mode = if meta.is_dir() {
+        0o40755 as f64
+    } else {
+        0o100644 as f64
+    };
+
+    let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
+        .map_err(|_| throw_io(vm, "OOM"))?;
+    let r_o = vm.push_root(Value::from_object(obj));
+    let set_res = (|| -> Result<(), Value> {
+        set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
+        set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            set_prop(vm, r_o, "uid", Value::from_f64(meta.uid() as f64))?;
+            set_prop(vm, r_o, "gid", Value::from_f64(meta.gid() as f64))?;
+        }
+        set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
+        set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
+        set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
+        set_prop(
+            vm,
+            r_o,
+            "isSymlink",
+            Value::from_bool(meta.file_type().is_symlink()),
+        )
+    })();
+    let out = vm.root_at(r_o);
+    vm.pop_roots(r_o);
+    set_res?;
+    Ok(out)
+}
+
 pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_FS_READ_FILE => {
@@ -206,44 +253,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 fs::metadata(&path)
             }
             .map_err(|e| throw_errno(vm, &e, if lstat { "lstat" } else { "stat" }, Some(&path)))?;
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::MetadataExt;
-                meta.mode() as f64
-            };
-            #[cfg(not(unix))]
-            let mode = if meta.is_dir() {
-                0o40755 as f64
-            } else {
-                0o100644 as f64
-            };
-
-            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
-                .map_err(|_| throw_io(vm, "OOM"))?;
-            let r_o = vm.push_root(Value::from_object(obj));
-            let set_res = (|| -> Result<(), Value> {
-                set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
-                set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
-                set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
-                set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
-                set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
-                set_prop(
-                    vm,
-                    r_o,
-                    "isSymlink",
-                    Value::from_bool(meta.file_type().is_symlink()),
-                )
-            })();
-            let out = vm.root_at(r_o);
-            vm.pop_roots(r_o);
-            set_res?;
-            Ok(out)
+            stat_value(vm, &meta)
         }
         OP_FS_READDIR => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
@@ -604,34 +614,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     f.metadata()
                 })
                 .map_err(|e| throw_errno(vm, &e, "fstat", None))?;
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::MetadataExt;
-                meta.mode() as f64
-            };
-            #[cfg(not(unix))]
-            let mode = 0o100644 as f64;
-            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
-                .map_err(|_| throw_io(vm, "OOM"))?;
-            let r_o = vm.push_root(Value::from_object(obj));
-            let set_res = (|| -> Result<(), Value> {
-                set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
-                set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
-                set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
-                set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
-                set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
-                set_prop(vm, r_o, "isSymlink", Value::FALSE)
-            })();
-            let out = vm.root_at(r_o);
-            vm.pop_roots(r_o);
-            set_res?;
-            Ok(out)
+            stat_value(vm, &meta)
         }
         _ => Ok(Value::UNDEFINED),
     }

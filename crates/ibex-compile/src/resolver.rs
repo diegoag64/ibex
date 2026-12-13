@@ -17,7 +17,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::{Semantic, SemanticBuilder};
-use oxc_span::SourceType;
+use oxc_span::{SourceType, Span};
 
 use crate::{
     CancelPoint, CompileError, CompileOptions, JsxRuntime, Result,
@@ -61,6 +61,8 @@ pub struct ResolveRequest<'a> {
 /// Content format of a [`ResolvedModule`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ModuleFormat {
+    /// Host opts into syntax detection for untyped JS. Resolve before building the graph.
+    Unambiguous,
     Esm,
     Cjs,
     Json,
@@ -104,6 +106,18 @@ impl std::error::Error for ResolveError {}
 
 /// Host-supplied module resolver decoupling `ibex-compile` from filesystem & NPM policy.
 pub trait ModuleResolver {
+    /// Only a host with its own loader may bind non-literal require and register
+    /// CommonJS modules by filename. The default graph stays closed.
+    fn cjs_registration(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional host global to invoke once after a synchronous CommonJS entry returns,
+    /// before the VM drains jobs. Imported dependencies never end the host turn.
+    fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
+        None
+    }
+
     fn resolve(
         &mut self,
         req: ResolveRequest<'_>,
@@ -120,7 +134,14 @@ pub fn compile_with_resolver(
     let allocator = Allocator::default();
     let mut graph = ResolverGraph::new(&allocator, opts);
     let entry_idx = graph.load_entry(entry_specifier, resolver)?;
-    graph.compile(entry_idx)
+    let checkpoint = if graph.nodes[entry_idx].format == ModuleFormat::Cjs {
+        resolver.cjs_entry_checkpoint()
+    } else {
+        None
+    };
+    graph
+        .compile_with_report(entry_idx, checkpoint, resolver.cjs_registration())
+        .map(|(b, _)| b)
 }
 
 /// Compile a single in-memory ES/TS module returning its exports namespace object directly
@@ -172,7 +193,7 @@ pub(crate) fn compile_single_module_with_exports_and_report(
     let allocator = Allocator::default();
     let mut graph = ResolverGraph::new(&allocator, &cloned);
     let entry_idx = graph.load_entry(&opts.filename, &mut r)?;
-    graph.compile_with_report(entry_idx)
+    graph.compile_with_report(entry_idx, None, None)
 }
 
 pub(crate) struct Node<'a> {
@@ -186,7 +207,7 @@ pub(crate) struct Node<'a> {
     pub(crate) dependencies: HashMap<String, usize>,
     pub(crate) static_dep_order: Vec<usize>,
     pub(crate) dynamic_imports: HashMap<u32, usize>,
-    pub(crate) cjs_requires: HashMap<u32, usize>,
+    pub(crate) cjs_requires: HashMap<Span, usize>,
     pub(crate) jsx_runtime_mod: Option<usize>,
     pub(crate) injected_globals: HashMap<String, (usize, String)>,
     pub(crate) has_own_tla: bool,
@@ -397,9 +418,10 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 return Ok(id);
             }
             ModuleFormat::VirtualCap => unreachable!(),
-            ModuleFormat::Esm | ModuleFormat::Cjs => {}
+            ModuleFormat::Esm | ModuleFormat::Cjs | ModuleFormat::Unambiguous => {}
         }
 
+        let detect = resolved.format == ModuleFormat::Unambiguous;
         let is_cjs = resolved.format == ModuleFormat::Cjs;
         let ty = if is_cjs {
             let base = SourceType::from_path(&resolved.id).unwrap_or_else(|_| SourceType::cjs());
@@ -444,9 +466,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             entry_line_offset,
             entry_raw_source,
         )?;
-        let parsed = Parser::new(self.allocator, source, ty)
+        let parsed = Parser::new(self.allocator, source, ty.with_unambiguous(detect))
             .with_options(ParseOptions {
-                allow_return_outside_function: is_cjs,
+                allow_return_outside_function: is_cjs || detect,
                 ..ParseOptions::default()
             })
             .parse();
@@ -530,6 +552,26 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
 
         let own_tla = !is_cjs && has_top_level_await(&built.semantic);
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — reuse the original parse.
+        // Dynamic import is valid in CommonJS. Static imports, exports and TLA require ESM.
+        let is_cjs = is_cjs || (detect && !parsed.module_record.has_module_syntax && !own_tla);
+
+        if detect
+            && !is_cjs
+            && built.semantic.nodes().iter().any(|node| {
+                matches!(node.kind(), AstKind::ReturnStatement(_))
+                    && !built
+                        .semantic
+                        .scoping()
+                        .scope_ancestors(node.scope_id())
+                        .any(|s| built.semantic.scoping().scope_flags(s).is_function())
+            })
+        {
+            return Err(CompileError::new(format!(
+                "{}: return outside function in ES module",
+                resolved.id
+            )));
+        }
 
         // Pre-allocate node slot BEFORE recursing so CJS circular `require()` resolves to our id!
         let my_id = self.nodes.len();
@@ -537,7 +579,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         self.nodes.push(Node {
             id: resolved.id.clone(),
             package_id: resolved.package_id.clone(),
-            format: resolved.format,
+            format: if is_cjs {
+                ModuleFormat::Cjs
+            } else {
+                ModuleFormat::Esm
+            },
             side_effects: resolved.side_effects,
             source,
             program: Some(program),
@@ -601,9 +647,14 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
 
         if is_cjs {
-            let reqs = collect_cjs_requires(&built.semantic, &line_index, &resolved.id)?;
-            for (span_start, spec) in reqs {
-                let (l, c) = line_index.line_col(span_start);
+            let reqs = collect_cjs_requires(
+                &built.semantic,
+                &line_index,
+                &resolved.id,
+                resolver.cjs_registration().is_some(),
+            )?;
+            for (span, spec) in reqs {
+                let (l, c) = line_index.line_col(span.start);
                 let target = resolver
                     .resolve(ResolveRequest {
                         specifier: &spec,
@@ -637,7 +688,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     c,
                     resolver,
                 )?;
-                cjs_requires.insert(span_start, dep_id);
+                cjs_requires.insert(span, dep_id);
             }
         } else {
             self.visiting_esm.insert(resolved.id.clone());
@@ -731,11 +782,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         Ok(my_id)
     }
 
-    fn compile(self, entry_idx: usize) -> Result<Vec<u8>> {
-        self.compile_with_report(entry_idx).map(|(b, _)| b)
-    }
-
-    fn compile_with_report(self, entry_idx: usize) -> Result<(Vec<u8>, crate::BoundaryReport)> {
+    fn compile_with_report(
+        self,
+        entry_idx: usize,
+        checkpoint: Option<&str>,
+        registration: Option<&'static str>,
+    ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
         // 1. Analyze ESM export tables across all modules.
         let meta: Vec<ModMeta> = self
             .nodes
@@ -833,6 +885,10 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     &is_async,
                     &live_exports,
                 )?;
+                if plan.is_cjs {
+                    plan.cjs_registration =
+                        registration.map(|hook| (hook, live_nodes[id].id.clone()));
+                }
                 plan.freeze_cjs_exports = self
                     .opts
                     .package_policy
@@ -931,6 +987,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             helpers,
             has_cjs,
             self.opts.return_module_namespace,
+            checkpoint,
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
@@ -969,6 +1026,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 (!self.opts.strip_debug_info).then(|| module.intern_string(&node.package_id));
             let fn_base = fn_bases[mod_idx];
             match node.format {
+                ModuleFormat::Unambiguous => unreachable!("syntax determined during load"),
                 ModuleFormat::Esm | ModuleFormat::Cjs => {
                     let sm = (mod_idx == new_entry)
                         .then_some(self.opts.source_map.as_deref())

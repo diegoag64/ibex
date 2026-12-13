@@ -774,7 +774,13 @@ impl<'a> Analysis<'a> {
                         }
                     } else if self.injected_globals.contains_key(id.name.as_str()) {
                         modules_arr_fns.insert(field_fn);
+                    } else if let Some(binding) = self.cjs_binding(id.name.as_str()) {
+                        self.capture_synth(field_fn, binding);
                     }
+                }
+                // Field initializers run in synthetic closures outside the wrapper.
+                AstKind::CallExpression(call) if self.cjs_requires.contains_key(&call.span) => {
+                    modules_arr_fns.insert(field_fn);
                 }
                 AstKind::Function(f) if f.body.is_some() => {
                     if let Some(scope) = f.scope_id.get()
