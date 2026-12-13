@@ -14,8 +14,7 @@ Read [rules/RULES.md](./rules/RULES.md) and [rules/NOT-DOING.md](./rules/NOT-DOI
   - `node scripts/issue.mjs check --fix`
 - Project workflow skills under `skills/` (capped at 1,100 words each by `caps.mjs`):
   - `ibex-ts-lifter` — writing & lifting hot TypeScript kernels into certified `.ibx.ts` modules (pairs with `ibex3c --ibx --guide`)
-  - `orchestrate` — multi-lane program supervision
-  - `panel` — four-family blind directional / RFC review (replaces `llp-super-refine` in most cases)
+  - [`panel`](./skills/panel/SKILL.md) — blind directional / RFC review by Astra via Codex, Fable via Claude Code CLI, and Neon via OpenRouter. Opus can replace one unavailable reviewer.
   - `style` — structural judgment, load before large-scale work
 
 ## Linked Literate Programming (`llp/`)
