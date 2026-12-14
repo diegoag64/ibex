@@ -1,7 +1,7 @@
 //! @ref LLP 0019.003#62-webassembly — isolated interpreter stores for trusted source files.
 use super::{
-    alloc_array_buffer_from_box, alloc_str_array, extract_bytes, run_shim_init,
-    source_loader::NativeState, throw_io,
+    ElementsKind, alloc_array, alloc_array_buffer_from_box, alloc_str_array, array_push,
+    extract_bytes, run_shim_init, source_loader::NativeState, throw_io,
 };
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER};
 use ibex_value::Value;
@@ -13,8 +13,8 @@ use ibex_vm::{
 };
 use std::{any::Any, cell::RefCell, rc::Rc};
 use wasmi::{
-    Config, EnforcedLimits, Engine, ExternType, Instance, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, Val, ValType,
+    Config, EnforcedLimits, Engine, ExternType, Func, Instance, Memory, Module, ResumableCall,
+    ResumableCallHostTrap, Store, StoreLimits, StoreLimitsBuilder, Val, ValType,
 };
 
 const MAX_BYTES: usize = 8 << 20;
@@ -131,11 +131,20 @@ fn kind(ty: &ExternType) -> &'static str {
 fn describe(module: &Module, bytes: &[u8]) -> Result<Vec<String>, String> {
     let mut fields = Vec::new();
     for import in module.imports() {
+        // Keep import signatures private. Module.imports only exposes the kind.
+        let signature = match import.ty() {
+            ExternType::Func(f) if supported_import(f) => {
+                let result: String = f.results().iter().copied().map(scalar).collect();
+                format!("function:{result}")
+            }
+            ExternType::Func(_) => "function:?".into(),
+            ty => kind(ty).into(),
+        };
         fields.extend([
             "import".into(),
             import.module().into(),
             import.name().into(),
-            kind(import.ty()).into(),
+            signature,
         ]);
     }
     // Wasmi's lookup map does not preserve the export section's declaration order.
@@ -157,6 +166,7 @@ fn describe(module: &Module, bytes: &[u8]) -> Result<Vec<String>, String> {
                         if g.mutability().is_mut() { "+" } else { "-" }
                     ),
                     ExternType::Memory(_) => String::new(),
+                    ExternType::Table(t) if t.element() == wasmi::RefType::Func => String::new(),
                     _ => "?".into(),
                 };
                 fields.extend([
@@ -172,10 +182,53 @@ fn describe(module: &Module, bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(fields)
 }
 
+fn supported_import(ty: &wasmi::FuncType) -> bool {
+    ty.results().len() <= 1
+        && ty
+            .params()
+            .iter()
+            .chain(ty.results())
+            .all(|t| scalar(*t) != '?')
+}
+
+// @ref LLP 0019.003#62-webassembly — a resumable host error carries owned
+// numeric arguments. Neither JS functions nor movable Values enter Wasmi.
+#[derive(Debug)]
+struct Callback(usize, Vec<Val>);
+
+impl wasmi::errors::HostError for Callback {}
+impl std::fmt::Display for Callback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Cannot call JS import {} during WebAssembly start",
+            self.0
+        )
+    }
+}
+
+struct Pending {
+    trap: ResumableCallHostTrap,
+    results: usize,
+    fuel: u64,
+}
+
+enum Action<'a> {
+    Call(&'a str),
+    Resume(Pending),
+    Grow,
+}
+
+enum Step {
+    Returned(Option<Val>),
+    Suspended(Pending),
+}
+
 struct Guest {
     store: Store<StoreLimits>,
     instance: Instance,
     memory: Option<Memory>,
+    suspended: Vec<Pending>,
 }
 
 impl Guest {
@@ -190,7 +243,20 @@ impl Guest {
         let mut store = Store::new(module.engine(), limits);
         store.limiter(|lim| lim);
         store.set_fuel(BASE_FUEL).map_err(|e| e.to_string())?;
-        let instance = Instance::new(&mut store, module, &[]).map_err(|e| e.to_string())?;
+        let mut imports = Vec::new();
+        for (index, import) in module.imports().enumerate() {
+            let ExternType::Func(ty) = import.ty() else {
+                return Err("Unsupported WebAssembly import".into());
+            };
+            if !supported_import(ty) {
+                return Err("Unsupported WebAssembly import signature".into());
+            }
+            let func = Func::new(&mut store, ty.clone(), move |_, args, _| {
+                Err(wasmi::Error::host(Callback(index, args.to_vec())))
+            });
+            imports.push(func.into());
+        }
+        let instance = Instance::new(&mut store, module, &imports).map_err(|e| e.to_string())?;
         let memory = instance
             .exports(&store)
             .find_map(|e| e.into_extern().into_memory());
@@ -198,6 +264,7 @@ impl Guest {
             store,
             instance,
             memory,
+            suspended: Vec::new(),
         })
     }
 }
@@ -248,19 +315,99 @@ fn writable(vm: &mut Vm, buffer: Value) -> Option<&mut [u8]> {
     }
 }
 
+fn callback_args(vm: &mut Vm, pending: &Pending) -> Result<Value, Value> {
+    let cb = pending
+        .trap
+        .host_error()
+        .downcast_ref::<Callback>()
+        .ok_or_else(|| throw_io(vm, "Unexpected WebAssembly suspension"))?;
+    let array = alloc_array(vm, cb.1.len() + 1, ElementsKind::PackedValues)
+        .map_err(|_| throw_io(vm, "Cannot allocate WebAssembly callback"))?;
+    let root = vm.push_root(Value::from_object(array));
+    for arg in std::iter::once(Val::I32(cb.0 as i32)).chain(cb.1.iter().cloned()) {
+        let value = output(vm, Some(arg)).inspect_err(|_| vm.pop_roots(root))?;
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        array_push(vm, ptr, value).map_err(|_| {
+            vm.pop_roots(root);
+            throw_io(vm, "Cannot allocate WebAssembly argument")
+        })?;
+    }
+    let value = vm.root_at(root);
+    vm.pop_roots(root);
+    Ok(value)
+}
+
+fn run(
+    vm: &Vm,
+    store: &mut Store<StoreLimits>,
+    instance: Instance,
+    action: Action<'_>,
+    args: &[Value],
+    fuel: u64,
+) -> Result<Step, String> {
+    let mut slot = [Val::I32(0)];
+    let (call, results) = match action {
+        Action::Call(name) => {
+            store.set_fuel(fuel).map_err(|e| e.to_string())?;
+            let f = instance.get_func(&*store, name).ok_or("Missing export")?;
+            let ty = f.ty(&*store);
+            let count = ty.results().len();
+            if ty.params().len() != args.len() || count > 1 {
+                return Err("Unsupported function signature".into());
+            }
+            let params = args
+                .iter()
+                .zip(ty.params())
+                .map(|(v, t)| input(vm, *v, *t))
+                .collect::<Result<Vec<_>, _>>()?;
+            (
+                f.call_resumable(&mut *store, &params, &mut slot[..count]),
+                count,
+            )
+        }
+        Action::Resume(frame) => {
+            // A nested call may have changed the store's fuel counter.
+            store.set_fuel(frame.fuel).map_err(|e| e.to_string())?;
+            let ty = frame.trap.host_func().ty(&*store);
+            let values = args
+                .iter()
+                .zip(ty.results())
+                .map(|(v, t)| input(vm, *v, *t))
+                .collect::<Result<Vec<_>, _>>()?;
+            (
+                frame
+                    .trap
+                    .resume(&mut *store, &values, &mut slot[..frame.results]),
+                frame.results,
+            )
+        }
+        Action::Grow => unreachable!(),
+    };
+    match call.map_err(|e| e.to_string())? {
+        ResumableCall::Finished => Ok(Step::Returned((results == 1).then(|| slot[0].clone()))),
+        ResumableCall::HostTrap(trap) => Ok(Step::Suspended(Pending {
+            trap,
+            results,
+            fuel: store.get_fuel().map_err(|e| e.to_string())?,
+        })),
+        ResumableCall::OutOfFuel(_) => Err("WebAssembly ran out of fuel".into()),
+    }
+}
+
 // No borrowed JS pointers enter Wasmi. For an exposed memory, copy only at
 // boundaries. Write back even on trap, and detach the old view on growth.
 fn execute(
     vm: &mut Vm,
     guest: &mut Guest,
     buffer: Value,
-    name: Option<&str>,
+    action: Action<'_>,
     args: &[Value],
-) -> Result<Option<Val>, String> {
+) -> Result<Step, String> {
     let Guest {
         store,
         instance,
         memory,
+        ..
     } = guest;
     let memory = *memory;
     if !buffer.is_undefined() {
@@ -273,24 +420,16 @@ fn execute(
         dest.copy_from_slice(data);
     }
     let before = memory.map(|mem| mem.data_size(&*store));
-    store
-        .set_fuel(call_fuel(before.unwrap_or_default()))
-        .map_err(|e| e.to_string())?;
-    let result = if let Some(name) = name {
-        let f = instance.get_func(&*store, name).ok_or("Missing export")?;
-        let ty = f.ty(&*store);
-        if ty.params().len() != args.len() || ty.results().len() > 1 {
-            return Err("Unsupported function signature".into());
-        }
-        let params = args
-            .iter()
-            .zip(ty.params())
-            .map(|(v, t)| input(vm, *v, *t))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut slot = [Val::I32(0)];
-        f.call(&mut *store, &params, &mut slot[..ty.results().len()])
-            .map(|_| (!ty.results().is_empty()).then(|| slot[0].clone()))
-            .map_err(|e| e.to_string())
+    let growing = matches!(action, Action::Grow);
+    let result = if !growing {
+        run(
+            vm,
+            store,
+            *instance,
+            action,
+            args,
+            call_fuel(before.unwrap_or_default()),
+        )
     } else {
         let delta = args
             .first()
@@ -300,13 +439,13 @@ fn execute(
             .ok_or("Missing memory")?
             .grow(&mut *store, delta as u64)
             .map_err(|e| e.to_string())?;
-        Ok(Some(Val::I32(old as i32)))
+        Ok(Step::Returned(Some(Val::I32(old as i32))))
     };
     if let Some(mem) = memory
         && !buffer.is_undefined()
     {
         let source = mem.data(&*store);
-        if name.is_none() || Some(source.len()) != before {
+        if growing || Some(source.len()) != before {
             vm.detach_array_buffer(buffer).map_err(|e| e.to_string())?;
         } else {
             writable(vm, buffer)
@@ -352,24 +491,53 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             .map_err(|_| throw_io(vm, "Cannot allocate WebAssembly memory"));
     }
     let result = if op == 5 {
-        execute(vm, &mut guest, arg(3), None, &[arg(2)])
+        execute(vm, &mut guest, arg(3), Action::Grow, &[arg(2)])
+    } else if op == 7 || op == 8 {
+        let frame = guest
+            .suspended
+            .pop()
+            .ok_or_else(|| throw_io(vm, "No suspended WebAssembly call"))?;
+        if op == 8 {
+            return Ok(Value::UNDEFINED);
+        }
+        execute(vm, &mut guest, arg(3), Action::Resume(frame), &[arg(4)])
     } else if arg(2).is_string() {
         let name = to_string_val(vm, arg(2))?;
         if op == 3 && args.len() >= 4 {
-            execute(vm, &mut guest, arg(3), Some(&name), &args[4..])
+            execute(vm, &mut guest, arg(3), Action::Call(&name), &args[4..])
+        } else if op == 9 {
+            let table = guest
+                .instance
+                .get_table(&guest.store, &name)
+                .ok_or_else(|| throw_io(vm, "Unknown table"))?;
+            let old = if args.len() == 3 {
+                table.size(&guest.store)
+            } else {
+                let count = arg(3)
+                    .as_f64()
+                    .ok_or_else(|| throw_io(vm, "Expected table size"))?;
+                table
+                    .grow(
+                        &mut guest.store,
+                        count as u64,
+                        wasmi::Ref::Func(wasmi::Nullable::Null),
+                    )
+                    .map_err(|e| throw_io(vm, &e.to_string()))?
+            };
+            return Ok(Value::from_f64(old as f64));
         } else if op == 6 {
             let global = guest
                 .instance
                 .get_global(&guest.store, &name)
                 .ok_or_else(|| throw_io(vm, "Unknown global"))?;
             if args.len() == 3 {
-                Ok(Some(global.get(&guest.store)))
+                Ok(Step::Returned(Some(global.get(&guest.store))))
             } else {
                 let ty = global.ty(&guest.store).content();
                 input(vm, arg(3), ty).and_then(|v| {
                     global
                         .set(&mut guest.store, v)
-                        .map(|_| None)
+                        .map(|_| Step::Returned(None))
                         .map_err(|e| e.to_string())
                 })
             }
@@ -379,7 +547,12 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
     } else {
         Err("Expected an export name".into())
     };
-    drop(guest);
-    let value = result.map_err(|e| throw_io(vm, &e))?;
-    output(vm, value)
+    match result.map_err(|e| throw_io(vm, &e))? {
+        Step::Returned(value) => output(vm, value),
+        Step::Suspended(frame) => {
+            let args = callback_args(vm, &frame)?;
+            guest.suspended.push(frame);
+            Ok(args)
+        }
+    }
 }

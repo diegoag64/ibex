@@ -26,17 +26,21 @@ export function init(host) {
       const imports = [], exports = [];
       for (let i = 0; i < fields.length; i += 4) {
         const kind = fields[i], name = fields[i+1], index = fields[i+2], sig = fields[i+3];
-        if (kind === "import") imports.push({module:name, name:index, kind:sig});
+        if (kind === "import") {
+          const [type,result] = sig.split(":");
+          imports.push({module:name, name:index, kind:type, result});
+        }
         else exports.push({name, kind, index, sig});
       }
       modules.set(this, {imports, exports});
     }
-    static imports(module) { return info(module).imports.map(x => ({...x})); }
+    static imports(module) { return info(module).imports.map(({module,name,kind}) => ({module,name,kind})); }
     static exports(module) { return info(module).exports.map(({name, kind}) => ({name, kind})); }
   }
 
   const token = {};
   const memory = new WeakMap();
+  const tables = new WeakMap();
   const globals = new WeakMap();
   const instances = new WeakMap();
   function scalar(type, value) {
@@ -63,6 +67,24 @@ export function init(host) {
       finally { if (state.buffer?.detached) state.buffer = undefined; }
     }
   }
+  class Table {
+    constructor(key,state,name) {
+      if (key !== token) throw new TypeError("Only exported WebAssembly tables are supported");
+      tables.set(this,{state,name});
+    }
+    get length() {
+      const {state,name} = tables.get(this);
+      return host(9,state,name);
+    }
+    grow(delta,value = null) {
+      const {state,name} = tables.get(this);
+      const count = Math.trunc(+delta);
+      if (!(count >= 0 && count <= 4294967295) || value !== null)
+        throw new TypeError("Expected a table growth count and null initializer");
+      try { return host(9,state,name,count); }
+      catch (e) { throw new RangeError(e.message); }
+    }
+  }
   class Global {
     constructor(key, state, spec) {
       if (key !== token) throw new TypeError("Only exported WebAssembly globals are supported");
@@ -80,15 +102,42 @@ export function init(host) {
     valueOf() { return this.value; }
   }
 
+  // @ref LLP 0019.003#62-webassembly — let the interpreter suspend before
+  // invoking JS. No borrow of its store crosses the callback or coercion.
+  const apply = Reflect.apply;
+  function invoke(binding,params) {
+    const value = apply(binding.func,undefined,params);
+    if (binding.result) {
+      const converted = scalar(binding.result,value);
+      return binding.result === "f" ? Math.fround(converted) : converted;
+    }
+  }
+  function step(op,state,name,...params) {
+    try { return host(op,state,name,state.buffer,...params); }
+    catch (e) { throw new RuntimeError(e.message); }
+    finally { if (state.buffer?.detached) state.buffer = undefined; }
+  }
   function exported(state, spec) {
     if (spec.kind === "memory") return new Memory(token, state);
+    if (spec.kind === "table") return new Table(token,state,spec.name);
     if (spec.kind === "global") return new Global(token, state, spec);
     const fn = (...args) => {
       const params = [];
-      for (let i = 0; i < spec.sig.length; i++) params.push(scalar(spec.sig[i], args[i]));
-      try { return host(3, state, spec.name, state.buffer, ...params); }
-      catch (e) { throw new RuntimeError(e.message); }
-      finally { if (state.buffer?.detached) state.buffer = undefined; }
+      for (let i = 0; i < spec.sig.length; i++) {
+        const value = scalar(spec.sig[i],args[i]);
+        params.push(spec.sig[i] === "f" ? Math.fround(value) : value);
+      }
+      // All supported imports are functions and precede locally defined
+      // functions in the Wasm index space. A direct re-export has no frame.
+      if (+spec.index < state.bindings.length) return invoke(state.bindings[spec.index],params);
+      let out = step(3,state,spec.name,...params);
+      while (Array.isArray(out)) {
+        let result;
+        try { result = invoke(state.bindings[out[0]],out.slice(1)); }
+        catch (err) { host(8,state); throw err; }
+        out = step(7,state,undefined,result);
+      }
+      return out;
     };
     Object.defineProperty(fn, "name", {value:spec.index, configurable:true});
     Object.defineProperty(fn, "length", {value:spec.sig.length, configurable:true});
@@ -100,14 +149,19 @@ export function init(host) {
       if (imports !== undefined && (imports === null || !["object","function"].includes(typeof imports))) {
         throw new TypeError("Expected an imports object");
       }
-      if (meta.imports.length) {
+      const bindings = [];
+      for (const spec of meta.imports) {
         if (imports === undefined) throw new TypeError("Missing WebAssembly imports");
-        const first = imports[meta.imports[0].module];
-        if (first === null || !["object","function"].includes(typeof first)) throw new TypeError("Missing import namespace");
-        throw new LinkError("WebAssembly imports are unavailable");
+        const namespace = imports[spec.module];
+        if (namespace === null || !["object","function"].includes(typeof namespace)) throw new TypeError("Missing import namespace");
+        const func = namespace[spec.name];
+        if (spec.kind !== "function" || spec.result === "?") throw new LinkError("Unsupported WebAssembly import");
+        if (typeof func !== "function") throw new LinkError("Imported function must be callable");
+        bindings.push({func,result:spec.result});
       }
       if (meta.exports.some(e => e.sig.includes("?"))) throw new LinkError("Unsupported WebAssembly export");
       const state = Object.create(null);
+      state.bindings = bindings;
       try { host(2, state, module); }
       catch (e) { throw new RuntimeError(e.message); }
       const exports = Object.create(null), values = new Map();
@@ -133,10 +187,10 @@ export function init(host) {
       return {module, instance:new Instance(module, imports)};
     },
   };
-  for (const ctor of [Module, Instance, Memory, Global]) {
+  for (const ctor of [Module, Instance, Memory, Global, Table]) {
     Object.defineProperty(ctor.prototype, Symbol.toStringTag, {value:"WebAssembly." + ctor.name, configurable:true});
   }
-  for (const [name, value] of Object.entries({...api, Module, Instance, Memory, Global, CompileError, LinkError, RuntimeError})) {
+  for (const [name, value] of Object.entries({...api, Module, Instance, Memory, Global, Table, CompileError, LinkError, RuntimeError})) {
     Object.defineProperty(api, name, {value, configurable:true, writable:true, enumerable:false});
   }
   Object.defineProperty(api, Symbol.toStringTag, {value:"WebAssembly", configurable:true});

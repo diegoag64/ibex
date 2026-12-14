@@ -1281,9 +1281,12 @@ L_call_getter_slow: {
         }
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    uint16_t gatom = (*ip == OP_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
-    uint8_t gic = (*ip == OP_GET_BY_ID8) ? ip[4] : ip[5];
-    uint64_t gr = ibex_slow_get_by_id(vm, slow_this, gatom, &ics[gic]);
+    /* @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — length has no atom or IC operands. */
+    uint64_t gr = (*ip == OP_GET_LENGTH)
+        ? ibex_slow_get_length(vm, slow_this)
+        : (*ip == OP_GET_BY_ID8)
+            ? ibex_slow_get_by_id(vm, slow_this, (uint16_t)ip[3], &ics[ip[4]])
+            : ibex_slow_get_by_id(vm, slow_this, rd_u16(ip + 3), &ics[ip[5]]);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
     regs[slow_dst] = gr;
     NEXT_AT(slow_ret_ip);

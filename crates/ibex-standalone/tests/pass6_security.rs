@@ -1208,6 +1208,86 @@ setTimeout(() => console.log(inc(0), e.alias(0)), 1);
     assert_eq!(run_cli_js("globalThis.__p6_out = typeof WebAssembly;"), "undefined");
 }
 
+// @ref LLP 0019.003#62-webassembly — the callbacks re-enter this same
+// instance, throw, trigger coercion, and read and grow its linear memory.
+#[cfg(feature = "wasm")]
+#[test]
+fn source_webassembly_imports_resume_and_propagate_exceptions() {
+    let tmp = std::env::temp_dir().join(format!("ibex-wasm-import-{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let main = tmp.join("callbacks.mjs");
+    // Original module. run(n) stores n at offset zero and adds the byte
+    // after f(n) to its result. twice calls f twice, spin calls through
+    // the table, and check calls the void and i64 imports in sequence.
+    fs::write(&main, r#"
+import assert from 'node:assert/strict';
+const W = WebAssembly;
+const mod = new W.Module(Buffer.from('AGFzbQEAAAABFgRgAX8Bf2ADfn18AX5gAX8AYAF+AX4CHgMDZW52AWYAAANlbnYEd2lkZQABA2VudgNsb2cAAgMFBAADAAAEBQFwAQIEBQQBAQEDBzoHBWFsaWFzAAAGbWVtb3J5AgAIaGFuZGxlcnMBAANydW4AAwVjaGVjawAEBXR3aWNlAAUEc3BpbgAGCQcBAEEBCwEACkEEEwBBACAAOgAAIAAQAEEALQAAagsYAEEHEAIgAEMAAIA+RAAAAAAAAOA/EAELCAAgABAAEAALCQAgAEEBEQAACwAWBG5hbWUBDwMAAWYBBHdpZGUCA2xvZw==', 'base64'));
+assert.deepEqual(W.Module.imports(mod).map(i => Object.keys(i).join()), Array(3).fill('module,name,kind'));
+assert.throws(() => new W.Instance(mod), TypeError);
+assert.throws(() => new W.Instance(mod,{env:{f:1}}), W.LinkError);
+let logged;
+const sentinel = new Error('callback');
+const env = {
+  f(n) {
+    assert.equal(this,undefined);
+    if (n === 9) throw sentinel;
+    if (n === 10) return {valueOf(){throw sentinel;}};
+    if (n === 11) return e.twice(1);
+    if (n === 12) {
+      assert.throws(() => e.run(9),err => err === sentinel);
+      return 2;
+    }
+    if (n === 13) {
+      const before = e.memory.buffer;
+      e.memory.grow(1);
+      assert.equal(before.byteLength,0);
+      new Uint8Array(e.memory.buffer)[0] = 8;
+      return 5;
+    }
+    if (n === 4) {
+      const bytes = new Uint8Array(e.memory.buffer);
+      assert.equal(bytes[0],4);
+      bytes[0] = 7;
+    }
+    return n + 1;
+  },
+  wide(n,x,y) { assert.equal(x+y,0.75); return n + 1n; },
+  log(n) { logged = n; }
+};
+const {exports:e} = await W.instantiate(mod,{env});
+env.f = () => 0;
+assert.equal(e.alias(1),2);
+assert.equal(e.run(4),12);
+assert.equal(e.check(9007199254740993n),9007199254740994n);
+assert.equal(logged,7);
+assert.equal(e.spin(5),6);
+assert.equal(e.twice(1),3);
+assert.equal(e.run(11),14);
+assert.equal(e.run(12),11);
+assert.throws(() => e.run(9),err => err === sentinel);
+assert.throws(() => e.run(10),err => err === sentinel);
+assert.equal(e.run(13),13);
+assert.equal(e.run(1),3);
+assert.ok(e.handlers instanceof W.Table);
+assert.equal(e.handlers.length,2);
+assert.equal(e.handlers.grow(2),2);
+assert.equal(e.handlers.length,4);
+assert.throws(() => e.handlers.grow(1),RangeError);
+console.log('ok');
+"#).unwrap();
+    for stress in [false, true] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"));
+        if stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.arg(&main).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, b"ok\n");
+    }
+    let _ = fs::remove_dir_all(tmp);
+}
+
 #[test]
 fn terminal_capabilities_and_cursor_writes() {
     let result = run_cli_js(

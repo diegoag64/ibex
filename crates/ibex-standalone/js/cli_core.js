@@ -143,6 +143,13 @@ export function init(host, standalone, buffers) {
       const s = this;
       return this._readView ??= {
         get objectMode() { return s.readableObjectMode; },
+        // @ref LLP 0019.003#47-node-and-web-streams — clients may begin
+        // collecting a body after some chunks have already arrived.
+        get buffer() { return s._chunks; },
+        get bufferIndex() { return 0; },
+        get destroyed() { return s.destroyed; },
+        get errored() { return s.errored ?? null; },
+        get closeEmitted() { return s.closed && s._emitClose; },
         get endEmitted() { return s.readableEnded; },
         get length() { return s.readableLength; },
         get highWaterMark() { return s.readableHighWaterMark; },

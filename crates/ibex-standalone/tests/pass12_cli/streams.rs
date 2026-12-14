@@ -149,6 +149,31 @@ console.log('ok');
 }
 
 #[test]
+fn response_consumers_can_read_previously_buffered_chunks() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+const r = new Readable({read(){}});
+const state = r._readableState;
+const unread = () => Array.from(state.buffer).slice(state.bufferIndex || 0).join('');
+r.push(Buffer.from('ab'));
+r.push(Buffer.from('cd'));
+assert.equal(unread(),'abcd');
+assert.equal(r.read(3).toString(),'abc');
+assert.equal(unread(),'d');
+r.once('close',() => {
+  assert.ok(state.destroyed && state.closeEmitted);
+  console.log('ok');
+});
+r.destroy();
+"#,
+        &[],
+        false,
+    );
+}
+
+#[test]
 fn silent_warnings_still_notify_listeners() {
     check(
         r#"
