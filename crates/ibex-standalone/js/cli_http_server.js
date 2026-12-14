@@ -332,7 +332,7 @@ function installNodeHttp(host, ctx, listen) {
   const created = channel("http.server.response.created");
   const started = channel("http.server.request.start");
   const finished = channel("http.server.response.finish");
-  const error = (code, message) => Object.assign(new Error(message), { code });
+  const error = (code, message, Type = Error) => Object.assign(new Type(message), { code });
 
   // Hyper owns the descriptor. Never pass these connection IDs to the TCP operations.
   const connections = new Map();
@@ -350,16 +350,18 @@ function installNodeHttp(host, ctx, listen) {
       this.remoteFamily = peer === undefined ? undefined : peer.includes(":") ? "IPv6" : "IPv4";
       if (server.timeout) this.setTimeout(server.timeout);
       this.on("timeout", () => {
-        // Both listeners get the socket even if the response handler ends it.
-        const handled = this._response?.emit("timeout", this);
-        if (!server.emit("timeout", this) && !handled) this.destroy();
+        // @ref LLP 0019.003#5-http-server — run every applicable listener in order.
+        const requestHandled = this._upload?.emit("timeout", this);
+        const responseHandled = this._response?.emit("timeout", this);
+        if (!server.emit("timeout", this) && !requestHandled && !responseHandled) this.destroy();
       });
     }
     _detach(response) {
       if (this._response !== response) return;
       this._response = null;
-      const ms = this.server.keepAliveTimeout;
-      this.setTimeout(ms > 0 ? ms + this.server.keepAliveTimeoutBuffer : 0);
+      const {keepAliveTimeout: ms, keepAliveTimeoutBuffer: buffer} = this.server;
+      if (Number.isFinite(ms) && ms > 0)
+        this.setTimeout(ms + (Number.isFinite(buffer) && buffer >= 0 ? buffer : 1000));
     }
     get pending() { return this.destroyed; }
     connect() { throw error("ERR_SOCKET_ALREADY_BOUND", "HTTP socket is already connected"); }
@@ -512,6 +514,7 @@ function installNodeHttp(host, ctx, listen) {
       req.socket?._touch();
       if (Array.isArray(part)) {
         req.complete = true;
+        if (req.socket?._upload === req) req.socket._upload = null;
         req._addHeaderLines(part, true);
         req._cancelBody = undefined;
         req.push(null);
@@ -811,12 +814,22 @@ function installNodeHttp(host, ctx, listen) {
   ServerResponse.prototype = ServerResponseImpl.prototype;
   Object.defineProperty(ServerResponse.prototype, "constructor", {value:ServerResponse});
 
+  function timeoutOption(options, key, fallback) {
+    const value = options?.[key];
+    if (value === undefined) return fallback;
+    if (typeof value !== "number")
+      throw error("ERR_INVALID_ARG_TYPE", `The "${key}" argument must be of type number`, TypeError);
+    if (!Number.isSafeInteger(value) || value < 0)
+      throw error("ERR_OUT_OF_RANGE", `The value of "${key}" must be a non-negative safe integer`, RangeError);
+    return value;
+  }
+  const serverOptions = ["shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer"];
   class ServerImpl extends EventEmitter {
     constructor(options, listener) {
       super();
-      if (typeof options === "function") listener = options;
+      if (typeof options === "function") { listener = options; options = undefined; }
       else if (options) {
-        if (Object.keys(options).some(k => k !== "shouldUpgradeCallback"))
+        if (Object.keys(options).some(k => !serverOptions.includes(k)))
           throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTP server option");
         if (options.shouldUpgradeCallback !== undefined && typeof options.shouldUpgradeCallback !== "function")
           throw new TypeError("shouldUpgradeCallback must be a function");
@@ -824,8 +837,8 @@ function installNodeHttp(host, ctx, listen) {
       }
       this.listening = false;
       this.timeout = 0;
-      this.keepAliveTimeout = 5000;
-      this.keepAliveTimeoutBuffer = 1000;
+      this.keepAliveTimeout = timeoutOption(options, "keepAliveTimeout", 5000);
+      this.keepAliveTimeoutBuffer = timeoutOption(options, "keepAliveTimeoutBuffer", 1000);
       if (listener) this.on("request", listener);
     }
     setTimeout(ms, callback) {
@@ -932,7 +945,10 @@ function installNodeHttp(host, ctx, listen) {
             request:req, response:res, server:this, socket:req.socket,
           });
           res.socket = req.socket;
-          if (socket) socket._response = res;
+          if (socket) {
+            socket._upload = state.upload;
+            socket._response = res;
+          }
           if (state.upload && /^100-continue$/i.test(req.headers.expect)) {
             res._expectContinue = true;
             if (this.emit("checkContinue", req, res)) return;
@@ -994,9 +1010,12 @@ function installNodeHttp(host, ctx, listen) {
     return class Server extends ServerImpl {
       constructor(options = {}, listener) {
         if (typeof options === "function") { listener = options; options = {}; }
-        super({shouldUpgradeCallback:options.shouldUpgradeCallback}, listener);
+        super({
+          shouldUpgradeCallback:options.shouldUpgradeCallback,
+          keepAliveTimeout:options.keepAliveTimeout, keepAliveTimeoutBuffer:options.keepAliveTimeoutBuffer,
+        }, listener);
         for (const k of Object.keys(options)) {
-          if (k !== "cert" && k !== "key" && k !== "shouldUpgradeCallback")
+          if (k !== "cert" && k !== "key" && !serverOptions.includes(k))
             throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTPS option: " + k);
         }
         const cert = options.cert === undefined ? undefined : Buffer.from(options.cert);

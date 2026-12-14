@@ -42,6 +42,8 @@ export function init(host, handle) {
       this.freeSockets = Object.create(null);
       this.keepAlive = !!options.keepAlive;
       this.keepAliveMsecs = options.keepAliveMsecs || 1000;
+      const buffer = this.options.agentKeepAliveTimeoutBuffer;
+      this.agentKeepAliveTimeoutBuffer = Number.isFinite(buffer) && buffer >= 0 ? buffer : 1000;
       this.maxSockets = options.maxSockets || Agent.defaultMaxSockets;
       this.maxTotalSockets = options.maxTotalSockets ?? Infinity;
       this.maxFreeSockets = options.maxFreeSockets || 256;
@@ -95,15 +97,18 @@ export function init(host, handle) {
           return;
         }
         (this.sockets[key] ||= []).push(socket);
+        const onTimeout = () => {
+          if (this._idle.has(socket)) socket.destroy();
+        };
         const detach = () => {
-          socket.off("close", detach).off("agentRemove", detach);
+          socket.off("close", detach).off("agentRemove", detach).off("timeout", onTimeout);
           this._detachIdle(socket);
           remove(this.sockets, key, socket);
           remove(this.freeSockets, key, socket);
           this.totalSocketCount--;
           this._dispatch();
         };
-        socket.on("close", detach).on("agentRemove", detach);
+        socket.on("close", detach).on("agentRemove", detach).on("timeout", onTimeout);
         req.onSocket(socket);
       };
       try {
@@ -128,13 +133,17 @@ export function init(host, handle) {
       const close = this._idle.get(socket);
       if (!close) return;
       this._idle.delete(socket);
-      socket.off("data", close).off("end", close).off("error", close).off("timeout", close);
+      socket.off("data", close).off("end", close).off("error", close);
     }
     keepSocketAlive(socket) {
       socket.setKeepAlive(true, this.keepAliveMsecs);
-      socket.setTimeout(this.options.timeout || 0);
       socket.unref();
-      return true;
+      // @ref LLP 0019.003#52-http-client — expire idle sockets before the server's deadline.
+      const timeout = this.options.timeout || 0;
+      const hint = /^timeout=(\d+)/.exec(socket._httpMessage?.res?.headers?.["keep-alive"]);
+      const remaining = hint ? Number(hint[1]) * 1000 - this.agentKeepAliveTimeoutBuffer : Infinity;
+      socket.setTimeout(remaining > 0 ? Math.min(timeout, remaining) : timeout);
+      return remaining > 0;
     }
     reuseSocket(socket, req) {
       socket.ref();
@@ -142,24 +151,30 @@ export function init(host, handle) {
     }
     _release(req, socket) {
       const key = req._agentKey;
+      const reusable = !socket.destroyed && socket.readable && socket.writable && req.shouldKeepAlive;
+      const needSlot = this.totalSocketCount >= this.maxTotalSockets && !this.requests[key] &&
+        Object.keys(this.requests).length > 0;
+      const keep = reusable && !needSlot && (this.keepAlive || this.requests[key]) &&
+        (this.freeSockets[key]?.length || 0) < this.maxFreeSockets && this.keepSocketAlive(socket);
+      socket._httpMessage = null;
       if (socket.destroyed) return;
       remove(this.sockets, key, socket);
-      if (!socket.readable || !socket.writable || !req.shouldKeepAlive ||
-          (!this.keepAlive && !this.requests[key]) ||
-          (this.totalSocketCount >= this.maxTotalSockets && !this.requests[key] && Object.keys(this.requests).length) ||
-          (this.freeSockets[key]?.length || 0) >= this.maxFreeSockets ||
-          !this.keepSocketAlive(socket)) {
+      if (!keep) {
         socket.destroy();
-        return;
+      } else {
+        // Any input before another request has been assigned disqualifies this socket.
+        const close = () => socket.destroy();
+        this._idle.set(socket, close);
+        socket.on("data", close).once("error", close).once("end", close);
+        (this.freeSockets[key] ||= []).push(socket);
+        socket.resume();
+        this._dispatch();
       }
-      // Any input before another request has been assigned disqualifies this socket.
-      const close = () => socket.destroy();
-      this._idle.set(socket, close);
-      socket.on("data", close).once("error", close).once("end", close).once("timeout", close);
-      (this.freeSockets[key] ||= []).push(socket);
-      socket.resume();
-      this._dispatch();
-      this.emit("free", socket, req._options);
+      // Observers see the pool's decision, including rejection of a short hint.
+      if (reusable) {
+        this.emit("free", socket, req._options);
+        socket.emit("free");
+      }
     }
     destroy() {
       for (const table of [this.freeSockets, this.sockets])
@@ -238,7 +253,7 @@ export function init(host, handle) {
       this.maxHeaderSize = opts.maxHeaderSize || maxHeaderSize;
       this.maxHeadersCount = null;
       this.reusedSocket = this.aborted = false;
-      this.socket = this.res = null;
+      this.socket = this.res = this.timeoutCb = null;
       this.shouldKeepAlive = !!this.agent && (this.agent.keepAlive || Number.isFinite(this.agent.maxSockets));
       this.writableHighWaterMark = opts.highWaterMark ?? 65536;
       this.writableCorked = this.writableLength = this._pending = 0;
@@ -291,23 +306,17 @@ export function init(host, handle) {
       proc.nextTick(() => {
         if (this.destroyed) return;
         this.socket = socket;
+        socket._httpMessage = this;
         this._parser = new ResponseParser(this);
         this._data = bind(data => this._parser.receive(data));
         this._end = bind(() => this._parser.eof());
         this._closed = bind(() => {
           if (!this.destroyed && !this.res?.complete) this._fail(hangup());
         });
-        this._timeout = bind(() => {
-          if (this.res) this.res.emit("timeout");
-          else if (!this._timedOut) {
-            this._timedOut = true;
-            this.emit("timeout");
-          }
-        });
-        socket.on("data", this._data).on("end", this._end).on("close", this._closed)
-          .on("timeout", this._timeout);
+        socket.on("data", this._data).on("end", this._end).on("close", this._closed);
         const timeout = this._options.timeout ?? this.agent?.options?.timeout ?? 0;
         socket.setTimeout?.(timeout);
+        if (this._options.timeout !== undefined || this.agent?.options?.timeout) this._listenTimeout();
         if (this._timeoutMs !== undefined) this._applyTimeout();
         if (this._noDelay !== undefined) socket.setNoDelay(this._noDelay);
         if (this._keepAlive) socket.setKeepAlive(...this._keepAlive);
@@ -316,22 +325,30 @@ export function init(host, handle) {
         this._flush();
       });
     }
-    _detach() {
+    _detach(releasing = false) {
       const socket = this._assigned;
       if (!socket) return;
+      if (!releasing && socket._httpMessage === this) socket._httpMessage = null;
       socket.off("error", this._onError);
-      if (this.socket) socket.off("data", this._data).off("end", this._end)
-        .off("close", this._closed).off("timeout", this._timeout);
+      if (this.socket) socket.off("data", this._data).off("end", this._end).off("close", this._closed);
+      if (this.timeoutCb) socket.off("timeout", this.timeoutCb);
+      if (this._responseTimeout) socket.off("timeout", this._responseTimeout);
+      this.timeoutCb = this._responseTimeout = null;
+    }
+    _listenTimeout() {
+      if (this.timeoutCb) return;
+      this.timeoutCb = handle._ctx.bindContext(() => this.emit("timeout"));
+      this.socket.once("timeout", this.timeoutCb);
     }
     setTimeout(ms, cb) {
       validateTimeout(ms);
       if (cb) this.once("timeout", cb);
       this._timeoutMs = ms;
-      this._timedOut = false;
       if (this.socket) this._applyTimeout();
       return this;
     }
     _applyTimeout() {
+      this._listenTimeout();
       const socket = this.socket;
       if (socket.connecting) socket.once("connect", () => socket.setTimeout(this._timeoutMs));
       else socket.setTimeout(this._timeoutMs);
@@ -456,11 +473,12 @@ export function init(host, handle) {
       if (!this.writableFinished || !this.res?.readableEnded || this.destroyed) return;
       proc.nextTick(() => {
         if (this.destroyed) return;
-        this._detach();
+        const pool = this.agent?._release ? this.agent : null;
+        this._detach(!!pool);
         this.destroyed = true;
-        if (this.agent?._release) this.agent._release(this, this.socket);
-        else this.socket.destroy();
         this._close();
+        if (pool) pool._release(this, this.socket);
+        else this.socket.destroy();
       });
     }
     _close() {
@@ -613,6 +631,8 @@ export function init(host, handle) {
         req.shouldKeepAlive = false;
       }
       req.res = res;
+      req._responseTimeout = handle._ctx.bindContext(() => res.emit("timeout"));
+      req.socket.on("timeout", req._responseTimeout);
       if (finished.hasSubscribers) finished.publish({request:req,response:res});
       if (!req.emit("response", res)) res.resume();
       if (req.destroyed) return false;

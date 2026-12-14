@@ -34,6 +34,88 @@ pub(super) fn check_http_client(name: &str, script: &str, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#5-http-server — notify the upload, response and listener in order.
+#[test]
+fn timeout_during_an_unfinished_upload() {
+    check_http_client(
+        "partial.cjs",
+        r#"const http = require("node:http");
+const guard = setTimeout(() => process.exit(2), 5000);
+const server = http.createServer((req, res) => {
+  req.setTimeout(80, socket => console.log("upload", !req.complete, req.socket === socket));
+  res.on("timeout", socket => console.log("response", req.socket === socket));
+});
+server.on("timeout", socket => {
+  console.log("server", socket.destroyed);
+  socket.destroy();
+  server.close(() => clearTimeout(guard));
+});
+server.listen(0, () => {
+  const req = http.request({port:server.address().port, method:"POST"});
+  req.on("error", err => console.log(err.code));
+  req.write("partial");
+});"#,
+        "upload true true\nresponse true\nserver false\nECONNRESET\n",
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — remove the one-shot request listener before calling it.
+#[test]
+fn agent_and_request_do_not_forward_the_same_timeout_twice() {
+    check_http_client(
+        "expiry.cjs",
+        r#"const http = require("node:http");
+const guard = setTimeout(() => process.exit(2), 5000);
+const server = http.createServer(() => {});
+server.listen(0, () => {
+  const req = http.get({port:server.address().port, timeout:5000});
+  req.setTimeout(100);
+  req.on("socket", socket => console.log("before", socket.listenerCount("timeout")));
+  req.on("timeout", () => {
+    console.log("during", req.socket.listenerCount("timeout"));
+    req.destroy();
+  });
+  req.on("error", err => console.log(err.code));
+  req.on("close", () => server.close(() => clearTimeout(guard)));
+});"#,
+        "before 2\nduring 1\nECONNRESET\n",
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — account for both peers' keep-alive deadlines.
+#[test]
+fn agent_shortens_idle_timeout_and_discards_short_lived_connections() {
+    check_http_client(
+        "agent.cjs",
+        r#"const http = require("node:http");
+const assert = require("node:assert/strict");
+const guard = setTimeout(() => process.exit(2), 5000);
+assert.throws(() => http.createServer({keepAliveTimeout: -1}), {code:"ERR_OUT_OF_RANGE"});
+assert.throws(() => http.createServer({keepAliveTimeoutBuffer: null}), {code:"ERR_INVALID_ARG_TYPE"});
+const server = http.createServer({keepAliveTimeout: 3250, keepAliveTimeoutBuffer: 80}, (req, res) => {
+  if (req.url === "/last") res.setHeader("Keep-Alive", "timeout=1, max=10");
+  res.end("ok");
+});
+const agent = new http.Agent({keepAlive:true, maxSockets:1, timeout:7000, agentKeepAliveTimeoutBuffer:1250});
+let serial = 0;
+server.on("connection", () => serial++);
+function get(path) {
+  const req = http.get({agent, port:server.address().port, path}, res => {
+    const socket = res.socket;
+    res.resume();
+    socket.once("free", () => {
+      console.log(path, serial, req.reusedSocket, res.headers["keep-alive"], socket.timeout, socket.destroyed);
+      if (path === "/first") get("/last");
+      else if (path === "/last") get("/new");
+      else { agent.destroy(); server.close(() => clearTimeout(guard)); }
+    });
+  });
+}
+server.listen(0, () => get("/first"));"#,
+        "/first 1 false timeout=3 1750 false\n/last 1 true timeout=1, max=10 7000 true\n/new 2 false timeout=3 1750 false\n",
+    );
+}
+
 // @ref LLP 0019.003#51-duplex-tcp — paths have no IP endpoints and are owned only until close.
 #[cfg(unix)]
 #[test]
