@@ -71,7 +71,8 @@ Ibex is built for coding agents from the ground up. Instead of Chrome DevTools, 
 
 The standalone runner has [experimental Node compatibility](./llp/0019.003-node-compatibility.rfc.md).
 Use trusted programs with their dependencies already installed. The runner can
-read files, load CommonJS and ESM plugins, make [HTTP and HTTPS requests](./llp/0019.003-node-compatibility.rfc.md#52-http-client)
+read files, load CommonJS and ESM plugins, make [HTTP and HTTPS requests](./llp/0019.003-node-compatibility.rfc.md#52-http-client),
+open [HTTP/2 client sessions](./llp/0019.003-node-compatibility.rfc.md#53-http2-client)
 and open network listeners with the flags below.
 
 ```sh

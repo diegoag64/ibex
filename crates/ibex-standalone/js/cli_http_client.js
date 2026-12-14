@@ -690,6 +690,8 @@ export function init(host, handle) {
         opts.cert || opts.key || opts.pfx || opts.secureContext || opts.socket || opts.isServer)
       throw error("ERR_NOT_IMPLEMENTED", "Only verified TLS client connections on new sockets are supported");
   }
+  handle._ctx.validateTls = validateTls;
+  handle._ctx.caBundle = caBundle;
   class TLSSocket extends net.Socket {
     constructor(socket, opts = {}) {
       if (socket) throw error("ERR_NOT_IMPLEMENTED", "Upgrading an existing socket is unsupported");

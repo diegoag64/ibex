@@ -991,6 +991,8 @@ export function init(host, standalone) {
   };
 
   const proc = new EventEmitter();
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — libraries select their Node transport by tag.
+  Object.defineProperty(proc, Symbol.toStringTag, {value:"process", writable:true});
   function syncSigwinchWatch() {
     const active =
       proc.listenerCount("SIGWINCH") > 0 ||
@@ -1122,7 +1124,12 @@ export function init(host, standalone) {
     }
   };
   proc.uptime = () => host.hrTimeNs() / 1e9;
-  proc.memoryUsage = () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
+  proc.memoryUsage = () => {
+    const stats = host.heapStats?.();
+    return { rss: host.rss?.() ?? 0, heapTotal: stats?.heap_size_limit ?? 0, heapUsed: stats?.used_heap_size ?? 0,
+      external: stats?.external_memory ?? 0, arrayBuffers: 0 };
+  };
+  if (host.rss) proc.memoryUsage.rss = () => host.rss();
   proc.exit = (code) => {
     const c = code !== undefined ? (code | 0) : (proc.exitCode !== undefined ? (proc.exitCode | 0) : 0);
     proc.exitCode = c;
@@ -1274,6 +1281,7 @@ export function init(host, standalone) {
   // Main-thread metadata and environment data are local to this VM. Do
   // not expose a Worker constructor until the host can start another VM.
   const environmentData = new Map();
+  if (host.heapStats) modules["node:v8"] = {getHeapStatistics: () => host.heapStats()};
   modules["node:worker_threads"] = {
     isMainThread: true, isInternalThread: false, threadId: 0, threadName: "",
     parentPort: null, workerData: null, resourceLimits: {},

@@ -17,6 +17,8 @@ pub mod fs_ops;
 #[cfg(feature = "net")]
 mod http_client_ops;
 #[cfg(feature = "net")]
+mod http2_ops;
+#[cfg(feature = "net")]
 pub mod http_server_ops;
 #[cfg(feature = "net")]
 pub mod net_ops;
@@ -101,6 +103,8 @@ static CLI_NET_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_net.ib
 #[cfg(feature = "net")]
 static CLI_HTTP_CLIENT_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_client.ibc"));
+#[cfg(feature = "net")]
+static CLI_HTTP2_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_http2.ibc"));
 #[cfg(feature = "net")]
 static CLI_HTTP_SERVER_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc"));
@@ -317,6 +321,8 @@ impl CliHostHandle {
             }
             #[cfg(feature = "net")]
             HostEvent::Tcp(ev) => tcp_ops::deliver(self, vm, ev),
+            #[cfg(feature = "net")]
+            HostEvent::Http2(ev) => http2_ops::deliver(self, vm, ev),
             #[cfg(all(feature = "net", unix))]
             HostEvent::Dns(ev) => dns_ops::deliver(vm, ev),
             #[cfg(feature = "net")]
@@ -849,6 +855,9 @@ fn install_cli_host_inner(
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("asyncContext", proc_ops::OP_ASYNC_CONTEXT));
+        ops.push(("heapStats", proc_ops::OP_HEAP_STATS));
+        ops.push(("rss", proc_ops::OP_RSS));
+        ops.push(("viewNames", proc_ops::OP_VIEW_NAMES));
     }
     #[cfg(unix)]
     ops.extend_from_slice(&[
@@ -909,6 +918,12 @@ fn install_cli_host_inner(
                 ("tcpRef", tcp_ops::SET_REF),
                 ("tcpOptions", tcp_ops::OPTIONS),
                 ("httpParseHead", http_client_ops::PARSE_HEAD),
+                ("h2Connect", http2_ops::CONNECT),
+                ("h2Request", http2_ops::REQUEST),
+                ("h2Write", http2_ops::WRITE),
+                ("h2Read", http2_ops::READ),
+                ("h2Close", http2_ops::CLOSE),
+                ("h2Ref", http2_ops::SET_REF),
                 ("httpSrvCloseConnection", http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION),
             ]);
         }
@@ -973,6 +988,7 @@ fn install_cli_host_inner(
         let root = vm.push_root(server);
         if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
             install(vm, CLI_HTTP_CLIENT_IBC)?;
+            install(vm, CLI_HTTP2_IBC)?;
         }
         let atom = vm.roots.atoms.intern("__ibex_http_server_handle");
         let global = vm.roots.intrinsics.global_obj;
@@ -1015,7 +1031,10 @@ fn dispatch_cli_host(
         | 45..=46
         | 48
         | proc_ops::OP_INSPECT
-        | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT => proc_ops::dispatch_proc(vm, args, op),
+        | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
+        | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
+            proc_ops::dispatch_proc(vm, args, op)
+        }
         #[cfg(unix)]
         proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS | proc_ops::OP_UMASK => {
             proc_ops::dispatch_proc(vm, args, op)
@@ -1035,6 +1054,8 @@ fn dispatch_cli_host(
         tcp_ops::LISTEN..=tcp_ops::OPTIONS => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
         http_client_ops::PARSE_HEAD => http_client_ops::parse_head(vm, args),
+        #[cfg(feature = "net")]
+        http2_ops::CONNECT..=http2_ops::SET_REF => http2_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
         90..=99 | http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION => {
             http_server_ops::dispatch_http_server(vm, args, op)

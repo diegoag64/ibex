@@ -44,6 +44,9 @@ pub const OP_TUI_INVALIDATE: u16 = 48;
 pub const OP_INSPECT: u16 = 105;
 pub const OP_CALL_SITES: u16 = 107;
 pub const OP_ASYNC_CONTEXT: u16 = 117;
+pub const OP_HEAP_STATS: u16 = 127;
+pub const OP_VIEW_NAMES: u16 = 128;
+pub const OP_RSS: u16 = 129;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 
@@ -223,8 +226,73 @@ fn call_sites(
     result
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — measure the process separately from the VM budget.
+fn resident_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+        // SAFETY: the kernel writes this exact structure for PROC_PIDTASKINFO.
+        // Only read the result after a complete write.
+        unsafe {
+            let n = libc::proc_pidinfo(
+                libc::getpid(), libc::PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size,
+            );
+            (n == size).then(|| info.assume_init().pti_resident_size)
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        let rss = text.lines().find_map(|s| s.strip_prefix("VmRSS:"))?;
+        rss.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    None
+}
+
 pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        OP_RSS => Ok(Value::from_f64(resident_bytes().unwrap_or(0) as f64)),
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — use the actual VM budget for cache sizing.
+        OP_HEAP_STATS => {
+            let used = vm.heap.charged_bytes();
+            let limit = vm.heap.max_heap_bytes;
+            let external = vm.heap.external_bytes();
+            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
+                .map_err(|_| throw_io(vm, "Cannot allocate heap statistics"))?;
+            let root = vm.push_root(Value::from_object(obj));
+            let result = (|| {
+                for (key, bytes) in [
+                    ("heap_size_limit", limit),
+                    ("used_heap_size", used),
+                    ("total_available_size", limit.saturating_sub(used)),
+                    ("external_memory", external),
+                ] {
+                    set_prop(vm, root, key, Value::from_f64(bytes as f64))?;
+                }
+                Ok(vm.root_at(root))
+            })();
+            vm.pop_roots(root);
+            result
+        }
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — comparing the backing bytes already covered every index.
+        OP_VIEW_NAMES => {
+            let mut names = Vec::new();
+            if let Some(ptr) = args.first().filter(|v| v.is_object()).and_then(|v| v.as_ptr()) {
+                let props = ibex_vm::object_es2024::aux_props_of(vm, ptr);
+                if !props.is_null() {
+                    // SAFETY: aux_props_of returns an ordinary object. No GC before copying the names.
+                    let shape = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+                    for (atom, _) in vm.shapes.own_keys_in_order(shape) {
+                        if !vm.roots.atoms.is_hidden_atom(atom) {
+                            names.push(vm.roots.atoms.get_str(atom).to_owned());
+                        }
+                    }
+                }
+            }
+            alloc_str_array(vm, &names)
+        }
         OP_ASYNC_CONTEXT => {
             let dispatch = args.first().copied().unwrap_or(Value::UNDEFINED);
             ibex_vm::promise::set_async_context(vm, dispatch)

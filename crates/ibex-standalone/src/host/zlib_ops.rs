@@ -2,7 +2,7 @@
 
 use super::{alloc_u8_array, extract_bytes, throw_io};
 use flate2::Compression;
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use ibex_value::Value;
 use ibex_vm::Vm;
@@ -25,7 +25,7 @@ fn read_decompressed_bounded<R: Read>(reader: R, op_name: &str) -> Result<Vec<u8
     Ok(buf)
 }
 
-/// kind: 0=gzip, 1=gunzip, 2=deflate, 3=inflate, 4=deflateRaw, 5=inflateRaw
+/// kind: 0=gzip, 1=gunzip, 2=deflate, 3=inflate, 4=deflateRaw, 5=inflateRaw, 6=unzip
 pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     if op != OP_ZLIB_OP {
         return Ok(Value::UNDEFINED);
@@ -33,6 +33,11 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
     let kind = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
     let input = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
 
+    let kind = match kind {
+        6 if input.starts_with(&[0x1f, 0x8b]) => 1,
+        6 => 3,
+        _ => kind,
+    };
     let out = match kind {
         0 => {
             let mut enc = GzEncoder::new(Vec::new(), Compression::default());
@@ -40,7 +45,7 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 .and_then(|()| enc.finish())
                 .map_err(|e| throw_io(vm, &format!("gzip failed: {e}")))?
         }
-        1 => read_decompressed_bounded(GzDecoder::new(&input[..]), "gunzip")
+        1 => read_decompressed_bounded(MultiGzDecoder::new(&input[..]), "gunzip")
             .map_err(|e| throw_io(vm, &e))?,
         2 => {
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());

@@ -36,6 +36,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:fs",
     "node:fs/promises",
     "node:http",
+    "node:http2",
     "node:https",
     "node:module",
     "node:net",
@@ -62,6 +63,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:url",
     "node:util",
     "node:util/types",
+    "node:v8",
     "node:worker_threads",
     "node:zlib",
 ];

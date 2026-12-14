@@ -585,7 +585,7 @@ fn check_in_process_features(profile: StubProfile) -> Result<(), String> {
             "script requires `node:sqlite`, but this `ibex` binary was built without the `sqlite` feature; rebuild with:\n  {REBUILD_HINT}"
         )),
         StubProfile::Net if !cfg!(feature = "net") => Err(format!(
-            "script requires the `net` feature for `fetch`, `WebSocket`, `node:dns`, `node:dns/promises`, `node:http`, `node:https`, `node:net` or `node:tls`. Rebuild Ibex with this command\n  {REBUILD_HINT}"
+            "script requires the `net` feature for `fetch`, `WebSocket`, `node:dns`, `node:dns/promises`, `node:http`, `node:http2`, `node:https`, `node:net` or `node:tls`. Rebuild Ibex with this command\n  {REBUILD_HINT}"
         )),
         StubProfile::Crypto if !cfg!(feature = "crypto") => Err(format!(
             "script requires `crypto`, but this `ibex` binary was built without the `crypto` feature; rebuild with:\n  {REBUILD_HINT}"

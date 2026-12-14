@@ -16,6 +16,22 @@ fn get_out(vm: &mut Vm) -> String {
     vm.format_value(v)
 }
 
+// @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers — freezing leaves cached prototypes mutable
+#[test]
+fn intrinsic_freeze_leaves_cached_prototype_transition_mutable() {
+    use ibex_vm::shape::{PROP_DEFAULT, SHAPE_FLAG_IS_PROTO, ShapeTable};
+    let mut table = ShapeTable::new();
+    let (base, _) = table.transition_add(table.root_shape_id(), 42, PROP_DEFAULT).unwrap();
+    let proto = table.derive_with_attrs_cleared(base, SHAPE_FLAG_IS_PROTO, 0);
+    let frozen = table.freeze_intrinsic_shape(proto);
+    assert!(table.is_frozen(frozen));
+    assert!(table.is_immutable_proto(frozen));
+    let next = table.derive_with_attrs_cleared(base, SHAPE_FLAG_IS_PROTO, 0);
+    assert!(table.is_proto(next));
+    assert!(!table.is_non_extensible(next));
+    assert_eq!(table.lookup(next, 42).unwrap().attrs, PROP_DEFAULT);
+}
+
 #[test]
 fn in_place_delete_on_dict_shape_allocates_at_most_one_shape() {
     let mut vm = Vm::new(VmConfig {

@@ -761,3 +761,79 @@ console.log(JSON.stringify({
         }
     }
 }
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — npm sizes its cache before loading a tree.
+#[test]
+fn node_package_heap_budget_and_class_extension() {
+    let dir = TempDir::new("heap");
+    let entry = dir.path().join("heap.mjs");
+    std::fs::write(
+        &entry,
+        r#"import {getHeapStatistics} from "node:v8";
+import assert from "node:assert/strict";
+assert.equal(Object.prototype.toString.call(process),"[object process]");
+const stats = getHeapStatistics();
+assert(stats.used_heap_size > 0);
+assert(stats.external_memory >= 0);
+assert.equal(stats.used_heap_size + stats.total_available_size, stats.heap_size_limit);
+assert(process.memoryUsage().heapUsed > 0);
+assert.equal(process.memoryUsage().heapTotal, stats.heap_size_limit);
+if (process.platform === "darwin" || process.platform === "linux") assert(process.memoryUsage.rss() > 0);
+assert.equal(process.versions.v8, undefined);
+class Fetcher {}
+class Registry extends Fetcher {}
+assert(Object.isFrozen(Function.prototype));
+assert(Object.isExtensible(Fetcher));
+Fetcher.get = () => new Registry();
+assert(Fetcher.get() instanceof Fetcher);
+assert.equal(Registry.get, Fetcher.get);
+const key = Symbol();
+const a = Buffer.from([1,2]), b = Buffer.from(a);
+a.extra = 1;
+assert.notDeepEqual(a,b);
+b.extra = 1;
+b[key] = 2;
+assert.notDeepEqual(a,b);
+a[key] = 2;
+assert.deepEqual(a,b);
+console.log("heap ok");
+"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "heap ok\n");
+}
+
+// @ref LLP 0019.003#53-http2-client — check the wire settings and compressed response helpers.
+#[cfg(feature = "zlib")]
+#[test]
+fn http2_settings_and_unzip_are_shared_across_module_spellings() {
+    let dir = TempDir::new("http2_settings");
+    let entry = dir.path().join("settings.mjs");
+    std::fs::write(
+        &entry,
+        r#"import http2, {constants, getPackedSettings, getUnpackedSettings} from "http2";
+import {constants as flags, gzipSync, deflateSync, unzipSync, createUnzip} from "node:zlib";
+import assert from "node:assert/strict";
+import {createRequire} from "node:module";
+assert.equal(createRequire(import.meta.url)("node:http2"), http2);
+assert.equal(constants.HTTP_STATUS_TOO_MANY_REQUESTS, 429);
+assert.equal(constants.HTTP2_HEADER_CONTENT_TYPE, "content-type");
+assert.equal(flags.Z_SYNC_FLUSH, 2);
+const packed = getPackedSettings({enablePush:false,initialWindowSize:32768,customSettings:{300:4}});
+assert.equal(packed.toString("hex"),"000200000000000400008000012c00000004");
+assert.equal(getUnpackedSettings(packed).customSettings[300], 4);
+assert.throws(() => getPackedSettings({maxFrameSize:4}), {code:"ERR_HTTP2_INVALID_SETTING_VALUE"});
+assert.throws(() => getUnpackedSettings(packed.slice(1)), {code:"ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH"});
+assert.throws(() => http2.connect("https://localhost",{rejectUnauthorized:false}), {code:"ERR_NOT_IMPLEMENTED"});
+const compressed = Buffer.concat([gzipSync("one"), gzipSync("two")]);
+assert.equal(unzipSync(compressed).toString(), "onetwo");
+assert.equal(unzipSync(deflateSync("hello")).toString(), "hello");
+const stream = createUnzip();
+stream.on("data", b => console.log(b.toString()));
+stream.write(compressed.slice(0, 1));
+stream.end(compressed.slice(1));
+"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "onetwo\n");
+}

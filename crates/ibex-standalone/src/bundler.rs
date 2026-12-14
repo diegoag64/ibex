@@ -312,7 +312,7 @@ impl StubProfile {
 pub(crate) fn needs_network(name: &str) -> bool {
     matches!(
         name,
-        "node:http" | "node:https" | "node:net" | "node:tls" | "node:dns" | "node:dns/promises"
+        "node:http" | "node:http2" | "node:https" | "node:net" | "node:tls" | "node:dns" | "node:dns/promises"
     )
 }
 
@@ -357,6 +357,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:events", &["EventEmitter","once"]),
     ("node:fs", &["constants","Stats","Dir","Dirent","ReadStream","WriteStream","readFile","writeFile","appendFile","exists","stat","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","access","chmod","link","symlink","readlink","truncate","open","read","write","close","fstat","fsync","fdatasync","fchmod","ftruncate","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","opendirSync","mkdirSync","mkdtempSync","rmSync","rmdirSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","linkSync","symlinkSync","readlinkSync","truncateSync","openSync","readSync","writeSync","closeSync","fstatSync","fsyncSync","fdatasyncSync","fchmodSync","ftruncateSync","createReadStream","createWriteStream","promises"]),
     ("node:fs/promises", &["constants","readFile","writeFile","appendFile","stat","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","access","chmod","link","symlink","readlink","truncate","open"]),
+    ("node:http2", &["connect","constants","sensitiveHeaders","getDefaultSettings","getPackedSettings","getUnpackedSettings"]),
     ("node:http", &["METHODS","STATUS_CODES","Agent","ClientRequest","OutgoingMessage","get","request","globalAgent","maxHeaderSize","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
     ("node:https", &["Agent","request","get","globalAgent"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin"]),
@@ -383,8 +384,9 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions","fileURLToPath","pathToFileURL"]),
     ("node:util", &["format","formatWithOptions","inspect","getCallSites","promisify","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &["isUint8Array","isDate","isRegExp","isPromise","isArrayBuffer"]),
+    ("node:v8", &["getHeapStatistics"]),
     ("node:worker_threads", &["isMainThread","isInternalThread","threadName","threadId","resourceLimits","parentPort","workerData","SHARE_ENV","getEnvironmentData","setEnvironmentData"]),
-    ("node:zlib", &["gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"]),
+    ("node:zlib", &["constants","unzipSync","unzip","createUnzip","gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"]),
 ];
 
 /// @ref LLP 0019.003#3-built-in-identity-and-discovery — require returns the value, never its namespace.

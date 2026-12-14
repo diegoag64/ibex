@@ -29,6 +29,7 @@ export function init(host, handle) {
     const inflateSync = (buf) => runZlib(3, buf);
     const deflateRawSync = (buf) => runZlib(4, buf);
     const inflateRawSync = (buf) => runZlib(5, buf);
+    const unzipSync = (buf) => runZlib(6, buf);
     function makeZlibStream(kind) {
       const chunks = [];
       const tr = new Transform();
@@ -57,7 +58,22 @@ export function init(host, handle) {
       return tr;
     }
 
+    // @ref LLP 0019.003#52-http-client — clients read compression flags before choosing a codec.
+    const constants = Object.freeze({
+      Z_NO_FLUSH:0, Z_PARTIAL_FLUSH:1, Z_SYNC_FLUSH:2, Z_FULL_FLUSH:3, Z_FINISH:4, Z_BLOCK:5,
+      Z_OK:0, Z_STREAM_END:1, Z_NEED_DICT:2, Z_ERRNO:-1, Z_STREAM_ERROR:-2, Z_DATA_ERROR:-3,
+      Z_MEM_ERROR:-4, Z_BUF_ERROR:-5, Z_VERSION_ERROR:-6,
+      Z_NO_COMPRESSION:0, Z_BEST_SPEED:1, Z_BEST_COMPRESSION:9, Z_DEFAULT_COMPRESSION:-1,
+      Z_FILTERED:1, Z_HUFFMAN_ONLY:2, Z_RLE:3, Z_FIXED:4, Z_DEFAULT_STRATEGY:0,
+      Z_MIN_WINDOWBITS:8, Z_MAX_WINDOWBITS:15, Z_DEFAULT_WINDOWBITS:15,
+      Z_MIN_CHUNK:64, Z_MAX_CHUNK:Infinity, Z_DEFAULT_CHUNK:16384,
+      Z_MIN_MEMLEVEL:1, Z_MAX_MEMLEVEL:9, Z_DEFAULT_MEMLEVEL:8,
+      Z_MIN_LEVEL:-1, Z_MAX_LEVEL:9, Z_DEFAULT_LEVEL:-1,
+      BROTLI_OPERATION_PROCESS:0, BROTLI_OPERATION_FLUSH:1, BROTLI_OPERATION_FINISH:2,
+      BROTLI_OPERATION_EMIT_METADATA:3, ZSTD_e_continue:0, ZSTD_e_flush:1, ZSTD_e_end:2,
+    });
     const zlibMod = {
+      constants, unzipSync, unzip: cbWrap(unzipSync), createUnzip: () => makeZlibStream(6),
       gzipSync, gunzipSync, deflateSync, inflateSync, deflateRawSync, inflateRawSync,
       gzip: cbWrap(gzipSync),
       gunzip: cbWrap(gunzipSync),

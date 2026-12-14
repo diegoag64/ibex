@@ -1063,3 +1063,120 @@ server.listen(0, "127.0.0.1", () => {
         "errors 1\n",
     );
 }
+
+// @ref LLP 0019.003#53-http2-client — one paused stream must not stall its sibling.
+#[test]
+fn http2_client_multiplexes_and_honors_stream_credit() {
+    use hyper::body::Bytes;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut conn = h2::server::handshake(tcp).await.unwrap();
+                let mut streams = Vec::new();
+                while let Some(Ok((req, mut reply))) = conn.accept().await {
+                    streams.push(tokio::spawn(async move {
+                        match req.uri().path() {
+                            "/echo" => {
+                                assert_eq!(req.method(), "POST");
+                                assert_eq!(req.headers()["x-client"], "ibex");
+                                // h2's decoder discards the never-indexed bit. Check it
+                                // before encoding in the host test and on a Node peer.
+                                assert_eq!(req.headers()["x-private"], "test");
+                                let response = http::Response::builder()
+                                    .status(201)
+                                    .header("set-cookie", "a=1")
+                                    .header("set-cookie", "b=2")
+                                    .body(())
+                                    .unwrap();
+                                let mut output = reply.send_response(response, false).unwrap();
+                                let mut body = req.into_body();
+                                let mut count = 0;
+                                while let Some(data) = body.data().await {
+                                    let bytes = data.unwrap();
+                                    count += bytes.len();
+                                    body.flow_control().release_capacity(bytes.len()).unwrap();
+                                    output.send_data(bytes, false).unwrap();
+                                }
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("x-bytes", count.to_string().parse().unwrap());
+                                output.send_trailers(trailers).unwrap();
+                            }
+                            "/next" => {
+                                let mut body = reply.send_response(http::Response::new(()), false).unwrap();
+                                body.send_data(Bytes::from_static(b"second"), true).unwrap();
+                            }
+                            "/reset" => reply.send_reset(h2::Reason::REFUSED_STREAM),
+                            path => panic!("unknown path {path}"),
+                        }
+                    }));
+                }
+                assert_eq!(streams.len(), 3);
+                for stream in streams {
+                    stream.await.unwrap();
+                }
+            }
+        });
+    });
+    let script = r#"import {connect, constants, sensitiveHeaders} from "node:http2";
+import assert from "node:assert/strict";
+import {AsyncLocalStorage} from "node:async_hooks";
+setTimeout(() => {throw Error("HTTP/2 timeout")}, 10000).unref();
+const session = connect("http://127.0.0.1:PORT", {settings:{initialWindowSize:32768}});
+const store = new AsyncLocalStorage();
+const echo = store.run("echo", () => session.request({
+  ":method":"POST", ":path":"/echo", "x-client":"ibex", "x-private":"test",
+  [sensitiveHeaders]:["x-private"],
+}));
+const bytes = Buffer.alloc(262151, 72);
+bytes[65536] = 254;
+let small = "", echoBytes = 0, trailer = 0, reset = false, drained = false;
+const chunks = [];
+echo.once("response", headers => {
+  assert.equal(headers[constants.HTTP2_HEADER_STATUS], 201);
+  assert.deepEqual(headers["set-cookie"], ["a=1","b=2"]);
+  assert.equal(store.getStore(), "echo");
+});
+echo.pause();
+echo.on("data", b => { chunks.push(b); echoBytes += b.length; });
+echo.on("trailers", h => { trailer = Number(h["x-bytes"]); });
+echo.on("drain", () => { drained = true; echo.end(); });
+echo.on("end", () => {
+  assert.equal(session.alpnProtocol, "h2c");
+  assert.equal(trailer, bytes.length);
+  assert.deepEqual(Buffer.concat(chunks), bytes);
+  assert(drained);
+  session.close();
+});
+assert.equal(echo.write(bytes), false);
+const next = session.request({":path":"/next"});
+next.setEncoding("utf8");
+next.on("data", s => { small += s; });
+next.once("end", () => {
+  assert.equal(echoBytes, 0);
+  assert.equal(small, "second");
+  echo.resume();
+});
+const refused = session.request({":path":"/reset"});
+refused.on("error", e => {
+  assert.equal(e.code, "ERR_HTTP2_STREAM_ERROR");
+  assert.equal(refused.rstCode, constants.NGHTTP2_REFUSED_STREAM);
+  reset = true;
+});
+session.on("close", () => console.log(echo.id, next.id, echoBytes, reset));
+"#;
+    check_http_client(
+        "mux.mjs",
+        &script.replace("PORT", &port.to_string()),
+        "1 3 262151 true\n",
+    );
+    server.join().unwrap();
+}

@@ -50,9 +50,9 @@ export function init(host, handle) {
     return true;
   }
 
-  function ownEnumerableKeys(obj) {
+  function ownEnumerableKeys(obj, skipElements) {
     const keys = [];
-    const names = Object.getOwnPropertyNames(obj);
+    const names = skipElements && host.viewNames ? host.viewNames(obj) : Object.getOwnPropertyNames(obj);
     for (let i = 0; i < names.length; i++) {
       if (Object.prototype.propertyIsEnumerable.call(obj, names[i])) keys.push(names[i]);
     }
@@ -141,10 +141,10 @@ export function init(host, handle) {
       }
     }
     const ka = isTypedArrayView
-      ? ownEnumerableKeys(a).filter((k) => !isArrayIndexKey(k, a.length))
+      ? ownEnumerableKeys(a, true).filter((k) => !isArrayIndexKey(k, a.length))
       : ownEnumerableKeys(a);
     const kb = isTypedArrayView
-      ? ownEnumerableKeys(b).filter((k) => !isArrayIndexKey(k, b.length))
+      ? ownEnumerableKeys(b, true).filter((k) => !isArrayIndexKey(k, b.length))
       : ownEnumerableKeys(b);
     if (ka.length !== kb.length) return false;
     for (let i = 0; i < ka.length; i++) {

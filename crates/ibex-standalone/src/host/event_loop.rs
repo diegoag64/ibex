@@ -44,6 +44,8 @@ pub enum HostEvent {
     #[cfg(feature = "net")]
     Tcp(super::tcp_ops::TcpEvent),
     #[cfg(feature = "net")]
+    Http2(super::http2_ops::Event),
+    #[cfg(feature = "net")]
     Ws(WsEvent),
     #[cfg(feature = "net")]
     HttpServer(HttpServerEvent),
@@ -106,6 +108,8 @@ pub struct EventLoop {
     #[cfg(feature = "net")]
     pub(super) tcp: super::tcp_ops::TcpHandles,
     #[cfg(feature = "net")]
+    pub(super) http2: super::http2_ops::Handles,
+    #[cfg(feature = "net")]
     pub http_servers: HashMap<u64, HttpServerControl>,
     #[cfg(feature = "net")]
     pub in_flight_http_requests: usize,
@@ -133,6 +137,8 @@ impl EventLoop {
             #[cfg(feature = "net")]
             tcp: Default::default(),
             #[cfg(feature = "net")]
+            http2: Default::default(),
+            #[cfg(feature = "net")]
             http_servers: HashMap::new(),
             #[cfg(feature = "net")]
             in_flight_http_requests: 0,
@@ -141,7 +147,10 @@ impl EventLoop {
 
     pub(super) fn shutdown_network(&mut self) {
         #[cfg(feature = "net")]
-        self.tcp.clear();
+        {
+            self.tcp.clear();
+            self.http2.clear();
+        }
         self.shutdown_http_servers();
     }
 
@@ -337,6 +346,7 @@ impl EventLoop {
         // or network handles are active, and exits cleanly once real work finishes.
         #[cfg(feature = "net")]
         let has_net_server = self.tcp.is_active()
+            || self.http2.is_active()
             || self.http_servers.values().any(|s| s.refed)
             || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]
@@ -353,6 +363,7 @@ impl EventLoop {
     pub fn check_snapshot_clean(&self) -> Result<(), String> {
         #[cfg(feature = "net")]
         let has_net_server = !self.tcp.is_empty()
+            || !self.http2.is_empty()
             || !self.http_servers.is_empty()
             || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]

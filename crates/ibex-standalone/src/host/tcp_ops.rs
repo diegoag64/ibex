@@ -326,32 +326,37 @@ struct TlsOptions {
     ca: Option<String>,
 }
 
+// @ref LLP 0019.003#53-http2-client — keep verifier and trust roots identical for both protocols.
+pub(super) fn client_config(ca: Option<String>) -> io::Result<Arc<rustls::ClientConfig>> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    if let Some(pem) = ca {
+        let mut store = rustls::RootCertStore::empty();
+        for der in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            store
+                .add(der.map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Ok(Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(io::Error::other)?
+                .with_root_certificates(store)
+                .with_no_client_auth(),
+        ))
+    } else {
+        super::net_ops::tls_config().map_err(io::Error::other)
+    }
+}
+
 impl TlsOptions {
     async fn handshake(
         self,
         stream: Transport,
     ) -> io::Result<tokio_rustls::client::TlsStream<Transport>> {
-        use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
-        let name = ServerName::try_from(self.name).map_err(io::Error::other)?;
-        let config = if let Some(pem) = self.ca {
-            let mut store = rustls::RootCertStore::empty();
-            for der in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                store
-                    .add(der.map_err(io::Error::other)?)
-                    .map_err(io::Error::other)?;
-            }
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            Arc::new(
-                rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .map_err(io::Error::other)?
-                    .with_root_certificates(store)
-                    .with_no_client_auth(),
-            )
-        } else {
-            super::net_ops::tls_config().map_err(io::Error::other)?
-        };
+        let name = rustls_pki_types::ServerName::try_from(self.name).map_err(io::Error::other)?;
+        let config = client_config(self.ca)?;
         tokio_rustls::TlsConnector::from(config)
             .connect(name, stream)
             .await

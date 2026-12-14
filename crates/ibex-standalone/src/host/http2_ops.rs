@@ -1,0 +1,490 @@
+//! @ref LLP 0019.003#53-http2-client — one connection driver per session.
+//! Never hold a VM pointer on Tokio. The VM owns cancellation and read credit.
+use super::{
+    CliHostHandle, EVENT_LOOP, alloc_str_array, alloc_str_val, alloc_u8_array,
+    event_loop::HostEvent, extract_bytes, net_ops::net_runtime_spawn,
+    proc_ops::read_js_string_array, tcp_ops::client_config, throw_io,
+};
+use h2::{Reason, SendStream, client};
+use http::{HeaderMap, Request, Version};
+use hyper::body::Bytes;
+use ibex_value::Value;
+use ibex_vm::{Vm, VmError, coerce::to_string_val};
+use std::{collections::HashMap, future::poll_fn, io, sync::mpsc::Sender};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+};
+
+pub(super) const CONNECT: u16 = 121;
+pub(super) const REQUEST: u16 = 122;
+pub(super) const WRITE: u16 = 123;
+pub(super) const READ: u16 = 124;
+pub(super) const CLOSE: u16 = 125;
+pub(super) const SET_REF: u16 = 126;
+
+pub struct Event(u64, Notice);
+
+enum Notice {
+    Connect,
+    Ready(u32),
+    Response(Vec<String>),
+    Trailers(Vec<String>),
+    Data(Bytes),
+    Written,
+    End,
+    Error(Failure),
+    Closed,
+}
+
+struct Failure(&'static str, String, u32);
+
+impl From<h2::Error> for Failure {
+    fn from(e: h2::Error) -> Self {
+        let code = if e.is_reset() {
+            "ERR_HTTP2_STREAM_ERROR"
+        } else {
+            "ERR_HTTP2_SESSION_ERROR"
+        };
+        Self(code, e.to_string(), e.reason().map_or(0, u32::from))
+    }
+}
+
+fn tls_error(error: impl ToString) -> Failure {
+    Failure("ERR_TLS_HANDSHAKE_FAILED", error.to_string(), 0)
+}
+
+struct Session {
+    requests: mpsc::UnboundedSender<Open>,
+    stop: oneshot::Sender<()>,
+    refed: bool,
+}
+
+struct Stream {
+    write: mpsc::Sender<Option<Bytes>>,
+    read: mpsc::Sender<()>,
+    reset: oneshot::Sender<u32>,
+}
+
+struct Open {
+    id: u64,
+    request: Request<()>,
+    end: bool,
+    writes: mpsc::Receiver<Option<Bytes>>,
+    reads: mpsc::Receiver<()>,
+    reset: oneshot::Receiver<u32>,
+}
+
+#[derive(Default)]
+pub(super) struct Handles {
+    next: u64,
+    sessions: HashMap<u64, Session>,
+    streams: HashMap<u64, Stream>,
+}
+
+impl Handles {
+    pub(super) fn is_active(&self) -> bool {
+        self.sessions.values().any(|s| s.refed)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.streams.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.streams.clear();
+        self.sessions.clear();
+    }
+}
+
+fn post(tx: &Sender<HostEvent>, id: u64, event: Notice) {
+    let _ = tx.send(HostEvent::Http2(Event(id, event)));
+}
+
+struct Connection {
+    host: String,
+    port: u16,
+    server_name: Option<String>,
+    ca: Option<String>,
+    settings: Vec<u8>,
+}
+
+impl Connection {
+    async fn run(
+        self,
+        tx: Sender<HostEvent>,
+        id: u64,
+        requests: mpsc::UnboundedReceiver<Open>,
+    ) -> Result<(), Failure> {
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
+            .await
+            .map_err(|e| {
+                let code = match e.kind() {
+                    io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
+                    io::ErrorKind::TimedOut => "ETIMEDOUT",
+                    io::ErrorKind::ConnectionReset => "ECONNRESET",
+                    _ => "ENOTFOUND",
+                };
+                Failure(code, e.to_string(), 0)
+            })?;
+        let _ = tcp.set_nodelay(true);
+        if let Some(name) = self.server_name {
+            // Set ALPN on this session's copy, never on the shared HTTP/1 client config.
+            let mut config = client_config(self.ca).map_err(tls_error)?;
+            std::sync::Arc::make_mut(&mut config).alpn_protocols = vec![b"h2".to_vec()];
+            let name = rustls_pki_types::ServerName::try_from(name).map_err(tls_error)?;
+            let tls = tokio_rustls::TlsConnector::from(config)
+                .connect(name, tcp)
+                .await
+                .map_err(tls_error)?;
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(tls_error("The server did not negotiate h2"));
+            }
+            drive(tls, tx, id, requests, self.settings).await
+        } else {
+            drive(tcp, tx, id, requests, self.settings).await
+        }
+    }
+}
+
+async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
+    io: T,
+    tx: Sender<HostEvent>,
+    id: u64,
+    mut requests: mpsc::UnboundedReceiver<Open>,
+    settings: Vec<u8>,
+) -> Result<(), Failure> {
+    let mut builder = client::Builder::new();
+    // Do not advertise support for accepting server push without a JS handler.
+    builder
+        .enable_push(false)
+        .max_header_list_size(65535)
+        .initial_connection_window_size(1024 * 1024);
+    for pair in settings.as_chunks::<6>().0 {
+        let key = u16::from_be_bytes([pair[0], pair[1]]);
+        let value = u32::from_be_bytes([pair[2], pair[3], pair[4], pair[5]]);
+        match key {
+            1 => builder.header_table_size(value),
+            3 => builder.max_concurrent_streams(value),
+            4 if value <= 0x7fff_ffff => builder.initial_window_size(value),
+            5 if (16384..=16777215).contains(&value) => builder.max_frame_size(value),
+            6 => builder.max_header_list_size(value),
+            _ => continue,
+        };
+    }
+    let (mut client, mut driver) = builder.handshake::<_, Bytes>(io).await?;
+    post(&tx, id, Notice::Connect);
+    // Polling the transport must continue while the peer's concurrent stream limit
+    // stalls ready(). Start streams in submission order and drive the bodies independently.
+    let start = async {
+        while let Some(mut open) = requests.recv().await {
+            tokio::select! {
+                biased;
+                _ = &mut open.reset => continue,
+                ready = poll_fn(|cx| client.poll_ready(cx)) => ready?,
+            }
+            match client.send_request(open.request, open.end) {
+                Ok((response, mut send)) => {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let id = open.id;
+                        post(&tx, id, Notice::Ready(send.stream_id().as_u32()));
+                        let io = async {
+                            tokio::try_join!(
+                                upload(&tx, id, &mut send, open.writes, open.end),
+                                download(&tx, id, response, open.reads)
+                            )
+                        };
+                        tokio::select! {
+                            biased;
+                            reason = open.reset => send.send_reset(Reason::from(reason.unwrap_or(8))),
+                            result = io => if let Err(e) = result {
+                                post(&tx, id, Notice::Error(e.into()));
+                            }
+                        }
+                    });
+                }
+                Err(e) => post(&tx, open.id, Notice::Error(e.into())),
+            }
+        }
+        Ok::<_, h2::Error>(())
+    };
+    tokio::select! {
+        result = &mut driver => result?,
+        result = start => result?,
+    }
+    Ok(())
+}
+
+async fn upload(
+    tx: &Sender<HostEvent>,
+    id: u64,
+    send: &mut SendStream<Bytes>,
+    mut writes: mpsc::Receiver<Option<Bytes>>,
+    end: bool,
+) -> Result<(), h2::Error> {
+    if end {
+        return Ok(());
+    }
+    while let Some(data) = writes.recv().await {
+        let Some(mut bytes) = data else {
+            send.send_data(Bytes::new(), true)?;
+            post(tx, id, Notice::Written);
+            return Ok(());
+        };
+        while !bytes.is_empty() {
+            send.reserve_capacity(bytes.len());
+            let Some(capacity) = poll_fn(|cx| send.poll_capacity(cx)).await else {
+                return Err(Reason::STREAM_CLOSED.into());
+            };
+            let n = capacity?.min(bytes.len());
+            if n != 0 {
+                send.send_data(bytes.split_to(n), false)?;
+            }
+        }
+        post(tx, id, Notice::Written);
+    }
+    Ok(())
+}
+
+fn headers(map: &HeaderMap) -> Vec<String> {
+    let mut values = Vec::with_capacity(map.len() * 2);
+    for (name, value) in map {
+        values.push(name.to_string());
+        values.push(value.as_bytes().iter().copied().map(char::from).collect());
+    }
+    values
+}
+
+async fn download(
+    tx: &Sender<HostEvent>,
+    id: u64,
+    response: client::ResponseFuture,
+    mut reads: mpsc::Receiver<()>,
+) -> Result<(), h2::Error> {
+    let (head, mut body) = response.await?.into_parts();
+    let mut fields = headers(&head.headers);
+    fields.extend([":status".into(), head.status.as_str().into()]);
+    post(tx, id, Notice::Response(fields));
+    while let Some(data) = body.data().await {
+        let bytes = data?;
+        let len = bytes.len();
+        if len == 0 {
+            continue;
+        }
+        post(tx, id, Notice::Data(bytes));
+        // One outstanding frame. A paused JS reader withholds WINDOW_UPDATE.
+        if reads.recv().await.is_none() {
+            return Ok(());
+        }
+        body.flow_control().release_capacity(len)?;
+    }
+    if let Some(map) = body.trailers().await? {
+        post(tx, id, Notice::Trailers(headers(&map)));
+    }
+    post(tx, id, Notice::End);
+    Ok(())
+}
+
+fn request(fields: &[String], sensitive: &[String]) -> Result<Request<()>, http::Error> {
+    let mut builder = Request::builder()
+        .version(Version::HTTP_2)
+        .method(fields[0].as_str())
+        .uri(fields[1].as_str());
+    for pair in fields[2..].as_chunks::<2>().0 {
+        let bytes: Vec<u8> = pair[1].chars().map(|c| c as u8).collect();
+        let name = pair[0].as_str();
+        let mut value = http::HeaderValue::from_bytes(&bytes)?;
+        if matches!(name, "authorization" | "proxy-authorization" | "cookie")
+            || sensitive.iter().any(|k| k.eq_ignore_ascii_case(name))
+        {
+            value.set_sensitive(true);
+        }
+        builder = builder.header(name, value);
+    }
+    builder.body(())
+}
+
+#[test]
+fn never_index_marked_request_fields() {
+    let fields = [
+        "GET",
+        "https://localhost/",
+        "x-private",
+        "test",
+        "x-other",
+        "ordinary",
+    ]
+    .map(str::to_owned);
+    let req = request(&fields, &["X-Private".into()]).unwrap();
+    assert!(req.headers()["x-private"].is_sensitive());
+    assert!(!req.headers()["x-other"].is_sensitive());
+}
+
+pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+    let number = |i| arg(i).as_f64().unwrap_or(0.0);
+    let id = number(0) as u64;
+    let flag = arg(1).as_bool().unwrap_or(false);
+    let ok = match op {
+        CONNECT => {
+            let conn = Connection {
+                host: to_string_val(vm, arg(0))?,
+                port: number(1) as u16,
+                server_name: arg(2)
+                    .is_string()
+                    .then(|| to_string_val(vm, arg(2)))
+                    .transpose()?,
+                ca: arg(3)
+                    .is_string()
+                    .then(|| to_string_val(vm, arg(3)))
+                    .transpose()?,
+                settings: extract_bytes(vm, arg(4))?,
+            };
+            let (requests, rx) = mpsc::unbounded_channel();
+            let (stop, mut cancel) = oneshot::channel();
+            let (id, tx) = EVENT_LOOP.with(|el| {
+                let mut el = el.borrow_mut();
+                el.http2.next += 1;
+                let id = el.http2.next;
+                el.http2.sessions.insert(
+                    id,
+                    Session {
+                        requests,
+                        stop,
+                        refed: true,
+                    },
+                );
+                (id, el.sender())
+            });
+            net_runtime_spawn(async move {
+                tokio::select! {
+                    _ = &mut cancel => (),
+                    result = conn.run(tx.clone(), id, rx) => if let Err(e) = result {
+                        post(&tx, id, Notice::Error(e));
+                    }
+                }
+                post(&tx, id, Notice::Closed);
+            });
+            return Ok(Value::from_f64(id as f64));
+        }
+        REQUEST => {
+            let fields = read_js_string_array(vm, arg(1))?;
+            if fields.len() < 2 || !fields.len().is_multiple_of(2) {
+                return Err(throw_io(vm, "Invalid HTTP/2 header pairs"));
+            }
+            let sensitive = read_js_string_array(vm, arg(3))?;
+            let request = request(&fields, &sensitive).map_err(|e| throw_io(vm, &e.to_string()))?;
+            let end = arg(2).as_bool().unwrap_or(false);
+            let (write, writes) = mpsc::channel(1);
+            let (read, reads) = mpsc::channel(1);
+            let (reset, reset_rx) = oneshot::channel();
+            let stream = EVENT_LOOP
+                .with(|el| {
+                    let mut el = el.borrow_mut();
+                    let h = &mut el.http2;
+                    let session = h.sessions.get(&id)?;
+                    h.next += 1;
+                    let id = h.next;
+                    session
+                        .requests
+                        .send(Open {
+                            id,
+                            request,
+                            end,
+                            writes,
+                            reads,
+                            reset: reset_rx,
+                        })
+                        .ok()?;
+                    h.streams.insert(id, Stream { write, read, reset });
+                    Some(id)
+                })
+                .ok_or_else(|| throw_io(vm, "HTTP/2 session closed"))?;
+            return Ok(Value::from_f64(stream as f64));
+        }
+        WRITE => {
+            let data = if arg(1).is_null() {
+                None
+            } else {
+                Some(Bytes::from(extract_bytes(vm, arg(1))?))
+            };
+            EVENT_LOOP.with(|el| {
+                el.borrow()
+                    .http2
+                    .streams
+                    .get(&id)
+                    .is_some_and(|s| s.write.try_send(data).is_ok())
+            })
+        }
+        READ => EVENT_LOOP.with(|el| {
+            el.borrow()
+                .http2
+                .streams
+                .get(&id)
+                .is_some_and(|s| s.read.try_send(()).is_ok())
+        }),
+        SET_REF => EVENT_LOOP.with(|el| {
+            el.borrow_mut()
+                .http2
+                .sessions
+                .get_mut(&id)
+                .is_some_and(|s| {
+                    s.refed = flag;
+                    true
+                })
+        }),
+        CLOSE => EVENT_LOOP.with(|el| {
+            let mut el = el.borrow_mut();
+            let handles = &mut el.http2;
+            if let Some(s) = handles.streams.remove(&id) {
+                let _ = s.reset.send(number(1) as u32);
+            } else if let Some(s) = handles.sessions.remove(&id) {
+                let _ = s.stop.send(());
+            }
+            true
+        }),
+        _ => false,
+    };
+    Ok(Value::from_bool(ok))
+}
+
+pub(super) fn deliver(
+    host: &CliHostHandle,
+    vm: &mut Vm,
+    Event(id, notice): Event,
+) -> Result<(), VmError> {
+    let live = EVENT_LOOP.with(|el| {
+        let el = el.borrow();
+        el.http2.sessions.contains_key(&id) || el.http2.streams.contains_key(&id)
+    });
+    if !live {
+        return Ok(());
+    }
+    let fields = |vm: &mut Vm, pairs: &[String]| {
+        alloc_str_array(vm, pairs).map_err(|_| VmError::OutOfMemory)
+    };
+    let (kind, value) = match notice {
+        Notice::Connect => ("connect", Value::UNDEFINED),
+        Notice::Ready(n) => ("ready", Value::from_f64(n as f64)),
+        Notice::Response(items) => ("response", fields(vm, &items)?),
+        Notice::Trailers(items) => ("trailers", fields(vm, &items)?),
+        Notice::Data(bytes) => (
+            "data",
+            alloc_u8_array(vm, bytes.to_vec()).map_err(|_| VmError::OutOfMemory)?,
+        ),
+        Notice::Written => ("written", Value::UNDEFINED),
+        Notice::End => ("end", Value::UNDEFINED),
+        Notice::Closed => ("close", Value::UNDEFINED),
+        Notice::Error(Failure(code, message, reason)) => (
+            "error",
+            fields(vm, &[code.into(), message, reason.to_string()])?,
+        ),
+    };
+    let mut scope = vm.root_scope();
+    let data = scope.root(value);
+    let kind = alloc_str_val(scope.vm(), kind).map_err(|_| VmError::OutOfMemory)?;
+    let args = [Value::from_f64(id as f64), kind, scope.get(data)];
+    host.call_hook(scope.vm(), "onHttp2", &args)
+}
