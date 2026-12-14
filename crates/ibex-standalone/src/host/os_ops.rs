@@ -529,7 +529,12 @@ fn priority(vm: &mut Vm, args: &[Value], set: bool) -> Result<Value, Value> {
 }
 
 pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    if super::EMBEDDED_CONFIG.with(|config| config.borrow().is_some()) {
+    // @ref LLP 0019.003#45-worker-threads — source workers use an embedded
+    // configuration for process control, but pools query the machine there.
+    let embedded = super::EMBEDDED_CONFIG.with(|config| config.borrow().is_some());
+    #[cfg(feature = "workers")]
+    let embedded = embedded && !super::workers::is_worker();
+    if embedded {
         return Err(throw_io(vm, "OS queries unavailable in the embedded host"));
     }
     let key = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;

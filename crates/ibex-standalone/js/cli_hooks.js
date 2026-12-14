@@ -299,9 +299,9 @@ export function init(load, inspectModule) {
     if (!sources.has(key)) sources.set(key,loadImport(resolution,attributes,false));
     return normalize(url,await sources.get(key));
   }
-  async function compile(root,attributes) {
+  async function compile(root,attributes,entry) {
     const graphPlan = graph();
-    const id = graphPlan.add(root.url,await read(root,attributes));
+    const id = graphPlan.add(root.url,entry ?? await read(root,attributes));
     while (graphPlan.pending.length) {
       const edge = graphPlan.pending.pop();
       const target = await resolve(edge.spec,edge.url,edge.attributes);
@@ -310,6 +310,11 @@ export function init(load, inspectModule) {
     }
     return ctx.importHookGraph(id,graphPlan.rows);
   }
+  // @ref LLP 0019.003#45-worker-threads — run the same source graph builder
+  // for an in-memory root. The parser selects CommonJS or ESM from syntax.
+  ctx.startWorkerProgram = (filename, source, url) => url
+    ? importWithHooks(undefined, url)
+    : compile({url:pathToFileURL(filename).href}, {}, {source,format:"detect"});
   async function importWithHooks(base,spec,options) {
     const attrs = options?.with || {};
     const root = await resolve(spec,ctx.originalModuleURL(base),attrs);

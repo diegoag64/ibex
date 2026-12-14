@@ -234,6 +234,193 @@ fn preload_failure_does_not_start_the_entry() {
     assert!(run(&dir, &["-r", "./bad.cjs", "-p", "42"], 2).contains("native source file"));
 }
 
+// @ref LLP 0019.003#45-worker-threads — the entry and its ports, streams
+// and failures belong to one worker and finish before the parent exits.
+#[cfg(feature = "workers")]
+#[test]
+fn inline_worker_entries_share_the_source_loader() {
+    let dir = TempDir::new("inline-worker-entries");
+    fs::write(
+        dir.path().join("preload.cjs"),
+        r#"
+globalThis.order = ['preloaded']; console.log("boot");
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("lib.cjs"),
+        r#"
+module.exports = n => n * 3;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.cjs"),
+        r#"
+const {Worker, MessageChannel} = require('node:worker_threads');
+const assert = require('node:assert/strict');
+setTimeout(() => process.exit(91), 10000).unref();
+function launch(program, options) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(program, {...options, stdout:true});
+    let output = '', message;
+    worker.stdout.on('data', data => output += data);
+    worker.on('message', value => message = value);
+    worker.once('error', reject);
+    worker.once('exit', code => {
+      assert.equal(code, 0);
+      resolve([message, output.trim()]);
+    });
+  });
+}
+(async () => {
+  const {port1,port2} = new MessageChannel();
+  const reply = new Promise(resolve => port1.once('message', resolve));
+  const cjs = await launch(`
+    const {workerData,parentPort} = require('node:worker_threads');
+    const {port,n} = workerData;
+    port.postMessage(require('./lib.cjs')(n));
+    console.log(order[0]);
+    parentPort.postMessage([process.argv.slice(1),module.id,require.main === undefined,process.env.N]);
+  `,{eval:true,execArgv:['-r','./preload.cjs'], argv:['input'], env:{N:7},
+     workerData:{port:port2,n:14},transferList:[port2]});
+  assert.deepEqual(cjs,[[['[worker eval]','input'],'[worker eval]',true,'7'],'boot\npreloaded']);
+  assert.equal(await reply,42);
+  const esm = await launch(`
+    import {parentPort} from 'node:worker_threads';
+    import triple from './lib.cjs';
+    parentPort.postMessage([triple(await Promise.resolve(3)),typeof require,import.meta.main]);
+  `,{eval:true});
+  assert.deepEqual(esm,[[9,'undefined',false],'']);
+  const source = "import {parentPort} from 'node:worker_threads';" +
+    "parentPort.postMessage([import.meta.url,import.meta.main,process.argv.slice(1)]);";
+  const url = new URL('data:application/javascript,' + encodeURIComponent(source));
+  assert.deepEqual(await launch(url,{argv:['data']}),[[url.href,true,['data']],'']);
+  console.log('workers ok');
+})();
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["main.cjs"], 0), "workers ok\n");
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn worker_streams_flush_binary_ranges_before_exit() {
+    let dir = TempDir::new("worker-streams-flush");
+    fs::write(
+        dir.path().join("main.cjs"),
+        r#"
+const {Worker} = require('node:worker_threads');
+const assert = require('node:assert/strict');
+setTimeout(() => process.exit(91), 10000).unref();
+const worker = new Worker(`
+  process.stdin.pipe(process.stdout);
+  process.stderr.write('start');
+  process.on('exit', () => { process.stderr.write('!'); });
+`,{eval:true,stdin:true,stdout:true,stderr:true});
+let diagnostics = '';
+const chunks = [];
+worker.stderr.setEncoding('utf8');
+worker.stderr.on('data', chunk => diagnostics += chunk);
+worker.stdout.on('data', chunk => chunks.push(chunk));
+const input = [];
+for (let i = 0; i < 16; i++) {
+  const slab = Buffer.alloc(65540, i);
+  slab[0] = slab[65539] = 99;
+  const view = slab.subarray(2,65538);
+  input.push(view);
+  worker.stdin.write(view);
+}
+worker.stdin.end();
+worker.on('exit', code => {
+  assert.equal(code,0);
+  const data = Buffer.concat(chunks);
+  assert.equal(data.compare(Buffer.concat(input)),0);
+  assert.equal(data.compare(new Uint8Array([5,1,1]),1,3,65536,65538),0);
+  assert.throws(() => data.compare(data,0,data.length+1),{code:'ERR_OUT_OF_RANGE'});
+  assert.equal(diagnostics,'start!');
+  console.log(data.length);
+});
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["main.cjs"], 0), "1048576\n");
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn worker_errors_and_unsettled_module_completion() {
+    let dir = TempDir::new("worker-errors-and");
+    fs::write(
+        dir.path().join("main.cjs"),
+        r#"
+const {Worker} = require('node:worker_threads');
+const assert = require('node:assert/strict');
+setTimeout(() => process.exit(91), 10000).unref();
+function run(program) {
+  return new Promise(resolve => {
+    const worker = new Worker(program, {eval:typeof program === 'string'});
+    const errors = [];
+    worker.on('error', value => errors.push(value));
+    worker.on('exit', code => resolve([code,errors]));
+  });
+}
+(async () => {
+  assert.deepEqual(await run('throw undefined'),[1,[undefined]]);
+  assert.deepEqual(await run('throw 42n'),[1,[42n]]);
+  const [code,errors] = await run('const = ;');
+  assert.equal(code,1);
+  assert(errors[0] instanceof SyntaxError);
+  const pending = new URL('data:text/javascript,await new Promise(()=>{})');
+  assert.deepEqual(await run(pending),[13,[]]);
+  assert.deepEqual(await run('await new Promise(r => setTimeout(r,1))'),[0,[]]);
+  console.log('errors ok');
+})();
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["main.cjs"], 0), "errors ok\n");
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn worker_ports_preserve_transfer_order_and_pending_messages() {
+    let dir = TempDir::new("worker-ports-preserve");
+    fs::write(
+        dir.path().join("main.cjs"),
+        r#"
+const {MessageChannel} = require('node:worker_threads');
+const assert = require('node:assert/strict');
+const {port1:sender,port2:receiver} = new MessageChannel();
+const a = new MessageChannel(), b = new MessageChannel();
+let count = 0;
+receiver.onmessage = event => {
+  assert.equal(event.target,receiver);
+  if (++count === 1) {
+    assert.equal(event.ports.length,2);
+    assert.equal(event.ports[1],event.data);
+    event.ports[0].postMessage('hello');
+  } else {
+    assert.equal(event.data,42);
+    assert.deepEqual(event.ports,[]);
+  }
+  receiver.close();
+};
+a.port1.onmessage = event => {
+  console.log(event.data);
+  a.port1.close();
+  b.port1.close();
+};
+sender.postMessage(b.port2,{transfer:[a.port2,b.port2]});
+sender.postMessage(42);
+process.on('exit', () => assert.equal(count,2));
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["main.cjs"], 0), "hello\n");
+}
+
 #[cfg(feature = "workers")]
 #[test]
 fn file_workers_inherit_preloads_unless_overridden() {

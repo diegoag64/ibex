@@ -86,9 +86,12 @@ pub fn install_source_loader_with_preloads(
 }
 
 pub(super) fn install(vm: &mut Vm, entry: &Path, preloads: &[String]) -> Result<bool, VmError> {
-    let entry = entry
-        .canonicalize()
-        .map_err(|e| VmError::Thrown(e.to_string()))?;
+    let entry = entry.canonicalize().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            VmError::Thrown(format!("Cannot find module '{}'", entry.display()))
+        }
+        _ => VmError::Thrown(e.to_string()),
+    })?;
     let module = register_named_external_native(vm, "ibex-standalone/source", dispatch);
     let loader = alloc_external_native_fn(vm, "loadSourceFile", module, 0)
         .map_err(|_| VmError::OutOfMemory)?;
@@ -288,14 +291,14 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         )?;
         GraphMode::Runtime(names.into_iter().collect(), extra)
     };
-    let graph = compile_graph(
-        Path::new(&path),
-        true,
-        IbxLinkMode::Js,
-        false,
-        mode,
-    )
-    .map_err(|e| throw_io(vm, &e.message))?;
+    let graph =
+        compile_graph(Path::new(&path), true, IbxLinkMode::Js, false, mode).map_err(|e| {
+            if e.diagnostics.iter().any(|d| d.code == "E_SYNTAX") {
+                vm.make_syntax_error(&e.message)
+            } else {
+                throw_io(vm, &e.message)
+            }
+        })?;
     let NativeCompileResult::Compiled(out) = graph else {
         return Err(throw_io(
             vm,

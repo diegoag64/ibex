@@ -46,7 +46,7 @@ export function init(host, handle) {
       if (seen.has(x)) return fields.push(BACK, seen.get(x));
       seen.set(x, seen.size);
       if (x instanceof MessagePort) {
-        if (!moved.has(x)) throw cloneError("MessagePort is missing from transferList");
+        if (!moved.has(x)) throw cloneError("Object that needs transfer was found in message but not listed in transferList");
         fields.push(PORT, owned.get(x));
       } else if (x instanceof SharedArrayBuffer || x instanceof ArrayBuffer) {
         fields.push(BINARY, x);
@@ -74,6 +74,9 @@ export function init(host, handle) {
       }
     }
     encode(value);
+    // A web listener also receives ports passed only in the transfer list.
+    // Encode them in transfer order, using back-references into the message.
+    if (op === POST && ids.length) for (const item of moved) if (owned.has(item)) encode(item);
     const result = host(op, target, fields, ids, buffers);
     for (const port of moved) {
       if (owned.has(port)) release(port);
@@ -85,7 +88,7 @@ export function init(host, handle) {
     Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array,
     BigInt64Array:globalThis.BigInt64Array, BigUint64Array:globalThis.BigUint64Array};
   const errors = {Error, TypeError, RangeError, ReferenceError, SyntaxError, URIError, EvalError};
-  function decode(fields) {
+  function decode(fields, transfers) {
     let i = 0;
     const refs = [];
     function read() {
@@ -129,7 +132,9 @@ export function init(host, handle) {
       }
       return refs[index] = out;
     }
-    return read();
+    const value = read();
+    if (transfers) while (i < fields.length) transfers.push(read());
+    return value;
   }
 
   // Active listeners stay reachable even after unref. Sweep a bounded number
@@ -167,7 +172,11 @@ export function init(host, handle) {
     if (!owned.has(port)) return;
     const fields = host(RECEIVE, owned.get(port), force);
     if (fields === null) port.close();
-    else if (fields !== undefined) return {message:decode(fields)};
+    else if (fields !== undefined) {
+      if (force) return {message:decode(fields)};
+      const ports = [];
+      return {message:decode(fields,ports),ports};
+    }
   }
   function receiveMessageOnPort(port) {
     if (!(port instanceof MessagePort))
@@ -175,34 +184,9 @@ export function init(host, handle) {
     return receive(port,true);
   }
 
-  class MessagePort extends EventEmitter {
-    constructor(token,id) {
-      super();
-      if (token !== key) throw new TypeError("Illegal constructor");
-      owned.set(this,id);
-      this._ref = this._started = false;
-      this._deliver = bindContext(() => {
-        let result;
-        try { result = receive(this,false); }
-        catch (err) { this.emit("messageerror",err); return; }
-        if (result) this.emit("message",result.message);
-      });
-      remember(this,id);
-    }
-    postMessage(value, transfer) {
-      const list = transfer && typeof transfer[Symbol.iterator] !== "function" ? transfer.transfer : transfer;
-      send(POST,owned.get(this),value,list);
-    }
-    ref() { if (owned.has(this)) { this._ref = true; retain(this); host(REF,owned.get(this),true); } }
-    unref() { this._ref = false; retain(this); if (owned.has(this)) host(REF,owned.get(this),false); }
-    hasRef() { return this._ref; }
-    start() {
-      if (owned.has(this) && !this._started) {
-        this._started = true;
-        retain(this);
-        host(LISTEN,owned.get(this),true);
-      }
-    }
+  // EventEmitter listeners receive the value. Web listeners receive the
+  // corresponding event, with the ordered list of transferred endpoints.
+  class PortEvents extends EventEmitter {
     _update(type) {
       if (type === "close" || type === undefined) retain(this);
       if (type !== "message" && type !== undefined) return;
@@ -210,6 +194,7 @@ export function init(host, handle) {
         if (!this._started) { this.start(); this.ref(); }
       } else if (owned.has(this) && this._started) {
         this._started = false;
+        if (this._closing) return this.close();
         host(LISTEN,owned.get(this),false);
         this.unref();
       }
@@ -218,6 +203,13 @@ export function init(host, handle) {
     prependListener(type,fn) { super.prependListener(type,fn); this._update(type); return this; }
     off(type,fn) { super.off(type,fn); this._update(type); return this; }
     removeAllListeners(type) { super.removeAllListeners(type); this._update(type); return this; }
+    _event(type,data) {
+      const ports = this._delivering?.ports || [];
+      if (type !== "message" && type !== "messageerror") return {type,detail:data,target:this,currentTarget:this};
+      if (typeof MessageEvent !== "function") return {type,data,ports,target:this,currentTarget:this};
+      const event = new MessageEvent(type,{data,ports});
+      return Object.defineProperties(event,{target:{value:this},currentTarget:{value:this}});
+    }
     addEventListener(type,fn,options) {
       if (!fn) return;
       this._listeners ||= new Map();
@@ -226,7 +218,7 @@ export function init(host, handle) {
       if (listeners.has(fn)) return;
       const listener = data => {
         if (options?.once) this.removeEventListener(type,fn);
-        const event = {type,data,target:this,currentTarget:this};
+        const event = this._event(type,data);
         if (typeof fn === "function") fn.call(this,event);
         else fn.handleEvent(event);
       };
@@ -240,25 +232,79 @@ export function init(host, handle) {
         listeners.delete(fn);
       }
     }
-    set onmessage(fn) {
-      if (this._web) this.off("message",this._web);
-      this._handler = typeof fn === "function" ? fn : null;
-      if (this._handler) {
-        this._web = data => this._handler({type:"message",data,target:this});
-        this.on("message",this._web);
-      }
-    }
-    get onmessage() { return this._handler ?? null; }
-    close(cb) {
-      if (cb) this.once("close",cb);
-      if (owned.has(this)) {
-        host(CLOSE,owned.get(this));
-        release(this);
+    _setHandler(type,fn) {
+      const previous = this["_on" + type];
+      if (previous) this.off(type,previous);
+      const handler = typeof fn === "function" ? data => fn.call(this,this._event(type,data)) : null;
+      this["_on" + type] = handler;
+      if (handler) {
+        handler.original = fn;
+        this.on(type,handler);
       }
     }
   }
   for (const [alias,name] of [["addListener","on"],["removeListener","off"]])
-    Object.defineProperty(MessagePort.prototype,alias,Object.getOwnPropertyDescriptor(MessagePort.prototype,name));
+    Object.defineProperty(PortEvents.prototype,alias,Object.getOwnPropertyDescriptor(PortEvents.prototype,name));
+
+  function transferList(value) {
+    if (value == null) return;
+    const options = typeof value === "object" && value[Symbol.iterator] === undefined;
+    const list = options ? value.transfer : value;
+    if (list === undefined || Array.isArray(list)) return list;
+    if (list && typeof list === "object" && typeof list[Symbol.iterator] === "function") {
+      const iterator = list[Symbol.iterator]();
+      if (typeof iterator?.next === "function") return {[Symbol.iterator]() { return iterator; }};
+    }
+    const arg = options ? "options.transfer" : "transferList";
+    throw Object.assign(new TypeError("Optional " + arg + " argument must be an iterable"),{code:"ERR_INVALID_ARG_TYPE"});
+  }
+
+  class MessagePort extends PortEvents {
+    constructor(token,id) {
+      super();
+      if (token !== key) throw new TypeError("Illegal constructor");
+      owned.set(this,id);
+      this._ref = this._started = false;
+      this._deliver = bindContext(() => {
+        let result;
+        try { result = receive(this,false); }
+        catch (err) { this.emit("messageerror",err); return; }
+        if (!result) return;
+        this._delivering = result;
+        try { this.emit("message",result.message); }
+        finally { this._delivering = undefined; }
+      });
+      remember(this,id);
+    }
+    postMessage(value, transfer) {
+      if (this._closing) return;
+      send(POST,owned.get(this),value,transferList(transfer));
+    }
+    ref() { if (owned.has(this)) { this._ref = true; retain(this); host(REF,owned.get(this),true); } }
+    unref() { this._ref = false; retain(this); if (owned.has(this)) host(REF,owned.get(this),false); }
+    hasRef() { return this._ref; }
+    start() {
+      if (owned.has(this) && !this._started) {
+        this._started = true;
+        retain(this);
+        host(LISTEN,owned.get(this),true);
+      }
+    }
+    set onmessage(fn) { this._setHandler("message",fn); }
+    get onmessage() { return this._onmessage?.original ?? null; }
+    set onmessageerror(fn) { this._setHandler("messageerror",fn); }
+    get onmessageerror() { return this._onmessageerror?.original ?? null; }
+    close(cb) {
+      if (cb) this.once("close",cb);
+      if (owned.has(this)) {
+        if (host(CLOSE,owned.get(this),!!this._delivering && this._started)) {
+          this._closing = true;
+          return;
+        }
+        release(this);
+      }
+    }
+  }
   class MessageChannel {
     constructor() {
       const id = host(PAIR);
@@ -267,37 +313,171 @@ export function init(host, handle) {
     }
   }
 
+  // @ref LLP 0019.003#45-worker-threads — keep stdio off the user's port.
+  // Small writes (including exit handlers) leave the isolate synchronously.
+  // At a full window, wait for the reader before accepting the next write.
+  function stdio(port, owner, child, stdin) {
+    const {Readable, Writable, Buffer} = handle._ctx;
+    const readers = [], waiting = [], blocked = [];
+    let reading = false, closed = false;
+    function update() {
+      if (child && (reading || waiting[1] || waiting[2])) port.ref();
+      else port.unref();
+    }
+    function acknowledge(fd) {
+      if (blocked[fd]) {
+        blocked[fd] = false;
+        port.postMessage([fd]);
+      }
+    }
+    function reader(fd) {
+      const stream = new Readable({
+        read() {
+          if (child && !reading) { reading = true; update(); }
+          acknowledge(fd);
+        },
+        destroy(err, done) {
+          if (child) { reading = false; update(); }
+          acknowledge(fd);
+          done(err);
+        },
+      });
+      readers[fd] = stream;
+      return stream;
+    }
+    function writer(fd) {
+      let bytes = 0;
+      return new Writable({
+        write(chunk, enc, done) {
+          if (closed) return done();
+          bytes += chunk.length;
+          const full = bytes >= this.writableHighWaterMark;
+          // Copy just the range written, even when backed by a pooled slab.
+          const data = chunk.byteLength === chunk.buffer.byteLength && !(chunk.buffer instanceof SharedArrayBuffer)
+            ? chunk : new Uint8Array(chunk);
+          port.postMessage([fd,data,full]);
+          if (!full) return done();
+          bytes = 0;
+          waiting[fd] = done;
+          update();
+        },
+        final(done) {
+          if (!closed) port.postMessage([fd,null]);
+          done();
+        },
+      });
+    }
+    function resume(fd) {
+      const done = waiting[fd];
+      waiting[fd] = undefined;
+      update();
+      done?.();
+    }
+    function deliver(message) {
+      const [fd,data,full] = message;
+      if (fd === -1) {
+        owner._failure = {value:full ? Symbol.for(data) : data};
+        return;
+      }
+      if (message.length === 1) return resume(fd);
+      const stream = readers[fd];
+      if (data === null) {
+        if (child) { reading = false; update(); }
+        stream.push(null);
+      } else {
+        const ready = stream.push(Buffer.from(data.buffer,data.byteOffset,data.byteLength));
+        if (full) {
+          blocked[fd] = true;
+          if (ready || stream.destroyed) acknowledge(fd);
+        }
+      }
+    }
+    port.on("message",deliver);
+    port.unref();
+    if (child) {
+      owner.stdin = reader(0);
+      if (!stdin) owner.stdin.push(null);
+      owner.stdout = writer(1);
+      owner.stderr = writer(2);
+      handle._ctx.workerFailure = err => {
+        const key = typeof err === "symbol" ? Symbol.keyFor(err) : undefined;
+        try { port.postMessage([-1,key === undefined ? err : key,key !== undefined]); }
+        catch { /* Fall back to the host's exception summary. */ }
+      };
+      return;
+    }
+    owner.stdin = stdin ? writer(0) : null;
+    owner.stdout = reader(1);
+    owner.stderr = reader(2);
+    return () => {
+      // A fast child can finish before the listener has even been installed.
+      let packet;
+      while ((packet = receiveMessageOnPort(port))) deliver(packet.message);
+      closed = true;
+      port.close();
+      resume(0);
+      owner.stdout.push(null);
+      owner.stderr.push(null);
+    };
+  }
+
   class Worker extends EventEmitter {
     constructor(filename, options={}) {
       super();
       if (options.argv !== undefined && !Array.isArray(options.argv))
         throw Object.assign(new TypeError("Worker argv must be an array"), {code:"ERR_INVALID_ARG_TYPE"});
-      if (options.eval || options.env === api.SHARE_ENV)
-        throw Object.assign(new Error("Worker eval and shared environments are unavailable"), {code:"ERR_NOT_SUPPORTED"});
+      if (options.env === api.SHARE_ENV)
+        throw Object.assign(new Error("Shared worker environments are unavailable"), {code:"ERR_NOT_SUPPORTED"});
+      if (options.env != null && typeof options.env !== "object")
+        throw handle._ctx.argumentTypeError("options.env","object or one of undefined, null, or worker_threads.SHARE_ENV",options.env);
       const path = modules["node:path"];
       const internal = filename === key;
-      if (!internal) {
+      let entry;
+      if (options.eval) {
+        if (typeof filename !== "string")
+          throw Object.assign(new TypeError("The property 'options.eval' must be false when 'filename' is not a string. Received " +
+            modules["node:util"].inspect(options.eval)), {code:"ERR_INVALID_ARG_VALUE"});
+        entry = {source:filename};
+      } else if (filename instanceof URL && filename.protocol === "data:") {
+        entry = {url:filename.href};
+      } else if (!internal) {
         if (filename instanceof URL) filename = modules["node:url"].fileURLToPath(filename);
         if (typeof filename !== "string")
-          throw Object.assign(new TypeError("Worker filename must be a string or URL"), {code:"ERR_INVALID_ARG_TYPE"});
-        if (!path.isAbsolute(filename) && !/^\.\.?[/\\]/.test(filename))
-          throw Object.assign(new TypeError("Worker path must be absolute or relative to the current directory"), {code:"ERR_WORKER_PATH"});
+          throw handle._ctx.argumentTypeError("filename","string or an instance of URL",filename);
+        if (!path.isAbsolute(filename) && !/^\.\.?[/\\]/.test(filename)) {
+          const url = /^(file:\/\/|data:)/.exec(filename);
+          const hint = url ? " Wrap " + url[0] + " URLs with `new URL`." : "";
+          throw Object.assign(new TypeError("Worker path must be absolute or relative to the current directory." + hint), {code:"ERR_WORKER_PATH"});
+        }
       }
       const execArgv = handle._ctx.workerExecArgv(options.execArgv);
+      const env = Object.fromEntries(Object.entries(options.env ?? proc.env).map(([k,v]) => [k,String(v)]));
+      const argv = (options.argv ?? []).map(String);
       const {port1,port2} = new MessageChannel();
+      const io = internal ? null : new MessageChannel();
       this._port = port1;
       this.threadName = options.name ?? "WorkerThread";
-      const initial = {parentPort:port2,workerData:options.workerData,environment,execArgv,internal,
-        env:{...(options.env ?? proc.env)},argv:(options.argv ?? []).map(String),name:this.threadName};
-      try {
-        this.threadId = send(SPAWN,internal ? "" : path.resolve(filename),initial,[port2,...(options.transferList ?? [])]);
-      } catch (error) {
-        port1.close(); port2.close(); throw error;
-      }
-      workers.set(this.threadId,this);
+      const initial = {parentPort:port2,io:io?.port2,stdin:!!options.stdin,workerData:options.workerData,environment,execArgv,internal,entry,
+        env,argv,name:this.threadName};
+      // Subscribe before the new thread can queue a message followed by exit.
       port1.on("message",value => this.emit("message",value));
       port1.on("messageerror",err => this.emit("messageerror",err));
       port1.unref();
+      try {
+        const transfer = io ? [port2,io.port2] : [port2];
+        this.threadId = send(SPAWN,internal || entry ? "" : path.resolve(filename),initial,
+          transfer.concat([...(options.transferList ?? [])]));
+      } catch (error) {
+        io?.port1.close(); io?.port2.close();
+        port1.close(); port2.close(); throw error;
+      }
+      workers.set(this.threadId,this);
+      if (io) {
+        this._finishIO = stdio(io.port1,this,false,options.stdin);
+        if (!options.stdout) this.stdout.on("data",chunk => proc.stdout.write(chunk));
+        if (!options.stderr) this.stderr.on("data",chunk => proc.stderr.write(chunk));
+        proc.nextTick(() => proc.emit("worker",this));
+      }
     }
     postMessage(value, transfer) { this._port.postMessage(value,transfer); }
     ref() { host(KEEP,this.threadId,true); }
@@ -312,10 +492,14 @@ export function init(host, handle) {
     _exit(code,error) {
       workers.delete(this.threadId);
       this.threadId = -1;
+      this.threadName = null;
       this._port.close();
-      if (error !== undefined) {
-        const split = /^([A-Za-z]*Error): (.*)/.exec(error);
-        const err = new Error(split ? split[2] : error);
+      this._finishIO?.();
+      if (error !== undefined && this._failure) this.emit("error",this._failure.value);
+      else if (error !== undefined) {
+        const split = /^([A-Za-z]*Error): ([\s\S]*)/.exec(error);
+        const Ctor = split && Object.hasOwn(errors,split[1]) ? errors[split[1]] : Error;
+        const err = new Ctor(split ? split[2] : error);
         if (split) err.name = split[1];
         this.emit("error",err);
       }
@@ -323,11 +507,12 @@ export function init(host, handle) {
     }
   }
 
-  handle.onWorkerEvent = (kind,id,code,error) => {
+  if (Symbol.asyncDispose) Worker.prototype[Symbol.asyncDispose] = async function() { await this.terminate(); };
+  handle.onWorkerEvent = handle._ctx.turn((kind,id,code,error) => {
     if (kind === 0) lookup(id)?._deliver();
     else if (kind === 1) workers.get(id)?.emit("online");
     else workers.get(id)?._exit(code,error);
-  };
+  });
   // @ref LLP 0019.003#6-source-loader — the loader has its own realm and loop.
   handle._ctx.loaderWorker = () => new Worker(key,{execArgv:[], name:"Internal Loader Worker"});
   handle._ctx.waitForRegistration = port => decode(host(WAIT,owned.get(port)));
@@ -346,6 +531,7 @@ export function init(host, handle) {
     environment = initial.environment;
     Object.assign(api,{threadId,isMainThread:false,parentPort:initial.parentPort,
       workerData:initial.workerData,threadName:initial.name});
+    if (initial.io) stdio(initial.io,proc,true,initial.stdin);
     if (initial.internal) {
       handle._ctx.loaderPort = initial.parentPort;
       Object.assign(api,{isInternalThread:true,parentPort:null,workerData:null});
@@ -353,6 +539,10 @@ export function init(host, handle) {
     for (const k of Object.keys(proc.env)) delete proc.env[k];
     Object.assign(proc.env,initial.env);
     proc.execArgv = initial.execArgv;
+    if (initial.entry) {
+      handle._ctx.workerEntry = initial.entry;
+      if (initial.entry.source !== undefined) initial.argv.unshift("[worker eval]");
+    }
     proc.argv.push(...initial.argv);
     host(ARGV,initial.argv);
     proc.chdir = () => {throw Object.assign(new Error("process.chdir() is not supported in workers"),

@@ -102,9 +102,22 @@ impl Port {
         }
         inbox.listening = enable;
     }
+    // @ref LLP 0019.003#45-worker-threads — close during delivery leaves
+    // the already signaled FIFO readable. Reject later sends at the lock.
+    pub(super) fn drain_on_close(&self) -> bool {
+        let mut inbox = self.inbox.lock().unwrap();
+        if !inbox.listening || inbox.queue.is_empty() {
+            return false;
+        }
+        inbox.closed = true;
+        true
+    }
     pub(super) fn send(&self, packet: Packet) {
         if let Some(peer) = self.peer.upgrade() {
             let mut inbox = peer.lock().unwrap();
+            if inbox.closed {
+                return;
+            }
             inbox.queue.push_back(packet);
             if inbox.listening {
                 inbox.notify(self.id ^ 1);

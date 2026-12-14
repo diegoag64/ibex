@@ -3,7 +3,7 @@ mod channel;
 
 use super::{
     CLI_ARGV, CliHostHandle, EVENT_LOOP, HostEvent, alloc_str_val, install_cli_host_with_profile,
-    install_source_loader, run_shim_init, throw_io,
+    run_shim_init, throw_io,
 };
 use crate::bundler::{BundlerMode, compile_for_run};
 use channel::{Packet, Port};
@@ -236,10 +236,10 @@ fn run(
     .map_err(|e| e.to_string())?;
     vm.set_interrupt_handle(Some(stop.interrupt.clone()));
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let argv = vec![
-        exe.to_string_lossy().into_owned(),
-        path.to_string_lossy().into_owned(),
-    ];
+    let mut argv = vec![exe.to_string_lossy().into_owned()];
+    if !path.as_os_str().is_empty() {
+        argv.push(path.to_string_lossy().into_owned());
+    }
     init(profile, id, Some(initial), stop.clone());
     let handle = profile
         .install(&mut vm, argv, stop.clone())
@@ -248,15 +248,26 @@ fn run(
         return Ok(1);
     }
     let _ = parent.send(HostEvent::Worker(Event::Online(id)));
-    // @ref LLP 0019.003#6-source-loader — the private loader thread starts
-    // with a precompiled dispatcher and no application entry or preloads.
-    let start = if path.as_os_str().is_empty() {
-        install_source_loader(&mut vm, std::path::Path::new(".")).map(|()| Value::UNDEFINED)
-    } else if super::source_loader::install(&mut vm, &path, &[]).map_err(|e| e.to_string())? {
+    // @ref LLP 0019.003#45-worker-threads — inline programs use the launch
+    // directory as their base. The private loader has no user entry to run.
+    let base = if path.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        &path
+    };
+    let start = if super::source_loader::install(&mut vm, base, &[]).map_err(|e| e.to_string())? {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/cli_start.ibc"));
         vm.run_source_module(bytes.to_vec(), Vec::new())
+    } else if path.as_os_str().is_empty() {
+        Ok(Value::UNDEFINED)
     } else {
-        let compiled = compile_for_run(&path, BundlerMode::Native).map_err(|e| e.message)?;
+        let compiled = compile_for_run(&path, BundlerMode::Native).map_err(|e| {
+            if e.diagnostics.iter().any(|d| d.code == "E_SYNTAX") {
+                format!("SyntaxError: {}", e.message)
+            } else {
+                e.message
+            }
+        })?;
         vm.run_source_module(compiled.ibc_bytes, compiled.source_files)
     };
     let result = handle.finish_entry(&mut vm, start).and_then(|value| {
@@ -397,6 +408,9 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
                 }
             }
             CLOSE => {
+                if enable && s.ports.get(&id).is_some_and(Port::drain_on_close) {
+                    return Ok(Value::TRUE);
+                }
                 s.ports.remove(&id);
             }
             SPAWN => {

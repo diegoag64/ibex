@@ -4,6 +4,12 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   const ctx = handle._ctx;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
   const Module = modules["node:module"];
+  // @ref LLP 0019.003#45-worker-threads — a worker program may arrive as
+  // source text or a data URL. Neither is an on-disk main module.
+  let workerEntry = ctx.workerEntry;
+  delete ctx.workerEntry;
+  const inline = workerEntry?.source !== undefined ? pathResolve(entry, "[eval1]") : undefined;
+  const dataURL = workerEntry?.url;
   proc.features = Object.freeze({...proc.features, require_module:true});
   const lookup = proc.getBuiltinModule;
   const cache = Module._cache = Object.create(null);
@@ -344,7 +350,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   }
 
   // @ref LLP 0019.003#6-source-loader — nested loads must never replay flags.
-  function start({requires, imports}, evaluate, isESM) {
+  function start({requires, imports}, evaluate, isESM, virtual = false) {
     const dir = proc.cwd();
     const parent = new Module("internal/preload");
     parent.paths = searchPaths(dir);
@@ -354,7 +360,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     try { for (const spec of requires) require(spec); }
     finally { isPreloading = false; }
     if (!importedMain && !isESM) {
-      if (ctx.hookRequire) return require(entry);
+      if (ctx.hookRequire && !virtual) return require(entry);
       if (!ctx.hookImport) return evaluate();
     }
 
@@ -365,7 +371,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       const base = modules["node:url"].pathToFileURL(pathResolve(dir, "index.js")).href;
       if (!imports.length) await nextTurn();
       for (const spec of imports) await link.importFile(base, spec);
-      if (ctx.hookImport) return ctx.hookImport(undefined, ctx.pathToFileURL(entry).href);
+      if (ctx.hookImport && !virtual) return ctx.hookImport(undefined, ctx.pathToFileURL(entry).href);
       return evaluate();
     }
     // An asynchronous failure must stop startup even with live handles.
@@ -438,6 +444,18 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
         return parent ? mods[count + 2][id].exports : result;
       }
       if (parent) return requireFile(path, parent);
+      if (path === inline) {
+        const mod = new Module("[worker eval]");
+        mod.filename = pathResolve(mod.id);
+        mod.paths = searchPaths(pathDirname(mod.filename));
+        mod.require = bindRequire(mod, pathDirname(mod.filename));
+        Object.assign(globalThis, {module:mod, exports:mod.exports, require:mod.require,
+          __filename:mod.id, __dirname:mod.path});
+        delete pending[path];
+        mods[count + 2][id] = mod;
+        initializers[id].call(globalThis,mods);
+        return;
+      }
       if (path === entry || (root && path === root.path)) {
         requireFile(path, root ? root.parent : null);
         return;
@@ -461,6 +479,15 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   link.start = () => {
     const flags = startup;
     startup = undefined;
+    if (workerEntry) {
+      const {source} = workerEntry;
+      workerEntry = undefined;
+      const evaluate = () => ctx.startWorkerProgram(inline, source, dataURL);
+      // The startup shim is a script. Keep the program promise attached
+      // even though that script discards the value of its last expression.
+      handle.watchEntry(flags ? start(flags, evaluate, !!dataURL, true) : evaluate());
+      return;
+    }
     return start(flags, () => load(entry, Object.keys(cache).concat(Object.keys(pending))),
       /\.(mjs|mts|ts|tsx)$/.test(entry));
   };
@@ -489,7 +516,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       }
       return modules["node:url"].pathToFileURL(path).href;
     }
-    if (!url.startsWith("file:")) return Object.assign(Object.create(null), {url,main:false,resolve});
+    if (!url.startsWith("file:")) return Object.assign(Object.create(null), {url,main:url === dataURL,resolve});
     const filename = fileURLToPath(url);
     return Object.assign(Object.create(null), { dirname:pathDirname(filename), filename, main:filename === entry, resolve, url });
   };
@@ -591,5 +618,5 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   };
 
   Object.defineProperty(globalThis, "__ibex_link_source", {value: link, configurable: true, writable: true});
-  return !!startup;
+  return !!startup || !!workerEntry;
 }

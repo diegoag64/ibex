@@ -1304,6 +1304,9 @@ export function init(host, standalone, buffers, createEvents) {
   function onExit(code) {
     if (exiting) return;
     exiting = true;
+    // @ref LLP 0019.003#45-worker-threads — beforeExit can still schedule
+    // work that settles a worker entry. Only the final idle turn decides.
+    if (waitingForWorkerEntry && proc.exitCode === undefined) code = proc.exitCode = 13;
     proc.emit("exit", code);
   }
 
@@ -1377,6 +1380,7 @@ export function init(host, standalone, buffers, createEvents) {
     if (!standalone) return false;
     proc.emit("uncaughtExceptionMonitor", err, origin);
     if (proc.emit("uncaughtException", err, origin)) return true;
+    handle._ctx.workerFailure?.(err);
     proc.exitCode = 1;
     onExit(1);
     return false;
@@ -1388,10 +1392,13 @@ export function init(host, standalone, buffers, createEvents) {
     return reportUncaught(err,asyncEntry || handle._ctx.esmEntry ? "unhandledRejection" : "uncaughtException");
   }
   const then = Promise.prototype.then;
+  let waitingForWorkerEntry = false;
   function watchEntry(promise) {
     // An entry that fails a later await is a failed module evaluation.
     // Report outside the reaction so a fatal error cannot reject a child.
-    Reflect.apply(then,promise,[undefined,err => {
+    waitingForWorkerEntry = !!handle._ctx.workerFailure;
+    Reflect.apply(then,promise,[() => { waitingForWorkerEntry = false; },err => {
+      waitingForWorkerEntry = false;
       ticks.push({fn:uncaught,args:[err,"unhandledRejection"]});
     }]);
   }

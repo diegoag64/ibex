@@ -244,9 +244,9 @@ export function init() {
       return out;
     }
     static compare(a, b) {
-      const n = Math.min(a.length, b.length);
-      for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-      return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+      checkBytes(a, "buf1");
+      checkBytes(b, "buf2");
+      return compareBytes(a, 0, a.length, b, 0, b.length);
     }
 
     toString(encoding, start, end) {
@@ -267,6 +267,15 @@ export function init() {
       return _td.decode(slice);
     }
     equals(other) { return Buffer.compare(this, other) === 0; }
+    compare(target, targetStart = 0, targetEnd, sourceStart = 0, sourceEnd = this.length) {
+      checkBytes(target, "target");
+      if (targetEnd === undefined) targetEnd = target.length;
+      fillIndex("targetStart", targetStart, Number.MAX_SAFE_INTEGER);
+      fillIndex("targetEnd", targetEnd, target.length);
+      fillIndex("sourceStart", sourceStart, Number.MAX_SAFE_INTEGER);
+      fillIndex("sourceEnd", sourceEnd, this.length);
+      return compareBytes(this, sourceStart, sourceEnd, target, targetStart, targetEnd);
+    }
     // @ref LLP 0019.003#32-binary-data — copy byte ranges even when the
     // target is a wider typed array or the views overlap in one buffer.
     copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.byteLength) {
@@ -364,6 +373,25 @@ export function init() {
       return this.indexOf(val, byteOffset, encoding) !== -1;
     }
     toJSON() { return { type: "Buffer", data: Array.from(this) }; }
+  }
+  const viewTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get;
+  function checkBytes(value, name) {
+    if (viewTag.call(value) === "Uint8Array") return;
+    const received = value == null ? String(value)
+      : typeof value === "object" ? "an instance of " + (value.constructor?.name || "Object")
+      : "type " + typeof value + " (" + (typeof value === "string" ? "'" + value + "'" : String(value)) + ")";
+    throw Object.assign(new TypeError('The "' + name +
+      '" argument must be an instance of Buffer or Uint8Array. Received ' + received), {code:"ERR_INVALID_ARG_TYPE"});
+  }
+  // @ref LLP 0019.003#32-binary-data — a reversed range contributes zero bytes.
+  function compareBytes(a, start, end, b, other, limit) {
+    const left = Math.max(0, end - start), right = Math.max(0, limit - other);
+    const n = Math.min(left, right);
+    for (let i = 0; i < n; i++) {
+      const x = a[start + i], y = b[other + i];
+      if (x !== y) return x < y ? -1 : 1;
+    }
+    return left === right ? 0 : left < right ? -1 : 1;
   }
   function checkView(value, name) {
     if (!ArrayBuffer.isView(value)) {
