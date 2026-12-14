@@ -102,6 +102,43 @@ export function init(host, handle) {
       return buf;
     }
 
+    // @ref LLP 0019.003#32-binary-data — size and offset count elements of the caller's view.
+    function fillView(buf, offset = 0, size) {
+      const view = ArrayBuffer.isView(buf);
+      if (!view && !(buf instanceof ArrayBuffer) &&
+          !(typeof SharedArrayBuffer === "function" && buf instanceof SharedArrayBuffer))
+        throw Object.assign(new TypeError("Expected a buffer or view"), {code:"ERR_INVALID_ARG_TYPE"});
+      const unit = buf.BYTES_PER_ELEMENT || 1;
+      function bytes(name, n, max) {
+        if (typeof n !== "number") throw Object.assign(new TypeError(name + " must be a number"), {code:"ERR_INVALID_ARG_TYPE"});
+        if (!(n >= 0 && n * unit <= max)) throw Object.assign(new RangeError(name + " out of range"), {code:"ERR_OUT_OF_RANGE"});
+        return Math.trunc(n * unit);
+      }
+      const start = bytes("offset", offset, buf.byteLength);
+      const left = buf.byteLength - start;
+      const count = size === undefined ? left : bytes("size", size, left);
+      return new Uint8Array(view ? buf.buffer : buf, (view ? buf.byteOffset : 0) + start, count);
+    }
+    function fillBytes(view) {
+      const limit = 65536;
+      for (let i = 0; i < view.length; i += limit)
+        view.set(host.cryptoRandomBytes(Math.min(limit, view.length - i)), i);
+    }
+    function randomFillSync(buf, offset, size) {
+      fillBytes(fillView(buf, offset, size));
+      return buf;
+    }
+    function randomFill(buf, offset, size, cb) {
+      if (typeof offset === "function") { cb = offset; offset = size = undefined; }
+      else if (typeof size === "function") { cb = size; size = undefined; }
+      if (typeof cb !== "function") throw Object.assign(new TypeError("Expected a callback"), {code:"ERR_INVALID_ARG_TYPE"});
+      const view = fillView(buf, offset, size);
+      handle._ctx.proc.nextTick(() => {
+        try { fillBytes(view); } catch (err) { cb(err); return; }
+        cb(null, buf);
+      });
+    }
+
     function randomUUID() { return host.cryptoRandomUUID(); }
 
     function randomInt(min, max) {
@@ -179,7 +216,7 @@ export function init(host, handle) {
     }
 
     const cryptoMod = {
-      randomBytes, randomUUID, randomInt, timingSafeEqual,
+      randomBytes, randomFill, randomFillSync, randomUUID, randomInt, timingSafeEqual,
       createHash, createHmac, pbkdf2Sync, pbkdf2, hkdfSync,
       webcrypto: globalThis.crypto,
       getHashes: () => ["sha1", "sha256", "sha384", "sha512"],

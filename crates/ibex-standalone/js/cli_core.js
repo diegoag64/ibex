@@ -280,6 +280,94 @@ export function init(host, standalone) {
     }
     toJSON() { return { type: "Buffer", data: Array.from(this) }; }
   }
+  // @ref LLP 0019.003#32-binary-data — keep the view's bounds, including for sliced Buffers.
+  function bufferRange(key, range, value) {
+    let text = String(value);
+    if ((typeof value === "bigint" || Number.isInteger(value)) && (value > 4294967296 || value < -4294967296))
+      text = text.replace(/\B(?=(\d{3})+(?!\d))/g, "_");
+    if (typeof value === "bigint") text += "n";
+    const err = new RangeError('The value of "' + key + '" is out of range. It must be ' + range + '. Received ' + text);
+    throw Object.assign(err, {code:"ERR_OUT_OF_RANGE"});
+  }
+  function bufferIndex(key, n, low, high) {
+    if (typeof n !== "number")
+      throw Object.assign(new TypeError('The "' + key + '" argument must be of type number'), {code:"ERR_INVALID_ARG_TYPE"});
+    if (Number.isNaN(n) || (Number.isFinite(n) && !Number.isInteger(n))) bufferRange(key, "an integer", n);
+    if (high < 0)
+      throw Object.assign(new RangeError("Attempt to access memory outside buffer bounds"), {code:"ERR_BUFFER_OUT_OF_BOUNDS"});
+    if (n < low || n > high) bufferRange(key, ">= " + low + " and <= " + high, n);
+  }
+  function bufferMethods(name, read, write) {
+    Buffer.prototype["read" + name] = read;
+    Buffer.prototype["write" + name] = write;
+    if (name.includes("UInt")) {
+      const alias = name.replace("UInt", "Uint");
+      Buffer.prototype["read" + alias] = read;
+      Buffer.prototype["write" + alias] = write;
+    }
+  }
+  function integerMethods(width, signed, le) {
+    const name = (signed ? "Int" : "UInt") + (width ? width * 8 : "") + (width === 1 ? "" : le ? "LE" : "BE");
+    function check(buf, offset, n) {
+      if (!width) bufferIndex("byteLength", n, 1, 6);
+      bufferIndex("offset", offset, 0, buf.length - n);
+    }
+    bufferMethods(name, function(offset, size) {
+      const n = width || size;
+      if (width && offset === undefined) offset = 0;
+      check(this, offset, n);
+      let x = 0;
+      for (let i = 0; i < n; i++) x = x * 256 + this[offset + (le ? n - i - 1 : i)];
+      return signed && x >= 2 ** (8 * n - 1) ? x - 2 ** (8 * n) : x;
+    }, function(value, offset, size) {
+      const n = width || size;
+      if (width && offset === undefined) offset = 0;
+      check(this, offset, n);
+      const bits = 8 * n - (signed ? 1 : 0);
+      const high = 2 ** bits, low = signed ? -high : 0;
+      let x = +value;
+      if (x < low || x > high - 1) {
+        const range = n <= 4 ? ">= " + low + " and <= " + (high - 1)
+          : (signed ? ">= -(2 ** " + bits + ")" : ">= 0") + " and < 2 ** " + bits;
+        bufferRange("value", range, x);
+      }
+      x = Math.trunc(x);
+      for (let i = 0; i < n; i++) {
+        this[offset + (le ? i : n - 1 - i)] = x & 255;
+        x = Math.floor(x / 256);
+      }
+      return offset + n;
+    });
+  }
+  function viewMethods(name, type, n, le) {
+    function view(buf, offset) {
+      bufferIndex("offset", offset, 0, buf.length - n);
+      return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    bufferMethods(name + (le ? "LE" : "BE"), function(offset = 0) {
+      return view(this, offset)["get" + type](offset, le);
+    }, function(value, offset = 0) {
+      if (name.startsWith("Big")) {
+        if (typeof value !== "bigint") throw new TypeError("Expected a BigInt");
+        if (name === "BigInt64" && (value < -9223372036854775808n || value > 9223372036854775807n))
+          bufferRange("value", ">= -(2n ** 63n) and < 2n ** 63n", value);
+        if (name === "BigUInt64" && (value < 0n || value > 18446744073709551615n))
+          bufferRange("value", ">= 0n and < 2n ** 64n", value);
+      }
+      view(this, offset)["set" + type](offset, value, le);
+      return offset + n;
+    });
+  }
+  for (const le of [false, true]) {
+    for (const signed of [false, true]) {
+      if (!le) integerMethods(1, signed, le);
+      for (const width of [2, 4, 0]) integerMethods(width, signed, le);
+    }
+    viewMethods("Float", "Float32", 4, le);
+    viewMethods("Double", "Float64", 8, le);
+    viewMethods("BigInt64", "BigInt64", 8, le);
+    viewMethods("BigUInt64", "BigUint64", 8, le);
+  }
   // Packages such as safer-buffer copy Node's enumerable static methods.
   for (const key of ["from", "alloc", "allocUnsafe", "isBuffer", "compare", "isEncoding", "concat", "byteLength"]) {
     Object.defineProperty(Buffer, key, { enumerable: true });
@@ -384,19 +472,37 @@ export function init(host, standalone) {
   };
 
   class Stream extends EventEmitter { static Stream = Stream; }
-  class Readable extends Stream {
-    constructor(options = {}) {
-      super();
-      this._encoding = null;
-      this._ended = this._paused = this.destroyed = this.closed = false;
-      this.readable = true;
-      this.readableEnded = false;
-      this.readableFlowing = null;
-      this.readableLength = 0;
-      this.readableObjectMode = !!options.objectMode;
-      this.readableHighWaterMark = options.highWaterMark ?? (this.readableObjectMode ? 16 : 65536);
-      this._chunks = [];
-      if (options.read) this._read = options.read;
+  // @ref LLP 0019.003#51-duplex-tcp — expose live queue state to older stream consumers.
+  function writableState(s) {
+    return s._writeView ??= {
+      get length() { return s.writableLength; },
+      get finished() { return s.writableFinished; },
+      get needDrain() { return s.writableNeedDrain; },
+      get errorEmitted() { return !!s._writeErrorEmitted; },
+    };
+  }
+  function initReadable(s, options = {}) {
+    s._encoding = null;
+    s._ended = s._paused = s.destroyed = s.closed = false;
+    s._readAutoDestroy = options.autoDestroy !== false;
+    s.readable = true;
+    s.readableEnded = false;
+    s.readableFlowing = null;
+    s.readableLength = 0;
+    s.readableObjectMode = !!options.objectMode;
+    s.readableHighWaterMark = options.highWaterMark ?? (s.readableObjectMode ? 16 : 65536);
+    s._chunks = [];
+    if (options.read) s._read = options.read;
+    if (options.encoding) s.setEncoding(options.encoding);
+  }
+  class ReadableImpl extends Stream {
+    constructor(options) { super(); initReadable(this, options); }
+    get _readableState() {
+      const s = this;
+      return this._readView ??= {
+        get endEmitted() { return s.readableEnded; },
+        get length() { return s.readableLength; },
+      };
     }
     // @ref LLP 0019.003#52-http-client — buffer bytes until consumers attach and propagate read demand.
     setEncoding(enc) {
@@ -433,11 +539,11 @@ export function init(host, standalone) {
     }
     _schedule(readable) {
       if (readable) this._notifyReadable = true;
-      if (this._scheduled || this.destroyed) return;
+      if (this._scheduled || this.destroyed || this.errored) return;
       this._scheduled = true;
       proc.nextTick(() => {
         this._scheduled = false;
-        if (this.destroyed) return;
+        if (this.destroyed || this.errored) return;
         if (this._notifyReadable) {
           this._notifyReadable = false;
           this.emit("readable");
@@ -447,7 +553,7 @@ export function init(host, standalone) {
           this.readableLength -= this.readableObjectMode ? 1 : data.length;
           this.emit("data", data);
         }
-        if (this.destroyed) return;
+        if (this.destroyed || this.errored) return;
         if (this._needsDrain && this.readableLength < this.readableHighWaterMark) {
           this._needsDrain = false;
           this.emit("drain");
@@ -457,14 +563,14 @@ export function init(host, standalone) {
           this._ended = this.readableEnded = true;
           this._onConsumed?.();
           this.emit("end");
-          this._close();
+          if (this._readAutoDestroy) this._close();
         } else if (!this._paused && this.readableLength < this.readableHighWaterMark) {
           this._requestRead();
         }
       });
     }
     _requestRead() {
-      if (this.destroyed || this._eof || this._reading) return;
+      if (this.destroyed || this.errored || this._eof || this._reading) return;
       if (this._pullBody) this._pullBody();
       else if (this._read) {
         this._reading = true;
@@ -475,7 +581,12 @@ export function init(host, standalone) {
       this._reading = false;
       this._queuedStream = true;
       if (typeof chunk === "string" && !this.readableObjectMode) chunk = Buffer.from(chunk, enc);
-      if (this.destroyed || this._eof) return false;
+      if (this.destroyed) return false;
+      if (this._eof) {
+        if (chunk !== null)
+          this._readError("ERR_STREAM_PUSH_AFTER_EOF", "stream.push() after EOF");
+        return false;
+      }
       if (chunk === null) {
         this._eof = true;
         chunk = this._decoder?.end();
@@ -487,6 +598,36 @@ export function init(host, standalone) {
       this._schedule(true);
       return !this._paused && this.readableLength < this.readableHighWaterMark;
     }
+    _readError(code, message) {
+      const err = Object.assign(new Error(message), {code});
+      this.errored = err;
+      this.readable = false;
+      if (this._readAutoDestroy) this.destroy(err);
+      else this.emit("error", err);
+    }
+    unshift(chunk, enc) {
+      if (this.destroyed) return false;
+      if (chunk === null) return this.push(null);
+      if (this.readableEnded) {
+        this._readError("ERR_STREAM_UNSHIFT_AFTER_END_EVENT", "stream.unshift() after end event");
+        return false;
+      }
+      if (!this.readableObjectMode) {
+        if (typeof chunk === "string") {
+          if (!this._decoder || normEnc(enc) !== this._encoding) chunk = Buffer.from(chunk, enc);
+        } else if (ArrayBuffer.isView(chunk)) {
+          if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        } else throw Object.assign(new TypeError("Invalid stream chunk"), {code:"ERR_INVALID_ARG_TYPE"});
+        if (this._decoder && typeof chunk !== "string") chunk = chunk.toString(this._encoding);
+      }
+      if (this.readableObjectMode || chunk.length) {
+        this._chunks.unshift(chunk);
+        this.readableLength += this.readableObjectMode ? 1 : chunk.length;
+        this._afterUnshift();
+      }
+      return !this._eof && this.readableLength < this.readableHighWaterMark;
+    }
+    _afterUnshift() { this._schedule(true); }
     read(size) {
       if (this.destroyed) return null;
       if (!this.readableLength || size === 0) {
@@ -618,6 +759,13 @@ export function init(host, standalone) {
       };
     }
   }
+  function Readable(options) {
+    if (!new.target && this instanceof Readable) { initEmitter(this); initReadable(this, options); return this; }
+    return Reflect.construct(ReadableImpl, [options], new.target || Readable);
+  }
+  Object.setPrototypeOf(Readable, Stream);
+  Readable.prototype = ReadableImpl.prototype;
+  Object.defineProperty(Readable.prototype, "constructor", {value:Readable});
   Readable.from = function (iterable, opts) {
     if (typeof iterable === "string" || Buffer.isBuffer(iterable)) iterable = [iterable];
     const iterator = iterable[Symbol.asyncIterator]?.() || iterable[Symbol.iterator]();
@@ -646,6 +794,7 @@ export function init(host, standalone) {
     s.writableObjectMode = !!opts.objectMode;
     s.writableHighWaterMark = opts.highWaterMark ?? (s.writableObjectMode ? 16 : 65536);
     s.writableEnded = s.writableFinished = s.writableNeedDrain = false;
+    s._writeErrorEmitted = false;
     s.closed = s.destroyed = false;
     s.errored = null;
     s._defaultEncoding = opts.defaultEncoding || "utf8";
@@ -659,13 +808,14 @@ export function init(host, standalone) {
   function closeWritable(s, err) {
     const finish = error => proc.nextTick(() => {
       s.closed = true;
-      if (error) s.emit("error", error);
+      if (error) { s._writeErrorEmitted = true; s.emit("error", error); }
       if (s._emitClose) s.emit("close");
     });
     if (s._destroy) s._destroy(err, finish);
     else finish(err);
   }
   class WritableImpl extends Stream {
+    get _writableState() { return writableState(this); }
     constructor(opts) { super(); initWritable(this, opts); }
     get writable() { return !this.destroyed && !this.writableEnded; }
     setDefaultEncoding(enc) {
@@ -774,6 +924,7 @@ export function init(host, standalone) {
     },
   });
   class Duplex extends Readable {
+    get _writableState() { return writableState(this); }
     write(chunk, enc, cb) {
       const fn = typeof enc === "function" ? enc : cb;
       if (typeof this._write === "function") {

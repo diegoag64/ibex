@@ -62,6 +62,74 @@ fn check_node_entry(entry: &Path, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#32-binary-data — keep offsets relative to each view through moving GC.
+#[test]
+fn node_buffers_round_trip_protocol_fields() {
+    let dir = TempDir::new("binary");
+    let entry = dir.path().join("fields.cjs");
+    std::fs::write(
+        &entry,
+        r#"const assert = require("node:assert/strict");
+const data = Buffer.alloc(12, 0x42), view = data.subarray(2, 10);
+for (const order of ["BE", "LE"]) {
+  for (let n = 1; n <= 6; n++) {
+    const max = 2 ** (8 * n) - 1;
+    assert.equal(view["writeUInt" + order](max, 1, n), n + 1);
+    assert.equal(view["readUint" + order](1, n), max);
+    const min = -(2 ** (8 * n - 1));
+    view["writeInt" + order](min, 1, n);
+    assert.equal(view["readInt" + order](1, n), min);
+  }
+  view["writeBigInt64" + order](-9223372036854775808n);
+  assert.equal(view["readBigInt64" + order](), -9223372036854775808n);
+  view["writeDouble" + order](-0);
+  assert.ok(Object.is(view["readDouble" + order](), -0));
+}
+view.writeUInt16BE(1000);
+view.writeUIntBE(0x010203040506, 2, 6);
+assert.equal(data.toString("hex"), "424203e80102030405064242");
+assert.throws(() => view.writeUIntBE(1, 3, 6), {code:"ERR_OUT_OF_RANGE"});
+assert.throws(() => view.writeInt8(128), {code:"ERR_OUT_OF_RANGE"});
+assert.throws(() => view.readUInt32LE("1"), {code:"ERR_INVALID_ARG_TYPE"});
+console.log(view.readUInt16BE(), view.readUInt32LE(2));"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "1000 67305985\n");
+}
+
+#[cfg(all(unix, feature = "crypto"))]
+#[test]
+fn node_random_fill_respects_view_bounds() {
+    let dir = TempDir::new("random");
+    let entry = dir.path().join("fill.cjs");
+    std::fs::write(
+        &entry,
+        r#"const assert = require("node:assert/strict");
+const {randomFillSync, randomFill} = require("node:crypto");
+const bytes = Buffer.alloc(80, 42);
+const words = new Uint16Array(bytes.buffer, bytes.byteOffset + 4, 36);
+const untouched = Buffer.alloc(8, 42);
+assert.equal(randomFillSync(words, 2, 32), words);
+assert.ok(bytes.subarray(0, 8).equals(untouched));
+assert.ok(bytes.subarray(-8).equals(untouched));
+assert.ok(!bytes.subarray(8, 72).equals(Buffer.alloc(64, 42)));
+assert.throws(() => randomFillSync(words, 1, 36), {code:"ERR_OUT_OF_RANGE"});
+const view = new DataView(bytes.buffer, bytes.byteOffset + 8, 64);
+let sync = true;
+randomFill(view, 1, 60, (err, target) => {
+  assert.equal(err, null);
+  assert.equal(sync, false);
+  assert.equal(target, view);
+  assert.ok(bytes.subarray(0, 8).equals(untouched));
+  assert.ok(bytes.subarray(-8).equals(untouched));
+  console.log("filled");
+});
+sync = false;"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "filled\n");
+}
+
 // @ref LLP 0019.003#51-duplex-tcp — the system resolver must stay live between VM turns.
 #[cfg(unix)]
 #[test]

@@ -994,6 +994,46 @@ server.listen(0, "127.0.0.1", () => {
 }
 
 #[test]
+fn node_upgrade_client_preserves_bytes_after_headers() {
+    check_http_client(
+        "upgrade.cjs",
+        r#"const http = require("node:http");
+const net = require("node:net");
+const assert = require("node:assert/strict");
+const {Writable} = require("node:stream");
+setTimeout(() => { throw Error("timeout"); }, 5000).unref();
+const server = net.createServer(peer => peer.once("data", () => {
+  peer.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nhello");
+}));
+server.listen(0, "127.0.0.1", () => {
+  const req = http.get({host:"127.0.0.1", port:server.address().port, headers:{Connection:"Upgrade", Upgrade:"echo"}});
+  req.on("upgrade", (res, socket, head) => {
+    assert.equal(res.statusCode, 101);
+    const reader = socket._readableState;
+    socket.pause();
+    if (head.length) socket.unshift(head);
+    socket.unshift("start-");
+    let body = "";
+    const sink = new Writable({highWaterMark:1, write(bytes, enc, done) {
+      body += bytes.toString();
+      setImmediate(done);
+    }});
+    const writer = sink._writableState;
+    sink.on("finish", () => {
+      assert.ok(reader.endEmitted && writer.finished);
+      assert.equal(writer.errorEmitted, false);
+      console.log(body, reader.length, writer.length);
+      server.close();
+    });
+    socket.pipe(sink);
+    socket.resume();
+  });
+});"#,
+        "start-hello 0 0\n",
+    );
+}
+
+#[test]
 fn node_http_client_bounds_disconnect_and_abort() {
     check_http_client(
         "http-errors.cjs",

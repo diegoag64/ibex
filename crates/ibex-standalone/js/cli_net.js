@@ -221,14 +221,14 @@ export function init(host, handle) {
     }
     _reset() {
       this._id = 0;
-      this.connecting = this.destroyed = this.closed = this._hadError = false;
+      this.connecting = this.destroyed = this.closed = this._hadError = this._writeErrorEmitted = false;
       this.readable = this.writable = true;
       this.readableEnded = this.writableEnded = this.writableFinished = false;
       this._reading = this._eof = this._ended = this._paused = false;
       this.readableFlowing = this.listenerCount("data") ? true : null;
       this._resetPeer = false;
       this._lookup = null;
-      this._incoming = [];
+      this._chunks = [];
       this._outgoing = [];
       this._inFlight = this.writableNeedDrain = this._finSent = false;
       this.readableLength = this.writableLength = this.writableCorked = 0;
@@ -372,10 +372,10 @@ export function init(host, handle) {
     setEncoding(encoding) {
       this._encoding = normEnc(encoding);
       const decoder = this._decoder = new modules["node:string_decoder"].StringDecoder(this._encoding);
-      if (this._incoming.length) {
+      if (this._chunks.length) {
         let result = "";
-        for (const chunk of this._incoming) result += decoder.write(chunk);
-        this._incoming = result ? [result] : [];
+        for (const chunk of this._chunks) result += decoder.write(chunk);
+        this._chunks = result ? [result] : [];
         this.readableLength = result.length;
       }
       return this;
@@ -407,9 +407,17 @@ export function init(host, handle) {
       if (space <= 0 && this.readableLength) return;
       this._reading = host.tcpRead(this._id, Math.min(space || CHUNK, CHUNK));
     }
+    // Upgrade consumers can put bytes read past the HTTP headers back on this socket.
+    _afterUnshift() {
+      proc.nextTick(() => {
+        if (this.destroyed || !this.readableLength) return;
+        if (this.listenerCount("readable")) this.emit("readable");
+        this._flow();
+      });
+    }
     _flow() {
-      while (this.readableFlowing && this._incoming.length && !this.destroyed) {
-        const chunk = this._incoming.shift();
+      while (this.readableFlowing && this._chunks.length && !this.destroyed) {
+        const chunk = this._chunks.shift();
         this.readableLength -= chunk.length;
         this.emit("data", chunk);
       }
@@ -428,7 +436,7 @@ export function init(host, handle) {
         if (this._decoder) chunk = this._decoder.end();
       }
       if (chunk?.length) {
-        this._incoming.push(chunk);
+        this._chunks.push(chunk);
         this.readableLength += chunk.length;
       }
       if ((this.readableLength || this._eof) && this.listenerCount("readable")) this.emit("readable");
@@ -445,8 +453,8 @@ export function init(host, handle) {
         return null;
       }
       const count = Math.min(size ?? this.readableLength, this.readableLength);
-      const all = this._decoder ? this._incoming.join("") : Buffer.concat(this._incoming);
-      this._incoming = count < all.length ? [all.slice(count)] : [];
+      const all = this._decoder ? this._chunks.join("") : Buffer.concat(this._chunks);
+      this._chunks = count < all.length ? [all.slice(count)] : [];
       this.readableLength -= count;
       this._pull();
       if (this._eof && !this.readableLength) proc.nextTick(() => this._endRead());
@@ -548,14 +556,14 @@ export function init(host, handle) {
       this._hadError = !!err;
       const writes = this._outgoing;
       this._outgoing = [];
-      this._incoming = [];
+      this._chunks = [];
       this.writableLength = this.readableLength = 0;
       if (this._id) host.tcpClose(this._id, !!this._resetPeer);
       proc.nextTick(() => {
         for (const item of writes) {
           if (item.cb) item.cb(err || error("ERR_STREAM_DESTROYED", "Socket was destroyed"));
         }
-        if (err) this.emit("error", err);
+        if (err) { this._writeErrorEmitted = true; this.emit("error", err); }
         if (!this._id) this._closed();
       });
       return this;
