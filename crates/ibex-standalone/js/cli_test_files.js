@@ -244,7 +244,9 @@ export function init(host, handle) {
         else if (name === "-r" || name === "--require" || name === "--import" ||
                  name === "--conditions" || name === "-C") execArgv.push(name,value());
         else if (arg === "--enable-source-maps" || arg === "--no-enable-source-maps" ||
-                 arg === "--experimental-import-meta-resolve" || arg === "--no-warnings") execArgv.push(arg);
+                 arg === "--experimental-import-meta-resolve" || arg === "--no-warnings" ||
+                 arg.startsWith("--unhandled-rejections=")) execArgv.push(arg);
+        else if (arg === "--unhandled-rejections") execArgv.push(arg,value());
         else throw Error("unsupported test option " + arg);
       }
       if (format !== "spec" && format !== "tap") throw Error("unsupported test reporter " + format);

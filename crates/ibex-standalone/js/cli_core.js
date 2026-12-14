@@ -1373,10 +1373,27 @@ export function init(host, standalone, buffers, createEvents) {
 
   // @ref LLP 0019.003#4-scheduling — let the next event run after a handled
   // exception. Keep the original throw when no uncaughtException handler exists.
-  function uncaught(err) {
-    if (!standalone) throw err;
-    proc.emit("uncaughtExceptionMonitor", err, "uncaughtException");
-    if (!proc.emit("uncaughtException", err, "uncaughtException")) throw err;
+  function reportUncaught(err, origin) {
+    if (!standalone) return false;
+    proc.emit("uncaughtExceptionMonitor", err, origin);
+    if (proc.emit("uncaughtException", err, origin)) return true;
+    proc.exitCode = 1;
+    onExit(1);
+    return false;
+  }
+  function uncaught(err, origin = "uncaughtException") {
+    if (!reportUncaught(err,origin)) throw err;
+  }
+  function onEntryException(err,asyncEntry) {
+    return reportUncaught(err,asyncEntry || handle._ctx.esmEntry ? "unhandledRejection" : "uncaughtException");
+  }
+  const then = Promise.prototype.then;
+  function watchEntry(promise) {
+    // An entry that fails a later await is a failed module evaluation.
+    // Report outside the reaction so a fatal error cannot reject a child.
+    Reflect.apply(then,promise,[undefined,err => {
+      ticks.push({fn:uncaught,args:[err,"unhandledRejection"]});
+    }]);
   }
   function turn(fn) {
     if (!standalone) return fn;
@@ -1388,9 +1405,9 @@ export function init(host, standalone, buffers, createEvents) {
   const handle = {
     onTimer, onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
     onChildEvent:turn(onChildEvent), onSignal:turn(onSignal), onBeforeExit, onExit,
-    refreshRuntime, getExitCode, drainTicks,
+    refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
-      Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, turn,
+      Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
       getOsInfo: () => osInfo, activeChildren, modules,
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,

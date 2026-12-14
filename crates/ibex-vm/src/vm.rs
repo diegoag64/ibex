@@ -141,6 +141,8 @@ pub struct VmRoots {
     ///
     /// @ref LLP 0014.000#23-bounded-deterministic-unhandled-promise-rejection-tracking — bounded unhandled rejections
     pub unhandled_rejections: Vec<HeapPtr32>,
+    #[cfg(feature = "host-async-context")]
+    pub(crate) rejection_events: Option<Box<crate::diagnostics::RejectionEvents>>,
     /// GC-traced realm-side ES2024 tagged-template object cache keyed by `(loaded_mod_id, site_key)`.
     /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
     pub template_cache: std::collections::HashMap<(u32, String), Value>,
@@ -457,6 +459,8 @@ impl Vm {
                 web_slots: [Value::UNDEFINED; 4],
                 abort_signal_atom: 0,
                 unhandled_rejections: Vec::new(),
+                #[cfg(feature = "host-async-context")]
+                rejection_events: None,
                 template_cache: std::collections::HashMap::new(),
                 template_cache_bytes: 0,
                 live_object_shapes: Vec::new(),

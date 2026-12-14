@@ -312,7 +312,7 @@ export function init(host, handle) {
     return api;
   }
 
-  const onHttpConnectionClosed = installNodeHttp(host, handle._ctx, listen);
+  const onHttpConnectionClosed = installNodeHttp(host, handle._ctx, listen, onHttpClientClosed);
   function serve(options) { return listen(options, null); }
   const ibexNs = Object.freeze({ serve });
   globalThis.Ibex = ibexNs;
@@ -326,7 +326,7 @@ export function init(host, handle) {
 }
 
 // @ref LLP 0019.003#5-http-server — a second consumer of the bounded HTTP/1 transport.
-function installNodeHttp(host, ctx, listen) {
+function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const { EventEmitter, Readable, Writable, Buffer, modules, proc } = ctx;
   const {channel} = modules["node:diagnostics_channel"];
   const created = channel("http.server.response.created");
@@ -513,6 +513,7 @@ function installNodeHttp(host, ctx, listen) {
   // frame. Pausing or reaching the high water mark stops the next pull.
   function startUpload(req, state, id) {
     state.upload = req;
+    req._uploadId = id;
     const receive = part => {
       if (state.discarding && !Array.isArray(part)) {
         host.httpSrvRead(id);
@@ -612,6 +613,10 @@ function installNodeHttp(host, ctx, listen) {
     res._queuedBytes = 0;
   }
   class ServerResponseImpl extends OutgoingMessage {
+    [EventEmitter.captureRejectionSymbol](err) {
+      this.socket?.destroy(err);
+      this.destroy();
+    }
     constructor(req, id, done) {
       super();
       initResponse(this, req, id, done);
@@ -860,6 +865,22 @@ function installNodeHttp(host, ctx, listen) {
   }
   const serverOptions = ["shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer"];
   class ServerImpl extends EventEmitter {
+    // @ref LLP 0019.003#5-http-server — never include headers from
+    // a failed handler in a replacement response. Once committed the
+    // status cannot change, even while writeHead is waiting for data.
+    [EventEmitter.captureRejectionSymbol](err,event,req,res) {
+      if (event !== "request") {
+        if (event === "connection") req.destroy(err);
+        else this.emit("error",err);
+      } else if (res.headersSent || res.writableEnded) {
+        if (!res.writableFinished) res.socket?.destroy();
+        res.destroy();
+      } else {
+        for (const name of res.getHeaderNames()) res.removeHeader(name);
+        res.statusCode = 500;
+        res.end(STATUS_CODES[500]);
+      }
+    }
     constructor(options, listener) {
       super();
       if (typeof options === "function") { listener = options; options = undefined; }
@@ -1073,6 +1094,15 @@ function installNodeHttp(host, ctx, listen) {
     if (socket) {
       connections.delete(id);
       socket._connectionId = 0;
+      // @ref LLP 0019.003#5-http-server — a disconnect can strand the
+      // upload reader waiting for demand after the response has ended.
+      // Release the host channel even when no more reads are coming.
+      const upload = socket._upload;
+      if (upload && !upload.complete) {
+        socket._upload = null;
+        host.httpSrvRespAbort(upload._uploadId);
+        onHttpClientClosed(upload._uploadId);
+      }
       socket.destroy();
     }
   };

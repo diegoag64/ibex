@@ -551,6 +551,8 @@ impl Vm {
                 web_slots: _web_slots_restored,
                 abort_signal_atom: _abort_atom_restored,
                 unhandled_rejections,
+                #[cfg(feature = "host-async-context")]
+                rejection_events,
                 last_throw_exc,
                 template_cache: _template_cache_cleared,
                 template_cache_bytes: _template_cache_bytes_cleared,
@@ -571,6 +573,10 @@ impl Vm {
             c_microtasks.fill(crate::abi::CMicrotaskJob::default());
             self.state.c_microtasks_len = 0;
             unhandled_rejections.clear();
+            #[cfg(feature = "host-async-context")]
+            {
+                *rejection_events = None;
+            }
             *unhandled_rejections_overflow = 0;
             console_state.clear();
             *interrupted_abort = false;

@@ -33,7 +33,6 @@ use ibex_vm::{HostPromise, Vm, VmError};
 use ibex_web_core::{make_server_request, take_server_response};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener, ToSocketAddrs};
 use std::pin::Pin;
@@ -503,7 +502,7 @@ async fn handle_hyper_request(
     connection: Option<Arc<HttpConnection>>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
-) -> Result<hyper::Response<HyperRespBody>, Infallible> {
+) -> io::Result<hyper::Response<HyperRespBody>> {
     // 1. Validate Host header (RFC 9112 + loopback DNS-rebinding protection).
     let host_authority = match req.headers().get(http::header::HOST) {
         Some(hv) => {
@@ -704,6 +703,15 @@ async fn handle_hyper_request(
         }
         Err(_) => {
             cancel_guard.armed = false;
+            // @ref LLP 0019.003#5-http-server — dropping a Node response
+            // after writeHead can race socket closure. Never synthesize a
+            // different response if the head channel closes first.
+            if cfg.node_http {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "response aborted",
+                ));
+            }
             Ok(simple_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Handler failed to produce a response",

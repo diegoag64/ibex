@@ -501,6 +501,7 @@ pub fn restore_snapshot_with_caps(
         if hdr.kind() == Some(CellKind::Promise) && (hdr.meta & FLAG_PROMISE_UNHANDLED) != 0 {
             unsafe {
                 (*(p as *mut PromiseCell)).header.meta &= !FLAG_PROMISE_UNHANDLED;
+                (*(p as *mut PromiseCell)).header.extra = 0;
             }
         }
     });

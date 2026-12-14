@@ -259,7 +259,7 @@ fn run(
         let compiled = compile_for_run(&path, BundlerMode::Native).map_err(|e| e.message)?;
         vm.run_source_module(compiled.ibc_bytes, compiled.source_files)
     };
-    let result = start.and_then(|value| {
+    let result = handle.finish_entry(&mut vm, start).and_then(|value| {
         if let Some(reason) = vm.promise_rejection(value) {
             return Err(VmError::Thrown(vm.inspect_thrown(reason).summary));
         }

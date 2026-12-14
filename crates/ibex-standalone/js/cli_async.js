@@ -3,6 +3,7 @@
 export function init(host, handle) {
   const ctx = handle._ctx;
   installFinalizers(handle);
+  installRejections(handle);
   const hooks = new Set();
   let nextId = 1;
   const root = {id:1, trigger:0, resource:{}, stores:new Map()};
@@ -365,6 +366,72 @@ export function init(host, handle) {
   const custom = Symbol.for("nodejs.util.promisify.custom");
   timers.setTimeout[custom] = timers.promises.setTimeout;
   timers.setImmediate[custom] = timers.promises.setImmediate;
+}
+
+// @ref LLP 0019.003#4-scheduling — only promises still unobserved at
+// the end of a turn reach this hook. Do not retain a reported promise.
+function installRejections(handle) {
+  const ctx = handle._ctx, {proc,uncaught,turn} = ctx;
+  const ids = new WeakMap();
+  let nextId = 0, mode = "throw";
+  const origin = "unhandledRejection";
+  const explanation = "This error originated either by throwing inside of an async function " +
+    "without a catch block, or by rejecting a promise which was not handled with .catch().";
+  function describe(reason) {
+    try { return String(reason); }
+    catch { return "<unprintable>"; }
+  }
+  function fail(reason) {
+    let error = reason;
+    if (!(reason instanceof Error)) {
+      error = new Error(explanation + ' The promise rejected with the reason "' + describe(reason) + '".');
+      error.name = "UnhandledPromiseRejection";
+      error.code = "ERR_UNHANDLED_REJECTION";
+    }
+    uncaught(error,origin);
+  }
+  function warn(reason,id) {
+    const kind = "UnhandledPromiseRejectionWarning";
+    let detail;
+    try { detail = reason?.stack; } catch {}
+    proc.emitWarning(typeof detail === "string" ? detail : describe(reason),kind);
+    proc.emitWarning("Unhandled promise rejection. " + explanation +
+      " To terminate the node process on unhandled promise rejection, use the CLI flag " +
+      "`--unhandled-rejections=strict` (see https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode)." +
+      " (rejection id: " + id + ")",kind);
+  }
+  const emit = turn((...args) => proc.emit(...args));
+  function report(promise,reason) {
+    const id = ++nextId;
+    ids.set(promise,id);
+    if (mode === "strict") fail(reason);
+    const observed = emit(origin,reason,promise);
+    if (observed === undefined) return; // The listener itself threw.
+    if (mode === "warn") warn(reason,id);
+    else if (!observed && mode === "throw") fail(reason);
+    else if (!observed && (mode === "strict" || mode === "warn-with-error-code")) {
+      warn(reason,id);
+      if (mode === "warn-with-error-code") proc.exitCode = 1;
+    }
+  }
+  handle.onRejection = (promise,handled,reason,context) => {
+    if (!handled) return context ? context(report,promise,reason) : report(promise,reason);
+    const id = ids.get(promise);
+    ids.delete(promise);
+    if (emit("rejectionHandled",promise) === false) {
+      const warning = new Error("Promise rejection was handled asynchronously (rejection id: " + id + ")");
+      proc.emitWarning(Object.assign(warning,{name:"PromiseRejectionHandledWarning",id}));
+    }
+  };
+  handle.runtimeFlags = flags => {
+    proc.execArgv = flags.slice();
+    ctx.silenceWarnings = flags.includes("--no-warnings");
+    for (let i = 0; i < flags.length; i++) {
+      const flag = flags[i];
+      if (flag === "--unhandled-rejections") mode = flags[++i];
+      else if (flag.startsWith("--unhandled-rejections=")) mode = flag.slice(flag.indexOf("=")+1);
+    }
+  };
 }
 
 // @ref LLP 0019.003#48-standalone-finalizers — hold the registration

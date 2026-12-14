@@ -65,6 +65,7 @@ Run Options:
   --import <module>          Import after all requires and before the entry (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
   --no-warnings              Silence warning output while retaining warning events
+  --unhandled-rejections=MODE  throw (default), strict, warn, warn-with-error-code or none
   --experimental-import-meta-resolve
                              Accept a parent URL in import.meta.resolve
   -e, --eval <code>          Evaluate TypeScript/JS code directly
@@ -265,6 +266,11 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 }
             }
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" | "--no-warnings" => preloads.push(arg.to_owned()),
+            flag if flag == "--unhandled-rejections"
+                || flag.starts_with("--unhandled-rejections=") =>
+            {
+                parse_rejection_mode(args, &mut i, &mut preloads)?;
+            }
             // @ref LLP 0019.003#6-source-loader — preserve spelling for process.execArgv and fork.
             "-r" | "--require" | "--import" | "--conditions" | "-C" => {
                 i += 1;
@@ -832,7 +838,7 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
     };
 
-    if source_entry.is_none() && !opts.preloads.is_empty() {
+    if source_entry.is_none() && !runtime_flags_only(&opts.preloads) {
         eprintln!("ibex: preload and source map options require a native source file");
         return EXIT_USAGE_OR_IO;
     }
@@ -913,6 +919,13 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
     };
 
+    if source_entry.is_none()
+        && !opts.preloads.is_empty()
+        && let Err(e) = handle.runtime_flags(&mut vm, &opts.preloads)
+    {
+        eprintln!("ibex: setting runtime options failed: {e}");
+        return EXIT_RUNTIME_ERROR;
+    }
     if inline
         && let Err(e) = ibex_standalone::cli_host::install_inline_globals(&mut vm)
     {
@@ -928,7 +941,8 @@ fn execute_run(opts: RunOpts) -> i32 {
         return EXIT_RUNTIME_ERROR;
     }
 
-    match vm.run_source_module(ibc_bytes, source_files) {
+    let entry = vm.run_source_module(ibc_bytes, source_files);
+    match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);

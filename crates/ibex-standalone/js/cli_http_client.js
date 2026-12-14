@@ -413,11 +413,18 @@ export function init(host, handle) {
     _flush() {
       if (!this.socket || this.writableCorked || this.destroyed) return;
       while (this._queue.length && !this.destroyed) {
-        const {data, cb} = this._queue.shift();
+        // @ref LLP 0019.003#52-http-client — coalesce small frames queued
+        // before socket assignment. Preserve chunk framing and callback
+        // order without waiting on one host round trip per tiny write.
+        let count = 1, size = this._queue[0].data.length;
+        while (count < this._queue.length && size + this._queue[count].data.length <= 65536)
+          size += this._queue[count++].data.length;
+        const batch = this._queue.splice(0,count);
+        const data = count === 1 ? batch[0].data : Buffer.concat(batch.map(item => item.data),size);
         this.socket.write(data, err => {
           this.writableLength -= data.length;
-          this._pending--;
-          if (cb) cb(err);
+          this._pending -= count;
+          for (const {cb} of batch) if (cb) cb(err);
           if (this.destroyed) return;
           // Socket.destroy(err) fails pending writes first and then emits error.
           // Keep our socket error handler installed through that emission.

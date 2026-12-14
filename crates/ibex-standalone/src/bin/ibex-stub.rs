@@ -74,7 +74,8 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: 
         }
     };
 
-    match vm.run_module(ibc_bytes) {
+    let entry = vm.run_module(ibc_bytes);
+    match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);
@@ -116,7 +117,8 @@ fn run_snapshot(snap_bytes: &[u8], argv: Vec<String>) -> i32 {
         }
     };
 
-    match vm.call_global("__ibex_entry", &[]) {
+    let entry = vm.call_global("__ibex_entry", &[]);
+    match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);

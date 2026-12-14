@@ -5,13 +5,56 @@ use super::{
     alloc_str_val, alloc_u8_array, extract_bytes, set_prop, throw_errno, throw_io,
 };
 use ibex_value::Value;
-use ibex_vm::Vm;
 use ibex_vm::coerce::to_string_val;
 use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom};
+use ibex_vm::{Vm, VmError};
 use std::env;
 use std::io::{self, IsTerminal, Read, Write};
 #[cfg(unix)]
 use std::sync::Mutex;
+
+impl super::CliHostHandle {
+    /// @ref LLP 0019.003#4-scheduling — handle failures only at the outer
+    /// entry boundary. Nested require/import callers own their exceptions.
+    pub fn finish_entry(
+        &self,
+        vm: &mut Vm,
+        entry: Result<Value, VmError>,
+    ) -> Result<Value, VmError> {
+        if Self::explicit_exit_code().is_some() {
+            return entry;
+        }
+        let (reason, promise) = match entry {
+            Err(VmError::Thrown(_)) => (vm.roots.pending_exception, None),
+            Ok(value) if ibex_vm::promise::is_promise(vm, value) => {
+                let Some(reason) = vm.promise_rejection(value) else {
+                    self.call_hook(vm, "watchEntry", &[value])?;
+                    return Ok(Value::UNDEFINED);
+                };
+                vm.mark_promise_rejection_observed(value);
+                (reason, Some(value))
+            }
+            _ => return entry,
+        };
+        let mut scope = vm.root_scope();
+        let original = scope.root(reason);
+        let result = promise.map(|p| scope.root(p));
+        let args = [reason, Value::from_bool(result.is_some())];
+        let handled = self.invoke_hook(scope.vm(), "onEntryException", &args)?;
+        if handled.as_bool() == Some(true) {
+            let vm = scope.vm();
+            vm.roots.pending_exception = Value::UNDEFINED;
+            vm.state.exception = Value::UNDEFINED;
+            vm.clear_diagnostics();
+            Ok(Value::UNDEFINED)
+        } else if let Some(promise) = result {
+            Ok(scope.get(promise))
+        } else {
+            scope.vm().roots.pending_exception = scope.get(original);
+            entry
+        }
+    }
+}
 
 pub const OP_GET_ARGV: u16 = 1;
 pub const OP_GET_ENV_PAIRS: u16 = 2;

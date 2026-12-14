@@ -434,6 +434,16 @@ impl RootVisitor for VmRoots {
         for p in &mut self.unhandled_rejections {
             v.visit_ptr(p);
         }
+        #[cfg(feature = "host-async-context")]
+        if let Some(events) = &mut self.rejection_events {
+            for (promise, context) in &mut events.pending {
+                v.visit_ptr(promise);
+                v.visit_value(context);
+            }
+            for promise in &mut events.handled {
+                v.visit_ptr(promise);
+            }
+        }
         // 13. Realm-side ES2024 tagged-template object cache.
         for val in self.template_cache.values_mut() {
             v.visit_value(val);

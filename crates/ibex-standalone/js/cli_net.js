@@ -630,6 +630,12 @@ export function init(host, handle) {
   }
 
   class ServerImpl extends EventEmitter {
+    // @ref LLP 0019.003#51-duplex-tcp — an async connection listener
+    // belongs to one accepted socket. Leave the listening socket open.
+    [EventEmitter.captureRejectionSymbol](err,event,socket) {
+      if (event === "connection") socket.destroy(err);
+      else this.emit("error",err);
+    }
     constructor(opts = {}, listener) {
       super();
       if (typeof opts === "function") { listener = opts; opts = {}; }

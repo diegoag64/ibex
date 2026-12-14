@@ -448,10 +448,31 @@ impl CliHostHandle {
         self.call_hook(vm, "drainTicks", &[])?;
         loop {
             vm.drain_microtasks()?;
-            if self.invoke_hook(vm, "drainTicks", &[])?.as_bool() != Some(true) {
+            if self.invoke_hook(vm, "drainTicks", &[])?.as_bool() == Some(true) {
+                continue;
+            }
+            // A tick can still attach a catch. After each batch of reports
+            // give ticks and reactions the same opportunity before timers.
+            let reported = vm.drain_rejection_events(|vm, promise, reason, context| {
+                let args = [
+                    promise,
+                    Value::from_bool(reason.is_none()),
+                    reason.unwrap_or(Value::UNDEFINED),
+                    context,
+                ];
+                self.call_hook(vm, "onRejection", &args)
+            })?;
+            if !reported {
                 return Ok(());
             }
+            self.call_hook(vm, "drainTicks", &[])?;
         }
+    }
+
+    /// Inline entries lack the source loader that normally installs execArgv.
+    pub fn runtime_flags(&self, vm: &mut Vm, flags: &[String]) -> Result<(), VmError> {
+        let args = alloc_str_array(vm, flags).map_err(|_| VmError::OutOfMemory)?;
+        self.call_hook(vm, "runtimeFlags", &[args])
     }
 
     fn call_hook(&self, vm: &mut Vm, name: &str, args: &[Value]) -> Result<(), VmError> {
@@ -520,6 +541,9 @@ fn attach_restored_cli_host_inner(
     argv: Vec<String>,
     embedded: Option<EmbeddedHostConfig>,
 ) -> Result<CliHostHandle, VmError> {
+    if embedded.is_none() {
+        vm.enable_rejection_events();
+    }
     let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
@@ -1096,6 +1120,7 @@ fn install_cli_host_inner(
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_pipe.ibc")),
     )?;
     if standalone {
+        vm.enable_rejection_events();
         install(vm, CLI_ASYNC_IBC)?;
         // @ref LLP 0019.003#46-test-runner — only the standalone host can
         // register tests. The runner stays dormant until the first request.

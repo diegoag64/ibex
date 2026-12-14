@@ -1,6 +1,7 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
 export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
-  const ctx = globalThis.__ibex_cli_handle._ctx;
+  const handle = globalThis.__ibex_cli_handle;
+  const ctx = handle._ctx;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
   const Module = modules["node:module"];
   proc.features = Object.freeze({...proc.features, require_module:true});
@@ -306,6 +307,11 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       }
       const eq = flag.indexOf("=");
       const name = eq < 0 ? flag : flag.slice(0, eq);
+      if (name === "--unhandled-rejections") {
+        const mode = eq < 0 ? flags[++i] : flag.slice(eq + 1);
+        if (["throw","strict","warn","warn-with-error-code","none"].includes(mode)) continue;
+        throw Object.assign(new Error("Invalid rejection mode: " + mode),{code:"ERR_WORKER_INVALID_EXEC_ARGV"});
+      }
       const condition = name === "--conditions" || name === "-C";
       const valid = condition || name === "--require" || name === "--import" || (name === "-r" && eq < 0);
       const spec = eq < 0 ? flags[++i] : flag.slice(eq + 1);
@@ -328,8 +334,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     parsePreloads(result);
     return result;
   };
-  proc.execArgv = inherited.slice();
-  ctx.silenceWarnings = inherited.includes("--no-warnings");
+  handle.runtimeFlags(inherited);
   let startup = inherited.length ? parsePreloads(inherited) : undefined;
   if (startup?.sourceMaps) proc.setSourceMapsEnabled(true);
   const extra = ctx.extraConditions = Object.freeze(startup?.conditions ?? []);
@@ -385,6 +390,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       if (!path || path.startsWith("__ibex_")) continue;
       if (path.startsWith("file:")) {
         const file = fileURLToPath(path);
+        if (file === entry) ctx.esmEntry = true;
         const prefix = "/__ibex_node/";
         const key = file.startsWith(prefix) ? file.slice(prefix.length, -".mjs".length) : file;
         let record = esm.get(key);
@@ -488,13 +494,15 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     return Object.assign(Object.create(null), { dirname:pathDirname(filename), filename, main:filename === entry, resolve, url });
   };
 
-  // A dynamic import always crosses an asynchronous boundary, even if its
-  // initializer was bundled. A synchronous require still finishes in this turn.
-  link.deferImport = (loader, id, base, spec, options) => nextTurn().then(() =>
+  // @ref LLP 0019.003#6-source-loader — give already scheduled reactions
+  // a chance to run before evaluation. Waiting for a timer would report a
+  // rejection before a module can attach its top-level await to the promise.
+  async function importCheckpoint() { await undefined; }
+  link.deferImport = (loader, id, base, spec, options) => importCheckpoint().then(() =>
     ctx.hookImport ? ctx.hookImport(base, spec, options) : loader(id));
   link.importFile = async (base, specifier, options) => {
     const spec = `${specifier}`;
-    await nextTurn();
+    await importCheckpoint();
     if (ctx.hookImport) return ctx.hookImport(base, spec, options);
     const builtin = lookup(spec);
     const dir = pathDirname(fileURLToPath(base));

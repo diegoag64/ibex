@@ -215,7 +215,7 @@ pub fn settle_promise(
             i += 3;
         }
     } else if state == PROMISE_REJECTED {
-        vm.record_unhandled_rejection(p_live);
+        vm.record_unhandled_rejection(p_live)?;
     }
     Ok(())
 }

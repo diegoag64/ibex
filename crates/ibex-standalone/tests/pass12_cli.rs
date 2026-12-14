@@ -1446,6 +1446,8 @@ export function main() {
 
 #[path = "pass12_cli/loader.rs"]
 mod loader;
+#[path = "pass12_cli/rejections.rs"]
+mod rejections;
 
 #[path = "pass12_cli/test_runner.rs"]
 mod test_runner;

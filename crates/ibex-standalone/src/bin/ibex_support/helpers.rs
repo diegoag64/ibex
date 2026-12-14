@@ -2,6 +2,40 @@
 
 use super::*;
 
+pub(super) fn parse_rejection_mode(
+    args: &[String],
+    index: &mut usize,
+    flags: &mut Vec<String>,
+) -> Result<(), String> {
+    let start = *index;
+    let value = if let Some((_, value)) = args[start].split_once('=') {
+        value
+    } else {
+        *index += 1;
+        args.get(*index).map_or("", String::as_str)
+    };
+    if !matches!(
+        value,
+        "strict" | "throw" | "warn" | "warn-with-error-code" | "none"
+    ) {
+        return Err(format!("invalid value for --unhandled-rejections: {value}"));
+    }
+    flags.extend_from_slice(&args[start..=*index]);
+    Ok(())
+}
+
+pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        if flag == "--unhandled-rejections" {
+            flags.next();
+        } else if flag != "--no-warnings" && !flag.starts_with("--unhandled-rejections=") {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn locate_aot_rt_lib(
     explicit: Option<PathBuf>,
     optimize_size: bool,
