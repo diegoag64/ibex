@@ -9,6 +9,7 @@
 use ibex_aot::{CompileAotOptions, compile_aot_binary};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -31,7 +32,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -144,7 +145,10 @@ fn pass11_aot_o2_and_ubsan_parity() {
     let rt_lib = ensure_aot_rt_lib();
     let dir = TempDir::new("parity");
     for ubsan in [false, true] {
-        let bin = dir.path().join(if ubsan { "p11_ubsan" } else { "p11_o2" });
+        let bin = dir
+            .path()
+            .join(if ubsan { "p11_ubsan" } else { "p11_o2" })
+            .with_extension(EXE_EXTENSION);
         compile_aot_binary(
             &ibc,
             &bin,
@@ -197,7 +201,7 @@ fn aot_high_reg_count_for_of_does_not_shadow_fr() {
 
     let rt_lib = ensure_aot_rt_lib();
     let dir = TempDir::new("forof-high-reg");
-    let bin = dir.path().join("big_for_of");
+    let bin = dir.path().join("big_for_of").with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,

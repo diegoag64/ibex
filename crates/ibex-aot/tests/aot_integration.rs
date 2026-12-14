@@ -10,6 +10,7 @@ use ibex_aot::{
 };
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,7 +33,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -146,7 +147,7 @@ fn aot_tight_loops_and_fuel_parity() {
     for (name, src) in cases {
         let ibc = compile_js(src);
         let (interp_out, interp_fuel) = run_interpreted(&ibc);
-        let bin = dir.path().join(name);
+        let bin = dir.path().join(name).with_extension(EXE_EXTENSION);
         compile_aot_binary(
             &ibc,
             &bin,
@@ -196,7 +197,10 @@ fn aot_stepped_osr_pause_resume_exact_fuel() {
     ];
 
     for (mi, mask) in masks.into_iter().enumerate() {
-        let bin = dir.path().join(format!("osr_{mi}"));
+        let bin = dir
+            .path()
+            .join(format!("osr_{mi}"))
+            .with_extension(EXE_EXTENSION);
         compile_aot_binary_with_emit(
             &ibc,
             &bin,
@@ -276,7 +280,10 @@ fn aot_closures_try_catch_finally_mixed_mode() {
     .into_iter()
     .enumerate()
     {
-        let bin = dir.path().join(format!("exc_{mi}"));
+        let bin = dir
+            .path()
+            .join(format!("exc_{mi}"))
+            .with_extension(EXE_EXTENSION);
         compile_aot_binary_with_emit(
             &ibc,
             &bin,
@@ -316,7 +323,7 @@ fn aot_deep_recursion_guard_and_gc_stress() {
         console.log(caught, live.tag, live.arr[2]);
     "#;
     let ibc = compile_js(src);
-    let bin = dir.path().join("rec_bin");
+    let bin = dir.path().join("rec_bin").with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -371,7 +378,7 @@ fn aot_ubsan_and_gc_stress_edge_cases() {
     "#;
     let ibc = compile_js(src);
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("ubsan_bin");
+    let bin = dir.path().join("ubsan_bin").with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -451,8 +458,8 @@ fn aot_concurrent_builds_same_bytecode_do_not_delete_each_others_temp_source() {
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin1 = dir.path().join("out_one");
-    let bin2 = dir.path().join("out_two");
+    let bin1 = dir.path().join("out_one").with_extension(EXE_EXTENSION);
+    let bin2 = dir.path().join("out_two").with_extension(EXE_EXTENSION);
     let ibc1 = ibc.clone();
     let rt1 = rt.clone();
     let bin1_c = bin1.clone();
@@ -504,7 +511,7 @@ fn aot_concurrent_builds_same_bytecode_do_not_delete_each_others_temp_source() {
     }
 
     // Also verify failing compiler invocation cleans up its temp file.
-    let bad_bin = dir.path().join("out_bad");
+    let bad_bin = dir.path().join("out_bad").with_extension(EXE_EXTENSION);
     let err = compile_aot_binary(
         &ibc,
         &bad_bin,
@@ -531,7 +538,7 @@ fn aot_step_fuel_zero_rejected_and_step_fuel_one_completes() {
     let ibc = compile_js(
         "function seven(n) { let s = 0; for (let i = 0; i < n; i++) s += 1; return s; } console.log(seven(7));",
     );
-    let bin = dir.path().join("seven_bin");
+    let bin = dir.path().join("seven_bin").with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -631,7 +638,10 @@ fn aot_liveness_filtered_spills_shrink_and_preserve_parity() {
     );
 
     // Build with UBSan enabled and execute under --step-fuel 1 AND IBEX_GC_STRESS=1!
-    let bin = dir.path().join("liveness_ubsan_bin");
+    let bin = dir
+        .path()
+        .join("liveness_ubsan_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -711,7 +721,10 @@ fn aot_selective_manifest_cpuprofile_and_text_budget() {
     // 2. Explicit JSON manifest selecting only `hotKernel`.
     let manifest =
         ibex_aot::parse_selection_manifest(r#"{"functions": ["hotKernel"]}"#).unwrap();
-    let bin_manifest = dir.path().join("sel_manifest");
+    let bin_manifest = dir
+        .path()
+        .join("sel_manifest")
+        .with_extension(EXE_EXTENSION);
     let rep_manifest =
         ibex_aot::compile_selective_aot_binary(&ibc, &bin_manifest, &opts, Some(&manifest), None)
             .unwrap();
@@ -762,7 +775,7 @@ fn aot_selective_manifest_cpuprofile_and_text_budget() {
         full_report.total_text_bytes
     );
 
-    let bin_budget = dir.path().join("sel_budget");
+    let bin_budget = dir.path().join("sel_budget").with_extension(EXE_EXTENSION);
     let rep_budget = ibex_aot::compile_selective_aot_binary(
         &ibc,
         &bin_budget,
@@ -801,7 +814,10 @@ fn aot_selective_manifest_cpuprofile_and_text_budget() {
     );
 
     // 4. Fail-closed __TEXT cap: budget of 0 KiB must return Err and never link a binary.
-    let bin_zero = dir.path().join("sel_zero_fail");
+    let bin_zero = dir
+        .path()
+        .join("sel_zero_fail")
+        .with_extension(EXE_EXTENSION);
     let err_zero = ibex_aot::compile_selective_aot_binary(
         &ibc,
         &bin_zero,
@@ -887,7 +903,10 @@ fn aot_callprop0_getter_gc_stress_and_dead_root_reclamation() {
     assert_eq!(interp_out, "24");
 
     // Compile with full UBSan enabled and run under IBEX_GC_STRESS=1 (normal + --step-fuel 1).
-    let bin = dir.path().join("callprop0_ubsan");
+    let bin = dir
+        .path()
+        .join("callprop0_ubsan")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,

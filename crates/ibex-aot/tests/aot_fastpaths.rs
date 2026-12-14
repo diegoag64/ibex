@@ -5,6 +5,7 @@
 use ibex_aot::{CompileAotOptions, compile_aot_binary};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,7 +28,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -143,7 +144,10 @@ print(nativeFastAndSynth() + "#" + c1 + "#" + c2 + "#" + items[0].seen + "#" + i
     assert!(c_src.contains("ibex_try_call_native_fast"), "expected shared native fast path call");
 
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("fastpaths_bin");
+    let bin = dir
+        .path()
+        .join("fastpaths_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -238,7 +242,7 @@ print(runDv());
 "##;
     let ibc = compile_js(src);
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("dv_f32_bin");
+    let bin = dir.path().join("dv_f32_bin").with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -332,7 +336,10 @@ print(runAll());
     );
 
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("mut_leaf_bin");
+    let bin = dir
+        .path()
+        .join("mut_leaf_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -454,7 +461,10 @@ print([r1a, r1b, r2, oobThrew, r3, r4, r5].join("|"));
     );
 
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("dv_hoist_bin");
+    let bin = dir
+        .path()
+        .join("dv_hoist_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -553,7 +563,10 @@ print(compactMixedWork(ab, 64) + "#" + compactPureDvHoist(ab, 64));
     );
 
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("compact_prespill_bin");
+    let bin = dir
+        .path()
+        .join("compact_prespill_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -625,7 +638,10 @@ print(r1 + "#" + r2);
     let (interp_out, _) = run_interpreted(&ibc);
     assert!(interp_out.ends_with("|11"), "expected detach at i=10 to throw at i=11, got {interp_out}");
 
-    let bin = dir.path().join("dv_mixed_call_bin");
+    let bin = dir
+        .path()
+        .join("dv_mixed_call_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -717,7 +733,10 @@ print(computeWithLicm(16, 4) + "#" + testKnownNumEdgeCases("hi"));
     );
 
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("num_glicm_bin");
+    let bin = dir
+        .path()
+        .join("num_glicm_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -820,7 +839,10 @@ print(scanBatch(objs, nums, holey, ta, paths) + "|" + churn.length);
     );
 
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("w6_gbv_idx_bin");
+    let bin = dir
+        .path()
+        .join("w6_gbv_idx_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -868,7 +890,10 @@ print(readGetters(arr));
 "##;
     let ibc = compile_js(src);
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("w8_native_getter_pic_bin");
+    let bin = dir
+        .path()
+        .join("w8_native_getter_pic_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -926,7 +951,10 @@ print(levStep("kitten", "sitting") + "|" + edgeCases(true, false, null, undefine
 "##;
     let ibc = compile_js(src);
     let (interp_out, _) = run_interpreted(&ibc);
-    let bin = dir.path().join("w22_prim_math_bin");
+    let bin = dir
+        .path()
+        .join("w22_prim_math_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -1080,7 +1108,10 @@ print(emptyArr.join("|") + "|" + threw);
     let interp_out = buf.lock().unwrap().trim().to_owned();
     let interp_fuel = vm.fuel_spent();
 
-    let bin = dir.path().join("fn_apply_dict_aot");
+    let bin = dir
+        .path()
+        .join("fn_apply_dict_aot")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,

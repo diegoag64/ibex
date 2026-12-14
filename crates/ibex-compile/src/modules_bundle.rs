@@ -21,12 +21,22 @@ use crate::{CompileError, Result, debug_info::LineIndex, ir::Ir, pool::Pools};
 
 /// Convert a filesystem path (canonicalized when available) into a canonical `file://` URL
 /// matching Node.js's `import.meta.url` format with RFC 3986 UTF-8 percent-encoding.
-pub(crate) fn path_to_file_url(path: &Path) -> String {
+pub fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if raw.starts_with("file://") {
         return raw.into_owned();
     }
-    let mut out = String::from("file://");
+    // canonicalize() returns verbatim drive or UNC paths on Windows.
+    #[cfg(windows)]
+    let raw = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/")
+    };
+    let mut out = String::from("file:");
+    if !cfg!(windows) || !raw.starts_with("//") {
+        out.push_str("//");
+    }
     if !raw.starts_with('/') {
         out.push('/');
     }

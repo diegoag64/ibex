@@ -26,6 +26,7 @@ mod loops;
 mod lower;
 mod modules;
 mod modules_bundle;
+pub use modules_bundle::path_to_file_url;
 mod object_rest;
 mod opt;
 pub mod package_policy_core;

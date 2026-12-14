@@ -8,6 +8,7 @@
 use ibex_aot::{CompileAotOptions, compile_aot_binary};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,7 +31,7 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug/libibex_aot_rt.a");
+            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(dbg.is_file(), "missing {}", dbg.display());
             dbg
         })
@@ -188,7 +189,7 @@ console.log([
     let expected = "true,true,true,true,true,true,true,true";
     assert_eq!(run_interpreted(&ibc), expected);
 
-    let bin = dir.path().join("pass8_aot");
+    let bin = dir.path().join("pass8_aot").with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -312,7 +313,10 @@ const genOk = git.next(1).value === true && setN === 0;
     };
     assert_eq!(interp_out, expected);
 
-    let bin = dir.path().join("issues20261206_aot");
+    let bin = dir
+        .path()
+        .join("issues20261206_aot")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -424,7 +428,10 @@ console.log([jsonOk, dateOk, regexpOk, taOk].join(","));
     };
     assert_eq!(interp_out, expected);
 
-    let bin = dir.path().join("issues20261206_vm_aot");
+    let bin = dir
+        .path()
+        .join("issues20261206_vm_aot")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,

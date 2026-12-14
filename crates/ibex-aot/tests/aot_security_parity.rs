@@ -5,6 +5,7 @@
 use ibex_aot::CompileAotOptions;
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{ConsoleLevel, HostConsole, HostEnv, Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,7 +25,9 @@ fn ensure_aot_rt_lib() -> PathBuf {
                 .status()
                 .expect("failed to build ibex-aot-rt");
             assert!(status.success(), "cargo build -p ibex-aot-rt --release failed");
-            let lib = ws_root.join("target/release/libibex_aot_rt.a");
+            let lib = ws_root
+                .join("target/release")
+                .join(ibex_aot::AOT_RT_LIB_NAME);
             assert!(lib.is_file(), "missing {}", lib.display());
             lib
         })
@@ -137,7 +140,10 @@ console.log([
         "TypeError:TypeError:1,2,3|TypeError:TypeError:x,y|TypeError:TypeError:2:11,20|37"
     );
 
-    let bin = dir.path().join("freeze_parity_bin");
+    let bin = dir
+        .path()
+        .join("freeze_parity_bin")
+        .with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(
         &ibc,
         &bin,
@@ -196,7 +202,10 @@ fn aot_backward_exception_handler_charges_fuel_and_terminates() {
         "expected AOT exception handler dispatch to enforce fuel budget check"
     );
 
-    let bin = dir.path().join("backward_exc_bin");
+    let bin = dir
+        .path()
+        .join("backward_exc_bin")
+        .with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(
         &ibc,
         &bin,
@@ -299,7 +308,10 @@ console.log(counter + ":" + acc + ":" + lastObj.v + ":" + lastStr + ":" + Math.r
         "removed _ool_store_cell helper should not appear in emitted AOT C"
     );
     let interp_out = run_interpreted(&ibc);
-    let bin = dir.path().join("cell_ubsan_gc_bin");
+    let bin = dir
+        .path()
+        .join("cell_ubsan_gc_bin")
+        .with_extension(EXE_EXTENSION);
     ibex_aot::compile_aot_binary(
         &ibc,
         &bin,

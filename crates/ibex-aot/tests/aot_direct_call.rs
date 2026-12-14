@@ -8,6 +8,7 @@
 use ibex_aot::{CompileAotOptions, analyze_module_report, compile_aot_binary, find_aot_rt_lib};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
+use std::env::consts::EXE_EXTENSION;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -53,8 +54,8 @@ fn ensure_aot_rt_lib() -> PathBuf {
         .current_dir(&root)
         .status()
         .expect("cargo build ibex-aot-rt");
-    assert!(status.success(), "building libibex_aot_rt.a failed");
-    root.join("target/release/libibex_aot_rt.a")
+    assert!(status.success(), "building ibex-aot-rt failed");
+    root.join("target/release").join(ibex_aot::AOT_RT_LIB_NAME)
 }
 
 fn compile_ts(src: &str) -> Vec<u8> {
@@ -140,7 +141,7 @@ fn numeric_twin_global_and_nested_osr_step_fuel_and_adversarial_parity() {
     let (interp_out, interp_fuel) = run_interpreted(&ibc);
     assert_eq!(interp_out, "377,377,8,8,1998");
 
-    let bin = dir.path().join("twin_bin");
+    let bin = dir.path().join("twin_bin").with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -186,7 +187,7 @@ fn numeric_twin_global_and_nested_osr_step_fuel_and_adversarial_parity() {
     assert!(gc_out.status.success());
     assert_eq!(String::from_utf8_lossy(&gc_out.stdout).trim(), interp_out);
 
-    let ubsan_bin = dir.path().join("twin_ubsan");
+    let ubsan_bin = dir.path().join("twin_ubsan").with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &ubsan_bin,
@@ -218,7 +219,10 @@ fn numeric_twin_global_and_nested_osr_step_fuel_and_adversarial_parity() {
         console.log(ovErr);
     "#;
     let ov_ibc = compile_ts(ov_src);
-    let ov_bin = dir.path().join("twin_overflow");
+    let ov_bin = dir
+        .path()
+        .join("twin_overflow")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ov_ibc,
         &ov_bin,
@@ -278,7 +282,10 @@ fn call_leaf_loop_direct_method_arity_and_step_fuel_parity() {
 
     let (interp_out, interp_fuel) = run_interpreted(&ibc);
 
-    let bin = dir.path().join("call_leaf_bin");
+    let bin = dir
+        .path()
+        .join("call_leaf_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
@@ -376,7 +383,10 @@ fn int64_loops_entry_proven_twins_and_global_call_leaf_parity() {
     let (interp_out, interp_fuel) = run_interpreted(&ibc);
     assert_eq!(interp_out, "0 neg0 377 1.5 5 2.5 1900 2300 1400");
 
-    let bin = dir.path().join("llp0017_004_bin");
+    let bin = dir
+        .path()
+        .join("llp0017_004_bin")
+        .with_extension(EXE_EXTENSION);
     compile_aot_binary(
         &ibc,
         &bin,
