@@ -424,3 +424,20 @@ fn immutable_upvalue_hoist_only_runs_for_unconditional_loops_or_entry_reads() {
     // shortCircuitNoHoist(0,false)=7, shortCircuitNoHoist(1,true)=15, c0=0, c219=219 -> 316
     assert_eq!(run_vm(&bytes), "316");
 }
+
+#[test]
+fn hoisted_read_preserves_the_cell_forwarded_to_a_nested_closure() {
+    let bytes = compile_and_verify(
+        "function outer(n) {
+           var k = n + 1;
+           function middle() {
+             const sum = k + k;
+             return () => sum + k;
+           }
+           return middle();
+         }
+         function benchMain() { return outer(4)() + outer(8)(); }",
+    );
+    assert!(fn_opcodes(&bytes, "middle").contains(&Opcode::LoadCell));
+    assert_eq!(run_vm(&bytes), "42");
+}

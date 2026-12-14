@@ -362,7 +362,7 @@ pub(crate) struct Analysis<'a> {
     pub(crate) exported_local_syms: FxHashSet<SymbolId>,
     pub facts: Facts<'a>,
     pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
-    pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
+    pub immutable_upvalues: crate::inline::ImmutableUpvalues,
     pub(crate) atoms: Vec<String>,
 }
 
@@ -612,7 +612,7 @@ impl<'a> Analysis<'a> {
             exported_local_syms: FxHashSet::default(),
             facts: Facts::default(),
             inline_leaves: FxHashMap::default(),
-            immutable_upvalues: FxHashSet::default(),
+            immutable_upvalues: crate::inline::ImmutableUpvalues::default(),
             atoms: Vec::new(),
         };
         result.register_static_blocks(&nodes)?;

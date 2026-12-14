@@ -837,13 +837,18 @@ pub(crate) fn compile_graph(
     let entry_id = entry_canon.to_string_lossy().into_owned();
     let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode, no_cache);
     resolver.mode = mode;
+    let mut limits = CompileLimits {
+        max_functions: 65_536,
+        ..CompileLimits::default()
+    };
+    // @ref LLP 0019.003#6-source-loader — trusted applications can ship large bundled dependencies.
+    if !matches!(resolver.mode, GraphMode::Closed) {
+        limits.max_source_bytes = 16 * 1024 * 1024;
+    }
     let opts = CompileOptions {
         filename: entry_id.clone(),
         return_module_namespace,
-        limits: CompileLimits {
-            max_functions: 65_536,
-            ..CompileLimits::default()
-        },
+        limits,
         ..CompileOptions::default()
     };
 

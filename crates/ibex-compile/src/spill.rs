@@ -739,18 +739,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         if !analysis.resumable.contains_key(&id)
                             && !matches!(unit, Unit::ResumableDriver(_))
                             && analysis.is_cell(symbol)
-                            && analysis.immutable_upvalues.contains(&(id, symbol))
                             && !analysis.needs_tdz(symbol)
+                            && let Some(&forwarded_to_child) = analysis.immutable_upvalues.get(&(id, symbol))
                         {
-                            let forwarded_to_child = analysis
-                                .upvalues
-                                .iter()
-                                .enumerate()
-                                .any(|(fid, uvs)| {
-                                    fid != id as usize
-                                        && analysis.parent_function(fid as u16) == Some(id)
-                                        && uvs.contains(&symbol)
-                                });
                             pending_hoists.push((symbol, reg, forwarded_to_child));
                         }
                     }

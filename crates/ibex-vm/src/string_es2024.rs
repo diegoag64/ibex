@@ -568,22 +568,33 @@ pub fn builtin_string_code_point_at(
 ) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "codePointAt")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_a0 = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let tv = scope.get(h_this);
-    let su = value_to_utf16_units(scope.vm(), tv)?;
+    let text = if this_val.is_string() {
+        this_val
+    } else {
+        let prim = crate::coerce::to_primitive(scope.vm(), this_val, crate::coerce::PrimHint::String)?;
+        if prim.is_string() {
+            prim
+        } else {
+            let text = to_string_val(scope.vm(), prim)?;
+            Value::from_string(scope.vm().alloc_str(&text).map_err(|_| scope.vm().make_range_error("oom"))?)
+        }
+    };
+    let h_text = scope.root(text);
     let a0 = scope.get(h_a0);
-    let pos_f = to_integer_or_inf(scope.vm(), a0)?;
-    if pos_f < 0.0 || pos_f >= su.len() as f64 {
+    let pos = to_integer_or_inf(scope.vm(), a0)?;
+    if !pos.is_finite() || pos < 0.0 {
         return Ok(Value::UNDEFINED);
     }
-    let idx = pos_f as usize;
-    let first = su[idx];
+    // @ref LLP 0001#33-object-model-hidden-classes-and-inline-caches — read at
+    // most two units from the live string. Index coercion above may move it.
+    let ptr = scope.get_ptr(h_text);
+    let unit = |idx| unsafe { crate::string_ops::heap_string_unit_at(&scope.vm_ref().heap, ptr, idx) };
+    let idx = pos as usize;
+    let Some(first) = unit(idx) else { return Ok(Value::UNDEFINED) };
     if (0xD800..=0xDBFF).contains(&first)
-        && idx + 1 < su.len()
-        && (0xDC00..=0xDFFF).contains(&su[idx + 1])
+        && let Some(second @ 0xDC00..=0xDFFF) = unit(idx + 1)
     {
-        let second = su[idx + 1];
         let cp = ((first as u32 - 0xD800) << 10) + (second as u32 - 0xDC00) + 0x10000;
         return Ok(Value::from_f64(cp as f64));
     }
