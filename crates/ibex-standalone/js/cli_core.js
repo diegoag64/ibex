@@ -737,36 +737,25 @@ export function init(host, standalone, buffers) {
   }
   loadEnv();
 
-  let stdinStarted = false;
-  let stdinRefed = false;
-  function ensureStdinStarted() {
-    if (!stdinStarted) {
-      stdinStarted = true;
-      stdinRefed = true;
-      host.stdinStart();
-    }
+  // @ref LLP 0019.003#4-scheduling — an end listener alone never requests input.
+  let stdinRefed = true;
+  function syncStdinRef() {
+    host.stdinSetRef(stdinRefed && stdinStream._reading && !stdinStream._paused && !stdinStream.destroyed);
   }
-
-  const stdinStream = new Readable();
+  const stdinStream = new Readable({read() {
+    host.stdinStart();
+    syncStdinRef();
+  }});
   stdinStream.isTTY = host.isTty(0);
-  const origStdinOn = stdinStream.on.bind(stdinStream);
-  stdinStream.on = function (type, fn) {
-    origStdinOn(type, fn);
-    if (type === "data" || type === "end" || type === "readable") ensureStdinStarted();
-    return this;
-  };
-  stdinStream.resume = function () {
-    this._paused = false;
-    ensureStdinStarted();
-    return this;
-  };
-  stdinStream.pause = function () {
-    this._paused = true;
-    if (stdinRefed) { stdinRefed = false; host.stdinSetRef(false); }
-    return this;
-  };
-  stdinStream.ref = function () { if (!stdinRefed) { stdinRefed = true; host.stdinSetRef(true); } return this; };
-  stdinStream.unref = function () { if (stdinRefed) { stdinRefed = false; host.stdinSetRef(false); } return this; };
+  for (const method of ["pause", "resume", "destroy"]) {
+    stdinStream[method] = function (...args) {
+      const result = Readable.prototype[method].apply(this, args);
+      syncStdinRef();
+      return result;
+    };
+  }
+  stdinStream.ref = function () { stdinRefed = true; syncStdinRef(); return this; };
+  stdinStream.unref = function () { stdinRefed = false; syncStdinRef(); return this; };
   stdinStream.isRaw = false;
   stdinStream.setRawMode = function (mode) {
     this.isRaw = !!host.stdinSetRawMode(!!mode);
@@ -1002,15 +991,11 @@ export function init(host, standalone, buffers) {
     entry.fn.apply(entry.timer,entry.args);
   }
   function onStdinChunk(raw) {
-    const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
-    const chunk = stdinStream._encoding ? buf.toString(stdinStream._encoding) : buf;
-    stdinStream.emit("data", chunk);
+    stdinStream.push(new Buffer(raw.buffer, raw.byteOffset, raw.byteLength));
+    syncStdinRef();
   }
   function onStdinEof() {
-    stdinRefed = false;
-    stdinStream._ended = true;
-    stdinStream.emit("end");
-    stdinStream.emit("close");
+    stdinStream.push(null);
   }
   function onChildEvent(id, kind, payload) {
     activeChildren.get(id)?.(kind, payload);
@@ -1049,8 +1034,7 @@ export function init(host, standalone, buffers) {
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
     stderrStream.isTTY = host.isTty(2); stderrStream.columns = sz.columns; stderrStream.rows = sz.rows;
-    stdinStarted = false;
-    stdinRefed = false;
+    stdinRefed = true;
     stdinStream._ended = false;
     proc.exitCode = undefined;
     exiting = false;

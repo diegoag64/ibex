@@ -103,6 +103,7 @@ pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
     result?;
     #[cfg(feature = "wasm")]
     super::wasm::install(vm)?;
+    vm.string_literal_decoder = Some(ibex_compile::decode_string_literal);
     vm.function_compiler = Some(|vm, src| {
         let mut stack = Vec::new();
         vm.capture_raw_stack(&mut stack);

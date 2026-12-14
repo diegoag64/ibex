@@ -93,7 +93,7 @@ pub struct EventLoop {
     timers: HashMap<u64, TimerMeta>,
     cancelled: HashSet<u64>,
     ref_timers: usize,
-    stdin_started: bool,
+    stdin_demand: Option<mpsc::SyncSender<()>>,
     stdin_refed: bool,
     stdin_eof: bool,
     next_child_id: u64,
@@ -125,7 +125,7 @@ impl EventLoop {
             timers: HashMap::new(),
             cancelled: HashSet::new(),
             ref_timers: 0,
-            stdin_started: false,
+            stdin_demand: None,
             stdin_refed: false,
             stdin_eof: false,
             next_child_id: 1,
@@ -269,15 +269,18 @@ impl EventLoop {
         None
     }
 
-    /// Start the lazy incremental non-EOF `stdin` reader thread (reads chunks, never waits for EOF).
+    /// @ref LLP 0019.003#4-scheduling — one read per Readable request. A paused
+    /// consumer cannot fill the event queue with the rest of a large pipe.
     pub fn start_stdin(&mut self) {
-        if self.stdin_started {
-            if !self.stdin_eof {
-                self.stdin_refed = true;
-            }
+        if self.stdin_eof {
             return;
         }
-        self.stdin_started = true;
+        if let Some(demand) = &self.stdin_demand {
+            let _ = demand.try_send(());
+            return;
+        }
+        let (demand, requests) = mpsc::sync_channel(1);
+        self.stdin_demand = Some(demand);
         self.stdin_refed = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -290,7 +293,9 @@ impl EventLoop {
                         break;
                     }
                     Ok(n) => {
-                        if tx.send(HostEvent::StdinChunk(buf[..n].to_vec())).is_err() {
+                        if tx.send(HostEvent::StdinChunk(buf[..n].to_vec())).is_err()
+                            || requests.recv().is_err()
+                        {
                             break;
                         }
                     }
@@ -305,7 +310,7 @@ impl EventLoop {
     }
 
     pub fn set_stdin_ref(&mut self, refed: bool) {
-        if !self.stdin_eof {
+        if self.stdin_demand.is_some() && !self.stdin_eof {
             self.stdin_refed = refed;
         }
     }
@@ -382,7 +387,7 @@ impl EventLoop {
             return Err("cannot capture --snapshot with an open IPC channel".to_string());
         }
         if !self.timers.is_empty()
-            || self.stdin_started
+            || self.stdin_demand.is_some()
             || !self.children.is_empty()
             || self.active_net_handles > 0
             || has_net_server

@@ -19,7 +19,13 @@ use wasmi::{
 
 const MAX_BYTES: usize = 8 << 20;
 const MAX_MEMORY: usize = 32 << 20;
-const FUEL: u64 = 100_000_000;
+const BASE_FUEL: u64 = 100_000_000;
+
+// @ref LLP 0019.003#62-webassembly — allow linear scans of large JS
+// inputs while retaining a per-call ceiling independent of memory growth.
+fn call_fuel(memory_bytes: usize) -> u64 {
+    (memory_bytes as u64 * 128).clamp(BASE_FUEL, 512_000_000)
+}
 
 pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
     let module = register_named_external_native(vm, "ibex-standalone/wasm", dispatch);
@@ -183,7 +189,7 @@ impl Guest {
             .build();
         let mut store = Store::new(module.engine(), limits);
         store.limiter(|lim| lim);
-        store.set_fuel(FUEL).map_err(|e| e.to_string())?;
+        store.set_fuel(BASE_FUEL).map_err(|e| e.to_string())?;
         let instance = Instance::new(&mut store, module, &[]).map_err(|e| e.to_string())?;
         let memory = instance
             .exports(&store)
@@ -256,7 +262,6 @@ fn execute(
         instance,
         memory,
     } = guest;
-    store.set_fuel(FUEL).map_err(|e| e.to_string())?;
     let memory = *memory;
     if !buffer.is_undefined() {
         let mem = memory.ok_or("Missing memory")?;
@@ -268,6 +273,9 @@ fn execute(
         dest.copy_from_slice(data);
     }
     let before = memory.map(|mem| mem.data_size(&*store));
+    store
+        .set_fuel(call_fuel(before.unwrap_or_default()))
+        .map_err(|e| e.to_string())?;
     let result = if let Some(name) = name {
         let f = instance.get_func(&*store, name).ok_or("Missing export")?;
         let ty = f.ty(&*store);

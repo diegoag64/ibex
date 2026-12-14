@@ -356,6 +356,38 @@ impl DynamicFunction {
     }
 }
 
+/// @ref LLP 0019.003#6-source-loader — decode one quoted string as data.
+/// Check the token boundary before parsing so no nested expression can
+/// reach the parser. Oxc alone validates and decodes the escape sequences.
+pub fn decode_string_literal(input: &[u16]) -> Option<Vec<u16>> {
+    let max = CompileLimits::default().max_source_bytes;
+    let [quote @ (34 | 39), body @ .., end] = input else {
+        return None;
+    };
+    if quote != end || input.len() > max {
+        return None;
+    }
+    let mut units = body.iter();
+    while let Some(unit) = units.next() {
+        if unit == quote {
+            return None;
+        }
+        if *unit == u16::from(b'\\') {
+            units.next()?;
+        }
+    }
+    let source = String::from_utf16(input).ok()?;
+    if source.len() > max {
+        return None;
+    }
+    let allocator = Allocator::default();
+    let expr = Parser::new(&allocator, &source, SourceType::script()).parse_expression().ok()?;
+    let oxc_ast::ast::Expression::StringLiteral(literal) = expr else {
+        return None;
+    };
+    Some(literal.value.encode_utf16().collect())
+}
+
 fn strip_shebang(source: &str) -> std::borrow::Cow<'_, str> {
     if !source.starts_with("#!") {
         return std::borrow::Cow::Borrowed(source);

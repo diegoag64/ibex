@@ -398,7 +398,7 @@ unsafe extern "C" fn napi_get_prototype(env: *const Env, value: Raw, out: *mut R
 }
 
 // @ref LLP 0019.003#61-native-addons — script requests share the realm's eval policy.
-// Standalone disables eval, so the addon receives a pending exception.
+// Only a quoted string can be decoded. Executable input raises a pending exception.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_run_script(env: *const Env, script: Raw, out: *mut Raw) -> Status {
     unary(env, script, out, BuiltinId::Eval)

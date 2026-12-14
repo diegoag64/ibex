@@ -127,10 +127,19 @@ pub(super) fn percent_decode_utf16(units: &[u16], preserve_reserved: bool) -> Re
 }
 
 pub(super) fn builtin_eval(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if vm.locked_down && !vm.allow_eval {
+        // @ref LLP 0019.003#6-source-loader — module lexers decode quoted
+        // specifiers. No source reaches an evaluator in a closed realm.
+        #[cfg(feature = "host-source-text")]
+        if arg.is_string()
+            && let Some(decode) = vm.string_literal_decoder
+            && let Some(units) = decode(&crate::string_es2024::value_to_utf16_units(vm, arg)?)
+        {
+            return crate::string_es2024::alloc_utf16_units(vm, &units).map(Value::from_string);
+        }
         return Err(vm.make_type_error("eval() is disabled in capability-lockdown mode"));
     }
-    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !arg.is_string() {
         return Ok(arg);
     }

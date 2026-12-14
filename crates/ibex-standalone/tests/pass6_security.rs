@@ -415,6 +415,58 @@ console.log('sync');
 }
 
 // @ref LLP 0019.003#6-source-loader — generated validators execute in the global scope of a trusted file.
+// @ref LLP 0019.003#4-scheduling — an idle pipe must not keep a dev server alive.
+#[cfg(feature = "builder")]
+#[test]
+fn source_stdin_starts_on_demand_and_decodes_across_reads() {
+    use std::process::{Command, Stdio};
+
+    let tmp = std::env::temp_dir().join(format!("ibex-stdin-{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let run = |js: &str, input: Option<&[u8]>, expected: &[u8]| {
+        fs::write(
+            tmp.join("main.cjs"),
+            format!("const s = process.stdin; setTimeout(()=>process.exit(2),2000).unref();\n{js}"),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ibex"))
+            .current_dir(&tmp)
+            .arg("main.cjs")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        if let Some(bytes) = input {
+            pipe.write_all(bytes).unwrap();
+            drop(pipe);
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, expected);
+    };
+    for pipe in [None, Some(&b""[..])] {
+        run("s.on('end',()=>console.log('unexpected')); console.log(s.readableFlowing);", pipe, b"null\n");
+    }
+    run(
+        "s.on('readable',()=>{for(let c;(c=s.read(2))!==null;) console.log(c.toString())});
+         s.on('end',()=>console.log('end',s.readableEnded));",
+        Some(b"abcde"),
+        b"ab\ncd\ne\nend true\n",
+    );
+    run(
+        "let text=''; s.setEncoding('utf8'); s.pause();
+         s.on('data',c=>{text+=c; s.pause(); setImmediate(()=>s.resume())});
+         s.on('end',()=>console.log(text==='a'.repeat(8191)+'😀'+'b'.repeat(9500)));
+         s.on('close',()=>console.log('close'));
+         setImmediate(()=>{ console.log(text.length); s.resume() });",
+        Some(format!("{}😀{}", "a".repeat(8191), "b".repeat(9500)).as_bytes()),
+        b"0\ntrue\nclose\n",
+    );
+    let _ = fs::remove_dir_all(tmp);
+}
+
 #[cfg(feature = "builder")]
 #[test]
 fn source_function_constructors_and_closed_host() {
@@ -479,6 +531,17 @@ assert.equal(Function('return this')(), globalThis);
 assert.equal(Function('"use strict"; return this')(), undefined);
 assert.equal(Function('return (() => this)() === this && this.valueOf()').call(42), 42);
 assert.throws(() => eval('1'), TypeError);
+// A lexer can recover static and dynamic import names from quoted tokens.
+const decode = (0, eval);
+assert.equal(decode("'./a\\x2Fb\\u{1f600}\\'s'"), "./a/b😀's");
+assert.equal(decode('"\\uD800"').charCodeAt(0), 0xd800);
+assert.equal(decode('""'), '');
+assert.equal(decode("'a\\\\'"), 'a\\');
+for (const source of ["'bad\\x'", "'open", "'a' + 'b'", "'a'; globalThis.ran = 1; 'b'",
+                      "`template`", "/*comment*/'str'", "'escaped\\'", "local", "'x'// 'y'"]) {
+  assert.throws(()=>decode(source), TypeError);
+}
+assert.equal(globalThis.ran, undefined);
 const order = [];
 assert.equal(new Function({toString(){order.push(1);return 'x'}},
                           {toString(){order.push(2);return 'return x + 1'}})(3), 4);
@@ -516,9 +579,10 @@ Promise.all([Async('return await 2')(), AsyncGenerator('yield 3')().next(),
             for (const ctor of [Function, (async function(){}).constructor, (function*(){}).constructor]) {
               try { ctor("return true"); } catch (e) { if (e instanceof TypeError) count++; }
             }
+            try { (0,eval)("'text'"); } catch (e) { if (e instanceof TypeError) count++; }
             globalThis.__p6_out = String(count);"#,
         ),
-        "3"
+        "4"
     );
 }
 
