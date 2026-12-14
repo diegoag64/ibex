@@ -8,7 +8,7 @@ description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-s
 [features]
 default = ["builder", "web-fetch", "zlib", "crypto", "workers"]
 workers = ["builder", "dep:ibex-shared-mem"]
-builder = ["ibex-vm/host-source-text", "ibex-vm/host-native-state", "dep:ibex-compile", "dep:ibex-aot", "dep:ibex-ts", "dep:oxc_resolver"]
+builder = ["ibex-vm/host-source-text", "ibex-vm/host-native-state", "dep:ibex-compile", "dep:ibex-aot", "dep:ibex-ts", "dep:oxc_resolver", "dep:data-url"]
 node-api = ["builder", "ibex-vm/host-native-state"]
 wasm = ["builder", "ibex-vm/host-native-state", "dep:wasmi", "dep:wasmparser"]
 intl = ["ibex-vm/intl", "dep:icu_collator", "dep:icu_locale"]
@@ -71,6 +71,7 @@ ibex-web-data = { path = "../ibex-web-data", optional = true }
 libc = "0.2"
 notify = "9.0"
 oxc_resolver = { version = "11", optional = true }
+data-url = { version = "0.3.2", optional = true }
 unicode-normalization = "0.1.26"
 icu_collator = { version = "2.4", optional = true }
 icu_locale = { version = "2.4", optional = true }

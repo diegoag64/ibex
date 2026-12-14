@@ -10,7 +10,6 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   delete ctx.workerEntry;
   const inline = workerEntry?.source !== undefined ? pathResolve(entry, "[eval1]") : undefined;
   const dataURL = workerEntry?.url;
-  proc.features = Object.freeze({...proc.features, require_module:true});
   const lookup = proc.getBuiltinModule;
   const cache = Module._cache = Object.create(null);
   // Consume each precompiled initializer once. After eviction a real file may have changed.
@@ -178,12 +177,18 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     return bindRequire(parent);
   };
 
+  // Only CommonJS and JSON may be replaced with cached CommonJS slots
+  // by a newly compiled graph. ESM needs its original live namespace.
+  function cachedFiles() {
+    return Object.keys(cache).filter(key => !esm.has(key)).concat(Object.keys(pending));
+  }
+
   function requireGraph(path, parent, rows) {
     // The nested bootstrap runs synchronously. Only its entry inherits this parent.
     const previous = request;
     request = { path, parent };
     try {
-      const ns = rows ? load(path, [], rows) : load(path, Object.keys(cache).concat(Object.keys(pending)));
+      const ns = rows ? load(path, [], rows) : load(path, cachedFiles());
       if (cache[path]) return cache[path].exports;
       const linked = esm.get(path);
       return linked ? requireExports(linked) : ns;
@@ -193,20 +198,21 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   }
 
   function requireFile(path, parent) {
+    const record = esm.get(path);
+    if (record?.evaluating) throw requireCycle(record, parent);
     const cached = cache[path];
     if (cached) {
       if (parent && !parent.children.includes(cached)) parent.children.push(cached);
       return cached.exports;
     }
-    const record = esm.get(path);
-    if (record) return requireESM(record, parent);
+    if (record) checkRequire(path, record.async, parent);
     const init = pending[path];
     const dot = path.lastIndexOf(".");
     const ext = dot > path.lastIndexOf("/") ? path.slice(dot) : "";
     const loader = extensions[ext] || extensions[".js"];
     const script = ext === ".js" || ext === ".cjs" || ext === ".mjs";
     const direct = ext === ".json" || (ext === ".node" ? loadAddon : !script && loader !== javascript);
-    if (!init && !direct) {
+    if (!record && !init && !direct) {
       if (!script) {
         const err = new Error("Unsupported runtime module: " + path);
         err.code = "ERR_NOT_IMPLEMENTED";
@@ -216,7 +222,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     }
     delete pending[path];
     const mod = new Module(path, parent);
-    if (path === entry && !main) {
+    if (!record && path === entry && !main) {
       main = mod;
       if (!importedMain) mod.id = ".";
     }
@@ -226,7 +232,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       if (!path.startsWith("/")) ctx.requireURLs.set(mod, path);
       mod.paths = searchPaths(mod.path);
       Object.defineProperty(mod, "require", { value: bindRequire(mod), writable: true, configurable: true });
-      if (init && (loader === javascript && mod._compile === compile || loader === json)) init(mod);
+      if (record) {
+        record.evaluate(mod);
+        mod.exports = requireExports(record);
+      } else if (init && (loader === javascript && mod._compile === compile || loader === json)) init(mod);
       else {
         if (init) delegated.set(mod, init);
         try { loader(mod, path); }
@@ -247,6 +256,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   // An ESM evaluation and its namespace survive require.cache eviction.
   // Keep the original graph's promise state machine for modules with top-level await.
   const esm = new Map();
+  let evaluating;
   const namespaces = new Map();
   const imports = new Map();
   const immediate = globalThis.setImmediate;
@@ -258,41 +268,89 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     const ns = record.ns;
     if (Object.hasOwn(ns, "module.exports")) return ns["module.exports"];
     if (!Object.hasOwn(ns, "default") || Object.hasOwn(ns, "__esModule")) return ns;
-    if (!record.facade) {
-      const facade = Object.create(null);
-      Object.defineProperty(facade, Symbol.toStringTag, {value:"Module"});
-      Object.defineProperty(facade, "__esModule", {value:true, enumerable:true});
-      for (const key of Object.keys(ns))
-        Object.defineProperty(facade, key, {get: () => ns[key], enumerable:true});
-      record.facade = Object.preventExtensions(facade);
-    }
-    return record.facade;
+    // The facade belongs to the require.cache entry. Evicting that
+    // entry creates a new view of the same evaluated ES module.
+    const facade = Object.create(null);
+    Object.defineProperty(facade, Symbol.toStringTag, {value:"Module"});
+    Object.defineProperty(facade, "__esModule", {value:true, enumerable:true});
+    for (const key of Object.keys(ns))
+      Object.defineProperty(facade, key, {get: () => ns[key], enumerable:true});
+    ctx.moduleNamespaces.add(facade);
+    return Object.preventExtensions(facade);
   }
-  function asyncRequireError(path, parent) {
+  function checkRequire(path, async, parent) {
+    if (!requireModule) {
+      const from = parent?.filename ? " from " + parent.filename : "";
+      throw Object.assign(new Error("require() of ES Module " + path + from +
+        " not supported. Use import() instead."), {code:"ERR_REQUIRE_ESM"});
+    }
+    if (!async) return;
     const stack = requireStack(parent);
     const err = new Error("require() cannot be used on an ESM graph with top-level await. " +
-      "Use import() instead.\nRequired module: " + path +
+      "Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla." +
+      "\nRequired module: " + path +
       (stack.length ? "\nRequire stack:\n- " + stack.join("\n- ") : ""));
     err.code = "ERR_REQUIRE_ASYNC_MODULE";
-    return Object.defineProperty(err, "requireStack", {value:stack, writable:true, configurable:true});
+    throw Object.defineProperty(err, "requireStack", {value:stack, writable:true, configurable:true});
   }
-  function requireESM(record, parent) {
-    if (record.async) throw asyncRequireError(record.key, parent);
-    record.evaluate();
-    return requireExports(record);
+
+  // @ref LLP 0019.003#6-source-loader — only a synchronous require
+  // starts a new evaluation group. Ordinary ESM cycles stay in the
+  // compiler's state machine and ordinary CJS cycles see partial exports.
+  function cycle(message, from) {
+    return Object.assign(new Error(message + " in a cycle." + (from ? " (from " + from + ")" : "")),
+      {code:"ERR_REQUIRE_CYCLE_MODULE"});
+  }
+  function requireCycle(record, parent) {
+    return cycle("Cannot require() ES Module " + record.key, record.caller || parent?.filename);
+  }
+  function importCycle(path, commonJS) {
+    const from = evaluating.key;
+    const relative = modules["node:path"].relative(pathDirname(from), path);
+    const spec = relative.startsWith("../") ? relative : "./" + relative;
+    return cycle("Cannot import " + (commonJS ? "CommonJS " : "") + "Module " + spec, from);
+  }
+
+  // @ref LLP 0019.003#6-source-loader — CJS re-exports add names even
+  // when their branch never ran. Walk the compiled edges without loading
+  // another file or reading getters during an ordinary require.
+  const cjsNames = new Map();
+  function exportNames(path, value) {
+    const names = new Set(["default","module.exports"]);
+    const pending = new Set([path]);
+    for (const file of pending) {
+      const row = cjsNames.get(file);
+      if (!row) continue;
+      for (const item of row) {
+        if (typeof item === "string") names.add(item);
+        else pending.add(item.path);
+      }
+    }
+    if (value != null && (typeof value === "object" || typeof value === "function")) {
+      for (const key of Object.keys(value)) if (key.isWellFormed()) names.add(key);
+    }
+    return Array.from(names).sort();
   }
 
   function namespace(path, value, ns) {
     if (namespaces.has(path)) return namespaces.get(path);
     if (!ns) ns = Object.create(null);
+    ctx.moduleNamespaces.add(ns);
     if (!Object.isFrozen(ns)) {
-      if (!path.endsWith(".json")) {
-        if (value != null && (typeof value === "object" || typeof value === "function")) {
-          Object.assign(ns, value);
+      Object.defineProperty(ns, Symbol.toStringTag, {value:"Module"});
+      if (path.endsWith(".json")) ns.default = value;
+      else {
+        for (const key of exportNames(path, value)) {
+          let item;
+          if (key === "default" || key === "module.exports") item = value;
+          else if (value != null && Object.hasOwn(value, key)) {
+            // A failing accessor leaves this name undefined. The default
+            // export still exposes the original object and its getter.
+            try { item = value[key]; } catch {}
+          }
+          ns[key] = item;
         }
-        ns["module.exports"] = value;
       }
-      ns.default = value;
       Object.freeze(ns);
     }
     namespaces.set(path, ns);
@@ -303,10 +361,12 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   // any user code can change process.execArgv. Workers can override the list.
   function parsePreloads(flags) {
     const requires = [], imports = [], conditions = [];
-    let sourceMaps = false;
+    let sourceMaps = false, requireModule = true;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
       if (flag === "--experimental-import-meta-resolve" || flag === "--no-warnings") continue;
+      const sync = ctx.requireModuleFlag(flag);
+      if (sync !== undefined) { requireModule = sync; continue; }
       if (flag === "--enable-source-maps" || flag === "--no-enable-source-maps") {
         sourceMaps = flag === "--enable-source-maps";
         continue;
@@ -328,7 +388,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       }
       (condition ? conditions : name === "--import" ? imports : requires).push(spec);
     }
-    return {requires, imports, conditions, sourceMaps};
+    return {requires, imports, conditions, sourceMaps, requireModule};
   }
   const inherited = preloads ?? proc.execArgv;
   const allowResolveParent = inherited.includes("--experimental-import-meta-resolve");
@@ -342,11 +402,13 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   };
   handle.runtimeFlags(inherited);
   let startup = inherited.length ? parsePreloads(inherited) : undefined;
+  const requireModule = startup?.requireModule ?? true;
+  proc.features = Object.freeze({...proc.features,require_module:requireModule});
   if (startup?.sourceMaps) proc.setSourceMapsEnabled(true);
   const extra = ctx.extraConditions = Object.freeze(startup?.conditions ?? []);
-  if (startup && !startup.requires.length && !startup.imports.length && !extra.length) startup = undefined;
+  if (startup && requireModule && !startup.requires.length && !startup.imports.length && !extra.length) startup = undefined;
   function load(path,input,mode,override) {
-    return nativeLoad(path,input,mode,override,extra.length ? extra : undefined);
+    return nativeLoad(path,input,mode,override,extra.length ? extra : undefined,requireModule);
   }
 
   // @ref LLP 0019.003#6-source-loader — nested loads must never replay flags.
@@ -378,7 +440,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     return runImports().catch(err => proc.nextTick(() => { throw err; }));
   }
 
-  function link(paths, initializers, mods, asyncFlags) {
+  function link(paths, initializers, mods, asyncFlags, hints) {
     const count = paths.length;
     const original = mods[count];
     const root = request;
@@ -387,29 +449,49 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     // so an error reaches require() itself and no partial graph survives.
     if (root) {
       for (let id = 0; id < count; id++) {
-        if (asyncFlags[id] && paths[id]?.startsWith("file:") && fileURLToPath(paths[id]) === root.path)
-          throw asyncRequireError(root.path, root.parent);
+        if (paths[id]?.startsWith("file:") && fileURLToPath(paths[id]) === root.path)
+          checkRequire(root.path, asyncFlags[id], root.parent);
       }
+    }
+    for (const row of hints) {
+      const path = paths[row[0]];
+      if (cache[path] || pending[path]) continue;
+      cjsNames.set(path, row.slice(1).map(x => typeof x === "number" ? {path:paths[x]} : x));
     }
     for (let id = 0; id < count; id++) {
       const path = paths[id];
       if (!path || path.startsWith("__ibex_")) continue;
-      if (path.startsWith("file:")) {
-        const file = fileURLToPath(path);
+      if (path.startsWith("file:") || path.startsWith("data:")) {
+        const file = path.startsWith("data:") ? path : fileURLToPath(path);
         if (file === entry) ctx.esmEntry = true;
         const prefix = "/__ibex_node/";
         const key = file.startsWith(prefix) ? file.slice(prefix.length, -".mjs".length) : file;
         let record = esm.get(key);
         if (record) mods[id] = record.ns;
         else {
-          record = { key, async: asyncFlags[id], ns: mods[id], evaluate() {
+          record = { key, async: asyncFlags[id], ns: mods[id], evaluate(required) {
+            if (record.evaluating) {
+              if (evaluating && evaluating.group !== record.group) throw importCycle(key, false);
+              return original(id);
+            }
             if (!record.started) {
               record.started = true;
               if (key.startsWith("node:")) noteBuiltin(key);
               ctx.registerSourceMap(key, initializers[id], sourceMapInfo);
             }
-            return original(id);
+            const previous = evaluating;
+            record.group = required || previous?.group;
+            record.caller = required?.parent?.filename;
+            record.evaluating = true;
+            evaluating = record;
+            try { return original(id); }
+            finally {
+              evaluating = previous;
+              record.evaluating = false;
+              record.group = record.caller = undefined;
+            }
           }};
+          ctx.moduleNamespaces.add(record.ns);
           esm.set(key, record);
         }
         paths[id] = record;
@@ -433,7 +515,14 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
           (ctx.hookRequire || (redirects.size && redirects.has(parent.path + "\0" + specifier))))
         return parent.require(specifier);
       const path = paths[id];
-      if (path && typeof path === "object") return parent ? requireESM(path, parent) : path.evaluate();
+      if (path && typeof path === "object") {
+        if (parent) return requireFile(path.key, parent);
+        if (root && !root.entered && path.key === root.path) {
+          root.entered = true;
+          return requireFile(path.key, root.parent);
+        }
+        return path.evaluate();
+      }
       if (!path || path.startsWith("__ibex_")) {
         if (parent && path && path.startsWith("__ibex_node/")) {
           const spec = path.slice("__ibex_node/".length, -".cjs".length);
@@ -444,6 +533,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
         return parent ? mods[count + 2][id].exports : result;
       }
       if (parent) return requireFile(path, parent);
+      if (evaluating && cache[path]?.loaded === false) throw importCycle(path, true);
       if (path === inline) {
         const mod = new Module("[worker eval]");
         mod.filename = pathResolve(mod.id);
@@ -488,7 +578,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       handle.watchEntry(flags ? start(flags, evaluate, !!dataURL, true) : evaluate());
       return;
     }
-    return start(flags, () => load(entry, Object.keys(cache).concat(Object.keys(pending))),
+    return start(flags, () => load(entry, cachedFiles()),
       /\.(mjs|mts|ts|tsx)$/.test(entry));
   };
   link.importMeta = url => {
@@ -531,6 +621,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     const spec = `${specifier}`;
     await importCheckpoint();
     if (ctx.hookImport) return ctx.hookImport(base, spec, options);
+    if (spec.startsWith("data:") || base.startsWith("data:"))
+      return ctx.importData(base, spec, options);
     const builtin = lookup(spec);
     const dir = pathDirname(fileURLToPath(base));
     const path = builtin !== undefined ? (spec.startsWith("node:") ? spec : "node:" + spec)
@@ -571,7 +663,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       err.code = "ERR_UNKNOWN_FILE_EXTENSION";
       throw err;
     }
-    return load(path, Object.keys(cache).concat(Object.keys(pending)));
+    return load(path, cachedFiles());
   }
 
   function replaceInitializers(rows) {

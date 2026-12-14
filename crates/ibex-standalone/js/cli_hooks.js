@@ -207,7 +207,8 @@ export function init(load, inspectModule) {
       return kind === "resolve" ? resolveDefault(value, state) : loadDefault(value, state, true);
     });
   }
-  const importConditions = () => ["node","import","module-sync","node-addons",...ctx.extraConditions];
+  const sync = proc.features.require_module ? ["module-sync"] : [];
+  const importConditions = () => ["node","import",...sync,"node-addons",...ctx.extraConditions];
   function resolve(spec, parentURL, importAttributes = {}, wait = false) {
     return importRequest("resolve", spec, {parentURL, importAttributes, conditions:importConditions()}, wait);
   }
@@ -224,6 +225,7 @@ export function init(load, inspectModule) {
   const virtual = new Map(), originals = new Map();
   function identity(url, format, variant = "") {
     if (format === "builtin") return url;
+    if (url.startsWith("data:") && format !== "json" && !variant) return url;
     if (format === "commonjs" && !/^(?:node|file|data):/.test(url) && !url.endsWith(".json")) return url;
     const retyped = url.endsWith(".json") && format && format !== "json";
     if (url.startsWith("file:") && !/[?#]/.test(url) && !retyped) return fileURLToPath(url);
@@ -328,6 +330,8 @@ export function init(load, inspectModule) {
     return imports.get(key);
   }
 
+  ctx.importData = importWithHooks;
+
   function prepareRequire(url, result, id) {
     const plan = graph();
     plan.add(url, normalize(url,result), undefined, id);
@@ -341,7 +345,7 @@ export function init(load, inspectModule) {
     return plan.rows;
   }
   function requireWithHooks(spec, parent, resolveFile, onlyResolve, paths) {
-    const conditions = ["require","node","node-addons","module-sync",...ctx.extraConditions];
+    const conditions = ["require","node","node-addons",...sync,...ctx.extraConditions];
     const useWorker = asyncRequires.has(parent.filename);
     const parentURL = ctx.requireURLs.get(parent) ??
       (parent.filename ? ctx.originalModuleURL(pathToFileURL(parent.filename).href) : undefined);

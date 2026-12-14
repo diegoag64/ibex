@@ -423,6 +423,12 @@ function installRejections(handle) {
       proc.emitWarning(Object.assign(warning,{name:"PromiseRejectionHandledWarning",id}));
     }
   };
+  // @ref LLP 0019.003#6-source-loader — the stable and experimental
+  // spellings set the same switch. The final occurrence wins.
+  ctx.requireModuleFlag = flag => {
+    if (flag === "--require-module" || flag === "--experimental-require-module") return true;
+    if (flag === "--no-require-module" || flag === "--no-experimental-require-module") return false;
+  };
   handle.runtimeFlags = flags => {
     proc.execArgv = flags.slice();
     ctx.silenceWarnings = flags.includes("--no-warnings");

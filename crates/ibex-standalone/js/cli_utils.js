@@ -354,6 +354,9 @@ export function init(host, handle, listenerAccess, comparisons) {
     if (!signal.aborted) return waitForAbort(signal, new WeakRef(resource));
   }
 
+  // @ref LLP 0019.003#6-source-loader — namespace identity cannot be
+  // established from a user-controlled Symbol.toStringTag.
+  const moduleNamespaces = handle._ctx.moduleNamespaces = new WeakSet();
   const utilMod = {
     callbackify, aborted,
     getSystemErrorName, debuglog, debug:debuglog,
@@ -364,6 +367,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder,
     types: {
       isNativeError: (value) => host.isNativeError(value),
+      isModuleNamespaceObject: value => moduleNamespaces.has(value),
       isArrayBufferView: ArrayBuffer.isView,
       isTypedArray: x => viewType.call(x) !== undefined,
       isDataView: x => ArrayBuffer.isView(x) && viewType.call(x) === undefined,

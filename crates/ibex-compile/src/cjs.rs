@@ -25,6 +25,82 @@ pub(crate) struct RequireSite {
     pub guarded: bool,
 }
 
+// @ref LLP 0019.003#6-source-loader — an import can observe names from
+// a conditional CommonJS re-export without executing the target. Leave
+// the graph as edges so cycles and shared subtrees cost linear space.
+pub(crate) enum ExportHint {
+    Name(String),
+    Reexport(usize),
+}
+
+pub(crate) fn export_hints(module: &crate::resolver::Node<'_>) -> Vec<ExportHint> {
+    let mut hints = Vec::new();
+    let Some(semantic) = &module.semantic else {
+        return hints;
+    };
+    if module.format != crate::ModuleFormat::Cjs || !module.source.contains("exports") {
+        return hints;
+    }
+    let global = |expr: &Expression<'_>, name: &str| {
+        expr.get_identifier_reference().is_some_and(|id| {
+            id.name == name
+                && id
+                    .reference_id
+                    .get()
+                    .is_some_and(|r| semantic.scoping().get_reference(r).symbol_id().is_none())
+        })
+    };
+    let exports = |expr: &Expression<'_>| {
+        global(expr, "exports")
+            || expr.as_member_expression().is_some_and(|member| {
+                member
+                    .static_property_name()
+                    .is_some_and(|name| name == "exports")
+                    && global(member.object(), "module")
+            })
+    };
+    for node in semantic.nodes().iter() {
+        let name = match node.kind() {
+            AstKind::AssignmentExpression(assign) => {
+                let Some(member) = assign.left.as_member_expression() else {
+                    continue;
+                };
+                if global(member.object(), "module")
+                    && member
+                        .static_property_name()
+                        .is_some_and(|name| name == "exports")
+                    && let Some(&dep) = module
+                        .cjs_requires
+                        .get(&assign.right.without_parentheses().span())
+                {
+                    hints.push(ExportHint::Reexport(dep));
+                }
+                if !exports(member.object()) {
+                    continue;
+                }
+                member.static_property_name()
+            }
+            AstKind::CallExpression(call)
+                if call.arguments.len() == 3
+                    && call
+                        .callee
+                        .is_specific_member_access("Object", "defineProperty")
+                    && call.arguments[0].as_expression().is_some_and(exports) =>
+            {
+                let Some(Expression::StringLiteral(lit)) = call.arguments[1].as_expression() else {
+                    continue;
+                };
+                Some(lit.value)
+            }
+            _ => continue,
+        };
+        if let Some(name) = name.and_then(|s| s.as_str()) {
+            hints.push(ExportHint::Name(name.to_owned()));
+        }
+    }
+    hints
+}
+
 /// Collect all static string-literal `require("spec")` calls in a CJS module, rejecting
 /// non-static uses unless the host explicitly binds a loader in this graph.
 pub(crate) fn collect_cjs_requires(

@@ -24,16 +24,80 @@ pub(super) fn parse_rejection_mode(
     Ok(())
 }
 
-pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
+// @ref LLP 0019.003#6-source-loader — disabling require(esm) changes
+// package resolution, so it must take effect before compiling the entry.
+pub(super) fn require_module_flag(flag: &str) -> Option<bool> {
+    match flag {
+        "--require-module" | "--experimental-require-module" => Some(true),
+        "--no-require-module" | "--no-experimental-require-module" => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn require_module_enabled(flags: &[String]) -> bool {
+    flags
+        .iter()
+        .rev()
+        .find_map(|flag| require_module_flag(flag))
+        .unwrap_or(true)
+}
+
+pub(super) fn needs_loader_start(flags: &[String]) -> bool {
+    !require_module_enabled(flags)
+        || flags.iter().any(|flag| {
+            matches!(
+                flag.as_str(),
+                "-r" | "--require" | "--import" | "--conditions" | "-C"
+            ) || flag.starts_with("--conditions=")
+                || flag.starts_with("-C=")
+                || flag.starts_with("--require=")
+                || flag.starts_with("--import=")
+        })
+}
+
+pub(super) fn runtime_flags_only(flags: &[String], inline: bool) -> bool {
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         if flag == "--unhandled-rejections" {
             flags.next();
-        } else if flag != "--no-warnings" && !flag.starts_with("--unhandled-rejections=") {
+        } else if flag != "--no-warnings"
+            && !flag.starts_with("--unhandled-rejections=")
+            && !(inline && require_module_flag(flag).is_some())
+        {
             return false;
         }
     }
     true
+}
+
+// @ref LLP 0016.000#21-vm-diagnostic--microtask-cleanup-cratesibex-vmsrcdiagnosticsrs-hostrs — retain
+// the VM's sanitized trace. Print the dependency chain as a separate list.
+pub(super) fn report_thrown(vm: &Vm) {
+    let mut report = vm.inspect_pending_exception();
+    let mut chain = Vec::new();
+    if let Some(code) = report.code.as_deref()
+        && matches!(
+            code,
+            "ERR_REQUIRE_ASYNC_MODULE" | "ERR_REQUIRE_CYCLE_MODULE" | "ERR_REQUIRE_ESM"
+        )
+    {
+        if let Some((message, files)) = report.summary.split_once("\nRequire stack:\n") {
+            chain = files
+                .lines()
+                .map_while(|line| line.strip_prefix("- "))
+                .map(|file| file.chars().filter(|c| !c.is_control()).collect::<String>())
+                .collect();
+            report.summary = message.to_owned();
+        }
+        report.summary = format!("[{code}] {}", report.summary);
+    }
+    eprintln!("{}", report.format_with_stack());
+    if !chain.is_empty() {
+        eprintln!("Require stack:");
+        for file in chain {
+            eprintln!("- {file}");
+        }
+    }
 }
 
 pub(super) fn locate_aot_rt_lib(

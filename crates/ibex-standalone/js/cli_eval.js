@@ -1,5 +1,9 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — only -e and -p.
 export function init() {
+  const {requireModuleFlag} = globalThis.__ibex_cli_handle._ctx;
+  let enabled = true;
+  for (const flag of process.execArgv) enabled = requireModuleFlag(flag) ?? enabled;
+  process.features = Object.freeze({...process.features,require_module:enabled});
   const lookup = process.getBuiltinModule;
   const Module = lookup("module");
   const entry = new Module("[eval]");

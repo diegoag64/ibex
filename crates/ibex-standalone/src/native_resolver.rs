@@ -55,11 +55,12 @@ pub enum NativeCompileResult {
 }
 
 pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
-    resolvers_with_conditions(source, None, &[])
+    resolvers_with_conditions(source, source, None, &[])
 }
 
 pub(crate) fn resolvers_with_conditions(
     source: bool,
+    module_sync: bool,
     conditions: Option<Vec<String>>,
     extra: &[String],
 ) -> (Resolver, Resolver) {
@@ -80,8 +81,8 @@ pub(crate) fn resolvers_with_conditions(
         (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
     ];
 
-    // @ref LLP 0019.003#6-source-loader — only the trusted source loader
-    // supports synchronous ESM in both precompiled and discovered graphs.
+    // @ref LLP 0019.003#6-source-loader — use the same condition for
+    // precompiled edges, inline expressions and discovered graphs.
     let mut import = vec!["node".into(), "import".into(), "module".into(), "default".into()];
     let mut require = vec!["node".into(), "require".into(), "default".into()];
     if source {
@@ -91,6 +92,8 @@ pub(crate) fn resolvers_with_conditions(
         for (_, choices) in &mut extension_alias {
             choices.rotate_right(1);
         }
+    }
+    if module_sync {
         import.push("module-sync".into());
         require.push("module-sync".into());
     }
@@ -112,6 +115,11 @@ pub(crate) fn resolvers_with_conditions(
     });
 
     let mut extensions = extensions;
+    // @ref LLP 0019.003#6-source-loader — .cjs/.mjs are explicit
+    // formats, never implicit alternatives for a missing file or index.
+    if source {
+        extensions.retain(|ext| !matches!(ext.as_str(), ".mjs" | ".cjs" | ".mts"));
+    }
     extensions.push(".node".into());
     let cjs = Resolver::new(ResolveOptions {
         condition_names: require,
@@ -145,7 +153,7 @@ impl From<String> for NativeCompileError {
 pub(crate) enum GraphMode {
     Closed,
     Source,
-    Runtime(std::collections::HashSet<String>, Vec<String>),
+    Runtime(std::collections::HashSet<String>, Vec<String>, bool),
     Hooks(HookGraph),
 }
 
@@ -162,7 +170,7 @@ struct StandaloneResolver {
     mode: GraphMode,
     entry_canon: PathBuf,
     inline_entry: Option<(String, String)>,
-    inline_command: bool,
+    inline_require_module: Option<bool>,
     ibx_mode: IbxLinkMode,
     no_cache: bool,
     leaf_cache_dir: Option<TrustedCacheDir>,
@@ -185,7 +193,9 @@ struct StandaloneResolver {
 impl StandaloneResolver {
     fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode, no_cache: bool, mode: GraphMode) -> Self {
         let (esm_resolver, cjs_resolver) = match &mode {
-            GraphMode::Runtime(_, extra) => resolvers_with_conditions(true, None, extra),
+            GraphMode::Runtime(_, extra, sync) => {
+                resolvers_with_conditions(true, *sync, None, extra)
+            }
             _ => build_resolvers(!matches!(mode, GraphMode::Closed)),
         };
         let leaf_cache_dir = if no_cache {
@@ -198,7 +208,7 @@ impl StandaloneResolver {
             mode,
             entry_canon,
             inline_entry: None,
-            inline_command: false,
+            inline_require_module: None,
             ibx_mode,
             no_cache,
             leaf_cache_dir,
@@ -475,6 +485,24 @@ fn ambiguous_format(mode: &GraphMode, raw: &str) -> ModuleFormat {
     }
 }
 
+// @ref LLP 0019.003#6-source-loader — a dependency without package.json
+// cannot inherit the enclosing application's "type" across node_modules.
+pub(crate) fn package_type(found: &oxc_resolver::Resolution) -> Option<ModuleType> {
+    let kind = found.module_type()?;
+    if found.path().extension().is_some_and(|ext| ext == "js")
+        && let Some(dir) = found
+            .path()
+            .ancestors()
+            .find(|p| p.ends_with("node_modules"))
+        && found
+            .package_json()
+            .is_none_or(|pkg| !pkg.path().starts_with(dir))
+    {
+        return None;
+    }
+    Some(kind)
+}
+
 fn classify_module_format(
     mode: &GraphMode,
     path: &Path,
@@ -524,7 +552,7 @@ impl ModuleResolver for StandaloneResolver {
     }
 
     fn cjs_entry_global(&self) -> Option<&'static str> {
-        self.inline_command.then_some("module")
+        self.inline_require_module.map(|_| "module")
     }
 
     // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
@@ -639,7 +667,13 @@ impl StandaloneResolver {
                 self.esm_resolver
                     .resolve_file(&self.entry_canon, spec)
                     .ok()
-                    .and_then(|r| r.module_type())
+                    .and_then(|r| {
+                        if self.source_loader().is_some() {
+                            package_type(&r)
+                        } else {
+                            r.module_type()
+                        }
+                    })
             } else {
                 None
             };
@@ -746,6 +780,46 @@ impl StandaloneResolver {
             });
         }
 
+        // @ref LLP 0019.003#6-source-loader — precompile literal data
+        // modules with the graph. Keep lazy loads catchable and never
+        // resolve a relative import against a data URL as a local path.
+        if self.source_loader().is_some() && spec.starts_with("data:") {
+            if can_defer {
+                return Err(ResolveError::deferred_load(spec));
+            }
+            let data = data_url::DataUrl::process(spec.split(['?', '#']).next().unwrap_or(spec))
+                .map_err(|_| ResolveError::new("Invalid data URL"))?;
+            if !data.mime_type().matches("text", "javascript")
+                && !data.mime_type().matches("application", "javascript")
+            {
+                return Err(ResolveError::new("Expected a JavaScript data URL"));
+            }
+            let (bytes, _) = data
+                .decode_to_vec()
+                .map_err(|_| ResolveError::new("Invalid data URL encoding"))?;
+            let source = String::from_utf8_lossy(&bytes).into_owned();
+            let id = spec.to_owned();
+            self.scan_source_features(&source);
+            self.total_source_bytes += source.len();
+            self.local_modules += 1;
+            return Ok(ResolvedModule {
+                id,
+                source,
+                format: ModuleFormat::Esm,
+                package_id: "app".into(),
+                side_effects: true,
+                inject_globals: Vec::new(),
+            });
+        }
+        if req.importer_id.is_some_and(|id| id.starts_with("data:")) {
+            if can_defer {
+                return Err(ResolveError::deferred_load(spec));
+            }
+            return Err(ResolveError::new(
+                "Cannot resolve a file relative to a data URL",
+            ));
+        }
+
         // 3. Local (`./`, `../`, `/`) AND `node_modules` / `package.json` `exports`/`#imports`
         //    resolved natively via `oxc_resolver`.
         let importer_dir = req
@@ -836,7 +910,7 @@ throw err;"#
 
         // A nested graph can import an executing parent or a precompiled sibling.
         // Keep only a filename slot. The source host supplies the actual module.
-        if let GraphMode::Runtime(cached, _) = &self.mode
+        if let GraphMode::Runtime(cached, ..) = &self.mode
             && cached.contains(&resolved_id)
         {
             // A JSON slot still needs a valid initializer for the bytecode
@@ -875,8 +949,27 @@ throw err;"#
         let raw = fs::read_to_string(&resolved_path).map_err(|e| {
             ResolveError::new(format!("cannot read {}: {e}", resolved_path.display()))
         })?;
-        let format =
-            classify_module_format(&self.mode, &resolved_path, resolution.module_type(), &raw);
+        let kind = if self.source_loader().is_some() {
+            package_type(&resolution)
+        } else {
+            resolution.module_type()
+        };
+        let format = classify_module_format(&self.mode, &resolved_path, kind, &raw);
+        // An inline command has no live file loader. Keep the disabled
+        // require edge separate from a valid import of the same module.
+        if self.inline_require_module == Some(false)
+            && req.import_kind == ImportKind::CjsRequire
+            && format == ModuleFormat::Esm
+        {
+            return Ok(ResolvedModule {
+                id: format!("__ibex_require_esm/{resolved_id}.cjs"),
+                source: r#"throw Object.assign(new Error("require() of ES Module not supported. Use import() instead."), {code:"ERR_REQUIRE_ESM"});"#.into(),
+                format: ModuleFormat::Cjs,
+                package_id,
+                side_effects: true,
+                inject_globals: Vec::new(),
+            });
+        }
         // @ref LLP 0019.003#6-source-loader — a bundler hint cannot
         // suppress execution of a source import, including CLI bootstraps.
         let side_effects = self.source_loader().is_some()
@@ -1066,20 +1159,23 @@ pub fn compile_inline_source(
     virtual_name: &str,
     is_script: bool,
 ) -> Result<NativeCompileOutcome, NativeCompileError> {
-    compile_inline_entry(source, virtual_name, is_script, false)
+    compile_inline_entry(source, virtual_name, is_script, None)
 }
 
 /// @ref LLP 0019.003#3-built-in-identity-and-discovery — only -e and -p
 /// install an entry record on globalThis before the graph runs.
-pub fn compile_eval_source(source: &str) -> Result<NativeCompileOutcome, NativeCompileError> {
-    compile_inline_entry(source, "<eval>.ts", false, true)
+pub fn compile_eval_source(
+    source: &str,
+    sync: bool,
+) -> Result<NativeCompileOutcome, NativeCompileError> {
+    compile_inline_entry(source, "<eval>.ts", false, Some(sync))
 }
 
 fn compile_inline_entry(
     source: &str,
     virtual_name: &str,
     is_script: bool,
-    inline_command: bool,
+    inline_require_module: Option<bool>,
 ) -> Result<NativeCompileOutcome, NativeCompileError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let anchor = cwd.join(virtual_name);
@@ -1109,7 +1205,11 @@ fn compile_inline_entry(
 
     let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, GraphMode::Closed);
     resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
-    resolver.inline_command = inline_command;
+    if let Some(sync) = inline_require_module {
+        resolver.inline_require_module = Some(sync);
+        (resolver.esm_resolver, resolver.cjs_resolver) =
+            resolvers_with_conditions(false, sync, None, &[]);
+    }
     let opts = CompileOptions {
         is_typescript: true,
         is_script: false,

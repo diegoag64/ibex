@@ -464,6 +464,238 @@ ERR_WORKER_INVALID_EXEC_ARGV
     );
 }
 
+// @ref LLP 0019.003#6-source-loader — the last flag selects both
+// package conditions and whether require may start an ES module.
+#[test]
+fn require_module_flags_apply_before_package_resolution() {
+    let dir = TempDir::new("module_flags");
+    let root = dir.path();
+    fs::create_dir_all(root.join("node_modules/conditional")).unwrap();
+    for (file, source) in [
+        (
+            "node_modules/conditional/package.json",
+            "{\"exports\":{\"module-sync\":\"./sync.mjs\",\"require\":\"./r.cjs\",\"import\":\"./i.cjs\"}}",
+        ),
+        (
+            "node_modules/conditional/sync.mjs",
+            "export const value='sync'",
+        ),
+        (
+            "node_modules/conditional/r.cjs",
+            "module.exports={value:'require'}",
+        ),
+        (
+            "node_modules/conditional/i.cjs",
+            "module.exports={value:'import'}",
+        ),
+        (
+            "file.mjs",
+            "globalThis.ran=(globalThis.ran??0)+1;export const value=23;",
+        ),
+    ] {
+        fs::write(root.join(file), source).unwrap();
+    }
+    fs::write(
+        root.join("sync.cjs"),
+        r#"const assert=require('node:assert/strict');
+const {registerHooks}=require('node:module');
+const enabled=process.features.require_module;
+const expected=enabled ? 'sync' : 'require';
+const spec=process.argv[2];
+const first=require('conditional');
+assert.equal(first.value,expected);
+assert.equal(require(spec),first);
+const keys=[];
+const reg=registerHooks({resolve(name,ctx,next) {
+  keys.push(ctx.conditions.includes('module-sync'));
+  return next(name,ctx);
+}});
+assert(require.resolve(spec).endsWith(enabled?'/sync.mjs':'/r.cjs'));
+if (enabled) assert.equal(require('./file.mjs').value,23);
+else {
+  assert.throws(()=>require('./file.mjs'),{code:'ERR_REQUIRE_ESM'});
+  assert.equal(globalThis.ran,undefined);
+}
+Promise.all([import(spec),import('./file.mjs')]).then(([mod, file])=>{
+  assert.equal((mod.default??mod).value,enabled?'sync':'import');
+  assert.equal(file.value,23);
+  assert(keys.length>=2 && keys.every(x=>x===enabled));
+  reg.deregister();
+  console.log(enabled,first.value,globalThis.ran);
+});"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&dir, &["--no-require-module", "sync.cjs", "conditional"], 0),
+        "false require 1\n"
+    );
+    assert_eq!(
+        run(
+            &dir,
+            &[
+                "--no-experimental-require-module",
+                "--experimental-require-module",
+                "sync.cjs",
+                "conditional"
+            ],
+            0
+        ),
+        "true sync 1\n"
+    );
+    assert_eq!(
+        run(&dir, &["-p", "process.features.require_module"], 0),
+        "true\n"
+    );
+    assert_eq!(
+        run(
+            &dir,
+            &[
+                "--no-experimental-require-module",
+                "-e",
+                "try { require('./file.mjs'); } catch(e) { console.log(e.code,process.features.require_module); }"
+            ],
+            0
+        ),
+        "ERR_REQUIRE_ESM false\n"
+    );
+    #[cfg(feature = "workers")]
+    {
+        fs::write(root.join("workers.cjs"), r#"const {Worker,parentPort}=require('node:worker_threads');
+if (parentPort) parentPort.postMessage([process.features.require_module,require('conditional').value]);
+else {
+  const start=opts=>new Promise((resolve,reject)=>{
+    const child=new Worker(__filename,opts);
+    child.on('message',resolve);
+    child.on('error',reject);
+  });
+  Promise.all([start({}),start({execArgv:['--require-module']})])
+    .then(items=>console.log(JSON.stringify(items)));
+}"#).unwrap();
+        assert_eq!(
+            run(&dir, &["--no-require-module", "workers.cjs"], 0),
+            "[[false,\"require\"],[true,\"sync\"]]\n"
+        );
+    }
+}
+
+#[test]
+fn require_module_eviction_preserves_live_bindings() {
+    let dir = TempDir::new("module_view");
+    fs::write(
+        dir.path().join("esmview.mjs"),
+        "globalThis.times++;export let count=1; export default function(){return ++count}",
+    )
+    .unwrap();
+    fs::write(dir.path().join("bridge.cjs"), r#"globalThis.times=0
+const assert = require('node:assert/strict')
+const ns = require('./esmview.mjs')
+const id = require.resolve('./esmview.mjs')
+const mod = require.cache[id]
+assert(mod.loaded);assert.equal(mod.parent,module)
+assert.equal(mod.exports,ns);assert(module.children.includes(mod))
+assert.equal(require(id),ns)
+const isNS = require("node:util").types.isModuleNamespaceObject
+assert(isNS(ns))
+assert.equal(isNS(Object.freeze(Object.assign(Object.create(null),{[Symbol.toStringTag]:'Module'}))),false)
+assert.equal(isNS(new Proxy(ns,{})),false)
+delete require.cache[id]
+const next = require(id)
+assert.notEqual(next,ns)
+assert.equal(next.default,ns.default)
+assert.equal(globalThis.times,1)
+import('./esmview.mjs').then(x=>{assert.equal(x.default,ns.default);assert(isNS(x));console.log(globalThis.times,x.default(),ns.count,next.count)})"#).unwrap();
+    assert_eq!(run(&dir, &["bridge.cjs"], 0), "1 2 2 2\n");
+}
+
+#[test]
+fn require_module_cycles_roll_back_commonjs_records() {
+    let dir = TempDir::new("module_cycles");
+    for (file, source) in [
+        ("a.mjs", "import './b.cjs';"),
+        ("b.cjs", "require('./a.mjs');"),
+        (
+            "c.mjs",
+            "import {createRequire} from 'node:module';createRequire(import.meta.url)('./d.mjs');",
+        ),
+        ("d.mjs", "import './c.mjs';"),
+        ("pure.mjs", "export {value} from './other.mjs';"),
+        ("other.mjs", "import './pure.mjs';export const value=3;"),
+    ] {
+        fs::write(dir.path().join(file), source).unwrap();
+    }
+    fs::write(
+        dir.path().join("cycles.cjs"),
+        r#"const assert=require('node:assert/strict');
+for (const name of ['./a.mjs','./b.cjs','./c.mjs']) {
+  assert.throws(()=>require(name),{code:'ERR_REQUIRE_CYCLE_MODULE'});
+  assert.equal(require.cache[require.resolve(name)],undefined);
+}
+assert.deepEqual(module.children.map(m=>m.id),[]);
+assert.equal(require('./pure.mjs').value,3);
+console.log('cycles');"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["cycles.cjs"], 0), "cycles\n");
+}
+
+#[test]
+fn require_module_reexports_are_discovered_without_execution() {
+    let dir = TempDir::new("module_names");
+    let root = dir.path();
+    let dep = root.join("node_modules/legacy");
+    fs::create_dir_all(&dep).unwrap();
+    fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    fs::write(dep.join("index.js"), "if(globalThis.pick)module.exports=require('./cold.cjs');exports.regular=2;Object.defineProperty(exports,'hidden',{value:4});").unwrap();
+    fs::write(
+        dep.join("cold.cjs"),
+        "globalThis.executed=true;module.exports.conditional=3;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("named.mjs"),
+        r#"import assert from 'node:assert/strict';
+import * as ns from 'legacy';
+import {isModuleNamespaceObject} from 'node:util/types';
+assert(isModuleNamespaceObject(ns));
+assert.equal(ns.hidden,4);
+assert.equal(ns.conditional,undefined);
+assert.equal(ns.default,ns['module.exports']);
+assert.equal(globalThis.executed,undefined);
+console.log(Object.keys(ns).join(','));"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&dir, &["named.mjs"], 0),
+        "conditional,default,hidden,module.exports,regular\n"
+    );
+    fs::write(root.join("explicit.mjs"), "export const ok=true;").unwrap();
+    fs::write(
+        root.join("explicit.cjs"),
+        "require('assert').throws(()=>require('./explicit'),{code:'MODULE_NOT_FOUND'});",
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["explicit.cjs"], 0), "");
+}
+
+#[test]
+fn require_module_data_url_identity_includes_fragment() {
+    let dir = TempDir::new("module_data");
+    fs::write(dir.path().join("urls.mjs"), r#"import assert from 'node:assert/strict'
+import {isModuleNamespaceObject} from 'node:util/types'
+import * as fixed from "data:text/javascript,globalThis.num%3D(globalThis.num%7C%7C0)%2B1%3Bexport%20default%20import.meta.url#one"
+const spec='data:text/javascript,globalThis.num%3D(globalThis.num%7C%7C0)%2B1%3Bexport%20default%20import.meta.url#one'
+assert.equal(fixed.default,spec)
+assert.equal(fixed,await import(spec))
+assert.equal(await import(spec),fixed)
+const second=await import(spec.replace('#one','#two'))
+assert.notStrictEqual(fixed,second)
+assert.equal(globalThis.num,2)
+assert.equal((await import("data:text/javascript;base64,ZXhwb3J0IGRlZmF1bHQgNDI=")).default,42)
+assert(isModuleNamespaceObject(second))
+console.log(globalThis.num, fixed.default.slice(-4), second.default.slice(-4))"#).unwrap();
+    assert_eq!(run(&dir, &["urls.mjs"], 0), "2 #one #two\n");
+}
+
 #[test]
 fn require_esm_checks_transitive_await_before_any_evaluation() {
     let dir = TempDir::new("require_esm");

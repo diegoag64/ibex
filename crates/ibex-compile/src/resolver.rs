@@ -962,6 +962,13 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         let num_mods = live_nodes.len();
         let has_cjs = live_nodes.iter().any(|n| n.format == ModuleFormat::Cjs);
+        // Collect names while the semantic trees are still available.
+        // No second parse and no metadata in closed graphs.
+        let hints = if registration.is_some() && has_cjs {
+            live_nodes.iter().map(crate::cjs::export_hints).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut is_async: Vec<bool> = live_nodes.iter().map(|n| n.has_own_tla).collect();
         let mut changed = true;
@@ -1091,7 +1098,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            (hook, paths)
+            crate::modules_bundle::SourceFiles { hook, paths, hints }
         });
         let bootstrap = build_bundle_entry(
             &mut module,

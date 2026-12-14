@@ -52,6 +52,11 @@ pub(crate) fn path_to_file_url(path: &Path) -> String {
 
 /// Convert an in-memory `CompileOptions::filename` into a canonical `import.meta.url` specifier.
 pub(crate) fn filename_to_url(filename: &str) -> String {
+    // @ref LLP 0019.003#6-source-loader — a data URL is already the
+    // module identity. Preserve escapes and the entire fragment.
+    if filename.starts_with("data:") {
+        return filename.to_string();
+    }
     if filename.starts_with("file://") {
         return filename.to_string();
     }
@@ -132,7 +137,7 @@ pub(crate) fn build_bundle_entry(
     return_module_namespace: bool,
     checkpoint: Option<&str>,
     entry_global: Option<&str>,
-    host_files: Option<(&str, Vec<Option<String>>)>,
+    host_files: Option<SourceFiles<'_>>,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
     let mut num_ics = 0u16;
@@ -215,7 +220,7 @@ pub(crate) fn build_bundle_entry(
     // @ref LLP 0019.003#6-source-loader — the standalone loader owns require.cache.
     // Capture its runner in both static dependencies and lazy imports. Preserve the
     // original state machine for ESM, including rejected promises.
-    if let Some((hook, paths)) = host_files {
+    if let Some(SourceFiles { hook, paths, hints }) = host_files {
         // Pass the transitive TLA flags so synchronous require can reject
         // before calling a single initializer. Closed graphs keep their ABI.
         let files = call_base + 2;
@@ -234,8 +239,34 @@ pub(crate) fn build_bundle_entry(
         ir.emit(Opcode::Mov, &[call_base + 3, init_fns]);
         ir.emit(Opcode::Mov, &[call_base + 4, mods_arr]);
         ir.emit(Opcode::Mov, &[call_base + 5, is_async_arr]);
-        ir.emit(Opcode::Call, &[run_dep, call_base, 4]);
-        max_regs = u16::from(call_base) + 6;
+        // @ref LLP 0019.003#6-source-loader — sparse rows carry literal
+        // export names and numeric re-export targets to the file loader.
+        let rows = call_base + 6;
+        let row = call_base + 7;
+        ir.emit(Opcode::NewArray, &[rows, 0, 0]);
+        for (id, names) in hints.into_iter().enumerate() {
+            if names.is_empty() {
+                continue;
+            }
+            ir.emit(Opcode::NewArray, &[row, 0, 0]);
+            emit_int(&mut ir, module, pools, tmp, id)?;
+            ir.emit(Opcode::ArrayPush, &[row, tmp]);
+            for hint in names {
+                match hint {
+                    crate::cjs::ExportHint::Name(name) => {
+                        let [a, b, c, d] = module.intern_string(&name).to_le_bytes();
+                        ir.emit(Opcode::LoadStr, &[tmp, a, b, c, d]);
+                    }
+                    crate::cjs::ExportHint::Reexport(dep) => {
+                        emit_int(&mut ir, module, pools, tmp, dep)?
+                    }
+                }
+                ir.emit(Opcode::ArrayPush, &[row, tmp]);
+            }
+            ir.emit(Opcode::ArrayPush, &[rows, row]);
+        }
+        ir.emit(Opcode::Call, &[run_dep, call_base, 5]);
+        max_regs = u16::from(call_base) + 8;
         emit_int(&mut ir, module, pools, tmp, m)?;
         ir.emit(Opcode::PutByVal, &[mods_arr, tmp, run_dep]);
     }
@@ -305,6 +336,12 @@ pub(crate) fn build_bundle_entry(
         code,
         handlers,
     })
+}
+
+pub(crate) struct SourceFiles<'a> {
+    pub hook: &'a str,
+    pub paths: Vec<Option<String>>,
+    pub hints: Vec<Vec<crate::cjs::ExportHint>>,
 }
 
 /// Emit `<mod_run_dep>(id)` with explicit 4-state evaluation machine:

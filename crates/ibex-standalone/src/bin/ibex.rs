@@ -68,6 +68,7 @@ Run Options:
   --unhandled-rejections=MODE  throw (default), strict, warn, warn-with-error-code or none
   --experimental-import-meta-resolve
                              Accept a parent URL in import.meta.resolve
+  --[no-]require-module      Allow synchronous require of ES modules (default on)
   -e, --eval <code>          Evaluate TypeScript/JS code directly
   -p, --print <expr>         Evaluate expression and print formatted result (also -pe, -ep)
   --profile <p>              auto | cli | crypto | net | sqlite (default: auto)
@@ -266,6 +267,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 }
             }
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" | "--no-warnings" => preloads.push(arg.to_owned()),
+            flag if require_module_flag(flag).is_some() => preloads.push(arg.to_owned()),
             flag if flag == "--unhandled-rejections"
                 || flag.starts_with("--unhandled-rejections=") =>
             {
@@ -682,10 +684,7 @@ fn build_vfs(embeds: &[(PathBuf, Option<String>)]) -> Result<EmbeddedVfs, String
 
 fn report_vm_error(vm: &Vm, err: &VmError) {
     match err {
-        VmError::Thrown(_) => {
-            let report = vm.inspect_pending_exception();
-            eprintln!("{}", report.format_with_stack());
-        }
+        VmError::Thrown(_) => report_thrown(vm),
         other => eprintln!("ibex: {other}"),
     }
 }
@@ -770,12 +769,7 @@ fn execute_run(opts: RunOpts) -> i32 {
                             return EXIT_USAGE_OR_IO;
                         }
                     }
-                } else if opts.bundler != BundlerMode::Bun && opts.preloads.iter().any(|flag|
-                    matches!(flag.as_str(), "-r" | "--require" | "--import")
-                        || matches!(flag.as_str(), "--conditions" | "-C")
-                        || flag.starts_with("--conditions=") || flag.starts_with("-C=")
-                        || flag.starts_with("--require=") || flag.starts_with("--import=")
-                ) {
+                } else if opts.bundler != BundlerMode::Bun && needs_loader_start(&opts.preloads) {
                     source_entry = Some(path);
                     (include_bytes!(concat!(env!("OUT_DIR"), "/cli_start.ibc")).to_vec(), StubProfile::Cli, label)
                 } else {
@@ -822,11 +816,12 @@ fn execute_run(opts: RunOpts) -> i32 {
             print_result: pr,
         } => {
             print_result = pr;
+            let sync = require_module_enabled(&opts.preloads);
             let compile_res = if pr {
                 let wrapped = format!("globalThis.__ibex_print_result = (\n{code}\n);");
-                compile_eval_source(&wrapped).or_else(|_| compile_eval_source(code))
+                compile_eval_source(&wrapped, sync).or_else(|_| compile_eval_source(code, sync))
             } else {
-                compile_eval_source(code)
+                compile_eval_source(code, sync)
             };
             match compile_res {
                 Ok(out) => (out.ibc_bytes, out.required_profile, "<eval>".to_owned()),
@@ -838,7 +833,8 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
     };
 
-    if source_entry.is_none() && !runtime_flags_only(&opts.preloads) {
+    let inline = matches!(opts.source, RunSource::Eval { .. });
+    if source_entry.is_none() && !runtime_flags_only(&opts.preloads, inline) {
         eprintln!("ibex: preload and source map options require a native source file");
         return EXIT_USAGE_OR_IO;
     }
@@ -870,7 +866,6 @@ fn execute_run(opts: RunOpts) -> i32 {
         .unwrap_or_else(|_| "ibex".to_owned());
     let mut argv = Vec::with_capacity(opts.run_args.len() + 2);
     argv.push(exe_argv0);
-    let inline = matches!(opts.source, RunSource::Eval { .. });
     if !inline {
         argv.push(script_label);
     }

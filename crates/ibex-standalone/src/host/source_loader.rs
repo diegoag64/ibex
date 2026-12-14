@@ -204,7 +204,10 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             return super::alloc_str_array(vm, &ibex_compile::static_module_requests(&path, &source));
         }
         let (esm, _) = build_resolvers(true);
-        let kind = esm.resolve_file(Path::new(&path), &path).ok().and_then(|r| r.module_type());
+        let kind = esm
+            .resolve_file(Path::new(&path), &path)
+            .ok()
+            .and_then(|r| crate::native_resolver::package_type(&r));
         return match kind {
             Some(oxc_resolver::ModuleType::Module) => alloc_str_val(vm, "module"),
             Some(oxc_resolver::ModuleType::CommonJs) => alloc_str_val(vm, "commonjs"),
@@ -243,6 +246,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         return Err(throw_io(vm, "Native addons are disabled"));
     }
     let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    let module_sync = args.get(5).and_then(|v| v.as_bool()).unwrap_or(true);
     let extra = args.get(4).filter(|v| v.is_object())
         .map(|&v| super::proc_ops::read_js_string_array(vm, v)).transpose()?.unwrap_or_default();
     if let Some(&spec) = args.get(1).filter(|arg| arg.is_string()) {
@@ -256,9 +260,17 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             }
             return Ok(Value::UNDEFINED);
         }
-        let conditions = args.get(3).filter(|v| v.is_object())
-            .map(|&v| super::proc_ops::read_js_string_array(vm, v)).transpose()?;
-        let (esm, cjs) = crate::native_resolver::resolvers_with_conditions(true, conditions, &extra);
+        let conditions = args
+            .get(3)
+            .filter(|v| v.is_object())
+            .map(|&v| super::proc_ops::read_js_string_array(vm, v))
+            .transpose()?;
+        let (esm, cjs) = crate::native_resolver::resolvers_with_conditions(
+            true,
+            module_sync,
+            conditions,
+            &extra,
+        );
         let resolver = if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
             esm
         } else {
@@ -289,7 +301,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         let names = super::proc_ops::read_js_string_array(
             vm, args.get(1).copied().unwrap_or(Value::UNDEFINED),
         )?;
-        GraphMode::Runtime(names.into_iter().collect(), extra)
+        GraphMode::Runtime(names.into_iter().collect(), extra, module_sync)
     };
     let graph =
         compile_graph(Path::new(&path), true, IbxLinkMode::Js, false, mode).map_err(|e| {
@@ -299,11 +311,18 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
                 throw_io(vm, &e.message)
             }
         })?;
-    let NativeCompileResult::Compiled(out) = graph else {
-        return Err(throw_io(
-            vm,
-            "ibex: this runtime dependency requires bundling",
-        ));
+    let out = match graph {
+        NativeCompileResult::Compiled(out) => out,
+        NativeCompileResult::NeedsBun(reason) => {
+            // Instantiation errors precede the top-level await check.
+            if let Some((_, detail)) = reason.split_once(": SyntaxError: ") {
+                return Err(vm.make_syntax_error(&detail.replace('"', "'")));
+            }
+            return Err(throw_io(
+                vm,
+                "ibex: this runtime dependency requires bundling",
+            ));
+        }
     };
     match vm.run_source_module(out.ibc_bytes, out.source_files) {
         Ok(namespace) => Ok(namespace),
