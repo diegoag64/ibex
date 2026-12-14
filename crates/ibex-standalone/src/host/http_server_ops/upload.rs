@@ -5,7 +5,7 @@ use std::sync::mpsc::Sender;
 
 pub(super) struct Reader {
     demand: tokio_mpsc::Sender<()>,
-    // Removing the pending response also cancels a blocked socket read.
+    // Removing the pending request also cancels a blocked socket read.
     _lifetime: oneshot::Sender<()>,
     pub handoff: Option<oneshot::Sender<Upgrade>>,
 }
@@ -102,7 +102,7 @@ pub(super) async fn collect(
 impl Source {
     async fn pump(
         mut self,
-        cfg: Arc<ServerConfig>,
+        active: Arc<InFlight>,
         mut body: Incoming,
         id: u64,
         tx: Sender<HostEvent>,
@@ -111,7 +111,8 @@ impl Source {
             tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id, part }))
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         };
-        let read = timed(&cfg, async {
+        let cfg = &active.0;
+        let read = timed(cfg, async {
             let mut received = 0usize;
             while self.demand.recv().await.is_some() {
                 let Some(frame) = body.frame().await else {
@@ -123,7 +124,7 @@ impl Source {
                         if received > cfg.max_body_bytes {
                             return Err(StatusCode::PAYLOAD_TOO_LARGE);
                         }
-                        let permit = reserve(&cfg, data.len().div_ceil(BODY_BUDGET_UNIT)).await?;
+                        let permit = reserve(cfg, data.len().div_ceil(BODY_BUDGET_UNIT)).await?;
                         send(Part::Data(data, permit))?;
                     }
                     Err(frame) => {
@@ -144,14 +145,14 @@ impl Source {
 
     pub(super) async fn respond(
         self,
-        cfg: Arc<ServerConfig>,
+        active: Arc<InFlight>,
         incoming: Incoming,
         id: u64,
         tx: Sender<HostEvent>,
         mut response: oneshot::Receiver<OutboundResponse>,
         conn: Arc<HttpConnection>,
     ) -> Result<Result<OutboundResponse, oneshot::error::RecvError>, StatusCode> {
-        let mut pump = Box::pin(self.pump(cfg, incoming, id, tx));
+        let mut pump = Box::pin(self.pump(active, incoming, id, tx.clone()));
         tokio::select! {
             result = &mut pump => {
                 result?;
@@ -164,6 +165,7 @@ impl Source {
                 if head.is_ok() {
                     tokio::spawn(async move {
                         if pump.await.is_err() {
+                            let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::ClientClosed { req_id: id }));
                             conn.close.notify_one();
                         }
                     });
@@ -209,11 +211,15 @@ pub(super) fn deliver(vm: &mut Vm, root: usize, id: u64, part: Part) -> Result<(
             // Do not give the raw socket to TCP until Hyper has consumed all
             // framing, including trailers. A failed upload drops the sender.
             let pending = shared_pending_map();
-            if let Some(p) = pending.lock().unwrap().get_mut(&id)
-                && let Some(sender) = p.upload.take().and_then(|u| u.handoff)
-                && let Some(conn) = p.upgrade.take()
-            {
-                p.handoff(&conn, sender);
+            let mut map = pending.lock().unwrap();
+            if let Some(p) = map.get_mut(&id) {
+                if let Some(sender) = p.upload.take().and_then(|u| u.handoff)
+                    && let Some(conn) = p.upgrade.take()
+                {
+                    p.handoff(&conn, sender);
+                } else if p.head_tx.is_none() && p.stream_tx.is_none() {
+                    map.remove(&id);
+                }
             }
             scope.get(key)
         }

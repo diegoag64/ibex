@@ -9,8 +9,12 @@ export function init(host, standalone, buffers) {
     target._events = Object.create(null);
     target._maxListeners = undefined;
   }
-  class EventEmitter {
-    constructor() { initEmitter(this); }
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — legacy
+  // subclasses also initialize existing receivers via EventEmitter.call.
+  function EventEmitter() {
+    if (!Object.hasOwn(this, "_events") || !this._events) initEmitter(this);
+  }
+  class EmitterMethods {
     setMaxListeners(n) { this._maxListeners = n; return this; }
     getMaxListeners() { return this._maxListeners ?? EventEmitter.defaultMaxListeners; }
     on(type, fn) {
@@ -74,6 +78,8 @@ export function init(host, standalone, buffers) {
       return true;
     }
   }
+  EventEmitter.prototype = EmitterMethods.prototype;
+  Object.defineProperty(EventEmitter.prototype, "constructor", {value:EventEmitter});
   EventEmitter.defaultMaxListeners = 10;
   let objectWaterMark = 16, byteWaterMark = 65536;
   function getDefaultHighWaterMark(objectMode) { return objectMode ? objectWaterMark : byteWaterMark; }
@@ -93,7 +99,10 @@ export function init(host, standalone, buffers) {
         modules["node:util"].inspect(n)), {code:"ERR_INVALID_ARG_VALUE"});
     return n;
   }
-  class Stream extends EventEmitter { static Stream = Stream; }
+  function Stream() { EventEmitter.call(this); }
+  Object.setPrototypeOf(Stream.prototype, EventEmitter.prototype);
+  Object.setPrototypeOf(Stream, EventEmitter);
+  Stream.Stream = Stream;
   // @ref LLP 0019.003#51-duplex-tcp — expose live queue state to older stream consumers.
   function writableState(s) {
     return s._writeView ??= {

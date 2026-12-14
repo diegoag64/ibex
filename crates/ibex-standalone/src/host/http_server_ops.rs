@@ -166,11 +166,22 @@ struct OutboundResponse {
     done_guard: Option<ResponseFlushGuard>,
 }
 
+// A response can finish while Hyper is still reading its request. Keep
+// graceful shutdown waiting for both sides of that exchange.
+struct InFlight(Arc<ServerConfig>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.0.in_flight_reqs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drain_notify.notify_waiters();
+        }
+    }
+}
+
 struct ResponseFlushGuard {
     server_id: u64,
     req_id: u64,
-    in_flight: Arc<AtomicUsize>,
-    drain_notify: Arc<tokio::sync::Notify>,
+    _active: Arc<InFlight>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     client_closed_sent: Arc<AtomicBool>,
     finished_normally: bool,
@@ -184,10 +195,6 @@ impl Drop for ResponseFlushGuard {
                 .send(HostEvent::HttpServer(HttpServerEvent::ClientClosed {
                     req_id: self.req_id,
                 }));
-        }
-        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            self.drain_notify.notify_waiters();
         }
         let _ = self
             .event_tx
@@ -206,6 +213,7 @@ enum StreamFrame {
 struct StreamingRespBody {
     rx: tokio_mpsc::Receiver<StreamFrame>,
     done_guard: Option<ResponseFlushGuard>,
+    remaining: Option<u64>,
     ended: bool,
 }
 
@@ -221,7 +229,18 @@ impl hyper::body::Body for StreamingRespBody {
             return Poll::Ready(None);
         }
         match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(StreamFrame::Chunk(b))) => Poll::Ready(Some(Ok(Frame::data(b)))),
+            Poll::Ready(Some(StreamFrame::Chunk(b))) => {
+                // Hyper can drop a fixed-length body immediately after
+                // the last byte. No final poll for EOF is guaranteed.
+                if let Some(n) = self.remaining {
+                    let left = n.saturating_sub(b.len() as u64);
+                    self.remaining = Some(left);
+                    if left == 0 && let Some(guard) = &mut self.done_guard {
+                        guard.finished_normally = true;
+                    }
+                }
+                Poll::Ready(Some(Ok(Frame::data(b))))
+            }
             Poll::Ready(Some(StreamFrame::Abort)) => {
                 self.ended = true;
                 self.done_guard.take();
@@ -596,11 +615,11 @@ async fn handle_hyper_request(
     let (head_tx, head_rx) = oneshot::channel::<OutboundResponse>();
     let client_closed_sent = Arc::new(AtomicBool::new(false));
     cfg.in_flight_reqs.fetch_add(1, Ordering::AcqRel);
+    let active = Arc::new(InFlight(cfg.clone()));
     let guard = ResponseFlushGuard {
         server_id: cfg.server_id,
         req_id,
-        in_flight: cfg.in_flight_reqs.clone(),
-        drain_notify: cfg.drain_notify.clone(),
+        _active: active.clone(),
         event_tx: event_tx.clone(),
         client_closed_sent: client_closed_sent.clone(),
         finished_normally: false,
@@ -671,7 +690,7 @@ async fn handle_hyper_request(
     };
 
     let response = if let (Some(source), Some(conn)) = (source, connection) {
-        match source.respond(cfg, incoming, req_id, event_tx, head_rx, conn).await {
+        match source.respond(active, incoming, req_id, event_tx, head_rx, conn).await {
             Ok(result) => result,
             Err(status) => return Ok(upload::rejected(status)),
         }
@@ -1098,7 +1117,17 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             if let Some(ch) = map.get_mut(&req_id)
                 && let Some(head_tx) = ch.head_tx.take()
             {
-                let guard = ch.guard.take();
+                let remaining = if args.get(4).and_then(|v| v.as_bool()) == Some(false) {
+                    Some(0)
+                } else {
+                    headers.iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+                };
+                let mut guard = ch.guard.take();
+                if remaining == Some(0) && let Some(g) = &mut guard {
+                    g.finished_normally = true;
+                }
                 ch.stream_tx = Some(stream_tx);
                 let ok = head_tx
                     .send(OutboundResponse {
@@ -1107,6 +1136,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                         body: OutboundBody::Stream(StreamingRespBody {
                             rx: stream_rx,
                             done_guard: guard,
+                            remaining,
                             ended: false,
                         }),
                         done_guard: None,
@@ -1165,7 +1195,16 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
         }
         OP_HTTP_SRV_RESP_END => {
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            shared_pending_map().lock().unwrap().remove(&req_id);
+            // Finish the outgoing stream now. Its request can still be
+            // streaming and needs its read handle through the final frame.
+            let pending = shared_pending_map();
+            let mut map = pending.lock().unwrap();
+            if let Some(p) = map.get_mut(&req_id) {
+                p.stream_tx = None;
+                if p.upload.is_none() {
+                    map.remove(&req_id);
+                }
+            }
             Ok(Value::UNDEFINED)
         }
         OP_HTTP_SRV_RESP_ABORT => {

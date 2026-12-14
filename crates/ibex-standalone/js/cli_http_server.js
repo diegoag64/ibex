@@ -26,13 +26,11 @@ export function init(host, handle) {
   function finishReq(reqId, state) {
     if (state.finished) return;
     state.finished = true;
-    if (state.upload && !state.upload.complete) {
-      // A response can finish before the body. Stop further reads but
-      // allow Hyper to flush the response before it closes the transport.
-      state.upload._cancelBody = undefined;
-      state.upload.destroy();
-    }
-    activeReqs.delete(reqId);
+    // Finishing the response does not abort an unread upload. Keep
+    // dispatching until EOF so the connection can be reused safely.
+    if (state.upload && !state.upload.complete && !state.upload.destroyed && !state.closed) {
+      if (state.upload.readableFlowing === null) state.upload.resume();
+    } else activeReqs.delete(reqId);
     if (state.server.pending > 0) state.server.pending--;
   }
 
@@ -131,6 +129,7 @@ export function init(host, handle) {
         "Internal Server Error",
       );
     } catch (_) {}
+    state.closed = true;
     finishReq(reqId, state);
   }
 
@@ -191,7 +190,10 @@ export function init(host, handle) {
     const state = activeReqs.get(id);
     if (!state || state.closed) return;
     state.receive(part);
-    if (state.upload.complete && state.upload.upgrade) finishReq(id, state);
+    if (state.upload.complete) {
+      if (state.finished) activeReqs.delete(id);
+      else if (state.upload.upgrade) finishReq(id, state);
+    }
   }
 
   function onHttpClientClosed(reqId) {
@@ -199,7 +201,14 @@ export function init(host, handle) {
     if (!state || state.closed) return;
     state.closed = true;
     // The host may still be writing a rejection (e.g. a chunked 413).
-    if (state.upload) state.upload._cancelBody = undefined;
+    if (state.upload) {
+      state.upload._cancelBody = undefined;
+      if (state.finished) {
+        activeReqs.delete(reqId);
+        state.upload.destroy();
+        return;
+      }
+    }
     if (state.response) {
       state.response.destroy();
       return;
@@ -504,10 +513,10 @@ function installNodeHttp(host, ctx, listen) {
         req.push(null);
       } else req.push(Buffer.from(part.buffer, part.byteOffset, part.byteLength));
     };
-    req._read = () => {
-      state.receive = ctx.bindContext(receive);
-      host.httpSrvRead(id);
-    };
+    // Network callbacks inherit the server's context. A reader requesting
+    // the next frame from inside middleware must not rebind the socket.
+    state.receive = ctx.bindContext(receive);
+    req._read = () => host.httpSrvRead(id);
     req._cancelBody = () => req.socket?.destroy();
   }
 
@@ -667,7 +676,7 @@ function installNodeHttp(host, ctx, listen) {
       }
       this.headersSent = true;
       this.socket?._touch();
-      if (!host.httpSrvRespHead(this._id, status, this.statusMessage, pairs)) this.destroy();
+      if (!host.httpSrvRespHead(this._id, status, this.statusMessage, pairs, this._hasBody)) this.destroy();
     }
     write(chunk, encoding, callback) {
       if (this.writableEnded) throw error("ERR_STREAM_WRITE_AFTER_END", "write after end");

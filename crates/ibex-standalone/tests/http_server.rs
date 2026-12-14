@@ -871,15 +871,18 @@ fn check_http_client(name: &str, script: &str, expected: &str) {
 fn node_upload_stream_and_upgrade_before_eof() {
     check_http_client(
         "post.cjs",
-        r#"const http = require("node:http"), net = require("node:net");
+        r#"const http = require("node:http");
+const net = require("node:net");
 const assert = require("node:assert/strict");
 const timeout = setTimeout(() => process.exit(2),5000);
+const ctx = new (require("node:async_hooks").AsyncLocalStorage)();
 let client;
 const server = http.createServer((req, res) => {
   assert.equal(req.complete,false);
   const parts = [];
   req.setEncoding("utf8");
-  req.on("data", chunk => {
+  ctx.run("middleware", () => req.on("data", chunk => {
+    assert.equal(ctx.getStore(), undefined);
     parts.push(chunk);
     if (parts.length === 1) {
       req.pause();
@@ -889,7 +892,8 @@ const server = http.createServer((req, res) => {
         req.resume();
       },10);
     }
-  });
+  }));
+  client.write("3\r\none\r\n");
   req.on("end", () => {
     assert.equal(req.complete,true);
     assert.equal(req.trailers["x-sum"], "six");
@@ -898,7 +902,7 @@ const server = http.createServer((req, res) => {
 });
 server.listen(0,"127.0.0.1",() => {
   client = net.connect(server.address().port,"127.0.0.1", () => {
-    client.write("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n3\r\none\r\n");
+    client.write("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n");
   });
   let result = "";
   client.on("data", chunk => result += chunk);

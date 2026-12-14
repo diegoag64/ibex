@@ -741,6 +741,94 @@ Promise.all([Async('return await 2')(), AsyncGenerator('yield 3')().next(),
     );
 }
 
+// @ref LLP 0019.003#5-http-server — keep the request alive after an early fixed-length reply.
+#[cfg(all(feature = "builder", feature = "net"))]
+#[test]
+fn source_http_graceful_close_drains_unread_post() {
+    let dir = std::env::temp_dir().join(format!("ibex-early-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("server.cjs");
+    fs::write(
+        &entry,
+        r#"
+const http = require("node:http");
+const timer = setTimeout(() => process.exit(2), 5000);
+let ended = false, closed = false, received = false;
+function check() {
+  if (closed && received) {
+    clearTimeout(timer);
+    console.log("drained");
+  }
+}
+const server = http.createServer((req, res) => {
+  req.on("end", () => { ended = req.complete; });
+  req.on("close", () => { closed = ended && !req.aborted; check(); });
+  res.end("ok");
+  server.close();
+});
+server.listen(0, "127.0.0.1", () => {
+  const req = http.request({method:"POST", host:"127.0.0.1", port:server.address().port}, res => {
+    res.on("end", () => { received = res.statusCode === 200; check(); });
+    res.resume();
+  });
+  req.write(Buffer.alloc(32769, "é"));
+  req.end();
+});
+"#,
+    )
+    .unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .arg(&entry)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(dir);
+    assert!(result.status.success() && result.stderr.is_empty(), "{result:?}");
+    assert_eq!(result.stdout, b"drained\n");
+}
+
+// @ref LLP 0019.003#32-binary-data — streaming parsers preserve split boundaries in byte views.
+#[test]
+fn multipart_buffer_views_and_legacy_receivers() {
+    let out = run_cli_js(
+        r#"
+const mods = globalThis.__ibex_node_modules;
+const assert = mods["node:assert/strict"], E = mods["node:events"], Stream = mods["node:stream"];
+function Counter() { E.call(this); }
+Counter.prototype = Object.create(E.prototype);
+const first = new Counter(), second = new Counter();
+let events = 0;
+first.on("file", () => events++);
+E.call(first);
+first.emit("file");
+second.emit("file");
+assert.equal(events, 1);
+function Sink() { Stream.call(this); }
+Sink.prototype = Object.create(Stream.prototype);
+const sink = new Sink();
+assert(sink instanceof E && sink instanceof Stream && Stream.Stream === Stream);
+const backing = Buffer.from("0123456789");
+assert.equal(backing.subarray(2, 8).copy(backing.subarray(4), 0, 0, 10), 6);
+assert.equal(backing.toString(), "0123234567");
+const target = new Uint16Array(5);
+assert.equal(backing.copy(target.subarray(1, 3), 1, "2", 8), 3);
+assert.deepEqual(Array.from(new Uint8Array(target.buffer)), [0,0,0,50,51,50,0,0,0,0]);
+assert.equal(backing.copy(target, 11), 0);
+assert.throws(() => backing.copy(target, -1), {code:"ERR_OUT_OF_RANGE"});
+assert.throws(() => backing.copy({}), {code:"ERR_INVALID_ARG_TYPE"});
+const b = Buffer.alloc(9).fill("ff61", 1, 8, "hex");
+assert.equal(b.latin1Slice(1, 3), "ÿa");
+assert.equal(b.asciiSlice(1, 3), "\x7fa");
+assert.equal(b.hexSlice(), "00ff61ff61ff61ff00");
+assert.equal(b.latin1Slice(10, 10), "");
+assert.throws(() => b.utf8Slice(0, 10), {code:"ERR_OUT_OF_RANGE"});
+assert.throws(() => b.fill("x", "bad"), {code:"ERR_UNKNOWN_ENCODING"});
+sink.once("end", message => globalThis.__p6_out = message);
+sink.emit("end", Buffer.from("!café!").utf8Slice(1, 6));
+"#,
+    );
+    assert_eq!(out, "café");
+}
+
 // @ref LLP 0019.003#41-file-io — fast-glob installs _write after constructing its PassThrough.
 #[test]
 fn pass_through_respects_async_writes_and_transform_flush() {
