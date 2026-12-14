@@ -145,20 +145,39 @@ export function init(host, handle) {
       e.code = "ERR_INVALID_URL_SCHEME";
       throw e;
     }
-    if (url.hostname && url.hostname !== "localhost") {
+    const windows = getOsInfo().platform === "win32";
+    if (!windows && url.hostname && url.hostname !== "localhost") {
       const e = new TypeError('File URL host must be "localhost" or empty');
       e.code = "ERR_INVALID_FILE_URL_HOST";
       throw e;
     }
-    if (/%2f/i.test(url.pathname)) {
-      const e = new TypeError("File URL path must not include encoded / characters");
+    if (/%2f/i.test(url.pathname) || (windows && /%5c/i.test(url.pathname))) {
+      const e = new TypeError("File URL path must not include encoded separators");
       e.code = "ERR_INVALID_FILE_URL_PATH";
       throw e;
     }
-    return decodeURIComponent(url.pathname);
+    const path = decodeURIComponent(url.pathname);
+    if (!windows) return path;
+    if (url.hostname) return "\\\\" + url.hostname + path.replace(/\//g, "\\");
+    if (!/^\/[A-Za-z]:\//.test(path)) {
+      const e = new TypeError("File URL path must be absolute");
+      e.code = "ERR_INVALID_FILE_URL_PATH";
+      throw e;
+    }
+    return path.slice(1).replace(/\//g, "\\");
   }
   function pathToFileURL(p) {
     const raw = String(p);
+    if (getOsInfo().platform === "win32") {
+      // Drive letters belong in the path. Only UNC paths supply a URL host.
+      let path = raw.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+      if (!/^[A-Za-z]:\//.test(path) && !path.startsWith("//")) {
+        const cwd = host.cwd().replace(/\\/g, "/");
+        path = path.startsWith("/") ? cwd.slice(0, 2) + path : cwd + "/" + path;
+      }
+      const prefix = path.startsWith("//") ? "file:" : "file:///";
+      return new URL(prefix + path.split("/").map(encodeFilePathSegment).join("/"));
+    }
     let resolved = pathResolve(raw);
     if (raw.endsWith("/") && resolved !== "/") resolved += "/";
     const encoded = resolved.split("/").map(encodeFilePathSegment).join("/");

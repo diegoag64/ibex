@@ -63,7 +63,7 @@ Run Options:
   --no-web                   Disable Web Fetch globals
 
 Build Options:
-  -o, --outfile <path>       Output binary path (default: ./<stem>)
+  -o, --outfile <path>       Output binary path (default: ./<stem>, .exe on Windows)
   --no-emit                  Validate, resolve, and compile without packaging or writing output
   --json                     Emit structured JSON build/check report to stdout
   --aot[=speed|size]         Compile via GNU C11 AOT (auto-selects hot loops on large bundles)
@@ -79,7 +79,7 @@ Build Options:
   --aot-cc <cc>              C compiler binary for --aot (default: clang)
   --emit-c <out.c>           Write generated C11 source (implies --aot)
   --profile <p>              auto | cli | crypto | net | sqlite (default: auto)
-  --target <target>          Cross-compile stub target (e.g. linux-x64, macos-arm64)
+  --target <target>          Cross-compile stub target (e.g. linux-x64, macos-arm64, windows-x64)
   --stub <path>              Explicit prebuilt ibex-stub path
   --bundler <mode>           auto | native | bun (default: auto)
   --embed <src>[=<mount>]    Embed asset file/dir into binary VFS
@@ -165,7 +165,7 @@ fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
     }
 }
 
-fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
+fn derive_default_build_output(entry: &Path, target: &str) -> Result<PathBuf, String> {
     let raw_stem = entry
         .file_stem()
         .and_then(|s| s.to_str())
@@ -181,7 +181,11 @@ fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
     } else {
         raw_stem
     };
-    let derived = PathBuf::from(name);
+    let derived = if target == "windows-x64" {
+        PathBuf::from(format!("{name}.exe"))
+    } else {
+        PathBuf::from(name)
+    };
     if derived == entry {
         return Err(format!(
             "refusing to overwrite input file {}; specify -o <out-bin>",
@@ -367,7 +371,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
             "--target" => {
                 i += 1;
                 let v = args.get(i).ok_or_else(|| {
-                    "--target requires a target name (e.g. linux-x64, macos-arm64)".to_string()
+                    "--target requires a target name (e.g. linux-x64, macos-arm64, windows-x64)".to_string()
                 })?;
                 if v.is_empty()
                     || v.starts_with('-')
@@ -506,7 +510,10 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
     } else {
         match output {
             Some(p) => Some(p),
-            None => Some(derive_default_build_output(&entry)?),
+            None => Some(derive_default_build_output(
+                &entry,
+                target.as_deref().unwrap_or_else(|| host_target_name()),
+            )?),
         }
     };
     Ok(CliCommand::Build(Box::new(BuildOpts {
@@ -1300,14 +1307,19 @@ mod tests {
     #[test]
     fn derives_default_build_outputs_and_parses_build_flags() {
         assert_eq!(
-            derive_default_build_output(Path::new("src/mytool.ts")).unwrap(),
+            derive_default_build_output(Path::new("src/mytool.ts"), "linux-x64").unwrap(),
             PathBuf::from("mytool")
         );
         assert_eq!(
-            derive_default_build_output(Path::new("packages/demo/index.ts")).unwrap(),
+            derive_default_build_output(Path::new("packages/demo/index.ts"), "linux-x64").unwrap(),
             PathBuf::from("demo")
         );
-        assert!(derive_default_build_output(Path::new("app")).is_err());
+        assert!(derive_default_build_output(Path::new("app"), "linux-x64").is_err());
+
+        assert_eq!(
+            derive_default_build_output(Path::new("src/a.b.ts"), "windows-x64").unwrap(),
+            PathBuf::from("a.b.exe")
+        );
 
         match parse_cli(&s(&["build", "--aot=size", "--json", "src/app.ts"])).unwrap() {
             CliCommand::Build(opts) => {
@@ -1315,7 +1327,8 @@ mod tests {
                 assert!(opts.aot_size);
                 assert!(opts.json);
                 assert!(!opts.no_emit);
-                assert_eq!(opts.output, Some(PathBuf::from("app")));
+                let expected = if host_target_name() == "windows-x64" { "app.exe" } else { "app" };
+                assert_eq!(opts.output, Some(PathBuf::from(expected)));
             }
             other => panic!("expected Build, got {other:?}"),
         }
