@@ -1,0 +1,584 @@
+// @ref LLP 0019.003#33-assertions — one comparator for node:assert, util and test.
+export function init(host, handle) {
+  const { modules } = handle._ctx;
+  const inspect = value => modules["node:util"].inspect(value, { customInspect: false });
+  const _abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+  const _sabByteLength = typeof SharedArrayBuffer === "function"
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
+    : null;
+  const _reSource = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")?.get;
+  const _reFlags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags")?.get;
+  const _mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
+  const _setSize = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
+  const viewType = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag)?.get;
+
+  function isArrayBufferInstance(x) {
+    if (!_abByteLength) return x instanceof ArrayBuffer;
+    try { _abByteLength.call(x); return true; } catch { return false; }
+  }
+
+  function isSharedArrayBufferInstance(x) {
+    if (!_sabByteLength) return false;
+    try { _sabByteLength.call(x); return true; } catch { return false; }
+  }
+
+  function isRegExpInstance(x) {
+    if (!_reSource || !_reFlags) return x instanceof RegExp;
+    try { _reSource.call(x); _reFlags.call(x); return true; } catch { return false; }
+  }
+
+  function isMapInstance(x) {
+    if (!_mapSize) return x instanceof Map;
+    try { _mapSize.call(x); return true; } catch { return false; }
+  }
+
+  function isSetInstance(x) {
+    if (!_setSize) return x instanceof Set;
+    try { _setSize.call(x); return true; } catch { return false; }
+  }
+
+  function isArrayIndexKey(k, len) {
+    if (typeof k !== "string" || k.length === 0) return false;
+    const n = Number(k);
+    return Number.isInteger(n) && n >= 0 && n < len && String(n) === k;
+  }
+
+  const loose = 0, strict = 1, partial = 2;
+  const tag = x => Object.prototype.toString.call(x);
+  const enumerable = (obj, key) => Object.prototype.propertyIsEnumerable.call(obj, key);
+  const object = x => typeof x === "object" && x !== null;
+  const equivalent = (a,b) => a == b || (Number.isNaN(a) && Number.isNaN(b));
+
+  function ownKeys(obj, mode, indexed, error) {
+    // Built-in objects store additional properties separately from their
+    // elements. Object.keys alone can miss these fields in the VM.
+    let keys;
+    if (Array.isArray(obj)) keys = Object.keys(obj);
+    else {
+      const names = indexed && host.viewNames ? host.viewNames(obj) : Object.getOwnPropertyNames(obj);
+      keys = names.filter(k => enumerable(obj,k));
+    }
+    if (mode !== loose) {
+      for (const sym of Object.getOwnPropertySymbols(obj)) if (enumerable(obj,sym)) keys.push(sym);
+    }
+    if (indexed) return keys.filter(k => !isArrayIndexKey(k,obj.length));
+    // @ref LLP 0019.003#44-child-processes — errors can cross call sites.
+    if (error) return keys.filter(k => k !== "stack" && k !== "cause" && k !== "errors" &&
+      k !== "name" && k !== "message");
+    return keys;
+  }
+
+  function properties(a, b, state, indexed, error) {
+    const keys = ownKeys(b,state.mode,indexed,error);
+    if (state.mode !== partial && ownKeys(a,state.mode,indexed,error).length !== keys.length) return false;
+    for (const k of keys) if (!enumerable(a,k)) return false;
+    for (const k of keys) if (!same(a[k],b[k],state)) return false;
+    return true;
+  }
+
+  function bytes(a,b,mode) {
+    if (a.length < b.length || (mode !== partial && a.length !== b.length)) return false;
+    let i = 0;
+    for (let j = 0; j < b.length; j++) {
+      if (mode === partial) while (i < a.length && a[i] !== b[j]) i++;
+      if (i === a.length || a[i++] !== b[j]) return false;
+    }
+    return true;
+  }
+
+  function arrays(a,b,state) {
+    if (state.mode !== partial) return a.length === b.length && properties(a,b,state,false,false);
+    if (a.length < b.length) return false;
+    // Visit populated indices in order. A hole is not an undefined element.
+    const actual = Object.keys(a);
+    let i = 0;
+    for (const key of Object.keys(b)) {
+      if (!isArrayIndexKey(key,b.length)) continue;
+      const value = b[key];
+      for (;;) {
+        if (i === actual.length || !isArrayIndexKey(actual[i],a.length)) return false;
+        if (same(a[actual[i++]],value,state)) break;
+      }
+    }
+    return properties(a,b,state,true,false);
+  }
+
+  function collection(a,b,state,map) {
+    const proto = map ? Map.prototype : Set.prototype;
+    const size = map ? _mapSize : _setSize;
+    const total = size.call(a), required = size.call(b);
+    if (total < required || (state.mode !== partial && total !== required)) return false;
+    const pending = [];
+    const used = new Set();
+    // Primitive keys in strict comparisons have a unique candidate. Avoid
+    // quadratic scans of large sets and maps in this common case.
+    for (const key of proto.keys.call(b)) {
+      const value = map ? proto.get.call(b,key) : undefined;
+      if (!object(key) && proto.has.call(a,key) && (!map || same(proto.get.call(a,key),value,state))) {
+        used.add(key);
+      } else if (!object(key) && state.mode !== loose) {
+        return false;
+      } else {
+        pending.push([key,value]);
+      }
+    }
+    for (const [key,value] of pending) {
+      let found = false;
+      for (const candidate of proto.keys.call(a)) {
+        if (used.has(candidate) || !same(candidate,key,state)) continue;
+        if (map && !same(proto.get.call(a,candidate),value,state)) continue;
+        used.add(candidate);
+        found = true;
+        break;
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
+
+  function errors(a,b,state) {
+    if (a.name !== b.name || ((state.mode !== partial || b.message) && a.message !== b.message)) return false;
+    for (const key of ["cause","errors"]) {
+      if (state.mode === partial && !Object.hasOwn(b,key)) continue;
+      if (Object.hasOwn(a,key) !== Object.hasOwn(b,key)) return false;
+      if (Object.hasOwn(b,key) && !same(a[key],b[key],state)) return false;
+    }
+    return properties(a,b,state,false,true);
+  }
+
+  function unbox(value,brand) {
+    switch (brand) {
+      case "[object Number]": return Number.prototype.valueOf.call(value);
+      case "[object Boolean]": return Boolean.prototype.valueOf.call(value);
+      case "[object String]": return String.prototype.valueOf.call(value);
+      case "[object Symbol]": return Symbol.prototype.valueOf.call(value);
+      case "[object BigInt]": return BigInt.prototype.valueOf.call(value);
+      case "[object Date]": return Date.prototype.getTime.call(value);
+    }
+  }
+
+  function objects(a,b,state) {
+    const brand = tag(a);
+    if (brand !== tag(b)) return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return Array.isArray(a) && Array.isArray(b) && arrays(a,b,state);
+    }
+    if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+      if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return false;
+      if (viewType && viewType.call(a) !== viewType.call(b)) return false;
+      if (state.mode === loose && (a instanceof Float32Array || a instanceof Float64Array)) {
+        if (!bytes(a,b,loose)) return false;
+      } else if (!bytes(new Uint8Array(a.buffer,a.byteOffset,a.byteLength),
+                        new Uint8Array(b.buffer,b.byteOffset,b.byteLength),state.mode)) return false;
+      return properties(a,b,state,!(a instanceof DataView),false);
+    }
+    const aError = host.isNativeError(a) || a instanceof Error;
+    const bError = host.isNativeError(b) || b instanceof Error;
+    if (aError || bError) return aError && bError && errors(a,b,state);
+    // A user-supplied toStringTag alone is not evidence of internal slots.
+    if (brand === "[object Object]" && !(Symbol.toStringTag in a) && !(Symbol.toStringTag in b))
+      return properties(a,b,state,false,false);
+    if (isMapInstance(a) || isMapInstance(b)) {
+      if (!isMapInstance(a) || !isMapInstance(b) || !collection(a,b,state,true)) return false;
+    } else if (isSetInstance(a) || isSetInstance(b)) {
+      if (!isSetInstance(a) || !isSetInstance(b) || !collection(a,b,state,false)) return false;
+    } else if (isRegExpInstance(a) || isRegExpInstance(b)) {
+      if (!isRegExpInstance(a) || !isRegExpInstance(b) || _reSource.call(a) !== _reSource.call(b) ||
+          _reFlags.call(a) !== _reFlags.call(b) || a.lastIndex !== b.lastIndex) return false;
+    } else if (isArrayBufferInstance(a) || isSharedArrayBufferInstance(a)) {
+      if (isArrayBufferInstance(a) !== isArrayBufferInstance(b) ||
+          isSharedArrayBufferInstance(a) !== isSharedArrayBufferInstance(b) ||
+          !bytes(new Uint8Array(a),new Uint8Array(b),state.mode)) return false;
+    } else if (isArrayBufferInstance(b) || isSharedArrayBufferInstance(b)) return false;
+    else if (a instanceof WeakMap || b instanceof WeakMap || a instanceof WeakSet ||
+             b instanceof WeakSet || a instanceof Promise || b instanceof Promise) return false;
+    else if (typeof URL === "function" && (a instanceof URL || b instanceof URL)) {
+      if (!(a instanceof URL) || !(b instanceof URL) || a.href !== b.href) return false;
+    } else {
+      let x, y;
+      try { x = unbox(a,brand); } catch { x = noSlot; }
+      try { y = unbox(b,brand); } catch { y = noSlot; }
+      if (!Object.is(x,y)) return false;
+    }
+    return properties(a,b,state,false,false);
+  }
+  const noSlot = Symbol();
+
+  function same(a,b,state) {
+    if (Object.is(a,b)) return true;
+    if (!object(a) || !object(b)) return state.mode === loose && !object(a) && !object(b) && equivalent(a,b);
+    if (state.mode === strict && !state.skipPrototype && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b))
+      return false;
+    // Only active pairs constrain cycles. Shared references in independent
+    // branches, and failed unordered candidates, must not affect each other.
+    if (state.left.has(a) || state.right.has(b)) return state.left.get(a) === b && state.right.get(b) === a;
+    state.left.set(a,b);
+    state.right.set(b,a);
+    const result = objects(a,b,state);
+    state.left.delete(a);
+    state.right.delete(b);
+    return result;
+  }
+  function compare(a,b,mode,skipPrototype) {
+    return same(a,b,{mode,skipPrototype,left:new Map(),right:new Map()});
+  }
+  function isDeepStrictEqual(a,b,skipPrototype = false) {
+    return compare(a,b,strict,skipPrototype);
+  }
+
+  function invalid(code, message) {
+    return Object.assign(new TypeError(message), { code });
+  }
+  function received(value) {
+    if (value == null) return String(value);
+    if (object(value)) return value.constructor?.name ? "an instance of " + value.constructor.name : inspect(value);
+    if (typeof value === "function") return "function " + value.name;
+    return "type " + typeof value + " (" + inspect(value) + ")";
+  }
+  function argument(name, type, value) {
+    return invalid("ERR_INVALID_ARG_TYPE",'The "' + name + '" argument must be ' + type + ". Received " + received(value));
+  }
+
+  // Format only own data fields. Reporting a mismatch must not run the
+  // application's getters a second time or invoke a custom inspect hook.
+  function render(value, seen = new Set()) {
+    if (!object(value) || seen.size >= 10) return inspect(value);
+    if (seen.has(value)) return "[Circular]";
+    const array = Array.isArray(value), error = host.isNativeError(value);
+    const view = ArrayBuffer.isView(value) && !(value instanceof DataView);
+    let start = "{", end = "}", keys;
+    if (error) {
+      start = "[" + Error.prototype.toString.call(value) + "]";
+      keys = ownKeys(value,strict,false,true).sort((a,b) => String(a).localeCompare(String(b)));
+      for (const k of ["cause","errors"]) if (Object.hasOwn(value,k)) keys.push(k);
+      if (!keys.length) return start;
+      start += " {";
+    } else if (array || view) {
+      if (value.length > 1000) return inspect(value);
+      start = "[";
+      if (view) {
+        const name = value.constructor?.name;
+        start = name + "(" + value.length + ") " + (name === "Buffer" ? "[Uint8Array] " : "") + "[";
+      }
+      end = "]";
+      keys = Object.getOwnPropertyNames(value).filter(k => enumerable(value,k));
+    } else if (isMapInstance(value) || isSetInstance(value)) {
+      const map = isMapInstance(value);
+      const size = (map ? _mapSize : _setSize).call(value);
+      if (size === 0 || size > 1000) return inspect(value);
+      seen.add(value);
+      const entries = [];
+      if (map) {
+        for (const [key,item] of Map.prototype.entries.call(value))
+          entries.push(render(key,seen) + " => " + render(item,seen));
+      } else {
+        for (const item of Set.prototype.values.call(value)) entries.push(render(item,seen));
+      }
+      seen.delete(value);
+      return (map ? "Map" : "Set") + "(" + size + ") {\n  " +
+        entries.sort().join(",\n").replace(/\n/g,"\n  ") + "\n}";
+    } else if (typeof URL === "function" && value instanceof URL) {
+      return "URL { href: " + inspect(value.href) + " }";
+    } else if (value instanceof Date || value instanceof RegExp) {
+      const name = value.constructor?.name;
+      const label = name === "Date" || name === "RegExp" ? "" : name + " ";
+      let desc = label + inspect(value);
+      if (value instanceof Date) {
+        try {
+          if (Number.isFinite(Date.prototype.getTime.call(value))) desc = label + Date.prototype.toISOString.call(value);
+        } catch { return desc; }
+      }
+      keys = Object.getOwnPropertyNames(value).filter(k => enumerable(value,k)).sort();
+      if (!keys.length && !Object.getOwnPropertySymbols(value).some(k => enumerable(value,k))) return desc;
+      start = desc + " {";
+    } else {
+      if (tag(value) !== "[object Object]") return inspect(value);
+      const proto = Object.getPrototypeOf(value);
+      if (proto === null) start = "[Object: null prototype] {";
+      else if (proto !== Object.prototype && proto.constructor?.name) start = proto.constructor.name + " {";
+      keys = Object.keys(value).sort();
+    }
+    if (!error) for (const key of Object.getOwnPropertySymbols(value)) if (enumerable(value,key)) keys.push(key);
+    if (!keys.length) return start + end;
+    seen.add(value);
+    const parts = [];
+    for (const k of keys) {
+      const desc = Object.getOwnPropertyDescriptor(value,k);
+      if (!desc) continue;
+      let label = "";
+      if (typeof k === "symbol" || !desc.enumerable) label = "[" + String(k) + "]: ";
+      else if (!(array || view) || !isArrayIndexKey(k,value.length))
+        label = (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) ? k : inspect(k)) + ": ";
+      const text = Object.hasOwn(desc,"value") ? render(desc.value,seen) : "[Getter]";
+      parts.push(label + text.replace(/\n/g,"\n  "));
+    }
+    seen.delete(value);
+    return start + "\n  " + parts.join(",\n  ") + "\n" + end;
+  }
+
+  function difference(left,right,full) {
+    const a = left.split("\n"), b = right.split("\n");
+    // Ignore commas when an insertion makes a former last item non-final.
+    const x = a.map(line => line.replace(/,$/,"")), y = b.map(line => line.replace(/,$/,""));
+    const lines = [];
+    const common = (i,j) => lines.push("  " + (a[i].length >= b[j].length ? a[i] : b[j]));
+    let i = 0, j = 0, n = a.length, m = b.length;
+    while (i < n && j < m && x[i] === y[j]) common(i++,j++);
+    while (n > i && m > j && x[n-1] === y[m-1]) { n--; m--; }
+    // Align shared lines within small edits. Bound the table even for
+    // enormous assertions and fall back to replacing the changed span.
+    if (n > i && m > j && (n-i)*(m-j) <= 16384) {
+      const width = m-j+1;
+      const lcs = new Uint16Array((n-i+1)*width);
+      for (let r = n-1; r >= i; r--) {
+        for (let c = m-1; c >= j; c--) {
+          const k = (r-i)*width+c-j;
+          lcs[k] = x[r] === y[c] ? 1 + lcs[k+width+1] : Math.max(lcs[k+width],lcs[k+1]);
+        }
+      }
+      let k = 0;
+      while (i < n && j < m) {
+        if (x[i] === y[j]) { common(i++,j++); k += width+1; }
+        else if (lcs[k+width] >= lcs[k+1]) { lines.push("+ " + a[i++]); k += width; }
+        else { lines.push("- " + b[j++]); k++; }
+      }
+    }
+    while (i < n) lines.push("+ " + a[i++]);
+    while (j < m) lines.push("- " + b[j++]);
+    while (i < a.length) common(i++,j++);
+    let header = "+ actual - expected\n";
+    if (!full) {
+      const first = lines.findIndex(line => line[0] !== " ");
+      if (first > 8) lines.splice(5,first-6,"...");
+      if (lines.length > 50) lines.splice(49,lines.length-49,"...");
+      if (lines.includes("...")) header += "... Skipped lines\n";
+    }
+    return header + "\n" + lines.join("\n") + "\n";
+  }
+
+  function assertionMessage(actual,expected,op,message,full) {
+    const strictComparison = op === "strictEqual" || op === "deepStrictEqual" || op === "partialDeepStrictEqual";
+    if (!strictComparison && message != null) return String(message);
+    if (op === "deepEqual" || op === "notDeepEqual") {
+      const options = {compact:false,depth:1000,customInspect:false,maxArrayLength:Infinity,sorted:true};
+      const left = modules["node:util"].inspect(actual,options);
+      const right = modules["node:util"].inspect(expected,options);
+      if (op === "notDeepEqual" && left === right) return 'Expected "actual" not to be loosely deep-equal to:\n\n' + left;
+      const negative = op === "notDeepEqual" ? "not " : "";
+      return "Expected values " + negative + "to be loosely deep-equal:\n\n" + left +
+        "\n\nshould " + negative + "loosely deep-equal\n\n" + right;
+    }
+    const reference = (object(actual) || typeof actual === "function") &&
+      (object(expected) || typeof expected === "function");
+    const left = render(actual);
+    if (strictComparison) {
+      const right = render(expected);
+      if (left === right) {
+        const lines = left.split("\n");
+        if (!full && lines.length > 50) lines.splice(49,lines.length-49,"...");
+        return (message || "Values have same structure but are not reference-equal:") +
+          "\n\n" + lines.join("\n") + "\n";
+      }
+      const label = message || (op === "deepStrictEqual" ? "Expected values to be strictly deep-equal:" :
+        op === "partialDeepStrictEqual" ? "Expected values to be partially and strictly deep-equal:" :
+        reference ? 'Expected "actual" to be reference-equal to "expected":' : "Expected values to be strictly equal:");
+      if (!reference && left.length + right.length <= 14 && !(actual === 0 && expected === 0))
+        return label + "\n\n" + left + " !== " + right + "\n";
+      return label + "\n" + difference(left,right,full);
+    }
+    if (op === "notDeepStrictEqual" || op === "notStrictEqual") {
+      const label = op === "notDeepStrictEqual" ? 'Expected "actual" not to be strictly deep-equal to:' :
+        reference ? 'Expected "actual" not to be reference-equal to "expected":' :
+        'Expected "actual" to be strictly unequal to:';
+      return label + (left.includes("\n") ? "\n\n" + left + "\n" : (left.length > 5 ? "\n\n" : " ") + left);
+    }
+    return left + " " + op + " " + render(expected);
+  }
+  class AssertionError extends Error {
+    constructor(options) {
+      if (!object(options)) throw argument("options","of type object",options);
+      const { actual, expected, operator, message, diff = "simple" } = options;
+      super(assertionMessage(actual,expected,operator,message,diff === "full"));
+      this.name = "AssertionError";
+      this.code = "ERR_ASSERTION";
+      this.actual = actual;
+      this.expected = expected;
+      this.operator = operator;
+      this.generatedMessage = !message;
+      this.diff = diff;
+    }
+    toString() { return this.name + " [" + this.code + "]: " + this.message; }
+  }
+
+  const settings = new WeakMap();
+  function failure(actual,expected,operator,message,receiver,generated) {
+    if (message instanceof Error) throw message;
+    const error = new AssertionError({actual,expected,operator,message,diff:settings.get(receiver)?.diff});
+    if (generated !== undefined) error.generatedMessage = generated;
+    throw error;
+  }
+  function messageFor(actual,expected,message,args) {
+    if (args.length) {
+      if (typeof message !== "string") throw invalid("ERR_AMBIGUOUS_ARGUMENT",
+        "Additional format arguments require a string message. Received " + String(message));
+      return modules["node:util"].format(message,...args);
+    }
+    if (typeof message !== "function") return message;
+    const result = message(actual,expected);
+    return typeof result === "string" ? result : undefined;
+  }
+  function ok(value, message, ...args) {
+    if (value) return;
+    if (!arguments.length) failure(undefined,true,"==","No value argument passed to `assert.ok()`",this,true);
+    failure(value,true,"==",messageFor(value,true,message,args),this);
+  }
+  function fail(message) {
+    failure(undefined,undefined,"fail",message === undefined ? "Failed" : message,this,!message);
+  }
+  function ifError(value) {
+    if (value == null) return;
+    let text = value.message;
+    if (text === "" && value.constructor) text = value.constructor.name;
+    if (typeof text !== "string") text = inspect(value);
+    failure(value,null,"ifError","ifError got unwanted exception: " + text,this);
+  }
+
+  const methods = { fail, ok, ifError };
+  for (const [name,op,positive,mode] of [
+    ["equal","==",true],["notEqual","!=",false],
+    ["strictEqual","strictEqual",true],["notStrictEqual","notStrictEqual",false],
+    ["deepEqual","deepEqual",true,loose],["notDeepEqual","notDeepEqual",false,loose],
+    ["deepStrictEqual","deepStrictEqual",true,strict],["notDeepStrictEqual","notDeepStrictEqual",false,strict],
+    ["partialDeepStrictEqual","partialDeepStrictEqual",true,partial]
+  ]) {
+    methods[name] = function (a,b,message,...args) {
+      if (arguments.length < 2) throw invalid("ERR_MISSING_ARGS",
+        'The "actual" and "expected" arguments must be specified');
+      const matches = mode === undefined ? (op === "==" || op === "!=" ? equivalent(a,b) : Object.is(a,b))
+        : compare(a,b,mode,settings.get(this)?.skipPrototype);
+      if (matches !== positive) failure(a,b,op,messageFor(a,b,message,args),this);
+    };
+  }
+  function matches(pattern,value) {
+    const index = pattern.lastIndex;
+    try { return pattern.test(value); } finally { pattern.lastIndex = index; }
+  }
+  for (const op of ["match","doesNotMatch"]) {
+    methods[op] = function (value,pattern,message,...args) {
+      if (!isRegExpInstance(pattern)) throw argument("regexp","an instance of RegExp",pattern);
+      if (typeof value === "string" && matches(pattern,value) === (op === "match")) return;
+      if (message != null) failure(value,pattern,op,messageFor(value,pattern,message,args),this);
+      const text = typeof value !== "string" ? argument("string","of type string",value).message :
+        "The input " + (op === "match" ? "did not match" : "was expected to not match") +
+        " the regular expression " + pattern + ". Input:\n\n" + inspect(value) + "\n";
+      failure(value,pattern,op,text,this,true);
+    };
+  }
+
+  const noError = Symbol();
+  function expectError(actual,expected,operator,message,receiver) {
+    const kind = operator === "throws" ? "exception" : "rejection";
+    if (typeof expected === "string" && message === undefined) {
+      if (actual === expected || actual?.message === expected)
+        throw invalid("ERR_AMBIGUOUS_ARGUMENT",'The "error/message" argument is ambiguous. The error ' +
+          (actual === expected ? "" : "message ") + '"' + expected + '" is identical to the message.');
+      message = expected;
+      expected = undefined;
+    } else if (expected != null && !object(expected) && typeof expected !== "function") {
+      throw argument("error","of type function or an instance of Error, RegExp, or Object",expected);
+    }
+    if (actual === noError) {
+      const name = expected?.name ? " (" + expected.name + ")" : "";
+      failure(undefined,expected,operator,"Missing expected " + kind + name + (message ? ": " + message : "."),receiver);
+    }
+    if (expected == null) return;
+    if (isRegExpInstance(expected)) {
+      if (matches(expected,String(actual))) return;
+    } else if (typeof expected === "function") {
+      if (expected.prototype && actual instanceof expected) return;
+      if (expected !== Error && !(expected.prototype instanceof Error)) {
+        const result = expected(actual);
+        if (result === true) return;
+        if (!message) failure(actual,expected,operator,"The " + (expected.name ? '"' + expected.name + '" ' : "") +
+          'validation function is expected to return "true". Received ' + inspect(result) +
+          (actual instanceof Error ? "\n\nCaught error:\n\n" + actual : ""),receiver);
+      }
+    } else {
+      const keys = Object.keys(expected);
+      if (expected instanceof Error) keys.push("name","message");
+      if (!keys.length) throw invalid("ERR_INVALID_ARG_VALUE","The argument 'error' may not be an empty object. Received {}");
+      if (object(actual) && keys.every(key => {
+        if (!(key in actual)) return false;
+        const value = expected[key], received = actual[key];
+        return isRegExpInstance(value) && typeof received === "string"
+          ? matches(value,received) : isDeepStrictEqual(received,value,settings.get(receiver)?.skipPrototype);
+      })) return;
+    }
+    failure(actual,expected,operator,message,receiver);
+  }
+  function unwanted(actual,expected,operator,message,receiver) {
+    if (actual === noError) return;
+    if (typeof expected === "string") { message = expected; expected = undefined; }
+    if (isRegExpInstance(expected)) {
+      if (!matches(expected,String(actual))) throw actual;
+    } else if (typeof expected === "function") {
+      if (!(expected.prototype && actual instanceof expected) &&
+          (expected === Error || expected.prototype instanceof Error || expected(actual) !== true)) throw actual;
+    } else if (expected != null) {
+      throw argument("error","of type function or an instance of RegExp",expected);
+    }
+    const type = operator === "doesNotThrow" ? "exception" : "rejection";
+    failure(actual,expected,operator,"Got unwanted " + type + (message ? ": " + message : ".") +
+      '\nActual message: "' + actual?.message + '"',receiver);
+  }
+  function thrown(fn) {
+    if (typeof fn !== "function") throw argument("fn","of type function",fn);
+    try { fn(); } catch (error) { return error; }
+    return noError;
+  }
+  function rejection(fn) {
+    const promise = typeof fn === "function" ? fn() : fn;
+    if (!object(promise) || typeof promise.then !== "function" || typeof promise.catch !== "function") {
+      if (typeof fn !== "function") throw argument("promiseFn","of type function or an instance of Promise",fn);
+      throw invalid("ERR_INVALID_RETURN_VALUE",'Expected instance of Promise to be returned from the "promiseFn" function but got ' +
+        received(promise) + ".");
+    }
+    return Promise.resolve(promise).then(() => noError,error => ({error}));
+  }
+  methods.throws = function (fn,expected,message) {
+    expectError(thrown(fn),expected,"throws",message,this);
+  };
+  methods.doesNotThrow = function (fn,expected,message) {
+    unwanted(thrown(fn),expected,"doesNotThrow",message,this);
+  };
+  methods.rejects = async function rejects(fn,expected,message) {
+    const result = await rejection(fn);
+    expectError(result === noError ? noError : result.error,expected,"rejects",message,this);
+  };
+  methods.doesNotReject = async function doesNotReject(fn,expected,message) {
+    const result = await rejection(fn);
+    unwanted(result === noError ? noError : result.error,expected,"doesNotReject",message,this);
+  };
+
+  const aliases = {
+    equal: methods.strictEqual, notEqual: methods.notStrictEqual,
+    deepEqual: methods.deepStrictEqual, notDeepEqual: methods.notDeepStrictEqual,
+  };
+  function Assert(options) {
+    if (!new.target) throw invalid("ERR_CONSTRUCT_CALL_REQUIRED","Cannot call Assert without new");
+    const { diff = "simple", strict = true, skipPrototype = false } = options ?? {};
+    if (diff !== "simple" && diff !== "full") throw invalid("ERR_INVALID_ARG_VALUE",
+      "The property 'options.diff' must be one of: 'simple', 'full'. Received " + inspect(diff));
+    settings.set(this,{diff,skipPrototype});
+    this.AssertionError = AssertionError;
+    if (strict) Object.assign(this,aliases);
+  }
+  Object.assign(Assert.prototype,methods);
+  function assert(...args) { return ok(...args); }
+  function strictAssert(...args) { return ok(...args); }
+  Object.assign(assert,{AssertionError},methods,{strict:strictAssert,Assert});
+  Object.assign(strictAssert,assert,aliases);
+  modules["node:assert"] = assert;
+  modules["node:assert/strict"] = strictAssert;
+  return { isDeepStrictEqual, isArrayBufferInstance };
+}

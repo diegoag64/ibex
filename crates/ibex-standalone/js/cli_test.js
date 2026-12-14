@@ -61,11 +61,11 @@ function createTests(ctx) {
   }
   function assertions(node) {
     const result = Object.create(null);
-    const strict = modules["node:assert/strict"];
-    const entries = new Map(Object.entries(strict));
+    // @ref LLP 0019.003#33-assertions — t.assert retains both equality modes.
+    const entries = new Map(Object.entries(modules["node:assert"]));
     for (const [name, fn] of customAssertions) entries.set(name, fn);
     for (const [name,fn] of entries) {
-      if (name === "AssertionError" || name === "strict" || typeof fn !== "function") continue;
+      if (name === "Assert" || name === "AssertionError" || name === "strict" || typeof fn !== "function") continue;
       result[name] = (...args) => {
         count(node);
         return fn.apply(node.context,args);

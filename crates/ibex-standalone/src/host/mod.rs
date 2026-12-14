@@ -1117,9 +1117,11 @@ fn install_cli_host_inner(
         run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_streams.ibc")), &args)
             .inspect_err(|_| vm.pop_roots(r_b))?;
     }
+    let comparisons = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_assert.ibc")))?;
+    let r_comparisons = vm.push_root(comparisons);
     // Finalize node:module.builtinModules only after optional modules register.
     let access = if standalone { ibex_web_core::event_listener_access(vm) } else { Value::UNDEFINED };
-    let args = [vm.root_at(r_b), vm.root_at(r_h), access];
+    let args = [vm.root_at(r_b), vm.root_at(r_h), access, vm.root_at(r_comparisons)];
     run_shim_init(vm, CLI_UTILS_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
     if standalone {
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_source_maps.ibc")))?;

@@ -1459,6 +1459,9 @@ mod vm;
 #[path = "pass12_cli/console.rs"]
 mod console;
 
+#[path = "pass12_cli/assertions.rs"]
+mod assertions;
+
 #[cfg(unix)]
 #[path = "pass12_cli/files.rs"]
 mod files;
