@@ -338,6 +338,9 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
 }
 
 #[rustfmt::skip]
+const PATH_EXPORTS: &[&str] = &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix","win32","toNamespacedPath","_makeLong","matchesGlob"];
+
+#[rustfmt::skip]
 const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:assert", &["ok","ifError","match","doesNotMatch","equal","notEqual","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail","strict"]),
     ("node:assert/strict", &["strict","ifError","match","doesNotMatch","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail"]),
@@ -355,10 +358,11 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin"]),
     ("node:net", &["Server","Socket","Stream","createServer","createConnection","connect","isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
     ("node:os", &["constants","EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"]),
-    ("node:path", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
-    ("node:path/posix", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
+    ("node:path", PATH_EXPORTS),
+    ("node:path/posix", PATH_EXPORTS),
+    ("node:path/win32", PATH_EXPORTS),
     ("node:perf_hooks", &["performance","Performance"]),
-    ("node:process", &["getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","platform","arch","version","versions","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
+    ("node:process", &["getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","ppid","platform","arch","version","versions","release","title","exitCode","stdin","stdout","stderr","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
     ("node:punycode", &["ucs2","encode","decode","toASCII","toUnicode"]),
     ("node:querystring", &["parse","stringify","escape","unescape","decode","encode"]),
     ("node:readline", &["Interface","createInterface","emitKeypressEvents"]),

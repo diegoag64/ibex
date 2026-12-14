@@ -1,7 +1,7 @@
 // Core Tier 1 CLI shim: Buffer, EventEmitter, Stream, process (with live incremental stdin +
 // real timers + ref/unref), and runtime event dispatcher (`LLP 0019`).
 
-export function init(host) {
+export function init(host, standalone) {
   const _te = new TextEncoder();
   const _td = new TextDecoder();
 
@@ -893,10 +893,37 @@ export function init(host) {
   const envObj = {};
   let osInfo = host.osInfo();
 
+  // Environment changes belong to this VM. Child launches copy its current
+  // entries without mutating the Rust process's shared environment.
+  function putEnv(target, key, value) {
+    if (typeof key === "symbol" || typeof value === "symbol")
+      throw new TypeError("Cannot convert a Symbol value to a string");
+    const name = String(key).split("\0", 1)[0];
+    if (name && !name.includes("=")) {
+      Object.defineProperty(target, name, {
+        value:String(value).split("\0", 1)[0], writable:true, configurable:true, enumerable:true,
+      });
+    }
+    return true;
+  }
+  const environment = standalone ? new Proxy(envObj, {
+    set:putEnv,
+    defineProperty(target, key, descriptor) {
+      if (!descriptor.configurable || !descriptor.writable || !descriptor.enumerable || !("value" in descriptor)) {
+        throw Object.assign(new TypeError("'process.env' only accepts a configurable, writable, and enumerable data descriptor"),
+          {code:"ERR_INVALID_OBJECT_DEFINE_PROPERTY"});
+      }
+      return putEnv(target,key,descriptor.value);
+    },
+  }) : envObj;
   function loadEnv() {
     for (const k of Object.keys(envObj)) delete envObj[k];
     const pairs = host.getEnvPairs();
-    for (let i = 0; i < pairs.length; i += 2) envObj[pairs[i]] = pairs[i + 1];
+    for (let i = 0; i < pairs.length; i += 2) {
+      const key = pairs[i];
+      if (key in Object.prototype) putEnv(envObj, key, pairs[i+1]);
+      else envObj[key] = pairs[i+1];
+    }
   }
   loadEnv();
 
@@ -1010,11 +1037,31 @@ export function init(host) {
     if (type === undefined || type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
-  proc.argv = host.getArgv();
-  proc.argv0 = proc.argv[0] || "ibex";
-  proc.execPath = proc.argv[0] || "ibex";
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — JS packages use this
+  // target for engine ranges. Keep the actual runtime and its features visible.
+  const nodeTarget = "26.7.0";
+  function readonly(obj, key, value) {
+    Object.defineProperty(obj, key, { value, enumerable:true, configurable:true, writable:false });
+  }
+  function refreshProcess() {
+    proc.argv = host.getArgv();
+    proc.execPath = proc.argv[0] || "ibex";
+    readonly(proc, "argv0", osInfo.argv0 ?? proc.execPath);
+    readonly(proc, "pid", host.pid());
+    if (osInfo.ppid !== undefined) proc.ppid = osInfo.ppid;
+    readonly(proc, "platform", osInfo.platform);
+    readonly(proc, "arch", osInfo.arch);
+  }
+  refreshProcess();
+  const versions = {}, release = {};
+  readonly(versions, "node", nodeTarget);
+  readonly(versions, "ibex", osInfo.ibexVersion);
+  readonly(release, "name", "ibex");
+  readonly(proc, "version", "v" + nodeTarget);
+  readonly(proc, "versions", versions);
+  readonly(proc, "release", release);
   proc.execArgv = [];
-  proc.env = envObj;
+  proc.env = environment;
   if (host.getuid) {
     proc.getuid = host.getuid;
     proc.geteuid = host.geteuid;
@@ -1022,12 +1069,6 @@ export function init(host) {
     proc.getegid = host.getegid;
     proc.getgroups = host.getgroups;
   }
-  proc.pid = host.pid();
-  proc.platform = osInfo.platform;
-  proc.arch = osInfo.arch;
-  proc.version = "v22.0.0";
-  proc.versions = { node: "22.0.0", ibex: "0.1.0" };
-  // @ref LLP 0019.003#3-built-in-identity-and-discovery — report the host's capabilities.
   proc.config = Object.freeze({
     variables: Object.freeze({target_arch: osInfo.arch, node_shared: false}),
     target_defaults: Object.freeze({default_configuration: osInfo.debug ? "Debug" : "Release"}),
@@ -1068,7 +1109,18 @@ export function init(host) {
   proc.stdout = stdoutStream;
   proc.stderr = stderrStream;
   proc.cwd = () => host.cwd();
-  proc.chdir = (dir) => host.chdir(String(dir));
+  proc.chdir = dir => {
+    if (typeof dir !== "string") {
+      throw Object.assign(new TypeError('The "directory" argument must be of type string'), {code:"ERR_INVALID_ARG_TYPE"});
+    }
+    try { host.chdir(dir); }
+    catch (err) {
+      err.path = host.cwd();
+      err.dest = dir;
+      err.message = err.message.replace(", chdir ", () => ", chdir '" + err.path + "' -> ");
+      throw err;
+    }
+  };
   proc.uptime = () => host.hrTimeNs() / 1e9;
   proc.memoryUsage = () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
   proc.exit = (code) => {
@@ -1186,15 +1238,11 @@ export function init(host) {
   function refreshRuntime() {
     handle._ctx.restoreContext?.();
     osInfo = host.osInfo();
-    proc.argv = host.getArgv();
-    proc.argv0 = proc.argv[0] || "ibex";
-    proc.execPath = proc.argv[0] || "ibex";
+    refreshProcess();
+    readonly(versions, "ibex", osInfo.ibexVersion);
     globalThis.__ibex_main_url = handle._ctx.pathToFileURL && proc.argv[1]
       ? handle._ctx.pathToFileURL(proc.argv[1]).href
       : "file://" + (proc.argv[1] || "");
-    proc.pid = host.pid();
-    proc.platform = osInfo.platform;
-    proc.arch = osInfo.arch;
     loadEnv();
     const sz = host.ttySize();
     stdinStream.isTTY = host.isTty(0);

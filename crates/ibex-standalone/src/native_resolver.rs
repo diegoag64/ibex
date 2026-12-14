@@ -455,6 +455,10 @@ impl ModuleResolver for StandaloneResolver {
         (!matches!(self.mode, GraphMode::Closed)).then_some("__ibex_link_source")
     }
 
+    fn allow_require_main(&self) -> bool {
+        matches!(self.mode, GraphMode::Closed)
+    }
+
     // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
     fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
         (!matches!(self.mode, GraphMode::Runtime(_))).then_some("__ibex_drain_ticks")

@@ -872,7 +872,7 @@ impl<'a> Lower<'_, '_, 'a> {
             | (_, Some(Expression::PrivateFieldExpression(m))) => {
                 let obj = self.expr(&m.object)?;
                 let obj_slot = self.spill(obj)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 SpilledPlace::PrivateField(obj_slot, class_id, priv_idx)
             }
             _ => return Err(CompileError::new("unsupported assignment reference")),
@@ -1056,7 +1056,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 let obj = self.expr(&m.object)?;
                 let recv_slot = self.spill(obj)?;
                 let fn_reg = self.alloc()?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(fn_reg, obj, class_id, priv_idx)?;
                 self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
                 (self.spill(fn_reg)?, recv_slot)

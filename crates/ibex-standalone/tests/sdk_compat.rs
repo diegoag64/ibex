@@ -43,6 +43,147 @@ fn ibex_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ibex"))
 }
 
+fn check_node_entry(entry: &Path, expected: &str) {
+    let exe = entry.with_extension("packed");
+    let build = Command::new(ibex_bin())
+        .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
+        .arg(entry)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut source = Command::new(ibex_bin());
+    source.arg(entry);
+    for mut command in [source, Command::new(&exe)] {
+        let out = command.env("IBEX_GC_STRESS", "1").output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    }
+}
+
+// @ref LLP 0019.003#6-source-loader — entry metadata needs no dynamic module load.
+#[test]
+fn node_closed_main_is_the_entry_record_only_for_commonjs() {
+    let dir = TempDir::new("closed_main");
+    std::fs::write(
+        dir.path().join("other.cjs"),
+        r#"class Capture { entry = require.main; }
+const other = new Capture();
+console.log(other.entry === require.main, require.main === module);
+module.exports = () => require.main;"#,
+    )
+    .unwrap();
+    let cjs = dir.path().join("entry.cjs");
+    std::fs::write(
+        &cjs,
+        r#"exports.code = "live";
+const other = require("./other.cjs");
+console.log(require.main === module, other() === module, other().exports.code,
+    ((require) => require.main)({main:7}));"#,
+    )
+    .unwrap();
+    check_node_entry(&cjs, "true false\ntrue true live 7\n");
+    let esm = dir.path().join("entry.mjs");
+    std::fs::write(&esm, r#"import other from "./other.cjs"; console.log(other() === undefined);"#)
+        .unwrap();
+    check_node_entry(&esm, "true false\ntrue\n");
+    for text in ["require(process.argv[2]);", "const load = require;", "require.main = 123;"] {
+        std::fs::write(&cjs, text).unwrap();
+        let build = Command::new(ibex_bin())
+            .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
+            .arg(&cjs)
+            .arg("-o")
+            .arg(dir.path().join("bad"))
+            .output()
+            .unwrap();
+        assert!(!build.status.success(), "{text}: {build:?}");
+        assert!(String::from_utf8_lossy(&build.stderr).contains("dynamic require"), "{build:?}");
+    }
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — preserve the OS launch name
+// and take each child's environment from its parent VM.
+#[cfg(unix)]
+#[test]
+fn node_process_identity_and_child_environment() {
+    let dir = TempDir::new("process");
+    let entry = dir.path().join("process.cjs");
+    std::fs::write(
+        &entry,
+        r#"const assert = require("node:assert/strict");
+const {spawnSync, spawn} = require("node:child_process");
+assert.equal(process.version, "v" + process.versions.node);
+assert.equal(process.versions.node, "26.7.0");
+assert.equal(process.release.name, "ibex");
+assert(process.versions.ibex);
+assert.equal(process.argv[0], process.execPath);
+if (process.argv[2] === "child") {
+  console.log(process.argv0, String(process.ppid) === process.argv[3], process.env.IBEX_CHILD_TEST);
+} else {
+  process.env.IBEX_CHILD_TEST = 42;
+  assert.equal(process.env.IBEX_CHILD_TEST, "42");
+  const copy = structuredClone([process.env,process.env]);
+  assert.equal(copy[0],copy[1]);
+  assert.throws(() => structuredClone(new Proxy({}, {})));
+  assert.throws(() => structuredClone(new Proxy(process.env, {})));
+  const args = process.execPath === process.argv[1] ? [] : [process.argv[1]];
+  args.push("child",String(process.pid));
+  const child = spawnSync(process.execPath,args,{argv0:"alias",encoding:"utf8"});
+  assert.equal(child.status,0);
+  assert.equal(child.stderr,"");
+  process.stdout.write(child.stdout);
+  delete process.env.IBEX_CHILD_TEST;
+  assert.equal(copy[1].IBEX_CHILD_TEST, "42");
+  const second = spawn(process.execPath,args,{argv0:"second"});
+  second.stdout.on("data", data => process.stdout.write(data));
+  second.stderr.on("data", data => process.stderr.write(data));
+}"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "alias true 42\nsecond true undefined\n");
+}
+
+// @ref LLP 0019.003#31-paths — path dialect identity and UTF-16 normalization.
+#[test]
+fn node_paths_and_unicode_are_available_in_both_hosts() {
+    let dir = TempDir::new("paths");
+    let entry = dir.path().join("path.mjs");
+    std::fs::write(
+        &entry,
+        r#"import {posix,win32} from 'node:path';
+import win,{normalize,relative,parse,format,matchesGlob} from 'path/win32';
+import unix from 'path/posix';
+import assert from 'node:assert/strict';
+assert.equal(win32,win);
+assert.equal(win.posix,unix);
+assert.equal(posix.win32,win);
+assert.equal(normalize('C:/a/../b/'), 'C:\\b\\');
+assert.equal(win.join('//host/share','a','../b'),'\\\\host\\share\\b');
+assert.equal(relative('c:/X/Y','C:/x/z'),'..\\z');
+assert.equal(format(parse('c:\\src\\a.js')),'c:\\src\\a.js');
+assert.equal(win.toNamespacedPath('C:/dir'),'\\\\?\\C:\\dir');
+assert(matchesGlob('src\\lib\\a.js','src/**/[a-z].js'));
+assert(!posix.matchesGlob('src\\lib\\a.js','src/**/[a-z].js'));
+assert.equal(posix.resolve('/tmp','../file'),'/file');
+assert.equal(posix.dirname('//foo'),'//');
+assert.equal(posix.extname('..'),'');
+const s = '\ud800e\u0301\udfff\uFB01';
+assert.equal(s.normalize(),'\ud800é\udfff\uFB01');
+assert.equal(s.normalize('NFKD'),'\ud800e\u0301\udffffi');
+assert.equal('é'.normalize('NFD'),'e\u0301');
+assert.equal('①'.normalize('NFKC'),'1');
+assert.throws(()=>'a'.normalize('bad'), RangeError);
+assert.throws(()=>String.prototype.normalize.call(null), TypeError);
+const calls=[];
+function arg(value) { return {toString() { calls.push(value); return value; }}; }
+assert.equal(String.prototype.normalize.call(arg('é'),arg('NFD')),'e\u0301');
+console.log(calls.join('/'));"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "é/NFD\n");
+}
+
 #[test]
 fn strict_cjs_exports_reassignment_and_lazy_dynamic_unsupported_builtin() {
     let tmp = TempDir::new("cjs_and_dyn");

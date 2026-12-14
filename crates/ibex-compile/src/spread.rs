@@ -41,7 +41,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::PrivateFieldExpression(m) if !construct => {
                 self.expr_into(&m.object, receiver)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(function, receiver, class_id, priv_idx)?;
                 self.emit_outer_ts_wrappers_parens(callee, function)?;
             }

@@ -882,6 +882,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             };
             self.load_synth(dst, SynthId::CjsModule)?;
             self.get_id(dst, dst, prop)?;
+        } else if symbol.is_none() && self.analysis.is_cjs && name == "require" {
+            return Err(CompileError::new("dynamic require() is disabled in capability-safe mode"));
         } else if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
             self.load_synth(dst, SynthId::CjsExports)?;
         } else if symbol.is_none()

@@ -148,7 +148,7 @@ fn report_error(vm: &Vm, err: &VmError) {
 
 fn main() {
     let exe_path = match env::current_exe() {
-        Ok(p) => p,
+        Ok(p) => p.canonicalize().unwrap_or(p),
         Err(e) => {
             eprintln!("ibex-stub: cannot resolve current_exe: {e}");
             process::exit(2);
@@ -161,9 +161,8 @@ fn main() {
         Ok(Some(embedded)) => {
             set_embedded_vfs(embedded.vfs);
             let exe_abs = exe_path.to_string_lossy().into_owned();
-            let exe_argv0 = raw_args.first().cloned().unwrap_or_else(|| exe_abs.clone());
             let mut argv = Vec::with_capacity(raw_args.len() + 1);
-            argv.push(exe_argv0);
+            argv.push(exe_abs.clone());
             argv.push(exe_abs);
             argv.extend(raw_args.into_iter().skip(1));
 

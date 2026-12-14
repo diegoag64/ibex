@@ -125,6 +125,12 @@ pub trait ModuleResolver {
         None
     }
 
+    /// Allow a closed graph to read the CommonJS entry's module record.
+    /// Does not provide a runtime resolver or a callable require binding.
+    fn allow_require_main(&self) -> bool {
+        false
+    }
+
     /// Optional host global to invoke once after a synchronous CommonJS entry returns,
     /// before the VM drains jobs. Imported dependencies never end the host turn.
     fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
@@ -672,6 +678,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 &line_index,
                 &resolved.id,
                 resolver.source_loader().is_some(),
+                resolver.allow_require_main(),
             )?;
             for site in reqs {
                 let span = site.span;
@@ -927,12 +934,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     .is_some_and(|p| p.freeze_cjs_exports);
                 let prog = live_nodes[id].program.unwrap();
                 let sem = live_nodes[id].semantic.take().unwrap();
-                analyses.push(Some(Analysis::new_with_module(
-                    prog,
-                    sem,
-                    Some(plan),
-                    String::new(),
-                )?));
+                let mut analysis = Analysis::new_with_module(prog, sem, Some(plan), String::new())?;
+                if formats[new_entry] == ModuleFormat::Cjs {
+                    analysis.cjs_main = Some(new_entry);
+                }
+                analyses.push(Some(analysis));
             } else {
                 analyses.push(None);
             }

@@ -582,6 +582,11 @@ pub(super) fn structured_clone_val(
             }
             Ok(vm.root_at(r_dst))
         }
+        #[cfg(feature = "host-clone-record")]
+        Some(CellKind::Proxy) if crate::proxy::is_clone_record(vm, val) => {
+            let (target, _) = crate::proxy::proxy_parts(vm, ptr)?;
+            structured_clone_val(vm, Value::from_object(target), seen, depth + 1)
+        }
         _ => Err(vm.make_type_error("Value cannot be cloned")),
     }
 }

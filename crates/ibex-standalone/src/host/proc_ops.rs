@@ -435,7 +435,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 .unwrap_or_else(|_| "/".to_string());
             let tmpdir = env::temp_dir().to_string_lossy().into_owned();
             let eol = if cfg!(windows) { "\r\n" } else { "\n" };
-            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 7)
+            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 10)
                 .map_err(|_| throw_io(vm, "OOM"))?;
             let r_o = vm.push_root(Value::from_object(obj));
             let set_res = (|| -> Result<(), Value> {
@@ -443,6 +443,18 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 set_prop(vm, r_o, "platform", s_plat)?;
                 let s_arch = alloc_str_val(vm, arch)?;
                 set_prop(vm, r_o, "arch", s_arch)?;
+                let version = alloc_str_val(vm, env!("CARGO_PKG_VERSION"))?;
+                set_prop(vm, r_o, "ibexVersion", version)?;
+                if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+                    // @ref LLP 0019.003#3-built-in-identity-and-discovery — preserve the
+                    // caller's argv[0] separately from the absolute path used for respawn.
+                    if let Some(name) = env::args_os().next() {
+                        let raw = alloc_str_val(vm, &name.to_string_lossy())?;
+                        set_prop(vm, r_o, "argv0", raw)?;
+                    }
+                    #[cfg(unix)]
+                    set_prop(vm, r_o, "ppid", Value::from_f64(unsafe { libc::getppid() } as f64))?;
+                }
                 set_prop(vm, r_o, "debug", Value::from_bool(cfg!(debug_assertions)))?;
                 let s_home = alloc_str_val(vm, &homedir)?;
                 set_prop(vm, r_o, "homedir", s_home)?;
@@ -517,6 +529,11 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             };
 
             let mut command = Command::new(&cmd);
+            #[cfg(unix)]
+            if let Some(arg0) = args.get(6).filter(|v| v.is_string()) {
+                use std::os::unix::process::CommandExt;
+                command.arg0(to_string_val(vm, *arg0)?);
+            }
             command.args(&cmd_args);
             if !cwd.is_empty() {
                 command.current_dir(&cwd);
@@ -667,6 +684,11 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             };
 
             let mut command = Command::new(&cmd);
+            #[cfg(unix)]
+            if let Some(arg0) = args.get(5).filter(|v| v.is_string()) {
+                use std::os::unix::process::CommandExt;
+                command.arg0(to_string_val(vm, *arg0)?);
+            }
             command.args(&cmd_args);
             if !cwd.is_empty() {
                 command.current_dir(&cwd);

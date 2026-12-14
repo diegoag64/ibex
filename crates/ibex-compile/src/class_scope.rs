@@ -589,7 +589,9 @@ impl<'a> Analysis<'a> {
                 .map(|(cid, pidx, _)| (cid, pidx))
                 .ok_or_else(|| CompileError::new(format!("unresolved private member #{name}")))?;
 
-            self.private_refs.insert(span.start, (owner_cid, priv_idx));
+            // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — in
+            // obj.#child.#key both field expressions start at obj but end at different keys.
+            self.private_refs.insert(span, (owner_cid, priv_idx));
             let ref_fn = self.effective_owner_for_span(node.scope_id(), span);
             let member = &self.classes[owner_cid as usize].privates[priv_idx as usize];
             let is_static = member.is_static;

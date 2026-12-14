@@ -32,6 +32,7 @@ pub(crate) fn collect_cjs_requires(
     line_index: &LineIndex<'_>,
     file_label: &str,
     host_require: bool,
+    allow_main: bool,
 ) -> Result<Vec<RequireSite>> {
     let scoping = semantic.scoping();
     let nodes = semantic.nodes();
@@ -89,6 +90,15 @@ pub(crate) fn collect_cjs_requires(
         if host_require {
             continue;
         }
+        // @ref LLP 0019.003#6-source-loader — reading the entry record needs
+        // no runtime resolver. Other uses of the binding stay closed.
+        if allow_main
+            && let AstKind::StaticMemberExpression(member) = parent.kind()
+            && member.object.span() == id.span && member.property.name == "main"
+            && !member.optional
+        {
+            continue;
+        }
         let (line, col) = line_index.line_col(id.span.start);
         return Err(CompileError::new(format!(
             "{file_label}:{line}:{col}: dynamic require() is disabled in capability-safe mode"
@@ -98,6 +108,25 @@ pub(crate) fn collect_cjs_requires(
 }
 
 impl<'a> Lower<'_, '_, 'a> {
+    /// Require the same module object even during partial CJS initialization.
+    /// An ESM process entry has no CommonJS main.
+    pub(crate) fn emit_cjs_main(&mut self, dst: u8) -> Result<()> {
+        let Some(entry) = self.analysis.cjs_main else {
+            self.emit(Opcode::LoadUndef, &[dst]);
+            return Ok(());
+        };
+        let mark = self.mark();
+        let mods = self.synth_reg(SynthId::ModulesArray)?;
+        let index = self.alloc()?;
+        self.number(index, (self.analysis.num_modules + 2) as f64)?;
+        let records = self.alloc()?;
+        self.emit(Opcode::GetByVal, &[records, mods, index]);
+        self.number(index, entry as f64)?;
+        self.emit(Opcode::GetByVal, &[dst, records, index]);
+        self.release(mark);
+        Ok(())
+    }
+
     /// Initialize CJS `module` and `exports` synthetic bindings at the entry of a CJS module.
     pub(crate) fn init_cjs_bindings(&mut self) -> Result<()> {
         let mark = self.mark();

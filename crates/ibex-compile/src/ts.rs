@@ -575,7 +575,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if m.optional {
                     self.branch_nullish(recv_reg, skip)?;
                 }
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(fn_reg, recv_reg, class_id, priv_idx)?;
             }
             ChainElement::TSNonNullExpression(e) => {
@@ -604,7 +604,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         if m.optional {
                             self.branch_nullish(recv_reg, skip)?;
                         }
-                        let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                        let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                         self.emit_private_get(fn_reg, recv_reg, class_id, priv_idx)?;
                         self.emit_outer_ts_wrappers(&e.expression, fn_reg)?;
                     }
@@ -721,7 +721,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if m.optional {
                     self.branch_nullish(obj, skip)?;
                 }
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(dst, obj, class_id, priv_idx)?;
                 self.release(mark);
                 Ok(())
@@ -800,7 +800,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if m.optional {
                     self.branch_nullish(obj, skip)?;
                 }
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(dst, obj, class_id, priv_idx)?;
                 self.release(mark);
                 self.emit_outer_ts_wrappers(orig_expr, dst)
@@ -862,7 +862,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                     recv_slot = self.spill(obj)?;
                     let fn_reg = self.alloc()?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                    let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                     self.emit_private_get(fn_reg, obj, class_id, priv_idx)?;
                     self.emit_outer_ts_wrappers_parens(&c.callee, fn_reg)?;
                     callee_slot = self.spill(fn_reg)?;
@@ -946,7 +946,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if m.optional {
                     self.branch_nullish(base + 1, skip)?;
                 }
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(base, base + 1, class_id, priv_idx)?;
             }
             Expression::ChainExpression(ch) => {

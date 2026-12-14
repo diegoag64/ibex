@@ -3,118 +3,244 @@
 export function init(host, handle) {
   const { Buffer, EventEmitter, Readable, Writable, normEnc, activeChildren, modules, getOsInfo } = handle._ctx;
 
-  // --- node:path (POSIX) ---
-  function normalizeArray(parts, allowAboveRoot) {
-    const res = [];
-    for (let i = 0; i < parts.length; i++) {
-      const p = parts[i];
-      if (!p || p === ".") continue;
-      if (p === "..") {
-        if (res.length > 0 && res[res.length - 1] !== "..") res.pop();
-        else if (allowAboveRoot) res.push("..");
-      } else res.push(p);
+  // @ref LLP 0019.003#31-paths — both dialects are lexical on every host.
+  function received(value) {
+    if (value == null) return String(value);
+    if (typeof value === "object" && value.constructor) return "an instance of " + value.constructor.name;
+    return "type " + typeof value + " (" + modules["node:util"].inspect(value) + ")";
+  }
+  function pathString(s, key = "path") {
+    if (typeof s !== "string") throw Object.assign(
+      new TypeError('The "' + key + '" argument must be of type string'), {code:"ERR_INVALID_ARG_TYPE"});
+    return s;
+  }
+  function components(tail, sep, absolute) {
+    const out = [];
+    for (const part of tail.split(sep)) {
+      if (!part || part === ".") continue;
+      if (part !== "..") out.push(part);
+      else if (out.length && out[out.length-1] !== "..") out.pop();
+      else if (!absolute) out.push(part);
     }
-    return res;
+    return out.join(sep);
   }
-
-  function pathNormalize(p) {
-    const s = String(p);
-    if (s.length === 0) return ".";
-    const isAbs = s.startsWith("/");
-    const trailingSlash = s.endsWith("/");
-    let out = normalizeArray(s.split("/"), !isAbs).join("/");
-    if (!out && !isAbs) out = ".";
-    if (out && trailingSlash && out !== "/") out += "/";
-    return (isAbs ? "/" : "") + out;
+  function extension(base) {
+    const dot = base.lastIndexOf(".");
+    return dot <= 0 || base === ".." ? "" : base.slice(dot);
   }
+  function hasDrive(s) {
+    if (s[1] !== ":") return false;
+    const letter = s.charCodeAt(0) | 32;
+    return letter >= 97 && letter <= 122;
+  }
+  const deviceName = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]):/i;
+  function namespace(s) { return s.startsWith("\\\\?\\") || s.startsWith("\\\\.\\"); }
 
-  function pathJoin(...args) {
-    if (args.length === 2) {
-      const a = args[0], b = args[1];
-      if (typeof a === "string" && typeof b === "string" && a.length > 0 && b.length > 0) {
-        if (!b.includes("/") && b !== "." && b !== ".." && !a.includes("..") && !a.includes("//") && !a.includes("/./")) {
-          return a.charCodeAt(a.length - 1) === 47 ? a + b : a + "/" + b;
+  function pathDialect(win) {
+    const sep = win ? "\\" : "/";
+    const convert = win ? s => s.replaceAll("/", "\\") : s => s;
+    const key = win ? s => s.toLowerCase() : s => s;
+    // Preserve raw offsets for dirname/parse. Only normalize and resolve
+    // collapse repeated separators or replace forward slashes.
+    function rootOf(s) {
+      if (win && hasDrive(s)) {
+        const absolute = s[2] === sep;
+        return {device:s.slice(0,2), absolute, end:absolute ? 3 : 2};
+      }
+      if (win && s.startsWith("\\\\") && s[2] !== sep) {
+        const hostEnd = s.indexOf(sep,2);
+        if (hostEnd > 2) {
+          let start = hostEnd;
+          while (s[start] === sep) start++;
+          if (start < s.length) {
+            const shareEnd = s.indexOf(sep,start);
+            const share = shareEnd < 0 ? s.slice(start) : s.slice(start,shareEnd);
+            return {device:s.slice(0,hostEnd) + sep + share, absolute:true,
+              end:shareEnd < 0 ? s.length : shareEnd + 1};
+          }
         }
       }
+      const absolute = s[0] === sep;
+      return {device:"", absolute, end:absolute ? 1 : 0};
     }
-    const parts = [];
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i];
-      if (typeof a !== "string") throw new TypeError("Path must be a string");
-      if (a.length > 0) parts.push(a);
+    function normalize(input) {
+      const s = convert(pathString(input));
+      const root = rootOf(s);
+      let {device, absolute, end} = root;
+      // Device namespaces allow the first segment after the prefix to change.
+      if (namespace(device)) {
+        device = device.slice(0,3);
+        end = 4;
+      }
+      if (win && !absolute && !device) {
+        const prefix = deviceName.exec(s);
+        if (prefix) {
+          const rest = s.slice(prefix[0].length);
+          const reduced = components(rest,sep,false) || ".";
+          return ".\\" + prefix[0] + reduced + (rest.endsWith(sep) ? sep : "");
+        }
+      }
+      let tail = components(s.slice(end), sep, absolute);
+      if (!tail && !absolute) tail = ".";
+      if (tail && s.endsWith(sep)) tail += sep;
+      // A relative input must stay relative even if reducing '..' exposes a drive.
+      if (win && !absolute && !device &&
+          (hasDrive(tail) || tail.endsWith(":") || tail.includes(":\\"))) tail = ".\\" + tail;
+      return device + (absolute ? sep : "") + tail;
     }
-    return parts.length === 0 ? "." : pathNormalize(parts.join("/"));
+    function join(...parts) {
+      const nonempty = [];
+      for (const part of parts) if (pathString(part)) nonempty.push(part);
+      if (!nonempty.length) return ".";
+      let joined = nonempty.join(sep);
+      // A DOS device in an argument is opaque to Windows path joining.
+      if (win && nonempty.some(part => deviceName.test(part))) return convert(joined);
+      if (win && !/^[\\/]{2}[^\\/]/.test(nonempty[0])) joined = joined.replace(/^[\\/]{2,}/, sep);
+      return normalize(joined);
+    }
+    function resolve(...parts) {
+      let tail = "", absolute = false, device = "";
+      for (let i = parts.length - 1; i >= -1; i--) {
+        const s = convert(i < 0 ? handle._ctx.proc.cwd() : pathString(parts[i]));
+        if (!s) continue;
+        const root = rootOf(s);
+        if (root.device && device && key(root.device) !== key(device)) {
+          if (i < 0) absolute = true;
+          continue;
+        }
+        device ||= root.device;
+        if (!absolute) {
+          tail = s.slice(root.end) + sep + tail;
+          absolute = root.absolute;
+        }
+        if (absolute && (!win || device)) break;
+      }
+      const normalized = components(tail,sep,absolute);
+      if (win && namespace(device) && !normalized) return device;
+      return device + (absolute ? sep : "") + normalized || ".";
+    }
+    function relative(from, to) {
+      const a = resolve(pathString(from,"from")), b = resolve(pathString(to,"to"));
+      if (key(a) === key(b)) return "";
+      const left = a.split(sep).filter(Boolean), right = b.split(sep).filter(Boolean);
+      let i = 0;
+      while (i < left.length && i < right.length && key(left[i]) === key(right[i])) i++;
+      if (win && !i) return b;
+      return new Array(left.length - i).fill("..").concat(right.slice(i)).join(sep);
+    }
+    function basename(input, suffix) {
+      const s = convert(pathString(input));
+      if (suffix !== undefined) pathString(suffix,"suffix");
+      const offset = win && hasDrive(s) ? 2 : 0;
+      let end = s.length;
+      while (end > offset && s[end - 1] === sep) end--;
+      const base = s.slice(Math.max(offset, s.lastIndexOf(sep,end - 1) + 1), end);
+      if (suffix === input) return "";
+      return suffix && base.length > suffix.length && base.endsWith(suffix)
+        ? base.slice(0, -suffix.length) : base;
+    }
+    function parse(input) {
+      const s = convert(pathString(input));
+      const offset = rootOf(s).end;
+      const root = input.slice(0,offset);
+      let end = s.length;
+      while (end > offset && s[end - 1] === sep) end--;
+      const slash = s.lastIndexOf(sep,end - 1);
+      const base = input.slice(Math.max(offset, slash + 1),end);
+      const dir = slash > offset ? input.slice(0,slash) : root;
+      const ext = !win && base === ".." && slash === 0 ? "." : extension(base);
+      return {root, dir, base, ext, name:base.slice(0, base.length - ext.length)};
+    }
+    function dirname(input) {
+      const s = convert(pathString(input));
+      const offset = rootOf(s).end;
+      let end = s.length;
+      while (end > offset && s[end - 1] === sep) end--;
+      const slash = s.lastIndexOf(sep,end - 1);
+      if (!win && offset && slash === 1) return "//";
+      return input.slice(0, Math.max(offset,slash)) || ".";
+    }
+    function format(obj) {
+      if (!obj || typeof obj !== "object" || Array.isArray(obj))
+        throw Object.assign(new TypeError('The "pathObject" argument must be of type object. Received ' +
+          received(obj)), {code:"ERR_INVALID_ARG_TYPE"});
+      const dir = obj.dir || obj.root || "";
+      const ext = obj.ext || "";
+      const base = obj.base || (obj.name || "") + (ext && ext[0] !== "." ? "." + ext : ext);
+      return dir && dir !== obj.root ? dir + sep + base : dir + base;
+    }
+    function toNamespacedPath(input) {
+      if (!win || !input || typeof input !== "string") return input;
+      const s = resolve(input);
+      if (hasDrive(s) && s[2] === sep) return "\\\\?\\" + s;
+      if (s.startsWith("\\\\") && s[2] !== "?" && s[2] !== ".") return "\\\\?\\UNC\\" + s.slice(2);
+      return s;
+    }
+    return {
+      sep, delimiter:win ? ";" : ":", normalize, join, resolve, relative, dirname, basename,
+      isAbsolute: input => rootOf(convert(pathString(input))).absolute,
+      extname: input => extension(basename(input)), parse, format, toNamespacedPath,
+      _makeLong:toNamespacedPath,
+      matchesGlob:(input, pattern) => pathGlob(win, pathString(input), pathString(pattern,"pattern")),
+    };
+  }
+  const posix = pathDialect(false), win32 = pathDialect(true);
+  posix.posix = win32.posix = posix;
+  posix.win32 = win32.win32 = win32;
+  const pathMod = getOsInfo().platform === "win32" ? win32 : posix;
+  const pathResolve = pathMod.resolve, pathDirname = pathMod.dirname;
+
+  // Match components and globstars separately. One row of reachable offsets
+  // avoids recursive backtracking through adjacent wildcards.
+  function globRow(values, pattern, wildcard, consumes, accepts) {
+    const row = new Uint8Array(values.length + 1);
+    row[0] = 1;
+    for (const token of pattern) {
+      if (token === wildcard) {
+        for (let i = 0; i < values.length; i++) {
+          if (row[i] && consumes(values[i])) row[i+1] = 1;
+        }
+      } else {
+        for (let i = values.length; i > 0; i--) {
+          row[i] = row[i-1] && accepts(values[i-1],token) ? 1 : 0;
+        }
+        row[0] = 0;
+      }
+    }
+    return !!row[values.length];
   }
 
-  function pathResolve(...args) {
-    let resolved = "";
-    let isAbs = false;
-    for (let i = args.length - 1; i >= -1 && !isAbs; i--) {
-      const p = i >= 0 ? args[i] : host.cwd();
-      if (typeof p !== "string") throw new TypeError("Path must be a string");
-      if (!p) continue;
-      resolved = p + "/" + resolved;
-      isAbs = p.startsWith("/");
+  function globComponent(value, pattern) {
+    if (value === pattern) return true;
+    if (!value || (value[0] === "." && pattern[0] !== ".")) return false;
+    const tokens = [];
+    for (let i = 0; i < pattern.length; i++) {
+      if (pattern[i] === "[") {
+        const end = pattern.indexOf("]", i+1);
+        if (end > i+1) {
+          const body = pattern.slice(i+1,end);
+          const range = body[0] === "!" ? "^" + body.slice(1) : body;
+          try {
+            tokens.push(new RegExp("[" + range + "]"));
+            i = end;
+            continue;
+          } catch (_) { /* A malformed class is literal. */ }
+        }
+      }
+      tokens.push(pattern[i]);
     }
-    const norm = normalizeArray(resolved.split("/"), !isAbs).join("/");
-    return (isAbs ? "/" : "") + norm || (isAbs ? "/" : ".");
+    return globRow(value, tokens, "*", () => true, (c,t) =>
+      t === "?" || c === t || (typeof t === "object" && t.test(c)));
   }
 
-  function pathIsAbsolute(p) { return String(p).startsWith("/"); }
-  function pathDirname(p) {
-    const s = String(p);
-    if (s.length === 0) return ".";
-    let end = s.length;
-    while (end > 1 && s.charCodeAt(end - 1) === 47) end--;
-    const idx = s.lastIndexOf("/", end - 1);
-    if (idx === -1) return ".";
-    if (idx === 0) return "/";
-    return s.slice(0, idx);
+  function pathGlob(win, input, pattern) {
+    const parts = (win ? input.replaceAll("\\","/") : input).split(/\/+/);
+    const globs = pattern.split(/[\\/]+/);
+    const last = globs[globs.length-1];
+    if (parts.length > 1 && parts[parts.length-1] === "" && last && last !== "**") parts.pop();
+    if (last === "**" && globs.length > 1 && parts.length < globs.length) return false;
+    return globRow(parts, globs, "**", part => !part.startsWith("."), globComponent);
   }
-  function pathBasename(p, ext) {
-    const s = String(p);
-    let end = s.length;
-    while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
-    const start = s.lastIndexOf("/", end - 1) + 1;
-    let base = s.slice(start, end);
-    if (ext && base.endsWith(ext) && base.length >= ext.length) base = base.slice(0, base.length - ext.length);
-    return base;
-  }
-  function pathExtname(p) {
-    const base = pathBasename(p);
-    const idx = base.lastIndexOf(".");
-    return idx <= 0 ? "" : base.slice(idx);
-  }
-  function pathRelative(from, to) {
-    const a = pathResolve(from).split("/").filter(Boolean);
-    const b = pathResolve(to).split("/").filter(Boolean);
-    let i = 0;
-    while (i < a.length && i < b.length && a[i] === b[i]) i++;
-    return new Array(a.length - i).fill("..").concat(b.slice(i)).join("/");
-  }
-  function pathParse(p) {
-    const s = String(p);
-    const root = s.startsWith("/") ? "/" : "";
-    const dir = pathDirname(s);
-    const base = pathBasename(s);
-    const ext = pathExtname(s);
-    const name = ext ? base.slice(0, base.length - ext.length) : base;
-    return { root, dir: dir === "." && !s.includes("/") ? "" : dir, base, ext, name };
-  }
-  function pathFormat(obj) {
-    const dir = obj.dir || obj.root || "";
-    const base = obj.base || ((obj.name || "") + (obj.ext || ""));
-    if (!dir) return base;
-    return dir === obj.root ? dir + base : dir + "/" + base;
-  }
-
-  const pathMod = {
-    sep: "/", delimiter: ":",
-    normalize: pathNormalize, join: pathJoin, resolve: pathResolve, isAbsolute: pathIsAbsolute,
-    dirname: pathDirname, basename: pathBasename, extname: pathExtname, relative: pathRelative,
-    parse: pathParse, format: pathFormat,
-  };
-  pathMod.posix = pathMod;
 
   // --- node:os (reads live refreshed osInfo — safe across IBS0 snapshots!) ---
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — share target values
@@ -907,15 +1033,32 @@ export function init(host, handle) {
     return out;
   }
 
-  function spawnSync(cmd, args = [], opts = {}) {
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — argv0 changes the
+  // child's invocation name, never which executable is launched.
+  function launchOptions(args, opts) {
+    if (!Array.isArray(args) && args && typeof args === "object") opts = args;
+    const argv0 = opts?.argv0;
+    if (argv0 != null && typeof argv0 !== "string") {
+      throw Object.assign(new TypeError('The "options.argv0" property must be of type string. Received ' + received(argv0)),
+        {code:"ERR_INVALID_ARG_TYPE"});
+    }
+    if (argv0?.includes("\0")) {
+      throw Object.assign(new TypeError("The property 'options.argv0' must be a string without null bytes"),
+        {code:"ERR_INVALID_ARG_VALUE"});
+    }
     const argv = Array.isArray(args) ? args.map(String) : [];
     const cwd = opts && opts.cwd ? String(opts.cwd) : "";
     const inherit = opts && opts.stdio === "inherit";
+    const envPairs = packEnvPairs(opts?.env ?? handle._ctx.proc.env);
+    return {argv0, argv, cwd, inherit, envPairs, options:opts};
+  }
+
+  function spawnSync(cmd, args = [], options = {}) {
+    const {argv0, argv, cwd, inherit, envPairs, options:opts} = launchOptions(args, options);
     const input = opts && opts.input !== undefined
       ? (typeof opts.input === "string" ? Buffer.from(opts.input, "utf8") : Buffer.from(opts.input))
       : null;
-    const envPairs = opts && opts.env ? packEnvPairs(opts.env) : null;
-    const res = host.spawnSync(String(cmd), argv, cwd, inherit, input, envPairs);
+    const res = host.spawnSync(String(cmd), argv, cwd, inherit, input, envPairs, argv0);
     const enc = parseEncodingOpt(opts);
     const outBuf = new Buffer(res.stdout.buffer, res.stdout.byteOffset, res.stdout.byteLength);
     const errBuf = new Buffer(res.stderr.buffer, res.stderr.byteOffset, res.stderr.byteLength);
@@ -942,12 +1085,11 @@ export function init(host, handle) {
   }
 
   function spawn(cmd, args = [], opts = {}) {
-    const argv = Array.isArray(args) ? args.map(String) : [];
-    const cwd = opts && opts.cwd ? String(opts.cwd) : "";
-    const inherit = opts && opts.stdio === "inherit";
-    const envPairs = opts && opts.env ? packEnvPairs(opts.env) : null;
-    const started = host.spawnAsync(String(cmd), argv, cwd, inherit, envPairs);
+    const {argv0, argv, cwd, inherit, envPairs} = launchOptions(args, opts);
+    const started = host.spawnAsync(String(cmd), argv, cwd, inherit, envPairs, argv0);
     const ch = new EventEmitter();
+    ch.spawnfile = String(cmd);
+    ch.spawnargs = [argv0 ?? ch.spawnfile, ...argv];
     ch.pid = started.pid;
     ch.exitCode = null;
     ch.stdout = new Readable();
@@ -979,7 +1121,8 @@ export function init(host, handle) {
   const childProcessMod = { spawnSync, execFileSync, spawn };
 
   modules["node:path"] = pathMod;
-  modules["node:path/posix"] = pathMod;
+  modules["node:path/posix"] = posix;
+  modules["node:path/win32"] = win32;
   modules["node:os"] = osMod;
   modules["node:url"] = urlMod;
   modules["node:fs"] = fsMod;

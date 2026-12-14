@@ -312,7 +312,7 @@ pub(crate) struct Analysis<'a> {
     pub fn_new_target: FxHashMap<u16, u16>,
     pub has_delete: bool,
     pub derived_this_target: FxHashMap<u16, u16>,
-    pub private_refs: FxHashMap<u32, (u16, u16)>,
+    pub private_refs: FxHashMap<Span, (u16, u16)>,
     pub jsx_react_symbols: FxHashMap<u32, SymbolId>,
     pub max_ctor_arity: usize,
     pub is_module: bool,
@@ -327,6 +327,7 @@ pub(crate) struct Analysis<'a> {
     pub uses_import_meta: bool,
     pub has_module_default_synth: bool,
     pub is_cjs: bool,
+    pub cjs_main: Option<usize>,
     pub source_loader: Option<&'static str>,
     pub freeze_cjs_exports: bool,
     pub cjs_requires: HashMap<Span, (usize, CjsDepKind)>,
@@ -368,6 +369,7 @@ pub(crate) struct Analysis<'a> {
 impl<'a> Analysis<'a> {
     pub(crate) fn cjs_binding(&self, name: &str) -> Option<SynthId> {
         match name {
+            "require" if self.is_cjs && self.source_loader.is_none() => Some(SynthId::ModulesArray),
             "exports" if self.is_cjs => Some(SynthId::CjsExports),
             "module" if self.is_cjs => Some(SynthId::CjsModule),
             "require" | "__filename" | "__dirname"
@@ -589,6 +591,7 @@ impl<'a> Analysis<'a> {
             is_async_module: plan_is_async,
             uses_import_meta: false,
             has_module_default_synth: false,
+            cjs_main: None,
             is_cjs,
             source_loader,
             freeze_cjs_exports,
@@ -1109,6 +1112,9 @@ impl<'a> Analysis<'a> {
                         }
                         if f != 0 {
                             match self.cjs_binding(name) {
+                                Some(SynthId::ModulesArray) => {
+                                    import_users.insert(f);
+                                }
                                 Some(SynthId::CjsModule) => {
                                     cjs_mod_users.insert(f);
                                 }

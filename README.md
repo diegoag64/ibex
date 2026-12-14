@@ -85,6 +85,9 @@ can expose the service on other interfaces.
 
 The [tested workflows and gaps](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
 include separate results for source and packaged execution. Native addons remain unsupported.
+For package engine checks, `process.version` reports the Node compatibility
+target, currently v26.7.0. Check `process.versions.ibex` for the actual runtime
+version and test the features your application needs.
 
 ## In Practice
 

@@ -19,6 +19,7 @@ pub mod http_server_ops;
 #[cfg(feature = "net")]
 pub mod net_ops;
 pub mod proc_ops;
+mod strings;
 #[cfg(feature = "builder")]
 mod source_loader;
 #[cfg(feature = "net")]
@@ -787,6 +788,7 @@ fn install_cli_host_inner(
     // @ref LLP 0019.003#3-built-in-identity-and-discovery — install the standalone
     // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
     if standalone {
+        strings::install(vm, mod_id)?;
         let sites = alloc_external_native_fn(vm, "callSites", mod_id, proc_ops::OP_CALL_SITES)
             .map_err(|_| VmError::OutOfMemory)?;
         let capture = run_shim_init(vm, CLI_STACK_IBC, &[Value::from_object(sites)])?;
@@ -929,9 +931,15 @@ fn install_cli_host_inner(
         })?;
     }
 
-    let b_live = vm.root_at(r_b);
-    let handle_val = run_shim_init(vm, CLI_CORE_IBC, &[b_live]).inspect_err(|_| vm.pop_roots(r_b))?;
+    let args = [vm.root_at(r_b), Value::from_bool(standalone)];
+    let handle_val = run_shim_init(vm, CLI_CORE_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
     let r_h = vm.push_root(handle_val);
+    if standalone {
+        let process = vm.get_global("process");
+        let env = vm.roots.atoms.intern("env");
+        let record = get_prop_by_atom(vm, process, env);
+        ibex_vm::proxy::register_clone_record(vm, record).inspect_err(|_| vm.pop_roots(r_b))?;
+    }
 
     // Each installer can move both arguments during GC. Re-read both roots for every call.
     let install = |vm: &mut Vm, bytes: &[u8]| {
@@ -985,11 +993,12 @@ fn install_cli_host_inner(
 
 fn dispatch_cli_host(
     vm: &mut Vm,
-    _this_val: Value,
+    this_val: Value,
     args: &[Value],
     op: u16,
 ) -> Result<Value, Value> {
     match op {
+        strings::NORMALIZE => strings::normalize(vm, this_val, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
         1..=9
         | 22..=24

@@ -769,6 +769,7 @@ fn execute_run(opts: RunOpts) -> i32 {
     }
 
     let exe_argv0 = env::current_exe()
+        .map(|p| p.canonicalize().unwrap_or(p))
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "ibex".to_owned());
     let mut argv = Vec::with_capacity(opts.run_args.len() + 2);

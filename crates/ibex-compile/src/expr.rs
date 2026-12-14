@@ -313,7 +313,13 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::UpdateExpression(e) => self.update(e, dst)?,
             Expression::AssignmentExpression(e) => self.assignment(e, dst)?,
             Expression::StaticMemberExpression(e) => {
-                if matches!(e.object, Expression::Super(_)) {
+                if self.analysis.is_cjs && self.analysis.source_loader.is_none()
+                    && e.property.name == "main"
+                    && let Expression::Identifier(id) = &e.object
+                    && id.name == "require" && self.analysis.symbol(id).is_none()
+                {
+                    self.emit_cjs_main(dst)?;
+                } else if matches!(e.object, Expression::Super(_)) {
                     let (target, recv, key) = self.eval_super_ref(
                         None,
                         Some(e.property.name.as_str()),
@@ -360,12 +366,12 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 self.emit_private_get(dst, obj, class_id, priv_idx)?;
             }
             Expression::PrivateInExpression(e) => {
                 let obj = self.expr(&e.right)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 self.emit_private_in(dst, obj, class_id, priv_idx)?;
             }
             Expression::CallExpression(e) => {
@@ -748,7 +754,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             SimpleAssignmentTarget::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 Ok(Place::PrivateField(obj, class_id, priv_idx))
             }
             SimpleAssignmentTarget::TSAsExpression(e) => self.expr_as_place(&e.expression),
@@ -811,7 +817,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 Ok(Place::PrivateField(obj, class_id, priv_idx))
             }
             _ => Err(CompileError::new("unsupported assignment reference")),
@@ -915,7 +921,7 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::PrivateFieldExpression(m) => {
                 let obj = self.expr(&m.object)?;
                 let f = self.alloc()?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(f, obj, class_id, priv_idx)?;
                 self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
                 (f, Some(obj))
@@ -1283,7 +1289,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         obj = tmp;
                     }
                     let callee_reg = self.alloc()?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                     self.emit_private_get(callee_reg, obj, class_id, priv_idx)?;
                     self.emit_call_this_short(dst, callee_reg, obj, arguments)?;
                     self.release(mark);
@@ -1334,7 +1340,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 Expression::PrivateFieldExpression(e) => {
                     self.expr_into(&e.object, base + 1)?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                     self.emit_private_get(base, base + 1, class_id, priv_idx)?;
                     self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
                 }
