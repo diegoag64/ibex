@@ -7,7 +7,7 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     net::Shutdown,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
     },
     process::Command,
@@ -30,13 +30,14 @@ thread_local! {
 ///
 /// # Safety
 /// Called once, at CLI startup. The parent transfers exclusive ownership of
-/// the inherited socket above stderr. Never call after opening runtime handles.
+/// inherited descriptors above stderr. Never call after opening runtime handles.
 pub unsafe fn capture_parent_channel(source: bool) -> io::Result<()> {
     let _ = SOURCE_EXECUTABLE.set(source);
-    let Some(fd) = std::env::var("NODE_CHANNEL_FD")
+    let ipc = std::env::var("NODE_CHANNEL_FD")
         .ok()
-        .and_then(|v| v.parse::<i32>().ok())
-    else {
+        .and_then(|v| v.parse::<i32>().ok());
+    unsafe { super::fs_ops::capture_files(ipc)? };
+    let Some(fd) = ipc else {
         return Ok(());
     };
     if std::env::var("NODE_CHANNEL_SERIALIZATION_MODE").is_ok_and(|s| s != "json") {
@@ -74,28 +75,101 @@ pub unsafe fn capture_parent_channel(source: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(cmd: &mut Command, fd: i32) -> io::Result<UnixStream> {
-    let (local, peer) = UnixStream::pair()?;
-    cmd.env("NODE_CHANNEL_FD", fd.to_string())
-        .env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
-    // Both ends remain close-on-exec in this process. Only async-signal-safe
-    // descriptor operations may run in the child between fork and exec.
+#[derive(Default)]
+pub(super) struct Endpoints {
+    pub ipc: Option<UnixStream>,
+    pub pipes: Vec<(usize, std::fs::File)>,
+}
+
+fn duplicate_from(source: &OwnedFd, minimum: i32) -> io::Result<OwnedFd> {
+    let raw = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD_CLOEXEC, minimum) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+pub(super) fn prepare(
+    cmd: &mut Command,
+    ipc: Option<i32>,
+    routes: &[String],
+    sync: bool,
+) -> io::Result<Endpoints> {
+    let mut ends = Endpoints::default();
+    let mut remap = Vec::<(i32, OwnedFd)>::new();
+    if let Some(fd) = ipc {
+        let (local, peer) = UnixStream::pair()?;
+        cmd.env("NODE_CHANNEL_FD", fd.to_string())
+            .env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
+        ends.ipc = Some(local);
+        remap.push((fd, peer.into()));
+    }
+    for [dest, source] in routes.as_chunks::<2>().0 {
+        let parse = |s: &str| s.parse::<i32>().map_err(|_| io::ErrorKind::InvalidInput);
+        let fd = parse(dest)?;
+        let owned = if source == "pipe" {
+            let (local, peer) = UnixStream::pair()?;
+            if sync {
+                local.shutdown(Shutdown::Write)?;
+            }
+            ends.pipes.push((fd as usize, OwnedFd::from(local).into()));
+            peer.into()
+        } else if let Some((id, stream)) = source.split_once(':') {
+            let invalid = |_| io::ErrorKind::InvalidInput;
+            super::child_ops::share(
+                id.parse().map_err(invalid)?,
+                stream.parse().map_err(invalid)?,
+            )?
+        } else {
+            super::fs_ops::child_fd(parse(source)?)?
+        };
+        match fd {
+            0 => {
+                cmd.stdin(owned);
+            }
+            1 => {
+                cmd.stdout(owned);
+            }
+            2 => {
+                cmd.stderr(owned);
+            }
+            _ => remap.push((fd, owned)),
+        }
+    }
+    let Some(last) = remap.iter().map(|(fd, _)| *fd).max() else {
+        return Ok(ends);
+    };
+    // A destination can collide with a later source. Keep every source
+    // above the destinations and CLOEXEC until dup2 in the child.
+    for (_, source) in &mut remap {
+        if source.as_raw_fd() <= last {
+            *source = duplicate_from(source, last + 1)?;
+        }
+    }
+    // Reserve free targets so Command's private exec-error channel cannot
+    // be allocated there. Never overwrite a descriptor in the parent.
+    let mut reserved = Vec::new();
+    for (fd, source) in &remap {
+        if unsafe { libc::fcntl(*fd, libc::F_GETFD) } < 0 {
+            let slot = duplicate_from(source, *fd)?;
+            if slot.as_raw_fd() == *fd {
+                reserved.push(slot);
+            }
+        }
+    }
+    // Only async-signal-safe descriptor operations between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
-            let raw = peer.as_raw_fd();
-            let rc = if raw == fd {
-                libc::fcntl(raw, libc::F_SETFD, 0)
-            } else {
-                libc::dup2(raw, fd)
-            };
-            if rc < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
+            let _keep_until_spawn = &reserved;
+            for (dest, source) in &remap {
+                if libc::dup2(source.as_raw_fd(), *dest) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
+            Ok(())
         });
     }
-    Ok(local)
+    Ok(ends)
 }
 
 pub enum Event {

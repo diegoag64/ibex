@@ -3,6 +3,7 @@ export function init(host, handle, validators) {
   const {Buffer, EventEmitter, Readable, Writable, activeChildren, modules, proc, fileURLToPath} = handle._ctx;
   const {received, invalidType, fsError, checkInt, toPathStr, parseEncodingOpt, abortError} = validators;
   const custom = Symbol.for("nodejs.util.promisify.custom");
+  const childStreams = new WeakMap();
   let warnedShellArgs = false;
 
   function outputLimit(options) {
@@ -24,7 +25,7 @@ export function init(host, handle, validators) {
 
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — argv0 changes the
   // child's invocation name, never which executable is launched.
-  function launchOptions(file, args, opts) {
+  function launchOptions(file, args, opts, sync = false) {
     if (typeof file !== "string") throw invalidType("file", "of type string");
     if (!file.length || file.includes("\0")) throw fsError("ERR_INVALID_ARG_VALUE", "Invalid executable name");
     if (!Array.isArray(args) && args && typeof args === "object") opts = args;
@@ -58,7 +59,7 @@ export function init(host, handle, validators) {
     const cwd = opts?.cwd == null ? "" : toPathStr(opts.cwd);
     const stdio = opts?.stdio ?? "pipe";
     const slots = typeof stdio === "string" ? [stdio, stdio, stdio] : stdio;
-    if (!Array.isArray(slots) || slots.slice(3).some(x => x != null && x !== "ignore" && x !== "ipc"))
+    if (!Array.isArray(slots) || slots.length > 65536)
       throw Object.assign(new TypeError("Unsupported stdio configuration"), {code:"ERR_INVALID_ARG_VALUE"});
     const ipc = slots.indexOf("ipc");
     if (ipc >= 0) {
@@ -68,18 +69,45 @@ export function init(host, handle, validators) {
       if (opts.serialization != null && opts.serialization !== "json")
         throw Object.assign(new TypeError("Only JSON IPC serialization is supported"), {code:"ERR_INVALID_ARG_VALUE"});
     }
-    // Low three bits select pipes. The next three select inherited fds.
+    // Keep the common three descriptors in the mask. Explicit remaps
+    // and extra pipes need their full slot numbers, independently of IPC.
     let mask = 0;
-    for (let fd = 0; fd < 3; fd++) {
-      const mode = slots[fd]?.fd ?? slots[fd];
-      if (mode == null || mode === "pipe" || mode === "overlapped" || (typeof mode === "number" && mode < 0))
-        mask |= 1 << fd;
-      else if (mode === "inherit" || mode === fd) mask |= 8 << fd;
-      else if (mode !== "ignore" && mode !== "ipc")
-        throw Object.assign(new TypeError("Unsupported stdio entry at index " + fd), {code:"ERR_INVALID_ARG_VALUE"});
+    const count = Math.max(3, slots.length);
+    const routes = [];
+    let shared;
+    for (let fd = 0; fd < count; fd++) {
+      const entry = slots[fd];
+      const childStream = typeof entry === "object" && childStreams.get(entry);
+      if (childStream && host.ipc) {
+        if (entry.destroyed) throw fsError("ERR_INVALID_ARG_VALUE", "Cannot redirect a closed pipe");
+        if (entry.readable) (shared ??= []).push(entry);
+        routes.push(String(fd), childStream.id + ":" + childStream.fd);
+        continue;
+      }
+      const mode = entry?.fd ?? entry;
+      if (mode === "ignore" || mode === "ipc" || (mode == null && fd >= 3)) continue;
+      if (mode == null || mode === "pipe" || mode === "overlapped" || (typeof mode === "number" && mode < 0)) {
+        if (fd < 3) mask |= 1 << fd;
+        else if (sync ? host.ipc : host.tcpAdopt) routes.push(String(fd), "pipe");
+        else throw fsError("ERR_METHOD_NOT_IMPLEMENTED", "Extra pipes require Unix and async pipes require net");
+      } else if (fd < 3 && (mode === "inherit" || mode === fd)) mask |= 8 << fd;
+      else if (host.ipc && (mode === "inherit" || (Number.isInteger(mode) && mode <= 0x7fffffff)))
+        routes.push(String(fd), String(mode === "inherit" ? fd : mode));
+      else throw Object.assign(new TypeError("Unsupported stdio entry at index " + fd), {code:"ERR_INVALID_ARG_VALUE"});
     }
     const envPairs = packEnvPairs(opts.env ?? proc.env);
-    return {file, argv0, argv, cwd, mask, envPairs, options:opts, ipc};
+    return {file, argv0, argv, cwd, mask, envPairs, options:opts, ipc, count, routes, shared};
+  }
+
+  // The host stops the outstanding read before duplicating its pipe.
+  // Suppress prefetch until the owner explicitly resumes the stream.
+  function pauseShared(streams) {
+    if (!streams) return;
+    for (const stream of streams) {
+      stream.pause();
+      stream._reading = false;
+      childStreams.get(stream).shared = true;
+    }
   }
 
   // @ref LLP 0019.003#44-child-processes — negative wait results encode signals.
@@ -102,7 +130,8 @@ export function init(host, handle, validators) {
   }
 
   function spawnSync(cmd, args = [], options = {}) {
-    const {file, argv0, argv, cwd, mask, envPairs, options:opts, ipc} = launchOptions(cmd, args, options);
+    const {file, argv0, argv, cwd, mask, envPairs, options:opts, ipc, count, routes, shared} =
+      launchOptions(cmd, args, options, true);
     if (ipc >= 0) throw Object.assign(new Error("IPC cannot be used with synchronous forks"), {code:"ERR_IPC_SYNC_FORK"});
     const enc = parseEncodingOpt(opts);
     if (opts.input != null && typeof opts.input !== "string" && !ArrayBuffer.isView(opts.input))
@@ -111,7 +140,9 @@ export function init(host, handle, validators) {
       : ArrayBuffer.isView(opts.input) ? pipeBuffer(opts.input) : null;
     const timeout = checkInt(opts.timeout ?? 0, "timeout", 0xffffffff);
     const signal = parseSignal(opts.killSignal ?? "SIGTERM");
-    const res = host.spawnSync(file, argv, cwd, mask, envPairs, argv0, input, timeout, signal, outputLimit(opts));
+    const maxBuffer = outputLimit(opts);
+    pauseShared(shared);
+    const res = host.spawnSync(file, argv, cwd, mask, envPairs, argv0, input, timeout, signal, maxBuffer, routes);
     const error = res.error && spawnError(res.error, argv);
     if (error && !res.pid) return {error, pid:0, status:null, signal:null,
       stdout:undefined, stderr:undefined, output:null};
@@ -120,9 +151,10 @@ export function init(host, handle, validators) {
       const buf = pipeBuffer(bytes);
       return enc && enc !== "buffer" ? buf.toString(enc) : buf;
     }
-    const stdout = decode(res.stdout), stderr = decode(res.stderr);
+    const output = [null, decode(res.stdout), decode(res.stderr)];
+    for (let fd = 3; fd < count; fd++) output.push(decode(res["fd" + fd]));
     const result = {pid:res.pid, status:res.status < 0 ? null : res.status, signal:signalName(res.status),
-      stdout, stderr, output:[null, stdout, stderr]};
+      stdout:output[1], stderr:output[2], output};
     if (error) result.error = error;
     return result;
   }
@@ -160,7 +192,8 @@ export function init(host, handle, validators) {
   // @ref LLP 0019.003#44-child-processes — each handle has its own reference.
   // The wait result triggers exit. Only the last handle to close triggers close.
   function spawn(cmd, args = [], opts = {}) {
-    const {file, argv0, argv, cwd, mask, envPairs, options, ipc} = launchOptions(cmd, args, opts);
+    const {file, argv0, argv, cwd, mask, envPairs, options, ipc, count, routes, shared} =
+      launchOptions(cmd, args, opts);
     const {timeout, signal, killSignal = "SIGTERM"} = options;
     if (timeout != null) checkInt(timeout, "timeout", 0xffffffff);
     if (signal != null && (typeof signal.addEventListener !== "function" || typeof signal.aborted !== "boolean"))
@@ -175,10 +208,20 @@ export function init(host, handle, validators) {
       const stdio = [0,1,2].map(fd => mask & (1 << fd)
         ? {type:"pipe", readable:fd === 0, writable:fd !== 0}
         : mask & (8 << fd) ? {type:"fd", fd} : {type:"ignore"});
+      while (stdio.length < count) stdio.push({type:"ignore"});
+      if (ipc >= 0) stdio[ipc] = {type:"pipe", ipc:true};
+      for (let i = 0; i < routes.length; i += 2) {
+        const source = routes[i+1];
+        stdio[routes[i]] = source.includes(":") ? {type:"wrap", wrapType:"pipe"} :
+          source === "pipe" ? {type:"pipe", readable:false, writable:true} :
+          {type:"fd", fd:Number(source)};
+      }
       spawnTrace.start.publish({process:ch, options:{...options, file, args:ch.spawnargs,
         cwd:cwd || undefined, envPairs:pairs, stdio}});
     }
-    const {id, pid, error} = host.spawnAsync(file, argv, cwd, mask, envPairs, argv0, ipc < 0 ? undefined : ipc);
+    pauseShared(shared);
+    const result = host.spawnAsync(file, argv, cwd, mask, envPairs, argv0, ipc < 0 ? undefined : ipc, routes);
+    const {id, pid, error} = result;
     if (error) {
       if (spawnTrace.error.hasSubscribers) spawnTrace.error.publish({process:ch, error});
     } else if (spawnTrace.end.hasSubscribers) spawnTrace.end.publish({process:ch});
@@ -187,7 +230,7 @@ export function init(host, handle, validators) {
     let remaining = 1, pending;
     const bind = handle._ctx.bindContext || (fn => fn);
     function closed(fd) {
-      if (id != null) host.childControl(id, fd, 0);
+      if (id != null && fd !== undefined) host.childControl(id, fd, 0);
       if (--remaining === 0) {
         activeChildren.delete(id);
         ch.emit("close", ch.exitCode, ch.signalCode);
@@ -196,14 +239,20 @@ export function init(host, handle, validators) {
     function pipe(fd) {
       if (!(mask & (1 << fd))) return null;
       remaining++;
+      const state = {id, fd};
       const stream = fd ? new Readable({
-        read() { host.childControl(id, fd, 3); },
+        read() {
+          if (state.shared && this.isPaused()) { this._reading = false; return; }
+          state.shared = false;
+          host.childControl(id, fd, 3);
+        },
       }) : new Writable({
         write(bytes, enc, done) {
           if (host.childStdinWrite(id, bytes)) pending = bind(done);
           else proc.nextTick(done, Object.assign(new Error("write EPIPE"), {code:"EPIPE"}));
         },
       });
+      childStreams.set(stream, state);
       if (fd) stream.writable = false;
       else {
         stream.readable = false;
@@ -224,6 +273,15 @@ export function init(host, handle, validators) {
     ch.stdout = pipe(1);
     ch.stderr = pipe(2);
     ch.stdio = [ch.stdin, ch.stdout, ch.stderr];
+    for (let fd = 3; fd < count; fd++) {
+      const socketId = result["fd" + fd];
+      const stream = socketId ? handle._ctx.childPipe(socketId) : null;
+      if (stream) {
+        remaining++;
+        stream.once("close", () => closed());
+      }
+      ch.stdio.push(stream);
+    }
     if (error) {
       proc.nextTick(() => {
         ch.exitCode = error.errno;
@@ -243,8 +301,7 @@ export function init(host, handle, validators) {
     let onIpc;
     if (ipc >= 0) {
       remaining++;
-      while (ch.stdio.length <= ipc) ch.stdio.push(null);
-      onIpc = handle._ctx.connectIpc(ch, id, ipc, () => closed(4));
+      onIpc = handle._ctx.connectIpc(ch, id, ipc, () => closed());
     }
     activeChildren.set(id, bind((fd, payload) => {
       if (fd >= 4) {
@@ -260,7 +317,7 @@ export function init(host, handle, validators) {
         ch.signalCode = signalName(payload);
         ch.stdin?.destroy();
         ch.emit("exit", ch.exitCode, ch.signalCode);
-        for (const out of [ch.stdout, ch.stderr]) {
+        for (const out of ch.stdio.slice(1)) {
           if (out?.readableFlowing === null && !out.listenerCount("readable")) out.resume();
         }
         closed(3);

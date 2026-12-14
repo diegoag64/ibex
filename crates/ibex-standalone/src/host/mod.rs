@@ -1063,6 +1063,7 @@ fn install_cli_host_inner(
             {
                 dns_ops::install(vm, r_b)?;
                 ops.push(("dnsLookup", dns_ops::LOOKUP));
+                ops.push(("tcpAdopt", tcp_ops::ADOPT));
             }
             ops.extend_from_slice(&[
                 ("tcpListen", tcp_ops::LISTEN),
@@ -1292,6 +1293,8 @@ fn dispatch_cli_host(
         dns_ops::LOOKUP => dns_ops::dispatch(vm, args),
         #[cfg(feature = "net")]
         tcp_ops::LISTEN..=tcp_ops::OPTIONS => tcp_ops::dispatch(vm, args, op),
+        #[cfg(all(feature = "net", unix))]
+        tcp_ops::ADOPT => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
         http_client_ops::PARSE_HEAD => http_client_ops::parse_head(vm, args),
         #[cfg(feature = "net")]

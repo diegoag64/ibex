@@ -244,8 +244,7 @@ export function init(host, handle) {
   class SocketImpl extends Duplex {
     constructor(opts = {}) {
       super();
-      if (typeof opts === "number" || opts?.fd !== undefined)
-        throw error("ERR_NOT_IMPLEMENTED", "Cannot adopt an existing descriptor");
+      if (typeof opts === "number") opts = {fd:opts};
       checkSignal(opts.signal);
       for (const key of ["objectMode","readableObjectMode","writableObjectMode"]) {
         if (opts[key]) throw error("ERR_INVALID_ARG_VALUE",
@@ -260,6 +259,24 @@ export function init(host, handle) {
       this._keepAlive = !!opts.keepAlive;
       this._keepAliveDelay = opts.keepAliveInitialDelay || 0;
       this._reset();
+      if (opts.fd !== undefined) {
+        const fd = opts.fd;
+        if (typeof fd !== "number") throw error("ERR_INVALID_ARG_TYPE", "fd must be a number", TypeError);
+        if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff)
+          throw error("ERR_OUT_OF_RANGE", "fd is out of range", RangeError);
+        const id = host.tcpAdopt?.(fd);
+        if (!id) throw error("ERR_INVALID_FD_TYPE", "Unsupported fd type: UNKNOWN", TypeError);
+        bindHandle(this, id);
+        if (opts.readable === false) {
+          this.readable = false;
+          this.readableEnded = this._ended = this._eof = true;
+        }
+        if (opts.writable === false) {
+          this.writable = false;
+          this.writableEnded = this.writableFinished = true;
+        }
+        this._pull();
+      }
       watchAbort(this, opts.signal, () => {
         const err = error("ABORT_ERR", "The operation was aborted");
         err.name = "AbortError";
@@ -766,6 +783,12 @@ export function init(host, handle) {
   }
   Object.assign(net, {Socket, Stream:Socket, Server, createServer, connect, createConnection:connect});
   handle._ctx.SocketImpl = SocketImpl;
+  handle._ctx.childPipe = id => {
+    const socket = new Socket();
+    bindHandle(socket, id);
+    socket._pull();
+    return socket;
+  };
   // @ref LLP 0019.003#5-http-server — reuse the same socket after HTTP parsing stops.
   handle._ctx.bindUpgradedSocket = (socket, id, callback) => {
     socket._onUpgrade = callback;

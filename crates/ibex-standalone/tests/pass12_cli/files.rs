@@ -185,6 +185,147 @@ fn run_in_file_hosts(name: &str, script: &str) {
     }
 }
 
+// @ref LLP 0019.003#44-child-processes — keep reads and writes independent across stdio slots.
+#[cfg(unix)]
+#[test]
+fn child_stdio_files_extra_outputs_and_shared_writers() {
+    run_in_file_hosts(
+        "child_stdio",
+        r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {spawn,spawnSync} from 'node:child_process';
+import {once} from 'node:events';
+const guard = setTimeout(()=>process.exit(9), 15000);
+const fd = fs.openSync('log','w+');
+try {
+  fs.writeSync(fd,'a');
+  const r = spawnSync('sh',['-c','printf b; printf c >&2; printf d >&4'],{
+    stdio:['ignore',fd,fd,null,fd],timeout:5000,
+  });
+  assert.equal(r.status,0);
+  assert.deepEqual(r.output,[null,null,null,null,null]);
+  const c = spawn('sh',['-c','printf e >&3'],{stdio:['ignore','ignore','ignore',fd]});
+  assert.deepEqual(c.stdio,[null,null,null,null]);
+  assert.deepEqual(await once(c,'close'),[0,null]);
+  fs.writeSync(fd,'f');
+  assert.equal(fs.readFileSync('log','utf8'),'abcdef');
+} finally { fs.closeSync(fd); }
+
+const input = Buffer.alloc(1024*1024,0xf1);
+const cmd = ['-c','cat >&5; printf done >&3; printf err >&2'];
+const stdio = ['pipe','ignore','pipe','pipe',null,'pipe'];
+const r = spawnSync('sh',cmd,{stdio,input,maxBuffer:2*input.length,timeout:5000});
+assert.equal(r.status,0);
+assert.equal(r.stderr.toString(),'err');
+assert.equal(r.output[3].toString(),'done');
+assert.equal(r.output[4],null);
+assert.ok(r.output[5].equals(input));
+const capped = spawnSync('sh',cmd,{stdio,input,maxBuffer:200,timeout:5000});
+assert.equal(capped.error.code,'ENOBUFS');
+
+// The producer and this process share the same write end. Only the
+// host's own writes should be nonblocking.
+const sink = spawn('cat');
+const producer = spawn('cat',{stdio:['pipe',sink.stdin,'inherit']});
+const chunks = [];
+sink.stdout.on('data',b=>chunks.push(b));
+const done = once(sink,'close');
+const produced = once(producer,'close');
+producer.stdin.end(input);
+assert.deepEqual(await produced,[0,null]);
+sink.stdin.end('!');
+assert.deepEqual(await done,[0,null]);
+assert.ok(Buffer.concat(chunks).equals(Buffer.concat([input,Buffer.from('!')])));
+clearTimeout(guard);
+console.log('ok');
+"#,
+    );
+}
+
+#[cfg(all(unix, feature = "net"))]
+#[test]
+fn fork_duplex_pipes_and_ipc_have_independent_lifetimes() {
+    let dir = TempDir::new("fork_stdio");
+    std::fs::write(
+        dir.path().join("pipes.cjs"),
+        r#"
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const {fork}=require("node:child_process");
+const {Socket}=require("node:net");
+const {once}=require("node:events");
+const guard=setTimeout(()=>process.exit(9),10000);
+if(process.argv[2]==="worker"){
+  const first=new Socket({fd:3,allowHalfOpen:true});
+  const last=new Socket({fd:6,writable:false});
+  assert.equal(last.readyState,"readOnly");
+  assert.equal(first.readyState,"open");
+  first.on("data",b=>first.write(b));
+  first.on("end",()=>first.end("ok"));
+  last.setEncoding("utf8");
+  let msg="";
+  last.on("data",b=>msg+=b);
+  last.on("end",()=>{
+    process.send({msg});
+    clearTimeout(guard);
+  });
+  fs.writeSync(5,"extra");
+  fs.closeSync(5);
+}else (async()=>{
+  const opts={stdio:["ignore","ignore","pipe","pipe","ipc","pipe","pipe"]};
+  const ch=fork(__filename,["worker"],opts);
+  ch.stderr.on("data",b=>process.stderr.write(b));
+  assert.equal(ch.stdio.length,7);
+  assert.equal(ch.stdio[4],null);
+  const first=ch.stdio[3];
+  assert.ok(first instanceof Socket);
+  assert.equal(first.pending,false);
+  const pieces=[];
+  first.on("data",b=>pieces.push(b));
+  const payload=Buffer.alloc(1024*1024,255);
+  let side="";
+  ch.stdio[5].on("data",b=>side+=b);
+  const end=once(ch,"close"),message=once(ch,"message");
+  ch.stdio[6].end("check");
+  assert.equal(first.write(payload),false);
+  await once(first,"drain");
+  first.end();
+  assert.deepEqual((await message)[0],{msg:"check"});
+  assert.deepEqual(await end,[0,null]);
+  assert.ok(Buffer.concat(pieces).equals(Buffer.concat([payload,Buffer.from("ok")])));
+  assert.equal(side,"extra");
+  clearTimeout(guard);
+  console.log("ok");
+})().catch(e=>{console.error(e);process.exit(1)});
+"#,
+    )
+    .unwrap();
+    assert_eq!(run_node_fixture(&dir, "pipes.cjs", &[]), "ok\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn sparse_stdio_preserves_launch_errors() {
+    let dir = TempDir::new("exec_error");
+    std::fs::write(
+        dir.path().join("error.cjs"),
+        r#"
+const assert=require('node:assert/strict');
+const {spawnSync}=require('node:child_process');
+for(let fd=3;fd<=18;fd++) {
+  const stdio=Array(fd).fill('ignore');
+  stdio.push('pipe');
+  const result=spawnSync('/no-such-ibex-test-executable',[],{stdio,timeout:3000});
+  assert.equal(result.error.code,'ENOENT');
+}
+console.log('ok');
+"#,
+    )
+    .unwrap();
+    assert_eq!(run_node_fixture(&dir, "error.cjs", &[]), "ok\n");
+}
+
 #[test]
 fn node_unix_process_ids_and_file_ownership() {
     use std::os::unix::fs::MetadataExt;

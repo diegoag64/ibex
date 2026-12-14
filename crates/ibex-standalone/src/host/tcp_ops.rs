@@ -30,6 +30,8 @@ pub(super) const WRITE: u16 = 85;
 pub(super) const CLOSE: u16 = 86;
 pub(super) const SET_REF: u16 = 87;
 pub(super) const OPTIONS: u16 = 88;
+#[cfg(unix)]
+pub(super) const ADOPT: u16 = 148;
 
 const CHUNK: usize = 64 * 1024;
 const MAX_ACCEPTED: usize = 1024;
@@ -37,6 +39,8 @@ const MAX_ACCEPTED: usize = 1024;
 pub struct TcpEvent(u64, Notice);
 
 enum Notice {
+    #[cfg(unix)]
+    Adopted(Transport),
     Accept(Transport, OwnedSemaphorePermit),
     Lookup(IpAddr),
     Connected(Transport),
@@ -532,6 +536,23 @@ fn connect(options: Connect, tls: Option<TlsOptions>, path: Option<String>) -> u
     id
 }
 
+// @ref LLP 0019.003#44-child-processes — the endpoint is already connected.
+// Register it with the usual duplex driver without emitting a connect event.
+#[cfg(unix)]
+pub(super) fn pipe(socket: std::os::unix::net::UnixStream) -> u64 {
+    let (requests, rx) = mpsc::channel(2);
+    let task = Task::register(Some(requests), None, None);
+    let id = task.id;
+    let tx = task.tx.clone();
+    task.spawn("read", async move {
+        socket.set_nonblocking(true)?;
+        let stream = Transport::Unix(Arc::new(tokio::net::UnixStream::from_std(socket)?));
+        post(&tx, id, Notice::Adopted(stream.clone()))?;
+        transfer(tx, id, stream, rx).await
+    });
+    id
+}
+
 fn accepted(stream: Transport, slot: OwnedSemaphorePermit) -> u64 {
     let (requests, rx) = mpsc::channel(2);
     let task = Task::register(Some(requests), Some(stream.clone()), None);
@@ -662,6 +683,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
     let boolean = |i| arg(i).as_bool().unwrap_or(false);
     let id = number(0) as u64;
     match op {
+        #[cfg(unix)]
+        ADOPT => Ok(
+            super::fs_ops::take_pipe(id as i32).map_or(Value::UNDEFINED, |socket| {
+                Value::from_f64(pipe(socket) as f64)
+            }),
+        ),
         LISTEN => {
             let host = to_string_val(vm, arg(0))?;
             let backlog = number(2) as i32;
@@ -803,6 +830,15 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
         return Ok(());
     }
     let (kind, value) = match notice {
+        #[cfg(unix)]
+        Notice::Adopted(stream) => {
+            EVENT_LOOP.with_borrow_mut(|el| {
+                if let Some(h) = el.tcp.entries.get_mut(&id) {
+                    h.stream = Some(stream);
+                }
+            });
+            return Ok(());
+        }
         Notice::Accept(stream, slot) => {
             let Ok(endpoints) = stream.endpoints() else {
                 return Ok(());

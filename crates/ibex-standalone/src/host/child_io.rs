@@ -10,12 +10,15 @@ use std::{
 };
 
 pub(super) enum Request {
-    Read(u8),
+    #[cfg(unix)]
+    Share(u8, Sender<io::Result<std::os::fd::OwnedFd>>),
+    Read(usize),
     Write(Vec<u8>),
     Close(u8),
 }
 
 const CHUNK: usize = 64 * 1024;
+pub(super) type ExtraPipes = Vec<(usize, std::fs::File)>;
 
 #[cfg(unix)]
 pub(super) use unix::Pipes;
@@ -24,8 +27,12 @@ pub(super) use unix::Pipes;
 mod unix {
     use super::*;
     use std::{
-        os::{fd::AsRawFd, unix::net::UnixStream},
-        process::{ChildStderr, ChildStdin, ChildStdout},
+        fs::File,
+        os::{
+            fd::{AsFd, AsRawFd, OwnedFd},
+            unix::net::UnixStream,
+        },
+        process::ChildStdin,
         sync::mpsc::Receiver,
     };
 
@@ -39,32 +46,29 @@ mod unix {
             id: u64,
             child: &mut Child,
             events: Sender<HostEvent>,
+            extra: ExtraPipes,
         ) -> io::Result<Self> {
             let (wake, reader) = UnixStream::pair()?;
             wake.set_nonblocking(true)?;
             let (tx, rx) = mpsc::channel();
+            let mut outputs = vec![
+                child.stdout.take().map(|s| File::from(OwnedFd::from(s))),
+                child.stderr.take().map(|s| File::from(OwnedFd::from(s))),
+            ];
+            for (fd, file) in extra {
+                outputs.resize_with(outputs.len().max(fd), || None);
+                outputs[fd - 1] = Some(file);
+            }
             let pump = Pump {
                 id,
                 events,
                 reader,
                 rx,
                 input: child.stdin.take(),
-                output: child.stdout.take(),
-                error: child.stderr.take(),
-                reading: [false; 2],
+                reading: vec![false; outputs.len()],
+                outputs,
                 pending: None,
             };
-            if let Some(input) = &pump.input {
-                // Only the parent's write end changes. A full pipe can accept
-                // a partial write after POLLOUT, even for large input chunks.
-                let fd = input.as_raw_fd();
-                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                if flags < 0
-                    || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-            }
             thread::Builder::new()
                 .name("ibex-child-io".into())
                 .spawn(move || pump.run())?;
@@ -92,9 +96,9 @@ mod unix {
         reader: UnixStream,
         rx: Receiver<Request>,
         input: Option<ChildStdin>,
-        output: Option<ChildStdout>,
-        error: Option<ChildStderr>,
-        reading: [bool; 2],
+        // Index i is child fd i + 1. Extra readers belong to spawnSync.
+        outputs: Vec<Option<File>>,
+        reading: Vec<bool>,
         pending: Option<(Vec<u8>, usize)>,
     }
 
@@ -109,7 +113,23 @@ mod unix {
     impl Pump {
         fn request(&mut self, req: Request) {
             match req {
-                Request::Read(fd @ 1..=2) => self.reading[fd as usize - 1] = true,
+                // Only the owner may duplicate an open endpoint. Stop a
+                // pending read before the new child can consume the data.
+                Request::Share(fd, reply) => {
+                    let source = if fd == 0 {
+                        self.input.as_ref().map(AsFd::as_fd)
+                    } else {
+                        let i = fd as usize - 1;
+                        self.reading[i] = false;
+                        self.outputs[i].as_ref().map(AsFd::as_fd)
+                    };
+                    let _ = reply.send(
+                        source
+                            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
+                            .and_then(|s| s.try_clone_to_owned()),
+                    );
+                }
+                Request::Read(fd) => self.reading[fd - 1] = true,
                 Request::Write(bytes) if self.input.is_some() && !bytes.is_empty() => {
                     self.pending = Some((bytes, 0));
                 }
@@ -122,8 +142,7 @@ mod unix {
                         self.written(Some(io::ErrorKind::BrokenPipe));
                     }
                 }
-                Request::Close(1) => self.output = None,
-                Request::Close(2) => self.error = None,
+                Request::Close(fd @ 1..=2) => self.outputs[fd as usize - 1] = None,
                 _ => {}
             }
         }
@@ -137,7 +156,28 @@ mod unix {
             let (Some((bytes, offset)), Some(input)) = (&mut self.pending, &mut self.input) else {
                 return;
             };
-            match input.write(&bytes[*offset..]) {
+            // send() with MSG_DONTWAIT affects only this operation. F_SETFL
+            // would also change a second process using this fd as stdout.
+            // On Darwin an oversized AF_UNIX send can wait for more
+            // space even with MSG_DONTWAIT. Return to poll between chunks
+            // so a child echoing its input can always drain its output.
+            let chunk = &bytes[*offset..];
+            #[cfg(target_vendor = "apple")]
+            let chunk = &chunk[..chunk.len().min(4096)];
+            let n = unsafe {
+                libc::send(
+                    input.as_raw_fd(),
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            let result = if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            };
+            match result {
                 Ok(0) => self.written(Some(io::ErrorKind::WriteZero)),
                 Ok(n) => {
                     *offset += n;
@@ -156,22 +196,17 @@ mod unix {
 
         fn run(mut self) {
             let mut buffer = vec![0; CHUNK];
+            let mut fds = Vec::with_capacity(2 + self.outputs.len());
             loop {
-                let mut fds = [
-                    interest(Some(&self.reader), libc::POLLIN),
-                    interest(
-                        self.input.as_ref().filter(|_| self.pending.is_some()),
-                        libc::POLLOUT,
-                    ),
-                    interest(
-                        self.output.as_ref().filter(|_| self.reading[0]),
-                        libc::POLLIN,
-                    ),
-                    interest(
-                        self.error.as_ref().filter(|_| self.reading[1]),
-                        libc::POLLIN,
-                    ),
-                ];
+                fds.clear();
+                fds.push(interest(Some(&self.reader), libc::POLLIN));
+                fds.push(interest(
+                    self.input.as_ref().filter(|_| self.pending.is_some()),
+                    libc::POLLOUT,
+                ));
+                for (output, reading) in self.outputs.iter().zip(&self.reading) {
+                    fds.push(interest(output.as_ref().filter(|_| *reading), libc::POLLIN));
+                }
                 // All entries borrow descriptors owned by this worker.
                 let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
                 if rc < 0 {
@@ -181,7 +216,10 @@ mod unix {
                     if self.pending.is_some() {
                         self.written(Some(io::ErrorKind::Other));
                     }
-                    for fd in 1..=2 {
+                    for fd in 1..=self.outputs.len() {
+                        if self.outputs[fd - 1].is_none() {
+                            continue;
+                        }
                         let _ = self
                             .events
                             .send(HostEvent::ChildRead(self.id, fd, Vec::new()));
@@ -203,35 +241,22 @@ mod unix {
                 if fds[1].revents != 0 {
                     self.write();
                 }
-                for i in 0..2 {
-                    if fds[2 + i].revents == 0 {
+                for (i, output) in self.outputs.iter_mut().enumerate() {
+                    if !self.reading[i] || fds[2 + i].revents == 0 {
                         continue;
                     }
-                    let stream: Option<&mut dyn Read> = if i == 0 {
-                        self.output.as_mut().map(|p| p as &mut dyn Read)
-                    } else {
-                        self.error.as_mut().map(|p| p as &mut dyn Read)
-                    };
-                    let Some(stream) = stream else { continue };
+                    let Some(stream) = output else { continue };
                     let n = match stream.read(&mut buffer) {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         result => result.unwrap_or(0),
                     };
                     self.reading[i] = false;
                     if n == 0 {
-                        if i == 0 {
-                            self.output = None;
-                        } else {
-                            self.error = None;
-                        }
+                        *output = None;
                     }
                     if self
                         .events
-                        .send(HostEvent::ChildRead(
-                            self.id,
-                            i as u8 + 1,
-                            buffer[..n].to_vec(),
-                        ))
+                        .send(HostEvent::ChildRead(self.id, i + 1, buffer[..n].to_vec()))
                         .is_err()
                     {
                         return;
@@ -251,7 +276,12 @@ pub(super) struct Pipes {
 
 #[cfg(not(unix))]
 impl Pipes {
-    pub(super) fn start(id: u64, child: &mut Child, events: Sender<HostEvent>) -> io::Result<Self> {
+    pub(super) fn start(
+        id: u64,
+        child: &mut Child,
+        events: Sender<HostEvent>,
+        _extra: ExtraPipes,
+    ) -> io::Result<Self> {
         let input = if let Some(mut stream) = child.stdin.take() {
             let (tx, rx) = mpsc::channel::<Vec<u8>>();
             let events = events.clone();
@@ -282,7 +312,7 @@ impl Pipes {
                 for () in rx {
                     let n = stream.read(&mut buf).unwrap_or(0);
                     if events
-                        .send(HostEvent::ChildRead(id, i as u8 + 1, buf[..n].to_vec()))
+                        .send(HostEvent::ChildRead(id, i + 1, buf[..n].to_vec()))
                         .is_err()
                         || n == 0
                     {
@@ -296,7 +326,7 @@ impl Pipes {
 
     pub(super) fn send(&mut self, req: Request) -> bool {
         match req {
-            Request::Read(fd @ 1..=2) => self.read[fd as usize - 1]
+            Request::Read(fd @ 1..=2) => self.read[fd - 1]
                 .as_ref()
                 .is_some_and(|tx| tx.send(()).is_ok()),
             Request::Write(bytes) => self.input.as_ref().is_some_and(|tx| tx.send(bytes).is_ok()),

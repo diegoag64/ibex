@@ -106,6 +106,35 @@ pub(super) const OPS: &[(&str, u16)] = &[
 
 thread_local! {
     static FD_TABLE: RefCell<(i32, HashMap<i32, Arc<Descriptor>>)> = RefCell::new((10, HashMap::new()));
+    #[cfg(unix)]
+    static INHERITED_FILES: RefCell<Vec<(i32, fs::File)>> = const { RefCell::new(Vec::new()) };
+}
+
+// @ref LLP 0019.003#44-child-processes — reserve the descriptor numbers
+// passed through exec. Never interpret a JS number as a live runtime fd.
+// SAFETY: called once by the CLI before opening files or starting threads.
+// Non-CLOEXEC descriptors above stderr, except IPC, belong to the CLI.
+#[cfg(unix)]
+pub(super) unsafe fn capture_files(ipc: Option<i32>) -> io::Result<()> {
+    use std::os::fd::FromRawFd;
+    let Ok(entries) = fs::read_dir("/dev/fd").or_else(|_| fs::read_dir("/proc/self/fd")) else {
+        return Ok(());
+    };
+    let numbers: Vec<i32> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    for fd in numbers {
+        if fd < 3 || Some(fd) == ipc || unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 {
+            continue;
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        INHERITED_FILES.with_borrow_mut(|v| v.push((fd, file)));
+    }
+    Ok(())
 }
 
 pub fn reset_fd_table() {
@@ -113,7 +142,53 @@ pub fn reset_fd_table() {
         let mut t = t.borrow_mut();
         t.0 = 10;
         t.1.clear();
+        #[cfg(unix)]
+        if EMBEDDED_CONFIG.with_borrow(Option::is_none) {
+            INHERITED_FILES.with_borrow_mut(|files| {
+                for (fd, file) in files.drain(..) {
+                    t.1.insert(fd, Arc::new(Descriptor::Disk(file)));
+                }
+            });
+        }
     });
+}
+
+#[cfg(unix)]
+pub(super) fn child_fd(id: i32) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsFd;
+    match id {
+        0 => io::stdin().as_fd().try_clone_to_owned(),
+        1 => io::stdout().as_fd().try_clone_to_owned(),
+        2 => io::stderr().as_fd().try_clone_to_owned(),
+        _ => FD_TABLE.with_borrow(|table| match table.1.get(&id).map(Arc::as_ref) {
+            Some(Descriptor::Disk(file)) => file.as_fd().try_clone_to_owned(),
+            _ => Err(io::Error::from_raw_os_error(libc::EBADF)),
+        }),
+    }
+}
+
+// Validate first. A failed adoption leaves files and in-flight reads alone.
+#[cfg(all(unix, feature = "net"))]
+pub(super) fn take_pipe(id: i32) -> Option<std::os::unix::net::UnixStream> {
+    use std::os::fd::OwnedFd;
+    FD_TABLE.with_borrow_mut(|table| {
+        let entry = table.1.get(&id)?;
+        let Descriptor::Disk(file) = &**entry else {
+            return None;
+        };
+        let socket = socket2::SockRef::from(file);
+        if Arc::strong_count(entry) != 1
+            || socket.r#type().ok()? != socket2::Type::STREAM
+            || !socket.peer_addr().ok()?.is_unix()
+        {
+            return None;
+        }
+        socket.set_nonblocking(true).ok()?;
+        let Descriptor::Disk(file) = Arc::into_inner(table.1.remove(&id)?)? else {
+            return None;
+        };
+        Some(OwnedFd::from(file).into())
+    })
 }
 
 fn stat_fields<'a>(
@@ -531,6 +606,9 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
         Output::File(file) => {
             let id = FD_TABLE.with(|table| {
                 let mut table = table.borrow_mut();
+                while table.1.contains_key(&table.0) {
+                    table.0 += 1;
+                }
                 let id = table.0;
                 table.0 += 1;
                 table.1.insert(id, Arc::new(file));

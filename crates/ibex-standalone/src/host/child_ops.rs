@@ -1,7 +1,7 @@
 //! @ref LLP 0019.003#44-child-processes — process handles, pipe demand and exit notification.
 use super::{
     EVENT_LOOP, alloc_u8_array,
-    child_io::{Pipes, Request},
+    child_io::{ExtraPipes, Pipes, Request},
     event_loop::HostEvent,
     extract_bytes,
     proc_ops::read_js_string_array,
@@ -28,6 +28,7 @@ pub struct ChildControl {
     pipes: Option<Pipes>,
     open: u8,
     refs: u8,
+    shared: u8,
     writing: bool,
 }
 
@@ -35,7 +36,7 @@ impl ChildControl {
     pub(super) fn active(&self) -> bool {
         // Idle stdin has no pending read to keep the loop alive. A submitted
         // write remains active even after unref, until its callback runs.
-        self.refs & !1 != 0 || self.writing
+        self.refs & !(1 | self.shared) != 0 || self.writing
     }
 
     fn closed(&self) -> bool {
@@ -78,15 +79,22 @@ impl ChildControl {
             1 => self.refs |= bit,
             2 => self.refs &= !bit,
             3 if fd == 1 || fd == 2 => {
-                self.submit(Request::Read(fd));
+                self.shared &= !bit;
+                self.submit(Request::Read(fd.into()));
             }
             _ => {}
         }
     }
 
-    fn start(id: u64, mut child: Child, mask: u8, tx: Sender<HostEvent>) -> io::Result<Self> {
-        let pipes = if mask & 7 != 0 {
-            match Pipes::start(id, &mut child, tx.clone()) {
+    fn start(
+        id: u64,
+        mut child: Child,
+        mask: u8,
+        tx: Sender<HostEvent>,
+        extra: ExtraPipes,
+    ) -> io::Result<Self> {
+        let pipes = if mask & 7 != 0 || !extra.is_empty() {
+            match Pipes::start(id, &mut child, tx.clone(), extra) {
                 Ok(pipes) => Some(pipes),
                 Err(e) => {
                     let _ = child.kill();
@@ -121,9 +129,27 @@ impl ChildControl {
             pipes,
             open,
             refs: open,
+            shared: 0,
             writing: false,
         })
     }
+}
+
+// @ref LLP 0019.003#44-child-processes — a pipe used as another child's
+// stdio stays open. The next explicit parent read reactivates it.
+#[cfg(unix)]
+pub(super) fn share(id: u64, fd: u8) -> io::Result<std::os::fd::OwnedFd> {
+    let bad = || io::Error::from_raw_os_error(libc::EBADF);
+    let (send, recv) = std::sync::mpsc::channel();
+    EVENT_LOOP.with_borrow_mut(|el| {
+        let control = el.children.get_mut(&id).ok_or_else(bad)?;
+        if fd > 2 || control.open & (1 << fd) == 0 || !control.submit(Request::Share(fd, send)) {
+            return Err(bad());
+        }
+        let copy = recv.recv().map_err(|_| bad())??;
+        control.shared |= 1 << fd;
+        Ok(copy)
+    })
 }
 
 // Wait independently from the pipes. A grandchild may still have one open.
@@ -185,8 +211,7 @@ fn stdio(mask: u8, fd: u8) -> Stdio {
 
 struct SyncOutput {
     status: i32,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    streams: Vec<Option<Vec<u8>>>,
     error: Option<io::Error>,
 }
 
@@ -199,15 +224,26 @@ fn collect_sync(
     timeout: u64,
     signal: i32,
     limit: usize,
+    extra: ExtraPipes,
 ) -> io::Result<SyncOutput> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
     let (tx, rx) = channel();
-    let mut control = ChildControl::start(0, child, mask, tx)?;
+    let mut open = extra.len();
+    let mut streams = vec![
+        None,
+        (mask & 2 != 0).then(Vec::new),
+        (mask & 4 != 0).then(Vec::new),
+    ];
+    for &(fd, _) in &extra {
+        streams.resize_with(streams.len().max(fd + 1), || None);
+        streams[fd] = Some(Vec::new());
+    }
+    let mut total = 0;
+    let mut control = ChildControl::start(0, child, mask, tx, extra)?;
     let mut deadline = (timeout > 0).then(|| Instant::now() + Duration::from_millis(timeout));
     let mut out = SyncOutput {
         status: -1,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
+        streams,
         error: None,
     };
     if mask & 1 != 0 {
@@ -219,10 +255,12 @@ fn collect_sync(
             control.control(0, 0);
         }
     }
-    for fd in 1..=2 {
-        control.control(fd, 3);
+    for (fd, output) in out.streams.iter().enumerate() {
+        if output.is_some() {
+            control.submit(Request::Read(fd));
+        }
     }
-    while !control.closed() {
+    while !control.closed() || open != 0 {
         let next = if let Some(end) = deadline {
             match end.checked_duration_since(Instant::now()) {
                 Some(wait) => rx.recv_timeout(wait),
@@ -240,19 +278,19 @@ fn collect_sync(
             }
             Ok(HostEvent::ChildRead(_, fd, bytes)) => {
                 if bytes.is_empty() {
-                    control.control(fd, 0);
+                    if fd < 3 {
+                        control.control(fd as u8, 0);
+                    } else {
+                        open -= 1;
+                    }
                     continue;
                 }
-                let target = if fd == 1 {
-                    &mut out.stdout
-                } else {
-                    &mut out.stderr
-                };
-                target.extend_from_slice(&bytes);
-                // Node counts both streams together and returns the entire
+                total += bytes.len();
+                out.streams[fd].as_mut().unwrap().extend_from_slice(&bytes);
+                // Node counts all streams together and returns the entire
                 // chunk crossing the synchronous limit, including that excess.
-                if limit == 0 || out.stdout.len() + out.stderr.len() <= limit {
-                    control.control(fd, 3);
+                if limit == 0 || total <= limit {
+                    control.submit(Request::Read(fd));
                     continue;
                 }
                 libc::ENOBUFS
@@ -279,6 +317,7 @@ fn collect_sync(
         // after termination, including when it handles the signal itself.
         deadline = None;
         control.pipes = None;
+        open = 0;
         control.open &= 8;
     }
     Ok(out)
@@ -324,14 +363,15 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         .stdout(stdio(mask, 1))
         .stderr(stdio(mask, 2));
     #[cfg(unix)]
-    let ipc = if !sync && let Some(fd) = get(&scope, 6).as_f64() {
-        Some(
-            super::ipc::prepare(&mut command, fd as i32)
-                .map_err(|e| throw_errno(scope.vm(), &e, "socketpair", None))?,
-        )
-    } else {
-        None
+    let routes = {
+        let value = get(&scope, if sync { 10 } else { 7 });
+        read_js_string_array(scope.vm(), value)?
     };
+    #[cfg(unix)]
+    let ipc = get(&scope, 6)
+        .as_f64()
+        .filter(|_| !sync)
+        .map(|fd| fd as i32);
     let timeout = get(&scope, 7).as_f64().unwrap_or(0.) as u32;
     let signal = get(&scope, 8).as_f64().unwrap_or(15.) as i32;
     let limit = get(&scope, 9).as_f64().unwrap_or(1048576.) as usize;
@@ -346,6 +386,31 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         .map_err(|_| throw_io(vm, "OOM"))?;
     let root = vm.push_root(Value::from_object(obj));
     let result = (|| {
+        #[cfg(unix)]
+        let ends = match super::ipc::prepare(&mut command, ipc, &routes, sync) {
+            Ok(ends) => ends,
+            Err(e) => {
+                let error =
+                    throw_errno(vm, &e, if sync { "spawnSync" } else { "spawn" }, Some(&cmd));
+                return if sync {
+                    set_prop(vm, root, "error", error)
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        // @ref LLP 0019.003#44-child-processes — use per-call nonblocking
+        // sends. A duplicate passed to another child must remain blocking.
+        #[cfg(unix)]
+        let stdin = if mask & 1 != 0 {
+            use std::os::{fd::OwnedFd, unix::net::UnixStream};
+            let (writer, reader) =
+                UnixStream::pair().map_err(|e| throw_errno(vm, &e, "socketpair", None))?;
+            command.stdin(OwnedFd::from(reader));
+            Some(std::process::ChildStdin::from(OwnedFd::from(writer)))
+        } else {
+            None
+        };
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -356,18 +421,31 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         };
         // The pre-exec closure owns the other socket until Command is dropped.
         drop(command);
+        #[cfg(unix)]
+        {
+            child.stdin = stdin;
+        }
         let pid = child.id();
         if sync {
-            let output = collect_sync(child, mask, input, timeout.into(), signal, limit)
+            #[cfg(unix)]
+            let extra = ends.pipes;
+            #[cfg(not(unix))]
+            let extra = Vec::new();
+            let output = collect_sync(child, mask, input, timeout.into(), signal, limit, extra)
                 .map_err(|e| throw_errno(vm, &e, "spawnSync", Some(&cmd)))?;
             if let Some(e) = output.error {
                 let error = throw_errno(vm, &e, "spawnSync", Some(&cmd));
                 set_prop(vm, root, "error", error)?;
             }
             set_prop(vm, root, "status", Value::from_f64(output.status as f64))?;
-            for (fd, key, data) in [(1, "stdout", output.stdout), (2, "stderr", output.stderr)] {
-                if mask & (1 << fd) != 0 {
+            for (fd, data) in output.streams.into_iter().enumerate() {
+                if let Some(data) = data {
                     let value = alloc_u8_array(vm, data)?;
+                    let key = match fd {
+                        1 => "stdout",
+                        2 => "stderr",
+                        _ => &format!("fd{fd}"),
+                    };
                     set_prop(vm, root, key, value)?;
                 }
             }
@@ -377,7 +455,7 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
                 (el.alloc_child_id(), el.sender())
             });
             #[cfg(unix)]
-            let channel = match ipc {
+            let channel = match ends.ipc {
                 Some(socket) => match super::ipc::Channel::start(id, socket, tx.clone()) {
                     Ok(channel) => Some(channel),
                     Err(e) => {
@@ -388,7 +466,7 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
                 },
                 None => None,
             };
-            let control = ChildControl::start(id, child, mask, tx)
+            let control = ChildControl::start(id, child, mask, tx, Vec::new())
                 .map_err(|e| throw_errno(vm, &e, "spawn", Some(&cmd)))?;
             EVENT_LOOP.with_borrow_mut(|el| {
                 el.children.insert(id, control);
@@ -398,6 +476,12 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
                 }
             });
             set_prop(vm, root, "id", Value::from_f64(id as f64))?;
+            #[cfg(all(unix, feature = "net"))]
+            for (fd, file) in ends.pipes {
+                let socket = std::os::fd::OwnedFd::from(file).into();
+                let stream = super::tcp_ops::pipe(socket);
+                set_prop(vm, root, &format!("fd{fd}"), Value::from_f64(stream as f64))?;
+            }
         }
         set_prop(vm, root, "pid", Value::from_f64(pid as f64))
     })();

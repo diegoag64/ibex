@@ -36,7 +36,7 @@ pub enum HostEvent {
     FsWatch(Box<super::fs_watch::Event>),
     StdinChunk(Vec<u8>),
     StdinEof,
-    ChildRead(u64, u8, Vec<u8>),
+    ChildRead(u64, usize, Vec<u8>),
     ChildWritten(u64, Option<io::ErrorKind>),
     ChildExit(u64, i32),
     #[cfg(unix)]
