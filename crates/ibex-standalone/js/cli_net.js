@@ -241,6 +241,9 @@ export function init(host, handle) {
     return n;
   }
 
+  // @ref LLP 0019.003#51-duplex-tcp — use the OS default for an
+  // unbounded delay, including one supplied by an HTTP agent.
+  const keepAliveDelay = ms => Number.isFinite(ms) ? Math.max(0,ms) : 0;
   class SocketImpl extends Duplex {
     constructor(opts = {}) {
       super();
@@ -257,7 +260,7 @@ export function init(host, handle) {
       this._refed = true;
       this._noDelay = !!opts.noDelay;
       this._keepAlive = !!opts.keepAlive;
-      this._keepAliveDelay = opts.keepAliveInitialDelay || 0;
+      this._keepAliveDelay = keepAliveDelay(opts.keepAliveInitialDelay);
       this._reset();
       if (opts.fd !== undefined) {
         const fd = opts.fd;
@@ -361,6 +364,7 @@ export function init(host, handle) {
       if (cb) this.once("connect", cb);
       if (opts.noDelay !== undefined) this._noDelay = !!opts.noDelay;
       if (opts.keepAlive !== undefined) this._keepAlive = !!opts.keepAlive;
+      if (opts.keepAliveInitialDelay !== undefined) this._keepAliveDelay = keepAliveDelay(opts.keepAliveInitialDelay);
       if (opts.timeout) this.setTimeout(opts.timeout);
       const start = addresses => bindHandle(this, host.tcpConnect(hostname, port, family,
         opts.localAddress || "", localPort, auto, limit, addresses, this._tlsName, this._tlsCa));
@@ -419,7 +423,7 @@ export function init(host, handle) {
     setNoDelay(value = true) { this._noDelay = !!value; this._options(); return this; }
     setKeepAlive(value = false, delay = 0) {
       this._keepAlive = !!value;
-      this._keepAliveDelay = Number.isFinite(delay) ? Math.max(0,delay) : 0;
+      this._keepAliveDelay = keepAliveDelay(delay);
       this._options();
       return this;
     }

@@ -533,7 +533,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       this.socket?.setTimeout(ms);
       return this;
     }
-    destroy(err) {
+    destroy(err, internal = false) {
       if (this.destroyed) return this;
       this.destroyed = true;
       if (!this.complete || !this.readableEnded) {
@@ -543,6 +543,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       this.readableBuffer.length = this.readableLength = 0;
       this._cancelBody?.();
+      if (this.req && !this.readableEnded) {
+        if (err) this.errored = err;
+        proc.nextTick(() => {
+          this._close();
+          if (err && (!internal || this.listenerCount("error"))) this.emit("error",err);
+        });
+        return this;
+      }
       if (err) {
         this.errored = err;
         proc.nextTick(() => { if (this.listenerCount("error")) this.emit("error",err); });
@@ -1229,6 +1237,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe,
           ctx.bindContext ? ctx.bindContext(accept) : accept);
         this._socketPath = pipe?.path;
+        if (this._unref) this._server.unref();
       } catch (e) {
         if (pipe && e.syscall === "listen") e = ctx.pipeError(e, pipe.path);
         if (serverListen.error.hasSubscribers) serverListen.error.publish({server:this, error:e});
@@ -1254,15 +1263,17 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         return this;
       }
       this.listening = false;
-      if (callback) this.once("close", callback);
-      this._server.stop().then(() => {
-        this._server = null;
+      const server = this._server;
+      this._server = null;
+      this._socketPath = undefined;
+      server.stop().then(() => {
         this.emit("close");
+        if (callback) callback.call(this);
       });
       return this;
     }
-    ref() { if (this._server) this._server.ref(); return this; }
-    unref() { if (this._server) this._server.unref(); return this; }
+    ref() { this._unref = false; this._server?.ref(); return this; }
+    unref() { this._unref = true; this._server?.unref(); return this; }
   }
   function Server(options, listener) {
     return Reflect.construct(ServerImpl, [options, listener], new.target || Server);

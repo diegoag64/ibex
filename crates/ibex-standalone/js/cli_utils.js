@@ -318,7 +318,8 @@ export function init(host, handle, listenerAccess, comparisons) {
       : typeof value === "function" ? "function " + value.name
       : typeof value === "object" && value.constructor?.name ? "an instance of " + value.constructor.name
       : "type " + typeof value + " (" + utilInspect(value) + ")";
-    return Object.assign(new InvalidArgumentType("The " + arg + " must be of type " + type + ". Received " + received),
+    const expected = type.startsWith("one of ") ? type : "of type " + type;
+    return Object.assign(new InvalidArgumentType("The " + arg + " must be " + expected + ". Received " + received),
       {code:"ERR_INVALID_ARG_TYPE"});
   }
   handle._ctx.argumentTypeError = argumentTypeError;

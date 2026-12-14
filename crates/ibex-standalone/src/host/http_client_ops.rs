@@ -27,6 +27,22 @@ fn parse(input: &[u8], trailers: bool, limit: usize) -> Result<Option<Vec<String
         }
     };
     let bytes = &input[..input.len().min(limit)];
+    // @ref LLP 0019.003#52-http-client — Node accepts an explicit HTTP/0.9
+    // status line. Parse its fields with the same limits and grammar as 1.0.
+    // Only the version token changes, so the consumed byte count is exact.
+    const LEGACY: &[u8] = b"HTTP/0.9 ";
+    if !trailers && bytes.len() < LEGACY.len() && LEGACY.starts_with(bytes) {
+        return partial();
+    }
+    let legacy = !trailers && bytes.starts_with(LEGACY);
+    let mut normalized;
+    let bytes = if legacy {
+        normalized = bytes.to_vec();
+        normalized[5..8].copy_from_slice(b"1.0");
+        &normalized[..]
+    } else {
+        bytes
+    };
     let mut slots = vec![httparse::EMPTY_HEADER; (bytes.len() / 4 + 1).min(4096)];
     let (size, minor, code, reason, headers): (_, _, _, _, &[Header]) = if trailers {
         match httparse::parse_headers(bytes, &mut slots).map_err(parse_error)? {
@@ -56,7 +72,11 @@ fn parse(input: &[u8], trailers: bool, limit: usize) -> Result<Option<Vec<String
     }
     let mut fields = vec![
         size.to_string(),
-        minor.to_string(),
+        if legacy {
+            "0.9".to_owned()
+        } else {
+            format!("1.{minor}")
+        },
         code.to_string(),
         reason.to_owned(),
     ];

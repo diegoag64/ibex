@@ -46,13 +46,20 @@ export function init(host, handle) {
       const buffer = this.options.agentKeepAliveTimeoutBuffer;
       this.agentKeepAliveTimeoutBuffer = Number.isFinite(buffer) && buffer >= 0 ? buffer : 1000;
       this.maxSockets = options.maxSockets || Agent.defaultMaxSockets;
-      this.maxTotalSockets = options.maxTotalSockets ?? Infinity;
+      this.maxTotalSockets = options.maxTotalSockets === undefined ? Infinity : options.maxTotalSockets;
       this.maxFreeSockets = options.maxFreeSockets || 256;
       this.totalSocketCount = 0;
+      this._owners = new WeakMap();
       this.scheduling = options.scheduling || "lifo";
       if (!["lifo","fifo"].includes(this.scheduling))
-        throw error("ERR_INVALID_ARG_VALUE", "Invalid scheduling option", TypeError);
-      if (!(this.maxTotalSockets >= 1) || !(this.maxSockets >= 1))
+        throw error("ERR_INVALID_ARG_VALUE", "The argument 'scheduling' must be one of: 'fifo', 'lifo'. Received " +
+          modules["node:util"].inspect(this.scheduling), TypeError);
+      if (typeof this.maxTotalSockets !== "number")
+        throw handle._ctx.argumentTypeError("maxTotalSockets","number",this.maxTotalSockets);
+      if (!(this.maxTotalSockets >= 1))
+        throw error("ERR_OUT_OF_RANGE", 'The value of "maxTotalSockets" is out of range. It must be >= 1. Received ' +
+          this.maxTotalSockets, RangeError);
+      if (!(this.maxSockets >= 1))
         throw error("ERR_OUT_OF_RANGE", "Expected a positive socket limit", RangeError);
     }
     getName(opts = {}) {
@@ -62,10 +69,44 @@ export function init(host, handle) {
       return name;
     }
     createConnection(options, cb) { return net.createConnection(options); }
+    createSocket(req, options, cb) {
+      // @ref LLP 0019.003#52-http-client — count a socket only once the
+      // connector supplies it. A custom agent may track pending work itself.
+      const opts = connectOptions({...options, ...this.options});
+      opts._agentKey = options._agentKey ?? this.getName(opts);
+      if (this.keepAlive) {
+        opts.keepAlive = true;
+        opts.keepAliveInitialDelay = this.keepAliveMsecs;
+      }
+      let called = false;
+      const done = (err, socket) => {
+        if (called) return;
+        called = true;
+        if (!err) this._track(socket, opts);
+        cb(err, socket);
+      };
+      try {
+        const socket = this.createConnection(opts, done);
+        if (socket) done(null, socket);
+      } catch (err) {
+        called = true;
+        throw err;
+      }
+    }
+    removeSocket(socket, options) {
+      const key = options._agentKey ?? this.getName(options);
+      remove(this.sockets, key, socket);
+      if (socket.destroyed || !socket.writable) remove(this.freeSockets, key, socket);
+      this._dispatch();
+    }
+    _capacity(key) {
+      return this.totalSocketCount < this.maxTotalSockets && (this.sockets[key]?.length || 0) < this.maxSockets;
+    }
     addRequest(req, options) {
       const opts = connectOptions({...options, ...this.options});
       const key = this.getName(opts);
-      req._agentKey = key;
+      req._pool = this;
+      req._agentKey = opts._agentKey = key;
       const idle = this.freeSockets[key];
       while (idle?.length) {
         const socket = this.scheduling === "fifo" ? idle.shift() : idle.pop();
@@ -77,7 +118,7 @@ export function init(host, handle) {
         req.onSocket(socket);
         return;
       }
-      if ((this.sockets[key]?.length || 0) >= this.maxSockets || this.totalSocketCount >= this.maxTotalSockets) {
+      if (!this._capacity(key)) {
         (this.requests[key] ||= []).push(req);
         if (this.totalSocketCount >= this.maxTotalSockets) {
           const spare = Object.keys(this.freeSockets)[0];
@@ -85,55 +126,84 @@ export function init(host, handle) {
         }
         return;
       }
-      this.totalSocketCount++;
+      this._create(req, opts, false);
+    }
+    _create(req, opts, replacement) {
+      const key = opts._agentKey;
+      this.sockets[key] ||= [];
       let assigned = false;
       const assign = (err, socket) => {
         if (assigned) return;
         assigned = true;
         if (err) {
-          this.totalSocketCount--;
+          if (!this.sockets[key]?.length) delete this.sockets[key];
           req.onSocket(null, err);
           this._dispatch();
           return;
         }
-        (this.sockets[key] ||= []).push(socket);
-        const onTimeout = () => {
-          if (idleSockets.has(socket)) socket.destroy();
-        };
-        const detach = () => {
-          socket.off("close", detach).off("agentRemove", detach).off("timeout", onTimeout);
-          this._detachIdle(socket);
-          remove(this.sockets, key, socket);
-          remove(this.freeSockets, key, socket);
-          this.totalSocketCount--;
-          this._dispatch();
-        };
-        socket.on("close", detach).on("agentRemove", detach).on("timeout", onTimeout);
+        if (!this._owners.has(socket)) this._track(socket, opts);
         req.onSocket(socket);
+        if (replacement) socket.emit("free");
       };
       try {
-        const socket = this.createConnection(opts, assign);
-        if (socket) assign(null, socket);
+        this.createSocket(req, opts, assign);
       } catch (err) {
-        if (!assigned) this.totalSocketCount--;
+        if (!assigned) {
+          assigned = true;
+          if (!this.sockets[key]?.length) delete this.sockets[key];
+          if (replacement) { req.onSocket(null, err); return; }
+        }
         throw err;
       }
     }
+    _track(socket, opts) {
+      this.totalSocketCount++;
+      (this.sockets[opts._agentKey] ||= []).push(socket);
+      const onTimeout = () => { if (idleSockets.has(socket)) socket.destroy(); };
+      const onEnd = () => {
+        if (idleSockets.has(socket)) socket.destroy();
+        else if (socket._httpMessage) socket._httpMessage.shouldKeepAlive = false;
+      };
+      const onFree = () => this.emit("free", socket, opts);
+      const detach = () => {
+        if (!this._owners.delete(socket)) return;
+        socket.off("close", detach).off("agentRemove", detach).off("timeout", onTimeout).off("free", onFree);
+        socket.off("end", onEnd);
+        this._detachIdle(socket);
+        remove(this.freeSockets, opts._agentKey, socket);
+        this.totalSocketCount--;
+        this.removeSocket(socket, opts);
+      };
+      this._owners.set(socket, {opts,detach});
+      socket.on("close", detach).on("agentRemove", detach).on("timeout", onTimeout).on("free", onFree);
+      socket.on("end", onEnd);
+    }
+    _shift(key) {
+      const list = this.requests[key];
+      const req = list.shift();
+      if (!list.length) delete this.requests[key];
+      return req;
+    }
     _dispatch() {
-      for (const key of Object.keys(this.requests)) {
-        const list = this.requests[key];
-        if (!list || (!this.freeSockets[key] &&
-            (this.totalSocketCount >= this.maxTotalSockets || (this.sockets[key]?.length || 0) >= this.maxSockets))) continue;
-        const req = list.shift();
-        if (!list.length) delete this.requests[key];
-        if (!req.destroyed) this.addRequest(req, req._options);
-      }
+      if (this._dispatching) return;
+      this._dispatching = true;
+      try {
+        for (const key of Object.keys(this.requests)) {
+          while (this.requests[key] && this._capacity(key)) {
+            const req = this._shift(key);
+            if (req.destroyed) continue;
+            const opts = connectOptions({...req._options, ...this.options});
+            opts._agentKey = key;
+            this._create(req, opts, true);
+          }
+        }
+      } finally { this._dispatching = false; }
     }
     _detachIdle(socket) {
       const close = idleSockets.get(socket);
       if (!close) return;
       idleSockets.delete(socket);
-      socket.off("readable", close).off("end", close).off("error", close);
+      socket.off("readable", close).off("error", close);
     }
     keepSocketAlive(socket) {
       socket.setKeepAlive(true, this.keepAliveMsecs);
@@ -150,16 +220,30 @@ export function init(host, handle) {
       req.reusedSocket = true;
     }
     _release(req, socket) {
-      const key = req._agentKey;
+      const owner = this._owners.get(socket);
+      if (!owner) return; // The application took ownership with agentRemove.
+      const {opts} = owner;
+      const key = opts._agentKey;
       const reusable = !socket.destroyed && socket.readable && !socket.readableLength &&
-        socket.writable && req.shouldKeepAlive;
-      const needSlot = this.totalSocketCount >= this.maxTotalSockets && !this.requests[key] &&
+        socket.writable && !socket.writableLength && req.shouldKeepAlive;
+      // Hand an active connection straight to the next waiter. Only a
+      // socket retrieved from the idle pool counts as reused in Node.
+      if (reusable && this.requests[key]) {
+        socket._httpMessage = null;
+        this._shift(key).onSocket(socket);
+        socket.emit("free");
+        return;
+      }
+      const needSlot = this.totalSocketCount >= this.maxTotalSockets &&
         Object.keys(this.requests).length > 0;
-      const keep = reusable && !needSlot && (this.keepAlive || this.requests[key]) &&
-        (this.freeSockets[key]?.length || 0) < this.maxFreeSockets && this.keepSocketAlive(socket);
+      // Several async connectors can finish together. Retire surplus
+      // connections before considering the next socket for the idle pool.
+      const idle = this.freeSockets[key]?.length || 0;
+      const excess = this.totalSocketCount > this.maxTotalSockets ||
+        (this.sockets[key]?.length || 0) + idle > this.maxSockets;
+      const keep = reusable && !needSlot && !excess && this.keepAlive &&
+        idle < this.maxFreeSockets && this.keepSocketAlive(socket);
       socket._httpMessage = null;
-      if (socket.destroyed) return;
-      remove(this.sockets, key, socket);
       if (!keep) {
         socket.destroy();
       } else {
@@ -168,16 +252,14 @@ export function init(host, handle) {
         const close = () => socket.destroy();
         idleSockets.set(socket, close);
         if (!(socket instanceof SocketImpl)) socket.on("readable", close);
-        socket.once("error", close).once("end", close);
+        socket.once("error", close);
         (this.freeSockets[key] ||= []).push(socket);
+        this.removeSocket(socket, opts);
         socket.resume();
-        this._dispatch();
       }
       // Observers see the pool's decision, including rejection of a short hint.
-      if (reusable) {
-        this.emit("free", socket, req._options);
-        socket.emit("free");
-      }
+      if (req.shouldKeepAlive) socket.emit("free");
+      if (excess) owner.detach();
     }
     destroy() {
       for (const table of [this.freeSockets, this.sockets])
@@ -214,8 +296,8 @@ export function init(host, handle) {
       const opts = this._options = requestOptions(input, options);
       this.agent = opts.agent === false ? new defaults.Agent() :
         opts.agent ?? (opts.createConnection ? undefined : defaults.globalAgent);
-      if (this.agent && typeof this.agent.addRequest !== "function")
-        throw error("ERR_INVALID_ARG_TYPE", 'The "options.agent" property must be an Agent', TypeError);
+      if (this.agent != null && typeof this.agent.addRequest !== "function")
+        throw handle._ctx.argumentTypeError("options.agent","one of Agent-like Object, undefined, or false",this.agent);
       const protocol = this.protocol = opts.protocol || defaults.globalAgent.protocol;
       const expected = this.agent?.protocol || defaults.globalAgent.protocol;
       if (protocol !== expected)
@@ -301,9 +383,17 @@ export function init(host, handle) {
       if (this.destroyed) { socket.destroy(); return; }
       this._assigned = socket;
       const bind = handle._ctx.bindContext;
-      this._onError = bind(err => this._fail(err));
+      this._onError = bind(err => {
+        if (this._cancelPending) this._finishCancel(err);
+        else this._fail(err);
+      });
       socket.on("error", this._onError);
       proc.nextTick(() => {
+        if (this._cancelPending) {
+          // A custom connector may have queued its own failure first.
+          if (!socket._hadError || socket._writeErrorEmitted) this._finishCancel();
+          return;
+        }
         if (this.destroyed) return;
         this.socket = socket;
         socket._httpMessage = this;
@@ -341,6 +431,7 @@ export function init(host, handle) {
           this.res.once("close", () => proc.nextTick(() => socket.off("data", this._data)));
         } else socket.off("data", this._data);
       }
+      if (this._onConnectTimeout) socket.off("connect", this._onConnectTimeout);
       if (this.timeoutCb) socket.off("timeout", this.timeoutCb);
       if (this._responseTimeout) socket.off("timeout", this._responseTimeout);
       this.timeoutCb = this._responseTimeout = null;
@@ -351,6 +442,7 @@ export function init(host, handle) {
       this.socket.once("timeout", this.timeoutCb);
     }
     setTimeout(ms, cb) {
+      if (this.destroyed) return this;
       validateTimeout(ms);
       if (cb) this.once("timeout", cb);
       this._timeoutMs = ms;
@@ -360,7 +452,12 @@ export function init(host, handle) {
     _applyTimeout() {
       this._listenTimeout();
       const socket = this.socket;
-      if (socket.connecting) socket.once("connect", () => socket.setTimeout(this._timeoutMs));
+      if (socket.connecting) {
+        if (!this._onConnectTimeout) {
+          this._onConnectTimeout = () => socket.setTimeout(this._timeoutMs);
+          socket.once("connect", this._onConnectTimeout);
+        }
+      }
       else socket.setTimeout(this._timeoutMs);
     }
     setNoDelay(noDelay = true) {
@@ -489,15 +586,27 @@ export function init(host, handle) {
         if (!this._hasBody && !this.writableEnded) this.destroy();
         return;
       }
-      proc.nextTick(() => {
-        if (this.destroyed) return;
-        const pool = this.agent?._release ? this.agent : null;
-        this._detach(!!pool);
-        this.destroyed = true;
+      // @ref LLP 0019.003#52-http-client — give up the socket before user
+      // end listeners run, and notify the agent on the next tick.
+      const pool = this._pool;
+      const release = () => {
         this._close();
         if (pool) pool._release(this, this.socket);
         else this.socket.destroy();
-      });
+      };
+      if (this.shouldKeepAlive && pool) {
+        this.destroyed = true;
+        this._detach(true);
+        this.res.socket = null;
+        proc.nextTick(release);
+      } else {
+        proc.nextTick(() => {
+          if (this.destroyed) return;
+          this.destroyed = true;
+          this._detach();
+          release();
+        });
+      }
     }
     _close() {
       if (this.closed) return;
@@ -513,30 +622,46 @@ export function init(host, handle) {
     _fail(err) {
       if (this.destroyed) return;
       if (this.res && !this.res.complete) {
-        this.res.destroy(err);
+        this.res.destroy(err, true);
         return;
       }
       this.destroy(err);
     }
+    _finishCancel(socketError) {
+      this._cancelPending = false;
+      this._detach();
+      const socket = this._assigned;
+      if (this._pool && !socketError) this._pool._release(this, socket);
+      else socket.destroy();
+      this._notifyDestroyed(this._cancelError || socketError);
+    }
+    _notifyDestroyed(err) {
+      if (!err && !this.aborted && !this.res) err = hangup();
+      for (const item of this._queue.splice(0)) if (item.cb) item.cb(err || hangup());
+      if (err) {
+        if (failed.hasSubscribers) failed.publish({request:this,error:err});
+        this.emit("error", err);
+      }
+      this._close();
+    }
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
+      // Nothing has been sent until the socket event. Let onSocket return
+      // an untouched connection to its pool even if it is still connecting.
+      if (this._assigned && !this.socket) {
+        this._cancelPending = true;
+        this._cancelError = err;
+        return this;
+      }
       this._detach();
-      if (this.agent?.requests) remove(this.agent.requests, this._agentKey, this);
+      if (this._pool) remove(this._pool.requests, this._agentKey, this);
       this._assigned?.destroy();
-      if (!err && !this.aborted && !this.res) err = hangup();
-      proc.nextTick(() => {
-        for (const item of this._queue.splice(0)) if (item.cb) item.cb(err || hangup());
-        if (err) {
-          if (failed.hasSubscribers) failed.publish({request:this,error:err});
-          this.emit("error", err);
-        }
-        this._close();
-      });
+      proc.nextTick(() => this._notifyDestroyed(err));
       // @ref LLP 0019.003#52-http-client — the request owns the caller's
       // error. A reader of the interrupted response sees a reset.
       if (this.res && !this.res.destroyed)
-        this.res.destroy(this.res.complete ? undefined : error("ECONNRESET","aborted"));
+        this.res.destroy(this.res.complete ? undefined : error("ECONNRESET","aborted"), true);
       return this;
     }
   }
@@ -588,9 +713,9 @@ export function init(host, handle) {
         return false;
       }
       const res = new IncomingMessage(req.socket);
-      res.httpVersionMajor = 1;
-      res.httpVersionMinor = +fields[1];
-      res.httpVersion = "1." + fields[1];
+      res.httpVersion = fields[1];
+      res.httpVersionMajor = +res.httpVersion[0];
+      res.httpVersionMinor = +res.httpVersion[2];
       res.statusCode = +fields[2];
       res.statusMessage = fields[3];
       res.joinDuplicateHeaders = !!req._options.joinDuplicateHeaders;
@@ -600,7 +725,7 @@ export function init(host, handle) {
         if (status === 100) req.emit("continue");
         req.emit("information", {
           statusCode:status, statusMessage:res.statusMessage, httpVersion:res.httpVersion,
-          httpVersionMajor:1, httpVersionMinor:res.httpVersionMinor,
+          httpVersionMajor:res.httpVersionMajor, httpVersionMinor:res.httpVersionMinor,
           headers:res.headers, rawHeaders:res.rawHeaders,
         });
         return true;
@@ -618,7 +743,10 @@ export function init(host, handle) {
         req._close();
         return false;
       }
-      res._onConsumed = () => req._maybeRelease();
+      res._onConsumed = () => {
+        res._cancelBody = res._pullBody = undefined;
+        req._maybeRelease();
+      };
       res._cancelBody = () => req.destroy();
       res._pullBody = () => this.pull();
 
@@ -632,7 +760,7 @@ export function init(host, handle) {
           case "connection": connection += "," + value; break;
         }
       }
-      if (/\bclose\b/i.test(connection) || (!res.httpVersionMinor && !/\bkeep-alive\b/i.test(connection)))
+      if (/\bclose\b/i.test(connection) || (res.httpVersion !== "1.1" && !/\bkeep-alive\b/i.test(connection)))
         req.shouldKeepAlive = false;
       if (req.method === "HEAD" || status === 204 || status === 304) {
         this.remaining = 0;
@@ -718,9 +846,15 @@ export function init(host, handle) {
   function get(input, options, callback) {
     return request(input, options, callback).end();
   }
-  Object.assign(http, {
-    request, get, ClientRequest, Agent, maxHeaderSize,
+  const agents = modules["node:_http_agent"] = {
+    Agent,
     globalAgent: new Agent({keepAlive:true, scheduling:"lifo", timeout:5000}),
+  };
+  Object.assign(http, {request, get, ClientRequest, Agent, maxHeaderSize});
+  Object.defineProperty(http, "globalAgent", {
+    enumerable:true, configurable:true,
+    get() { return agents.globalAgent; },
+    set(agent) { agents.globalAgent = agent; }
   });
 
   // @ref LLP 0019.003#52-http-client — verify the requested server name before handing off application bytes.

@@ -404,3 +404,169 @@ console.log("reused");"#,
         "reused\n",
     );
 }
+
+// @ref LLP 0019.003#52-http-client — compare the source and packaged hosts.
+#[test]
+fn agent_handoffs_and_cancelled_requests_preserve_pool_and_context() {
+    check_http_client(
+        "pool.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import agentModule, {Agent} from 'node:_http_agent';
+import {createRequire} from 'node:module';
+import {once} from 'node:events';
+import {AsyncLocalStorage} from 'node:async_hooks';
+const guard = setTimeout(() => process.exit(2), 6000);
+assert.equal(Agent, http.Agent);
+assert.equal(createRequire(import.meta.url)('_http_agent'),agentModule);
+const saved = http.globalAgent;
+const marker = new Error('factory failure');
+const store = new AsyncLocalStorage();
+let attempts=0, opens=0, removals=0;
+class Pool extends Agent {
+  createSocket(req,opts,cb) {
+    attempts++;
+    if (req.path === '/bad') return cb(marker);
+    super.createSocket(req,opts,cb);
+  }
+  removeSocket(socket,opts) {
+    removals++;
+    super.removeSocket(socket,opts);
+  }
+  createConnection(opts,cb) {
+    opens++;
+    assert.equal(opts.keepAliveInitialDelay,Infinity);
+    return super.createConnection(opts,cb);
+  }
+}
+const pool = new Pool({keepAlive:true,keepAliveMsecs:Infinity,maxSockets:1});
+http.globalAgent = pool;
+assert.equal(agentModule.globalAgent,pool);
+agentModule.globalAgent = saved;
+assert.equal(http.globalAgent,saved);
+const seen=[];
+const server=http.createServer((req,res)=>{seen.push(req.url);res.end('ok')});
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+const options={host:'127.0.0.1',port:server.address().port,agent:pool};
+const failed=http.get({...options,path:'/bad'});
+const [failure]=await once(failed,'error');
+assert.equal(failure,marker);
+for(let i=0;i<4;i++) {
+  const req=http.get({...options,path:'/unused'});
+  req.on('error',err=>assert.equal(err.code,'ECONNRESET'));
+  req.destroy();
+  await new Promise(resolve=>req.once('close',resolve));
+}
+const replies=await Promise.all(['/one','/two','/three'].map(path=>store.run(path,()=>new Promise((resolve,reject)=>{
+  const req=http.get({...options,path},res=>{
+    const socket=res.socket;
+    res.on('end',()=>{
+      assert.equal(store.getStore(),path);
+      assert.equal(req.destroyed,true);
+      assert.equal(res.socket,null);
+      req.setTimeout(0);
+      assert.equal(socket.listenerCount('timeout'),1);
+      res.destroy();
+      resolve(req.reusedSocket);
+    });
+    res.resume();
+  });
+  req.on('error',reject);
+}))));
+assert.deepEqual(seen,['/one','/two','/three']);
+assert.deepEqual(replies,[true,false,false]);
+assert.equal(attempts,2);
+assert.equal(opens,1);
+assert.ok(removals>0);
+assert.equal(Object.keys(pool.requests).length,0);
+pool.destroy();
+await new Promise(resolve=>server.close(resolve));
+clearTimeout(guard);
+console.log("pool ok");
+"#,
+        "pool ok\n",
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — compare the source and packaged hosts.
+#[test]
+fn async_agent_connectors_count_only_returned_sockets() {
+    check_http_client(
+        "connectors.mjs",
+        r#"
+import http from 'node:http';
+import net from 'node:net';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+const guard = setTimeout(() => process.exit(2),6000);
+const server = http.createServer((req,res) => res.end('ok'));
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+const agent = new http.Agent({maxSockets:1,keepAlive:true});
+const pending = [], marker = new Error('async failure');
+agent.createConnection = (opts,cb) => { pending.push({opts,cb}); };
+const options = {agent,host:'127.0.0.1',port:server.address().port};
+const results = [0,1,2,3].map(i => new Promise((resolve,reject) => {
+  const req = http.get(options,res => {
+    res.on('end',() => resolve(i));
+    res.resume();
+  });
+  req.on('error',err => err === marker ? resolve('error') : reject(err));
+}));
+assert.equal(agent.totalSocketCount,0);
+assert.equal(pending.length,4);
+pending.shift().cb(marker);
+let freed = 0;
+const released = new Promise(resolve => agent.on('free',() => {
+  if (++freed === 3) resolve();
+}));
+for (const {opts,cb} of pending) cb(null,net.connect(opts));
+assert.equal(agent.totalSocketCount,3);
+assert.deepEqual(await Promise.all(results),['error',1,2,3]);
+await released;
+assert.equal(Object.values(agent.freeSockets).flat().length,1);
+agent.destroy();
+server.close();
+clearTimeout(guard);
+console.log('released');
+"#,
+        "released\n",
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — compare the source and packaged hosts.
+#[test]
+fn fragmented_http_09_status_line_preserves_fields_and_body() {
+    check_http_client(
+        "legacy.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import net from 'node:net';
+import http from 'node:http';
+const guard = setTimeout(() => process.exit(2),6000);
+const server = net.createServer(socket => socket.once('data',() => {
+  socket.write('HTTP/0');
+  setImmediate(() => socket.end('.9 200 OK\r\nX-Field: yes\r\n\r\nbody'));
+}));
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+const req = http.get({host:'127.0.0.1',port:server.address().port});
+const [res] = await once(req,'response');
+let body = '';
+res.on('data',data => body += data);
+await once(res,'end');
+assert.equal(req.shouldKeepAlive,false);
+assert.deepEqual([res.httpVersion,res.httpVersionMajor,res.httpVersionMinor],['0.9',0,9]);
+assert.equal(res.statusCode,200);
+assert.equal(res.headers['x-field'],'yes');
+assert.equal(body,'body');
+server.close();
+clearTimeout(guard);
+console.log('legacy ok');
+"#,
+        "legacy ok\n",
+    );
+}

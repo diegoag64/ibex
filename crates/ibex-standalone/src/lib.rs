@@ -19,6 +19,7 @@ pub use host as cli_host;
 
 /// Node built-in specifiers supported by the Tier 1 CLI host (`ibex-stub`).
 pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
+    "node:_http_agent",
     "node:assert",
     "node:assert/strict",
     "node:async_hooks",
