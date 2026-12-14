@@ -298,11 +298,23 @@ pub fn compile_source_with_boundary_report(
     if cloned.return_module_namespace {
         return resolver::compile_module_with_report(source, &cloned);
     }
-    compile_with_report(source, &cloned, None)
+    compile_with_report(source, &cloned, None, false)
 }
 
 fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
-    compile_with_report(source, opts, None).map(|(bytes, _)| bytes)
+    compile_with_report(source, opts, None, false).map(|(bytes, _)| bytes)
+}
+
+/// @ref LLP 0019.003#63-script-contexts — parse as a script before
+/// capturing its completion. Never wrap it in a function or accept a
+/// top-level return in the supplied text.
+pub fn compile_vm_script(source: &str, filename: &str) -> Result<Vec<u8>> {
+    let opts = CompileOptions {
+        is_script: true,
+        filename: filename.to_owned(),
+        ..CompileOptions::default()
+    };
+    compile_with_report(source, &opts, None, true).map(|(bytes, _)| bytes)
 }
 
 /// @ref LLP 0019.003#6-source-loader — compile a closure in a fresh script scope.
@@ -330,7 +342,7 @@ pub fn compile_dynamic_function(
         body_start: prefix.len() + params.len() + 2,
         loader: loader.map(|(_, name)| name),
     };
-    compile_with_report(&source, &opts, Some(function)).map(|(bytes, _)| bytes)
+    compile_with_report(&source, &opts, Some(function), false).map(|(bytes, _)| bytes)
 }
 
 struct DynamicFunction {
@@ -405,6 +417,7 @@ fn compile_with_report(
     source: &str,
     opts: &CompileOptions,
     function: Option<DynamicFunction>,
+    completion: bool,
 ) -> Result<(Vec<u8>, BoundaryReport)> {
     // @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — uniform shebang stripping
     let stripped = strip_shebang(source);
@@ -455,7 +468,26 @@ fn compile_with_report(
             .join("\n");
         return Err(CompileError::with_diagnostics(msg, diags));
     }
-    let program = parsed.program;
+    let mut program = parsed.program;
+    if completion {
+        use oxc_allocator::{ArenaBox, TakeIn};
+        use oxc_ast::{ast::{Expression, Statement}, builder::AstBuilder};
+        let builder = AstBuilder::new(&allocator);
+        let result = |span, value| Statement::new_return_statement(span, Some(value), &builder);
+        // Empty statements carry forward the preceding completion. Preserve
+        // token spans, including parenthesized object literals and comments.
+        while matches!(program.body.last(), Some(Statement::EmptyStatement(_))) {
+            program.body.pop();
+        }
+        if let Some(Statement::ExpressionStatement(expr)) = program.body.last_mut() {
+            let ret = result(expr.span, expr.expression.take_in(&builder));
+            *program.body.last_mut().unwrap() = ret;
+        } else if program.body.is_empty() && let Some(d) = program.directives.last() {
+            use oxc_allocator::CloneIn;
+            let string = Expression::StringLiteral(ArenaBox::new_in(d.expression.clone_in(&allocator), &builder));
+            program.body.push(result(d.span, string));
+        }
+    }
     if let Some(f) = &function {
         f.validate(&program, source.len())?;
     }

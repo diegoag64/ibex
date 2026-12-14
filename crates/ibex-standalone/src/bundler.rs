@@ -391,6 +391,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:util", &["getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &["isUint8Array","isDate","isRegExp","isPromise","isArrayBuffer"]),
     ("node:v8", &["getHeapStatistics", "serialize", "deserialize"]),
+    ("node:vm", &["Script","createScript","createContext","isContext","runInContext","runInNewContext","runInThisContext","compileFunction"]),
     ("node:worker_threads", &["isMainThread","isInternalThread","threadName","threadId","resourceLimits","parentPort","workerData","SHARE_ENV","getEnvironmentData","setEnvironmentData"]),
     ("node:zlib", &["constants","unzipSync","unzip","createUnzip","gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"]),
 ];

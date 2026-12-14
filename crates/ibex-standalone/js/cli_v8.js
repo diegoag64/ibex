@@ -1,7 +1,8 @@
 // @ref LLP 0019.003#32-binary-data — the public Node serializer uses version
 // 15 records, with a separate host-object tag for Buffer and other views.
 export function init(host, handle) {
-  const {Buffer, modules} = handle._ctx;
+  // A script context uses the codec privately without installing a CLI.
+  const Buffer = handle ? handle._ctx.Buffer : host.bufferMod.Buffer;
   const views = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
     Int32Array, Uint32Array, Float32Array, Float64Array, DataView, Buffer,
     BigInt64Array, BigUint64Array, globalThis.Float16Array];
@@ -286,5 +287,6 @@ export function init(host, handle) {
     return read();
   }
 
-  Object.assign(modules["node:v8"], {serialize, deserialize});
+  if (!handle) return {serialize, deserialize};
+  Object.assign(handle._ctx.modules["node:v8"], {serialize, deserialize});
 }

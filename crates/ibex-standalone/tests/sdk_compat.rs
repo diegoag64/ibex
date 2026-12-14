@@ -521,11 +521,11 @@ exports.default = Validator;
     )
     .unwrap();
 
-    // 2. Lazy dynamic-import module that statically imports an unsupported `node:vm` built-in
+    // 2. The source runner now provides vm. Exercise a still-unsupported built-in.
     std::fs::write(
-        tmp.path().join("optional_vm.mjs"),
-        r#"import { Script } from "node:vm";
-export function makeScript() { return new Script(""); }
+        tmp.path().join("optional_inspector.mjs"),
+        r#"import { Session } from "node:inspector";
+export function makeSession() { return new Session(); }
 "#,
     )
     .unwrap();
@@ -540,9 +540,9 @@ const trigger = process.env.TRIGGER_DYN === "1";
 let dynRejected = false;
 if (trigger) {
   try {
-    await import("./optional_vm.mjs");
+    await import("./optional_inspector.mjs");
   } catch (e: any) {
-    dynRejected = String(e?.message || e).includes("node:vm");
+    dynRejected = String(e?.message || e).includes("node:inspector");
   }
 }
 console.log(JSON.stringify({ val: Validator(21), dynRejected }));
@@ -581,11 +581,11 @@ console.log(JSON.stringify({ val: Validator(21), dynRejected }));
         r#"{"val":42,"dynRejected":true}"#
     );
 
-    // Static import of unsupported `node:vm` MUST still fail closed at compile time!
+    // Static import of unsupported `node:inspector` MUST still fail closed at compile time!
     let bad_entry = tmp.path().join("static_bad.ts");
     std::fs::write(
         &bad_entry,
-        "import { Script } from 'node:vm';\nconsole.log(Script);\n",
+        "import { Session } from 'node:inspector';\nconsole.log(Session);\n",
     )
     .unwrap();
     let out_bad = Command::new(ibex_bin())
@@ -598,7 +598,7 @@ console.log(JSON.stringify({ val: Validator(21), dynRejected }));
     );
     let err_bad = String::from_utf8_lossy(&out_bad.stderr);
     assert!(
-        err_bad.contains("node:vm") && err_bad.contains("LLP 0019"),
+        err_bad.contains("node:inspector") && err_bad.contains("LLP 0019"),
         "unexpected error: {err_bad}"
     );
 }

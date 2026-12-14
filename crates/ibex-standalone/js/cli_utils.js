@@ -1410,7 +1410,7 @@ export function init(host, handle, listenerAccess) {
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — discovery sees only installed modules.
   function isBuiltin(id) {
     if (typeof id !== "string" || id === "sqlite" || id === "test") return false;
-    return Object.hasOwn(modules, id.startsWith("node:") ? id : "node:" + id);
+    return Object.hasOwn(handle._ctx.modules, id.startsWith("node:") ? id : "node:" + id);
   }
 
   function getBuiltinModule(id) {
@@ -1420,7 +1420,7 @@ export function init(host, handle, listenerAccess) {
       throw err;
     }
     if (!isBuiltin(id)) return undefined;
-    return modules[id.startsWith("node:") ? id : "node:" + id];
+    return handle._ctx.modules[id.startsWith("node:") ? id : "node:" + id];
   }
   proc.getBuiltinModule = getBuiltinModule;
 

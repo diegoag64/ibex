@@ -660,7 +660,10 @@ impl StandaloneResolver {
             ImportKind::CjsRequire | ImportKind::DynamicImport
         ) && self.source_loader().is_some();
         if let Some(norm) = normalize_node_specifier(spec) {
-            if !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
+            // @ref LLP 0019.003#63-script-contexts — only source execution
+            // installs a compiler. Keep vm out of every closed graph and stub.
+            let source_vm = norm == "node:vm" && self.source_loader().is_some();
+            if !source_vm && !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
                 if can_defer && req.import_kind == ImportKind::CjsRequire {
                     return Err(ResolveError::deferred_load(format!(
                         "unsupported Node built-in {norm}"
@@ -670,7 +673,7 @@ impl StandaloneResolver {
                 if in_dynamic_subgraph {
                     // Defer unsupported Node built-in errors inside lazy `import("...")` subgraphs
                     // until the dynamic import actually executes at runtime, so SDKs that guard
-                    // optional Node-only modules (e.g. `node:vm`) behind dynamic
+                    // optional Node-only modules (e.g. `node:sea`) behind dynamic
                     // `import()` still compile cleanly while remaining fail-closed if reached.
                     let msg = format!(
                         "ibex: unsupported Node built-in {norm} (dynamically imported by {imp}; fail-closed per LLP 0019)"

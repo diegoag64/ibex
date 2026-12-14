@@ -267,6 +267,8 @@ console.log(join(from,sql));
     write("package.json", r#"{"type":"commonjs"}"#);
     for (source, diagnostic) in [
         ("require('inspector/promises')", "node:inspector/promises"),
+        ("require('vm')", "node:vm"),
+        ("import { Script } from 'node:vm'; console.log(Script)", "node:vm"),
         ("require('node:bogus')", "node:bogus"),
         ("require(process.argv[2])", "dynamic require"),
     ] {
@@ -1486,3 +1488,6 @@ mod test_runner;
 
 #[path = "pass12_cli/streams.rs"]
 mod streams;
+
+#[path = "pass12_cli/vm.rs"]
+mod vm;

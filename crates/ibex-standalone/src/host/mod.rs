@@ -41,6 +41,8 @@ pub mod proc_ops;
 mod strings;
 #[cfg(feature = "builder")]
 mod source_loader;
+#[cfg(feature = "builder")]
+mod script_context;
 #[cfg(feature = "wasm")]
 mod wasm;
 #[cfg(feature = "net")]
@@ -314,7 +316,7 @@ impl CliHostHandle {
     /// weak pass as native resources. Registration alone never keeps a loop alive.
     fn sweep_weak_refs(&self, vm: &mut Vm, idle: bool) -> Result<bool, VmError> {
         let native_sweep = false;
-        #[cfg(any(feature = "wasm", all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(feature = "builder")]
         let native_sweep = if vm.host_native_state.is_some() {
             source_loader::NativeState::sweep(vm, idle)?
         } else {

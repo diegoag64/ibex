@@ -10,17 +10,16 @@ use ibex_vm::{Vm, VmError, alloc_external_native_fn, register_named_external_nat
 use std::path::Path;
 
 // @ref LLP 0019.003#6-source-loader — live resources share the VM's reset and snapshot boundary.
-#[cfg(any(feature = "wasm", all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
 #[derive(Default)]
 pub(super) struct NativeState {
     last_major: u64,
+    pub(super) contexts: super::script_context::Contexts,
     #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
     pub(super) addons: Option<super::node_api::Host>,
     #[cfg(feature = "wasm")]
     pub(super) wasm: super::wasm::State,
 }
 
-#[cfg(any(feature = "wasm", all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
 impl NativeState {
     pub(super) fn get(vm: &Vm) -> Option<&Self> {
         vm.host_native_state.as_deref()?.downcast_ref()
@@ -38,18 +37,20 @@ impl NativeState {
         let (has_wasm, pressure) = state.wasm.needs_sweep();
         #[cfg(not(feature = "wasm"))]
         let (has_wasm, pressure) = (false, false);
-        if !idle && !pressure && epoch == state.last_major {
+        let has_contexts = !state.contexts.is_empty();
+        if !idle && !pressure && !state.contexts.pressure() && epoch == state.last_major {
             return Ok(false);
         }
         #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
         let has_addons = state.addons.as_ref().is_some_and(super::node_api::has_weak_roots);
         #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
         let has_addons = false;
-        if !has_wasm && !has_addons {
+        if !has_wasm && !has_addons && !has_contexts {
             return Ok(false);
         }
         vm.clear_weak_refs()?;
         Self::get_mut(vm).unwrap().last_major = vm.reclaim_telemetry().3;
+        if has_contexts { super::script_context::sweep(vm); }
         #[cfg(feature = "wasm")]
         if has_wasm { super::wasm::sweep(vm); }
         #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
@@ -139,6 +140,7 @@ pub(super) fn install(vm: &mut Vm, entry: &Path, preloads: &[String]) -> Result<
     });
     vm.pop_roots(root);
     let startup = result?;
+    super::script_context::install(vm)?;
     #[cfg(feature = "wasm")]
     super::wasm::install(vm)?;
     vm.string_literal_decoder = Some(ibex_compile::decode_string_literal);

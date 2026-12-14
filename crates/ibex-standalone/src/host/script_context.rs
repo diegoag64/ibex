@@ -1,0 +1,404 @@
+//! @ref LLP 0019.003#63-script-contexts — an independent heap and globals
+//! per context. Only owned byte strings cross between the two VMs.
+use super::{alloc_u8_array, extract_bytes, run_shim_init, source_loader::NativeState, throw_io};
+use ibex_value::Value;
+use ibex_vm::{
+    HostRoot, Vm, VmConfig, VmError, alloc_external_native_fn, coerce::to_string_val,
+    register_named_external_native,
+};
+use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+};
+
+pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
+    let id = register_named_external_native(vm, "ibex-standalone/script", dispatch);
+    let host = alloc_external_native_fn(vm, "script", id, 0).map_err(|_| VmError::OutOfMemory)?;
+    run_shim_init(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_vm.ibc")),
+        &[Value::from_object(host)],
+    )?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Contexts {
+    entries: Vec<(HostRoot, Rc<Context>)>,
+    allocations: usize,
+}
+
+impl Contexts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub(super) fn pressure(&self) -> bool {
+        self.allocations >= 8
+    }
+}
+
+fn target(vm: &Vm, root: &HostRoot) -> Option<Value> {
+    vm.deref_weak_ref(vm.read_host_root(root)?)
+}
+
+pub(super) fn sweep(vm: &mut Vm) {
+    let state = &mut NativeState::get_mut(vm).unwrap().contexts;
+    state.allocations = 0;
+    let mut entries = std::mem::take(&mut state.entries);
+    let mut i = 0;
+    while i < entries.len() {
+        if target(vm, &entries[i].0).is_none() {
+            vm.unpin_host_root(entries.swap_remove(i).0);
+        } else {
+            i += 1;
+        }
+    }
+    NativeState::get_mut(vm).unwrap().contexts.entries = entries;
+}
+
+// A synchronous request can call back into the application. Run the
+// context on its own stack and pass owned messages, never a borrowed Vm
+// pointer. Only contexts actually used by a script start a thread.
+enum Request {
+    Run(Option<Vec<u8>>, Vec<u8>, u64),
+    Return(Option<Vec<u8>>),
+    Stop,
+}
+enum Response {
+    Result(Result<Vec<u8>, VmError>),
+    Callback(Vec<u8>),
+    Timeout,
+}
+
+struct Link {
+    bridge: HostRoot,
+    send: Sender<Response>,
+    receive: Receiver<Request>,
+}
+struct Context {
+    depth: Cell<u32>,
+    send: Sender<Request>,
+    receive: Receiver<Response>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        let _ = self.send.send(Request::Stop);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Link {
+    fn get(vm: &Vm) -> &Self {
+        vm.host_native_state
+            .as_deref()
+            .unwrap()
+            .downcast_ref()
+            .unwrap()
+    }
+
+    // While the parent is running a callback it can invoke a function
+    // created here. Service the nested request on this very same stack.
+    fn serve(vm: &mut Vm) -> Option<Vec<u8>> {
+        loop {
+            match Self::get(vm).receive.recv().ok()? {
+                Request::Stop => return None,
+                Request::Return(bytes) => return bytes,
+                Request::Run(code, input, ms) => {
+                    let result = run_timed(vm, ms, |vm| Self::evaluate(vm, code, input));
+                    let response = result.map_or(Response::Timeout, Response::Result);
+                    Self::get(vm).send.send(response).ok()?;
+                }
+            }
+        }
+    }
+}
+fn callback(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
+    let input = extract_bytes(vm, args[0])?;
+    if Link::get(vm).send.send(Response::Callback(input)).is_ok()
+        && let Some(output) = Link::serve(vm)
+    {
+        return alloc_u8_array(vm, output);
+    }
+    Err(throw_io(vm, "Script callback failed"))
+}
+
+impl Context {
+    fn spawn(strings: bool) -> Result<Self, std::io::Error> {
+        let (send, requests) = mpsc::channel();
+        let (responses, receive) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("ibex-context".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let mut realm = match Realm::new(strings) {
+                    Ok(realm) => realm,
+                    Err(e) => {
+                        let _ = responses.send(Response::Result(Err(e)));
+                        return;
+                    }
+                };
+                realm.vm.host_native_state = Some(Box::new(Link {
+                    send: responses,
+                    receive: requests,
+                    bridge: realm.bridge,
+                }));
+                Link::serve(&mut realm.vm);
+            })?;
+        Ok(Self {
+            send,
+            receive,
+            thread: Some(thread),
+            depth: Cell::new(0),
+        })
+    }
+
+    fn run(
+        &self,
+        vm: &mut Vm,
+        code: Option<Vec<u8>>,
+        input: Vec<u8>,
+        ms: u64,
+        callback: usize,
+    ) -> Result<Value, Value> {
+        self.send
+            .send(Request::Run(code, input, ms))
+            .map_err(|_| throw_io(vm, "Script context has stopped"))?;
+        loop {
+            match self.receive.recv() {
+                Ok(Response::Result(Ok(bytes))) => return alloc_u8_array(vm, bytes),
+                Ok(Response::Result(Err(e))) => return Err(throw_io(vm, &e.to_string())),
+                Ok(Response::Timeout) => return Err(timeout_error(vm, ms)),
+                Ok(Response::Callback(bytes)) => {
+                    let response = alloc_u8_array(vm, bytes)
+                        .and_then(|arr| {
+                            vm.call_value(vm.root_at(callback), Value::UNDEFINED, &[arr])
+                        })
+                        .and_then(|v| extract_bytes(vm, v))
+                        .ok();
+                    self.send
+                        .send(Request::Return(response))
+                        .map_err(|_| throw_io(vm, "Script context has stopped"))?;
+                }
+                Err(_) => return Err(throw_io(vm, "Script context has stopped")),
+            }
+        }
+    }
+}
+
+struct Realm {
+    vm: Box<Vm>,
+    bridge: HostRoot,
+}
+
+impl Realm {
+    fn new(strings: bool) -> Result<Self, VmError> {
+        let mut vm = Box::new(Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })?);
+        // Only install the Web Core codecs used by the private serializer.
+        // No file loader, cli host, process, timers or networking.
+        ibex_web_core::install(&mut vm)?;
+        if strings {
+            vm.function_compiler = Some(|_, src| {
+                ibex_compile::compile_dynamic_function(
+                    src.params,
+                    src.body,
+                    src.is_async,
+                    src.generator,
+                    None,
+                )
+                .map_err(|e| e.to_string())
+            });
+        }
+        let buffers = run_shim_init(
+            &mut vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_buffer.ibc")),
+            &[],
+        )?;
+        let codec = run_shim_init(
+            &mut vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_v8.ibc")),
+            &[buffers],
+        )?;
+        let root = vm.push_root(codec);
+        let id = register_named_external_native(&mut vm, "ibex-standalone/context", callback);
+        let rpc = alloc_external_native_fn(&mut vm, "contextCall", id, 0)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let args = [vm.root_at(root), Value::from_object(rpc)];
+        let bridge = run_shim_init(
+            &mut vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_realm.ibc")),
+            &args,
+        )?;
+        vm.pop_roots(root);
+        let bridge = vm.pin_host_root(bridge, 0);
+        Ok(Self { vm, bridge })
+    }
+}
+
+impl Context {
+    fn get(vm: &mut Vm, owner: Value, strings: bool) -> Result<Rc<Self>, Value> {
+        let index = NativeState::get(vm).and_then(|state| {
+            state
+                .contexts
+                .entries
+                .iter()
+                .position(|(root, _)| target(vm, root) == Some(owner))
+        });
+        if let Some(index) = index {
+            return Ok(NativeState::get(vm).unwrap().contexts.entries[index]
+                .1
+                .clone());
+        }
+        if NativeState::ensure(vm)?.contexts.entries.len() >= 128 {
+            return Err(vm.make_range_error("Too many live script contexts"));
+        }
+        let realm = Rc::new(Self::spawn(strings).map_err(|e| throw_io(vm, &e.to_string()))?);
+        let weak = vm.alloc_weak_ref(owner)?;
+        let root = vm.pin_host_root(weak, 0);
+        let state = &mut NativeState::get_mut(vm).unwrap().contexts;
+        state.allocations += 1;
+        state.entries.push((root, realm.clone()));
+        Ok(realm)
+    }
+}
+
+impl Link {
+    fn call(vm: &mut Vm, op: f64, value: Value, thrown: bool) -> Result<Value, VmError> {
+        let bridge = vm
+            .read_host_root(&Self::get(vm).bridge)
+            .ok_or_else(|| VmError::Internal("Missing context bridge".into()))?;
+        vm.call_value(
+            bridge,
+            Value::UNDEFINED,
+            &[Value::from_f64(op), value, Value::from_bool(thrown)],
+        )
+        .map_err(|e| VmError::Thrown(vm.format_value(e)))
+    }
+
+    fn evaluate(vm: &mut Vm, program: Option<Vec<u8>>, input: Vec<u8>) -> Result<Vec<u8>, VmError> {
+        let args = alloc_u8_array(vm, input).map_err(|_| VmError::OutOfMemory)?;
+        let response = Self::call(vm, 0., args, false)?;
+        let response = if let Some(bytes) = program {
+            let (value, thrown) = match vm.run_module(bytes) {
+                Ok(value) => (value, false),
+                Err(VmError::Thrown(_)) => (vm.roots.pending_exception, true),
+                Err(e) => return Err(e),
+            };
+            Self::call(vm, 1., value, thrown)?
+        } else {
+            response
+        };
+        extract_bytes(vm, response).map_err(|_| VmError::OutOfMemory)
+    }
+}
+
+// A script timeout belongs to its invocation. Never consume the parent's
+// deadline, interrupt or finite fuel budget when returning to a JS caller.
+fn run_timed<T>(vm: &mut Vm, ms: u64, run: impl FnOnce(&mut Vm) -> T) -> Option<T> {
+    use ibex_vm::abi::{DISPATCH_BUDGET, DISPATCH_OK};
+    let prior = vm.deadline();
+    if ms == 0 {
+        return Some(run(vm));
+    }
+    let stop = Instant::now() + Duration::from_millis(ms);
+    if prior.is_some_and(|p| p <= stop) {
+        return Some(run(vm));
+    }
+    let paused = (vm.state.paused_regs, vm.state.paused_ics);
+    vm.set_deadline(Some(stop));
+    let result = run(vm);
+    let timed_out = vm.timed_out();
+    vm.set_deadline(prior);
+    if timed_out {
+        if vm.state.status == DISPATCH_BUDGET
+            && vm.fuel_remaining() == u64::MAX
+            && !vm.check_deadline()
+        {
+            // The timed-out entry has unwound. Discard just its suspended
+            // dispatch cursors. A full turn reset would abandon the caller.
+            (vm.state.paused_regs, vm.state.paused_ics) = paused;
+            vm.state.status = DISPATCH_OK;
+        }
+        return None;
+    }
+    Some(result)
+}
+
+fn timeout_error(vm: &mut Vm, ms: u64) -> Value {
+    let err = throw_io(vm, &format!("Script execution timed out after {ms}ms"));
+    let root = vm.push_root(err);
+    if let Ok(code) = super::alloc_str_val(vm, "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+        let _ = super::set_prop(vm, root, "code", code);
+    }
+    let result = vm.root_at(root);
+    vm.pop_roots(root);
+    result
+}
+
+fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+    let millis = |i: usize| arg(i).as_f64().unwrap_or_default() as u64;
+    let op = millis(0);
+    match op {
+        1 | 4 => {
+            let src = to_string_val(vm, arg(1))?;
+            let bytes = if op == 1 {
+                let file = to_string_val(vm, arg(2))?;
+                ibex_compile::compile_vm_script(&src, &file)
+            } else {
+                let body = to_string_val(vm, arg(2))?;
+                let file = to_string_val(vm, arg(3))?;
+                ibex_compile::compile_dynamic_function(
+                    &src,
+                    &body,
+                    false,
+                    false,
+                    Some((&file, crate::native_resolver::SOURCE_LOADER)),
+                )
+            }
+            .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
+            alloc_u8_array(vm, bytes)
+        }
+        2 => {
+            let code = extract_bytes(vm, arg(1))?;
+            let ms = millis(2);
+            let result =
+                run_timed(vm, ms, |vm| vm.run_module(code)).ok_or_else(|| timeout_error(vm, ms))?;
+            match result {
+                Ok(value) => Ok(value),
+                Err(VmError::Thrown(_)) => Err(vm.roots.pending_exception),
+                Err(e) => Err(throw_io(vm, &e.to_string())),
+            }
+        }
+        3 => {
+            let code = (!arg(2).is_undefined())
+                .then(|| extract_bytes(vm, arg(2)))
+                .transpose()?;
+            let input = extract_bytes(vm, arg(3))?;
+            let callback = vm.push_root(arg(6));
+            let result = (|| {
+                let context = Context::get(vm, arg(1), arg(5).as_bool().unwrap_or(false))?;
+                let depth = context.depth.get();
+                if depth >= 32 {
+                    return Err(vm.make_range_error("Maximum script context depth exceeded"));
+                }
+                context.depth.set(depth + 1);
+                let result = context.run(vm, code, input, millis(4), callback);
+                context.depth.set(depth);
+                result
+            })();
+            vm.pop_roots(callback);
+            result
+        }
+        _ => Err(vm.make_type_error("Unknown script operation")),
+    }
+}
