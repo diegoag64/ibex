@@ -49,9 +49,15 @@ fn main() {
 
     if env::var_os("CARGO_FEATURE_WORKERS").is_some() {
         compile_shim(&out_dir, "js/cli_workers.js", "cli_workers.ibc");
+        compile_shim(&out_dir, "js/cli_hooks.js", "cli_hooks.ibc");
     }
     if env::var_os("CARGO_FEATURE_BUILDER").is_some() {
         compile_shim(&out_dir, "js/cli_loader.js", "cli_loader.ibc");
+        // @ref LLP 0019.003#6-source-loader — preloads may change the entry's
+        // grammar and dependencies. Start with only the loader call compiled.
+        let start = compile_source("globalThis.__ibex_link_source.start();", &CompileOptions::default())
+            .expect("compile the source preload entry");
+        fs::write(out_dir.join("cli_start.ibc"), start).expect("write source preload entry");
         compile_shim(&out_dir, "js/cli_eval.js", "cli_eval.ibc");
     }
     if env::var_os("CARGO_FEATURE_WASM").is_some() {

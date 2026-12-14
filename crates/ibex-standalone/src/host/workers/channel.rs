@@ -14,8 +14,8 @@ use ibex_vm::{
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
     },
 };
@@ -26,10 +26,14 @@ struct Inbox {
     listening: bool,
     closed: bool,
     queue: VecDeque<Packet>,
+    waiter: Option<Arc<Condvar>>,
 }
 
 impl Inbox {
     fn notify(&self, id: u64) {
+        if let Some(waiter) = &self.waiter {
+            waiter.notify_one();
+        }
         if let Some(tx) = &self.owner {
             let _ = tx.send(HostEvent::Worker(Event::Ready(id)));
         }
@@ -104,8 +108,21 @@ impl Port {
             inbox.queue.push_back(packet);
             if inbox.listening {
                 inbox.notify(self.id ^ 1);
+            } else if let Some(waiter) = &inbox.waiter {
+                waiter.notify_one();
             }
         }
+    }
+    // @ref LLP 0019.003#6-source-loader — register() must finish initialization
+    // synchronously. Wait only on the private reply port, never run other jobs.
+    pub(super) fn wait(&self, cancelled: &AtomicBool) -> Result<Packet, ()> {
+        let mut inbox = self.inbox.lock().unwrap();
+        let ready = inbox.waiter.get_or_insert_with(Default::default).clone();
+        while inbox.queue.is_empty() && !inbox.closed && !cancelled.load(Ordering::Acquire) {
+            // A parent can terminate this worker independently of the peer.
+            inbox = ready.wait_timeout(inbox, std::time::Duration::from_millis(100)).unwrap().0;
+        }
+        inbox.queue.pop_front().ok_or(())
     }
     pub(super) fn receive(&self, force: bool) -> Result<Packet, Value> {
         let mut inbox = self.inbox.lock().unwrap();

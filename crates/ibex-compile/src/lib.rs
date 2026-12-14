@@ -71,7 +71,7 @@ pub use limits::CompileLimits;
 pub use modules::{compile_file, compile_file_with_boundary_report};
 pub use resolver::{
     ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
-    compile_module, compile_with_resolver,
+    compile_module, compile_with_resolver, static_module_requests,
 };
 
 /// JSX lowering mode (`LLP 0006.003`).

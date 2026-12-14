@@ -437,3 +437,156 @@ console.log([y,z,w,u,v].map(a=>a[0].columnNumber).join(','));
     .unwrap();
     assert_eq!(run(&dir, &["chain.cjs"], 0), "14,27,14,28,31\n");
 }
+
+// @ref LLP 0019.003#6-source-loader — application and loader use separate
+// realms. Registration synchronously completes initialization and transfer.
+#[cfg(feature = "workers")]
+#[test]
+fn registered_hooks_link_virtual_sources_for_entries_and_workers() {
+    let dir = TempDir::new("hook-worker");
+    for (name, code) in [
+        (
+            "setup.mjs",
+            r#"
+import {register} from 'node:module';
+import {MessageChannel,receiveMessageOnPort} from 'node:worker_threads';
+process.noDeprecation = true;
+const {port1,port2} = new MessageChannel();
+register('./hooks.mjs?one', {parentURL:import.meta.url,data:{port:port2,value:40},transferList:[port2]});
+if (receiveMessageOnPort(port1).message !== 'ready' || globalThis.privateState) throw Error('initialize');
+port1.close();
+"#,
+        ),
+        (
+            "hooks.mjs",
+            r#"
+import {isInternalThread,isMainThread,parentPort} from 'node:worker_threads';
+export async function initialize({port,value}) {
+  if (!isInternalThread || isMainThread || parentPort !== null) throw Error('loader isolation');
+  await new Promise(resolve=>setImmediate(resolve));
+  globalThis.privateState = value;
+  port.postMessage('ready');
+}
+export function resolve(specifier,context,next) {
+  if (specifier === 'test:value') return {url:specifier,shortCircuit:true};
+  return next(specifier,context);
+}
+export async function load(url,context,next) {
+  if (url === 'test:value')
+    return {shortCircuit:true,format:'module',source:'export const value='+privateState+';export const url=import.meta.url'};
+  if (url.endsWith('.custom'))
+    return {shortCircuit:true,format:'module',source:"export {value,url} from 'test:value'"};
+  const result = await next(url);
+  if (url.endsWith('worker.mjs')) result.source = result.source.toString().replace('before','after');
+  return result;
+}
+"#,
+        ),
+        ("part.custom", "this is deliberately not JavaScript"),
+        ("two.json", r#"{"number":2}"#),
+        (
+            "worker.mjs",
+            r#"
+import {parentPort} from 'node:worker_threads';
+import {value,url} from './part.custom';
+import data from './two.json' with {type:'json'};
+parentPort.postMessage([value+data.number,url,import.meta.main,'before'].join(' '));
+"#,
+        ),
+        (
+            "app.cjs",
+            r#"
+const {Worker} = require('node:worker_threads');
+new Worker('./worker.mjs').on('message',msg=>console.log(msg));
+"#,
+        ),
+    ] {
+        fs::write(dir.path().join(name), code).unwrap();
+    }
+    assert_eq!(
+        run(&dir, &["--import", "./setup.mjs", "app.cjs"], 0),
+        "42 test:value true after\n"
+    );
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn hook_chain_redirects_literal_imports_and_shares_one_evaluation() {
+    let dir = TempDir::new("hook-chain");
+    fs::write(
+        dir.path().join("original.mjs"),
+        "throw Error('untransformed module');",
+    )
+    .unwrap();
+    fs::write(dir.path().join("first.mjs"),r#"
+export function resolve(name,context,next) {
+  if (name === './redirect.mjs') return {url:'virtual:target',shortCircuit:true};
+  return next(name);
+}
+export async function load(url,context,next) {
+  if (url !== 'virtual:target') return next(url);
+  return {format:'module',shortCircuit:true,source:'await 0;globalThis.count=(globalThis.count||0)+1;export default 41'};
+}
+"#).unwrap();
+    fs::write(
+        dir.path().join("app.mjs"),
+        r#"
+import {register} from 'node:module';
+process.noDeprecation = true;
+register('./first.mjs',import.meta.url);
+const second = `
+export function resolve(s,c,next) { return next(s==='./original.mjs' ? './redirect.mjs' : s) }
+export async function load(url,c,next) {
+  const result=await next(url);
+  if (url==='virtual:target') result.source=result.source.replace('41','42');
+  return result;
+}`;
+register('data:text/javascript,'+encodeURIComponent(second));
+const [a,b] = await Promise.all([import('./original.mjs'),import(process.argv[2])]);
+console.log(a.default,a===b,globalThis.count);
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["app.mjs", "./original.mjs"], 0), "42 true 1\n");
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn hook_registration_reports_initialization_and_chain_errors() {
+    let dir = TempDir::new("hook-errors");
+    fs::write(dir.path().join("app.mjs"),r#"
+import {register} from 'node:module';
+process.noDeprecation = true;
+function add(source){register('data:text/javascript,'+encodeURIComponent(source))}
+for (const body of ["throw Object.assign(new Error('setup'), {code:'FAILED'})","await new Promise(()=>{})"]) {
+  try {add('export async function initialize(){'+body+'}')} catch(e) {console.log(e.code)}
+}
+add("export const resolve = () => ({url:'demo:missing'})");
+try {await import('demo:missing')} catch(e) {console.log(e.code)}
+"#).unwrap();
+    assert_eq!(
+        run(&dir, &["app.mjs"], 0),
+        "FAILED\nERR_ASYNC_LOADER_REQUEST_NEVER_SETTLED\nERR_LOADER_CHAIN_INCOMPLETE\n"
+    );
+}
+
+#[cfg(all(feature = "workers", unix))]
+#[test]
+fn file_workers_can_write_to_standard_descriptors() {
+    let dir = TempDir::new("worker-write");
+    fs::write(
+        dir.path().join("write.cjs"),
+        r#"
+const fs=require('node:fs');
+fs.writeFileSync(1,'hello');
+fs.writeSync(1,Buffer.from(' worker\n'));
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app.cjs"),
+        "new (require('node:worker_threads').Worker)('./write.cjs');",
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["app.cjs"], 0), "hello worker\n");
+}

@@ -393,7 +393,13 @@ impl AsyncWrite for Transport {
             #[cfg(unix)]
             Self::Unix(s) => SockRef::from(&**s),
         };
-        Poll::Ready(socket.shutdown(Shutdown::Write))
+        // @ref LLP 0019.003#51-duplex-tcp — a peer may fully disconnect after
+        // EOF, before the automatic write half-close. Node finishes normally
+        // on ENOTCONN here. Keep errors from actual writes observable.
+        Poll::Ready(match socket.shutdown(Shutdown::Write) {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            result => result,
+        })
     }
 }
 

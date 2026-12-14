@@ -84,6 +84,29 @@ server.listen(path, () => {
     );
 }
 
+// @ref LLP 0019.003#51-duplex-tcp — full disconnect before automatic half-close.
+#[cfg(unix)]
+#[test]
+fn unix_peer_disconnect_completes_the_writer() {
+    check_http_client(
+        "disconnect.cjs",
+        r#"
+const net = require('node:net');
+const server = net.createServer(peer => {
+  peer.resume();
+  peer.on('finish', () => console.log('finish'));
+  peer.on('close', hadError => console.log('close', hadError));
+});
+server.listen('./disconnect.sock', () => {
+  const client = net.connect('./disconnect.sock', () => {
+    client.destroy();
+    server.close();
+  });
+});"#,
+        "finish\nclose false\n",
+    );
+}
+
 // @ref LLP 0019.003#52-http-client — pool by socket path independently of the URL and Host.
 #[cfg(unix)]
 #[test]

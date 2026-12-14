@@ -248,9 +248,18 @@ fn run(
         return Ok(1);
     }
     let _ = parent.send(HostEvent::Worker(Event::Online(id)));
-    let compiled = compile_for_run(&path, BundlerMode::Native).map_err(|e| e.message)?;
-    install_source_loader(&mut vm, &path).map_err(|e| e.to_string())?;
-    let result = vm.run_source_module(compiled.ibc_bytes, compiled.source_files).and_then(|value| {
+    // @ref LLP 0019.003#6-source-loader — the private loader thread starts
+    // with a precompiled dispatcher and no application entry or preloads.
+    let start = if path.as_os_str().is_empty() {
+        install_source_loader(&mut vm, std::path::Path::new(".")).map(|()| Value::UNDEFINED)
+    } else if super::source_loader::install(&mut vm, &path, &[]).map_err(|e| e.to_string())? {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/cli_start.ibc"));
+        vm.run_source_module(bytes.to_vec(), Vec::new())
+    } else {
+        let compiled = compile_for_run(&path, BundlerMode::Native).map_err(|e| e.message)?;
+        vm.run_source_module(compiled.ibc_bytes, compiled.source_files)
+    };
+    let result = start.and_then(|value| {
         if let Some(reason) = vm.promise_rejection(value) {
             return Err(VmError::Thrown(vm.inspect_thrown(reason).summary));
         }
@@ -344,6 +353,7 @@ const INITIAL: u64 = 8;
 const KEEP: u64 = 9;
 const STOP: u64 = 10;
 const ARGV: u64 = 11;
+const WAIT: u64 = 12;
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
     let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or_default() as u64;
@@ -370,6 +380,11 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
                         Err(empty) => Ok(empty),
                     };
                 }
+            }
+            WAIT => {
+                let packet = s.ports.get(&id).and_then(|p| p.wait(&s.stop.cancelled).ok())
+                    .ok_or_else(|| throw_io(vm, "Module loader thread exited during registration"))?;
+                return packet.decode(vm, s);
             }
             REF => {
                 if let Some(port) = s.ports.get_mut(&id) {

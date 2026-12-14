@@ -131,6 +131,15 @@ pub(crate) enum GraphMode {
     Closed,
     Source,
     Runtime(std::collections::HashSet<String>),
+    Hooks(HookGraph),
+}
+
+/// @ref LLP 0019.003#6-source-loader — once the asynchronous hooks have
+/// settled, the compiler can follow these edges without entering the VM.
+#[derive(Default)]
+pub(crate) struct HookGraph {
+    pub modules: HashMap<String, (ModuleFormat, String)>,
+    pub edges: HashMap<String, HashMap<String, String>>,
 }
 
 struct StandaloneResolver {
@@ -502,7 +511,7 @@ impl ModuleResolver for StandaloneResolver {
 
     // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
     fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
-        (!matches!(self.mode, GraphMode::Runtime(_))).then_some("__ibex_drain_ticks")
+        matches!(self.mode, GraphMode::Source | GraphMode::Closed).then_some("__ibex_drain_ticks")
     }
 
     fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
@@ -540,7 +549,33 @@ impl StandaloneResolver {
         req: ResolveRequest<'_>,
         guarded: bool,
     ) -> Result<ResolvedModule, ResolveError> {
-        let spec = req.specifier;
+        let mut spec = req.specifier;
+        if let GraphMode::Hooks(graph) = &self.mode {
+            // require() and import() run in the caller's own turn. A later
+            // registration can change the outcome of an import expression.
+            if matches!(req.import_kind, ImportKind::CjsRequire | ImportKind::DynamicImport) {
+                return Err(ResolveError::deferred_load(spec));
+            }
+            if let Some(parent) = req.importer_id {
+                spec = graph.edges.get(parent).and_then(|edges| edges.get(spec))
+                    .ok_or_else(|| ResolveError::new(format!("Missing loader resolution of {spec} from {parent}")))?;
+            }
+            if let Some((format, source)) = graph.modules.get(spec) {
+                self.total_source_bytes += source.len();
+                self.local_modules += 1;
+                return Ok(ResolvedModule {
+                    id: spec.to_owned(),
+                    source: source.clone(),
+                    format: *format,
+                    package_id: "app".into(),
+                    side_effects: true,
+                    inject_globals: Vec::new(),
+                });
+            }
+            if !spec.starts_with("node:") {
+                return Err(ResolveError::new(format!("Missing loader result for {spec}")));
+            }
+        }
 
         // 1. Entry module
         if req.importer_id.is_none() {
@@ -661,6 +696,10 @@ impl StandaloneResolver {
                 id: format!("__ibex_node/{key}.{ext}"),
                 source: {
                     let src = node_bridge(&norm, commonjs);
+                    #[cfg(feature = "workers")]
+                    let src = if !commonjs && norm == "node:module" && !matches!(self.mode, GraphMode::Closed) {
+                        src + "export const {register}=__m;\n"
+                    } else { src };
                     #[cfg(feature = "workers")]
                     let src = if !commonjs && norm == "node:worker_threads" && !matches!(self.mode, GraphMode::Closed) {
                         src + "export const {Worker,MessageChannel,MessagePort,receiveMessageOnPort,markAsUncloneable,markAsUntransferable,isMarkedAsUntransferable}=__m;\n"
@@ -882,8 +921,12 @@ pub(crate) fn compile_graph(
     no_cache: bool,
     mode: GraphMode,
 ) -> Result<NativeCompileResult, NativeCompileError> {
-    let entry_canon = fs::canonicalize(entry)
-        .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?;
+    let entry_canon = if matches!(mode, GraphMode::Hooks(_)) {
+        entry.to_path_buf()
+    } else {
+        fs::canonicalize(entry)
+            .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?
+    };
     let entry_id = entry_canon.to_string_lossy().into_owned();
     let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode, no_cache, mode);
     let mut limits = CompileLimits {

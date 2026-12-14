@@ -308,9 +308,20 @@ pub(super) fn has_open_files() -> bool {
 }
 
 fn descriptor(id: i32, op: FileOp) -> Operation {
-    // fstat may inspect a standard stream without adopting or closing it.
     #[cfg(unix)]
-    if matches!(op, FileOp::Stat(_)) && (0..=2).contains(&id) {
+    let standalone = EMBEDDED_CONFIG.with(|c| c.borrow().is_none());
+    // Source workers share the process streams but use an embedded config
+    // to keep control of the process and signals with the parent thread.
+    #[cfg(all(unix, feature = "workers"))]
+    let standalone = standalone || super::workers::is_worker();
+    // @ref LLP 0019.003#41-file-io — duplicate the stream for the duration
+    // of an operation. Embedded output must still go through the host sink.
+    #[cfg(unix)]
+    if (matches!(op, FileOp::Stat(_)) && (0..=2).contains(&id))
+        || (matches!(id, 1 | 2)
+            && matches!(op, FileOp::Write(..) | FileOp::WriteAll(..))
+            && standalone)
+    {
         use std::os::fd::AsFd;
         let file = match id {
             0 if EMBEDDED_CONFIG

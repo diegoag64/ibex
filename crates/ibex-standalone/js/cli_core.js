@@ -979,7 +979,10 @@ export function init(host, standalone, buffers) {
       if (options?.detail) warning.detail = options.detail;
     }
     proc.nextTick(() => {
-      stderrStream.write(warning.name + ": " + warning.message + "\n");
+      if (proc.env.NODE_NO_WARNINGS !== "1") {
+        const prefix = warning.code ? "[" + warning.code + "] " : "";
+        stderrStream.write(prefix + warning.name + ": " + warning.message + "\n");
+      }
       proc.emit("warning", warning);
     });
   };

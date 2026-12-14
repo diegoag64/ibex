@@ -721,6 +721,12 @@ fn execute_run(opts: RunOpts) -> i32 {
                             return EXIT_USAGE_OR_IO;
                         }
                     }
+                } else if opts.bundler != BundlerMode::Bun && opts.preloads.iter().any(|flag|
+                    matches!(flag.as_str(), "-r" | "--require" | "--import")
+                        || flag.starts_with("--require=") || flag.starts_with("--import=")
+                ) {
+                    source_entry = Some(path);
+                    (include_bytes!(concat!(env!("OUT_DIR"), "/cli_start.ibc")).to_vec(), StubProfile::Cli, label)
                 } else {
                     match compile_for_run(path, opts.bundler) {
                         Ok(c) => {

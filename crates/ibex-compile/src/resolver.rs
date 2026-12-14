@@ -168,6 +168,58 @@ pub trait ModuleResolver {
     ) -> std::result::Result<ResolvedModule, ResolveError>;
 }
 
+fn static_import<'a, 'b>(stmt: &'b Statement<'a>) -> Option<(&'b StringLiteral<'a>, ImportKind)> {
+    match stmt {
+        Statement::ImportDeclaration(d) if !d.import_kind.is_type() => {
+            let kind = if is_asset_with_clause(d.with_clause.as_deref()) {
+                ImportKind::Asset
+            } else {
+                ImportKind::Esm
+            };
+            Some((&d.source, kind))
+        }
+        Statement::ExportFromDeclaration(d) if !d.export_kind.is_type() => {
+            Some((&d.source, ImportKind::Esm))
+        }
+        Statement::ExportAllDeclaration(d) if !d.export_kind.is_type() => {
+            Some((&d.source, ImportKind::Esm))
+        }
+        _ => None,
+    }
+}
+
+/// @ref LLP 0019.003#6-source-loader — a host may need to await asynchronous
+/// resolve and load hooks before it can supply a synchronous ModuleResolver.
+/// Discover the same static edges the compiler will visit in the returned text.
+pub fn static_module_requests(filename: &str, source: &str) -> Vec<String> {
+    let arena = Allocator::default();
+    let ty = SourceType::from_path(filename).unwrap_or_default()
+        .with_module(true).with_typescript(true);
+    let parsed = Parser::new(&arena, source, ty).parse();
+    let mut requests = Vec::new();
+    for stmt in &parsed.program.body {
+        let Some((literal, _)) = static_import(stmt) else { continue };
+        requests.push(literal.value.display().to_string());
+        let clause = match stmt {
+            Statement::ImportDeclaration(d) => d.with_clause.as_deref(),
+            Statement::ExportFromDeclaration(d) => d.with_clause.as_deref(),
+            Statement::ExportAllDeclaration(d) => d.with_clause.as_deref(),
+            _ => None,
+        };
+        requests.push(clause.map_or(0, |c| c.with_entries.len()).to_string());
+        if let Some(clause) = clause {
+            for entry in &clause.with_entries {
+                requests.push(match &entry.key {
+                    ImportAttributeKey::Identifier(i) => i.name.to_string(),
+                    ImportAttributeKey::StringLiteral(s) => s.value.display().to_string(),
+                });
+                requests.push(entry.value.value.display().to_string());
+            }
+        }
+    }
+    requests
+}
+
 /// Compile an entry module and its transitive dependency graph using a host [`ModuleResolver`].
 pub fn compile_with_resolver(
     entry_specifier: &str,
@@ -750,24 +802,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             self.visiting_esm.insert(resolved.id.clone());
             self.visiting_tla.push((resolved.id.clone(), own_tla));
             for stmt in &program.body {
-                let (spec_lit, kind) = match stmt {
-                    Statement::ImportDeclaration(d) if !d.import_kind.is_type() => {
-                        let k = if is_asset_with_clause(d.with_clause.as_deref()) {
-                            ImportKind::Asset
-                        } else {
-                            ImportKind::Esm
-                        };
-                        (Some(&d.source), k)
-                    }
-                    Statement::ExportFromDeclaration(d) if !d.export_kind.is_type() => {
-                        (Some(&d.source), ImportKind::Esm)
-                    }
-                    Statement::ExportAllDeclaration(d) if !d.export_kind.is_type() => {
-                        (Some(&d.source), ImportKind::Esm)
-                    }
-                    _ => (None, ImportKind::Esm),
-                };
-                if let Some(lit) = spec_lit {
+                if let Some((lit, kind)) = static_import(stmt) {
                     let spec = lit.value.display().to_string();
                     let (l, c) = line_index.line_col(lit.span.start);
                     let target = match resolver.resolve(ResolveRequest {

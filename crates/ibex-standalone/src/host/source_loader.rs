@@ -2,7 +2,7 @@
 
 use super::{alloc_str_val, run_shim_init, throw_io};
 use crate::native_resolver::{
-    GraphMode, IbxLinkMode, NativeCompileResult, build_resolvers, compile_graph,
+    GraphMode, HookGraph, IbxLinkMode, NativeCompileResult, build_resolvers, compile_graph,
 };
 use ibex_value::Value;
 use ibex_vm::coerce::to_string_val;
@@ -81,6 +81,10 @@ pub fn install_source_loader_with_preloads(
     entry: &Path,
     preloads: &[String],
 ) -> Result<(), VmError> {
+    install(vm, entry, preloads).map(|_| ())
+}
+
+pub(super) fn install(vm: &mut Vm, entry: &Path, preloads: &[String]) -> Result<bool, VmError> {
     let entry = entry
         .canonicalize()
         .map_err(|e| VmError::Thrown(e.to_string()))?;
@@ -125,8 +129,17 @@ pub fn install_source_loader_with_preloads(
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_loader.ibc")),
         &args,
     );
+    let result = result.map(|v| v.as_bool() == Some(true));
+    #[cfg(feature = "workers")]
+    let result = result.and_then(|startup| {
+        let inspect = alloc_external_native_fn(vm, "inspectModule", module, 3)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let args = [vm.root_at(root), Value::from_object(inspect)];
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_hooks.ibc")), &args)
+            .map(|_| startup)
+    });
     vm.pop_roots(root);
-    result?;
+    let startup = result?;
     #[cfg(feature = "wasm")]
     super::wasm::install(vm)?;
     vm.string_literal_decoder = Some(ibex_compile::decode_string_literal);
@@ -145,10 +158,52 @@ pub fn install_source_loader_with_preloads(
         )
         .map_err(|e| e.to_string())
     });
-    Ok(())
+    Ok(startup)
+}
+
+// @ref LLP 0019.003#6-source-loader — each row names a source or a resolved
+// edge. The returned program still goes through ordinary verified compilation.
+fn hook_graph(vm: &mut Vm, value: Value) -> Result<HookGraph, Value> {
+    use ibex_compile::ModuleFormat;
+    let mut graph = HookGraph::default();
+    let mut fields = super::proc_ops::read_js_string_array(vm, value)?.into_iter();
+    while let Some(kind) = fields.next() {
+        let mut field = || fields.next().ok_or_else(|| throw_io(vm, "Incomplete module loader record"));
+        let id = field()?;
+        if kind == "edge" {
+            graph.edges.entry(id).or_default().insert(field()?, field()?);
+        } else {
+            let format = match kind.as_str() {
+                "commonjs" | "commonjs-typescript" => ModuleFormat::Cjs,
+                "module" | "module-typescript" => ModuleFormat::Esm,
+                "json" => ModuleFormat::Json,
+                "detect" => ModuleFormat::Unambiguous,
+                _ => return Err(throw_io(vm, "Unknown module loader format")),
+            };
+            graph.modules.insert(id, (format, field()?));
+        }
+    }
+    Ok(graph)
 }
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == 3 {
+        let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+        if let Some(&text) = args.get(1).filter(|v| v.is_string()) {
+            let source = to_string_val(vm, text)?;
+            if source.len() > 16 * 1024 * 1024 {
+                return Err(throw_io(vm, "Source module exceeds 16 MiB"));
+            }
+            return super::alloc_str_array(vm, &ibex_compile::static_module_requests(&path, &source));
+        }
+        let (esm, _) = build_resolvers(true);
+        let kind = esm.resolve_file(Path::new(&path), &path).ok().and_then(|r| r.module_type());
+        return match kind {
+            Some(oxc_resolver::ModuleType::Module) => alloc_str_val(vm, "module"),
+            Some(oxc_resolver::ModuleType::CommonJs) => alloc_str_val(vm, "commonjs"),
+            _ => Ok(Value::UNDEFINED),
+        };
+    }
     // @ref LLP 0019.003#6-source-loader — only the source host holds the text.
     // Delay the UTF-16 scan until the application actually asks for a map.
     if op == 2 {
@@ -217,16 +272,20 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
 
     // Source imports and requires use nested VM calls. Only the outer entry
     // owns the end-of-turn checkpoint.
-    let names = super::proc_ops::read_js_string_array(
-        vm,
-        args.get(1).copied().unwrap_or(Value::UNDEFINED),
-    )?;
+    let mode = if let Some(&plan) = args.get(2).filter(|v| v.is_object()) {
+        GraphMode::Hooks(hook_graph(vm, plan)?)
+    } else {
+        let names = super::proc_ops::read_js_string_array(
+            vm, args.get(1).copied().unwrap_or(Value::UNDEFINED),
+        )?;
+        GraphMode::Runtime(names.into_iter().collect())
+    };
     let graph = compile_graph(
         Path::new(&path),
         true,
         IbxLinkMode::Js,
         false,
-        GraphMode::Runtime(names.into_iter().collect()),
+        mode,
     )
     .map_err(|e| throw_io(vm, &e.message))?;
     let NativeCompileResult::Compiled(out) = graph else {

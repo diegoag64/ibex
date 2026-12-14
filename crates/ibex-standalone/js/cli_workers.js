@@ -3,7 +3,7 @@ export function init(host, handle) {
   const {modules, proc, EventEmitter, bindContext} = handle._ctx;
   const api = modules["node:worker_threads"];
   const THREAD = 0, PAIR = 1, POST = 2, RECEIVE = 3, REF = 4, LISTEN = 5, CLOSE = 6;
-  const SPAWN = 7, INITIAL = 8, KEEP = 9, STOP = 10, ARGV = 11;
+  const SPAWN = 7, INITIAL = 8, KEEP = 9, STOP = 10, ARGV = 11, WAIT = 12;
   const ports = new Map(), workers = new Map();
   const owned = new WeakMap(), key = Symbol("MessagePort");
   const uncloneable = new WeakSet(), untransferable = new WeakSet();
@@ -273,19 +273,22 @@ export function init(host, handle) {
       if (options.eval || options.env === api.SHARE_ENV)
         throw Object.assign(new Error("Worker eval and shared environments are unavailable"), {code:"ERR_NOT_SUPPORTED"});
       const path = modules["node:path"];
-      if (filename instanceof URL) filename = modules["node:url"].fileURLToPath(filename);
-      if (typeof filename !== "string")
-        throw Object.assign(new TypeError("Worker filename must be a string or URL"), {code:"ERR_INVALID_ARG_TYPE"});
-      if (!path.isAbsolute(filename) && !/^\.\.?[/\\]/.test(filename))
-        throw Object.assign(new TypeError("Worker path must be absolute or relative to the current directory"), {code:"ERR_WORKER_PATH"});
+      const internal = filename === key;
+      if (!internal) {
+        if (filename instanceof URL) filename = modules["node:url"].fileURLToPath(filename);
+        if (typeof filename !== "string")
+          throw Object.assign(new TypeError("Worker filename must be a string or URL"), {code:"ERR_INVALID_ARG_TYPE"});
+        if (!path.isAbsolute(filename) && !/^\.\.?[/\\]/.test(filename))
+          throw Object.assign(new TypeError("Worker path must be absolute or relative to the current directory"), {code:"ERR_WORKER_PATH"});
+      }
       const execArgv = handle._ctx.workerExecArgv(options.execArgv);
       const {port1,port2} = new MessageChannel();
       this._port = port1;
       this.threadName = options.name ?? "WorkerThread";
-      const initial = {parentPort:port2,workerData:options.workerData,environment,execArgv,
+      const initial = {parentPort:port2,workerData:options.workerData,environment,execArgv,internal,
         env:{...(options.env ?? proc.env)},argv:(options.argv ?? []).map(String),name:this.threadName};
       try {
-        this.threadId = send(SPAWN,path.resolve(filename),initial,[port2,...(options.transferList ?? [])]);
+        this.threadId = send(SPAWN,internal ? "" : path.resolve(filename),initial,[port2,...(options.transferList ?? [])]);
       } catch (error) {
         port1.close(); port2.close(); throw error;
       }
@@ -323,6 +326,9 @@ export function init(host, handle) {
     else if (kind === 1) workers.get(id)?.emit("online");
     else workers.get(id)?._exit(code,error);
   };
+  // @ref LLP 0019.003#6-source-loader — the loader has its own realm and loop.
+  handle._ctx.loaderWorker = () => new Worker(key,{execArgv:[], name:"Internal Loader Worker"});
+  handle._ctx.waitForRegistration = port => decode(host(WAIT,owned.get(port)));
   Object.assign(api,{Worker,MessagePort,MessageChannel,receiveMessageOnPort,
     markAsUncloneable(x) { if (object(x)) uncloneable.add(x); },
     markAsUntransferable(x) { if (object(x)) untransferable.add(x); },
@@ -338,6 +344,10 @@ export function init(host, handle) {
     environment = initial.environment;
     Object.assign(api,{threadId,isMainThread:false,parentPort:initial.parentPort,
       workerData:initial.workerData,threadName:initial.name});
+    if (initial.internal) {
+      handle._ctx.loaderPort = initial.parentPort;
+      Object.assign(api,{isInternalThread:true,parentPort:null,workerData:null});
+    }
     for (const k of Object.keys(proc.env)) delete proc.env[k];
     Object.assign(proc.env,initial.env);
     proc.execArgv = initial.execArgv;

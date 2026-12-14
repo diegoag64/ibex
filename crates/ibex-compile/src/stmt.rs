@@ -1273,7 +1273,16 @@ impl<'a> Lower<'_, '_, 'a> {
                 let defer = self.alloc()?;
                 self.get_global(defer, hook)?;
                 self.get_id(defer, defer, "deferImport")?;
-                self.emit(Opcode::Call2, &[dst, defer, loader, id_reg]);
+                // @ref LLP 0019.003#6-source-loader — a loader registered after
+                // compilation can still redirect a literal dynamic import.
+                let importer = self.alloc()?;
+                self.string(importer, &self.analysis.module_url);
+                let spec = self.expr(&ie.source)?;
+                let mut args = vec![loader, id_reg, importer, spec];
+                if let Some(options) = &ie.options {
+                    args.push(self.expr(options)?);
+                }
+                self.call_registers(dst, defer, None, &args)?;
             } else {
                 self.emit(Opcode::Call1, &[dst, loader, id_reg]);
             }

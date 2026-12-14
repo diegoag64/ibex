@@ -36,6 +36,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     mod.exports = JSON.parse(readFileSync(filename, "utf8").replace(/^\uFEFF/, ""));
   }
   extensions[".js"] = javascript;
+  ctx.hasCustomLoader = ext => !!extensions[ext] && extensions[ext] !== javascript;
   extensions[".json"] = json;
   if (loadAddon) extensions[".node"] = (mod, path) => proc.dlopen(mod, path);
 
@@ -289,8 +290,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
   if (startup?.sourceMaps) proc.setSourceMapsEnabled(true);
   if (startup && !startup.requires.length && !startup.imports.length) startup = undefined;
 
-  // @ref LLP 0019.003#6-source-loader — start after the graph has registered
-  // its modules, before calling the entry. Nested loads must never replay flags.
+  // @ref LLP 0019.003#6-source-loader — nested loads must never replay flags.
   function start({requires, imports}, evaluate, isESM) {
     const dir = proc.cwd();
     const parent = new Module("internal/preload");
@@ -300,7 +300,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     isPreloading = true;
     try { for (const spec of requires) require(spec); }
     finally { isPreloading = false; }
-    if (!importedMain && !isESM) return evaluate();
+    if (!importedMain && !isESM && !ctx.hookImport) return evaluate();
 
     // The CommonJS entry checkpoint happens after evaluation. When the entry
     // will start asynchronously, finish preload ticks before any promise jobs.
@@ -309,6 +309,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
       const base = modules["node:url"].pathToFileURL(pathResolve(dir, "index.js")).href;
       if (!imports.length) await nextTurn();
       for (const spec of imports) await link.importFile(base, spec);
+      if (ctx.hookImport) return ctx.hookImport(undefined, ctx.pathToFileURL(entry).href);
       return evaluate();
     }
     // An asynchronous failure must stop startup even with live handles.
@@ -395,7 +396,16 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     };
   }
 
+  link.start = () => {
+    const flags = startup;
+    startup = undefined;
+    return start(flags, () => load(entry, Object.keys(cache).concat(Object.keys(pending))),
+      /\.(mjs|mts|ts|tsx)$/.test(entry));
+  };
   link.importMeta = url => {
+    url = ctx.originalModuleURL?.(url) ?? url;
+    if (!url.startsWith("file:"))
+      return Object.assign(Object.create(null), {url,main:false,resolve:spec => new URL(spec,url).href});
     const filename = fileURLToPath(url);
     const dirname = pathDirname(filename);
     function resolve(specifier) {
@@ -417,10 +427,12 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
 
   // A dynamic import always crosses an asynchronous boundary, even if its
   // initializer was bundled. A synchronous require still finishes in this turn.
-  link.deferImport = (loader, id) => nextTurn().then(() => loader(id));
+  link.deferImport = (loader, id, base, spec, options) => nextTurn().then(() =>
+    ctx.hookImport ? ctx.hookImport(base, spec, options) : loader(id));
   link.importFile = async (base, specifier, options) => {
     const spec = `${specifier}`;
     await nextTurn();
+    if (ctx.hookImport) return ctx.hookImport(base, spec, options);
     const builtin = lookup(spec);
     const dir = pathDirname(fileURLToPath(base));
     const path = builtin !== undefined ? (spec.startsWith("node:") ? spec : "node:" + spec)
@@ -461,5 +473,24 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     return load(path, Object.keys(cache).concat(Object.keys(pending)));
   }
 
+  // A graph prepared by asynchronous hooks uses these same live records.
+  ctx.importHookGraph = async (id, rows) => {
+    const builtin = id.startsWith("node:") ? lookup(id) : undefined;
+    if (builtin !== undefined || namespaces.has(id) || esm.get(id)?.started || cache[id]) {
+      return importResolved(id, builtin);
+    }
+    // Literal imports may have a precompiled initializer for the original
+    // source. Replace only unstarted records, leaving live bindings intact.
+    for (let i = 0; i < rows.length;) {
+      if (rows[i] === "edge") { i += 4; continue; }
+      const key = rows[i+1];
+      if (!esm.get(key)?.started) esm.delete(key);
+      delete pending[key];
+      i += 3;
+    }
+    return load(id, [], rows);
+  };
+
   Object.defineProperty(globalThis, "__ibex_link_source", {value: link, configurable: true, writable: true});
+  return !!startup;
 }
