@@ -1,0 +1,231 @@
+//! @ref LLP 0019.003#5-http-server — pull Node request frames on Readable
+//! demand. The Web listener still validates the entire body before dispatch.
+use super::*;
+use std::sync::mpsc::Sender;
+
+pub(super) struct Reader {
+    demand: tokio_mpsc::Sender<()>,
+    // Removing the pending response also cancels a blocked socket read.
+    _lifetime: oneshot::Sender<()>,
+    pub handoff: Option<oneshot::Sender<Upgrade>>,
+}
+
+pub(super) struct Source {
+    demand: tokio_mpsc::Receiver<()>,
+    cancel: oneshot::Receiver<()>,
+}
+
+pub(super) fn channel() -> (Reader, Source) {
+    let (demand, rx) = tokio_mpsc::channel(1);
+    let (stop, cancel) = oneshot::channel();
+    (
+        Reader {
+            demand,
+            _lifetime: stop,
+            handoff: None,
+        },
+        Source { demand: rx, cancel },
+    )
+}
+
+impl Reader {
+    pub fn pull(&self) {
+        let _ = self.demand.try_send(());
+    }
+}
+
+pub enum Part {
+    Data(Bytes, OwnedSemaphorePermit),
+    End(http::HeaderMap),
+}
+
+pub(super) fn rejected(status: StatusCode) -> hyper::Response<HyperRespBody> {
+    simple_response(
+        status,
+        match status {
+            StatusCode::PAYLOAD_TOO_LARGE => "Payload Too Large",
+            StatusCode::REQUEST_TIMEOUT => "Request Timeout",
+            StatusCode::SERVICE_UNAVAILABLE => "Server Busy",
+            _ => "Bad Request",
+        },
+    )
+}
+
+async fn reserve(cfg: &ServerConfig, units: usize) -> Result<OwnedSemaphorePermit, StatusCode> {
+    cfg.body_budget
+        .clone()
+        .acquire_many_owned(units as u32)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn timed<T>(
+    cfg: &ServerConfig,
+    read: impl Future<Output = Result<T, StatusCode>>,
+) -> Result<T, StatusCode> {
+    match cfg.idle_timeout {
+        Some(dur) => tokio::time::timeout(dur, read)
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?,
+        None => read.await,
+    }
+}
+
+pub(super) async fn collect(
+    cfg: &ServerConfig,
+    incoming: &mut Incoming,
+) -> Result<(Option<Vec<u8>>, Vec<OwnedSemaphorePermit>), StatusCode> {
+    timed(cfg, async {
+        let mut bytes = Vec::new();
+        let mut permits = Vec::new();
+        let mut charged = 0;
+        while let Some(frame) = incoming.frame().await {
+            let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if let Ok(data) = frame.into_data() {
+                let len = bytes.len().saturating_add(data.len());
+                if len > cfg.max_body_bytes {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                let units = len.div_ceil(BODY_BUDGET_UNIT);
+                if units > charged {
+                    permits.push(reserve(cfg, units - charged).await?);
+                    charged = units;
+                }
+                bytes.extend_from_slice(&data);
+            }
+        }
+        Ok(((!bytes.is_empty()).then_some(bytes), permits))
+    })
+    .await
+}
+
+impl Source {
+    async fn pump(
+        mut self,
+        cfg: Arc<ServerConfig>,
+        mut body: Incoming,
+        id: u64,
+        tx: Sender<HostEvent>,
+    ) -> Result<(), StatusCode> {
+        let send = |part| {
+            tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id, part }))
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        };
+        let read = timed(&cfg, async {
+            let mut received = 0usize;
+            while self.demand.recv().await.is_some() {
+                let Some(frame) = body.frame().await else {
+                    return send(Part::End(http::HeaderMap::new()));
+                };
+                match frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() {
+                    Ok(data) => {
+                        received = received.saturating_add(data.len());
+                        if received > cfg.max_body_bytes {
+                            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                        }
+                        let permit = reserve(&cfg, data.len().div_ceil(BODY_BUDGET_UNIT)).await?;
+                        send(Part::Data(data, permit))?;
+                    }
+                    Err(frame) => {
+                        let trailers =
+                            frame.into_trailers().map_err(|_| StatusCode::BAD_REQUEST)?;
+                        return send(Part::End(trailers));
+                    }
+                }
+            }
+            Ok(())
+        });
+        tokio::select! {
+            biased;
+            _ = &mut self.cancel => Ok(()),
+            result = read => result,
+        }
+    }
+
+    pub(super) async fn respond(
+        self,
+        cfg: Arc<ServerConfig>,
+        incoming: Incoming,
+        id: u64,
+        tx: Sender<HostEvent>,
+        mut response: oneshot::Receiver<OutboundResponse>,
+        conn: Arc<HttpConnection>,
+    ) -> Result<Result<OutboundResponse, oneshot::error::RecvError>, StatusCode> {
+        let mut pump = Box::pin(self.pump(cfg, incoming, id, tx));
+        tokio::select! {
+            result = &mut pump => {
+                result?;
+                Ok(response.await)
+            }
+            head = &mut response => {
+                // A handler can pipe the request straight to the response.
+                // After sending headers, a size/timeout failure must close
+                // this connection. No second response can be sent.
+                if head.is_ok() {
+                    tokio::spawn(async move {
+                        if pump.await.is_err() {
+                            conn.close.notify_one();
+                        }
+                    });
+                }
+                Ok(head)
+            }
+        }
+    }
+}
+
+impl PendingReqChannels {
+    pub(super) fn handoff(&mut self, conn: &HttpConnection, sender: oneshot::Sender<Upgrade>) {
+        if let Some(guard) = &self.guard {
+            guard.client_closed_sent.store(true, Ordering::Release);
+        }
+        *conn.upgrade.lock().unwrap() = Some(sender);
+        HTTP_CONNECTIONS.with(|m| m.borrow_mut().remove(&conn.id));
+        conn.close.notify_one();
+    }
+}
+
+pub(super) fn deliver(vm: &mut Vm, root: usize, id: u64, part: Part) -> Result<(), VmError> {
+    let mut scope = vm.root_scope();
+    let arg = match part {
+        Part::Data(bytes, _permit) => crate::host::alloc_u8_array(scope.vm(), bytes.to_vec())
+            .map_err(|_| VmError::OutOfMemory)?,
+        Part::End(trailers) => {
+            let pairs = alloc_array(scope.vm(), trailers.len() * 2, ElementsKind::PackedValues)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let key = scope.root(Value::from_object(pairs));
+            for (name, value) in &trailers {
+                let text: String = value.as_bytes().iter().copied().map(char::from).collect();
+                for field in [name.as_str(), &text] {
+                    let s = scope
+                        .vm()
+                        .alloc_str(field)
+                        .map_err(|_| VmError::OutOfMemory)?;
+                    let p = scope.get_ptr(key);
+                    array_push(scope.vm(), p, Value::from_string(s))
+                        .map_err(|_| VmError::OutOfMemory)?;
+                }
+            }
+            // Do not give the raw socket to TCP until Hyper has consumed all
+            // framing, including trailers. A failed upload drops the sender.
+            let pending = shared_pending_map();
+            if let Some(p) = pending.lock().unwrap().get_mut(&id)
+                && let Some(sender) = p.upload.take().and_then(|u| u.handoff)
+                && let Some(conn) = p.upgrade.take()
+            {
+                p.handoff(&conn, sender);
+            }
+            scope.get(key)
+        }
+    };
+    let key = scope.root(arg);
+    let obj = scope.vm_ref().root_at(root);
+    let atom = scope.vm().roots.atoms.intern("onHttpUpload");
+    let callback = get_prop_by_atom(scope.vm(), obj, atom);
+    let args = [Value::from_f64(id as f64), scope.get(key)];
+    scope
+        .vm()
+        .call_value(callback, Value::UNDEFINED, &args)
+        .map_err(|exc| VmError::Thrown(scope.vm().format_value(exc)))?;
+    Ok(())
+}

@@ -26,6 +26,12 @@ export function init(host, handle) {
   function finishReq(reqId, state) {
     if (state.finished) return;
     state.finished = true;
+    if (state.upload && !state.upload.complete) {
+      // A response can finish before the body. Stop further reads but
+      // allow Hyper to flush the response before it closes the transport.
+      state.upload._cancelBody = undefined;
+      state.upload.destroy();
+    }
     activeReqs.delete(reqId);
     if (state.server.pending > 0) state.server.pending--;
   }
@@ -181,12 +187,26 @@ export function init(host, handle) {
     }
   }
 
+  function onHttpUpload(id, part) {
+    const state = activeReqs.get(id);
+    if (!state || state.closed) return;
+    state.receive(part);
+    if (state.upload.complete && state.upload.upgrade) finishReq(id, state);
+  }
+
   function onHttpClientClosed(reqId) {
     const state = activeReqs.get(reqId);
     if (!state || state.closed) return;
     state.closed = true;
+    // The host may still be writing a rejection (e.g. a chunked 413).
+    if (state.upload) state.upload._cancelBody = undefined;
     if (state.response) {
       state.response.destroy();
+      return;
+    }
+    if (state.upload) {
+      state.upload.destroy();
+      finishReq(reqId, state);
       return;
     }
     try { state.ac.abort(new DOMException("Client disconnected", "AbortError")); } catch (_) {}
@@ -286,6 +306,7 @@ export function init(host, handle) {
 
   return {
     onHttpRequest: handle._ctx.turn(onHttpRequest),
+    onHttpUpload: handle._ctx.turn(onHttpUpload),
     onHttpClientClosed,
     onHttpConnectionClosed,
   };
@@ -316,8 +337,7 @@ function installNodeHttp(host, ctx, listen) {
       this.remoteFamily = peer.includes(":") ? "IPv6" : "IPv4";
       if (server.timeout) this.setTimeout(server.timeout);
       this.on("timeout", () => {
-        // The request body is already complete at dispatch. Both listeners
-        // get the socket even when the response handler ends the response.
+        // Both listeners get the socket even if the response handler ends it.
         const handled = this._response?.emit("timeout", this);
         if (!server.emit("timeout", this) && !handled) this.destroy();
       });
@@ -339,7 +359,7 @@ function installNodeHttp(host, ctx, listen) {
       if (chunk != null) this.write(chunk);
       return this.destroy();
     }
-    _pull() { if (this._id) super._pull(); }
+    _pull() { if (this._id && !this._connectionId) super._pull(); }
     _flush() { if (this._id) super._flush(); }
     _options() {
       if (this._id) return super._options();
@@ -471,6 +491,26 @@ function installNodeHttp(host, ctx, listen) {
     }
   }
 
+  // @ref LLP 0019.003#5-http-server — each _read permits one more Hyper
+  // frame. Pausing or reaching the high water mark stops the next pull.
+  function startUpload(req, state, id) {
+    state.upload = req;
+    const receive = part => {
+      req.socket?._touch();
+      if (Array.isArray(part)) {
+        req.complete = true;
+        req._addHeaderLines(part, true);
+        req._cancelBody = undefined;
+        req.push(null);
+      } else req.push(Buffer.from(part.buffer, part.byteOffset, part.byteLength));
+    };
+    req._read = () => {
+      state.receive = ctx.bindContext(receive);
+      host.httpSrvRead(id);
+    };
+    req._cancelBody = () => req.socket?.destroy();
+  }
+
   function initOutgoing(msg) {
     msg.headersSent = msg.writableEnded = msg.writableFinished = false;
     msg.writableNeedDrain = msg.destroyed = msg.closed = false;
@@ -557,11 +597,22 @@ function installNodeHttp(host, ctx, listen) {
     _implicitHeader() {
       this.writeHead(this.statusCode);
     }
+    writeContinue(callback) {
+      // Hyper sends 100 Continue when its body is first polled. Keep
+      // the body buffered in Readable until the handler attaches.
+      if (!this._expectContinue) {
+        throw error("ERR_NOT_IMPLEMENTED", "Unsolicited 100 Continue is unavailable");
+      }
+      this.req.read(0);
+      if (callback) proc.nextTick(callback);
+    }
     writeHead(status, reason, headers) {
       this._checkHeaders();
       if (typeof reason === "string") this.statusMessage = reason;
       else headers = reason;
-      if (Array.isArray(headers)) {
+      if (Array.isArray(headers) && Array.isArray(headers[0])) {
+        for (const [name, value] of headers) this.appendHeader(name, value);
+      } else if (Array.isArray(headers)) {
         for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
       } else if (headers) {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
@@ -588,6 +639,13 @@ function installNodeHttp(host, ctx, listen) {
       }
       if (this.statusMessage === undefined) this.statusMessage = STATUS_CODES[status] || "unknown";
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
+      if (this.hasHeader("trailer") && (!this._hasBody || this.hasHeader("content-length") ||
+          this.hasHeader("transfer-encoding") && !/\bchunked\b/i.test(this.getHeader("transfer-encoding")))) {
+        throw error("ERR_HTTP_TRAILER_INVALID", "Trailers are invalid with this transfer encoding");
+      }
+      const knownLength = this._hasBody && this._endBytes !== undefined &&
+        !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding") && !this.hasHeader("trailer");
+      if (knownLength) pairs.push(["Content-Length", String(this._endBytes)]);
       if (this._id === undefined) {
         // A user-created response can write to an assigned Writable. It
         // has no transport ID and must never enter the Hyper operations.
@@ -595,7 +653,7 @@ function installNodeHttp(host, ctx, listen) {
         validateHeaderValue("statusMessage", this.statusMessage);
         if (!this.hasHeader("connection")) pairs.push(["Connection", "close"]);
         if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", new Date().toUTCString()]);
-        if (this._hasBody && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
+        if (this._hasBody && !knownLength && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
           pairs.push(["Transfer-Encoding", "chunked"]);
           this.chunkedEncoding = true;
         } else {
@@ -678,6 +736,10 @@ function installNodeHttp(host, ctx, listen) {
       if (typeof chunk === "function") { callback = chunk; chunk = undefined; }
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
       if (callback) this.once("finish", callback);
+      if (!this.headersSent) {
+        if (typeof chunk === "string") chunk = Buffer.from(chunk, encoding);
+        if (chunk == null || chunk instanceof Uint8Array) this._endBytes = chunk?.byteLength ?? 0;
+      }
       if (chunk != null) this.write(chunk, encoding);
       else if (!this.headersSent) this._implicitHeader();
       this.writableEnded = true;
@@ -796,9 +858,12 @@ function installNodeHttp(host, ctx, listen) {
           req.method = method;
           req.url = url.slice(url.indexOf("/", url.indexOf("://") + 3));
           for (const pair of pairs) req._addHeaderLines(pair);
-          req.complete = true;
-          if (body?.length) req.push(Buffer.from(body));
-          req.push(null);
+          if (body === undefined) startUpload(req, state, id);
+          else {
+            req.complete = true;
+            if (body?.length) req.push(Buffer.from(body));
+            req.push(null);
+          }
           if (socket && !socket.destroyed && req.headers.upgrade &&
               /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(req.headers.connection)) {
             let accept;
@@ -811,14 +876,25 @@ function installNodeHttp(host, ctx, listen) {
             }
             const tcpId = accept && !socket.destroyed && host.httpSrvUpgrade(id);
             if (tcpId) {
-              done();
               connections.delete(cid);
-              socket._connectionId = 0;
               socket.parser = null;
               req.upgrade = true;
-              ctx.bindUpgradedSocket(socket, tcpId, head => {
-                if (!this.emit("upgrade", req, socket, Buffer.from(head))) socket.destroy();
-              });
+              if (state.upload) {
+                // Hyper still owns the socket through the final body frame.
+                // The TCP transport delivers read-ahead as ordinary raw bytes.
+                ctx.bindUpgradedSocket(socket, tcpId, head => {
+                  socket._connectionId = 0;
+                  if (head.length) socket.unshift(head);
+                });
+                if (!this.emit("upgrade", req, socket, Buffer.alloc(0))) socket.destroy();
+                else if (req.readableFlowing === null && !req.listenerCount("readable")) req.resume();
+              } else {
+                done();
+                socket._connectionId = 0;
+                ctx.bindUpgradedSocket(socket, tcpId, head => {
+                  if (!this.emit("upgrade", req, socket, Buffer.from(head))) socket.destroy();
+                });
+              }
               return;
             }
           }
@@ -831,6 +907,11 @@ function installNodeHttp(host, ctx, listen) {
           });
           res.socket = req.socket;
           if (socket) socket._response = res;
+          if (state.upload && /^100-continue$/i.test(req.headers.expect)) {
+            res._expectContinue = true;
+            if (this.emit("checkContinue", req, res)) return;
+            res.writeContinue();
+          }
           this.emit("request", req, res);
         };
         this._server = listen({ port, hostname }, ctx.bindContext ? ctx.bindContext(request) : request, tls);

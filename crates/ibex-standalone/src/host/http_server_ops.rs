@@ -8,7 +8,7 @@
 //! - Enforces RFC 9112 `Host` validation, default loopback DNS-rebinding protection (`403`),
 //!   opt-in `allowedOrigins` checking (`403`), per-request `maxRequestBodyBytes` (`413`),
 //!   server-wide 32 MiB aggregate buffered-body byte semaphore, and bounded 64-request pending
-//!   dispatch semaphore BEFORE waking JS.
+//!   dispatch semaphore. Only the Node listener receives body frames after dispatch.
 //! - Outbound streaming uses non-blocking `try_send` fast path + `HostPromise`-backed
 //!   `reserve_owned()` on `Full` so the single-threaded VM never blocks or deadlocks on
 //!   in-process `fetch()` <-> `Ibex.serve` streaming.
@@ -45,6 +45,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot};
 use super::tcp_ops::{self, HttpIo, Transport, Upgrade};
 
+mod upload;
+
 pub const OP_HTTP_SRV_LISTEN: u16 = 90;
 pub const OP_HTTP_SRV_STOP: u16 = 91;
 pub const OP_HTTP_SRV_SET_REF: u16 = 92;
@@ -58,6 +60,7 @@ pub const OP_HTTP_SRV_TAKE_RESPONSE: u16 = 99;
 pub const OP_HTTP_SRV_CLOSE_CONNECTION: u16 = 118;
 pub const OP_HTTPS_CHECK: u16 = 132;
 pub const OP_HTTP_SRV_UPGRADE: u16 = 134;
+pub const OP_HTTP_SRV_READ: u16 = 136;
 
 const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -90,9 +93,14 @@ pub enum HttpServerEvent {
         method: String,
         url: String,
         headers: Vec<(String, String)>,
+        streaming: bool,
         body: Option<Vec<u8>>,
         _body_permits: Vec<OwnedSemaphorePermit>,
         _dispatch_permit: OwnedSemaphorePermit,
+    },
+    Upload {
+        id: u64,
+        part: upload::Part,
     },
     ChunkAck {
         promise_id: u64,
@@ -304,6 +312,7 @@ impl hyper::body::Body for HyperRespBody {
 }
 
 struct PendingReqChannels {
+    upload: Option<upload::Reader>,
     upgrade: Option<Arc<HttpConnection>>,
     head_tx: Option<oneshot::Sender<OutboundResponse>>,
     stream_tx: Option<tokio_mpsc::Sender<StreamFrame>>,
@@ -312,7 +321,6 @@ struct PendingReqChannels {
 
 thread_local! {
     static HTTP_CONNECTIONS: RefCell<HashMap<u64, Arc<HttpConnection>>> = RefCell::new(HashMap::new());
-    static PENDING_REQS: RefCell<HashMap<u64, PendingReqChannels>> = RefCell::new(HashMap::new());
     static PENDING_CHUNK_PROMISES: RefCell<HashMap<u64, HostPromise>> = RefCell::new(HashMap::new());
     static PENDING_REQ_HANDLES: RefCell<Arc<Mutex<HashMap<u64, PendingReqChannels>>>> =
         RefCell::new(Arc::new(Mutex::new(HashMap::new())));
@@ -329,7 +337,6 @@ pub fn reset_http_server_state() {
             connection.close.notify_one();
         }
     });
-    PENDING_REQS.with(|m| m.borrow_mut().clear());
     PENDING_CHUNK_PROMISES.with(|m| m.borrow_mut().clear());
     PENDING_REQ_HANDLES.with(|m| {
         let mut cell = m.borrow_mut();
@@ -560,66 +567,24 @@ async fn handle_hyper_request(
         }
     }
 
-    // 4. Collect request body with per-request cap, global 32 MiB byte semaphore, and read timeout.
+    // @ref LLP 0019.003#5-http-server — only the Node server pulls
+    // request bodies incrementally. The Web listener gets a validated body.
     let mut incoming = req.into_body();
-    let mut body_buf: Vec<u8> = Vec::new();
-    let mut body_permits: Vec<OwnedSemaphorePermit> = Vec::new();
-    let mut charged_units: usize = 0;
-
-    let read_fut = async {
-        while let Some(frame_res) = incoming.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(_) => return Err(StatusCode::BAD_REQUEST),
-            };
-            if let Ok(data) = frame.into_data() {
-                if data.is_empty() {
-                    continue;
-                }
-                let next_len = body_buf.len().saturating_add(data.len());
-                if next_len > cfg.max_body_bytes {
-                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                let need_units = next_len.div_ceil(BODY_BUDGET_UNIT);
-                let delta_units = need_units.saturating_sub(charged_units);
-                if delta_units > 0 {
-                    let permit = match cfg
-                        .body_budget
-                        .clone()
-                        .acquire_many_owned(delta_units as u32)
-                        .await
-                    {
-                        Ok(p) => p,
-                        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-                    };
-                    body_permits.push(permit);
-                    charged_units = need_units;
-                }
-                body_buf.extend_from_slice(&data);
-            }
-        }
-        Ok(())
-    };
-
-    let read_outcome = if let Some(dur) = cfg.idle_timeout {
-        match tokio::time::timeout(dur, read_fut).await {
-            Ok(r) => r,
-            Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
-        }
+    let streaming = cfg.node_http && !hyper::body::Body::is_end_stream(&incoming);
+    let (upload, source) = if streaming {
+        let (reader, source) = upload::channel();
+        (Some(reader), Some(source))
     } else {
-        read_fut.await
+        (None, None)
     };
-    if let Err(st) = read_outcome {
-        let msg = match st {
-            StatusCode::PAYLOAD_TOO_LARGE => "Payload Too Large",
-            StatusCode::REQUEST_TIMEOUT => "Request Timeout",
-            StatusCode::SERVICE_UNAVAILABLE => "Server Busy",
-            _ => "Bad Request",
-        };
-        return Ok(simple_response(st, msg));
-    }
-
-    let body = (!body_buf.is_empty()).then_some(body_buf);
+    let (body, body_permits) = if streaming {
+        (None, Vec::new())
+    } else {
+        match upload::collect(&cfg, &mut incoming).await {
+            Ok(result) => result,
+            Err(status) => return Ok(upload::rejected(status)),
+        }
+    };
 
     // 5. Acquire bounded pending-dispatch permit so EventLoop queue never grows unboundedly.
     let dispatch_permit = match cfg.dispatch_budget.clone().acquire_owned().await {
@@ -644,6 +609,7 @@ async fn handle_hyper_request(
     pending_map.lock().unwrap().insert(
         req_id,
         PendingReqChannels {
+            upload,
             upgrade,
             head_tx: Some(head_tx),
             stream_tx: None,
@@ -657,7 +623,8 @@ async fn handle_hyper_request(
     if event_tx
         .send(HostEvent::HttpServer(HttpServerEvent::Request {
             server_id: cfg.server_id,
-            connection,
+            connection: connection.clone(),
+            streaming,
             req_id,
             method,
             url: full_url,
@@ -703,7 +670,15 @@ async fn handle_hyper_request(
         armed: true,
     };
 
-    match head_rx.await {
+    let response = if let (Some(source), Some(conn)) = (source, connection) {
+        match source.respond(cfg, incoming, req_id, event_tx, head_rx, conn).await {
+            Ok(result) => result,
+            Err(status) => return Ok(upload::rejected(status)),
+        }
+    } else {
+        head_rx.await
+    };
+    match response {
         Ok(out_resp) => {
             cancel_guard.armed = false;
             Ok(build_hyper_response(out_resp))
@@ -923,6 +898,14 @@ async fn run_server_loop(
 pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_HTTPS_CHECK => tls_acceptor(vm, args).map(|_| Value::UNDEFINED),
+        OP_HTTP_SRV_READ => {
+            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let pending = shared_pending_map();
+            if let Some(reader) = pending.lock().unwrap().get(&id).and_then(|p| p.upload.as_ref()) {
+                reader.pull();
+            }
+            Ok(Value::UNDEFINED)
+        }
         OP_HTTP_SRV_UPGRADE => {
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             let pending = shared_pending_map();
@@ -930,16 +913,17 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let Some(p) = map.get_mut(&req_id).filter(|p| p.head_tx.is_some()) else {
                 return Ok(Value::UNDEFINED);
             };
-            let Some(c) = p.upgrade.take() else { return Ok(Value::UNDEFINED) };
-            // Dropping the HTTP future still releases its in-flight permit.
-            // The upgraded socket now reports its own close through TCP.
-            if let Some(guard) = &p.guard {
-                guard.client_closed_sent.store(true, Ordering::Release);
+            let Some(c) = p.upgrade.as_ref().cloned() else { return Ok(Value::UNDEFINED) };
+            if p.upload.as_ref().is_some_and(|u| u.handoff.is_some()) {
+                return Ok(Value::UNDEFINED);
             }
             let (id, send) = tcp_ops::upgrade();
-            *c.upgrade.lock().unwrap() = Some(send);
-            HTTP_CONNECTIONS.with(|m| m.borrow_mut().remove(&c.id));
-            c.close.notify_one();
+            if let Some(reader) = &mut p.upload {
+                reader.handoff = Some(send);
+            } else {
+                p.upgrade = None;
+                p.handoff(&c, send);
+            }
             Ok(Value::from_f64(id as f64))
         }
         OP_HTTP_SRV_CLOSE_CONNECTION => {
@@ -1230,6 +1214,7 @@ pub fn handle_http_server_event(
             url,
             headers,
             body,
+            streaming,
             _body_permits,
             _dispatch_permit,
         } => {
@@ -1295,6 +1280,7 @@ pub fn handle_http_server_event(
                 let _ = array_push(scope.vm(), hp, pv);
             }
             let body_v = match body {
+                None if streaming => Value::UNDEFINED,
                 Some(b) => super::alloc_u8_array(scope.vm(), b).map_err(|_| VmError::OutOfMemory)?,
                 None => Value::NULL,
             };
@@ -1335,6 +1321,11 @@ pub fn handle_http_server_event(
                     }
                 }
                 let _ = scope.vm().call_value(fn_val, Value::UNDEFINED, &args);
+            }
+        }
+        HttpServerEvent::Upload { id, part } => {
+            if let Some(root) = server_handle_root {
+                upload::deliver(vm, root, id, part)?;
             }
         }
         HttpServerEvent::ChunkAck { promise_id, ok } => {

@@ -547,6 +547,28 @@ if (!globalThis.__ibex_snapshotting) main();
     let _ = fs::remove_dir_all(dir);
 }
 
+// @ref LLP 0019.003#4-scheduling — a handled tick error must preserve the remaining batch.
+#[cfg(feature = "builder")]
+#[test]
+fn source_tick_exception_keeps_fifo() {
+    let script = r#"
+const log = [];
+process.on("uncaughtExceptionMonitor", e => log.push("monitor " + e.message));
+process.once("uncaughtException", (e, origin) => log.push(origin + " " + e.message));
+process.nextTick(() => {
+  process.nextTick(() => console.log(log.join(",")));
+  throw Error("tick");
+});
+process.nextTick(() => log.push("next"));
+"#;
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    assert!(result.status.success() && result.stderr.is_empty(), "{result:?}");
+    assert_eq!(result.stdout, b"monitor tick,uncaughtException tick,next\n");
+}
+
 // @ref LLP 0019.003#4-scheduling — an idle pipe must not keep a dev server alive.
 #[cfg(feature = "builder")]
 #[test]

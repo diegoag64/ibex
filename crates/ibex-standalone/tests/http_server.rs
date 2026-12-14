@@ -866,6 +866,87 @@ fn check_http_client(name: &str, script: &str, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#5-http-server — clients send the rest only after JS sees the first bytes.
+#[test]
+fn node_upload_stream_and_upgrade_before_eof() {
+    check_http_client(
+        "post.cjs",
+        r#"const http = require("node:http"), net = require("node:net");
+const assert = require("node:assert/strict");
+const timeout = setTimeout(() => process.exit(2),5000);
+let client;
+const server = http.createServer((req, res) => {
+  assert.equal(req.complete,false);
+  const parts = [];
+  req.setEncoding("utf8");
+  req.on("data", chunk => {
+    parts.push(chunk);
+    if (parts.length === 1) {
+      req.pause();
+      client.write("3\r\ntwo\r\n0\r\nX-Sum: six\r\n\r\n");
+      setTimeout(() => {
+        assert.equal(parts.length,1);
+        req.resume();
+      },10);
+    }
+  });
+  req.on("end", () => {
+    assert.equal(req.complete,true);
+    assert.equal(req.trailers["x-sum"], "six");
+    res.end(parts.join(""));
+  });
+});
+server.listen(0,"127.0.0.1",() => {
+  client = net.connect(server.address().port,"127.0.0.1", () => {
+    client.write("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n3\r\none\r\n");
+  });
+  let result = "";
+  client.on("data", chunk => result += chunk);
+  client.on("end", () => {
+    assert(result.endsWith("onetwo"));
+    server.close(() => { clearTimeout(timeout); console.log("streamed"); });
+  });
+});"#,
+        "streamed\n",
+    );
+    check_http_client(
+        "upgrade.cjs",
+        r#"const http = require("node:http"), net = require("node:net");
+const assert = require("node:assert/strict");
+const timer = setTimeout(() => process.exit(2), 5000);
+const server = http.createServer();
+let peer, ended = false;
+server.on("upgrade", (req, socket, head) => {
+  assert(!req.complete && !head.length);
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n");
+  let body = "", raw = "";
+  req.on("data", b => { body += b; });
+  req.on("end", () => {
+    ended = req.complete;
+    assert.equal(body, "abc");
+    assert.equal(req.trailers["x-end"], "ok");
+  });
+  socket.on("data", b => {
+    raw += b;
+    if (raw === "xyz") socket.end("accepted");
+  });
+  peer.write("3\r\nabc\r\n0\r\nX-End: ok\r\n\r\nxyz");
+});
+server.listen(0, "127.0.0.1", () => {
+  peer = net.connect(server.address().port, "127.0.0.1", () => {
+    peer.write("POST / HTTP/1.1\r\nHost: localhost\r\nUpgrade: echo\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\n\r\n");
+  });
+  let result = "";
+  peer.on("data", b => { result += b; });
+  peer.on("end", () => {
+    assert(ended && result.endsWith("\r\n\r\naccepted"));
+    server.close(() => { clearTimeout(timer); console.log("upgraded"); });
+  });
+});"#,
+        "upgraded\n",
+    );
+}
+
 #[test]
 fn node_http_client_post_get_head_with_connection_reuse() {
     check_http_client(

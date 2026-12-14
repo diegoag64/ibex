@@ -951,7 +951,10 @@ export function init(host, standalone, buffers) {
     while (ticks.length !== 0) {
       const batch = ticks;
       ticks = [];
-      for (const { fn, args } of batch) fn(...args);
+      for (const { fn, args } of batch) {
+        try { fn(...args); }
+        catch (err) { uncaught(err); }
+      }
     }
     return true;
   }
@@ -1085,14 +1088,16 @@ export function init(host, standalone, buffers) {
 
   // @ref LLP 0019.003#4-scheduling — let the next event run after a handled
   // exception. Keep the original throw when no uncaughtException handler exists.
+  function uncaught(err) {
+    if (!standalone) throw err;
+    proc.emit("uncaughtExceptionMonitor", err, "uncaughtException");
+    if (!proc.emit("uncaughtException", err, "uncaughtException")) throw err;
+  }
   function turn(fn) {
     if (!standalone) return fn;
     return (...args) => {
       try { return fn(...args); }
-      catch (err) {
-        proc.emit("uncaughtExceptionMonitor", err, "uncaughtException");
-        if (!proc.emit("uncaughtException", err, "uncaughtException")) throw err;
-      }
+      catch (err) { uncaught(err); }
     };
   }
   const handle = {
