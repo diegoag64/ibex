@@ -56,6 +56,8 @@ Usage:
   ibex stubs <pull <target|host> | list>     Manage prebuilt cross-target runtime stubs
 
 Run Options:
+  -r, --require <module>     Require before running a native source file (repeatable)
+  --import <module>          Import after all requires and before the entry (repeatable)
   -e, --eval <code>          Evaluate TypeScript/JS code directly
   -p, --print <expr>         Evaluate expression and print formatted result (also -pe, -ep)
   --profile <p>              auto | cli | crypto | net | sqlite (default: auto)
@@ -111,6 +113,7 @@ enum RunSource {
 struct RunOpts {
     source: RunSource,
     run_args: Vec<String>,
+    preloads: Vec<String>,
     profile: StubProfile,
     bundler: BundlerMode,
     embeds: Vec<(PathBuf, Option<String>)>,
@@ -210,6 +213,7 @@ fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
 fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut source: Option<RunSource> = None;
     let mut run_args = Vec::new();
+    let mut preloads = Vec::new();
     let mut profile = StubProfile::Auto;
     let mut bundler = BundlerMode::Auto;
     let mut embeds = Vec::new();
@@ -231,6 +235,20 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         match arg {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-V" | "--version" => return Ok(CliCommand::Version),
+            // @ref LLP 0019.003#6-source-loader — preserve spelling for process.execArgv and fork.
+            "-r" | "--require" | "--import" => {
+                i += 1;
+                let spec = args.get(i).filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or_else(|| format!("{arg} requires a module specifier"))?;
+                preloads.push(arg.to_owned());
+                preloads.push(spec.clone());
+            }
+            flag if flag.starts_with("--require=") || flag.starts_with("--import=") => {
+                if flag.split_once('=').is_some_and(|(_, spec)| spec.is_empty()) {
+                    return Err(format!("{flag} requires a module specifier"));
+                }
+                preloads.push(flag.to_owned());
+            }
             "-e" | "--eval" => {
                 i += 1;
                 let code = args
@@ -304,6 +322,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Run(Box::new(RunOpts {
         source,
         run_args,
+        preloads,
         profile,
         bundler,
         embeds,
@@ -760,6 +779,10 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
     };
 
+    if source_entry.is_none() && !opts.preloads.is_empty() {
+        eprintln!("ibex: --require and --import require a native source file");
+        return EXIT_USAGE_OR_IO;
+    }
     let chosen_profile = match validate_profile(opts.profile, required_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -844,7 +867,9 @@ fn execute_run(opts: RunOpts) -> i32 {
         return EXIT_RUNTIME_ERROR;
     }
     if let Some(path) = source_entry
-        && let Err(e) = ibex_standalone::cli_host::install_source_loader(&mut vm, path)
+        && let Err(e) = ibex_standalone::cli_host::install_source_loader_with_preloads(
+            &mut vm, path, &opts.preloads,
+        )
     {
         eprintln!("ibex: failed to install source loader: {e}");
         return EXIT_RUNTIME_ERROR;

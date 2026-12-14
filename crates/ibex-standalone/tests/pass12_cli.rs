@@ -1478,22 +1478,5 @@ export function main() {
     }
 }
 
-// @ref LLP 0019.003#6-source-loader — apply the trusted file cap to both graph paths.
-#[test]
-fn node_large_bundled_dependency_loads_statically_and_at_runtime() {
-    let dir = TempDir::new("large_node_module");
-    let padding = " ".repeat(4 * 1024 * 1024);
-    for file in ["a.cjs", "b.cjs"] {
-        std::fs::write(
-            dir.path().join(file),
-            format!("/*{padding}*/module.exports = 21;"),
-        )
-        .unwrap();
-    }
-    std::fs::write(
-        dir.path().join("main.cjs"),
-        "console.log(require('./a.cjs') + require(process.argv[2]));",
-    )
-    .unwrap();
-    assert_eq!(run_node_fixture(&dir, "main.cjs", &["./b.cjs"]), "42\n");
-}
+#[path = "pass12_cli/loader.rs"]
+mod loader;

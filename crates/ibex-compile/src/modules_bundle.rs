@@ -211,11 +211,14 @@ pub(crate) fn build_bundle_entry(
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 5, is_async_arr]);
     ir.emit(Opcode::ArrayPush, &[mods_arr, run_dep]);
 
+    let mut max_regs = 16u16;
     // @ref LLP 0019.003#6-source-loader — the standalone loader owns require.cache.
     // Capture its runner in both static dependencies and lazy imports. Preserve the
     // original state machine for ESM, including rejected promises.
     if let Some((hook, paths)) = host_files {
-        let files = call_base;
+        // Pass the transitive TLA flags so synchronous require can reject
+        // before calling a single initializer. Closed graphs keep their ABI.
+        let files = call_base + 2;
         ir.emit(Opcode::NewArray, &[files, nlo, nhi]);
         for path in paths {
             if let Some(name) = path {
@@ -226,8 +229,13 @@ pub(crate) fn build_bundle_entry(
             }
             ir.emit(Opcode::ArrayPush, &[files, tmp]);
         }
-        emit_get_global(&mut ir, module, &mut num_ics, tmp, hook)?;
-        ir.emit(Opcode::Call3, &[run_dep, tmp, files, init_fns, mods_arr]);
+        emit_get_global(&mut ir, module, &mut num_ics, call_base, hook)?;
+        ir.emit(Opcode::LoadUndef, &[call_base + 1]);
+        ir.emit(Opcode::Mov, &[call_base + 3, init_fns]);
+        ir.emit(Opcode::Mov, &[call_base + 4, mods_arr]);
+        ir.emit(Opcode::Mov, &[call_base + 5, is_async_arr]);
+        ir.emit(Opcode::Call, &[run_dep, call_base, 4]);
+        max_regs = u16::from(call_base) + 6;
         emit_int(&mut ir, module, pools, tmp, m)?;
         ir.emit(Opcode::PutByVal, &[mods_arr, tmp, run_dep]);
     }
@@ -285,7 +293,6 @@ pub(crate) fn build_bundle_entry(
     }
     ir.emit(Opcode::Ret, &[null_reg]);
 
-    let mut max_regs = 16u16;
     let empty = LineIndex::new("");
     let (code, handlers, _) = ir.finish(0, 0, &mut max_regs, &empty)?;
     Ok(FuncBuild {

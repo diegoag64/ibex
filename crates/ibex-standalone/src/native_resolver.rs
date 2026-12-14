@@ -54,7 +54,7 @@ pub enum NativeCompileResult {
     NeedsBun(String),
 }
 
-pub(crate) fn build_resolvers() -> (Resolver, Resolver) {
+pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
     let extensions: Vec<String> = vec![
         ".ts".into(),
         ".tsx".into(),
@@ -72,13 +72,16 @@ pub(crate) fn build_resolvers() -> (Resolver, Resolver) {
         (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
     ];
 
+    // @ref LLP 0019.003#6-source-loader — only the trusted source loader
+    // supports synchronous ESM in both precompiled and discovered graphs.
+    let mut import = vec!["node".into(), "import".into(), "module".into(), "default".into()];
+    let mut require = vec!["node".into(), "require".into(), "default".into()];
+    if source {
+        import.push("module-sync".into());
+        require.push("module-sync".into());
+    }
     let esm = Resolver::new(ResolveOptions {
-        condition_names: vec![
-            "node".into(),
-            "import".into(),
-            "module".into(),
-            "default".into(),
-        ],
+        condition_names: import,
         main_fields: vec!["module".into(), "main".into()],
         extensions: extensions.clone(),
         extension_alias: extension_alias.clone(),
@@ -90,7 +93,7 @@ pub(crate) fn build_resolvers() -> (Resolver, Resolver) {
     let mut extensions = extensions;
     extensions.push(".node".into());
     let cjs = Resolver::new(ResolveOptions {
-        condition_names: vec!["node".into(), "require".into(), "default".into()],
+        condition_names: require,
         main_fields: vec!["main".into(), "module".into()],
         extensions,
         extension_alias,
@@ -150,8 +153,8 @@ struct StandaloneResolver {
 }
 
 impl StandaloneResolver {
-    fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode, no_cache: bool) -> Self {
-        let (esm_resolver, cjs_resolver) = build_resolvers();
+    fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode, no_cache: bool, mode: GraphMode) -> Self {
+        let (esm_resolver, cjs_resolver) = build_resolvers(!matches!(mode, GraphMode::Closed));
         let leaf_cache_dir = if no_cache {
             None
         } else {
@@ -159,7 +162,7 @@ impl StandaloneResolver {
         };
         Self {
             source_files: Vec::new(),
-            mode: GraphMode::Closed,
+            mode,
             entry_canon,
             inline_entry: None,
             inline_command: false,
@@ -870,8 +873,7 @@ pub(crate) fn compile_graph(
     let entry_canon = fs::canonicalize(entry)
         .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?;
     let entry_id = entry_canon.to_string_lossy().into_owned();
-    let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode, no_cache);
-    resolver.mode = mode;
+    let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode, no_cache, mode);
     let mut limits = CompileLimits {
         max_functions: 65_536,
         ..CompileLimits::default()
@@ -989,7 +991,7 @@ fn compile_inline_entry(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let anchor = cwd.join(virtual_name);
     if is_script {
-        let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false);
+        let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, GraphMode::Closed);
         resolver.scan_source_features(source);
         let opts = CompileOptions {
             is_typescript: true,
@@ -1012,7 +1014,7 @@ fn compile_inline_entry(
         });
     }
 
-    let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false);
+    let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, GraphMode::Closed);
     resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
     resolver.inline_command = inline_command;
     let opts = CompileOptions {

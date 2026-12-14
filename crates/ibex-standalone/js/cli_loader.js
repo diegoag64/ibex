@@ -1,13 +1,18 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(load, entry, loadAddon) {
-  const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = globalThis.__ibex_cli_handle._ctx;
+export function init(load, entry, loadAddon, preloads) {
+  const ctx = globalThis.__ibex_cli_handle._ctx;
+  const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
   const Module = modules["node:module"];
+  proc.features = Object.freeze({...proc.features, require_module:true});
   const lookup = proc.getBuiltinModule;
   const cache = Module._cache = Object.create(null);
   // Consume each precompiled initializer once. After eviction a real file may have changed.
   const pending = Object.create(null);
   let main;
   let request;
+  let importedMain = false;
+  let isPreloading = false;
+  Object.defineProperty(Module.prototype, "isPreloading", {get: () => isPreloading});
 
   // @ref LLP 0019.003#6-source-loader — hooks may replace the source or
   // delegate back to the precompiled initializer. Never run both by default.
@@ -50,13 +55,18 @@ export function init(load, entry, loadAddon) {
     }
   }
 
-  function missing(spec, parent) {
+  function requireStack(parent) {
     const stack = [];
     const seen = new Set();
     for (let mod = parent; mod && !seen.has(mod); mod = mod.parent) {
       seen.add(mod);
       stack.push(mod.filename || mod.id);
     }
+    return stack;
+  }
+
+  function missing(spec, parent) {
+    const stack = requireStack(parent);
     const reason = "Cannot find module '" + spec + "'";
     const err = new Error(stack.length ? reason + "\nRequire stack:\n- " + stack.join("\n- ") : reason);
     err.code = "MODULE_NOT_FOUND";
@@ -64,8 +74,7 @@ export function init(load, entry, loadAddon) {
     return err;
   }
 
-  function bindRequire(parent) {
-    const dir = parent.path;
+  function bindRequire(parent, dir = parent.path) {
     function resolveFile(spec, forRequire) {
       const path = load(dir, spec);
       if (path === null) {
@@ -132,11 +141,13 @@ export function init(load, entry, loadAddon) {
       if (parent && !parent.children.includes(cached)) parent.children.push(cached);
       return cached.exports;
     }
+    const record = esm.get(path);
+    if (record) return requireESM(record, parent);
     const init = pending[path];
     const dot = path.lastIndexOf(".");
     const ext = dot > path.lastIndexOf("/") ? path.slice(dot) : "";
     const loader = extensions[ext] || extensions[".js"];
-    const script = ext === ".js" || ext === ".cjs";
+    const script = ext === ".js" || ext === ".cjs" || ext === ".mjs";
     const direct = ext === ".json" || (ext === ".node" ? loadAddon : !script && loader !== javascript);
     if (!init && !direct) {
       if (!script) {
@@ -149,7 +160,9 @@ export function init(load, entry, loadAddon) {
       request = { path, parent };
       try {
         const ns = load(path, Object.keys(cache).concat(Object.keys(pending)));
-        return cache[path] ? cache[path].exports : ns;
+        if (cache[path]) return cache[path].exports;
+        const linked = esm.get(path);
+        return linked ? requireExports(linked) : ns;
       } finally {
         request = previous;
       }
@@ -158,7 +171,7 @@ export function init(load, entry, loadAddon) {
     const mod = new Module(path, parent);
     if (path === entry && !main) {
       main = mod;
-      mod.id = ".";
+      if (!importedMain) mod.id = ".";
     }
     cache[path] = mod;
     try {
@@ -191,6 +204,36 @@ export function init(load, entry, loadAddon) {
   const immediate = globalThis.setImmediate;
   const nextTurn = () => new Promise(resolve => immediate(resolve));
 
+  // @ref LLP 0019.003#6-source-loader — require has its own view of default
+  // exports. Keep the original namespace intact for static and dynamic import.
+  function requireExports(record) {
+    const ns = record.ns;
+    if (Object.hasOwn(ns, "module.exports")) return ns["module.exports"];
+    if (!Object.hasOwn(ns, "default") || Object.hasOwn(ns, "__esModule")) return ns;
+    if (!record.facade) {
+      const facade = Object.create(null);
+      Object.defineProperty(facade, Symbol.toStringTag, {value:"Module"});
+      Object.defineProperty(facade, "__esModule", {value:true, enumerable:true});
+      for (const key of Object.keys(ns))
+        Object.defineProperty(facade, key, {get: () => ns[key], enumerable:true});
+      record.facade = Object.preventExtensions(facade);
+    }
+    return record.facade;
+  }
+  function asyncRequireError(path, parent) {
+    const stack = requireStack(parent);
+    const err = new Error("require() cannot be used on an ESM graph with top-level await. " +
+      "Use import() instead.\nRequired module: " + path +
+      (stack.length ? "\nRequire stack:\n- " + stack.join("\n- ") : ""));
+    err.code = "ERR_REQUIRE_ASYNC_MODULE";
+    return Object.defineProperty(err, "requireStack", {value:stack, writable:true, configurable:true});
+  }
+  function requireESM(record, parent) {
+    if (record.async) throw asyncRequireError(record.key, parent);
+    record.evaluate();
+    return requireExports(record);
+  }
+
   function namespace(path, value, ns) {
     if (namespaces.has(path)) return namespaces.get(path);
     if (!ns) ns = Object.create(null);
@@ -208,10 +251,76 @@ export function init(load, entry, loadAddon) {
     return ns;
   }
 
-  function link(paths, initializers, mods) {
+  // @ref LLP 0019.003#45-worker-threads — capture the original flags before
+  // any user code can change process.execArgv. Workers can override the list.
+  function parsePreloads(flags) {
+    const requires = [], imports = [];
+    for (let i = 0; i < flags.length; i++) {
+      const flag = flags[i];
+      const eq = flag.indexOf("=");
+      const name = eq < 0 ? flag : flag.slice(0, eq);
+      const valid = name === "--require" || name === "--import" || (name === "-r" && eq < 0);
+      const spec = eq < 0 ? flags[++i] : flag.slice(eq + 1);
+      if (!valid || !spec || (eq < 0 && spec.startsWith("-"))) {
+        const detail = valid ? flag + " requires an argument" : flag;
+        throw Object.assign(new Error("Initiated Worker with invalid execArgv flags: " + detail),
+          {code:"ERR_WORKER_INVALID_EXEC_ARGV"});
+      }
+      (name === "--import" ? imports : requires).push(spec);
+    }
+    return {requires, imports};
+  }
+  const inherited = preloads ?? proc.execArgv;
+  ctx.workerExecArgv = flags => {
+    if (flags == null) return inherited.slice();
+    if (!Array.isArray(flags))
+      throw Object.assign(new TypeError("Worker execArgv must be an array"), {code:"ERR_INVALID_ARG_TYPE"});
+    const result = flags.map(String);
+    parsePreloads(result);
+    return result;
+  };
+  proc.execArgv = inherited.slice();
+  let startup = inherited.length ? parsePreloads(inherited) : undefined;
+
+  // @ref LLP 0019.003#6-source-loader — start after the graph has registered
+  // its modules, before calling the entry. Nested loads must never replay flags.
+  function start({requires, imports}, evaluate, isESM) {
+    const dir = proc.cwd();
+    const parent = new Module("internal/preload");
+    parent.paths = searchPaths(dir);
+    const require = bindRequire(parent, dir);
+    importedMain = imports.length > 0;
+    isPreloading = true;
+    try { for (const spec of requires) require(spec); }
+    finally { isPreloading = false; }
+    if (!importedMain && !isESM) return evaluate();
+
+    // The CommonJS entry checkpoint happens after evaluation. When the entry
+    // will start asynchronously, finish preload ticks before any promise jobs.
+    globalThis.__ibex_drain_ticks();
+    async function runImports() {
+      const base = modules["node:url"].pathToFileURL(pathResolve(dir, "index.js")).href;
+      if (!imports.length) await nextTurn();
+      for (const spec of imports) await link.importFile(base, spec);
+      return evaluate();
+    }
+    // An asynchronous failure must stop startup even with live handles.
+    return runImports().catch(err => proc.nextTick(() => { throw err; }));
+  }
+
+  function link(paths, initializers, mods, asyncFlags) {
     const count = paths.length;
     const original = mods[count];
     const root = request;
+    // A runtime graph with an async entry calls the lazy import helper,
+    // which catches exceptions. Reject synchronous loads before registration
+    // so an error reaches require() itself and no partial graph survives.
+    if (root) {
+      for (let id = 0; id < count; id++) {
+        if (asyncFlags[id] && paths[id]?.startsWith("file:") && fileURLToPath(paths[id]) === root.path)
+          throw asyncRequireError(root.path, root.parent);
+      }
+    }
     for (let id = 0; id < count; id++) {
       const path = paths[id];
       if (!path || path.startsWith("__ibex_")) continue;
@@ -222,7 +331,7 @@ export function init(load, entry, loadAddon) {
         let record = esm.get(key);
         if (record) mods[id] = record.ns;
         else {
-          record = { ns: mods[id], evaluate: () => original(id) };
+          record = { key, async: asyncFlags[id], ns: mods[id], evaluate: () => original(id) };
           esm.set(key, record);
         }
         paths[id] = record;
@@ -240,9 +349,9 @@ export function init(load, entry, loadAddon) {
       };
     }
 
-    return function run(id, parent) {
+    function run(id, parent) {
       const path = paths[id];
-      if (path && typeof path === "object") return path.evaluate();
+      if (path && typeof path === "object") return parent ? requireESM(path, parent) : path.evaluate();
       if (!path || path.startsWith("__ibex_")) {
         if (parent && path && path.startsWith("__ibex_node/")) {
           const spec = path.slice("__ibex_node/".length, -".cjs".length);
@@ -262,6 +371,13 @@ export function init(load, entry, loadAddon) {
       }
       mods[id] = namespaces.get(path);
       if (!path.endsWith(".json")) mods[count + 2][id] = cache[path] || { exports: mods[id].default };
+    }
+    if (!startup) return run;
+    return function bootstrap(id, parent) {
+      if (!startup) return run(id, parent);
+      const flags = startup;
+      startup = undefined;
+      return start(flags, () => run(id, parent), typeof paths[id] === "object");
     };
   }
 

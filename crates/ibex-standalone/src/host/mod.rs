@@ -46,7 +46,7 @@ mod wasm;
 #[cfg(feature = "net")]
 mod tcp_ops;
 #[cfg(feature = "builder")]
-pub use source_loader::install_source_loader;
+pub use source_loader::{install_source_loader, install_source_loader_with_preloads};
 
 /// @ref LLP 0019.003#3-built-in-identity-and-discovery — CLI expressions
 /// share installed built-ins but retain the closed module graph.

@@ -71,6 +71,16 @@ impl NativeState {
 
 /// Install only for a trusted source file, after installing the normal CLI host.
 pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
+    install_source_loader_with_preloads(vm, entry, &[])
+}
+
+/// Pass the validated --require and --import arguments through as data.
+/// @ref LLP 0019.003#6-source-loader — preloads share the entry's live module records.
+pub fn install_source_loader_with_preloads(
+    vm: &mut Vm,
+    entry: &Path,
+    preloads: &[String],
+) -> Result<(), VmError> {
     let entry = entry
         .canonicalize()
         .map_err(|e| VmError::Thrown(e.to_string()))?;
@@ -83,6 +93,15 @@ pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
         VmError::OutOfMemory
     })?;
     let file_root = vm.push_root(filename);
+    let flags = if preloads.is_empty() {
+        Value::UNDEFINED
+    } else {
+        super::alloc_str_array(vm, preloads).map_err(|_| {
+            vm.pop_roots(root);
+            VmError::OutOfMemory
+        })?
+    };
+    let flags_root = vm.push_root(flags);
     #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
     let addon = {
         let ptr = alloc_external_native_fn(vm, "loadAddon", module, 1).map_err(|_| {
@@ -93,7 +112,7 @@ pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
     };
     #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
     let addon = Value::UNDEFINED;
-    let args = [vm.root_at(root), vm.root_at(file_root), addon];
+    let args = [vm.root_at(root), vm.root_at(file_root), addon, vm.root_at(flags_root)];
     let result = run_shim_init(
         vm,
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_loader.ibc")),
@@ -141,7 +160,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             }
             return Ok(Value::UNDEFINED);
         }
-        let (esm, cjs) = build_resolvers();
+        let (esm, cjs) = build_resolvers(true);
         let resolver = if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
             esm
         } else {

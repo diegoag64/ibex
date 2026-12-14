@@ -278,10 +278,11 @@ export function init(host, handle) {
         throw Object.assign(new TypeError("Worker filename must be a string or URL"), {code:"ERR_INVALID_ARG_TYPE"});
       if (!path.isAbsolute(filename) && !/^\.\.?[/\\]/.test(filename))
         throw Object.assign(new TypeError("Worker path must be absolute or relative to the current directory"), {code:"ERR_WORKER_PATH"});
+      const execArgv = handle._ctx.workerExecArgv(options.execArgv);
       const {port1,port2} = new MessageChannel();
       this._port = port1;
       this.threadName = options.name ?? "WorkerThread";
-      const initial = {parentPort:port2,workerData:options.workerData,environment,
+      const initial = {parentPort:port2,workerData:options.workerData,environment,execArgv,
         env:{...(options.env ?? proc.env)},argv:(options.argv ?? []).map(String),name:this.threadName};
       try {
         this.threadId = send(SPAWN,path.resolve(filename),initial,[port2,...(options.transferList ?? [])]);
@@ -339,6 +340,7 @@ export function init(host, handle) {
       workerData:initial.workerData,threadName:initial.name});
     for (const k of Object.keys(proc.env)) delete proc.env[k];
     Object.assign(proc.env,initial.env);
+    proc.execArgv = initial.execArgv;
     proc.argv.push(...initial.argv);
     host(ARGV,initial.argv);
     proc.chdir = () => {throw Object.assign(new Error("process.chdir() is not supported in workers"),

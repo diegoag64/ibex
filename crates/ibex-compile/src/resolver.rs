@@ -117,7 +117,7 @@ impl std::error::Error for ResolveError {}
 
 /// Host-supplied module resolver decoupling `ibex-compile` from filesystem & NPM policy.
 pub trait ModuleResolver {
-    /// Optional source host hook (paths, initializers, module table) -> runDependency.
+    /// Optional source host hook (paths, initializers, module table, async flags) -> runDependency.
     /// ESM files are identified by URL, CommonJS and JSON by filename. The host
     /// binds require and provides deferImport and importFile for import expressions.
     /// The default graph stays closed.

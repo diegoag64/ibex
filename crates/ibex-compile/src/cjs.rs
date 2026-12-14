@@ -206,7 +206,9 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::GetByVal, &[run_dep, mods, run_idx]);
         let id_reg = self.alloc()?;
         self.number(id_reg, dep_mod as f64)?;
-        if self.analysis.source_loader.is_some() && !matches!(dep_kind, CjsDepKind::EsmNamespace) {
+        // @ref LLP 0019.003#6-source-loader — distinguish require(ESM)
+        // from a static import of the same module, including transitive TLA.
+        if self.analysis.source_loader.is_some() {
             let parent = self.alloc()?;
             self.load_synth(parent, SynthId::CjsModule)?;
             self.emit(Opcode::Call2, &[dst, run_dep, id_reg, parent]);
