@@ -134,7 +134,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
             if d.import_kind.is_type() {
                 continue;
             }
-            let dep = node.dependencies[&d.source.value.display().to_string()];
+            let dep = node.dependencies[&d.source.span.start];
             if d.specifiers.as_ref().is_none_or(|s| s.is_empty()) {
                 meta.bare_imports.push(dep);
                 continue;
@@ -257,7 +257,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                 if d.export_kind.is_type() {
                     continue;
                 }
-                let dep = node.dependencies[&d.source.value.display().to_string()];
+                let dep = node.dependencies[&d.source.span.start];
                 for s in &d.specifiers {
                     let local = export_name(&s.local);
                     let exported = export_name(&s.exported);
@@ -283,7 +283,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                 if d.export_kind.is_type() {
                     continue;
                 }
-                let dep = node.dependencies[&d.source.value.display().to_string()];
+                let dep = node.dependencies[&d.source.span.start];
                 if let Some(name) = &d.exported {
                     meta.exports
                         .insert(export_name(name), ExpEntry::Namespace(dep));
@@ -736,7 +736,7 @@ pub(crate) fn build_node_plan(
         if d.import_kind.is_type() {
             continue;
         }
-        let Some(&dep) = node.dependencies.get(&d.source.value.display().to_string()) else {
+        let Some(&dep) = node.dependencies.get(&d.source.span.start) else {
             continue;
         };
         for spec in d.specifiers.iter().flatten() {
@@ -922,7 +922,7 @@ pub(crate) fn build_node_plan(
                 if d.export_kind.is_type() {
                     continue;
                 }
-                let Some(&dep_mod) = node.dependencies.get(&d.source.value.display().to_string())
+                let Some(&dep_mod) = node.dependencies.get(&d.source.span.start)
                 else {
                     continue;
                 };
@@ -966,7 +966,7 @@ pub(crate) fn build_node_plan(
                 if d.export_kind.is_type() {
                     continue;
                 }
-                let Some(&dep_mod) = node.dependencies.get(&d.source.value.display().to_string())
+                let Some(&dep_mod) = node.dependencies.get(&d.source.span.start)
                 else {
                     continue;
                 };

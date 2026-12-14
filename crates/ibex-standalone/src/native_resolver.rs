@@ -55,6 +55,10 @@ pub enum NativeCompileResult {
 }
 
 pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
+    resolvers_with_conditions(source, None)
+}
+
+pub(crate) fn resolvers_with_conditions(source: bool, conditions: Option<Vec<String>>) -> (Resolver, Resolver) {
     let extensions: Vec<String> = vec![
         ".ts".into(),
         ".tsx".into(),
@@ -85,6 +89,10 @@ pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
         }
         import.push("module-sync".into());
         require.push("module-sync".into());
+    }
+    if let Some(names) = conditions {
+        import = names.clone();
+        require = names;
     }
     let esm = Resolver::new(ResolveOptions {
         condition_names: import,
@@ -134,12 +142,12 @@ pub(crate) enum GraphMode {
     Hooks(HookGraph),
 }
 
-/// @ref LLP 0019.003#6-source-loader — once the asynchronous hooks have
+/// @ref LLP 0019.003#6-source-loader — once the loader hooks have
 /// settled, the compiler can follow these edges without entering the VM.
 #[derive(Default)]
 pub(crate) struct HookGraph {
     pub modules: HashMap<String, (ModuleFormat, String)>,
-    pub edges: HashMap<String, HashMap<String, String>>,
+    pub edges: HashMap<String, HashMap<u32, String>>,
 }
 
 struct StandaloneResolver {
@@ -515,14 +523,22 @@ impl ModuleResolver for StandaloneResolver {
     }
 
     fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
-        self.resolve_edge(req, false)
+        self.resolve_edge(req, false, None)
+    }
+
+    fn resolve_static(
+        &mut self,
+        req: ResolveRequest<'_>,
+        offset: u32,
+    ) -> Result<ResolvedModule, ResolveError> {
+        self.resolve_edge(req, false, Some(offset))
     }
 
     fn resolve_guarded_require(
         &mut self,
         req: ResolveRequest<'_>,
     ) -> Result<ResolvedModule, ResolveError> {
-        self.resolve_edge(req, true)
+        self.resolve_edge(req, true, None)
     }
 }
 
@@ -548,6 +564,7 @@ impl StandaloneResolver {
         &mut self,
         req: ResolveRequest<'_>,
         guarded: bool,
+        offset: Option<u32>,
     ) -> Result<ResolvedModule, ResolveError> {
         let mut spec = req.specifier;
         if let GraphMode::Hooks(graph) = &self.mode {
@@ -557,7 +574,7 @@ impl StandaloneResolver {
                 return Err(ResolveError::deferred_load(spec));
             }
             if let Some(parent) = req.importer_id {
-                spec = graph.edges.get(parent).and_then(|edges| edges.get(spec))
+                spec = graph.edges.get(parent).and_then(|edges| edges.get(&offset?))
                     .ok_or_else(|| ResolveError::new(format!("Missing loader resolution of {spec} from {parent}")))?;
             }
             if let Some((format, source)) = graph.modules.get(spec) {
@@ -696,9 +713,12 @@ impl StandaloneResolver {
                 id: format!("__ibex_node/{key}.{ext}"),
                 source: {
                     let src = node_bridge(&norm, commonjs);
-                    #[cfg(feature = "workers")]
                     let src = if !commonjs && norm == "node:module" && !matches!(self.mode, GraphMode::Closed) {
-                        src + "export const {register}=__m;\n"
+                        if cfg!(feature = "workers") {
+                            src + "export const {register,registerHooks}=__m;\n"
+                        } else {
+                            src + "export const {registerHooks}=__m;\n"
+                        }
                     } else { src };
                     #[cfg(feature = "workers")]
                     let src = if !commonjs && norm == "node:worker_threads" && !matches!(self.mode, GraphMode::Closed) {
@@ -781,11 +801,15 @@ throw err;"#
             .unwrap_or_else(|| "app".to_string());
 
         let resolved_id = resolved_path.to_string_lossy().into_owned();
+        // @ref LLP 0019.003#6-source-loader — a hook or require extension
+        // may supply JavaScript for a non-source file after startup.
+        if can_defer && let Some(ext) = resolved_path.extension().and_then(|s| s.to_str())
+            && !matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "tsx" | "jsx" | "json")
+        {
+            return Err(ResolveError::deferred_load(resolved_id));
+        }
         // @ref LLP 0019.003#61-native-addons — only require() in a live source host may open a library.
         if resolved_path.extension().is_some_and(|ext| ext == "node") {
-            if can_defer {
-                return Err(ResolveError::deferred_load(resolved_id));
-            }
             return Err(ResolveError::new(format!(
                 "native addon requires source-mode require(): {resolved_id}"
             )));

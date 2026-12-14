@@ -1,5 +1,5 @@
-// @ref LLP 0019.003#6-source-loader — only trusted file runs with worker
-// support install this code. The hook realm and application never share JS values.
+// @ref LLP 0019.003#6-source-loader — trusted file runs only. Synchronous
+// hooks run in the caller's realm. Asynchronous hooks live in a private worker.
 export function init(load, inspectModule) {
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const {modules, proc, Buffer, pathResolve, pathDirname, pathToFileURL, fileURLToPath} = ctx;
@@ -19,7 +19,13 @@ export function init(load, inspectModule) {
     if (/\.ts$/.test(file)) return (inspectModule(file) || "commonjs") + "-typescript";
     if (/\.js$/.test(file)) return inspectModule(file);
   }
-  function resolveDefault(spec, {parentURL}) {
+  function conditionsFor({conditions}) {
+    if (conditions !== undefined && (!Array.isArray(conditions) || conditions.some(c => typeof c !== "string")))
+      throw Object.assign(new TypeError("Expected an array of conditions"), {code:"ERR_INVALID_ARG_VALUE"});
+    return conditions;
+  }
+  function resolveDefault(spec, context) {
+    const {parentURL} = context;
     if (spec.startsWith("node:") || Module.isBuiltin(spec)) {
       return {url:spec.startsWith("node:") ? spec : "node:" + spec, format:"builtin"};
     }
@@ -27,7 +33,7 @@ export function init(load, inspectModule) {
     const parent = parentURL || baseURL();
     const file = /^(?:\.{0,2}\/|file:)/.test(spec) ? new URL(spec,parent) : undefined;
     const dir = file ? pathDirname(fileURLToPath(file)) : pathDirname(fileURLToPath(parent));
-    const resolved = load(dir, file ? fileURLToPath(file) : spec, true);
+    const resolved = load(dir, file ? fileURLToPath(file) : spec, true, conditionsFor(context));
     if (!resolved) {
       const error = failure("ERR_MODULE_NOT_FOUND", "Cannot find module '" + spec + "' imported from " + parent);
       if (file) error.url = file.href;
@@ -40,7 +46,7 @@ export function init(load, inspectModule) {
     }
     return {url:url.href,format:formatFor(resolved)};
   }
-  function loadDefault(url, {format,importAttributes}) {
+  function loadDefault(url, {format,importAttributes}, sync = false) {
     if (url.startsWith("node:")) return {format:"builtin",responseURL:url,source:null};
     if (url.startsWith("data:")) {
       const comma = url.indexOf(",");
@@ -58,7 +64,7 @@ export function init(load, inspectModule) {
       throw Object.assign(new TypeError("JSON module requires an import attribute of type json"),{code:"ERR_IMPORT_ATTRIBUTE_MISSING"});
     if (!format && !/\.js$/.test(file))
       throw failure("ERR_UNKNOWN_FILE_EXTENSION","Unknown file extension for " + file);
-    const source = format === "commonjs" ? null : ctx.readFileSync(file);
+    const source = format === "commonjs" && !sync ? null : ctx.readFileSync(file);
     return {responseURL:url,format:format || "detect",source};
   }
 
@@ -139,7 +145,7 @@ export function init(load, inspectModule) {
     }
     return message.value;
   }
-  function request(kind,input,context,transfer = []) {
+  function request(kind,input,context,transfer = [], wait = false) {
     if (loaderPort) return dispatch(kind,input,context);
     const {port1,port2} = new MessageChannel();
     try {
@@ -149,7 +155,7 @@ export function init(load, inspectModule) {
       port2.close();
       throw e;
     }
-    if (kind === "register") {
+    if (kind === "register" || wait) {
       try { return unpack(ctx.waitForRegistration(port1)); }
       finally { port1.close(); }
     }
@@ -163,27 +169,76 @@ export function init(load, inspectModule) {
     });
   }
 
+  const syncHooks = [];
+  // Snapshot the chain so registration or removal inside a hook only changes
+  // subsequent requests. Each next() inherits the current context.
+  function dispatchSync(kind, input, context, fallback) {
+    const chain = syncHooks.map(pair => pair[kind]).filter(Boolean);
+    function invoke(index, value, state) {
+      if (index < 0) return fallback(value, state);
+      let delegated = false;
+      function next(nextValue, overrides) {
+        delegated = true;
+        return invoke(index - 1, nextValue, {...state, ...overrides});
+      }
+      const fn = chain[index];
+      const result = fn(value, state, next);
+      if (!result || typeof result !== "object")
+        throw failure("ERR_INVALID_RETURN_VALUE", "Expected an object from the " + kind + " hook");
+      if (!delegated && result.shortCircuit !== true)
+        throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE", 'Expected "shortCircuit" from the "' + kind + '" hook');
+      if (kind === "resolve" && typeof result.url !== "string")
+        throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE", 'Expected a string for "url" from the "resolve" hook');
+      if (kind === "load" && result.format !== "builtin" && result.format !== "addon") {
+        const source = result.source;
+        if (typeof source !== "string" && !(source instanceof ArrayBuffer) && !ArrayBuffer.isView(source))
+          throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE", 'Expected a string or buffer for "source" from the "load" hook');
+      }
+      return result;
+    }
+    return invoke(chain.length - 1, input, context);
+  }
+
+  function importRequest(kind, input, context, wait = false) {
+    // A resolve hook may remove the final registration before load runs.
+    if (!syncHooks.length && !wait && (worker || loaderPort)) return request(kind, input, context);
+    return dispatchSync(kind, input, context, (value, state) => {
+      if (worker) return request(kind, value, state, [], true);
+      return kind === "resolve" ? resolveDefault(value, state) : loadDefault(value, state, true);
+    });
+  }
+  const importConditions = () => ["node","import","module-sync","node-addons"];
+  function resolve(spec, parentURL, importAttributes = {}, wait = false) {
+    return importRequest("resolve", spec, {parentURL, importAttributes, conditions:importConditions()}, wait);
+  }
+  function resolveMeta(spec, parentURL) {
+    try { return resolve(spec, parentURL, {}, true).url; }
+    catch (err) {
+      if (err.code === "ERR_MODULE_NOT_FOUND" && err.url) return err.url;
+      throw err;
+    }
+  }
+
   const sources = new Map(), imports = new Map();
+  const asyncRequires = ctx.asyncRequires = new Set();
   const virtual = new Map(), originals = new Map();
-  function identity(url,format) {
-    if (url.startsWith("node:")) return url;
-    if (url.startsWith("file:") && !/[?#]/.test(url)) return fileURLToPath(url);
-    if (!virtual.has(url)) {
+  function identity(url, format, variant = "") {
+    if (format === "builtin") return url;
+    if (format === "commonjs" && !/^(?:node|file|data):/.test(url) && !url.endsWith(".json")) return url;
+    const retyped = url.endsWith(".json") && format && format !== "json";
+    if (url.startsWith("file:") && !/[?#]/.test(url) && !retyped) return fileURLToPath(url);
+    const key = (format === "json" ? "json:" : "js:") + variant + "\0" + url;
+    if (!virtual.has(key)) {
       const id = "/__ibex_hooks/" + virtual.size + (format === "json" ? ".json" : ".mjs");
-      virtual.set(url,id);
+      virtual.set(key,id);
       originals.set(pathToFileURL(id).href,url);
     }
-    return virtual.get(url);
+    return virtual.get(key);
   }
   ctx.originalModuleURL = url => originals.get(url) ?? url;
-  function resolve(spec,parentURL,importAttributes = {}) {
-    return request("resolve",spec,{parentURL,importAttributes,
-      conditions:["node","import","module-sync","node-addons"]});
-  }
-  async function read(resolution,attributes) {
-    const {url} = resolution;
-    const result = await request("load",url,{format:resolution.format,importAttributes:attributes});
-    const {format} = result;
+
+  function normalize(url, result) {
+    const format = result.format || "detect";
     if (format === "builtin") return {format};
     if (!["module","commonjs","module-typescript","commonjs-typescript","json","detect"].includes(format))
       throw failure("ERR_UNKNOWN_MODULE_FORMAT","Unknown module format " + format + " for " + url);
@@ -196,46 +251,159 @@ export function init(load, inspectModule) {
       throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE","Expected module source from the load hook");
     return {source,format,delegated};
   }
-  async function compile(root,attributes) {
-    const rows = [], seen = new Set();
-    async function visit(resolution,attrs) {
-      const {url} = resolution;
-      if (!sources.has(url)) sources.set(url,read(resolution,attrs));
-      const {source,format,delegated} = await sources.get(url);
-      const id = identity(url,format);
+
+  // @ref LLP 0019.003#6-source-loader — both drivers build the same graph.
+  // Keep traversal iterative so synchronous require(ESM) needs no event turn.
+  function graph() {
+    const rows = [], seen = new Set(), pending = [];
+    function add(url, {source,format,delegated}, edge, id = identity(url,format)) {
+      if (edge) for (const offset of edge.offsets) rows.push("edge",edge.id,offset,id);
       if (seen.has(id) || format === "builtin") return id;
       seen.add(id);
+      // A loader that supplied CommonJS source opts the module's nested
+      // requires into the worker. A null source delegates to the file loader.
+      if (worker && format === "commonjs" && !delegated) asyncRequires.add(id);
       const custom = delegated && ctx.hasCustomLoader(modules["node:path"].extname(id));
       rows.push(format,id,custom ? "" : source);
       if (format !== "module" && format !== "module-typescript" && format !== "detect") return id;
-      const resolved = new Set();
+      const resolved = new Map(), children = [];
       const requests = inspectModule(id,source);
       for (let i = 0; i < requests.length;) {
-        const spec = requests[i++], count = Number(requests[i++]);
+        const offset = requests[i++], spec = requests[i++], count = Number(requests[i++]);
         const attributes = Object.create(null);
         for (let j = 0; j < count; j++) {
           const key = requests[i++];
           attributes[key] = requests[i++];
         }
-        if (resolved.has(spec)) continue;
-        resolved.add(spec);
-        const target = await resolve(spec,url,attributes);
-        const child = await visit(target,target.importAttributes || attributes);
-        rows.push("edge",id,spec,child);
+        const key = spec + "\0" + JSON.stringify(attributes);
+        if (!resolved.has(key)) {
+          const child = {id,url,spec,attributes,offsets:[]};
+          resolved.set(key,child);
+          children.push(child);
+        }
+        resolved.get(key).offsets.push(offset);
       }
+      for (let i = children.length - 1; i >= 0; --i) pending.push(children[i]);
       return id;
     }
-    const id = await visit(root,attributes);
-    return ctx.importHookGraph(id,rows);
+    return {rows,pending,add};
+  }
+  function loadImport(resolution, attributes, wait) {
+    const context = {format:resolution.format, importAttributes:attributes, conditions:importConditions()};
+    return importRequest("load",resolution.url,context,wait);
+  }
+  const cacheKey = (url, attrs) => url + "\0" + (attrs.type || "");
+  async function read(resolution, attributes) {
+    const {url} = resolution;
+    const key = cacheKey(url, attributes);
+    if (!sources.has(key)) sources.set(key,loadImport(resolution,attributes,false));
+    return normalize(url,await sources.get(key));
+  }
+  async function compile(root,attributes) {
+    const graphPlan = graph();
+    const id = graphPlan.add(root.url,await read(root,attributes));
+    while (graphPlan.pending.length) {
+      const edge = graphPlan.pending.pop();
+      const target = await resolve(edge.spec,edge.url,edge.attributes);
+      const loaded = await read(target,target.importAttributes || edge.attributes);
+      graphPlan.add(target.url,loaded,edge);
+    }
+    return ctx.importHookGraph(id,graphPlan.rows);
   }
   async function importWithHooks(base,spec,options) {
     const attrs = options?.with || {};
     const root = await resolve(spec,ctx.originalModuleURL(base),attrs);
-    if (!imports.has(root.url)) imports.set(root.url,compile(root,root.importAttributes || attrs));
-    return imports.get(root.url);
+    const attributes = root.importAttributes || attrs;
+    const key = cacheKey(root.url,attributes);
+    if (!imports.has(key) && !root.url.startsWith("node:")) {
+      const id = identity(root.url,root.format);
+      if (ctx.hasLiveESM(id)) return ctx.importHookGraph(id,[]);
+    }
+    if (!imports.has(key)) imports.set(key,compile(root,attributes));
+    return imports.get(key);
   }
 
-  if (loaderPort) return;
+  function prepareRequire(url, result, id) {
+    const plan = graph();
+    plan.add(url, normalize(url,result), undefined, id);
+    while (plan.pending.length) {
+      const edge = plan.pending.pop();
+      const target = resolve(edge.spec,edge.url,edge.attributes,true);
+      const attrs = target.importAttributes || edge.attributes;
+      const loaded = loadImport(target,attrs,true);
+      plan.add(target.url,normalize(target.url,loaded),edge);
+    }
+    return plan.rows;
+  }
+  function requireWithHooks(spec, parent, resolveFile, onlyResolve, paths) {
+    const conditions = ["require","node","node-addons","module-sync"];
+    const useWorker = asyncRequires.has(parent.filename);
+    const parentURL = ctx.requireURLs.get(parent) ??
+      (parent.filename ? ctx.originalModuleURL(pathToFileURL(parent.filename).href) : undefined);
+    const resolution = dispatchSync("resolve", spec, {parentURL,conditions}, (name, state) => {
+      if (useWorker) return request("resolve",name,{...state,importAttributes:{}},[],true);
+      if (name.startsWith("node:")) return {url:name,format:onlyResolve ? undefined : "builtin"};
+      if (Module.isBuiltin(name)) return {url:"node:" + name};
+      const path = resolveFile(name, !onlyResolve, paths, conditionsFor(state));
+      return {url:pathToFileURL(path).href};
+    });
+    const {url} = resolution;
+    const builtin = url.startsWith("node:");
+    const file = url.startsWith("file:") ? fileURLToPath(url) : undefined;
+    if (onlyResolve) {
+      if (builtin && !spec.startsWith("node:") && Module.isBuiltin(url.slice(5))) return url.slice(5);
+      return file || url;
+    }
+    function readRequired() {
+      const format = resolution.format || (builtin ? "builtin" : file && (file.endsWith(".node") ? "addon" : formatFor(file)));
+      return dispatchSync("load",url,{format,conditions},(name, state) => {
+        if (useWorker) return request("load",name,{...state,importAttributes:{}},[],true);
+        if (name.startsWith("node:")) return {source:null,format:"builtin"};
+        const path = fileURLToPath(name);
+        if (state.format === "addon") return {source:null,format:"addon"};
+        return {source:ctx.readFileSync(path, "utf8"),format:state.format || formatFor(path)};
+      });
+    }
+    if (!file) {
+      const result = readRequired();
+      if (result.format === "builtin") return ctx.requireHookGraph(spec,parent,url);
+      const id = identity(url,result.format,builtin ? spec : "");
+      return ctx.requireHookGraph(spec,parent,id,() => prepareRequire(url,result,id));
+    }
+    const id = identity(url,resolution.format);
+    return ctx.requireHookGraph(spec,parent,id,() => {
+      const result = readRequired();
+      return result.format === "addon" ? undefined : prepareRequire(url,result,id);
+    });
+  }
+
+  ctx.workerRequire = requireWithHooks;
+  function updateHooks() {
+    ctx.hookImport = syncHooks.length || worker ? importWithHooks : undefined;
+    ctx.hookResolve = syncHooks.length || worker ? resolveMeta : undefined;
+    ctx.hookRequire = syncHooks.length ? requireWithHooks : undefined;
+  }
+  class ModuleHooks {
+    constructor({resolve,load}) {
+      for (const fn of [resolve,load]) {
+        if (fn != null && typeof fn !== "function")
+          throw Object.assign(new TypeError("Expected a hook function"),{code:"ERR_INVALID_ARG_TYPE"});
+      }
+      this.resolve = resolve;
+      this.load = load;
+      syncHooks.push(this);
+      updateHooks();
+    }
+    deregister() {
+      const index = syncHooks.indexOf(this);
+      if (index >= 0) syncHooks.splice(index,1);
+      updateHooks();
+    }
+    [Symbol.dispose]() { this.deregister(); }
+  }
+  Module.registerHooks = function registerHooks(options) { return new ModuleHooks(options); };
+
+  if (loaderPort || !ctx.loaderWorker) return;
   Module.register = function register(specifier, parentURL, options) {
     if (parentURL && typeof parentURL === "object" && !(parentURL instanceof URL)) {
       options = parentURL;
@@ -250,6 +418,6 @@ export function init(load, inspectModule) {
     }
     request("register",String(specifier),{parentURL:parentURL ? String(parentURL) : undefined,
       data:options?.data},options?.transferList);
-    ctx.hookImport = importWithHooks;
+    updateHooks();
   };
 }

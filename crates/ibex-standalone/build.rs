@@ -49,10 +49,10 @@ fn main() {
 
     if env::var_os("CARGO_FEATURE_WORKERS").is_some() {
         compile_shim(&out_dir, "js/cli_workers.js", "cli_workers.ibc");
-        compile_shim(&out_dir, "js/cli_hooks.js", "cli_hooks.ibc");
     }
     if env::var_os("CARGO_FEATURE_BUILDER").is_some() {
         compile_shim(&out_dir, "js/cli_loader.js", "cli_loader.ibc");
+        compile_shim(&out_dir, "js/cli_hooks.js", "cli_hooks.ibc");
         // @ref LLP 0019.003#6-source-loader — preloads may change the entry's
         // grammar and dependencies. Start with only the loader call compiled.
         let start = compile_source("globalThis.__ibex_link_source.start();", &CompileOptions::default())

@@ -130,7 +130,6 @@ pub(super) fn install(vm: &mut Vm, entry: &Path, preloads: &[String]) -> Result<
         &args,
     );
     let result = result.map(|v| v.as_bool() == Some(true));
-    #[cfg(feature = "workers")]
     let result = result.and_then(|startup| {
         let inspect = alloc_external_native_fn(vm, "inspectModule", module, 3)
             .map_err(|_| VmError::OutOfMemory)?;
@@ -171,7 +170,10 @@ fn hook_graph(vm: &mut Vm, value: Value) -> Result<HookGraph, Value> {
         let mut field = || fields.next().ok_or_else(|| throw_io(vm, "Incomplete module loader record"));
         let id = field()?;
         if kind == "edge" {
-            graph.edges.entry(id).or_default().insert(field()?, field()?);
+            let offset = field()?.parse::<u32>();
+            let target = field()?;
+            let offset = offset.map_err(|_| throw_io(vm, "Invalid module specifier offset"))?;
+            graph.edges.entry(id).or_default().insert(offset, target);
         } else {
             let format = match kind.as_str() {
                 "commonjs" | "commonjs-typescript" => ModuleFormat::Cjs,
@@ -247,7 +249,9 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             }
             return Ok(Value::UNDEFINED);
         }
-        let (esm, cjs) = build_resolvers(true);
+        let conditions = args.get(3).filter(|v| v.is_object())
+            .map(|&v| super::proc_ops::read_js_string_array(vm, v)).transpose()?;
+        let (esm, cjs) = crate::native_resolver::resolvers_with_conditions(true, conditions);
         let resolver = if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
             esm
         } else {

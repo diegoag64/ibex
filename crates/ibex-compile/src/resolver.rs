@@ -162,6 +162,16 @@ pub trait ModuleResolver {
         self.resolve(req)
     }
 
+    /// @ref LLP 0019.003#6-source-loader — a hook may resolve two requests
+    /// with the same name but different import attributes to different modules.
+    fn resolve_static(
+        &mut self,
+        req: ResolveRequest<'_>,
+        _specifier_offset: u32,
+    ) -> std::result::Result<ResolvedModule, ResolveError> {
+        self.resolve(req)
+    }
+
     fn resolve(
         &mut self,
         req: ResolveRequest<'_>,
@@ -199,6 +209,7 @@ pub fn static_module_requests(filename: &str, source: &str) -> Vec<String> {
     let mut requests = Vec::new();
     for stmt in &parsed.program.body {
         let Some((literal, _)) = static_import(stmt) else { continue };
+        requests.push(literal.span.start.to_string());
         requests.push(literal.value.display().to_string());
         let clause = match stmt {
             Statement::ImportDeclaration(d) => d.with_clause.as_deref(),
@@ -295,7 +306,7 @@ pub(crate) struct Node<'a> {
     pub(crate) source: &'a str,
     pub(crate) program: Option<&'a Program<'a>>,
     pub(crate) semantic: Option<Semantic<'a>>,
-    pub(crate) dependencies: HashMap<String, usize>,
+    pub(crate) dependencies: HashMap<u32, usize>,
     pub(crate) static_dep_order: Vec<usize>,
     pub(crate) dynamic_imports: HashMap<u32, usize>,
     pub(crate) cjs_requires: HashMap<Span, usize>,
@@ -805,12 +816,13 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 if let Some((lit, kind)) = static_import(stmt) {
                     let spec = lit.value.display().to_string();
                     let (l, c) = line_index.line_col(lit.span.start);
-                    let target = match resolver.resolve(ResolveRequest {
+                    let request = ResolveRequest {
                         specifier: &spec,
                         importer_id: Some(&resolved.id),
                         importer_package: Some(&resolved.package_id),
                         import_kind: kind,
-                    }) {
+                    };
+                    let target = match resolver.resolve_static(request, lit.span.start) {
                         Ok(t) => t,
                         Err(e) => {
                             self.visiting_esm.remove(&resolved.id);
@@ -849,7 +861,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             return Err(e);
                         }
                     };
-                    dependencies.insert(spec, dep_id);
+                    dependencies.insert(lit.span.start, dep_id);
                     if !static_dep_order.contains(&dep_id) {
                         static_dep_order.push(dep_id);
                     }

@@ -376,7 +376,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::CallExpression(e) => {
                 if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span) {
-                    self.emit_cjs_require(dst, dep_mod, dep_kind)?;
+                    self.emit_cjs_require(dst, dep_mod, dep_kind, e)?;
                 } else if e.arguments.is_empty()
                     && !e.optional
                     && let Expression::Identifier(id) = &e.callee

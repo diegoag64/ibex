@@ -438,6 +438,166 @@ console.log([y,z,w,u,v].map(a=>a[0].columnNumber).join(','));
     assert_eq!(run(&dir, &["chain.cjs"], 0), "14,27,14,28,31\n");
 }
 
+// @ref LLP 0019.003#6-source-loader — registration after compilation can
+// change a literal require. Its target shares the ordinary filename cache.
+#[test]
+fn synchronous_hooks_redirect_literals_and_share_the_require_cache() {
+    let dir = TempDir::new("require-hooks");
+    fs::write(dir.path().join("original.js"), "module.exports = 5").unwrap();
+    fs::write(
+        dir.path().join("target.cjs"),
+        "module.exports = { value: 21 }",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.cjs"),
+        r#"
+const { registerHooks, createRequire } = require('node:module');
+let calls = 0;
+const first = registerHooks({
+  resolve(name, context, next) {
+    if (!context.conditions.includes('require')) throw Error('conditions');
+    return next(name === './original.js' ? './target.cjs' : name);
+  },
+  load(url, context, next) {
+    if (context.factor !== 2) throw Error('lost context');
+    const r = next(url);
+    calls++;
+    return { ...r, source: r.source.replace('21', String(context.factor * 21)) };
+  }
+});
+const last = registerHooks({load(url, context, next) { return next(url, {factor:2}); }});
+const value = require('./original.js');
+const other = createRequire(__filename)('./target.cjs');
+const filename = require.resolve('./original.js');
+console.log(value.value, value === other, calls, filename.endsWith('/target.cjs'));
+first.deregister();
+first.deregister();
+last.deregister();
+console.log(require('./original.js') === value);
+delete require.cache[filename];
+console.log(require('./original.js'));
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["main.cjs"], 0), "42 true 1 true\ntrue\n5\n");
+}
+
+#[test]
+fn synchronous_hooks_retry_failed_loads_and_reject_async_graphs() {
+    let dir = TempDir::new("hook-retry");
+    fs::write(dir.path().join("value.custom"), "raw bytes").unwrap();
+    fs::write(
+        dir.path().join("main.cjs"),
+        r#"
+const { registerHooks } = require('node:module');
+let count = 0;
+const hooks = registerHooks({
+  resolve(spec, context, next) {
+    if (spec === 'val' || spec === 'async') return {url:'virtual:' + spec, shortCircuit:true};
+    return next(spec);
+  },
+  load(url, context, next) {
+    if (url === 'virtual:val')
+      return {source:'export const n=21', format:'module', shortCircuit:true};
+    if (url === 'virtual:async')
+      return {source:'globalThis.ran=true;await 0', format:'module', shortCircuit:true};
+    if (url.endsWith('.custom')) {
+      if (!count++) throw Error('retry');
+      const source = Buffer.from("import {n} from 'val'; export default n*2");
+      return {source, format:'module', shortCircuit:true};
+    }
+    return next(url);
+  }
+});
+try { require('./value.custom') } catch(e) { console.log(e.message) }
+console.log(require('./value.custom').default, count);
+try { require('async') } catch(e) { console.log(e.code, !!globalThis.ran) }
+hooks.deregister();
+const bad = registerHooks({resolve() { return {url:'node:os'} }});
+try { require('node:fs') } catch(e) { console.log(e.code) }
+bad.deregister();
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&dir, &["main.cjs"], 0),
+        "retry\n42 2\nERR_REQUIRE_ASYNC_MODULE false\nERR_INVALID_RETURN_PROPERTY_VALUE\n"
+    );
+}
+
+#[test]
+fn synchronous_hooks_can_remove_themselves_during_resolution() {
+    let dir = TempDir::new("remove-hook");
+    fs::write(dir.path().join("real.mjs"), "export default 42").unwrap();
+    fs::write(
+        dir.path().join("main.mjs"),
+        r#"
+import { registerHooks, createRequire } from 'node:module';
+const req = createRequire(import.meta.url);
+const h = registerHooks({
+  resolve(name, context, next) {
+    if (name === 'mock') return {shortCircuit:true, url:'memory:mock'};
+    h.deregister();
+    return next(name);
+  },
+  load(url) {
+    if (url !== 'memory:mock') throw Error('stale hook');
+    return {shortCircuit:true, format:'commonjs', source:'module.exports = __filename'};
+  }
+});
+console.log(req('mock'), req.cache[req.resolve('mock')].loaded);
+console.log((await import('./real.mjs')).default);
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["main.mjs"], 0), "memory:mock true\n42\n");
+}
+
+#[test]
+fn synchronous_hooks_distinguish_import_attributes_and_parent_urls() {
+    let dir = TempDir::new("hook-attributes");
+    fs::write(dir.path().join("number.json"), "42").unwrap();
+    fs::write(
+        dir.path().join("pre.mjs"),
+        r#"
+import { registerHooks } from 'node:module';
+const url = new URL('./number.json', import.meta.url).href;
+registerHooks({
+  resolve(spec, context, next) {
+    if (spec === 'fixture') {
+      const format = context.importAttributes.type === 'json' ? 'json' : 'module';
+      return {url, format, shortCircuit:true};
+    }
+    return next(spec);
+  }
+});
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("input.mjs"),r#"
+import * as a from 'fixture' with {type:'json'};
+import * as b from 'fixture';
+import * as c from 'fixture' with {type:'json'};
+const parent = new URL('./dir/item.mjs', import.meta.url);
+console.log(a === c, a === b, a.default, b.default, import.meta.resolve('fixture').endsWith('number.json'));
+console.log(import.meta.resolve('./missing', parent) === new URL('./dir/missing', import.meta.url).href);
+"#).unwrap();
+    assert_eq!(
+        run(
+            &dir,
+            &[
+                "--import",
+                "./pre.mjs",
+                "--experimental-import-meta-resolve",
+                "input.mjs"
+            ],
+            0
+        ),
+        "true false 42 undefined true\ntrue\n"
+    );
+}
+
 // @ref LLP 0019.003#6-source-loader — application and loader use separate
 // realms. Registration synchronously completes initialization and transfer.
 #[cfg(feature = "workers")]

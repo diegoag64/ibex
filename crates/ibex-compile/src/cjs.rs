@@ -197,6 +197,7 @@ impl<'a> Lower<'_, '_, 'a> {
         dst: u8,
         dep_mod: usize,
         dep_kind: CjsDepKind,
+        call: &CallExpression<'_>,
     ) -> Result<()> {
         let mark = self.mark();
         let mods = self.synth_reg(SynthId::ModulesArray)?;
@@ -211,7 +212,17 @@ impl<'a> Lower<'_, '_, 'a> {
         if self.analysis.source_loader.is_some() {
             let parent = self.alloc()?;
             self.load_synth(parent, SynthId::CjsModule)?;
-            self.emit(Opcode::Call2, &[dst, run_dep, id_reg, parent]);
+            // @ref LLP 0019.003#6-source-loader — a synchronous hook installed
+            // after compilation must receive the caller's original specifier.
+            let Some(Expression::StringLiteral(lit)) = call.arguments[0]
+                .as_expression()
+                .map(|arg| arg.without_parentheses())
+            else {
+                unreachable!("collect_cjs_requires only records literal calls")
+            };
+            let spec = self.alloc()?;
+            self.string(spec, &lit.value.display().to_string());
+            self.emit(Opcode::Call3, &[dst, run_dep, id_reg, parent, spec]);
             self.release(mark);
             return Ok(());
         }

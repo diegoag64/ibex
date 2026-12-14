@@ -8,6 +8,16 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
   const cache = Module._cache = Object.create(null);
   // Consume each precompiled initializer once. After eviction a real file may have changed.
   const pending = Object.create(null);
+  const redirects = new Map();
+  const loadedBuiltins = new Set();
+  const moduleLoadList = proc.moduleLoadList = [];
+  function noteBuiltin(spec) {
+    const name = spec.startsWith("node:") ? spec.slice(5) : spec;
+    if (!loadedBuiltins.has(name)) {
+      loadedBuiltins.add(name);
+      moduleLoadList.push("NativeModule " + name);
+    }
+  }
   let main;
   let request;
   let importedMain = false;
@@ -76,8 +86,20 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
   }
 
   function bindRequire(parent, dir = parent.path) {
-    function resolveFile(spec, forRequire) {
-      const path = load(dir, spec);
+    function hooks() {
+      return ctx.hookRequire || (ctx.asyncRequires?.has(parent.filename) && ctx.workerRequire);
+    }
+    function resolveFile(spec, forRequire, paths, conditions) {
+      let path;
+      if (paths === undefined) path = load(dir, spec, false, conditions);
+      else {
+        if (!Array.isArray(paths))
+          throw Object.assign(new TypeError("options.paths must be an array"), {code:"ERR_INVALID_ARG_VALUE"});
+        for (const base of paths) {
+          path = load(pathResolve(base), spec, false, conditions);
+          if (path !== undefined) break;
+        }
+      }
       if (path === null) {
         const name = spec.startsWith("node:") ? spec : "node:" + spec;
         const err = new Error("ibex: unsupported Node built-in " + name);
@@ -92,16 +114,27 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
       if (path === undefined) throw missing(spec, parent);
       return path;
     }
-    function resolve(spec) {
-      return lookup(spec) !== undefined ? spec : resolveFile(spec, false);
+    function resolve(spec, options) {
+      const hook = hooks();
+      if (hook) return hook(spec, parent, resolveFile, true, options?.paths);
+      return lookup(spec) !== undefined ? spec : resolveFile(spec, false, options?.paths);
     }
     resolve.paths = spec => {
       if (lookup(spec) !== undefined) return null;
       return spec.startsWith("./") || spec.startsWith("../") ? [dir] : parent.paths.slice();
     };
     function require(spec) {
+      if (redirects.size) {
+        const key = dir + "\0" + spec;
+        const path = redirects.get(key);
+        if (path && (cache[path] || esm.get(path)?.started)) return requireFile(path, parent);
+        if (path) redirects.delete(key);
+      }
+      const hook = hooks();
+      if (hook) return hook(spec, parent, resolveFile, false);
       const builtin = lookup(spec);
       if (builtin !== undefined) {
+        noteBuiltin(spec);
         return !spec.startsWith("node:") && cache[spec] ? cache[spec].exports : builtin;
       }
       if (spec === "") {
@@ -118,6 +151,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     return require;
   }
 
+  ctx.requireURLs = new WeakMap();
   Module.createRequire = function createRequire(base) {
     let name = base;
     if (base instanceof URL || (typeof base === "string" && base.startsWith("file:"))) {
@@ -131,10 +165,25 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     }
     const filename = name.endsWith("/") ? name + "noop.js" : name;
     const parent = new Module(filename);
+    if (name !== base) ctx.requireURLs.set(parent, String(base));
     parent.filename = filename;
     parent.paths = searchPaths(parent.path);
     return bindRequire(parent);
   };
+
+  function requireGraph(path, parent, rows) {
+    // The nested bootstrap runs synchronously. Only its entry inherits this parent.
+    const previous = request;
+    request = { path, parent };
+    try {
+      const ns = rows ? load(path, [], rows) : load(path, Object.keys(cache).concat(Object.keys(pending)));
+      if (cache[path]) return cache[path].exports;
+      const linked = esm.get(path);
+      return linked ? requireExports(linked) : ns;
+    } finally {
+      request = previous;
+    }
+  }
 
   function requireFile(path, parent) {
     const cached = cache[path];
@@ -156,17 +205,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
         err.code = "ERR_NOT_IMPLEMENTED";
         throw err;
       }
-      // The nested bootstrap runs synchronously. Only its entry inherits this parent.
-      const previous = request;
-      request = { path, parent };
-      try {
-        const ns = load(path, Object.keys(cache).concat(Object.keys(pending)));
-        if (cache[path]) return cache[path].exports;
-        const linked = esm.get(path);
-        return linked ? requireExports(linked) : ns;
-      } finally {
-        request = previous;
-      }
+      return requireGraph(path, parent);
     }
     delete pending[path];
     const mod = new Module(path, parent);
@@ -177,6 +216,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     cache[path] = mod;
     try {
       mod.filename = path;
+      if (!path.startsWith("/")) ctx.requireURLs.set(mod, path);
       mod.paths = searchPaths(mod.path);
       Object.defineProperty(mod, "require", { value: bindRequire(mod), writable: true, configurable: true });
       if (init && (loader === javascript && mod._compile === compile || loader === json)) init(mod);
@@ -259,6 +299,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     let sourceMaps = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
+      if (flag === "--experimental-import-meta-resolve") continue;
       if (flag === "--enable-source-maps" || flag === "--no-enable-source-maps") {
         sourceMaps = flag === "--enable-source-maps";
         continue;
@@ -277,6 +318,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     return {requires, imports, sourceMaps};
   }
   const inherited = preloads ?? proc.execArgv;
+  const allowResolveParent = inherited.includes("--experimental-import-meta-resolve");
   ctx.workerExecArgv = flags => {
     if (flags == null) return inherited.slice();
     if (!Array.isArray(flags))
@@ -300,7 +342,10 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     isPreloading = true;
     try { for (const spec of requires) require(spec); }
     finally { isPreloading = false; }
-    if (!importedMain && !isESM && !ctx.hookImport) return evaluate();
+    if (!importedMain && !isESM) {
+      if (ctx.hookRequire) return require(entry);
+      if (!ctx.hookImport) return evaluate();
+    }
 
     // The CommonJS entry checkpoint happens after evaluation. When the entry
     // will start asynchronously, finish preload ticks before any promise jobs.
@@ -342,6 +387,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
           record = { key, async: asyncFlags[id], ns: mods[id], evaluate() {
             if (!record.started) {
               record.started = true;
+              if (key.startsWith("node:")) noteBuiltin(key);
               ctx.registerSourceMap(key, initializers[id], sourceMapInfo);
             }
             return original(id);
@@ -364,13 +410,17 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
       };
     }
 
-    function run(id, parent) {
+    function run(id, parent, specifier) {
+      if (parent && specifier !== undefined &&
+          (ctx.hookRequire || (redirects.size && redirects.has(parent.path + "\0" + specifier))))
+        return parent.require(specifier);
       const path = paths[id];
       if (path && typeof path === "object") return parent ? requireESM(path, parent) : path.evaluate();
       if (!path || path.startsWith("__ibex_")) {
         if (parent && path && path.startsWith("__ibex_node/")) {
           const spec = path.slice("__ibex_node/".length, -".cjs".length);
           if (!spec.startsWith("node:") && cache[spec]) return cache[spec].exports;
+          noteBuiltin(spec);
         }
         const result = original(id);
         return parent ? mods[count + 2][id].exports : result;
@@ -388,8 +438,8 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
       if (!path.endsWith(".json")) mods[count + 2][id] = cache[path] || { exports: mods[id].default };
     }
     if (!startup) return run;
-    return function bootstrap(id, parent) {
-      if (!startup) return run(id, parent);
+    return function bootstrap(id, parent, specifier) {
+      if (!startup) return run(id, parent, specifier);
       const flags = startup;
       startup = undefined;
       return start(flags, () => run(id, parent), typeof paths[id] === "object");
@@ -404,16 +454,21 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
   };
   link.importMeta = url => {
     url = ctx.originalModuleURL?.(url) ?? url;
-    if (!url.startsWith("file:"))
-      return Object.assign(Object.create(null), {url,main:false,resolve:spec => new URL(spec,url).href});
-    const filename = fileURLToPath(url);
-    const dirname = pathDirname(filename);
-    function resolve(specifier) {
+    function resolve(specifier, parent = url) {
       const spec = String(specifier);
+      if (!allowResolveParent) parent = url;
+      if (parent instanceof URL) parent = parent.href;
+      if (typeof parent !== "string")
+        throw Object.assign(new TypeError("Expected a parent URL"), {code:"ERR_INVALID_ARG_TYPE"});
+      if (ctx.hookResolve) return ctx.hookResolve(spec, parent);
       if (spec.startsWith("node:")) return spec;
       if (lookup(spec) !== undefined) return "node:" + spec;
-      if (/^(?:\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(spec)) return new URL(spec, url).href;
-      const path = load(dirname, spec, true);
+      if (/^[a-z][a-z\d+.-]*:/i.test(spec)) return new URL(spec).href;
+      if (!parent.startsWith("file:"))
+        throw Object.assign(new TypeError("Cannot resolve " + spec + " from " + parent), {code:"ERR_UNSUPPORTED_RESOLVE_REQUEST"});
+      if (/^\.{0,2}\//.test(spec)) return new URL(spec, parent).href;
+      const filename = fileURLToPath(parent);
+      const path = load(pathDirname(filename), spec, true);
       if (path === null) return "node:" + spec;
       if (path === undefined) {
         const err = new Error("Cannot find package '" + spec + "' imported from " + filename);
@@ -422,7 +477,9 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
       }
       return modules["node:url"].pathToFileURL(path).href;
     }
-    return Object.assign(Object.create(null), { dirname, filename, main: filename === entry, resolve, url });
+    if (!url.startsWith("file:")) return Object.assign(Object.create(null), {url,main:false,resolve});
+    const filename = fileURLToPath(url);
+    return Object.assign(Object.create(null), { dirname:pathDirname(filename), filename, main:filename === entry, resolve, url });
   };
 
   // A dynamic import always crosses an asynchronous boundary, even if its
@@ -461,7 +518,10 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
       return record.ns;
     }
     if (namespaces.has(path)) return namespaces.get(path);
-    if (builtin !== undefined) return namespace(path, builtin);
+    if (builtin !== undefined) {
+      noteBuiltin(path);
+      return namespace(path, builtin);
+    }
     if (cache[path] || pending[path] || path.endsWith(".json")) {
       return namespace(path, requireFile(path, undefined));
     }
@@ -473,12 +533,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     return load(path, Object.keys(cache).concat(Object.keys(pending)));
   }
 
-  // A graph prepared by asynchronous hooks uses these same live records.
-  ctx.importHookGraph = async (id, rows) => {
-    const builtin = id.startsWith("node:") ? lookup(id) : undefined;
-    if (builtin !== undefined || namespaces.has(id) || esm.get(id)?.started || cache[id]) {
-      return importResolved(id, builtin);
-    }
+  function replaceInitializers(rows) {
     // Literal imports may have a precompiled initializer for the original
     // source. Replace only unstarted records, leaving live bindings intact.
     for (let i = 0; i < rows.length;) {
@@ -488,7 +543,37 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
       delete pending[key];
       i += 3;
     }
+  }
+  ctx.importHookGraph = async (id, rows) => {
+    const builtin = id.startsWith("node:") ? lookup(id) : undefined;
+    if (builtin !== undefined || namespaces.has(id) || esm.get(id)?.started || cache[id])
+      return importResolved(id, builtin);
+    replaceInitializers(rows);
     return load(id, [], rows);
+  };
+  ctx.hasLiveESM = id => esm.get(id)?.started;
+  // @ref LLP 0019.003#6-source-loader — keep redirects only while their
+  // targets are cached. A require cycle can see a partially initialized module.
+  ctx.requireHookGraph = (spec, parent, id, prepare) => {
+    if (id.startsWith("node:") && !prepare) {
+      const builtin = lookup(id);
+      if (builtin === undefined)
+        throw Object.assign(new Error("No such built-in module: " + id), {code:"ERR_UNKNOWN_BUILTIN_MODULE"});
+      noteBuiltin(id);
+      return builtin;
+    }
+    const key = parent.path + "\0" + spec;
+    redirects.set(key, id);
+    try {
+      if (cache[id] || esm.get(id)?.started || !prepare) return requireFile(id, parent);
+      const rows = prepare();
+      if (!rows) return requireFile(id, parent);
+      replaceInitializers(rows);
+      return requireGraph(id, parent, rows);
+    } catch (error) {
+      redirects.delete(key);
+      throw error;
+    }
   };
 
   Object.defineProperty(globalThis, "__ibex_link_source", {value: link, configurable: true, writable: true});
