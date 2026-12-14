@@ -18,6 +18,146 @@ const open = server => connect(server.address().port,'127.0.0.1');
     check_http_client(name, &program, "ok\n");
 }
 
+// @ref LLP 0019.003#5-http-server — send the second request only after
+// receiving part of the first reply. Neither handler can finish alone.
+#[test]
+fn pipelined_requests_are_dispatched_while_streaming() {
+    check(
+        "stream-pipeline.mjs",
+        r#"const replies = [], finished = [];
+const server = createServer((req,res) => {
+  replies.push(res);
+  res.on('finish',() => finished.push(req.url));
+  if (req.url === '/1') {
+    res.write('start');
+  } else {
+    assert.equal(req.socket,replies[0].socket);
+    assert.equal(res.socket,null);
+    if (req.url === '/3') {
+      replies[2].end('three');
+      replies[1].end('two');
+      replies[0].end('one');
+    }
+  }
+});
+await listen(server);
+const peer = open(server);
+const request = i => 'GET /'+i+' HTTP/1.1\r\nHost: localhost\r\n'+
+  (i === 3 ? 'Connection: close\r\n' : '')+'\r\n';
+let data = '', sent = false;
+peer.on('data',chunk => {
+  data += chunk;
+  if (!sent && data.includes('start')) {
+    sent = true;
+    peer.write(request(2)+request(3));
+  }
+});
+peer.write(request(1));
+await once(peer,'close');
+assert.deepEqual(finished,['/1','/2','/3']);
+assert.deepEqual(data.match(/start|one|two|three/g),['start','one','two','three']);
+await new Promise(resolve => server.close(resolve));
+"#,
+    );
+}
+
+#[test]
+fn pipelined_request_preserves_active_response_timeout() {
+    check(
+        "pipeline-timeout.mjs",
+        r#"const seen = [], timedOut = [];
+const server = createServer((req,res) => {
+  seen.push(req.url);
+  if (req.url === '/1') return res.end('first');
+  res.setTimeout(100, () => timedOut.push(req.url));
+});
+server.on('timeout',socket => socket.destroy());
+await listen(server);
+const peer = open(server);
+peer.resume();
+peer.write([1,2,3].map(i => 'GET /'+i+' HTTP/1.1\r\nHost: localhost\r\n\r\n').join(''));
+await once(peer,'close');
+assert.deepEqual(seen,['/1','/2','/3']);
+assert.deepEqual(timedOut,['/2']);
+await new Promise(resolve => server.close(resolve));
+"#,
+    );
+}
+
+#[test]
+fn pipelined_responses_keep_their_own_request_number() {
+    check(
+        "pipeline-limit.mjs",
+        r#"const waiting = [], seen = [], dropped = [];
+const server = createServer((req,res) => {
+  waiting.push(res);
+  seen.push(req.url);
+  if (waiting.length === 4) {
+    while (waiting.length) {
+      const next = waiting.pop();
+      next.end('reply'+next.req.url);
+    }
+  }
+});
+server.maxRequestsPerSocket = 40;
+server.on('dropRequest', req => dropped.push(req.url));
+await listen(server);
+const peer = open(server);
+let data = '';
+peer.on('data', chunk => data += chunk);
+const paths = Array.from({length:42}, (_,i) => '/'+i);
+peer.write(paths.map((path,i) => 'GET '+path+' HTTP/1.1\r\nHost: localhost\r\n'+
+  (i === paths.length-1 ? 'Connection: close\r\n' : '')+'\r\n').join(''));
+await once(peer,'close');
+assert.deepEqual(seen,paths.slice(0,40));
+assert.deepEqual(dropped,paths.slice(40));
+const replies = data.split('HTTP/1.1 ').slice(1);
+assert.equal(replies.length,42);
+for (let i = 0; i < 40; i++) {
+  assert(replies[i].endsWith('reply/'+i));
+  assert(replies[i].includes('Connection: '+(i === 39 ? 'close' : 'keep-alive')));
+}
+assert(replies[40].startsWith('503 ') && replies[41].startsWith('503 '));
+await new Promise(resolve => server.close(resolve));
+"#,
+    );
+}
+
+#[test]
+fn pipeline_keeps_upload_framing_and_host_checks() {
+    check(
+        "pipeline-boundaries.mjs",
+        r#"const requests = [];
+const server = createServer((req,res) => {
+  requests.push(req.url);
+  if (req.url === '/first') setImmediate(() => res.end('first'));
+  else {
+    let data = '';
+    req.on('data', chunk => data += chunk);
+    req.on('end', () => res.end(data));
+  }
+});
+await listen(server);
+async function send(tail) {
+  const peer = open(server);
+  let data = '';
+  peer.on('data', chunk => data += chunk);
+  peer.write('GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n'+tail);
+  await once(peer,'close');
+  return data;
+}
+const payload = 'bytes\r\n\r\nGET / HTTP/1.1\r\n\r\n';
+const upload = await send('POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'+
+  'Content-Length: '+payload.length+'\r\n\r\n'+payload);
+assert(upload.endsWith(payload));
+const rejected = await send('GET /other HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n');
+assert.deepEqual(rejected.match(/HTTP\/1\.1 \d+/g),['HTTP/1.1 200','HTTP/1.1 403']);
+assert.deepEqual(requests,['/first','/upload','/first']);
+await new Promise(resolve => server.close(resolve));
+"#,
+    );
+}
+
 #[test]
 fn idle_connections_and_shutdown() {
     check(

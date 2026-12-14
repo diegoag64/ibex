@@ -130,6 +130,7 @@ export function init(host, handle) {
       );
     } catch (_) {}
     state.closed = true;
+    if (state.response) state.response._transport?._detach(state.response);
     finishReq(reqId, state);
   }
 
@@ -370,9 +371,33 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         if (!server.emit("timeout", this) && !requestHandled && !responseHandled) this.destroy();
       });
     }
+    // @ref LLP 0019.003#5-http-server — applications can finish pipelined
+    // replies out of order. The oldest response owns the socket timer.
+    _attach(response, upload) {
+      response._requestNumber = this._requests;
+      response._transport = this;
+      this._upload = upload;
+      if (this._response) (this._following ??= []).push(response);
+      else {
+        this._response = response;
+        response.socket = this;
+      }
+    }
     _detach(response) {
-      if (this._response !== response) return;
+      if (this._response !== response) {
+        const index = this._following?.indexOf(response);
+        if (index >= 0) this._following.splice(index,1);
+        return;
+      }
       this._response = null;
+      while (this._following?.length && !this.destroyed) {
+        const next = this._response = this._following.shift();
+        next.socket = this;
+        next.emit("socket",this);
+        if (!next._finishPending) return;
+        next._complete();
+        this._response = null;
+      }
       const {keepAliveTimeout: ms, keepAliveTimeoutBuffer: buffer} = this.server;
       if (Number.isFinite(ms) && ms > 0)
         this.setTimeout(ms + (Number.isFinite(buffer) && buffer >= 0 ? buffer : 1000));
@@ -687,7 +712,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         const close = this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(requested) ||
           /(?:^|,)\s*close\s*(?:,|$)/i.test(requested) ||
           (status === 204 || status === 304) && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
-        this._lastAllowed = !close && max > 0 && this.socket?._requests >= max;
+        this._lastAllowed = !close && max > 0 && this._requestNumber >= max;
         pairs.push(["Connection", close || this._lastAllowed ? "close" : "keep-alive"]);
         if (!close && !this._lastAllowed && idle > 0 && !this.hasHeader("keep-alive")) {
           const limit = max > 0 ? ", max=" + max : "";
@@ -744,7 +769,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       const {status,message,pairs} = this._pendingHead;
       this._pendingHead = null;
       this.socket?._touch();
-      if (this._lastAllowed) this.socket._exhausted = true;
+      if (this._lastAllowed) this._transport._exhausted = true;
       if (!host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
           this._hasBody && first?.length ? first : undefined, this._endBytes !== undefined, this._lastAllowed)) this.destroy();
     }
@@ -837,6 +862,15 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         return;
       }
       host.httpSrvRespEnd(this._id);
+      if (this._transport && this._transport._response !== this) {
+        this._finishPending = true;
+        return;
+      }
+      this._complete();
+      this._transport?._detach(this);
+    }
+    _complete() {
+      this._finishPending = false;
       this._done();
       this.writableFinished = true;
       // A 1.0 peer without a keep-alive agreement observes EOF after
@@ -845,12 +879,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         this.socket.writableEnded = true;
         this.socket.writable = false;
       }
-      this.socket?._detach(this);
       proc.nextTick(() => {
         if (finished.hasSubscribers) finished.publish({
           request:this.req, response:this, server:this._server, socket:this.req.socket,
         });
         this.emit("finish");
+        this.closed = true;
         this.emit("close");
       });
     }
@@ -862,11 +896,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         this.socket?.destroy(err);
         return this;
       }
-      this.socket?._detach(this);
+      this._transport?._detach(this);
       this.req.destroy();
       host.httpSrvRespAbort(this._id);
       this._done();
       if (err) this.emit("error", err);
+      this.closed = true;
       this.emit("close");
       return this;
     }
@@ -1004,7 +1039,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             return;
           }
           if (socket) {
-            if (socket._requests) socket.setTimeout(this.timeout);
+            // Reset an idle keep-alive timer, but preserve the active
+            // response's timeout when more requests arrive behind it.
+            if (socket._requests && !socket._response) socket.setTimeout(this.timeout);
             else socket._touch();
             socket._requests = (socket._requests || 0) + 1;
           }
@@ -1026,10 +1063,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           if (socket && (socket._exhausted || this.maxRequestsPerSocket > 0 &&
               socket._requests > this.maxRequestsPerSocket)) {
             const res = state.response = new ServerResponse(req, id, done);
-            res.socket = socket;
             res._server = this;
-            socket._response = res;
-            socket._upload = state.upload;
+            socket._attach(res, state.upload);
             this.emit("dropRequest", req, socket);
             // Read the rejected upload under the same body budget and
             // deadline before allowing a subsequent pipelined request.
@@ -1086,11 +1121,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           if (started.hasSubscribers) started.publish({
             request:req, response:res, server:this, socket:req.socket,
           });
-          res.socket = req.socket;
-          if (socket) {
-            socket._upload = state.upload;
-            socket._response = res;
-          }
+          socket?._attach(res, state.upload);
           if (state.upload && /^100-continue$/i.test(req.headers.expect)) {
             res._expectContinue = true;
             if (this.emit("checkContinue", req, res)) return;

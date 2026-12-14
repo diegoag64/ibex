@@ -86,6 +86,7 @@ enum Phase {
 #[derive(Clone, Copy)]
 pub(super) struct State {
     phase: Phase,
+    active: usize,
     start: Instant,
     id: u64,
     committed: bool,
@@ -96,6 +97,7 @@ impl State {
     fn new() -> Self {
         Self {
             phase: Phase::New,
+            active: 0,
             start: Instant::now(),
             id: 0,
             committed: false,
@@ -103,7 +105,7 @@ impl State {
         }
     }
     fn idle(self) -> bool {
-        matches!(self.phase, Phase::New | Phase::Idle)
+        self.active == 0 && matches!(self.phase, Phase::New | Phase::Idle)
     }
 }
 
@@ -152,6 +154,7 @@ impl HttpConnection {
                 Phase::Responding
             };
             s.id = id;
+            s.active += 1;
             s.committed = false;
         });
         Exchange(self.clone(), id)
@@ -210,8 +213,11 @@ pub(super) struct Exchange(Arc<HttpConnection>, u64);
 impl Drop for Exchange {
     fn drop(&mut self) {
         self.0.state.send_if_modified(|s| {
+            // A later request may have been rejected while the earlier
+            // response is still streaming. The socket stays busy for both.
+            s.active -= 1;
             if s.id != self.1 {
-                return false;
+                return s.active == 0;
             }
             if let Some(start) = s.read_ahead.take() {
                 s.start = start;
@@ -227,7 +233,8 @@ impl Drop for Exchange {
 // Only observe an actual read. Idle keep-alive time does not count
 // towards the next header deadline. Hyper remains the sole HTTP parser.
 struct Tracked {
-    buffered: Bytes,
+    buffered: Vec<u8>,
+    pipeline: Arc<Mutex<pipeline::Pipeline>>,
     tail: [u8; 4],
     io: Box<dyn HttpIo>,
     connection: Arc<HttpConnection>,
@@ -238,14 +245,30 @@ impl AsyncRead for Tracked {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        let mut pipe = this.pipeline.lock().unwrap();
+        if pipe.holding() {
+            return pipe.read(cx, &mut this.io, &mut this.buffered, buf);
+        }
         let n = buf.filled().len();
-        let result = if self.buffered.is_empty() {
-            Pin::new(&mut self.io).poll_read(cx, buf)
+        let result = if this.buffered.is_empty() {
+            let result = Pin::new(&mut this.io).poll_read(cx, buf);
+            let bytes = &buf.filled()[n..];
+            let len = pipe.split(bytes, &this.tail);
+            if len < bytes.len() {
+                this.buffered.extend_from_slice(&bytes[len..]);
+                buf.set_filled(n + len);
+            }
+            result
         } else {
-            let len = buf.remaining().min(self.buffered.len());
-            buf.put_slice(&self.buffered.split_to(len));
+            let max = buf.remaining().min(this.buffered.len());
+            let len = pipe.split(&this.buffered[..max], &this.tail);
+            buf.put_slice(&this.buffered[..len]);
+            this.buffered.drain(..len);
+            pipe.consumed(len);
             Poll::Ready(Ok(()))
         };
+        drop(pipe);
         let bytes = &buf.filled()[n..];
         if !bytes.is_empty() {
             // The empty line terminating a head can straddle reads.
@@ -253,7 +276,8 @@ impl AsyncRead for Tracked {
             let take = bytes.len().min(4);
             self.tail.rotate_left(take);
             self.tail[4 - take..].copy_from_slice(&bytes[bytes.len() - take..]);
-            let partial = self.tail != *b"\r\n\r\n" && !self.tail.ends_with(b"\n\n");
+            let partial = !self.buffered.is_empty()
+                || (self.tail != *b"\r\n\r\n" && !self.tail.ends_with(b"\n\n"));
             self.connection.read(partial);
         }
         result
@@ -341,7 +365,7 @@ impl Listener {
             .header_read_timeout(cfg.idle_timeout);
         if !cfg.node_http {
             let svc = service_fn(move |req| {
-                handle_hyper_request(req, cfg.clone(), None, tx.clone(), pending.clone())
+                handle_hyper_request(req, cfg.clone(), None, tx.clone(), pending.clone(), None)
             });
             let mut conn = builder.serve_connection(TokioIo::new(io), svc);
             tokio::select! {
@@ -379,22 +403,16 @@ impl Listener {
         }
 
         builder.title_case_headers(true);
+        let pipeline = pipeline::Pipeline::new(cfg.clone(), c.clone(), tx.clone(), pending);
         let mut io = Tracked {
             io,
             connection: c.clone(),
-            buffered: Bytes::new(),
+            pipeline: pipeline.clone(),
+            buffered: Vec::new(),
             tail: [0; 4],
         };
         loop {
-            let svc = service_fn(|req| {
-                handle_hyper_request(
-                    req,
-                    cfg.clone(),
-                    Some(c.clone()),
-                    tx.clone(),
-                    pending.clone(),
-                )
-            });
+            let svc = service_fn(|req| pipeline::Pipeline::serve(&pipeline, req));
             let mut conn = builder.serve_connection(TokioIo::new(io), svc);
             let action = tokio::select! {
                 result = &mut conn => {
@@ -430,9 +448,9 @@ impl Listener {
                     if !io.buffered.is_empty() {
                         let mut bytes = parts.read_buf.to_vec();
                         bytes.extend_from_slice(&io.buffered);
-                        io.buffered = bytes.into();
+                        io.buffered = bytes;
                     } else {
-                        io.buffered = parts.read_buf;
+                        io.buffered = parts.read_buf.to_vec();
                     }
                     continue;
                 }

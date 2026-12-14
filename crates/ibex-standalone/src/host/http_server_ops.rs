@@ -44,6 +44,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot};
 use super::tcp_ops::{self, BoundListener, HttpIo, SocketPath, Upgrade};
 
 mod connection;
+mod pipeline;
 mod upload;
 
 pub const OP_HTTP_SRV_LISTEN: u16 = 90;
@@ -516,6 +517,7 @@ async fn handle_hyper_request(
     connection: Option<Arc<HttpConnection>>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
+    admitted: Option<oneshot::Sender<()>>,
 ) -> io::Result<hyper::Response<HyperRespBody>> {
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let exchange = connection
@@ -676,6 +678,9 @@ async fn handle_hyper_request(
         return Ok(simple_response(StatusCode::SERVICE_UNAVAILABLE, "Server closed"));
     }
 
+    if let Some(sent) = admitted {
+        let _ = sent.send(());
+    }
     // Wait for JS handler to send response head (or detect client cancellation if hyper drops future).
     struct CancelBeforeHead {
         req_id: u64,
