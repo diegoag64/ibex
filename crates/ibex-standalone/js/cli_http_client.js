@@ -23,7 +23,8 @@ export function init(host, handle) {
   // Keep the HTTP path out of net.connect: its "path" option selects a local pipe.
   function connectOptions(options) {
     const opts = {...options, noDelay:options.noDelay ?? true};
-    delete opts.path;
+    if (opts.socketPath != null) opts.path = opts.socketPath;
+    else delete opts.path;
     delete opts.signal;
     return opts;
   }
@@ -214,7 +215,7 @@ export function init(host, handle) {
       const expected = this.agent?.protocol || defaults.globalAgent.protocol;
       if (protocol !== expected)
         throw error("ERR_INVALID_PROTOCOL", 'Protocol "' + protocol + '" not supported. Expected "' + expected + '"', TypeError);
-      if (opts.socketPath) throw error("ERR_NOT_IMPLEMENTED", "HTTP over local pipes is unavailable");
+      this.socketPath = opts.socketPath;
       if (opts.method != null && typeof opts.method !== "string") {
         const method = opts.method;
         const received = typeof method === "object" && method.constructor?.name ?
@@ -710,6 +711,8 @@ export function init(host, handle) {
     const cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
     let opts;
     if (typeof args[0] === "object") opts = {...args[0]};
+    else if (typeof args[0] === "string" && !(Number(args[0]) >= 0))
+      opts = {...args[1], path:args[0]};
     else {
       const port = args.shift();
       const host = typeof args[0] === "string" ? args.shift() : undefined;

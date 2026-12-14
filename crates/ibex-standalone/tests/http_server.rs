@@ -836,35 +836,9 @@ export function main() {}
     assert!(String::from_utf8_lossy(&build.stderr).contains("TCP sockets"), "{build:?}");
 }
 
-// @ref LLP 0019.003#52-http-client — run the same applications against the standalone source and stub hosts.
-fn check_http_client(name: &str, script: &str, expected: &str) {
-    let dir = TempDir::new("http_client");
-    let entry = dir.path().join(name);
-    let exe = dir.path().join("client");
-    std::fs::write(&entry, script).unwrap();
-    let build = Command::new(ibex_bin())
-        .args([
-            "build",
-            "--bundler",
-            "native",
-            "--stub",
-            env!("CARGO_BIN_EXE_ibex-stub"),
-        ])
-        .arg(&entry)
-        .arg("-o")
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{build:?}");
-    for result in [
-        Command::new(ibex_bin()).arg(&entry).output(),
-        Command::new(&exe).output(),
-    ] {
-        let out = result.unwrap();
-        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
-    }
-}
+#[path = "http_server/client.rs"]
+mod client;
+use client::check_http_client;
 
 // @ref LLP 0019.003#5-http-server — clients send the rest only after JS sees the first bytes.
 #[test]
@@ -1469,9 +1443,10 @@ const server = createServer({cert, key}, (req, res) => {
 });
 assert(server instanceof Server && Server === https.Server);
 server.on('secureConnection', () => handshakes++);
-server.listen(0, '127.0.0.1', () => {
-  const address = {host:'127.0.0.1', port:server.address().port};
-  const plain = net.connect(address, () => {
+server.listen(ENDPOINT, () => {
+  const local = typeof server.address() === 'string';
+  const address = local ? {socketPath:server.address()} : {host:'127.0.0.1', port:server.address().port};
+  const plain = net.connect(local ? server.address() : address, () => {
     plain.write('GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
   });
   let response = '';
@@ -1490,9 +1465,9 @@ server.listen(0, '127.0.0.1', () => {
     });
   });
 });"#;
-    check_http_client(
-        "secure.mjs",
-        &script.replace("DIR", &format!("{:?}", dir.path())),
-        "POST /alpha?q=42 true true localhost\n200 passed reply hello\nclosed 1\n",
-    );
+    let script = script.replace("DIR", &format!("{:?}", dir.path()));
+    let expected = "POST /alpha?q=42 true true localhost\n200 passed reply hello\nclosed 1\n";
+    check_http_client("secure.mjs", &script.replace("ENDPOINT", "0, '127.0.0.1'"), expected);
+    #[cfg(unix)]
+    check_http_client("secure.mjs", &script.replace("ENDPOINT", "'tls.sock'"), expected);
 }

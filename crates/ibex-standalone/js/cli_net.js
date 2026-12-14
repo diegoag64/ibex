@@ -160,17 +160,43 @@ export function init(host, handle) {
     const first = args[0];
     if (first && typeof first === "object") {
       if (first.blockList != null) throw error("ERR_NOT_IMPLEMENTED", "BlockList is unavailable");
-      if (first.fd !== undefined || first.path !== undefined)
-        throw error("ERR_NOT_IMPLEMENTED", "Only TCP sockets are supported");
+      if (first.fd !== undefined && first.fd >= 0)
+        throw error("ERR_NOT_IMPLEMENTED", "Cannot adopt an existing descriptor");
       return first;
     }
+    if (typeof first === "string" && !(Number(first) >= 0))
+      return {path:first, backlog:args[1]};
     const host = typeof args[1] === "string" ? args[1] : undefined;
     return {port: first, host, backlog: host === undefined ? args[1] : args[2]};
   }
   function callback(args) {
     return typeof args[args.length - 1] === "function" ? args.pop() : undefined;
   }
-  function family(address) { return address.includes(":") ? "IPv6" : "IPv4"; }
+  function family(address) { return address === undefined ? undefined : address.includes(":") ? "IPv6" : "IPv4"; }
+  function socketPath(value) {
+    if (typeof value !== "string")
+      throw error("ERR_INVALID_ARG_TYPE", 'The "path" argument must be a string', TypeError);
+    if (!value || value.includes("\0"))
+      throw error("ERR_INVALID_ARG_VALUE", "Invalid socket path", TypeError);
+    return value;
+  }
+  function pipeOptions(opts) {
+    return { path:socketPath(opts.path), backlog:Number(opts.backlog) || 511,
+      mode:(opts.readableAll ? 0o444 : 0) | (opts.writableAll ? 0o222 : 0) };
+  }
+  handle._ctx.pipeOptions = pipeOptions;
+  function pipeError(err, path) {
+    const {syscall} = err;
+    let {code, errno} = err;
+    if (syscall === "listen" && code === "ENOENT") { code = "EACCES"; errno = -13; }
+    const description = {EADDRINUSE:"address already in use", EACCES:"permission denied", EINVAL:"invalid argument"}[code];
+    const detail = syscall === "listen" && description ? ": " + description : "";
+    const out = Object.assign(error(code, syscall + " " + code + detail + " " + path),
+      {errno, syscall, address:path});
+    if (syscall === "listen") out.port = -1;
+    return out;
+  }
+  handle._ctx.pipeError = pipeError;
   function local(info) {
     return { address: info.address, family: family(info.address), port: info.port };
   }
@@ -192,6 +218,11 @@ export function init(host, handle) {
       target.once("close", () => signal.removeEventListener("abort", fn));
     }
   }
+  function checkSignal(signal) {
+    if (signal !== undefined && (typeof signal?.aborted !== "boolean" ||
+        typeof signal.addEventListener !== "function" || typeof signal.removeEventListener !== "function"))
+      throw error("ERR_INVALID_ARG_TYPE", 'The "options.signal" property must be an AbortSignal', TypeError);
+  }
   function waterMark(n) {
     if (n === undefined) return CHUNK;
     if (!Number.isInteger(n) || n < 0) throw error("ERR_INVALID_ARG_VALUE", "Invalid highWaterMark", TypeError);
@@ -203,6 +234,11 @@ export function init(host, handle) {
       super();
       if (typeof opts === "number" || opts?.fd !== undefined)
         throw error("ERR_NOT_IMPLEMENTED", "Cannot adopt an existing descriptor");
+      checkSignal(opts.signal);
+      for (const key of ["objectMode","readableObjectMode","writableObjectMode"]) {
+        if (opts[key]) throw error("ERR_INVALID_ARG_VALUE",
+          "The property 'options." + key + "' is not supported. Received " + String(opts[key]), TypeError);
+      }
       this.allowHalfOpen = !!opts.allowHalfOpen;
       this.readableHighWaterMark = waterMark(opts.highWaterMark ?? opts.readableHighWaterMark);
       this.writableHighWaterMark = waterMark(opts.highWaterMark ?? opts.writableHighWaterMark);
@@ -255,14 +291,27 @@ export function init(host, handle) {
       if (this._id || this.connecting) throw error("ERR_SOCKET_ALREADY_BOUND", "Socket is already connected");
       const cb = callback(args);
       const opts = options(args);
-      if (opts.port === undefined) throw error("ERR_MISSING_ARGS", 'The "options" or "port" argument must be specified', TypeError);
+      // A local socket can carry HTTP options including a host and port.
+      // Never resolve that host or select a TCP address as a fallback.
+      if (opts.path != null) {
+        const path = socketPath(opts.path);
+        if (this.destroyed) this._reset();
+        this.connecting = true;
+        this._path = path;
+        if (cb) this.once("connect", cb);
+        if (opts.timeout) this.setTimeout(opts.timeout);
+        bindHandle(this, host.tcpConnect("", 0, 0, "", 0, false, 0, undefined, this._tlsName, this._tlsCa, path));
+        return this;
+      }
+      if (opts.port === undefined) throw error("ERR_MISSING_ARGS", 'The "options" or "port" or "path" argument must be specified', TypeError);
       const port = portNumber(opts.port);
       const hostname = opts.host || "localhost";
       const localPort = opts.localPort === undefined ? 0 : portNumber(opts.localPort);
       const family = opts.family === "IPv6" ? 6 : opts.family === "IPv4" ? 4 : opts.family || 0;
       if (![0,4,6].includes(family)) throw error("ERR_INVALID_ARG_VALUE", "Invalid IP family", TypeError);
       if (typeof hostname !== "string") throw error("ERR_INVALID_ARG_TYPE", "Invalid hostname", TypeError);
-      if (hostname.includes("\0")) throw error("ERR_INVALID_ARG_VALUE", "Invalid hostname", TypeError);
+      if (hostname.includes("\0")) throw error("ERR_INVALID_ARG_VALUE",
+        "The property 'options.host' must be a string without null bytes.", TypeError);
       if (opts.localAddress && !net.isIP(opts.localAddress))
         throw error("ERR_INVALID_IP_ADDRESS", "Invalid localAddress", TypeError);
       const lookup = net.isIP(hostname) ? null : opts.lookup ?? dns?.lookup;
@@ -276,6 +325,7 @@ export function init(host, handle) {
         throw error("ERR_OUT_OF_RANGE", "Invalid connection attempt timeout", RangeError);
       if (this.destroyed) this._reset();
       this.connecting = true;
+      this._path = undefined;
       this._host = hostname;
       this._port = port;
       if (cb) this.once("connect", cb);
@@ -594,24 +644,31 @@ export function init(host, handle) {
     }
     ref() { return handleRef(this, true); }
     unref() { return handleRef(this, false); }
-    address() { return this._address ? {...this._address} : null; }
+    address() { return typeof this._address === "string" ? this._address : this._address ? {...this._address} : null; }
     getConnections(cb) { proc.nextTick(() => cb(null, this._connections)); return this; }
     listen(...args) {
       if (this.listening) throw error("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
       const cb = callback(args);
       const opts = options(args);
-      if (!("port" in opts) || (opts.port != null && !["number","string"].includes(typeof opts.port)))
-        throw error("ERR_INVALID_ARG_VALUE", "Invalid listen options", TypeError);
+      const missing = !("port" in opts) && !("path" in opts);
+      if (missing || (!("port" in opts) && (typeof opts.path !== "string" || !opts.path)) ||
+          (opts.port != null && !["number","string"].includes(typeof opts.port))) {
+        const detail = missing ? 'must have the property "port" or "path"' : "is invalid";
+        throw error("ERR_INVALID_ARG_VALUE", "The argument 'options' " + detail +
+          ". Received " + modules["node:util"].inspect(opts), TypeError);
+      }
+      checkSignal(opts.signal);
+      const pipe = opts.port == null && opts.path != null ? pipeOptions(opts) : null;
       const port = portNumber(opts.port ?? 0);
-      const address = opts.host ?? "";
+      const address = pipe?.path ?? opts.host ?? "";
       if (typeof address !== "string") throw error("ERR_INVALID_ARG_TYPE", "Invalid hostname", TypeError);
       if (address.includes("\0")) throw error("ERR_INVALID_ARG_VALUE", "Invalid hostname", TypeError);
       let info;
       try {
-        info = host.tcpListen(address, port, Number(opts.backlog) || 511, !!opts.ipv6Only);
+        info = host.tcpListen(address, port, pipe?.backlog || Number(opts.backlog) || 511, !!opts.ipv6Only, !!pipe, pipe?.mode);
       } catch (err) {
-        err.address = address;
-        err.port = port;
+        if (pipe) err = pipeError(err, address);
+        else { err.address = address; err.port = port; }
         proc.nextTick(() => this.emit("error", err));
         return this;
       }
@@ -619,8 +676,8 @@ export function init(host, handle) {
       bindHandle(this, info.id);
       this.listening = true;
       this._closing = false;
-      this._address = local(info);
-      this._connectionKey = this._address.family.slice(-1) + ":" + info.address + ":" + port;
+      this._address = pipe?.path ?? local(info);
+      this._connectionKey = pipe ? "-1:" + address + ":-1" : this._address.family.slice(-1) + ":" + info.address + ":" + port;
       watchAbort(this, opts.signal, () => this.close());
       proc.nextTick(() => { if (this.listening && info.id === this._id) this.emit("listening"); });
       return this;
@@ -635,7 +692,7 @@ export function init(host, handle) {
       }
       this.listening = false;
       this._closing = true;
-      this._address = null;
+      if (typeof this._address !== "string") this._address = null;
       if (this._id) host.tcpClose(this._id, false);
       else this._maybeClose();
       return this;
@@ -725,7 +782,9 @@ export function init(host, handle) {
           value.hostname = target._host;
           target.emit("lookup", value, undefined, undefined, target._host);
         }
-        else if (target.connecting) {
+        else if (target.connecting && target._path) {
+          value = pipeError(value, target._path);
+        } else if (target.connecting) {
           value.address = target._host;
           value.port = target._port;
         }

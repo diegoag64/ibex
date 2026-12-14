@@ -170,31 +170,30 @@ const child = cp.spawn("cat", []);
 let childOut = "";
 child.stdout.setEncoding("utf8");
 child.stdout.on("data", (d) => {{ childOut += d; }});
+// @ref LLP 0019.003#44-child-processes — close follows pipe delivery.
+// A timer can fire before the OS schedules cat on a busy machine.
+const childClosed = new Promise(resolve => child.once("close", resolve));
+const linesRead = new Promise(resolve => rl.once("close", resolve));
 child.stdin.end("piped-async-ok");
 
-setTimeout(() => {{
+const fired = new Promise(resolve => setTimeout(() => {{
   events.push("TIMER_OK");
+  resolve();
+}}, 1));
+Promise.all([childClosed, linesRead, fired]).then(([code]) => {{
+  assert.strictEqual(code, 0);
   globalThis.__test_out = JSON.stringify({{
-    lockedOk,
-    enoentCode,
+    lockedOk, enoentCode,
     direntOk: entries.length === 1 && entries[0].name === "hello.txt" && entries[0].isFile(),
-    bufIdx,
-    ungz,
-    inf,
-    sha,
-    hmacLen: hmac.length,
-    uuidLen: uuid.length,
-    eq,
-    pbk,
-    hkd,
+    bufIdx, ungz, inf,
+    sha, hmacLen: hmac.length, uuidLen: uuid.length,
+    eq, pbk, hkd,
     qB: q.b,
     port: parsed.values.port,
-    events,
-    rlLines,
-    childOut,
+    events, rlLines, childOut,
   }});
   fs.rmSync(dir, {{ recursive: true, force: true }});
-}}, 25);
+}});
 "#,
         missing_path = sample.to_string_lossy(),
         tmp_prefix = tmp.join("sub-").to_string_lossy(),

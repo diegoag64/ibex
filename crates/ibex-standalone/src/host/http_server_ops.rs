@@ -3,7 +3,7 @@
 //! Architecture:
 //! - Reuses `net_ops::net_runtime_spawn()`'s lazily spawned `tokio` (`current_thread`) runtime
 //!   (0 threads until `Ibex.serve()` is invoked; 0 bytes in `ibex-vm`/`ibex-cli`/`cli`/`crypto`).
-//! - Binds `std::net::TcpListener` synchronously on the calling JS thread so `port: 0` returns
+//! - Binds TCP listeners and Node socket paths on the calling JS thread so `port: 0` returns
 //!   the OS-assigned ephemeral port immediately and `EADDRINUSE`/`EACCES` throw synchronously.
 //! - Enforces RFC 9112 `Host` validation, default loopback DNS-rebinding protection (`403`),
 //!   opt-in `allowedOrigins` checking (`403`), per-request `maxRequestBodyBytes` (`413`),
@@ -41,9 +41,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot};
-use super::tcp_ops::{self, HttpIo, Transport, Upgrade};
+use super::tcp_ops::{self, BoundListener, HttpIo, SocketPath, Upgrade};
 
 mod upload;
 
@@ -61,6 +60,7 @@ pub const OP_HTTP_SRV_CLOSE_CONNECTION: u16 = 118;
 pub const OP_HTTPS_CHECK: u16 = 132;
 pub const OP_HTTP_SRV_UPGRADE: u16 = 134;
 pub const OP_HTTP_SRV_READ: u16 = 136;
+pub const OP_HTTP_SRV_CONNECTIONS: u16 = 137;
 
 const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -76,8 +76,7 @@ static NEXT_PROMISE_ID: AtomicU64 = AtomicU64::new(1);
 // @ref LLP 0019.003#5-http-server — ownership ends on close or a single HTTP upgrade.
 pub struct HttpConnection {
     id: u64,
-    local: SocketAddr,
-    peer: SocketAddr,
+    endpoints: Option<(SocketAddr, SocketAddr)>,
     tls: Option<TlsInfo>,
     dispatched: AtomicBool,
     close: tokio::sync::Notify,
@@ -127,11 +126,15 @@ pub struct HttpServerControl {
     pub refed: bool,
     shutdown_tx: Option<oneshot::Sender<bool>>,
     stop_promise: Option<HostPromise>,
+    path: Option<Box<SocketPath>>,
+    capacity: usize,
+    slots: Arc<Semaphore>,
 }
 
 impl HttpServerControl {
     pub fn trigger_shutdown(&mut self, force: bool) {
         if let Some(tx) = self.shutdown_tx.take() {
+            self.path.take();
             let _ = tx.send(force);
         }
     }
@@ -141,11 +144,11 @@ struct ServerConfig {
     node_http: bool,
     tls: Option<tokio_rustls::TlsAcceptor>,
     server_id: u64,
-    bound_addr: SocketAddr,
+    bound_addr: Option<SocketAddr>,
     is_loopback: bool,
     idle_timeout: Option<Duration>,
     max_body_bytes: usize,
-    max_conns: usize,
+    slots: Arc<Semaphore>,
     allowed_hosts: Option<Vec<String>>,
     allowed_origins: Option<Vec<String>>,
     body_budget: Arc<Semaphore>,
@@ -526,10 +529,7 @@ async fn handle_hyper_request(
             if req.version() == http::Version::HTTP_11 {
                 return Ok(simple_response(StatusCode::BAD_REQUEST, "Missing Host header"));
             }
-            match cfg.bound_addr.ip() {
-                IpAddr::V6(v6) => format!("[{v6}]:{}", cfg.bound_addr.port()),
-                IpAddr::V4(v4) => format!("{v4}:{}", cfg.bound_addr.port()),
-            }
+            cfg.bound_addr.map_or_else(|| "localhost".into(), |addr| addr.to_string())
         }
     };
 
@@ -750,13 +750,13 @@ struct TlsInfo {
 
 // Share one HTTP/1 driver, including its cancellation and resource accounting.
 async fn run_server_loop(
-    std_listener: StdTcpListener,
+    std_listener: BoundListener,
     cfg: Arc<ServerConfig>,
     mut shutdown_rx: oneshot::Receiver<bool>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
 ) {
-    let listener = match TcpListener::from_std(std_listener) {
+    let listener = match std_listener.register() {
         Ok(l) => l,
         Err(_) => {
             let _ = event_tx.send(HostEvent::HttpServer(HttpServerEvent::Stopped {
@@ -766,7 +766,6 @@ async fn run_server_loop(
         }
     };
 
-    let conn_sem = Arc::new(Semaphore::new(cfg.max_conns));
     let conn_abort_notify = Arc::new(tokio::sync::Notify::new());
     let force_shutdown = loop {
         tokio::select! {
@@ -774,12 +773,12 @@ async fn run_server_loop(
                 break res.unwrap_or(true);
             }
             accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
+                let stream = match accepted {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                let _ = stream.set_nodelay(true);
-                let permit = match conn_sem.clone().try_acquire_owned() {
+                if let Some(s) = stream.tcp() { let _ = s.set_nodelay(true); }
+                let permit = match cfg.slots.clone().try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => {
                         drop(stream);
@@ -791,9 +790,8 @@ async fn run_server_loop(
                 let pm_c = pending_map.clone();
                 let stopped = conn_abort_notify.clone().notified_owned();
                 tokio::task::spawn_local(async move {
-                    let local = stream.local_addr().unwrap_or(cfg_c.bound_addr);
-                    let raw = Arc::new(stream);
-                    let stream = Transport(raw.clone());
+                    let Ok(endpoints) = stream.endpoints() else { return };
+                    let raw = stream.clone();
                     tokio::pin!(stopped);
                     let (io, tls): (Box<dyn HttpIo>, _) = if let Some(acceptor) = &cfg_c.tls {
                         let stream = tokio::select! {
@@ -819,8 +817,7 @@ async fn run_server_loop(
                     };
                     let connection = cfg_c.node_http.then(|| Arc::new(HttpConnection {
                         id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
-                        local,
-                        peer,
+                        endpoints,
                         tls,
                         dispatched: AtomicBool::new(false),
                         upgrade: Mutex::new(None),
@@ -917,6 +914,12 @@ async fn run_server_loop(
 pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_HTTPS_CHECK => tls_acceptor(vm, args).map(|_| Value::UNDEFINED),
+        OP_HTTP_SRV_CONNECTIONS => {
+            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let count = EVENT_LOOP.with(|el| el.borrow().http_servers.get(&id)
+                .map_or(0, |ctrl| ctrl.capacity - ctrl.slots.available_permits()));
+            Ok(Value::from_f64(count as f64))
+        }
         OP_HTTP_SRV_READ => {
             let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             let pending = shared_pending_map();
@@ -972,33 +975,49 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let allowed_origins =
                 read_opt_string_vec(vm, args.get(6).copied().unwrap_or(Value::NULL))?;
 
-            let bind_host = if hostname.eq_ignore_ascii_case("localhost") {
-                "127.0.0.1"
+            let node_http = args.get(7).and_then(|v| v.as_bool()).unwrap_or(false);
+            let (std_listener, bound_addr, path) = if let Some(v) = args.get(11).filter(|v| v.is_string()) {
+                if !node_http || super::EMBEDDED_CONFIG.with(|c| c.borrow().is_some()) {
+                    return Err(throw_io(vm, "Local socket paths require standalone Node networking"));
+                }
+                let path = to_string_val(vm, *v)?;
+                let backlog = args.get(12).and_then(|v| v.as_f64()).unwrap_or(511.0) as i32;
+                let mode = args.get(13).and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+                let (listener, guard) = tcp_ops::bind_path(&path, backlog, mode)
+                    .map_err(|e| tcp_ops::error_value(vm, "listen", &e))?;
+                (listener, None, Some(guard))
             } else {
-                hostname.as_str()
-            };
-            let addr: SocketAddr = if let Ok(ip) = bind_host.parse::<IpAddr>() {
-                SocketAddr::new(ip, port)
-            } else {
-                (bind_host, port)
-                    .to_socket_addrs()
-                    .map_err(|e| throw_errno(vm, &e, "listen", Some(&hostname)))?
-                    .next()
-                    .ok_or_else(|| {
-                        throw_io(vm, &format!("Ibex.serve: failed to resolve hostname {hostname:?}"))
-                    })?
-            };
+                let bind_host = if hostname.eq_ignore_ascii_case("localhost") {
+                    "127.0.0.1"
+                } else {
+                    hostname.as_str()
+                };
+                let addr: SocketAddr = if let Ok(ip) = bind_host.parse::<IpAddr>() {
+                    SocketAddr::new(ip, port)
+                } else {
+                    (bind_host, port)
+                        .to_socket_addrs()
+                        .map_err(|e| throw_errno(vm, &e, "listen", Some(&hostname)))?
+                        .next()
+                        .ok_or_else(|| {
+                            throw_io(vm, &format!("Ibex.serve: failed to resolve hostname {hostname:?}"))
+                        })?
+                };
 
-            let std_listener = StdTcpListener::bind(addr)
-                .map_err(|e| throw_errno(vm, &e, "listen", Some(&format!("{hostname}:{port}"))))?;
-            std_listener
-                .set_nonblocking(true)
-                .map_err(|e| throw_errno(vm, &e, "listen", None))?;
-            let bound_addr = std_listener
-                .local_addr()
-                .map_err(|e| throw_errno(vm, &e, "listen", None))?;
+                let std_listener = StdTcpListener::bind(addr)
+                    .map_err(|e| throw_errno(vm, &e, "listen", Some(&format!("{hostname}:{port}"))))?;
+                std_listener
+                    .set_nonblocking(true)
+                    .map_err(|e| throw_errno(vm, &e, "listen", None))?;
+                let bound_addr = std_listener
+                    .local_addr()
+                    .map_err(|e| throw_errno(vm, &e, "listen", None))?;
+                (BoundListener::Tcp(std_listener), Some(bound_addr), None)
+            };
 
             let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed);
+            let capacity = max_conns.clamp(1, 1024);
+            let slots = Arc::new(Semaphore::new(capacity));
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<bool>();
             let event_tx = EVENT_LOOP.with(|el| {
                 let mut el = el.borrow_mut();
@@ -1008,6 +1027,9 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                         refed: true,
                         shutdown_tx: Some(shutdown_tx),
                         stop_promise: None,
+                        path,
+                        capacity,
+                        slots: slots.clone(),
                     },
                 );
                 el.sender()
@@ -1019,14 +1041,14 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 None
             };
             let cfg = Arc::new(ServerConfig {
-                node_http: args.get(7).and_then(|v| v.as_bool()).unwrap_or(false),
+                node_http,
                 tls,
                 server_id,
                 bound_addr,
-                is_loopback: is_loopback_ip(bound_addr.ip()),
+                is_loopback: bound_addr.is_none_or(|addr| is_loopback_ip(addr.ip())),
                 idle_timeout,
                 max_body_bytes: max_body.min(64 * 1024 * 1024),
-                max_conns: max_conns.clamp(1, 1024),
+                slots,
                 allowed_hosts,
                 allowed_origins,
                 body_budget: Arc::new(Semaphore::new(MAX_GLOBAL_BODY_PERMITS)),
@@ -1044,9 +1066,12 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let r_o = vm.push_root(Value::from_object(obj));
             let res = (|| -> Result<(), Value> {
                 set_prop(vm, r_o, "id", Value::from_f64(server_id as f64))?;
-                let h_s = alloc_str_val(vm, &format_bound_host(bound_addr.ip()))?;
-                set_prop(vm, r_o, "hostname", h_s)?;
-                set_prop(vm, r_o, "port", Value::from_f64(bound_addr.port() as f64))
+                if let Some(addr) = bound_addr {
+                    let h_s = alloc_str_val(vm, &format_bound_host(addr.ip()))?;
+                    set_prop(vm, r_o, "hostname", h_s)?;
+                    set_prop(vm, r_o, "port", Value::from_f64(addr.port() as f64))?;
+                }
+                Ok(())
             })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
@@ -1267,16 +1292,14 @@ pub fn handle_http_server_event(
             let endpoints = if let Some(c) = connection
                 && HTTP_CONNECTIONS.with(|m| m.borrow_mut().insert(c.id, c.clone()).is_none())
             {
-                let local = scope
-                    .vm()
-                    .alloc_str(&c.local.ip().to_string())
-                    .map_err(|_| VmError::OutOfMemory)?;
-                let local = scope.root(Value::from_string(local));
-                let peer = scope
-                    .vm()
-                    .alloc_str(&c.peer.ip().to_string())
-                    .map_err(|_| VmError::OutOfMemory)?;
-                let peer = scope.root(Value::from_string(peer));
+                let addresses = if let Some((local, peer)) = c.endpoints {
+                    let a = scope.vm().alloc_str(&local.ip().to_string()).map_err(|_| VmError::OutOfMemory)?;
+                    let a = scope.root(Value::from_string(a));
+                    let b = scope.vm().alloc_str(&peer.ip().to_string()).map_err(|_| VmError::OutOfMemory)?;
+                    Some((a, local.port(), scope.root(Value::from_string(b)), peer.port()))
+                } else {
+                    None
+                };
                 let tls = if let Some(info) = &c.tls {
                     let name = if let Some(name) = &info.name {
                         let s = scope.vm().alloc_str(name).map_err(|_| VmError::OutOfMemory)?;
@@ -1290,7 +1313,7 @@ pub fn handle_http_server_event(
                 } else {
                     None
                 };
-                Some((local, c.local.port(), peer, c.peer.port(), tls))
+                Some((addresses, tls))
             } else {
                 None
             };
@@ -1348,11 +1371,13 @@ pub fn handle_http_server_event(
                     Value::UNDEFINED,
                     Value::UNDEFINED,
                 ];
-                if let Some((local, local_port, peer, peer_port, tls)) = endpoints {
-                    args[7] = scope.get(local);
-                    args[8] = Value::from_f64(local_port as f64);
-                    args[9] = scope.get(peer);
-                    args[10] = Value::from_f64(peer_port as f64);
+                if let Some((addresses, tls)) = endpoints {
+                    if let Some((local, local_port, peer, peer_port)) = addresses {
+                        args[7] = scope.get(local);
+                        args[8] = Value::from_f64(local_port as f64);
+                        args[9] = scope.get(peer);
+                        args[10] = Value::from_f64(peer_port as f64);
+                    }
                     if let Some((name, alpn, version)) = tls {
                         args[11] = scope.get(name);
                         args[12] = Value::from_bool(alpn);

@@ -17,7 +17,10 @@ use std::sync::{Arc, mpsc::Sender};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
+use tokio::net::{TcpSocket, TcpStream, lookup_host};
+
+mod listener;
+pub(super) use listener::{BoundListener, SocketPath, bind_path};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 pub(super) const LISTEN: u16 = 82;
@@ -34,10 +37,10 @@ const MAX_ACCEPTED: usize = 1024;
 pub struct TcpEvent(u64, Notice);
 
 enum Notice {
-    Accept(TcpStream, OwnedSemaphorePermit),
+    Accept(Transport, OwnedSemaphorePermit),
     Lookup(IpAddr),
-    Connected(Arc<TcpStream>),
-    Upgrade(Arc<TcpStream>, Vec<u8>),
+    Connected(Transport),
+    Upgrade(Transport, Vec<u8>),
     Data(Vec<u8>),
     Written,
     End,
@@ -59,7 +62,8 @@ struct Handle {
     writing: bool,
     cancel: Option<oneshot::Sender<()>>,
     requests: Option<mpsc::Sender<Request>>,
-    stream: Option<Arc<TcpStream>>,
+    stream: Option<Transport>,
+    path: Option<Box<SocketPath>>,
 }
 
 #[derive(Default)]
@@ -94,7 +98,11 @@ struct Task {
 }
 
 impl Task {
-    fn register(requests: Option<mpsc::Sender<Request>>, stream: Option<Arc<TcpStream>>) -> Self {
+    fn register(
+        requests: Option<mpsc::Sender<Request>>,
+        stream: Option<Transport>,
+        path: Option<Box<SocketPath>>,
+    ) -> Self {
         let (stop, cancel) = oneshot::channel();
         EVENT_LOOP.with(|el| {
             let mut el = el.borrow_mut();
@@ -109,6 +117,7 @@ impl Task {
                     cancel: Some(stop),
                     requests,
                     stream,
+                    path,
                 },
             );
             Self {
@@ -172,8 +181,8 @@ fn bind(host: &str, port: u16, backlog: i32, only_v6: bool) -> io::Result<StdLis
     listen(addr, backlog, only_v6)
 }
 
-async fn accept(tx: Sender<HostEvent>, id: u64, listener: StdListener) -> io::Result<()> {
-    let listener = TcpListener::from_std(listener)?;
+async fn accept(tx: Sender<HostEvent>, id: u64, listener: BoundListener) -> io::Result<()> {
+    let listener = listener.register()?;
     let slots = Arc::new(Semaphore::new(MAX_ACCEPTED));
     loop {
         let slot = slots
@@ -181,7 +190,7 @@ async fn accept(tx: Sender<HostEvent>, id: u64, listener: StdListener) -> io::Re
             .acquire_owned()
             .await
             .map_err(|_| io::ErrorKind::Interrupted)?;
-        let (stream, _) = listener.accept().await?;
+        let stream = listener.accept().await?;
         post(&tx, id, Notice::Accept(stream, slot))?;
     }
 }
@@ -282,7 +291,48 @@ impl Connect {
 
 // @ref LLP 0019.003#52-http-client — share a single descriptor between
 // Rustls/cleartext I/O on Tokio and the VM thread's socket option calls.
-pub(super) struct Transport(pub(super) Arc<TcpStream>);
+#[derive(Clone)]
+pub(super) enum Transport {
+    Tcp(Arc<TcpStream>),
+    #[cfg(unix)]
+    Unix(Arc<tokio::net::UnixStream>),
+}
+
+impl Transport {
+    pub(super) fn tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Tcp(s) => Some(s),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+    pub(super) fn endpoints(&self) -> io::Result<Option<(SocketAddr, SocketAddr)>> {
+        match self {
+            Self::Tcp(s) => Ok(Some((s.local_addr()?, s.peer_addr()?))),
+            #[cfg(unix)]
+            Self::Unix(_) => Ok(None),
+        }
+    }
+    async fn open(
+        options: Connect,
+        path: Option<String>,
+        tx: &Sender<HostEvent>,
+        id: u64,
+    ) -> io::Result<Self> {
+        if let Some(name) = path {
+            if name.is_empty() || name.contains('\0') {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            #[cfg(unix)]
+            return Ok(Self::Unix(Arc::new(
+                tokio::net::UnixStream::connect(name).await?,
+            )));
+            #[cfg(not(unix))]
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(Self::Tcp(Arc::new(options.open(tx, id).await?)))
+    }
+}
 
 impl AsyncRead for Transport {
     fn poll_read(
@@ -291,8 +341,18 @@ impl AsyncRead for Transport {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            ready!(self.0.poll_read_ready(cx))?;
-            match self.0.try_read_buf(buf) {
+            let result = match &*self {
+                Self::Tcp(s) => {
+                    ready!(s.poll_read_ready(cx))?;
+                    s.try_read_buf(buf)
+                }
+                #[cfg(unix)]
+                Self::Unix(s) => {
+                    ready!(s.poll_read_ready(cx))?;
+                    s.try_read_buf(buf)
+                }
+            };
+            match result {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 result => return Poll::Ready(result.map(|_| ())),
             }
@@ -307,8 +367,18 @@ impl AsyncWrite for Transport {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         loop {
-            ready!(self.0.poll_write_ready(cx))?;
-            match self.0.try_write(buf) {
+            let result = match &*self {
+                Self::Tcp(s) => {
+                    ready!(s.poll_write_ready(cx))?;
+                    s.try_write(buf)
+                }
+                #[cfg(unix)]
+                Self::Unix(s) => {
+                    ready!(s.poll_write_ready(cx))?;
+                    s.try_write(buf)
+                }
+            };
+            match result {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 result => return Poll::Ready(result),
             }
@@ -318,7 +388,12 @@ impl AsyncWrite for Transport {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(SockRef::from(&*self.0).shutdown(Shutdown::Write))
+        let socket = match &*self {
+            Self::Tcp(s) => SockRef::from(&**s),
+            #[cfg(unix)]
+            Self::Unix(s) => SockRef::from(&**s),
+        };
+        Poll::Ready(socket.shutdown(Shutdown::Write))
     }
 }
 
@@ -424,14 +499,14 @@ async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-fn connect(options: Connect, tls: Option<TlsOptions>) -> u64 {
+fn connect(options: Connect, tls: Option<TlsOptions>, path: Option<String>) -> u64 {
     let (requests, rx) = mpsc::channel(2);
-    let task = Task::register(Some(requests), None);
+    let task = Task::register(Some(requests), None, None);
     let id = task.id;
     let tx = task.tx.clone();
     task.spawn("connect", async move {
-        let stream = Arc::new(options.open(&tx, id).await?);
-        let io = Transport(stream.clone());
+        let stream = Transport::open(options, path, &tx, id).await?;
+        let io = stream.clone();
         let result = if let Some(tls) = tls {
             let secure = match tls.handshake(io).await {
                 Ok(conn) => conn,
@@ -451,14 +526,14 @@ fn connect(options: Connect, tls: Option<TlsOptions>) -> u64 {
     id
 }
 
-fn accepted(stream: Arc<TcpStream>, slot: OwnedSemaphorePermit) -> u64 {
+fn accepted(stream: Transport, slot: OwnedSemaphorePermit) -> u64 {
     let (requests, rx) = mpsc::channel(2);
-    let task = Task::register(Some(requests), Some(stream.clone()));
+    let task = Task::register(Some(requests), Some(stream.clone()), None);
     let id = task.id;
     let tx = task.tx.clone();
     task.spawn("read", async move {
         let _slot = slot;
-        transfer(tx, id, Transport(stream), rx).await
+        transfer(tx, id, stream, rx).await
     });
     id
 }
@@ -470,7 +545,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> HttpIo for T {}
 
 pub(super) struct Upgrade {
     pub io: Box<dyn HttpIo>,
-    pub stream: Arc<TcpStream>,
+    pub stream: Transport,
     pub head: Vec<u8>,
     pub slot: OwnedSemaphorePermit,
 }
@@ -478,11 +553,17 @@ pub(super) struct Upgrade {
 pub(super) fn upgrade() -> (u64, oneshot::Sender<Upgrade>) {
     let (send, receive) = oneshot::channel::<Upgrade>();
     let (requests, rx) = mpsc::channel(2);
-    let task = Task::register(Some(requests), None);
+    let task = Task::register(Some(requests), None, None);
     let id = task.id;
     let tx = task.tx.clone();
     task.spawn("read", async move {
-        let Ok(Upgrade { io, stream, head, slot: _slot }) = receive.await else {
+        let Ok(Upgrade {
+            io,
+            stream,
+            head,
+            slot: _slot,
+        }) = receive.await
+        else {
             return Ok(());
         };
         post(&tx, id, Notice::Upgrade(stream, head))?;
@@ -494,7 +575,7 @@ pub(super) fn upgrade() -> (u64, oneshot::Sender<Upgrade>) {
 fn addresses(
     vm: &mut Vm,
     id: u64,
-    local: SocketAddr,
+    local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
 ) -> Result<Value, Value> {
     let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 5)
@@ -502,6 +583,9 @@ fn addresses(
     let root = vm.push_root(Value::from_object(obj));
     let result = (|| {
         set_prop(vm, root, "id", Value::from_f64(id as f64))?;
+        let Some(local) = local else {
+            return Ok(vm.root_at(root));
+        };
         let ip = alloc_str_val(vm, &local.ip().to_string())?;
         set_prop(vm, root, "address", ip)?;
         set_prop(vm, root, "port", Value::from_f64(local.port() as f64))?;
@@ -521,10 +605,14 @@ fn addresses(
     result
 }
 
-fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value {
+pub(super) fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value {
     let code = match err.kind() {
         _ if syscall == "tls" => "ERR_TLS_HANDSHAKE_FAILED",
+        io::ErrorKind::NotFound if err.raw_os_error().is_some() => "ENOENT",
         io::ErrorKind::NotFound => "ENOTFOUND",
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::ENOTSOCK) => "ENOTSOCK",
+        io::ErrorKind::Unsupported => "ENOTSUP",
         io::ErrorKind::PermissionDenied => "EACCES",
         io::ErrorKind::AddrInUse => "EADDRINUSE",
         io::ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
@@ -570,12 +658,20 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
     match op {
         LISTEN => {
             let host = to_string_val(vm, arg(0))?;
-            let listener = bind(&host, number(1) as u16, number(2) as i32, boolean(3))
-                .map_err(|e| error_value(vm, "listen", &e))?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| error_value(vm, "getsockname", &e))?;
-            let task = Task::register(None, None);
+            let backlog = number(2) as i32;
+            let (listener, addr, guard) = if boolean(4) {
+                let (listener, guard) = bind_path(&host, backlog, number(5) as u32)
+                    .map_err(|e| error_value(vm, "listen", &e))?;
+                (listener, None, Some(guard))
+            } else {
+                let listener = bind(&host, number(1) as u16, backlog, boolean(3))
+                    .map_err(|e| error_value(vm, "listen", &e))?;
+                let addr = listener
+                    .local_addr()
+                    .map_err(|e| error_value(vm, "getsockname", &e))?;
+                (BoundListener::Tcp(listener), Some(addr), None)
+            };
+            let task = Task::register(None, None, guard);
             let id = task.id;
             let future = accept(task.tx.clone(), id, listener);
             task.spawn("accept", future);
@@ -608,7 +704,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             } else {
                 None
             };
-            Ok(Value::from_f64(connect(options, tls) as f64))
+            let path = if arg(10).is_string() {
+                Some(to_string_val(vm, arg(10))?)
+            } else {
+                None
+            };
+            Ok(Value::from_f64(connect(options, tls, path) as f64))
         }
         READ | WRITE => {
             let cmd = if op == READ {
@@ -649,14 +750,15 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     handle.refed = boolean(1);
                 } else if op == CLOSE {
                     let _cancel = handle.cancel.take();
-                    if let Some(stream) = handle.stream.take()
+                    handle.path.take();
+                    if let Some(Transport::Tcp(stream)) = handle.stream.take()
                         && boolean(1)
                     {
                         SockRef::from(&*stream).set_linger(Some(Duration::ZERO))?;
                     }
-                } else if let Some(stream) = &handle.stream {
+                } else if let Some(stream) = handle.stream.as_ref().and_then(Transport::tcp) {
                     stream.set_nodelay(boolean(1))?;
-                    let socket = SockRef::from(&**stream);
+                    let socket = SockRef::from(stream);
                     socket.set_keepalive(boolean(2))?;
                     if boolean(2) && number(3) >= 1000.0 {
                         let secs = (number(3) / 1000.0).min(i32::MAX as f64) as u64;
@@ -696,13 +798,14 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
     }
     let (kind, value) = match notice {
         Notice::Accept(stream, slot) => {
-            let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) else {
+            let Ok(endpoints) = stream.endpoints() else {
                 return Ok(());
             };
-            let child = accepted(Arc::new(stream), slot);
+            let (local, peer) = endpoints.unzip();
+            let child = accepted(stream, slot);
             (
                 "accept",
-                addresses(vm, child, local, Some(peer)).map_err(|_| VmError::OutOfMemory)?,
+                addresses(vm, child, local, peer).map_err(|_| VmError::OutOfMemory)?,
             )
         }
         Notice::Lookup(ip) => (
@@ -715,12 +818,15 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
                     h.stream = Some(stream);
                 }
             });
-            ("upgrade", alloc_u8_array(vm, head).map_err(|_| VmError::OutOfMemory)?)
+            (
+                "upgrade",
+                alloc_u8_array(vm, head).map_err(|_| VmError::OutOfMemory)?,
+            )
         }
         Notice::Connected(stream) => {
-            let (local, peer) = match (stream.local_addr(), stream.peer_addr()) {
-                (Ok(a), Ok(b)) => (a, b),
-                (Err(e), _) | (_, Err(e)) => {
+            let (local, peer) = match stream.endpoints() {
+                Ok(pair) => pair.unzip(),
+                Err(e) => {
                     let error = error_value(vm, "getpeername", &e);
                     return emit(host, vm, id, "error", error);
                 }
@@ -732,7 +838,7 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             });
             (
                 "connect",
-                addresses(vm, id, local, Some(peer)).map_err(|_| VmError::OutOfMemory)?,
+                addresses(vm, id, local, peer).map_err(|_| VmError::OutOfMemory)?,
             )
         }
         Notice::Data(bytes) => (

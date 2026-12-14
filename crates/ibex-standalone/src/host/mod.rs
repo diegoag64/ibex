@@ -978,6 +978,7 @@ fn install_cli_host_inner(
                 ("h2Ref", http2_ops::SET_REF),
                 ("httpSrvCloseConnection", http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION),
                 ("httpSrvRead", http_server_ops::OP_HTTP_SRV_READ),
+                ("httpSrvConnections", http_server_ops::OP_HTTP_SRV_CONNECTIONS),
                 ("httpSrvUpgrade", http_server_ops::OP_HTTP_SRV_UPGRADE),
                 ("httpsCheck", http_server_ops::OP_HTTPS_CHECK),
             ]);
@@ -1134,6 +1135,7 @@ fn dispatch_cli_host(
         #[cfg(feature = "net")]
         90..=99 | http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION | http_server_ops::OP_HTTPS_CHECK
         | http_server_ops::OP_HTTP_SRV_READ
+        | http_server_ops::OP_HTTP_SRV_CONNECTIONS
         | http_server_ops::OP_HTTP_SRV_UPGRADE => {
             http_server_ops::dispatch_http_server(vm, args, op)
         }

@@ -224,7 +224,7 @@ export function init(host, handle) {
     }
   }
 
-  function listen(options, onRequest, tls) {
+  function listen(options, onRequest, tls, pipe) {
     if (!options || typeof options !== "object") {
       throw new TypeError("Ibex.serve(options) requires an options object");
     }
@@ -268,12 +268,15 @@ export function init(host, handle) {
       tls !== undefined,
       tls?.cert,
       tls?.key,
+      pipe?.path,
+      pipe?.backlog,
+      pipe?.mode,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
     const boundPort = bound.port;
-    const urlHost = boundHost.includes(":") ? `[${boundHost}]` : boundHost;
-    const url = `${tls ? "https" : "http"}://${urlHost}:${boundPort}/`;
+    const urlHost = boundHost?.includes(":") ? `[${boundHost}]` : boundHost;
+    const url = pipe ? undefined : `${tls ? "https" : "http"}://${urlHost}:${boundPort}/`;
 
     const srvState = {
       id: serverId,
@@ -303,6 +306,7 @@ export function init(host, handle) {
       unref() { host.httpSrvSetRef(serverId, false); },
       [Symbol.asyncDispose]() { return api.stop(false); },
     };
+    if (onRequest) api.getConnections = () => host.httpSrvConnections(serverId);
     srvState.api = api;
     servers.set(serverId, srvState);
     return api;
@@ -340,10 +344,10 @@ function installNodeHttp(host, ctx, listen) {
       this._connectionId = id;
       this.localAddress = local;
       this.localPort = port;
-      this.localFamily = local.includes(":") ? "IPv6" : "IPv4";
+      this.localFamily = local === undefined ? undefined : local.includes(":") ? "IPv6" : "IPv4";
       this.remoteAddress = peer;
       this.remotePort = peerPort;
-      this.remoteFamily = peer.includes(":") ? "IPv6" : "IPv4";
+      this.remoteFamily = peer === undefined ? undefined : peer.includes(":") ? "IPv6" : "IPv4";
       if (server.timeout) this.setTimeout(server.timeout);
       this.on("timeout", () => {
         // Both listeners get the socket even if the response handler ends it.
@@ -830,17 +834,30 @@ function installNodeHttp(host, ctx, listen) {
       return this;
     }
     _disconnected(socket) { connections.delete(socket._connectionId); }
+    getConnections(cb) {
+      const count = this._server?.getConnections() ?? 0;
+      proc.nextTick(() => cb(null, count));
+      return this;
+    }
     listen(port, hostname, callback) {
       if (this._server) throw error("ERR_SERVER_ALREADY_LISTEN", "Server is already listening");
       if (typeof hostname === "function") { callback = hostname; hostname = undefined; }
       if (typeof port === "function") { callback = port; port = 0; }
+      let pipe;
+      if (typeof port === "string" && !(Number(port) >= 0)) {
+        port = {path:port, backlog:hostname};
+        hostname = undefined;
+      }
       if (port && typeof port === "object") {
         // Frameworks attach their own metadata to TCP listen options.
-        // Reject alternate transports and unsupported binding controls.
-        if ((port.port == null && Object.keys(port).some(k => k !== "host" && k !== "port")) ||
-            ["path", "fd", "handle", "backlog", "exclusive",
+        if (port.port == null && port.path != null) {
+          if (!ctx.pipeOptions) throw error("ERR_NOT_IMPLEMENTED", "Local sockets require standalone networking");
+          pipe = ctx.pipeOptions(port);
+        }
+        if ((!pipe && port.port == null && Object.keys(port).some(k => k !== "host" && k !== "port")) ||
+            (!pipe && port.backlog != null) || ["fd", "handle", "exclusive",
             "ipv6Only", "reusePort", "signal"].some(k => port[k] != null)) {
-          throw error("ERR_NOT_IMPLEMENTED", "Only TCP host and port are supported");
+          throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTP listen options");
         }
         hostname = port.host;
         port = port.port;
@@ -923,8 +940,10 @@ function installNodeHttp(host, ctx, listen) {
           }
           this.emit("request", req, res);
         };
-        this._server = listen({ port, hostname }, ctx.bindContext ? ctx.bindContext(request) : request, tls);
+        this._server = listen({ port, hostname }, ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe);
+        this._socketPath = pipe?.path;
       } catch (e) {
+        if (pipe && e.syscall === "listen") e = ctx.pipeError(e, pipe.path);
         proc.nextTick(() => this.emit("error", e));
         return this;
       }
@@ -934,13 +953,14 @@ function installNodeHttp(host, ctx, listen) {
       return this;
     }
     address() {
+      if (this._socketPath) return this._socketPath;
       if (!this.listening) return null;
       const { hostname, port } = this._server;
       return { address: hostname, family: hostname.includes(":") ? "IPv6" : "IPv4", port };
     }
     close(callback) {
       if (!this.listening) {
-        if (callback) proc.nextTick(callback, error("ERR_SERVER_NOT_RUNNING", "Server is not running"));
+        if (callback) proc.nextTick(callback, error("ERR_SERVER_NOT_RUNNING", "Server is not running."));
         return this;
       }
       this.listening = false;
