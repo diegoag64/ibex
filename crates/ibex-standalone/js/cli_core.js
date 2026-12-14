@@ -1411,8 +1411,7 @@ export function init(host, standalone) {
     "node:timers/promises": timersPromises,
   };
 
-  // Main-thread metadata and environment data are local to this VM. Do
-  // not expose a Worker constructor until the host can start another VM.
+  // @ref LLP 0019.003#45-worker-threads — source execution extends this baseline in cli_workers.js.
   const environmentData = new Map();
   if (host.heapStats) modules["node:v8"] = {getHeapStatistics: () => host.heapStats()};
   modules["node:worker_threads"] = {

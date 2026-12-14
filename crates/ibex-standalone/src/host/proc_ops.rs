@@ -318,6 +318,10 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             alloc_str_val(vm, &cwd.to_string_lossy())
         }
         OP_CHDIR => {
+            #[cfg(feature = "workers")]
+            if super::workers::is_worker() {
+                return Err(throw_io(vm, "chdir is unavailable in workers"));
+            }
             let dir = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             env::set_current_dir(&dir)
                 .map_err(|e| throw_errno(vm, &e, "chdir", Some(&dir)))?;
@@ -326,6 +330,11 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_EXIT => {
             let code = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
             EXPLICIT_EXIT.with(|c| *c.borrow_mut() = Some(code));
+            #[cfg(feature = "workers")]
+            if super::workers::is_worker() {
+                vm.interrupt_handle().unwrap().request_abort();
+                return Err(throw_io(vm, "Worker exited"));
+            }
             let embedded_exit = EMBEDDED_CONFIG.with(|c| {
                 c.borrow()
                     .as_ref()
@@ -361,7 +370,8 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let mut out = io::stdout().lock();
             match out.write_all(&bytes).and_then(|()| out.flush()) {
                 Ok(()) => Ok(Value::TRUE),
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe
+                    && EMBEDDED_CONFIG.with(|c| c.borrow().is_none()) => std::process::exit(0),
                 Err(e) => Err(throw_errno(vm, &e, "write", None)),
             }
         }
@@ -506,6 +516,8 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 set_prop(vm, r_o, "arch", s_arch)?;
                 let order = alloc_str_val(vm, if cfg!(target_endian = "little") { "LE" } else { "BE" })?;
                 set_prop(vm, r_o, "endianness", order)?;
+                let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+                set_prop(vm, r_o, "parallelism", Value::from_f64(parallelism as f64))?;
                 let version = alloc_str_val(vm, env!("CARGO_PKG_VERSION"))?;
                 set_prop(vm, r_o, "ibexVersion", version)?;
                 if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {

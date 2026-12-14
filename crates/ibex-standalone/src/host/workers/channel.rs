@@ -1,0 +1,234 @@
+//! @ref LLP 0019.003#45-worker-threads — each port has one owner. Messages remain
+//! in its inbox during transfer and can be consumed without pumping host events.
+use super::{Event, HostEvent, State};
+use crate::host::{
+    alloc_array, alloc_array_buffer_from_box, array_push, extract_bytes, get_prop_by_atom, throw_io,
+};
+use ibex_heap::ElementsKind;
+use ibex_shared_mem::{SharedBacking, export_shared_buffer, import_shared_buffer};
+use ibex_value::Value;
+use ibex_vm::{
+    Vm,
+    string_es2024::{alloc_utf16_units, value_to_utf16_units},
+};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc::Sender,
+    },
+};
+
+#[derive(Default)]
+struct Inbox {
+    owner: Option<Sender<HostEvent>>,
+    listening: bool,
+    closed: bool,
+    queue: VecDeque<Packet>,
+}
+
+impl Inbox {
+    fn notify(&self, id: u64) {
+        if let Some(tx) = &self.owner {
+            let _ = tx.send(HostEvent::Worker(Event::Ready(id)));
+        }
+    }
+}
+
+pub(super) struct Port {
+    id: u64,
+    inbox: Arc<Mutex<Inbox>>,
+    peer: Weak<Mutex<Inbox>>,
+    pub(super) referenced: bool,
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        if let Some(peer) = self.peer.upgrade() {
+            let mut peer = peer.lock().unwrap();
+            peer.closed = true;
+            peer.notify(self.id ^ 1);
+        }
+    }
+}
+
+impl Port {
+    pub(super) fn pair(state: &mut State) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(2);
+        let id = NEXT.fetch_add(2, Ordering::Relaxed);
+        let a = Arc::<Mutex<Inbox>>::default();
+        let b = Arc::<Mutex<Inbox>>::default();
+        for (id, own, other) in [(id, &a, &b), (id + 1, &b, &a)] {
+            let port = Port {
+                id,
+                inbox: own.clone(),
+                peer: Arc::downgrade(other),
+                referenced: false,
+            };
+            port.attach(state);
+        }
+        id
+    }
+    fn attach(self, state: &mut State) {
+        {
+            let mut inbox = self.inbox.lock().unwrap();
+            inbox.owner = Some(super::sender());
+            if inbox.closed {
+                inbox.notify(self.id);
+            }
+        }
+        state.ports.insert(self.id, self);
+    }
+    fn detach(&mut self) {
+        self.referenced = false;
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.owner = None;
+        inbox.listening = false;
+    }
+    pub(super) fn listen(&self, enable: bool) {
+        let mut inbox = self.inbox.lock().unwrap();
+        if enable && !inbox.listening {
+            for _ in &inbox.queue {
+                inbox.notify(self.id);
+            }
+            if inbox.closed {
+                inbox.notify(self.id);
+            }
+        }
+        inbox.listening = enable;
+    }
+    pub(super) fn send(&self, packet: Packet) {
+        if let Some(peer) = self.peer.upgrade() {
+            let mut inbox = peer.lock().unwrap();
+            inbox.queue.push_back(packet);
+            if inbox.listening {
+                inbox.notify(self.id ^ 1);
+            }
+        }
+    }
+    pub(super) fn receive(&self, force: bool) -> Result<Packet, Value> {
+        let mut inbox = self.inbox.lock().unwrap();
+        if (force || inbox.listening)
+            && let Some(message) = inbox.queue.pop_front()
+        {
+            if inbox.closed && inbox.queue.is_empty() {
+                inbox.notify(self.id);
+            }
+            return Ok(message);
+        }
+        if inbox.closed && inbox.queue.is_empty() {
+            Err(Value::NULL)
+        } else {
+            Err(Value::UNDEFINED)
+        }
+    }
+}
+
+// No Value, heap pointer or borrowed slice escapes the sender. JS records
+// object identity and view offsets. Only shared memory aliases another VM.
+enum Field {
+    Number(f64),
+    Text(Vec<u16>),
+    Bytes(Box<[u8]>),
+    Shared(Arc<SharedBacking>),
+}
+pub(super) struct Packet {
+    fields: Vec<Field>,
+    ports: Vec<Port>,
+}
+
+fn item(vm: &mut Vm, array: Value, key: &str) -> Value {
+    let atom = vm.roots.atoms.intern(key);
+    get_prop_by_atom(vm, array, atom)
+}
+
+impl Packet {
+    pub(super) fn encode(
+        vm: &mut Vm,
+        state: &mut State,
+        args: &[Value],
+        source: Option<u64>,
+    ) -> Result<Self, Value> {
+        let mut scope = vm.root_scope();
+        let roots = scope.root_slice(args);
+        let count =
+            |vm: &mut Vm, array: Value| item(vm, array, "length").as_f64().unwrap_or(0.) as usize;
+        let payload = scope.slice_get(roots, 2);
+        let len = count(scope.vm(), payload);
+        let mut fields = Vec::with_capacity(len);
+        for i in 0..len {
+            let array = scope.slice_get(roots, 2);
+            let vm = scope.vm();
+            let value = item(vm, array, &i.to_string());
+            fields.push(if let Some(n) = value.as_f64() {
+                Field::Number(n)
+            } else if value.is_string() {
+                Field::Text(value_to_utf16_units(vm, value)?)
+            } else if let Some(backing) = export_shared_buffer(vm, value) {
+                Field::Shared(backing)
+            } else {
+                Field::Bytes(extract_bytes(vm, value)?.into_boxed_slice())
+            });
+        }
+        let list = scope.slice_get(roots, 3);
+        let mut ids = Vec::new();
+        for i in 0..count(scope.vm(), list) {
+            let id = item(scope.vm(), list, &i.to_string())
+                .as_f64()
+                .unwrap_or_default() as u64;
+            if !state.ports.contains_key(&id)
+                || source.is_some_and(|src| src == id || (src ^ 1) == id)
+                || ids.contains(&id)
+            {
+                return Err(throw_io(scope.vm(), "Invalid port transfer"));
+            }
+            ids.push(id);
+        }
+        let buffers = scope.slice_get(roots, 4);
+        for i in 0..count(scope.vm(), buffers) {
+            let buffers = scope.slice_get(roots, 4);
+            let vm = scope.vm();
+            let buffer = item(vm, buffers, &i.to_string());
+            vm.detach_array_buffer(buffer)
+                .map_err(|_| throw_io(vm, "Cannot transfer ArrayBuffer"))?;
+        }
+        let ports = ids
+            .into_iter()
+            .map(|id| {
+                let mut port = state.ports.remove(&id).unwrap();
+                port.detach();
+                port
+            })
+            .collect();
+        Ok(Self { fields, ports })
+    }
+
+    pub(super) fn decode(self, vm: &mut Vm, state: &mut State) -> Result<Value, Value> {
+        let mut scope = vm.root_scope();
+        let vm = scope.vm();
+        let array = alloc_array(vm, self.fields.len(), ElementsKind::PackedValues)
+            .map_err(|_| throw_io(vm, "Cannot allocate worker message"))?;
+        let root = scope.root(Value::from_object(array));
+        for field in self.fields {
+            let vm = scope.vm();
+            let value = match field {
+                Field::Number(n) => Value::from_f64(n),
+                Field::Text(units) => Value::from_string(alloc_utf16_units(vm, &units)?),
+                Field::Bytes(buf) => Value::from_object(
+                    alloc_array_buffer_from_box(vm, buf)
+                        .map_err(|_| throw_io(vm, "Cannot allocate message buffer"))?,
+                ),
+                Field::Shared(backing) => import_shared_buffer(vm, backing)
+                    .map_err(|_| throw_io(vm, "Cannot import shared buffer"))?,
+            };
+            let arr = scope.get(root).as_ptr().unwrap();
+            array_push(scope.vm(), arr, value)
+                .map_err(|_| throw_io(scope.vm(), "Cannot append message field"))?;
+        }
+        for port in self.ports {
+            port.attach(state);
+        }
+        Ok(scope.get(root))
+    }
+}

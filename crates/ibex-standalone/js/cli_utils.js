@@ -831,7 +831,104 @@ export function init(host, handle) {
   }
 
   const ttyMod = { isatty: (fd) => host.isTty(fd | 0) };
-  const perfHooks = { performance: globalThis.performance, Performance: globalThis.Performance };
+  // @ref LLP 0019.003#45-worker-threads — pool timings use a fixed number of bins
+  // per power of two. Store counts instead of retaining every task duration.
+  function histogramRange(name) {
+    throw Object.assign(new RangeError(name + " is out of range"), {code:"ERR_OUT_OF_RANGE"});
+  }
+  class RecordableHistogram {
+    constructor({lowest = 1, highest = Number.MAX_SAFE_INTEGER, figures = 3} = {}) {
+      lowest = Number(lowest);
+      highest = Number(highest);
+      if (!Number.isSafeInteger(lowest) || lowest < 1) histogramRange("lowest");
+      if (!Number.isSafeInteger(highest) || highest < 2 * lowest) histogramRange("highest");
+      if (!Number.isInteger(figures) || figures < 1 || figures > 5) histogramRange("figures");
+      this._unit = Math.floor(Math.log2(lowest));
+      this._bits = Math.ceil(Math.log2(10 ** figures));
+      this._limit = 2 ** Math.max(this._unit + this._bits + 1, 1 + Math.floor(Math.log2(highest)));
+      this.reset();
+    }
+    reset() {
+      this._bins = new Map();
+      this._count = this._max = this._sum = this._exceeds = 0;
+      this._min = Infinity;
+      this._last = undefined;
+    }
+    record(value) {
+      if (typeof value === "bigint") value = Number(value);
+      if (typeof value !== "number")
+        throw Object.assign(new TypeError("Value must be a number or bigint"), {code:"ERR_INVALID_ARG_TYPE"});
+      if (!Number.isSafeInteger(value) || value < 1) histogramRange("val");
+      this._record(value,1);
+    }
+    _record(value, count) {
+      if (value >= this._limit) { this._exceeds += count; return; }
+      const width = 2 ** Math.max(this._unit,Math.floor(Math.log2(value)) - this._bits);
+      const low = Math.floor(value / width) * width;
+      let bin = this._bins.get(low);
+      if (!bin) {
+        bin = {low, high:low + width - 1, center:low + Math.floor(width / 2), count:0};
+        this._bins.set(low,bin);
+      }
+      bin.count += count;
+      this._count += count;
+      this._min = Math.min(this._min,low);
+      this._max = Math.max(this._max,bin.high);
+      this._sum += bin.center * count;
+    }
+    recordDelta() {
+      const now = host.hrTimeNs();
+      if (this._last !== undefined) this.record(Math.max(1, Math.floor(now - this._last)));
+      this._last = now;
+    }
+    add(other) {
+      if (!(other instanceof RecordableHistogram)) throw new TypeError("Expected a histogram");
+      for (const bin of other._bins.values()) this._record(bin.low,bin.count);
+    }
+    get count() { return this._count; }
+    get min() { return this._count ? this._min : Number(this.minBigInt); }
+    get max() { return this._max; }
+    get exceeds() { return this._exceeds; }
+    get mean() { return this._sum / this._count; }
+    get stddev() {
+      let sum = 0;
+      const mean = this.mean;
+      for (const bin of this._bins.values()) sum += (bin.center - mean) ** 2 * bin.count;
+      return Math.sqrt(sum / this._count);
+    }
+    get countBigInt() { return BigInt(this.count); }
+    get minBigInt() { return this._count ? BigInt(this._min) : 9223372036854775807n; }
+    get maxBigInt() { return BigInt(this._max); }
+    get exceedsBigInt() { return BigInt(this.exceeds); }
+    _sorted() { return Array.from(this._bins.values()).sort((a,b) => a.low - b.low); }
+    percentile(p) {
+      if (!(p > 0 && p <= 100)) histogramRange("percentile");
+      let rank = Math.max(1,Math.round(p * this.count / 100));
+      for (const bin of this._sorted()) if ((rank -= bin.count) <= 0) return bin.high;
+      return 0;
+    }
+    percentileBigInt(p) { return BigInt(this.percentile(p)); }
+    get percentiles() {
+      const map = new Map();
+      let count = 0, p = 0, last = 0;
+      for (const bin of this._sorted()) {
+        count += bin.count;
+        last = bin.low;
+        while (p < 100 && p * this.count <= 100 * count) {
+          map.set(p,last);
+          if (count === this.count) break;
+          p = (p + 100) / 2;
+        }
+      }
+      return map.set(100,last);
+    }
+    get percentilesBigInt() { return new Map(Array.from(this.percentiles, ([p,n])=>[p,BigInt(n)])); }
+    toJSON() {
+      const {count,min,max,mean,exceeds,stddev,percentiles} = this;
+      return {count,min,max,mean,exceeds,stddev,percentiles:Object.fromEntries(percentiles)};
+    }
+  }
+  const perfHooks = { createHistogram: options => new RecordableHistogram(options), performance: globalThis.performance, Performance: globalThis.Performance };
 
   modules["node:util"] = utilMod;
   let warnedSys = false;

@@ -1035,3 +1035,207 @@ stream.end(compressed.slice(1));
     .unwrap();
     check_node_entry(&entry, "onetwo\n");
 }
+
+#[cfg(feature = "workers")]
+fn check_worker(name: &str, source: &str, expected: &str) {
+    let dir = TempDir::new("workers");
+    let file = dir.path().join(name);
+    std::fs::write(&file, source).unwrap();
+    let out = Command::new(ibex_bin())
+        .args(["run", "--bundler", "native"])
+        .arg(&file)
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
+// @ref LLP 0019.003#45-worker-threads — a blocked caller must be able to read a
+// reply before the main event loop has processed any worker notifications.
+#[cfg(feature = "workers")]
+#[test]
+fn node_workers_shared_memory_and_transfer() {
+    check_worker(
+        "service.cjs",
+        r#"const assert = require("node:assert/strict");
+const {Worker, isMainThread, workerData, parentPort, threadId, MessageChannel,
+  receiveMessageOnPort, getEnvironmentData, setEnvironmentData} = require("node:worker_threads");
+if (isMainThread) {
+  const {port1,port2} = new MessageChannel();
+  const view = new Int32Array(new SharedArrayBuffer(8));
+  const data = new Uint8Array([0,2,3,4,0]);
+  const record = {value:42};
+  record.self = record;
+  setEnvironmentData("test", {n:21});
+  process.env.IBEX_WORKER_TEST = "copied";
+  const w = new Worker(__filename, {workerData:{port:port2},transferList:[port2],argv:["arg"]});
+  setEnvironmentData("test", undefined);
+  const events = [];
+  w.once("online", () => events.push("online"));
+  w.on("message", msg => events.push(msg));
+  w.postMessage({view, data:data.subarray(1,4), record, map:new Map([[record,42n]])}, [data.buffer]);
+  assert.equal(data.byteLength, 0);
+  assert.notEqual(Atomics.wait(view,0,0,8000),"timed-out");
+  assert.equal(view[0],42);
+  const {message} = receiveMessageOnPort(port1);
+  assert.equal(message.id,w.threadId);
+  assert.equal(message.record.self,message.record);
+  assert.equal(message.map.get(message.record),42n);
+  assert.equal(message.data.byteOffset,1);
+  assert.equal(message.data.join(","),"2,3,4");
+  assert.equal(message.data.buffer,message.raw);
+  assert.equal(receiveMessageOnPort(port1),undefined);
+  assert.equal(process.env.IBEX_WORKER_TEST,"copied");
+  w.postMessage("finish");
+  w.once("exit",code=>{
+    assert.equal(code,0);
+    assert.equal(w.threadId,-1);
+    assert.deepEqual(events,["online","done"]);
+    console.log("reply ok");
+  });
+  setTimeout(()=>process.exit(73),10000).unref();
+} else {
+  assert.equal(process.env.IBEX_WORKER_TEST,"copied");
+  process.env.IBEX_WORKER_TEST = "private";
+  assert.equal(process.argv[2],"arg");
+  parentPort.once("message",({view,data,record,map})=>{
+    assert.equal(record.self,record);
+    assert.equal(map.get(record),42n);
+    workerData.port.postMessage({record,data,map,raw:data.buffer,id:threadId});
+    Atomics.store(view,0,2*getEnvironmentData("test").n);
+    Atomics.notify(view,0);
+    parentPort.once("message",()=>parentPort.postMessage("done"));
+  });
+}"#,
+        "reply ok\n",
+    );
+}
+
+// @ref LLP 0019.003#45-worker-threads — an exit, an exception and a termination
+// request have independent outcomes. Closing a worker cannot exit its parent.
+#[cfg(feature = "workers")]
+#[test]
+fn node_workers_shutdown_and_errors() {
+    check_worker(
+        "lifetime.mjs",
+        r#"import {Worker,isMainThread,parentPort,workerData} from "node:worker_threads";
+import assert from "node:assert/strict";
+if (isMainThread) {
+  setTimeout(()=>process.exit(73),10000).unref();
+  (async()=>{
+    for (const mode of ["explicit","exception","spin","block","idle"]) {
+      const worker = new Worker(new URL(import.meta.url),{workerData:mode});
+      let failure, stopped;
+      worker.once("error",err=>{failure=err.message});
+      worker.on("message",()=>{stopped=worker.terminate()});
+      const code = await new Promise(resolve=>worker.once("exit",resolve));
+      if (stopped) assert.equal(await stopped,code);
+      assert.equal(failure,mode==="exception" ? "worker failure" : undefined);
+      console.log(mode,code);
+    }
+  })().catch(e=>{console.error(e); process.exitCode=1});
+} else {
+  if (workerData==="explicit") process.exit(17);
+  if (workerData==="exception") throw new Error("worker failure");
+  if (workerData==="spin") { parentPort.postMessage(1); while(true) {} }
+  if (workerData==="block") {
+    const view = new Int32Array(new SharedArrayBuffer(4));
+    parentPort.postMessage(1);
+    Atomics.wait(view,0,0);
+  }
+}"#,
+        "explicit 17\nexception 1\nspin 1\nblock 1\nidle 0\n",
+    );
+}
+
+// @ref LLP 0019.003#45-worker-threads — task pools measure timings, capture
+// context at construction and wait on atomics without keeping idle timers alive.
+#[cfg(feature = "workers")]
+#[test]
+fn node_workers_pool_primitives() {
+    check_worker(
+        "pool.cjs",
+        r#"const assert = require("node:assert/strict");
+const {AsyncLocalStorage, executionAsyncResource} = require("node:async_hooks");
+const {EventEmitterAsyncResource} = require("node:events");
+const store = new AsyncLocalStorage();
+const pool = store.run("pool",()=>new EventEmitterAsyncResource({name:"tasks"}));
+pool.on("task",()=>{
+  assert.equal(store.getStore(),"pool");
+  assert.equal(executionAsyncResource(),pool.asyncResource);
+});
+store.run("submit",()=>pool.emit("task"));
+pool.emitDestroy();
+assert(require("node:os").availableParallelism() >= 1);
+const h=require("node:perf_hooks").createHistogram();
+for (const v of [1,2,3,1000,2049,1000000]) h.record(v);
+assert.equal(h.count,6);
+assert.equal(h.percentile(50),3);
+assert.equal(h.max,1000447);
+assert.equal(h.mean,167207.83333333334);
+const watchdog=setTimeout(()=>process.exit(73),5000);
+const view=new Int32Array(new SharedArrayBuffer(8));
+const timeout=Atomics.waitAsync(view,0,0,5);
+const notify=Atomics.waitAsync(view,1,0);
+setImmediate(()=>Atomics.notify(view,1));
+Promise.all([timeout.value,notify.value]).then(results=>{
+  console.log(results.join(","));
+  clearTimeout(watchdog);
+});"#,
+        "timed-out,ok\n",
+    );
+}
+
+// @ref LLP 0019.003#45-worker-threads — source-loader privileges do not
+// survive packaging, even when the builder has every optional feature.
+#[cfg(feature = "workers")]
+#[test]
+fn node_worker_profile_stays_out_of_stubs() {
+    let dir = TempDir::new("worker-profile");
+    let entry = dir.path().join("profile.cjs");
+    let exe = dir.path().join("packed");
+    std::fs::write(
+        &entry,
+        r#"const w = require("worker_threads");
+console.log(w.isMainThread,typeof w.Worker,typeof SharedArrayBuffer,typeof Atomics);"#,
+    )
+    .unwrap();
+    let builder = || {
+        let mut cmd = Command::new(ibex_bin());
+        cmd.args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")]);
+        cmd
+    };
+    let build = builder().arg(&entry).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let out = Command::new(&exe).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"true undefined undefined undefined\n");
+
+    let esm = dir.path().join("worker.mjs");
+    std::fs::write(&esm, "import {Worker} from 'worker_threads'; console.log(Worker);").unwrap();
+    let out = builder().arg(&esm).arg("-o").arg(dir.path().join("esm")).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("worker_threads") && err.contains("Worker"), "{out:?}");
+}
+
+// @ref LLP 0019.003#45-worker-threads — repeatedly transfer fresh ports while
+// previous workers are shutting down and their port registrations are removed.
+#[cfg(feature = "workers")]
+#[test]
+fn node_workers_rapid_port_transfers() {
+    check_worker(
+        "rapid.cjs",
+        r#"const { Worker, MessageChannel, isMainThread } = require('node:worker_threads');
+if (isMainThread) {
+  const stops = [];
+  for (let i = 0; i < 8; i++) {
+    const { port2 } = new MessageChannel();
+    const worker = new Worker(__filename, { workerData: { port2 }, transferList: [port2] });
+    stops.push(worker.terminate());
+  }
+  Promise.all(stops).then(codes => console.log(codes.length));
+}"#,
+        "8\n",
+    );
+}

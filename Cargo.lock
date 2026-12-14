@@ -747,6 +747,7 @@ dependencies = [
  "ibex-bc",
  "ibex-compile",
  "ibex-heap",
+ "ibex-shared-mem",
  "ibex-ts",
  "ibex-value",
  "ibex-vm",

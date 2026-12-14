@@ -6,7 +6,8 @@ license.workspace = true
 description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-stub) and unified CLI (ibex) — LLP 0019, LLP 0021"
 
 [features]
-default = ["builder", "web-fetch", "zlib", "crypto"]
+default = ["builder", "web-fetch", "zlib", "crypto", "workers"]
+workers = ["builder", "dep:ibex-shared-mem"]
 builder = ["dep:ibex-compile", "dep:ibex-aot", "dep:ibex-ts", "dep:oxc_resolver"]
 node-api = ["builder", "ibex-vm/host-native-state"]
 web-fetch = ["ibex-web-core/web-fetch"]
@@ -56,6 +57,7 @@ ibex-aot = { path = "../ibex-aot", optional = true }
 ibex-bc = { path = "../ibex-bc" }
 ibex-compile = { path = "../ibex-compile", optional = true }
 ibex-heap = { path = "../ibex-heap" }
+ibex-shared-mem = { path = "../ibex-shared-mem", optional = true }
 ibex-ts = { path = "../ibex-ts", optional = true }
 ibex-value = { path = "../ibex-value" }
 ibex-vm = { path = "../ibex-vm", features = ["host-error-stack", "host-async-context", "host-clone-record"] }

@@ -80,6 +80,12 @@ cargo build --locked --release -p ibex-standalone --features net,sqlite --bins
 ./target/release/ibex app.js
 ```
 
+The native source runner can launch [child processes](./llp/0019.003-node-compatibility.rfc.md#44-child-processes)
+and run [file-based workers](./llp/0019.003-node-compatibility.rfc.md#45-worker-threads).
+The default `workers` feature includes message ports, shared memory and Atomics
+for trusted source files. Worker scripts supplied as strings and workers in
+packaged applications remain unsupported.
+
 The [TCP example](./llp/0019.003-node-compatibility.rfc.md#51-duplex-tcp)
 uses `127.0.0.1` to stay local. Omitting the host in `net.Server.listen()`
 can expose the service on other interfaces.

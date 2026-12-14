@@ -174,6 +174,26 @@ export function init(host, handle) {
     return dispatch;
   };
   ctx.restoreContext = () => { if (enabled) activate(current); };
+  // @ref LLP 0019.003#43-async-context — pool events run in the context of the pool's creation.
+  class EventEmitterAsyncResource extends ctx.EventEmitter {
+    constructor(options = {}) {
+      super();
+      if (typeof options === "string") options = {name:options};
+      const name = options.name ?? (new.target === EventEmitterAsyncResource ? undefined : new.target.name);
+      if (typeof name !== "string")
+        throw Object.assign(new TypeError('The "options.name" property must be of type string'), {code:"ERR_INVALID_ARG_TYPE"});
+      this._resource = new AsyncResource(name, options);
+      this._resource.eventEmitter = this;
+    }
+    get asyncResource() { return this._resource; }
+    get asyncId() { return this._resource.asyncId(); }
+    get triggerAsyncId() { return this._resource.triggerAsyncId(); }
+    emitDestroy() { this._resource.emitDestroy(); }
+    emit(name, ...args) {
+      return this._resource.runInAsyncScope(ctx.EventEmitter.prototype.emit,this,name,...args);
+    }
+  }
+  ctx.EventEmitter.EventEmitterAsyncResource = EventEmitterAsyncResource;
   ctx.bindContext = fn => {
     const frame = current;
     return function (...args) { return invoke(frame, fn, this, args); };

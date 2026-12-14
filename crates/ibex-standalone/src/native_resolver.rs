@@ -620,7 +620,14 @@ impl StandaloneResolver {
             let key = if commonjs && can_defer { spec } else { &norm };
             return Ok(ResolvedModule {
                 id: format!("__ibex_node/{key}.{ext}"),
-                source: node_bridge(&norm, commonjs),
+                source: {
+                    let src = node_bridge(&norm, commonjs);
+                    #[cfg(feature = "workers")]
+                    let src = if !commonjs && norm == "node:worker_threads" && !matches!(self.mode, GraphMode::Closed) {
+                        src + "export const {Worker,MessageChannel,MessagePort,receiveMessageOnPort,markAsUncloneable,markAsUntransferable,isMarkedAsUntransferable}=__m;\n"
+                    } else { src };
+                    src
+                },
                 format,
                 package_id: "node".into(),
                 side_effects: false,

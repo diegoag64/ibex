@@ -47,6 +47,9 @@ fn main() {
         }
     }
 
+    if env::var_os("CARGO_FEATURE_WORKERS").is_some() {
+        compile_shim(&out_dir, "js/cli_workers.js", "cli_workers.ibc");
+    }
     if env::var_os("CARGO_FEATURE_BUILDER").is_some() {
         compile_shim(&out_dir, "js/cli_loader.js", "cli_loader.ibc");
     }

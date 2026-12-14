@@ -793,7 +793,14 @@ fn execute_run(opts: RunOpts) -> i32 {
             chosen_profile,
             StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
         );
-    let handle = match install_cli_host_with_profile(
+    let install = install_cli_host_with_profile;
+    #[cfg(feature = "workers")]
+    let install = if source_entry.is_some() {
+        ibex_standalone::cli_host::install_source_host
+    } else {
+        install
+    };
+    let handle = match install(
         &mut vm,
         argv,
         opts.web_fetch,

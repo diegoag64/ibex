@@ -29,6 +29,8 @@ use crate::host::ws_ops::WsEvent;
 pub enum HostEvent {
     #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
     NativeWork(usize),
+    #[cfg(feature = "workers")]
+    Worker(super::workers::Event),
     Fs(Box<super::fs_ops::FsEvent>),
     StdinChunk(Vec<u8>),
     StdinEof,
@@ -396,6 +398,8 @@ impl EventLoop {
 
     /// Park up to `min(max_wait, next_timer_wait)` for the next `HostEvent`.
     pub fn wait_next_bounded(&mut self, max_wait: Duration) -> Option<HostEvent> {
+        #[cfg(feature = "workers")]
+        let max_wait = super::workers::bound_wait(max_wait);
         let timeout = match self.next_timer_wait() {
             Some(t) => t.min(max_wait),
             None => max_wait,

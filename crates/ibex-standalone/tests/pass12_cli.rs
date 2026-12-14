@@ -956,7 +956,7 @@ console.log(Object.keys(globalThis).filter(k=>k.startsWith("__ibex_") || ["proce
     let file = dir.path().join("worker.mjs");
     std::fs::write(
         &file,
-        "import { Worker } from 'node:worker_threads'; console.log(Worker);",
+        "import { Worker } from 'node:worker_threads'; console.log(typeof Worker);",
     )
     .unwrap();
     let out = Command::new(ibex_bin())
@@ -964,6 +964,10 @@ console.log(Object.keys(globalThis).filter(k=>k.startsWith("__ibex_") || ["proce
         .arg(file)
         .output()
         .unwrap();
+    if cfg!(feature = "workers") {
+        assert!(out.status.success() && out.stdout == b"function\n", "{out:?}");
+        return;
+    }
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(

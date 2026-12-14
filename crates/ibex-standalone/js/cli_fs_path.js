@@ -284,6 +284,7 @@ export function init(host, handle) {
     get EOL() { return getOsInfo().eol; },
     platform: () => getOsInfo().platform,
     arch: () => getOsInfo().arch,
+    availableParallelism: () => getOsInfo().parallelism,
     endianness: () => getOsInfo().endianness,
     homedir: () => getOsInfo().homedir,
     tmpdir: () => getOsInfo().tmpdir,

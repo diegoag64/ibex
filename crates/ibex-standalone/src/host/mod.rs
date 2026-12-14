@@ -8,6 +8,10 @@
 
 mod child_io;
 mod child_ops;
+#[cfg(feature = "workers")]
+mod workers;
+#[cfg(feature = "workers")]
+pub use workers::install_source_host;
 pub(crate) mod constants;
 #[cfg(feature = "crypto")]
 pub mod crypto_ops;
@@ -161,6 +165,8 @@ pub struct CliHostHandle {
 
 impl Drop for CliHostHandle {
     fn drop(&mut self) {
+        #[cfg(feature = "workers")]
+        workers::shutdown();
         let _ = EVENT_LOOP.try_with(|el| {
             if let Ok(mut el) = el.try_borrow_mut() {
                 el.children.clear();
@@ -187,6 +193,8 @@ impl CliHostHandle {
         const IDLE_RECLAIM_THRESHOLD_BYTES: usize = 256 * 1024;
 
         loop {
+            #[cfg(feature = "workers")]
+            workers::checkpoint(vm)?;
             // 1. Finish the previous turn before selecting timers.
             self.drain_jobs(vm)?;
 
@@ -285,6 +293,8 @@ impl CliHostHandle {
                 let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
                 self.call_hook(vm, "onStdinChunk", &[v])
             }
+            #[cfg(feature = "workers")]
+            HostEvent::Worker(event) => workers::deliver(self, vm, event),
             HostEvent::Fs(event) => fs_ops::deliver(self, vm, *event),
             HostEvent::StdinEof => {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
@@ -727,6 +737,12 @@ fn install_cli_host_inner(
     #[cfg(not(feature = "sqlite"))]
     let _ = enable_sqlite;
     let standalone = embedded.is_none();
+    #[cfg(feature = "workers")]
+    let embedded = if workers::is_worker() {
+        Some(EmbeddedHostConfig::default())
+    } else {
+        embedded
+    };
     let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
@@ -1243,6 +1259,10 @@ pub(crate) fn set_prop(vm: &mut Vm, obj_root: usize, key: &str, val: Value) -> R
 fn has_active_work(_vm: &mut Vm) -> bool {
     #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
     if node_api::has_work(_vm) {
+        return true;
+    }
+    #[cfg(feature = "workers")]
+    if workers::active() {
         return true;
     }
     EVENT_LOOP.with(|el| el.borrow().has_active_work())
