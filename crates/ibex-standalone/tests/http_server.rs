@@ -838,6 +838,8 @@ export function main() {}
 
 #[path = "http_server/client.rs"]
 mod client;
+#[path = "http_server/connections.rs"]
+mod connections;
 use client::check_http_client;
 
 // @ref LLP 0019.003#5-http-server — clients send the rest only after JS sees the first bytes.

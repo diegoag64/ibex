@@ -111,7 +111,7 @@ impl Source {
             tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id, part }))
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         };
-        let cfg = &active.0;
+        let cfg = &active.config;
         let read = timed(cfg, async {
             let mut received = 0usize;
             while self.demand.recv().await.is_some() {
@@ -156,6 +156,7 @@ impl Source {
         tokio::select! {
             result = &mut pump => {
                 result?;
+                conn.received(id);
                 Ok(response.await)
             }
             head = &mut response => {
@@ -163,10 +164,13 @@ impl Source {
                 // After sending headers, a size/timeout failure must close
                 // this connection. No second response can be sent.
                 if head.is_ok() {
+                    conn.committed(id);
                     tokio::spawn(async move {
                         if pump.await.is_err() {
                             let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::ClientClosed { req_id: id }));
                             conn.close.notify_one();
+                        } else {
+                            conn.received(id);
                         }
                     });
                 }

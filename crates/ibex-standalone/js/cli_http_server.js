@@ -167,7 +167,13 @@ export function init(host, handle) {
     }
   }
 
-  function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull, ...connection) {
+  function onHttpConnection(serverId, id, ...endpoints) {
+    const server = servers.get(serverId);
+    if (server?.onConnection) server.onConnection(id, endpoints);
+    else host.httpSrvCloseConnection(id);
+  }
+
+  function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull, connection, minor) {
     const srv = servers.get(serverId);
     if (!srv || !srv.onRequest) {
       handleRequest(serverId, reqId, method, url, headerPairs, bodyOrNull);
@@ -178,7 +184,7 @@ export function init(host, handle) {
     activeReqs.set(reqId, state);
     srv.pending++;
     try {
-      srv.onRequest(reqId, method, url, headerPairs, bodyOrNull, state, () => finishReq(reqId, state), connection);
+      srv.onRequest(reqId, method, url, headerPairs, bodyOrNull, state, () => finishReq(reqId, state), connection, minor);
     } catch (err) {
       if (state.finished) throw err;
       if (state.response && state.response.headersSent) state.response.destroy();
@@ -224,7 +230,7 @@ export function init(host, handle) {
     }
   }
 
-  function listen(options, onRequest, tls, pipe) {
+  function listen(options, onRequest, tls, pipe, onConnection) {
     if (!options || typeof options !== "object") {
       throw new TypeError("Ibex.serve(options) requires an options object");
     }
@@ -271,6 +277,12 @@ export function init(host, handle) {
       pipe?.path,
       pipe?.backlog,
       pipe?.mode,
+      onConnection && options.headersTimeout,
+      onConnection && options.requestTimeout,
+      onConnection && options.connectionsCheckingInterval,
+      onConnection && options.noDelay,
+      onConnection && options.keepAlive,
+      onConnection && options.keepAliveInitialDelay,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
@@ -281,6 +293,7 @@ export function init(host, handle) {
     const srvState = {
       id: serverId,
       onRequest,
+      onConnection,
       fetchFn: options.fetch,
       errorFn: options.error,
       pending: 0,
@@ -318,6 +331,7 @@ export function init(host, handle) {
   globalThis.Ibex = ibexNs;
 
   return {
+    onHttpConnection: handle._ctx.turn(onHttpConnection),
     onHttpRequest: handle._ctx.turn(onHttpRequest),
     onHttpUpload: handle._ctx.turn(onHttpUpload),
     onHttpClientClosed,
@@ -596,6 +610,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     removeHeader(name) {
       this._checkHeaders();
       const key = name.toLowerCase();
+      if (key === "connection") this._removedConnection = true;
       delete this._names[key];
       delete this._headers[key];
     }
@@ -664,10 +679,20 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         const v = this._headers[name];
         for (const value of Array.isArray(v) ? v : [v]) pairs.push([name, String(value)]);
       }
-      const idle = this._server?.keepAliveTimeout;
-      if (idle > 0 && !this.hasHeader("keep-alive") && !this.hasHeader("connection") &&
-          this.req.headers.connection?.toLowerCase() !== "close") {
-        pairs.push(["keep-alive", "timeout=" + Math.floor(idle / 1000)]);
+      // @ref LLP 0019.003#5-http-server — advertise the per-socket
+      // request limit and omit keep-alive hints on the final reply.
+      if (this._server && !this._removedConnection && !this.hasHeader("connection")) {
+        const {keepAliveTimeout:idle, maxRequestsPerSocket:max} = this._server;
+        const requested = this.req.headers.connection;
+        const close = this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(requested) ||
+          /(?:^|,)\s*close\s*(?:,|$)/i.test(requested) ||
+          (status === 204 || status === 304) && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
+        this._lastAllowed = !close && max > 0 && this.socket?._requests >= max;
+        pairs.push(["Connection", close || this._lastAllowed ? "close" : "keep-alive"]);
+        if (!close && !this._lastAllowed && idle > 0 && !this.hasHeader("keep-alive")) {
+          const limit = max > 0 ? ", max=" + max : "";
+          pairs.push(["Keep-Alive", "timeout=" + Math.floor(idle / 1000) + limit]);
+        }
       }
       if (this.statusMessage === undefined) this.statusMessage = STATUS_CODES[status] || "unknown";
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
@@ -719,8 +744,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       const {status,message,pairs} = this._pendingHead;
       this._pendingHead = null;
       this.socket?._touch();
+      if (this._lastAllowed) this.socket._exhausted = true;
       if (!host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
-          this._hasBody && first?.length ? first : undefined, this._endBytes !== undefined)) this.destroy();
+          this._hasBody && first?.length ? first : undefined, this._endBytes !== undefined, this._lastAllowed)) this.destroy();
     }
     write(chunk, encoding, callback) {
       if (this.writableEnded) throw error("ERR_STREAM_WRITE_AFTER_END", "write after end");
@@ -813,6 +839,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       host.httpSrvRespEnd(this._id);
       this._done();
       this.writableFinished = true;
+      // A 1.0 peer without a keep-alive agreement observes EOF after
+      // this reply, even if the application removed the Connection field.
+      if (this.socket && this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(this.req.headers.connection)) {
+        this.socket.writableEnded = true;
+        this.socket.writable = false;
+      }
       this.socket?._detach(this);
       proc.nextTick(() => {
         if (finished.hasSubscribers) finished.publish({
@@ -863,7 +895,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       throw error("ERR_OUT_OF_RANGE", `The value of "${key}" must be a non-negative safe integer`, RangeError);
     return value;
   }
-  const serverOptions = ["shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer"];
+  const serverOptions = ["shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer",
+    "headersTimeout", "requestTimeout", "connectionsCheckingInterval", "noDelay", "keepAlive", "keepAliveInitialDelay"];
   class ServerImpl extends EventEmitter {
     // @ref LLP 0019.003#5-http-server — never include headers from
     // a failed handler in a replacement response. Once committed the
@@ -893,6 +926,15 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       this.listening = false;
       this.timeout = 0;
+      this.maxRequestsPerSocket = 0;
+      this.noDelay = options?.noDelay !== false;
+      this.keepAlive = !!options?.keepAlive;
+      this.keepAliveInitialDelay = timeoutOption(options,"keepAliveInitialDelay",0);
+      this.requestTimeout = timeoutOption(options, "requestTimeout", 300000);
+      this.headersTimeout = timeoutOption(options, "headersTimeout", Math.min(this.requestTimeout, 60000));
+      this.connectionsCheckingInterval = timeoutOption(options, "connectionsCheckingInterval", 30000);
+      if (this.requestTimeout > 0 && this.headersTimeout > this.requestTimeout)
+        throw error("ERR_OUT_OF_RANGE", "headersTimeout must not exceed requestTimeout", RangeError);
       this.keepAliveTimeout = timeoutOption(options, "keepAliveTimeout", 5000);
       this.keepAliveTimeoutBuffer = timeoutOption(options, "keepAliveTimeoutBuffer", 1000);
       if (listener) this.on("request", listener);
@@ -903,6 +945,16 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       return this;
     }
     _disconnected(socket) { connections.delete(socket._connectionId); }
+    // @ref LLP 0019.003#5-http-server — a partially parsed request is
+    // busy even before the VM sees a request event. Ask the transport.
+    closeIdleConnections() {
+      for (const [id, socket] of connections)
+        if (socket.server === this) host.httpSrvCloseConnection(id, true);
+    }
+    closeAllConnections() {
+      for (const socket of connections.values())
+        if (socket.server === this) socket.destroy();
+    }
     getConnections(cb) {
       const count = this._server?.getConnections() ?? 0;
       proc.nextTick(() => cb(null, count));
@@ -937,19 +989,29 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       try {
         const tls = secure.get(this);
-        const request = (id, method, url, pairs, body, state, done, connection) => {
-          const cid = connection[0];
-          let socket = connections.get(cid);
-          if (cid && !socket) {
-            const Socket = tls ? tls.Socket : HttpSocket;
-            socket = new Socket(this, ...connection);
-            connections.set(cid, socket);
-            this.emit("connection", socket);
-            if (tls) this.emit("secureConnection", socket);
-          } else if (socket) {
-            socket.setTimeout(this.timeout);
+        const accept = (cid, endpoints) => {
+          const Socket = tls ? tls.Socket : HttpSocket;
+          const socket = new Socket(this, cid, ...endpoints);
+          connections.set(cid, socket);
+          this.emit("connection", socket);
+          if (tls && !socket.destroyed) this.emit("secureConnection", socket);
+        };
+        const request = (id, method, url, pairs, body, state, done, cid, minor) => {
+          const socket = connections.get(cid);
+          if (cid && (!socket || socket.destroyed)) {
+            host.httpSrvRespAbort(id);
+            done();
+            return;
+          }
+          if (socket) {
+            if (socket._requests) socket.setTimeout(this.timeout);
+            else socket._touch();
+            socket._requests = (socket._requests || 0) + 1;
           }
           const req = new IncomingMessage(socket || null);
+          req.httpVersionMajor = 1;
+          req.httpVersionMinor = minor;
+          req.httpVersion = "1." + minor;
           req.method = method;
           req.url = url.slice(url.indexOf("/", url.indexOf("://") + 3));
           for (const pair of pairs) req._addHeaderLines(pair);
@@ -958,6 +1020,30 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             req.complete = true;
             if (body?.length) req.push(Buffer.from(body));
             req.push(null);
+          }
+          // No more application dispatch on an exhausted connection.
+          // A pipelined request still gets a response in wire order.
+          if (socket && (socket._exhausted || this.maxRequestsPerSocket > 0 &&
+              socket._requests > this.maxRequestsPerSocket)) {
+            const res = state.response = new ServerResponse(req, id, done);
+            res.socket = socket;
+            res._server = this;
+            socket._response = res;
+            socket._upload = state.upload;
+            this.emit("dropRequest", req, socket);
+            // Read the rejected upload under the same body budget and
+            // deadline before allowing a subsequent pipelined request.
+            const reject = () => {
+              if (res.destroyed) return;
+              res.writeHead(503);
+              res.end();
+            };
+            if (req.complete) reject();
+            else {
+              req.once("end", reject);
+              req.resume();
+            }
+            return;
           }
           if (socket && !socket.destroyed && req.headers.upgrade &&
               /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(req.headers.connection)) {
@@ -1012,7 +1098,11 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           }
           this.emit("request", req, res);
         };
-        this._server = listen({ port, hostname }, ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe);
+        const {headersTimeout,requestTimeout,connectionsCheckingInterval,noDelay,keepAlive,keepAliveInitialDelay} = this;
+        this._server = listen({port, hostname, headersTimeout, requestTimeout, connectionsCheckingInterval,
+          noDelay,keepAlive,keepAliveInitialDelay},
+          ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe,
+          ctx.bindContext ? ctx.bindContext(accept) : accept);
         this._socketPath = pipe?.path;
       } catch (e) {
         if (pipe && e.syscall === "listen") e = ctx.pipeError(e, pipe.path);
@@ -1068,6 +1158,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         if (typeof options === "function") { listener = options; options = {}; }
         super({
           shouldUpgradeCallback:options.shouldUpgradeCallback,
+          requestTimeout:options.requestTimeout, headersTimeout:options.headersTimeout,
+          connectionsCheckingInterval:options.connectionsCheckingInterval,
+          noDelay:options.noDelay, keepAlive:options.keepAlive, keepAliveInitialDelay:options.keepAliveInitialDelay,
           keepAliveTimeout:options.keepAliveTimeout, keepAliveTimeoutBuffer:options.keepAliveTimeoutBuffer,
         }, listener);
         for (const k of Object.keys(options)) {

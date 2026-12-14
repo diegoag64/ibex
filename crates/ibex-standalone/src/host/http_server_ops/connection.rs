@@ -1,0 +1,534 @@
+//! @ref LLP 0019.003#5-http-server — a socket exists before the first
+//! header. Keep the read deadline separate from application inactivity.
+use super::*;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+pub(super) struct SocketOptions {
+    no_delay: bool,
+    keep_alive: bool,
+    initial_delay: u64,
+}
+
+impl SocketOptions {
+    pub(super) fn new(args: &[Value], node: bool) -> Self {
+        Self {
+            no_delay: !node || args.get(17).and_then(|v| v.as_bool()) != Some(false),
+            keep_alive: node && args.get(18).and_then(|v| v.as_bool()) == Some(true),
+            initial_delay: args.get(19).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64 / 1000,
+        }
+    }
+
+    pub(super) fn apply(&self, socket: &tokio::net::TcpStream) {
+        let _ = socket.set_nodelay(self.no_delay);
+        if self.keep_alive {
+            let sock = socket2::SockRef::from(socket);
+            let _ = sock.set_keepalive(true);
+            if self.initial_delay > 0 {
+                let delay = Duration::from_secs(self.initial_delay.min(i32::MAX as u64));
+                let _ = sock.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(delay));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    headers: Duration,
+    request: Duration,
+    interval: Duration,
+    epoch: Instant,
+}
+
+impl Limits {
+    pub(super) fn new(args: &[Value]) -> Self {
+        let millis = |i: usize| {
+            Duration::from_millis(args.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64)
+        };
+        Self {
+            headers: millis(14),
+            request: millis(15),
+            interval: millis(16),
+            epoch: Instant::now(),
+        }
+    }
+
+    fn deadline(self, state: State) -> Option<Instant> {
+        let timeout = match state.phase {
+            Phase::New | Phase::Headers if !self.headers.is_zero() => self.headers,
+            Phase::New | Phase::Headers | Phase::Upload => self.request,
+            _ => return None,
+        };
+        if timeout.is_zero() {
+            return None;
+        }
+        let end = state.start.checked_add(timeout)?;
+        // Check on the first listener interval at or after this deadline.
+        // No periodic work is needed for idle or completed requests.
+        let step = self.interval.as_millis().max(1);
+        let elapsed = end.duration_since(self.epoch).as_millis();
+        let ms = elapsed.div_ceil(step) * step;
+        self.epoch
+            .checked_add(Duration::from_millis(ms.try_into().ok()?))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    New,
+    Headers,
+    Upload,
+    Responding,
+    Idle,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct State {
+    phase: Phase,
+    start: Instant,
+    id: u64,
+    committed: bool,
+    read_ahead: Option<Instant>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            phase: Phase::New,
+            start: Instant::now(),
+            id: 0,
+            committed: false,
+            read_ahead: None,
+        }
+    }
+    fn idle(self) -> bool {
+        matches!(self.phase, Phase::New | Phase::Idle)
+    }
+}
+
+impl HttpConnection {
+    pub(super) fn idle(&self) -> bool {
+        self.state.borrow().idle()
+    }
+
+    pub(super) fn mark_exhausted(&self) {
+        // Never read another request from a transport with a pending body.
+        if self.state.borrow().phase == Phase::Responding {
+            self.exhausted.store(true, Ordering::Release);
+        }
+    }
+
+    fn read(&self, partial: bool) {
+        self.state.send_if_modified(|s| {
+            if s.phase == Phase::Upload {
+                return false;
+            }
+            // A successful bodyless dispatch confirms a complete head.
+            // If the read ended mid-line, Hyper also buffered the start
+            // of the next one. Remember its time without copying headers.
+            s.read_ahead = partial.then(Instant::now);
+            if !s.idle() {
+                return false;
+            }
+            if s.phase == Phase::Idle {
+                s.start = Instant::now();
+            }
+            s.phase = Phase::Headers;
+            true
+        });
+    }
+
+    pub(super) fn begin(self: &Arc<Self>, id: u64, upload: bool) -> Exchange {
+        self.state.send_modify(|s| {
+            // Hyper may already have the next request in its read buffer.
+            if s.phase != Phase::Headers {
+                s.start = Instant::now();
+            }
+            s.phase = if upload {
+                s.read_ahead = None;
+                Phase::Upload
+            } else {
+                Phase::Responding
+            };
+            s.id = id;
+            s.committed = false;
+        });
+        Exchange(self.clone(), id)
+    }
+
+    pub(super) fn received(&self, id: u64) {
+        self.state.send_if_modified(|s| {
+            if s.id != id || s.phase != Phase::Upload {
+                return false;
+            }
+            s.phase = Phase::Responding;
+            true
+        });
+    }
+
+    pub(super) fn committed(&self, id: u64) {
+        self.state.send_if_modified(|s| {
+            if s.id != id || s.phase != Phase::Upload {
+                return false;
+            }
+            s.committed = true;
+            true
+        });
+    }
+
+    async fn wait(&self, limits: Limits, mut closing: watch::Receiver<bool>) -> Action {
+        let mut events = self.state.subscribe();
+        loop {
+            let state = *events.borrow_and_update();
+            let stopping = *closing.borrow_and_update();
+            if stopping && state.idle() {
+                return Action::Drain;
+            }
+            let deadline = limits.deadline(state);
+            tokio::select! {
+                biased;
+                _ = events.changed() => {}
+                result = closing.changed() => {
+                    if result.is_err() { return Action::Close; }
+                }
+                _ = async {
+                    if let Some(end) = deadline {
+                        tokio::time::sleep_until(end).await
+                    } else {
+                        std::future::pending::<()>().await
+                    }
+                } => return if state.committed { Action::Close } else { Action::Timeout },
+            }
+        }
+    }
+}
+
+// Retained until both the response and the upload are finished. An old
+// upload may release its last permit after another request has started.
+pub(super) struct Exchange(Arc<HttpConnection>, u64);
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        self.0.state.send_if_modified(|s| {
+            if s.id != self.1 {
+                return false;
+            }
+            if let Some(start) = s.read_ahead.take() {
+                s.start = start;
+                s.phase = Phase::Headers;
+            } else {
+                s.phase = Phase::Idle;
+            }
+            true
+        });
+    }
+}
+
+// Only observe an actual read. Idle keep-alive time does not count
+// towards the next header deadline. Hyper remains the sole HTTP parser.
+struct Tracked {
+    buffered: Bytes,
+    tail: [u8; 4],
+    io: Box<dyn HttpIo>,
+    connection: Arc<HttpConnection>,
+}
+impl AsyncRead for Tracked {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let n = buf.filled().len();
+        let result = if self.buffered.is_empty() {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        } else {
+            let len = buf.remaining().min(self.buffered.len());
+            buf.put_slice(&self.buffered.split_to(len));
+            Poll::Ready(Ok(()))
+        };
+        let bytes = &buf.filled()[n..];
+        if !bytes.is_empty() {
+            // The empty line terminating a head can straddle reads.
+            // The suffix is a timing hint only. Never use it as framing.
+            let take = bytes.len().min(4);
+            self.tail.rotate_left(take);
+            self.tail[4 - take..].copy_from_slice(&bytes[bytes.len() - take..]);
+            let partial = self.tail != *b"\r\n\r\n" && !self.tail.ends_with(b"\n\n");
+            self.connection.read(partial);
+        }
+        result
+    }
+}
+impl AsyncWrite for Tracked {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.connection.exhausted.load(Ordering::Acquire) {
+            Pin::new(&mut self.io).poll_flush(cx)
+        } else {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+}
+
+enum Action {
+    Exhausted,
+    Drain,
+    Close,
+    Timeout,
+}
+
+pub(super) struct Listener {
+    pub cfg: Arc<ServerConfig>,
+    pub tx: std::sync::mpsc::Sender<HostEvent>,
+    pub pending: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
+    pub closing: watch::Receiver<bool>,
+}
+
+impl Listener {
+    pub(super) async fn serve(
+        self,
+        stream: tcp_ops::Transport,
+        permit: OwnedSemaphorePermit,
+        stopped: impl Future<Output = ()>,
+    ) {
+        let Self {
+            cfg,
+            tx,
+            pending,
+            mut closing,
+        } = self;
+        let Ok(endpoints) = stream.endpoints() else {
+            return;
+        };
+        let raw = stream.clone();
+        tokio::pin!(stopped);
+        let (io, tls): (Box<dyn HttpIo>, _) = if let Some(acceptor) = &cfg.tls {
+            let stream = tokio::select! {
+                _ = &mut stopped => return,
+                _ = closing.changed(), if cfg.node_http => return,
+                result = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)) => {
+                    let Ok(Ok(stream)) = result else { return };
+                    stream
+                }
+            };
+            let session = stream.get_ref().1;
+            let info = TlsInfo {
+                name: session.server_name().map(str::to_owned),
+                alpn: session.alpn_protocol() == Some(b"http/1.1"),
+                version: match session.protocol_version() {
+                    Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+                    Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+                    _ => return,
+                },
+            };
+            (Box::new(stream), Some(info))
+        } else {
+            (Box::new(stream), None)
+        };
+
+        let mut builder = http1::Builder::new();
+        builder
+            .timer(TokioHttpTimer)
+            .header_read_timeout(cfg.idle_timeout);
+        if !cfg.node_http {
+            let svc = service_fn(move |req| {
+                handle_hyper_request(req, cfg.clone(), None, tx.clone(), pending.clone())
+            });
+            let mut conn = builder.serve_connection(TokioIo::new(io), svc);
+            tokio::select! {
+                _ = &mut conn => {}
+                _ = &mut stopped => Pin::new(&mut conn).graceful_shutdown(),
+            }
+            return;
+        }
+        let c = Arc::new(HttpConnection {
+            id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            endpoints,
+            tls,
+            exhausted: AtomicBool::new(false),
+            state: watch::channel(State::new()).0,
+            upgrade: Mutex::new(None),
+            close: tokio::sync::Notify::new(),
+        });
+        let dispatch = tokio::select! {
+            _ = &mut stopped => return,
+            _ = closing.changed() => return,
+            result = cfg.dispatch_budget.clone().acquire_owned() => {
+                let Ok(permit) = result else { return };
+                permit
+            }
+        };
+        if tx
+            .send(HostEvent::HttpServer(HttpServerEvent::Connected {
+                server_id: cfg.server_id,
+                connection: c.clone(),
+                _permit: dispatch,
+            }))
+            .is_err()
+        {
+            return;
+        }
+
+        builder.title_case_headers(true);
+        let mut io = Tracked {
+            io,
+            connection: c.clone(),
+            buffered: Bytes::new(),
+            tail: [0; 4],
+        };
+        loop {
+            let svc = service_fn(|req| {
+                handle_hyper_request(
+                    req,
+                    cfg.clone(),
+                    Some(c.clone()),
+                    tx.clone(),
+                    pending.clone(),
+                )
+            });
+            let mut conn = builder.serve_connection(TokioIo::new(io), svc);
+            let action = tokio::select! {
+                result = &mut conn => {
+                    if result.is_ok() && c.exhausted.swap(false,Ordering::AcqRel) {
+                        Action::Exhausted
+                    } else { Action::Close }
+                },
+                _ = &mut stopped => Action::Close,
+                _ = c.close.notified() => Action::Close,
+                action = c.wait(cfg.limits, closing.clone()) => action,
+            };
+            if let Some(sender) = c.upgrade.lock().unwrap().take() {
+                let parts = conn.into_parts();
+                let tracked = parts.io.into_inner();
+                let mut head = parts.read_buf.to_vec();
+                head.extend_from_slice(&tracked.buffered);
+                let _ = sender.send(Upgrade {
+                    io: tracked.io,
+                    stream: raw,
+                    head,
+                    slot: permit,
+                });
+                return;
+            }
+            match action {
+                Action::Exhausted => {
+                    // @ref LLP 0019.003#5-http-server — Hyper finished
+                    // sending the last allowed reply with Connection: close.
+                    // Feed any read-ahead to the same parser and validation
+                    // path for dropRequest, preserving the connection slot.
+                    let parts = conn.into_parts();
+                    io = parts.io.into_inner();
+                    if !io.buffered.is_empty() {
+                        let mut bytes = parts.read_buf.to_vec();
+                        bytes.extend_from_slice(&io.buffered);
+                        io.buffered = bytes.into();
+                    } else {
+                        io.buffered = parts.read_buf;
+                    }
+                    continue;
+                }
+                Action::Drain => {
+                    Pin::new(&mut conn).graceful_shutdown();
+                    tokio::select! { _ = &mut stopped => {}, _ = &mut conn => {}, _ = c.close.notified() => {} }
+                }
+                Action::Timeout => {
+                    let mut io = conn.into_parts().io.into_inner().io;
+                    let reply = async {
+                        io.write_all(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n")
+                            .await?;
+                        io.shutdown().await
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(1), reply).await;
+                }
+                Action::Close => {}
+            }
+            break;
+        }
+        let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::ConnectionClosed {
+            id: c.id,
+        }));
+    }
+}
+
+pub(super) fn deliver(
+    vm: &mut Vm,
+    root: usize,
+    server_id: u64,
+    c: Arc<HttpConnection>,
+) -> Result<(), VmError> {
+    HTTP_CONNECTIONS.with(|m| m.borrow_mut().insert(c.id, c.clone()));
+    let mut scope = vm.root_scope();
+    let addresses = if let Some((local, peer)) = c.endpoints {
+        let a = scope
+            .vm()
+            .alloc_str(&local.ip().to_string())
+            .map_err(|_| VmError::OutOfMemory)?;
+        let a = scope.root(Value::from_string(a));
+        let b = scope
+            .vm()
+            .alloc_str(&peer.ip().to_string())
+            .map_err(|_| VmError::OutOfMemory)?;
+        Some((
+            a,
+            local.port(),
+            scope.root(Value::from_string(b)),
+            peer.port(),
+        ))
+    } else {
+        None
+    };
+    let tls = if let Some(info) = &c.tls {
+        let name = if let Some(name) = &info.name {
+            let s = scope
+                .vm()
+                .alloc_str(name)
+                .map_err(|_| VmError::OutOfMemory)?;
+            Value::from_string(s)
+        } else {
+            Value::FALSE
+        };
+        let name = scope.root(name);
+        let version = scope
+            .vm()
+            .alloc_str(info.version)
+            .map_err(|_| VmError::OutOfMemory)?;
+        Some((name, info.alpn, scope.root(Value::from_string(version))))
+    } else {
+        None
+    };
+
+    let mut args = [Value::UNDEFINED; 9];
+    args[0] = Value::from_f64(server_id as f64);
+    args[1] = Value::from_f64(c.id as f64);
+    if let Some((local, local_port, peer, peer_port)) = addresses {
+        args[2] = scope.get(local);
+        args[3] = Value::from_f64(local_port as f64);
+        args[4] = scope.get(peer);
+        args[5] = Value::from_f64(peer_port as f64);
+    }
+    if let Some((name, alpn, version)) = tls {
+        args[6] = scope.get(name);
+        args[7] = Value::from_bool(alpn);
+        args[8] = scope.get(version);
+    }
+
+    let obj = scope.vm_ref().root_at(root);
+    let key = scope.vm().roots.atoms.intern("onHttpConnection");
+    let callback = get_prop_by_atom(scope.vm(), obj, key);
+    if callback.is_object() {
+        scope
+            .vm()
+            .call_value(callback, Value::UNDEFINED, &args)
+            .map_err(|err| VmError::Thrown(scope.vm().format_value(err)))?;
+    }
+    Ok(())
+}
