@@ -175,6 +175,7 @@ export function init(host, handle) {
     try {
       srv.onRequest(reqId, method, url, headerPairs, bodyOrNull, state, () => finishReq(reqId, state), connection);
     } catch (err) {
+      if (state.finished) throw err;
       if (state.response && state.response.headersSent) state.response.destroy();
       else sendFallback500(reqId, state, err);
     }
@@ -284,7 +285,7 @@ export function init(host, handle) {
   globalThis.Ibex = ibexNs;
 
   return {
-    onHttpRequest,
+    onHttpRequest: handle._ctx.turn(onHttpRequest),
     onHttpClientClosed,
     onHttpConnectionClosed,
   };
@@ -329,14 +330,21 @@ function installNodeHttp(host, ctx, listen) {
     }
     get pending() { return this.destroyed; }
     connect() { throw error("ERR_SOCKET_ALREADY_BOUND", "HTTP socket is already connected"); }
-    write() { throw error("ERR_NOT_IMPLEMENTED", "Raw writes on HTTP sockets are unsupported"); }
-    end(chunk) {
+    write(...args) {
+      if (this._id) return super.write(...args);
+      throw error("ERR_NOT_IMPLEMENTED", "Raw writes on HTTP sockets are unsupported");
+    }
+    end(chunk, ...args) {
+      if (this._id) return super.end(chunk, ...args);
       if (chunk != null) this.write(chunk);
       return this.destroy();
     }
-    _pull() {}
-    _flush() {}
-    _options() { throw error("ERR_NOT_IMPLEMENTED", "HTTP socket options are unsupported"); }
+    _pull() { if (this._id) super._pull(); }
+    _flush() { if (this._id) super._flush(); }
+    _options() {
+      if (this._id) return super._options();
+      throw error("ERR_NOT_IMPLEMENTED", "HTTP socket options are unsupported");
+    }
     destroy(err) {
       if (!this.destroyed && this._connectionId) host.httpSrvCloseConnection(this._connectionId);
       return super.destroy(err);
@@ -407,9 +415,9 @@ function installNodeHttp(host, ctx, listen) {
       this.socket = socket;
       this.method = this.statusCode = this.statusMessage = null;
       this.url = "";
-      this.headers = Object.create(null);
+      this.headers = {};
       this.headersDistinct = Object.create(null);
-      this.trailers = Object.create(null);
+      this.trailers = {};
       this.trailersDistinct = Object.create(null);
       this.rawHeaders = [];
       this.rawTrailers = [];
@@ -435,7 +443,9 @@ function installNodeHttp(host, ctx, listen) {
         raw.push(name, value);
         (distinct[key] ||= []).push(value);
         if (key === "set-cookie") (headers[key] ||= []).push(value);
-        else if (headers[key] === undefined) headers[key] = value;
+        else if (!Object.hasOwn(headers, key)) {
+          Object.defineProperty(headers, key, {value, writable:true, enumerable:true, configurable:true});
+        }
         else if (this.joinDuplicateHeaders || !singleHeaders.has(key))
           headers[key] += (key === "cookie" ? "; " : ", ") + value;
       }
@@ -730,8 +740,12 @@ function installNodeHttp(host, ctx, listen) {
     constructor(options, listener) {
       super();
       if (typeof options === "function") listener = options;
-      else if (options && Object.keys(options).length) {
-        throw error("ERR_NOT_IMPLEMENTED", "HTTP server options are unsupported");
+      else if (options) {
+        if (Object.keys(options).some(k => k !== "shouldUpgradeCallback"))
+          throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTP server option");
+        if (options.shouldUpgradeCallback !== undefined && typeof options.shouldUpgradeCallback !== "function")
+          throw new TypeError("shouldUpgradeCallback must be a function");
+        this.shouldUpgradeCallback = options.shouldUpgradeCallback;
       }
       this.listening = false;
       this.timeout = 0;
@@ -785,6 +799,29 @@ function installNodeHttp(host, ctx, listen) {
           req.complete = true;
           if (body?.length) req.push(Buffer.from(body));
           req.push(null);
+          if (socket && !socket.destroyed && req.headers.upgrade &&
+              /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(req.headers.connection)) {
+            let accept;
+            try {
+              accept = this.shouldUpgradeCallback ? this.shouldUpgradeCallback(req) : this.listenerCount("upgrade");
+            } catch (err) {
+              done();
+              socket.destroy();
+              throw err;
+            }
+            const tcpId = accept && !socket.destroyed && host.httpSrvUpgrade(id);
+            if (tcpId) {
+              done();
+              connections.delete(cid);
+              socket._connectionId = 0;
+              socket.parser = null;
+              req.upgrade = true;
+              ctx.bindUpgradedSocket(socket, tcpId, head => {
+                if (!this.emit("upgrade", req, socket, Buffer.from(head))) socket.destroy();
+              });
+              return;
+            }
+          }
           const res = new ServerResponse(req, id, done);
           state.response = res;
           res._server = this;
@@ -847,9 +884,10 @@ function installNodeHttp(host, ctx, listen) {
     return class Server extends ServerImpl {
       constructor(options = {}, listener) {
         if (typeof options === "function") { listener = options; options = {}; }
-        super(listener);
+        super({shouldUpgradeCallback:options.shouldUpgradeCallback}, listener);
         for (const k of Object.keys(options)) {
-          if (k !== "cert" && k !== "key") throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTPS option: " + k);
+          if (k !== "cert" && k !== "key" && k !== "shouldUpgradeCallback")
+            throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTPS option: " + k);
         }
         const cert = options.cert === undefined ? undefined : Buffer.from(options.cert);
         const key = options.key === undefined ? undefined : Buffer.from(options.key);

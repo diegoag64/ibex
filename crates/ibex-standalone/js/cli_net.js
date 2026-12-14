@@ -682,8 +682,13 @@ export function init(host, handle) {
   }
   Object.assign(net, {Socket, Stream:Socket, Server, createServer, connect, createConnection:connect});
   handle._ctx.SocketImpl = SocketImpl;
+  // @ref LLP 0019.003#5-http-server — reuse the same socket after HTTP parsing stops.
+  handle._ctx.bindUpgradedSocket = (socket, id, callback) => {
+    socket._onUpgrade = callback;
+    bindHandle(socket, id);
+  };
 
-  handle.onTcp = (id, kind, value) => handles.get(id)?.(kind,value);
+  handle.onTcp = handle._ctx.turn((id, kind, value) => handles.get(id)?.(kind,value));
   function deliver(target, id, kind, value) {
     if (kind === "close") {
       handles.delete(id);
@@ -704,6 +709,13 @@ export function init(host, handle) {
     switch (kind) {
       case "lookup": target.emit("lookup", null, value, net.isIP(value), target._host); break;
       case "connect": target._open(value, false); break;
+      case "upgrade": {
+        const callback = target._onUpgrade;
+        target._onUpgrade = undefined;
+        callback(value);
+        target._pull();
+        break;
+      }
       case "data": target._receive(value); break;
       case "written": target._written(); break;
       case "end": target._receive(null); break;

@@ -94,13 +94,15 @@ export function init(host, handle) {
           return;
         }
         (this.sockets[key] ||= []).push(socket);
-        socket.once("close", () => {
+        const detach = () => {
+          socket.off("close", detach).off("agentRemove", detach);
           this._detachIdle(socket);
           remove(this.sockets, key, socket);
           remove(this.freeSockets, key, socket);
           this.totalSocketCount--;
           this._dispatch();
-        });
+        };
+        socket.on("close", detach).on("agentRemove", detach);
         req.onSocket(socket);
       };
       try {
@@ -570,7 +572,8 @@ export function init(host, handle) {
         this.state = "done";
         req._detach();
         req.destroyed = true;
-        if (req.agent?.sockets) remove(req.agent.sockets, req._agentKey, req.socket);
+        req.socket.parser = null;
+        req.socket.emit("agentRemove");
         if (!req.emit(name, res, req.socket, this.buffer)) req.socket.destroy();
         this.buffer = null;
         req._close();

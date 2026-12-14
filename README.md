@@ -106,6 +106,22 @@ to try the [experimental Node-API loader](./llp/0019.003-node-compatibility.rfc.
 in source mode. Native code runs with the process's full permissions.
 Only a subset of Node-API is available. Packaged executables cannot load addons.
 
+To try Vite with an existing trusted project, build the standalone runner
+from this repository, then switch to the project with dependencies installed.
+Run the two Vite commands separately.
+
+```sh
+cargo build --locked --release -p ibex-standalone --all-features --bins
+IBEX="$PWD/target/release/ibex"
+cd /path/to/vite-project
+"$IBEX" node_modules/vite/bin/vite.js build
+"$IBEX" node_modules/vite/bin/vite.js --host 127.0.0.1
+```
+
+On macOS arm64, the [Vite 7.1.12 and React 19.2.4 example](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
+passed production builds, lazy imports and Fast Refresh in Chromium.
+Other plugin combinations and platforms need separate testing.
+
 For package engine checks, `process.version` reports the Node compatibility
 target, currently v26.7.0. Check `process.versions.ibex` for the actual runtime
 version and test the features your application needs.

@@ -43,6 +43,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot};
+use super::tcp_ops::{self, HttpIo, Transport, Upgrade};
 
 pub const OP_HTTP_SRV_LISTEN: u16 = 90;
 pub const OP_HTTP_SRV_STOP: u16 = 91;
@@ -56,6 +57,7 @@ pub const OP_HTTP_SRV_MAKE_REQUEST: u16 = 98;
 pub const OP_HTTP_SRV_TAKE_RESPONSE: u16 = 99;
 pub const OP_HTTP_SRV_CLOSE_CONNECTION: u16 = 118;
 pub const OP_HTTPS_CHECK: u16 = 132;
+pub const OP_HTTP_SRV_UPGRADE: u16 = 134;
 
 const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -68,7 +70,7 @@ static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROMISE_ID: AtomicU64 = AtomicU64::new(1);
 
-// @ref LLP 0019.003#5-http-server — Hyper owns the stream for the entire keep-alive session.
+// @ref LLP 0019.003#5-http-server — ownership ends on close or a single HTTP upgrade.
 pub struct HttpConnection {
     id: u64,
     local: SocketAddr,
@@ -76,6 +78,7 @@ pub struct HttpConnection {
     tls: Option<TlsInfo>,
     dispatched: AtomicBool,
     close: tokio::sync::Notify,
+    upgrade: Mutex<Option<oneshot::Sender<Upgrade>>>,
 }
 
 /// Events posted from the Tokio HTTP server tasks into the single-threaded VM `EventLoop`.
@@ -301,6 +304,7 @@ impl hyper::body::Body for HyperRespBody {
 }
 
 struct PendingReqChannels {
+    upgrade: Option<Arc<HttpConnection>>,
     head_tx: Option<oneshot::Sender<OutboundResponse>>,
     stream_tx: Option<tokio_mpsc::Sender<StreamFrame>>,
     guard: Option<ResponseFlushGuard>,
@@ -529,6 +533,13 @@ async fn handle_hyper_request(
     }
 
     let method = req.method().as_str().to_string();
+    let upgrade = connection.as_ref().filter(|_| {
+        req.version() == http::Version::HTTP_11
+            && req.headers().contains_key(http::header::UPGRADE)
+            && req.headers().get_all(http::header::CONNECTION).iter().any(|v| {
+                v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
+            })
+    }).cloned();
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -633,6 +644,7 @@ async fn handle_hyper_request(
     pending_map.lock().unwrap().insert(
         req_id,
         PendingReqChannels {
+            upgrade,
             head_tx: Some(head_tx),
             stream_tx: None,
             guard: Some(guard),
@@ -743,9 +755,6 @@ struct TlsInfo {
 }
 
 // Share one HTTP/1 driver, including its cancellation and resource accounting.
-trait HttpIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> HttpIo for T {}
-
 async fn run_server_loop(
     std_listener: StdTcpListener,
     cfg: Arc<ServerConfig>,
@@ -788,8 +797,9 @@ async fn run_server_loop(
                 let pm_c = pending_map.clone();
                 let stopped = conn_abort_notify.clone().notified_owned();
                 tokio::task::spawn_local(async move {
-                    let _permit = permit;
                     let local = stream.local_addr().unwrap_or(cfg_c.bound_addr);
+                    let raw = Arc::new(stream);
+                    let stream = Transport(raw.clone());
                     tokio::pin!(stopped);
                     let (io, tls): (Box<dyn HttpIo>, _) = if let Some(acceptor) = &cfg_c.tls {
                         let stream = tokio::select! {
@@ -819,6 +829,7 @@ async fn run_server_loop(
                         peer,
                         tls,
                         dispatched: AtomicBool::new(false),
+                        upgrade: Mutex::new(None),
                         close: tokio::sync::Notify::new(),
                     }));
                     let io = TokioIo::new(io);
@@ -836,8 +847,7 @@ async fn run_server_loop(
                     let svc = service_fn(move |req| {
                         handle_hyper_request(req, cfg_svc.clone(), conn_svc.clone(), tx_svc.clone(), pm_svc.clone())
                     });
-                    let conn = builder.serve_connection(io, svc);
-                    tokio::pin!(conn);
+                    let mut conn = builder.serve_connection(io, svc);
                     tokio::select! {
                         _ = &mut conn => {}
                         _ = async {
@@ -846,9 +856,24 @@ async fn run_server_loop(
                             } else {
                                 std::future::pending::<()>().await;
                             }
-                        } => {}
+                        } => {
+                            // No response has been submitted. Hand over all bytes Hyper
+                            // read beyond the request before starting a raw socket read.
+                            if let Some(c) = &connection
+                                && let Some(sender) = c.upgrade.lock().unwrap().take()
+                            {
+                                let parts = conn.into_parts();
+                                let _ = sender.send(Upgrade {
+                                    io: parts.io.into_inner(),
+                                    stream: raw,
+                                    head: parts.read_buf.to_vec(),
+                                    slot: permit,
+                                });
+                                return;
+                            }
+                        }
                         _ = &mut stopped => {
-                            conn.as_mut().graceful_shutdown();
+                            Pin::new(&mut conn).graceful_shutdown();
                         }
                     }
                     // A rejected request never creates a JS socket or queues a close event.
@@ -898,6 +923,25 @@ async fn run_server_loop(
 pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_HTTPS_CHECK => tls_acceptor(vm, args).map(|_| Value::UNDEFINED),
+        OP_HTTP_SRV_UPGRADE => {
+            let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let pending = shared_pending_map();
+            let mut map = pending.lock().unwrap();
+            let Some(p) = map.get_mut(&req_id).filter(|p| p.head_tx.is_some()) else {
+                return Ok(Value::UNDEFINED);
+            };
+            let Some(c) = p.upgrade.take() else { return Ok(Value::UNDEFINED) };
+            // Dropping the HTTP future still releases its in-flight permit.
+            // The upgraded socket now reports its own close through TCP.
+            if let Some(guard) = &p.guard {
+                guard.client_closed_sent.store(true, Ordering::Release);
+            }
+            let (id, send) = tcp_ops::upgrade();
+            *c.upgrade.lock().unwrap() = Some(send);
+            HTTP_CONNECTIONS.with(|m| m.borrow_mut().remove(&c.id));
+            c.close.notify_one();
+            Ok(Value::from_f64(id as f64))
+        }
         OP_HTTP_SRV_CLOSE_CONNECTION => {
             let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             HTTP_CONNECTIONS.with(|m| {

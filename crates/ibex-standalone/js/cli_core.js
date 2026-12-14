@@ -1099,7 +1099,7 @@ export function init(host, standalone, buffers) {
     onTimer:turn(onTimer), onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
     onChildEvent:turn(onChildEvent), onSignal:turn(onSignal), onBeforeExit, onExit,
     refreshRuntime, getExitCode, drainTicks,
-    _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, getOsInfo: () => osInfo, activeChildren, modules },
+    _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, turn, getOsInfo: () => osInfo, activeChildren, modules },
   };
   globalThis.__ibex_cli_handle = handle;
   return handle;

@@ -37,6 +37,7 @@ enum Notice {
     Accept(TcpStream, OwnedSemaphorePermit),
     Lookup(IpAddr),
     Connected(Arc<TcpStream>),
+    Upgrade(Arc<TcpStream>, Vec<u8>),
     Data(Vec<u8>),
     Written,
     End,
@@ -281,7 +282,7 @@ impl Connect {
 
 // @ref LLP 0019.003#52-http-client — share a single descriptor between
 // Rustls/cleartext I/O on Tokio and the VM thread's socket option calls.
-struct Transport(Arc<TcpStream>);
+pub(super) struct Transport(pub(super) Arc<TcpStream>);
 
 impl AsyncRead for Transport {
     fn poll_read(
@@ -460,6 +461,34 @@ fn accepted(stream: Arc<TcpStream>, slot: OwnedSemaphorePermit) -> u64 {
         transfer(tx, id, Transport(stream), rx).await
     });
     id
+}
+
+// @ref LLP 0019.003#5-http-server — move the transport, buffered head
+// and connection permit together. The VM never waits on the HTTP worker.
+pub(super) trait HttpIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> HttpIo for T {}
+
+pub(super) struct Upgrade {
+    pub io: Box<dyn HttpIo>,
+    pub stream: Arc<TcpStream>,
+    pub head: Vec<u8>,
+    pub slot: OwnedSemaphorePermit,
+}
+
+pub(super) fn upgrade() -> (u64, oneshot::Sender<Upgrade>) {
+    let (send, receive) = oneshot::channel::<Upgrade>();
+    let (requests, rx) = mpsc::channel(2);
+    let task = Task::register(Some(requests), None);
+    let id = task.id;
+    let tx = task.tx.clone();
+    task.spawn("read", async move {
+        let Ok(Upgrade { io, stream, head, slot: _slot }) = receive.await else {
+            return Ok(());
+        };
+        post(&tx, id, Notice::Upgrade(stream, head))?;
+        transfer(tx, id, io, rx).await
+    });
+    (id, send)
 }
 
 fn addresses(
@@ -680,6 +709,14 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             "lookup",
             alloc_str_val(vm, &ip.to_string()).map_err(|_| VmError::OutOfMemory)?,
         ),
+        Notice::Upgrade(stream, head) => {
+            EVENT_LOOP.with(|el| {
+                if let Some(h) = el.borrow_mut().tcp.entries.get_mut(&id) {
+                    h.stream = Some(stream);
+                }
+            });
+            ("upgrade", alloc_u8_array(vm, head).map_err(|_| VmError::OutOfMemory)?)
+        }
         Notice::Connected(stream) => {
             let (local, peer) = match (stream.local_addr(), stream.peer_addr()) {
                 (Ok(a), Ok(b)) => (a, b),

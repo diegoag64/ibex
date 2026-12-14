@@ -997,6 +997,63 @@ server.listen(0, "127.0.0.1", () => {
     );
 }
 
+// @ref LLP 0019.003#5-http-server — the listener owns the handshake and
+// gets the original socket, including data coalesced with the HTTP headers.
+#[test]
+fn node_server_hands_off_upgrade_without_losing_data() {
+    check_http_client(
+        "upgrade-server.cjs",
+        r#"const http = require("node:http");
+const net = require("node:net");
+const assert = require("node:assert/strict");
+setTimeout(()=>{throw Error("timeout")}, 4000).unref();
+const server = http.createServer((req,res)=>res.end("ordinary"));
+let accepted;
+server.on("connection", socket=>{accepted = socket});
+const header = "GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, Upgrade\r\nUpgrade: echo\r\n\r\n";
+server.listen(0,"127.0.0.1",()=>{
+  const port = server.address().port;
+  const first = net.connect(port,"127.0.0.1",()=>first.write(header));
+  let ordinary = "";
+  first.on("data", data=>{
+    ordinary += data;
+    if (!ordinary.includes("ordinary")) return;
+    first.destroy();
+    server.once("upgrade", (req,socket,head)=>{
+      assert.equal(req.url,"/echo");
+      assert.equal(req.upgrade,true);
+      assert.equal(req.socket,socket);
+      assert.equal(socket,accepted);
+      assert.equal(socket.parser,null);
+      assert(socket instanceof net.Socket && Buffer.isBuffer(head));
+      socket.setNoDelay();
+      socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n");
+      let data = head.toString();
+      socket.on("data", bytes=>{
+        data += bytes;
+        if (data.length >= 10) socket.end(data);
+      });
+    });
+    const client = net.connect(port,"127.0.0.1",()=>client.write(header+"hello"));
+    let received = "", sent = false;
+    client.on("data", chunk=>{
+      received += chunk;
+      if (!sent && received.includes("\r\n\r\n")) {
+        sent = true;
+        client.write("world");
+      }
+    });
+    client.on("end",()=>{
+      assert(received.startsWith("HTTP/1.1 101 "));
+      console.log(received.split("\r\n\r\n")[1]);
+      server.close();
+    });
+  });
+});"#,
+        "helloworld\n",
+    );
+}
+
 #[test]
 fn node_upgrade_client_preserves_bytes_after_headers() {
     check_http_client(
@@ -1013,6 +1070,9 @@ server.listen(0, "127.0.0.1", () => {
   const req = http.get({host:"127.0.0.1", port:server.address().port, headers:{Connection:"Upgrade", Upgrade:"echo"}});
   req.on("upgrade", (res, socket, head) => {
     assert.equal(res.statusCode, 101);
+    assert.equal(req.agent.totalSocketCount, 0);
+    assert.equal(socket.parser, null);
+    assert.equal(Object.getPrototypeOf(res.headers), Object.prototype);
     const reader = socket._readableState;
     socket.pause();
     if (head.length) socket.unshift(head);
