@@ -468,6 +468,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("split", crate::collections::SYM_SPLIT),
         ("unscopables", crate::collections::SYM_UNSCOPABLES),
         ("dispose", crate::collections::SYM_DISPOSE),
+        ("asyncDispose", crate::collections::SYM_ASYNC_DISPOSE),
     ] {
         def_prop_attrs(vm, vm.roots.intrinsics.symbol_ctor, n, Value::from_symbol(sym), false, false, false)?;
     }

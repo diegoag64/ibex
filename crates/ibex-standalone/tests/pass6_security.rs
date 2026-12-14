@@ -485,3 +485,147 @@ stream.once("end", () => {
     );
     assert_eq!(out, "file0,file1 IBEX!");
 }
+
+// @ref LLP 0019.003#61-native-addons — queued calls must not outlive the owning VM.
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn addon_thread_wakes_on_space_abort_and_vm_exit() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("ibex-callback-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("queue.c"),
+        r#"
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+typedef void *H;
+extern int napi_create_function(H,const char*,size_t,H(*)(H,H),H,H*);
+extern int napi_get_cb_info(H,H,size_t*,H*,H*,H*);
+extern int napi_create_threadsafe_function(H,H,H,H,size_t,size_t,H,void(*)(H,H,H),H,void(*)(H,H,H,H),H*);
+extern int napi_get_threadsafe_function_context(H,H*);
+extern int napi_acquire_threadsafe_function(H);
+extern int napi_call_threadsafe_function(H,H,int);
+extern int napi_release_threadsafe_function(H,int);
+extern int napi_ref_threadsafe_function(H,H);
+extern int napi_unref_threadsafe_function(H,H);
+extern int napi_create_buffer_copy(H,size_t,const void*,H*,H*);
+extern int napi_get_typedarray_info(H,H,int*,size_t*,H*,H*,size_t*);
+extern int napi_call_function(H,H,H,size_t,H*,H*);
+static pthread_t owner, child;
+static char items[] = "abcd";
+static int seen, discarded, mode;
+static void *producer(H q) {
+  H ctx;
+  assert(!napi_get_threadsafe_function_context(q,&ctx) && ctx == items);
+  for (int i=1; i<4; ++i) {
+    int status = napi_call_threadsafe_function(q,items+i,1);
+    if (mode) {
+      assert(status == 16);
+      return NULL;
+    }
+    assert(status == 0);
+  }
+  assert(!napi_release_threadsafe_function(q,0));
+  return NULL;
+}
+static void deliver(H env,H fn,H ctx,H item) {
+  assert(pthread_equal(pthread_self(),owner) && ctx == items);
+  if (!env) {
+    assert(!fn && item == items);
+    ++discarded;
+    return;
+  }
+  assert(fn && !mode && item == items + seen++);
+  H buf, data;
+  assert(!napi_create_buffer_copy(env,1,item,&data,&buf));
+  assert(data != item && *(char*)data == *(char*)item);
+  assert(!napi_call_function(env,fn,fn,1,&buf,NULL));
+}
+static void finish(H env,H data,H ctx) {
+  assert(!pthread_join(child,NULL));
+  assert(ctx == items && data == &mode);
+  assert(mode ? discarded == 1 && !seen : seen == 4 && !discarded);
+  puts("joined"); fflush(stdout);
+  alarm(0);
+}
+static H start(H env,H info) {
+  H args[4], q, ptr, ab;
+  size_t n=4, len, off;
+  int kind;
+  alarm(15);
+  assert(!napi_get_cb_info(env,info,&n,args,NULL,NULL) && n>=2);
+  mode = n-2;
+  assert(!napi_get_typedarray_info(env,args[1],&kind,&len,&ptr,&ab,&off));
+  assert(kind == 4 && len == 2 && off == 2 && *(unsigned short*)ptr == 42);
+  owner = pthread_self();
+  assert(!napi_create_threadsafe_function(env,args[0],NULL,args[0],1,1,&mode,finish,items,deliver,&q));
+  assert(!napi_unref_threadsafe_function(env,q));
+  if (mode != 2) assert(!napi_ref_threadsafe_function(env,q));
+  assert(!napi_call_threadsafe_function(q,items,0));
+  assert(napi_call_threadsafe_function(q,items+1,0) == 15);
+  assert(!napi_acquire_threadsafe_function(q));
+  assert(!pthread_create(&child,NULL,producer,q));
+  assert(!napi_release_threadsafe_function(q,mode==1));
+  return NULL;
+}
+H napi_register_module_v1(H env,H exports) {
+  H fn;
+  assert(!napi_create_function(env,"start",5,start,NULL,&fn));
+  return fn;
+}
+"#,
+    )
+    .unwrap();
+    let mut cc = Command::new("cc");
+    if cfg!(target_os = "macos") {
+        cc.args(["-bundle", "-undefined", "dynamic_lookup"]);
+    } else {
+        cc.args(["-shared", "-fPIC"]);
+    }
+    let output = cc
+        .current_dir(&dir)
+        .args(["-pthread", "queue.c", "-o", "queue.node"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    fs::write(
+        dir.join("main.cjs"),
+        r#"const start = require('./queue.node');
+const store = new (require('node:async_hooks').AsyncLocalStorage)();
+const mode = process.argv[2];
+const view = new Uint16Array([0,42,99]).subarray(1);
+function receive(buf) {
+  console.log(store.getStore(), Buffer.isBuffer(buf), buf.toString());
+}
+store.run('inside', () => {
+  if (mode === 'ok') start(receive, view);
+  if (mode === 'abort') start(receive, view, 1);
+  if (mode === 'exit') start(receive, view, 1, 2);
+});
+if (mode === 'exit') throw Error('early exit');"#,
+    )
+    .unwrap();
+    for mode in ["ok", "abort", "exit"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ibex"))
+            .current_dir(&dir)
+            .env("IBEX_GC_STRESS", "1")
+            .args(["main.cjs", mode])
+            .output()
+            .unwrap();
+        if mode == "exit" {
+            assert!(!out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("early exit"), "{out:?}");
+        } else {
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        }
+        let expected = if mode == "ok" {
+            "inside true a\ninside true b\ninside true c\ninside true d\njoined\n"
+        } else {
+            "joined\n"
+        };
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{mode}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

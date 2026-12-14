@@ -424,15 +424,22 @@ fn preprocess_source(raw: &str, path: &Path, is_entry: bool, mode: &GraphMode) -
 
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — let the compiler decide from
 // syntax unless preprocess_source will erase the only ESM marker.
-fn ambiguous_format(raw: &str) -> ModuleFormat {
-    if raw.contains("import.meta.url") || raw.contains("import.meta.main") {
+fn ambiguous_format(mode: &GraphMode, raw: &str) -> ModuleFormat {
+    if matches!(mode, GraphMode::Closed)
+        && (raw.contains("import.meta.url") || raw.contains("import.meta.main"))
+    {
         ModuleFormat::Esm
     } else {
         ModuleFormat::Unambiguous
     }
 }
 
-fn classify_module_format(path: &Path, module_type: Option<ModuleType>, raw: &str) -> ModuleFormat {
+fn classify_module_format(
+    mode: &GraphMode,
+    path: &Path,
+    module_type: Option<ModuleType>,
+    raw: &str,
+) -> ModuleFormat {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -447,7 +454,7 @@ fn classify_module_format(path: &Path, module_type: Option<ModuleType>, raw: &st
         Some(ModuleType::Module) => ModuleFormat::Esm,
         Some(ModuleType::CommonJs) => ModuleFormat::Cjs,
         Some(ModuleType::Json) => ModuleFormat::Json,
-        _ => ambiguous_format(raw),
+        _ => ambiguous_format(mode, raw),
     }
 }
 
@@ -518,7 +525,7 @@ impl StandaloneResolver {
             }
             if let Some((id, raw)) = &self.inline_entry {
                 let id = id.clone();
-                let format = ambiguous_format(raw);
+                let format = ambiguous_format(&self.mode, raw);
                 let src = preprocess_source(raw, &self.entry_canon, true, &self.mode);
                 self.total_source_bytes += src.len();
                 self.local_modules += 1;
@@ -544,7 +551,7 @@ impl StandaloneResolver {
             } else {
                 None
             };
-            let fmt = classify_module_format(&self.entry_canon, module_type, &raw);
+            let fmt = classify_module_format(&self.mode, &self.entry_canon, module_type, &raw);
             let src = preprocess_source(&raw, &self.entry_canon, true, &self.mode);
             self.total_source_bytes += src.len();
             self.local_modules += 1;
@@ -759,7 +766,8 @@ throw err;"#
         let raw = fs::read_to_string(&resolved_path).map_err(|e| {
             ResolveError::new(format!("cannot read {}: {e}", resolved_path.display()))
         })?;
-        let format = classify_module_format(&resolved_path, resolution.module_type(), &raw);
+        let format =
+            classify_module_format(&self.mode, &resolved_path, resolution.module_type(), &raw);
         let side_effects = resolution
             .package_json()
             .and_then(|pj| pj.side_effects())

@@ -22,6 +22,7 @@ use std::{
 };
 
 mod lifetime;
+mod threadsafe;
 mod values;
 mod work;
 
@@ -84,7 +85,10 @@ impl Library {
         let saved = REGISTRATION.replace(Registration::Loading);
         // Require all imports up front. Lazy resolution could terminate the
         // process on the first call to an unimplemented Node-API function.
-        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        // Detached addon threads can still be returning from a call that
+        // observed shutdown. Balance dlopen but keep their code mapped.
+        let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+        let handle = unsafe { libc::dlopen(name.as_ptr(), flags) };
         let registered = REGISTRATION.replace(saved);
         if handle.is_null() {
             let error = unsafe { libc::dlerror() };
@@ -125,6 +129,7 @@ impl Drop for Library {
 #[derive(Default)]
 struct Host {
     workers: work::Pool,
+    callbacks: HashMap<usize, threadsafe::CallbackQueue>,
     last_major: u64,
     functions: Vec<Function>,
     environments: Vec<Rc<Env>>,
@@ -133,9 +138,17 @@ struct Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // A worker may be asleep waiting for space in a bounded JS queue.
+        // Stop all producers before joining any of them.
+        for callback in self.callbacks.values() {
+            callback.close();
+        }
         self.workers.shutdown();
         // All libraries must stay mapped until after the last environment cleanup.
         // No JS operations are permitted once the VM starts to tear down.
+        for callback in self.callbacks.drain().map(|(_, c)| c) {
+            callback.teardown();
+        }
         for env in self.environments.iter().rev() {
             loop {
                 let next = env.cleanup.borrow_mut().pop();
@@ -196,6 +209,9 @@ impl Env {
             PENDING => c"An exception is pending".as_ptr(),
             12 => c"escape_handle already called on scope".as_ptr(),
             13 => c"Invalid handle scope usage".as_ptr(),
+            15 => c"Thread-safe function queue is full".as_ptr(),
+            16 => c"Thread-safe function is closing".as_ptr(),
+            22 => c"External buffers are not allowed".as_ptr(),
             _ => c"Unknown failure".as_ptr(),
         };
         self.last.set(ErrorInfo {
@@ -586,7 +602,7 @@ unsafe extern "C" fn napi_get_boolean(env: *const Env, value: bool, out: *mut Ra
 }
 
 // @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — never lend mutable access to shared bytes.
-fn buffer(vm: &Vm, value: Value) -> Option<(*mut u8, usize)> {
+fn typed_array(vm: &Vm, value: Value) -> Option<&TypedArrayCell> {
     if !value.is_object() {
         return None;
     }
@@ -602,6 +618,11 @@ fn buffer(vm: &Vm, value: Value) -> Option<(*mut u8, usize)> {
     if ab.header.flags() & FLAG_AB_RESIZABLE != 0 {
         return None;
     }
+    Some(array)
+}
+
+fn buffer(vm: &Vm, value: Value) -> Option<(*mut u8, usize)> {
+    let array = typed_array(vm, value)?;
     // The view stays rooted in Frame. The fixed backing allocation lives outside
     // the moving heap. Resolve the original pointer so overlapping views alias.
     let (base, size) = vm.heap.ept.resolve_buffer_rw(array.ept_handle)?;
@@ -747,6 +768,25 @@ unsafe extern "C" fn napi_throw(env: *const Env, error: Raw) -> Status {
         frame.exception = Some(frame.scope.root(error));
         OK
     })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_fatal_exception(env: *const Env, error: Raw) -> Status {
+    // Deliver the exception at the boundary of the current native callback.
+    unsafe { napi_throw(env, error) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_fatal_error(
+    location: *const c_char,
+    location_len: usize,
+    message: *const c_char,
+    message_len: usize,
+) -> ! {
+    let location = utf8(location, location_len).unwrap_or_default();
+    let message = utf8(message, message_len).unwrap_or_default();
+    eprintln!("FATAL ERROR: {location} {message}");
+    std::process::abort()
 }
 
 #[unsafe(no_mangle)]

@@ -568,3 +568,264 @@ unsafe extern "C" fn napi_get_element(
         f.finish(result, out)
     })
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_coerce_to_object(env: *const Env, value: Raw, out: *mut Raw) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let Some(value) = f.get(value) else {
+            return INVALID;
+        };
+        let result = ibex_vm::es2024_ops::to_object(f.scope.vm(), value);
+        f.finish(result, out)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_strict_equals(
+    env: *const Env,
+    lhs: Raw,
+    rhs: Raw,
+    out: *mut bool,
+) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let (Some(a), Some(b)) = (f.get(lhs), f.get(rhs)) else {
+            return INVALID;
+        };
+        unsafe { out.write(ibex_vm::object::js_strict_eq(f.scope.vm_ref(), a, b)) }
+        OK
+    })
+}
+
+fn with_key(
+    env: *const Env,
+    object: Raw,
+    key: Raw,
+    op: impl FnOnce(&mut Frame<'_>, Value, u32) -> Status,
+) -> Status {
+    with_frame(env, |f| {
+        let (Some(obj), Some(_)) = (f.get(object), f.get(key)) else {
+            return INVALID;
+        };
+        let obj = match ibex_vm::es2024_ops::to_object(f.scope.vm(), obj) {
+            Ok(v) => f.scope.root(v),
+            Err(e) => return f.finish(Err(e), ptr::null_mut()),
+        };
+        // Key coercion can re-enter JS. Reload all locals after it returns.
+        let key = f.get(key).unwrap();
+        match ibex_vm::to_property_key_atom(f.scope.vm(), key) {
+            Ok(atom) => op(f, f.scope.get(obj), atom),
+            Err(e) => f.finish(Err(e), ptr::null_mut()),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_property(
+    env: *const Env,
+    object: Raw,
+    key: Raw,
+    out: *mut Raw,
+) -> Status {
+    if out.is_null() {
+        return INVALID;
+    }
+    with_key(env, object, key, |f, obj, atom| {
+        let result = get_prop_result(f.scope.vm(), obj, atom, None);
+        f.finish(result, out)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_set_property(
+    env: *const Env,
+    object: Raw,
+    key: Raw,
+    value: Raw,
+) -> Status {
+    with_key(env, object, key, |f, obj, atom| {
+        let Some(value) = f.get(value) else {
+            return INVALID;
+        };
+        let result = put_prop_with_ic(f.scope.vm(), obj, atom, value, None);
+        f.finish(result.map(|_| Value::UNDEFINED), ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_has_property(
+    env: *const Env,
+    object: Raw,
+    key: Raw,
+    out: *mut bool,
+) -> Status {
+    if out.is_null() {
+        return INVALID;
+    }
+    with_key(
+        env,
+        object,
+        key,
+        |f, obj, atom| match ibex_vm::object_es2024::has_prop_result(f.scope.vm(), obj, atom) {
+            Ok(has) => {
+                unsafe { out.write(has) };
+                OK
+            }
+            Err(e) => f.finish(Err(e), ptr::null_mut()),
+        },
+    )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_is_typedarray(env: *const Env, value: Raw, out: *mut bool) -> Status {
+    predicate(env, value, out, |vm, v| {
+        v.is_object()
+            && unsafe {
+                (*vm.heap.ptr_to_raw(v.as_ptr().unwrap()).cast::<CellHeader>()).kind()
+                    == Some(CellKind::TypedArray)
+            }
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_typedarray_info(
+    env: *const Env,
+    value: Raw,
+    kind: *mut i32,
+    len: *mut usize,
+    data: *mut Raw,
+    backing: *mut Raw,
+    offset: *mut usize,
+) -> Status {
+    with_frame(env, |f| {
+        let Some(v) = f.get(value) else {
+            return INVALID;
+        };
+        let vm = f.scope.vm_ref();
+        let Some(view) = typed_array(vm, v) else {
+            return INVALID;
+        };
+        let ab = view.buffer;
+        unsafe {
+            if !data.is_null() {
+                let Some((start, _)) = buffer(vm, v) else {
+                    return INVALID;
+                };
+                data.write(start.cast());
+            }
+            if !kind.is_null() {
+                // Only the first two type tags differ between Ibex and N-API.
+                kind.write(match view.header.aux() {
+                    0 => 1,
+                    1 => 0,
+                    n => i32::from(n),
+                });
+            }
+            if !len.is_null() {
+                len.write(view.header.extra as usize);
+            }
+            if !offset.is_null() {
+                offset.write(view.byte_offset as usize);
+            }
+            if !backing.is_null() {
+                backing.write(f.local(Value::from_object(ab)));
+            }
+        }
+        OK
+    })
+}
+
+fn create_buffer(
+    env: *const Env,
+    len: usize,
+    source: Option<Raw>,
+    data: *mut Raw,
+    out: *mut Raw,
+) -> Status {
+    with_frame(env, |f| {
+        if out.is_null()
+            || len > u32::MAX as usize
+            || (len != 0 && source.is_some_and(|p| p.is_null()))
+        {
+            return INVALID;
+        }
+        let vm = f.scope.vm();
+        let ctor = vm.get_global("Buffer");
+        let key = vm.roots.atoms.intern("prototype");
+        let proto = match get_prop_result(vm, ctor, key, None) {
+            Ok(v) if v.is_object() => f.scope.root(v),
+            Ok(_) => return FAILED,
+            Err(e) => return f.finish(Err(e), ptr::null_mut()),
+        };
+        let Ok(ptr) = ibex_vm::typed_array::alloc_typed_array(
+            f.scope.vm(),
+            ibex_heap::TypedArrayKind::Uint8,
+            len,
+        ) else {
+            return FAILED;
+        };
+        let array = f.scope.root(Value::from_object(ptr));
+        let proto = f.scope.get_ptr(proto);
+        if let Err(e) = ibex_vm::object::set_prototype_of(f.scope.vm(), ptr, proto) {
+            return f.finish(Err(e), ptr::null_mut());
+        }
+        let array = f.scope.get(array);
+        let Some((start, size)) = buffer(f.scope.vm_ref(), array) else {
+            return FAILED;
+        };
+        if size != len {
+            return FAILED;
+        }
+        unsafe {
+            if let Some(src) = source
+                && len != 0
+            {
+                ptr::copy_nonoverlapping(src.cast::<u8>(), start, len);
+            }
+            if !data.is_null() {
+                data.write(start.cast());
+            }
+        }
+        f.finish(Ok(array), out)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_buffer(
+    env: *const Env,
+    len: usize,
+    data: *mut Raw,
+    out: *mut Raw,
+) -> Status {
+    create_buffer(env, len, None, data, out)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_buffer_copy(
+    env: *const Env,
+    len: usize,
+    source: Raw,
+    data: *mut Raw,
+    out: *mut Raw,
+) -> Status {
+    create_buffer(env, len, Some(source), data, out)
+}
+
+// The writable backing store requires ownership by the heap. Leave ownership
+// with the addon so it can take Node-API's explicit create_buffer_copy path.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_external_buffer(
+    env: *const Env,
+    _len: usize,
+    _data: Raw,
+    _finalize: Option<Finalize>,
+    _hint: Raw,
+    _out: *mut Raw,
+) -> Status {
+    with_frame(env, |_| 22) // napi_no_external_buffers_allowed
+}

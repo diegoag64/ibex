@@ -1466,3 +1466,33 @@ console.log('queued');"#,
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+// @ref LLP 0019.003#6-source-loader — generated JS text is not module syntax.
+#[cfg(feature = "builder")]
+#[test]
+fn source_distinguishes_import_meta_from_bundle_text() {
+    let dir = std::env::temp_dir().join(format!("ibex-source-meta-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("package.json"), "{}").unwrap();
+    fs::write(
+        dir.join("bundle.js"),
+        r#"const assert = require("node:assert/strict");
+const key = Symbol.asyncDispose;
+assert.equal(key.description, "Symbol.asyncDispose");
+assert.equal(Symbol.keyFor(key), undefined);
+assert.equal(Object.getOwnPropertyDescriptor(Symbol, "asyncDispose").writable, false);
+module.exports = "import.meta.url";"#,
+    )
+    .unwrap();
+    fs::write(dir.join("main.js"), "console.log(import.meta.main, import.meta.url.endsWith('/main.js'));").unwrap();
+    for (name, expected) in [("bundle.js", ""), ("main.js", "true true\n")] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+            .current_dir(&dir)
+            .arg(name)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

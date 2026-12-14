@@ -72,7 +72,7 @@ pub(super) struct Pool {
     queue: Option<mpsc::Sender<Job>>,
     threads: Vec<JoinHandle<()>>,
     pending: HashMap<usize, Rc<Env>>,
-    delivering: Option<(Rc<Env>, Complete, Status, Raw)>,
+    delivering: Option<Delivery>,
 }
 
 impl Pool {
@@ -115,7 +115,26 @@ impl Pool {
 }
 
 pub(in crate::host) fn has_work(vm: &mut Vm) -> bool {
-    host(vm).is_some_and(|h| !h.workers.pending.is_empty())
+    host(vm).is_some_and(|h| {
+        !h.workers.pending.is_empty() || h.callbacks.values().any(|cb| cb.referenced)
+    })
+}
+
+// Share the ID space with thread-safe functions. A late notification from
+// an abandoned realm must never call another addon's code.
+pub(super) fn next_id() -> Option<usize> {
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+}
+
+pub(super) fn capture_context(vm: &mut Vm) -> Option<HostRoot> {
+    let atom = vm.state.async_context_atom;
+    if atom == 0 {
+        return None;
+    }
+    let global = Value::from_object(vm.roots.intrinsics.global_obj);
+    let dispatch = ibex_vm::object::get_prop_by_atom(vm, global, atom);
+    Some(vm.pin_host_root(dispatch, 0))
 }
 
 #[unsafe(no_mangle)]
@@ -138,21 +157,10 @@ unsafe extern "C" fn napi_create_async_work(
         {
             return INVALID;
         }
-        // IDs are global so late notifications from an abandoned realm cannot
-        // complete a different job installed on the same thread.
-        let Ok(id) = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        else {
+        let Some(id) = next_id() else {
             return FAILED;
         };
-        let vm = f.scope.vm();
-        let atom = vm.state.async_context_atom;
-        let context = if atom == 0 {
-            None
-        } else {
-            let global = Value::from_object(vm.roots.intrinsics.global_obj);
-            let dispatch = ibex_vm::object::get_prop_by_atom(vm, global, atom);
-            Some(vm.pin_host_root(dispatch, 0))
-        };
+        let context = capture_context(f.scope.vm());
         f.env.work.borrow_mut().insert(
             id,
             Work {
@@ -241,22 +249,29 @@ unsafe extern "C" fn napi_delete_async_work(env: *const Env, handle: Raw) -> Sta
     })
 }
 
+pub(super) enum Delivery {
+    Work(Rc<Env>, Complete, Status, Raw),
+    Threadsafe(usize),
+}
+
 // The private async-context dispatcher calls this synchronously. Take the
-// delivery first so complete can delete the work and queue another job.
+// delivery before invoking user code, which may finish and delete its work.
 fn deliver(vm: &mut Vm, _: Value, _: &[Value], _: u16) -> Result<Value, Value> {
-    let Some((env, callback, status, data)) = host(vm).and_then(|h| h.workers.delivering.take())
-    else {
-        return Ok(Value::UNDEFINED);
-    };
-    invoke(vm, &env, Value::UNDEFINED, None, &[], data, |env, _, _| {
-        unsafe { callback(env, status, data) };
-        ptr::null_mut()
-    })
+    match host(vm).and_then(|h| h.workers.delivering.take()) {
+        Some(Delivery::Work(env, callback, status, data)) => {
+            invoke(vm, &env, Value::UNDEFINED, None, &[], data, |env, _, _| {
+                unsafe { callback(env, status, data) };
+                ptr::null_mut()
+            })
+        }
+        Some(Delivery::Threadsafe(id)) => threadsafe::deliver(vm, id),
+        None => Ok(Value::UNDEFINED),
+    }
 }
 
 pub(in crate::host) fn complete(vm: &mut Vm, id: usize) -> Result<(), VmError> {
     let Some(env) = host(vm).and_then(|h| h.workers.pending.get(&id)).cloned() else {
-        return Ok(());
+        return threadsafe::complete(vm, id);
     };
     let (callback, status, data, context) = {
         let works = env.work.borrow();
@@ -279,7 +294,15 @@ pub(in crate::host) fn complete(vm: &mut Vm, id: usize) -> Result<(), VmError> {
     let Some(callback) = callback else {
         return Ok(());
     };
-    host(vm).unwrap().workers.delivering = Some((env, callback, status, data));
+    dispatch_context(vm, context, Delivery::Work(env, callback, status, data))
+}
+
+pub(super) fn dispatch_context(
+    vm: &mut Vm,
+    context: Option<Value>,
+    call: Delivery,
+) -> Result<(), VmError> {
+    host(vm).unwrap().workers.delivering = Some(call);
     let result = if let Some(dispatch) = context {
         let mut scope = vm.root_scope();
         let dispatch = scope.root(dispatch);
