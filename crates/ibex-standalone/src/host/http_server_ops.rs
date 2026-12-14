@@ -507,7 +507,6 @@ fn build_hyper_response(out: OutboundResponse, node_http: bool) -> hyper::Respon
         b = b.extension(response::Fields {
             names,
             trailers: out.trailers,
-            close_delimited,
         });
     }
     let body = match out.body {

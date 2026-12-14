@@ -18,6 +18,111 @@ const open = server => connect(server.address().port,'127.0.0.1');
     check_http_client(name, &program, "ok\n");
 }
 
+#[test]
+fn server_message_classes_control_streaming_limits() {
+    check(
+        "message-constructors.mjs",
+        r#"import {IncomingMessage, ServerResponse} from 'node:http';
+import {inherits} from 'node:util';
+function Request(socket) {
+  IncomingMessage.call(this,socket);
+  this.original = socket;
+}
+inherits(Request,IncomingMessage);
+class Reply extends ServerResponse {
+  constructor(req,options) {
+    super(req,options);
+    this.mark = options.highWaterMark;
+  }
+}
+const server = createServer({IncomingMessage:Request,ServerResponse:Reply,highWaterMark:512},(req,res)=>{
+  assert(req instanceof Request);
+  assert(res instanceof Reply);
+  assert.equal(req.original,req.socket);
+  assert.equal(res.req,req);
+  assert.equal(req.readableHighWaterMark,512);
+  assert.equal(req.socket.writableHighWaterMark,512);
+  assert.equal(res.writableHighWaterMark,res.mark);
+  assert.equal(res.mark,512);
+  let input = '';
+  req.on('data',part=>input+=part);
+  req.on('end',()=>{
+    res.cork();
+    res.cork();
+    assert.equal(res.write(input.repeat(300)),false);
+    assert.ok(res.writableLength >= 900);
+    res.uncork();
+    assert.ok(res.writableNeedDrain);
+    res.once('drain',()=>{
+      assert.equal(res.writableNeedDrain,false);
+      assert.equal(res.writableLength,0);
+      res.end('!');
+    });
+    res.uncork();
+  });
+});
+await listen(server);
+const reply = await fetch('http://127.0.0.1:'+server.address().port+'/',{method:'POST',body:'abc'});
+assert.equal(await reply.text(),'abc'.repeat(300)+'!');
+await new Promise(resolve=>server.close(resolve));"#,
+    );
+}
+
+#[test]
+fn assigned_response_flushes_buffered_writes_in_order() {
+    check(
+        "assigned-response.mjs",
+        r#"import {ServerResponse} from 'node:http';
+import {Writable} from 'node:stream';
+const chunks = [], calls = [];
+const dest = new Writable({highWaterMark:1,write(data,encoding,done) {
+  chunks.push(Buffer.from(data));
+  setImmediate(done);
+}});
+const res = new ServerResponse({method:'GET',httpVersionMajor:1,httpVersionMinor:1});
+res.sendDate = false;
+res.setHeader('Content-Length','5');
+const finished = once(res,'finish');
+res.write('A',()=>{
+  calls.push('A');
+  res.write('D',()=>calls.push('D'));
+  res.end('E',()=>calls.push('E'));
+});
+res.write(Buffer.from('B'),()=>calls.push('B'));
+res.write('C',()=>calls.push('C'));
+assert.equal(chunks.length,0);
+res.assignSocket(dest);
+await finished;
+assert.equal(res.writableFinished,true);
+assert.deepEqual(calls,['A','B','C','D','E']);
+assert.equal(Buffer.concat(chunks).toString().split('\r\n\r\n')[1],'ABCDE');"#,
+    );
+}
+
+#[test]
+fn client_write_failure_reaches_repeated_end_callbacks() {
+    check(
+        "failed-end.mjs",
+        r#"import {request} from 'node:http';
+import {Duplex} from 'node:stream';
+const failure = new Error('write failed');
+const dest = new Duplex({read(){},write(data,encoding,done){done(failure);}});
+const req = request({createConnection:()=>dest,method:'POST'});
+const closed = new Promise(resolve=>req.once('close',resolve));
+const error = once(req,'error');
+req.on('finish',()=>assert.fail('failed request finished'));
+const write = new Promise(resolve=>req.write('data',resolve));
+const end = new Promise(resolve=>req.end(resolve));
+assert.equal(await write,failure);
+assert.equal((await error)[0],failure);
+const reason = await end;
+assert.ok(reason instanceof Error);
+assert.equal(await new Promise(resolve=>req.end(resolve)),reason);
+await closed;
+assert.equal(req.writableFinished,false);"#,
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — hold the reader while the response
 // exceeds the bounded body channel, then check every byte before EOF.
 #[test]
@@ -576,9 +681,13 @@ await once(reusable,'close');
 assert.equal(data.split('hello').length,3);
 assert(!/\r\nConnection:/i.test(data));
 const legacy = open(server);
-legacy.resume();
+let response = '';
+legacy.setEncoding('utf8');
+legacy.on('data',chunk => response += chunk);
 legacy.write('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n');
 await once(legacy,'close');
+assert.match(response,/^HTTP\/1\.1 200 OK\r\n/);
+assert.ok(response.endsWith('hello'));
 await new Promise(resolve => server.close(resolve));
 "#,
     );

@@ -1427,6 +1427,8 @@ fn https_server_validates_before_dispatch_and_streams_a_reply() {
     };
     assert!(output.status.success(), "{output:?}");
     let script = r#"import https, { createServer, Server } from 'node:https';
+import {IncomingMessage, ServerResponse} from 'node:http';
+import {getDefaultHighWaterMark} from 'node:stream';
 import tls from 'node:tls';
 import net from 'node:net';
 import fs from 'node:fs';
@@ -1435,7 +1437,20 @@ const guard = setTimeout(() => process.exit(1), 8000).unref();
 const cert = fs.readFileSync(DIR + '/dev.cert'), key = fs.readFileSync(DIR + '/dev.key');
 assert.throws(() => createServer({cert, key:'not a key'}));
 let handshakes = 0;
-const server = createServer({cert, key}, (req, res) => {
+class Request extends IncomingMessage {}
+class Reply extends ServerResponse {
+  constructor(req, options) {
+    super(req,options);
+    this.mark = options.highWaterMark;
+  }
+}
+const server = createServer({cert, key, highWaterMark:256,
+  IncomingMessage:Request, ServerResponse:Reply}, (req, res) => {
+  assert(req instanceof Request && res instanceof Reply);
+  assert.equal(server.highWaterMark,256);
+  assert.equal(req.readableHighWaterMark,getDefaultHighWaterMark(false));
+  assert.equal(res.mark,req.socket.writableHighWaterMark);
+  assert.equal(res.writableHighWaterMark,res.mark);
   const s = req.socket;
   console.log(req.method, req.url, s.encrypted, s instanceof tls.TLSSocket, s.servername);
   let text = '';

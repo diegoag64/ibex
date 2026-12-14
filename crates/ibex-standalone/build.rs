@@ -112,6 +112,7 @@ fn main() {
     if env::var_os("CARGO_FEATURE_NET").is_some() {
         compile_shim(&out_dir, "js/cli_net.js", "cli_net.ibc");
         compile_shim(&out_dir, "js/cli_address.js", "cli_address.ibc");
+        compile_shim(&out_dir, "js/cli_http_messages.js", "cli_http_messages.ibc");
         compile_shim(&out_dir, "js/cli_http_server.js", "cli_http_server.ibc");
         compile_shim(&out_dir, "js/cli_http_client.js", "cli_http_client.ibc");
         compile_shim(&out_dir, "js/cli_http2.js", "cli_http2.ibc");

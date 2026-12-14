@@ -470,6 +470,7 @@ export function init(host, handle) {
       this.socket?.setKeepAlive(enable, delay);
       return this;
     }
+    _implicitHeader() { this._sendHead(); }
     _sendHead(length) {
       if (this.headersSent) return;
       // @ref LLP 0019.003#52-http-client — automatic wire fields do
@@ -524,6 +525,7 @@ export function init(host, handle) {
         this.socket.write(data, err => {
           this.writableLength -= data.length;
           this._pending -= count;
+          if (err) this._writeFailure ??= err;
           for (const {cb} of batch) if (cb) cb(err);
           if (this.destroyed) return;
           // Socket.destroy(err) fails pending writes first and then emits error.
@@ -560,9 +562,13 @@ export function init(host, handle) {
     end(chunk, encoding, callback) {
       if (typeof chunk === "function") { callback = chunk; chunk = null; }
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
+      if (this._writeFailure) {
+        if (callback) proc.nextTick(callback, this._writeFailure);
+        return this;
+      }
       if (this.destroyed || this.writableEnded) return this;
-      if (callback) this.once("finish", callback);
       const data = chunk == null ? null : bodyBytes(chunk, encoding);
+      if (callback) this._endCallbacks.push(callback);
       this._sendHead(data?.length || 0);
       if (data) this.write(data);
       if (this.chunkedEncoding) this._enqueue(Buffer.from("0\r\n" + this._trailerBlock() + "\r\n", "latin1"));
@@ -572,10 +578,8 @@ export function init(host, handle) {
       return this;
     }
     _finish() {
-      if (this.destroyed || this._pending || !this.writableEnded || this.writableFinished) return;
-      this.writableFinished = true;
-      this.writableNeedDrain = false;
-      this.emit("finish");
+      if (this.destroyed || this._writeFailure || this._pending || !this.writableEnded || this.writableFinished) return;
+      this._emitFinish();
       this._maybeRelease();
     }
     _maybeRelease() {
@@ -638,6 +642,8 @@ export function init(host, handle) {
     _notifyDestroyed(err) {
       if (!err && !this.aborted && !this.res) err = hangup();
       for (const item of this._queue.splice(0)) if (item.cb) item.cb(err || hangup());
+      if (this._writeFailure)
+        for (const cb of this._endCallbacks.splice(0)) cb.call(this,this._writeFailure);
       if (err) {
         if (failed.hasSubscribers) failed.publish({request:this,error:err});
         this.emit("error", err);

@@ -1182,11 +1182,13 @@ fn install_cli_host_inner(
     }
     #[cfg(feature = "net")]
     let http_server_root = if enable_web_fetch && enable_net {
-        install(vm, CLI_NET_IBC)?;
-        install(
-            vm,
+        for shim in [
+            CLI_NET_IBC,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_address.ibc")),
-        )?;
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_messages.ibc")),
+        ] {
+            install(vm, shim)?;
+        }
         let server = install(vm, CLI_HTTP_SERVER_IBC)?;
         let root = vm.push_root(server);
         if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {

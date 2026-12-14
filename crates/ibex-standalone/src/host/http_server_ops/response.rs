@@ -1,5 +1,5 @@
 //! @ref LLP 0019.003#5-http-server — preserve field spelling on the
-//! Node listener. Hyper owns status, framing, lengths and body bytes.
+//! Node listener. Hyper owns status codes, framing, lengths and body bytes.
 //! Its flattened writer presents complete heads and complete chunk size
 //! lines before the first write of each. Never search inside a payload.
 use super::*;
@@ -13,7 +13,6 @@ pub(super) type Trailers = Arc<OnceLock<Bytes>>;
 #[derive(Clone, Default)]
 pub(super) struct Fields {
     pub names: Vec<String>,
-    pub close_delimited: bool,
     pub trailers: Option<Trailers>,
 }
 
@@ -164,9 +163,9 @@ impl Writer {
             }
         }
 
-        // Hyper selected EOF framing via the 1.0 encoder for a 1.1
-        // exchange. Keep the requested protocol on the status line.
-        if fields.close_delimited && !chunked && length.is_none() && buf.starts_with(b"HTTP/1.0 ") {
+        // @ref LLP 0019.003#5-http-server — Node advertises HTTP/1.1
+        // even for legacy clients. Keep Hyper's actual framing and EOF.
+        if buf.starts_with(b"HTTP/1.0 ") {
             self.replacement.extend_from_slice(&buf[..len]);
             self.replacement[7] = b'1';
         }
@@ -242,7 +241,6 @@ mod tests {
             Fields {
                 names: vec!["x-First".into()],
                 trailers: Some(slot.clone()),
-                ..Fields::default()
             },
         ));
         writer.replies.push_back((

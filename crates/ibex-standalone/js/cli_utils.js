@@ -732,7 +732,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     let writing = opts?.writable ?? (stream instanceof Writable);
     if (stream.readableEnded || stream._ended) reading = false;
     if (stream.writableFinished) writing = false;
-    const awaitClose = stream._emitClose && (stream.autoClose ||
+    const awaitClose = stream._emitClose && (stream.autoClose || stream._waitForClose ||
       (reading && stream.autoClose !== false && stream._readAutoDestroy &&
        (!(stream instanceof Writable) || writing || stream.writableFinished)));
     let called = false;

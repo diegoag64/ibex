@@ -46,6 +46,7 @@ export function init(host, standalone, buffers, createEvents) {
       get finalCalled() { return !!s._finalCalled; },
       get length() { return s.writableLength; },
       get highWaterMark() { return s.writableHighWaterMark; },
+      set highWaterMark(value) { s.writableHighWaterMark = value; },
       get ended() { return s.writableEnded; },
       set ended(value) { s.writableEnded = !!value; },
       get ending() { return s.writableEnded; },
