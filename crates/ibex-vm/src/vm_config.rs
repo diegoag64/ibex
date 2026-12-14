@@ -25,6 +25,15 @@ impl std::error::Error for VmError {}
 
 pub type HostCapFn = Box<dyn FnMut(&mut Vm, HostCap, &[Value]) -> Result<Value, Value>>;
 pub type PrintSinkFn = Box<dyn FnMut(&str)>;
+/// Inputs to CreateDynamicFunction, coerced in argument order by the VM.
+pub struct FunctionSource<'a> {
+    pub params: &'a str,
+    pub body: &'a str,
+    pub is_async: bool,
+    pub generator: bool,
+}
+
+pub type FunctionCompilerFn = fn(&Vm, FunctionSource<'_>) -> Result<Vec<u8>, String>;
 pub type EvalCompilerFn = Box<dyn FnMut(&mut Vm, &str) -> Result<Value, Value>>;
 
 /// Outcome of a stepped/resumable execution (`run_module_stepped` / `resume_with_fuel`).

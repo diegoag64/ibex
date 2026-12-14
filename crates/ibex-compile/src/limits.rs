@@ -315,7 +315,9 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
     let mut prev_allows_regex = true;
     // Track non-bracket recursive-descent nesting chains inside a statement.
     let mut unary_run = 0usize;
-    let mut ternary_chain = 0usize;
+    // (delimiter depth, in alternate). A colon finishes any nested
+    // alternates before starting the alternate of its own conditional.
+    let mut ternary_chain: Vec<(usize, bool)> = Vec::new();
     let mut right_assoc_chain = 0usize;
     let mut control_chain = 0usize;
     let mut after_control_header = false;
@@ -334,7 +336,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
             in_regex_class = false;
             if !prev_allows_regex {
                 right_assoc_chain = 0;
-                ternary_chain = 0;
+                ternary_chain.clear();
             }
             i += 1;
             continue;
@@ -558,7 +560,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     prev_allows_regex = false;
                     unary_run = 0;
                     right_assoc_chain = 0;
-                    ternary_chain = 0;
+                    ternary_chain.clear();
                     after_control_header = false;
                     control_chain = 0;
                 }
@@ -606,7 +608,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     return Some((line, col, depth));
                 }
                 if b == b'{' {
-                    ternary_chain = 0;
+                    ternary_chain.clear();
                     right_assoc_chain = 0;
                     control_chain = 0;
                     after_control_header = false;
@@ -632,7 +634,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     in_template = true;
                 }
                 depth = depth.saturating_sub(1);
-                ternary_chain = 0;
+                ternary_chain.clear();
                 right_assoc_chain = 0;
                 control_chain = 0;
                 after_control_header = false;
@@ -640,7 +642,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                 unary_run = 0;
             }
             b';' => {
-                ternary_chain = 0;
+                ternary_chain.clear();
                 right_assoc_chain = 0;
                 if control_paren_target.is_none() {
                     control_chain = 0;
@@ -651,7 +653,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
             }
             b',' => {
                 right_assoc_chain = 0;
-                ternary_chain = 0;
+                ternary_chain.clear();
                 prev_allows_regex = true;
                 unary_run = 0;
             }
@@ -686,9 +688,9 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     col += 2;
                     continue;
                 }
-                ternary_chain += 1;
-                if depth + ternary_chain > max_depth {
-                    return Some((line, col, depth + ternary_chain));
+                ternary_chain.push((depth, false));
+                if depth + ternary_chain.len() > max_depth {
+                    return Some((line, col, depth + ternary_chain.len()));
                 }
                 prev_allows_regex = true;
                 unary_run = 0;
@@ -733,7 +735,21 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     continue;
                 }
             }
-            b':' | b'&' | b'|' | b'^' | b'%' => {
+            b':' => {
+                while let Some(&mut (level, ref mut alternate)) = ternary_chain.last_mut() {
+                    if level < depth {
+                        break;
+                    }
+                    if level == depth && !*alternate {
+                        *alternate = true;
+                        break;
+                    }
+                    ternary_chain.pop();
+                }
+                prev_allows_regex = true;
+                unary_run = 0;
+            }
+            b'&' | b'|' | b'^' | b'%' => {
                 prev_allows_regex = true;
                 unary_run = 0;
             }
@@ -829,6 +845,13 @@ mod tests {
         };
         let err = compile_source(&chain, &opts_depth).unwrap_err();
         assert_eq!(err.diagnostics[0].code, "E_AST_DEPTH_EXCEEDED");
+
+        // Balanced minified decision trees have many more '?'s than levels.
+        let tree = (0..6).fold("1".to_string(), |s, _| format!("x?{s}:{s}"));
+        compile_source(&tree, &opts_depth).unwrap();
+        for tower in ["x?".repeat(14) + "1" + &":1".repeat(14), "x?1:".repeat(14) + "1"] {
+            assert!(super::find_excessive_delimiter_depth(&tower, 12).is_some());
+        }
 
         // 4. AdmitPolicy preserves structured diagnostics too
         let opts_admit = CompileOptions {

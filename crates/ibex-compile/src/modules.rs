@@ -405,6 +405,7 @@ impl<'a> Graph<'a> {
                 sem,
                 Some(plan),
                 String::new(),
+                false,
             )?);
         }
         let bundle_max_ctor_arity = analyses.iter().map(|a| a.max_ctor_arity).max().unwrap_or(0);

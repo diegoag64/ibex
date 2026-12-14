@@ -382,3 +382,106 @@ globalThis.__p6_out = [
         "ICANON flag must be restored after uncaught CLI error"
     );
 }
+
+// @ref LLP 0019.003#6-source-loader — generated validators execute in the global scope of a trusted file.
+#[cfg(feature = "builder")]
+#[test]
+fn source_function_constructors_and_closed_host() {
+    let tmp = std::env::temp_dir().join(format!("ibex-function-{}", std::process::id()));
+    fs::create_dir_all(tmp.join("lib")).unwrap();
+    fs::write(
+        tmp.join("lib/load.cjs"),
+        "module.exports = new Function('spec', 'return import(spec)');",
+    )
+    .unwrap();
+    fs::write(tmp.join("lib/dep.mjs"), "export const value = 42;").unwrap();
+    fs::write(
+        tmp.join("main.cjs"),
+        r#"
+const assert = require('node:assert/strict');
+const local = 7;
+Object.defineProperty(globalThis, '__ibex_fn_ctor__', {value: 123});
+const make = Function('limit', 'return ({x}={}) => x >= limit');
+assert.equal(make(2)({x:3}), true);
+assert.equal(make(2)(), false);
+assert.equal(make.name, 'anonymous');
+assert.equal(make.length, 1);
+assert.equal(globalThis.__ibex_fn_ctor__, 123);
+assert.equal(Function('return typeof local + typeof require + typeof anonymous')(), 'undefinedundefinedundefined');
+assert.equal(Function('return this')(), globalThis);
+assert.equal(Function('"use strict"; return this')(), undefined);
+assert.equal(Function('return (() => this)() === this && this.valueOf()').call(42), 42);
+assert.throws(() => eval('1'), TypeError);
+const order = [];
+assert.equal(new Function({toString(){order.push(1);return 'x'}},
+                          {toString(){order.push(2);return 'return x + 1'}})(3), 4);
+assert.equal(order.join(), '1,2');
+for (const args of [['a /*','*/return 1'],['a','return 1;}+function(){'],
+                    ['x: number','return x'],['x','x','"use strict";return x']]) {
+  assert.throws(() => Function(...args), SyntaxError);
+}
+const Generator = (function*(){}).constructor;
+const Async = (async function(){}).constructor;
+const AsyncGenerator = (async function*(){}).constructor;
+assert.equal(Generator('yield 1')().next().value, 1);
+let indices = '';
+for (const i in 'abc') indices += i;
+assert.equal(indices, '012');
+assert.equal(escape('😀?é/中'), '%uD83D%uDE00%3F%E9/%u4E2D');
+assert.equal(unescape('%uD83D%uDE00%3F%E9/%u4E2D%uX'), '😀?é/中%uX');
+Promise.all([Async('return await 2')(), AsyncGenerator('yield 3')().next(),
+             require('./lib/load.cjs')('./dep.mjs')]).then(([a,b,m])=>console.log(a,b.value,m.value));
+"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&tmp)
+        .arg("main.cjs")
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"2 3 42\n");
+    assert_eq!(
+        run_cli_js(
+            r#"let count = 0;
+            for (const ctor of [Function, (async function(){}).constructor, (function*(){}).constructor]) {
+              try { ctor("return true"); } catch (e) { if (e instanceof TypeError) count++; }
+            }
+            globalThis.__p6_out = String(count);"#,
+        ),
+        "3"
+    );
+}
+
+// @ref LLP 0019.003#41-file-io — fast-glob installs _write after constructing its PassThrough.
+#[test]
+fn pass_through_respects_async_writes_and_transform_flush() {
+    let out = run_cli_js(
+        r#"
+const {PassThrough, Transform} = globalThis.__ibex_node_modules["node:stream"];
+const stream = new PassThrough({objectMode:true});
+stream._write = (i, enc, done) => Promise.resolve().then(() => {
+  stream.push("file" + i);
+  if (i === 1) stream.end();
+  done();
+});
+stream.write(0);
+stream.write(1);
+const files = [];
+stream.on("data", f => files.push(f));
+stream.once("end", () => {
+  const t = new Transform({
+    transform(x,enc,done) { setImmediate(() => done(null, String(x).toUpperCase())); },
+    flush(done) { done(null, "!"); }
+  });
+  let text = "";
+  t.on("data", chunk => text += chunk);
+  t.on("end", () => globalThis.__p6_out = files.join(",") + " " + text);
+  t.write("ib");
+  t.end("ex");
+});"#,
+    );
+    assert_eq!(out, "file0,file1 IBEX!");
+}

@@ -353,6 +353,12 @@ Object.defineProperty(globalThis, "_error", {
             .map_err(|e| format!("REPL bootstrap runtime failed: {e}"))?;
 
         // Wire `eval()` inside the REPL with completion-value support!
+        self.vm.function_compiler = Some(|_, src| {
+            ibex_compile::compile_dynamic_function(
+                src.params, src.body, src.is_async, src.generator, None,
+            )
+            .map_err(|e| e.to_string())
+        });
         self.vm.eval_compiler = Some(Box::new(|vm, src| {
             let transformed = match transform_repl_input(src, SyntaxMode::JavaScript) {
                 Ok(TransformedInput::Empty) => return Ok(Value::UNDEFINED),

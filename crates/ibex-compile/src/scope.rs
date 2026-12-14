@@ -381,19 +381,12 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    pub fn new_single(
-        program: &'a Program<'a>,
-        semantic: Semantic<'a>,
-        module_url: String,
-    ) -> Result<Self> {
-        Self::new_with_module(program, semantic, None, module_url)
-    }
-
     pub fn new_with_module(
         program: &'a Program<'a>,
         semantic: Semantic<'a>,
         module_plan: Option<ModulePlan>,
         fallback_url: String,
+        dynamic_function: bool,
     ) -> Result<Self> {
         let is_module = module_plan.is_some();
         let (
@@ -881,7 +874,7 @@ impl<'a> Analysis<'a> {
         // Seed index types before proving array accesses, then propagate the richer
         // call-result and length facts through accumulators.
         result.numeric = opt::number_locals(&result, &nodes);
-        result.facts = Facts::new(&result, &nodes);
+        result.facts = Facts::new(&result, &nodes, dynamic_function);
         result.numeric = opt::number_locals(&result, &nodes);
         result.finalize_resumables();
         result.finalize_frame_spills();

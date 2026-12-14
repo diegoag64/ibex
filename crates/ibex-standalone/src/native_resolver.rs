@@ -451,10 +451,12 @@ fn classify_module_format(path: &Path, module_type: Option<ModuleType>, raw: &st
     }
 }
 
+pub(crate) const SOURCE_LOADER: &str = "__ibex_link_source";
+
 impl ModuleResolver for StandaloneResolver {
     // @ref LLP 0019.003#6-source-loader — opt in only from trusted file execution.
     fn source_loader(&self) -> Option<&'static str> {
-        (!matches!(self.mode, GraphMode::Closed)).then_some("__ibex_link_source")
+        (!matches!(self.mode, GraphMode::Closed)).then_some(SOURCE_LOADER)
     }
 
     fn allow_require_main(&self) -> bool {

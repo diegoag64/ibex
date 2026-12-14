@@ -543,7 +543,7 @@ pub fn call_builtin(
         BuiltinId::ErrorToString => crate::stack_trace::builtin_error_to_string(vm, this_val),
 
         // Function
-        BuiltinId::FunctionCtor => crate::builtins_extra::builtin_function_ctor(vm, args),
+        BuiltinId::FunctionCtor => crate::builtins_extra::builtin_function_ctor(vm, args, bound_cap),
         BuiltinId::FunctionCall => {
             let rest = if args.len() > 1 { &args[1..] } else { &[] };
             vm.call_value(this_val, arg0, rest)

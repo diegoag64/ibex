@@ -22,6 +22,7 @@ pub(crate) struct PlainDataShape {
 pub(crate) struct Facts<'a> {
     pub by_value: FxHashSet<SymbolId>,
     pub arrow_this: Vec<bool>,
+    pub receiver_owners: FxHashSet<u16>,
     pub inline: FxHashMap<SymbolId, u16>,
     pub inline_owner: FxHashMap<SymbolId, Option<u16>>,
     pub inline_stmts: Vec<Option<&'a [Statement<'a>]>>,
@@ -42,7 +43,7 @@ pub(crate) struct Facts<'a> {
 type ReturnSymbols = Vec<Option<SymbolId>>;
 
 impl<'a> Facts<'a> {
-    pub fn new(analysis: &Analysis<'a>, nodes: &AstNodes<'a>) -> Self {
+    pub fn new(analysis: &Analysis<'a>, nodes: &AstNodes<'a>, dynamic_function: bool) -> Self {
         let mut facts = Self {
             arrow_this: vec![false; analysis.functions.len()],
             inline_stmts: vec![None; analysis.functions.len()],
@@ -93,6 +94,9 @@ impl<'a> Facts<'a> {
                         break;
                     };
                     owner = parent;
+                }
+                if dynamic_function {
+                    facts.receiver_owners.insert(owner);
                 }
             }
             if let AstKind::ForStatement(statement) = node.kind() {

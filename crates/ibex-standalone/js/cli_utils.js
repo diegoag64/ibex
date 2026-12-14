@@ -4,6 +4,42 @@
 export function init(host, handle, listenerAccess) {
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
 
+  // Annex B codecs operate on individual UTF-16 units. ESLint loads both
+  // globals while building its table of known pure functions.
+  const legacyCodecs = {
+    escape(value) {
+      const s = `${value}`;
+      let out = "";
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 ||
+            "@*_+-./".includes(s[i])) out += s[i];
+        else out += (c < 256 ? "%" : "%u") + c.toString(16).toUpperCase().padStart(c < 256 ? 2 : 4, "0");
+      }
+      return out;
+    },
+    unescape(value) {
+      const s = `${value}`;
+      let out = "";
+      for (let i = 0; i < s.length; i++) {
+        if (s[i] === "%") {
+          const wide = s[i + 1] === "u", start = i + (wide ? 2 : 1), width = wide ? 4 : 2;
+          const hex = s.slice(start, start + width);
+          if (hex.length === width && /^[0-9a-fA-F]+$/.test(hex)) {
+            out += String.fromCharCode(parseInt(hex, 16));
+            i = start + width - 1;
+            continue;
+          }
+        }
+        out += s[i];
+      }
+      return out;
+    },
+  };
+  for (const name of ["escape", "unescape"]) {
+    Object.defineProperty(globalThis, name, { value: legacyCodecs[name], configurable: true, writable: true });
+  }
+
   const eventTypeError = what => Object.assign(new TypeError("Invalid " + what), {code:"ERR_INVALID_ARG_TYPE"});
   if (listenerAccess) {
     EventEmitter.getEventListeners = (emitter, name) => {
@@ -771,6 +807,76 @@ export function init(host, handle, listenerAccess) {
   };
   qsMod.decode = qsMod.parse;
   qsMod.encode = qsMod.stringify;
+
+  // Iterable adapters for node:stream.
+  const {Readable} = modules["node:stream"];
+  function asyncIterator() {
+    const stream = this;
+    const queue = [], waiting = [];
+    let done = this._ended || this.destroyed, err;
+    const wake = () => {
+      while (waiting.length && (queue.length || done)) {
+        const {resolve,reject} = waiting.shift();
+        if (err) reject(err);
+        else if (queue.length) resolve({ value:queue.shift(), done:false });
+        else resolve({ value:undefined, done:true });
+      }
+    };
+    const data = chunk => {
+      queue.push(chunk);
+      wake();
+      // Pull-based sources can stop reading while the consumer processes a chunk.
+      if (!waiting.length && stream._queuedStream) stream.pause();
+    };
+    const end = () => {
+      done = true;
+      stream.off("data", data).off("end", end).off("close", end).off("error", fail);
+      wake();
+    };
+    const fail = e => { err = e; end(); };
+    if (!done) this.on("data", data).on("end", end).on("close", end).on("error", fail);
+    return {
+      [Symbol.asyncIterator]() { return this; },
+      next() {
+        return new Promise((resolve, reject) => {
+          waiting.push({resolve, reject});
+          wake();
+          if (waiting.length && stream._paused) stream.resume();
+        });
+      },
+      async return() {
+        if (!done) {
+          queue.length = 0;
+          end();
+          stream.destroy();
+        }
+        return { value:undefined, done:true };
+      },
+    };
+  }
+  Object.defineProperty(Readable.prototype, Symbol.asyncIterator, {
+    value: asyncIterator, writable: true, configurable: true,
+  });
+  Readable.from = function (iterable, opts) {
+    if (typeof iterable === "string" || Buffer.isBuffer(iterable)) iterable = [iterable];
+    const iterator = iterable[Symbol.asyncIterator]?.() || iterable[Symbol.iterator]();
+    const r = new Readable({objectMode:true, highWaterMark:1, ...opts});
+    r._read = async () => {
+      try {
+        const {value,done} = await iterator.next();
+        if (!done && value === null) throw Object.assign(new TypeError("Invalid null chunk"), {code:"ERR_STREAM_NULL_VALUES"});
+        r.push(done ? null : await value);
+      } catch (e) {
+        r.destroy(e);
+      }
+    };
+    r.destroy = function (err) {
+      if (!this.destroyed && !this._eof && iterator.return)
+        Promise.resolve().then(() => iterator.return()).catch(e => this.emit("error", e));
+      return Readable.prototype.destroy.call(this, err);
+    };
+    return r;
+  };
 
   // --- node:stream/promises & node:stream/web ---
   function finished(stream, opts, cb) {

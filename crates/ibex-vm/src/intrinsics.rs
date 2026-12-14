@@ -202,7 +202,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         def_prop_attrs(vm, vm.root_at(r_gp).as_ptr().unwrap(), "constructor", vm.root_at(r_gfp), false, false, true)?;
         let gfp_tag = vm.alloc_ascii(b"GeneratorFunction")?;
         def_prop_attrs(vm, vm.root_at(r_gfp).as_ptr().unwrap(), &sym_tag_k, Value::from_string(gfp_tag), false, false, true)?;
-        let gen_fn_ctor = alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "GeneratorFunction", 0)?;
+        let gen_fn_ctor = alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "GeneratorFunction", 1)?;
         let r_gfc = vm.push_root(Value::from_object(gen_fn_ctor));
         def_prop_attrs(vm, vm.root_at(r_gfc).as_ptr().unwrap(), "prototype", vm.root_at(r_gfp), false, false, false)?;
         def_prop_attrs(vm, vm.root_at(r_gfp).as_ptr().unwrap(), "constructor", vm.root_at(r_gfc), false, false, true)?;

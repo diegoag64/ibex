@@ -934,7 +934,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     .is_some_and(|p| p.freeze_cjs_exports);
                 let prog = live_nodes[id].program.unwrap();
                 let sem = live_nodes[id].semantic.take().unwrap();
-                let mut analysis = Analysis::new_with_module(prog, sem, Some(plan), String::new())?;
+                let mut analysis = Analysis::new_with_module(prog, sem, Some(plan), String::new(), false)?;
                 if formats[new_entry] == ModuleFormat::Cjs {
                     analysis.cjs_main = Some(new_entry);
                 }

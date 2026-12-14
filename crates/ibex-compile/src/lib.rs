@@ -298,11 +298,62 @@ pub fn compile_source_with_boundary_report(
     if cloned.return_module_namespace {
         return resolver::compile_module_with_report(source, &cloned);
     }
-    compile_with_report(source, &cloned)
+    compile_with_report(source, &cloned, None)
 }
 
 fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
-    compile_with_report(source, opts).map(|(bytes, _)| bytes)
+    compile_with_report(source, opts, None).map(|(bytes, _)| bytes)
+}
+
+/// @ref LLP 0019.003#6-source-loader — compile a closure in a fresh script scope.
+/// The optional (referrer, loader) pair enables import() in trusted file hosts.
+pub fn compile_dynamic_function(
+    params: &str,
+    body: &str,
+    is_async: bool,
+    generator: bool,
+    loader: Option<(&str, &'static str)>,
+) -> Result<Vec<u8>> {
+    let prefix = match (is_async, generator) {
+        (false, false) => "return function(",
+        (false, true) => "return function*(",
+        (true, false) => "return async function(",
+        (true, true) => "return async function*(",
+    };
+    let source = format!("{prefix}{params}\n){{\n{body}\n}}");
+    let opts = CompileOptions {
+        filename: loader.map_or("<Function>", |(file, _)| file).to_owned(),
+        is_script: true,
+        ..CompileOptions::default()
+    };
+    let function = DynamicFunction {
+        body_start: prefix.len() + params.len() + 2,
+        loader: loader.map(|(_, name)| name),
+    };
+    compile_with_report(&source, &opts, Some(function)).map(|(bytes, _)| bytes)
+}
+
+struct DynamicFunction {
+    body_start: usize,
+    loader: Option<&'static str>,
+}
+
+impl DynamicFunction {
+    // Enforce both grammar boundaries on the parsed tree. Comments may not
+    // straddle the separator, and construction must never run the supplied JS.
+    fn validate(&self, program: &Program<'_>, len: usize) -> Result<()> {
+        use oxc_ast::ast::{Expression, Statement};
+        if let [Statement::ReturnStatement(ret)] = program.body.as_slice()
+            && let Some(Expression::FunctionExpression(f)) = &ret.argument
+            && f.params.span.end as usize == self.body_start
+            && let Some(body) = &f.body
+            && body.span.start as usize == self.body_start
+            && body.span.end as usize == len
+        {
+            return Ok(());
+        }
+        Err(CompileError::new("Invalid Function parameters or body"))
+    }
 }
 
 fn strip_shebang(source: &str) -> std::borrow::Cow<'_, str> {
@@ -318,7 +369,11 @@ fn strip_shebang(source: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, BoundaryReport)> {
+fn compile_with_report(
+    source: &str,
+    opts: &CompileOptions,
+    function: Option<DynamicFunction>,
+) -> Result<(Vec<u8>, BoundaryReport)> {
     // @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — uniform shebang stripping
     let stripped = strip_shebang(source);
     let source = stripped.as_ref();
@@ -345,7 +400,12 @@ fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, 
         source_type = source_type.with_typescript(true);
     }
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let parsed = Parser::new(&allocator, source, source_type)
+        .with_options(oxc_parser::ParseOptions {
+            allow_return_outside_function: function.is_some(),
+            ..Default::default()
+        })
+        .parse();
     if !parsed.diagnostics.is_empty() {
         let diags = limits::oxc_diagnostics_to_structured_with_offset(
             source,
@@ -364,6 +424,9 @@ fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, 
         return Err(CompileError::with_diagnostics(msg, diags));
     }
     let program = parsed.program;
+    if let Some(f) = &function {
+        f.validate(&program, source.len())?;
+    }
     let semantic = SemanticBuilder::new()
         .with_build_nodes(true)
         .with_check_syntax_error(true)
@@ -419,15 +482,22 @@ fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, 
                 None
             }
         });
-    compile_parsed_with_report(
-        source,
+    let mut analysis = scope::Analysis::new_with_module(
         &program,
         semantic.semantic,
-        &opts.filename,
+        None,
         modules_bundle::filename_to_url(&opts.filename),
-        source_map,
-        opts,
-    )
+        function.is_some(),
+    )?;
+    if let Some(f) = function {
+        // Set the display name without introducing a binding named "anonymous".
+        analysis.fn_names.insert(1, "anonymous".into());
+        analysis.source_loader = f.loader;
+        if let Some(hook) = f.loader {
+            analysis.add_atoms([hook, "importFile"]);
+        }
+    }
+    compile_parsed_with_report(source, &program, analysis, &opts.filename, source_map, opts)
 }
 
 pub(crate) fn compile_parsed_with_url_and_report<'a>(
@@ -443,17 +513,15 @@ pub(crate) fn compile_parsed_with_url_and_report<'a>(
         required_profiles: 0,
         ..opts.clone()
     };
-    compile_parsed_with_report(
-        source, program, semantic, filename, module_url, source_map, &opts,
-    )
+    let analysis = scope::Analysis::new_with_module(program, semantic, None, module_url, false)?;
+    compile_parsed_with_report(source, program, analysis, filename, source_map, &opts)
 }
 
 fn compile_parsed_with_report<'a>(
     source: &str,
     program: &'a Program<'a>,
-    semantic: Semantic<'a>,
+    analysis: scope::Analysis<'a>,
     filename: &str,
-    module_url: String,
     source_map: Option<sourcemap::SourceMapV3>,
     opts: &CompileOptions,
 ) -> Result<(Vec<u8>, BoundaryReport)> {
@@ -468,7 +536,6 @@ fn compile_parsed_with_report<'a>(
             opts.boundary_cast_scope,
         )
     });
-    let analysis = scope::Analysis::new_single(program, semantic, module_url)?;
     limits::check_function_count(filename, analysis.functions.len(), &opts.limits)?;
     let mut module = ModuleBuilder::new();
     let mut pools = pool::Pools::default();

@@ -1157,9 +1157,13 @@ impl<'a> Lower<'_, '_, 'a> {
             self.enter_scope(scope)?;
         }
         let spill_mark = self.spill_mark();
-        let object = self.expr(&statement.right)?;
+        let value = self.expr(&statement.right)?;
         let end = self.ir.label();
-        self.branch_nullish(object, end)?;
+        self.branch_nullish(value, end)?;
+        // ForIn/OfHeadEvaluation boxes once. Both enumeration and the later
+        // deletion check need the same object, including for a string RHS.
+        let object = self.alloc()?;
+        self.emit_to_object(object, value)?;
         let keys = self.enumerable_keys(object)?;
         let length = self.alloc()?;
         self.emit(Opcode::GetLength, &[length, keys]);
@@ -1242,6 +1246,11 @@ impl<'a> Lower<'_, '_, 'a> {
         self.controls.pop();
         self.release_spill(spill_mark);
         Ok(())
+    }
+
+    pub(crate) fn emit_to_object(&mut self, dst: u8, value: u8) -> Result<()> {
+        // The Object.assign intrinsic with no sources performs only ToObject.
+        self.call_builtin(dst, 14, &[value])
     }
 
     fn enumerable_keys(&mut self, object: u8) -> Result<u8> {

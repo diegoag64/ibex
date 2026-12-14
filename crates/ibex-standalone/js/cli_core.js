@@ -490,6 +490,7 @@ export function init(host, standalone) {
   // @ref LLP 0019.003#51-duplex-tcp — expose live queue state to older stream consumers.
   function writableState(s) {
     return s._writeView ??= {
+      get objectMode() { return s.writableObjectMode; },
       get length() { return s.writableLength; },
       get highWaterMark() { return s.writableHighWaterMark; },
       get finished() { return s.writableFinished; },
@@ -516,6 +517,7 @@ export function init(host, standalone) {
     get _readableState() {
       const s = this;
       return this._readView ??= {
+        get objectMode() { return s.readableObjectMode; },
         get endEmitted() { return s.readableEnded; },
         get length() { return s.readableLength; },
         get highWaterMark() { return s.readableHighWaterMark; },
@@ -571,16 +573,17 @@ export function init(host, standalone) {
           this.emit("data", data);
         }
         if (this.destroyed || this.errored) return;
-        if (this._needsDrain && this.readableLength < this.readableHighWaterMark) {
-          this._needsDrain = false;
-          this.emit("drain");
+        if (this._transformDone && this.readableLength < this.readableHighWaterMark) {
+          const done = this._transformDone;
+          this._transformDone = null;
+          done();
         }
         if (this._eof && !this.readableLength && !this.readableEnded) {
           this.readable = false;
           this._ended = this.readableEnded = true;
           this._onConsumed?.();
           this.emit("end");
-          if (this._readAutoDestroy) this._close();
+          if (this._readAutoDestroy && (!this._canWrite || this.writableFinished)) this._close();
         } else if (!this._paused && this.readableLength < this.readableHighWaterMark) {
           this._requestRead();
         }
@@ -588,7 +591,11 @@ export function init(host, standalone) {
     }
     _requestRead() {
       if (this.destroyed || this.errored || this._eof || this._reading) return;
-      if (this._pullBody) this._pullBody();
+      if (this._transformDone && !this.readableLength) {
+        const done = this._transformDone;
+        this._transformDone = null;
+        done();
+      } else if (this._pullBody) this._pullBody();
       else if (this._read) {
         this._reading = true;
         this._read(this.readableHighWaterMark);
@@ -736,50 +743,6 @@ export function init(host, standalone) {
       }
       return this;
     }
-    [Symbol.asyncIterator]() {
-      const stream = this;
-      const queue = [], waiting = [];
-      let done = this._ended || this.destroyed, err;
-      const wake = () => {
-        while (waiting.length && (queue.length || done)) {
-          const {resolve,reject} = waiting.shift();
-          if (err) reject(err);
-          else if (queue.length) resolve({ value:queue.shift(), done:false });
-          else resolve({ value:undefined, done:true });
-        }
-      };
-      const data = chunk => {
-        queue.push(chunk);
-        wake();
-        // Pull-based sources can stop reading while the consumer processes a chunk.
-        if (!waiting.length && stream._queuedStream) stream.pause();
-      };
-      const end = () => {
-        done = true;
-        stream.off("data", data).off("end", end).off("close", end).off("error", fail);
-        wake();
-      };
-      const fail = e => { err = e; end(); };
-      if (!done) this.on("data", data).on("end", end).on("close", end).on("error", fail);
-      return {
-        [Symbol.asyncIterator]() { return this; },
-        next() {
-          return new Promise((resolve, reject) => {
-            waiting.push({resolve, reject});
-            wake();
-            if (waiting.length && stream._paused) stream.resume();
-          });
-        },
-        async return() {
-          if (!done) {
-            queue.length = 0;
-            end();
-            stream.destroy();
-          }
-          return { value:undefined, done:true };
-        },
-      };
-    }
   }
   function Readable(options) {
     if (!new.target && this instanceof Readable) { initEmitter(this); initReadable(this, options); return this; }
@@ -788,27 +751,6 @@ export function init(host, standalone) {
   Object.setPrototypeOf(Readable, Stream);
   Readable.prototype = ReadableImpl.prototype;
   Object.defineProperty(Readable.prototype, "constructor", {value:Readable});
-  Readable.from = function (iterable, opts) {
-    if (typeof iterable === "string" || Buffer.isBuffer(iterable)) iterable = [iterable];
-    const iterator = iterable[Symbol.asyncIterator]?.() || iterable[Symbol.iterator]();
-    const r = new Readable({objectMode:true, highWaterMark:1, ...opts});
-    r._read = async () => {
-      try {
-        const {value,done} = await iterator.next();
-        if (!done && value === null) throw Object.assign(new TypeError("Invalid null chunk"), {code:"ERR_STREAM_NULL_VALUES"});
-        r.push(done ? null : await value);
-      } catch (e) {
-        r.destroy(e);
-      }
-    };
-    r.destroy = function (err) {
-      if (!this.destroyed && !this._eof && iterator.return)
-        Promise.resolve().then(() => iterator.return()).catch(e => this.emit("error", e));
-      return Readable.prototype.destroy.call(this, err);
-    };
-    return r;
-  };
-
   // @ref LLP 0019.003#41-file-io — serialize writes and account for the in-flight chunk.
   function initWritable(s, opts = {}) {
     s._writes = [];
@@ -829,6 +771,7 @@ export function init(host, standalone) {
   }
   function closeWritable(s, err) {
     const finish = error => proc.nextTick(() => {
+      if (s.closed) return;
       s.closed = true;
       if (error) { s._writeErrorEmitted = true; s.emit("error", error); }
       if (s._emitClose) s.emit("close");
@@ -879,15 +822,29 @@ export function init(host, standalone) {
       if (!item && !this.writableEnded) return;
       this._writing = true;
       let sync = true;
+      const notify = err => {
+        if (!err && !this.writableLength && this.writableNeedDrain && this.writable) {
+          this.writableNeedDrain = false;
+          this.emit("drain");
+        }
+        if (item.cb) item.cb(err ?? null);
+      };
       const done = err => {
-        if (sync) return proc.nextTick(done, err);
+        if (sync) {
+          // A synchronous transform can accept another write immediately.
+          // User callbacks still run after write() returns.
+          if (item && !err && this instanceof Transform) {
+            this.writableLength -= item.len;
+            this._writing = false;
+            if (item.cb || this.writableNeedDrain) proc.nextTick(notify);
+            if (this._writes.length || this.writableEnded) proc.nextTick(() => this._pumpWrites());
+            return;
+          }
+          return proc.nextTick(done, err);
+        }
         if (item) {
           this.writableLength -= item.len;
-          if (!err && !this.writableLength && this.writableNeedDrain && this.writable) {
-            this.writableNeedDrain = false;
-            this.emit("drain");
-          }
-          if (item.cb) item.cb(err ?? null);
+          notify(err);
         }
         this._writing = false;
         if (this.destroyed) return closeWritable(this, this.errored || err);
@@ -897,9 +854,10 @@ export function init(host, standalone) {
         this.writableNeedDrain = false;
         this.emit("prefinish");
         this.emit("finish");
-        if (this._autoDestroy) this.destroy();
+        if (this._autoDestroy && !this.readable) this.destroy();
       };
       if (item) this._write(item.chunk, item.enc, done);
+      else if (this instanceof Transform) this._finishTransform(done);
       else if (this._final) this._final(done);
       else done();
       sync = false;
@@ -912,7 +870,7 @@ export function init(host, standalone) {
         if (this.writableFinished) proc.nextTick(cb);
         else {
           const complete = err => { this.off("error", complete).off("finish", complete); cb(err); };
-          this.once("finish", complete).once("error", complete);
+          this.prependOnceListener("finish", complete).once("error", complete);
         }
       }
       this.writableEnded = true;
@@ -951,69 +909,89 @@ export function init(host, standalone) {
     get writable() { return this._canWrite && !this.destroyed && !this.writableEnded; }
     set writable(value) { this._canWrite = value; }
     get _writableState() { return writableState(this); }
-    write(chunk, enc, cb) {
-      const fn = typeof enc === "function" ? enc : cb;
-      if (typeof this._write === "function") {
-        this._write(chunk, typeof enc === "string" ? enc : "buffer", fn || (()=>{}));
-        return true;
-      }
-      if (typeof fn === "function") fn();
-      return true;
+    get writableBuffer() { return this._writes.slice(); }
+  }
+  // @ref LLP 0019.003#41-file-io — share the writable queue. A consumer
+  // can replace _write even on an already constructed PassThrough.
+  for (const method of ["write","end","cork","uncork","setDefaultEncoding","_pumpWrites"])
+    Object.defineProperty(Duplex.prototype, method, Object.getOwnPropertyDescriptor(Writable.prototype, method));
+
+  class TransformImpl extends Duplex {
+    constructor(opts = {}) {
+      super(opts);
+      if (opts.transform) this._transform = opts.transform;
+      if (opts.flush) this._flush = opts.flush;
     }
-    end(chunk, enc, cb) {
-      if (chunk !== undefined && typeof chunk !== "function") this.write(chunk, enc);
-      this.writableEnded = this.writableFinished = true;
-      this.emit("finish");
-      const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
-      if (typeof fn === "function") fn();
+    destroy(err) {
+      if (this.destroyed) return this;
+      this.destroyed = true;
+      this.readable = false;
+      this._chunks.length = this.readableLength = 0;
+      this.errored = err ?? null;
+      closeWritable(this, this.errored);
       return this;
     }
-  }
-  class Transform extends Duplex {
-    write(chunk, enc, cb) {
-      if (chunk !== undefined) {
-        const out = typeof chunk === "string"
-          ? (this._encoding ? chunk : Buffer.from(chunk, typeof enc === "string" ? enc : "utf8"))
-          : (this._encoding && ArrayBuffer.isView(chunk) ? Buffer.from(chunk).toString(this._encoding) : chunk);
-        this.emit("data", out);
+    async [Symbol.asyncDispose]() {
+      if (this.closed) return;
+      const closed = new Promise(resolve => this.once("close", resolve));
+      const abort = Object.assign(new Error("The operation was aborted"), {name:"AbortError",code:"ABORT_ERR"});
+      const onError = e => { if (e !== abort) this.errored = e; };
+      this.on("error", onError);
+      this.destroy(this.readableEnded ? null : abort);
+      await closed;
+      this.off("error", onError);
+      if (this.errored && this.errored !== abort) throw this.errored;
+    }
+    _transform(chunk, enc, done) {
+      throw Object.assign(new Error("The _transform() method is not implemented"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
+    }
+    push(chunk, enc) {
+      if (chunk != null && this.readableFlowing && !this.readableLength && !this.destroyed && !this._eof && !this._decoder) {
+        if (!this.readableObjectMode && typeof chunk === "string") chunk = Buffer.from(chunk, enc);
+        if (this.readableObjectMode || chunk.length) this.emit("data", chunk);
+        return !this._paused;
       }
-      const fn = typeof enc === "function" ? enc : cb;
-      if (typeof fn === "function") fn();
-      return true;
+      return super.push(chunk, enc);
     }
-    end(chunk, enc, cb) {
-      if (chunk !== undefined && typeof chunk !== "function") this.write(chunk, enc);
-      this._ended = true;
-      this.writableEnded = this.writableFinished = true;
-      this.emit("finish");
-      this.emit("end");
-      this.emit("close");
-      const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
-      if (typeof fn === "function") fn();
-      return this;
-    }
-  }
-  class PassThrough extends Transform {
-    write(chunk, enc, cb) {
-      const ok = this.push(chunk, typeof enc === "string" ? enc : undefined);
-      if (!ok) this._needsDrain = true;
-      const fn = typeof enc === "function" ? enc : cb;
-      if (fn) proc.nextTick(fn);
-      return ok;
-    }
-    end(chunk, enc, cb) {
-      if (chunk != null && typeof chunk !== "function") this.write(chunk, typeof enc === "string" ? enc : undefined);
-      this.writableEnded = true;
-      this.push(null);
-      proc.nextTick(() => {
-        this.writableFinished = true;
-        this.emit("finish");
-        const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
-        if (fn) fn();
+    _write(chunk, enc, done) {
+      const before = this.readableLength;
+      let called = false;
+      this._transform(chunk, enc, (err, out) => {
+        if (called) return this.destroy(Object.assign(new Error("Callback called multiple times"), {code:"ERR_MULTIPLE_CALLBACK"}));
+        called = true;
+        if (err) return done(err);
+        if (out != null) this.push(out);
+        if (!this.writableEnded && this.readableLength > before && this.readableLength >= this.readableHighWaterMark)
+          this._transformDone = done;
+        else done();
       });
-      return this;
+    }
+    _finishTransform(done) {
+      const finish = (err, out) => {
+        if (err) return done(err);
+        if (out != null) this.push(out);
+        done();
+        this.push(null);
+      };
+      const flush = err => err || !this._flush ? finish(err) : this._flush(finish);
+      if (this._final) this._final(flush);
+      else flush();
     }
   }
+  function Transform(opts) {
+    return Reflect.construct(TransformImpl, [opts], new.target || Transform);
+  }
+  Object.setPrototypeOf(Transform, Duplex);
+  Transform.prototype = TransformImpl.prototype;
+  Object.defineProperty(Transform.prototype, "constructor", {value:Transform});
+  function PassThrough(opts) {
+    return Reflect.construct(TransformImpl, [opts], new.target || PassThrough);
+  }
+  Object.setPrototypeOf(PassThrough, Transform);
+  PassThrough.prototype = Object.create(Transform.prototype, {
+    constructor: {value:PassThrough, configurable:true, writable:true},
+    _transform: {value(chunk, enc, done) { done(null, chunk); }, configurable:true, writable:true},
+  });
 
   // --- Real timers backed by Rust EventLoop min-heap ---
   const timerCallbacks = new Map();

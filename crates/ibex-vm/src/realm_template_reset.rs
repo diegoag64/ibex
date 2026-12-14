@@ -438,6 +438,7 @@ impl Vm {
                 host_cap_handler: _host_preserved_cap,
                 runtime_profile: _host_preserved_profile,
                 capability_resolver: _host_preserved_resolver,
+                function_compiler: _host_preserved_function_compiler,
                 eval_compiler: _host_preserved_eval,
                 profiler: _host_preserved_profiler,
                 locked_down,

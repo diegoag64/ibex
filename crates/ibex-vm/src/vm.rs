@@ -194,6 +194,8 @@ pub struct Vm {
     pub host_cap_handler: Option<HostCapFn>,
     pub(crate) runtime_profile: crate::modules_rt::RuntimeProfile,
     pub(crate) capability_resolver: Option<Box<dyn crate::modules_rt::CapabilityResolver>>,
+    /// A separate, opt-in compiler for global-scope Function bodies.
+    pub function_compiler: Option<FunctionCompilerFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
@@ -471,6 +473,7 @@ impl Vm {
             host_cap_handler: None,
             runtime_profile: crate::modules_rt::RuntimeProfile::default(),
             capability_resolver: None,
+            function_compiler: None,
             eval_compiler: None,
             profiler: None,
             locked_down: false,

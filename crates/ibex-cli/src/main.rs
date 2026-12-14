@@ -746,6 +746,14 @@ fn main() {
     let _ = web_core;
     #[cfg(feature = "eval")]
     {
+        if allow_eval {
+            vm.function_compiler = Some(|_, src| {
+                ibex_compile::compile_dynamic_function(
+                    src.params, src.body, src.is_async, src.generator, None,
+                )
+                .map_err(|e| e.to_string())
+            });
+        }
         vm.eval_compiler = Some(Box::new(|vm, src| {
             let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default())
                 .map_err(|e| vm.make_syntax_error(&e.to_string()))?;

@@ -40,7 +40,23 @@ pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
         &args,
     );
     vm.pop_roots(root);
-    result.map(|_| ())
+    result?;
+    vm.function_compiler = Some(|vm, src| {
+        let mut stack = Vec::new();
+        vm.capture_raw_stack(&mut stack);
+        // Resolve relative to the calling file, including a dependency in the
+        // same precompiled graph. The graph's entry path can differ.
+        let caller = stack.last().and_then(|frame| {
+            vm.modules.get(frame.mod_id as usize)?.view().debug_func_source_file(frame.fn_id)
+        });
+        let loader = caller.as_deref().filter(|s| !s.is_empty())
+            .map(|s| (s, crate::native_resolver::SOURCE_LOADER));
+        ibex_compile::compile_dynamic_function(
+            src.params, src.body, src.is_async, src.generator, loader,
+        )
+        .map_err(|e| e.to_string())
+    });
+    Ok(())
 }
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {

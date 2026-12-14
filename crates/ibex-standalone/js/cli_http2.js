@@ -300,8 +300,6 @@ export function init(host, handle) {
     }
   }
   // Reuse the writable queue, including write callbacks, corking and drain.
-  for (const method of ["write","end","cork","uncork","setDefaultEncoding","_pumpWrites"])
-    ClientHttp2Stream.prototype[method] = Writable.prototype[method];
   ClientHttp2Stream.prototype.setTimeout = setTimeoutMs;
 
   class ClientHttp2Session extends EventEmitter {

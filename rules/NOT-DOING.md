@@ -30,7 +30,11 @@ standalone host has the explicit scope trade below.
   parsing and TypeScript stripping unless measurements force a custom parser.
 - **Runtime `eval` before the AOT VM meets the Hermes bar.** Keep scoping and bytecode
   compatible so runtime `eval` can be added later (and linked only when used), without
-  blocking the core engine.
+  blocking the core engine. **Scope trade (2026-12-13, LLP 0019.003).** Allow the
+  global-scope `Function` constructor for trusted standalone source files to run
+  generated validators and plugin importers. Retire the VM's eval-based constructor
+  and its mutable global scratch slot in every host. Keep standalone `eval`, embedded
+  compilation and compiler-bearing packaged stubs out.
 - **A Contract interpreter.** Open as a future question with low confidence; do not design
   or complicate the JS VM for Contract execution unless proven worthwhile.
 - **Lazy `RecordView` proxy objects for Contract rows.** Eagerly materialize small flat rows

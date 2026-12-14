@@ -661,6 +661,24 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.rest_reg = Some(reg);
             self.needs_argc = true;
         }
+        // OrdinaryCallBindThis runs once, before default arguments. Keep the
+        // same boxed receiver for all references, including nested arrows.
+        if matches!(unit, Unit::Function(_))
+            && analysis.facts.receiver_owners.contains(&id)
+            && !self.is_strict_mode()
+        {
+            let reg = self.alloc()?;
+            let box_value = self.ir.label();
+            let ready = self.ir.label();
+            self.emit(Opcode::LoadThis, &[reg]);
+            self.ir.branch(Opcode::JNotNullish, &[reg], box_value);
+            self.emit(Opcode::LoadGlobal, &[reg]);
+            self.ir.jump(ready);
+            self.ir.bind(box_value);
+            self.emit_to_object(reg, reg)?;
+            self.ir.bind(ready);
+            self.this_upvalue = Some(reg);
+        }
         if plan.is_some() {
             let spill_reg = self.alloc()?;
             self.emit_u16(Opcode::NewArray, spill_reg, 0);
