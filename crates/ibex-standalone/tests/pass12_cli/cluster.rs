@@ -210,3 +210,221 @@ if (cluster.isPrimary) {
         "limited\n",
     );
 }
+
+#[cfg(feature = "net")]
+#[test]
+fn socket_to_http_restores_prefix_and_original_socket() {
+    run(
+        "sendapp.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const http = require("node:http"), net = require("node:net");
+if (process.argv[2] === "worker") {
+  let original;
+  const server = http.createServer((req,res) => {
+    assert.equal(req.socket,original);
+    assert.equal(req.socket.remoteAddress,"127.0.0.1");
+    assert.equal(req.method,"POST");
+    assert.equal(req.url,"/orders?q=2");
+    assert.equal(server.listening,false);
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => res.end("got " + body));
+  });
+  server.on("connection", socket => {
+    assert.equal(socket.server,server);
+    assert.equal(socket,original);
+  });
+  process.on("message",(msg,socket) => {
+    assert.ok(socket instanceof net.Socket);
+    original = socket;
+    if (msg.head) socket.unshift(Buffer.from(msg.head));
+    assert.ok(server.emit("connection",socket));
+    socket.resume();
+  });
+} else {
+  const child = require("node:child_process").fork(__filename,["worker"]);
+  child.on("exit",code => { assert.equal(code,0); console.log("drained"); });
+  const head = "PO";
+  const front = net.createServer({pauseOnConnect:true}, socket => {
+    child.send({head},socket);
+  });
+  front.listen(0,"127.0.0.1", () => {
+    const client = net.connect(front.address().port,"127.0.0.1", () => {
+      client.write("POST".slice(head.length)+" /orders?q=2 HTTP/1.1\r\nHost: 127.0.0.1:"+front.address().port+"\r\nContent-Length: 6\r\nConnection: close\r\n\r\ncoffee");
+    });
+    let reply = "";
+    client.on("data",data => reply += data);
+    client.on("end", () => {
+      assert.match(reply,/^HTTP\/1\.1 200 /);
+      assert.ok(reply.endsWith("got coffee"),reply);
+      console.log("OK");
+      front.close(()=>child.disconnect());
+    });
+  });
+}
+"#,
+        "OK\ndrained\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn listener_survives_parent_close() {
+    run(
+        "listenerapp.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const net = require("node:net");
+if (process.argv[2] === "worker") {
+  process.on("message",(message,server) => {
+    assert.ok(server instanceof net.Server);
+    assert.equal(server.address().port,message.port);
+    server.on("connection",socket => {
+      socket.end("worker");
+      server.close();
+    });
+    process.send("ready");
+  });
+} else {
+  const child = require("node:child_process").fork(__filename,["worker"]);
+  const front = net.createServer(() => assert.fail("parent accepted"));
+  front.listen(0,"127.0.0.1", () => {
+    const {port} = front.address();
+    child.send({port},front);
+    child.on("message", msg => {
+      assert.equal(msg,"ready");
+      front.close(() => {
+        const client = net.connect(port,"127.0.0.1");
+        let text = "";
+        client.on("data",chunk => text += chunk);
+        client.on("end", () => {
+          assert.equal(text,"worker");
+          child.disconnect();
+        });
+      });
+    });
+  });
+  child.on("exit",code => { assert.equal(code,0); console.log("shared"); });
+}
+"#,
+        "shared\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn close_waits_for_remote_sockets_after_ordered_sends() {
+    run(
+        "countapp.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const net = require("node:net");
+if (process.argv[2] === "worker") {
+  const open = [];
+  process.on("message",(msg,socket) => {
+    if (msg === "done") {
+      assert.equal(open.length,3);
+      for (const s of open) s.end("bye");
+    } else if (msg === "count") {
+      assert.equal(open.length,3);
+      process.send("count");
+    } else {
+      assert.equal(msg,open.length);
+      open.push(socket);
+    }
+  });
+} else {
+  const child = require("node:child_process").fork(__filename,["worker"]);
+  let accepted = 0, done = 0;
+  process.on("exit", () => assert.equal(done,3));
+  const front = net.createServer({pauseOnConnect:true}, socket => {
+    child.send(accepted++,socket);
+    if (accepted === 3) child.send("count");
+  });
+  child.on("message", () => {
+    front.getConnections((err,n) => {
+      assert.ifError(err);
+      assert.equal(n,3);
+      front.close(()=>child.disconnect());
+      child.send("done");
+    });
+  });
+  front.listen(0,"127.0.0.1", () => {
+    for (let i=0;i<3;i++) {
+      const client = net.connect(front.address().port,"127.0.0.1");
+      let reply = "";
+      client.on("data",data => reply += data);
+      client.on("end", () => {
+        assert.equal(reply,"bye");
+        done++;
+      });
+    }
+  });
+  child.on("exit",code => { assert.equal(code,0); console.log("drained"); });
+}
+"#,
+        "drained\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn spawn_redirects_version_to_live_socket() {
+    run(
+        "socketstdio.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const {spawn} = require("node:child_process");
+const net = require("node:net");
+const server = net.createServer(socket => {
+  spawn(process.execPath, ["-v"], {stdio:["ignore",socket,"inherit"]})
+    .on("close", code => { assert.equal(code,0); socket.end(); });
+});
+server.listen(0,"127.0.0.1", () => {
+  const client = net.connect(server.address().port,"127.0.0.1");
+  let version = "";
+  client.on("data",chunk => version += chunk);
+  client.on("end", () => {
+    assert.equal(version.trim(),process.version);
+    server.close(() => console.log("version"));
+  });
+});
+"#,
+        "version\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn last_socket_and_worker_can_close_together() {
+    run(
+        "last.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const net = require("node:net");
+if (process.argv[2] === "worker") {
+  process.once("message", (_,socket) => socket.end("echo"));
+  process.send("ready");
+} else {
+  const child = require("node:child_process").fork(__filename,["worker"]);
+  let exited = false, closed = false;
+  child.on("exit", code => { assert.equal(code,0); exited = true; });
+  child.once("message", () => {
+    const server = net.createServer(socket => child.send("socket",socket));
+    server.listen(0,"127.0.0.1", () => {
+      const client = net.connect(server.address().port,"127.0.0.1");
+      let reply = "";
+      client.on("data",chunk => reply += chunk);
+      client.on("close", () => {
+        assert.equal(reply,"echo");
+        server.close(() => { closed = true; });
+      });
+    });
+  });
+  process.on("exit", () => { assert.ok(exited && closed); console.log("done"); });
+}
+"#,
+        "done\n",
+    );
+}

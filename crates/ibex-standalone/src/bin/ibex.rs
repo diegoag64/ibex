@@ -110,6 +110,7 @@ Build Options:
 General:
   -h, --help                 Show this help
   -V, --version              Show version
+  -v                         Show the Node compatibility target
 
 Note: For sandboxed untrusted execution (--fuel, --max-heap-mb, --timeout-ms, --seed),
       compile with `ibex3c` and execute under `ibex3`.";
@@ -173,6 +174,7 @@ struct BuildOpts {
 enum CliCommand {
     Help,
     Version,
+    NodeVersion,
     Run(Box<RunOpts>),
     Build(Box<BuildOpts>),
     Stubs(Vec<String>),
@@ -258,6 +260,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         match arg {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-V" | "--version" => return Ok(CliCommand::Version),
+            "-v" => return Ok(CliCommand::NodeVersion),
             // @ref LLP 0019.003#46-test-runner — the precompiled entry
             // passes source flags through to each isolated test process.
             "--test" => {
@@ -642,6 +645,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help") => Ok(CliCommand::Help),
         Some("-V" | "--version") => Ok(CliCommand::Version),
+        Some("-v") => Ok(CliCommand::NodeVersion),
         Some("run") => parse_run_args(&args[1..]),
         Some("build") => parse_build_args(&args[1..]),
         Some("stubs") => Ok(CliCommand::Stubs(args[1..].to_vec())),
@@ -1342,6 +1346,10 @@ fn main() {
             println!("{MAIN_USAGE}");
             process::exit(EXIT_OK);
         }
+        Ok(CliCommand::NodeVersion) => {
+            println!("v26.7.0");
+            process::exit(EXIT_OK);
+        }
         Ok(CliCommand::Version) => {
             println!(
                 "ibex {} (ibc v{})",
@@ -1469,6 +1477,7 @@ mod tests {
         assert_eq!(parse_cli(&s(&[])).unwrap(), CliCommand::Help);
         assert_eq!(parse_cli(&s(&["--help"])).unwrap(), CliCommand::Help);
         assert_eq!(parse_cli(&s(&["-V"])).unwrap(), CliCommand::Version);
+        assert_eq!(parse_cli(&s(&["-v"])).unwrap(), CliCommand::NodeVersion);
         assert_eq!(
             parse_cli(&s(&["stubs", "list"])).unwrap(),
             CliCommand::Stubs(s(&["list"]))

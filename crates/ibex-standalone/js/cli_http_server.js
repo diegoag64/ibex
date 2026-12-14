@@ -170,8 +170,9 @@ export function init(host, handle) {
 
   function onHttpConnection(serverId, id, ...endpoints) {
     const server = servers.get(serverId);
-    if (server?.onConnection) server.onConnection(id, endpoints);
-    else host.httpSrvCloseConnection(id);
+    if (!server?.onConnection) return host.httpSrvCloseConnection(id);
+    server.unclaimed = null;
+    server.onConnection(id, endpoints);
   }
 
   function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull, connection, minor) {
@@ -286,6 +287,8 @@ export function init(host, handle) {
       onConnection && options.keepAliveInitialDelay,
       options.requireHostHeader,
       onConnection && options.clusterToken,
+      onConnection && options.incoming?._id,
+      onConnection && options.head,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
@@ -297,6 +300,7 @@ export function init(host, handle) {
       id: serverId,
       onRequest,
       onConnection,
+      unclaimed: onConnection && options.incoming,
       fetchFn: options.fetch,
       errorFn: options.error,
       pending: 0,
@@ -339,6 +343,12 @@ export function init(host, handle) {
     onHttpUpload: handle._ctx.turn(onHttpUpload),
     onHttpClientClosed,
     onHttpConnectionClosed,
+    onHttpServerStopped(serverId) {
+      const server = servers.get(serverId);
+      servers.delete(serverId);
+      // The driver can refuse a handoff before publishing a connection.
+      server?.unclaimed?.destroy();
+    },
   };
 }
 
@@ -360,6 +370,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const httpSocket = Base => class HttpSocket extends Base {
     constructor(server, id, local, port, peer, peerPort) {
       super();
+      this._initHttp(server, id, local, port, peer, peerPort);
+    }
+    _initHttp(server, id, local, port, peer, peerPort) {
       this.server = server;
       this._connectionId = id;
       this.localAddress = local;
@@ -1153,15 +1166,35 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       return this._listen(port, hostname, callback, pipe);
     }
-    _listen(port, hostname, callback, pipe, failure, clusterToken) {
+    // @ref LLP 0019.003#5-http-server — a worker can hand an accepted
+    // socket to an HTTP server without opening another listening port.
+    emit(name, ...args) {
+      const socket = args[0];
+      if (name !== "connection" || !ctx.SocketImpl || !(socket instanceof ctx.SocketImpl) ||
+          !socket._id || socket._connectionId || socket.encrypted || secure.has(this))
+        return super.emit(name, ...args);
+      const owner = socket.server;
+      if (owner && owner !== this) socket.once("close", () => owner._disconnected(socket));
+      socket.server = this;
+      super.emit(name, ...args);
+      if (!socket.destroyed && socket._id)
+        this._listen(socket.localPort ?? 0, socket.localAddress, undefined, undefined, undefined, undefined, socket);
+      return true;
+    }
+    _listen(port, hostname, callback, pipe, failure, clusterToken, incoming) {
       try {
         if (failure) throw failure;
         const tls = secure.get(this);
         const accept = (cid, endpoints) => {
           const Socket = tls ? tls.Socket : HttpSocket;
-          const socket = new Socket(this, cid, ...endpoints);
+          if (incoming?.destroyed) { host.httpSrvCloseConnection(cid); return; }
+          const socket = incoming || new Socket(this, cid, ...endpoints);
+          if (incoming) {
+            Object.setPrototypeOf(socket, Socket.prototype);
+            socket._initHttp(this, cid, ...endpoints);
+          }
           connections.set(cid, socket);
-          this.emit("connection", socket);
+          if (!incoming) this.emit("connection", socket);
           if (serverSocket.hasSubscribers) serverSocket.publish({socket});
           if (tls && !socket.destroyed) this.emit("secureConnection", socket);
         };
@@ -1265,13 +1298,25 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           this.emit("request", req, res);
         };
         const {headersTimeout,requestTimeout,connectionsCheckingInterval,noDelay,keepAlive,keepAliveInitialDelay} = this;
-        this._server = listen({port, hostname, clusterToken, headersTimeout, requestTimeout, connectionsCheckingInterval,
+        const head = incoming?.readableLength ?
+          Buffer.concat(incoming.readableBuffer.map(chunk => Buffer.from(chunk))) : undefined;
+        const active = listen({port, hostname, clusterToken, incoming, head,
+          headersTimeout, requestTimeout, connectionsCheckingInterval,
           noDelay,keepAlive,keepAliveInitialDelay,requireHostHeader:this.requireHostHeader},
           ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe,
           ctx.bindContext ? ctx.bindContext(accept) : accept);
+        if (incoming) {
+          incoming.server = null;
+          ctx.netTransfer.detach(incoming);
+          incoming.server = this;
+          incoming.readableBuffer.length = incoming.readableLength = 0;
+          return this;
+        }
+        this._server = active;
         this._socketPath = pipe?.path;
         if (this._unref) this._server.unref();
       } catch (e) {
+        if (incoming) { incoming.destroy(e); return this; }
         ctx.clusterServers?.get(this)?.release();
         if (pipe && e.syscall === "listen") e = ctx.pipeError(e, pipe.path);
         if (serverListen.error.hasSubscribers) serverListen.error.publish({server:this, error:e});

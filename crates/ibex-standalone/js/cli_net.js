@@ -541,7 +541,9 @@ export function init(host, handle) {
         if (!this.destroyed) this.emit("ready");
       }
       this._flush();
-      this._pull();
+      // @ref LLP 0019.003#44-child-processes — let the connection
+      // callback send the socket before the first read can consume bytes.
+      if (!accepted) this._pull();
     }
     _options(delay, keepAlive) {
       if (delay) this._handle.setNoDelay(this._noDelay);
@@ -820,7 +822,23 @@ export function init(host, handle) {
     ref() { return handleRef(this, true); }
     unref() { return handleRef(this, false); }
     address() { return typeof this._address === "string" ? this._address : this._address ? {...this._address} : null; }
-    getConnections(cb) { proc.nextTick(() => cb(null, this._connections)); return this; }
+    getConnections(cb) {
+      let count = this._connections;
+      const peers = this._workers?.slice() ?? [];
+      let pending = peers.length;
+      if (!pending) proc.nextTick(cb,null,count);
+      for (const peer of peers) peer.count((err,n) => {
+        if (!pending) return;
+        if (err) {
+          pending = 0;
+          proc.nextTick(cb,err);
+        } else {
+          count += n;
+          if (!--pending) proc.nextTick(cb,null,count);
+        }
+      });
+      return this;
+    }
     [Symbol.asyncDispose]() { return this.listening ? handle._ctx.disposeServer(this) : Promise.resolve(); }
     listen(...args) {
       if (this.listening || handle._ctx.clusterServers?.has(this))
@@ -867,14 +885,19 @@ export function init(host, handle) {
         proc.nextTick(() => this.emit("error", err));
         return this;
       }
+      return this._bound(info, pipe?.path, port, opts.signal, cb);
+    }
+    _bound(info, path, port, signal, cb) {
       if (cb) this.once("listening", cb);
       bindHandle(this, info.id);
+      this._handle = {close:cb => this.close(cb)};
+      serverHandles.set(this._handle,this);
       this.listening = true;
       this._closing = false;
-      this._address = pipe?.path ?? local(info);
+      this._address = path ?? local(info);
       if (serverListen.asyncEnd.hasSubscribers) serverListen.asyncEnd.publish({server:this});
-      this._connectionKey = pipe ? "-1:" + address + ":-1" : this._address.family.slice(-1) + ":" + info.address + ":" + port;
-      watchAbort(this, opts.signal, () => this.close());
+      this._connectionKey = path ? "-1:" + path + ":-1" : this._address.family.slice(-1) + ":" + info.address + ":" + port;
+      watchAbort(this, signal, () => this.close());
       proc.nextTick(() => { if (this.listening && info.id === this._id) this.emit("listening"); });
       return this;
     }
@@ -889,13 +912,15 @@ export function init(host, handle) {
       }
       this.listening = false;
       this._closing = true;
+      this._handle = null;
+      for (const peer of this._workers?.slice() ?? []) peer.close();
       if (typeof this._address !== "string") this._address = null;
       if (this._id) host.tcpClose(this._id, false);
       else this._maybeClose();
       return this;
     }
     _maybeClose() {
-      if (this._closing && !this._id && !this._connections) {
+      if (this._closing && !this._id && !this._connections && !this._workers?.length) {
         this._closing = false;
         proc.nextTick(() => this.emit("close"));
       }
@@ -919,6 +944,7 @@ export function init(host, handle) {
       if (this.pauseOnConnect) socket.pause();
       socket._open(info, true);
       this.emit("connection", socket);
+      socket._pull();
       if (serverSocket.hasSubscribers) serverSocket.publish({socket});
     }
     _disconnected() {
@@ -942,6 +968,32 @@ export function init(host, handle) {
     return new Socket(opts).connect(...args);
   }
   Object.assign(net, {Socket, Stream:Socket, Server, createServer, connect, createConnection:connect});
+  // @ref LLP 0019.003#44-child-processes — an exported socket no
+  // longer services reads or holds a local server connection open.
+  const serverHandles = new WeakMap();
+  handle._ctx.netTransfer = {
+    serverHandles,
+    detach(socket) {
+      const id = socket._id;
+      handles.delete(id);
+      host.tcpClose(id,false);
+      socket._id = 0;
+      socket._handle = null;
+      socket._reading = false;
+      socket.setTimeout(0);
+      const server = socket.server;
+      socket.server = null;
+      server?._disconnected(socket);
+    },
+    receive(info, listener) {
+      if (listener) return new Server()._bound(info,info.path,info.port);
+      const socket = new Socket();
+      bindHandle(socket, info.id);
+      socket._open(info,true);
+      proc.nextTick(() => socket._pull());
+      return socket;
+    },
+  };
   handle._ctx.SocketImpl = SocketImpl;
   handle._ctx.childPipe = id => {
     const socket = new Socket();

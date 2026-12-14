@@ -39,6 +39,7 @@ All five panel seats sat blind (**Neon xhigh**, **Fable xhigh**, **Astra max**, 
   ibex build [flags] <entry> [-o <out>]      # package standalone binary (default `./<stem>`, or `--no-emit`)
   ibex stubs <pull <target|host> | list>     # manage cross-target stubs
   ibex --version                             # version + .ibc format version
+  ibex -v                                    # Node compatibility target from process.version
   ```
   Strict positional boundary: flags before `<file>` belong to `ibex`; all arguments after `<file>` go verbatim to `process.argv` with `process.argv[1]` set to the real source path (never a temp `.ibc`).
 - **`ibex3`** (`crates/ibex-cli`): Zero parser, zero compiler, zero `ibex-standalone`. Gains only:

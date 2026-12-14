@@ -46,6 +46,7 @@ use super::tcp_ops::{self, BoundListener, HttpIo, SocketPath, Upgrade};
 mod connection;
 mod pipeline;
 mod response;
+mod source;
 mod upload;
 
 pub const OP_HTTP_SRV_LISTEN: u16 = 90;
@@ -878,7 +879,7 @@ async fn run_server_loop(
                     closing: closing.subscribe(),
                 };
                 let stopped = conn_abort_notify.clone().notified_owned();
-                tokio::task::spawn_local(driver.serve(stream, permit, stopped));
+                tokio::task::spawn_local(driver.serve(stream, permit, stopped, Vec::new()));
             }
         }
     };
@@ -995,69 +996,11 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 read_opt_string_vec(vm, args.get(6).copied().unwrap_or(Value::NULL))?;
 
             let node_http = args.get(7).and_then(|v| v.as_bool()).unwrap_or(false);
-            let cluster = args.get(21).and_then(|v| v.as_f64()).unwrap_or(0.) as i64;
-            let (std_listener, bound_addr, path) = if cluster != 0 {
-                #[cfg(unix)]
-                {
-                    if !node_http || super::EMBEDDED_CONFIG.with(|c| c.borrow().is_some()) {
-                        return Err(throw_io(vm, "Cluster requires standalone Node networking"));
-                    }
-                    let addr = if args.get(11).is_some_and(|v| v.is_string()) {
-                        None
-                    } else {
-                        let ip = hostname
-                            .parse()
-                            .map_err(|_| throw_io(vm, "Invalid cluster address"))?;
-                        Some(SocketAddr::new(ip, port))
-                    };
-                    let listener = tcp_ops::cluster_listener(cluster)
-                        .map_err(|e| tcp_ops::error_value(vm, "listen", &e))?;
-                    (listener, addr, None)
-                }
-                #[cfg(not(unix))]
-                return Err(throw_io(vm, "Cluster requires Unix IPC"));
-            } else if let Some(v) = args.get(11).filter(|v| v.is_string()) {
-                if !node_http || super::EMBEDDED_CONFIG.with(|c| c.borrow().is_some()) {
-                    return Err(throw_io(vm, "Local socket paths require standalone Node networking"));
-                }
-                let path = to_string_val(vm, *v)?;
-                let backlog = args.get(12).and_then(|v| v.as_f64()).unwrap_or(511.0) as i32;
-                let mode = args.get(13).and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
-                let (listener, guard) = tcp_ops::bind_path(&path, backlog, mode)
-                    .map_err(|e| tcp_ops::error_value(vm, "listen", &e))?;
-                (listener, None, Some(guard))
-            } else {
-                let bind_host = if hostname.eq_ignore_ascii_case("localhost") {
-                    "127.0.0.1"
-                } else {
-                    hostname.as_str()
-                };
-                let addr: SocketAddr = if let Ok(ip) = bind_host.parse::<IpAddr>() {
-                    SocketAddr::new(ip, port)
-                } else {
-                    (bind_host, port)
-                        .to_socket_addrs()
-                        .map_err(|e| throw_errno(vm, &e, "listen", Some(&hostname)))?
-                        .next()
-                        .ok_or_else(|| {
-                            throw_io(vm, &format!("Ibex.serve: failed to resolve hostname {hostname:?}"))
-                        })?
-                };
-
-                let std_listener = StdTcpListener::bind(addr)
-                    .map_err(|e| throw_errno(vm, &e, "listen", Some(&format!("{hostname}:{port}"))))?;
-                std_listener
-                    .set_nonblocking(true)
-                    .map_err(|e| throw_errno(vm, &e, "listen", None))?;
-                let bound_addr = std_listener
-                    .local_addr()
-                    .map_err(|e| throw_errno(vm, &e, "listen", None))?;
-                (BoundListener::Tcp(std_listener), Some(bound_addr), None)
-            };
-
+            let source::Binding { source, addr: bound_addr, path } =
+                source::bind(vm, args, node_http, &hostname, port)?;
             let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed);
             let capacity = max_conns.clamp(1, 1024);
-            let slots = Arc::new(Semaphore::new(capacity));
+            let source::Budgets { slots, body, dispatch } = source.budgets(capacity);
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<bool>();
             let event_tx = EVENT_LOOP.with(|el| {
                 let mut el = el.borrow_mut();
@@ -1094,14 +1037,14 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 slots,
                 allowed_hosts,
                 allowed_origins,
-                body_budget: Arc::new(Semaphore::new(MAX_GLOBAL_BODY_PERMITS)),
-                dispatch_budget: Arc::new(Semaphore::new(MAX_PENDING_DISPATCH)),
+                body_budget: body,
+                dispatch_budget: dispatch,
                 in_flight_reqs: Arc::new(AtomicUsize::new(0)),
                 drain_notify: Arc::new(tokio::sync::Notify::new()),
             });
             let pending_map = shared_pending_map();
             net_runtime_spawn(async move {
-                run_server_loop(std_listener, cfg, shutdown_rx, event_tx, pending_map).await;
+                source.run(cfg, shutdown_rx, event_tx, pending_map).await;
             });
 
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
@@ -1491,6 +1434,13 @@ pub fn handle_http_server_event(
             });
             if let Some(hp) = hp_opt {
                 let _ = vm.resolve_host_promise(&hp, Value::UNDEFINED);
+            } else if let Some(root) = server_handle_root {
+                let key = vm.roots.atoms.intern("onHttpServerStopped");
+                let callback = get_prop_by_atom(vm, vm.root_at(root), key);
+                if callback.is_object() {
+                    let _ =
+                        vm.call_value(callback, Value::UNDEFINED, &[Value::from_f64(server_id as f64)]);
+                }
             }
         }
     }

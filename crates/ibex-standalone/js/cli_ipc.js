@@ -3,6 +3,7 @@
 export function init(host, handle) {
   const {proc, EventEmitter, activeChildren, bindContext, modules} = handle._ctx;
   const INHERIT = 0, REF = 1, UNREF = 2, SEND = 3, CLOSE = 4, CAN_FORK = 5;
+  const RESERVE = 8, RELEASE = 9, CLAIM = 10;
   const error = (code, message) => Object.assign(new Error(message), {code});
   const invalid = (code, message) => Object.assign(new TypeError(message), {code});
   // The handle belongs to a particular outbound frame, including
@@ -16,7 +17,7 @@ export function init(host, handle) {
   function connect(target, id, fd, onClose) {
     const channel = new EventEmitter();
     const incoming = [], queue = [];
-    let manual = false, pending, backlog = 0, closing = false;
+    let manual = false, pending, backlog = 0, closing = false, awaiting;
     target.connected = true;
     target.channel = channel;
     channel.fd = fd;
@@ -25,9 +26,92 @@ export function init(host, handle) {
 
     function emit(message, socket) {
       const cmd = message?.cmd;
+      if (cmd === "NODE_HANDLE_ACK" || cmd === "NODE_HANDLE_NACK") {
+        if (awaiting) {
+          const frame = awaiting;
+          awaiting = undefined;
+          if (cmd === "NODE_HANDLE_NACK" && ++frame.attempts < 4) {
+            frame.cb = undefined;
+            queue.unshift(frame);
+            backlog += frame.text.length;
+          } else host.ipc(id, RELEASE);
+          flush();
+        }
+        return;
+      }
+      if (cmd === "NODE_HANDLE") {
+        if (!socket || !handle._ctx.netTransfer) return acknowledge(false);
+        const listener = message.type === "net.Server";
+        if (!listener && message.type !== "net.Socket") return acknowledge(false);
+        const info = host.ipc(id, CLAIM, listener ? 1 : 0);
+        const transferred = handle._ctx.netTransfer.receive(info,listener);
+        if (message.key && !listener) track(message.key,transferred);
+        acknowledge(true);
+        emit(message.msg,transferred);
+        return;
+      }
+      if (typeof cmd === "string" && cmd.startsWith("NODE_SOCKET_")) socketControl(message);
       const internal = typeof cmd === "string" && cmd.length > 5 && cmd.startsWith("NODE_");
-      if (!internal && !target.listenerCount("message")) incoming.push(message);
+      if (!internal && !target.listenerCount("message")) incoming.push([message,socket]);
       else target.emit(internal ? "internalMessage" : "message", message, socket);
+    }
+
+    // @ref LLP 0019.003#44-child-processes — the listener's local
+    // connection count excludes sockets now owned by another process.
+    const sent = new Map(), received = new Map();
+    // Either peer can exit after the last socket closes but before
+    // the final notification. Disconnect also retires the peer.
+    function notifyClosed(key) {
+      if (target.connected) target.send({cmd:"NODE_SOCKET_ALL_CLOSED",key}, () => {});
+    }
+    function watch(key, server) {
+      if (sent.has(key)) return;
+      const counts = [];
+      const peer = {
+        counts,
+        count(cb) {
+          counts.push(cb);
+          if (target.connected) target.send({cmd:"NODE_SOCKET_GET_COUNT",key});
+          else peer.done();
+        },
+        close() {
+          if (target.connected) target.send({cmd:"NODE_SOCKET_NOTIFY_CLOSE",key}, err => {
+            if (err) peer.done();
+          });
+          else peer.done();
+        },
+        done() {
+          if (!sent.delete(key)) return;
+          const list = server._workers;
+          list.splice(list.indexOf(peer),1);
+          for (const cb of counts) cb(error("ERR_CHILD_CLOSED_BEFORE_REPLY","Child closed before reply"));
+          server._maybeClose();
+        },
+      };
+      (server._workers ??= []).push(peer);
+      sent.set(key,peer);
+    }
+    function track(key, socket) {
+      const group = received.get(key) ?? {count:0, waiting:false};
+      received.set(key,group);
+      group.count++;
+      socket.once("close", () => {
+        if (--group.count) return;
+        received.delete(key);
+        if (group.waiting) notifyClosed(key);
+      });
+    }
+    function socketControl({cmd,key,count}) {
+      const group = received.get(key);
+      if (cmd === "NODE_SOCKET_ALL_CLOSED") sent.get(key)?.done();
+      if (cmd === "NODE_SOCKET_COUNT") sent.get(key)?.counts.shift()?.(null,count);
+      if (!target.connected) return;
+      if (cmd === "NODE_SOCKET_GET_COUNT")
+        target.send({cmd:"NODE_SOCKET_COUNT",key,count:group?.count ?? 0});
+      if (cmd === "NODE_SOCKET_NOTIFY_CLOSE") {
+        if (group) group.waiting = true;
+        else notifyClosed(key);
+      }
     }
 
     // The child can exit without an IPC listener. A pending write keeps
@@ -38,7 +122,7 @@ export function init(host, handle) {
       if (!id && !manual) host.ipc(id, listening || target.listenerCount("disconnect") ? REF : UNREF);
       if (listening && incoming.length) {
         const batch = incoming.splice(0);
-        proc.nextTick(() => { for (const msg of batch) emit(msg); });
+        proc.nextTick(() => { for (const [msg, socket] of batch) emit(msg,socket); });
       }
     }
     for (const method of ["on", "prependListener", "off", "removeAllListeners"]) {
@@ -55,8 +139,9 @@ export function init(host, handle) {
     target.removeListener = target.off;
 
     function finish() {
-      if (closing || pending || target.connected) return;
+      if (closing || pending || awaiting || target.connected) return;
       closing = true;
+      for (const peer of sent.values()) peer.done();
       host.ipc(id, CLOSE);
       target.channel = null;
       proc.nextTick(() => {
@@ -78,15 +163,25 @@ export function init(host, handle) {
       if (cb) proc.nextTick(cb, err);
       else if (err) proc.nextTick(() => target.emit("error", err));
     }
+    // Acknowledgements can pass the handle queue. If both ends send
+    // sockets at once, waiting behind our own handle would deadlock.
+    function acknowledge(ok) {
+      const text = JSON.stringify({cmd:ok ? "NODE_HANDLE_ACK" : "NODE_HANDLE_NACK"});
+      queue.unshift({text, control:true, cb:()=>{}});
+      backlog += text.length;
+      flush();
+    }
     function flush() {
-      while (!pending && queue.length) {
+      while (!pending && queue.length && (!awaiting || queue[0].control)) {
         const item = queue.shift();
         backlog -= item.text.length;
         try {
-          const bytes = host.ipc(id, SEND, item.text, item.socket?._id);
-          if (bytes) pending = {bytes, cb:item.cb};
+          const bytes = host.ipc(id, SEND, item.text, item.socket?._id, item.transfer);
+          if (item.transfer) awaiting = item;
+          if (bytes) pending = {bytes, cb:item.cb, frame:item};
           else complete(item.cb, null);
         } catch (err) {
+          if (item.transfer) host.ipc(id, RELEASE);
           complete(item.cb, err);
         }
       }
@@ -100,7 +195,14 @@ export function init(host, handle) {
       }
       if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options)))
         throw invalid("ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object');
-      if (sendHandle != null) throw invalid("ERR_INVALID_HANDLE_TYPE", "This handle type cannot be sent");
+      let endpoint, listener;
+      if (sendHandle != null) {
+        const net = modules["node:net"];
+        endpoint = handle._ctx.netTransfer?.serverHandles.get(sendHandle) ?? sendHandle;
+        listener = net && endpoint instanceof net.Server;
+        if (!net || (!listener && (!(endpoint instanceof net.Socket) || endpoint.encrypted)))
+          throw invalid("ERR_INVALID_HANDLE_TYPE", "This handle type cannot be sent");
+      }
       if (message === undefined) throw invalid("ERR_MISSING_ARGS", 'The "message" argument must be specified');
       if (!["string", "number", "boolean", "object"].includes(typeof message))
         throw invalid("ERR_INVALID_ARG_TYPE", 'The "message" argument must be one of type string, object, number, or boolean. Received type ' +
@@ -112,10 +214,21 @@ export function init(host, handle) {
         complete(cb, error("ERR_IPC_CHANNEL_CLOSED", "Channel closed"));
         return false;
       }
-      const text = JSON.stringify(message);
-      queue.push({text, cb, socket:sockets.get(message)});
+      const transfer = !!endpoint?._id && !!endpoint._handle;
+      const key = !listener && endpoint?.server?._connectionKey;
+      const text = JSON.stringify(transfer ?
+        {cmd:"NODE_HANDLE", type:listener ? "net.Server" : "net.Socket", msg:message, key:key || undefined} :
+        message);
+      if (transfer) {
+        host.ipc(id, RESERVE, endpoint._id);
+        if (key) watch(key,endpoint.server);
+        if (!listener && !options?.keepOpen) handle._ctx.netTransfer.detach(endpoint);
+      }
+      const queued = !!awaiting;
+      queue.push({text, cb, socket:sockets.get(message), transfer, attempts:0});
       backlog += text.length;
       flush();
+      if (queued) return queue.length === 1;
       return (pending?.bytes || 0) + backlog < 128 * 1024;
     };
 
@@ -123,10 +236,18 @@ export function init(host, handle) {
       if (kind === 5) {
         const item = pending;
         pending = null;
+        if (value && awaiting === item.frame) {
+          host.ipc(id, RELEASE);
+          awaiting = undefined;
+        }
         complete(item.cb, value);
         flush();
       } else if (value === null) {
+        const err = error("ERR_IPC_CHANNEL_CLOSED","Channel closed");
+        awaiting = undefined;
+        for (const item of queue.splice(0)) complete(item.cb,err);
         if (target.connected) target.disconnect();
+        else finish();
       } else if (kind === 6 && target.channel) {
         // Incoming descriptors are scoped to this dispatch. A listener
         // can close a connection before the cluster server receives it.

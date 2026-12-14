@@ -71,7 +71,7 @@ struct Handle {
     stream: Option<Transport>,
     path: Option<Box<SocketPath>>,
     #[cfg(unix)]
-    shared: Option<BoundListener>,
+    shared: Option<std::os::fd::OwnedFd>,
 }
 
 #[derive(Default)]
@@ -193,6 +193,31 @@ fn bind(host: &str, port: u16, backlog: i32, only_v6: bool) -> io::Result<StdLis
         .next()
         .ok_or(io::ErrorKind::NotFound)?;
     listen(addr, backlog, only_v6)
+}
+
+fn listen(
+    listener: BoundListener,
+    guard: Option<Box<SocketPath>>,
+    shared_only: bool,
+) -> io::Result<u64> {
+    // Retain an exportable endpoint while Tokio owns the accept loop.
+    #[cfg(unix)]
+    let shared = match &listener {
+        BoundListener::Tcp(s) => Some(s.try_clone()?.into()),
+        BoundListener::Unix(s) => Some(s.try_clone()?.into()),
+        BoundListener::Cluster(_) => None,
+    };
+    let task = Task::register(None, None, guard);
+    let id = task.id;
+    #[cfg(unix)]
+    EVENT_LOOP.with_borrow_mut(|el| el.tcp.entries.get_mut(&id).unwrap().shared = shared);
+    if shared_only {
+        task.spawn("listen", std::future::pending());
+    } else {
+        let future = accept(task.tx.clone(), id, listener);
+        task.spawn("accept", future);
+    }
+    Ok(id)
 }
 
 async fn accept(tx: Sender<HostEvent>, id: u64, listener: BoundListener) -> io::Result<()> {
@@ -526,6 +551,60 @@ pub(super) fn pipe(socket: std::os::unix::net::UnixStream) -> u64 {
     id
 }
 
+// @ref LLP 0019.003#44-child-processes — adopt a received socket in the
+// usual nonblocking driver. A callback can forward it immediately, before
+// the network thread has registered it and returned the Adopted event.
+#[cfg(unix)]
+pub(super) fn import_handle(
+    vm: &mut Vm,
+    fd: std::os::fd::OwnedFd,
+    server: bool,
+) -> Result<Value, Value> {
+    let socket = Socket::from(fd);
+    let fail = |vm: &mut Vm, e: io::Error| error_value(vm, "recvmsg", &e);
+    if socket.r#type().map_err(|e| fail(vm, e))? != Type::STREAM {
+        return Err(throw_io(vm, "Expected a stream socket"));
+    }
+    let local = socket.local_addr().map_err(|e| fail(vm, e))?;
+    socket.set_nonblocking(true).map_err(|e| fail(vm, e))?;
+    if server {
+        if socket.peer_addr().is_ok() {
+            return Err(throw_io(vm, "Expected a listening socket"));
+        }
+        let listener = if local.is_unix() {
+            BoundListener::Unix(socket.into())
+        } else {
+            BoundListener::Tcp(socket.into())
+        };
+        let id = listen(listener, None, false).map_err(|e| fail(vm, e))?;
+        let info = addresses(vm, id, local.as_socket(), None)?;
+        if let Some(path) = local.as_pathname() {
+            let root = vm.push_root(info);
+            let res = alloc_str_val(vm, &path.to_string_lossy())
+                .and_then(|v| set_prop(vm, root, "path", v));
+            let info = vm.root_at(root);
+            vm.pop_roots(root);
+            res?;
+            return Ok(info);
+        }
+        return Ok(info);
+    }
+    let remote = socket.peer_addr().map_err(|e| fail(vm, e))?;
+    let copy = socket.try_clone().map_err(|e| fail(vm, e))?;
+    let (requests, rx) = mpsc::channel(2);
+    let task = Task::register(Some(requests), None, None);
+    let id = task.id;
+    EVENT_LOOP
+        .with_borrow_mut(|el| el.tcp.entries.get_mut(&id).unwrap().shared = Some(copy.into()));
+    let tx = task.tx.clone();
+    task.spawn("read", async move {
+        let stream = Transport::adopt(socket)?;
+        post(&tx, id, Notice::Adopted(stream.clone()))?;
+        transfer(tx, id, stream, rx).await
+    });
+    addresses(vm, id, local.as_socket(), remote.as_socket())
+}
+
 fn accepted(stream: Transport, slot: OwnedSemaphorePermit) -> u64 {
     let (requests, rx) = mpsc::channel(2);
     let task = Task::register(Some(requests), Some(stream.clone()), None);
@@ -696,19 +775,8 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     .map_err(|e| error_value(vm, "getsockname", &e))?;
                 (BoundListener::Tcp(listener), Some(addr), None)
             };
-            let task = Task::register(None, None, guard);
-            let id = task.id;
-            #[cfg(unix)]
-            if boolean(7) {
-                // In SCHED_NONE only workers accept on this same listener.
-                EVENT_LOOP.with_borrow_mut(|el| {
-                    el.tcp.entries.get_mut(&id).unwrap().shared = Some(listener)
-                });
-                task.spawn("listen", std::future::pending());
-                return addresses(vm, id, addr, None);
-            }
-            let future = accept(task.tx.clone(), id, listener);
-            task.spawn("accept", future);
+            let id =
+                listen(listener, guard, boolean(7)).map_err(|e| error_value(vm, "listen", &e))?;
             addresses(vm, id, addr, None)
         }
         CONNECT => {
@@ -839,6 +907,7 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
         Notice::Adopted(stream) => {
             EVENT_LOOP.with_borrow_mut(|el| {
                 if let Some(h) = el.tcp.entries.get_mut(&id) {
+                    h.shared.take();
                     h.stream = Some(stream);
                 }
             });

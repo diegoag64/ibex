@@ -42,15 +42,7 @@ impl Listener {
                 let Some(socket) = queue.recv().await else {
                     return std::future::pending().await;
                 };
-                if socket.local_addr()?.is_unix() {
-                    Ok(Transport::Unix(Arc::new(tokio::net::UnixStream::from_std(
-                        socket.into(),
-                    )?)))
-                } else {
-                    Ok(Transport::Tcp(Arc::new(tokio::net::TcpStream::from_std(
-                        socket.into(),
-                    )?)))
-                }
+                Transport::adopt(socket)
             }
             #[cfg(unix)]
             Self::Unix(s) => Ok(Transport::Unix(Arc::new(s.accept().await?.0))),
@@ -60,6 +52,21 @@ impl Listener {
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+#[cfg(unix)]
+impl Transport {
+    pub(in crate::host) fn adopt(socket: socket2::Socket) -> io::Result<Self> {
+        if socket.local_addr()?.is_unix() {
+            Ok(Self::Unix(Arc::new(tokio::net::UnixStream::from_std(
+                socket.into(),
+            )?)))
+        } else {
+            Ok(Self::Tcp(Arc::new(tokio::net::TcpStream::from_std(
+                socket.into(),
+            )?)))
+        }
+    }
+}
 
 // @ref LLP 0019.003#44-child-processes — the primary sends a listening
 // socket once in SCHED_NONE, or connected sockets in round-robin mode.
@@ -71,8 +78,7 @@ impl super::TcpHandles {
         let fd = match (&h.stream, &h.shared) {
             (Some(Transport::Tcp(s)), _) => s.as_fd(),
             (Some(Transport::Unix(s)), _) => s.as_fd(),
-            (_, Some(BoundListener::Tcp(s))) => s.as_fd(),
-            (_, Some(BoundListener::Unix(s))) => s.as_fd(),
+            (_, Some(s)) => s.as_fd(),
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
         fd.try_clone_to_owned()

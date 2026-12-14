@@ -115,6 +115,17 @@ pub(super) fn prepare(
             }
             ends.pipes.push((fd as usize, OwnedFd::from(local).into()));
             peer.into()
+        } else if let Some(id) = source.strip_prefix("socket:") {
+            #[cfg(feature = "net")]
+            {
+                let id = id.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+                EVENT_LOOP.with_borrow(|el| el.tcp.duplicate(id))?
+            }
+            #[cfg(not(feature = "net"))]
+            {
+                let _ = id;
+                return Err(io::ErrorKind::Unsupported.into());
+            }
         } else if let Some((id, stream)) = source.split_once(':') {
             let invalid = |_| io::ErrorKind::InvalidInput;
             super::child_ops::share(
@@ -180,6 +191,9 @@ pub enum Event {
 
 pub struct Channel {
     socket: UnixStream,
+    // @ref LLP 0019.003#44-child-processes — retain the source until the
+    // other process has acknowledged this handle, even after a short write.
+    outgoing: std::collections::VecDeque<OwnedFd>,
     // A socket can only be claimed while delivering its associated frame.
     pub(super) incoming: Option<OwnedFd>,
     next: Sender<()>,
@@ -229,6 +243,8 @@ fn read_frame(reader: &mut BufReader<rights::Reader>) -> io::Result<(String, Opt
                             .pop_front()
                             .ok_or(io::ErrorKind::InvalidData)?,
                     )
+                } else if bytes.starts_with(br#"{"cmd":"NODE_HANDLE","#) {
+                    reader.get_mut().handles.pop_front()
                 } else {
                     None
                 };
@@ -265,7 +281,7 @@ fn write_tail(
 
 impl Channel {
     pub(super) fn active(&self) -> bool {
-        self.referenced || self.writing
+        self.referenced || self.writing || !self.outgoing.is_empty()
     }
 
     pub(super) fn start(
@@ -301,6 +317,7 @@ impl Channel {
         Ok(Self {
             socket,
             incoming: None,
+            outgoing: Default::default(),
             next,
             referenced: id != 0,
             writing: false,
@@ -317,7 +334,7 @@ impl Channel {
         if self.writing {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if fd.is_some() {
+        if fd.is_some() && !line.starts_with(r#"{"cmd":"NODE_HANDLE","#) {
             line.insert(0, '\0');
         }
         line.push('\n');
@@ -364,6 +381,13 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     if action == 5 {
         return Ok(Value::from_bool(SOURCE_EXECUTABLE.get() == Some(&true)));
     }
+    #[cfg(feature = "net")]
+    if action == 10 {
+        let fd = EVENT_LOOP
+            .with_borrow_mut(|el| el.channels.get_mut(&id)?.incoming.take())
+            .ok_or_else(|| super::throw_io(vm, "Missing IPC handle"))?;
+        return super::tcp_ops::import_handle(vm, fd, number(2) == 1.);
+    }
     let line = if action == 3 {
         Some(to_string_val(
             vm,
@@ -381,7 +405,24 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         let Some(ch) = el.channels.get_mut(&id) else {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         };
+        #[cfg(feature = "net")]
+        if action == 8 {
+            ch.outgoing.push_back(el.tcp.duplicate(number(2) as u64)?);
+            return Ok(0);
+        }
+        if action == 9 {
+            ch.outgoing.pop_front();
+            return Ok(0);
+        }
         if let Some(line) = line {
+            if args.get(4).and_then(|v| v.as_bool()) == Some(true) {
+                let fd = ch
+                    .outgoing
+                    .front()
+                    .ok_or(io::ErrorKind::InvalidInput)?
+                    .try_clone()?;
+                return ch.send(id, line, tx, Some(fd));
+            }
             #[cfg(feature = "net")]
             let fd = args
                 .get(3)
@@ -469,6 +510,9 @@ fn descriptor_stays_with_its_frame_after_a_buffered_read() {
     sender.write_all(b"1\n").unwrap();
     write_tail(&mut sender, b"\0{}\n", Some(socket.into())).unwrap();
     sender.write_all(b"2\n").unwrap();
+    let (public, mut other) = UnixStream::pair().unwrap();
+    let message = b"{\"cmd\":\"NODE_HANDLE\",\"type\":\"net.Socket\",\"msg\":3}\n";
+    write_tail(&mut sender, message, Some(public.into())).unwrap();
     drop(sender);
     let (line, fd) = read_frame(&mut reader).unwrap();
     assert_eq!(line, "1\n");
@@ -486,4 +530,9 @@ fn descriptor_stays_with_its_frame_after_a_buffered_read() {
     let (line, fd) = read_frame(&mut reader).unwrap();
     assert_eq!(line, "2\n");
     assert!(fd.is_none());
+    let (line, fd) = read_frame(&mut reader).unwrap();
+    assert_eq!(line.as_bytes(), message);
+    UnixStream::from(fd.unwrap()).write_all(b"y").unwrap();
+    other.read_exact(&mut data).unwrap();
+    assert_eq!(data, [b'y']);
 }

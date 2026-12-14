@@ -77,6 +77,11 @@ export function init(host, handle, validators) {
     let shared;
     for (let fd = 0; fd < count; fd++) {
       const entry = slots[fd];
+      if (host.ipc && modules["node:net"] && entry instanceof modules["node:net"].Socket &&
+          entry._id && !entry.encrypted && !entry.destroyed) {
+        routes.push(String(fd),"socket:" + entry._id);
+        continue;
+      }
       const childStream = typeof entry === "object" && childStreams.get(entry);
       if (childStream && host.ipc) {
         if (entry.destroyed) throw fsError("ERR_INVALID_ARG_VALUE", "Cannot redirect a closed pipe");

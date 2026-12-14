@@ -343,6 +343,7 @@ impl Listener {
         stream: tcp_ops::Transport,
         permit: OwnedSemaphorePermit,
         stopped: impl Future<Output = ()>,
+        buffered: Vec<u8>,
     ) {
         let Self {
             cfg,
@@ -432,7 +433,7 @@ impl Listener {
             io,
             connection: c.clone(),
             pipeline: pipeline.clone(),
-            buffered: Vec::new(),
+            buffered,
             tail: [0; 4],
         };
         loop {
