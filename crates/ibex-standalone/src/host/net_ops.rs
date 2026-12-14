@@ -356,6 +356,28 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
         return Ok(Value::UNDEFINED);
     }
     let (req, signal_opt) = extract_fetch_request(vm, args)?;
+    // @ref LLP 0019.003#31-paths — reuse request validation and return the
+    // local response promise before registering any network work.
+    if req.url.starts_with("blob:") {
+        let mut scope = vm.root_scope();
+        let signal = scope.root(signal_opt.unwrap_or(Value::UNDEFINED));
+        let web = ibex_web_core::stream_access(scope.vm());
+        let key = scope.vm().roots.atoms.intern("fetchObjectURL");
+        let fetch = ibex_vm::object::get_prop_by_atom(scope.vm(), web, key);
+        if fetch.is_undefined() {
+            return Err(scope.vm().make_type_error("Object URLs are unavailable"));
+        }
+        let fetch = scope.root(fetch);
+        let url = super::alloc_str_val(scope.vm(), &req.url)?;
+        let url = scope.root(url);
+        let range = match req.headers.get("range") {
+            Ok(Some(text)) => super::alloc_str_val(scope.vm(), &text)?,
+            _ => Value::UNDEFINED,
+        };
+        let args = [scope.get(url), Value::from_bool(req.method.as_str() == "GET"), range, scope.get(signal)];
+        let callback = scope.get(fetch);
+        return scope.vm().call_value(callback, Value::UNDEFINED, &args);
+    }
     let (promise_val, host_promise) = vm
         .create_host_promise(0)
         .map_err(|_| vm.make_type_error("OOM creating fetch Promise"))?;

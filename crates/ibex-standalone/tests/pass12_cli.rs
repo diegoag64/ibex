@@ -134,7 +134,7 @@ fn c8_c12_c13_c14_cli_error_codes_and_guards() {
 }
 
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — run the public entry in a real CLI host.
-fn run_node_fixture(dir: &TempDir, entry: &str, args: &[&str]) -> String {
+fn node_fixture_output(dir: &TempDir, entry: &str, args: &[&str]) -> std::process::Output {
     let output = Command::new(ibex_bin())
         .args(["run", "--bundler", "native"])
         .arg(dir.path().join(entry))
@@ -142,6 +142,11 @@ fn run_node_fixture(dir: &TempDir, entry: &str, args: &[&str]) -> String {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    output
+}
+
+fn run_node_fixture(dir: &TempDir, entry: &str, args: &[&str]) -> String {
+    let output = node_fixture_output(dir, entry, args);
     assert!(output.stderr.is_empty(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
 }
@@ -1063,12 +1068,7 @@ if (process.argv[2]) {
     )
     .unwrap();
     assert_eq!(run_node_fixture(&dir, "sys.cjs", &[]), "true true\n");
-    let out = Command::new(ibex_bin())
-        .arg(entry)
-        .arg("load")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    let out = node_fixture_output(&dir, "sys.cjs", &["load"]);
     assert_eq!(out.stdout, b"true true\ntrue true\n");
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(err.matches("DEP0025").count(), 1, "{err}");
@@ -1134,8 +1134,12 @@ Promise.resolve().then(async () => {
 });"#,
     )
     .unwrap();
+    let output = node_fixture_output(&dir, "deps.cjs", &[]);
+    let warnings = String::from_utf8(output.stderr).unwrap();
+    assert!(warnings.starts_with("[DEP0169] DeprecationWarning: `url.parse()`"));
+    assert_eq!(warnings.lines().count(), 1);
     assert_eq!(
-        run_node_fixture(&dir, "deps.cjs", &[]),
+        String::from_utf8(output.stdout).unwrap(),
         "xn--maana-pta.xn--uh8h mañana.🌱\nlocalhost 123 u:p /abc?test=42 http://u:p@localhost:123/other\nready\nbody\n"
     );
 }

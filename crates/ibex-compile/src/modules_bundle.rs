@@ -20,7 +20,8 @@ use ibex_bc::{FuncBuild, ModuleBuilder, Opcode};
 use crate::{CompileError, Result, debug_info::LineIndex, ir::Ir, pool::Pools};
 
 /// Convert a filesystem path (canonicalized when available) into a canonical `file://` URL
-/// matching Node.js's `import.meta.url` format with RFC 3986 UTF-8 percent-encoding.
+/// @ref LLP 0019.003#31-paths — Node's file URL encoding escapes even the
+/// otherwise unreserved tilde. A loader key must match pathToFileURL().
 pub(crate) fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if raw.starts_with("file://") {
@@ -33,7 +34,7 @@ pub(crate) fn path_to_file_url(path: &Path) -> String {
     for byte in raw.as_bytes() {
         let b = *byte;
         if b <= 0x20
-            || b >= 0x7F
+            || b >= 0x7E
             || matches!(
                 b,
                 b'%' | b'#' | b'?' | b'[' | b']' | b'\\' | b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}'

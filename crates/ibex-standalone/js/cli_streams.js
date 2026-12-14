@@ -4,6 +4,7 @@ export function init(host, handle, web) {
   const ctx = handle._ctx;
   const {Buffer, proc, modules} = ctx;
   const {Blob} = modules["node:buffer"];
+  if (web?.resolveObjectURL) modules["node:buffer"].resolveObjectURL = web.resolveObjectURL;
   const stream = modules["node:stream"];
   const {Readable, Writable, Duplex} = stream;
   const invalid = name => Object.assign(new TypeError("Invalid " + name),{code:"ERR_INVALID_ARG_TYPE"});

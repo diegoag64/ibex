@@ -38,6 +38,30 @@ fn run(dir: &TempDir, args: &[&str], code: i32) -> String {
     }
 }
 
+// @ref LLP 0019.003#31-paths — compiled URLs and runtime URL conversion must agree.
+#[test]
+fn late_module_file_url_and_directory_entry_agree() {
+    let dir = TempDir::new("url_identity");
+    std::fs::write(dir.path().join("pkg ~ #%[ü].mjs"),
+        "export const url = import.meta.url, file = import.meta.filename;").unwrap();
+    std::fs::write(dir.path().join("entry.mjs"), r#"
+import assert from "node:assert/strict";
+import {readdirSync,readFileSync} from "node:fs";
+import {pathToFileURL,fileURLToPath} from "node:url";
+import {resolve} from "node:path";
+const name = readdirSync(".").find(x=>x.startsWith("pkg"));
+const target = pathToFileURL(resolve(name));
+assert.match(target.href,/pkg%20%7E%20%23%25%5B/);
+assert.ok(readFileSync(target,"utf8").startsWith("export"));
+const lib = await import(target);
+assert.equal(lib.url,target.href);
+assert.equal(lib.file,fileURLToPath(target));
+assert.equal(await import(target.href),lib);
+console.log("ok");
+"#).unwrap();
+    assert_eq!(run(&dir, &["entry.mjs"], 0), "ok\n");
+}
+
 // @ref LLP 0019.003#6-source-loader — execute package CLIs, including side-effect imports.
 #[test]
 fn package_cli_uses_conditions_for_preloads_static_and_late_edges() {

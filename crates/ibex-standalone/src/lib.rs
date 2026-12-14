@@ -14,6 +14,12 @@ pub mod stubs_fetch;
 pub mod trailer;
 pub mod vfs;
 
+// @ref LLP 0019.003#31-paths — the URL port ships in the source CLI and
+// the packaged stub. Compiling JS strips source comments from both.
+#[used]
+static NODE_URL_NOTICE: [u8; include_bytes!("../js/cli_url.LICENSE").len()] =
+    *include_bytes!("../js/cli_url.LICENSE");
+
 /// Re-export `host` as `cli_host` for ergonomic imports.
 pub use host as cli_host;
 

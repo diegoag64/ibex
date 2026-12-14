@@ -782,6 +782,15 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       isUncloneable: x => requestIsRequest(x) || responseIsResponse(x) ||
         dataInternal.headersIsHeaders(x) || dataInternal.formDataIsFormData(x),
       copyBlob: value => dataInternal.blobGetBytes(value).slice().buffer,
+      // @ref LLP 0019.003#31-paths — return an ordinary immutable fetch
+      // response. The URL registry stays in the standalone host.
+      blobResponse(blob,start,end,url,partial) {
+        const bytes = dataInternal.blobGetBytes(blob);
+        const headers = [["content-length",String(end-start)],["content-type",blob.type]];
+        if (partial) headers.push(["content-range","bytes " + start + "-" + (end-1) + "/" + bytes.length]);
+        return responseMakeInternal(partial ? 206 : 200,partial ? "Partial Content" : "OK",
+          url,false,headers,bytes.subarray(start,end),"basic");
+      },
     },
     responseMakeInternal,
     responseMakeStreaming,

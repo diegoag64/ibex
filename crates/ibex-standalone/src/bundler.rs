@@ -357,7 +357,7 @@ const PATH_EXPORTS: &[&str] = &["sep","delimiter","normalize","join","resolve","
 const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:assert", &["Assert","deepEqual","notDeepEqual","partialDeepStrictEqual","ok","ifError","match","doesNotMatch","equal","notEqual","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","doesNotThrow","doesNotReject","AssertionError","fail","strict"]),
     ("node:assert/strict", &["Assert","partialDeepStrictEqual","strict","ifError","match","doesNotMatch","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","doesNotThrow","doesNotReject","AssertionError","fail"]),
-    ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
+    ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","kMaxLength","constants","Blob","File","resolveObjectURL"]),
     ("node:child_process", &["ChildProcess","spawnSync","execFileSync","execSync","spawn","execFile","exec","fork"]),
     ("node:cluster", &["Worker","isPrimary","isMaster","isWorker","worker","workers","settings","schedulingPolicy","SCHED_RR","SCHED_NONE","setupPrimary","setupMaster","fork","disconnect"]),
     ("node:console", &["Console","log","info","warn","error","debug","dir","dirxml","trace","assert","time","timeEnd","timeLog","count","countReset","clear","group","groupCollapsed","groupEnd","table"]),
@@ -397,7 +397,8 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:timers/promises", &["setTimeout","setImmediate","setInterval","scheduler"]),
     ("node:tls", &["TLSSocket","connect"]),
     ("node:tty", &["isatty","ReadStream","WriteStream"]),
-    ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions","fileURLToPath","pathToFileURL"]),
+    ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions",
+        "domainToASCII","domainToUnicode","fileURLToPath","fileURLToPathBuffer","pathToFileURL"]),
     ("node:util", &["getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &[
         "isModuleNamespaceObject","isNativeError","isProxy","isDate","isRegExp","isPromise","isArrayBuffer","isSharedArrayBuffer",

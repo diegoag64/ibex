@@ -264,7 +264,7 @@ export function init(host, handle) {
 
   function requestOptions(input, options) {
     const opts = Object.create(null);
-    if (typeof input === "string") input = new URL(input);
+    if (typeof input === "string") input = handle._ctx.parseURL(input);
     if (input instanceof URL) Object.assign(opts, modules["node:url"].urlToHttpOptions(input));
     else if (input != null) Object.assign(opts, input);
     if (options != null) Object.assign(opts, options);

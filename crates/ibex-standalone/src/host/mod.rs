@@ -108,12 +108,9 @@ pub struct EmbeddedHostConfig {
 static CLI_CONSOLE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_console.ibc"));
 static CLI_STACK_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_stack.ibc"));
 static CLI_ASYNC_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_async.ibc"));
-static CLI_DIAGNOSTICS_IBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/cli_diagnostics.ibc"));
 static CLI_CLONE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_clone.ibc"));
 static CLI_STREAMS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_streams.ibc"));
 static CLI_CORE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_core.ibc"));
-static CLI_FS_PATH_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc"));
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
 #[cfg(feature = "crypto")]
 static CLI_EXTRAS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_extras.ibc"));
@@ -923,8 +920,12 @@ fn install_cli_host_inner(
             ibex_vm::stack_trace::install_error_capture(vm, capture)?;
         }
     }
-    let bridge =
-        alloc_object_with_proto(vm, HeapPtr32::NULL, 64).map_err(|_| VmError::OutOfMemory)?;
+    #[cfg(feature = "web-fetch")]
+    if standalone && enable_web_fetch {
+        let web = ibex_web_core::stream_access(vm);
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_blob_url.ibc")), &[web])?;
+    }
+    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 64).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
     if standalone {
         // @ref LLP 0019.003#46-test-runner — install the private clock
@@ -1139,10 +1140,7 @@ fn install_cli_host_inner(
         let args = [vm.root_at(r_b), vm.root_at(r_h)];
         run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
     };
-    install(
-        vm,
-        include_bytes!(concat!(env!("OUT_DIR"), "/cli_pipe.ibc")),
-    )?;
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_pipe.ibc")))?;
     if standalone {
         vm.enable_rejection_events();
         install(vm, CLI_ASYNC_IBC)?;
@@ -1152,9 +1150,10 @@ fn install_cli_host_inner(
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test.ibc")))?;
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_v8.ibc")))?;
     }
-    install(vm, CLI_DIAGNOSTICS_IBC)?;
-    let mut files = install(vm, CLI_FS_PATH_IBC)?;
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_diagnostics.ibc")))?;
+    let mut files = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc")))?;
     for shim in [
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_url.ibc")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_copy.ibc")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_glob.ibc")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_streams.ibc")).as_slice(),

@@ -153,6 +153,82 @@ try {
     );
 }
 
+// @ref LLP 0019.003#31-paths — a byte path can outlive a failed Unicode conversion.
+#[test]
+fn url_conversions_in_source_and_packaged_hosts() {
+    run_in_file_hosts("url_paths", r#"
+import assert from "node:assert/strict";
+import { pathToFileURL, fileURLToPath, fileURLToPathBuffer, urlToHttpOptions,
+         domainToASCII, domainToUnicode, format } from "node:url";
+const win = {windows:true};
+const posix = {windows:false};
+const name = "/src/a ~#%[本]\\?.js";
+const url = pathToFileURL(name,posix);
+assert.equal(url.href,"file:///src/a%20%7E%23%25%5B%E6%9C%AC%5D%5C%3F.js");
+assert.equal(fileURLToPath(url,posix),name);
+assert.deepEqual(fileURLToPathBuffer(url,posix),Buffer.from(name));
+assert.equal(fileURLToPathBuffer("file:///a%FF%2F%0g",posix).toString("hex"),"2f61ff2f253067");
+assert.throws(()=>fileURLToPath("file:///a%FF",posix),URIError);
+assert.throws(()=>fileURLToPath("file:///a%2fb",posix),err =>
+  err.code==="ERR_INVALID_FILE_URL_PATH" && err.input.href === "file:///a%2fb");
+assert.throws(()=>fileURLToPath("file:///D:/x%5Cy",win),{code:"ERR_INVALID_FILE_URL_PATH"});
+assert.equal(fileURLToPath("file:///D:/x%20y",win),"D:\\x y");
+assert.equal(pathToFileURL("\\\\?\\D:\\x y",win).href,"file:///D:/x%20y");
+const remote = pathToFileURL("\\\\本.local\\share\\report 1",win);
+assert.equal(remote.href,"file://xn--8pv.local/share/report%201");
+assert.equal(fileURLToPath(remote,win),"\\\\本.local\\share\\report 1");
+assert.throws(()=>fileURLToPath(remote,posix),{code:"ERR_INVALID_FILE_URL_HOST"});
+assert.equal(domainToASCII("MÜNCHEN.de"),"xn--mnchen-3ya.de");
+assert.equal(domainToUnicode("xn--mnchen-3ya.de"),"münchen.de");
+const target = new URL("http://test:p%40ss@xn--mnchen-3ya.de:8100/path?a=b#read");
+target.trace = 42;
+const opts = urlToHttpOptions(target);
+assert.equal(Object.getPrototypeOf(opts),null);
+assert.equal(opts.auth,"test:p@ss");
+assert.equal(opts.trace,42);
+assert.equal(opts.path,"/path?a=b");
+assert.equal(format(target,{auth:0,search:false,fragment:"",unicode:true}),"http://münchen.de:8100/path");
+console.log("ok");
+"#);
+}
+
+#[cfg(all(feature = "net", feature = "crypto"))]
+#[test]
+fn blob_urls_in_source_and_packaged_hosts() {
+    run_in_file_hosts("url_blob", r#"
+import assert from "node:assert/strict";
+import { Blob, resolveObjectURL } from "node:buffer";
+import { URL } from "node:url";
+const blob = new Blob([new Uint8Array([0,1,2,3,255])],{type:"application/octet-stream"});
+const id = URL.createObjectURL(blob);
+assert.match(id,/^blob:nodedata:/);
+const copy = resolveObjectURL(new URL(id));
+assert.notEqual(copy,blob);
+assert.equal(copy.size,5);
+const full = await fetch(id);
+assert.equal(full.url,id);
+assert.equal(full.headers.get("content-length"),"5");
+assert.equal(full.headers.get("content-type"),blob.type);
+assert.throws(()=>full.headers.set("x","1"),TypeError);
+assert.deepEqual(await full.arrayBuffer(),await copy.arrayBuffer());
+assert.equal((await (await fetch(id,{headers:{Range:"bytes=-2"}})).arrayBuffer()).byteLength,2);
+await assert.rejects(fetch(id,{headers:{Range:"bytes=20-"}}),TypeError);
+await assert.rejects(fetch(id,{method:"POST"}),TypeError);
+const controller = new AbortController();
+controller.abort();
+await assert.rejects(fetch(id,{signal:controller.signal}),{name:"AbortError"});
+const partial = await fetch(new Request(id,{headers:{Range:"bytes=1-3"}}));
+URL.revokeObjectURL(id);
+assert.equal(partial.status,206);
+assert.equal(partial.headers.get("content-range"),"bytes 1-3/5");
+assert.deepEqual(new Uint8Array(await partial.arrayBuffer()),new Uint8Array([1,2,3]));
+URL.revokeObjectURL(id);
+assert.equal(resolveObjectURL(id),undefined);
+await assert.rejects(fetch(id),TypeError);
+console.log("ok");
+"#);
+}
+
 fn run_in_file_hosts(name: &str, script: &str) {
     let dir = TempDir::new(name);
     let entry = dir.path().join(format!("{name}.mjs"));
