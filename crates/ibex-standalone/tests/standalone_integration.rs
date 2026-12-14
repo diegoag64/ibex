@@ -890,7 +890,8 @@ expectEq("sd.incompleteEnd3", runDec("utf8", [[0xf0, 0x9f, 0x98]]), ["", "\ufffd
 expectEq("sd.incompleteEnd1", runDec("utf8", [[0xc2]]), ["", "\ufffd"]);
 expectEq("sd.invalidCont", runDec("utf8", [[0xe2, 0x82], [0x41]]), ["", "\ufffdA", ""]);
 expectEq("sd.overlong", runDec("utf8", [[0xe0], [0x80, 0x41]]), ["", "\ufffd\ufffdA", ""]);
-expectEq("sd.invalidLead", runDec("utf8", [[0xc0], [0xaf]]), ["\ufffd", "\ufffd", ""]);
+// Node 26 buffers a two-byte lead until it sees the overlong sequence.
+expectEq("sd.invalidLead", runDec("utf8", [[0xc0], [0xaf]]), ["", "\ufffd\ufffd", ""]);
 expectEq("sd.loneCont", runDec("utf8", [[0x80]]), ["\ufffd", ""]);
 expectEq("sd.emptyMiddle", runDec("utf8", [[0xe2], [], [0x82]], [0xac]), ["", "", "", "\u20ac"]);
 expectEq("sd.bomSplit", runDec("utf8", [[0xef, 0xbb], [0xbf, 0x61]]), ["", "\ufeffa", ""]);

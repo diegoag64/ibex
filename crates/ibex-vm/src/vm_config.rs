@@ -147,13 +147,20 @@ pub struct Intrinsics {
     pub map_iter_proto: HeapPtr32,
     pub set_iter_proto: HeapPtr32,
     pub regexp_str_iter_proto: HeapPtr32,
-    pub extra_ta_protos: [HeapPtr32; 8],
-    pub extra_ta_ctors: [HeapPtr32; 8],
+    pub extra_ta_protos: [HeapPtr32; EXTRA_TA_COUNT],
+    pub extra_ta_ctors: [HeapPtr32; EXTRA_TA_COUNT],
     pub typeof_strs: [HeapPtr32; 8],
 }
 
+const CORE_INTRINSICS: usize = 62;
+const EXTRA_TA_COUNT: usize = 9;
+
 impl Intrinsics {
-    pub(crate) fn all_ptrs(&self) -> [HeapPtr32; 62] {
+    pub(crate) const EXTRA_CTORS_START: usize = CORE_INTRINSICS + EXTRA_TA_COUNT;
+    pub(crate) const TYPEOF_START: usize = Self::EXTRA_CTORS_START + EXTRA_TA_COUNT;
+    pub(crate) const SNAPSHOT_LEN: usize = Self::TYPEOF_START + 8;
+
+    pub(crate) fn all_ptrs(&self) -> [HeapPtr32; CORE_INTRINSICS] {
         [
             self.global_obj,
             self.object_proto,
@@ -220,7 +227,7 @@ impl Intrinsics {
         ]
     }
 
-    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 62] {
+    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; CORE_INTRINSICS] {
         [
             &mut self.global_obj,
             &mut self.object_proto,
@@ -288,7 +295,7 @@ impl Intrinsics {
     }
 
     pub fn to_u32_vec(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(86);
+        let mut out = Vec::with_capacity(Self::SNAPSHOT_LEN);
         for p in self.all_ptrs() {
             out.push(p.offset());
         }
@@ -305,20 +312,20 @@ impl Intrinsics {
     }
 
     pub fn from_u32_slice(slice: &[u32]) -> Option<Self> {
-        if slice.len() != 86 {
+        if slice.len() != Self::SNAPSHOT_LEN {
             return None;
         }
         let mut intr = Self::default();
         for (dst, &v) in intr.all_ptrs_mut().into_iter().zip(slice.iter()) {
             *dst = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[62..70].iter().enumerate() {
+        for (i, &v) in slice[CORE_INTRINSICS..Self::EXTRA_CTORS_START].iter().enumerate() {
             intr.extra_ta_protos[i] = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[70..78].iter().enumerate() {
+        for (i, &v) in slice[Self::EXTRA_CTORS_START..Self::TYPEOF_START].iter().enumerate() {
             intr.extra_ta_ctors[i] = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[78..86].iter().enumerate() {
+        for (i, &v) in slice[Self::TYPEOF_START..].iter().enumerate() {
             intr.typeof_strs[i] = HeapPtr32::try_new(v)?;
         }
         Some(intr)

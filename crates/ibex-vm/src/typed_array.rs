@@ -5,6 +5,8 @@
 //! ordinary Array, and array-like sources in `TypedArray.prototype.set` including overlapping
 //! same-buffer copies.
 
+pub(crate) mod half;
+
 use crate::object::{array_get, array_len, get_prop_result, to_int32, value_to_number};
 use crate::string::heap_string_to_rust;
 use crate::vm::Vm;
@@ -18,7 +20,7 @@ use ibex_value::{HeapPtr32, Value};
 pub const fn typed_array_elem_size(kind: TypedArrayKind) -> usize {
     match kind {
         TypedArrayKind::Uint8 | TypedArrayKind::Int8 | TypedArrayKind::Uint8Clamped => 1,
-        TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
+        TypedArrayKind::Int16 | TypedArrayKind::Uint16 | TypedArrayKind::Float16 => 2,
         TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
         TypedArrayKind::Float64 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 8,
     }
@@ -43,6 +45,7 @@ pub const fn typed_array_kind_from_u16(aux: u16) -> Option<TypedArrayKind> {
         8 => Some(TypedArrayKind::Float64),
         9 => Some(TypedArrayKind::BigInt64),
         10 => Some(TypedArrayKind::BigUint64),
+        11 => Some(TypedArrayKind::Float16),
         _ => None,
     }
 }
@@ -58,6 +61,7 @@ pub(crate) fn proto_for_kind(vm: &Vm, kind: TypedArrayKind) -> HeapPtr32 {
         TypedArrayKind::Uint16 => intr.extra_ta_protos[3],
         TypedArrayKind::Int32 => intr.int32_array_proto,
         TypedArrayKind::Uint32 => intr.extra_ta_protos[4],
+        TypedArrayKind::Float16 => intr.extra_ta_protos[8],
         TypedArrayKind::Float32 => intr.extra_ta_protos[5],
         TypedArrayKind::Float64 => intr.float64_array_proto,
         TypedArrayKind::BigInt64 => intr.extra_ta_protos[6],
@@ -394,6 +398,7 @@ pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
             6 => core::ptr::read_unaligned(p as *const u32) as f64,
             7 => core::ptr::read_unaligned(p as *const f32) as f64,
             8 => core::ptr::read_unaligned(p as *const f64),
+            11 => half::unpack(core::ptr::read_unaligned(p as *const u16)),
             _ => f64::NAN,
         }
     }
@@ -547,6 +552,7 @@ pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
             6 => core::ptr::write_unaligned(p as *mut u32, to_int32(n) as u32),
             7 => core::ptr::write_unaligned(p as *mut f32, n as f32),
             8 => core::ptr::write_unaligned(p as *mut f64, n),
+            11 => core::ptr::write_unaligned(p as *mut u16, half::pack(n)),
             _ => {}
         }
     }

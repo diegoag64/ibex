@@ -41,7 +41,7 @@ pub(crate) fn is_intrinsic_proto_getter_chain(
     false
 }
 
-/// Return `true` iff none of the 11 intrinsic `TypedArray` subclass prototypes define own `atom`
+/// Return `true` iff none of the intrinsic `TypedArray` subclass prototypes define own `atom`
 /// and all still inherit from the same `%TypedArray%.prototype` parent.
 pub(crate) fn all_ta_protos_clean_for(vm: &Vm, atom: u32) -> bool {
     let intr = &vm.roots.intrinsics;
@@ -54,16 +54,8 @@ pub(crate) fn all_ta_protos_clean_for(vm: &Vm, atom: u32) -> bool {
         intr.uint8_array_proto,
         intr.int32_array_proto,
         intr.float64_array_proto,
-        intr.extra_ta_protos[0],
-        intr.extra_ta_protos[1],
-        intr.extra_ta_protos[2],
-        intr.extra_ta_protos[3],
-        intr.extra_ta_protos[4],
-        intr.extra_ta_protos[5],
-        intr.extra_ta_protos[6],
-        intr.extra_ta_protos[7],
     ];
-    for p in protos {
+    for p in protos.into_iter().chain(intr.extra_ta_protos) {
         if p.is_null() {
             return false;
         }

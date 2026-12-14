@@ -642,6 +642,12 @@ fn llp0028_003_snapshot_pre_validation_geometry_and_near_full_roundtrip() {
         globalThis.buf = new Uint8Array(64 * 1024);
         globalThis.buf[0] = 42;
         globalThis.buf[65535] = 99;
+        globalThis.halves = new Float16Array(buf.buffer, 2, 3);
+        halves.set([1.5, -0, 5e-8]);
+        globalThis.checkHalves = () => halves instanceof Float16Array &&
+            halves.buffer === buf.buffer && halves.byteOffset === 2 &&
+            halves.slice().constructor === Float16Array && halves[0] === 1.5 &&
+            Object.is(halves[1], -0) && halves[2] === 2 ** -24;
         globalThis.items = [];
         for (let i = 0; i < 4000; i++) globalThis.items.push({ a: i, b: i + 1 });
         globalThis.itemCount = globalThis.items.length;
@@ -659,6 +665,7 @@ fn llp0028_003_snapshot_pre_validation_geometry_and_near_full_roundtrip() {
     let snap = save_snapshot(&mut vm).unwrap();
     let mut vm2 = Vm::from_snapshot(&snap, cap).unwrap();
     assert_eq!(vm2.get_global("itemCount").as_f64(), Some(4000.0));
+    assert_eq!(vm2.call_global("checkHalves", &[]).unwrap(), Value::TRUE);
 
     // 2. Geometry mismatch (different max_heap_bytes -> different old_start) fails closed cleanly.
     let err = match Vm::from_snapshot(&snap, 64 * 1024 * 1024) {
@@ -672,8 +679,10 @@ fn llp0028_003_snapshot_pre_validation_geometry_and_near_full_roundtrip() {
 
     // 3. Inflated atom_len count header with valid checksum fails immediately on wire-remaining check!
     let mut bad_count = snap.clone();
-    // Header(16) + locked_down(1) + rng_state(8) + intr_len(4) + 86*4(344) + host_slots(4) = 377
-    let atom_len_off = 16 + 1 + 8 + 4 + 86 * 4 + 4;
+    // Skip the counted intrinsic table and the host slot count.
+    let len_off = HEADER_LEN + 1 + 8;
+    let n = u32::from_le_bytes(snap[len_off..len_off + 4].try_into().unwrap()) as usize;
+    let atom_len_off = len_off + 4 + n * 4 + 4;
     bad_count[atom_len_off..atom_len_off + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
     let sum = snapshot_checksum(&bad_count[HEADER_LEN..]);
     bad_count[8..16].copy_from_slice(&sum.to_le_bytes());

@@ -2,7 +2,8 @@
 // stream/web, stream/promises, string_decoder, tty, console, module (`LLP 0019`).
 
 export function init(host, handle, listenerAccess, comparisons) {
-  const { isDeepStrictEqual, isArrayBufferInstance } = comparisons;
+  const { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance } = comparisons;
+  const { viewType } = handle._ctx;
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
 
   // Annex B codecs operate on individual UTF-16 units. ESLint loads both
@@ -362,13 +363,23 @@ export function init(host, handle, listenerAccess, comparisons) {
     TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder,
     types: {
       isNativeError: (value) => host.isNativeError(value),
-      isUint8Array: (x) => x instanceof Uint8Array,
+      isArrayBufferView: ArrayBuffer.isView,
+      isTypedArray: x => viewType.call(x) !== undefined,
+      isDataView: x => ArrayBuffer.isView(x) && viewType.call(x) === undefined,
+      isAnyArrayBuffer: x => isArrayBufferInstance(x) || isSharedArrayBufferInstance(x),
+      isSharedArrayBuffer: x => isSharedArrayBufferInstance(x),
       isDate: (x) => x instanceof Date,
       isRegExp: (x) => x instanceof RegExp,
       isPromise: (x) => x instanceof Promise,
       isArrayBuffer: (x) => isArrayBufferInstance(x),
     },
   };
+
+  for (const kind of ["Int8Array","Uint8Array","Uint8ClampedArray","Int16Array","Uint16Array",
+                      "Int32Array","Uint32Array","Float16Array","Float32Array","Float64Array",
+                      "BigInt64Array","BigUint64Array"]) {
+    utilMod.types["is" + kind] = x => viewType.call(x) === kind;
+  }
 
   // --- node:readline & node:readline/promises (live line-by-line over streaming stdin/Readable) ---
   class Interface extends EventEmitter {
@@ -380,9 +391,11 @@ export function init(host, handle, listenerAccess, comparisons) {
       this._buf = "";
       this._closed = false;
       this._questionQueue = [];
+      // @ref LLP 0019.003#47-node-and-web-streams — a line and a code point can both span input chunks.
+      const decoder = new StringDecoder();
       this._onData = (chunk) => {
         if (this._closed) return;
-        this._buf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        this._buf += decoder.write(chunk);
         let idx;
         while ((idx = this._buf.indexOf("\n")) !== -1) {
           let line = this._buf.slice(0, idx);
@@ -393,6 +406,7 @@ export function init(host, handle, listenerAccess, comparisons) {
       };
       this._onEnd = () => {
         if (this._closed) return;
+        // Node readline emits the decoded text and drops an incomplete final sequence.
         if (this._buf.length > 0) {
           const line = this._buf.endsWith("\r") ? this._buf.slice(0, -1) : this._buf;
           this._buf = "";
@@ -774,83 +788,86 @@ export function init(host, handle, listenerAccess, comparisons) {
     if (globalThis[name]) streamWeb[name] = globalThis[name];
   }
 
-  function toDecoderBytes(buf) {
-    if (ArrayBuffer.isView(buf)) return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
-    return Buffer.from(buf);
-  }
-
-  function concatPending(pending, bytes) {
-    if (!pending || pending.length === 0) return bytes;
-    if (bytes.length === 0) return pending;
-    const out = new Uint8Array(pending.length + bytes.length);
-    out.set(pending, 0);
-    out.set(bytes, pending.length);
-    return out;
-  }
-
-  class StringDecoder {
-    constructor(enc = "utf8") {
-      this.encoding = normEnc(enc);
-      this._td = this.encoding === "utf8" ? new TextDecoder("utf-8", { ignoreBOM: true }) : null;
-      this._pending = null;
+  // @ref LLP 0019.003#47-node-and-web-streams — retain incomplete bytes across writes.
+  const decoderState = Symbol("StringDecoder");
+  function StringDecoder(enc) {
+    if (enc != null && enc !== "" && !Buffer.isEncoding(String(enc))) {
+      const name = typeof enc === "string" ? enc : utilInspect(enc);
+      throw Object.assign(new TypeError("Unknown encoding: " + name), {code:"ERR_UNKNOWN_ENCODING"});
     }
-    write(buf) {
-      if (typeof buf === "string") return buf;
-      const bytes = toDecoderBytes(buf);
-      if (this.encoding === "utf8") {
-        if (bytes.length === 0) return "";
-        return this._td.decode(bytes, { stream: true });
-      }
-      if (this.encoding === "base64" || this.encoding === "base64url") {
-        const all = concatPending(this._pending, bytes);
-        const rem = all.length % 3;
-        const emitLen = all.length - rem;
-        this._pending = rem > 0 ? all.slice(emitLen) : null;
-        if (emitLen === 0) return "";
-        return new Buffer(all.buffer, all.byteOffset, emitLen).toString(this.encoding);
-      }
-      if (this.encoding === "utf16le") {
-        const all = concatPending(this._pending, bytes);
-        let emitLen = all.length & ~1;
-        if (emitLen >= 2) {
-          const lastUnit = all[emitLen - 2] | (all[emitLen - 1] << 8);
-          if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) emitLen -= 2;
-        }
-        this._pending = emitLen < all.length ? all.slice(emitLen) : null;
-        if (emitLen === 0) return "";
-        return new Buffer(all.buffer, all.byteOffset, emitLen).toString("utf16le");
-      }
-      return new Buffer(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(this.encoding);
-    }
-    end(buf) {
-      let prefix = "";
-      if (typeof buf === "string") {
-        prefix = buf;
-        buf = undefined;
-      }
-      if (this.encoding === "utf8") {
-        if (buf === undefined) return prefix + this._td.decode(undefined, { stream: false });
-        const bytes = toDecoderBytes(buf);
-        return prefix + this._td.decode(bytes, { stream: false });
-      }
-      if (this.encoding === "base64" || this.encoding === "base64url") {
-        const bytes = buf === undefined ? new Uint8Array(0) : toDecoderBytes(buf);
-        const all = concatPending(this._pending, bytes);
-        this._pending = null;
-        if (all.length === 0) return prefix;
-        return prefix + new Buffer(all.buffer, all.byteOffset, all.length).toString(this.encoding);
-      }
-      if (this.encoding === "utf16le") {
-        const bytes = buf === undefined ? new Uint8Array(0) : toDecoderBytes(buf);
-        const all = concatPending(this._pending, bytes);
-        this._pending = null;
-        if (all.length < 2) return prefix;
-        return prefix + new Buffer(all.buffer, all.byteOffset, all.length).toString("utf16le");
-      }
-      return prefix + (buf !== undefined ? this.write(buf) : "");
-    }
+    this.encoding = normEnc(enc);
+    this[decoderState] = {bytes:Buffer.alloc(4), need:0, total:0};
   }
+  for (const [name,key] of [["lastChar","bytes"],["lastNeed","need"],["lastTotal","total"]]) {
+    Object.defineProperty(StringDecoder.prototype, name, {
+      enumerable:true, configurable:true, get() { return this[decoderState][key]; },
+    });
+  }
+  function decoderTail(state, bytes, length, total) {
+    state.bytes.set(bytes.subarray(bytes.length - length), 0);
+    state.total = total;
+    state.need = total - length;
+    return bytes.length - length;
+  }
+  function completeBytes(state, bytes, enc) {
+    const n = bytes.length;
+    if (enc === "utf8") {
+      // Check the shape of the last sequence only. The UTF-8 decoder
+      // handles malformed sequences, including an overlong prefix at EOF.
+      for (let i = n - 1; i >= 0 && i >= n - 3; i--) {
+        const b = bytes[i];
+        if ((b & 0xc0) === 0x80) continue;
+        if (b < 0xc0 || b >= 0xf8) break;
+        const total = b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+        if (total > n - i) return decoderTail(state, bytes, n - i, total);
+        break;
+      }
+    } else if (enc === "utf16le") {
+      if (n % 2) return decoderTail(state, bytes, 1, 2);
+      if ((bytes[n - 1] & 0xfc) === 0xd8) return decoderTail(state, bytes, 2, 4);
+    } else if ((enc === "base64" || enc === "base64url") && n % 3) {
+      return decoderTail(state, bytes, n % 3, 3);
+    }
+    return n;
+  }
+  StringDecoder.prototype.write = function write(buf) {
+    const state = this?.[decoderState];
+    if (!state) throw Object.assign(new TypeError("Value of this must be of type StringDecoder"),
+      {code:"ERR_INVALID_THIS"});
+    if (typeof buf === "string") return buf;
+    if (!ArrayBuffer.isView(buf)) throw Object.assign(new TypeError(
+      'The "buf" argument must be an instance of Buffer, TypedArray, or DataView. Received ' + utilInspect(buf)),
+      {code:"ERR_INVALID_ARG_TYPE"});
+    let bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+    let prefix = "";
+    const enc = this.encoding;
+    if (state.need) {
+      let used = 0;
+      while (state.need && used < bytes.length) {
+        if (enc === "utf8" && (bytes[used] & 0xc0) !== 0x80) break;
+        state.bytes[state.total - state.need] = bytes[used++];
+        state.need--;
+      }
+      if (state.need && used === bytes.length) return "";
+      prefix = state.bytes.toString(enc, 0, state.total - state.need);
+      state.total = state.need = 0;
+      bytes = bytes.subarray(used);
+    }
+    return prefix + bytes.toString(enc, 0, completeBytes(state, bytes, enc));
+  };
+  StringDecoder.prototype.end = function end(buf) {
+    const text = buf === undefined ? "" : this.write(buf);
+    const state = this[decoderState];
+    if (!state.need) return text;
+    const length = state.total - state.need;
+    state.total = state.need = 0;
+    return text + state.bytes.toString(this.encoding, 0, length);
+  };
+  StringDecoder.prototype.text = function text(buf, offset) {
+    const state = this[decoderState];
+    state.total = state.need = 0;
+    return this.write(buf.subarray(offset));
+  };
 
   // @ref LLP 0019.003#4-scheduling — readline and TTY streams write the same
   // control sequences and propagate the destination's backpressure.

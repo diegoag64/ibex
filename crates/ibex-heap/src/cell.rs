@@ -158,6 +158,7 @@ pub enum TypedArrayKind {
     Float64 = 8,
     BigInt64 = 9,
     BigUint64 = 10,
+    Float16 = 11,
 }
 
 #[repr(C)]

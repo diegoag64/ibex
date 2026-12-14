@@ -244,38 +244,22 @@ pub use crate::string_es2024::{
 /// # Safety
 /// `ptr` must point to a valid string cell inside `heap`.
 pub unsafe fn heap_string_to_utf16_units(heap: &Heap, ptr: HeapPtr32) -> Vec<u16> {
-    let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
-    if !is_two_byte {
-        raw.iter().map(|&b| b as u16).collect()
-    } else {
-        raw.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect()
-    }
+    let mut out = Vec::new();
+    unsafe { push_heap_string_units(&mut out, heap, ptr) };
+    out
 }
 
-/// Append a heap string cell onto `out` without an intermediate allocation.
+/// Append a heap string without replacing unpaired surrogates.
 ///
 /// # Safety
-/// `ptr` must point to a valid string cell inside `heap`.
-pub unsafe fn push_heap_string(out: &mut String, heap: &Heap, ptr: HeapPtr32) {
+/// The pointer must identify a valid string cell in the heap.
+pub(crate) unsafe fn push_heap_string_units(out: &mut Vec<u16>, heap: &Heap, ptr: HeapPtr32) {
     let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
-    if !is_two_byte {
-        if is_all_ascii(raw) {
-            out.push_str(unsafe { core::str::from_utf8_unchecked(raw) });
-        } else {
-            out.extend(raw.iter().map(|&b| b as char));
-        }
-        return;
+    if is_two_byte {
+        out.extend(raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)));
+    } else {
+        out.extend(raw.iter().map(|&b| u16::from(b)));
     }
-    let units = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c));
-    out.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
 }
 
 /// Compare a heap string against a UTF-16 code-unit slice in JS lexicographical order.

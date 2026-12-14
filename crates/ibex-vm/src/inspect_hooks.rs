@@ -864,6 +864,7 @@ impl Vm {
                     x if x == TypedArrayKind::Uint16 as u16 => "Uint16Array",
                     x if x == TypedArrayKind::Int32 as u16 => "Int32Array",
                     x if x == TypedArrayKind::Uint32 as u16 => "Uint32Array",
+                    x if x == TypedArrayKind::Float16 as u16 => "Float16Array",
                     x if x == TypedArrayKind::Float32 as u16 => "Float32Array",
                     x if x == TypedArrayKind::Float64 as u16 => "Float64Array",
                     x if x == TypedArrayKind::BigInt64 as u16 => "BigInt64Array",

@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#33-assertions — one comparator for node:assert, util and test.
 export function init(host, handle) {
-  const { modules } = handle._ctx;
+  const { modules, viewType } = handle._ctx;
   const inspect = value => modules["node:util"].inspect(value, { customInspect: false });
   const _abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
   const _sabByteLength = typeof SharedArrayBuffer === "function"
@@ -10,7 +10,6 @@ export function init(host, handle) {
   const _reFlags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags")?.get;
   const _mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
   const _setSize = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
-  const viewType = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag)?.get;
 
   function isArrayBufferInstance(x) {
     if (!_abByteLength) return x instanceof ArrayBuffer;
@@ -165,12 +164,13 @@ export function init(host, handle) {
     }
     if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
       if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return false;
-      if (viewType && viewType.call(a) !== viewType.call(b)) return false;
-      if (state.mode === loose && (a instanceof Float32Array || a instanceof Float64Array)) {
+      const kind = viewType.call(a);
+      if (kind !== viewType.call(b)) return false;
+      if (state.mode === loose && (kind === "Float16Array" || kind === "Float32Array" || kind === "Float64Array")) {
         if (!bytes(a,b,loose)) return false;
       } else if (!bytes(new Uint8Array(a.buffer,a.byteOffset,a.byteLength),
                         new Uint8Array(b.buffer,b.byteOffset,b.byteLength),state.mode)) return false;
-      return properties(a,b,state,!(a instanceof DataView),false);
+      return properties(a,b,state,kind !== undefined,false);
     }
     const aError = host.isNativeError(a) || a instanceof Error;
     const bError = host.isNativeError(b) || b instanceof Error;
@@ -580,5 +580,5 @@ export function init(host, handle) {
   Object.assign(strictAssert,assert,aliases);
   modules["node:assert"] = assert;
   modules["node:assert/strict"] = strictAssert;
-  return { isDeepStrictEqual, isArrayBufferInstance };
+  return { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance };
 }

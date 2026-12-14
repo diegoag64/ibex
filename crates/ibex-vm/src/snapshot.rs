@@ -32,15 +32,15 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — IBS0 4-way parallel checksum
-pub const SNAPSHOT_VERSION: u32 = 12;
+/// @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — include the two Float16Array roots.
+pub const SNAPSHOT_VERSION: u32 = 13;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
-/// Fast deterministic 64-bit 4-way word-parallel integrity checksum for IBS0 v11 snapshots.
+/// Fast deterministic 64-bit 4-way word-parallel integrity checksum for IBS0 snapshots.
 /// Processes 32 bytes/iter across 4 independent `u64` lanes using explicit little-endian loads
 /// so output is bit-identical across architectures and endianness with zero external dependencies.
 ///
-/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — 4-way parallel IBS0 v11 checksum
+/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — 4-way parallel IBS0 checksum
 pub fn snapshot_checksum(bytes: &[u8]) -> u64 {
     const P1: u64 = 0x9e37_79b1_85eb_ca87;
     const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
@@ -527,7 +527,7 @@ pub fn save_snapshot_with_prelude_caps(
 
     // 1. Intrinsics table + host_slots (v9)
     let intr = vm.roots.intrinsics.to_u32_vec();
-    assert_eq!(intr.len(), 86, "IBS0 intrinsics table count invariant violated");
+    assert_eq!(intr.len(), Intrinsics::SNAPSHOT_LEN, "IBS0 intrinsics table count invariant violated");
     w.u32(intr.len() as u32);
     for p in intr {
         w.u32(p);

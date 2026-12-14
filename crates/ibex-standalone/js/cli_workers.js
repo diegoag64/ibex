@@ -51,8 +51,8 @@ export function init(host, handle) {
       } else if (x instanceof SharedArrayBuffer || x instanceof ArrayBuffer) {
         fields.push(BINARY, x);
       } else if (ArrayBuffer.isView(x)) {
-        const name = x instanceof DataView ? "DataView" : x instanceof Uint8Array ? "Uint8Array" : x.constructor.name;
-        fields.push(VIEW, name, x.byteOffset, x instanceof DataView ? x.byteLength : x.length);
+        const name = handle._ctx.viewType.call(x) ?? "DataView";
+        fields.push(VIEW, name, x.byteOffset, name === "DataView" ? x.byteLength : x.length);
         encode(x.buffer);
       } else if (x instanceof Map) {
         fields.push(MAP, x.size);
@@ -82,7 +82,7 @@ export function init(host, handle) {
   }
 
   const views = {DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
-    Int32Array, Uint32Array, Float32Array, Float64Array,
+    Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array,
     BigInt64Array:globalThis.BigInt64Array, BigUint64Array:globalThis.BigUint64Array};
   const errors = {Error, TypeError, RangeError, ReferenceError, SyntaxError, URIError, EvalError};
   function decode(fields) {

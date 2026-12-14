@@ -68,6 +68,7 @@ pub fn default_ta_ctor(vm: &mut Vm, kind: TypedArrayKind) -> Value {
         TypedArrayKind::Uint16 => intr.extra_ta_ctors[3],
         TypedArrayKind::Int32 => intr.int32_array_ctor,
         TypedArrayKind::Uint32 => intr.extra_ta_ctors[4],
+        TypedArrayKind::Float16 => intr.extra_ta_ctors[8],
         TypedArrayKind::Float32 => intr.extra_ta_ctors[5],
         TypedArrayKind::Float64 => intr.float64_array_ctor,
         TypedArrayKind::BigInt64 => intr.extra_ta_ctors[6],

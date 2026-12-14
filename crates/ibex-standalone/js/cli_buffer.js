@@ -4,7 +4,7 @@ export function init() {
   // after a context replaces its public typed array constructors.
   const {Array,ArrayBuffer,DataView,Math,Number,Object,SharedArrayBuffer,String,Symbol,Uint8Array} = globalThis;
   const _te = new TextEncoder();
-  const _td = new TextDecoder();
+  const _td = new TextDecoder("utf-8", { ignoreBOM: true });
 
   function toUtf8Bytes(str) { return _te.encode(String(str)); }
 

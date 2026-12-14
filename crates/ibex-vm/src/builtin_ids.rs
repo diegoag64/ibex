@@ -250,6 +250,10 @@ pub enum BuiltinId {
     ArrayBufferIsView = 331,
     StructuredClone = 332,
     Eval = 333,
+    Float16ArrayCtor = 334,
+    DataViewGetFloat16 = 335,
+    DataViewSetFloat16 = 336,
+    MathF16round = 337,
     // Complete Date.prototype & static Date methods (LLP 0005.005)
     DateUtc = 340,
     DateParse = 341,
@@ -721,6 +725,10 @@ impl BuiltinId {
             331 => Self::ArrayBufferIsView,
             332 => Self::StructuredClone,
             333 => Self::Eval,
+            334 => Self::Float16ArrayCtor,
+            335 => Self::DataViewGetFloat16,
+            336 => Self::DataViewSetFloat16,
+            337 => Self::MathF16round,
             340 => Self::DateUtc,
             341 => Self::DateParse,
             342 => Self::DateGetUtcFullYear,
@@ -1061,6 +1069,7 @@ impl BuiltinId {
             | Self::MathAsinh
             | Self::MathAtanh
             | Self::MathCosh
+            | Self::MathF16round
             | Self::MathFround
             | Self::MathSinh
             | Self::MathTanh
@@ -1081,6 +1090,7 @@ impl BuiltinId {
             | Self::DataViewGetUint16
             | Self::DataViewGetInt32
             | Self::DataViewGetUint32
+            | Self::DataViewGetFloat16
             | Self::DataViewGetFloat32
             | Self::DataViewGetFloat64
             | Self::DataViewGetBigInt64
@@ -1208,6 +1218,7 @@ impl BuiltinId {
             | Self::DataViewSetUint16
             | Self::DataViewSetInt32
             | Self::DataViewSetUint32
+            | Self::DataViewSetFloat16
             | Self::DataViewSetFloat32
             | Self::DataViewSetFloat64
             | Self::DataViewSetBigInt64
@@ -1242,6 +1253,7 @@ impl BuiltinId {
             | Self::Int16ArrayCtor
             | Self::Uint16ArrayCtor
             | Self::Uint32ArrayCtor
+            | Self::Float16ArrayCtor
             | Self::Float32ArrayCtor
             | Self::BigInt64ArrayCtor
             | Self::BigUint64ArrayCtor
@@ -1291,6 +1303,7 @@ impl BuiltinId {
             | Self::Int16ArrayCtor
             | Self::Uint16ArrayCtor
             | Self::Uint32ArrayCtor
+            | Self::Float16ArrayCtor
             | Self::Float32ArrayCtor
             | Self::BigInt64ArrayCtor
             | Self::BigUint64ArrayCtor
@@ -1330,6 +1343,7 @@ impl BuiltinId {
                 | Self::Int16ArrayCtor
                 | Self::Uint16ArrayCtor
                 | Self::Uint32ArrayCtor
+                | Self::Float16ArrayCtor
                 | Self::Float32ArrayCtor
                 | Self::BigInt64ArrayCtor
                 | Self::BigUint64ArrayCtor

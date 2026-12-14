@@ -116,10 +116,16 @@ struct File<'a> {
     has_own_tla: bool,
 }
 
-fn has_top_level_await(semantic: &Semantic<'_>) -> bool {
+// @ref LLP 0019.003#6-source-loader — for-await loops suspend without an AwaitExpression node.
+pub(crate) fn is_await(kind: AstKind<'_>) -> bool {
+    matches!(kind, AstKind::AwaitExpression(_))
+        || matches!(kind, AstKind::ForOfStatement(statement) if statement.r#await)
+}
+
+pub(crate) fn has_top_level_await(semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
     semantic.nodes().iter().any(|n| {
-        if !matches!(n.kind(), AstKind::AwaitExpression(_)) {
+        if !is_await(n.kind()) {
             return false;
         }
         !scoping.scope_ancestors(n.scope_id()).any(|s| {

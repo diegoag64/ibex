@@ -622,7 +622,7 @@ impl<'a> Analysis<'a> {
         result.register_static_blocks(&nodes)?;
         if !result.is_async_module
             && nodes.iter().any(|n| {
-                matches!(n.kind(), AstKind::AwaitExpression(_)) && result.owner(n.scope_id()) == 0
+                crate::modules::is_await(n.kind()) && result.owner(n.scope_id()) == 0
             })
         {
             result.is_async_module = true;

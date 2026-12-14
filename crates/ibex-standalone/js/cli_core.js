@@ -154,6 +154,13 @@ export function init(host, standalone, buffers) {
       get errorEmitted() { return !!s._writeErrorEmitted; },
     };
   }
+  // @ref LLP 0019.003#47-node-and-web-streams — use the bytes of a view, including its offset.
+  function streamBytes(chunk, enc) {
+    if (Buffer.isBuffer(chunk)) return chunk;
+    if (typeof chunk === "string") return Buffer.from(chunk, enc);
+    if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    throw Object.assign(new TypeError("Invalid stream chunk"), {code:"ERR_INVALID_ARG_TYPE"});
+  }
   function initReadable(s, options = {}) {
     s._encoding = null;
     s._ended = s._paused = s.destroyed = s.closed = false;
@@ -273,7 +280,6 @@ export function init(host, standalone, buffers) {
     push(chunk, enc) {
       this._reading = false;
       this._queuedStream = true;
-      if (typeof chunk === "string" && !this.readableObjectMode) chunk = Buffer.from(chunk, enc);
       if (this.destroyed) return false;
       if (this._eof) {
         if (chunk !== null)
@@ -283,7 +289,10 @@ export function init(host, standalone, buffers) {
       if (chunk === null) {
         this._eof = true;
         chunk = this._decoder?.end();
-      } else if (this._decoder) chunk = this._decoder.write(chunk);
+      } else {
+        if (!this.readableObjectMode) chunk = chunk === undefined ? "" : streamBytes(chunk, enc);
+        if (this._decoder) chunk = this._decoder.write(chunk);
+      }
       if (this.readableObjectMode ? !this._eof : chunk?.length) {
         this._chunks.push(chunk);
         this.readableLength += this.readableObjectMode ? 1 : chunk.length;
@@ -306,12 +315,12 @@ export function init(host, standalone, buffers) {
         return false;
       }
       if (!this.readableObjectMode) {
-        if (typeof chunk === "string") {
-          if (!this._decoder || normEnc(enc) !== this._encoding) chunk = Buffer.from(chunk, enc);
-        } else if (ArrayBuffer.isView(chunk)) {
-          if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        } else throw Object.assign(new TypeError("Invalid stream chunk"), {code:"ERR_INVALID_ARG_TYPE"});
-        if (this._decoder && typeof chunk !== "string") chunk = chunk.toString(this._encoding);
+        // A prepended view stays in bytes until consumed, even with a decoder.
+        if (typeof chunk !== "string" || !this._decoder) {
+          chunk = streamBytes(chunk, enc);
+        } else if (normEnc(enc) !== this._encoding) {
+          chunk = Buffer.from(chunk, enc).toString(this._encoding);
+        }
       }
       if (this.readableObjectMode || chunk.length) {
         this._chunks.unshift(chunk);
@@ -323,13 +332,13 @@ export function init(host, standalone, buffers) {
     _afterUnshift() { this._schedule(true); }
     read(size) {
       if (this.destroyed) return null;
-      if (typeof size === "string") size = parseInt(size, 10);
+      if (size !== undefined && !Number.isInteger(size)) size = parseInt(size, 10);
       if (size > this.readableHighWaterMark) {
         if (size > 0x40000000) throw Object.assign(new RangeError(
           'The value of "size" is out of range. It must be <= 1GiB. Received ' + size), {code:"ERR_OUT_OF_RANGE"});
         this.readableHighWaterMark = 2 ** Math.ceil(Math.log2(size));
       }
-      if (!this.readableLength || size === 0) {
+      if (!this.readableLength || size <= 0) {
         this._requestRead();
         return null;
       }
@@ -343,13 +352,33 @@ export function init(host, standalone, buffers) {
         this._requestRead();
         return null;
       }
-      const data = this._decoder ? this._chunks.join("") : Buffer.concat(this._chunks);
-      const n = Math.min(size ?? data.length, data.length);
-      this._chunks = n < data.length ? [data.slice(n)] : [];
+      // Without a size Node 26 reads one binary chunk or all buffered text.
+      const first = this._chunks[0];
+      const n = size === undefined || Number.isNaN(size)
+        ? (this._decoder && !this.readableFlowing ? this.readableLength : first.length)
+        : Math.min(size, this.readableLength);
+      let data;
+      if (this._decoder && n === this.readableLength) {
+        data = this._chunks.join("");
+        this._chunks.length = 0;
+      } else if (n === first.length) data = this._chunks.shift();
+      else if (n < first.length) {
+        data = first.slice(0, n);
+        this._chunks[0] = first.slice(n);
+      } else {
+        let count = 0, remaining = n;
+        while (remaining && remaining >= this._chunks[count].length) remaining -= this._chunks[count++].length;
+        const parts = this._chunks.splice(0, count);
+        if (remaining) {
+          parts.push(this._chunks[0].slice(0, remaining));
+          this._chunks[0] = this._chunks[0].slice(remaining);
+        }
+        data = this._decoder ? parts.join("") : Buffer.concat(parts, n);
+      }
       this.readableLength -= n;
-      if (n) this._didRead = true;
+      this._didRead = true;
       this._schedule(false);
-      return data.slice(0, n);
+      return data;
     }
     _close(err) {
       this.destroyed = true;
@@ -504,8 +533,7 @@ export function init(host, standalone, buffers) {
       enc ||= this._defaultEncoding;
       if ((enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
       if (!this.writableObjectMode && (this._decodeStrings || typeof chunk !== "string")) {
-        if (!Buffer.isBuffer(chunk)) chunk = typeof chunk === "string" ? Buffer.from(chunk, enc)
-          : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        chunk = streamBytes(chunk, enc);
         enc = "buffer";
       }
       const len = this.writableObjectMode ? 1 : chunk.length;
@@ -655,7 +683,7 @@ export function init(host, standalone, buffers) {
     }
     push(chunk, enc) {
       if (chunk != null && this.readableFlowing && !this.readableLength && !this.destroyed && !this._eof && !this._decoder) {
-        if (!this.readableObjectMode && typeof chunk === "string") chunk = Buffer.from(chunk, enc);
+        if (!this.readableObjectMode) chunk = streamBytes(chunk, enc);
         if (this.readableObjectMode || chunk.length) {
           this._didRead = true;
           this.emit("data", chunk);
@@ -1179,7 +1207,12 @@ export function init(host, standalone, buffers) {
     onTimer, onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
     onChildEvent:turn(onChildEvent), onSignal:turn(onSignal), onBeforeExit, onExit,
     refreshRuntime, getExitCode, drainTicks,
-    _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, turn, getOsInfo: () => osInfo, activeChildren, modules },
+    _ctx: {
+      Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, turn,
+      getOsInfo: () => osInfo, activeChildren, modules,
+      // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
+      viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,
+    },
   };
   globalThis.__ibex_cli_handle = handle;
   return handle;

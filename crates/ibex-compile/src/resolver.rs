@@ -656,7 +656,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             }
         }
 
-        let own_tla = !is_cjs && has_top_level_await(&built.semantic);
+        let own_tla = !is_cjs && crate::modules::has_top_level_await(&built.semantic);
         // @ref LLP 0019.003#3-built-in-identity-and-discovery — reuse the original parse.
         // Dynamic import is valid in CommonJS. Static imports, exports and TLA require ESM.
         let is_cjs = is_cjs || (detect && !parsed.module_record.has_module_syntax && !own_tla);
@@ -1329,17 +1329,6 @@ fn is_asset_with_clause(clause: Option<&WithClause<'_>>) -> bool {
             ImportAttributeKey::StringLiteral(s) => s.value.as_str(),
         };
         key == Some("type") && matches!(entry.value.value.as_str(), Some("json" | "text" | "bytes"))
-    })
-}
-
-fn has_top_level_await(semantic: &Semantic<'_>) -> bool {
-    let scoping = semantic.scoping();
-    semantic.nodes().iter().any(|n| {
-        matches!(n.kind(), AstKind::AwaitExpression(_))
-            && !scoping.scope_ancestors(n.scope_id()).any(|s| {
-                let flags = scoping.scope_flags(s);
-                flags.is_function() || flags.is_class_static_block()
-            })
     })
 }
 

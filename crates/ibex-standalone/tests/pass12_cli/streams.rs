@@ -20,6 +20,128 @@ fn check(script: &str, flags: &[&str], stress: bool) {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#32-binary-data — include serialization and worker transfer under moving GC.
+#[cfg(feature = "workers")]
+#[test]
+fn node_float16_views_transfer_with_offsets_and_shared_storage() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+import {isTypedArray, isUint8Array, isArrayBufferView, isFloat16Array,
+  isBigUint64Array, isDataView, isAnyArrayBuffer, isSharedArrayBuffer} from "node:util/types";
+import {serialize, deserialize} from "node:v8";
+import {inspect} from "node:util";
+import {MessageChannel,receiveMessageOnPort} from "node:worker_threads";
+
+const raw = new ArrayBuffer(16);
+const a = new Float16Array(raw, 2, 6);
+const higher = 1 + 2 ** -11 + 2 ** -52;
+a.set([1.5, -0, 2 ** -24, 65520, 1 + 2 ** -11, higher]);
+assert.deepEqual([...new Uint16Array(raw)], [0,0x3e00,0x8000,1,0x7c00,0x3c00,0x3c01,0]);
+assert.equal(Math.f16round(higher), 1 + 2 ** -10);
+assert.equal(a[5], Math.f16round(higher));
+assert(Object.is(a[1], -0));
+assert.equal(inspect(a.subarray(0,2)), "Float16Array(2) [ 1.5, -0 ]");
+assert(isTypedArray(a) && isFloat16Array(a) && isArrayBufferView(a));
+assert(isUint8Array(Buffer.alloc(0)) && isBigUint64Array(new BigUint64Array(1)));
+assert(!isFloat16Array({[Symbol.toStringTag]:"Float16Array"}));
+assert(!isTypedArray(Object.create(Float16Array.prototype)));
+const d = new DataView(new ArrayBuffer(6), 1);
+assert(isDataView(d) && !isTypedArray(d) && isAnyArrayBuffer(raw));
+d.setFloat16(0, -2.5);
+d.setFloat16(2, 1.5, true);
+assert.equal(d.getUint16(0), 0xc100);
+assert.equal(d.getFloat16(0), -2.5);
+assert.equal(d.getFloat16(2, true), 1.5);
+assert.throws(() => d.getFloat16(4), RangeError);
+const s = new Float16Array(new SharedArrayBuffer(12));
+s.set(a);
+assert(isSharedArrayBuffer(s.buffer) && isAnyArrayBuffer(s.buffer));
+assert.deepEqual([...s], [...a]);
+const wire = serialize(a.subarray(0,2));
+assert.equal(wire.toString("hex"), "ff0f5c0d04003e0080");
+assert.deepEqual(deserialize(wire), new Float16Array([1.5, -0]));
+const {port1,port2} = new MessageChannel();
+Object.defineProperty(a, "constructor", {value:null});
+port1.postMessage({a,raw}, [raw]);
+const copy = receiveMessageOnPort(port2).message;
+assert(isFloat16Array(copy.a));
+assert.equal(copy.a.buffer, copy.raw);
+assert.equal(copy.a.byteOffset, 2);
+assert.deepEqual([...copy.a], [...s]);
+assert.equal(raw.byteLength, 0);
+port1.close();
+port2.close();
+console.log("ok");
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
+fn readable_preserves_view_boundaries_and_incomplete_characters() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
+import { createInterface } from 'node:readline';
+const r = new Readable({read(){}});
+const src = Uint8Array.from([0,0,65,66,67,68,69,70]);
+r.push(new Float16Array(src.buffer, 2, 2));
+r.push(new DataView(src.buffer, 6, 2));
+r.push('gh');
+r.unshift(src.subarray(2, 4));
+assert.equal(r.readableLength, 10);
+assert.equal(r.read().toString(), 'AB');
+assert.equal(r.read(5).toString(), 'ABCDE');
+assert.equal(r.read().toString(), 'F');
+assert.equal(r.read().toString(), 'gh');
+r.setEncoding('utf8');
+r.push(Buffer.from([0xe2]));
+r.push(Buffer.from([0x82,0xac]));
+r.push('x');
+r.unshift(Buffer.from('éB'));
+assert.deepEqual(r.read(2), Buffer.from('é'));
+assert.equal(r.read(), 'B€x');
+const objects = new Readable({read(){}, objectMode:true, encoding:"utf16le"});
+objects.push(Buffer.from("one", "utf16le"));
+objects.push(Buffer.from("two", "utf16le"));
+objects.push(null);
+assert.equal(objects.read(), "one");
+assert.equal(objects.read(), "two");
+assert.equal(objects.read(), null);
+const d = new StringDecoder();
+assert.equal(d.write(Buffer.from([0xf6,0x9b])), '');
+assert.equal(d.lastNeed, 2);
+assert.equal(d.lastTotal, 4);
+assert.equal(d.end(Buffer.of(65)), '\ufffd\ufffdA');
+assert.equal(d.end(Buffer.from([0xef,0xbb,0xbf])), '\ufeff');
+assert.throws(() => new StringDecoder('bad'), {code:'ERR_UNKNOWN_ENCODING'});
+assert.throws(() => d.write(null), {code:'ERR_INVALID_ARG_TYPE'});
+const u = new StringDecoder('utf16le');
+assert.equal(u.write(Buffer.of(0x3d,0xd8)), '');
+assert.equal(u.write(Buffer.of(0x4d)), '');
+assert.equal(u.end(Buffer.of(0xdc)), '👍');
+assert.equal([u.write(Buffer.of(0x3d)), u.end(Buffer.of(0xd8))].join(''), '\ud83d');
+assert.equal(['a','b'].join('\udc00'), 'a\udc00b');
+const input = new Readable({read(){}});
+const lines = createInterface({input, crlfDelay:Infinity});
+input.push(Buffer.of(0xe7,0xbe));
+input.push(Buffer.of(0xa4,13));
+input.push(Buffer.of(10,65,0xf0));
+input.push(null);
+const out = [];
+for await (const line of lines) out.push(line);
+assert.deepEqual(out, ['群','A']);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
 #[cfg(feature = "web-fetch")]
 #[test]
 fn stream_consumers_decode_across_chunks_and_preserve_views() {

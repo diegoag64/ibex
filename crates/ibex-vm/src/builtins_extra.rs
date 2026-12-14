@@ -580,6 +580,7 @@ pub fn call_builtin_extra(
         | BuiltinId::Int16ArrayCtor
         | BuiltinId::Uint16ArrayCtor
         | BuiltinId::Uint32ArrayCtor
+        | BuiltinId::Float16ArrayCtor
         | BuiltinId::Float32ArrayCtor
         | BuiltinId::BigInt64ArrayCtor
         | BuiltinId::BigUint64ArrayCtor => {
@@ -620,6 +621,7 @@ pub fn call_builtin_extra(
                 8 => "Float64Array",
                 9 => "BigInt64Array",
                 10 => "BigUint64Array",
+                11 => "Float16Array",
                 _ => return Ok(Value::UNDEFINED),
             };
             let s = vm.alloc_ascii(name.as_bytes()).map_err(|_| vm.make_range_error("OOM"))?;
@@ -720,6 +722,7 @@ pub fn call_builtin_extra(
         | BuiltinId::DataViewGetUint16
         | BuiltinId::DataViewGetInt32
         | BuiltinId::DataViewGetUint32
+        | BuiltinId::DataViewGetFloat16
         | BuiltinId::DataViewGetFloat32
         | BuiltinId::DataViewGetFloat64
         | BuiltinId::DataViewGetBigInt64
@@ -730,6 +733,7 @@ pub fn call_builtin_extra(
         | BuiltinId::DataViewSetUint16
         | BuiltinId::DataViewSetInt32
         | BuiltinId::DataViewSetUint32
+        | BuiltinId::DataViewSetFloat16
         | BuiltinId::DataViewSetFloat32
         | BuiltinId::DataViewSetFloat64
         | BuiltinId::DataViewSetBigInt64
@@ -747,6 +751,7 @@ pub fn call_builtin_extra(
         | BuiltinId::MathAtanh
         | BuiltinId::MathCosh
         | BuiltinId::MathExpm1
+        | BuiltinId::MathF16round
         | BuiltinId::MathFround
         | BuiltinId::MathLog1p
         | BuiltinId::MathSinh

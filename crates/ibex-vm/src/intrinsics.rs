@@ -402,6 +402,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("atanh", BuiltinId::MathAtanh),
         ("cosh", BuiltinId::MathCosh),
         ("expm1", BuiltinId::MathExpm1),
+        ("f16round", BuiltinId::MathF16round),
         ("fround", BuiltinId::MathFround),
         ("log1p", BuiltinId::MathLog1p),
         ("sinh", BuiltinId::MathSinh),

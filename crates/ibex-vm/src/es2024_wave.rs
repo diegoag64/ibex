@@ -40,6 +40,10 @@ pub(crate) fn dispatch_wave(
         BuiltinId::MathAtanh => Ok(Value::from_f64(to_number(vm, arg0)?.atanh())),
         BuiltinId::MathCosh => Ok(Value::from_f64(to_number(vm, arg0)?.cosh())),
         BuiltinId::MathExpm1 => Ok(Value::from_f64(to_number(vm, arg0)?.exp_m1())),
+        BuiltinId::MathF16round => {
+            use crate::typed_array::half::{pack, unpack};
+            Ok(Value::from_f64(unpack(pack(to_number(vm, arg0)?))))
+        }
         BuiltinId::MathFround => Ok(Value::from_f64((to_number(vm, arg0)? as f32) as f64)),
         BuiltinId::MathLog1p => Ok(Value::from_f64(to_number(vm, arg0)?.ln_1p())),
         BuiltinId::MathSinh => Ok(Value::from_f64(to_number(vm, arg0)?.sinh())),

@@ -305,6 +305,7 @@ fn typed_array_kind_name(kind_raw: u16) -> &'static str {
         8 => "Float64Array",
         9 => "BigInt64Array",
         10 => "BigUint64Array",
+        11 => "Float16Array",
         _ => "TypedArray",
     }
 }
@@ -358,6 +359,14 @@ impl Inspector<'_> {
         }
     }
 
+    fn format_number(&self, n: f64) -> String {
+        if n == 0.0 && n.is_sign_negative() {
+            self.paint(YELLOW, "-0")
+        } else {
+            self.paint(YELLOW, &crate::string::js_f64_to_string(n))
+        }
+    }
+
     fn format_val(&mut self, v: Value, depth: usize, in_container: bool) -> String {
         if !self.charge_node() {
             return self.paint(DIM, "...");
@@ -372,12 +381,7 @@ impl Inspector<'_> {
             return self.paint(YELLOW, if b { "true" } else { "false" });
         }
         if let Some(n) = v.as_f64() {
-            let s = if n == 0.0 && n.is_sign_negative() {
-                "-0".to_owned()
-            } else {
-                crate::string::js_f64_to_string(n)
-            };
-            return self.paint(YELLOW, &s);
+            return self.format_number(n);
         }
         if v.is_string() {
             let raw = unsafe { heap_string_to_rust(&self.vm.heap, v.as_ptr().unwrap()) };
@@ -694,7 +698,7 @@ impl Inspector<'_> {
                 }
                 _ => {
                     let n = (ta_hooks.get_f64)(self.vm, ptr, i);
-                    items.push(self.paint(YELLOW, &crate::string::js_f64_to_string(n)));
+                    items.push(self.format_number(n));
                 }
             }
         }
