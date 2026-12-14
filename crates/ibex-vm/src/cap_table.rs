@@ -10,6 +10,7 @@ use crate::fast_host::make_cap_fast_entry;
 use crate::object::alloc_native_fn;
 use crate::vm::{Vm, VmError};
 use core::ffi::c_void;
+use std::rc::Rc;
 use ibex_heap::{CellHeader, CellKind, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, NativeFnCell};
 use ibex_value::{HostCap, Value};
 
@@ -20,9 +21,31 @@ pub type CapCallback = Box<dyn FnMut(&mut Vm, CapSlot, &[Value]) -> Result<Value
 pub type MethodCapCallback =
     Box<dyn FnMut(&mut Vm, CapSlot, Value, &[Value]) -> Result<Value, Value>>;
 
+/// Re-entrant capability callback. It is `Fn` behind an `Rc`, so guest JS that the callback
+/// calls into may invoke the same capability again while the outer call is still running
+/// (a DOM method dispatching a listener that calls that method). Keep mutable host state
+/// behind `Cell`/`RefCell` and do not hold a borrow across a call back into the VM.
+pub type ReentrantCapCallback = Rc<dyn Fn(&mut Vm, CapSlot, &[Value]) -> Result<Value, Value>>;
+
+/// Receiver-aware form of [`ReentrantCapCallback`].
+pub type ReentrantMethodCapCallback =
+    Rc<dyn Fn(&mut Vm, CapSlot, Value, &[Value]) -> Result<Value, Value>>;
+
 pub(crate) enum CapHandler {
     Fn(CapCallback),
     Method(MethodCapCallback),
+    SharedFn(ReentrantCapCallback),
+    SharedMethod(ReentrantMethodCapCallback),
+}
+
+/// Outcome of authorizing one `HostCap` invocation.
+pub(crate) enum CapInvoke {
+    /// Stale generation, revoked, or swept: the capability no longer exists.
+    Revoked,
+    /// Live, but its exclusive `FnMut` callback is already running further up the stack.
+    Busy,
+    /// `restore` is true for an exclusive callback that was moved out of the table.
+    Ready { handle: CapSlot, handler: CapHandler, restore: bool },
 }
 
 struct CapTableInner {
@@ -151,14 +174,7 @@ impl CapTable {
 
     /// Mint a new generational capability slot holding `callback`, enforcing `max_caps`.
     pub fn try_mint(&mut self, callback: CapCallback) -> Option<(CapSlot, u16)> {
-        let (handle, tag, is_new) = self.inner_mut().core.try_alloc_slot()?;
-        self.install_handler(
-            handle.slot as usize,
-            is_new,
-            CapHandler::Fn(callback),
-            CapFastEntry::EMPTY,
-        );
-        Some((handle, tag))
+        self.try_mint_handler(CapHandler::Fn(callback))
     }
 
     /// Mint a generational capability slot backed by BOTH a C-ABI fast leaf entry and an ES2024 fallback callback.
@@ -182,13 +198,12 @@ impl CapTable {
     /// Mint a new generational capability slot holding a receiver-aware `MethodCapCallback`,
     /// enforcing `max_caps`.
     pub fn try_mint_method(&mut self, callback: MethodCapCallback) -> Option<(CapSlot, u16)> {
+        self.try_mint_handler(CapHandler::Method(callback))
+    }
+
+    fn try_mint_handler(&mut self, handler: CapHandler) -> Option<(CapSlot, u16)> {
         let (handle, tag, is_new) = self.inner_mut().core.try_alloc_slot()?;
-        self.install_handler(
-            handle.slot as usize,
-            is_new,
-            CapHandler::Method(callback),
-            CapFastEntry::EMPTY,
-        );
+        self.install_handler(handle.slot as usize, is_new, handler, CapFastEntry::EMPTY);
         Some((handle, tag))
     }
 
@@ -257,11 +272,28 @@ impl CapTable {
         self.inner().core.is_valid(handle)
     }
 
-    pub(crate) fn take_callback(&mut self, slot: u32, gen_tag: u16) -> Option<(CapSlot, CapHandler)> {
+    /// Authorize an invocation and hand out its callback. An exclusive `FnMut` callback is
+    /// moved out for the duration of the call, because a second `&mut` to it would be unsound;
+    /// a shared `Fn` callback is cloned and stays in the table, so it can be re-entered.
+    ///
+    /// @ref LLP 0006.005#3-unforgeable-attenuated-revocable-hostcap--generational-captable — callback exclusivity and re-entry
+    pub(crate) fn begin_invoke(&mut self, slot: u32, gen_tag: u16) -> CapInvoke {
         let inner = self.inner_mut();
-        let handle = inner.core.authorize_invoke(slot, gen_tag)?;
-        let cb = inner.callbacks.get_mut(slot as usize)?.take()?;
-        Some((handle, cb))
+        let Some(handle) = inner.core.authorize_invoke(slot, gen_tag) else {
+            return CapInvoke::Revoked;
+        };
+        let Some(entry) = inner.callbacks.get_mut(slot as usize) else {
+            return CapInvoke::Revoked;
+        };
+        let (handler, restore) = match entry {
+            Some(CapHandler::SharedFn(f)) => (CapHandler::SharedFn(Rc::clone(f)), false),
+            Some(CapHandler::SharedMethod(m)) => (CapHandler::SharedMethod(Rc::clone(m)), false),
+            _ => match entry.take() {
+                Some(exclusive) => (exclusive, true),
+                None => return CapInvoke::Busy,
+            },
+        };
+        CapInvoke::Ready { handle, handler, restore }
     }
 
     pub(crate) fn restore_callback(&mut self, handle: CapSlot, cb: CapHandler) {
@@ -359,6 +391,42 @@ impl Vm {
         name: &str,
         callback: CapCallback,
     ) -> Result<(Value, CapSlot), VmError> {
+        self.mint_host_cap_handler(name, CapHandler::Fn(callback))
+    }
+
+    /// Mint an unforgeable, frozen JS `HostCap` method callable that also receives `this_val`.
+    pub fn mint_host_method_cap(
+        &mut self,
+        name: &str,
+        callback: MethodCapCallback,
+    ) -> Result<(Value, CapSlot), VmError> {
+        self.mint_host_cap_handler(name, CapHandler::Method(callback))
+    }
+
+    /// Mint a `HostCap` whose callback may be re-entered: JS it calls into can invoke the same
+    /// capability again. [`Vm::mint_host_cap`] instead fails the inner call with a `TypeError`.
+    pub fn mint_reentrant_host_cap(
+        &mut self,
+        name: &str,
+        callback: ReentrantCapCallback,
+    ) -> Result<(Value, CapSlot), VmError> {
+        self.mint_host_cap_handler(name, CapHandler::SharedFn(callback))
+    }
+
+    /// Receiver-aware form of [`Vm::mint_reentrant_host_cap`].
+    pub fn mint_reentrant_host_method_cap(
+        &mut self,
+        name: &str,
+        callback: ReentrantMethodCapCallback,
+    ) -> Result<(Value, CapSlot), VmError> {
+        self.mint_host_cap_handler(name, CapHandler::SharedMethod(callback))
+    }
+
+    fn mint_host_cap_handler(
+        &mut self,
+        name: &str,
+        handler: CapHandler,
+    ) -> Result<(Value, CapSlot), VmError> {
         if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
             return Err(VmError::OutOfMemory);
         }
@@ -368,37 +436,7 @@ impl Vm {
         let (handle, gen_tag) = self
             .roots
             .cap_table
-            .try_mint(callback)
-            .ok_or(VmError::OutOfMemory)?;
-        unsafe {
-            let nf = self.heap.ptr_to_raw(ptr) as *mut NativeFnCell;
-            (*nf).header = CellHeader::new(
-                CellKind::NativeFn,
-                FLAG_FROZEN | FLAG_IMMUTABLE_PROTO,
-                gen_tag,
-                BuiltinId::InvokeHostCap as u32,
-            );
-            (*nf).bound_cap = handle.slot;
-        }
-        self.sync_cap_fast_state();
-        Ok((Value::from_object(ptr), handle))
-    }
-
-    /// Mint an unforgeable, frozen JS `HostCap` method callable that also receives `this_val`.
-    pub fn mint_host_method_cap(
-        &mut self,
-        name: &str,
-        callback: MethodCapCallback,
-    ) -> Result<(Value, CapSlot), VmError> {
-        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
-            return Err(VmError::OutOfMemory);
-        }
-        let ptr = alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0)
-            .map_err(|_| VmError::OutOfMemory)?;
-        let (handle, gen_tag) = self
-            .roots
-            .cap_table
-            .try_mint_method(callback)
+            .try_mint_handler(handler)
             .ok_or(VmError::OutOfMemory)?;
         unsafe {
             let nf = self.heap.ptr_to_raw(ptr) as *mut NativeFnCell;
@@ -568,14 +606,27 @@ impl Vm {
             self.host_cap_handler = Some(handler);
             return res;
         }
-        let Some((handle, mut cb)) = self.roots.cap_table.take_callback(slot, gen_tag) else {
-            return Err(self.make_type_error("Capability has been revoked"));
+        let (handle, mut cb, restore) = match self.roots.cap_table.begin_invoke(slot, gen_tag) {
+            CapInvoke::Ready { handle, handler, restore } => (handle, handler, restore),
+            CapInvoke::Revoked => {
+                return Err(self.make_type_error("Capability has been revoked"));
+            }
+            CapInvoke::Busy => {
+                return Err(self.make_type_error(
+                    "Capability re-entered while its callback is still running; \
+                     mint it with a re-entrant callback to allow this",
+                ));
+            }
         };
         let res = match &mut cb {
             CapHandler::Fn(f) => f(self, handle, args),
             CapHandler::Method(m) => m(self, handle, this_val, args),
+            CapHandler::SharedFn(f) => f(self, handle, args),
+            CapHandler::SharedMethod(m) => m(self, handle, this_val, args),
         };
-        self.roots.cap_table.restore_callback(handle, cb);
+        if restore {
+            self.roots.cap_table.restore_callback(handle, cb);
+        }
         res
     }
 }

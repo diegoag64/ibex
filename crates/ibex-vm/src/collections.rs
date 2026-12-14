@@ -227,6 +227,29 @@ pub(super) fn check_collection_kind(vm: &Vm, val: Value, expected: CellKind) -> 
     None
 }
 
+/// Live entry slots of a `Map` (key, value, key, value, …) or `Set` (key, key, …), in
+/// insertion order. Allocates nothing on the GC heap, so the values stay valid until the
+/// caller's next allocation.
+pub(crate) fn collection_entry_values(vm: &Vm, col_ptr: HeapPtr32, stride: usize) -> Vec<Value> {
+    let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
+    if entries.is_null() {
+        return Vec::new();
+    }
+    let raw = vm.heap.ptr_to_raw(entries);
+    let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
+    let slots = unsafe {
+        core::slice::from_raw_parts(
+            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+            len,
+        )
+    };
+    slots
+        .chunks_exact(stride)
+        .filter(|entry| entry[0] != SmallValue::EMPTY)
+        .flat_map(|entry| entry.iter().map(|&s| vm.unpack_small_value(s)))
+        .collect()
+}
+
 pub fn collection_size(vm: &Vm, col_ptr: HeapPtr32) -> u32 {
     unsafe {
         (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell))

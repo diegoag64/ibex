@@ -445,8 +445,94 @@ pub(super) fn builtin_object_group_by(vm: &mut Vm, args: &[Value]) -> Result<Val
     Ok(res)
 }
 
+/// Clone a `Map` or `Set`. The entries are snapshotted before any of them is cloned, as HTML
+/// StructuredSerializeInternal does, because cloning an entry can run guest code (an `Error`
+/// `name` getter) that mutates the source collection.
+fn structured_clone_collection(
+    vm: &mut Vm,
+    val: Value,
+    kind: CellKind,
+    seen: &mut Vec<(usize, usize)>,
+    depth: usize,
+) -> Result<Value, Value> {
+    let is_map = kind == CellKind::Map;
+    let stride = if is_map { 2 } else { 1 };
+    let proto = if is_map {
+        vm.roots.intrinsics.map_proto
+    } else {
+        vm.roots.intrinsics.set_proto
+    };
+    let r_src = vm.push_root(val);
+    let dst = crate::collections::alloc_collection(vm, kind, proto)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let r_dst = vm.push_root(Value::from_object(dst));
+    seen.push((r_src, r_dst));
+    let src = vm.root_at(r_src).as_ptr().unwrap();
+    let snapshot = crate::collections::collection_entry_values(vm, src, stride);
+    let first = vm.roots.handles.len();
+    for &v in &snapshot {
+        vm.push_root(v);
+    }
+    for i in (0..snapshot.len()).step_by(stride) {
+        let key = structured_clone_val(vm, vm.root_at(first + i), seen, depth + 1)?;
+        let stored = if is_map {
+            let r_key = vm.push_root(key);
+            let value = structured_clone_val(vm, vm.root_at(first + i + 1), seen, depth + 1)?;
+            let (dst, key) = (vm.root_at(r_dst).as_ptr().unwrap(), vm.root_at(r_key));
+            crate::collections::map_set(vm, dst, key, value, false)
+        } else {
+            let dst = vm.root_at(r_dst).as_ptr().unwrap();
+            crate::collections::set_add(vm, dst, key, false)
+        };
+        stored.map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    Ok(vm.root_at(r_dst))
+}
+
+/// Clone an `Error` per HTML StructuredSerializeInternal step 17: `name` is read with `Get`
+/// and narrowed to the standard constructors, and `message` is copied only when it is an own
+/// data property. The clone gets a fresh `stack`; `cause` and other own properties are dropped.
+fn structured_clone_error(
+    vm: &mut Vm,
+    val: Value,
+    ptr: HeapPtr32,
+    seen: &mut Vec<(usize, usize)>,
+) -> Result<Value, Value> {
+    let r_src = vm.push_root(val);
+    let name_v = crate::object::get_prop_result(vm, val, vm.wk.name, None)?;
+    let name = if name_v.is_undefined() {
+        String::new()
+    } else {
+        crate::coerce::to_string_val(vm, name_v)?
+    };
+    let ctor = match name.as_str() {
+        "EvalError" => BuiltinId::EvalErrorCtor,
+        "RangeError" => BuiltinId::RangeErrorCtor,
+        "ReferenceError" => BuiltinId::ReferenceErrorCtor,
+        "SyntaxError" => BuiltinId::SyntaxErrorCtor,
+        "TypeError" => BuiltinId::TypeErrorCtor,
+        "URIError" => BuiltinId::URIErrorCtor,
+        _ => BuiltinId::ErrorCtor,
+    };
+    let src = vm.root_at(r_src).as_ptr().unwrap_or(ptr);
+    let shape_id = unsafe { (*(vm.heap.ptr_to_raw(src) as *const ObjectCell)).header.extra };
+    let message = match vm.shapes.lookup(shape_id, vm.wk.message) {
+        Some(desc) if (desc.attrs & crate::shape::PROP_ACCESSOR) == 0 => {
+            let v = crate::descriptor::read_own_prop_value(vm, vm.root_at(r_src), src, desc)?;
+            let s = crate::coerce::to_string_val(vm, v)?;
+            let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("Out of memory"))?;
+            Value::from_string(sp)
+        }
+        _ => Value::UNDEFINED,
+    };
+    let out = crate::es2024_wave::builtin_error_ctor(vm, ctor, &[message])?;
+    let r_dst = vm.push_root(out);
+    seen.push((r_src, r_dst));
+    Ok(out)
+}
+
 /// Deep structural clone supporting primitives, ArrayBuffer, TypedArrays, DataView, Date, RegExp,
-/// Array, plain Objects, and circular references.
+/// Map, Set, Error, Array, plain Objects, and circular references.
 pub(super) fn structured_clone_val(
     vm: &mut Vm,
     val: Value,
@@ -516,6 +602,9 @@ pub(super) fn structured_clone_val(
                 None => Err(vm.make_type_error("RegExp subsystem not linked")),
             }
         }
+        Some(kind @ (CellKind::Map | CellKind::Set)) => {
+            structured_clone_collection(vm, val, kind, seen, depth)
+        }
         Some(CellKind::Array) => {
             let r_src = vm.push_root(val);
             let len = array_len(vm, ptr);
@@ -549,6 +638,10 @@ pub(super) fn structured_clone_val(
                 };
                 let ms = (dh.call_builtin)(vm, BuiltinId::DateGetTime, val, &[])?;
                 return (dh.construct)(vm, &[ms]);
+            }
+            let a_err = vm.roots.atoms.intern_internal("\0@error");
+            if vm.shapes.lookup(hdr.extra, a_err).is_some() {
+                return structured_clone_error(vm, val, ptr, seen);
             }
             let r_src = vm.push_root(val);
             let op = vm.roots.intrinsics.object_proto;

@@ -879,3 +879,141 @@ fn fast_host_str_returns_and_single_invocation_overflow() {
     vm.run_module(revoked_script).unwrap();
     assert_eq!(vm.get_global("__revokedThrew"), Value::TRUE);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Embedder gaps reported against DOM-style hosts.
+// ---------------------------------------------------------------------------------------------
+
+/// `hostCall(fn)` invokes `fn` from inside the capability callback.
+const NESTED_CAP_CALL: &str = r#"
+    try {
+        globalThis.__out = String(hostCall(function () {
+            return hostCall(function () { return 7; }) + 1;
+        }));
+    } catch (e) {
+        globalThis.__out = e.name + ": " + e.message;
+    }
+"#;
+
+fn run_nested_cap_call(vm: &mut Vm) -> String {
+    vm.run_module(compile_js(NESTED_CAP_CALL)).unwrap();
+    let out = vm.get_global("__out");
+    vm.format_value(out)
+}
+
+#[test]
+fn reentrant_host_cap_can_be_called_from_its_own_callback() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let depth = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let max_depth = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let (d, m) = (depth.clone(), max_depth.clone());
+    let (cap, slot) = vm
+        .mint_reentrant_host_method_cap(
+            "hostCall",
+            std::rc::Rc::new(move |vm, _slot, _this, args| {
+                d.set(d.get() + 1);
+                m.set(m.get().max(d.get()));
+                let f = args.first().copied().unwrap_or(Value::UNDEFINED);
+                let res = vm
+                    .call_value(f, Value::UNDEFINED, &[])
+                    .map_err(|_| vm.roots.pending_exception);
+                d.set(d.get() - 1);
+                res
+            }),
+        )
+        .unwrap();
+    vm.set_global("hostCall", cap).unwrap();
+
+    assert_eq!(run_nested_cap_call(&mut vm), "8");
+    assert_eq!(max_depth.get(), 2, "the inner call must run inside the outer one");
+    assert_eq!(depth.get(), 0);
+
+    // Revocation still takes effect, including for a callback that stays in the table.
+    assert!(vm.revoke_cap(slot));
+    assert_eq!(run_nested_cap_call(&mut vm), "TypeError: Capability has been revoked");
+}
+
+#[test]
+fn exclusive_host_cap_reports_reentry_instead_of_revocation() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let (cap, slot) = vm
+        .mint_host_method_cap(
+            "hostCall",
+            Box::new(|vm, _slot, _this, args| {
+                let f = args.first().copied().unwrap_or(Value::UNDEFINED);
+                vm.call_value(f, Value::UNDEFINED, &[])
+                    .map_err(|_| vm.roots.pending_exception)
+            }),
+        )
+        .unwrap();
+    vm.set_global("hostCall", cap).unwrap();
+
+    let out = run_nested_cap_call(&mut vm);
+    assert!(out.starts_with("TypeError: Capability re-entered"), "{out}");
+    assert!(vm.is_cap_valid(slot), "a refused re-entry must not revoke the capability");
+
+    // The outer call restored the callback, so the capability still works afterwards.
+    vm.run_module(compile_js("globalThis.__out = hostCall(function () { return 3; });"))
+        .unwrap();
+    assert_eq!(vm.get_global("__out"), Value::from_i32(3));
+}
+
+#[test]
+fn max_frames_above_the_supported_maximum_is_rejected() {
+    let over = VmConfig { max_frames: ibex_vm::vm::DEFAULT_MAX_FRAMES + 1, ..VmConfig::default() };
+    let Err(err) = Vm::new(over) else {
+        panic!("an unsupported max_frames must not be silently clamped");
+    };
+    assert!(matches!(&err, VmError::Internal(m) if m.contains("max_frames")), "{err}");
+
+    let at_limit = VmConfig { max_frames: ibex_vm::vm::DEFAULT_MAX_FRAMES, ..VmConfig::default() };
+    assert!(Vm::new(at_limit).is_ok());
+}
+
+#[test]
+fn structured_clone_copies_map_set_and_error() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let src = r#"
+        const inner = { n: 1 };
+        const map = new Map([["k", inner], [inner, new Set([1, "two", inner])]]);
+        map.set("self", map);
+        const m = structuredClone(map);
+        const k = m.get("k");
+        const keys = [...m.keys()];
+        const set = m.get(keys[1]);
+
+        const err = new RangeError("too far", { cause: 1 });
+        err.extra = 1;
+        const e = structuredClone(err);
+        const custom = new Error("plain");
+        custom.name = "MyError";
+        const c = structuredClone(custom);
+        const noMessage = structuredClone(new TypeError());
+        class Sub extends Error {}
+        const sub = structuredClone(new Sub("derived"));
+        const twice = structuredClone([err, err]);
+
+        globalThis.__out = [
+            m instanceof Map, m !== map, m.size,
+            k !== inner, k.n, keys[1] === k,
+            set instanceof Set, set.size, set.has(k), set.has("two"),
+            m.get("self") === m,
+            e instanceof RangeError, e !== err, e.name, e.message,
+            Object.prototype.toString.call(e), "cause" in e, "extra" in e,
+            Object.getOwnPropertyDescriptor(e, "message").enumerable,
+            c instanceof Error, c.name, c.message,
+            noMessage instanceof TypeError, Object.hasOwn(noMessage, "message"),
+            sub instanceof Error, sub instanceof Sub, sub.message,
+            twice[0] === twice[1],
+        ].join(",");
+    "#;
+    vm.run_module(compile_js(src)).unwrap();
+    let out = vm.get_global("__out");
+    assert_eq!(
+        vm.format_value(out),
+        "true,true,3,true,1,true,true,3,true,true,true,\
+         true,true,RangeError,too far,[object Error],false,false,false,\
+         true,Error,plain,true,false,\
+         true,false,derived,true"
+    );
+}

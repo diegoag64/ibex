@@ -30,6 +30,9 @@ use ibex_value::{HeapPtr32, HostCap, SmallValue, Value};
 use std::collections::VecDeque;
 
 pub const DEFAULT_REG_STACK_LEN: usize = 65_536;
+/// Default and maximum call-frame depth. It is also what bounds native stack use: a builtin
+/// that calls back into JS recurses on the native stack once per re-entry, and no other
+/// guard limits that depth, so [`VmConfig::max_frames`] cannot be raised past this.
 pub const DEFAULT_MAX_FRAMES: usize = 4_096;
 pub const DEFAULT_FUEL_SLICE: u32 = 16_384;
 pub const DEFAULT_NESTED_OVERDRAW_CAP: u64 = 65_536;
@@ -294,7 +297,13 @@ impl Vm {
         // SAFETY: `Value(0)` (+0.0) and `CallFrame::zeroed()` are all-zero bit patterns.
         let mut reg_stack: Box<[Value]> =
             unsafe { Box::<[Value]>::new_zeroed_slice(DEFAULT_REG_STACK_LEN).assume_init() };
-        let max_frames = cfg.max_frames.clamp(8, DEFAULT_MAX_FRAMES);
+        if cfg.max_frames > DEFAULT_MAX_FRAMES {
+            return Err(VmError::Internal(format!(
+                "VmConfig::max_frames {} exceeds the supported maximum {DEFAULT_MAX_FRAMES}",
+                cfg.max_frames
+            )));
+        }
+        let max_frames = cfg.max_frames.max(8);
         let mut frames: Box<[CallFrame]> =
             unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames).assume_init() };
         let cage_base = heap.cage_base();

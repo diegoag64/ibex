@@ -36,6 +36,10 @@ pub enum RunOutcome {
 
 pub struct VmConfig {
     pub max_heap_bytes: usize,
+    /// Call-frame depth before `RangeError: Maximum call stack size exceeded`. Values above
+    /// [`crate::vm::DEFAULT_MAX_FRAMES`] are rejected by `Vm::new`; values below 8 are raised
+    /// to 8. A builtin that calls back into JS (`forEach`, `sort`, a host capability) spends
+    /// more than one frame per level, so those recursions reach the limit sooner.
     pub max_frames: usize,
     pub fuel_budget: u64,
     pub nested_overdraw_cap: u64,

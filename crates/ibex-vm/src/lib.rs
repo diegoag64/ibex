@@ -460,7 +460,10 @@ pub use builtins::{
 };
 #[cfg(feature = "shared-memory")]
 pub use typed_array_shared::SharedMemSlot;
-pub use cap_table::{CapCallback, CapSlot, CapTable, MethodCapCallback, RevocationEpoch};
+pub use cap_table::{
+    CapCallback, CapSlot, CapTable, MethodCapCallback, ReentrantCapCallback,
+    ReentrantMethodCapCallback, RevocationEpoch,
+};
 pub use console::ConsoleState;
 pub use diagnostics::{
     MAX_TRACKED_UNHANDLED_REJECTIONS, OomSource, RealmDescription, StopContext, StopReason,
