@@ -20,6 +20,124 @@ fn check(script: &str, flags: &[&str], stress: bool) {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
 }
 
+#[test]
+fn pipe_waits_for_distinct_writers_and_removes_one_connection_at_a_time() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {Readable, Writable} from 'node:stream';
+import {finished} from 'node:stream/promises';
+
+const fast = [];
+const sink = new Writable({highWaterMark:1,write(data,enc,cb) {
+  fast.push(data.toString());
+  cb();
+}});
+assert.equal(sink.write('a'),true);
+const source = new Readable({read(){}});
+source.pipe(sink);
+source.pipe(sink);
+assert.equal(source._readableState.pipesCount,2);
+source.unpipe(sink);
+assert.equal(source._readableState.pipesCount,1);
+const callbacks = [];
+const slow = () => new Writable({highWaterMark:1,write(data,enc,cb){ callbacks.push(cb); }});
+const first = slow(), second = slow();
+source.pipe(first);
+source.pipe(second);
+const done = Promise.all([finished(sink),finished(first)]);
+source.push('b');
+source.push('c');
+source.push(null);
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(fast,['a','b']);
+assert.equal(callbacks.length,2);
+assert.ok(source.isPaused());
+callbacks.shift()();
+assert.ok(source.isPaused());
+source.unpipe(second);
+callbacks.shift()();
+second.end();
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(fast,['a','b','c']);
+callbacks.shift()();
+await done;
+assert.equal(source.listenerCount('data'),0);
+assert.equal(second.listenerCount('drain'),0);
+
+const source2 = Readable.from([{},{}]);
+const bad = new Writable({write(){ assert.fail('object in byte stream'); }});
+const err = new Promise(resolve => bad.once('error', resolve));
+let count = 0;
+const good = new Writable({objectMode:true,write(data,enc,cb){ count++; cb(); }});
+source2.pipe(bad);
+source2.pipe(good);
+await finished(good);
+assert.equal((await err).code,'ERR_INVALID_ARG_TYPE');
+assert.equal(count,2);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
+fn duplex_half_close_and_destroy_preserve_pending_callbacks() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {Readable, Writable, Duplex, PassThrough} from 'node:stream';
+import {finished} from 'node:stream/promises';
+
+const received = [];
+const d = Duplex({
+  allowHalfOpen:false,
+  read(){ this.push(null); },
+  write(chunk,enc,cb){ received.push(chunk.toString()); process.nextTick(cb); }
+});
+d.on('end', () => {
+  assert.equal(d.writableEnded,false);
+  d.write('last');
+});
+d.resume();
+await finished(d);
+assert.deepEqual(received,['last']);
+assert.ok(d.writableFinished && d.readableEnded);
+
+const pending = [];
+const w = new Writable({write(chunk,enc,cb){ setImmediate(cb); }});
+w.write('first',err => { assert.ifError(err); pending.push('first'); });
+w.write('second',err => {
+  assert.equal(err.code,'ERR_STREAM_DESTROYED');
+  pending.push('second');
+});
+const stopped = new Promise(resolve => w.end(resolve));
+w.destroy();
+assert.equal((await stopped).code,'ERR_STREAM_DESTROYED');
+assert.deepEqual(pending,['first','second']);
+
+const boom = new Error('boom');
+const r = new Readable({read(){},destroy(err,cb){ cb(boom); }});
+const order = [];
+r.on('error',err => { assert.equal(err,boom); order.push('error'); });
+const close = new Promise(resolve => r.once('close',resolve));
+r.destroy(null,err => { assert.equal(err,boom); order.push('callback'); });
+assert.equal(r.errored,boom);
+assert.deepEqual(order,['callback']);
+await close;
+assert.deepEqual(order,['callback','error']);
+const pass = new PassThrough();
+await pass[Symbol.asyncDispose]();
+assert.equal(pass.errored.code,'ABORT_ERR');
+assert.ok(pass.destroyed);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
 // @ref LLP 0019.003#32-binary-data — include serialization and worker transfer under moving GC.
 #[cfg(feature = "workers")]
 #[test]

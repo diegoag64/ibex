@@ -758,8 +758,17 @@ export function init(host, handle, listenerAccess, comparisons) {
         if (!--remaining) cb(error,graph?.value);
       });
     });
-    for (let i = 0; i < last; i++)
-      if (!graph?.consumes.has(i+1)) streams[i].pipe(streams[i+1]);
+    for (let i = 0; i < last; i++) {
+      if (graph?.consumes.has(i+1)) continue;
+      const source = streams[i], sink = streams[i+1];
+      // Standard output stays open under plain pipe(), but pipeline owns
+      // the finish signal for its destination.
+      if (sink === proc.stdout || sink === proc.stderr) {
+        if (source.readableEnded) proc.nextTick(() => sink.end());
+        else source.once("end", () => sink.end());
+      }
+      source.pipe(sink);
+    }
     return graph?.destination ?? streams[last];
   }
   function pipeline(...streams) {

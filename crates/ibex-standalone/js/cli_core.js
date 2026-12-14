@@ -105,6 +105,14 @@ export function init(host, standalone, buffers) {
   Stream.Stream = Stream;
   // @ref LLP 0019.003#47-node-and-web-streams — legacy Stream subclasses
   // emit their own data and may have neither a Readable queue nor resume().
+  function listenFirst(stream, handler) {
+    if (typeof stream.prependListener === "function") stream.prependListener("error",handler);
+    else stream.on("error",handler);
+  }
+  function hasErrorListener(stream) {
+    return typeof stream.listenerCount === "function"
+      ? stream.listenerCount("error") > 0 : stream.listeners("error").length > 0;
+  }
   Stream.prototype.pipe = function(dest,options) {
     const drain = () => { if (this.readable) this.resume?.(); };
     const data = chunk => {
@@ -113,28 +121,27 @@ export function init(host, standalone, buffers) {
     let done = false;
     const cleanup = () => {
       this.off("data",data).off("end",end).off("close",close).off("error",error);
-      dest.off("drain",drain).off("close",cleanup).off("error",error);
+      this.off("end",cleanup).off("close",cleanup);
+      dest.removeListener("drain",drain);
+      dest.removeListener("close",cleanup);
+      dest.removeListener("error",error);
     };
     function error(err) {
       cleanup();
-      if (!this.listenerCount("error")) throw err;
+      if (!hasErrorListener(this)) throw err;
     }
     const end = () => {
-      if (!done && options?.end !== false && !dest._isStdio) {
-        done = true;
-        dest.end();
-      }
-      cleanup();
+      if (!done) { done = true; dest.end(); }
     };
     const close = () => {
-      if (!done && options?.end !== false && !dest._isStdio) {
-        done = true;
-        dest.destroy?.();
-      }
-      cleanup();
+      if (!done) { done = true; dest.destroy?.(); }
     };
-    this.on("data",data).on("end",end).on("close",close).on("error",error);
-    dest.on("drain",drain).on("close",cleanup).on("error",error);
+    if (options?.end !== false && !dest._isStdio)
+      this.on("end",end).on("close",close);
+    listenFirst(this,error);
+    listenFirst(dest,error);
+    this.on("data",data).on("end",cleanup).on("close",cleanup);
+    dest.on("drain",drain).on("close",cleanup);
     dest.emit("pipe",this);
     return dest;
   };
@@ -145,6 +152,8 @@ export function init(host, standalone, buffers) {
       get length() { return s.writableLength; },
       get highWaterMark() { return s.writableHighWaterMark; },
       get ended() { return s.writableEnded; },
+      set ended(value) { s.writableEnded = !!value; },
+      get ending() { return s.writableEnded; },
       get errored() { return s.errored; },
       get destroyed() { return s.destroyed; },
       get bufferedRequestCount() { return s._writes.length; },
@@ -159,7 +168,7 @@ export function init(host, standalone, buffers) {
     if (Buffer.isBuffer(chunk)) return chunk;
     if (typeof chunk === "string") return Buffer.from(chunk, enc);
     if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    throw Object.assign(new TypeError("Invalid stream chunk"), {code:"ERR_INVALID_ARG_TYPE"});
+    throw handle._ctx.argumentTypeError("chunk","string or an instance of Buffer, TypedArray, or DataView",chunk);
   }
   function initReadable(s, options = {}) {
     s._encoding = null;
@@ -167,6 +176,7 @@ export function init(host, standalone, buffers) {
     s._readAutoDestroy = options.autoDestroy !== false;
     s._emitClose = options.emitClose !== false;
     if (options.destroy) s._destroy = options.destroy;
+    s.errored = null;
     s.readable = true;
     s.readableEnded = false;
     s.readableFlowing = null;
@@ -176,23 +186,39 @@ export function init(host, standalone, buffers) {
     s._chunks = [];
     if (options.read) s._read = options.read;
     if (options.encoding) s.setEncoding(options.encoding);
+    if (options.signal !== undefined && !(s instanceof Duplex))
+      modules["node:stream"].addAbortSignal(options.signal,s);
   }
   class ReadableImpl extends Stream {
     constructor(options) { super(); initReadable(this, options); }
+    get readableEnded() { return !!this._readableEnded; }
+    set readableEnded(value) { this._readableEnded = value; }
+    get destroyed() { return !!this._destroyed; }
+    set destroyed(value) { this._destroyed = value; }
     get readableDidRead() { return !!this._didRead; }
     get readableAborted() { return !!(this.destroyed || this.errored) && !this.readableEnded; }
     get _readableState() {
       const s = this;
       return this._readView ??= {
         get objectMode() { return s.readableObjectMode; },
+        get flowing() { return s.readableFlowing; },
+        get resumeScheduled() { return !!s._resumeScheduled; },
+        get pipes() { return s._pipes ??= []; },
+        get pipesCount() { return s._pipes?.length ?? 0; },
+        get awaitDrainWriters() {
+          if (s._pipes?.length > 1) return s._waitingWriters;
+          return s._waitingWriters?.size ? s._pipes[0] : null;
+        },
         // @ref LLP 0019.003#47-node-and-web-streams — clients may begin
         // collecting a body after some chunks have already arrived.
         get buffer() { return s._chunks; },
         get bufferIndex() { return 0; },
         get destroyed() { return s.destroyed; },
         get errored() { return s.errored ?? null; },
-        get closeEmitted() { return s.closed && s._emitClose; },
+        get closeEmitted() { return !!s._closeEmitted; },
         get endEmitted() { return s.readableEnded; },
+        get ended() { return !!s._eof; },
+        get errorEmitted() { return !!s._writeErrorEmitted; },
         get length() { return s.readableLength; },
         get highWaterMark() { return s.readableHighWaterMark; },
       };
@@ -217,16 +243,20 @@ export function init(host, standalone, buffers) {
       return this;
     }
     pause() {
-      if (this.readableFlowing !== false) this.emit("pause");
+      if (this.destroyed) return this;
       this._paused = true;
-      this.readableFlowing = false;
+      if (this.readableFlowing !== false) {
+        this.readableFlowing = false;
+        this.emit("pause");
+      }
       return this;
     }
     isPaused() { return this.readableFlowing === false; }
     resume() {
       if (this.destroyed) return this;
+      if (!this.readableFlowing) this._resumeScheduled = true;
       this.readableFlowing = true;
-      if (this._paused) { this._paused = false; this.emit("resume"); }
+      this._paused = false;
       this._schedule(false);
       return this;
     }
@@ -237,6 +267,10 @@ export function init(host, standalone, buffers) {
       proc.nextTick(() => {
         this._scheduled = false;
         if (this.destroyed || this.errored) return;
+        if (this._resumeScheduled) {
+          this._resumeScheduled = false;
+          this.emit("resume");
+        }
         if (this._notifyReadable) {
           this._notifyReadable = false;
           this.emit("readable");
@@ -245,6 +279,7 @@ export function init(host, standalone, buffers) {
           const data = this._chunks.shift();
           this.readableLength -= this.readableObjectMode ? 1 : data.length;
           this._didRead = true;
+          this._waitingWriters?.clear();
           this.emit("data", data);
         }
         if (this.destroyed || this.errored) return;
@@ -258,6 +293,8 @@ export function init(host, standalone, buffers) {
           this._ended = this.readableEnded = true;
           this._onConsumed?.();
           this.emit("end");
+          if (this.allowHalfOpen === false && this.writable)
+            proc.nextTick(() => { if (this.writable) this.end(); });
           if (this._readAutoDestroy && (!this._canWrite || this.writableFinished)) this._close();
         } else if (!this._paused && (this.readableLength < this.readableHighWaterMark ||
                    (!this.readableLength && this.readableFlowing))) {
@@ -290,7 +327,11 @@ export function init(host, standalone, buffers) {
         this._eof = true;
         chunk = this._decoder?.end();
       } else {
-        if (!this.readableObjectMode) chunk = chunk === undefined ? "" : streamBytes(chunk, enc);
+        if (!this.readableObjectMode) {
+          if (chunk === undefined) chunk = "";
+          else if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
+          else chunk = streamBytes(chunk, enc);
+        }
         if (this._decoder) chunk = this._decoder.write(chunk);
       }
       if (this.readableObjectMode ? !this._eof : chunk?.length) {
@@ -300,12 +341,21 @@ export function init(host, standalone, buffers) {
       this._schedule(true);
       return !this._paused && !this._eof && (!this.readableLength || this.readableLength < this.readableHighWaterMark);
     }
+    _invalidChunk(chunk) {
+      this._readFailure(handle._ctx.argumentTypeError("chunk","string or an instance of Buffer, TypedArray, or DataView",chunk));
+      return false;
+    }
     _readError(code, message) {
-      const err = Object.assign(new Error(message), {code});
+      this._readFailure(Object.assign(new Error(message), {code}));
+    }
+    _readFailure(err) {
       this.errored = err;
       this.readable = false;
       if (this._readAutoDestroy) this.destroy(err);
-      else this.emit("error", err);
+      else {
+        this._writeErrorEmitted = true;
+        this.emit("error", err);
+      }
     }
     unshift(chunk, enc) {
       if (this.destroyed) return false;
@@ -315,6 +365,8 @@ export function init(host, standalone, buffers) {
         return false;
       }
       if (!this.readableObjectMode) {
+        if (chunk === undefined) return !this._eof && this.readableLength < this.readableHighWaterMark;
+        if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
         // A prepended view stays in bytes until consumed, even with a decoder.
         if (typeof chunk !== "string" || !this._decoder) {
           chunk = streamBytes(chunk, enc);
@@ -380,63 +432,121 @@ export function init(host, standalone, buffers) {
       this._schedule(false);
       return data;
     }
+    async [Symbol.asyncDispose]() {
+      if (this.closed) return;
+      const abort = Object.assign(new Error("The operation was aborted"), {name:"AbortError",code:"ABORT_ERR"});
+      const completion = new Promise((resolve,reject) => {
+        modules["node:stream"].finished(this,{cleanup:true},err => err && err !== abort ? reject(err) : resolve());
+      });
+      const done = (!(this instanceof Readable) || this.readableEnded) &&
+        (!(this instanceof Writable) || this.writableFinished);
+      if (!this.destroyed) this.destroy(done ? undefined : abort);
+      return completion;
+    }
     _close(err) {
       this.destroyed = true;
       this.readable = false;
       closeStream(this,err);
     }
-    destroy(err) {
-      if (this.destroyed) return this;
+    destroy(err, cb) {
+      if (this.destroyed) {
+        if (cb) cb();
+        return this;
+      }
       this._chunks.length = this.readableLength = 0;
       this.errored = err ?? null;
+      if (cb) this._onDestroyed = cb;
       this._close(err);
       return this;
     }
-    // @ref LLP 0019.003#51-duplex-tcp — wait for every blocked destination before reading again.
+    _undestroy() {
+      this.destroyed = this.closed = this._closingStream = this._closeEmitted = false;
+      this._writeErrorEmitted = false;
+      this.errored = null;
+      if (this instanceof Readable) {
+        this.readable = true;
+        this._eof = this._ended = this.readableEnded = false;
+      }
+      if (this instanceof Writable) this.writableEnded = this.writableFinished = false;
+    }
+    // @ref LLP 0019.003#51-duplex-tcp — connections can repeat, but a
+    // destination drains once for all of its outstanding writes.
     pipe(dest, options) {
-      const pipes = this._pipes ||= new Set();
-      const link = {dest, blocked:false};
-      pipes.add(link);
-      const canResume = () => {
-        for (const pipe of pipes) if (pipe.blocked) return false;
-        return true;
-      };
+      const pipes = this._pipes ??= [];
+      const waiting = this._waitingWriters ??= new Set();
+      pipes.push(dest);
+      let active = true, listening = false;
       const drain = () => {
-        if (!link.blocked) return;
-        link.blocked = false;
-        if (canResume()) this.resume();
+        if (waiting.delete(dest) && !waiting.size && pipes.length && this.listenerCount("data")) this.resume();
+      };
+      const block = () => {
+        if (!active) return;
+        if (!listening) {
+          listening = true;
+          dest.on("drain", drain);
+        }
+        waiting.add(dest);
+        this.pause();
       };
       const data = chunk => {
-        if (dest.write(chunk) === false && pipes.has(link)) {
-          link.blocked = true;
-          this.pause();
+        let accepted;
+        try { accepted = dest.write(chunk); }
+        catch (err) {
+          if (typeof dest.destroy !== "function") throw err;
+          dest.destroy(err);
+          return;
         }
+        if (accepted === false) block();
       };
+      const detach = () => { if (active) this.unpipe(dest); };
       const end = () => {
-        if (options?.end !== false && typeof dest.end === "function") dest.end();
-        unlink();
+        if (!active) return;
+        this.off("close",detach);
+        if (options?.end === false || dest === proc.stdout || dest === proc.stderr ||
+            dest._isStdio || typeof dest.end !== "function") detach();
+        else dest.end();
       };
-      const unlink = link.unlink = () => {
-        if (!pipes.delete(link)) return;
-        this.off("data", data).off("end", end).off("close", unlink);
-        dest.off("drain", drain).off("close", unlink).off("finish", unlink);
-        if (!this.listenerCount("data") && !this._ended) this.pause();
-        else if (link.blocked && canResume() && !this._ended) this.resume();
-        dest.emit("unpipe", this);
+      const error = err => {
+        detach();
+        if (hasErrorListener(dest)) return;
+        if (!dest.destroyed && (dest._autoDestroy || dest._readAutoDestroy)) dest.destroy(err);
+        else throw err;
       };
-      dest.on("drain", drain).once("close", unlink).once("finish", unlink);
-      this.on("data", data).once("end", end).once("close", unlink);
+      const cleanup = (src, info) => {
+        if (src !== this || !info || info.hasUnpiped || !active) return;
+        info.hasUnpiped = true;
+        active = false;
+        this.off("data", data).off("end", end).off("close", detach);
+        dest.removeListener("unpipe", cleanup);
+        dest.removeListener("close", detach);
+        dest.removeListener("finish", detach);
+        dest.removeListener("error", error);
+        if (listening) dest.removeListener("drain", drain);
+        if (!this._pipes.includes(dest)) drain();
+      };
+      dest.on("unpipe", cleanup);
+      listenFirst(dest,error);
+      dest.once("close", detach).once("finish", detach);
+      if (this.readableEnded) proc.nextTick(end);
+      else this.once("end", end);
+      this.once("close", detach).on("data", data);
       dest.emit("pipe", this);
-      if (this._ended) proc.nextTick(end);
-      else if (canResume()) this.resume();
+      if (active && dest.writableNeedDrain) block();
+      else if (active && !waiting.size && !this.readableFlowing) this.resume();
       return dest;
     }
     unpipe(dest) {
-      if (this._pipes) {
-        for (const pipe of this._pipes) {
-          if (!dest || pipe.dest === dest) pipe.unlink();
-        }
-      }
+      const pipes = this._pipes;
+      if (!pipes?.length) return this;
+      const index = dest ? pipes.indexOf(dest) : 0;
+      if (index < 0) return this;
+      const removed = pipes.splice(index, dest ? 1 : pipes.length);
+      const blocked = !pipes.length && this._waitingWriters?.size;
+      if (!pipes.length) this.pause();
+      for (const target of removed) target.emit("unpipe", this, {hasUnpiped:false});
+      // Other data consumers can keep reading after the last blocked
+      // pipe detaches. Count them only after removing all pipe listeners.
+      if (blocked && !this._waitingWriters.size && this.listenerCount("data")) this.resume();
       return this;
     }
   }
@@ -488,18 +598,49 @@ export function init(host, standalone, buffers) {
     if (opts.writev) s._writev = opts.writev;
     if (opts.final) s._final = opts.final;
     if (opts.destroy) s._destroy = opts.destroy;
+    if (opts.signal !== undefined && !(s instanceof Duplex)) modules["node:stream"].addAbortSignal(opts.signal,s);
   }
   function closeStream(s, err) {
     if (s._closingStream || s.closed) return;
     s._closingStream = true;
-    const finish = error => proc.nextTick(() => {
+    const finish = error => {
       if (s.closed) return;
       s.closed = true;
-      if (error) { s._writeErrorEmitted = true; s.emit("error", error); }
-      if (s._emitClose) s.emit("close");
-    });
-    if (s._destroy) s._destroy(err ?? null, finish);
-    else finish(err);
+      if (error) s.errored ??= error;
+      if (s._onDestroyed) {
+        const cb = s._onDestroyed;
+        s._onDestroyed = null;
+        cb(error);
+      }
+      proc.nextTick(() => {
+        if (error && !s._writeErrorEmitted) {
+          s._writeErrorEmitted = true;
+          s.emit("error", error);
+        }
+        if (s._emitClose) {
+          s._closeEmitted = true;
+          s.emit("close");
+        }
+      });
+    };
+    if (!s._destroy) return finish(err ?? null);
+    try { s._destroy(err ?? null, finish); }
+    catch (error) { finish(error); }
+  }
+  function destroyedError(method) {
+    return Object.assign(new Error("Cannot call " + method + " after a stream was destroyed"), {code:"ERR_STREAM_DESTROYED"});
+  }
+  function finishCallbacks(s, err) {
+    const callbacks = s._endCallbacks;
+    s._endCallbacks = null;
+    if (callbacks) for (const cb of callbacks) cb(err);
+  }
+  function cancelWrites(s) {
+    for (const item of s._writes.splice(0)) {
+      s.writableLength -= item.len;
+      if (item.cb) item.cb(s.errored || destroyedError("write"));
+    }
+    if (s._endCallbacks) finishCallbacks(s,s.errored || destroyedError("end"));
   }
   class WritableImpl extends Stream {
     get _writableState() { return writableState(this); }
@@ -521,15 +662,13 @@ export function init(host, standalone, buffers) {
       if (!this.writable) {
         const err = this.writableEnded
           ? Object.assign(new Error("write after end"), {code:"ERR_STREAM_WRITE_AFTER_END"})
-          : Object.assign(new Error("Cannot call write after a stream was destroyed"), {code:"ERR_STREAM_DESTROYED"});
+          : destroyedError("write");
         if (cb) proc.nextTick(cb, err);
         if (!this.destroyed) this.destroy(err);
         return false;
       }
       if (chunk === null)
         throw Object.assign(new TypeError("May not write null values to stream"), {code:"ERR_STREAM_NULL_VALUES"});
-      if (!this.writableObjectMode && typeof chunk !== "string" && !ArrayBuffer.isView(chunk))
-        throw Object.assign(new TypeError("Invalid stream chunk"), {code:"ERR_INVALID_ARG_TYPE"});
       enc ||= this._defaultEncoding;
       if ((enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
       if (!this.writableObjectMode && (this._decodeStrings || typeof chunk !== "string")) {
@@ -539,15 +678,18 @@ export function init(host, standalone, buffers) {
       const len = this.writableObjectMode ? 1 : chunk.length;
       this._writes.push({chunk, enc, cb, len});
       this.writableLength += len;
-      if (this.writableLength >= this.writableHighWaterMark) this.writableNeedDrain = true;
       this._pumpWrites();
-      return !this.writableNeedDrain && !this.destroyed && !this.errored;
+      // A synchronous write may already have returned all capacity.
+      const ready = !this.writableLength || this.writableLength < this.writableHighWaterMark;
+      if (!ready) this.writableNeedDrain = true;
+      return ready && !this.destroyed && !this.errored;
     }
     _pumpWrites() {
       if (this._writing || this._opening || this.destroyed || this.writableCorked || this.writableFinished) return;
       const item = nextWrite(this);
       if (!item && !this.writableEnded) return;
       this._writing = true;
+      this._writingItem = !!item;
       let sync = true;
       const notify = err => {
         if (!err && !this.writableLength && this.writableNeedDrain && this.writable) {
@@ -562,11 +704,16 @@ export function init(host, standalone, buffers) {
           notify(err);
         }
         this._writing = false;
-        if (this.destroyed) return closeStream(this, this.errored || err);
+        this._writingItem = false;
+        if (this.destroyed) {
+          cancelWrites(this);
+          return closeStream(this, this.errored || err);
+        }
         if (err) return this.destroy(err);
         if (item) return this._pumpWrites();
         this.writableNeedDrain = false;
         this.writableFinished = true;
+        finishCallbacks(this,null);
         this.emit("finish");
         if (this._autoDestroy && !this.readable) this.destroy();
       };
@@ -581,8 +728,9 @@ export function init(host, standalone, buffers) {
         // A synchronous sink can accept another write immediately.
         // User callbacks still run after write() returns.
         this.writableLength -= item.len;
-        this._writing = false;
+        this._writing = this._writingItem = false;
         if (item.cb || this.writableNeedDrain) proc.nextTick(notify);
+        if (this.destroyed) proc.nextTick(cancelWrites,this);
         if (this._writes.length || this.writableEnded) proc.nextTick(() => this._pumpWrites());
       };
       if (item?.vector) this._writev(item.vector, done);
@@ -599,29 +747,32 @@ export function init(host, standalone, buffers) {
     end(chunk, enc, cb) {
       if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
       else if (typeof enc === "function") { cb = enc; enc = undefined; }
+      const wasDestroyed = this.destroyed;
       if (chunk != null) this.write(chunk, enc);
       if (cb) {
         if (this.writableFinished) {
           proc.nextTick(cb, Object.assign(new Error("Cannot call end after a stream was finished"), {code:"ERR_STREAM_ALREADY_FINISHED"}));
         }
-        else {
-          const complete = err => { this.off("error", complete).off("finish", complete); cb(err ?? null); };
-          this.prependOnceListener("finish", complete).once("error", complete);
-        }
+        else if (wasDestroyed) proc.nextTick(cb,destroyedError("end"));
+        else if (this.destroyed) proc.nextTick(cb,this.errored || destroyedError("end"));
+        else (this._endCallbacks ??= []).push(cb);
       }
       this.writableEnded = true;
       this.writableCorked = 0;
       this._pumpWrites();
       return this;
     }
-    destroy(err) {
-      if (this.destroyed) return this;
+    destroy(err, cb) {
+      if (this.destroyed) {
+        if (cb) cb();
+        return this;
+      }
       this.destroyed = true;
       this.errored = err ?? null;
-      for (const item of this._writes.splice(0)) {
-        this.writableLength -= item.len;
-        if (item.cb) proc.nextTick(item.cb, err || Object.assign(new Error("Stream destroyed"), {code:"ERR_STREAM_DESTROYED"}));
-      }
+      if (cb) this._onDestroyed = cb;
+      // An active write owns its callback. Fail queued writes and end()
+      // in order once that write settles, including when close ran first.
+      if (!this._writingItem && (this._writes.length || this._endCallbacks)) proc.nextTick(cancelWrites,this);
       if (!this._writing || !this._waitForWrite) closeStream(this, err);
       return this;
     }
@@ -634,22 +785,53 @@ export function init(host, standalone, buffers) {
   Object.setPrototypeOf(Writable, Stream);
   Writable.prototype = WritableImpl.prototype;
   Object.defineProperty(Writable.prototype, "constructor", {value:Writable});
+  for (const key of ["destroyed","_undestroy",Symbol.asyncDispose])
+    Object.defineProperty(Writable.prototype,key,Object.getOwnPropertyDescriptor(Readable.prototype,key));
   Object.defineProperty(Writable, Symbol.hasInstance, {
     value(value) {
       return Function.prototype[Symbol.hasInstance].call(this, value)
         || (this === Writable && value instanceof Duplex);
     },
   });
-  class Duplex extends Readable {
-    constructor(opts = {}) { super(opts); initWritable(this, opts); this._canWrite = opts.writable !== false; }
+  // @ref LLP 0019.003#47-node-and-web-streams — initialize each half exactly once,
+  // including for legacy subclasses that call Duplex.call(this, options).
+  function initDuplex(s, opts) {
+    initWritable(s, opts);
+    s.allowHalfOpen = opts.allowHalfOpen !== false;
+    s._canWrite = opts.writable !== false;
+    if (!s._canWrite) s.writableEnded = s.writableFinished = true;
+    if (opts.readable === false) {
+      s.readable = false;
+      s._eof = s._ended = s.readableEnded = true;
+    }
+    if (opts.signal !== undefined) modules["node:stream"].addAbortSignal(opts.signal,s);
+  }
+  function Duplex(opts) {
+    if (!new.target && this instanceof Duplex) {
+      Readable.call(this, opts);
+      initDuplex(this, opts ?? {});
+      return this;
+    }
+    return Reflect.construct(DuplexImpl, [opts], new.target || Duplex);
+  }
+  class DuplexImpl extends Readable {
+    constructor(opts = {}) { super(opts); initDuplex(this, opts); }
+    destroy(err, cb) {
+      this.readable = false;
+      this._chunks.length = this.readableLength = 0;
+      return Writable.prototype.destroy.call(this,err,cb);
+    }
     get writable() { return this._canWrite && !this.destroyed && !this.writableEnded && !this.errored; }
     set writable(value) { this._canWrite = value; }
     get _writableState() { return writableState(this); }
     get writableBuffer() { return this._writes.map(writeEntry); }
   }
+  Object.setPrototypeOf(Duplex, Readable);
+  Duplex.prototype = DuplexImpl.prototype;
+  Object.defineProperty(Duplex.prototype, "constructor", {value:Duplex});
   // @ref LLP 0019.003#41-file-io — share the writable queue. A consumer
   // can replace _write even on an already constructed PassThrough.
-  for (const method of ["write","end","cork","uncork","setDefaultEncoding","_pumpWrites","writableAborted"])
+  for (const method of ["write","end","cork","uncork","setDefaultEncoding","_pumpWrites","writableAborted","writableFinished"])
     Object.defineProperty(Duplex.prototype, method, Object.getOwnPropertyDescriptor(Writable.prototype, method));
 
   class TransformImpl extends Duplex {
@@ -657,26 +839,6 @@ export function init(host, standalone, buffers) {
       super(opts);
       if (opts.transform) this._transform = opts.transform;
       if (opts.flush) this._flush = opts.flush;
-    }
-    destroy(err) {
-      if (this.destroyed) return this;
-      this.destroyed = true;
-      this.readable = false;
-      this._chunks.length = this.readableLength = 0;
-      this.errored = err ?? null;
-      closeStream(this, this.errored);
-      return this;
-    }
-    async [Symbol.asyncDispose]() {
-      if (this.closed) return;
-      const closed = new Promise(resolve => this.once("close", resolve));
-      const abort = Object.assign(new Error("The operation was aborted"), {name:"AbortError",code:"ABORT_ERR"});
-      const onError = e => { if (e !== abort) this.errored = e; };
-      this.on("error", onError);
-      this.destroy(this.readableEnded ? null : abort);
-      await closed;
-      this.off("error", onError);
-      if (this.errored && this.errored !== abort) throw this.errored;
     }
     _transform(chunk, enc, done) {
       throw Object.assign(new Error("The _transform() method is not implemented"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
@@ -686,6 +848,7 @@ export function init(host, standalone, buffers) {
         if (!this.readableObjectMode) chunk = streamBytes(chunk, enc);
         if (this.readableObjectMode || chunk.length) {
           this._didRead = true;
+          this._waitingWriters?.clear();
           this.emit("data", chunk);
         }
         return !this._paused;
@@ -720,9 +883,7 @@ export function init(host, standalone, buffers) {
   function Transform(opts) {
     if (!new.target && this instanceof Transform) {
       opts ??= {};
-      Readable.call(this, opts);
-      initWritable(this, opts);
-      this._canWrite = opts.writable !== false;
+      Duplex.call(this, opts);
       if (opts.transform) this._transform = opts.transform;
       if (opts.flush) this._flush = opts.flush;
       return this;

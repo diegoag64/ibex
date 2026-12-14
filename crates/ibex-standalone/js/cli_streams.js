@@ -205,9 +205,14 @@ export function init(host, handle, web) {
       abort(reason) { sink.destroy(reason); }
     },{highWaterMark:sink.writableHighWaterMark});
   };
-  Duplex.toWeb = (duplex,opts) => {
+  Duplex.toWeb = (duplex,opts = {}) => {
     check(duplex,Duplex,"duplex");
-    return {readable:Readable.toWeb(duplex,opts),writable:Writable.toWeb(duplex)};
+    options(opts);
+    if (opts.type !== undefined)
+      proc.emitWarning("Passing 'options.type' to Duplex.toWeb() is deprecated. To specify the ReadableStream type, use 'options.readableType'.",
+        "DeprecationWarning","DEP0201");
+    const readable = Readable.toWeb(duplex,{...opts, type:opts.readableType ?? opts.type});
+    return {readable,writable:Writable.toWeb(duplex)};
   };
 
   // Each adapter owns exactly one reader or writer for its lifetime.
@@ -220,6 +225,9 @@ export function init(host, handle, web) {
     if (readSide?.locked || writeSide?.locked) throw locked();
     let reader, writer, readEnd = false, writeEnd = false;
     const config = {...opts};
+    if (duplex) config.allowHalfOpen ??= false;
+    // Acquire the Web locks before an already-aborted signal can cancel them.
+    delete config.signal;
     if (readSide) config.read = function () {
       reader.read().then(({value,done}) => {
         if (this.destroyed) return;
@@ -269,12 +277,6 @@ export function init(host, handle, web) {
     if (writeSide) {
       writer = writeSide.getWriter();
       writer.closed.catch(fail);
-    }
-    if (duplex) {
-      node.allowHalfOpen = opts.allowHalfOpen ?? false;
-      node.once("end",() => {
-        if (!node.allowHalfOpen && node.writable) proc.nextTick(() => node.end());
-      });
     }
     if (opts.signal) stream.addAbortSignal(opts.signal,node);
     return node;
