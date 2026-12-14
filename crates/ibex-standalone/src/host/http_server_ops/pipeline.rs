@@ -50,6 +50,49 @@ pub(super) struct Pipeline {
     enabled: bool,
     parsed: usize,
     searched: usize,
+    observed: Vec<u8>,
+    body_left: Option<u64>,
+}
+
+// @ref LLP 0019.003#5-http-server — retain wire spelling and interleaving
+// for rawHeaders. This copy is presentation only. Never use it for routing,
+// framing, admission or dispatch. Hyper owns all four decisions.
+#[derive(Clone)]
+pub(super) struct WireFields(pub Vec<(String, String)>);
+
+fn remember_fields(req: &mut Request, bytes: &[u8]) {
+    if bytes.is_empty() || req.headers().len() > 100 {
+        return;
+    }
+    let mut slots = [httparse::EMPTY_HEADER; 100];
+    let mut head = httparse::Request::new(&mut slots);
+    if !matches!(head.parse(bytes), Ok(httparse::Status::Complete(n)) if n == bytes.len())
+        || head.headers.len() != req.headers().len()
+    {
+        return;
+    }
+    // HeaderMap groups repeated fields. Require byte equality within
+    // every group before exposing the original sequence.
+    let mut seen = HashMap::new();
+    let mut fields = Vec::with_capacity(head.headers.len());
+    for field in head.headers {
+        let Ok(name) = HeaderName::from_bytes(field.name.as_bytes()) else {
+            return;
+        };
+        let index = seen.entry(name.clone()).or_insert(0);
+        let Some(value) = req.headers().get_all(name).iter().nth(*index) else {
+            return;
+        };
+        if value.as_bytes() != field.value {
+            return;
+        }
+        *index += 1;
+        fields.push((
+            field.name.to_owned(),
+            field.value.iter().copied().map(char::from).collect(),
+        ));
+    }
+    req.extensions_mut().insert(WireFields(fields));
 }
 
 fn eligible(req: &Request) -> bool {
@@ -90,6 +133,8 @@ impl Pipeline {
             enabled: true,
             parsed: 0,
             searched: 0,
+            observed: Vec::new(),
+            body_left: Some(0),
         }))
     }
 
@@ -106,10 +151,23 @@ impl Pipeline {
 
     pub(super) fn serve(
         shared: &Arc<Mutex<Self>>,
-        req: Request,
+        mut req: Request,
     ) -> impl Future<Output = Reply> + use<> {
         let mut state = shared.lock().unwrap();
         let next = state.queue.pop_front();
+        if next.is_none() {
+            remember_fields(&mut req, &state.observed);
+        }
+        state.observed.clear();
+        // A fixed length gives the exact offset of the next head. Leave
+        // chunk decoding entirely to Hyper.
+        state.body_left = if hyper::body::Body::is_end_stream(req.body()) {
+            Some(0)
+        } else {
+            req.headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+        };
         // Once an upload has begun, its framing and any bytes following
         // the body belong exclusively to the connection's own parser.
         state.enabled &= eligible(&req);
@@ -186,10 +244,11 @@ impl Pipeline {
             let limit = bytes.len().min(MAX_BYTES);
             if let Some(n) = boundary(&bytes[self.searched..limit], &[]) {
                 let end = self.searched + n;
-                let Some(req) = parse(&bytes[self.parsed..end]).filter(eligible) else {
+                let Some(mut req) = parse(&bytes[self.parsed..end]).filter(eligible) else {
                     self.enabled = false;
                     return Poll::Pending;
                 };
+                remember_fields(&mut req, &bytes[self.parsed..end]);
                 let mut head = hyper::Request::new(());
                 *head.method_mut() = req.method().clone();
                 *head.uri_mut() = req.uri().clone();
@@ -227,12 +286,47 @@ impl Pipeline {
         self.searched = self.searched.saturating_sub(n);
     }
 
-    pub(super) fn split(&self, buf: &[u8], tail: &[u8]) -> usize {
-        if self.enabled || !self.queue.is_empty() {
-            boundary(buf, tail).unwrap_or(buf.len())
-        } else {
-            buf.len()
+    pub(super) fn split(&mut self, buf: &[u8], tail: &[u8]) -> usize {
+        if buf.is_empty() {
+            return 0;
         }
+        if self.body_left.is_none() {
+            self.observed.clear();
+        }
+        // Hyper may have buffered the last body bytes before calling
+        // the service. A completed upload supersedes our byte count.
+        if self.body_left != Some(0) && self.connection.upload_complete() {
+            self.body_left = Some(0);
+        }
+        if let Some(left) = self.body_left.as_mut() {
+            if *left != 0 {
+                let n = (*left).min(buf.len() as u64);
+                *left -= n;
+                return n as usize;
+            }
+            let n = boundary(buf, tail).unwrap_or(buf.len());
+            if self.queue.is_empty() {
+                if self.observed.len() + n <= MAX_BYTES {
+                    self.observed.extend_from_slice(&buf[..n]);
+                } else {
+                    self.observed.clear();
+                    self.body_left = None;
+                }
+            }
+            return n;
+        }
+        // Hyper can read the next head before the upload task observes
+        // EOF. Only consider a whole head in one read after a blank line.
+        // A lookalike in a body cannot split a read or survive another
+        // read. As usual, remember_fields must also match Hyper's request.
+        if buf.len() <= MAX_BYTES && (tail == b"\r\n\r\n" || tail.ends_with(b"\n\n")) {
+            let mut slots = [httparse::EMPTY_HEADER; 100];
+            let mut head = httparse::Request::new(&mut slots);
+            if matches!(head.parse(buf), Ok(httparse::Status::Complete(n)) if n == buf.len()) {
+                self.observed.extend_from_slice(buf);
+            }
+        }
+        buf.len()
     }
 }
 

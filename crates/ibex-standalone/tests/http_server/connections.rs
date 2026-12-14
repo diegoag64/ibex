@@ -18,6 +18,90 @@ const open = server => connect(server.address().port,'127.0.0.1');
     check_http_client(name, &program, "ok\n");
 }
 
+// @ref LLP 0019.003#5-http-server — exercise both normal and read-ahead
+// dispatch with a real TCP peer. Assert the presentation as well as the map.
+#[test]
+fn raw_fields_survive_body_and_pipeline_boundaries() {
+    check(
+        "wire-fields.mjs",
+        r#"import {request, Agent} from 'node:http';
+const requests = [];
+const server = createServer({joinDuplicateHeaders:true,uniqueHeaders:['X-List'],
+  rejectNonStandardBodyWrites:true},(req,res)=>{
+  requests.push([req.url,req.rawHeaders,req.headers,req.headersDistinct]);
+  req.resume();
+  res.sendDate = false;
+  res.setHeader('X-List',['first','second']);
+  res.setHeaders(new Map([['Set-Cookie',['a=1','b=2']]]));
+  if (req.method === 'HEAD') {
+    res.writeHead(204);
+    assert.throws(()=>res.write('body'),{code:'ERR_HTTP_BODY_NOT_ALLOWED'});
+  } else {
+    assert.throws(()=>res.writeHead(99),{code:'ERR_HTTP_INVALID_STATUS_CODE'});
+    res.writeHead(201,'Saved entry',['X-Part','a','X-Part','b','X-Wire','caf\xe9']);
+  }
+  assert.throws(()=>res.setHeader('X-Late','1'),{
+    code:'ERR_HTTP_HEADERS_SENT',message:'Cannot set headers after they are sent to the client'
+  });
+  res.end();
+});
+await listen(server);
+async function send(method,headers,options) {
+  const req = request({host:'127.0.0.1',port:server.address().port,method,headers,...options});
+  const answer = once(req,'response');
+  req.end(method === "POST" ? "body" : undefined);
+  if (Array.isArray(headers)) assert.deepEqual(req.getHeaderNames(),[]);
+  else assert.deepEqual(req.getRawHeaderNames(),['X-Only','Host']);
+  const [res] = await answer;
+  assert.equal(res.headers.date,undefined);
+  assert.equal(res.headers['x-list'],'first; second');
+  assert.deepEqual(res.headers['set-cookie'],['a=1','b=2']);
+  if (method !== 'HEAD') {
+    assert.equal(res.statusMessage,'Saved entry');
+    assert.deepEqual(res.headersDistinct['x-part'],['a','b']);
+    assert.equal(res.headers['x-wire'],'caf\xe9');
+  }
+  res.resume();
+  await once(res,'end');
+}
+const fields = ['HoST','localhost','X-Test','first','User-Agent','a','x-TEST','caf\xe9','User-Agent','b'];
+await send('GET',fields);
+assert.deepEqual(requests[0][1].slice(0,fields.length),fields);
+assert.equal(requests[0][2]['user-agent'],'a, b');
+assert.deepEqual(requests[0][3]['x-test'],['first','caf\xe9']);
+await send('HEAD',{'X-Only':['a','b']},{uniqueHeaders:['x-only']});
+assert.equal(requests[1][2]['x-only'],'a; b');
+
+const agent = new Agent({keepAlive:true,maxSockets:1});
+try {
+  await send('POST',fields.concat(['Transfer-Encoding','chunked']),{agent});
+  await send('GET',fields,{agent});
+  assert.deepEqual(requests[3][1].slice(0,fields.length),fields);
+} finally { agent.destroy(); }
+
+async function pipeline(withBody) {
+  const peer = open(server);
+  const index = requests.length;
+  let replies = '';
+  peer.setEncoding('latin1');
+  peer.on('data',s=>{replies+=s;});
+  await once(peer,'connect');
+  const end = once(peer,'end');
+  peer.write((withBody?'POST':'GET')+' /a HTTP/1.1\r\nHost: localhost\r\nX-F');
+  await new Promise(ok=>setTimeout(ok,5));
+  peer.write('irst: 1\r\n'+(withBody?'Content-Length: 4\r\n\r\nbody':'\r\n')+
+    'GET /b HTTP/1.1\r\nHost: localhost\r\nX-Name: a\r\nY: b\r\nx-NAME: c\r\nConnection: close\r\n\r\n');
+  await end;
+  assert.equal(requests[index][1][2],'X-First');
+  assert.deepEqual(requests[index+1][1].slice(2,8),['X-Name','a','Y','b','x-NAME','c']);
+  assert.equal(replies.split('HTTP/1.1 201 Saved entry').length,3);
+}
+await pipeline(false);
+await pipeline(true);
+await new Promise(resolve=>server.close(resolve));"#,
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — send the second request only after
 // receiving part of the first reply. Neither handler can finish alone.
 #[test]

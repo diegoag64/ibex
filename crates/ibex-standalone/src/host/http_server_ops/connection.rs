@@ -114,6 +114,10 @@ impl HttpConnection {
         self.state.borrow().idle()
     }
 
+    pub(super) fn upload_complete(&self) -> bool {
+        matches!(self.state.borrow().phase, Phase::Responding | Phase::Idle)
+    }
+
     pub(super) fn mark_exhausted(&self) {
         // Never read another request from a transport with a pending body.
         if self.state.borrow().phase == Phase::Responding {
@@ -272,7 +276,7 @@ impl AsyncRead for Tracked {
         let bytes = &buf.filled()[n..];
         if !bytes.is_empty() {
             // The empty line terminating a head can straddle reads.
-            // The suffix is a timing hint only. Never use it as framing.
+            // The suffix hints at timing and field spelling, never framing.
             let take = bytes.len().min(4);
             self.tail.rotate_left(take);
             self.tail[4 - take..].copy_from_slice(&bytes[bytes.len() - take..]);
@@ -402,7 +406,8 @@ impl Listener {
             return;
         }
 
-        builder.title_case_headers(true);
+        // Node allows sendDate to vary on every response.
+        builder.title_case_headers(true).auto_date_header(false);
         let pipeline = pipeline::Pipeline::new(cfg.clone(), c.clone(), tx.clone(), pending);
         let mut io = Tracked {
             io,

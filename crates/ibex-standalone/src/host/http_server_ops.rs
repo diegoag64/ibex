@@ -152,6 +152,7 @@ struct ServerConfig {
     limits: connection::Limits,
     socket: connection::SocketOptions,
     node_http: bool,
+    require_host: bool,
     tls: Option<tokio_rustls::TlsAcceptor>,
     server_id: u64,
     bound_addr: Option<SocketAddr>,
@@ -175,6 +176,7 @@ enum OutboundBody {
 struct OutboundResponse {
     exhausted: bool,
     status: StatusCode,
+    reason: Option<hyper::ext::ReasonPhrase>,
     headers: Vec<(String, String)>,
     body: OutboundBody,
     done_guard: Option<ResponseFlushGuard>,
@@ -465,13 +467,20 @@ fn simple_response(status: StatusCode, body: &'static str) -> hyper::Response<Hy
         .unwrap()
 }
 
-fn build_hyper_response(out: OutboundResponse) -> hyper::Response<HyperRespBody> {
+fn build_hyper_response(out: OutboundResponse, node_http: bool) -> hyper::Response<HyperRespBody> {
     let mut b = hyper::Response::builder().status(out.status);
+    if let Some(reason) = out.reason {
+        b = b.extension(reason);
+    }
     for (k, v) in out.headers {
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&v),
-        ) {
+        // Node strings carry one Latin-1 code point per wire byte.
+        let value = if node_http && !v.is_ascii() {
+            let bytes: Result<Vec<u8>, _> = v.chars().map(u8::try_from).collect();
+            bytes.ok().and_then(|b| HeaderValue::from_bytes(&b).ok())
+        } else {
+            HeaderValue::from_str(&v).ok()
+        };
+        if let (Ok(hn), Some(hv)) = (HeaderName::from_bytes(k.as_bytes()), value) {
             b = b.header(hn, hv);
         }
     }
@@ -512,7 +521,7 @@ impl std::future::Future for TokioSleep {
 impl hyper::rt::Sleep for TokioSleep {}
 
 async fn handle_hyper_request(
-    req: hyper::Request<Incoming>,
+    mut req: hyper::Request<Incoming>,
     cfg: Arc<ServerConfig>,
     connection: Option<Arc<HttpConnection>>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
@@ -545,7 +554,7 @@ async fn handle_hyper_request(
             auth
         }
         None => {
-            if req.version() == http::Version::HTTP_11 {
+            if cfg.require_host && req.version() == http::Version::HTTP_11 {
                 return Ok(simple_response(StatusCode::BAD_REQUEST, "Missing Host header"));
             }
             cfg.bound_addr.map_or_else(|| "localhost".into(), |addr| addr.to_string())
@@ -599,12 +608,22 @@ async fn handle_hyper_request(
     let scheme = if cfg.tls.is_some() { "https" } else { "http" };
     let full_url = format!("{scheme}://{host_authority}{path_norm}");
 
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(req.headers().len());
-    for (k, v) in req.headers() {
-        if let Ok(vs) = v.to_str() {
-            headers.push((k.as_str().to_string(), vs.to_string()));
+    let headers = if let Some(fields) = req.extensions_mut().remove::<pipeline::WireFields>() {
+        fields.0
+    } else {
+        let mut headers = Vec::with_capacity(req.headers().len());
+        for (k, v) in req.headers() {
+            if cfg.node_http {
+                headers.push((
+                    k.to_string(),
+                    v.as_bytes().iter().copied().map(char::from).collect(),
+                ));
+            } else if let Ok(vs) = v.to_str() {
+                headers.push((k.to_string(), vs.to_string()));
+            }
         }
-    }
+        headers
+    };
 
     // @ref LLP 0019.003#5-http-server — only the Node server pulls
     // request bodies incrementally. The Web listener gets a validated body.
@@ -728,7 +747,7 @@ async fn handle_hyper_request(
             {
                 c.mark_exhausted();
             }
-            Ok(build_hyper_response(out_resp))
+            Ok(build_hyper_response(out_resp, cfg.node_http))
         }
         Err(_) => {
             cancel_guard.armed = false;
@@ -1011,6 +1030,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 limits: connection::Limits::new(args),
                 socket: connection::SocketOptions::new(args, node_http),
                 node_http,
+                require_host: !node_http || args.get(20).and_then(|v| v.as_bool()) != Some(false),
                 tls,
                 server_id,
                 bound_addr,
@@ -1093,6 +1113,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 let _ = tx.send(OutboundResponse {
                     exhausted: false,
                     status,
+                    reason: None,
                     headers,
                     body: OutboundBody::Full(body_bytes),
                     done_guard: ch.guard.take(),
@@ -1105,6 +1126,17 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             let status_u16 = args.get(1).and_then(|v| v.as_f64()).unwrap_or(200.0) as u16;
             let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            // The Web host passes four arguments. The Node host validates
+            // the phrase before committing its response and uses Latin-1.
+            let reason = if args.len() > 4 {
+                let text = to_string_val(vm, args[2])?;
+                let bytes: Result<Vec<u8>, _> = text.chars().map(u8::try_from).collect();
+                bytes
+                    .ok()
+                    .and_then(|v| hyper::ext::ReasonPhrase::try_from(v).ok())
+            } else {
+                None
+            };
             let headers = read_header_pairs(vm, args.get(3).copied().unwrap_or(Value::UNDEFINED))?;
             let (stream_tx, stream_rx) = tokio_mpsc::channel::<StreamFrame>(OUTBOUND_CHUNK_CHANNEL_CAP);
             // @ref LLP 0019.003#5-http-server — queue the first write
@@ -1140,6 +1172,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                     .send(OutboundResponse {
                         exhausted: args.get(7).and_then(|v| v.as_bool()) == Some(true),
                         status,
+                        reason,
                         headers,
                         body: OutboundBody::Stream(StreamingRespBody {
                             rx: stream_rx,

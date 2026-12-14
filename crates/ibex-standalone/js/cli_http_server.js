@@ -284,6 +284,7 @@ export function init(host, handle) {
       onConnection && options.noDelay,
       onConnection && options.keepAlive,
       onConnection && options.keepAliveInitialDelay,
+      options.requireHostHeader,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
@@ -586,6 +587,44 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     };
   }
 
+  function headerKey(name) {
+    if (typeof name !== "string") throw ctx.argumentTypeError("name","string",name);
+    return name.toLowerCase();
+  }
+  function headerList(headers) {
+    if (Array.isArray(headers[0])) return headers;
+    if (headers.length % 2)
+      throw error("ERR_INVALID_ARG_VALUE", "The argument 'headers' is invalid", TypeError);
+    const pairs = [];
+    for (let i=0; i<headers.length; i+=2) pairs.push([headers[i],headers[i+1]]);
+    return pairs;
+  }
+  // @ref LLP 0019.003#52-http-client — retain repeated pairs and wire
+  // spelling. Only arrays within one field participate in joining.
+  function headerPairs(pairs,unique) {
+    const out = [];
+    for (const [name,value] of pairs) {
+      validateHeaderName(name);
+      const key = name.toLowerCase();
+      const values = Array.isArray(value) ? value : [value];
+      const join = key === "cookie" || unique?.has(key);
+      const parts = [];
+      for (const item of values) {
+        if (item === undefined) validateHeaderValue(name,item);
+        const text = String(item);
+        validateHeaderValue(name,text);
+        if (join) parts.push(text);
+        else out.push([name,text]);
+      }
+      if (join && parts.length) out.push([name,parts.join("; ")]);
+    }
+    return out;
+  }
+  function uniqueHeaders(names) {
+    if (Array.isArray(names)) return new Set(names.map(headerKey));
+  }
+  ctx.httpHeaders = {headerList,headerPairs,uniqueHeaders};
+
   function initOutgoing(msg) {
     msg.headersSent = msg.writableEnded = msg.writableFinished = false;
     msg.writableNeedDrain = msg.destroyed = msg.closed = false;
@@ -607,8 +646,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
     get connection() { return this.socket; }
     set connection(socket) { this.socket = socket; }
-    _checkHeaders() {
-      if (this.headersSent) throw error("ERR_HTTP_HEADERS_SENT", "Headers already sent");
+    _checkHeaders(action = "set") {
+      if (this.headersSent)
+        throw error("ERR_HTTP_HEADERS_SENT", "Cannot "+action+" headers after they are sent to the client");
     }
     setHeader(name, value) {
       this._checkHeaders();
@@ -622,22 +662,36 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       return this;
     }
     appendHeader(name, value) {
+      this._checkHeaders("append");
       const current = this.getHeader(name);
-      return this.setHeader(name, current === undefined ? value : [].concat(current, value));
+      if (current === undefined) return this.setHeader(name,value);
+      return this.setHeader(this._names[name.toLowerCase()], [].concat(current,value));
     }
     setHeaders(headers) {
-      for (const [key, value] of headers) this.setHeader(key, value);
+      this._checkHeaders();
+      if (!(headers instanceof Map) && !(headers instanceof Headers))
+        throw ctx.argumentTypeError("headers","Headers or Map",headers);
+      const cookies = [];
+      for (const [key, value] of headers) {
+        if (headerKey(key) === "set-cookie") cookies.push(...(Array.isArray(value) ? value : [value]));
+        else this.setHeader(key,value);
+      }
+      if (cookies.length) this.setHeader("Set-Cookie",cookies);
       return this;
     }
-    getHeader(name) { return this._headers[name.toLowerCase()]; }
+    getHeader(name) { return this._headers[headerKey(name)]; }
+    _headerPairs(unique) {
+      return headerPairs(this.getHeaderNames().map(key => [this._names[key],this._headers[key]]),unique);
+    }
     getHeaderNames() { return Object.keys(this._headers); }
     getRawHeaderNames() { return Object.values(this._names); }
     getHeaders() { return Object.assign(Object.create(null), this._headers); }
-    hasHeader(name) { return Object.hasOwn(this._headers, name.toLowerCase()); }
+    hasHeader(name) { return Object.hasOwn(this._headers, headerKey(name)); }
     removeHeader(name) {
-      this._checkHeaders();
-      const key = name.toLowerCase();
+      this._checkHeaders("remove");
+      const key = headerKey(name);
       if (key === "connection") this._removedConnection = true;
+      if (key === "date") this.sendDate = false;
       delete this._names[key];
       delete this._headers[key];
     }
@@ -687,25 +741,32 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       if (callback) proc.nextTick(callback);
     }
     writeHead(status, reason, headers) {
-      this._checkHeaders();
+      this._checkHeaders("write");
+      const code = Number(status);
+      if (!Number.isInteger(code) || code < 200 || code > 999) {
+        const value = typeof status === "string" ? status : modules["node:util"].inspect(status);
+        throw error("ERR_HTTP_INVALID_STATUS_CODE", "Invalid status code: " + value, RangeError);
+      }
+      this.statusCode = status = code;
       if (typeof reason === "string") this.statusMessage = reason;
-      else headers = reason;
-      if (Array.isArray(headers) && Array.isArray(headers[0])) {
-        for (const [name, value] of headers) this.appendHeader(name, value);
-      } else if (Array.isArray(headers)) {
-        for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
+      else if (reason != null) headers = reason;
+      if (this.statusMessage === undefined) this.statusMessage = STATUS_CODES[status] || "unknown";
+      validateHeaderValue("statusMessage", this.statusMessage);
+      if (Array.isArray(headers)) {
+        const entries = headerList(headers);
+        // writeHead replaces an earlier setHeader once per name while
+        // retaining all occurrences supplied by writeHead itself.
+        for (const [name] of entries) {
+          validateHeaderName(name);
+          delete this._headers[name.toLowerCase()];
+          delete this._names[name.toLowerCase()];
+        }
+        for (const [name,value] of entries) this.appendHeader(name,value);
       } else if (headers) {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
-      this.statusCode = status = Number(status);
-      if (!Number.isInteger(status) || status < 200 || status > 999) {
-        throw error("ERR_HTTP_INVALID_STATUS_CODE", "Invalid status code " + status);
-      }
-      const pairs = [];
-      for (const name of Object.keys(this._headers)) {
-        const v = this._headers[name];
-        for (const value of Array.isArray(v) ? v : [v]) pairs.push([name, String(value)]);
-      }
+      const pairs = this._headerPairs(this._server?._uniqueHeaders);
+      if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", new Date().toUTCString()]);
       // @ref LLP 0019.003#5-http-server — advertise the per-socket
       // request limit and omit keep-alive hints on the final reply.
       if (this._server && !this._removedConnection && !this.hasHeader("connection")) {
@@ -721,7 +782,6 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           pairs.push(["Keep-Alive", "timeout=" + Math.floor(idle / 1000) + limit]);
         }
       }
-      if (this.statusMessage === undefined) this.statusMessage = STATUS_CODES[status] || "unknown";
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
       if (this.hasHeader("trailer") && (!this._hasBody || this.hasHeader("content-length") ||
           this.hasHeader("transfer-encoding") && !/\bchunked\b/i.test(this.getHeader("transfer-encoding")))) {
@@ -734,9 +794,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         // A user-created response can write to an assigned Writable. It
         // has no transport ID and must never enter the Hyper operations.
         if (!this.socket) throw error("ERR_SOCKET_CLOSED", "Response has no socket");
-        validateHeaderValue("statusMessage", this.statusMessage);
         if (!this.hasHeader("connection")) pairs.push(["Connection", "close"]);
-        if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", new Date().toUTCString()]);
         if (this._hasBody && !knownLength && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
           pairs.push(["Transfer-Encoding", "chunked"]);
           this.chunkedEncoding = true;
@@ -781,6 +839,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       const bytes = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
       if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected string or Uint8Array");
       if (!this.headersSent) this._implicitHeader();
+      if (!this._hasBody && this._server?.rejectNonStandardBodyWrites)
+        throw error("ERR_HTTP_BODY_NOT_ALLOWED","Adding content for this request method or response status is not allowed.");
       if (this.destroyed) return false;
       const first = !this._headerSent;
       if (first) this._sendHead(bytes);
@@ -932,7 +992,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       throw error("ERR_OUT_OF_RANGE", `The value of "${key}" must be a non-negative safe integer`, RangeError);
     return value;
   }
-  const serverOptions = ["shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer",
+  const serverOptions = ["rejectNonStandardBodyWrites","requireHostHeader","joinDuplicateHeaders","uniqueHeaders","shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer",
     "headersTimeout", "requestTimeout", "connectionsCheckingInterval", "noDelay", "keepAlive", "keepAliveInitialDelay"];
   class ServerImpl extends EventEmitter {
     // @ref LLP 0019.003#5-http-server — never include headers from
@@ -960,7 +1020,15 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         if (options.shouldUpgradeCallback !== undefined && typeof options.shouldUpgradeCallback !== "function")
           throw new TypeError("shouldUpgradeCallback must be a function");
         this.shouldUpgradeCallback = options.shouldUpgradeCallback;
+        for (const key of ["requireHostHeader","joinDuplicateHeaders","rejectNonStandardBodyWrites"]) {
+          if (options[key] !== undefined && typeof options[key] !== "boolean")
+            throw ctx.argumentTypeError("options."+key,"boolean",options[key]);
+        }
       }
+      this.rejectNonStandardBodyWrites = options?.rejectNonStandardBodyWrites;
+      this.requireHostHeader = options?.requireHostHeader !== false;
+      this.joinDuplicateHeaders = options?.joinDuplicateHeaders;
+      this._uniqueHeaders = uniqueHeaders(options?.uniqueHeaders);
       this.listening = false;
       this.timeout = 0;
       this.maxRequestsPerSocket = 0;
@@ -1058,6 +1126,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           req.httpVersion = "1." + minor;
           req.method = method;
           req.url = url.slice(url.indexOf("/", url.indexOf("://") + 3));
+          req.joinDuplicateHeaders = this.joinDuplicateHeaders;
           for (const pair of pairs) req._addHeaderLines(pair);
           if (body === undefined) startUpload(req, state, id);
           else {
@@ -1138,7 +1207,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         };
         const {headersTimeout,requestTimeout,connectionsCheckingInterval,noDelay,keepAlive,keepAliveInitialDelay} = this;
         this._server = listen({port, hostname, headersTimeout, requestTimeout, connectionsCheckingInterval,
-          noDelay,keepAlive,keepAliveInitialDelay},
+          noDelay,keepAlive,keepAliveInitialDelay,requireHostHeader:this.requireHostHeader},
           ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe,
           ctx.bindContext ? ctx.bindContext(accept) : accept);
         this._socketPath = pipe?.path;

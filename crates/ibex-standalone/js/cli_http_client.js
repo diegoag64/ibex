@@ -9,6 +9,7 @@ export function init(host, handle) {
   const failed = channel("http.client.request.error");
   const finished = channel("http.client.response.finish");
   const { IncomingMessage, OutgoingMessage, validateHeaderName, validateHeaderValue } = http;
+  const {headerList,headerPairs,uniqueHeaders} = handle._ctx.httpHeaders;
   const maxHeaderSize = 16384;
   const error = (code, message, Type = Error) => Object.assign(new Type(message), {code});
   const hangup = () => error("ECONNRESET", "socket hang up");
@@ -194,19 +195,6 @@ export function init(host, handle) {
     return opts;
   }
 
-  function setHeaders(req, headers) {
-    if (!headers) return;
-    if (Array.isArray(headers)) {
-      if (Array.isArray(headers[0])) {
-        for (const [key, value] of headers) req.appendHeader(key, value);
-      } else {
-        for (let i = 0; i < headers.length; i += 2) req.appendHeader(headers[i], headers[i + 1]);
-      }
-    } else {
-      for (const key of Object.keys(headers)) req.setHeader(key, headers[key]);
-    }
-  }
-
   function validateTimeout(ms) {
     if (typeof ms !== "number")
       throw error("ERR_INVALID_ARG_TYPE", 'The "timeout" argument must be of type number', TypeError);
@@ -262,8 +250,19 @@ export function init(host, handle) {
       this._queue = [];
       this._trailers = "";
       this._bodyDefault = !["GET","HEAD","DELETE","OPTIONS","TRACE","CONNECT"].includes(this.method);
-      setHeaders(this, opts.headers);
-      if (!Array.isArray(opts.headers) && !this.hasHeader("host") && opts.setHost !== false && opts.setDefaultHeaders !== false) {
+      this._uniqueHeaders = uniqueHeaders(opts.uniqueHeaders);
+      if (opts.joinDuplicateHeaders !== undefined && typeof opts.joinDuplicateHeaders !== "boolean")
+        throw handle._ctx.argumentTypeError("options.joinDuplicateHeaders","boolean",opts.joinDuplicateHeaders);
+      if (Array.isArray(opts.headers)) {
+        this._rawFields = headerPairs(headerList(opts.headers),this._uniqueHeaders);
+      } else if (opts.headers) {
+        for (const key of Object.keys(opts.headers)) this.setHeader(key,opts.headers[key]);
+      }
+      const authorityHeader = this.getHeader("host");
+      if (this.agent && authorityHeader && typeof authorityHeader !== "string")
+        throw handle._ctx.argumentTypeError("options.headers.host","string",authorityHeader);
+      const setHost = opts.setHost ?? (opts.setDefaultHeaders !== false);
+      if (!this._rawFields && !authorityHeader && setHost) {
         let authority = hostname.includes(":") && !hostname.startsWith("[") ? "[" + hostname + "]" : hostname;
         if (+port !== +defaultPort) authority += ":" + port;
         this.setHeader("Host", authority);
@@ -377,40 +376,41 @@ export function init(host, handle) {
     }
     _sendHead(length) {
       if (this.headersSent) return;
+      // @ref LLP 0019.003#52-http-client — automatic wire fields do
+      // not change the public collection returned by getHeaders().
+      const pairs = this._rawFields || this._headerPairs(this._uniqueHeaders);
+      const fields = Object.create(null);
+      for (const [name,value] of pairs) fields[name.toLowerCase()] = value;
       const automatic = this._options.setDefaultHeaders !== false;
-      if (automatic && !this.hasHeader("connection"))
-        this.setHeader("Connection", this.shouldKeepAlive ? "keep-alive" : "close");
-      if (/\bclose\b/i.test(this.getHeader("connection"))) this.shouldKeepAlive = false;
-      if (automatic && this._bodyDefault && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
-        if (length !== undefined && !this._trailers) this.setHeader("Content-Length", length);
-        else this.setHeader("Transfer-Encoding", "chunked");
-      }
-      this.chunkedEncoding = /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
-      this._hasBody = this.chunkedEncoding || this.hasHeader("content-length");
-      if (this.hasHeader("transfer-encoding") && this.hasHeader("content-length"))
-        throw error("ERR_HTTP_CONTENT_LENGTH_MISMATCH", "Conflicting request body framing");
-      let wire = this.method + " " + this.path + " HTTP/1.1\r\n";
-      for (const key of this.getHeaderNames()) {
-        const name = this._names[key];
-        const v = this._headers[key];
-        const values = Array.isArray(v) ? (key === "cookie" ? [v.join("; ")] : v) : [v];
-        for (const value of values) {
-          const text = String(value);
-          validateHeaderValue(name, text);
-          wire += name + ": " + text + "\r\n";
+      if (automatic && fields.connection === undefined && !this._removedConnection)
+        pairs.push(["Connection", this.shouldKeepAlive ? "keep-alive" : "close"]);
+      if (/\bclose\b/i.test(fields.connection)) this.shouldKeepAlive = false;
+      let sized = fields["content-length"] !== undefined;
+      let transfer = fields["transfer-encoding"];
+      if (automatic && this._bodyDefault && !sized && transfer === undefined) {
+        if (length !== undefined && !this._trailers) {
+          pairs.push(["Content-Length", String(length)]);
+          sized = true;
+        } else {
+          transfer = "chunked";
+          pairs.push(["Transfer-Encoding", transfer]);
         }
       }
+      this.chunkedEncoding = /\bchunked\b/i.test(transfer);
+      this._hasBody = this.chunkedEncoding || sized;
+      if (transfer !== undefined && sized)
+        throw error("ERR_HTTP_CONTENT_LENGTH_MISMATCH", "Conflicting request body framing");
+      let wire = this.method + " " + this.path + " HTTP/1.1\r\n";
+      for (const [name,value] of pairs) wire += name + ": " + value + "\r\n";
       this.headersSent = true;
       this._enqueue(Buffer.from(wire + "\r\n", "latin1"));
     }
     flushHeaders() { if (!this.destroyed) this._sendHead(); }
     addTrailers(headers) {
-      for (const [name, value] of Array.isArray(headers) ? headers : Object.entries(headers)) {
-        validateHeaderName(name);
-        const text = String(value);
-        validateHeaderValue(name, text);
-        this._trailers += name + ": " + text + "\r\n";
-      }
+      const entries = Array.isArray(headers) ? headerList(headers) : Object.entries(headers);
+      this._trailers = "";
+      for (const [name,value] of headerPairs(entries,this._uniqueHeaders))
+        this._trailers += name + ": " + value + "\r\n";
     }
     cork() { this.writableCorked++; }
     uncork() { if (this.writableCorked) this.writableCorked--; this._flush(); }
