@@ -371,7 +371,7 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
     let ipc = get(&scope, 6)
         .as_f64()
         .filter(|_| !sync)
-        .map(|fd| fd as i32);
+        .map(|fd| (fd as i32, get(&scope, 8).as_bool() == Some(true)));
     let timeout = get(&scope, 7).as_f64().unwrap_or(0.) as u32;
     let signal = get(&scope, 8).as_f64().unwrap_or(15.) as i32;
     let limit = get(&scope, 9).as_f64().unwrap_or(1048576.) as usize;
@@ -456,7 +456,7 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
             });
             #[cfg(unix)]
             let channel = match ends.ipc {
-                Some(socket) => match super::ipc::Channel::start(id, socket, tx.clone()) {
+                Some(endpoint) => match super::ipc::Channel::start(id, endpoint, None, tx.clone()) {
                     Ok(channel) => Some(channel),
                     Err(e) => {
                         let _ = child.kill();

@@ -1,10 +1,13 @@
-//! @ref LLP 0019.003#44-child-processes — Unix IPC with Node's newline-delimited JSON framing.
-use super::{CliHostHandle, EVENT_LOOP, alloc_str_val, event_loop::HostEvent, throw_errno};
+//! @ref LLP 0019.003#44-child-processes — Unix IPC with Node's JSON and advanced framing.
+use super::{
+    CliHostHandle, EVENT_LOOP, alloc_str_val, alloc_u8_array, event_loop::HostEvent, extract_bytes,
+    throw_errno,
+};
 use ibex_value::Value;
-use ibex_vm::{Vm, VmError, coerce::to_string_val};
+use ibex_vm::{Vm, VmError};
 use std::{
     cell::RefCell,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -21,10 +24,16 @@ use std::{
 mod rights;
 pub(super) const IPC: u16 = 130;
 static SOURCE_EXECUTABLE: OnceLock<bool> = OnceLock::new();
+
+pub(super) struct Endpoint {
+    socket: UnixStream,
+    advanced: bool,
+}
+
 thread_local! {
     // Only the main CLI thread can claim the parent's endpoint. A file worker
     // shares the OS environment but owns a different VM and event loop.
-    static INHERITED: RefCell<Option<(i32, UnixStream)>> = const { RefCell::new(None) };
+    static INHERITED: RefCell<Option<(i32, Endpoint)>> = const { RefCell::new(None) };
 }
 
 /// Take the channel supplied by a parent before opening files or starting threads.
@@ -41,12 +50,16 @@ pub unsafe fn capture_parent_channel(source: bool) -> io::Result<()> {
     let Some(fd) = ipc else {
         return Ok(());
     };
-    if std::env::var("NODE_CHANNEL_SERIALIZATION_MODE").is_ok_and(|s| s != "json") {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unsupported IPC serialization mode",
-        ));
-    }
+    let advanced = match std::env::var("NODE_CHANNEL_SERIALIZATION_MODE").as_deref() {
+        Ok("advanced") => true,
+        Ok("json") | Err(_) => false,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported IPC serialization mode",
+            ));
+        }
+    };
     let mut peer = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
     let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     if fd < 0
@@ -71,14 +84,14 @@ pub unsafe fn capture_parent_channel(source: bool) -> io::Result<()> {
     if owned < 0 {
         return Err(io::Error::last_os_error());
     }
-    let stream = unsafe { UnixStream::from_raw_fd(owned) };
-    INHERITED.with_borrow_mut(|slot| *slot = Some((fd, stream)));
+    let socket = unsafe { UnixStream::from_raw_fd(owned) };
+    INHERITED.with_borrow_mut(|slot| *slot = Some((fd, Endpoint { socket, advanced })));
     Ok(())
 }
 
 #[derive(Default)]
 pub(super) struct Endpoints {
-    pub ipc: Option<UnixStream>,
+    pub ipc: Option<Endpoint>,
     pub pipes: Vec<(usize, std::fs::File)>,
 }
 
@@ -92,17 +105,18 @@ fn duplicate_from(source: &OwnedFd, minimum: i32) -> io::Result<OwnedFd> {
 
 pub(super) fn prepare(
     cmd: &mut Command,
-    ipc: Option<i32>,
+    ipc: Option<(i32, bool)>,
     routes: &[String],
     sync: bool,
 ) -> io::Result<Endpoints> {
     let mut ends = Endpoints::default();
     let mut remap = Vec::<(i32, OwnedFd)>::new();
-    if let Some(fd) = ipc {
+    if let Some((fd, advanced)) = ipc {
         let (local, peer) = UnixStream::pair()?;
+        let mode = if advanced { "advanced" } else { "json" };
         cmd.env("NODE_CHANNEL_FD", fd.to_string())
-            .env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
-        ends.ipc = Some(local);
+            .env("NODE_CHANNEL_SERIALIZATION_MODE", mode);
+        ends.ipc = Some(Endpoint { socket: local, advanced });
         remap.push((fd, peer.into()));
     }
     for [dest, source] in routes.as_chunks::<2>().0 {
@@ -184,13 +198,20 @@ pub(super) fn prepare(
     Ok(ends)
 }
 
+pub enum Payload {
+    Json(String),
+    Advanced(Vec<u8>),
+}
+
 pub enum Event {
-    Read(Option<(String, Option<OwnedFd>)>),
+    Read(Option<(Payload, Option<OwnedFd>)>),
     Written(Option<io::Error>),
 }
 
 pub struct Channel {
     socket: UnixStream,
+    advanced: bool,
+    file: super::fs_ops::ChannelFile,
     // @ref LLP 0019.003#44-child-processes — retain the source until the
     // other process has acknowledged this handle, even after a short write.
     outgoing: std::collections::VecDeque<OwnedFd>,
@@ -262,6 +283,37 @@ fn read_frame(reader: &mut BufReader<rights::Reader>) -> io::Result<(String, Opt
     }
 }
 
+// @ref LLP 0019.003#44-child-processes — never reserve memory based on
+// the advertised length alone. Read exactly one packet so a descriptor
+// attached to the next header cannot be claimed by the current message.
+fn read_advanced(reader: &mut rights::Reader) -> io::Result<(Payload, Option<OwnedFd>)> {
+    let mut receive = |buf: &mut [u8]| loop {
+        match reader.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(&reader.socket, libc::POLLIN)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    };
+    let mut header = [0; 4];
+    let mut offset = 0;
+    while offset < header.len() {
+        offset += receive(&mut header[offset..])?;
+    }
+    let length = u32::from_be_bytes(header) as usize;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 64 * 1024];
+    while bytes.len() < length {
+        let count = (length - bytes.len()).min(chunk.len());
+        let n = receive(&mut chunk[..count])?;
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    if reader.handles.len() > 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((Payload::Advanced(bytes), reader.handles.pop_front()))
+}
+
 fn write_tail(
     writer: &mut UnixStream,
     mut bytes: &[u8],
@@ -286,10 +338,12 @@ impl Channel {
 
     pub(super) fn start(
         id: u64,
-        socket: UnixStream,
+        Endpoint { socket, advanced }: Endpoint,
+        inherited: Option<i32>,
         events: Sender<HostEvent>,
     ) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
+        let file = super::fs_ops::ChannelFile::attach(inherited, &socket)?;
         let mut reader = BufReader::new(rights::Reader {
             socket: socket.try_clone()?,
             handles: Default::default(),
@@ -301,12 +355,17 @@ impl Channel {
                 // Acknowledge one frame per event-loop turn. Never accumulate an
                 // unbounded queue of owned messages behind a blocked JS thread.
                 loop {
-                    let Ok(line) = read_frame(&mut reader) else {
+                    let packet = if advanced {
+                        read_advanced(reader.get_mut())
+                    } else {
+                        read_frame(&mut reader).map(|(text, fd)| (Payload::Json(text), fd))
+                    };
+                    let Ok(frame) = packet else {
                         let _ = events.send(HostEvent::Ipc(id, Event::Read(None)));
                         break;
                     };
                     if events
-                        .send(HostEvent::Ipc(id, Event::Read(Some(line))))
+                        .send(HostEvent::Ipc(id, Event::Read(Some(frame))))
                         .is_err()
                         || ready.recv().is_err()
                     {
@@ -316,6 +375,8 @@ impl Channel {
             })?;
         Ok(Self {
             socket,
+            advanced,
+            file,
             incoming: None,
             outgoing: Default::default(),
             next,
@@ -327,22 +388,27 @@ impl Channel {
     fn send(
         &mut self,
         id: u64,
-        mut line: String,
+        mut bytes: Vec<u8>,
         events: Sender<HostEvent>,
         mut fd: Option<OwnedFd>,
     ) -> io::Result<usize> {
         if self.writing {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if fd.is_some() && !line.starts_with(r#"{"cmd":"NODE_HANDLE","#) {
-            line.insert(0, '\0');
+        if self.advanced {
+            let size = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+            bytes.reserve_exact(4);
+            bytes.splice(..0, size.to_be_bytes());
+        } else {
+            if fd.is_some() && !bytes.starts_with(br#"{"cmd":"NODE_HANDLE","#) {
+                bytes.insert(0, 0);
+            }
+            bytes.push(b'\n');
         }
-        line.push('\n');
         // Small sends must already be in the kernel if JS immediately calls
         // process.exit(). Never let a full socket stall the VM or its reader.
-        let bytes = line.as_bytes();
         let offset = loop {
-            match rights::write(&mut self.socket, bytes, &mut fd) {
+            match rights::write(&mut self.socket, &bytes, &mut fd) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break 0,
@@ -355,7 +421,7 @@ impl Channel {
             thread::Builder::new()
                 .name("ibex-ipc-write".into())
                 .spawn(move || {
-                    let error = write_tail(&mut writer, &line.as_bytes()[offset..], fd).err();
+                    let error = write_tail(&mut writer, &bytes[offset..], fd).err();
                     let _ = events.send(HostEvent::Ipc(id, Event::Written(error)));
                 })?;
             self.writing = true;
@@ -369,12 +435,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let id = number(0) as u64;
     let action = number(1) as u8;
     if action == 0 {
-        let Some((fd, socket)) = INHERITED.with_borrow_mut(Option::take) else {
+        let Some((fd, endpoint)) = INHERITED.with_borrow_mut(Option::take) else {
             return Ok(Value::from_f64(-1.));
         };
         let tx = EVENT_LOOP.with_borrow(|el| el.sender());
-        let channel =
-            Channel::start(0, socket, tx).map_err(|e| throw_errno(vm, &e, "open", None))?;
+        let channel = Channel::start(0, endpoint, Some(fd), tx)
+            .map_err(|e| throw_errno(vm, &e, "open", None))?;
         EVENT_LOOP.with_borrow_mut(|el| el.channels.insert(0, channel));
         return Ok(Value::from_f64(fd as f64));
     }
@@ -388,8 +454,13 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             .ok_or_else(|| super::throw_io(vm, "Missing IPC handle"))?;
         return super::tcp_ops::import_handle(vm, fd, number(2) == 1.);
     }
-    let line = if action == 3 {
-        Some(to_string_val(
+    if action == 11 {
+        return Ok(Value::from_bool(EVENT_LOOP.with_borrow(|el| {
+            el.channels.get(&id).is_some_and(|ch| ch.advanced)
+        })));
+    }
+    let payload = if action == 3 {
+        Some(extract_bytes(
             vm,
             args.get(2).copied().unwrap_or(Value::UNDEFINED),
         )?)
@@ -405,6 +476,9 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         let Some(ch) = el.channels.get_mut(&id) else {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         };
+        if action == 12 {
+            return Ok(ch.file.id as usize);
+        }
         #[cfg(feature = "net")]
         if action == 8 {
             ch.outgoing.push_back(el.tcp.duplicate(number(2) as u64)?);
@@ -414,14 +488,14 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             ch.outgoing.pop_front();
             return Ok(0);
         }
-        if let Some(line) = line {
+        if let Some(bytes) = payload {
             if args.get(4).and_then(|v| v.as_bool()) == Some(true) {
                 let fd = ch
                     .outgoing
                     .front()
                     .ok_or(io::ErrorKind::InvalidInput)?
                     .try_clone()?;
-                return ch.send(id, line, tx, Some(fd));
+                return ch.send(id, bytes, tx, Some(fd));
             }
             #[cfg(feature = "net")]
             let fd = args
@@ -431,7 +505,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                 .transpose()?;
             #[cfg(not(feature = "net"))]
             let fd = None;
-            return ch.send(id, line, tx, fd);
+            return ch.send(id, bytes, tx, fd);
         }
         #[cfg(feature = "net")]
         if action == 6 && id == 0 {
@@ -466,8 +540,12 @@ pub(super) fn deliver(
         return Ok(());
     };
     let (kind, value) = match event {
-        Event::Read(Some((line, fd))) => {
-            let data = alloc_str_val(vm, &line).map_err(|_| VmError::OutOfMemory)?;
+        Event::Read(Some((payload, fd))) => {
+            let data = match payload {
+                Payload::Json(text) => alloc_str_val(vm, &text),
+                Payload::Advanced(bytes) => alloc_u8_array(vm, bytes),
+            }
+            .map_err(|_| VmError::OutOfMemory)?;
             let kind = if fd.is_some() { 6. } else { 4. };
             EVENT_LOOP.with_borrow_mut(|el| {
                 if let Some(ch) = el.channels.get_mut(&id) {
@@ -496,6 +574,31 @@ pub(super) fn deliver(
         let _ = next.send(());
     }
     result
+}
+
+#[test]
+fn advanced_header_does_not_consume_the_next_handle_or_allocate_on_truncation() {
+    use std::io::Write;
+    let (mut sender, socket) = UnixStream::pair().unwrap();
+    let mut reader = rights::Reader {
+        socket,
+        handles: Default::default(),
+    };
+    let (handle, mut peer) = UnixStream::pair().unwrap();
+    sender.write_all(b"\0\0\0\x02\n\0").unwrap();
+    write_tail(&mut sender, b"\0\0\0\x01x", Some(handle.into())).unwrap();
+    sender.write_all(&u32::MAX.to_be_bytes()).unwrap();
+    drop(sender);
+    let (first, none) = read_advanced(&mut reader).unwrap();
+    assert!(matches!(first, Payload::Advanced(data) if data == b"\n\0"));
+    assert!(none.is_none());
+    let (second, fd) = read_advanced(&mut reader).unwrap();
+    assert!(matches!(second, Payload::Advanced(data) if data == b"x"));
+    UnixStream::from(fd.unwrap()).write_all(b"y").unwrap();
+    let mut data = [0];
+    peer.read_exact(&mut data).unwrap();
+    assert_eq!(data, [b'y']);
+    assert!(matches!(read_advanced(&mut reader), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
 }
 
 #[test]

@@ -13,7 +13,7 @@ export function init(host, handle) {
   const errors = {E:EvalError, R:RangeError, F:ReferenceError, S:SyntaxError, T:TypeError, U:URIError};
   const flagBits = "gimyus dv";
 
-  function serialize(root) {
+  function encode(root, ipc) {
     let bytes = Buffer.alloc(128), pos = 0;
     const ids = new Map();
     function reserve(n) {
@@ -100,10 +100,17 @@ export function init(host, handle) {
         return uint(length);
       }
       if (ArrayBuffer.isView(value)) {
-        const type = Buffer.isBuffer(value) ? 10 : views.findIndex(C => C && value instanceof C);
+        const type = value.constructor === Buffer ? 10 : views.findIndex(C => C && value instanceof C);
         if (type < 0) throw new Error("Unknown array view");
-        tag("\\"); uint(type);
+        tag("\\");
+        if (ipc) uint(0);
+        uint(type);
         return block(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+      }
+      const snapshot = ipc && handle._ctx.ipcPortSnapshot?.(value);
+      if (snapshot) {
+        tag("\\"); uint(1);
+        return write(snapshot);
       }
       if (value instanceof ArrayBuffer) { tag("B"); return block(new Uint8Array(value)); }
       if (value instanceof Date) { tag("D"); return double(value.getTime()); }
@@ -148,7 +155,7 @@ export function init(host, handle) {
     return Buffer.from(bytes.buffer, 0, pos);
   }
 
-  function deserialize(input) {
+  function decode(input, ipc) {
     if (!ArrayBuffer.isView(input))
       throw Object.assign(new TypeError("Expected a buffer view"), {code:"ERR_INVALID_ARG_TYPE"});
     const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
@@ -263,6 +270,19 @@ export function init(host, handle) {
           return obj;
         }
         case "B": case "\\": {
+          if (ipc && tag === "\\") {
+            const kind = uint();
+            if (kind === 1) {
+              // The host object and its property snapshot have distinct
+              // wire IDs. A later reference to either names the same copy.
+              if (peek() !== "o") invalid();
+              take(1);
+              const snapshot = remember({});
+              remember(snapshot);
+              return properties(snapshot, "{");
+            }
+            if (kind !== 0) throw Object.assign(new Error("Invalid IPC host object"), {code:"ERR_INVALID_STATE"});
+          }
           const type = tag === "B" ? -1 : uint(), n = uint(), start = take(n);
           const raw = new Uint8Array(n);
           raw.set(bytes.subarray(start,pos));
@@ -291,6 +311,14 @@ export function init(host, handle) {
     return read();
   }
 
+  function serialize(value) { return encode(value,false); }
+  function deserialize(input) { return decode(input,false); }
   if (!handle) return {serialize, deserialize};
+  // @ref LLP 0019.003#44-child-processes — IPC adds a host object
+  // discriminator. Keep the public serializer and script contexts unchanged.
+  handle._ctx.advancedIpc = {
+    encode(value) { return encode(value,true); },
+    decode(input) { return decode(input,true); },
+  };
   Object.assign(handle._ctx.modules["node:v8"], {serialize, deserialize});
 }

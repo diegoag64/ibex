@@ -3,7 +3,7 @@
 export function init(host, handle) {
   const {proc, EventEmitter, activeChildren, bindContext, modules} = handle._ctx;
   const INHERIT = 0, REF = 1, UNREF = 2, SEND = 3, CLOSE = 4, CAN_FORK = 5;
-  const RESERVE = 8, RELEASE = 9, CLAIM = 10;
+  const RESERVE = 8, RELEASE = 9, CLAIM = 10, ADVANCED = 11, FD = 12;
   const error = (code, message) => Object.assign(new Error(message), {code});
   const invalid = (code, message) => Object.assign(new TypeError(message), {code});
   // The handle belongs to a particular outbound frame, including
@@ -15,6 +15,10 @@ export function init(host, handle) {
   };
 
   function connect(target, id, fd, onClose) {
+    // @ref LLP 0019.003#44-child-processes — use the channel's negotiated
+    // format for control messages and handle acknowledgements too.
+    const {encode,decode} = host.ipc(id, ADVANCED) ? handle._ctx.advancedIpc :
+      {encode:JSON.stringify,decode:JSON.parse};
     const channel = new EventEmitter();
     const incoming = [], queue = [];
     let manual = false, pending, backlog = 0, closing = false, awaiting;
@@ -33,7 +37,7 @@ export function init(host, handle) {
           if (cmd === "NODE_HANDLE_NACK" && ++frame.attempts < 4) {
             frame.cb = undefined;
             queue.unshift(frame);
-            backlog += frame.text.length;
+            backlog += frame.payload.length;
           } else host.ipc(id, RELEASE);
           flush();
         }
@@ -166,17 +170,17 @@ export function init(host, handle) {
     // Acknowledgements can pass the handle queue. If both ends send
     // sockets at once, waiting behind our own handle would deadlock.
     function acknowledge(ok) {
-      const text = JSON.stringify({cmd:ok ? "NODE_HANDLE_ACK" : "NODE_HANDLE_NACK"});
-      queue.unshift({text, control:true, cb:()=>{}});
-      backlog += text.length;
+      const payload = encode({cmd:ok ? "NODE_HANDLE_ACK" : "NODE_HANDLE_NACK"});
+      queue.unshift({payload, control:true, cb:()=>{}});
+      backlog += payload.length;
       flush();
     }
     function flush() {
       while (!pending && queue.length && (!awaiting || queue[0].control)) {
         const item = queue.shift();
-        backlog -= item.text.length;
+        backlog -= item.payload.length;
         try {
-          const bytes = host.ipc(id, SEND, item.text, item.socket?._id, item.transfer);
+          const bytes = host.ipc(id, SEND, item.payload, item.socket?._id, item.transfer);
           if (item.transfer) awaiting = item;
           if (bytes) pending = {bytes, cb:item.cb, frame:item};
           else complete(item.cb, null);
@@ -216,7 +220,7 @@ export function init(host, handle) {
       }
       const transfer = !!endpoint?._id && !!endpoint._handle;
       const key = !listener && endpoint?.server?._connectionKey;
-      const text = JSON.stringify(transfer ?
+      const payload = encode(transfer ?
         {cmd:"NODE_HANDLE", type:listener ? "net.Server" : "net.Socket", msg:message, key:key || undefined} :
         message);
       if (transfer) {
@@ -225,8 +229,8 @@ export function init(host, handle) {
         if (!listener && !options?.keepOpen) handle._ctx.netTransfer.detach(endpoint);
       }
       const queued = !!awaiting;
-      queue.push({text, cb, socket:sockets.get(message), transfer, attempts:0});
-      backlog += text.length;
+      queue.push({payload, cb, socket:sockets.get(message), transfer, attempts:0});
+      backlog += payload.length;
       flush();
       if (queued) return queue.length === 1;
       return (pending?.bytes || 0) + backlog < 128 * 1024;
@@ -253,7 +257,7 @@ export function init(host, handle) {
         // can close a connection before the cluster server receives it.
         let active = true;
         try {
-          emit(JSON.parse(value), {
+          emit(decode(value), {
             close(cb) {
               if (!active) return;
               active = false;
@@ -268,12 +272,12 @@ export function init(host, handle) {
           });
         } finally { active = false; }
       } else if (target.channel) {
-        emit(JSON.parse(value));
+        emit(decode(value));
       }
     };
   }
 
-  handle._ctx.connectIpc = connect;
+  handle._ctx.connectIpc = (child,id,closed) => connect(child,id,host.ipc(id, FD),closed);
   handle._ctx.canFork = () => host.ipc(0, CAN_FORK);
   handle._ctx.restoreIpc = () => {
     const fd = host.ipc(0, INHERIT);

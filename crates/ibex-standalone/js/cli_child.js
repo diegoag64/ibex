@@ -62,12 +62,15 @@ export function init(host, handle, validators) {
     if (!Array.isArray(slots) || slots.length > 65536)
       throw Object.assign(new TypeError("Unsupported stdio configuration"), {code:"ERR_INVALID_ARG_VALUE"});
     const ipc = slots.indexOf("ipc");
+    const mode = opts.serialization;
+    if (!sync && mode !== undefined && mode !== "json" && mode !== "advanced")
+      throw Object.assign(new TypeError("The property 'options.serialization' must be one of: " +
+        "undefined, 'json', 'advanced'. Received " + modules["node:util"].inspect(mode)),
+        {code:"ERR_INVALID_ARG_VALUE"});
     if (ipc >= 0) {
       if (!handle._ctx.connectIpc) throw Object.assign(new Error("IPC is unavailable on this host"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
       if (slots.lastIndexOf("ipc") !== ipc)
         throw Object.assign(new Error("Child process can have only one IPC pipe"), {code:"ERR_IPC_ONE_PIPE"});
-      if (opts.serialization != null && opts.serialization !== "json")
-        throw Object.assign(new TypeError("Only JSON IPC serialization is supported"), {code:"ERR_INVALID_ARG_VALUE"});
     }
     // Keep the common three descriptors in the mask. Explicit remaps
     // and extra pipes need their full slot numbers, independently of IPC.
@@ -101,7 +104,7 @@ export function init(host, handle, validators) {
       else throw Object.assign(new TypeError("Unsupported stdio entry at index " + fd), {code:"ERR_INVALID_ARG_VALUE"});
     }
     const envPairs = packEnvPairs(opts.env ?? proc.env);
-    return {file, argv0, argv, cwd, mask, envPairs, options:opts, ipc, count, routes, shared};
+    return {file, argv0, argv, cwd, mask, envPairs, options:opts, ipc, count, routes, shared, mode};
   }
 
   // The host stops the outstanding read before duplicating its pipe.
@@ -197,7 +200,7 @@ export function init(host, handle, validators) {
   // @ref LLP 0019.003#44-child-processes — each handle has its own reference.
   // The wait result triggers exit. Only the last handle to close triggers close.
   function spawn(cmd, args = [], opts = {}) {
-    const {file, argv0, argv, cwd, mask, envPairs, options, ipc, count, routes, shared} =
+    const {file, argv0, argv, cwd, mask, envPairs, options, ipc, count, routes, shared, mode} =
       launchOptions(cmd, args, opts);
     const {timeout, signal, killSignal = "SIGTERM"} = options;
     if (timeout != null) checkInt(timeout, "timeout", 0xffffffff);
@@ -225,7 +228,8 @@ export function init(host, handle, validators) {
         cwd:cwd || undefined, envPairs:pairs, stdio}});
     }
     pauseShared(shared);
-    const result = host.spawnAsync(file, argv, cwd, mask, envPairs, argv0, ipc < 0 ? undefined : ipc, routes);
+    const result = host.spawnAsync(file, argv, cwd, mask, envPairs, argv0,
+      ipc < 0 ? undefined : ipc, routes, mode === "advanced");
     const {id, pid, error} = result;
     if (error) {
       if (spawnTrace.error.hasSubscribers) spawnTrace.error.publish({process:ch, error});
@@ -306,7 +310,7 @@ export function init(host, handle, validators) {
     let onIpc;
     if (ipc >= 0) {
       remaining++;
-      onIpc = handle._ctx.connectIpc(ch, id, ipc, () => closed());
+      onIpc = handle._ctx.connectIpc(ch, id, () => closed());
     }
     activeChildren.set(id, bind((fd, payload) => {
       if (fd >= 4) {

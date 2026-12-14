@@ -150,6 +150,56 @@ pub fn reset_fd_table() {
     });
 }
 
+// @ref LLP 0019.003#41-file-io — process.channel.fd is a public
+// descriptor. Reserve its number while the channel is live.
+// Keeping a second reference prevents net.Socket from adopting the IPC reader.
+#[cfg(unix)]
+pub(super) struct ChannelFile {
+    pub(super) id: i32,
+    file: Arc<Descriptor>,
+}
+
+fn next_fd(table: &mut (i32, HashMap<i32, Arc<Descriptor>>)) -> i32 {
+    while table.1.contains_key(&table.0) {
+        table.0 += 1;
+    }
+    let id = table.0;
+    table.0 += 1;
+    id
+}
+
+#[cfg(unix)]
+impl ChannelFile {
+    pub(super) fn attach(
+        inherited: Option<i32>,
+        socket: &std::os::unix::net::UnixStream,
+    ) -> io::Result<Self> {
+        use std::os::fd::AsFd;
+        let file = Arc::new(Descriptor::Disk(socket.as_fd().try_clone_to_owned()?.into()));
+        FD_TABLE.with_borrow_mut(|table| {
+            let id = inherited.unwrap_or_else(|| next_fd(table));
+            let std::collections::hash_map::Entry::Vacant(slot) = table.1.entry(id) else {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            };
+            slot.insert(file.clone());
+            Ok(Self { id, file })
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChannelFile {
+    fn drop(&mut self) {
+        // The file table can already be gone during thread teardown.
+        let _ = FD_TABLE.try_with(|table| {
+            let mut table = table.borrow_mut();
+            if table.1.get(&self.id).is_some_and(|d| Arc::ptr_eq(d, &self.file)) {
+                table.1.remove(&self.id);
+            }
+        });
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn child_fd(id: i32) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::AsFd;
@@ -603,11 +653,7 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
         Output::File(file) => {
             let id = FD_TABLE.with(|table| {
                 let mut table = table.borrow_mut();
-                while table.1.contains_key(&table.0) {
-                    table.0 += 1;
-                }
-                let id = table.0;
-                table.0 += 1;
+                let id = next_fd(&mut table);
                 table.1.insert(id, Arc::new(file));
                 id
             });

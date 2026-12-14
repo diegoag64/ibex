@@ -17,6 +17,118 @@ fn run(name: &str, source: &str, expected: &str) {
 }
 
 #[test]
+fn advanced_fork_preserves_graphs_and_large_views() {
+    run(
+        "graph.cjs",
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+const {fork,spawn} = require('node:child_process');
+const fs = require('node:fs');
+const v8 = require('node:v8');
+if (process.argv[2] === 'child') {
+  assert.equal(process.channel.fd, 4);
+  assert.equal(process.env.NODE_CHANNEL_SERIALIZATION_MODE, undefined);
+  process.on('message', msg => process.send(msg));
+} else {
+  for (const serialization of [null,42,'other'])
+    assert.throws(() => spawn(process.execPath,[],{serialization}), {code:'ERR_INVALID_ARG_VALUE'});
+  const child = fork(__filename,['child'],{
+    stdio:['ignore','inherit','inherit','ignore','ipc'], serialization:'advanced',
+  });
+  const fd = child.channel.fd;
+  assert.ok(fs.fstatSync(fd).isSocket());
+  assert.throws(()=>child.send({fn(){}}),/could not be cloned/);
+  const original = Buffer.alloc(1024*1024+2,10);
+  const bytes = original.subarray(1,original.length-1);
+  const key = {x:1};
+  const packet = {key, bytes, data:new Map(), value:1234567890123456789n,
+                  view:new Float64Array([Math.PI,-0,NaN]), other:new DataView(bytes.buffer,1,4)};
+  packet.data.set(key,new Set([packet]));
+  let received = 0, sent = 0;
+  child.on('message', message => {
+    if (++received === 1) {
+      assert.equal(message,42);
+      return;
+    }
+    if (received === 2) {
+      assert.ok(message.data.get(message.key).has(message));
+      assert.equal(message.value,packet.value);
+      assert.deepEqual(message.view,packet.view);
+      assert.equal(message.other.getUint32(0),0x0a0a0a0a);
+      assert.ok(Buffer.isBuffer(message.bytes));
+      assert.equal(message.bytes.length,bytes.length);
+      assert(message.bytes.equals(Buffer.alloc(bytes.length,10)));
+      return;
+    }
+    assert.equal(message,'end');
+    child.disconnect();
+  });
+  child.on('close', code => {
+    assert.equal(code,0);
+    assert.equal(sent,2);
+    assert.equal(received,3);
+    assert.throws(()=>fs.fstatSync(fd),{code:'EBADF'});
+    console.log('drained');
+  });
+  // Hand-craft the first record independently of the IPC writer.
+  const data = v8.serialize(42), prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(data.length);
+  for (const byte of prefix) fs.writeSync(fd,Buffer.from([byte]));
+  fs.writeSync(fd,data);
+  const done = err => { assert.ifError(err); sent++; };
+  child.send(packet,done);
+  bytes.fill(99);
+  child.send('end',done);
+}
+"#,
+        "drained\n",
+    );
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn advanced_ipc_copies_port_properties_without_transferring_ownership() {
+    run(
+        "ports.cjs",
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+if (process.argv[2] === 'child') {
+  process.once('message', ({ports,views})=>{
+    assert.equal(ports[0],ports[1]);
+    assert.deepEqual(ports[0],{visible:'data'});
+    assert(Buffer.isBuffer(views[0]));
+    assert(!Buffer.isBuffer(views[1]));
+    process.send(ports);
+  });
+} else {
+  const {port1,port2}=new (require('node:worker_threads').MessageChannel)();
+  const child = require('node:child_process').fork(__filename,['child'],{serialization:'advanced'});
+  port1.visible = 'data';
+  port1.addEventListener('message',()=>{});
+  port1.unref();
+  const first = new Uint8Array([10]), second = Buffer.from('text');
+  Object.defineProperty(first,'constructor',{value:Buffer});
+  Object.defineProperty(second,'constructor',{value:Uint8Array});
+  child.once('message', ports => {
+    assert.equal(ports[0],ports[1]);
+    port2.once('message', value=>{
+      assert.equal(value,'data');
+      port1.close();
+      port2.close();
+      console.log('retained');
+    });
+    port1.postMessage(ports[0].visible);
+  });
+  child.send({ports:[port1,port1],views:[first,second]});
+}
+"#,
+        "retained\n",
+    );
+}
+
+#[test]
 fn json_order_and_disconnect() {
     run(
         "pipe.cjs",
@@ -61,13 +173,12 @@ if (cluster.isPrimary) {
 #[cfg(feature = "net")]
 #[test]
 fn round_robin_preserves_client_address_and_request_body() {
-    run(
-        "http.mjs",
-        r#"
+    let app = r#"
 import assert from "node:assert/strict";
 import cluster,{isPrimary,Worker} from "node:cluster";
 import http from "node:http";
 if (isPrimary) {
+  cluster.setupPrimary({serialization:'MODE'});
   const ports=[], seen=new Set();
   let exits=0;
   cluster.on("exit",(w,code,signal)=>{
@@ -123,9 +234,11 @@ if (isPrimary) {
     });
   }).listen(0,"127.0.0.1");
 }
-"#,
-        "served\ndrained\n",
-    );
+"#;
+    for mode in ["json", "advanced"] {
+        let source = app.replace("MODE", mode);
+        run("http.mjs", &source, "served\ndrained\n");
+    }
 }
 
 #[cfg(feature = "net")]

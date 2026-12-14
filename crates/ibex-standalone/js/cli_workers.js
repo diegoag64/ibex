@@ -186,6 +186,19 @@ export function init(host, handle) {
       }
     }
   }
+  // @ref LLP 0019.003#44-child-processes — only a child IPC send needs a
+  // property snapshot. Keep EventEmitter and port state in this process.
+  const portState = new Set(["_events","_eventsCount","_maxListeners","_listeners",
+    "_closing","_delivering","_deliver","_ref","_started","_onmessage","_onmessageerror"]);
+  handle._ctx.ipcPortSnapshot = port => {
+    if (!(port instanceof MessagePort)) return;
+    const copy = {};
+    for (const key of Object.keys(port)) {
+      if (portState.has(key) || !Object.hasOwn(port,key)) continue;
+      Object.defineProperty(copy,key,{value:port[key],enumerable:true});
+    }
+    return copy;
+  };
   const {pack, decode, untransferable, uncloneable} = handle._ctx.attachPorts({
     MessagePort, owned, create: id => new MessagePort(key,id),
     // Local clones retain the same inbox without sending a packet to it.
