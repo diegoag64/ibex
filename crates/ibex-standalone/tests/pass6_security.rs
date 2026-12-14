@@ -621,6 +621,98 @@ fn source_stdin_starts_on_demand_and_decodes_across_reads() {
     let _ = fs::remove_dir_all(tmp);
 }
 
+// @ref LLP 0019.003#6-source-loader — legacy CommonJS wrappers and assignment semantics.
+#[cfg(feature = "builder")]
+#[test]
+fn source_commonjs_wrappers_and_non_strict_stores() {
+    let dir = std::env::temp_dir().join(format!("ibex-wrapper-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let strict = "'use strict'; Object.keys.shim = 1;";
+    fs::write(dir.join("strict.cjs"), strict).unwrap();
+    fs::write(dir.join("strict.mjs"), "Object.keys.shim = 1;").unwrap();
+    fs::write(
+        dir.join("main.cjs"),
+        r#"
+const assert = require("node:assert/strict");
+const thing = Object.freeze({a:1});
+assert.equal(thing.a=4,4);
+assert.equal(thing.a,1);
+Object.keys.shim = 2;
+assert.equal(Object.keys.shim,undefined);
+function change(target, key) {return target[key] = 33}
+const obj = {};
+assert.equal(change(obj,'key'),33);
+assert.equal(obj.key,33);
+assert.equal(change(thing,'key'),33);
+assert.equal(thing.key,undefined);
+assert.equal((function(){return this})(),globalThis);
+assert.equal((function(){'use strict'; return this})(), undefined);
+let calls=0;
+const proxy=new Proxy({},{set(){calls++;return false}});
+for(const key of ['field', 'again', 0, Symbol('s')]) assert.equal(change(proxy,key),33);
+assert.throws(()=>{ 'use strict'; proxy.value=2 }, TypeError);
+assert.equal(calls,5);
+assert.throws(() => { 'use strict'; thing.a=2 }, TypeError);
+assert.throws(() => change({set key(v){throw Error('setter')}} ,'key'), /setter/);
+assert.throws(() => change(new Proxy({},{set(){throw Error("trap")}}),'x'),/trap/);
+assert.throws(() => change(null,'foo'),TypeError);
+assert(Object.isFrozen(Object.keys));
+assert.throws(()=>require("./strict.cjs"),TypeError);
+assert.throws(()=>require("./strict.mjs"),TypeError);
+assert.throws(()=>new (class {constructor(){thing.a=1}})(),TypeError);
+assert.equal((function(){return (()=>this)()}).call(7).valueOf(),7);
+const other = Object.create(thing);
+assert.equal(change(other,'a'),33);
+assert.equal(other.a,1);
+assert.equal(change(Object.preventExtensions({}),'extra'),33);
+assert.equal(change(17,'x'),33);
+assert.equal(change(Object.freeze([7]),0),33);
+assert.throws(()=>change({},{toString(){throw Error("key")}}),/key/);
+let offset = 3;
+function make(params, fn) {
+  return eval('(function (' + params + ') {\n' +
+    '"use strict";\nreturn offset + fn.apply(this, arguments)\n})');
+}
+let count = 0;
+const wrap = make({toString(){count++;return "p0, p1"}},function(x,y) {return this.value+x+y});
+assert.equal(count,1);
+assert.equal(wrap.length,2);
+assert.equal(wrap.name,"");
+assert.equal(wrap.call({value:3},4,5),15);
+offset = 9;
+assert.equal(wrap.call({value:3},4,5),21);
+assert.equal(make("",()=>1)(),10);
+for (const names of ["fn","offset","arguments","a, a","x=1","...a","a) { return 0 }) //","this","a-b"]) {
+  assert.throws(()=>make(names,()=>1),TypeError);
+}
+function shadow(eval) { const args="a";return eval("(function ("+args+") { return 1; })"); }
+assert.equal(shadow(x=>x),"(function (a) { return 1; })");
+const params = "arg";
+assert.throws(()=>eval("(function (" + params + ") {return 1;})(), 2"),TypeError);
+assert.throws(()=>eval("(function (" + params + ") {return 1;})()"),TypeError);
+assert.throws(()=>eval("(function () {return " + params + ";})"),TypeError);
+assert.throws(()=>eval("(function (" + params + ") { return eval('1') })"),TypeError);
+assert.throws(()=>eval("(function (" + params + ") { return require('node:fs') })"),TypeError);
+assert.throws(()=>(0,eval)("(function (" + params + ") {})"),TypeError);
+assert.throws(()=>eval("2+2"),TypeError);
+console.log('wrapper ok');
+"#,
+    )
+    .unwrap();
+    for stress in [false, true] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"));
+        cmd.current_dir(&dir).arg("main.cjs");
+        cmd.env_remove("IBEX_GC_STRESS");
+        if stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, b"wrapper ok\n");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // @ref LLP 0019.003#6-source-loader — generated validators execute in the global scope of a trusted file.
 #[cfg(feature = "builder")]
 #[test]

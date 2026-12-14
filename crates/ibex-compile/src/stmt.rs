@@ -15,39 +15,34 @@ use crate::{
     scope::{ModuleExport, SynthId},
 };
 
-impl<'a> Lower<'_, '_, 'a> {
-    /// Returns `true` if the current compilation unit executes in strict mode.
-    pub(crate) fn is_strict_mode(&self) -> bool {
-        if self.analysis.is_module {
+impl crate::scope::Analysis<'_> {
+    pub(crate) fn strict_function(&self, id: u16) -> bool {
+        use crate::scope::Unit::*;
+        // @ref LLP 0019.003#6-source-loader — the source CommonJS wrapper
+        // inherits strictness from the file, not the enclosing graph.
+        if self.is_module && !(self.is_cjs && self.source_loader.is_some()) {
             return true;
         }
-        let mut cur = Some(self.id);
+        let strict_scope = |s| self.scoping.scope_flags(s).is_strict_mode();
+        let mut cur = Some(id);
         while let Some(fid) = cur {
-            if self.analysis.ctor_class.contains_key(&fid)
-                || self.analysis.fn_class_ctx.contains_key(&fid)
-            {
+            if self.ctor_class.contains_key(&fid) || self.fn_class_ctx.contains_key(&fid) {
                 return true;
             }
-            let strict = match self.analysis.functions.get(fid as usize) {
-                Some(crate::scope::Unit::ResumableDriver(outer_id)) => {
+            let strict = match self.functions.get(fid as usize) {
+                Some(ResumableDriver(outer_id)) => {
                     cur = Some(*outer_id);
                     continue;
                 }
-                Some(crate::scope::Unit::Script(p)) => {
-                    p.directives.iter().any(|d| d.directive == "use strict")
-                }
-                Some(crate::scope::Unit::Function(f)) => {
-                    f.scope_id
-                        .get()
-                        .is_some_and(|s| self.analysis.scoping.scope_flags(s).is_strict_mode())
+                Some(Script(p)) => p.directives.iter().any(|d| d.directive == "use strict"),
+                Some(Function(f)) => {
+                    f.scope_id.get().is_some_and(strict_scope)
                         || f.body
                             .as_ref()
                             .is_some_and(|b| b.directives.iter().any(|d| d.directive == "use strict"))
                 }
-                Some(crate::scope::Unit::Arrow(f)) => {
-                    f.scope_id
-                        .get()
-                        .is_some_and(|s| self.analysis.scoping.scope_flags(s).is_strict_mode())
+                Some(Arrow(f)) => {
+                    f.scope_id.get().is_some_and(strict_scope)
                         || matches!(
                             &f.body,
                             ArrowFunctionBody::FunctionBody(b)
@@ -55,20 +50,27 @@ impl<'a> Lower<'_, '_, 'a> {
                         )
                 }
                 Some(
-                    crate::scope::Unit::EmptyConstructor(_)
-                    | crate::scope::Unit::DerivedEmptyConstructor(_)
-                    | crate::scope::Unit::ClassFieldInit(_)
-                    | crate::scope::Unit::ClassStaticField(_, _)
-                    | crate::scope::Unit::ClassStaticBlock(_, _),
+                    EmptyConstructor(_)
+                    | DerivedEmptyConstructor(_)
+                    | ClassFieldInit(_)
+                    | ClassStaticField(_, _)
+                    | ClassStaticBlock(_, _),
                 ) => true,
                 _ => false,
             };
             if strict {
                 return true;
             }
-            cur = self.analysis.parent_function(fid);
+            cur = self.parent_function(fid);
         }
         false
+    }
+}
+
+impl<'a> Lower<'_, '_, 'a> {
+    /// Returns `true` if the current compilation unit executes in strict mode.
+    pub(crate) fn is_strict_mode(&self) -> bool {
+        self.analysis.strict_function(self.id)
     }
 
     pub fn emit_script_var_hoists(&mut self) -> Result<()> {

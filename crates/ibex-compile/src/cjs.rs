@@ -9,6 +9,8 @@ use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
 
+pub(crate) mod wrappers;
+
 use crate::{
     CompileError, Result,
     class::{BUILTIN_INTERNAL_BYTES_FROM_HEX, BUILTIN_OBJECT_ASSIGN, BUILTIN_OBJECT_FREEZE},

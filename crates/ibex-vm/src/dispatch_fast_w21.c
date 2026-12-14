@@ -223,6 +223,12 @@ int ibex_try_proxy_set_fast(
         vm->fuel_budget_left = budget;
         ibex_slow_throw_proxy_set_falsy(vm);
         *io_budget = vm->fuel_budget_left;
+        /* @ref LLP 0019.003#6-source-loader — the non-strict caller
+         * ignores false. Resume without replaying the trap. */
+        if (vm->status == DISPATCH_OK) {
+            vm->cur_ip = prev_cur_ip;
+            return 1;
+        }
         return 2;
     }
 

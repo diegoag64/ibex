@@ -541,10 +541,16 @@ impl ModuleResolver for StandaloneResolver {
         text: &str,
         ranges: Vec<std::ops::Range<u32>>,
         source_map: Option<std::ops::Range<u32>>,
+        sloppy: Vec<bool>,
     ) {
-        self.source_files.push(ibex_vm::modules_rt::FunctionSourceFile {
-            base, text: text.to_owned(), ranges, source_map,
-        });
+        self.source_files
+            .push(ibex_vm::modules_rt::FunctionSourceFile {
+                base,
+                text: text.to_owned(),
+                ranges,
+                source_map,
+                sloppy,
+            });
     }
 
     fn allow_require_main(&self) -> bool {

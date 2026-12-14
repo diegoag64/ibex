@@ -173,6 +173,8 @@ pub struct FunctionSourceFile {
     pub text: String,
     pub ranges: Vec<std::ops::Range<u32>>,
     pub source_map: Option<std::ops::Range<u32>>,
+    // @ref LLP 0019.003#6-source-loader — empty for strict graphs.
+    pub sloppy: Vec<bool>,
 }
 
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.

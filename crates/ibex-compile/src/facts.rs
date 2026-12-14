@@ -95,7 +95,7 @@ impl<'a> Facts<'a> {
                     };
                     owner = parent;
                 }
-                if dynamic_function {
+                if dynamic_function || (analysis.is_cjs && analysis.source_loader.is_some()) {
                     facts.receiver_owners.insert(owner);
                 }
             }

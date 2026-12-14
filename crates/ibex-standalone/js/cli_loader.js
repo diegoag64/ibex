@@ -723,6 +723,22 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     }
   };
 
+  // @ref LLP 0019.003#6-source-loader — the compiler has already parsed
+  // the whole body. Accept only simple, distinct, unused formal names.
+  const originalEval = globalThis.eval;
+  const reserved = new Set(("arguments eval await break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield").split(" "));
+  link.arityWrapper = (callee, source, start, tail, used, fn) => {
+    if (callee !== originalEval) return callee(source);
+    const params = source.slice(start, source.length - tail).trim();
+    const names = params ? params.split(",").map(name => name.trim()) : [];
+    const blocked = new Set(used.split(" "));
+    for (const name of names) {
+      if (!/^[a-zA-Z_$][a-zA-Z_$0-9]*$/.test(name) || reserved.has(name) || blocked.has(name))
+        return originalEval(source);
+      blocked.add(name);
+    }
+    return Object.defineProperty(fn, "length", {value:names.length, configurable:true});
+  };
   Object.defineProperty(globalThis, "__ibex_link_source", {value: link, configurable: true, writable: true});
   return !!startup || !!workerEntry;
 }

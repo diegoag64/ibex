@@ -120,7 +120,8 @@ pub trait ModuleResolver {
     /// Optional source host hook (paths, initializers, module table, async flags) -> runDependency.
     /// ESM files are identified by URL, CommonJS and JSON by filename. The host
     /// binds require and provides deferImport and importFile for import expressions.
-    /// The default graph stays closed.
+    /// Source CommonJS also uses the hook's arityWrapper
+    /// method. The default graph stays closed.
     fn source_loader(&self) -> Option<&'static str> {
         None
     }
@@ -133,6 +134,7 @@ pub trait ModuleResolver {
         _text: &str,
         _ranges: Vec<std::ops::Range<u32>>,
         _source_map: Option<std::ops::Range<u32>>,
+        _sloppy: Vec<bool>,
     ) {}
 
     /// Allow a closed graph to read the CommonJS entry's module record.
@@ -571,6 +573,17 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             entry_line_offset,
             entry_raw_source,
         )?;
+        // @ref LLP 0019.003#6-source-loader — only trusted source CommonJS
+        // may lift constant wrapper bodies into the lexical caller.
+        let source = if let Some(loader) = resolver.source_loader()
+            && (is_cjs || detect)
+            && self.opts.admit_policy.is_none()
+            && let Some(rewritten) = crate::cjs::wrappers::lift(source, loader, &self.opts.limits)
+        {
+            self.allocator.alloc_str(&rewritten)
+        } else {
+            source
+        };
         let parsed = Parser::new(self.allocator, source, ty.with_unambiguous(detect))
             .with_options(ParseOptions {
                 allow_return_outside_function: is_cjs || detect,
@@ -1192,8 +1205,24 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             let start = span.start + text.find(url)? as u32;
                             Some(start..start + url.len() as u32)
                         });
-                        if directive.is_some() || ranges.iter().any(|r| !r.is_empty()) {
-                            host.record_function_sources(fn_base, node.source, ranges, directive);
+                        let sloppy = if analysis.is_cjs && !analysis.strict_function(0) {
+                            (0..ranges.len())
+                                .map(|id| !analysis.strict_function(id as u16))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if !sloppy.is_empty()
+                            || directive.is_some()
+                            || ranges.iter().any(|r| !r.is_empty())
+                        {
+                            host.record_function_sources(
+                                fn_base,
+                                node.source,
+                                ranges,
+                                directive,
+                                sloppy,
+                            );
                         }
                     }
                     let boundary_ctx = if self.opts.check_boundaries {
