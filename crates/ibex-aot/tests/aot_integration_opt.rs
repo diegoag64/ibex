@@ -681,17 +681,7 @@ fn compact_native_call_preserves_last_use_operands_on_resume() {
     let (expected, fuel) = run_interpreted(&ibc);
     assert_eq!(expected, "10");
     let dir = TempDir::new("compact_resume");
-    let bin = dir.path().join("scan").with_extension(EXE_EXTENSION);
-    compile_aot_binary(
-        &ibc,
-        &bin,
-        &CompileAotOptions {
-            rt_lib_path: Some(ensure_aot_rt_lib()),
-            ubsan: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let bin = compile_resume_binary(&ibc, &dir);
     for step in 1..=fuel + 1 {
         let out = Command::new(&bin)
             .args(["--step-fuel", &step.to_string(), "--print-fuel"])
@@ -706,4 +696,43 @@ fn compact_native_call_preserves_last_use_operands_on_resume() {
             assert!(pauses.unwrap() > 0);
         }
     }
+}
+
+#[test]
+fn native_construct_preserves_last_use_operands_on_resume() {
+    // Set charges fuel in batches of 1024. Use a reusable array so a retry
+    // starts from the same input even if construction already consumed items.
+    let ibc = compile_js(
+        "function collect(input) { var set = new Set(input[0]); print(set.size); }
+         var values = [];
+         for (var i = 0; i < 1100; i++) values.push(i);
+         collect([values]);",
+    );
+    let (expected, _) = run_interpreted(&ibc);
+    assert_eq!(expected, "1100");
+    let dir = TempDir::new("construct_resume");
+    let bin = compile_resume_binary(&ibc, &dir);
+    let out = Command::new(bin)
+        .args(["--step-fuel", "1500", "--print-fuel"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    assert!(parse_fuel_from_stderr(&err).1.unwrap() > 0);
+}
+
+fn compile_resume_binary(ibc: &[u8], dir: &TempDir) -> PathBuf {
+    let bin = dir.path().join("scan").with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    bin
 }

@@ -80,6 +80,21 @@ pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8)
     None
 }
 
+// @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — native retry operands
+fn spill_call_regs(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, required: RegSet) {
+    // A native call or constructor can pause and retry the same instruction.
+    // Save last-use operands before dispatch, while GC has not moved them.
+    let retry = ctx.fa.live_in[inst_idx].difference(required);
+    if !ctx.frame_backed && !retry.is_empty() {
+        out.push_str("if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX, 0)) { ");
+        for r in retry.iter() {
+            let _ = write!(out, "fp->regs[{r}] = r{r}; ");
+        }
+        out.push_str("} ");
+    }
+    ctx.spill_regs(out, required);
+}
+
 /// Emit a call site as one `{prefix}_compact_call[_reg]` runtime call. Only the fast paths that
 /// avoid work stay inline: a devirtualized leaf known at compile time, and (when registers live in
 /// C locals, so a call means spilling them) zero-safepoint native leaves.
@@ -136,19 +151,7 @@ fn emit_compact_call_site(
         out.push_str("      ");
     }
     out.push_str("{ ");
-    // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — native retry operands
-    // A native call can exhaust its slice inside the runtime. In that case
-    // the interpreter retries this instruction, including operands whose
-    // last use is the call itself. Frame-backed registers are already visible.
-    let retry = ctx.fa.live_in[inst_idx].difference(live_after);
-    if !ctx.frame_backed && !retry.is_empty() {
-        out.push_str("if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX, 0)) { ");
-        for r in retry.iter() {
-            let _ = write!(out, "fp->regs[{r}] = r{r}; ");
-        }
-        out.push_str("} ");
-    }
-    ctx.spill_regs(out, live_after);
+    spill_call_regs(out, ctx, inst_idx, live_after);
     let site = call_site(pc, len, dst, argc);
     if argc <= 2 {
         let _ = write!(out, " int32_t _cst = {prefix}_compact_call_reg(vm, fp, _cv, _tv, {}, {}, {site}, &_cret); ", arg(0), arg(1));
@@ -744,7 +747,7 @@ pub(super) fn emit_construct(
         format!("&fp->regs[{base}u + 2u]")
     };
     let _ = write!(out, "      ");
-    ctx.spill_regs(out, if argc <= 8 { live_after } else { live_in });
+    spill_call_regs(out, ctx, inst_idx, if argc <= 8 { live_after } else { live_in });
     let site = call_site(pc, len, dst, argc as usize);
     let _ = write!(out, " int32_t _cst = {prefix}_compact_construct_fast(vm, fp, _cv, {args}, {site}, &_cret); ");
     ctx.check_call(out, inst_idx, pc, live_after);
