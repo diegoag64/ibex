@@ -597,10 +597,10 @@ export function init(host, handle) {
     if (p.includes("\0")) throw fsError("ERR_INVALID_ARG_VALUE", "Path must not contain null bytes");
     return p;
   }
-  function checkInt(n, key, max = 0x7fffffff) {
+  function checkInt(n, key, max = 0x7fffffff, min = 0) {
     if (typeof n !== "number") throw invalidType(key, "a number");
-    if (!Number.isInteger(n) || n < 0 || n > max) {
-      const range = Number.isInteger(n) ? ">= 0 && <= " + max : "an integer";
+    if (!Number.isInteger(n) || n < min || n > max) {
+      const range = Number.isInteger(n) ? ">= " + min + " && <= " + max : "an integer";
       throw fsError("ERR_OUT_OF_RANGE", 'The value of "' + key + '" is out of range. It must be ' +
         range + '. Received ' + n, RangeError);
     }
@@ -898,6 +898,14 @@ export function init(host, handle) {
   method("copyFile", (cb, from, to, flags) => run("fsCopyFile",[toPathStr(from),toPathStr(to),checkInt(flags??0,"mode",7)],cb));
   method("access", (cb, path, mode) => run("fsAccess",[toPathStr(path),checkInt(mode??0,"mode",7)],cb));
   method("chmod", (cb, path, mode) => run("fsChmod",[toPathStr(path),fileMode(mode)],cb));
+  // @ref LLP 0019.003#41-file-io — validate ownership before the callback.
+  for (const [name,op] of [["chown","fsChown"],["lchown","fsLchown"],["fchown","fsFchown"]]) {
+    const target = name === "fchown" ? fdValue : toPathStr;
+    const args = (file,uid,gid) => [target(file),checkInt(uid,"uid",0xffffffff,-1),checkInt(gid,"gid",0xffffffff,-1)];
+    fsMod[name+"Sync"] = (file,uid,gid) => run(op,args(file,uid,gid));
+    const fn = fsMod[name] = (file,uid,gid,cb) => run(op,args(file,uid,gid),checkCallback(cb));
+    if (name !== "fchown") fsPromises[name] = (file,uid,gid) => request(fn,[file,uid,gid]);
+  }
   method("link", (cb, from, to) => run("fsLink",[toPathStr(from),toPathStr(to)],cb));
   method("symlink", (cb, from, to) => run("fsSymlink",[toPathStr(from),toPathStr(to)],cb));
   method("readlink", (cb, path, opts) => run("fsReadlink",[toPathStr(path)],cb,pathEncoding(opts)));
@@ -1125,6 +1133,7 @@ export function init(host, handle) {
     sync() { return this._run("fsync", []); }
     datasync() { return this._run("fdatasync", []); }
     chmod(mode) { return this._run("fchmod", [mode]); }
+    chown(uid,gid) { return this._run("fchown", [uid,gid]); }
     readFile(...args) { return this._run("readFile", args); }
     writeFile(...args) { return this._run("writeFile", args); }
     appendFile(...args) { return this._run("appendFile", args); }

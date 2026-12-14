@@ -1385,6 +1385,14 @@ impl Vm {
         self.finish_module(result)
     }
 
+    /// @ref LLP 0019.003#63-script-contexts — run a script within the
+    /// host's current turn. The host must subsequently drain pending jobs.
+    #[cfg(feature = "host-source-text")]
+    pub fn run_script_in_turn(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
+        let result = self.run_module_stepped_with(ibc_bytes, false, |_| {})?;
+        self.finish_module(result)
+    }
+
     /// @ref LLP 0019.003#6-source-loader — attach original text before the entry runs,
     /// including when a computed require loads another graph reentrantly.
     #[cfg(feature = "host-source-text")]
@@ -1393,7 +1401,7 @@ impl Vm {
         ibc_bytes: Vec<u8>,
         files: Vec<crate::modules_rt::FunctionSourceFile>,
     ) -> Result<Value, VmError> {
-        let result = self.run_module_stepped_with(ibc_bytes, |m| m.source_files = files)?;
+        let result = self.run_module_stepped_with(ibc_bytes, true, |m| m.source_files = files)?;
         self.finish_module(result)
     }
 

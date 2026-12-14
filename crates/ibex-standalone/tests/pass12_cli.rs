@@ -315,42 +315,6 @@ console.log(enabled.map(isBuiltin).join(","));"#,
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn node_unix_process_ids_and_file_ownership() {
-    use std::os::unix::fs::MetadataExt;
-    let dir = TempDir::new("node_unix");
-    let entry = dir.path().join("ownership.cjs");
-    std::fs::write(
-        &entry,
-        r#"const fs = require("fs");
-const filename = process.argv[1];
-const fd = fs.openSync(filename, "r");
-const ids = [process.getuid(), process.getgid(), process.geteuid(), process.getegid()];
-ids.push(process.getgroups().includes(process.getegid()));
-for (const stat of [fs.statSync(filename), fs.lstatSync(filename), fs.fstatSync(fd)]) {
-  ids.push(stat.uid, stat.gid);
-}
-fs.closeSync(fd);
-console.log(ids.join(","));"#,
-    )
-    .unwrap();
-    let meta = std::fs::metadata(&entry).unwrap();
-    let pair = format!("{},{}", meta.uid(), meta.gid());
-    let (uid, gid, euid, egid) = unsafe {
-        (
-            libc::getuid(),
-            libc::getgid(),
-            libc::geteuid(),
-            libc::getegid(),
-        )
-    };
-    assert_eq!(
-        run_node_fixture(&dir, "ownership.cjs", &[]),
-        format!("{uid},{gid},{euid},{egid},true,{pair},{pair},{pair}\n")
-    );
-}
-
 #[test]
 fn node_next_tick_respects_entry_format_and_nested_turns() {
     let dir = TempDir::new("ticks");
@@ -1494,3 +1458,7 @@ mod vm;
 
 #[path = "pass12_cli/console.rs"]
 mod console;
+
+#[cfg(unix)]
+#[path = "pass12_cli/files.rs"]
+mod files;

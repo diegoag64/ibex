@@ -56,6 +56,9 @@ const FDATASYNC: u16 = 113;
 const FCHMOD: u16 = 114;
 const TRUNCATE: u16 = 115;
 const FTRUNCATE: u16 = 116;
+pub(super) const CHOWN: u16 = 139;
+pub(super) const LCHOWN: u16 = 140;
+pub(super) const FCHOWN: u16 = 141;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("fsReadFile", OP_FS_READ_FILE),
@@ -86,6 +89,9 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("fsFsync", FSYNC),
     ("fsFdatasync", FDATASYNC),
     ("fsFchmod", FCHMOD),
+    ("fsChown", CHOWN),
+    ("fsLchown", LCHOWN),
+    ("fsFchown", FCHOWN),
     ("fsTruncate", TRUNCATE),
     ("fsFtruncate", FTRUNCATE),
 ];
@@ -353,6 +359,9 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
     let flag = |i| arg(i).as_bool().unwrap_or(false);
     let int = |i, fallback: i32| arg(i).as_f64().map_or(fallback, |n| n as i32);
+    // @ref LLP 0019.003#41-file-io — uid_t/gid_t have a full unsigned
+    // range. Both -1 and the all-ones value mean leave this field alone.
+    let owner = |i| arg(i).as_f64().filter(|n| (0.0..u32::MAX as f64).contains(n)).map(|n| n as u32);
     let pos = |vm: &mut Vm| match arg(2).as_f64() {
         Some(n) if !n.is_finite() || n < 0.0 => Err(throw_io(vm, "Invalid file position")),
         Some(n) => Ok(Some(n as u64)),
@@ -383,6 +392,9 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
             descriptor(fd, FileOp::Sync(op == FDATASYNC)),
         ),
         FCHMOD => ("fchmod", descriptor(fd, FileOp::Chmod(int(1, 0) as u32))),
+        FCHOWN => ("fchown", descriptor(fd, FileOp::Chown(owner(1), owner(2)))),
+        CHOWN => ("chown", Operation::Chown(owner(1), owner(2), true)),
+        LCHOWN => ("lchown", Operation::Chown(owner(1), owner(2), false)),
         FTRUNCATE => (
             "ftruncate",
             descriptor(fd, FileOp::Truncate(arg(1).as_f64().unwrap_or(0.0) as u64)),

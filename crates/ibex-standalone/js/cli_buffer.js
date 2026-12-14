@@ -1,5 +1,8 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — one Buffer class for globals, streams and node:buffer.
 export function init() {
+  // @ref LLP 0019.003#63-script-contexts — keep the private codec usable
+  // after a context replaces its public typed array constructors.
+  const {Array,ArrayBuffer,DataView,Math,Number,Object,SharedArrayBuffer,String,Symbol,Uint8Array} = globalThis;
   const _te = new TextEncoder();
   const _td = new TextDecoder();
 

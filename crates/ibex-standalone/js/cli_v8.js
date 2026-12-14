@@ -1,6 +1,10 @@
 // @ref LLP 0019.003#32-binary-data — the public Node serializer uses version
 // 15 records, with a separate host-object tag for Buffer and other views.
 export function init(host, handle) {
+  // @ref LLP 0019.003#63-script-contexts — scripts can replace globals
+  // with proxies. The private transport must never call itself to encode a message.
+  const {Array,ArrayBuffer,BigInt,Boolean,DataView,Date,Error,Map,Math,Number,Object,
+    Promise,RegExp,Set,SharedArrayBuffer,String,Symbol,TypeError,Uint8Array,WeakMap,WeakRef,WeakSet} = globalThis;
   // A script context uses the codec privately without installing a CLI.
   const Buffer = handle ? handle._ctx.Buffer : host.bufferMod.Buffer;
   const views = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,

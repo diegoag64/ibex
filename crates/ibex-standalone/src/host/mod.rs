@@ -914,6 +914,7 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
+        ("isNativeError", proc_ops::OP_NATIVE_ERROR),
         ("callSites", proc_ops::OP_CALL_SITES),
         ("hrTimeNs", proc_ops::OP_HR_TIME_NS),
         ("pid", proc_ops::OP_PID),
@@ -1157,7 +1158,7 @@ fn dispatch_cli_host(
         | 29..=35
         | 45..=46
         | 48
-        | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK
+        | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK | proc_ops::OP_NATIVE_ERROR
         | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
         | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
             proc_ops::dispatch_proc(vm, args, op)
@@ -1166,7 +1167,8 @@ fn dispatch_cli_host(
         proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS | proc_ops::OP_UMASK => {
             proc_ops::dispatch_proc(vm, args, op)
         }
-        10..=21 | 25..=28 | 40..=44 | 47 | 108..=116 => fs_ops::dispatch_fs(vm, args, op),
+        10..=21 | 25..=28 | 40..=44 | 47 | 108..=116
+        | fs_ops::CHOWN | fs_ops::LCHOWN | fs_ops::FCHOWN => fs_ops::dispatch_fs(vm, args, op),
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
         #[cfg(feature = "crypto")]

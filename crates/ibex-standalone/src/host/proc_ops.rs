@@ -41,6 +41,7 @@ pub const OP_HEAP_STATS: u16 = 127;
 pub const OP_VIEW_NAMES: u16 = 128;
 pub const OP_RSS: u16 = 129;
 pub const OP_INSPECT_HOOK: u16 = 138;
+pub const OP_NATIVE_ERROR: u16 = 142;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 
@@ -394,6 +395,14 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let mut err = io::stderr().lock();
             let _ = err.write_all(&bytes).and_then(|()| err.flush());
             Ok(Value::TRUE)
+        }
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — match
+        // the internal slot without looking up Symbol.toStringTag.
+        OP_NATIVE_ERROR => {
+            let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            Ok(Value::from_bool(
+                ibex_vm::es2024_ops::object_to_string_special_tag(vm, value) == Some("[object Error]"),
+            ))
         }
         // @ref LLP 0019.003#3-built-in-identity-and-discovery — only an
         // explicit data-property hook opts a value into JS formatting.

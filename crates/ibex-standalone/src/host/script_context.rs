@@ -14,13 +14,22 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+// Both heaps run the same precompiled descriptor and reference protocol.
+fn values(vm: &mut Vm) -> Result<Value, VmError> {
+    run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_context_values.ibc")), &[])
+}
+
 pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
     let id = register_named_external_native(vm, "ibex-standalone/script", dispatch);
     let host = alloc_external_native_fn(vm, "script", id, 0).map_err(|_| VmError::OutOfMemory)?;
+    let root = vm.push_root(Value::from_object(host));
+    let bridge = values(vm);
+    let host = vm.root_at(root);
+    vm.pop_roots(root);
     run_shim_init(
         vm,
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_vm.ibc")),
-        &[Value::from_object(host)],
+        &[host, bridge?],
     )?;
     Ok(())
 }
@@ -75,6 +84,7 @@ enum Response {
 
 struct Link {
     bridge: HostRoot,
+    after_evaluate: bool,
     send: Sender<Response>,
     receive: Receiver<Request>,
 }
@@ -130,7 +140,7 @@ fn callback(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
 }
 
 impl Context {
-    fn spawn(strings: bool) -> Result<Self, std::io::Error> {
+    fn spawn(strings: bool, after_evaluate: bool) -> Result<Self, std::io::Error> {
         let (send, requests) = mpsc::channel();
         let (responses, receive) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -148,6 +158,7 @@ impl Context {
                     send: responses,
                     receive: requests,
                     bridge: realm.bridge,
+                    after_evaluate,
                 }));
                 Link::serve(&mut realm.vm);
             })?;
@@ -229,10 +240,12 @@ impl Realm {
             &[buffers],
         )?;
         let root = vm.push_root(codec);
+        let refs = values(&mut vm)?;
+        let refs = vm.push_root(refs);
         let id = register_named_external_native(&mut vm, "ibex-standalone/context", callback);
         let rpc = alloc_external_native_fn(&mut vm, "contextCall", id, 0)
             .map_err(|_| VmError::OutOfMemory)?;
-        let args = [vm.root_at(root), Value::from_object(rpc)];
+        let args = [vm.root_at(root), Value::from_object(rpc), vm.root_at(refs)];
         let bridge = run_shim_init(
             &mut vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_realm.ibc")),
@@ -245,7 +258,7 @@ impl Realm {
 }
 
 impl Context {
-    fn get(vm: &mut Vm, owner: Value, strings: bool) -> Result<Rc<Self>, Value> {
+    fn get(vm: &mut Vm, owner: Value, strings: bool, after_evaluate: bool) -> Result<Rc<Self>, Value> {
         let index = NativeState::get(vm).and_then(|state| {
             state
                 .contexts
@@ -261,7 +274,7 @@ impl Context {
         if NativeState::ensure(vm)?.contexts.entries.len() >= 128 {
             return Err(vm.make_range_error("Too many live script contexts"));
         }
-        let realm = Rc::new(Self::spawn(strings).map_err(|e| throw_io(vm, &e.to_string()))?);
+        let realm = Rc::new(Self::spawn(strings, after_evaluate).map_err(|e| throw_io(vm, &e.to_string()))?);
         let weak = vm.alloc_weak_ref(owner)?;
         let root = vm.pin_host_root(weak, 0);
         let state = &mut NativeState::get_mut(vm).unwrap().contexts;
@@ -288,16 +301,29 @@ impl Link {
         let args = alloc_u8_array(vm, input).map_err(|_| VmError::OutOfMemory)?;
         let response = Self::call(vm, 0., args, false)?;
         let response = if let Some(bytes) = program {
-            let (value, thrown) = match vm.run_module(bytes) {
+            let result = if Self::get(vm).after_evaluate {
+                vm.run_module(bytes)
+            } else {
+                vm.run_script_in_turn(bytes)
+            };
+            let (value, thrown) = match result {
                 Ok(value) => (value, false),
                 Err(VmError::Thrown(_)) => (vm.roots.pending_exception, true),
                 Err(e) => return Err(e),
             };
             Self::call(vm, 1., value, thrown)?
+        } else if response.is_undefined() {
+            // No program or reflection request means the host reached
+            // the microtask checkpoint scheduled by a previous response.
+            vm.drain_microtasks()?;
+            Self::call(vm, 1., Value::UNDEFINED, false)?
         } else {
             response
         };
-        extract_bytes(vm, response).map_err(|_| VmError::OutOfMemory)
+        let mut output = extract_bytes(vm, response).map_err(|_| VmError::OutOfMemory)?;
+        // A private trailer keeps the application serializer unchanged.
+        output.push(u8::from(vm.has_pending_microtasks()));
+        Ok(output)
     }
 }
 
@@ -386,7 +412,8 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             let input = extract_bytes(vm, arg(3))?;
             let callback = vm.push_root(arg(6));
             let result = (|| {
-                let context = Context::get(vm, arg(1), arg(5).as_bool().unwrap_or(false))?;
+                let context = Context::get(vm, arg(1), arg(5).as_bool() == Some(true),
+                                           arg(7).as_bool() == Some(true))?;
                 let depth = context.depth.get();
                 if depth >= 32 {
                     return Err(vm.make_range_error("Maximum script context depth exceeded"));

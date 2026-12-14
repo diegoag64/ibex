@@ -517,6 +517,7 @@ export function init(host, handle, listenerAccess) {
     inherits(ctor, superCtor) { Object.setPrototypeOf(ctor.prototype, superCtor.prototype); },
     TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder,
     types: {
+      isNativeError: (value) => host.isNativeError(value),
       isUint8Array: (x) => x instanceof Uint8Array,
       isDate: (x) => x instanceof Date,
       isRegExp: (x) => x instanceof RegExp,

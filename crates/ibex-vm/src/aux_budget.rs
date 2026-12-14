@@ -105,7 +105,7 @@ impl Vm {
 
     /// Returns `true` if either the Rust microtask queue or C staging buffer has pending jobs.
     #[inline(always)]
-    pub(crate) fn has_pending_microtasks(&self) -> bool {
+    pub fn has_pending_microtasks(&self) -> bool {
         !self.roots.microtasks.is_empty() || self.state.c_microtasks_len != 0
     }
 

@@ -364,12 +364,13 @@ impl Vm {
     /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution or while draining
     /// microtasks; call `resume_with_fuel(extra)` to continue cleanly until `Completed`.
     pub fn run_module_stepped(&mut self, ibc_bytes: Vec<u8>) -> Result<RunOutcome, VmError> {
-        self.run_module_stepped_with(ibc_bytes, |_| {})
+        self.run_module_stepped_with(ibc_bytes, true, |_| {})
     }
 
     pub(crate) fn run_module_stepped_with(
         &mut self,
         ibc_bytes: Vec<u8>,
+        checkpoint: bool,
         init: impl FnOnce(&mut crate::modules_rt::LoadedModule),
     ) -> Result<RunOutcome, VmError> {
         self.sync_heap_from_state();
@@ -432,6 +433,12 @@ impl Vm {
             Ok(RunOutcome::OutOfFuel) => {
                 self.state.pad0 = TURN_PAUSED_MODULE;
                 Ok(RunOutcome::OutOfFuel)
+            }
+            // @ref LLP 0019.003#63-script-contexts — the surrounding
+            // application turn owns the default context's job checkpoint.
+            Ok(RunOutcome::Completed(res)) if !checkpoint && !self.pause_pending => {
+                self.state.pad0 = TURN_IDLE;
+                Ok(RunOutcome::Completed(res))
             }
             Ok(RunOutcome::Completed(res)) => self.begin_drain_phase(res),
             Err(VmError::BudgetExceeded) => {

@@ -41,6 +41,7 @@ pub(super) enum FileOp {
     Sync(bool),
     Truncate(u64),
     Chmod(u32),
+    Chown(Option<u32>, Option<u32>),
     Close,
 }
 
@@ -128,6 +129,10 @@ impl Descriptor {
             }
             #[cfg(not(unix))]
             FileOp::Chmod(_) => return Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            FileOp::Chown(uid, gid) => std::os::unix::fs::fchown(file, uid, gid)?,
+            #[cfg(not(unix))]
+            FileOp::Chown(..) => return Err(io::ErrorKind::Unsupported.into()),
             FileOp::Close => {}
         }
         Ok(Output::Done)
@@ -154,6 +159,7 @@ pub(super) enum Operation {
     Link,
     Access(i32),
     Chmod(u32),
+    Chown(Option<u32>, Option<u32>, bool),
     Truncate(u64),
     Symlink,
     Readlink,
@@ -405,6 +411,16 @@ impl Operation {
                     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
                 }
             }
+            #[cfg(unix)]
+            Self::Chown(uid, gid, follow) => {
+                if follow {
+                    std::os::unix::fs::chown(path, uid, gid)?;
+                } else {
+                    std::os::unix::fs::lchown(path, uid, gid)?;
+                }
+            }
+            #[cfg(not(unix))]
+            Self::Chown(..) => return Err(io::ErrorKind::Unsupported.into()),
             Self::Truncate(len) => OpenOptions::new().write(true).open(path)?.set_len(len)?,
             Self::Symlink => {
                 #[cfg(unix)]

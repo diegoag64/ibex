@@ -1,0 +1,158 @@
+// @ref LLP 0019.003#63-script-contexts — both VMs use this protocol. A
+// reference names an object in its owning VM. Sending a proxy back to
+// that VM recovers the original object, including on a nested callback.
+export function init() {
+  const {Array,ArrayBuffer,Date,Error,Map,Object,Proxy,Reflect,RegExp,Symbol,TypeError} = globalThis;
+  const known = new Map();
+  for (const key of Object.getOwnPropertyNames(Symbol))
+    if (typeof Symbol[key] === "symbol") known.set(Symbol[key],key);
+
+  return function connect(root,inner,request) {
+    const locals = [root], ids = new Map([[root,0]]);
+    const proxies = new Map(), refs = new Map();
+    function encode(value) {
+      if (refs.has(value)) return ["back",refs.get(value)];
+      if (!inner && value === root) return ["back",0];
+      const type = typeof value;
+      if (type === "symbol") {
+        if (known.has(value)) return ["known",known.get(value)];
+        const key = Symbol.keyFor(value);
+        if (key !== undefined) return ["registry",key];
+      } else if (value === null || (type !== "object" && type !== "function") ||
+                 value instanceof Date || value instanceof RegExp || value instanceof Error ||
+                 value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+        return ["copy",value];
+      }
+      if (!ids.has(value)) {
+        ids.set(value,locals.length);
+        locals.push(value);
+      }
+      if (type === "symbol") return ["symbol",ids.get(value),value.description];
+      return [Array.isArray(value) ? "array" : type,ids.get(value)];
+    }
+    function decode([kind,value,description]) {
+      switch (kind) {
+        case "copy": return value;
+        case "back": return locals[value];
+        case "registry": return Symbol.for(value);
+        case "known": return Symbol[value];
+        case "keys": return value.map(decode);
+        case "descriptor": return descriptor(value,decode);
+      }
+      if (!proxies.has(value)) {
+        const proxy = kind === "symbol" ? Symbol(description) : makeProxy(kind,value);
+        proxies.set(value,proxy);
+        refs.set(proxy,value);
+      }
+      return proxies.get(value);
+    }
+    function descriptor(d,convert) {
+      if (!d) return undefined;
+      const result = {...d};
+      for (const key of ["value","get","set"])
+        if (Object.hasOwn(d,key)) result[key] = convert(d[key]);
+      return result;
+    }
+    function dispatch([id,op,key,arg]) {
+      const obj = locals[id];
+      if (op === "apply") return encode(Reflect.apply(obj,decode(key),arg.map(decode)));
+      if (op === "construct") return encode(Reflect.construct(obj,arg.map(decode)));
+      if (op === "keys") return ["keys",Reflect.ownKeys(obj).map(encode)];
+      const k = decode(key);
+      switch (op) {
+        case "get": return encode(Reflect.get(obj,k));
+        case "set": return encode(Reflect.set(obj,k,decode(arg)));
+        case "has": return encode(Reflect.has(obj,k));
+        case "delete": return encode(Reflect.deleteProperty(obj,k));
+        case "describe": return ["descriptor",descriptor(Reflect.getOwnPropertyDescriptor(obj,k),encode)];
+        case "define": return encode(Reflect.defineProperty(obj,k,descriptor(arg,decode)));
+        default: throw new TypeError("Unknown context operation");
+      }
+    }
+    function makeProxy(kind,id) {
+      // A bound function is constructible and has no fixed prototype property.
+      const target = kind === "function" ? (function() {}).bind(null) : kind === "array" ? [] : {};
+      const ask = (op,key,value) => request([id,op,encode(key),value]);
+      function describe(k) {
+        const d = ask("describe",k);
+        // Proxy invariants require fixed properties to exist on the target too.
+        if (d && !d.configurable) Reflect.defineProperty(target,k,d);
+        return d;
+      }
+      return new Proxy(target,{
+        get(t,k) { return ask("get",k); },
+        set(t,k,v) { return ask("set",k,encode(v)); },
+        has(t,k) { return ask("has",k); },
+        deleteProperty(t,k) { return ask("delete",k); },
+        apply(t,self,args) { return ask("apply",self,args.map(encode)); },
+        construct(t,args) { return ask("construct",undefined,args.map(encode)); },
+        ownKeys() { return ask("keys"); },
+        getOwnPropertyDescriptor(t,k) { return describe(k); },
+        defineProperty(t,k,d) {
+          const ok = ask("define",k,descriptor(d,encode));
+          if (ok && !d.configurable) describe(k);
+          return ok;
+        }
+      });
+    }
+
+    // Publish only changes since the last crossing. Enumerating descriptors
+    // leaves lazy globals untouched until script code actually reads them.
+    const saved = new Map();
+    function same(old,d) {
+      return old && d.enumerable === old.enumerable && d.configurable === old.configurable &&
+        d.writable === old.writable && Object.is(old.value,d.value) && d.get === old.get && d.set === old.set;
+    }
+    function keys() {
+      return !inner && root === globalThis ? Object.keys(root) : Reflect.ownKeys(root);
+    }
+    if (inner) for (const k of keys()) saved.set(k,Reflect.getOwnPropertyDescriptor(root,k));
+    function changes() {
+      const diff = [];
+      const before = new Map(saved);
+      for (const k of keys()) {
+        const d = Reflect.getOwnPropertyDescriptor(root,k);
+        if (!d) continue;
+        const old = before.get(k);
+        before.delete(k);
+        if (same(old,d)) continue;
+        diff.push([encode(k),descriptor(d,encode)]);
+        saved.set(k,d);
+      }
+      for (const k of before.keys()) {
+        diff.push([encode(k),undefined]);
+        saved.delete(k);
+      }
+      return diff;
+    }
+    function update(diff) {
+      for (const [key,entry] of diff) {
+        const k = decode(key);
+        if (entry === undefined) {
+          Reflect.deleteProperty(root,k);
+          saved.delete(k);
+        } else {
+          const d = descriptor(entry,decode);
+          // A nested call may already have performed this write. Query
+          // the sandbox itself so a proxy can enforce descriptor invariants.
+          if (!same(Reflect.getOwnPropertyDescriptor(root,k),d)) Object.defineProperty(root,k,d);
+          saved.set(k,d);
+        }
+      }
+    }
+    function invoke(op) {
+      try { return [false,dispatch(op),undefined,changes()]; }
+      catch (e) { return [true,encode(e),e?.code,changes()]; }
+    }
+    function receive([thrown,entry,code,diff]) {
+      update(diff);
+      const value = decode(entry);
+      if (thrown) {
+        if (code !== undefined && value instanceof Error) value.code = code;
+        throw value;
+      }
+      return value;
+    }
+    return {encode,invoke,receive,changes,update};
+  };
+}
