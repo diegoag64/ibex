@@ -35,7 +35,13 @@ impl Heap {
             slots[write..elen].fill(SmallValue::EMPTY);
             unsafe {
                 (*(ep as *mut SmallValueArrayCell)).len = write as u32;
-                (*(wp as *mut CollectionCell)).header.extra = (write / step) as u32;
+                let collection = &mut *(wp as *mut CollectionCell);
+                collection.header.extra = (write / step) as u32;
+                // @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — even when keys stay put, compaction can change bucket offsets.
+                if write != elen {
+                    collection.hash_table = HeapPtr32::NULL;
+                    collection.pad = 0;
+                }
             }
         }
     }
