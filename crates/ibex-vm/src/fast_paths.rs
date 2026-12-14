@@ -572,34 +572,51 @@ pub(crate) fn try_fast_array_fill(
         || ek == ibex_heap::ElementsKind::HoleyValues as u16)
         && !storage.is_null()
     {
-        let mut scope = vm.root_scope();
-        let h_this = scope.root(this_val);
-        let sv = scope
-            .vm()
-            .pack_small_value(fill_val)
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        let arr_live = scope.get_ptr(h_this);
-        let vm = scope.vm();
-        let st = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ibex_heap::ArrayCell)).storage };
-        if !st.is_null() {
-            let st_raw = vm.heap.ptr_to_raw(st);
-            let sva = unsafe { &mut *(st_raw as *mut ibex_heap::SmallValueArrayCell) };
-            if end <= sva.header.extra as usize {
-                let ss = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        st_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
-                            as *mut ibex_value::SmallValue,
-                        end,
-                    )
-                };
-                ss[start..end].fill(sv);
-                if end as u32 > sva.len {
-                    sva.len = end as u32;
+        // Check backing capacity BEFORE `pack_small_value` (which may allocate and trigger a
+        // moving GC) so we never fall through with a stale un-reloaded `this_val` / `fill_val`.
+        let existing_cap = unsafe {
+            (*(vm.heap.ptr_to_raw(storage) as *const ibex_heap::SmallValueArrayCell))
+                .header
+                .extra as usize
+        };
+        if end <= existing_cap {
+            let mut scope = vm.root_scope();
+            let h_this = scope.root(this_val);
+            let sv = scope
+                .vm()
+                .pack_small_value(fill_val)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let arr_live = scope.get_ptr(h_this);
+            let vm = scope.vm();
+            let st =
+                unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ibex_heap::ArrayCell)).storage };
+            if !st.is_null() {
+                let st_raw = vm.heap.ptr_to_raw(st);
+                let sva = unsafe { &mut *(st_raw as *mut ibex_heap::SmallValueArrayCell) };
+                if end <= sva.header.extra as usize {
+                    let ss = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            st_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                                as *mut ibex_value::SmallValue,
+                            end,
+                        )
+                    };
+                    ss[start..end].fill(sv);
+                    if end as u32 > sva.len {
+                        sva.len = end as u32;
+                    }
+                    vm.heap.write_barrier_sv(st, sv);
+                    return Ok(Some(Value::from_object(arr_live)));
                 }
-                vm.heap.write_barrier_sv(st, sv);
-                return Ok(Some(Value::from_object(arr_live)));
             }
         }
+    }
+    if start == 0
+        && end == len
+        && len <= crate::array::DENSE_INDEX_LIMIT
+        && ek <= ibex_heap::ElementsKind::HoleyValues as u16
+    {
+        return crate::array::fill_dense_full_range(vm, this_val, fill_val, len).map(Some);
     }
     Ok(None)
 }

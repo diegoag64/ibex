@@ -56,6 +56,12 @@ pub struct ResolveRequest<'a> {
     pub importer_id: Option<&'a str>,
     pub importer_package: Option<&'a str>,
     pub import_kind: ImportKind,
+    /// Value of the static `with { type: "..." }` import attribute, if present.
+    ///
+    /// Resolvers returning different [`ModuleFormat`] representations for the same specifier
+    /// must assign distinct [`ResolvedModule::id`] values (e.g. with a `?type=<attr>` suffix);
+    /// reusing one `id` across conflicting formats returns a compile error.
+    pub import_type: Option<&'a str>,
 }
 
 /// Content format of a [`ResolvedModule`].
@@ -183,7 +189,7 @@ pub(crate) struct Node<'a> {
     pub(crate) source: &'a str,
     pub(crate) program: Option<&'a Program<'a>>,
     pub(crate) semantic: Option<Semantic<'a>>,
-    pub(crate) dependencies: HashMap<String, usize>,
+    pub(crate) dependencies: HashMap<(String, Option<String>), usize>,
     pub(crate) static_dep_order: Vec<usize>,
     pub(crate) dynamic_imports: HashMap<u32, usize>,
     pub(crate) cjs_requires: HashMap<u32, usize>,
@@ -231,6 +237,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 importer_id: None,
                 importer_package: None,
                 import_kind: ImportKind::Esm,
+                import_type: None,
             })
             .map_err(|e| CompileError::new(format!("{entry_specifier}: {e}")))?;
         let entry = self.load_resolved(resolved, None, 1, 1, resolver)?;
@@ -257,6 +264,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     importer_id: Some(&importer_id),
                     importer_package: Some(&importer_pkg),
                     import_kind: ImportKind::DynamicImport,
+                    import_type: None,
                 })
                 .map_err(|e| {
                     let msg = e.to_string();
@@ -355,6 +363,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
 
         if let Some(&existing) = self.id_map.get(&resolved.id) {
+            if self.nodes[existing].format != resolved.format {
+                return Err(CompileError::new(format!(
+                    "{diag_file}:{line}:{col}: module `{}` resolved with conflicting formats ({:?} vs {:?}); return distinct ResolvedModule::id values per import attribute",
+                    resolved.id, self.nodes[existing].format, resolved.format
+                )));
+            }
             if self.visiting_esm.contains(&resolved.id) {
                 let cycle_start = self
                     .visiting_tla
@@ -584,6 +598,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         importer_id: Some(&resolved.id),
                         importer_package: Some(&resolved.package_id),
                         import_kind: ImportKind::Esm,
+                        import_type: None,
                     })
                     .map_err(|e| CompileError::new(format!("{}:1:1: {e}", resolved.id)))?;
                 let dep_id = self.load_resolved(
@@ -610,6 +625,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         importer_id: Some(&resolved.id),
                         importer_package: Some(&resolved.package_id),
                         import_kind: ImportKind::CjsRequire,
+                        import_type: None,
                     })
                     .map_err(|e| {
                         let msg = e.to_string();
@@ -643,22 +659,35 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             self.visiting_esm.insert(resolved.id.clone());
             self.visiting_tla.push((resolved.id.clone(), own_tla));
             for stmt in &program.body {
-                let (spec_lit, kind) = match stmt {
+                let (spec_lit, kind, import_type) = match stmt {
                     Statement::ImportDeclaration(d) if !d.import_kind.is_type() => {
-                        let k = if is_asset_with_clause(d.with_clause.as_deref()) {
+                        let attr_ty = extract_with_type(d.with_clause.as_deref());
+                        let k = if matches!(attr_ty.as_deref(), Some("json" | "text" | "bytes")) {
                             ImportKind::Asset
                         } else {
                             ImportKind::Esm
                         };
-                        (Some(&d.source), k)
+                        (Some(&d.source), k, attr_ty)
                     }
                     Statement::ExportFromDeclaration(d) if !d.export_kind.is_type() => {
-                        (Some(&d.source), ImportKind::Esm)
+                        let attr_ty = extract_with_type(d.with_clause.as_deref());
+                        let k = if matches!(attr_ty.as_deref(), Some("json" | "text" | "bytes")) {
+                            ImportKind::Asset
+                        } else {
+                            ImportKind::Esm
+                        };
+                        (Some(&d.source), k, attr_ty)
                     }
                     Statement::ExportAllDeclaration(d) if !d.export_kind.is_type() => {
-                        (Some(&d.source), ImportKind::Esm)
+                        let attr_ty = extract_with_type(d.with_clause.as_deref());
+                        let k = if matches!(attr_ty.as_deref(), Some("json" | "text" | "bytes")) {
+                            ImportKind::Asset
+                        } else {
+                            ImportKind::Esm
+                        };
+                        (Some(&d.source), k, attr_ty)
                     }
-                    _ => (None, ImportKind::Esm),
+                    _ => (None, ImportKind::Esm, None),
                 };
                 if let Some(lit) = spec_lit {
                     let spec = lit.value.display().to_string();
@@ -668,6 +697,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         importer_id: Some(&resolved.id),
                         importer_package: Some(&resolved.package_id),
                         import_kind: kind,
+                        import_type: import_type.as_deref(),
                     }) {
                         Ok(t) => t,
                         Err(e) => {
@@ -707,7 +737,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             return Err(e);
                         }
                     };
-                    dependencies.insert(spec, dep_id);
+                    dependencies.insert((spec, import_type), dep_id);
                     if !static_dep_order.contains(&dep_id) {
                         static_dep_order.push(dep_id);
                     }
@@ -1121,14 +1151,14 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
     }
 }
 
-fn is_asset_with_clause(clause: Option<&WithClause<'_>>) -> bool {
-    let Some(w) = clause else { return false };
-    w.with_entries.iter().any(|entry| {
+pub(crate) fn extract_with_type(clause: Option<&WithClause<'_>>) -> Option<String> {
+    let w = clause?;
+    w.with_entries.iter().find_map(|entry| {
         let key = match &entry.key {
             ImportAttributeKey::Identifier(i) => Some(i.name.as_str()),
             ImportAttributeKey::StringLiteral(s) => s.value.as_str(),
         };
-        key == Some("type") && matches!(entry.value.value.as_str(), Some("json" | "text" | "bytes"))
+        (key == Some("type")).then(|| entry.value.value.display().to_string())
     })
 }
 

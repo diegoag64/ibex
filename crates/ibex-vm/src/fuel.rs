@@ -47,6 +47,21 @@ impl Vm {
         self.timed_out = false;
     }
 
+    /// Install or clear an optional host preemption predicate polled alongside
+    /// [`Self::set_deadline`] at every fuel-slice refill, native call boundary, and
+    /// runtime-fuel check (for example, a `CLOCK_THREAD_CPUTIME_ID` thread-CPU budget).
+    /// Returning `true` terminates execution with `VmError::BudgetExceeded`.
+    pub fn set_preempt_check(&mut self, check: Option<Box<dyn Fn() -> bool>>) {
+        self.preempt_check = check;
+        self.timed_out = false;
+    }
+
+    /// Clear any latched timeout flag before starting a new turn on a reused VM.
+    #[inline]
+    pub fn clear_timed_out(&mut self) {
+        self.timed_out = false;
+    }
+
     #[inline]
     pub fn deadline(&self) -> Option<std::time::Instant> {
         self.deadline
@@ -114,6 +129,12 @@ impl Vm {
             self.timed_out = true;
             return true;
         }
+        if let Some(ref check) = self.preempt_check
+            && check()
+        {
+            self.timed_out = true;
+            return true;
+        }
         false
     }
 
@@ -127,6 +148,7 @@ impl Vm {
             || self
                 .deadline
                 .is_some_and(|dl| std::time::Instant::now() >= dl)
+            || self.preempt_check.as_ref().is_some_and(|check| check())
         {
             return 0;
         }
@@ -364,6 +386,23 @@ impl Vm {
     /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution or while draining
     /// microtasks; call `resume_with_fuel(extra)` to continue cleanly until `Completed`.
     pub fn run_module_stepped(&mut self, ibc_bytes: Vec<u8>) -> Result<RunOutcome, VmError> {
+        let (reentrant, prev_mod) = self.prepare_run_module();
+        let mod_id = self.load_module_id(ibc_bytes)?;
+        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant)
+    }
+
+    /// Load and execute a pre-verified [`crate::VerifiedModule`] with resumable fuel stepping,
+    /// enforcing all per-VM admission gates while skipping redundant bytecode verification.
+    pub fn run_verified_module_stepped(
+        &mut self,
+        module: &crate::VerifiedModule,
+    ) -> Result<RunOutcome, VmError> {
+        let (reentrant, prev_mod) = self.prepare_run_module();
+        let mod_id = self.load_verified_module_id(module)?;
+        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant)
+    }
+
+    fn prepare_run_module(&mut self) -> (bool, u32) {
         self.sync_heap_from_state();
         let reentrant = self.roots.active_frames > 0;
         if !reentrant {
@@ -372,8 +411,15 @@ impl Vm {
             self.interrupted_abort = false;
             self.clear_diagnostics();
         }
-        let prev_mod = self.active_module;
-        let mod_id = self.load_module_id(ibc_bytes)?;
+        (reentrant, self.active_module)
+    }
+
+    fn exec_loaded_module_stepped(
+        &mut self,
+        mod_id: u32,
+        prev_mod: u32,
+        reentrant: bool,
+    ) -> Result<RunOutcome, VmError> {
         let entry_fn = self.modules[mod_id as usize].entry_func;
         let code_ptr = match self.ensure_verified_in(mod_id, entry_fn) {
             Ok(p) => p,

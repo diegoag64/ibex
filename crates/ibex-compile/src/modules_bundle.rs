@@ -60,9 +60,24 @@ pub fn path_to_file_url(path: &Path) -> String {
     out
 }
 
+/// Return `true` if `s` already starts with a valid RFC 3986 hierarchical URI scheme
+/// (`[A-Za-z][A-Za-z0-9+.-]*://`), such as `file://`, `https://`, or custom embedder schemes
+/// like `pack://`.
+fn has_hierarchical_uri_scheme(s: &str) -> bool {
+    let Some(pos) = s.find("://") else {
+        return false;
+    };
+    let scheme = &s.as_bytes()[..pos];
+    !scheme.is_empty()
+        && scheme[0].is_ascii_alphabetic()
+        && scheme[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 /// Convert an in-memory `CompileOptions::filename` into a canonical `import.meta.url` specifier.
 pub(crate) fn filename_to_url(filename: &str) -> String {
-    if filename.starts_with("file://") {
+    if has_hierarchical_uri_scheme(filename) {
         return filename.to_string();
     }
     path_to_file_url(Path::new(filename))

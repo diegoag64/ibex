@@ -499,12 +499,14 @@ fn emit_json_val(
 
 // Strict RFC 8259 JSON parser (zero external dependencies).
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
 
 fn parse_json(src: &str) -> std::result::Result<JsonVal, String> {
     let mut p = JsonParser {
+        src,
         bytes: src.as_bytes(),
         pos: 0,
     };
@@ -659,14 +661,17 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             match b {
                 b'"' => {
+                    out.push_str(&self.src[chunk_start..self.pos]);
                     self.pos += 1;
                     return Ok(out);
                 }
                 b'\\' => {
+                    out.push_str(&self.src[chunk_start..self.pos]);
                     self.pos += 1;
                     let esc = self
                         .peek()
@@ -701,16 +706,16 @@ impl<'a> JsonParser<'a> {
                         }
                         _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
                     }
+                    chunk_start = self.pos;
                 }
                 0x00..=0x1F => {
                     return Err(format!("unescaped control char in JSON at {}", self.pos));
                 }
                 _ => {
-                    let s = core::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = s.chars().next().unwrap();
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    // `self.src` is already valid UTF-8, and ASCII delimiters (`"`, `\`, <= 0x1F)
+                    // never occur inside multi-byte UTF-8 sequences, so advancing byte-by-byte
+                    // keeps `chunk_start..self.pos` aligned to UTF-8 char boundaries in O(n).
+                    self.pos += 1;
                 }
             }
         }

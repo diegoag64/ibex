@@ -40,6 +40,7 @@ mod resolver_graph;
 mod resumable;
 mod resumable_scope;
 mod scope;
+mod script_completion;
 mod sourcemap;
 mod spill;
 mod spread;

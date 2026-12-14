@@ -22,6 +22,8 @@ pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{
     HeapStats, PauseTelemetry, resolve_weak_refs_after_major, scan_cell_pointers_with,
 };
+use crate::live_cell_index::LiveCellIndex;
+use core::cell::RefCell;
 use ibex_value::{HeapPtr32, SmallValue};
 use std::time::Instant;
 
@@ -130,6 +132,8 @@ pub struct Heap {
     pub major_gcs: u64,
     minor_telemetry: PauseTelemetry,
     major_telemetry: PauseTelemetry,
+    /// Lazy per-region live-cell start bitmap backing O(1) `validate_live_cell_with_nursery`.
+    pub(crate) live_cells: RefCell<LiveCellIndex>,
 }
 
 #[cfg(test)]
@@ -234,6 +238,7 @@ impl Heap {
             major_gcs: 0,
             minor_telemetry: PauseTelemetry::default(),
             major_telemetry: PauseTelemetry::default(),
+            live_cells: RefCell::new(LiveCellIndex::new(layout.nursery_start, layout.old_a_start)),
         };
         heap.assert_structural_invariants();
         Ok(heap)
@@ -365,6 +370,8 @@ impl Heap {
         self.corrupt = true;
         // Clamp nursery_ptr to nursery_end so inline bump allocators immediately miss and hit alloc_gc.
         self.nursery_ptr = self.nursery_end;
+        let old_start = self.active_old_start();
+        self.live_cells.get_mut().reset_all(self.nursery_start, old_start);
     }
 
     #[cfg(test)]
@@ -947,6 +954,7 @@ impl Heap {
         let old_nursery_ptr = self.nursery_ptr;
         self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.nursery_end);
         self.nursery_ptr = self.nursery_start;
+        self.live_cells.get_mut().reset_nursery(self.nursery_start);
         if cfg!(debug_assertions) || self.gc_stress {
             self.poison_range(self.nursery_start, old_nursery_ptr);
         }
@@ -1340,6 +1348,7 @@ impl Heap {
         let old_nursery_ptr = self.nursery_ptr;
         self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.nursery_end);
         self.nursery_ptr = self.nursery_start;
+        self.live_cells.get_mut().reset_nursery_and_old(self.nursery_start, to_start);
         if cfg!(debug_assertions) || self.gc_stress {
             self.poison_range(from_start, prev_old_ptr);
             self.poison_range(self.nursery_start, old_nursery_ptr);

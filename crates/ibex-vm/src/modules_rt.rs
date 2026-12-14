@@ -277,6 +277,107 @@ impl Vm {
         self.load_module_id(ibc_bytes).map(|_| ())
     }
 
+    /// Shared per-VM admission gates enforced by both [`Vm::load_module_id`] and
+    /// [`Vm::load_verified_module_id`] before mutating `self.modules` or `self.roots`.
+    pub(crate) fn admit_module_load(
+        &self,
+        bytes: &[u8],
+        manifest: Option<&ibex_bc::CapManifest>,
+        multi_package_caps: bool,
+    ) -> Result<(), VmError> {
+        if self.heap.is_poisoned() {
+            return Err(VmError::OutOfMemory);
+        }
+        if self.resolver_active {
+            return Err(VmError::Verify(
+                "cannot load module re-entrantly during CapabilityResolver::resolve".into(),
+            ));
+        }
+        if let Some(m) = manifest {
+            let profile = self.runtime_profile();
+            let missing = m.required_profiles & !profile.bits();
+            if missing != 0 {
+                return Err(VmError::Verify(format!(
+                    "module requires missing runtime profile(s) [{}] (VM profile: [{}])",
+                    format_profile_bits(missing),
+                    format_profile_bits(profile.bits()),
+                )));
+            }
+        }
+        if let Some(resolver) = self.capability_resolver.as_deref() {
+            resolver
+                .verify_module_load(bytes, manifest)
+                .map_err(VmError::Verify)?;
+        } else if let Some(m) = manifest
+            && !m.capabilities.is_empty()
+        {
+            let (pkg, cap) = &m.capabilities[0];
+            return Err(VmError::Verify(format!(
+                "module requires capability {cap:?} for package {pkg:?} but no capability resolver is installed"
+            )));
+        }
+        // Multi-package capability bundles MUST run on a frozen `globalThis` so ungranted packages
+        // cannot communicate via ambient `globalThis` properties or shadow globals seen by granted packages.
+        if multi_package_caps {
+            let g = self.roots.intrinsics.global_obj;
+            let g_frozen = !g.is_null() && unsafe {
+                let hdr = *(self.heap.ptr_to_raw(g) as *const CellHeader);
+                hdr.is_frozen_cell() || self.shapes.is_frozen(hdr.extra)
+            };
+            if !g_frozen {
+                return Err(VmError::Verify(
+                    "multi-package bundle requires frozen globalThis (call lockdown_intrinsics_with_options(true))"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Build fresh per-VM `FuncExecMeta` and empty lazy-PIC storage for a module's functions.
+    pub(crate) fn build_func_exec_metas(
+        func_metas: &[FunctionMeta],
+        consts_ptr: *const f64,
+    ) -> (Box<[FuncExecMeta]>, Vec<Box<[Pic4]>>) {
+        let nf = func_metas.len();
+        let mut funcs = Vec::with_capacity(nf);
+        let mut ics_storage = Vec::with_capacity(nf);
+        for meta in func_metas {
+            funcs.push(FuncExecMeta {
+                code: core::ptr::null(),
+                ics: core::ptr::null_mut(),
+                consts: consts_ptr,
+                aot_fn: None,
+                num_regs: meta.num_regs,
+                num_params: meta.num_params,
+                num_upvalues: meta.num_upvalues,
+                num_ics: meta.num_ics,
+                flags: meta.flags,
+                ctor_inline_cap: 0,
+                pad1: 0,
+            });
+            ics_storage.push(Box::default());
+        }
+        (funcs.into_boxed_slice(), ics_storage)
+    }
+
+    /// Commit a validated [`LoadedModule`] into this `Vm`'s root and module tables and activate it.
+    pub(crate) fn install_loaded_module(
+        &mut self,
+        loaded: LoadedModule,
+        num_strings: usize,
+        num_obj_tmpls: usize,
+    ) -> u32 {
+        let mod_id = self.modules.len() as u32;
+        self.roots.mod_strings.push(vec![HeapPtr32::NULL; num_strings]);
+        self.roots
+            .obj_tmpl_slots
+            .push(vec![Vec::new().into_boxed_slice(); num_obj_tmpls]);
+        self.modules.push(loaded);
+        self.activate_module(mod_id);
+        mod_id
+    }
+
     /// Append a new `.ibc` module, activate it, and return its stable `module_id`.
     pub fn load_module_id(&mut self, ibc_bytes: Vec<u8>) -> Result<u32, VmError> {
         if self.heap.is_poisoned() {
@@ -292,30 +393,9 @@ impl Vm {
         let manifest = view.cap_manifest();
         let mut declared_caps = HashSet::new();
         if let Some(m) = manifest.as_ref() {
-            let profile = self.runtime_profile();
-            let missing = m.required_profiles & !profile.bits();
-            if missing != 0 {
-                return Err(VmError::Verify(format!(
-                    "module requires missing runtime profile(s) [{}] (VM profile: [{}])",
-                    format_profile_bits(missing),
-                    format_profile_bits(profile.bits()),
-                )));
-            }
             for (pkg, cap) in &m.capabilities {
                 declared_caps.insert((pkg.clone(), cap.clone()));
             }
-        }
-        if let Some(resolver) = self.capability_resolver.as_deref() {
-            resolver
-                .verify_module_load(&bytes, manifest.as_ref())
-                .map_err(VmError::Verify)?;
-        } else if let Some(m) = manifest.as_ref()
-            && !m.capabilities.is_empty()
-        {
-            let (pkg, cap) = &m.capabilities[0];
-            return Err(VmError::Verify(format!(
-                "module requires capability {cap:?} for package {pkg:?} but no capability resolver is installed"
-            )));
         }
         let nf = view.header.num_functions as usize;
         let ns = view.header.num_strings as usize;
@@ -324,16 +404,7 @@ impl Vm {
         let na = view.header.num_arr_tmpls as usize;
         let entry_func = view.header.entry_func;
 
-        let mut consts = Vec::with_capacity(nc);
-        for i in 0..nc {
-            consts.push(view.const_f64(i as u16).unwrap_or(f64::NAN));
-        }
-        let consts: Arc<[f64]> = Arc::from(consts.into_boxed_slice());
-        let consts_ptr = consts.as_ptr();
-
         let mut func_metas = Vec::with_capacity(nf);
-        let mut funcs = Vec::with_capacity(nf);
-        let mut ics_storage = Vec::with_capacity(nf);
         let mut distinct_pkgs: HashSet<String> = declared_caps.iter().map(|(p, _)| p.clone()).collect();
         for i in 0..nf {
             let meta = view
@@ -344,67 +415,41 @@ impl Vm {
             {
                 distinct_pkgs.insert(p);
             }
-            funcs.push(FuncExecMeta {
-                code: core::ptr::null(),
-                ics: core::ptr::null_mut(),
-                consts: consts_ptr,
-                aot_fn: None,
-                num_regs: meta.num_regs,
-                num_params: meta.num_params,
-                num_upvalues: meta.num_upvalues,
-                num_ics: meta.num_ics,
-                flags: meta.flags,
-                ctor_inline_cap: 0,
-                pad1: 0,
-            });
             func_metas.push(meta);
-            ics_storage.push(Box::default());
         }
-        // Multi-package capability bundles MUST run on a frozen `globalThis` so ungranted packages
-        // cannot communicate via ambient `globalThis` properties or shadow globals seen by granted packages.
-        if distinct_pkgs.len() > 1 && !declared_caps.is_empty() {
-            let g = self.roots.intrinsics.global_obj;
-            let g_frozen = !g.is_null() && unsafe {
-                let hdr = *(self.heap.ptr_to_raw(g) as *const CellHeader);
-                hdr.is_frozen_cell() || self.shapes.is_frozen(hdr.extra)
-            };
-            if !g_frozen {
-                return Err(VmError::Verify(
-                    "multi-package bundle requires frozen globalThis (call lockdown_intrinsics_with_options(true))"
-                        .into(),
-                ));
-            }
-        }
-        let funcs = funcs.into_boxed_slice();
-        let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
-        let obj_tmpls = vec![ObjTmplEntry::default(); no].into_boxed_slice();
-        let arr_tmpls = vec![ArrTmplEntry::default(); na].into_boxed_slice();
+        let multi_package_caps = distinct_pkgs.len() > 1 && !declared_caps.is_empty();
+        self.admit_module_load(&bytes, manifest.as_ref(), multi_package_caps)?;
 
-        let mod_id = self.modules.len() as u32;
-        self.roots.mod_strings.push(vec![HeapPtr32::NULL; ns]);
-        self.roots
-            .obj_tmpl_slots
-            .push(vec![Vec::new().into_boxed_slice(); no]);
+        let mut consts = Vec::with_capacity(nc);
+        for i in 0..nc {
+            consts.push(view.const_f64(i as u16).unwrap_or(f64::NAN));
+        }
+        let consts: Arc<[f64]> = Arc::from(consts.into_boxed_slice());
+        let (funcs, ics_storage) = Self::build_func_exec_metas(&func_metas, consts.as_ptr());
+        let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
         let empty_doubles: Arc<[f64]> = Arc::from([]);
         let header = view.header;
-        self.modules.push(LoadedModule {
-            bytes,
-            header,
-            funcs,
-            func_metas,
-            ics_storage,
-            consts,
-            mod_str_atoms: vec![u32::MAX; ns],
-            obj_tmpls,
-            arr_tmpls,
-            arr_tmpl_doubles: vec![empty_doubles; na],
-            verified: vec![false; nf],
-            verify_cache: VerifyCache::new(nf),
-            preverified: false,
-            entry_func,
-            declared_caps,
-        });
-        self.activate_module(mod_id);
+        let mod_id = self.install_loaded_module(
+            LoadedModule {
+                bytes,
+                header,
+                funcs,
+                func_metas,
+                ics_storage,
+                consts,
+                mod_str_atoms: vec![u32::MAX; ns],
+                obj_tmpls: vec![ObjTmplEntry::default(); no].into_boxed_slice(),
+                arr_tmpls: vec![ArrTmplEntry::default(); na].into_boxed_slice(),
+                arr_tmpl_doubles: vec![empty_doubles; na],
+                verified: vec![false; nf],
+                verify_cache: VerifyCache::new(nf),
+                preverified: false,
+                entry_func,
+                declared_caps,
+            },
+            ns,
+            no,
+        );
         Ok(mod_id)
     }
 

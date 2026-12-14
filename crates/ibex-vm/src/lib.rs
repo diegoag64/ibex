@@ -42,6 +42,7 @@ mod fast_paths_w20;
 pub mod fuel;
 pub(crate) mod getter_fast;
 pub mod host;
+mod host_inspect;
 pub mod inspect_fmt;
 pub mod inspect_hooks;
 pub mod interrupt;
@@ -445,6 +446,7 @@ pub mod typed_array_es2024;
 pub mod typed_array_methods;
 #[cfg(feature = "shared-memory")]
 pub mod typed_array_shared;
+pub mod verified_module;
 pub mod verify_hooks;
 pub mod vm;
 pub mod weakref;
@@ -471,12 +473,13 @@ pub use diagnostics::{
 };
 pub use host::{
     AbortHookCallback, AbortHookTable, ConsoleLevel, HostClock, HostConsole, HostCryptoRng,
-    HostEnv, HostPromise, HostRng, HostRngSource, HostRoot, HostRootSlot,
+    HostEnv, HostPromise, HostRng, HostRngSource, HostRoot, HostRootSlot, PromiseStatus,
 };
 pub use ibex_heap::HeapStats;
 pub use inspect_fmt::{InspectFormatOptions, format_console_args, format_inspect, summarize_value_shape};
 pub use interrupt::{InterruptHandle, InterruptKind, PauseReason};
 pub use realm_template::RealmTemplate;
+pub use verified_module::VerifiedModule;
 pub use root::{Handle, HandleSlice, RootScope};
 pub use snapshot::{
     restore_snapshot, restore_snapshot_with_caps, save_snapshot, save_snapshot_with_prelude_caps,
@@ -727,6 +730,287 @@ mod tests {
         let parsed = json::json_parse(&mut vm, src).unwrap();
         let out = json::json_stringify(&mut vm, parsed).unwrap();
         assert_eq!(vm.format_value(out), src);
+    }
+
+    #[test]
+    fn promise_status_and_set_host_rng() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+
+        // Non-promise (primitive, ordinary ObjectCell, forged pointer) returns None safely.
+        assert_eq!(vm.promise_status(Value::from_f64(1.0)), None);
+        let obj_proto = vm.roots.intrinsics.object_proto;
+        let obj = Value::from_object(object::alloc_object_with_proto(&mut vm, obj_proto, 0).unwrap());
+        assert_eq!(vm.promise_status(obj), None);
+        assert_eq!(
+            vm.promise_status(Value::from_object(ibex_value::HeapPtr32::new(0x7fff_fff8))),
+            None
+        );
+
+        // Pending -> Fulfilled.
+        let (p_val, hp) = vm.create_host_promise(1).unwrap();
+        let p_root = vm.pin_host_root(p_val, 1);
+        assert_eq!(vm.promise_status(p_val), Some(PromiseStatus::Pending));
+        vm.resolve_host_promise(&hp, Value::from_f64(42.0)).unwrap();
+        let p_val = vm.read_host_root(&p_root).unwrap();
+        assert_eq!(
+            vm.promise_status(p_val),
+            Some(PromiseStatus::Fulfilled(Value::from_f64(42.0)))
+        );
+        vm.unpin_host_root(p_root);
+
+        // Pending -> Rejected.
+        let (p2_val, hp2) = vm.create_host_promise(1).unwrap();
+        let p2_root = vm.pin_host_root(p2_val, 1);
+        assert_eq!(vm.promise_status(p2_val), Some(PromiseStatus::Pending));
+        vm.reject_host_promise(&hp2, Value::from_f64(99.0)).unwrap();
+        let p2_val = vm.read_host_root(&p2_root).unwrap();
+        assert_eq!(
+            vm.promise_status(p2_val),
+            Some(PromiseStatus::Rejected(Value::from_f64(99.0)))
+        );
+        vm.mark_promise_rejection_observed(p2_val);
+        vm.unpin_host_root(p2_root);
+
+        // set_host_rng switches Math.random() output deterministically.
+        vm.set_host_rng(Some(HostRng::from_next_u64(|| 0x8000_0000_0000_0000)));
+        let r1 = vm.host_random_f64().unwrap();
+        assert_eq!(r1, 0.5);
+        vm.set_host_rng(Some(HostRng::from_next_u64(|| 0x4000_0000_0000_0000)));
+        let r2 = vm.host_random_f64().unwrap();
+        assert_eq!(r2, 0.25);
+
+        // as_ascii_str covers inline, external (>16 KiB), sliced, Latin-1, UTF-16, and bad ptrs.
+        let ascii = Value::from_string(vm.alloc_str("hello-123").unwrap());
+        assert_eq!(vm.as_ascii_str(ascii), Some("hello-123"));
+        let long_text = "a".repeat(20_000);
+        let ext = Value::from_string(vm.alloc_str(&long_text).unwrap());
+        let r_ext = vm.push_root(ext);
+        assert_eq!(vm.as_ascii_str(vm.root_at(r_ext)), Some(long_text.as_str()));
+        let slice_atom = vm.roots.atoms.intern("slice");
+        let ext_live = vm.root_at(r_ext);
+        let slice_fn = object::get_prop_result(&mut vm, ext_live, slice_atom, None).unwrap();
+        let sliced = vm
+            .call_value(
+                slice_fn,
+                ext_live,
+                &[Value::from_f64(10.0), Value::from_f64(250.0)],
+            )
+            .unwrap();
+        assert_eq!(vm.as_ascii_str(sliced), Some(&long_text[10..250]));
+        vm.pop_roots(r_ext);
+        let latin1 = Value::from_string(vm.alloc_str("café").unwrap());
+        assert_eq!(vm.as_ascii_str(latin1), None);
+        let utf16 = Value::from_string(vm.alloc_str("🚀").unwrap());
+        assert_eq!(vm.as_ascii_str(utf16), None);
+        assert_eq!(vm.as_ascii_str(Value::from_f64(7.0)), None);
+        assert_eq!(
+            vm.as_ascii_str(Value::from_string(ibex_value::HeapPtr32::new(0x7fff_fff8))),
+            None
+        );
+    }
+
+    #[test]
+    fn preempt_check_stops_loop_and_clears_for_reuse() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        // Infinite loop: 0: Jmp 0
+        let mut em = Emitter::new();
+        let top = em.pos();
+        let (start, patch) = em.emit_jmp(Opcode::Jmp);
+        em.patch_i16(start, patch, top);
+        let f_main = mb.add_function(FuncBuild {
+            name_str: s_main,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: em.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(f_main as u32);
+        let loop_ibc = mb.finish();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_check = stop.clone();
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.set_fuel_budget(u64::MAX);
+        let polls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let polls_check = polls.clone();
+        vm.set_preempt_check(Some(Box::new(move || {
+            let n = polls_check.fetch_add(1, Ordering::Relaxed);
+            stop_check.load(Ordering::Relaxed) || n >= 2
+        })));
+        let err = vm.run_module(loop_ibc).unwrap_err();
+        assert!(matches!(err, VmError::BudgetExceeded));
+        assert!(vm.timed_out());
+        assert!(vm.budget_exhausted());
+
+        // clear_timed_out clears the latch independently while the same preempt_check stays installed.
+        polls.store(0, Ordering::Relaxed);
+        stop.store(false, Ordering::Relaxed);
+        vm.clear_timed_out();
+        assert!(!vm.timed_out());
+        let mut ok_mb = ModuleBuilder::new();
+        let s_ok = ok_mb.intern_string("ok");
+        let mut ok_em = Emitter::new();
+        ok_em.emit_u8_i8(Opcode::LoadI8, 0, 7);
+        ok_em.emit_u8(Opcode::Ret, 0);
+        let f_ok = ok_mb.add_function(FuncBuild {
+            name_str: s_ok,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: ok_em.finish(),
+            handlers: vec![],
+        });
+        ok_mb.set_entry(f_ok as u32);
+        let ok_ibc = ok_mb.finish();
+        assert_eq!(vm.run_module(ok_ibc.clone()).unwrap().as_f64(), Some(7.0));
+
+        // Flipping the same installed predicate immediately trips charge_fuel and clear_timed_out resets it.
+        polls.store(0, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        assert!(matches!(vm.charge_fuel(1), Err(VmError::BudgetExceeded)));
+        assert!(vm.timed_out());
+        polls.store(0, Ordering::Relaxed);
+        stop.store(false, Ordering::Relaxed);
+        vm.clear_timed_out();
+        assert!(!vm.timed_out());
+        assert!(vm.charge_fuel(1).is_ok());
+        assert_eq!(vm.run_module(ok_ibc).unwrap().as_f64(), Some(7.0));
+    }
+
+    #[test]
+    fn regexp_unicode_regional_indicator_and_dense_array_fill() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        // ES2024 Regional_Indicator (RI) property: exact boundaries, negation, and char classes.
+        let ri_full = regexp_js::alloc_regexp(&mut vm, r"^\p{Regional_Indicator}+$", "u").unwrap();
+        let r_full = vm.push_root(ri_full);
+        let ri_short = regexp_js::alloc_regexp(&mut vm, r"^[\p{RI}]+$", "u").unwrap();
+        let r_short = vm.push_root(ri_short);
+        let ri_neg = regexp_js::alloc_regexp(&mut vm, r"^\P{Regional_Indicator}+$", "u").unwrap();
+        let r_neg = vm.push_root(ri_neg);
+        let flag = Value::from_string(vm.alloc_str("\u{1F1E6}\u{1F1FF}").unwrap());
+        let r_flag = vm.push_root(flag);
+        let below = Value::from_string(vm.alloc_str("\u{1F1E5}").unwrap());
+        let r_below = vm.push_root(below);
+        let above = Value::from_string(vm.alloc_str("\u{1F200}").unwrap());
+        let r_above = vm.push_root(above);
+        let test_atom = vm.roots.atoms.intern("test");
+        let check_re = |vm: &mut Vm, re_root: usize, s_root: usize| -> bool {
+            let re_v = vm.root_at(re_root);
+            let test_fn = object::get_prop_result(vm, re_v, test_atom, None).unwrap();
+            let s_v = vm.root_at(s_root);
+            let re_v = vm.root_at(re_root);
+            vm.call_value(test_fn, re_v, &[s_v])
+                .unwrap()
+                .as_bool()
+                .unwrap()
+        };
+        assert!(check_re(&mut vm, r_full, r_flag));
+        assert!(check_re(&mut vm, r_short, r_flag));
+        assert!(!check_re(&mut vm, r_neg, r_flag));
+        assert!(!check_re(&mut vm, r_full, r_below));
+        assert!(check_re(&mut vm, r_neg, r_below));
+        assert!(!check_re(&mut vm, r_full, r_above));
+        assert!(check_re(&mut vm, r_neg, r_above));
+        vm.pop_roots(r_full);
+
+        // Dense fast-path Array.prototype.fill on `new Array(4096)` (null/holey initial storage).
+        let arr_ctor = vm.get_global("Array");
+        let arr = vm
+            .construct_closure(arr_ctor, Value::UNDEFINED, &[Value::from_f64(4096.0)])
+            .unwrap();
+        let r_arr = vm.push_root(arr);
+        let fill_atom = vm.roots.atoms.intern("fill");
+        let arr_live = vm.root_at(r_arr);
+        let fill_fn = object::get_prop_result(&mut vm, arr_live, fill_atom, None).unwrap();
+        let filled = vm
+            .call_value(fill_fn, arr_live, &[Value::from_f64(-0.0)])
+            .unwrap();
+        let p = filled.as_ptr().unwrap();
+        assert_eq!(array::array_len(&vm, p), 4096);
+        assert!(array::array_get(&vm, p, 0).as_f64().unwrap().is_sign_negative());
+        assert!(array::array_get(&vm, p, 4095).as_f64().unwrap().is_sign_negative());
+
+        // Full-range fill on an array with EXISTING undersized SmallValueArray backing + GC pressure.
+        let arr_small = array::alloc_array(&mut vm, 4, ibex_heap::ElementsKind::PackedValues).unwrap();
+        let r_small = vm.push_root(Value::from_object(arr_small));
+        let obj_proto = vm.roots.intrinsics.object_proto;
+        let seed_obj =
+            Value::from_object(object::alloc_object_with_proto(&mut vm, obj_proto, 1).unwrap());
+        let r_seed = vm.push_root(seed_obj);
+        let small_ptr = vm.root_at(r_small).as_ptr().unwrap();
+        let seed_live = vm.root_at(r_seed);
+        array::array_set(&mut vm, small_ptr, 0, seed_live).unwrap();
+        let len_atom = vm.roots.atoms.intern("length");
+        let small_val = vm.root_at(r_small);
+        object::put_prop_with_ic(&mut vm, small_val, len_atom, Value::from_f64(256.0), None)
+            .unwrap();
+        let small_val = vm.root_at(r_small);
+        let fill_fn = object::get_prop_result(&mut vm, small_val, fill_atom, None).unwrap();
+        let seed_live = vm.root_at(r_seed);
+        let small_val = vm.root_at(r_small);
+        let filled_obj = vm.call_value(fill_fn, small_val, &[seed_live]).unwrap();
+        let p_small = filled_obj.as_ptr().unwrap();
+        assert_eq!(array::array_len(&vm, p_small), 256);
+        assert_eq!(array::array_get(&vm, p_small, 0), vm.root_at(r_seed));
+        assert_eq!(array::array_get(&vm, p_small, 255), vm.root_at(r_seed));
+
+        // Undersized SmallValueArray filled with a non-inline float (1.5) exercises
+        // the allocating `pack_small_value` path before fallback under GC stress.
+        let arr_box =
+            array::alloc_array(&mut vm, 4, ibex_heap::ElementsKind::PackedValues).unwrap();
+        let r_box = vm.push_root(Value::from_object(arr_box));
+        let box_ptr = vm.root_at(r_box).as_ptr().unwrap();
+        let seed_live = vm.root_at(r_seed);
+        array::array_set(&mut vm, box_ptr, 0, seed_live).unwrap();
+        let box_val = vm.root_at(r_box);
+        object::put_prop_with_ic(&mut vm, box_val, len_atom, Value::from_f64(256.0), None)
+            .unwrap();
+        let box_val = vm.root_at(r_box);
+        let fill_fn_box = object::get_prop_result(&mut vm, box_val, fill_atom, None).unwrap();
+        let box_val = vm.root_at(r_box);
+        let filled_box = vm
+            .call_value(fill_fn_box, box_val, &[Value::from_f64(1.5)])
+            .unwrap();
+        let p_box = filled_box.as_ptr().unwrap();
+        assert_eq!(array::array_len(&vm, p_box), 256);
+        assert_eq!(array::array_get(&vm, p_box, 0).as_f64(), Some(1.5));
+        assert_eq!(array::array_get(&vm, p_box, 127).as_f64(), Some(1.5));
+        assert_eq!(array::array_get(&vm, p_box, 255).as_f64(), Some(1.5));
+
+        // String & NaN fill paths too.
+        let arr2 = vm
+            .construct_closure(arr_ctor, Value::UNDEFINED, &[Value::from_f64(4096.0)])
+            .unwrap();
+        let r_arr2 = vm.push_root(arr2);
+        let ok_str = Value::from_string(vm.alloc_str("ok").unwrap());
+        let r_str = vm.push_root(ok_str);
+        let arr2_live = vm.root_at(r_arr2);
+        let fill_fn2 = object::get_prop_result(&mut vm, arr2_live, fill_atom, None).unwrap();
+        let ok_live = vm.root_at(r_str);
+        let filled2 = vm.call_value(fill_fn2, arr2_live, &[ok_live]).unwrap();
+        let p2 = filled2.as_ptr().unwrap();
+        assert_eq!(array::array_len(&vm, p2), 4096);
+        assert_eq!(vm.as_ascii_str(array::array_get(&vm, p2, 4095)), Some("ok"));
+        let arr2_live = vm.root_at(r_arr2);
+        let fill_fn3 = object::get_prop_result(&mut vm, arr2_live, fill_atom, None).unwrap();
+        let filled_nan = vm.call_value(fill_fn3, arr2_live, &[Value::NAN]).unwrap();
+        assert!(
+            array::array_get(&vm, filled_nan.as_ptr().unwrap(), 2048)
+                .as_f64()
+                .unwrap()
+                .is_nan()
+        );
+        vm.pop_roots(r_arr);
     }
 
     #[test]

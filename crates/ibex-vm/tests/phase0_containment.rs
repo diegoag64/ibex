@@ -298,6 +298,64 @@ fn wall_clock_deadline_preempts_tight_loop_call_and_regexp() {
     }
 }
 
+#[test]
+fn preempt_check_enforced_at_native_boundaries_and_preserved_across_template_reset() {
+    use std::sync::atomic::AtomicBool;
+
+    let tripped = Arc::new(AtomicBool::new(false));
+    let tripped_cb = tripped.clone();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.set_preempt_check(Some(Box::new(move || tripped_cb.load(Ordering::Relaxed))));
+
+    // (a) Immediate enforcement on charge_runtime_fuel(1) even with unlimited fuel.
+    tripped.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        vm.charge_runtime_fuel(1),
+        Err(VmError::BudgetExceeded)
+    ));
+    assert!(vm.timed_out());
+    tripped.store(false, Ordering::Relaxed);
+    vm.clear_timed_out();
+    assert!(vm.charge_runtime_fuel(1).is_ok());
+
+    // (b) Host callback that trips the predicate during execution stops on return, and
+    // already-tripped predicate refuses entry before invoking the callback.
+    let cb_runs = Arc::new(AtomicU64::new(0));
+    let cb_runs_inner = cb_runs.clone();
+    let tripped_inner = tripped.clone();
+    let (cap_fn, _) = vm
+        .mint_host_cap(
+            "trip",
+            Box::new(move |_vm, _slot, _args| {
+                cb_runs_inner.fetch_add(1, Ordering::Relaxed);
+                tripped_inner.store(true, Ordering::Relaxed);
+                Ok(Value::from_f64(1.0))
+            }),
+        )
+        .unwrap();
+    vm.set_global("__trip", cap_fn).unwrap();
+    let res = run_js(&mut vm, "__trip();");
+    assert!(matches!(res, Err(VmError::BudgetExceeded)), "got {res:?}");
+    assert_eq!(cb_runs.load(Ordering::Relaxed), 1);
+
+    // Already-tripped predicate blocks entry before callback runs again.
+    vm.clear_timed_out();
+    let res2 = run_js(&mut vm, "__trip();");
+    assert!(matches!(res2, Err(VmError::BudgetExceeded)), "got {res2:?}");
+    assert_eq!(cb_runs.load(Ordering::Relaxed), 1);
+
+    // (c) RealmTemplate reset preserves installed preempt_check while clearing timed_out.
+    let mut tmpl_vm = Vm::new(VmConfig::default()).unwrap();
+    let tmpl = tmpl_vm.capture_realm_template().unwrap();
+    tripped.store(false, Ordering::Relaxed);
+    vm.reset_from_template(&tmpl).unwrap();
+    assert!(!vm.timed_out());
+    assert!(run_js(&mut vm, "1 + 2;").is_ok());
+    tripped.store(true, Ordering::Relaxed);
+    assert!(matches!(vm.charge_fuel(1), Err(VmError::BudgetExceeded)));
+    assert!(vm.timed_out());
+}
+
 // ============================================================================
 // 3. Unified HostEnv (Clock, Pluggable RNG + entropy_draws, Console)
 // ============================================================================

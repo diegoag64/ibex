@@ -88,6 +88,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub(crate) boundary: Option<&'s crate::boundary_check::BoundaryCtx<'s, 'a>>,
     pub(crate) type_shadows: Vec<String>,
     pub(crate) return_epilogue: Option<crate::boundary_check::ReturnEpilogue>,
+    pub(crate) completion_reg: Option<u8>,
 }
 
 use crate::spill::CaptureSlot;
@@ -152,6 +153,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             boundary: None,
             type_shadows: Vec::new(),
             return_epilogue: None,
+            completion_reg: None,
         };
         if unit.fixed_signature().is_some() {
             result.local_top = result.next_reg;
@@ -367,7 +369,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         }
                     } else {
                         self.emit_script_var_hoists()?;
-                        self.statements(&program.body)?;
+                        fell_through = self.lower_script_body(program)?;
                     }
                     if self.analysis.is_cjs {
                         self.emit_cjs_export_bridge()?;

@@ -378,7 +378,10 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(scope) = decl.scope_id.get() {
             self.enter_scope(scope)?;
         }
-        self.lower_ts_namespace_body(&decl.body, ns_obj)?;
+        let saved_completion = self.completion_reg.take();
+        let res = self.lower_ts_namespace_body(&decl.body, ns_obj);
+        self.completion_reg = saved_completion;
+        res?;
         self.release(mark);
         Ok(())
     }

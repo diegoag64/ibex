@@ -396,6 +396,7 @@ impl Heap {
         self.old_limit = old_start + self.old_space_size;
         self.nursery_ptr = self.nursery_start;
         self.nursery_hwm = self.nursery_start;
+        self.live_cells.get_mut().reset_all(self.nursery_start, old_start);
         self.remembered.clear();
         self.remembered_charged_bytes = 0;
         self.remembered_overflow = false;
@@ -566,6 +567,46 @@ impl Heap {
         assert_eq!(sum_shared, self.shared_external_bytes, "post-major shared_external_bytes desync");
         #[cfg(feature = "shared-memory")]
         assert_eq!(sum_atomic, self.shared_atomic_bytes, "post-major shared_atomic_bytes desync");
+    }
+
+    /// Validate that `ptr` starts an actual live cell on an exact 8-byte cell boundary inside
+    /// the active template, nursery, or old semi-space.
+    ///
+    /// Uses a lazy per-region live-cell start bitmap (incrementally extended with
+    /// `checked_cell_byte_size`, cleared on GC/reset/restore/poison) plus an O(1) header
+    /// re-verification on the matched offset, proving `ptr` is not an interior offset inside
+    /// another cell's payload and returning `(cell_ptr, aligned_cell_bytes)` on an exact match.
+    pub fn validate_live_cell_with_nursery(
+        &self,
+        ptr: HeapPtr32,
+        live_nursery_ptr: u32,
+    ) -> Option<(*const u8, usize)> {
+        let off = ptr.raw();
+        if self.is_poisoned() || ptr.is_null() || (off & 7) != 0 {
+            return None;
+        }
+        let live_np = if live_nursery_ptr >= self.nursery_start
+            && live_nursery_ptr <= self.nursery_end
+            && (live_nursery_ptr & 7) == 0
+        {
+            live_nursery_ptr.max(self.nursery_ptr)
+        } else {
+            self.nursery_ptr
+        };
+        let nursery_lim = live_np.min(self.nursery_end);
+        let old_start = self.active_old_start();
+        let base = self.cage.base_ptr() as *const u8;
+        unsafe {
+            self.live_cells.borrow_mut().validate_in_regions(
+                base,
+                self.template_ptr,
+                self.nursery_start,
+                nursery_lim,
+                old_start,
+                self.old_ptr,
+                off,
+            )
+        }
     }
 }
 

@@ -18,7 +18,7 @@ pub enum UnicodeProperty {
     C, Cc, Cf, Cs, Co, Cn,
     // Binary properties
     Ascii, AsciiHexDigit, Alphabetic, WhiteSpace, HexDigit, IdStart, IdContinue,
-    ExtendedPictographic, DefaultIgnorableCodePoint,
+    ExtendedPictographic, RegionalIndicator, DefaultIgnorableCodePoint,
     // Scripts
     ScriptLatin, ScriptGreek, ScriptCyrillic, ScriptArabic, ScriptHebrew,
     ScriptHan, ScriptHiragana, ScriptKatakana, ScriptHangul, ScriptDevanagari, ScriptCommon,
@@ -89,6 +89,7 @@ impl UnicodeProperty {
             "ID_Start" | "IDS" => Ok(Self::IdStart),
             "ID_Continue" | "IDC" => Ok(Self::IdContinue),
             "Extended_Pictographic" | "ExtPict" => Ok(Self::ExtendedPictographic),
+            "Regional_Indicator" | "RI" => Ok(Self::RegionalIndicator),
             "Default_Ignorable_Code_Point" | "DI" => Ok(Self::DefaultIgnorableCodePoint),
             _ => Err(format!("Unknown Unicode property \\p{{{val}}} in RegExp")),
         }
@@ -259,6 +260,7 @@ impl UnicodeProperty {
                     || in_ranges(IDC_ADD_RANGES, cp)
             }
             Self::ExtendedPictographic => in_ranges(EXTENDED_PICTOGRAPHIC, cp),
+            Self::RegionalIndicator => (0x1F1E6..=0x1F1FF).contains(&cp),
             Self::DefaultIgnorableCodePoint => in_ranges(DEFAULT_IGNORABLE_RANGES, cp),
             Self::ScriptLatin => in_ranges(SCRIPT_LATIN, cp),
             Self::ScriptGreek => in_ranges(SCRIPT_GREEK, cp),

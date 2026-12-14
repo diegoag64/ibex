@@ -472,6 +472,60 @@ pub unsafe fn cell_byte_size(cell_ptr: *const u8) -> usize {
     }
 }
 
+/// Checked 8-byte-aligned byte size of a live cell within `rem` remaining region bytes.
+///
+/// Returns `None` if the header is truncated, forwarded, poisoned/unknown, overflows size
+/// arithmetic, or extends past `rem`.
+///
+/// # Safety
+/// `cell_ptr` must be 8-byte aligned and readable for at least `rem` bytes.
+pub unsafe fn checked_cell_byte_size(cell_ptr: *const u8, rem: usize) -> Option<usize> {
+    if rem < core::mem::size_of::<CellHeader>() {
+        return None;
+    }
+    let hdr = unsafe { *(cell_ptr as *const CellHeader) };
+    if hdr.is_forwarded() {
+        return None;
+    }
+    let raw_size = match hdr.kind()? {
+        CellKind::BoxedDouble => core::mem::size_of::<BoxedDoubleCell>(),
+        CellKind::Object => core::mem::size_of::<ObjectCell>()
+            .checked_add((hdr.aux() as usize).checked_mul(4)?)?,
+        CellKind::SmallValueArray | CellKind::DictStorage => {
+            core::mem::size_of::<SmallValueArrayCell>()
+                .checked_add((hdr.extra as usize).checked_mul(4)?)?
+        }
+        CellKind::DoubleArray => core::mem::size_of::<DoubleArrayCell>()
+            .checked_add((hdr.extra as usize).checked_mul(8)?)?,
+        CellKind::Array => core::mem::size_of::<ArrayCell>(),
+        CellKind::StringInline => {
+            if rem < core::mem::size_of::<StringInlineCell>() {
+                return None;
+            }
+            let s = unsafe { &*(cell_ptr as *const StringInlineCell) };
+            core::mem::size_of::<StringInlineCell>().checked_add(s.byte_len as usize)?
+        }
+        CellKind::StringExternal => core::mem::size_of::<StringExternalCell>(),
+        CellKind::StringSlice => core::mem::size_of::<StringSliceCell>(),
+        CellKind::Closure => core::mem::size_of::<ClosureCell>()
+            .checked_add((hdr.aux() as usize).checked_mul(4)?)?,
+        CellKind::UpvalCell => core::mem::size_of::<UpvalCell>(),
+        CellKind::NativeFn => core::mem::size_of::<NativeFnCell>(),
+        CellKind::ArrayBuffer => core::mem::size_of::<ArrayBufferCell>(),
+        CellKind::TypedArray => core::mem::size_of::<TypedArrayCell>(),
+        CellKind::BigInt => core::mem::size_of::<BigIntCell>(),
+        CellKind::Promise => core::mem::size_of::<PromiseCell>(),
+        CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet => {
+            core::mem::size_of::<CollectionCell>()
+        }
+        CellKind::RegExp => core::mem::size_of::<RegExpCell>(),
+        CellKind::Proxy => core::mem::size_of::<ProxyCell>(),
+        CellKind::WeakRef => core::mem::size_of::<WeakRefCell>(),
+    };
+    let aligned = raw_size.checked_add(7)? & !7;
+    (aligned >= core::mem::size_of::<CellHeader>() && aligned <= rem).then_some(aligned)
+}
+
 const _: () = {
     assert!(core::mem::size_of::<CellHeader>() == 8);
     assert!(core::mem::size_of::<BoxedDoubleCell>() == 16);

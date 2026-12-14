@@ -78,6 +78,7 @@ pub(super) struct ModuleTemplate {
     /// @ref LLP 0007.003#21-preserving-funcexecmetaaot_fn-in-realmtemplate — preserve AOT pointers across resets
     aot_fns: Vec<Option<IbexAotFn>>,
     entry_func: u32,
+    preverified: bool,
     declared_caps: HashSet<(String, String)>,
     mod_strings: Vec<HeapPtr32>,
     obj_tmpl_slots: Vec<Box<[SmallValue]>>,
@@ -664,6 +665,7 @@ impl Vm {
                     verified_code_offsets,
                     aot_fns,
                     entry_func: m.entry_func,
+                    preverified: m.preverified,
                     declared_caps: m.declared_caps.clone(),
                     mod_strings: self.roots.mod_strings[mid].clone(),
                     obj_tmpl_slots: self.roots.obj_tmpl_slots[mid].clone(),

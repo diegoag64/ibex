@@ -766,6 +766,93 @@ pub fn builtin_array_copy_within(
     Ok(scope.get(h_this))
 }
 
+/// Allocate and fill dense backing storage once for a full-range `Array.prototype.fill`
+/// on a fresh or holey dense array (e.g. `new Array(n).fill(v)`).
+pub(crate) fn fill_dense_full_range(
+    vm: &mut Vm,
+    this_val: Value,
+    fill_val: Value,
+    len: usize,
+) -> Result<Value, Value> {
+    let cap = len as u32;
+    if let Some(dv) = fill_val.as_f64() {
+        let mut scope = vm.root_scope();
+        let h_this = scope.root(this_val);
+        let st = scope
+            .vm()
+            .alloc_gc(double_array_size(cap))
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let arr_live = scope.get_ptr(h_this);
+        let vm = scope.vm();
+        unsafe {
+            let st_raw = vm.heap.ptr_to_raw(st);
+            let da = &mut *(st_raw as *mut DoubleArrayCell);
+            da.header = CellHeader::new(CellKind::DoubleArray, 0, 0, cap);
+            da.len = cap;
+            da.pad = 0;
+            let ds = core::slice::from_raw_parts_mut(
+                st_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *mut f64,
+                len,
+            );
+            ds.fill(dv);
+            let arr = &mut *(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell);
+            arr.header = CellHeader::new(
+                CellKind::Array,
+                arr.header.flags(),
+                ElementsKind::PackedDouble as u16,
+                arr.header.extra,
+            );
+            arr.storage = st;
+        }
+        vm.heap.write_barrier_ptr(arr_live, st);
+        return Ok(Value::from_object(arr_live));
+    }
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    let h_val = scope.root(fill_val);
+    let st = scope
+        .vm()
+        .alloc_gc(sv_array_size(cap))
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    unsafe {
+        let st_raw = scope.vm().heap.ptr_to_raw(st);
+        let sva = &mut *(st_raw as *mut SmallValueArrayCell);
+        sva.header = CellHeader::new(CellKind::SmallValueArray, 0, 0, cap);
+        sva.len = 0;
+        sva.pad = 0;
+    }
+    let h_st = scope.root(Value::from_object(st));
+    let fv = scope.get(h_val);
+    let sv = scope
+        .vm()
+        .pack_small_value(fv)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let arr_live = scope.get_ptr(h_this);
+    let st_live = scope.get_ptr(h_st);
+    let vm = scope.vm();
+    unsafe {
+        let st_raw = vm.heap.ptr_to_raw(st_live);
+        let sva = &mut *(st_raw as *mut SmallValueArrayCell);
+        sva.len = cap;
+        let ss = core::slice::from_raw_parts_mut(
+            st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+            len,
+        );
+        ss.fill(sv);
+        let arr = &mut *(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell);
+        arr.header = CellHeader::new(
+            CellKind::Array,
+            arr.header.flags(),
+            ElementsKind::PackedValues as u16,
+            arr.header.extra,
+        );
+        arr.storage = st_live;
+    }
+    vm.heap.write_barrier_ptr(arr_live, st_live);
+    vm.heap.write_barrier_sv(st_live, sv);
+    Ok(Value::from_object(arr_live))
+}
+
 /// `Array.prototype.fill(value, start = 0, end = this.length)` with full negative-index clamping.
 pub fn builtin_array_fill(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(res) = crate::fast_paths::try_fast_array_fill(vm, this_val, args)? {

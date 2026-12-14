@@ -730,11 +730,45 @@ impl HostPromise {
     }
 }
 
+/// Settlement state of a JS `Promise` inspected from host code.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PromiseStatus {
+    Pending,
+    Fulfilled(Value),
+    Rejected(Value),
+}
+
 impl Vm {
     /// Replace the realm's clock source (preserving explicit `host_env.time_origin_ms`).
     #[inline]
     pub fn set_host_clock(&mut self, clock: HostClock) {
         self.host_env.clock = clock;
+    }
+
+    /// Replace the realm's host RNG source (used by `Math.random()` and `host_random_bytes`).
+    #[inline]
+    pub fn set_host_rng(&mut self, rng: Option<HostRng>) {
+        self.host_env.rng = rng;
+    }
+
+    /// Borrow the UTF-8 contents of an ASCII JS string without copying its bytes (`None` for
+    /// non-strings, poisoned heaps, invalid/non-boundary pointers, invalid backing storage, or
+    /// non-ASCII / two-byte strings).
+    ///
+    /// A cold lookup walks preceding unindexed cells in the region and may allocate or grow the
+    /// per-region live-cell start bitmap (1 bit per 8-byte word, ~1/64 of walked bytes, via
+    /// fallible reservation). Once a region is indexed up to `v`, warm lookups do not allocate or
+    /// walk preceding cells; they perform O(1) header validation and scan the borrowed bytes for
+    /// ASCII. A sliced string validates its parent too, which may extend the parent's region
+    /// index. Further allocations past the frontier or GC/reset/restore invalidation can incur
+    /// the cold cost again (retained bitmap capacity is reused across GC cycles).
+    #[inline]
+    pub fn as_ascii_str(&self, v: Value) -> Option<&str> {
+        if self.heap.is_poisoned() || !v.is_string() {
+            return None;
+        }
+        let ptr = v.as_ptr()?;
+        crate::host_inspect::validated_ascii_str(&self.heap, ptr, self.state.nursery_ptr)
     }
 
     /// Read the realm's `performance.timeOrigin` in UTC epoch milliseconds (lazily latched on
@@ -789,16 +823,17 @@ impl Vm {
         self.roots.web_slots[idx] = val;
     }
 
+    /// Inspect the current settlement state and result of a JS `Promise` without invoking JS.
+    /// Returns `None` if `val` is not a live `Promise` object in this VM's heap.
+    pub fn promise_status(&self, val: Value) -> Option<PromiseStatus> {
+        crate::host_inspect::validated_promise_status(&self.heap, val, self.state.nursery_ptr)
+    }
+
     /// If `val` is a rejected `Promise`, return its rejection reason `Value`.
     pub fn promise_rejection(&self, val: Value) -> Option<Value> {
-        let ptr = val.as_ptr().filter(|_| val.is_object())?;
-        let pr = unsafe { &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell) };
-        if pr.header.kind() == Some(ibex_heap::CellKind::Promise)
-            && pr.header.aux() == crate::promise::PROMISE_REJECTED
-        {
-            Some(self.unpack_small_value(pr.result))
-        } else {
-            None
+        match self.promise_status(val) {
+            Some(PromiseStatus::Rejected(reason)) => Some(reason),
+            _ => None,
         }
     }
     fn pin_host_root_inner(&mut self, val: Value, turn_id: u32, is_promise: bool) -> HostRoot {
