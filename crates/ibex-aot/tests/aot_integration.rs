@@ -953,3 +953,42 @@ fn aot_callprop0_getter_gc_stress_and_dead_root_reclamation() {
     );
 }
 
+#[test]
+fn aot_array_index_destructuring_does_not_poison_synth_pic() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("array-idx-destr");
+    let src = r#"
+        function get0Empty(a) { const { "0": v } = a; return v; }
+        function get0Hole(a) { const { "0": v } = a; return v; }
+        function get0Proto(a) { const { "0": v } = a; return v; }
+        function get0Get(a) { const { "0": v } = a; return v; }
+        const fmt = (xs) => xs.map(String).join(":");
+        const r1 = [get0Empty([]), get0Empty([42])];
+        const r2 = [get0Hole([, 2]), get0Hole([99])];
+        Array.prototype[0] = "proto";
+        const r3 = [get0Proto([]), get0Proto([42])];
+        delete Array.prototype[0];
+        let hits = 0;
+        Object.defineProperty(Array.prototype, "0", { get() { hits++; return "g" + this.length; }, configurable: true });
+        const r4 = [get0Get([]), get0Get([42]), hits];
+        delete Array.prototype[0];
+        console.log([fmt(r1), fmt(r2), fmt(r3), fmt(r4)].join("|"));
+    "#;
+    let ibc = compile_js(src);
+    let bin = dir.path().join("array_idx_destr").with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions { rt_lib_path: Some(rt), ubsan: true, ..Default::default() },
+    )
+    .expect("AOT compile failed");
+
+    let out = Command::new(&bin)
+        .arg("--no-lockdown")
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "AOT failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "undefined:42|undefined:99|proto:42|g0:42:1");
+}
+
