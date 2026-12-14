@@ -341,3 +341,212 @@ console.log("ok");
         true,
     );
 }
+
+#[cfg(feature = "zlib")]
+#[test]
+fn node_brotli_and_zstd_share_limits_and_flush_through_legacy_streams() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+import zlib, {brotliCompressSync,brotliDecompressSync,zstdCompressSync,zstdDecompressSync,
+  createBrotliCompress,createBrotliDecompress,createZstdCompress,createZstdDecompress,
+  constants as c} from "node:zlib";
+import {once} from "node:events";
+import {promisify} from "node:util";
+import {Stream} from "node:stream";
+const dict = Buffer.from("the quick brown fox jumps over the lazy dog. ".repeat(8));
+const data = Buffer.from("the quick brown fox jumps over the lazy dog. New line! ".repeat(80));
+for (const [encode,decode,zip,unzip,op,params] of [
+  [brotliCompressSync,brotliDecompressSync,createBrotliCompress,createBrotliDecompress,
+   c.BROTLI_OPERATION_FLUSH,{[c.BROTLI_PARAM_QUALITY]:4}],
+  [zstdCompressSync,zstdDecompressSync,createZstdCompress,createZstdDecompress,
+   c.ZSTD_e_flush,{[c.ZSTD_c_compressionLevel]:5,[c.ZSTD_c_checksumFlag]:true}],
+]) {
+  const packed = encode(data,{dictionary:dict,params});
+  const {buffer,engine} = decode(packed,{dictionary:dict,chunkSize:64,info:true});
+  assert.equal(engine.bytesWritten,packed.length);
+  assert(buffer.equals(data));
+  assert.throws(()=>decode(packed,{dictionary:dict,maxOutputLength:data.length-1}),
+    {code:"ERR_BUFFER_TOO_LARGE"});
+  const partial = packed.subarray(0,packed.length-1);
+  assert.throws(()=>decode(partial,{dictionary:dict}),{code:"Z_BUF_ERROR"});
+  assert.throws(()=>decode(Buffer.concat([packed,packed]),{dictionary:dict,rejectGarbageAfterEnd:true}),
+    {name:"TypeError",code:"ERR_TRAILING_JUNK_AFTER_STREAM_END"});
+  const source = new Stream();
+  source.readable = true;
+  const sender = zip({params,chunkSize:64});
+  const receive = unzip({chunkSize:64,readableHighWaterMark:64});
+  source.pipe(sender).pipe(receive);
+  const ready = once(receive,"readable");
+  source.emit("data",data);
+  sender.flush(op);
+  await ready;
+  assert(receive.readableLength>0);
+  source.emit("end");
+  const chunks = await Array.fromAsync(receive);
+  assert(Buffer.concat(chunks).equals(data));
+}
+assert.throws(()=>createZstdCompress({pledgedSrcSize:"20"}),{code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(()=>createBrotliCompress({params:{42:1}}),{code:"ERR_BROTLI_INVALID_PARAM"});
+await assert.rejects(promisify(zlib.zstdDecompress)(Buffer.from("bad data")),{code:"ZSTD_error_prefix_unknown"});
+console.log("ok");
+"#,
+        &[],
+        true,
+    );
+}
+
+#[cfg(all(feature = "zlib", feature = "web-fetch"))]
+#[test]
+fn node_web_compression_streams_preserve_view_bounds_and_reject_junk() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+import { CompressionStream, DecompressionStream } from "node:stream/web";
+assert.equal(CompressionStream,globalThis.CompressionStream);
+assert.equal(DecompressionStream,globalThis.DecompressionStream);
+assert.throws(()=>new CompressionStream('bad'),{code:"ERR_INVALID_ARG_VALUE"});
+for(const format of ["gzip","deflate","deflate-raw","brotli"]) {
+  const input = Uint8Array.of(9,1,2,3,4,5,6,7,8,0);
+  const stream = new CompressionStream(format);
+  const writer = stream.writable.getWriter();
+  await writer.write(new DataView(input.buffer,1,4));
+  await writer.write(input.buffer.slice(5,9));
+  await writer.close();
+  const chunks = await Array.fromAsync(stream.readable);
+  assert(chunks.every(chunk=>chunk.constructor===Uint8Array));
+  const compressed = Buffer.concat(chunks);
+  const decoded = new Blob([compressed]).stream().pipeThrough(new DecompressionStream(format));
+  const output = await Array.fromAsync(decoded);
+  assert(Buffer.concat(output).equals(input.subarray(1,9)));
+  const bad = new Blob([compressed,Uint8Array.of(0)]).stream();
+  await assert.rejects(Array.fromAsync(bad.pipeThrough(new DecompressionStream(format))),TypeError);
+}
+console.log("ok");
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
+fn array_from_async_iterates_serially_and_closes_on_mapper_failure() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+assert.equal(Array.fromAsync.length,1);
+const log = [];
+const entries = [Promise.resolve(3),4];
+const result = await Array.fromAsync(entries,async function (x,i) {
+  log.push(i);
+  await Promise.resolve();
+  log.push('resolved'+i);
+  return this.scale*x;
+},{scale:2});
+assert.deepEqual(result,[6,8]);
+assert.deepEqual(log,[0,'resolved0',1,'resolved1']);
+assert.deepEqual(await Array.fromAsync({ 0: Promise.resolve('x'), length:2 }),['x',undefined]);
+assert.deepEqual(await Array.fromAsync.call(null,"🌄x"),['🌄','x']);
+assert.deepEqual(await Array.fromAsync.call(()=>{},[1,2]),[1,2]);
+class Bag { constructor(...args) { this.args=args; } }
+const indexed = await Array.fromAsync.call(Bag,{0:7,length:1});
+assert.deepEqual(indexed.args,[1]);
+assert.equal(indexed[0],7);
+assert.equal(indexed.length,1);
+const iterable = await Array.fromAsync.call(Bag,[4]);
+assert.deepEqual(iterable.args,[]);
+assert.equal(iterable[0],4);
+let closed = 0, calls = 0;
+const source = {
+  [Symbol.iterator](){ throw new Error('wrong iterator') },
+  [Symbol.asyncIterator](){return this},
+  async next(){ return {value:42,done:calls++ > 0} },
+  async return(){closed++; return {done:true}},
+};
+await assert.rejects(Array.fromAsync(source,async () => { throw new Error('mapper') }),/mapper/);
+assert.equal(closed,1);
+await assert.rejects(Array.fromAsync([1],null),TypeError);
+assert.deepEqual(await Array.fromAsync(Readable.from([1,2,3])),[1,2,3]);
+console.log("ok");
+"#,
+        &[],
+        true,
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — keep wire headers and stream decoded frames.
+#[cfg(all(feature = "net", feature = "zlib"))]
+#[test]
+fn fetch_decodes_stacked_frames_and_flushes_before_eof() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+import {createServer} from "node:http";
+import {once} from "node:events";
+import {brotliCompressSync,zstdCompressSync,deflateRawSync,gzipSync,
+  createBrotliCompress,createZstdCompress} from "node:zlib";
+
+const data = Buffer.from("Ibex 🌄\n".repeat(32768));
+const compressed = new Map([
+  ["br",brotliCompressSync(data)],
+  ["zstd",zstdCompressSync(data)],
+  ["deflate",deflateRawSync(data)],
+  ["gzip",gzipSync(data)],
+  ["gzip, br",brotliCompressSync(gzipSync(data))],
+  ["br, gzip",gzipSync(brotliCompressSync(data))],
+  ["future, gzip",gzipSync(data)],
+  ["br, br, br, br, br, br",data.subarray(0,3)],
+]);
+let pending;
+const server = createServer((req,res)=>{
+  if (req.url==="/headers") return res.end(req.headers["accept-encoding"]);
+  if (req.url==="/release") { pending.end("second"); return res.end("ok"); }
+  if (req.url.startsWith("/flush/")) {
+    const br = req.url==="/flush/br";
+    res.setHeader("Content-Encoding",br ? "br" : "zstd");
+    pending = br ? createBrotliCompress() : createZstdCompress();
+    pending.pipe(res);
+    pending.write("first");
+    pending.flush();
+    return;
+  }
+  const coding = decodeURIComponent(req.url.slice(1));
+  const payload = compressed.get(coding);
+  res.writeHead(200,{"Content-Encoding":coding,"Content-Length":payload.length});
+  res.write(payload.subarray(0,1));
+  setTimeout(()=>res.end(payload.subarray(1)),5);
+});
+server.listen(0,"127.0.0.1");
+await once(server,"listening");
+const base = "http://127.0.0.1:"+server.address().port;
+const get = (path,headers={}) => fetch(base+"/"+path,{headers});
+try {
+  assert.equal(await (await get("headers",{"Accept-Encoding":"br"})).text(),"br");
+  assert.equal(await (await get("headers",{Range:"bytes=10-15"})).text(),"identity");
+  assert.equal(await (await get("headers",{Range:"bytes=10-15","Accept-Encoding":"br"})).text(),"br, identity");
+  for (const [coding,bytes] of compressed) {
+    const promise = get(encodeURIComponent(coding));
+    if (coding.split(",").length > 5) { await assert.rejects(promise); continue; }
+    const response = await promise;
+    assert.equal(response.headers.get("content-encoding"),coding);
+    assert.equal(response.headers.get("content-length"),String(bytes.length));
+    const body = Buffer.from(await response.arrayBuffer());
+    assert(body.equals(coding.startsWith("future") ? bytes : data),coding);
+  }
+  for(const coding of ["br","zstd"]) {
+    const reader = (await get("flush/"+coding)).body.getReader();
+    assert.equal(Buffer.from((await reader.read()).value).toString(),"first");
+    assert.equal(await (await get("release")).text(),"ok");
+    assert.equal(Buffer.from((await reader.read()).value).toString(),"second");
+    assert((await reader.read()).done);
+  }
+  console.log("ok");
+} finally {
+  server.close();
+}
+"#,
+        &[],
+        false,
+    );
+}

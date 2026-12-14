@@ -6,6 +6,7 @@ use ibex_value::Value;
 use ibex_vm::{Vm, object::alloc_object_with_proto};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+mod frames;
 use zlib_rs::{
     Deflate, DeflateConfig, DeflateFlush, Inflate, InflateError, InflateFlush, Status, Strategy,
 };
@@ -58,10 +59,67 @@ impl Failure {
 enum Codec {
     Encoder(Deflate),
     Decoder(Inflate),
+    Framed(frames::Frame),
+}
+
+// @ref LLP 0019.003#52-http-client — fetch runs on the network thread.
+// Keep the decoder there, independent of VM handles and JS finalization.
+#[cfg(feature = "net")]
+pub(super) struct ResponseDecoder {
+    frame: frames::Frame,
+    allow_partial: bool,
+    ended: bool,
+}
+
+#[cfg(feature = "net")]
+impl ResponseDecoder {
+    pub(super) fn new(brotli: bool) -> std::io::Result<Self> {
+        let frame = frames::Frame::new(if brotli { 8 } else { 11 }, Vec::new(), None, &[])
+            .map_err(|e| std::io::Error::other(e.2))?;
+        Ok(Self {
+            frame,
+            allow_partial: brotli,
+            ended: false,
+        })
+    }
+
+    pub(super) fn read(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> std::io::Result<(usize, usize, bool)> {
+        if self.ended {
+            return Ok((input.len(), 0, false));
+        }
+        let (read, wrote, status) = self
+            .frame
+            .step(input, output, 0)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.2))?;
+        self.ended = status == Status::StreamEnd;
+        if read == 0 && wrote == 0 && !input.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stalled decoder",
+            ));
+        }
+        let drain = !self.ended && (read < input.len() || wrote == output.len());
+        Ok((read, wrote, drain))
+    }
+
+    pub(super) fn finish(self) -> std::io::Result<()> {
+        if !self.ended && !self.allow_partial {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                TRUNCATED.2,
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Stream {
     codec: Codec,
+    decompress: bool,
     dictionary: Option<Vec<u8>>,
     gzip: bool,
     detect: bool,
@@ -78,10 +136,11 @@ struct Output {
     data: Vec<u8>,
     written: usize,
     more: bool,
+    trailing: bool,
 }
 
 impl Stream {
-    fn new(args: &[Value], dictionary: Option<Vec<u8>>) -> Result<Self, Failure> {
+    fn new(args: &[Value], mut dictionary: Option<Vec<u8>>) -> Result<Self, Failure> {
         let mode = num(args, 0) as i32;
         let bits = num(args, 1) as i32;
         let level = num(args, 2) as i32;
@@ -129,10 +188,27 @@ impl Stream {
                 }
                 Codec::Decoder(inflate)
             }
+            8..=11 => {
+                let pledged = args.get(7).and_then(|v| v.as_f64()).map(|n| n as u64);
+                let mut params = Vec::new();
+                for pair in args.get(8..).unwrap_or_default().chunks(2) {
+                    if pair.len() != 2 {
+                        return Err(INVALID);
+                    }
+                    params.push((num(pair, 0) as i32, num(pair, 1) as i32));
+                }
+                Codec::Framed(frames::Frame::new(
+                    mode,
+                    dictionary.take().unwrap_or_default(),
+                    pledged,
+                    &params,
+                )?)
+            }
             _ => return Err(INVALID),
         };
         Ok(Self {
             codec,
+            decompress: matches!(mode, 2 | 4 | 6 | 7 | 8 | 11),
             dictionary,
             gzip: mode == 4,
             detect: mode == 7,
@@ -149,6 +225,7 @@ impl Stream {
     fn step(&mut self, out: &mut [u8], flush: i32) -> Result<(usize, usize, Status), Failure> {
         let input = &self.input[self.offset..];
         match &mut self.codec {
+            Codec::Framed(codec) => codec.step(input, out, flush),
             Codec::Encoder(codec) => {
                 let (read, wrote) = (codec.total_in(), codec.total_out());
                 let flush = DeflateFlush::try_from(flush).map_err(|_| INVALID)?;
@@ -219,6 +296,13 @@ impl Stream {
         }
         let mut data = vec![0; size.clamp(64, 256 * 1024)];
         let mut len = 0;
+        let mut trailing = false;
+        let finishing = flush
+            == if matches!(self.codec, Codec::Framed(_)) {
+                2
+            } else {
+                4
+            };
         let more = loop {
             if self.ended {
                 let Some(&first) = self.input.get(self.offset) else {
@@ -228,6 +312,7 @@ impl Stream {
                     return Err(JUNK);
                 }
                 if !self.gzip || first == 0 {
+                    trailing = true;
                     break false;
                 }
                 // A gzip member can finish exactly at an input or output
@@ -243,9 +328,7 @@ impl Stream {
             self.written += read;
             self.produced += wrote;
             len += wrote;
-            if matches!(self.codec, Codec::Decoder(_))
-                && self.produced > MAX_ZLIB_DECOMPRESSED_BYTES
-            {
+            if self.decompress && self.produced > MAX_ZLIB_DECOMPRESSED_BYTES {
                 return Err(Failure(
                     "ERR_BUFFER_TOO_LARGE",
                     0,
@@ -257,7 +340,7 @@ impl Stream {
                 continue;
             }
             if read == 0 && wrote == 0 {
-                if flush == 4 {
+                if finishing {
                     return Err(TRUNCATED);
                 }
                 if self.offset != self.input.len() {
@@ -265,7 +348,7 @@ impl Stream {
                 }
                 break false;
             }
-            if self.offset == self.input.len() && len < data.len() && flush != 4 {
+            if self.offset == self.input.len() && len < data.len() && !finishing {
                 break false;
             }
         };
@@ -278,6 +361,7 @@ impl Stream {
             data,
             written: self.written,
             more,
+            trailing,
         })
     }
 
@@ -303,6 +387,7 @@ impl Stream {
             out.data.try_reserve(part.data.len()).map_err(|_| LIMIT)?;
             out.data.extend_from_slice(&part.data);
             out.more = part.more;
+            out.trailing = part.trailing;
             out.written = part.written;
         }
         Ok(out)
@@ -342,7 +427,7 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 }
             });
             let out = result.map_err(|e| e.error(vm))?;
-            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 3)
+            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
                 .map_err(|_| throw_io(vm, "Out of memory allocating zlib result"))?;
             let root = vm.push_root(Value::from_object(obj));
             let result = (|| {
@@ -350,6 +435,7 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 set_prop(vm, root, "data", data)?;
                 set_prop(vm, root, "written", Value::from_f64(out.written as f64))?;
                 set_prop(vm, root, "more", Value::from_bool(out.more))?;
+                set_prop(vm, root, "trailing", Value::from_bool(out.trailing))?;
                 Ok(vm.root_at(root))
             })();
             vm.pop_roots(root);

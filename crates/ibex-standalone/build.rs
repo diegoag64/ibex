@@ -89,6 +89,7 @@ fn main() {
     compile_shim(&out_dir, "js/cli_assert.js", "cli_assert.ibc");
     compile_shim(&out_dir, "js/cli_utils.js", "cli_utils.ibc");
     compile_shim(&out_dir, "js/cli_streams.js", "cli_streams.ibc");
+    compile_shim(&out_dir, "js/cli_iterators.js", "cli_iterators.ibc");
     compile_shim(&out_dir, "js/cli_performance.js", "cli_performance.ibc");
 
     if env::var_os("CARGO_FEATURE_ZLIB").is_some() {

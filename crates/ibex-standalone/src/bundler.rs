@@ -393,7 +393,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:v8", &["getHeapStatistics", "serialize", "deserialize"]),
     ("node:vm", &["Script","createScript","createContext","isContext","runInContext","runInNewContext","runInThisContext","compileFunction"]),
     ("node:worker_threads", &["isMainThread","isInternalThread","threadName","threadId","resourceLimits","parentPort","workerData","SHARE_ENV","getEnvironmentData","setEnvironmentData"]),
-    ("node:zlib", &["constants","crc32","codes","Gzip","Gunzip","Deflate","DeflateRaw","Inflate","InflateRaw","Unzip","unzipSync","unzip","createUnzip","gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw"]),
+    ("node:zlib", &["constants","crc32","codes","Gzip","Gunzip","Deflate","DeflateRaw","Inflate","InflateRaw","Unzip","unzipSync","unzip","createUnzip","gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw","BrotliCompress","createBrotliCompress","brotliCompress","brotliCompressSync","BrotliDecompress","createBrotliDecompress","brotliDecompress","brotliDecompressSync","ZstdCompress","createZstdCompress","zstdCompress","zstdCompressSync","ZstdDecompress","createZstdDecompress","zstdDecompress","zstdDecompressSync"]),
 ];
 
 /// @ref LLP 0019.003#3-built-in-identity-and-discovery — require returns the value, never its namespace.

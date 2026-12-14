@@ -103,6 +103,41 @@ export function init(host, standalone, buffers) {
   Object.setPrototypeOf(Stream.prototype, EventEmitter.prototype);
   Object.setPrototypeOf(Stream, EventEmitter);
   Stream.Stream = Stream;
+  // @ref LLP 0019.003#47-node-and-web-streams — legacy Stream subclasses
+  // emit their own data and may have neither a Readable queue nor resume().
+  Stream.prototype.pipe = function(dest,options) {
+    const drain = () => { if (this.readable) this.resume?.(); };
+    const data = chunk => {
+      if (dest.writable && dest.write(chunk) === false) this.pause?.();
+    };
+    let done = false;
+    const cleanup = () => {
+      this.off("data",data).off("end",end).off("close",close).off("error",error);
+      dest.off("drain",drain).off("close",cleanup).off("error",error);
+    };
+    function error(err) {
+      cleanup();
+      if (!this.listenerCount("error")) throw err;
+    }
+    const end = () => {
+      if (!done && options?.end !== false && !dest._isStdio) {
+        done = true;
+        dest.end();
+      }
+      cleanup();
+    };
+    const close = () => {
+      if (!done && options?.end !== false && !dest._isStdio) {
+        done = true;
+        dest.destroy?.();
+      }
+      cleanup();
+    };
+    this.on("data",data).on("end",end).on("close",close).on("error",error);
+    dest.on("drain",drain).on("close",cleanup).on("error",error);
+    dest.emit("pipe",this);
+    return dest;
+  };
   // @ref LLP 0019.003#51-duplex-tcp — expose live queue state to older stream consumers.
   function writableState(s) {
     return s._writeView ??= {

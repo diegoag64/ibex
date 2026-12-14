@@ -8,13 +8,13 @@
 //! - Honors `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` env vars (including HTTP
 //!   `CONNECT` tunneling for HTTPS through HTTP proxies).
 //! - Implements single-hop WHATWG Fetch redirects (`follow`/`manual`/`error`, max 20 hops),
-//!   `AbortSignal` mid-flight cancellation, gzip/deflate `Content-Encoding` decoding over
-//!   already-linked `flate2`, and wire-level streaming `Response.body` via `ibex-web-core`'s
+//!   `AbortSignal` mid-flight cancellation, incremental HTTP content decoding,
+//!   and wire-level streaming `Response.body` via `ibex-web-core`'s
 //!   `make_streaming_fetch_response` + `http_stream_deliver_*` bridge!
 
 use super::EVENT_LOOP;
 use super::event_loop::HostEvent;
-use flate2::write::{GzDecoder, ZlibDecoder};
+mod decoding;
 use http::Uri;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -36,7 +36,7 @@ use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::File;
 use std::future::Future;
-use std::io::{BufReader as StdBufReader, Write};
+use std::io::BufReader as StdBufReader;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -141,70 +141,6 @@ impl StreamPullGate {
                 return;
             }
             notified.await;
-        }
-    }
-}
-
-struct BoundedDecompressSink {
-    buf: Vec<u8>,
-    total: usize,
-    limit: usize,
-}
-
-impl BoundedDecompressSink {
-    fn new(limit: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            total: 0,
-            limit,
-        }
-    }
-}
-
-impl Write for BoundedDecompressSink {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let next = self.total.saturating_add(data.len());
-        if next > self.limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "decompressed HTTP body exceeded 128 MiB limit",
-            ));
-        }
-        self.total = next;
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-enum StreamingDecoder {
-    Gzip(GzDecoder<BoundedDecompressSink>),
-    Deflate(ZlibDecoder<BoundedDecompressSink>),
-}
-
-impl StreamingDecoder {
-    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
-        match self {
-            Self::Gzip(dec) => {
-                dec.write_all(data)?;
-                dec.flush()?;
-                Ok(std::mem::take(&mut dec.get_mut().buf))
-            }
-            Self::Deflate(dec) => {
-                dec.write_all(data)?;
-                dec.flush()?;
-                Ok(std::mem::take(&mut dec.get_mut().buf))
-            }
-        }
-    }
-
-    fn finish(self) -> std::io::Result<Vec<u8>> {
-        match self {
-            Self::Gzip(dec) => Ok(dec.finish()?.buf),
-            Self::Deflate(dec) => Ok(dec.finish()?.buf),
         }
     }
 }
@@ -856,6 +792,7 @@ async fn dial_http1(
 
 fn build_hyper_request(
     method: &str,
+    https: bool,
     req_target: &str,
     host_header: &str,
     req_headers: &Headers,
@@ -865,18 +802,29 @@ fn build_hyper_request(
         .method(method)
         .uri(req_target)
         .header("host", host_header)
-        .header("accept-encoding", "gzip, deflate")
         .header("user-agent", "ibex-standalone/0.1");
 
     let mut req_closes = false;
     for (k, v) in req_headers.raw_entries() {
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("accept-encoding") {
+        if k.eq_ignore_ascii_case("host") {
             continue;
         }
         if k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close") {
             req_closes = true;
         }
         builder = builder.header(k.as_str(), v.as_str());
+    }
+    // A range requests the original representation. Keep caller-provided
+    // codings and append identity just as Node does for an explicit range.
+    if req_headers.has("range").unwrap_or(false) {
+        builder = builder.header("accept-encoding", "identity");
+    } else if !req_headers.has("accept-encoding").unwrap_or(false) {
+        let encodings = if https && cfg!(feature = "zlib") {
+            "br, gzip, deflate, zstd"
+        } else {
+            "gzip, deflate"
+        };
+        builder = builder.header("accept-encoding", encodings);
     }
 
     let hreq = builder
@@ -938,6 +886,7 @@ async fn send_single_hop(
         }
         let (hreq, closes) = build_hyper_request(
             method,
+            scheme == "https",
             &req_target,
             &host_header,
             req_headers,
@@ -962,6 +911,7 @@ async fn send_single_hop(
             let mut sender = dial_http1(scheme, &host, port, proxy.as_deref()).await?;
             let (hreq, closes) = build_hyper_request(
                 method,
+                scheme == "https",
                 &req_target,
                 &host_header,
                 req_headers,
@@ -1115,20 +1065,28 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
         break (status, status_text, headers, body, pooled);
     };
 
-    let (status, status_text, mut headers, mut body, pooled) = res;
+    let (status, status_text, headers, mut body, pooled) = res;
     let content_enc = headers
         .get("content-encoding")
         .ok()
         .flatten()
         .map(|s| s.to_ascii_lowercase());
-    let is_compressed = matches!(content_enc.as_deref(), Some("gzip") | Some("deflate"));
-    if is_compressed {
-        let _ = headers.delete("content-encoding");
-        let _ = headers.delete("content-length");
-    }
-
     let is_head = cur_method.eq_ignore_ascii_case("HEAD");
     let has_body = !is_head && !ibex_web_data::is_null_body_status(status);
+    // Preserve the wire headers, including the compressed Content-Length.
+    let mut decoders = match content_enc.as_deref().filter(|_| has_body) {
+        Some(value) => match decoding::response_decoders(value) {
+            Ok(layers) => layers,
+            Err(e) => {
+                let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
+                    id,
+                    message: e.to_string(),
+                }));
+                return;
+            }
+        },
+        None => Vec::new(),
+    };
     let head = HttpResponse {
         status,
         status_text,
@@ -1151,17 +1109,6 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
         return;
     }
 
-    // Pull-driven wire-level streaming with incremental gzip/deflate decompression (`LLP 0025` §6).
-    let mut decoder = if is_compressed {
-        let sink = BoundedDecompressSink::new(MAX_DECOMPRESSED_FETCH_BYTES);
-        match content_enc.as_deref() {
-            Some("gzip") => Some(StreamingDecoder::Gzip(GzDecoder::new(sink))),
-            Some("deflate") => Some(StreamingDecoder::Deflate(ZlibDecoder::new(sink))),
-            _ => None,
-        }
-    } else {
-        None
-    };
     let mut compressed_bytes_read: usize = 0;
 
     loop {
@@ -1195,7 +1142,7 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                 if data.is_empty() {
                     continue;
                 }
-                let out_bytes = if let Some(ref mut dec) = decoder {
+                if !decoders.is_empty() {
                     compressed_bytes_read = compressed_bytes_read.saturating_add(data.len());
                     if compressed_bytes_read > MAX_COMPRESSED_FETCH_BYTES {
                         let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
@@ -1206,28 +1153,9 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                         }));
                         return;
                     }
-                    match dec.push(data) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
-                                id,
-                                message: format!("HTTP decompression failed: {e}"),
-                            }));
-                            return;
-                        }
-                    }
-                } else {
-                    data.to_vec()
-                };
-                if out_bytes.is_empty() {
-                    continue;
                 }
-                if !deliver_pull_gated(
-                    id,
-                    out_bytes,
-                    &pull_gate,
-                    &mut cancel_rx,
-                    &event_tx,
+                if !decoding::deliver(
+                    id, data.clone(), &mut decoders, &pull_gate, &mut cancel_rx, &event_tx,
                 )
                 .await
                 {
@@ -1242,13 +1170,15 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                 return;
             }
             None => {
-                if let Some(dec) = decoder.take() {
+                while !decoders.is_empty() {
+                    let dec = decoders.remove(0);
                     match dec.finish() {
                         Ok(tail) => {
                             if !tail.is_empty()
-                                && !deliver_pull_gated(
+                                && !decoding::deliver(
                                     id,
-                                    tail,
+                                    tail.into(),
+                                    &mut decoders,
                                     &pull_gate,
                                     &mut cancel_rx,
                                     &event_tx,

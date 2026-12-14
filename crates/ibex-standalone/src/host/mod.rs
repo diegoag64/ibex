@@ -2,7 +2,7 @@
 //!
 //! Organizes host operations into pay-for-what-you-use feature modules:
 //! - Always in `cli`: `event_loop`, `proc_ops`, `fs_ops`
-//! - `#[cfg(feature = "zlib")]`: `zlib_ops` (`node:zlib` over `zlib-rs`)
+//! - `#[cfg(feature = "zlib")]`: `zlib_ops` (gzip, deflate, Brotli and Zstandard)
 //! - `#[cfg(feature = "crypto")]`: `crypto_ops` (`node:crypto` + `ibex-web-core/subtle-crypto`)
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
@@ -871,6 +871,7 @@ fn install_cli_host_inner(
     // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
     if standalone {
         strings::install(vm, mod_id)?;
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_iterators.ibc")), &[])?;
         run_shim_init(
             vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_performance.ibc")),
