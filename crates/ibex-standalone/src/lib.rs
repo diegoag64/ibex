@@ -28,6 +28,10 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:constants",
     "node:crypto",
     "node:diagnostics_channel",
+    #[cfg(unix)]
+    "node:dns",
+    #[cfg(unix)]
+    "node:dns/promises",
     "node:events",
     "node:fs",
     "node:fs/promises",

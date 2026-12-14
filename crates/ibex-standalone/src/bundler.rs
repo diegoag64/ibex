@@ -309,17 +309,20 @@ impl StubProfile {
     }
 }
 
+pub(crate) fn needs_network(name: &str) -> bool {
+    matches!(
+        name,
+        "node:http" | "node:https" | "node:net" | "node:tls" | "node:dns" | "node:dns/promises"
+    )
+}
+
 /// Detect the minimum prebuilt profile required by `bundle_src` and `used_node`.
 pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubProfile {
     if used_node.iter().any(|m| m == "node:sqlite") {
         return StubProfile::Sqlite;
     }
-    let needs_net = used_node.iter().any(|m| {
-        matches!(
-            m.as_str(),
-            "node:http" | "node:https" | "node:net" | "node:tls"
-        )
-    }) || bundle_src.contains("fetch(")
+    let needs_net = used_node.iter().any(|m| needs_network(m))
+        || bundle_src.contains("fetch(")
         || bundle_src.contains("globalThis.fetch")
         || bundle_src.contains("new WebSocket")
         || bundle_src.contains("globalThis.WebSocket")
@@ -350,6 +353,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:crypto", &["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
     ("node:async_hooks", &["AsyncLocalStorage","AsyncResource","createHook","executionAsyncId","triggerAsyncId","executionAsyncResource"]),
     ("node:diagnostics_channel", &["Channel","channel","subscribe","unsubscribe","hasSubscribers","BoundedChannel","boundedChannel","tracingChannel"]),
+    ("node:dns/promises", &["lookup","lookupService","getDefaultResultOrder","setDefaultResultOrder","NODATA","FORMERR","SERVFAIL","NOTFOUND","NOTIMP","REFUSED","BADQUERY","BADNAME","BADFAMILY","BADRESP","CONNREFUSED","TIMEOUT","EOF","FILE","NOMEM","DESTRUCTION","BADSTR","BADFLAGS","NONAME","BADHINTS","NOTINITIALIZED","LOADIPHLPAPI","ADDRGETNETWORKPARAMS","CANCELLED"]),
     ("node:events", &["EventEmitter","once"]),
     ("node:fs", &["constants","Stats","Dir","Dirent","ReadStream","WriteStream","readFile","writeFile","appendFile","exists","stat","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","access","chmod","link","symlink","readlink","truncate","open","read","write","close","fstat","fsync","fdatasync","fchmod","ftruncate","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","opendirSync","mkdirSync","mkdtempSync","rmSync","rmdirSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","linkSync","symlinkSync","readlinkSync","truncateSync","openSync","readSync","writeSync","closeSync","fstatSync","fsyncSync","fdatasyncSync","fchmodSync","ftruncateSync","createReadStream","createWriteStream","promises"]),
     ("node:fs/promises", &["constants","readFile","writeFile","appendFile","stat","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","access","chmod","link","symlink","readlink","truncate","open"]),
@@ -386,16 +390,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
 /// @ref LLP 0019.003#3-built-in-identity-and-discovery — require returns the value, never its namespace.
 pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
     let mut src = format!("const __m = globalThis.__ibex_node_modules[{name:?}];\n");
-    if matches!(
-        name,
-        "node:http"
-            | "node:https"
-            | "node:net"
-            | "node:tls"
-            | "node:sqlite"
-            | "node:crypto"
-            | "node:zlib"
-    ) {
+    if needs_network(name) || matches!(name, "node:sqlite" | "node:crypto" | "node:zlib") {
         src.push_str(&format!(
             "if (__m === undefined) throw new Error('ibex: {name} is disabled in this host');\n"
         ));
@@ -411,7 +406,16 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
         }
         return src;
     }
-    let name = if name == "node:sys" { "node:util" } else { name };
+    let name = match name {
+        "node:sys" => "node:util",
+        "node:dns" => {
+            for key in ["promises", "ADDRCONFIG", "ALL", "V4MAPPED"] {
+                src.push_str(&format!("export const {key} = __m.{key};\n"));
+            }
+            "node:dns/promises"
+        }
+        _ => name,
+    };
     let (_, exports) = NODE_NAMED_EXPORTS
         .iter()
         .find(|(key, _)| *key == name)

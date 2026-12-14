@@ -230,14 +230,14 @@ console.log(JSON.stringify([path,seen,checks.indexOf(false),codes]));
 fn node_js_entry_uses_package_type_and_distinguishes_prefix_only_builtins() {
     let dir = TempDir::new("node_entry");
     let write = |name: &str, data: &str| std::fs::write(dir.path().join(name), data).unwrap();
-    for package in ["sqlite", "dns"] {
+    for package in ["sqlite", "inspector"] {
         std::fs::create_dir_all(dir.path().join("node_modules").join(package)).unwrap();
     }
     write(
         "node_modules/sqlite/index.js",
         "module.exports = 'package';",
     );
-    write("node_modules/dns/promises.js", "module.exports = 'shadow';");
+    write("node_modules/inspector/promises.js", "module.exports = 'shadow';");
     write("meta.json", r#"{"from":"root"}"#);
     write(
         "cli.js",
@@ -266,7 +266,7 @@ console.log(join(from,sql));
 
     write("package.json", r#"{"type":"commonjs"}"#);
     for (source, diagnostic) in [
-        ("require('dns/promises')", "node:dns/promises"),
+        ("require('inspector/promises')", "node:inspector/promises"),
         ("require('node:bogus')", "node:bogus"),
         ("require(process.argv[2])", "dynamic require"),
     ] {

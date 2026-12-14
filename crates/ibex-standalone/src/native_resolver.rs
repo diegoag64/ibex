@@ -597,10 +597,7 @@ impl StandaloneResolver {
                     .push(format!("{norm} (imported by {imp})"));
                 return Err(ResolveError::new(format!("unsupported Node built-in {norm}")));
             }
-            if matches!(
-                norm.as_str(),
-                "node:http" | "node:https" | "node:net" | "node:tls"
-            ) {
+            if crate::bundler::needs_network(&norm) {
                 self.needs_net = true;
             }
             if norm == "node:crypto" {

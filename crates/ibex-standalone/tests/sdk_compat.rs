@@ -62,6 +62,77 @@ fn check_node_entry(entry: &Path, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#51-duplex-tcp — the system resolver must stay live between VM turns.
+#[cfg(unix)]
+#[test]
+fn node_system_resolver_in_both_hosts() {
+    let dir = TempDir::new("dns");
+    let entry = dir.path().join("resolver.mjs");
+    std::fs::write(
+        &entry,
+        r#"import dns, {lookup, lookupService, ADDRCONFIG} from "node:dns";
+import promises, {lookup as resolve, NOTFOUND} from "dns/promises";
+import {promisify} from "node:util";
+import {AsyncLocalStorage} from "node:async_hooks";
+import assert from "node:assert/strict";
+assert.equal(promises, dns.promises);
+assert.equal(NOTFOUND, "ENOTFOUND");
+assert.equal(dns.EOF, "EOF");
+assert(ADDRCONFIG > 0);
+assert.equal(promises.getDefaultResultOrder(), "verbatim");
+dns.setDefaultResultOrder("ipv4first");
+assert.equal(promises.getDefaultResultOrder(), "ipv4first");
+assert.throws(() => dns.setDefaultResultOrder("bad"), {code:"ERR_INVALID_ARG_VALUE"});
+assert.throws(() => lookup("x\0y", () => {}), {code:"ERR_INVALID_ARG_VALUE"});
+assert.throws(() => resolve("localhost", {family:2}), {code:"ERR_INVALID_ARG_VALUE"});
+assert.throws(() => lookup("127.0.0.1", {hints:-1}, () => {}), {code:"ERR_INVALID_ARG_VALUE"});
+assert.throws(() => lookupService("127.0.0.1", -1, () => {}), {code:"ERR_SOCKET_BAD_PORT"});
+const store = new AsyncLocalStorage();
+let sync = true;
+let ticks = 0;
+lookup("::1", {all:true}, (err, list) => {
+  assert(!sync && !err);
+  assert.deepEqual(list, [{address:"::1",family:6}]);
+  ticks++;
+});
+sync = false;
+function run(key) {
+  return store.run(key, () => new Promise((done, fail) => {
+    lookup("localhost", 4, (err, address, family) => {
+      if (err) return fail(err);
+      assert.equal(store.getStore(), key);
+      assert.equal(address, "127.0.0.1");
+      assert.equal(family, 4);
+      done();
+    });
+  }));
+}
+async function main() {
+  await Promise.all([run("a"),run("b")]);
+  assert.equal(ticks, 1);
+  const first = (await resolve("localhost", {all:true}))[0];
+  assert.deepEqual(first, {address:"127.0.0.1",family:4});
+  assert.deepEqual(await promisify(lookup)("localhost", 4), first);
+  const other = await resolve("localhost", {all:true,order:"ipv6first"});
+  if (other.some(x => x.family === 6)) assert.equal(other[0].family, 6);
+  const result = await promisify(lookupService)("127.0.0.1", 80);
+  assert(result.hostname && result.service);
+  const bad = "x".repeat(300);
+  try { await resolve(bad); throw new Error("expected lookup failure"); }
+  catch(e) {
+    assert.equal(e.code,"EINVAL");
+    assert.equal(e.errno,-22);
+    assert.equal(e.syscall,"getaddrinfo");
+    assert.equal(e.hostname,bad);
+  }
+  console.log("lookup ok");
+}
+main().catch(err => { console.error(err.stack); process.exitCode = 1; });"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "lookup ok\n");
+}
+
 // @ref LLP 0019.003#6-source-loader — entry metadata needs no dynamic module load.
 #[test]
 fn node_closed_main_is_the_entry_record_only_for_commonjs() {

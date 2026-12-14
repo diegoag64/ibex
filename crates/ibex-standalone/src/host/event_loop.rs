@@ -39,6 +39,8 @@ pub enum HostEvent {
     Signal(&'static str),
     #[cfg(feature = "net")]
     Net(NetEvent),
+    #[cfg(all(feature = "net", unix))]
+    Dns(super::dns_ops::Completion),
     #[cfg(feature = "net")]
     Tcp(super::tcp_ops::TcpEvent),
     #[cfg(feature = "net")]

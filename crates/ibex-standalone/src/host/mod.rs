@@ -9,6 +9,8 @@
 pub(crate) mod constants;
 #[cfg(feature = "crypto")]
 pub mod crypto_ops;
+#[cfg(all(feature = "net", unix))]
+mod dns_ops;
 pub mod event_loop;
 mod fs_io;
 pub mod fs_ops;
@@ -315,6 +317,8 @@ impl CliHostHandle {
             }
             #[cfg(feature = "net")]
             HostEvent::Tcp(ev) => tcp_ops::deliver(self, vm, ev),
+            #[cfg(all(feature = "net", unix))]
+            HostEvent::Dns(ev) => dns_ops::deliver(vm, ev),
             #[cfg(feature = "net")]
             HostEvent::Net(net_ev) => net_ops::handle_net_event(vm, net_ev),
             #[cfg(feature = "net")]
@@ -891,6 +895,11 @@ fn install_cli_host_inner(
     if enable_web_fetch && enable_net {
         // @ref LLP 0019.003#51-duplex-tcp — keep raw TCP out of embedded terminal hosts.
         if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+            #[cfg(unix)]
+            {
+                dns_ops::install(vm, r_b)?;
+                ops.push(("dnsLookup", dns_ops::LOOKUP));
+            }
             ops.extend_from_slice(&[
                 ("tcpListen", tcp_ops::LISTEN),
                 ("tcpConnect", tcp_ops::CONNECT),
@@ -1020,6 +1029,8 @@ fn dispatch_cli_host(
         70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),
         #[cfg(feature = "net")]
         80..=81 => net_ops::dispatch_net(vm, args, op),
+        #[cfg(all(feature = "net", unix))]
+        dns_ops::LOOKUP => dns_ops::dispatch(vm, args),
         #[cfg(feature = "net")]
         tcp_ops::LISTEN..=tcp_ops::OPTIONS => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]

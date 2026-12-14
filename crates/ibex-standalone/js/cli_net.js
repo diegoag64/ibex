@@ -48,6 +48,114 @@ export function init(host, handle) {
       throw error("ERR_SOCKET_BAD_PORT", "Port should be >= 0 and < 65536. Received " + value, RangeError);
     return port;
   }
+  // @ref LLP 0019.003#51-duplex-tcp — DNS and TCP share result order in this VM.
+  function installDns() {
+    const { ADDRCONFIG, ALL, V4MAPPED } = host;
+    const orders = ["verbatim", "ipv4first", "ipv6first"];
+    let defaultOrder = "verbatim";
+    function invalid(message) { return error("ERR_INVALID_ARG_VALUE", message, TypeError); }
+    function type(name, expected) {
+      return error("ERR_INVALID_ARG_TYPE", 'The "' + name + '" argument must be of type ' + expected, TypeError);
+    }
+    function checkOrder(order, name) {
+      if (!orders.includes(order))
+        throw invalid("The " + name + " must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received '" + order + "'");
+      return order;
+    }
+    function settings(hostname, options, callbackForm) {
+      if (hostname && typeof hostname !== "string") throw type("hostname", "string");
+      if (hostname && hostname.includes("\0")) throw invalid("The argument 'hostname' must be a string without null bytes.");
+      if (options == null) options = {};
+      if (typeof options === "number") options = {family:options};
+      if (typeof options !== "object") throw type("options", "object or integer");
+      let { family, hints, all, order, verbatim } = options;
+      family ??= 0;
+      hints ??= 0;
+      if (callbackForm && family === "IPv4") family = 4;
+      if (callbackForm && family === "IPv6") family = 6;
+      if (![0, 4, 6].includes(family)) throw invalid("The property 'options.family' must be one of: 0, 4, 6. Received " + family);
+      if (typeof hints !== "number") throw type("options.hints", "number");
+      if ((hints & (ADDRCONFIG | ALL | V4MAPPED)) !== hints)
+        throw invalid("The argument 'hints' is invalid. Received " + hints);
+      if (all != null && typeof all !== "boolean") throw type("options.all", "boolean");
+      if (verbatim != null && typeof verbatim !== "boolean") throw type("options.verbatim", "boolean");
+      if (order != null) checkOrder(order, "property 'options.order'");
+      else order = verbatim == null ? defaultOrder : verbatim ? "verbatim" : "ipv4first";
+      return { family, hints, all, order };
+    }
+    function failure(errno, syscall, hostname) {
+      const code = ({"-22":"EINVAL", "-3001":"EAI_AGAIN", "-3002":"EAI_BADFLAGS", "-3004":"EAI_FAIL",
+        "-3005":"EAI_FAMILY", "-3006":"EAI_MEMORY"})[errno] || "ENOTFOUND";
+      return Object.assign(error(code, syscall + " " + code + " " + hostname), {errno, syscall, hostname});
+    }
+    function resolve(hostname, opts, cb) {
+      const { family, hints, all, order } = opts;
+      if (!hostname) {
+        const err = invalid("The argument 'hostname' must be a non-empty string.");
+        if (cb) throw err;
+        return Promise.reject(err);
+      }
+      const ip = net.isIP(hostname);
+      if (ip) {
+        const record = {address:hostname, family:ip};
+        if (!cb) return Promise.resolve(all ? [record] : record);
+        if (all) proc.nextTick(cb, null, [record]);
+        else proc.nextTick(cb, null, hostname, ip);
+        return {};
+      }
+      const request = host.dnsLookup(hostname, family, hints, -1).then(addresses => {
+        const list = addresses.map(address => ({address, family:net.isIP(address)}));
+        if (order !== "verbatim") {
+          const direction = order === "ipv4first" ? 1 : -1;
+          list.sort((a, b) => direction * (a.family - b.family));
+        }
+        return all ? list : list[0];
+      }, errno => { throw failure(errno, "getaddrinfo", hostname); });
+      if (!cb) return request;
+      request.then(result => {
+        if (all) proc.nextTick(cb, null, result);
+        else proc.nextTick(cb, null, result.address, result.family);
+      }, err => proc.nextTick(cb, err));
+      return {};
+    }
+    function lookup(hostname, options, callback) {
+      if (typeof options === "function") { callback = options; options = undefined; }
+      if (typeof callback !== "function") throw type("callback", "function");
+      return resolve(hostname, settings(hostname, options, true), callback);
+    }
+    function service(address, port) {
+      if (typeof address !== "string" || !net.isIP(address)) throw invalid("The argument 'address' is invalid.");
+      return host.dnsLookup(address, 0, 0, portNumber(port)).then(
+        ([hostname, service]) => ({hostname, service}),
+        errno => { throw failure(errno, "getnameinfo", address); });
+    }
+    function lookupService(address, port, callback) {
+      if (arguments.length !== 3)
+        throw error("ERR_MISSING_ARGS", 'The "address", "port", and "callback" arguments must be specified', TypeError);
+      if (typeof callback !== "function") throw type("callback", "function");
+      service(address, port).then(
+        result => proc.nextTick(callback, null, result.hostname, result.service),
+        err => proc.nextTick(callback, err));
+      return {};
+    }
+    const common = {
+      getDefaultResultOrder() { return defaultOrder; },
+      setDefaultResultOrder(order) { defaultOrder = checkOrder(order, "argument 'dnsOrder'"); },
+    };
+    for (const key of ("NODATA FORMERR SERVFAIL NOTFOUND NOTIMP REFUSED BADQUERY BADNAME BADFAMILY BADRESP CONNREFUSED " +
+      "TIMEOUT EOF FILE NOMEM DESTRUCTION BADSTR BADFLAGS NONAME BADHINTS NOTINITIALIZED LOADIPHLPAPI ADDRGETNETWORKPARAMS CANCELLED").split(" "))
+      common[key] = key === "EOF" ? key : "E" + key;
+    const promises = modules["node:dns/promises"] = {
+      ...common,
+      lookup(hostname, options) { return resolve(hostname, settings(hostname, options, false)); },
+      lookupService: service,
+    };
+    const custom = Symbol.for("nodejs.util.promisify.custom");
+    lookup[custom] = promises.lookup;
+    lookupService[custom] = promises.lookupService;
+    return modules["node:dns"] = { ...common, ADDRCONFIG, ALL, V4MAPPED, lookup, lookupService, promises };
+  }
+  const dns = host.dnsLookup ? installDns() : null;
   function options(args) {
     const first = args[0];
     if (first && typeof first === "object") {
@@ -157,7 +265,7 @@ export function init(host, handle) {
       if (hostname.includes("\0")) throw error("ERR_INVALID_ARG_VALUE", "Invalid hostname", TypeError);
       if (opts.localAddress && !net.isIP(opts.localAddress))
         throw error("ERR_INVALID_IP_ADDRESS", "Invalid localAddress", TypeError);
-      const lookup = net.isIP(hostname) ? null : opts.lookup;
+      const lookup = net.isIP(hostname) ? null : opts.lookup ?? dns?.lookup;
       if (lookup != null && typeof lookup !== "function")
         throw error("ERR_INVALID_ARG_TYPE", "lookup must be a function", TypeError);
       const auto = opts.autoSelectFamily ?? autoFamily;
