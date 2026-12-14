@@ -55,10 +55,14 @@ pub enum NativeCompileResult {
 }
 
 pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
-    resolvers_with_conditions(source, None)
+    resolvers_with_conditions(source, None, &[])
 }
 
-pub(crate) fn resolvers_with_conditions(source: bool, conditions: Option<Vec<String>>) -> (Resolver, Resolver) {
+pub(crate) fn resolvers_with_conditions(
+    source: bool,
+    conditions: Option<Vec<String>>,
+    extra: &[String],
+) -> (Resolver, Resolver) {
     let extensions: Vec<String> = vec![
         ".ts".into(),
         ".tsx".into(),
@@ -93,6 +97,9 @@ pub(crate) fn resolvers_with_conditions(source: bool, conditions: Option<Vec<Str
     if let Some(names) = conditions {
         import = names.clone();
         require = names;
+    } else {
+        import.extend_from_slice(extra);
+        require.extend_from_slice(extra);
     }
     let esm = Resolver::new(ResolveOptions {
         condition_names: import,
@@ -138,7 +145,7 @@ impl From<String> for NativeCompileError {
 pub(crate) enum GraphMode {
     Closed,
     Source,
-    Runtime(std::collections::HashSet<String>),
+    Runtime(std::collections::HashSet<String>, Vec<String>),
     Hooks(HookGraph),
 }
 
@@ -177,7 +184,10 @@ struct StandaloneResolver {
 
 impl StandaloneResolver {
     fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode, no_cache: bool, mode: GraphMode) -> Self {
-        let (esm_resolver, cjs_resolver) = build_resolvers(!matches!(mode, GraphMode::Closed));
+        let (esm_resolver, cjs_resolver) = match &mode {
+            GraphMode::Runtime(_, extra) => resolvers_with_conditions(true, None, extra),
+            _ => build_resolvers(!matches!(mode, GraphMode::Closed)),
+        };
         let leaf_cache_dir = if no_cache {
             None
         } else {
@@ -826,7 +836,7 @@ throw err;"#
 
         // A nested graph can import an executing parent or a precompiled sibling.
         // Keep only a filename slot. The source host supplies the actual module.
-        if let GraphMode::Runtime(cached) = &self.mode
+        if let GraphMode::Runtime(cached, _) = &self.mode
             && cached.contains(&resolved_id)
         {
             // A JSON slot still needs a valid initializer for the bytecode
@@ -867,10 +877,11 @@ throw err;"#
         })?;
         let format =
             classify_module_format(&self.mode, &resolved_path, resolution.module_type(), &raw);
-        let side_effects = resolution
-            .package_json()
-            .and_then(|pj| pj.side_effects())
-            .is_none_or(|se| !matches!(se, oxc_resolver::SideEffects::Bool(false)));
+        // @ref LLP 0019.003#6-source-loader — a bundler hint cannot
+        // suppress execution of a source import, including CLI bootstraps.
+        let side_effects = self.source_loader().is_some()
+            || resolution.package_json().and_then(|pj| pj.side_effects())
+                .is_none_or(|se| !matches!(se, oxc_resolver::SideEffects::Bool(false)));
 
         let src = if format == ModuleFormat::Json {
             raw

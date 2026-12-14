@@ -61,6 +61,7 @@ Run Options:
   --test-reporter <format>   Print spec or tap results with --test
   --test-concurrency <n>     Limit concurrent test files with --test
   -r, --require <module>     Require before running a native source file (repeatable)
+  -C, --conditions <name>    Add a package export condition (repeatable)
   --import <module>          Import after all requires and before the entry (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
   --no-warnings              Silence warning output while retaining warning events
@@ -265,12 +266,19 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             }
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" | "--no-warnings" => preloads.push(arg.to_owned()),
             // @ref LLP 0019.003#6-source-loader — preserve spelling for process.execArgv and fork.
-            "-r" | "--require" | "--import" => {
+            "-r" | "--require" | "--import" | "--conditions" | "-C" => {
                 i += 1;
+                let what = if matches!(arg, "-C" | "--conditions") { "condition" } else { "module specifier" };
                 let spec = args.get(i).filter(|s| !s.is_empty() && !s.starts_with('-'))
-                    .ok_or_else(|| format!("{arg} requires a module specifier"))?;
+                    .ok_or_else(|| format!("{arg} requires a {what}"))?;
                 preloads.push(arg.to_owned());
                 preloads.push(spec.clone());
+            }
+            flag if flag.starts_with("--conditions=") || flag.starts_with("-C=") => {
+                if flag.split_once('=').is_some_and(|(_, name)| name.is_empty()) {
+                    return Err(format!("{flag} requires a condition"));
+                }
+                preloads.push(flag.to_owned());
             }
             flag if flag.starts_with("--require=") || flag.starts_with("--import=") => {
                 if flag.split_once('=').is_some_and(|(_, spec)| spec.is_empty()) {
@@ -758,6 +766,8 @@ fn execute_run(opts: RunOpts) -> i32 {
                     }
                 } else if opts.bundler != BundlerMode::Bun && opts.preloads.iter().any(|flag|
                     matches!(flag.as_str(), "-r" | "--require" | "--import")
+                        || matches!(flag.as_str(), "--conditions" | "-C")
+                        || flag.starts_with("--conditions=") || flag.starts_with("-C=")
                         || flag.starts_with("--require=") || flag.starts_with("--import=")
                 ) {
                     source_entry = Some(path);

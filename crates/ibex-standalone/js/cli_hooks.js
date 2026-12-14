@@ -207,7 +207,7 @@ export function init(load, inspectModule) {
       return kind === "resolve" ? resolveDefault(value, state) : loadDefault(value, state, true);
     });
   }
-  const importConditions = () => ["node","import","module-sync","node-addons"];
+  const importConditions = () => ["node","import","module-sync","node-addons",...ctx.extraConditions];
   function resolve(spec, parentURL, importAttributes = {}, wait = false) {
     return importRequest("resolve", spec, {parentURL, importAttributes, conditions:importConditions()}, wait);
   }
@@ -336,7 +336,7 @@ export function init(load, inspectModule) {
     return plan.rows;
   }
   function requireWithHooks(spec, parent, resolveFile, onlyResolve, paths) {
-    const conditions = ["require","node","node-addons","module-sync"];
+    const conditions = ["require","node","node-addons","module-sync",...ctx.extraConditions];
     const useWorker = asyncRequires.has(parent.filename);
     const parentURL = ctx.requireURLs.get(parent) ??
       (parent.filename ? ctx.originalModuleURL(pathToFileURL(parent.filename).href) : undefined);

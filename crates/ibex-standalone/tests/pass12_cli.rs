@@ -1491,3 +1491,6 @@ mod streams;
 
 #[path = "pass12_cli/vm.rs"]
 mod vm;
+
+#[path = "pass12_cli/console.rs"]
+mod console;

@@ -240,6 +240,8 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         return Err(throw_io(vm, "Native addons are disabled"));
     }
     let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    let extra = args.get(4).filter(|v| v.is_object())
+        .map(|&v| super::proc_ops::read_js_string_array(vm, v)).transpose()?.unwrap_or_default();
     if let Some(&spec) = args.get(1).filter(|arg| arg.is_string()) {
         let spec = to_string_val(vm, spec)?;
         if let Some(name) = crate::normalize_node_specifier(&spec) {
@@ -253,7 +255,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         }
         let conditions = args.get(3).filter(|v| v.is_object())
             .map(|&v| super::proc_ops::read_js_string_array(vm, v)).transpose()?;
-        let (esm, cjs) = crate::native_resolver::resolvers_with_conditions(true, conditions);
+        let (esm, cjs) = crate::native_resolver::resolvers_with_conditions(true, conditions, &extra);
         let resolver = if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
             esm
         } else {
@@ -284,7 +286,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         let names = super::proc_ops::read_js_string_array(
             vm, args.get(1).copied().unwrap_or(Value::UNDEFINED),
         )?;
-        GraphMode::Runtime(names.into_iter().collect())
+        GraphMode::Runtime(names.into_iter().collect(), extra)
     };
     let graph = compile_graph(
         Path::new(&path),

@@ -38,6 +38,83 @@ fn run(dir: &TempDir, args: &[&str], code: i32) -> String {
     }
 }
 
+// @ref LLP 0019.003#6-source-loader — execute package CLIs, including side-effect imports.
+#[test]
+fn package_cli_uses_conditions_for_preloads_static_and_late_edges() {
+    let dir = TempDir::new("package_conditions");
+    let root = dir.path();
+    let pkg = root.join("node_modules/pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(root.join("package.json"), r#"{"type":"module","sideEffects":false}"#).unwrap();
+    fs::write(root.join("start.mjs"), "import './run.mjs'").unwrap();
+    fs::write(root.join("pre.cjs"), "globalThis.before = require('pkg')").unwrap();
+    fs::write(pkg.join("package.json"), r#"{"exports":{
+        ".":{"flavor":"./one.cjs","default":"./plain.cjs"},
+        "./alternate":{"second":"./two.cjs","default":"./plain.cjs"}
+    }}"#).unwrap();
+    for name in ["plain", "one", "two"] {
+        fs::write(pkg.join(format!("{name}.cjs")), format!("module.exports = '{name}'")).unwrap();
+    }
+    fs::write(root.join("run.mjs"), r#"
+import value from 'pkg';
+import {createRequire} from 'node:module';
+const req = createRequire(import.meta.url);
+const name = process.argv[2];
+const late = await import(name);
+console.log(globalThis.before ?? '-', value, req(name), late.default,
+            req.resolve(name).endsWith(late.default + '.cjs'), JSON.stringify(process.execArgv));
+"#).unwrap();
+    let entry = ["start.mjs", "pkg/alternate"];
+    assert_eq!(run(&dir, &entry, 0), "- plain plain plain true []\n");
+    let flags = ["-r", "./pre.cjs", "--conditions=flavor", "-C", "second"];
+    assert_eq!(
+        run(&dir, &[&flags[..], &entry[..]].concat(), 0),
+        "one one two two true [\"-r\",\"./pre.cjs\",\"--conditions=flavor\",\"-C\",\"second\"]\n"
+    );
+    fs::write(root.join("hook.cjs"), r#"
+require('node:module').registerHooks({
+  resolve(name, context, next) {
+    if (name !== 'pkg') return next(name, context);
+    console.log(context.conditions.includes('flavor'));
+    return next(name, { ...context, conditions: [] });
+  }
+});
+console.log(require('pkg'));
+"#).unwrap();
+    assert_eq!(run(&dir, &["--conditions", "flavor", "hook.cjs"], 0), "true\nplain\n");
+    assert!(run(&dir, &["--conditions="], 2).contains("requires a condition"));
+
+    #[cfg(unix)]
+    {
+        fs::write(root.join("fork.cjs"), r#"
+const {serialize, deserialize} = require('node:v8');
+if (process.send) {
+  process.send(serialize({value: require('pkg')}));
+  process.disconnect();
+} else {
+  require('node:child_process').fork(__filename).once('message', packet => {
+    console.log(packet.type, deserialize(Buffer.from(packet)).value);
+  });
+}
+"#).unwrap();
+        assert_eq!(run(&dir, &["-C", "flavor", "fork.cjs"], 0), "Buffer one\n");
+    }
+
+    #[cfg(feature = "workers")]
+    {
+        fs::write(root.join("worker.cjs"), r#"
+const {Worker, parentPort} = require('node:worker_threads');
+if (parentPort) parentPort.postMessage(require('pkg'));
+else {
+  const start = execArgv => new Promise((resolve, reject) => new Worker(__filename, {execArgv})
+    .once('message', resolve).once('error', reject));
+  Promise.all([start(), start([])]).then(values => console.log(values.join(',')));
+}
+"#).unwrap();
+        assert_eq!(run(&dir, &["-C", "flavor", "worker.cjs"], 0), "one,plain\n");
+    }
+}
+
 #[test]
 fn preloads_share_the_entry_graph_and_preserve_argument_order() {
     let dir = TempDir::new("preload");

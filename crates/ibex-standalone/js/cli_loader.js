@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
+export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
   const Module = modules["node:module"];
@@ -295,7 +295,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
   // @ref LLP 0019.003#45-worker-threads — capture the original flags before
   // any user code can change process.execArgv. Workers can override the list.
   function parsePreloads(flags) {
-    const requires = [], imports = [];
+    const requires = [], imports = [], conditions = [];
     let sourceMaps = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
@@ -306,16 +306,17 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
       }
       const eq = flag.indexOf("=");
       const name = eq < 0 ? flag : flag.slice(0, eq);
-      const valid = name === "--require" || name === "--import" || (name === "-r" && eq < 0);
+      const condition = name === "--conditions" || name === "-C";
+      const valid = condition || name === "--require" || name === "--import" || (name === "-r" && eq < 0);
       const spec = eq < 0 ? flags[++i] : flag.slice(eq + 1);
       if (!valid || !spec || (eq < 0 && spec.startsWith("-"))) {
         const detail = valid ? flag + " requires an argument" : flag;
         throw Object.assign(new Error("Initiated Worker with invalid execArgv flags: " + detail),
           {code:"ERR_WORKER_INVALID_EXEC_ARGV"});
       }
-      (name === "--import" ? imports : requires).push(spec);
+      (condition ? conditions : name === "--import" ? imports : requires).push(spec);
     }
-    return {requires, imports, sourceMaps};
+    return {requires, imports, conditions, sourceMaps};
   }
   const inherited = preloads ?? proc.execArgv;
   const allowResolveParent = inherited.includes("--experimental-import-meta-resolve");
@@ -331,7 +332,11 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
   ctx.silenceWarnings = inherited.includes("--no-warnings");
   let startup = inherited.length ? parsePreloads(inherited) : undefined;
   if (startup?.sourceMaps) proc.setSourceMapsEnabled(true);
-  if (startup && !startup.requires.length && !startup.imports.length) startup = undefined;
+  const extra = ctx.extraConditions = Object.freeze(startup?.conditions ?? []);
+  if (startup && !startup.requires.length && !startup.imports.length && !extra.length) startup = undefined;
+  function load(path,input,mode,override) {
+    return nativeLoad(path,input,mode,override,extra.length ? extra : undefined);
+  }
 
   // @ref LLP 0019.003#6-source-loader — nested loads must never replay flags.
   function start({requires, imports}, evaluate, isESM) {

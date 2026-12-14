@@ -241,7 +241,8 @@ export function init(host, handle) {
         else if (name === "--test-timeout") options.timeout = Number(value());
         else if (name === "--test-reporter") format = value();
         else if (arg === "--test-only") options.only = true;
-        else if (name === "-r" || name === "--require" || name === "--import") execArgv.push(name,value());
+        else if (name === "-r" || name === "--require" || name === "--import" ||
+                 name === "--conditions" || name === "-C") execArgv.push(name,value());
         else if (arg === "--enable-source-maps" || arg === "--no-enable-source-maps" ||
                  arg === "--experimental-import-meta-resolve" || arg === "--no-warnings") execArgv.push(arg);
         else throw Error("unsupported test option " + arg);

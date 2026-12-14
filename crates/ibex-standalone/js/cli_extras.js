@@ -5,8 +5,12 @@ export function init(host, handle) {
   const { Buffer, modules } = handle._ctx;
   const { Transform } = modules["node:stream"];
 
-  function toBuf(input) {
-    return typeof input === "string" ? Buffer.from(input, "utf8") : Buffer.from(input);
+  // @ref LLP 0019.003#32-binary-data — byte consumers use the view's
+  // exact byte range even when Buffer.from would convert each element.
+  function toBuf(input, encoding) {
+    if (ArrayBuffer.isView(input))
+      return Buffer.from(new Uint8Array(input.buffer,input.byteOffset,input.byteLength));
+    return typeof input === "string" ? Buffer.from(input,encoding) : Buffer.from(input);
   }
 
   // --- node:zlib (when Rust zlib ops are linked) ---
@@ -154,8 +158,8 @@ export function init(host, handle) {
     }
 
     function timingSafeEqual(a, b) {
-      const ba = Buffer.from(a);
-      const bb = Buffer.from(b);
+      const ba = toBuf(a);
+      const bb = toBuf(b);
       if (ba.length !== bb.length) throw new RangeError("Input buffers must have the same byte length");
       return host.cryptoTimingSafeEqual(ba, bb);
     }
@@ -164,7 +168,7 @@ export function init(host, handle) {
       constructor(alg) { this._alg = String(alg).toLowerCase(); this._chunks = []; this._done = false; }
       update(data, enc) {
         if (this._done) throw new Error("Digest already called");
-        this._chunks.push(typeof data === "string" ? Buffer.from(data, enc || "utf8") : Buffer.from(data));
+        this._chunks.push(toBuf(data,enc));
         return this;
       }
       digest(enc) {
@@ -185,7 +189,7 @@ export function init(host, handle) {
       }
       update(data, enc) {
         if (this._done) throw new Error("Digest already called");
-        this._chunks.push(typeof data === "string" ? Buffer.from(data, enc || "utf8") : Buffer.from(data));
+        this._chunks.push(toBuf(data,enc));
         return this;
       }
       digest(enc) {

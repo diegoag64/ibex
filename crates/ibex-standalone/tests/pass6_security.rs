@@ -893,6 +893,7 @@ extern int napi_create_string_utf16(H,const uint16_t*,size_t,H*);
 extern int napi_set_named_property(H,H,const char*,H);
 extern int napi_coerce_to_bool(H,H,H*);
 extern int napi_get_prototype(H,H,H*);
+extern int napi_get_property_names(H,H,H*);
 extern int napi_has_own_property(H,H,H,bool*);
 extern int napi_get_boolean(H,bool,H*);
 extern int napi_run_script(H,H,H*);
@@ -901,6 +902,10 @@ static H probe(H env,H info) {
   H a[4], value;
   bool own;
   assert(!napi_get_cb_info(env,info,&n,a,NULL,NULL));
+  if(n==2){
+    if(napi_get_property_names(env,a[0],&value)) return NULL;
+    return value;
+  }
   if(n==1){
     assert(napi_run_script(env,a[0],&value)==10);
     return NULL;
@@ -942,6 +947,14 @@ assert.equal(terminated, '😀');
 assert.equal(latin, 'é\0ÿ');
 assert.equal(short, 'é');
 const proto = {inherited: true}, obj = Object.create(proto), key = Symbol('key');
+const keys = value => probe(value,null);
+const names = Object.create({base:1,secret:2});
+Object.defineProperty(names,'secret',{value:0});
+Object.assign(names,{y:1,5:2,1:3,[key]:4});
+Object.defineProperty(names,'visible',{enumerable:true,get(){throw Error('getter')}});
+assert.deepEqual(keys(names),['1','5','y','visible','base']);
+assert.deepEqual(keys('ab'),['0','1']);
+assert.throws(()=>keys(new Proxy({}, {ownKeys(){throw Error('keys');}})),/keys/);
 Object.defineProperty(obj, key, {get(){throw Error('unexpected getter')}});
 const {own, truth, proto:p} = probe({},obj,key,0n);
 assert(own && !truth && p===proto);

@@ -40,6 +40,7 @@ pub const OP_ASYNC_CONTEXT: u16 = 117;
 pub const OP_HEAP_STATS: u16 = 127;
 pub const OP_VIEW_NAMES: u16 = 128;
 pub const OP_RSS: u16 = 129;
+pub const OP_INSPECT_HOOK: u16 = 138;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 
@@ -393,6 +394,16 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let mut err = io::stderr().lock();
             let _ = err.write_all(&bytes).and_then(|()| err.flush());
             Ok(Value::TRUE)
+        }
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — only an
+        // explicit data-property hook opts a value into JS formatting.
+        OP_INSPECT_HOOK => {
+            let Some(sym) = args.get(1).and_then(|v| v.as_symbol()) else {
+                return Ok(Value::UNDEFINED);
+            };
+            let key = vm.roots.atoms.intern_symbol(sym);
+            Ok(ibex_vm::inspect_fmt::read_data_prop_inert(vm, args[0], key)
+                .unwrap_or(Value::UNDEFINED))
         }
         // @ref LLP 0014.000#24-shared-cycle-safe-formatter-inspect_fmtrs-shapetable-type-sketches--complete-console
         // Keep inspection inert and bounded even when Node options request unlimited output.

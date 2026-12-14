@@ -397,6 +397,23 @@ unsafe extern "C" fn napi_get_prototype(env: *const Env, value: Raw, out: *mut R
     unary(env, value, out, BuiltinId::ObjectGetProto)
 }
 
+// @ref LLP 0019.003#61-native-addons — include enumerable prototype
+// properties and return indices as strings, just like for-in.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_property_names(env: *const Env, value: Raw, out: *mut Raw) -> Status {
+    with_frame(env, |f| {
+        let Some(v) = f.get(value) else { return INVALID };
+        if out.is_null() {
+            return INVALID;
+        }
+        let vm = f.scope.vm();
+        let result = ibex_vm::es2024_ops::to_object(vm, v).and_then(|obj| {
+            call_builtin(vm, BuiltinId::ForInKeys, Value::UNDEFINED, &[obj], 0)
+        });
+        f.finish(result, out)
+    })
+}
+
 // @ref LLP 0019.003#61-native-addons — script requests share the realm's eval policy.
 // Only a quoted string can be decoded. Executable input raises a pending exception.
 #[unsafe(no_mangle)]

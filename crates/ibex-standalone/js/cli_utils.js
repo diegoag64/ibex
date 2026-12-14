@@ -264,8 +264,20 @@ export function init(host, handle, listenerAccess) {
     }
     const items = opts?.maxArrayLength;
     const length = opts?.maxStringLength;
-    return host.inspect(val, depth === null ? Infinity : (depth ?? 2) + 1, !!colors,
+    if (host.inspectHook && opts?.customInspect !== false && val != null &&
+        (typeof val === "object" || typeof val === "function")) {
+      const fn = host.inspectHook(val,utilInspect.custom);
+      if (typeof fn === "function" && fn !== utilInspect) {
+        const result = Reflect.apply(fn,val,[depth === undefined ? 2 : depth,
+          {depth:2,colors:!!colors,stylize:String,...opts},utilInspect]);
+        if (typeof result === "string") return result;
+        val = result;
+      }
+    }
+    const text = host.inspect(val, depth === null ? Infinity : (depth ?? 2) + 1, !!colors,
       items === null ? Infinity : items, length === null ? Infinity : length);
+    return colors ? text.replace(/\x1b\[(\d+)m([^\x1b]*)\x1b\[0m/g,
+      (_,code,s)=>"\x1b["+code+"m"+s+"\x1b["+(code==="1"?"22":"39")+"m") : text;
   }
   utilInspect.custom = Symbol.for("nodejs.util.inspect.custom");
   function utilFormat(...args) {

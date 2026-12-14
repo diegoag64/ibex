@@ -860,7 +860,7 @@ fn install_cli_host_inner(
     // Wrap only the default stdio sink before console is frozen. Embedders keep
     // the VM's structured logging contract and diagnostic limits.
     if vm.host_env.console.is_none() && vm.print_sink.is_none() {
-        run_shim_init(vm, CLI_CONSOLE_IBC, &[])?;
+        run_shim_init(vm, CLI_CONSOLE_IBC, &[Value::from_bool(standalone)])?;
     }
     let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
     // @ref LLP 0019.003#3-built-in-identity-and-discovery — install the standalone
@@ -934,6 +934,7 @@ fn install_cli_host_inner(
 
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
+        ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
         #[cfg(unix)]
         ops.push(("ipc", ipc::IPC));
         ops.push(("asyncContext", proc_ops::OP_ASYNC_CONTEXT));
@@ -1156,7 +1157,7 @@ fn dispatch_cli_host(
         | 29..=35
         | 45..=46
         | 48
-        | proc_ops::OP_INSPECT
+        | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK
         | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
         | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
             proc_ops::dispatch_proc(vm, args, op)

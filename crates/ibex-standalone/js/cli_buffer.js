@@ -143,17 +143,55 @@ export function init() {
         return new Buffer(value, off, len);
       }
       if (ArrayBuffer.isView(value)) {
-        const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-        const out = new Buffer(view.length);
-        out.set(view);
+        const out = new Buffer(value.length ?? 0);
+        if (out.length) out.set(value);
         return out;
       }
-      if (Array.isArray(value) || rawBuffer(value?.buffer)) {
-        const out = new Buffer(typeof value.length === "number" ? value.length : 0);
-        for (let i = 0; i < out.length; i++) out[i] = value[i] & 0xff;
-        return out;
+      // @ref LLP 0019.003#32-binary-data — fork IPC sends the JSON
+      // representation of a Buffer. Restore a fresh copy of the bytes.
+      if (value && typeof value === "object") {
+        const primitive = typeof value.valueOf === "function" ? value.valueOf() : value;
+        if (primitive != null && primitive !== value &&
+            (typeof primitive === "string" || typeof primitive === "object"))
+          return Buffer.from(primitive,encodingOrOffset,length);
+        let count = value.length;
+        if (count === undefined && value.type === "Buffer") {
+          const data = value.data;
+          if (Array.isArray(data)) { value = data; count = data.length; }
+        }
+        if (count !== undefined || rawBuffer(value.buffer)) {
+          const out = new Buffer(typeof count === "number" && count > 0 ? count : 0);
+          for (let i = 0; i < out.length; i++) out[i] = value[i] & 0xff;
+          return out;
+        }
+        const convert = value[Symbol.toPrimitive];
+        if (typeof convert === "function") {
+          const text = Reflect.apply(convert,value,["string"]);
+          if (typeof text === "string") return Buffer.from(text,encodingOrOffset,length);
+        }
       }
-      throw new TypeError("Buffer.from: unsupported argument type");
+      const type = typeof value;
+      const received = value == null ? String(value) : type === "function" ? "function " + value.name :
+        type === "object" ? (value.constructor?.name ? "an instance of " + value.constructor.name :
+          globalThis.__ibex_node_modules?.["node:util"]?.inspect(value,{depth:-1}) ?? "[Object]") :
+        "type " + type + " (" + String(value) + (type === "bigint" ? "n" : "") + ")";
+      throw Object.assign(new TypeError("The first argument must be of type string or an instance of " +
+        "Buffer, ArrayBuffer, or Array or an Array-like Object. Received " + received),{code:"ERR_INVALID_ARG_TYPE"});
+    }
+
+    static copyBytesFrom(view,offset = 0,length) {
+      if (!ArrayBuffer.isView(view) || view instanceof DataView)
+        throw Object.assign(new TypeError("The view argument must be a TypedArray"),{code:"ERR_INVALID_ARG_TYPE"});
+      for (const n of [offset,length === undefined ? 0 : length]) {
+        if (typeof n !== "number")
+          throw Object.assign(new TypeError("Expected a number"),{code:"ERR_INVALID_ARG_TYPE"});
+        if (!Number.isSafeInteger(n) || n < 0)
+          throw Object.assign(new RangeError("Expected a nonnegative integer"),{code:"ERR_OUT_OF_RANGE"});
+      }
+      const start = Math.min(offset,view.length);
+      const count = Math.min(length ?? view.length,view.length-start);
+      const size = view.BYTES_PER_ELEMENT;
+      return Buffer.from(new Uint8Array(view.buffer,view.byteOffset+start*size,count*size));
     }
 
     static alloc(size, fill, encoding) {
@@ -431,7 +469,7 @@ export function init() {
     viewMethods("BigUInt64", "BigUint64", 8, le);
   }
   // Packages such as safer-buffer copy Node's enumerable static methods.
-  for (const key of ["from", "alloc", "allocUnsafe", "isBuffer", "compare", "isEncoding", "concat", "byteLength"]) {
+  for (const key of ["from", "copyBytesFrom", "alloc", "allocUnsafe", "isBuffer", "compare", "isEncoding", "concat", "byteLength"]) {
     Object.defineProperty(Buffer, key, { enumerable: true });
   }
 
