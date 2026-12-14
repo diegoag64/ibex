@@ -48,19 +48,7 @@ mod wasm;
 #[cfg(feature = "net")]
 mod tcp_ops;
 #[cfg(feature = "builder")]
-pub use source_loader::{install_source_loader, install_source_loader_with_preloads};
-
-/// @ref LLP 0019.003#3-built-in-identity-and-discovery — CLI expressions
-/// share installed built-ins but retain the closed module graph.
-#[cfg(feature = "builder")]
-pub fn install_inline_globals(vm: &mut Vm) -> Result<(), VmError> {
-    run_shim_init(
-        vm,
-        include_bytes!(concat!(env!("OUT_DIR"), "/cli_eval.ibc")),
-        &[],
-    )?;
-    Ok(())
-}
+pub use source_loader::{install_command_loader, install_source_loader, install_source_loader_with_preloads};
 #[cfg(feature = "sqlite")]
 pub mod sqlite_ops;
 #[cfg(feature = "net")]

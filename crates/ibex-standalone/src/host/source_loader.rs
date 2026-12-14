@@ -86,6 +86,37 @@ pub fn install_source_loader_with_preloads(
 }
 
 pub(super) fn install(vm: &mut Vm, entry: &Path, preloads: &[String]) -> Result<bool, VmError> {
+    install_inner(vm, entry, preloads, false)
+}
+
+/// @ref LLP 0019.003#6-source-loader — command text belongs to the launch
+/// process. Only the loader flags may be replayed by a worker or fork.
+pub fn install_command_loader(
+    vm: &mut Vm,
+    preloads: &[String],
+    exec_argv: &[String],
+    source: &str,
+    inline: bool,
+    print: bool,
+    forced_module: bool,
+) -> Result<(), VmError> {
+    let source = alloc_str_val(vm, source).map_err(|_| VmError::OutOfMemory)?;
+    let root = vm.push_root(source);
+    let result = super::alloc_str_array(vm, exec_argv)
+        .map_err(|_| VmError::OutOfMemory)
+        .and_then(|flags| {
+            let args = [
+                vm.root_at(root), flags, Value::from_bool(inline),
+                Value::from_bool(print), Value::from_bool(forced_module),
+            ];
+            run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_eval.ibc")), &args)
+        });
+    vm.pop_roots(root);
+    result?;
+    install_inner(vm, Path::new("."), preloads, true).map(|_| ())
+}
+
+fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) -> Result<bool, VmError> {
     let entry = entry.canonicalize().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
             VmError::Thrown(format!("Cannot find module '{}'", entry.display()))
@@ -116,7 +147,9 @@ pub(super) fn install(vm: &mut Vm, entry: &Path, preloads: &[String]) -> Result<
     })?;
     let info_root = vm.push_root(Value::from_object(info));
     #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
-    let addon = {
+    let addon = if command {
+        Value::UNDEFINED
+    } else {
         let ptr = alloc_external_native_fn(vm, "loadAddon", module, 1).map_err(|_| {
             vm.pop_roots(root);
             VmError::OutOfMemory
@@ -143,6 +176,11 @@ pub(super) fn install(vm: &mut Vm, entry: &Path, preloads: &[String]) -> Result<
     });
     vm.pop_roots(root);
     let startup = result?;
+    // The file host alone installs native addons, script contexts, Wasm
+    // and the dynamic string compilers.
+    if command {
+        return Ok(startup);
+    }
     super::script_context::install(vm)?;
     #[cfg(feature = "wasm")]
     super::wasm::install(vm)?;

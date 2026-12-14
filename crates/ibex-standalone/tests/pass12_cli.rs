@@ -38,7 +38,7 @@ fn ibex_bin() -> PathBuf {
 fn c8_c12_c13_c14_cli_error_codes_and_guards() {
     let td = TempDir::new("guards");
 
-    // C8: `ibex -p` under IBEX_GC_STRESS=1 roots result across __ibex_print_result lookup.
+    // C8: keep the -p result live through evaluation and printing under GC stress.
     let out = Command::new(ibex_bin())
         .args(["-p", "({ a: [1, 2, 3].map(x => x * 2) }).a.join(',')"])
         .env("IBEX_GC_STRESS", "1")
@@ -1457,6 +1457,8 @@ export function main() {
     }
 }
 
+#[path = "pass12_cli/inline.rs"]
+mod inline;
 #[path = "pass12_cli/loader.rs"]
 mod loader;
 #[path = "pass12_cli/rejections.rs"]

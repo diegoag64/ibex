@@ -347,7 +347,7 @@ export function init(host, handle, validators) {
     const exec = options.execPath ?? proc.execPath;
     if (exec === proc.execPath && !handle._ctx.canFork?.())
       throw Object.assign(new Error("fork requires a source executable"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
-    const execArgv = options.execArgv ?? proc.execArgv;
+    const execArgv = options.execArgv ?? handle._ctx.forkExecArgv?.() ?? proc.execArgv;
     if (!Array.isArray(execArgv)) throw invalidType("options.execArgv", "an array");
     let stdio = options.stdio ?? (options.silent ? "pipe" : "inherit");
     if (typeof stdio === "string") stdio = [stdio, stdio, stdio, "ipc"];

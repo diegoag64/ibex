@@ -55,19 +55,71 @@ pub(super) fn needs_loader_start(flags: &[String]) -> bool {
         })
 }
 
-pub(super) fn runtime_flags_only(flags: &[String], inline: bool) -> bool {
+pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         if flag == "--unhandled-rejections" {
             flags.next();
         } else if flag != "--no-warnings"
             && !flag.starts_with("--unhandled-rejections=")
-            && !(inline && require_module_flag(flag).is_some())
         {
             return false;
         }
     }
     true
+}
+
+pub(super) fn parse_input_type(value: &str) -> Result<ModuleFormat, String> {
+    match value {
+        "commonjs" | "commonjs-typescript" => Ok(ModuleFormat::Cjs),
+        "module" | "module-typescript" => Ok(ModuleFormat::Esm),
+        _ => Err(format!("Invalid --input-type: {value}")),
+    }
+}
+
+// @ref LLP 0019.003#6-source-loader — the initial graph and live resolution
+// must select the same export branch. Keep the original text for process._eval.
+pub(super) fn compile_command_input(
+    opts: &RunOpts,
+) -> Result<(String, bool, ibex_standalone::native_resolver::NativeCompileOutcome), (i32, String)> {
+    let (text, print) = match &opts.source {
+        RunSource::Eval { code, print_result } => (code.clone(), *print_result),
+        RunSource::Stdin => {
+            let mut text = String::new();
+            std::io::stdin()
+                .lock()
+                .take(MAX_STDIN_SOURCE_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| (EXIT_USAGE_OR_IO, format!("ibex: failed to read stdin: {e}")))?;
+            if text.len() as u64 > MAX_STDIN_SOURCE_BYTES {
+                return Err((EXIT_USAGE_OR_IO, "ibex: stdin exceeds max source size".into()));
+            }
+            (text, false)
+        }
+        _ => unreachable!(),
+    };
+    if print && opts.format == ModuleFormat::Esm {
+        return Err((EXIT_RUNTIME_ERROR, "ERR_EVAL_ESM_CANNOT_PRINT: --print cannot be used with ESM input".into()));
+    }
+    let mut conditions = Vec::new();
+    let mut flags = opts.preloads.iter();
+    while let Some(flag) = flags.next() {
+        if matches!(flag.as_str(), "--conditions" | "-C") {
+            conditions.extend(flags.next().cloned());
+        } else if let Some(value) = flag.strip_prefix("--conditions=").or_else(|| flag.strip_prefix("-C=")) {
+            conditions.push(value.to_owned());
+        }
+    }
+    let sync = require_module_enabled(&opts.preloads);
+    let compile = |src: &str| compile_command(src, sync, &conditions, opts.format);
+    let out = if print {
+        let expr = text.trim_end().trim_end_matches(';');
+        let wrapped = format!("globalThis.__ibex_print_result = (\n{expr}\n);");
+        compile(&wrapped).or_else(|_| compile(&text))
+    } else {
+        compile(&text)
+    };
+    Ok((text, print, out.map_err(|e| (EXIT_COMPILE_ERROR, e.message))?))
 }
 
 // @ref LLP 0016.000#21-vm-diagnostic--microtask-cleanup-cratesibex-vmsrcdiagnosticsrs-hostrs — retain

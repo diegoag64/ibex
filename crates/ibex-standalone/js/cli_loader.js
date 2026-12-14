@@ -8,7 +8,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
   // source text or a data URL. Neither is an on-disk main module.
   let workerEntry = ctx.workerEntry;
   delete ctx.workerEntry;
-  const inline = workerEntry?.source !== undefined ? pathResolve(entry, "[eval1]") : undefined;
+  const command = ctx.command;
+  delete ctx.command;
+  const inline = command || workerEntry?.source !== undefined ? pathResolve(entry, "[eval1]") : undefined;
   const dataURL = workerEntry?.url;
   const lookup = proc.getBuiltinModule;
   const cache = Module._cache = Object.create(null);
@@ -405,6 +407,11 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     return result;
   };
   handle.runtimeFlags(inherited);
+  if (command) {
+    proc.execArgv = command.execArgv;
+    proc._eval = command.source;
+    ctx.forkExecArgv = () => proc.execArgv === command.execArgv ? inherited : proc.execArgv;
+  }
   let startup = inherited.length ? parsePreloads(inherited) : undefined;
   const requireModule = startup?.requireModule ?? true;
   proc.features = Object.freeze({...proc.features,require_module:requireModule});
@@ -467,7 +474,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       if (!path || path.startsWith("__ibex_")) continue;
       if (path.startsWith("file:") || path.startsWith("data:")) {
         const file = path.startsWith("data:") ? path : fileURLToPath(path);
-        if (file === entry) ctx.esmEntry = true;
+        if (file === entry || (command && file === inline)) ctx.esmEntry = true;
         const prefix = "/__ibex_node/";
         const key = file.startsWith(prefix) ? file.slice(prefix.length, -".mjs".length) : file;
         let record = esm.get(key);
@@ -521,6 +528,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       const path = paths[id];
       if (path && typeof path === "object") {
         if (parent) return requireFile(path.key, parent);
+        if (command && path.key === inline) command.prepare();
         if (root && !root.entered && path.key === root.path) {
           root.entered = true;
           return requireFile(path.key, root.parent, true);
@@ -539,7 +547,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       if (parent) return requireFile(path, parent);
       if (evaluating && cache[path]?.loaded === false) throw importCycle(path, true);
       if (path === inline) {
-        const mod = new Module("[worker eval]");
+        const mod = new Module(command?.id ?? "[worker eval]");
         mod.filename = pathResolve(mod.id);
         mod.paths = searchPaths(pathDirname(mod.filename));
         mod.require = bindRequire(mod, pathDirname(mod.filename));
@@ -547,7 +555,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
           __filename:mod.id, __dirname:mod.path});
         delete pending[path];
         mods[count + 2][id] = mod;
+        command?.prepare();
         initializers[id].call(globalThis,mods);
+        if (command?.print) console.log(globalThis.__ibex_print_result);
         return;
       }
       if (path === entry || (root && path === root.path)) {
@@ -573,7 +583,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       if (!startup) return run(id, parent, specifier);
       const flags = startup;
       startup = undefined;
-      return start(flags, () => run(id, parent), typeof paths[id] === "object");
+      return start(flags, () => run(id, parent), typeof paths[id] === "object", !!command);
     };
   }
 
@@ -619,7 +629,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     }
     if (!url.startsWith("file:")) return Object.assign(Object.create(null), {url,main:url === dataURL,resolve});
     const filename = fileURLToPath(url);
-    return Object.assign(Object.create(null), { dirname:pathDirname(filename), filename, main:filename === entry, resolve, url });
+    const main = command ? command.forcedModule && filename === inline : filename === entry;
+    if (command && filename === inline) url = new URL("[eval1]", url).href;
+    return Object.assign(Object.create(null), { dirname:pathDirname(filename), filename, main, resolve, url });
   };
 
   // @ref LLP 0019.003#6-source-loader — give already scheduled reactions

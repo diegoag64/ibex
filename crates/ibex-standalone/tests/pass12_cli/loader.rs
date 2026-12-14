@@ -231,7 +231,8 @@ fn preload_failure_does_not_start_the_entry() {
     for flag in ["-r", "--import", "--require=", "--import="] {
         assert!(run(&dir, &[flag], 2).contains("module specifier"));
     }
-    assert!(run(&dir, &["-r", "./bad.cjs", "-p", "42"], 2).contains("native source file"));
+    assert!(run(&dir, &["-r", "./bad.cjs", "-p", "42"], 1).contains("failed early"));
+    assert!(run(&dir, &["--import=./bad.mjs", "-e", "console.log(42)"], 1).contains("startup failed"));
 }
 
 // @ref LLP 0019.003#45-worker-threads — the entry and its ports, streams

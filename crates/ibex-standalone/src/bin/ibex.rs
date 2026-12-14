@@ -11,7 +11,7 @@
 //! @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — in-process run & shared AOT linker
 
 use ibex_aot::{CompileAotOptions, EmitOptions, emit_c_module_with_options, fnv1a64};
-use ibex_compile::CompileDiagnostic;
+use ibex_compile::{CompileDiagnostic, ModuleFormat};
 use ibex_standalone::bundler::{
     BundlerMode, CompiledEntry, StubProfile, compile_entry_detailed_with_opts, compile_for_run,
     detect_stub_format,
@@ -20,7 +20,7 @@ use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, proc_ops::restore_tty_on_exit, set_embedded_vfs,
 };
 use ibex_standalone::native_resolver::{
-    CompiledIbxLeaf, IbxLinkMode, compile_eval_source, compile_inline_source,
+    CompiledIbxLeaf, IbxLinkMode, compile_command, compile_inline_source,
 };
 use ibex_standalone::stubs_fetch::{host_target_name, run_stubs_command};
 use ibex_standalone::trailer::{
@@ -28,12 +28,12 @@ use ibex_standalone::trailer::{
     append_payload_with_vfs,
 };
 use ibex_standalone::vfs::EmbeddedVfs;
-use ibex_vm::object::{get_prop_by_atom, get_prop_result, put_own_prop_unchecked};
-use ibex_vm::{InspectFormatOptions, Vm, VmConfig, VmError, format_inspect, save_snapshot};
+use ibex_vm::object::{get_prop_by_atom, put_own_prop_unchecked};
+use ibex_vm::{Vm, VmConfig, VmError, save_snapshot};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -60,7 +60,7 @@ Run Options:
   --test-name-pattern <re>   Select tests by name with --test
   --test-reporter <format>   Print spec or tap results with --test
   --test-concurrency <n>     Limit concurrent test files with --test
-  -r, --require <module>     Require before running a native source file (repeatable)
+  -r, --require <module>     Require before running native source (repeatable)
   -C, --conditions <name>    Add a package export condition (repeatable)
   --import <module>          Import after all requires and before the entry (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
@@ -70,6 +70,7 @@ Run Options:
                              Accept a parent URL in import.meta.resolve
   --[no-]require-module      Allow synchronous require of ES modules (default on)
   -e, --eval <code>          Evaluate TypeScript/JS code directly
+  --input-type <type>        commonjs or module for command text and piped stdin
   -p, --print <expr>         Evaluate expression and print formatted result (also -pe, -ep)
   --profile <p>              auto | cli | crypto | net | sqlite (default: auto)
   --bundler <mode>           auto | native | bun (default: auto)
@@ -126,6 +127,9 @@ struct RunOpts {
     source: RunSource,
     run_args: Vec<String>,
     preloads: Vec<String>,
+    exec_argv: Vec<String>,
+    format: ModuleFormat,
+    implicit_stdin: bool,
     profile: StubProfile,
     bundler: BundlerMode,
     embeds: Vec<(PathBuf, Option<String>)>,
@@ -227,6 +231,9 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut run_args = Vec::new();
     let mut test_opts = Vec::new();
     let mut preloads = Vec::new();
+    let mut exec_argv = Vec::new();
+    let mut print = false;
+    let mut format = ModuleFormat::Unambiguous;
     let mut profile = StubProfile::Auto;
     let mut bundler = BundlerMode::Auto;
     let mut embeds = Vec::new();
@@ -236,8 +243,11 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        // Strict positional boundary: everything after the script/source goes verbatim to guest argv.
-        if source.is_some() {
+        let start = i;
+        let before = preloads.len();
+        // A file or '-' ends option parsing. An eval option can precede other flags.
+        if source.is_some() && (!matches!(source, Some(RunSource::Eval { .. }))
+            || !arg.starts_with('-') || matches!(arg, "-" | "--")) {
             if arg == "--" {
                 run_args.extend(args[i + 1..].iter().cloned());
             } else {
@@ -251,6 +261,9 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             // @ref LLP 0019.003#46-test-runner — the precompiled entry
             // passes source flags through to each isolated test process.
             "--test" => {
+                if source.is_some() {
+                    return Err("--test cannot be combined with --eval".into());
+                }
                 source = Some(RunSource::Tests);
                 run_args.append(&mut test_opts);
                 run_args.append(&mut preloads);
@@ -294,25 +307,29 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 }
                 preloads.push(flag.to_owned());
             }
-            "-e" | "--eval" => {
-                i += 1;
-                let code = args
-                    .get(i)
-                    .ok_or_else(|| "-e/--eval requires a code string".to_string())?;
-                source = Some(RunSource::Eval {
-                    code: code.clone(),
-                    print_result: false,
-                });
+            "-p" | "--print" if args.get(i + 1).is_some_and(|v|
+                matches!(v.as_str(), "-e" | "--eval") || v.starts_with("--eval=")) => {
+                print = true;
+                exec_argv.push(arg.to_owned());
             }
-            "-p" | "-pe" | "-ep" | "--print" => {
-                i += 1;
-                let code = args
-                    .get(i)
-                    .ok_or_else(|| "-p/--print requires an expression string".to_string())?;
-                source = Some(RunSource::Eval {
-                    code: code.clone(),
-                    print_result: true,
-                });
+            flag if matches!(flag.split('=').next(), Some("--input-type" | "--eval" | "--print"))
+                || matches!(flag, "-e" | "-p" | "-pe" | "-ep") => {
+                let (flag, value) = if let Some(pair) = flag.split_once('=') {
+                    pair
+                } else {
+                    i += 1;
+                    (flag, args.get(i).ok_or_else(|| format!("{flag} requires an argument"))?.as_str())
+                };
+                if flag == "--input-type" {
+                    format = parse_input_type(value)?;
+                } else {
+                    print |= !matches!(flag, "-e" | "--eval");
+                    source = Some(RunSource::Eval {
+                        code: value.strip_prefix(r"\-").map_or_else(|| value.to_owned(), |v| format!("-{v}")),
+                        print_result: print,
+                    });
+                }
+                exec_argv.extend_from_slice(&args[start..=i]);
             }
             "--profile" => {
                 i += 1;
@@ -360,17 +377,28 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             }
             pos => source = Some(RunSource::File(PathBuf::from(pos))),
         }
+        exec_argv.extend_from_slice(&preloads[before..]);
         i += 1;
     }
 
     if let Some(flag) = test_opts.first() {
         return Err(format!("{flag} requires --test"));
     }
+    let implicit_stdin = source.is_none() && !std::io::stdin().is_terminal();
+    if implicit_stdin {
+        source = Some(RunSource::Stdin);
+    }
     let source = source.ok_or_else(|| "missing script file, `-`, `-e <code>`, or `-p <expr>`".to_string())?;
+    if format != ModuleFormat::Unambiguous && matches!(source, RunSource::File(_) | RunSource::Tests) {
+        return Err("ERR_INPUT_TYPE_NOT_ALLOWED: --input-type requires --eval, --print or stdin".into());
+    }
     Ok(CliCommand::Run(Box::new(RunOpts {
         source,
         run_args,
         preloads,
+        exec_argv,
+        format,
+        implicit_stdin,
         profile,
         bundler,
         embeds,
@@ -690,7 +718,7 @@ fn report_vm_error(vm: &Vm, err: &VmError) {
 }
 
 fn execute_run(opts: RunOpts) -> i32 {
-    let mut print_result = false;
+    let mut command = None;
     let mut source_entry = None;
     let mut source_files = Vec::new();
     let js_entry;
@@ -789,52 +817,23 @@ fn execute_run(opts: RunOpts) -> i32 {
                 }
             }
         }
-        RunSource::Stdin => {
-            let mut src = String::new();
-            if let Err(e) = std::io::stdin()
-                .lock()
-                .take(MAX_STDIN_SOURCE_BYTES + 1)
-                .read_to_string(&mut src)
-            {
-                eprintln!("ibex: failed to read stdin: {e}");
-                return EXIT_USAGE_OR_IO;
-            }
-            if src.len() as u64 > MAX_STDIN_SOURCE_BYTES {
-                eprintln!("ibex: stdin exceeds max source size");
-                return EXIT_USAGE_OR_IO;
-            }
-            match compile_inline_source(&src, "<stdin>.ts", false) {
-                Ok(out) => (out.ibc_bytes, out.required_profile, "<stdin>".to_owned()),
-                Err(e) => {
-                    eprintln!("{}", e.message);
-                    return EXIT_COMPILE_ERROR;
+        RunSource::Stdin | RunSource::Eval { .. } => {
+            let (text, print, out) = match compile_command_input(&opts) {
+                Ok(compiled) => compiled,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    return code;
                 }
-            }
-        }
-        RunSource::Eval {
-            ref code,
-            print_result: pr,
-        } => {
-            print_result = pr;
-            let sync = require_module_enabled(&opts.preloads);
-            let compile_res = if pr {
-                let wrapped = format!("globalThis.__ibex_print_result = (\n{code}\n);");
-                compile_eval_source(&wrapped, sync).or_else(|_| compile_eval_source(code, sync))
-            } else {
-                compile_eval_source(code, sync)
             };
-            match compile_res {
-                Ok(out) => (out.ibc_bytes, out.required_profile, "<eval>".to_owned()),
-                Err(e) => {
-                    eprintln!("{}", e.message);
-                    return EXIT_COMPILE_ERROR;
-                }
-            }
+            command = Some((text, print));
+            source_files = out.source_files;
+            (out.ibc_bytes, out.required_profile, "-".to_owned())
         }
     };
 
     let inline = matches!(opts.source, RunSource::Eval { .. });
-    if source_entry.is_none() && !runtime_flags_only(&opts.preloads, inline) {
+    let live = source_entry.is_some() || command.is_some();
+    if !live && !runtime_flags_only(&opts.preloads) {
         eprintln!("ibex: preload and source map options require a native source file");
         return EXIT_USAGE_OR_IO;
     }
@@ -866,7 +865,7 @@ fn execute_run(opts: RunOpts) -> i32 {
         .unwrap_or_else(|_| "ibex".to_owned());
     let mut argv = Vec::with_capacity(opts.run_args.len() + 2);
     argv.push(exe_argv0);
-    if !inline {
+    if !inline && !opts.implicit_stdin {
         argv.push(script_label);
     }
     argv.extend(opts.run_args);
@@ -895,7 +894,7 @@ fn execute_run(opts: RunOpts) -> i32 {
         );
     let install = install_cli_host_with_profile;
     #[cfg(feature = "workers")]
-    let install = if source_entry.is_some() {
+    let install = if live {
         ibex_standalone::cli_host::install_source_host
     } else {
         install
@@ -914,17 +913,20 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
     };
 
-    if source_entry.is_none()
+    if !live
         && !opts.preloads.is_empty()
         && let Err(e) = handle.runtime_flags(&mut vm, &opts.preloads)
     {
         eprintln!("ibex: setting runtime options failed: {e}");
         return EXIT_RUNTIME_ERROR;
     }
-    if inline
-        && let Err(e) = ibex_standalone::cli_host::install_inline_globals(&mut vm)
+    if let Some((text, print)) = command
+        && let Err(e) = ibex_standalone::cli_host::install_command_loader(
+            &mut vm, &opts.preloads, &opts.exec_argv, &text, inline, print,
+            opts.format == ModuleFormat::Esm,
+        )
     {
-        eprintln!("ibex: failed to install inline globals: {e}");
+        eprintln!("ibex: failed to install command loader: {e}");
         return EXIT_RUNTIME_ERROR;
     }
     if let Some(path) = source_entry
@@ -945,24 +947,7 @@ fn execute_run(opts: RunOpts) -> i32 {
                 restore_tty_on_exit();
                 return EXIT_RUNTIME_ERROR;
             }
-            if print_result {
-                let r_v = vm.push_root(v);
-                let a_pr = vm.roots.atoms.intern("__ibex_print_result");
-                let g = vm.roots.intrinsics.global_obj;
-                let pv = get_prop_result(&mut vm, ibex_value::Value::from_object(g), a_pr, None)
-                    .unwrap_or(ibex_value::Value::UNDEFINED);
-                let v_live = vm.root_at(r_v);
-                let out_v = if pv.is_undefined() && !v_live.is_undefined() {
-                    v_live
-                } else {
-                    pv
-                };
-                println!(
-                    "{}",
-                    format_inspect(&vm, out_v, &InspectFormatOptions::console())
-                );
-                vm.pop_roots(r_v);
-            }
+
         }
         Err(e) => {
             if let Some(code) = CliHostHandle::explicit_exit_code() {
@@ -1346,7 +1331,10 @@ fn main() {
         eprintln!("ibex: {e}");
         process::exit(1);
     }
-    let raw_cli: Vec<String> = env::args().skip(1).collect();
+    let mut raw_cli: Vec<String> = env::args().skip(1).collect();
+    if raw_cli.is_empty() && !std::io::stdin().is_terminal() {
+        raw_cli.push("run".into());
+    }
     let wants_json = raw_cli.first().map(String::as_str) == Some("build")
         && raw_cli.iter().any(|a| a == "--json");
     match parse_cli(&raw_cli) {

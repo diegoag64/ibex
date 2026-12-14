@@ -170,7 +170,7 @@ struct StandaloneResolver {
     mode: GraphMode,
     entry_canon: PathBuf,
     inline_entry: Option<(String, String)>,
-    inline_require_module: Option<bool>,
+    inline_format: Option<ModuleFormat>,
     ibx_mode: IbxLinkMode,
     no_cache: bool,
     leaf_cache_dir: Option<TrustedCacheDir>,
@@ -208,7 +208,7 @@ impl StandaloneResolver {
             mode,
             entry_canon,
             inline_entry: None,
-            inline_require_module: None,
+            inline_format: None,
             ibx_mode,
             no_cache,
             leaf_cache_dir,
@@ -530,7 +530,7 @@ fn classify_module_format(
 pub(crate) const SOURCE_LOADER: &str = "__ibex_link_source";
 
 impl ModuleResolver for StandaloneResolver {
-    // @ref LLP 0019.003#6-source-loader — opt in only from trusted file execution.
+    // @ref LLP 0019.003#6-source-loader — opt in only from trusted source execution.
     fn source_loader(&self) -> Option<&'static str> {
         (!matches!(self.mode, GraphMode::Closed)).then_some(SOURCE_LOADER)
     }
@@ -557,9 +557,6 @@ impl ModuleResolver for StandaloneResolver {
         matches!(self.mode, GraphMode::Closed)
     }
 
-    fn cjs_entry_global(&self) -> Option<&'static str> {
-        self.inline_require_module.map(|_| "module")
-    }
 
     // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
     fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
@@ -651,7 +648,7 @@ impl StandaloneResolver {
             }
             if let Some((id, raw)) = &self.inline_entry {
                 let id = id.clone();
-                let format = ambiguous_format(&self.mode, raw);
+                let format = self.inline_format.unwrap_or_else(|| ambiguous_format(&self.mode, raw));
                 let src = preprocess_source(raw, &self.entry_canon, true, &self.mode);
                 self.total_source_bytes += src.len();
                 self.local_modules += 1;
@@ -961,21 +958,7 @@ throw err;"#
             resolution.module_type()
         };
         let format = classify_module_format(&self.mode, &resolved_path, kind, &raw);
-        // An inline command has no live file loader. Keep the disabled
-        // require edge separate from a valid import of the same module.
-        if self.inline_require_module == Some(false)
-            && req.import_kind == ImportKind::CjsRequire
-            && format == ModuleFormat::Esm
-        {
-            return Ok(ResolvedModule {
-                id: format!("__ibex_require_esm/{resolved_id}.cjs"),
-                source: r#"throw Object.assign(new Error("require() of ES Module not supported. Use import() instead."), {code:"ERR_REQUIRE_ESM"});"#.into(),
-                format: ModuleFormat::Cjs,
-                package_id,
-                side_effects: true,
-                inject_globals: Vec::new(),
-            });
-        }
+
         // @ref LLP 0019.003#6-source-loader — a bundler hint cannot
         // suppress execution of a source import, including CLI bootstraps.
         let side_effects = self.source_loader().is_some()
@@ -1168,20 +1151,25 @@ pub fn compile_inline_source(
     compile_inline_entry(source, virtual_name, is_script, None)
 }
 
-/// @ref LLP 0019.003#3-built-in-identity-and-discovery — only -e and -p
-/// install an entry record on globalThis before the graph runs.
-pub fn compile_eval_source(
+/// @ref LLP 0019.003#6-source-loader — a command has no on-disk entry.
+/// Its imports are relative to the launch directory, as in an eval worker.
+pub fn compile_command(
     source: &str,
     sync: bool,
+    conditions: &[String],
+    format: ModuleFormat,
 ) -> Result<NativeCompileOutcome, NativeCompileError> {
-    compile_inline_entry(source, "<eval>.ts", false, Some(sync))
+    let name = std::env::current_dir()
+        .map_err(|e| NativeCompileError::from(e.to_string()))?
+        .join("[eval1]");
+    compile_inline_entry(source, &name.to_string_lossy(), false, Some((sync, conditions, format)))
 }
 
 fn compile_inline_entry(
     source: &str,
     virtual_name: &str,
     is_script: bool,
-    inline_require_module: Option<bool>,
+    command: Option<(bool, &[String], ModuleFormat)>,
 ) -> Result<NativeCompileOutcome, NativeCompileError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let anchor = cwd.join(virtual_name);
@@ -1209,12 +1197,13 @@ fn compile_inline_entry(
         });
     }
 
-    let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, GraphMode::Closed);
+    let mode = if command.is_some() { GraphMode::Source } else { GraphMode::Closed };
+    let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, mode);
     resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
-    if let Some(sync) = inline_require_module {
-        resolver.inline_require_module = Some(sync);
+    if let Some((sync, conditions, format)) = command {
+        resolver.inline_format = Some(format);
         (resolver.esm_resolver, resolver.cjs_resolver) =
-            resolvers_with_conditions(false, sync, None, &[]);
+            resolvers_with_conditions(true, sync, None, conditions);
     }
     let opts = CompileOptions {
         is_typescript: true,

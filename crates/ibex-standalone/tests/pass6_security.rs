@@ -415,7 +415,7 @@ console.log('sync');
 }
 
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — inline globals are
-// preinstalled only for -e and -p. The module graph itself remains closed.
+// installed only for -e and -p. Runtime string evaluation stays disabled.
 #[cfg(feature = "builder")]
 #[test]
 fn source_inline_builtin_globals_and_arguments() {
