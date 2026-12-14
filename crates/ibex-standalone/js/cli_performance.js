@@ -2,8 +2,8 @@
 // object before lockdown. Clients cache the unbound markResourceTiming method.
 export function init(lockdown) {
   const clock = globalThis.performance;
-  // Lock the binding and Performance.prototype, while keeping the standalone
-  // timeline a live EventTarget. Web Core rejects dispatch on frozen targets.
+  // Keep the timeline behind a getter during lockdown. Web Core rejects
+  // dispatch on frozen EventTargets. The CLI installs its setter afterwards.
   function publish(name,value,enumerable) {
     const descriptor = lockdown ? {get:() => value} : {value,writable:true};
     Object.defineProperty(globalThis,name,{...descriptor,enumerable,configurable:true});

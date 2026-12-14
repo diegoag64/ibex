@@ -1,6 +1,7 @@
 // Tier 1 FS, Path, OS and URL shims (`LLP 0019`).
 
 export function init(host, handle) {
+  const {Date} = globalThis;
   const { Buffer, EventEmitter, normEnc, modules, getOsInfo } = handle._ctx;
 
   // @ref LLP 0019.003#31-paths — both dialects are lexical on every host.

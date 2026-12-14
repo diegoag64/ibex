@@ -315,3 +315,122 @@ stream.on('end', () => console.log('events',events.join(',')));
         &["cannot load", "ℹ fail 1\n"],
     );
 }
+
+#[test]
+fn scoped_mock_timers_restore_after_failure() {
+    let dir = TempDir::new("test_mock_clocks");
+    fs::write(
+        dir.path().join("clock.cjs"),
+        r#"
+const {test, mock} = require('node:test');
+const assert = require('node:assert/strict');
+const timers = require('node:timers');
+const promises = require('node:timers/promises');
+const real = {Date,setTimeout,timeout:AbortSignal.timeout};
+test('deadlines', async t => {
+  const m = t.mock.timers;
+  m.enable({now:new Date(100)});
+  assert.equal(timers.setTimeout,setTimeout);
+  assert.equal(timers.promises.setTimeout,promises.setTimeout);
+  assert.equal(new Date().getTime(),100);
+  assert.equal(new Date(8).getTime(),8);
+  const calls = [];
+  const repeat = setInterval(() => {
+    calls.push('interval');
+    if (calls.length === 5) clearInterval(repeat);
+  },5);
+  timers.setTimeout(value => calls.push(value),7,'a');
+  setTimeout(() => calls.push('b'),7);
+  setImmediate(() => calls.push('immediate'));
+  const cancel = setTimeout(() => assert.fail('disposed'),6);
+  cancel[Symbol.dispose]();
+  const signal = AbortSignal.timeout(9);
+  const work = promises.setTimeout(12,42);
+  const wait = promises.scheduler.wait(10);
+  const aborted = promises.setTimeout(11,null,{signal});
+  const checked = assert.rejects(aborted,{name:'AbortError'});
+  m.setTime(110);
+  assert.deepEqual(calls,[]);
+  m.tick(0);
+  assert.equal(signal.aborted,true);
+  assert.deepEqual(calls,['immediate','interval','a','b','interval']);
+  m.runAll();
+  assert.equal(Date.now(),112);
+  assert.equal(await work,42);
+  await wait;
+  await checked;
+});
+test('selective', async t => {
+  const m = t.mock.timers;
+  assert.throws(() => m.tick(),{code:'ERR_INVALID_STATE'});
+  m.enable({apis:['scheduler.wait','AbortSignal.timeout']});
+  assert.equal(Date,real.Date);
+  assert.equal(setTimeout,real.setTimeout);
+  const signal = AbortSignal.timeout(10);
+  const pending = promises.scheduler.wait(10);
+  m.tick(10);
+  assert.equal(signal.aborted,true);
+  await pending;
+  m.reset();
+  assert.equal(AbortSignal.timeout,real.timeout);
+  mock.timers.enable({apis:['Date']});
+  mock.reset();
+  assert.equal(Date,real.Date);
+});
+test('failure', t => { t.mock.timers.enable(); throw Error('clock failure'); });
+test('restored', async () => {
+  assert.equal(Date,real.Date);
+  assert.equal(setTimeout,real.setTimeout);
+  assert.equal(timers.setTimeout,real.setTimeout);
+  assert.equal(AbortSignal.timeout,real.timeout);
+  await promises.setTimeout(1);
+});
+"#,
+    )
+    .unwrap();
+    let output = run(&dir, &["clock.cjs"], 1);
+    contains(
+        &output,
+        &["clock failure", "ℹ tests 4\n", "ℹ pass 3\n", "ℹ fail 1\n"],
+    );
+}
+
+#[test]
+fn standalone_clocks_can_be_replaced_without_thawing_intrinsics() {
+    let dir = TempDir::new("test_clock_bindings");
+    fs::write(
+        dir.path().join("bindings.cjs"),
+        r#"
+const assert = require('node:assert/strict');
+const hooks = require('node:perf_hooks');
+const original = {Date,queueMicrotask,performance};
+if (typeof Intl === 'object') original.Intl = Intl;
+for (const [key,value] of Object.entries(original)) {
+  const desc = Object.getOwnPropertyDescriptor(globalThis,key);
+  assert.equal(desc.configurable,true);
+  if (key !== 'performance') assert.equal(Object.isFrozen(value),true);
+  const replacement = {};
+  globalThis[key] = replacement;
+  assert.equal(globalThis[key],replacement);
+  assert.equal(hooks.performance,original.performance);
+  globalThis[key] = value;
+}
+assert.equal(Object.isFrozen(AbortSignal),true);
+assert.equal(Object.isFrozen(Date.prototype),true);
+assert.equal(Object.isFrozen(Promise),true);
+const {mock} = require('node:test');
+mock.timers.enable({apis:['setTimeout']});
+const sig = AbortSignal.timeout(5);
+mock.timers.tick(10);
+assert.equal(sig.aborted,false);
+mock.timers.reset();
+setTimeout(() => {
+  assert.equal(sig.aborted,true);
+  assert.equal(sig.reason.name,'TimeoutError');
+  console.log('independent clocks');
+},15);
+"#,
+    )
+    .unwrap();
+    contains(&run(&dir, &["bindings.cjs"], 0), &["independent clocks"]);
+}

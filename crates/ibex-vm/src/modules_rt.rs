@@ -938,6 +938,13 @@ fn call_super_impl(
     if !crate::es2024_ops::is_constructor(vm, base) {
         return Err(vm.make_type_error("Super constructor is not a constructor"));
     }
+    // @ref LLP 0019.003#63-script-contexts — super() on a proxy must
+    // invoke its construct trap with the derived constructor as new.target.
+    if crate::proxy::is_proxy(vm, base) {
+        let nt = crate::es2024_ops::resolve_new_target(vm);
+        let target = if nt.is_undefined() { base } else { nt };
+        return crate::proxy::proxy_construct(vm, base.as_ptr().unwrap(), call_args, target);
+    }
     let is_native_base = base.as_ptr().filter(|_| base.is_object()).is_some_and(|p| {
         let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const ibex_heap::CellHeader) };
         hdr.kind() == Some(ibex_heap::CellKind::NativeFn)

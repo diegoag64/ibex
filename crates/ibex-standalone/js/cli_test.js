@@ -2,12 +2,15 @@
 // install process listeners or activate promise context in ordinary programs.
 export function init(host, handle) {
   const ctx = handle._ctx;
+  host.installMocks(ctx);
   let api;
   Object.defineProperty(ctx.modules, "node:test", {
     enumerable:true, get() { return api ??= createTests(ctx); }
   });
 }
 
+// Runner deadlines must keep running while the application clock is stopped.
+const {setTimeout,clearTimeout} = globalThis;
 function createTests(ctx) {
   const {modules,proc} = ctx;
   const {AsyncLocalStorage} = modules["node:async_hooks"];

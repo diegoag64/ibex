@@ -343,6 +343,7 @@ export function init(host, handle) {
 
 // @ref LLP 0019.003#5-http-server — a second consumer of the bounded HTTP/1 transport.
 function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
+  const {Date} = globalThis;
   const { EventEmitter, Readable, Writable, Buffer, modules, proc } = ctx;
   const {channel, tracingChannel} = modules["node:diagnostics_channel"];
   const serverListen = tracingChannel("net.server.listen");

@@ -60,8 +60,8 @@ export function init() {
       if (op === "keys") return ["keys",Reflect.ownKeys(obj).map(encode)];
       const k = decode(key);
       switch (op) {
-        case "get": return encode(Reflect.get(obj,k));
-        case "set": return encode(Reflect.set(obj,k,decode(arg)));
+        case "get": return encode(Reflect.get(obj,k,decode(arg)));
+        case "set": return encode(Reflect.set(obj,k,decode(arg[0]),decode(arg[1])));
         case "has": return encode(Reflect.has(obj,k));
         case "delete": return encode(Reflect.deleteProperty(obj,k));
         case "describe": return ["descriptor",descriptor(Reflect.getOwnPropertyDescriptor(obj,k),encode)];
@@ -80,8 +80,10 @@ export function init() {
         return d;
       }
       return new Proxy(target,{
-        get(t,k) { return ask("get",k); },
-        set(t,k,v) { return ask("set",k,encode(v)); },
+        // A subclass can inherit from a proxy. Keep its static writes and
+        // accessor calls on the receiver, even across a nested callback.
+        get(t,k,receiver) { return ask("get",k,encode(receiver)); },
+        set(t,k,v,receiver) { return ask("set",k,[encode(v),encode(receiver)]); },
         has(t,k) { return ask("has",k); },
         deleteProperty(t,k) { return ask("delete",k); },
         apply(t,self,args) { return ask("apply",self,args.map(encode)); },

@@ -1,6 +1,7 @@
 // @ref LLP 0019.003#63-script-contexts — native source files alone install
 // this module. Never evaluate a script by passing it to the host's eval.
 export function init(host,connect) {
+  const {queueMicrotask} = globalThis;
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const {serialize,deserialize} = ctx.modules["node:v8"];
   const contexts = new WeakMap();

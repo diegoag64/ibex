@@ -1,5 +1,6 @@
 // @ref LLP 0019.003#31-paths — locale sorting for package and dependency names.
 export function init(compare, lockdown) {
+  const {Intl} = globalThis;
   // An embedder may have locked the realm before installing the CLI host.
   if (!Object.isExtensible(Intl)) return;
   const slots = new WeakMap();

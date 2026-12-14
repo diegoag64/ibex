@@ -308,29 +308,62 @@ export function init(host, handle) {
   };
 
   const timers = ctx.modules["node:timers"];
-  function promiseTimer(delay, value, options, immediate) {
-    return new Promise((resolve, reject) => {
-      const signal = checkOptions(options);
-      if (options.ref !== undefined && typeof options.ref !== "boolean") throw invalid("options.ref");
-      let abort;
-      function complete() { abort?.[Symbol.dispose](); resolve(value); }
-      const timer = immediate ? timers.setImmediate(complete) : timers.setTimeout(complete, delay);
-      if (options.ref === false) timer.unref();
-      if (signal) abort = events.addAbortListener(signal, () => {
-        timers.clearTimeout(timer);
-        reject(abortError(signal));
+  // The native promises and scheduler retain their clock. A mock can target
+  // each public timer separately without changing a previously imported method.
+  function timerPromises(timers) {
+    function promiseTimer(delay, value, options, immediate) {
+      return new Promise((resolve, reject) => {
+        const signal = checkOptions(options);
+        if (options.ref !== undefined && typeof options.ref !== "boolean") throw invalid("options.ref");
+        let abort;
+        function complete() { abort?.[Symbol.dispose](); resolve(value); }
+        const timer = immediate ? timers.setImmediate(complete) : timers.setTimeout(complete, delay);
+        if (options.ref === false) timer.unref();
+        if (signal) abort = events.addAbortListener(signal, () => {
+          if (immediate) timers.clearImmediate(timer);
+          else timers.clearTimeout(timer);
+          reject(abortError(signal));
+        });
       });
-    });
+    }
+    return {
+      setTimeout(delay = 1, value, options = {}) { return promiseTimer(delay, value, options, false); },
+      setImmediate(value, options = {}) { return promiseTimer(0, value, options, true); },
+      async *setInterval(delay = 1, value, options = {}) {
+        const signal = checkOptions(options);
+        if (options.ref !== undefined && typeof options.ref !== "boolean") throw invalid("options.ref");
+        let count = 0, wake;
+        const interval = timers.setInterval(() => { count++; wake?.(); }, delay);
+        if (options.ref === false) interval.unref();
+        const abort = signal && events.addAbortListener(signal, () => {
+          timers.clearInterval(interval);
+          wake?.();
+        });
+        try {
+          while (!signal?.aborted) {
+            if (!count) await new Promise(resolve => { wake = resolve; });
+            wake = undefined;
+            while (count) { count--; yield value; }
+          }
+          throw abortError(signal);
+        } finally {
+          timers.clearInterval(interval);
+          abort?.[Symbol.dispose]();
+        }
+      },
+    };
   }
+  ctx.timerPromises = timerPromises;
+  const native = timerPromises({...timers});
   class Scheduler {
     constructor() { throw Object.assign(new TypeError("Illegal constructor"), {code:"ERR_ILLEGAL_CONSTRUCTOR"}); }
     yield() {
       checkScheduler(this);
-      return promiseTimer(0, undefined, {}, true);
+      return native.setImmediate();
     }
     wait(delay, options = {}) {
       checkScheduler(this);
-      return promiseTimer(delay, undefined, options, false);
+      return native.setTimeout(delay, undefined, options);
     }
   }
   const scheduler = Object.create(Scheduler.prototype);
@@ -338,33 +371,7 @@ export function init(host, handle) {
     if (receiver !== scheduler)
       throw Object.assign(new TypeError("Value of this must be a Scheduler"), {code:"ERR_INVALID_THIS"});
   }
-  Object.assign(timers.promises, {
-    scheduler,
-    setTimeout(delay = 1, value, options = {}) { return promiseTimer(delay, value, options, false); },
-    setImmediate(value, options = {}) { return promiseTimer(0, value, options, true); },
-    async *setInterval(delay = 1, value, options = {}) {
-      const signal = checkOptions(options);
-      if (options.ref !== undefined && typeof options.ref !== "boolean") throw invalid("options.ref");
-      let count = 0, wake;
-      const interval = timers.setInterval(() => { count++; wake?.(); }, delay);
-      if (options.ref === false) interval.unref();
-      const abort = signal && events.addAbortListener(signal, () => {
-        timers.clearInterval(interval);
-        wake?.();
-      });
-      try {
-        while (!signal?.aborted) {
-          if (!count) await new Promise(resolve => { wake = resolve; });
-          wake = undefined;
-          while (count) { count--; yield value; }
-        }
-        throw abortError(signal);
-      } finally {
-        timers.clearInterval(interval);
-        abort?.[Symbol.dispose]();
-      }
-    },
-  });
+  Object.assign(timers.promises, native, {scheduler});
   const custom = Symbol.for("nodejs.util.promisify.custom");
   timers.setTimeout[custom] = timers.promises.setTimeout;
   timers.setImmediate[custom] = timers.promises.setImmediate;

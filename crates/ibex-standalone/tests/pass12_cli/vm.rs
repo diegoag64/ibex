@@ -140,6 +140,43 @@ assert.equal(obj.answer,42);
 assert.equal(obj.fn(obj),obj);
 assert.equal(obj.fn(g),g);
 assert.equal(obj.fn, obj.fn);
+// Replacing a clock in a test environment subclasses the other VM's Date.
+// A static assignment must leave the original constructor ready for reuse.
+const Original = g.Date;
+class Clock extends Original {}
+Clock.isFake = true;
+Clock.now = () => 42;
+assert.ok(Object.hasOwn(Clock,'isFake'));
+assert.equal(Clock.now(),42);
+assert.equal(new Clock(17).getTime(),17);
+assert.equal(Original.isFake,undefined);
+assert.equal(vm.runInContext('Date.isFake',ctx),undefined);
+// The derived new.target reaches the construct trap on explicit,
+// forwarding and spread super calls. None of them should use [[Call]].
+let seen;
+const Wrapped = new Proxy(Date,{
+  construct(target,args,ctor) { seen = ctor; return Reflect.construct(target,args,ctor); },
+  apply() { assert.fail('unexpected call'); }
+});
+class Direct extends Wrapped { constructor(x) { super(x); } }
+class Forward extends Wrapped {}
+class Spread extends Wrapped { constructor(...args) { super(...args); } }
+for (const Derived of [Direct,Forward,Spread]) {
+  const date = new Derived(29);
+  assert.equal(seen,Derived);
+  assert.equal(date.getTime(),29);
+  assert.ok(date instanceof Derived);
+}
+const Base = vm.runInContext(`class Parent {
+  static get owner() { return this; }
+  static set value(x) { this.written = x; }
+}; Parent`,ctx);
+class Child extends Base {}
+Child.value = 7;
+assert.equal(Child.owner,Child);
+assert.equal(Child.written,7);
+assert.equal(Base.owner,Base);
+assert.equal(Base.written,undefined);
 console.log('ok');
 "#,
         true,

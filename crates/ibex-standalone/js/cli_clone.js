@@ -3,7 +3,7 @@
 export function init(host, handle, web) {
   const {proc, viewType} = handle._ctx;
   const env = proc.env;
-  const {structuredClone:copyBuffer, SharedArrayBuffer, Blob, File, TransformStream} = globalThis;
+  const {structuredClone:copyBuffer, SharedArrayBuffer, Blob, File, TransformStream, Date} = globalThis;
   const detach = ArrayBuffer.prototype.transfer;
   const detached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"detached").get;
   const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"resizable").get;

@@ -804,7 +804,7 @@ fn install_tui_global(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     Ok(())
 }
 
-fn bind_web_global(vm: &mut Vm, name: &str, value: Value) -> Result<(), VmError> {
+fn bind_cli_global(vm: &mut Vm, name: &str, value: Value) -> Result<(), VmError> {
     let atom = vm.roots.atoms.intern(name);
     let global = vm.roots.intrinsics.global_obj;
     ibex_vm::object::put_own_prop_with_attrs(vm, global, atom, value, ibex_vm::shape::PROP_NON_ENUM)
@@ -924,41 +924,39 @@ fn install_cli_host_inner(
             ibex_vm::stack_trace::install_error_capture(vm, capture)?;
         }
     }
+    let bridge =
+        alloc_object_with_proto(vm, HeapPtr32::NULL, 64).map_err(|_| VmError::OutOfMemory)?;
+    let r_b = vm.push_root(Value::from_object(bridge));
+    if standalone {
+        // @ref LLP 0019.003#46-test-runner — install the private clock
+        // selector before lockdown freezes AbortSignal.
+        let mocks = include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_mock.ibc"));
+        run_shim_init(vm, mocks, &[vm.root_at(r_b)]).inspect_err(|_| vm.pop_roots(r_b))?;
+    }
     if lockdown {
         ibex_web_core::lockdown_web_core(vm);
-        // @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters can
-        // replace standalone Fetch bindings. The original constructors,
-        // their prototypes and the embedded host's bindings stay frozen.
-        #[cfg(feature = "web-fetch")]
-        if standalone && enable_web_fetch {
-            for name in [
-                "Request",
-                "Response",
-                "Headers",
-                "FormData",
-                "Blob",
-                "File",
-                "WebSocket",
-                "CloseEvent",
-                "MessageEvent",
-            ] {
-                let constructor = vm.get_global(name);
-                if !constructor.is_object() {
-                    continue;
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters
+        // and fake clocks can replace selected standalone bindings. Keep
+        // original objects, prototypes and embedded bindings frozen.
+        if standalone {
+            let clocks = ["Date", "Intl", "queueMicrotask", "performance"];
+            let fetch = ["Request", "Response", "Headers", "FormData", "Blob", "File"];
+            let sockets = ["WebSocket", "CloseEvent", "MessageEvent"];
+            let web = fetch.into_iter().chain(sockets);
+            let enabled = cfg!(feature = "web-fetch") && enable_web_fetch;
+            for name in clocks.into_iter().chain(web.filter(|_| enabled)) {
+                let value = vm.get_global(name);
+                if value.is_object() {
+                    bind_cli_global(vm, name, value).inspect_err(|_| vm.pop_roots(r_b))?;
                 }
-                bind_web_global(vm, name, constructor)?;
             }
         }
     }
 
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {
-        net_ops::install_net_fetch(vm, mod_id)?;
+        net_ops::install_net_fetch(vm, mod_id).inspect_err(|_| vm.pop_roots(r_b))?;
     }
-
-    let bridge =
-        alloc_object_with_proto(vm, HeapPtr32::NULL, 64).map_err(|_| VmError::OutOfMemory)?;
-    let r_b = vm.push_root(Value::from_object(bridge));
 
     #[allow(unused_mut)]
     let mut ops: Vec<(&str, u16)> = vec![
@@ -1158,7 +1156,6 @@ fn install_cli_host_inner(
         install(vm, CLI_ASYNC_IBC)?;
         // @ref LLP 0019.003#46-test-runner — only the standalone host can
         // register tests. The runner stays dormant until the first request.
-        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_mock.ibc")))?;
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_files.ibc")))?;
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test.ibc")))?;
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_v8.ibc")))?;
@@ -1223,7 +1220,7 @@ fn install_cli_host_inner(
         // @ref LLP 0019.003#45-worker-threads — keep the VM clone in embedded hosts.
         let clone = install_web(vm, CLI_CLONE_IBC)?;
         vm.pop_roots(web);
-        bind_web_global(vm, "structuredClone", clone).inspect_err(|_| vm.pop_roots(r_b))?;
+        bind_cli_global(vm, "structuredClone", clone).inspect_err(|_| vm.pop_roots(r_b))?;
     }
     let comparisons = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_assert.ibc")))?;
     let r_comparisons = vm.push_root(comparisons);

@@ -2,6 +2,7 @@
 // stream/web, stream/promises, string_decoder, tty, console, module (`LLP 0019`).
 
 export function init(host, handle, listenerAccess, comparisons) {
+  const {Date, queueMicrotask} = globalThis;
   const { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance } = comparisons;
   const { viewType } = handle._ctx;
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
