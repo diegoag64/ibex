@@ -18,6 +18,48 @@ const open = server => connect(server.address().port,'127.0.0.1');
     check_http_client(name, &program, "ok\n");
 }
 
+// @ref LLP 0019.003#5-http-server — hold the reader while the response
+// exceeds the bounded body channel, then check every byte before EOF.
+#[test]
+fn ending_the_server_socket_flushes_the_response_before_close() {
+    check(
+        "http-socket-end.mjs",
+        r#"
+const data = Buffer.alloc(128 * 1024, 97);
+const count = 24;
+let finishes = 0;
+const server = createServer((req, res) => {
+  const socket = req.socket;
+  req.resume();
+  res.setHeader("Content-Length", data.length * count);
+  for (let i = 0; i < count; i++) res.write(data);
+  res.end();
+  socket.end(() => finishes++);
+  assert(socket.writableEnded);
+});
+await listen(server);
+const peer = open(server);
+peer.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+await new Promise(resolve => setTimeout(resolve, 25));
+const chunks = [];
+peer.on("data", chunk => chunks.push(chunk));
+await once(peer, "end");
+const reply = Buffer.concat(chunks);
+const boundary = reply.indexOf("\r\n\r\n");
+assert(boundary > 0);
+const headers = reply.subarray(0, boundary).toString().split("\r\n");
+assert.deepEqual(headers.filter(x => /^connection:/i.test(x)).map(x => x.toLowerCase()),
+                 ["connection: keep-alive"]);
+const body = reply.subarray(boundary + 4);
+assert.equal(body.length, data.length * count);
+assert(body.equals(Buffer.alloc(body.length, 97)));
+server.close();
+await once(server, "close");
+assert.equal(finishes, 1);
+"#,
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — verify both directions at actual wire boundaries.
 #[test]
 fn chunked_response_trailers_survive_backpressure_and_socket_reuse() {

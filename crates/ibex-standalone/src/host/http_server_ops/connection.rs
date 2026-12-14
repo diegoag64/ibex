@@ -87,6 +87,7 @@ enum Phase {
 pub(super) struct State {
     phase: Phase,
     active: usize,
+    draining: bool,
     start: Instant,
     id: u64,
     committed: bool,
@@ -98,6 +99,7 @@ impl State {
         Self {
             phase: Phase::New,
             active: 0,
+            draining: false,
             start: Instant::now(),
             id: 0,
             committed: false,
@@ -110,6 +112,12 @@ impl State {
 }
 
 impl HttpConnection {
+    // @ref LLP 0019.003#5-http-server — wake the same task that owns
+    // Hyper's response writer. Keep the abort notification independent.
+    pub(super) fn drain(&self) {
+        self.state.send_modify(|s| s.draining = true);
+    }
+
     pub(super) fn idle(&self) -> bool {
         self.state.borrow().idle()
     }
@@ -189,7 +197,10 @@ impl HttpConnection {
         loop {
             let state = *events.borrow_and_update();
             let stopping = *closing.borrow_and_update();
-            if stopping && state.idle() {
+            // Wait until the response bodies have been consumed. Asking
+            // Hyper to stop earlier can append Connection: close to the
+            // headers that the application already committed.
+            if (state.draining && state.active == 0) || (stopping && state.idle()) {
                 return Action::Drain;
             }
             let deadline = limits.deadline(state);

@@ -967,7 +967,11 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 if let Some(connection) = m.borrow().get(&id)
                     && (args.get(1).and_then(|v| v.as_bool()) != Some(true) || connection.idle())
                 {
-                    connection.close.notify_one();
+                    if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
+                        connection.drain();
+                    } else {
+                        connection.close.notify_one();
+                    }
                 }
             });
             Ok(Value::UNDEFINED)

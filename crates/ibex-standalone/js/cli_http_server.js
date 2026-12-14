@@ -412,10 +412,25 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       if (this._id) return super.write(...args);
       throw error("ERR_NOT_IMPLEMENTED", "Raw writes on HTTP sockets are unsupported");
     }
-    end(chunk, ...args) {
-      if (this._id) return super.end(chunk, ...args);
+    end(chunk, encoding, callback) {
+      if (this._id) return super.end(chunk, encoding, callback);
+      if (typeof chunk === "function") { callback = chunk; chunk = undefined; }
+      if (typeof encoding === "function") callback = encoding;
       if (chunk != null) this.write(chunk);
-      return this.destroy();
+      if (callback) {
+        if (this.writableFinished) proc.nextTick(callback);
+        else this.once("finish", callback);
+      }
+      if (this.destroyed || this._endingHttp) return this;
+      // @ref LLP 0019.003#5-http-server — res.end() can leave a body
+      // in both queues. Drain those writes before closing the transport.
+      // With no completed reply the peer can only observe an abort.
+      if ((this._response && !this._response.writableEnded) ||
+          this._following?.some(res => !res.writableEnded)) return this.destroy();
+      this._endingHttp = this.writableEnded = true;
+      this.writable = false;
+      host.httpSrvCloseConnection(this._connectionId, false, true);
+      return this;
     }
     _pull() { if (this._id && !this._connectionId) super._pull(); }
     _flush() { if (this._id) super._flush(); }
@@ -1335,7 +1350,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         host.httpSrvRespAbort(upload._uploadId);
         onHttpClientClosed(upload._uploadId);
       }
-      socket.destroy();
+      if (socket._endingHttp && !socket.destroyed) socket._finished();
+      else socket.destroy();
     }
   };
 }
