@@ -136,6 +136,18 @@ fn emit_compact_call_site(
         out.push_str("      ");
     }
     out.push_str("{ ");
+    // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — native retry operands
+    // A native call can exhaust its slice inside the runtime. In that case
+    // the interpreter retries this instruction, including operands whose
+    // last use is the call itself. Frame-backed registers are already visible.
+    let retry = ctx.fa.live_in[inst_idx].difference(live_after);
+    if !ctx.frame_backed && !retry.is_empty() {
+        out.push_str("if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX, 0)) { ");
+        for r in retry.iter() {
+            let _ = write!(out, "fp->regs[{r}] = r{r}; ");
+        }
+        out.push_str("} ");
+    }
     ctx.spill_regs(out, live_after);
     let site = call_site(pc, len, dst, argc);
     if argc <= 2 {
