@@ -6,6 +6,8 @@
 //! - `#[cfg(feature = "crypto")]`: `crypto_ops` (`node:crypto` + `ibex-web-core/subtle-crypto`)
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
+mod child_io;
+mod child_ops;
 pub(crate) mod constants;
 #[cfg(feature = "crypto")]
 pub mod crypto_ops;
@@ -161,6 +163,7 @@ impl Drop for CliHostHandle {
     fn drop(&mut self) {
         let _ = EVENT_LOOP.try_with(|el| {
             if let Ok(mut el) = el.try_borrow_mut() {
+                el.children.clear();
                 el.shutdown_network();
             }
         });
@@ -287,43 +290,26 @@ impl CliHostHandle {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
                 self.call_hook(vm, "onStdinEof", &[])
             }
-            HostEvent::ChildStdout(id, bytes) => {
-                let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
-                self.call_hook(
-                    vm,
-                    "onChildEvent",
-                    &[Value::from_f64(id as f64), Value::from_f64(1.0), v],
-                )
+            HostEvent::ChildRead(id, fd, bytes) => {
+                let data = if bytes.is_empty() {
+                    Value::NULL
+                } else {
+                    alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?
+                };
+                self.call_hook(vm, "onChildEvent", &[
+                    Value::from_f64(id as f64), Value::from_f64(fd as f64), data,
+                ])
             }
-            HostEvent::ChildStderr(id, bytes) => {
-                let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
-                self.call_hook(
-                    vm,
-                    "onChildEvent",
-                    &[Value::from_f64(id as f64), Value::from_f64(2.0), v],
-                )
+            HostEvent::ChildWritten(id, error) => {
+                child_ops::finish_write(id);
+                let result = error.map_or(Value::NULL, |kind| throw_errno(vm, &kind.into(), "write", None));
+                self.call_hook(vm, "onChildEvent", &[
+                    Value::from_f64(id as f64), Value::from_f64(0.0), result,
+                ])
             }
-            HostEvent::ChildExit(id, code) => {
-                EVENT_LOOP.with(|el| el.borrow_mut().children.remove(&id));
-                self.call_hook(
-                    vm,
-                    "onChildEvent",
-                    &[
-                        Value::from_f64(id as f64),
-                        Value::from_f64(3.0),
-                        Value::from_f64(code as f64),
-                    ],
-                )
-            }
-            HostEvent::ChildError(id, msg) => {
-                EVENT_LOOP.with(|el| el.borrow_mut().children.remove(&id));
-                let v = alloc_str_val(vm, &msg).map_err(|_| VmError::OutOfMemory)?;
-                self.call_hook(
-                    vm,
-                    "onChildEvent",
-                    &[Value::from_f64(id as f64), Value::from_f64(4.0), v],
-                )
-            }
+            HostEvent::ChildExit(id, code) => self.call_hook(vm, "onChildEvent", &[
+                Value::from_f64(id as f64), Value::from_f64(3.0), Value::from_f64(code as f64),
+            ]),
             HostEvent::Signal(sig) => {
                 let v = alloc_str_val(vm, sig).map_err(|_| VmError::OutOfMemory)?;
                 self.call_hook(vm, "onSignal", &[v])
@@ -855,11 +841,11 @@ fn install_cli_host_inner(
         ("stdinSetRef", proc_ops::OP_STDIN_SET_REF),
         ("stdinSetRawMode", proc_ops::OP_STDIN_SET_RAW_MODE),
         ("signalWatch", proc_ops::OP_SIGNAL_WATCH),
-        ("spawnSync", proc_ops::OP_SPAWN_SYNC),
-        ("spawnAsync", proc_ops::OP_SPAWN_ASYNC),
-        ("childStdinWrite", proc_ops::OP_CHILD_STDIN_WRITE),
-        ("childStdinEnd", proc_ops::OP_CHILD_STDIN_END),
-        ("childKill", proc_ops::OP_CHILD_KILL),
+        ("spawnSync", child_ops::SPAWN_SYNC),
+        ("spawnAsync", child_ops::SPAWN),
+        ("childStdinWrite", child_ops::WRITE),
+        ("childControl", child_ops::CONTROL),
+        ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
 
@@ -1036,9 +1022,10 @@ fn dispatch_cli_host(
     match op {
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
+        child_ops::SPAWN_SYNC | child_ops::SPAWN..=child_ops::KILL => child_ops::dispatch(vm, args, op),
         1..=9
-        | 22..=24
-        | 29..=39
+        | 22..=23
+        | 29..=35
         | 45..=46
         | 48
         | proc_ops::OP_INSPECT

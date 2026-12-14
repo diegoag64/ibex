@@ -1353,25 +1353,7 @@ export function init(host, standalone) {
     stdinStream.emit("close");
   }
   function onChildEvent(id, kind, payload) {
-    const ch = activeChildren.get(id);
-    if (!ch) return;
-    if (kind === 1) {
-      const buf = new Buffer(payload.buffer, payload.byteOffset, payload.byteLength);
-      ch.stdout.emit("data", ch.stdout._encoding ? buf.toString(ch.stdout._encoding) : buf);
-    } else if (kind === 2) {
-      const buf = new Buffer(payload.buffer, payload.byteOffset, payload.byteLength);
-      ch.stderr.emit("data", ch.stderr._encoding ? buf.toString(ch.stderr._encoding) : buf);
-    } else if (kind === 3) {
-      activeChildren.delete(id);
-      ch.exitCode = payload;
-      ch.stdout._ended = true; ch.stdout.emit("end"); ch.stdout.emit("close");
-      ch.stderr._ended = true; ch.stderr.emit("end"); ch.stderr.emit("close");
-      ch.emit("exit", payload, null);
-      ch.emit("close", payload, null);
-    } else if (kind === 4) {
-      activeChildren.delete(id);
-      ch.emit("error", new Error(String(payload)));
-    }
+    activeChildren.get(id)?.(kind, payload);
   }
   function onSignal(sig) {
     if (sig === "SIGWINCH") {

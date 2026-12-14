@@ -320,7 +320,40 @@ export function init(host, handle) {
     return host.callSites(frameCount);
   }
 
+  // @ref LLP 0019.003#44-child-processes — use the same errno table as node:os.
+  function getSystemErrorName(err) {
+    if (typeof err !== "number") throw Object.assign(new TypeError(
+      'The "err" argument must be of type number. Received ' + utilInspect(err)), {code:"ERR_INVALID_ARG_TYPE"});
+    if (!Number.isSafeInteger(err) || err >= 0) throw Object.assign(new RangeError(
+      'The value of "err" is out of range. It must be a negative integer. Received ' + err), {code:"ERR_OUT_OF_RANGE"});
+    const errno = modules["node:os"].constants.errno;
+    return Object.keys(errno).find(key => errno[key] === -err) ?? "Unknown system error " + err;
+  }
+
+  const debugSections = (proc.env.NODE_DEBUG || "").split(",").filter(Boolean).map(part => {
+    const escaped = part.replace(/[|\\{}()[\]^$+?.]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp("^" + escaped + "$", "i");
+  });
+  function debuglog(section, callback) {
+    const name = section.toUpperCase();
+    const enabled = debugSections.some(re => re.test(name));
+    const write = (...args) => {
+      if (enabled) proc.stderr.write(name + " " + proc.pid + ": " + utilFormat(...args) + "\n");
+    };
+    function log(...args) {
+      if (enabled && callback) {
+        const fn = callback;
+        callback = undefined;
+        fn(write);
+      }
+      write(...args);
+    }
+    for (const fn of [write, log]) Object.defineProperty(fn, "enabled", {get: () => enabled});
+    return log;
+  }
+
   const utilMod = {
+    getSystemErrorName, debuglog, debug:debuglog,
     getCallSites,
     format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate: (fn) => fn,
     stripVTControlCharacters, styleText, parseArgs, isDeepStrictEqual,

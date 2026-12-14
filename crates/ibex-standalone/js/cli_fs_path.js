@@ -284,6 +284,7 @@ export function init(host, handle) {
     get EOL() { return getOsInfo().eol; },
     platform: () => getOsInfo().platform,
     arch: () => getOsInfo().arch,
+    endianness: () => getOsInfo().endianness,
     homedir: () => getOsInfo().homedir,
     tmpdir: () => getOsInfo().tmpdir,
     hostname: () => getOsInfo().hostname,
@@ -309,7 +310,7 @@ export function init(host, handle) {
       throw e;
     }
     if (url.hostname && url.hostname !== "localhost") {
-      const e = new TypeError('File URL host must be "localhost" or empty');
+      const e = new TypeError('File URL host must be "localhost" or empty on ' + proc.platform);
       e.code = "ERR_INVALID_FILE_URL_HOST";
       throw e;
     }
@@ -1027,8 +1028,9 @@ export function init(host, handle) {
   function packEnvPairs(envObj) {
     if (!envObj || typeof envObj !== "object") return null;
     const out = [];
-    for (const k of Object.keys(envObj)) {
-      if (envObj[k] !== undefined) { out.push(k); out.push(String(envObj[k])); }
+    for (const k in envObj) {
+      const value = envObj[k];
+      if (value !== undefined) { out.push(k); out.push(String(value)); }
     }
     return out;
   }
@@ -1037,7 +1039,8 @@ export function init(host, handle) {
   // child's invocation name, never which executable is launched.
   function launchOptions(args, opts) {
     if (!Array.isArray(args) && args && typeof args === "object") opts = args;
-    const argv0 = opts?.argv0;
+    opts ??= {};
+    const argv0 = opts.argv0;
     if (argv0 != null && typeof argv0 !== "string") {
       throw Object.assign(new TypeError('The "options.argv0" property must be of type string. Received ' + received(argv0)),
         {code:"ERR_INVALID_ARG_TYPE"});
@@ -1047,78 +1050,193 @@ export function init(host, handle) {
         {code:"ERR_INVALID_ARG_VALUE"});
     }
     const argv = Array.isArray(args) ? args.map(String) : [];
-    const cwd = opts && opts.cwd ? String(opts.cwd) : "";
-    const inherit = opts && opts.stdio === "inherit";
-    const envPairs = packEnvPairs(opts?.env ?? handle._ctx.proc.env);
-    return {argv0, argv, cwd, inherit, envPairs, options:opts};
+    const cwd = opts?.cwd == null ? "" : toPathStr(opts.cwd);
+    const stdio = opts?.stdio ?? "pipe";
+    const slots = typeof stdio === "string" ? [stdio, stdio, stdio] : stdio;
+    if (!Array.isArray(slots) || slots.slice(3).some(x => x != null && x !== "ignore"))
+      throw Object.assign(new TypeError("Unsupported stdio configuration"), {code:"ERR_INVALID_ARG_VALUE"});
+    // Low three bits select pipes. The next three select inherited fds.
+    let mask = 0;
+    for (let fd = 0; fd < 3; fd++) {
+      const mode = slots[fd]?.fd ?? slots[fd];
+      if (mode == null || mode === "pipe" || mode === "overlapped" || (typeof mode === "number" && mode < 0))
+        mask |= 1 << fd;
+      else if (mode === "inherit" || mode === fd) mask |= 8 << fd;
+      else if (mode !== "ignore")
+        throw Object.assign(new TypeError("Unsupported stdio entry at index " + fd), {code:"ERR_INVALID_ARG_VALUE"});
+    }
+    const envPairs = packEnvPairs(opts.env ?? proc.env);
+    return {argv0, argv, cwd, mask, envPairs, options:opts};
+  }
+
+  // @ref LLP 0019.003#44-child-processes — negative wait results encode signals.
+  function signalName(code) {
+    if (code >= 0) return null;
+    const signals = getOsConstants().signals;
+    return Object.keys(signals).find(name => signals[name] === -code) ?? null;
+  }
+  function spawnError(error, argv) {
+    error.syscall += " " + error.path;
+    error.message = error.syscall + " " + error.code;
+    error.spawnargs = argv;
+    return error;
+  }
+  function pipeBuffer(bytes) {
+    return new Buffer(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
 
   function spawnSync(cmd, args = [], options = {}) {
-    const {argv0, argv, cwd, inherit, envPairs, options:opts} = launchOptions(args, options);
-    const input = opts && opts.input !== undefined
-      ? (typeof opts.input === "string" ? Buffer.from(opts.input, "utf8") : Buffer.from(opts.input))
-      : null;
-    const res = host.spawnSync(String(cmd), argv, cwd, inherit, input, envPairs, argv0);
+    const {argv0, argv, cwd, mask, envPairs, options:opts} = launchOptions(args, options);
     const enc = parseEncodingOpt(opts);
-    const outBuf = new Buffer(res.stdout.buffer, res.stdout.byteOffset, res.stdout.byteLength);
-    const errBuf = new Buffer(res.stderr.buffer, res.stderr.byteOffset, res.stderr.byteLength);
-    return {
-      pid: res.pid || 0,
-      status: res.status,
-      signal: null,
-      stdout: enc ? outBuf.toString(enc) : outBuf,
-      stderr: enc ? errBuf.toString(enc) : errBuf,
-      output: [null, enc ? outBuf.toString(enc) : outBuf, enc ? errBuf.toString(enc) : errBuf],
-      error: res.error ? new Error(res.error) : undefined,
-    };
+    if (opts.input && typeof opts.input !== "string" && !ArrayBuffer.isView(opts.input))
+      throw invalidType("options.stdio[0]", "a string or an instance of Buffer, TypedArray, or DataView");
+    const input = typeof opts.input === "string" ? Buffer.from(opts.input, enc || "utf8")
+      : ArrayBuffer.isView(opts.input) ? pipeBuffer(opts.input) : null;
+    const res = host.spawnSync(String(cmd), argv, cwd, mask, envPairs, argv0, input);
+    if (res.error) return {error:spawnError(res.error, argv), pid:0, status:null, signal:null,
+      stdout:undefined, stderr:undefined, output:null};
+    function decode(bytes) {
+      if (!bytes) return null;
+      const buf = pipeBuffer(bytes);
+      return enc && enc !== "buffer" ? buf.toString(enc) : buf;
+    }
+    const stdout = decode(res.stdout), stderr = decode(res.stderr);
+    return {pid:res.pid, status:res.status < 0 ? null : res.status, signal:signalName(res.status),
+      stdout, stderr, output:[null, stdout, stderr]};
   }
 
   function execFileSync(cmd, args = [], opts = {}) {
     const res = spawnSync(cmd, args, opts);
     if (res.error) throw res.error;
-    if (res.status !== 0) {
-      const e = new Error(`Command failed: ${cmd} (exit ${res.status})`);
-      e.status = res.status; e.stdout = res.stdout; e.stderr = res.stderr;
-      throw e;
-    }
+    if (res.status !== 0) throw Object.assign(new Error("Command failed: " + cmd), res);
     return res.stdout;
   }
 
-  function spawn(cmd, args = [], opts = {}) {
-    const {argv0, argv, cwd, inherit, envPairs} = launchOptions(args, opts);
-    const started = host.spawnAsync(String(cmd), argv, cwd, inherit, envPairs, argv0);
-    const ch = new EventEmitter();
-    ch.spawnfile = String(cmd);
-    ch.spawnargs = [argv0 ?? ch.spawnfile, ...argv];
-    ch.pid = started.pid;
-    ch.exitCode = null;
-    ch.stdout = new Readable();
-    ch.stderr = new Readable();
-    ch.stdin = new Writable();
-    ch.stdin.write = function (chunk, enc, cb) {
-      const bytes = typeof chunk === "string"
-        ? ((!enc || typeof enc === "function" || normEnc(enc) === "utf8") ? chunk : Buffer.from(chunk, enc))
-        : (chunk instanceof Uint8Array ? chunk : Buffer.from(chunk));
-      host.childStdinWrite(started.id, bytes);
-      const fn = typeof enc === "function" ? enc : cb;
-      if (typeof fn === "function") fn();
+  // @ref LLP 0019.003#42-diagnostics-channels — publish the result of the
+  // synchronous launch before the asynchronous spawn or error event.
+  let spawnTrace;
+  class ChildProcess extends EventEmitter {
+    constructor() {
+      super();
+      this.exitCode = this.signalCode = null;
+      this.killed = this.connected = false;
+      const dc = modules["node:diagnostics_channel"];
+      spawnTrace ??= dc.tracingChannel("child_process.spawn");
+      if (dc.hasSubscribers("child_process")) dc.channel("child_process").publish({process:this});
+    }
+    [Symbol.dispose]() { if (!this.killed) this.kill(); }
+    ref() { host.childControl(this._id, 3, 1); }
+    unref() { host.childControl(this._id, 3, 2); }
+    kill(sig = "SIGTERM") {
+      const signals = getOsConstants().signals;
+      const n = typeof sig === "string" ? signals[sig.toUpperCase()] : sig;
+      if (!Number.isInteger(n) || (n !== 0 && !Object.values(signals).includes(n)))
+        throw Object.assign(new TypeError("Unknown signal: " + sig), {code:"ERR_UNKNOWN_SIGNAL"});
+      if (!this.pid || !host.childKill(this._id, n)) return false;
+      this.killed = true;
       return true;
-    };
-    ch.stdin.end = function (chunk, enc, cb) {
-      if (chunk !== undefined && typeof chunk !== "function") ch.stdin.write(chunk, enc);
-      host.childStdinEnd(started.id);
-      ch.stdin.emit("finish");
-      const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
-      if (typeof fn === "function") fn();
-      return ch.stdin;
-    };
-    ch.kill = (sig) => host.childKill(started.id, sig ? String(sig) : "SIGTERM");
-    activeChildren.set(started.id, ch);
-    if (started.pid > 0) Promise.resolve().then(() => ch.emit("spawn"));
+    }
+  }
+
+  // @ref LLP 0019.003#44-child-processes — each handle has its own reference.
+  // The wait result triggers exit. Only the last handle to close triggers close.
+  function spawn(cmd, args = [], opts = {}) {
+    const {argv0, argv, cwd, mask, envPairs, options} = launchOptions(args, opts);
+    const file = String(cmd);
+    const ch = new ChildProcess();
+    ch.spawnfile = file;
+    ch.spawnargs = [argv0 ?? file, ...argv];
+    if (spawnTrace.start.hasSubscribers) {
+      const pairs = [];
+      for (let i = 0; i < envPairs.length; i += 2) pairs.push(envPairs[i] + "=" + envPairs[i + 1]);
+      const stdio = [0,1,2].map(fd => mask & (1 << fd)
+        ? {type:"pipe", readable:fd === 0, writable:fd !== 0}
+        : mask & (8 << fd) ? {type:"fd", fd} : {type:"ignore"});
+      spawnTrace.start.publish({process:ch, options:{...options, file, args:ch.spawnargs,
+        cwd:cwd || undefined, envPairs:pairs, stdio}});
+    }
+    const {id, pid, error} = host.spawnAsync(file, argv, cwd, mask, envPairs, argv0);
+    if (error) {
+      if (spawnTrace.error.hasSubscribers) spawnTrace.error.publish({process:ch, error});
+    } else if (spawnTrace.end.hasSubscribers) spawnTrace.end.publish({process:ch});
+    ch._id = id;
+    ch.pid = pid;
+    let remaining = 1, pending;
+    const bind = handle._ctx.bindContext || (fn => fn);
+    function closed(fd) {
+      if (id != null) host.childControl(id, fd, 0);
+      if (--remaining === 0) {
+        activeChildren.delete(id);
+        ch.emit("close", ch.exitCode, ch.signalCode);
+      }
+    }
+    function pipe(fd) {
+      if (!(mask & (1 << fd))) return null;
+      remaining++;
+      const stream = fd ? new Readable({
+        read() { host.childControl(id, fd, 3); },
+      }) : new Writable({
+        write(bytes, enc, done) {
+          if (host.childStdinWrite(id, bytes)) pending = bind(done);
+          else proc.nextTick(done, Object.assign(new Error("write EPIPE"), {code:"EPIPE"}));
+        },
+      });
+      if (fd) stream.writable = false;
+      else {
+        stream.readable = false;
+        // Interrupt even a pending write. Writable delays its close callback
+        // until that write completes, so waiting for close here can deadlock.
+        const destroy = stream.destroy;
+        stream.destroy = function(err) {
+          if (!this.destroyed && id != null) host.childControl(id, fd, 0);
+          return destroy.call(this, err);
+        };
+      }
+      stream.ref = function() { host.childControl(id, fd, 1); return this; };
+      stream.unref = function() { host.childControl(id, fd, 2); return this; };
+      stream.once("close", () => closed(fd));
+      return stream;
+    }
+    ch.stdin = pipe(0);
+    ch.stdout = pipe(1);
+    ch.stderr = pipe(2);
+    ch.stdio = [ch.stdin, ch.stdout, ch.stderr];
+    if (error) {
+      proc.nextTick(() => {
+        ch.exitCode = error.errno;
+        for (const stream of ch.stdio) stream?.destroy();
+        ch.emit("error", spawnError(error, argv));
+        closed(3);
+      });
+      return ch;
+    }
+    activeChildren.set(id, bind((fd, payload) => {
+      if (fd === 0) {
+        const done = pending;
+        pending = null;
+        done?.(payload);
+      } else if (fd === 3) {
+        ch.exitCode = payload < 0 ? null : payload;
+        ch.signalCode = signalName(payload);
+        ch.stdin?.destroy();
+        ch.emit("exit", ch.exitCode, ch.signalCode);
+        for (const out of [ch.stdout, ch.stderr]) {
+          if (out?.readableFlowing === null && !out.listenerCount("readable")) out.resume();
+        }
+        closed(3);
+      } else {
+        ch.stdio[fd].push(payload === null ? null : pipeBuffer(payload));
+      }
+    }));
+    proc.nextTick(() => {
+      ch.emit("spawn");
+      ch.stdout?._requestRead();
+      ch.stderr?._requestRead();
+    });
     return ch;
   }
 
-  const childProcessMod = { spawnSync, execFileSync, spawn };
+  const childProcessMod = { ChildProcess, spawnSync, execFileSync, spawn };
 
   modules["node:path"] = pathMod;
   modules["node:path/posix"] = posix;

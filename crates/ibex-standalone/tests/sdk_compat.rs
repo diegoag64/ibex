@@ -283,6 +283,136 @@ if (process.argv[2] === "child") {
     check_node_entry(&entry, "alias true 42\nsecond true undefined\n");
 }
 
+// @ref LLP 0019.003#44-child-processes — a blocked pipe cannot stall the JS event loop.
+#[cfg(unix)]
+#[test]
+fn node_child_pipe_backpressure_and_async_context() {
+    let dir = TempDir::new("pipes");
+    let entry = dir.path().join("pipes.cjs");
+    std::fs::write(
+        &entry,
+        r#"const assert = require("node:assert/strict");
+const {spawn, spawnSync, ChildProcess} = require("node:child_process");
+const fs = require("node:fs");
+const {AsyncLocalStorage} = require("node:async_hooks");
+const store = new AsyncLocalStorage();
+const first = new Uint8Array(new Uint16Array([1]).buffer)[0];
+assert.equal(require("node:os").endianness(), first ? "LE" : "BE");
+const bytes = Buffer.alloc(512 * 1024, 0x5a);
+const sync = spawnSync("/bin/cat", [], {input:bytes.subarray(1), stdio:["pipe","pipe","ignore"]});
+assert.equal(sync.status, 0);
+assert.equal(sync.stderr, null);
+assert.equal(sync.stdout, sync.output[1]);
+assert(sync.stdout.equals(bytes.subarray(1)));
+
+// The child can only consume stdin after a timer has run in the parent.
+// Bound the wait so a blocking implementation will fail instead of hanging.
+const gate = process.argv[1] + ".ready";
+const wait = 'n=0; until test -f "$1"; do n=$((n+1)); test $n -lt 150 || exit 7; sleep 0.02; done; ';
+const child = store.run("spawn", () => spawn("/bin/sh", ["-c", wait + "exec /bin/cat", "sh", gate],
+  {stdio:["pipe","pipe","inherit"]}));
+assert(child instanceof ChildProcess);
+assert.equal(child.stderr, null);
+assert.equal(child.stdin, child.stdio[0]);
+let sent = false, drained = false, ended = false, spawned = false, exited = false;
+const chunks = [];
+child.on("spawn", () => { spawned = true; });
+child.stdout.on("data", b => {
+  assert(spawned && Buffer.isBuffer(b));
+  assert.equal(store.getStore(), "spawn");
+  chunks.push(b);
+});
+child.stdout.on("end", () => { ended = true; });
+child.stdin.on("drain", () => { drained = true; child.stdin.end("!"); });
+setTimeout(() => fs.writeFileSync(gate, ""), 15);
+store.run("write", () => {
+  assert.equal(child.stdin.write(bytes, err => {
+    assert.ifError(err);
+    assert.equal(store.getStore(), "write");
+    sent = true;
+  }), false);
+});
+child.on("exit", code => { assert.equal(code, 0); exited = true; });
+child.on("close", (code, signal) => {
+  assert.equal(code, 0);
+  assert.equal(signal, null);
+  assert(sent && drained && ended && exited);
+  assert(Buffer.concat(chunks).equals(Buffer.concat([bytes, Buffer.from("!")])));
+  fs.unlinkSync(gate);
+  console.log("pipes ok");
+});"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "pipes ok\n");
+}
+
+// @ref LLP 0019.003#44-child-processes — keep the process and each pipe independent.
+#[cfg(unix)]
+#[test]
+fn node_child_lifetimes_and_errors() {
+    let dir = TempDir::new("child");
+    let entry = dir.path().join("child.cjs");
+    std::fs::write(
+        &entry,
+        r#"const assert = require("node:assert/strict");
+const {spawn, spawnSync} = require("node:child_process");
+const fs = require("node:fs");
+const {getSystemErrorName, debuglog} = require("node:util");
+assert.equal(typeof debuglog("ibex").enabled, "boolean");
+const missing = process.argv[1] + ".missing";
+const bad = spawnSync(missing, ["arg"]);
+assert.equal(bad.status, null);
+assert.equal(bad.pid, 0);
+assert.equal(getSystemErrorName(bad.error.errno), "ENOENT");
+const fail = spawn(missing, ["arg"]);
+const events = [];
+fail.on("spawn", () => events.push("spawn"));
+fail.on("exit", () => events.push("exit"));
+fail.on("error", e => {
+  assert.equal(e.syscall, "spawn " + missing);
+  assert.deepEqual(e.spawnargs, ["arg"]);
+  events.push(e.code);
+});
+fail.on("close", code => {
+  assert.equal(code, bad.error.errno);
+  assert.deepEqual(events, ["ENOENT"]);
+  // A grandchild holds stdout open until the parent observes exit.
+  const gate = process.argv[1] + ".exit";
+  const cmd = '(n=0; until test -f "$1"; do n=$((n+1)); test $n -lt 150 || exit 7; sleep 0.02; done; echo tail) & exit 4';
+  const ch = spawn("/bin/sh", ["-c", cmd, "sh", gate], {stdio:["ignore","pipe","ignore"]});
+  let data = "";
+  ch.stdout.setEncoding("utf8").on("data", b => { data += b; });
+  ch.on("exit", code => {
+    assert.equal(code, 4);
+    assert.equal(data, "");
+    fs.writeFileSync(gate, "");
+  });
+  ch.on("close", code => {
+    assert.equal(code, 4);
+    assert.equal(data, "tail\n");
+    fs.unlinkSync(gate);
+    const sleeper = spawn("/bin/sleep", ["3"]);
+    sleeper.unref();
+    for (const s of sleeper.stdio) assert.equal(s.unref(), s);
+    process.once("beforeExit", () => {
+      assert.equal(sleeper.exitCode, null);
+      sleeper.ref();
+      for (const s of sleeper.stdio) s.ref();
+      assert(sleeper.kill());
+      assert(sleeper.killed);
+    });
+    sleeper.on("close", (code, signal) => {
+      assert.equal(code, null);
+      assert.equal(signal, "SIGTERM");
+      console.log("lifetime ok");
+    });
+  });
+});"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "lifetime ok\n");
+}
+
 // @ref LLP 0019.003#31-paths — path dialect identity and UTF-16 normalization.
 #[test]
 fn node_paths_and_unicode_are_available_in_both_hosts() {

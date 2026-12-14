@@ -11,12 +11,10 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{self, Read};
-#[cfg(not(unix))]
-use std::process::Child;
-use std::process::ChildStdin;
+pub use super::child_ops::ChildControl;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,10 +32,9 @@ pub enum HostEvent {
     Fs(Box<super::fs_ops::FsEvent>),
     StdinChunk(Vec<u8>),
     StdinEof,
-    ChildStdout(u64, Vec<u8>),
-    ChildStderr(u64, Vec<u8>),
+    ChildRead(u64, u8, Vec<u8>),
+    ChildWritten(u64, Option<io::ErrorKind>),
     ChildExit(u64, i32),
-    ChildError(u64, String),
     Signal(&'static str),
     #[cfg(feature = "net")]
     Net(NetEvent),
@@ -79,16 +76,6 @@ impl PartialOrd for TimerHeapEntry {
 struct TimerMeta {
     interval_ms: Option<u64>,
     refed: bool,
-}
-
-pub struct ChildControl {
-    pub stdin: Option<ChildStdin>,
-    #[cfg(unix)]
-    pub pid: u32,
-    #[cfg(unix)]
-    pub reaped: Arc<Mutex<bool>>,
-    #[cfg(not(unix))]
-    pub child: Arc<Mutex<Option<Child>>>,
 }
 
 pub struct EventLoop {
@@ -355,7 +342,7 @@ impl EventLoop {
         let has_net_server = false;
         self.ref_timers > 0
             || self.stdin_refed
-            || !self.children.is_empty()
+            || self.children.values().any(ChildControl::active)
             || self.pending_fs > 0
             || self.active_net_handles > 0
             || has_net_server
