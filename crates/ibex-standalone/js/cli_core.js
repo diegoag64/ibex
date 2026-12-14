@@ -170,7 +170,10 @@ export function init(host, standalone, buffers) {
     if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     throw handle._ctx.argumentTypeError("chunk","string or an instance of Buffer, TypedArray, or DataView",chunk);
   }
+  const readBuffer = Symbol("readableBuffer");
   function initReadable(s, options = {}) {
+    s._readEncoding = options.defaultEncoding == null ? "utf8" : writeEncoding(options.defaultEncoding);
+    s._syncRead = !(s instanceof Transform);
     s._encoding = null;
     s._ended = s._paused = s.destroyed = s.closed = false;
     s._readAutoDestroy = options.autoDestroy !== false;
@@ -181,9 +184,9 @@ export function init(host, standalone, buffers) {
     s.readableEnded = false;
     s.readableFlowing = null;
     s.readableLength = 0;
-    s.readableObjectMode = !!options.objectMode || (s instanceof Duplex && !!options.readableObjectMode);
+    s._readObjectMode = !!options.objectMode || (s instanceof Duplex && !!options.readableObjectMode);
     s.readableHighWaterMark = waterMark(s, options, "readable", s.readableObjectMode);
-    s._chunks = [];
+    s[readBuffer] = [];
     if (options.read) s._read = options.read;
     if (options.encoding) s.setEncoding(options.encoding);
     if (options.signal !== undefined && !(s instanceof Duplex))
@@ -195,6 +198,9 @@ export function init(host, standalone, buffers) {
     set readableEnded(value) { this._readableEnded = value; }
     get destroyed() { return !!this._destroyed; }
     set destroyed(value) { this._destroyed = value; }
+    get readableBuffer() { return this[readBuffer]; }
+    get readableObjectMode() { return this._readObjectMode; }
+    get readableEncoding() { return this._encoding; }
     get readableDidRead() { return !!this._didRead; }
     get readableAborted() { return !!(this.destroyed || this.errored) && !this.readableEnded; }
     get _readableState() {
@@ -202,6 +208,14 @@ export function init(host, standalone, buffers) {
       return this._readView ??= {
         get objectMode() { return s.readableObjectMode; },
         get flowing() { return s.readableFlowing; },
+        get encoding() { return s._encoding; },
+        get defaultEncoding() { return s._readEncoding; },
+        get reading() { return !!s._reading; },
+        get sync() { return s._syncRead; },
+        get readingMore() { return !!s._readingMore; },
+        get readableListening() { return !!s._readableListening; },
+        get needReadable() { return !!s._needReadable; },
+        get emittedReadable() { return !!s._emittedReadable; },
         get resumeScheduled() { return !!s._resumeScheduled; },
         get pipes() { return s._pipes ??= []; },
         get pipesCount() { return s._pipes?.length ?? 0; },
@@ -211,7 +225,7 @@ export function init(host, standalone, buffers) {
         },
         // @ref LLP 0019.003#47-node-and-web-streams — clients may begin
         // collecting a body after some chunks have already arrived.
-        get buffer() { return s._chunks; },
+        get buffer() { return s[readBuffer]; },
         get bufferIndex() { return 0; },
         get destroyed() { return s.destroyed; },
         get errored() { return s.errored ?? null; },
@@ -225,22 +239,54 @@ export function init(host, standalone, buffers) {
     }
     // @ref LLP 0019.003#52-http-client — buffer bytes until consumers attach and propagate read demand.
     setEncoding(enc) {
+      if (enc) writeEncoding(enc);
       this._encoding = normEnc(enc);
       this._decoder = new modules["node:string_decoder"].StringDecoder(this._encoding);
-      if (this._chunks.length) {
+      if (this[readBuffer].length) {
         let text = "";
-        for (const chunk of this._chunks) text += this._decoder.write(chunk);
+        for (const chunk of this[readBuffer]) text += this._decoder.write(chunk);
         if (this._eof) text += this._decoder.end();
-        this._chunks = text ? [text] : [];
+        this[readBuffer] = text ? [text] : [];
         this.readableLength = text.length;
       }
       return this;
     }
+    // @ref LLP 0019.003#47-node-and-web-streams — a readable listener
+    // takes control of the queue, even when data listeners are attached.
     on(name, fn) {
       super.on(name, fn);
       if (name === "data" && this.readableFlowing === null) this.resume();
-      if (name === "readable") this._schedule(!!this.readableLength || this._eof);
+      if (name === "readable" && !this.readableEnded && !this._readableListening) {
+        this._readableListening = this._needReadable = true;
+        this.readableFlowing = this._emittedReadable = false;
+        if (this.readableLength) this._notifyReader();
+        else if (!this._reading) proc.nextTick(() => this.read(0));
+      }
       return this;
+    }
+    removeListener(name, fn) {
+      super.off(name, fn);
+      if (name === "readable") this._updateMode();
+      return this;
+    }
+    removeAllListeners(name) {
+      super.removeAllListeners(name);
+      if (name === "readable" || name === undefined) this._updateMode();
+      return this;
+    }
+    _updateMode() {
+      // Defer the transition so removing and replacing a listener in
+      // one turn never drains the queue between the two calls.
+      if (!this._readableListening || this._modePending) return;
+      this._modePending = true;
+      proc.nextTick(() => {
+        this._modePending = false;
+        if (this.listenerCount("readable")) return;
+        this._readableListening = false;
+        if (this._resumeScheduled && !this._paused) this.readableFlowing = true;
+        else if (this.listenerCount("data")) this.resume();
+        else this.readableFlowing = null;
+      });
     }
     pause() {
       if (this.destroyed) return this;
@@ -251,98 +297,129 @@ export function init(host, standalone, buffers) {
       }
       return this;
     }
-    isPaused() { return this.readableFlowing === false; }
+    isPaused() { return this._paused || this.readableFlowing === false; }
     resume() {
       if (this.destroyed) return this;
-      if (!this.readableFlowing) this._resumeScheduled = true;
-      this.readableFlowing = true;
       this._paused = false;
-      this._schedule(false);
-      return this;
-    }
-    _schedule(readable) {
-      if (readable) this._notifyReadable = true;
-      if (this._scheduled || this.destroyed || this.errored) return;
-      this._scheduled = true;
-      proc.nextTick(() => {
-        this._scheduled = false;
-        if (this.destroyed || this.errored) return;
-        if (this._resumeScheduled) {
+      if (this.readableFlowing) return this;
+      this.readableFlowing = !this._readableListening;
+      if (!this._resumeScheduled) {
+        this._resumeScheduled = true;
+        proc.nextTick(() => {
+          if (!this._reading) this.read(0);
           this._resumeScheduled = false;
           this.emit("resume");
-        }
-        if (this._notifyReadable) {
-          this._notifyReadable = false;
-          this.emit("readable");
-        }
-        while (this.readableFlowing && !this.destroyed && this._chunks.length) {
-          const data = this._chunks.shift();
-          this.readableLength -= this.readableObjectMode ? 1 : data.length;
-          this._didRead = true;
-          this._waitingWriters?.clear();
-          this.emit("data", data);
-        }
-        if (this.destroyed || this.errored) return;
-        if (this._transformDone && this.readableLength < this.readableHighWaterMark) {
-          const done = this._transformDone;
-          this._transformDone = null;
-          done();
-        }
-        if (this._eof && !this.readableLength && !this.readableEnded &&
-            (this.readableFlowing || this._didRead || this._readRequested || this.listenerCount("readable"))) {
-          this.readable = false;
-          this._ended = this.readableEnded = true;
-          this._onConsumed?.();
-          this.emit("end");
-          if (this.allowHalfOpen === false && this.writable)
-            proc.nextTick(() => { if (this.writable) this.end(); });
-          if (this._readAutoDestroy && (!this._canWrite || this.writableFinished)) this._close();
-        } else if ((!this._paused || this._waitingWriters?.size) &&
-                   (this.readableLength < this.readableHighWaterMark ||
-                   (!this.readableLength && this.readableFlowing))) {
-          this._requestRead();
-        }
+          this._flowReadable();
+          if (this.readableFlowing && !this._reading) this.read(0);
+        });
+      }
+      return this;
+    }
+    _flowReadable() {
+      while (this.readableFlowing && this.read() !== null) {}
+    }
+    _notifyReader(immediate = false) {
+      this._needReadable = false;
+      if (!immediate && this._emittedReadable) return;
+      this._emittedReadable = true;
+      if (immediate) this._emitReadable();
+      else proc.nextTick(() => this._emitReadable());
+    }
+    _emitReadable() {
+      if (this.destroyed || this.errored) return;
+      if (this.readableLength || this._eof) {
+        this.emit("readable");
+        this._emittedReadable = false;
+      }
+      if (!this.readableFlowing && !this._eof && this.readableLength <= this.readableHighWaterMark)
+        this._needReadable = true;
+      this._flowReadable();
+    }
+    _scheduleEnd() {
+      if (this.readableEnded || this._endScheduled) return;
+      this._endScheduled = true;
+      proc.nextTick(() => {
+        this._endScheduled = false;
+        if (this.errored || this._closeEmitted || this.readableEnded || this.readableLength) return;
+        this.readable = false;
+        this._ended = this.readableEnded = true;
+        this._onConsumed?.();
+        this.emit("end");
+        if (this.allowHalfOpen === false && this.writable)
+          proc.nextTick(() => { if (this.writable) this.end(); });
+        if (this._readAutoDestroy && (!this._canWrite || this.writableFinished)) this._close();
       });
+    }
+    _prefetch() {
+      if (this._readingMore || this._reading || this._eof || this.destroyed) return;
+      this._readingMore = true;
+      proc.nextTick(() => {
+        while (!this._reading && !this._eof && !this.destroyed && !this.errored &&
+               (this.readableLength < this.readableHighWaterMark || (this.readableFlowing && !this.readableLength))) {
+          const before = this.readableLength;
+          this.read(0);
+          if (this.readableLength === before) break;
+        }
+        this._readingMore = false;
+      });
+    }
+    _read() {
+      throw Object.assign(new Error("The _read() method is not implemented"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
     }
     _requestRead() {
       if (this.destroyed || this.errored || this._eof || this._reading) return;
-      if (this._transformDone && !this.readableLength) {
-        const done = this._transformDone;
-        this._transformDone = null;
-        done();
-      } else if (this._pullBody) this._pullBody();
-      else if (this._read) {
-        this._reading = true;
-        try { this._read(this.readableHighWaterMark); }
-        catch (err) { this._reading = false; this._readFailure(err); }
+      this._reading = this._syncRead = true;
+      if (!this.readableLength) this._needReadable = true;
+      try {
+        if (this._pullBody) this._pullBody();
+        else this._read(this.readableHighWaterMark);
+      } catch (err) {
+        this._reading = false;
+        this._readFailure(err);
+      } finally { this._syncRead = false; }
+    }
+    _addChunk(chunk, front) {
+      if (this.readableFlowing && !this._syncRead && !this.readableLength && this.listenerCount("data")) {
+        this._consume(chunk);
+      } else {
+        if (front) this[readBuffer].unshift(chunk);
+        else this[readBuffer].push(chunk);
+        this.readableLength += this.readableObjectMode ? 1 : chunk.length;
+        if (front) this._afterUnshift();
+        else if (this._needReadable) this._notifyReader();
       }
+      this._prefetch();
     }
     push(chunk, enc) {
       this._reading = false;
       this._queuedStream = true;
-      if (this.destroyed) return false;
+      if (this.destroyed || this.errored) return false;
       if (this._eof) {
         if (chunk !== null)
           this._readError("ERR_STREAM_PUSH_AFTER_EOF", "stream.push() after EOF");
         return false;
       }
       if (chunk === null) {
-        this._eof = true;
-        chunk = this._decoder?.end();
-      } else {
-        if (!this.readableObjectMode) {
-          if (chunk === undefined) chunk = "";
-          else if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
-          else chunk = streamBytes(chunk, enc);
+        const tail = this._decoder?.end();
+        if (tail) {
+          this[readBuffer].push(tail);
+          this.readableLength += this.readableObjectMode ? 1 : tail.length;
         }
-        if (this._decoder) chunk = this._decoder.write(chunk);
+        this._eof = true;
+        this._notifyReader(!this._syncRead);
+        return false;
       }
-      if (this.readableObjectMode ? !this._eof : chunk?.length) {
-        this._chunks.push(chunk);
-        this.readableLength += this.readableObjectMode ? 1 : chunk.length;
+      if (!this.readableObjectMode) {
+        if (chunk === undefined) chunk = "";
+        else if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
+        else if (typeof chunk !== "string" || (enc || this._readEncoding) !== this._encoding)
+          chunk = streamBytes(chunk, enc || this._readEncoding);
       }
-      this._schedule(true);
-      return !this._paused && !this._eof && (!this.readableLength || this.readableLength < this.readableHighWaterMark);
+      if (this._decoder && (this.readableObjectMode ? !enc : typeof chunk !== "string"))
+        chunk = this._decoder.write(chunk);
+      if (this.readableObjectMode || chunk.length) this._addChunk(chunk,false);
+      else this._prefetch();
+      return !this._eof && (!this.readableLength || this.readableLength < this.readableHighWaterMark);
     }
     _invalidChunk(chunk) {
       this._readFailure(handle._ctx.argumentTypeError("chunk","string or an instance of Buffer, TypedArray, or DataView",chunk));
@@ -377,17 +454,13 @@ export function init(host, standalone, buffers) {
           chunk = Buffer.from(chunk, enc).toString(this._encoding);
         }
       }
-      if (this.readableObjectMode || chunk.length) {
-        this._chunks.unshift(chunk);
-        this.readableLength += this.readableObjectMode ? 1 : chunk.length;
-        this._afterUnshift();
-      }
-      return !this._eof && this.readableLength < this.readableHighWaterMark;
+      if (this.readableObjectMode || chunk.length) this._addChunk(chunk,true);
+      return !this._eof && (!this.readableLength || this.readableLength < this.readableHighWaterMark);
     }
-    _afterUnshift() { this._schedule(true); }
+    _afterUnshift() { if (this._needReadable) this._notifyReader(); }
     _consume(data) {
+      if (this._writeErrorEmitted || this._closeEmitted) return data;
       this._didRead = true;
-      this._schedule(false);
       // A manual read on a paused pipe still delivers the consumed
       // chunk to data listeners, including the connected writers.
       if (this.listenerCount("data")) {
@@ -396,49 +469,66 @@ export function init(host, standalone, buffers) {
       }
       return data;
     }
+    _takeSize(size) {
+      if (size <= 0 || !this.readableLength) return 0;
+      if (this.readableObjectMode) return 1;
+      if (size === undefined || Number.isNaN(size))
+        return this._decoder && !this.readableFlowing ? this.readableLength : this[readBuffer][0].length;
+      return size <= this.readableLength ? size : this._eof ? this.readableLength : 0;
+    }
     read(size) {
-      this._readRequested = true;
-      if (this._eof && !this.readableLength && !this.readableEnded) this._schedule(false);
       if (size !== undefined && !Number.isInteger(size)) size = parseInt(size, 10);
       if (size > this.readableHighWaterMark) {
         if (size > 0x40000000) throw Object.assign(new RangeError(
           'The value of "size" is out of range. It must be <= 1GiB. Received ' + size), {code:"ERR_OUT_OF_RANGE"});
         this.readableHighWaterMark = 2 ** Math.ceil(Math.log2(size));
       }
-      if (!this.readableLength || size <= 0 || (!this.readableObjectMode && size > this.readableLength && !this._eof)) {
+      if (size !== 0) this._emittedReadable = false;
+      else if (this._needReadable && (this._eof ||
+               (this.readableLength && this.readableLength >= this.readableHighWaterMark))) {
+        if (this.readableLength) this._notifyReader();
+        else this._scheduleEnd();
+        return null;
+      }
+      // Pull before removing a chunk. A synchronous producer can add
+      // more text to this very read, while binary chunks stay distinct.
+      const ended = this._eof;
+      let n = this._takeSize(size);
+      if (!this._eof && (this._needReadable || !this.readableLength ||
+          this.readableLength - n < this.readableHighWaterMark)) {
         this._requestRead();
-        // _read can push synchronously, even immediately before destroy.
-        if (!this.readableLength || size <= 0) return null;
+        if (!this._reading) n = this._takeSize(size);
       }
-      if (this.readableObjectMode) {
-        this.readableLength--;
-        return this._consume(this._chunks.shift());
+      if (!n) {
+        if (this._eof && !this.readableLength && (size !== 0 || ended)) this._scheduleEnd();
+        else if (!this._eof && this.readableLength <= this.readableHighWaterMark) this._needReadable = true;
+        return null;
       }
-      if (size > this.readableLength && !this._eof) return null;
-      // Without a size Node 26 reads one binary chunk or all buffered text.
-      const first = this._chunks[0];
-      const n = size === undefined || Number.isNaN(size)
-        ? (this._decoder && !this.readableFlowing ? this.readableLength : first.length)
-        : Math.min(size, this.readableLength);
+      this.readableLength -= n;
+      if (!this.readableLength) {
+        if (!this._eof) this._needReadable = true;
+        else if (size !== n) this._scheduleEnd();
+      }
+      if (this.readableObjectMode) return this._consume(this[readBuffer].shift());
+      const first = this[readBuffer][0];
       let data;
-      if (this._decoder && n === this.readableLength) {
-        data = this._chunks.join("");
-        this._chunks.length = 0;
-      } else if (n === first.length) data = this._chunks.shift();
+      if (this._decoder && !this.readableLength) {
+        data = this[readBuffer].join("");
+        this[readBuffer].length = 0;
+      } else if (n === first.length) data = this[readBuffer].shift();
       else if (n < first.length) {
         data = first.slice(0, n);
-        this._chunks[0] = first.slice(n);
+        this[readBuffer][0] = first.slice(n);
       } else {
         let count = 0, remaining = n;
-        while (remaining && remaining >= this._chunks[count].length) remaining -= this._chunks[count++].length;
-        const parts = this._chunks.splice(0, count);
+        while (remaining && remaining >= this[readBuffer][count].length) remaining -= this[readBuffer][count++].length;
+        const parts = this[readBuffer].splice(0, count);
         if (remaining) {
-          parts.push(this._chunks[0].slice(0, remaining));
-          this._chunks[0] = this._chunks[0].slice(remaining);
+          parts.push(this[readBuffer][0].slice(0, remaining));
+          this[readBuffer][0] = this[readBuffer][0].slice(remaining);
         }
         data = this._decoder ? parts.join("") : Buffer.concat(parts, n);
       }
-      this.readableLength -= n;
       return this._consume(data);
     }
     async [Symbol.asyncDispose]() {
@@ -565,6 +655,7 @@ export function init(host, standalone, buffers) {
   }
   Object.setPrototypeOf(Readable, Stream);
   Readable.prototype = ReadableImpl.prototype;
+  Object.defineProperty(Readable.prototype,"off",Object.getOwnPropertyDescriptor(Readable.prototype,"removeListener"));
   Object.defineProperty(Readable.prototype, "constructor", {value:Readable});
   // @ref LLP 0019.003#41-file-io — serialize writes and account for the in-flight chunk.
   function writeEncoding(enc) {
@@ -593,7 +684,7 @@ export function init(host, standalone, buffers) {
   function initWritable(s, opts = {}) {
     s._writes = [];
     s.writableLength = s.writableCorked = 0;
-    s.writableObjectMode = !!opts.objectMode || (s instanceof Duplex && !!opts.writableObjectMode);
+    s._writeObjectMode = !!opts.objectMode || (s instanceof Duplex && !!opts.writableObjectMode);
     s.writableHighWaterMark = waterMark(s, opts, "writable", s.writableObjectMode);
     s.writableEnded = s.writableFinished = s.writableNeedDrain = false;
     s._writeErrorEmitted = false;
@@ -652,6 +743,7 @@ export function init(host, standalone, buffers) {
     if (s._endCallbacks) finishCallbacks(s,s.errored || destroyedError("end"));
   }
   class WritableImpl extends Stream {
+    get writableObjectMode() { return this._writeObjectMode; }
     get _writableState() { return writableState(this); }
     get writableBuffer() { return this._writes.map(writeEntry); }
     get writableFinished() { return !!this._writableFinished; }
@@ -678,8 +770,8 @@ export function init(host, standalone, buffers) {
       }
       if (chunk === null)
         throw Object.assign(new TypeError("May not write null values to stream"), {code:"ERR_STREAM_NULL_VALUES"});
-      enc ||= this._defaultEncoding;
-      if ((enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
+      if (!this.writableObjectMode) enc ||= this._defaultEncoding;
+      if (enc && (enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
       if (!this.writableObjectMode && (this._decodeStrings || typeof chunk !== "string")) {
         chunk = streamBytes(chunk, enc);
         enc = "buffer";
@@ -827,7 +919,7 @@ export function init(host, standalone, buffers) {
     constructor(opts = {}) { super(opts); initDuplex(this, opts); }
     destroy(err, cb) {
       this.readable = false;
-      this._chunks.length = this.readableLength = 0;
+      this[readBuffer].length = this.readableLength = 0;
       return Writable.prototype.destroy.call(this,err,cb);
     }
     get writable() { return this._canWrite && !this.destroyed && !this.writableEnded && !this.errored; }
@@ -840,7 +932,7 @@ export function init(host, standalone, buffers) {
   Object.defineProperty(Duplex.prototype, "constructor", {value:Duplex});
   // @ref LLP 0019.003#41-file-io — share the writable queue. A consumer
   // can replace _write even on an already constructed PassThrough.
-  for (const method of ["write","end","cork","uncork","setDefaultEncoding","_pumpWrites","writableAborted","writableFinished"])
+  for (const method of ["write","end","cork","uncork","setDefaultEncoding","_pumpWrites","writableAborted","writableFinished","writableObjectMode"])
     Object.defineProperty(Duplex.prototype, method, Object.getOwnPropertyDescriptor(Writable.prototype, method));
 
   class TransformImpl extends Duplex {
@@ -852,17 +944,10 @@ export function init(host, standalone, buffers) {
     _transform(chunk, enc, done) {
       throw Object.assign(new Error("The _transform() method is not implemented"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
     }
-    push(chunk, enc) {
-      if (chunk != null && this.readableFlowing && !this.readableLength && !this.destroyed && !this._eof && !this._decoder) {
-        if (!this.readableObjectMode) chunk = streamBytes(chunk, enc);
-        if (this.readableObjectMode || chunk.length) {
-          this._didRead = true;
-          this._waitingWriters?.clear();
-          this.emit("data", chunk);
-        }
-        return !this._paused;
-      }
-      return super.push(chunk, enc);
+    _read() {
+      const done = this._transformDone;
+      this._transformDone = null;
+      if (done) done();
     }
     _write(chunk, enc, done) {
       const before = this.readableLength;
@@ -872,7 +957,8 @@ export function init(host, standalone, buffers) {
         called = true;
         if (err) return done(err);
         if (out != null) this.push(out);
-        if (!this.writableEnded && this.readableLength > before && this.readableLength >= this.readableHighWaterMark)
+        if (this._eof) proc.nextTick(done);
+        else if (!this.writableEnded && this.readableLength > before && this.readableLength >= this.readableHighWaterMark)
           this._transformDone = done;
         else done();
       });

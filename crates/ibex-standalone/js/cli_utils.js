@@ -612,27 +612,44 @@ export function init(host, handle, listenerAccess, comparisons) {
       s.emit("close");
     });
   }
-  function legacyReader(source) {
-    const input = new Readable({
-      objectMode:true,
-      read() { source.resume?.(); },
-      destroy(err,done) {
-        source.removeListener("data",data);
-        source.removeListener("end",end);
-        source.removeListener("close",close);
-        source.removeListener("error",fail);
-        if (source.destroy) source.destroy();
-        else source.close?.();
-        done(err);
+  // @ref LLP 0019.003#47-node-and-web-streams — translate legacy data
+  // events into queued chunks. Only restart a producer we paused.
+  function wrap(source) {
+    let blocked = false;
+    const close = () => this.destroy();
+    const listeners = {
+      data:value => {
+        if (!this.push(value) && !blocked && source.pause) {
+          blocked = true;
+          source.pause();
+        }
       },
+      end:() => this.push(null),
+      error:err => this._readFailure(err),
+      close, destroy:close,
+    };
+    this._read = () => {
+      if (!blocked) return;
+      blocked = false;
+      source.resume?.();
+    };
+    for (const name of Object.keys(listeners)) source.on(name,listeners[name]);
+    this.once("close",() => {
+      for (const name of Object.keys(listeners)) source.removeListener?.(name,listeners[name]);
     });
-    const data = value => { if (!input.push(value)) source.pause?.(); };
-    const end = () => input.push(null);
-    const close = () => { if (!input._eof) input.destroy(prematureClose()); };
-    const fail = err => input.destroy(err);
-    source.on("data",data).on("end",end).on("close",close).on("error",fail);
-    return input;
+    for (const key of Object.keys(source)) {
+      if (!(key in this) && typeof source[key] === "function") this[key] = source[key].bind(source);
+    }
+    return this;
   }
+  Object.defineProperty(Readable.prototype,"wrap",{value:wrap,writable:true,configurable:true});
+  Readable.wrap = (source,opts) => new Readable({
+    objectMode:source.readableObjectMode ?? source.objectMode ?? true,...opts,
+    destroy(err,done) {
+      source.destroy ? source.destroy(err) : source.close?.();
+      done(err);
+    },
+  }).wrap(source);
   function iterator(opts) {
     if (opts !== undefined && (!opts || typeof opts !== "object"))
       throw argumentTypeError("options","object",opts);
@@ -649,9 +666,24 @@ export function init(host, handle, listenerAccess, comparisons) {
           else request.resolve({value:undefined,done:true});
           continue;
         }
+        // Destruction stops new reads immediately. Wait for finished()
+        // to report the destroy hook's outcome, even with queued input.
+        if (stream.destroyed) break;
         const value = stream.read();
         if (value === null) break;
-        waiting.shift().resolve({value,done:false});
+        // Yield one result per promise turn. An async generator awaits
+        // the value before servicing the next queued next() request.
+        const request = waiting.shift();
+        Promise.resolve(value).then(item => {
+          request.resolve({value:item,done:false});
+          pulling = false;
+          wake();
+        },err => {
+          request.reject(err);
+          pulling = false;
+          close();
+        });
+        return;
       }
       pulling = false;
     }
@@ -673,7 +705,7 @@ export function init(host, handle, listenerAccess, comparisons) {
       [Symbol.asyncIterator]() { return this; },
       next() {
         if (!stop && !done) {
-          if (typeof stream.read !== "function") stream = legacyReader(stream);
+          if (typeof stream.read !== "function") stream = Readable.wrap(stream);
           stop = finished(stream,{writable:false,cleanup:true},finish);
           if (stream.readableFlowing === null) stream.readableFlowing = false;
           stream.on("readable",wake);
@@ -692,11 +724,13 @@ export function init(host, handle, listenerAccess, comparisons) {
     value() { return iterator.call(this); }, writable:true,configurable:true,
   });
   Readable.from = function (iterable, opts) {
-    if (typeof iterable === "string" || Buffer.isBuffer(iterable)) iterable = [iterable];
-    const method = iterable?.[Symbol.asyncIterator] ?? iterable?.[Symbol.iterator];
+    if (typeof iterable === "string" || Buffer.isBuffer(iterable))
+      return new Readable({objectMode:true,...opts,read() { this.push(iterable); this.push(null); }});
+    const asyncMethod = iterable?.[Symbol.asyncIterator];
+    const method = asyncMethod ?? iterable?.[Symbol.iterator];
     if (typeof method !== "function") throw argumentTypeError("iterable","Iterable",iterable);
     const it = method.call(iterable);
-    let exhausted = false;
+    let exhausted = false, pulling = false;
     async function release(err) {
       if (err && typeof it.throw === "function") {
         const result = await it.throw(err);
@@ -708,15 +742,21 @@ export function init(host, handle, listenerAccess, comparisons) {
     return new Readable({
       objectMode:true,highWaterMark:1,...opts,
       async read() {
-        let step;
-        try { step = await it.next(); }
-        catch (err) { exhausted = true; this.destroy(err); return; }
+        if (pulling) return;
+        pulling = true;
         try {
-          if (step.done) { exhausted = true; this.push(null); return; }
-          const value = await step.value;
-          if (value === null) throw streamError(TypeError,"ERR_STREAM_NULL_VALUES","May not write null values to stream");
-          if (!this.destroyed) this.push(value);
+          // @ref LLP 0019.003#47-node-and-web-streams — synchronous
+          // iterators can fill the current read before it returns.
+          while (!this.destroyed) {
+            const step = asyncMethod ? await it.next() : it.next();
+            if (step.done) { exhausted = true; this.push(null); break; }
+            let value = step.value;
+            if (!asyncMethod && typeof value?.then === "function") value = await value;
+            if (value === null) throw streamError(TypeError,"ERR_STREAM_NULL_VALUES","May not write null values to stream");
+            if (this.destroyed || !this.push(value)) break;
+          }
         } catch (err) { this.destroy(err); }
+        finally { pulling = false; }
       },
       destroy(err,done) {
         if (exhausted) done(err);

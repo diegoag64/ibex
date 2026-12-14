@@ -264,7 +264,7 @@ export function init(host, handle) {
       this.readableFlowing = this.listenerCount("data") ? true : null;
       this._resetPeer = false;
       this._lookup = null;
-      this._chunks = [];
+      this.readableBuffer.length = 0;
       this._outgoing = [];
       this._inFlight = this.writableNeedDrain = this._finSent = false;
       this.readableLength = this.writableLength = this.writableCorked = 0;
@@ -422,10 +422,11 @@ export function init(host, handle) {
     setEncoding(encoding) {
       this._encoding = normEnc(encoding);
       const decoder = this._decoder = new modules["node:string_decoder"].StringDecoder(this._encoding);
-      if (this._chunks.length) {
+      if (this.readableBuffer.length) {
         let result = "";
-        for (const chunk of this._chunks) result += decoder.write(chunk);
-        this._chunks = result ? [result] : [];
+        for (const chunk of this.readableBuffer) result += decoder.write(chunk);
+        this.readableBuffer.length = 0;
+        if (result) this.readableBuffer.push(result);
         this.readableLength = result.length;
       }
       return this;
@@ -466,8 +467,8 @@ export function init(host, handle) {
       });
     }
     _flow() {
-      while (this.readableFlowing && this._chunks.length && !this.destroyed) {
-        const chunk = this._chunks.shift();
+      while (this.readableFlowing && this.readableBuffer.length && !this.destroyed) {
+        const chunk = this.readableBuffer.shift();
         this.readableLength -= chunk.length;
         this.emit("data", chunk);
       }
@@ -486,7 +487,7 @@ export function init(host, handle) {
         if (this._decoder) chunk = this._decoder.end();
       }
       if (chunk?.length) {
-        this._chunks.push(chunk);
+        this.readableBuffer.push(chunk);
         this.readableLength += chunk.length;
       }
       if ((this.readableLength || this._eof) && this.listenerCount("readable")) this.emit("readable");
@@ -503,8 +504,9 @@ export function init(host, handle) {
         return null;
       }
       const count = Math.min(size ?? this.readableLength, this.readableLength);
-      const all = this._decoder ? this._chunks.join("") : Buffer.concat(this._chunks);
-      this._chunks = count < all.length ? [all.slice(count)] : [];
+      const all = this._decoder ? this.readableBuffer.join("") : Buffer.concat(this.readableBuffer);
+      this.readableBuffer.length = 0;
+      if (count < all.length) this.readableBuffer.push(all.slice(count));
       this.readableLength -= count;
       this._pull();
       if (this._eof && !this.readableLength) proc.nextTick(() => this._endRead());
@@ -606,7 +608,7 @@ export function init(host, handle) {
       this._hadError = !!err;
       const writes = this._outgoing;
       this._outgoing = [];
-      this._chunks = [];
+      this.readableBuffer.length = 0;
       this.writableLength = this.readableLength = 0;
       if (this._id) host.tcpClose(this._id, !!this._resetPeer);
       proc.nextTick(() => {

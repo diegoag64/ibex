@@ -21,6 +21,182 @@ fn check(script: &str, flags: &[&str], stress: bool) {
 }
 
 #[test]
+fn manual_read_demand_and_synchronous_iterator_order() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {Readable, Writable, Duplex} from 'node:stream';
+import {finished} from 'node:stream/promises';
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const calls = [];
+const chunks = ['a',null];
+const source = new Readable({objectMode:true,highWaterMark:0,read() {
+  calls.push('pull');
+  process.nextTick(() => this.push(chunks.shift()));
+}});
+source.on('readable',() => calls.push('ready'));
+source.on('data',value => calls.push(value));
+source.on('end',() => calls.push('end'));
+source.resume();
+assert.equal(source.readableFlowing,false);
+await turn();
+assert.deepEqual(calls,['pull','ready']);
+assert.equal(source.read(),'a');
+assert.deepEqual(calls,['pull','ready','a']);
+assert.equal(source.read(),null);
+await turn();
+assert.deepEqual(calls,['pull','ready','a','pull','ready']);
+assert.equal(source.read(),null);
+await finished(source);
+assert.equal(calls.at(-1),'end');
+
+class Bytes extends Readable {
+  constructor() {
+    super({encoding:'utf8',defaultEncoding:'hex',highWaterMark:1});
+    this._chunks = ['f09f','8e89',null];
+  }
+  _read() { this.push(this._chunks.shift()); }
+}
+const text = new Bytes();
+const received = [];
+const hold = () => assert.fail('removed listener');
+text.on('readable',hold);
+text.on('data',chunk => received.push(chunk));
+text.off('readable',hold);
+await finished(text);
+assert.deepEqual(received,['🎉']);
+assert.deepEqual(text._chunks,[]);
+
+const from = Readable.from([1,2,3]);
+assert.equal(from.read(),1);
+const iter = from.iterator();
+const first = iter.next();
+const second = iter.next();
+assert.equal((await first).value,2);
+assert.equal((await second).value,3);
+assert.ok((await iter.next()).done);
+const ac = new AbortController();
+const numbers = Readable.from([1,2,3,4],{signal:ac.signal});
+const seen = [];
+await assert.rejects(numbers.forEach(n => {
+  seen.push(n);
+  if (n === 2) ac.abort();
+}),{name:'AbortError'});
+assert.deepEqual(seen,[1,2]);
+
+const input = new Readable({read() { this.push('x'); this.push(null); }});
+const duplex = Duplex.from(input);
+let value;
+duplex.once('readable',() => { value = duplex.read().toString(); });
+await finished(duplex);
+assert.equal(value,'x');
+const v = new Uint8Array([2]);
+new Writable({objectMode:true,write(chunk,enc,cb){
+  assert.equal(chunk,v);
+  assert.equal(enc,undefined);
+  cb();
+}}).end(v);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
+fn wrap_legacy_producers_and_propagate_errors() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
+import {Readable} from 'node:stream';
+import {finished} from 'node:stream/promises';
+const events = [];
+const input = new EventEmitter();
+input.pausedCount = function() { return this.count; };
+input.count = 0;
+input.pause = function() { this.count++; events.push('pause'); };
+input.resume = function() { events.push('resume'); this.emit('end'); };
+const stream = new Readable({highWaterMark:1,objectMode:true}).wrap(input);
+input.emit('data',0);
+assert.equal(stream.pausedCount(),1);
+assert.deepEqual(events,['pause']);
+assert.equal(stream.read(),0);
+await finished(stream);
+assert.deepEqual(events,['pause','resume']);
+
+const other = new EventEmitter();
+const read = new Readable({autoDestroy:false}).wrap(other);
+let error;
+read.on('error',err => { error = err; });
+const expected = new Error('stopped');
+other.emit('error',expected);
+assert.equal(error,expected);
+assert.equal(read.errored,expected);
+assert.equal(read.destroyed,false);
+read.destroy();
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
+fn http_response_commits_headers_before_flushing_them() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {Writable} from 'node:stream';
+import {ServerResponse,createServer,get} from 'node:http';
+
+const sent = [];
+const wire = new Writable({write(buf,enc,cb) { sent.push(buf); cb(); }});
+const resp = new ServerResponse({method:'GET',httpVersionMajor:1,httpVersionMinor:1});
+resp.assignSocket(wire);
+resp.writeHead(201,{'content-length':3});
+assert.equal(resp.headersSent,true);
+assert.throws(() => resp.setHeader('x-more','a'),{code:'ERR_HTTP_HEADERS_SENT'});
+assert.equal(sent.length,0);
+resp.flushHeaders();
+assert.equal(sent.length,1);
+resp.flushHeaders();
+assert.equal(sent.length,2);
+assert.equal(sent[1].length,0);
+await new Promise(done => resp.end('xyz',done));
+assert.equal(Buffer.concat(sent).toString().split('\r\n\r\n')[1],'xyz');
+resp.detachSocket(wire);
+
+const guard = setTimeout(() => { throw new Error('stalled response'); },4000);
+let pending;
+const server = createServer((req,res) => {
+  res.writeHead(200,{'Content-Type':'text/plain'});
+  if (req.url === '/early') {
+    pending = res;
+    res.flushHeaders();
+  } else res.end('instant');
+});
+await new Promise(done => server.listen(0,'127.0.0.1',done));
+for (const path of ['/early','/now']) {
+  const res = await new Promise((resolve,reject) => {
+    get({host:'127.0.0.1',port:server.address().port,path},resolve).on('error',reject);
+  });
+  if (path === '/early') pending.end('later');
+  assert.equal(res.headers['transfer-encoding'],'chunked');
+  let seen = '';
+  for await (const chunk of res) seen += chunk;
+  assert.equal(seen,path === '/early' ? 'later' : 'instant');
+}
+await new Promise(done => server.close(done));
+clearTimeout(guard);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
 fn pipeline_reuses_sinks_and_settles_after_abort() {
     check(
         r#"

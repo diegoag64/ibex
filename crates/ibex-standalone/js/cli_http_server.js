@@ -498,7 +498,7 @@ function installNodeHttp(host, ctx, listen) {
         this._ac?.abort();
         this.emit("aborted");
       }
-      this._chunks.length = this.readableLength = 0;
+      this.readableBuffer.length = this.readableLength = 0;
       this._cancelBody?.();
       if (err) {
         this.errored = err;
@@ -650,13 +650,7 @@ function installNodeHttp(host, ctx, listen) {
       } else if (headers) {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
-      this.statusCode = Number(status);
-      this.flushHeaders();
-      return this;
-    }
-    flushHeaders() {
-      if (this.headersSent || this.destroyed) return;
-      const status = this.statusCode;
+      this.statusCode = status = Number(status);
       if (!Number.isInteger(status) || status < 200 || status > 999) {
         throw error("ERR_HTTP_INVALID_STATUS_CODE", "Invalid status code " + status);
       }
@@ -694,13 +688,34 @@ function installNodeHttp(host, ctx, listen) {
         }
         this._header = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n" +
           pairs.map(([k, v]) => k + ": " + v + "\r\n").join("") + "\r\n";
-        this.headersSent = true;
+      } else {
+        this._pendingHead = {status, message:this.statusMessage, pairs};
+      }
+      this.headersSent = true;
+      return this;
+    }
+    // @ref LLP 0019.003#5-http-server — writeHead commits the fields.
+    // The first write, end or explicit flush publishes them to the peer.
+    flushHeaders() {
+      if (this.destroyed) return;
+      if (this._headerSent) {
+        if (this._id === undefined) this.socket.write("");
+        return;
+      }
+      if (!this.headersSent) this._implicitHeader();
+      this._sendHead();
+    }
+    _sendHead(first) {
+      this._headerSent = true;
+      if (this._id === undefined) {
         this.socket.write(this._header, "latin1");
         return;
       }
-      this.headersSent = true;
+      const {status,message,pairs} = this._pendingHead;
+      this._pendingHead = null;
       this.socket?._touch();
-      if (!host.httpSrvRespHead(this._id, status, this.statusMessage, pairs, this._hasBody)) this.destroy();
+      if (!host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
+          this._hasBody && first?.length ? first : undefined, this._endBytes !== undefined)) this.destroy();
     }
     write(chunk, encoding, callback) {
       if (this.writableEnded) throw error("ERR_STREAM_WRITE_AFTER_END", "write after end");
@@ -709,7 +724,10 @@ function installNodeHttp(host, ctx, listen) {
       if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected string or Uint8Array");
       if (!this.headersSent) this._implicitHeader();
       if (this.destroyed) return false;
-      if (!bytes.length || !this._hasBody) {
+      const first = !this._headerSent;
+      if (first) this._sendHead(bytes);
+      if (this.destroyed) return false;
+      if (!bytes.length || !this._hasBody || (first && this._id !== undefined)) {
         if (callback) proc.nextTick(callback);
         return true;
       }
@@ -769,12 +787,12 @@ function installNodeHttp(host, ctx, listen) {
       if (typeof chunk === "function") { callback = chunk; chunk = undefined; }
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
       if (callback) this.once("finish", callback);
-      if (!this.headersSent) {
+      if (!this._headerSent) {
         if (typeof chunk === "string") chunk = Buffer.from(chunk, encoding);
         if (chunk == null || chunk instanceof Uint8Array) this._endBytes = chunk?.byteLength ?? 0;
       }
       if (chunk != null) this.write(chunk, encoding);
-      else if (!this.headersSent) this._implicitHeader();
+      else if (!this._headerSent) this.flushHeaders();
       this.writableEnded = true;
       if (!this.writableNeedDrain && !this.destroyed) this._finish();
       return this;

@@ -1137,6 +1137,14 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let headers = read_header_pairs(vm, args.get(3).copied().unwrap_or(Value::UNDEFINED))?;
             let (stream_tx, stream_rx) = tokio_mpsc::channel::<StreamFrame>(OUTBOUND_CHUNK_CHANNEL_CAP);
+            // @ref LLP 0019.003#5-http-server — queue the first write
+            // before waking Hyper. It occupies one normal channel slot.
+            if let Some(&chunk) = args.get(5).filter(|v| !v.is_undefined()) {
+                let frame = StreamFrame::Chunk(Bytes::from(extract_bytes(vm, chunk)?));
+                if stream_tx.try_send(frame).is_err() {
+                    return Ok(Value::FALSE);
+                }
+            }
             let shared = shared_pending_map();
             let mut map = shared.lock().unwrap();
             if let Some(ch) = map.get_mut(&req_id)
@@ -1153,7 +1161,11 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 if remaining == Some(0) && let Some(g) = &mut guard {
                     g.finished_normally = true;
                 }
-                ch.stream_tx = Some(stream_tx);
+                if args.get(6).and_then(|v| v.as_bool()) == Some(true) {
+                    drop(stream_tx);
+                } else {
+                    ch.stream_tx = Some(stream_tx);
+                }
                 let ok = head_tx
                     .send(OutboundResponse {
                         status,

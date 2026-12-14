@@ -97,7 +97,7 @@ export function init(host, handle, web) {
       },
       destroy(err,done) {
         controller?.abort(err);
-        if (input) input.removeListener("readable",pull);
+        if (input) input.removeListener("readable",pull).removeListener("end",end);
         if (input && !input.destroyed && !input.readableEnded) input.destroy(err);
         if (output && !output.destroyed && !output.writableFinished) output.destroy(err);
         done(err);
@@ -109,11 +109,12 @@ export function init(host, handle, web) {
       if (chunk !== null) target.push(chunk);
     }
     const fail = err => target.destroy(err);
+    const end = () => target.push(null);
     if (input) {
-      input.on("readable",pull);
+      input.on("readable",pull).once("end",end);
       stream.finished(input,{writable:false,cleanup:true},err => {
         if (err) fail(err);
-        else target.push(null);
+        else if (!target._eof) end();
       });
     }
     if (output) stream.finished(output,{readable:false,cleanup:true},err => {

@@ -1277,7 +1277,7 @@ export function init(host, handle) {
       this.destroyed = true;
       this.errored = err ?? null;
       this.readable = false;
-      this._chunks.length = this.readableLength = 0;
+      this.readableBuffer.length = this.readableLength = 0;
       if (!this._inFlight) this._release();
       return this;
     }

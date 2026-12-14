@@ -288,7 +288,7 @@ export function init(host, handle) {
       host.h2Close(this._id, this.rstCode);
       if (!this.writableEnded) { this.aborted = true; this.emit("aborted"); }
       this.readable = false;
-      this._chunks.length = this.readableLength = 0;
+      this.readableBuffer.length = this.readableLength = 0;
       session._streams.delete(this);
       const ack = this._ack;
       this._ack = null;
