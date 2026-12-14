@@ -1189,6 +1189,8 @@ export function init(host, handle) {
       opts = typeof opts === "string" ? {encoding:opts} : opts || {};
       super({highWaterMark:checkInt(opts.highWaterMark ?? 65536,"highWaterMark"),defaultEncoding:checkedEncoding(opts)});
       this.bytesWritten = 0;
+      // Keep the descriptor live through a pending write even after destroy().
+      this._waitForWrite = true;
       this._flushFile = !!opts.flush;
       openStream(this, path, opts, true);
     }

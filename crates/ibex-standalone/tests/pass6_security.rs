@@ -629,3 +629,33 @@ if (mode === 'exit') throw Error('early exit');"#,
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+// @ref LLP 0019.003#41-file-io — release a batch once and notify its callers in order.
+#[test]
+fn writable_vector_and_sync_failure_callbacks() {
+    let out = run_cli_js(
+        r#"
+const {Writable} = globalThis.__ibex_node_modules["node:stream"];
+const log = [];
+const failed = new Writable({write(chunk, enc, done) { done(Error('failed')); }});
+failed.on('error', err => log.push(err.message));
+log.push(failed.write('x'), failed.writable);
+const w = new Writable({
+  writev(batch, done) {
+    log.push(batch.map(e => e.chunk.toString()).join(''), batch.allBuffers);
+    batch.length = 0;
+    done();
+  }
+});
+w.cork();
+w.write('a', () => log.push('one'));
+w.write('b', () => log.push('two'));
+log.push(w.writableBuffer.length);
+w.end(() => {
+  log.push(w.writableLength, w.writableFinished);
+  globalThis.__p6_out = log.join(' ');
+});
+log.push('returned');"#,
+    );
+    assert_eq!(out, "false false 2 ab true returned one two failed 0 true");
+}

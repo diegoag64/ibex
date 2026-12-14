@@ -1220,3 +1220,59 @@ session.on("close", () => console.log(echo.id, next.id, echoBytes, reset));
     );
     server.join().unwrap();
 }
+
+// @ref LLP 0019.003#5-http-server — reset idle timers on activity and deliver both events.
+#[test]
+fn http_timeout_notifies_response_and_server_on_the_same_socket() {
+    check_http_client(
+        "timeout.cjs",
+        r#"const http = require('node:http');
+const guard = setTimeout(() => process.exit(1), 5000).unref();
+let active;
+const server = http.createServer((req, res) => {
+  active = req.socket;
+  console.log('active', active.timeout);
+  req.on('timeout', () => console.log('unexpected request timeout'));
+  const ret = res.setTimeout(40, socket => {
+    console.log('response', socket === active);
+    res.end('ready');
+  });
+  console.log('same', ret === res);
+});
+console.log('default', server.timeout, server.keepAliveTimeout, server.keepAliveTimeoutBuffer);
+server.setTimeout(500, socket => console.log('server', socket === active));
+server.listen({port:0, host:'127.0.0.1', extra:true}, async () => {
+  const r = await fetch('http://127.0.0.1:' + server.address().port);
+  console.log(r.status, await r.text());
+  clearTimeout(guard);
+  server.close();
+});"#,
+        "default 0 5000 1000\nactive 500\nsame true\nresponse true\nserver true\n200 ready\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — responses created by a framework use an assigned stream.
+#[test]
+fn http_response_supports_legacy_construction_and_assigned_writable() {
+    check_http_client(
+        "assigned.cjs",
+        r#"const http = require('node:http'), {Writable} = require('node:stream');
+const {inherits} = require('node:util');
+function Response(req) { http.ServerResponse.call(this, req); }
+inherits(Response, http.ServerResponse);
+for (const method of ['GET', 'HEAD']) {
+  const chunks = [];
+  const sink = new Writable({ write(data, enc, done) { chunks.push(data); done(); } });
+  const res = new Response({method, httpVersionMajor:1, httpVersionMinor:1});
+  res.assignSocket(sink);
+  res.setHeader('content-length', 3);
+  res.end('abc', () => {
+    const text = Buffer.concat(chunks).toString().split('\r\n\r\n');
+    console.log(method, res instanceof http.OutgoingMessage, res._hasBody,
+      res.statusCode, res.headersSent, text[1].length);
+    res.detachSocket(sink);
+  });
+}"#,
+        "GET true true 200 true 3\nHEAD true false 200 true 0\n",
+    );
+}

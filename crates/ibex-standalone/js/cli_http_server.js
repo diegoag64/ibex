@@ -309,6 +309,19 @@ function installNodeHttp(host, ctx, listen) {
       this.remoteAddress = peer;
       this.remotePort = peerPort;
       this.remoteFamily = peer.includes(":") ? "IPv6" : "IPv4";
+      if (server.timeout) this.setTimeout(server.timeout);
+      this.on("timeout", () => {
+        // The request body is already complete at dispatch. Both listeners
+        // get the socket even when the response handler ends the response.
+        const handled = this._response?.emit("timeout", this);
+        if (!server.emit("timeout", this) && !handled) this.destroy();
+      });
+    }
+    _detach(response) {
+      if (this._response !== response) return;
+      this._response = null;
+      const ms = this.server.keepAliveTimeout;
+      this.setTimeout(ms > 0 ? ms + this.server.keepAliveTimeoutBuffer : 0);
     }
     get pending() { return this.destroyed; }
     connect() { throw error("ERR_SOCKET_ALREADY_BOUND", "HTTP socket is already connected"); }
@@ -443,16 +456,25 @@ function installNodeHttp(host, ctx, listen) {
     }
   }
 
+  function initOutgoing(msg) {
+    msg.headersSent = msg.writableEnded = msg.writableFinished = false;
+    msg.writableNeedDrain = msg.destroyed = msg.closed = false;
+    msg._headers = Object.create(null);
+    msg._names = Object.create(null);
+  }
   class OutgoingMessage extends Writable {
     constructor() {
       super();
-      this.headersSent = this.writableEnded = this.writableFinished = false;
-      this.writableNeedDrain = this.destroyed = this.closed = false;
-      this._headers = Object.create(null);
-      this._names = Object.create(null);
+      initOutgoing(this);
     }
     get finished() { return this.writableEnded; }
     get writable() { return !this.destroyed && !this.writableEnded; }
+    setTimeout(ms, callback) {
+      if (callback) this.on("timeout", callback);
+      if (this.socket) this.socket.setTimeout(ms);
+      else this.once("socket", socket => socket.setTimeout(ms));
+      return this;
+    }
     get connection() { return this.socket; }
     set connection(socket) { this.socket = socket; }
     _checkHeaders() {
@@ -490,16 +512,35 @@ function installNodeHttp(host, ctx, listen) {
     }
   }
 
-  class ServerResponse extends OutgoingMessage {
+  function initResponse(res, req, id, done) {
+    res.req = req;
+    res.socket = null;
+    res.statusCode = 200;
+    res.sendDate = true;
+    res._id = id;
+    res._done = done;
+    res._hasBody = req.method !== "HEAD";
+    res._queue = [];
+    res._queuedBytes = 0;
+  }
+  class ServerResponseImpl extends OutgoingMessage {
     constructor(req, id, done) {
       super();
-      this.req = req;
+      initResponse(this, req, id, done);
+    }
+    assignSocket(socket) {
+      if (this.socket || socket._httpMessage) throw error("ERR_HTTP_SOCKET_ASSIGNED", "Socket already assigned");
+      socket._httpMessage = this;
+      this.socket = socket;
+      this.emit("socket", socket);
+    }
+    detachSocket(socket) {
+      if (socket !== this.socket || socket._httpMessage !== this) return;
+      socket._httpMessage = null;
       this.socket = null;
-      this.statusCode = 200;
-      this._id = id;
-      this._done = done;
-      this._queue = [];
-      this._queuedBytes = 0;
+    }
+    _implicitHeader() {
+      this.writeHead(this.statusCode);
     }
     writeHead(status, reason, headers) {
       this._checkHeaders();
@@ -525,8 +566,34 @@ function installNodeHttp(host, ctx, listen) {
         const v = this._headers[name];
         for (const value of Array.isArray(v) ? v : [v]) pairs.push([name, String(value)]);
       }
-      this.headersSent = true;
+      const idle = this._server?.keepAliveTimeout;
+      if (idle > 0 && !this.hasHeader("keep-alive") && !this.hasHeader("connection") &&
+          this.req.headers.connection?.toLowerCase() !== "close") {
+        pairs.push(["keep-alive", "timeout=" + Math.floor(idle / 1000)]);
+      }
       if (this.statusMessage === undefined) this.statusMessage = STATUS_CODES[status] || "unknown";
+      this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
+      if (this._id === undefined) {
+        // A user-created response can write to an assigned Writable. It
+        // has no transport ID and must never enter the Hyper operations.
+        if (!this.socket) throw error("ERR_SOCKET_CLOSED", "Response has no socket");
+        validateHeaderValue("statusMessage", this.statusMessage);
+        if (!this.hasHeader("connection")) pairs.push(["Connection", "close"]);
+        if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", new Date().toUTCString()]);
+        if (this._hasBody && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
+          pairs.push(["Transfer-Encoding", "chunked"]);
+          this.chunkedEncoding = true;
+        } else {
+          this.chunkedEncoding = this._hasBody && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
+        }
+        this._header = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n" +
+          pairs.map(([k, v]) => k + ": " + v + "\r\n").join("") + "\r\n";
+        this.headersSent = true;
+        this.socket.write(this._header, "latin1");
+        return;
+      }
+      this.headersSent = true;
+      this.socket?._touch();
       if (!host.httpSrvRespHead(this._id, status, this.statusMessage, pairs)) this.destroy();
     }
     write(chunk, encoding, callback) {
@@ -534,11 +601,26 @@ function installNodeHttp(host, ctx, listen) {
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
       const bytes = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
       if (!(bytes instanceof Uint8Array)) throw new TypeError("Expected string or Uint8Array");
-      this.flushHeaders();
+      if (!this.headersSent) this._implicitHeader();
       if (this.destroyed) return false;
-      if (!bytes.length || this.req.method === "HEAD" || this.statusCode === 204 || this.statusCode === 304) {
+      if (!bytes.length || !this._hasBody) {
         if (callback) proc.nextTick(callback);
         return true;
+      }
+      if (this._id === undefined) {
+        const frame = this.chunkedEncoding ? Buffer.concat([
+          Buffer.from(bytes.length.toString(16) + "\r\n"), bytes, Buffer.from("\r\n"),
+        ]) : bytes;
+        const ok = this.socket.write(frame, callback);
+        if (!ok && !this.writableNeedDrain) {
+          this.writableNeedDrain = true;
+          this.socket.once("drain", () => {
+            this.writableNeedDrain = false;
+            if (this.writableEnded) this._finish();
+            else this.emit("drain");
+          });
+        }
+        return ok;
       }
       // One pending reservation per response. Bound the backlog if a writer ignores false.
       if (this.writableNeedDrain) {
@@ -556,12 +638,14 @@ function installNodeHttp(host, ctx, listen) {
       const ack = host.httpSrvRespChunk(this._id, bytes);
       if (ack === false) { this.destroy(); return false; }
       if (ack === true) {
+        this.socket?._touch();
         if (callback) proc.nextTick(callback);
         return true;
       }
       this.writableNeedDrain = true;
       ack.then(ok => {
         if (!ok || this.destroyed) { this.destroy(); return; }
+        this.socket?._touch();
         if (callback) proc.nextTick(callback);
         while (this._queue.length) {
           const next = this._queue.shift();
@@ -580,15 +664,23 @@ function installNodeHttp(host, ctx, listen) {
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
       if (callback) this.once("finish", callback);
       if (chunk != null) this.write(chunk, encoding);
-      else this.flushHeaders();
+      else if (!this.headersSent) this._implicitHeader();
       this.writableEnded = true;
       if (!this.writableNeedDrain && !this.destroyed) this._finish();
       return this;
     }
     _finish() {
+      if (this._id === undefined) {
+        this.socket.write(this.chunkedEncoding ? "0\r\n\r\n" : "", () => {
+          this.writableFinished = true;
+          this.emit("finish");
+        });
+        return;
+      }
       host.httpSrvRespEnd(this._id);
       this._done();
       this.writableFinished = true;
+      this.socket?._detach(this);
       proc.nextTick(() => {
         if (finished.hasSubscribers) finished.publish({
           request:this.req, response:this, server:this._server, socket:this.req.socket,
@@ -601,6 +693,11 @@ function installNodeHttp(host, ctx, listen) {
       if (this.destroyed || this.writableFinished) return this;
       this.destroyed = true;
       this._queue.length = 0;
+      if (this._id === undefined) {
+        this.socket?.destroy(err);
+        return this;
+      }
+      this.socket?._detach(this);
       this.req.destroy();
       host.httpSrvRespAbort(this._id);
       this._done();
@@ -610,6 +707,20 @@ function installNodeHttp(host, ctx, listen) {
     }
   }
 
+  // @ref LLP 0019.003#5-http-server — support util.inherits subclasses that initialize in place.
+  function ServerResponse(req, id, done) {
+    if (!new.target && this instanceof ServerResponse) {
+      Writable.call(this);
+      initOutgoing(this);
+      initResponse(this, req);
+      return this;
+    }
+    return Reflect.construct(ServerResponseImpl, [req, id, done], new.target || ServerResponse);
+  }
+  Object.setPrototypeOf(ServerResponse, OutgoingMessage);
+  ServerResponse.prototype = ServerResponseImpl.prototype;
+  Object.defineProperty(ServerResponse.prototype, "constructor", {value:ServerResponse});
+
   class ServerImpl extends EventEmitter {
     constructor(options, listener) {
       super();
@@ -618,7 +729,15 @@ function installNodeHttp(host, ctx, listen) {
         throw error("ERR_NOT_IMPLEMENTED", "HTTP server options are unsupported");
       }
       this.listening = false;
+      this.timeout = 0;
+      this.keepAliveTimeout = 5000;
+      this.keepAliveTimeoutBuffer = 1000;
       if (listener) this.on("request", listener);
+    }
+    setTimeout(ms, callback) {
+      this.timeout = ms;
+      if (callback) this.on("timeout", callback);
+      return this;
     }
     _disconnected(socket) { connections.delete(socket._connectionId); }
     listen(port, hostname, callback) {
@@ -626,7 +745,11 @@ function installNodeHttp(host, ctx, listen) {
       if (typeof hostname === "function") { callback = hostname; hostname = undefined; }
       if (typeof port === "function") { callback = port; port = 0; }
       if (port && typeof port === "object") {
-        if (Object.keys(port).some(k => k !== "port" && k !== "host")) {
+        // Frameworks attach their own metadata to TCP listen options.
+        // Reject alternate transports and unsupported binding controls.
+        if ((port.port == null && Object.keys(port).some(k => k !== "host" && k !== "port")) ||
+            ["path", "fd", "handle", "backlog", "exclusive",
+            "ipv6Only", "reusePort", "signal"].some(k => port[k] != null)) {
           throw error("ERR_NOT_IMPLEMENTED", "Only TCP host and port are supported");
         }
         hostname = port.host;
@@ -644,8 +767,9 @@ function installNodeHttp(host, ctx, listen) {
             socket = new HttpSocket(this, ...connection);
             connections.set(cid, socket);
             this.emit("connection", socket);
+          } else if (socket) {
+            socket.setTimeout(this.timeout);
           }
-          socket?._touch();
           const req = new IncomingMessage(socket || null);
           req.method = method;
           req.url = url.slice(url.indexOf("/", "http://".length));
@@ -661,6 +785,7 @@ function installNodeHttp(host, ctx, listen) {
             request:req, response:res, server:this, socket:req.socket,
           });
           res.socket = req.socket;
+          if (socket) socket._response = res;
           this.emit("request", req, res);
         };
         this._server = listen({ port, hostname }, ctx.bindContext ? ctx.bindContext(request) : request);

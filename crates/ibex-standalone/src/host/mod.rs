@@ -982,7 +982,9 @@ fn install_cli_host_inner(
         })?;
     }
 
-    let args = [vm.root_at(r_b), Value::from_bool(standalone)];
+    let buffers = run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_buffer.ibc")), &[])
+        .inspect_err(|_| vm.pop_roots(r_b))?;
+    let args = [vm.root_at(r_b), Value::from_bool(standalone), buffers];
     let handle_val = run_shim_init(vm, CLI_CORE_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
     let r_h = vm.push_root(handle_val);
     if standalone {
