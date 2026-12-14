@@ -34,6 +34,60 @@ pub(super) fn check_http_client(name: &str, script: &str, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters may replace
+// globals while the host still uses its original constructors and brands.
+#[test]
+fn replace_fetch_globals_without_replacing_native_types() {
+    check_http_client(
+        "bindings.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import {once} from "node:events";
+import buffer from "node:buffer";
+import {blob} from "node:stream/consumers";
+
+const original = {Request, Response, Headers, Blob, File, FormData, WebSocket, MessageEvent, CloseEvent};
+class Mock { constructor() { throw Error("internal call to a replacement constructor"); } }
+for (const [key, value] of Object.entries(original)) {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+  assert.ok(desc.writable && desc.configurable && !desc.enumerable, key);
+  assert.ok(Object.isFrozen(value) && Object.isFrozen(value.prototype), key);
+  Object.defineProperty(globalThis, key, {value: Mock});
+  assert.equal(globalThis[key], Mock);
+}
+assert.equal(buffer.Blob, original.Blob);
+assert.equal(buffer.File, original.File);
+assert.ok((await blob(["a", "b"])) instanceof original.Blob);
+const body = new original.FormData();
+body.append("name", "ibex");
+const req = new original.Request("http://localhost/", {method:"POST", body});
+assert.ok(req.headers instanceof original.Headers);
+assert.equal((await req.formData()).get("name"), "ibex");
+assert.equal(await original.Response.json(42).json(), 42);
+const server = http.createServer((req, res) => res.end("ok"));
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+try {
+  const res = await fetch("http://127.0.0.1:" + server.address().port);
+  assert.ok(res instanceof original.Response && res.headers instanceof original.Headers);
+  const data = await res.blob();
+  assert.ok(data instanceof original.Blob);
+  assert.equal(await data.text(), "ok");
+} finally {
+  server.close();
+}
+for (const [key, value] of Object.entries(original)) {
+  assert.ok(delete globalThis[key]);
+  globalThis[key] = value;
+}
+assert.equal(Request, original.Request);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#42-diagnostics-channels — expose the connected sockets
 // and wait for the server to close before its caller resumes.
 #[test]
@@ -125,6 +179,72 @@ server.listen(0, () => {
   req.on("close", () => server.close(() => clearTimeout(guard)));
 });"#,
         "before 2\nduring 1\nECONNRESET\n",
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — check for a still-attached parser on
+// response close, then make sure an idle connection rejects new bytes.
+#[test]
+fn chunked_response_releases_parser_and_discards_idle_input() {
+    check_http_client(
+        "idle.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import {once} from "node:events";
+const timer = setTimeout(() => process.exit(2), 5000);
+const agent = new http.Agent({keepAlive:true, maxSockets:1});
+let peer, truncate = false;
+const server = net.createServer(socket => {
+  peer = socket;
+  socket.once("data", () => {
+    const start = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nok\r\n";
+    if (truncate) socket.end(start + "3\r\nx");
+    else socket.write(start + "0\r\n\r\n");
+  });
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const req = http.get({host:"127.0.0.1", port:server.address().port, agent});
+const [res] = await once(req, "response");
+const socket = req.socket;
+let body = "";
+const closed = once(res, "close"), free = once(socket, "free");
+res.on("data", chunk => body += chunk);
+await closed;
+assert.equal(body, "ok");
+assert.equal(socket.listenerCount("data"), 0);
+await free;
+assert.equal(socket.destroyed, false);
+assert.equal(socket.parser, null);
+assert.equal(socket.listenerCount("readable"), 0);
+assert.equal(socket.listenerCount("data"), 0);
+const discarded = once(socket, "close");
+peer.write("idle input");
+await discarded;
+assert.deepEqual(Object.keys(agent.freeSockets), []);
+truncate = true;
+await new Promise((resolve, reject) => {
+  const bad = http.get({host:"127.0.0.1", port:server.address().port, agent}, response => {
+    let failure;
+    response.on("error", err => { failure = err.code; });
+    response.on("close", () => {
+      assert.equal(failure, "ECONNRESET");
+      assert.ok(response.aborted && !response.complete);
+      assert.ok(bad.socket.listenerCount("data") > 0);
+      resolve();
+    });
+    response.resume();
+  });
+  bad.on("error", reject);
+});
+agent.destroy();
+server.close();
+clearTimeout(timer);
+console.log("ok");
+"#,
+        "ok\n",
     );
 }
 

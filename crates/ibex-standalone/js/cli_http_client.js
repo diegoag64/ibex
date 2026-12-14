@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#52-http-client — stream HTTP/1 over the standalone net.Socket transport.
 export function init(host, handle) {
-  const { modules, proc, Buffer, EventEmitter } = handle._ctx;
+  const { modules, proc, Buffer, EventEmitter, SocketImpl, idleSockets } = handle._ctx;
   const net = modules["node:net"];
   const http = modules["node:http"];
   const {channel} = modules["node:diagnostics_channel"];
@@ -49,7 +49,6 @@ export function init(host, handle) {
       this.maxFreeSockets = options.maxFreeSockets || 256;
       this.totalSocketCount = 0;
       this.scheduling = options.scheduling || "lifo";
-      this._idle = new Map();
       if (!["lifo","fifo"].includes(this.scheduling))
         throw error("ERR_INVALID_ARG_VALUE", "Invalid scheduling option", TypeError);
       if (!(this.maxTotalSockets >= 1) || !(this.maxSockets >= 1))
@@ -98,7 +97,7 @@ export function init(host, handle) {
         }
         (this.sockets[key] ||= []).push(socket);
         const onTimeout = () => {
-          if (this._idle.has(socket)) socket.destroy();
+          if (idleSockets.has(socket)) socket.destroy();
         };
         const detach = () => {
           socket.off("close", detach).off("agentRemove", detach).off("timeout", onTimeout);
@@ -130,10 +129,10 @@ export function init(host, handle) {
       }
     }
     _detachIdle(socket) {
-      const close = this._idle.get(socket);
+      const close = idleSockets.get(socket);
       if (!close) return;
-      this._idle.delete(socket);
-      socket.off("data", close).off("end", close).off("error", close);
+      idleSockets.delete(socket);
+      socket.off("readable", close).off("end", close).off("error", close);
     }
     keepSocketAlive(socket) {
       socket.setKeepAlive(true, this.keepAliveMsecs);
@@ -151,7 +150,8 @@ export function init(host, handle) {
     }
     _release(req, socket) {
       const key = req._agentKey;
-      const reusable = !socket.destroyed && socket.readable && socket.writable && req.shouldKeepAlive;
+      const reusable = !socket.destroyed && socket.readable && !socket.readableLength &&
+        socket.writable && req.shouldKeepAlive;
       const needSlot = this.totalSocketCount >= this.maxTotalSockets && !this.requests[key] &&
         Object.keys(this.requests).length > 0;
       const keep = reusable && !needSlot && (this.keepAlive || this.requests[key]) &&
@@ -162,10 +162,12 @@ export function init(host, handle) {
       if (!keep) {
         socket.destroy();
       } else {
-        // Any input before another request has been assigned disqualifies this socket.
+        // @ref LLP 0019.003#52-http-client — only custom streams need
+        // a listener. Native TCP and TLS check before emitting input.
         const close = () => socket.destroy();
-        this._idle.set(socket, close);
-        socket.on("data", close).once("error", close).once("end", close);
+        idleSockets.set(socket, close);
+        if (!(socket instanceof SocketImpl)) socket.on("readable", close);
+        socket.once("error", close).once("end", close);
         (this.freeSockets[key] ||= []).push(socket);
         socket.resume();
         this._dispatch();
@@ -307,7 +309,7 @@ export function init(host, handle) {
         if (this.destroyed) return;
         this.socket = socket;
         socket._httpMessage = this;
-        this._parser = new ResponseParser(this);
+        socket.parser = this._parser = new ResponseParser(this);
         this._data = bind(data => this._parser.receive(data));
         this._end = bind(() => this._parser.eof());
         this._closed = bind(() => {
@@ -332,7 +334,15 @@ export function init(host, handle) {
       if (!socket) return;
       if (!releasing && socket._httpMessage === this) socket._httpMessage = null;
       socket.off("error", this._onError);
-      if (this.socket) socket.off("data", this._data).off("end", this._end).off("close", this._closed);
+      if (this.socket) {
+        socket.parser = null;
+        socket.off("end", this._end).off("close", this._closed);
+        // @ref LLP 0019.003#52-http-client — on an interrupted response
+        // the parser is still attached when observers receive close.
+        if (this.destroyed && this.res && !this.res.complete && !this.res.closed) {
+          this.res.once("close", () => proc.nextTick(() => socket.off("data", this._data)));
+        } else socket.off("data", this._data);
+      }
       if (this.timeoutCb) socket.off("timeout", this.timeoutCb);
       if (this._responseTimeout) socket.off("timeout", this._responseTimeout);
       this.timeoutCb = this._responseTimeout = null;
@@ -609,7 +619,6 @@ export function init(host, handle) {
         this.state = "done";
         req._detach();
         req.destroyed = true;
-        req.socket.parser = null;
         req.socket.emit("agentRemove");
         if (!req.emit(name, res, req.socket, this.buffer)) req.socket.destroy();
         this.buffer = null;

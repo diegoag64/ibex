@@ -535,8 +535,7 @@ export function init() {
     Buffer, isUtf8, isAscii, atob, btoa,
     kMaxLength: bufferConstants.MAX_LENGTH,
     constants: bufferConstants,
-    get Blob() { return globalThis.Blob; },
-    get File() { return globalThis.File; },
+    Blob: globalThis.Blob, File: globalThis.File,
   };
   return { bufferMod, normEnc, toUtf8Bytes };
 }

@@ -20,7 +20,7 @@ fn source_script_identity_and_completion() {
         "entry.mjs",
         r#"
 import vm, {Script, runInThisContext, compileFunction} from 'node:vm';
-import {isNativeError} from 'node:util/types';
+import {isNativeError, isProxy} from 'node:util/types';
 import {isBuiltin, builtinModules, createRequire} from 'node:module';
 import assert from 'node:assert/strict';
 const require = createRequire(import.meta.url);
@@ -29,6 +29,15 @@ assert.equal(vm,process.getBuiltinModule('vm'));
 assert.ok(isBuiltin('vm') && isBuiltin('node:vm') && builtinModules.includes('vm'));
 assert.equal((await import('node:vm')).Script,Script);
 assert.equal(require('node:util').types.isNativeError,isNativeError);
+assert.equal(require('node:util').types.isProxy, isProxy);
+const pair = Proxy.revocable(function() {}, {get(){ throw Error("trap"); }});
+assert.equal(isProxy(pair.proxy), true);
+pair.revoke();
+assert.equal(isProxy(pair.proxy), true);
+assert.equal(isProxy(process.env), false);
+assert.equal(isProxy(new Proxy(process.env, {})), true);
+assert.equal(isProxy({get [Symbol.toStringTag]() {throw Error("tag")}}), false);
+assert.equal(isProxy(null), false);
 assert.equal(isNativeError(vm.runInNewContext('new SyntaxError("boom")')),true);
 assert.equal(isNativeError(Object.create(Error.prototype)),false);
 assert.equal(isNativeError({get [Symbol.toStringTag]() {throw new Error('unexpected')}}),false);

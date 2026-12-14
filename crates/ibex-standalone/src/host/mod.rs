@@ -917,6 +917,37 @@ fn install_cli_host_inner(
     }
     if lockdown {
         ibex_web_core::lockdown_web_core(vm);
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters can
+        // replace standalone Fetch bindings. The original constructors,
+        // their prototypes and the embedded host's bindings stay frozen.
+        #[cfg(feature = "web-fetch")]
+        if standalone && enable_web_fetch {
+            for name in [
+                "Request",
+                "Response",
+                "Headers",
+                "FormData",
+                "Blob",
+                "File",
+                "WebSocket",
+                "CloseEvent",
+                "MessageEvent",
+            ] {
+                let constructor = vm.get_global(name);
+                if !constructor.is_object() {
+                    continue;
+                }
+                let atom = vm.roots.atoms.intern(name);
+                ibex_vm::object::put_own_prop_with_attrs(
+                    vm,
+                    vm.roots.intrinsics.global_obj,
+                    atom,
+                    constructor,
+                    ibex_vm::shape::PROP_NON_ENUM,
+                )
+                .map_err(|_| VmError::OutOfMemory)?;
+            }
+        }
     }
 
     #[cfg(feature = "net")]
@@ -944,6 +975,7 @@ fn install_cli_host_inner(
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
         ("isNativeError", proc_ops::OP_NATIVE_ERROR),
+        ("isProxy", proc_ops::OP_IS_PROXY),
         ("callSites", proc_ops::OP_CALL_SITES),
         ("hrTimeNs", proc_ops::OP_HR_TIME_NS),
         ("pid", proc_ops::OP_PID),
@@ -1227,6 +1259,7 @@ fn dispatch_cli_host(
         | 45..=46
         | 48
         | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK | proc_ops::OP_NATIVE_ERROR
+        | proc_ops::OP_IS_PROXY
         | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
         | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
             proc_ops::dispatch_proc(vm, args, op)

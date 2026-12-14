@@ -7,6 +7,9 @@
 // @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — Tier 2 Request & Response
 
 export function init(bridge, coreInternal, dataInternal, streamsInternal) {
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — keep the native
+  // Fetch family together even when the application installs a polyfill.
+  const { Headers, Blob } = globalThis;
   const UTF8_ENC = new TextEncoder();
   const UTF8_DEC = new TextDecoder("utf-8");
 

@@ -393,9 +393,12 @@ fn worker_ports_preserve_transfer_order_and_pending_messages() {
 const {MessageChannel} = require('node:worker_threads');
 const assert = require('node:assert/strict');
 const {port1:sender,port2:receiver} = new MessageChannel();
+const Original = globalThis.MessageEvent;
+globalThis.MessageEvent = class { constructor() { throw Error("mock event"); } };
 const a = new MessageChannel(), b = new MessageChannel();
 let count = 0;
 receiver.onmessage = event => {
+  if (Original) assert.ok(event instanceof Original);
   assert.equal(event.target,receiver);
   if (++count === 1) {
     assert.equal(event.ports.length,2);

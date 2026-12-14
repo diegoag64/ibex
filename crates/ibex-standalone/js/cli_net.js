@@ -2,6 +2,7 @@
 export function init(host, handle) {
   const { modules, proc, Buffer, EventEmitter, normEnc } = handle._ctx;
   const { Duplex } = modules["node:stream"];
+  const idleSockets = handle._ctx.idleSockets = new WeakMap();
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — share defaults across import spellings.
   let autoFamily = true;
   let attemptTimeout = 500;
@@ -799,7 +800,12 @@ export function init(host, handle) {
         target._pull();
         break;
       }
-      case "data": target._receive(value); break;
+      // @ref LLP 0019.003#52-http-client — an idle HTTP socket owns no
+      // parser. Discard input before the stream can buffer or emit it.
+      case "data":
+        if (idleSockets.has(target)) target.destroy();
+        else target._receive(value);
+        break;
       case "written": target._written(); break;
       case "end": target._receive(null); break;
       case "finish": target._finished(); break;

@@ -3,6 +3,7 @@
 export function init(host, handle, web) {
   const ctx = handle._ctx;
   const {Buffer, proc, modules} = ctx;
+  const {Blob} = modules["node:buffer"];
   const stream = modules["node:stream"];
   const {Readable, Writable, Duplex} = stream;
   const invalid = name => Object.assign(new TypeError("Invalid " + name),{code:"ERR_INVALID_ARG_TYPE"});
@@ -35,11 +36,11 @@ export function init(host, handle, web) {
     return parts;
   }
   async function blob(input) {
-    if (!globalThis.Blob) throw Object.assign(new Error("Blob requires Web support"),{code:"ERR_METHOD_NOT_IMPLEMENTED"});
+    if (!Blob) throw Object.assign(new Error("Blob requires Web support"),{code:"ERR_METHOD_NOT_IMPLEMENTED"});
     return new Blob(await collect(input));
   }
   async function arrayBuffer(input) {
-    if (globalThis.Blob) return (await blob(input)).arrayBuffer();
+    if (Blob) return (await blob(input)).arrayBuffer();
     const parts = await collect(input);
     const data = Buffer.concat(parts.map(v => ArrayBuffer.isView(v) ?
       Buffer.from(v.buffer,v.byteOffset,v.byteLength) : Buffer.from(isBufferSource(v) ? v : String(v))));
@@ -144,7 +145,7 @@ export function init(host, handle, web) {
     if (body instanceof Writable) return joinStreams(null,body);
     if (web?.isReadableStream(body)) return joinStreams(Readable.fromWeb(body),null);
     if (web?.isWritableStream(body)) return joinStreams(null,Writable.fromWeb(body));
-    if (globalThis.Blob && body instanceof Blob) body = body.arrayBuffer();
+    if (Blob && body instanceof Blob) body = body.arrayBuffer();
     if (typeof body?.then === "function") {
       const input = new Duplex({objectMode:true,writable:false,read(){}});
       Promise.resolve(body).then(value => {

@@ -904,7 +904,20 @@ fn node_main_thread_environment_buffer_and_global_descriptors() {
         r#"import {isMainThread, isInternalThread, setEnvironmentData, getEnvironmentData, threadId, threadName, parentPort, workerData} from 'node:worker_threads';
 import { atob, btoa } from 'node:buffer';
 import { config, features } from 'node:process';
+import assert from 'node:assert/strict';
 const workers = process.getBuiltinModule("worker_threads");
+const proc = process;
+for (const [name, original] of [["process", proc], ["Buffer", Buffer]]) {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+  assert.ok(desc.configurable && !desc.enumerable);
+  assert.equal(typeof desc.get, "function");
+  assert.equal(typeof desc.set, "function");
+  globalThis[name] = "mock";
+  assert.equal(name === "process" ? process : Buffer, "mock");
+  assert.equal(name === "process" ? proc.getBuiltinModule("process") : proc.getBuiltinModule("buffer").Buffer, original);
+  globalThis[name] = original;
+  assert.equal(desc.get(), original);
+}
 const value = {number:1};
 setEnvironmentData("key",value);
 console.log(isMainThread, isInternalThread, threadId, threadName === "", parentPort, workerData);

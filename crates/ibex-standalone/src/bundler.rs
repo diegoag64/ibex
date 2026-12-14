@@ -390,7 +390,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions","fileURLToPath","pathToFileURL"]),
     ("node:util", &["getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &[
-        "isModuleNamespaceObject","isNativeError","isDate","isRegExp","isPromise","isArrayBuffer","isSharedArrayBuffer",
+        "isModuleNamespaceObject","isNativeError","isProxy","isDate","isRegExp","isPromise","isArrayBuffer","isSharedArrayBuffer",
         "isAnyArrayBuffer","isArrayBufferView","isDataView","isTypedArray",
         "isInt8Array","isUint8Array","isUint8ClampedArray","isInt16Array","isUint16Array",
         "isInt32Array","isUint32Array","isFloat16Array","isFloat32Array","isFloat64Array",

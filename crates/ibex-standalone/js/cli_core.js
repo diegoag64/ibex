@@ -1369,8 +1369,19 @@ export function init(host, standalone, buffers, createEvents) {
   };
 
   if (typeof globalThis.global === "undefined") globalThis.global = globalThis;
-  if (typeof globalThis.Buffer === "undefined") globalThis.Buffer = Buffer;
-  if (typeof globalThis.process === "undefined") globalThis.process = proc;
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — changing a Node
+  // global leaves the module and the host's own references alone.
+  function installGlobal(name, value) {
+    if (typeof globalThis[name] !== "undefined") return;
+    if (!standalone) { globalThis[name] = value; return; }
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      get() { return value; },
+      set(next) { value = next; },
+    });
+  }
+  installGlobal("Buffer", Buffer);
+  installGlobal("process", proc);
   globalThis.setTimeout = _setTimeout;
   globalThis.clearTimeout = _clearTimer;
   globalThis.setInterval = _setInterval;

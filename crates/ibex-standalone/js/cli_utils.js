@@ -357,6 +357,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   // @ref LLP 0019.003#6-source-loader — namespace identity cannot be
   // established from a user-controlled Symbol.toStringTag.
   const moduleNamespaces = handle._ctx.moduleNamespaces = new WeakSet();
+  const processEnv = handle._ctx.proc.env;
   const utilMod = {
     callbackify, aborted,
     getSystemErrorName, debuglog, debug:debuglog,
@@ -367,6 +368,9 @@ export function init(host, handle, listenerAccess, comparisons) {
     TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder,
     types: {
       isNativeError: (value) => host.isNativeError(value),
+      // @ref LLP 0019.003#3-built-in-identity-and-discovery — the original
+      // environment record uses an internal proxy for string coercion.
+      isProxy: value => value !== processEnv && !moduleNamespaces.has(value) && host.isProxy(value),
       isModuleNamespaceObject: value => moduleNamespaces.has(value),
       isArrayBufferView: ArrayBuffer.isView,
       isTypedArray: x => viewType.call(x) !== undefined,

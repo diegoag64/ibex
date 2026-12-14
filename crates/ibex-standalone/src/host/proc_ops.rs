@@ -85,6 +85,7 @@ pub const OP_VIEW_NAMES: u16 = 128;
 pub const OP_RSS: u16 = 129;
 pub const OP_INSPECT_HOOK: u16 = 138;
 pub const OP_NATIVE_ERROR: u16 = 142;
+pub const OP_IS_PROXY: u16 = 147;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 
@@ -441,6 +442,10 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         // @ref LLP 0019.003#3-built-in-identity-and-discovery — match
         // the internal slot without looking up Symbol.toStringTag.
+        OP_IS_PROXY => {
+            let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            Ok(Value::from_bool(ibex_vm::proxy::is_proxy(vm, value)))
+        }
         OP_NATIVE_ERROR => {
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
             Ok(Value::from_bool(
