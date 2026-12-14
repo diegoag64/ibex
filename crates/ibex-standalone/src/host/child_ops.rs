@@ -221,6 +221,13 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         .stdin(stdio(mask, 0))
         .stdout(stdio(mask, 1))
         .stderr(stdio(mask, 2));
+    #[cfg(unix)]
+    let ipc = if !sync && let Some(fd) = get(&scope, 6).as_f64() {
+        Some(super::ipc::prepare(&mut command, fd as i32)
+            .map_err(|e| throw_errno(scope.vm(), &e, "socketpair", None))?)
+    } else {
+        None
+    };
     let input = get(&scope, 6);
     let input = if sync && !input.is_null() && !input.is_undefined() {
         Some(extract_bytes(scope.vm(), input)?)
@@ -240,6 +247,8 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
                 return set_prop(vm, root, "error", error);
             }
         };
+        // The pre-exec closure owns the other socket until Command is dropped.
+        drop(command);
         let pid = child.id();
         if sync {
             // Keep reading both output pipes while the child consumes input.
@@ -284,9 +293,27 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
                 let mut el = el.borrow_mut();
                 (el.alloc_child_id(), el.sender())
             });
+            #[cfg(unix)]
+            let channel = match ipc {
+                Some(socket) => match super::ipc::Channel::start(id, socket, tx.clone()) {
+                    Ok(channel) => Some(channel),
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(throw_errno(vm, &e, "open", None));
+                    }
+                },
+                None => None,
+            };
             let control = ChildControl::start(id, child, mask, tx)
                 .map_err(|e| throw_errno(vm, &e, "spawn", Some(&cmd)))?;
-            EVENT_LOOP.with(|el| el.borrow_mut().children.insert(id, control));
+            EVENT_LOOP.with_borrow_mut(|el| {
+                el.children.insert(id, control);
+                #[cfg(unix)]
+                if let Some(channel) = channel {
+                    el.channels.insert(id, channel);
+                }
+            });
             set_prop(vm, root, "id", Value::from_f64(id as f64))?;
         }
         set_prop(vm, root, "pid", Value::from_f64(pid as f64))

@@ -147,6 +147,12 @@ fn report_error(vm: &Vm, err: &VmError) {
 }
 
 fn main() {
+    // SAFETY: claim any inherited IPC socket before opening files or launching threads.
+    #[cfg(unix)]
+    if let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(false) } {
+        eprintln!("ibex: {e}");
+        process::exit(1);
+    }
     let exe_path = match env::current_exe() {
         Ok(p) => p.canonicalize().unwrap_or(p),
         Err(e) => {

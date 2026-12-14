@@ -86,6 +86,11 @@ The default `workers` feature includes message ports, shared memory and Atomics
 for trusted source files. Worker scripts supplied as strings and workers in
 packaged applications remain unsupported.
 
+On Unix, `child_process.fork()` runs child scripts in Ibex. The default
+JSON channel supports `send()`, message events and disconnect. Packaged
+programs can receive IPC messages or specify an external `execPath` to
+fork a script. Advanced serialization and handle transfer remain unsupported.
+
 The [TCP example](./llp/0019.003-node-compatibility.rfc.md#51-duplex-tcp)
 uses `127.0.0.1` to stay local. Omitting the host in `net.Server.listen()`
 can expose the service on other interfaces.

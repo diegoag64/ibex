@@ -490,7 +490,11 @@ export function init(host, handle) {
     return bits;
   }
   const {proc} = handle._ctx;
-  const fsError = (code, message, Type = TypeError) => Object.assign(new Type(message), {code});
+  function errorString() { return this.name + " [" + this.code + "]: " + this.message; }
+  function fsError(code, message, Type = TypeError) {
+    const err = Object.assign(new Type(message), {code});
+    return Object.defineProperty(err, "toString", {value:errorString, configurable:true, writable:true});
+  }
   const invalidType = (key, type) => fsError("ERR_INVALID_ARG_TYPE", 'The "' + key + '" argument must be ' + type);
   function checkCallback(cb) {
     if (typeof cb !== "function") throw invalidType("cb", "a function");
@@ -1054,8 +1058,16 @@ export function init(host, handle) {
     const cwd = opts?.cwd == null ? "" : toPathStr(opts.cwd);
     const stdio = opts?.stdio ?? "pipe";
     const slots = typeof stdio === "string" ? [stdio, stdio, stdio] : stdio;
-    if (!Array.isArray(slots) || slots.slice(3).some(x => x != null && x !== "ignore"))
+    if (!Array.isArray(slots) || slots.slice(3).some(x => x != null && x !== "ignore" && x !== "ipc"))
       throw Object.assign(new TypeError("Unsupported stdio configuration"), {code:"ERR_INVALID_ARG_VALUE"});
+    const ipc = slots.indexOf("ipc");
+    if (ipc >= 0) {
+      if (!handle._ctx.connectIpc) throw Object.assign(new Error("IPC is unavailable on this host"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
+      if (slots.lastIndexOf("ipc") !== ipc)
+        throw Object.assign(new Error("Child process can have only one IPC pipe"), {code:"ERR_IPC_ONE_PIPE"});
+      if (opts.serialization != null && opts.serialization !== "json")
+        throw Object.assign(new TypeError("Only JSON IPC serialization is supported"), {code:"ERR_INVALID_ARG_VALUE"});
+    }
     // Low three bits select pipes. The next three select inherited fds.
     let mask = 0;
     for (let fd = 0; fd < 3; fd++) {
@@ -1063,11 +1075,11 @@ export function init(host, handle) {
       if (mode == null || mode === "pipe" || mode === "overlapped" || (typeof mode === "number" && mode < 0))
         mask |= 1 << fd;
       else if (mode === "inherit" || mode === fd) mask |= 8 << fd;
-      else if (mode !== "ignore")
+      else if (mode !== "ignore" && mode !== "ipc")
         throw Object.assign(new TypeError("Unsupported stdio entry at index " + fd), {code:"ERR_INVALID_ARG_VALUE"});
     }
     const envPairs = packEnvPairs(opts.env ?? proc.env);
-    return {argv0, argv, cwd, mask, envPairs, options:opts};
+    return {argv0, argv, cwd, mask, envPairs, options:opts, ipc};
   }
 
   // @ref LLP 0019.003#44-child-processes — negative wait results encode signals.
@@ -1087,7 +1099,8 @@ export function init(host, handle) {
   }
 
   function spawnSync(cmd, args = [], options = {}) {
-    const {argv0, argv, cwd, mask, envPairs, options:opts} = launchOptions(args, options);
+    const {argv0, argv, cwd, mask, envPairs, options:opts, ipc} = launchOptions(args, options);
+    if (ipc >= 0) throw Object.assign(new Error("IPC cannot be used with synchronous forks"), {code:"ERR_IPC_SYNC_FORK"});
     const enc = parseEncodingOpt(opts);
     if (opts.input && typeof opts.input !== "string" && !ArrayBuffer.isView(opts.input))
       throw invalidType("options.stdio[0]", "a string or an instance of Buffer, TypedArray, or DataView");
@@ -1115,6 +1128,13 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#42-diagnostics-channels — publish the result of the
   // synchronous launch before the asynchronous spawn or error event.
+  function parseSignal(sig) {
+    const signals = getOsConstants().signals;
+    const n = typeof sig === "string" ? signals[sig.toUpperCase()] : sig;
+    if (!Number.isInteger(n) || (n !== 0 && !Object.values(signals).includes(n)))
+      throw Object.assign(new TypeError("Unknown signal: " + sig), {code:"ERR_UNKNOWN_SIGNAL"});
+    return n;
+  }
   let spawnTrace;
   class ChildProcess extends EventEmitter {
     constructor() {
@@ -1129,10 +1149,7 @@ export function init(host, handle) {
     ref() { host.childControl(this._id, 3, 1); }
     unref() { host.childControl(this._id, 3, 2); }
     kill(sig = "SIGTERM") {
-      const signals = getOsConstants().signals;
-      const n = typeof sig === "string" ? signals[sig.toUpperCase()] : sig;
-      if (!Number.isInteger(n) || (n !== 0 && !Object.values(signals).includes(n)))
-        throw Object.assign(new TypeError("Unknown signal: " + sig), {code:"ERR_UNKNOWN_SIGNAL"});
+      const n = parseSignal(sig);
       if (!this.pid || !host.childKill(this._id, n)) return false;
       this.killed = true;
       return true;
@@ -1142,8 +1159,13 @@ export function init(host, handle) {
   // @ref LLP 0019.003#44-child-processes — each handle has its own reference.
   // The wait result triggers exit. Only the last handle to close triggers close.
   function spawn(cmd, args = [], opts = {}) {
-    const {argv0, argv, cwd, mask, envPairs, options} = launchOptions(args, opts);
+    const {argv0, argv, cwd, mask, envPairs, options, ipc} = launchOptions(args, opts);
     const file = String(cmd);
+    const {timeout, signal, killSignal = "SIGTERM"} = options;
+    if (timeout != null) checkInt(timeout, "timeout", 0xffffffff);
+    if (signal != null && (typeof signal.addEventListener !== "function" || typeof signal.aborted !== "boolean"))
+      throw invalidType("options.signal", "an AbortSignal");
+    if (killSignal !== "SIGTERM") parseSignal(killSignal);
     const ch = new ChildProcess();
     ch.spawnfile = file;
     ch.spawnargs = [argv0 ?? file, ...argv];
@@ -1156,7 +1178,7 @@ export function init(host, handle) {
       spawnTrace.start.publish({process:ch, options:{...options, file, args:ch.spawnargs,
         cwd:cwd || undefined, envPairs:pairs, stdio}});
     }
-    const {id, pid, error} = host.spawnAsync(file, argv, cwd, mask, envPairs, argv0);
+    const {id, pid, error} = host.spawnAsync(file, argv, cwd, mask, envPairs, argv0, ipc < 0 ? undefined : ipc);
     if (error) {
       if (spawnTrace.error.hasSubscribers) spawnTrace.error.publish({process:ch, error});
     } else if (spawnTrace.end.hasSubscribers) spawnTrace.end.publish({process:ch});
@@ -1211,12 +1233,29 @@ export function init(host, handle) {
       });
       return ch;
     }
+    const deadline = timeout ? setTimeout(() => ch.kill(killSignal), timeout).unref() : null;
+    function abort() {
+      if (ch.kill(killSignal)) ch.emit("error", abortError(signal));
+    }
+    if (signal?.aborted) proc.nextTick(abort);
+    else if (signal && EventEmitter.addAbortListener && signal instanceof EventTarget) EventEmitter.addAbortListener(signal, abort);
+    else signal?.addEventListener("abort", abort, {once:true});
+    let onIpc;
+    if (ipc >= 0) {
+      remaining++;
+      while (ch.stdio.length <= ipc) ch.stdio.push(null);
+      onIpc = handle._ctx.connectIpc(ch, id, ipc, () => closed(4));
+    }
     activeChildren.set(id, bind((fd, payload) => {
-      if (fd === 0) {
+      if (fd >= 4) {
+        onIpc(fd, payload);
+      } else if (fd === 0) {
         const done = pending;
         pending = null;
         done?.(payload);
       } else if (fd === 3) {
+        if (deadline) clearTimeout(deadline);
+        signal?.removeEventListener("abort", abort);
         ch.exitCode = payload < 0 ? null : payload;
         ch.signalCode = signalName(payload);
         ch.stdin?.destroy();
@@ -1237,7 +1276,30 @@ export function init(host, handle) {
     return ch;
   }
 
-  const childProcessMod = { ChildProcess, spawnSync, execFileSync, spawn };
+  // @ref LLP 0019.003#44-child-processes — launch this runtime directly.
+  function fork(modulePath, args, options) {
+    if (modulePath instanceof URL) modulePath = fileURLToPath(modulePath);
+    if (typeof modulePath !== "string") throw invalidType("modulePath", "of type string");
+    if (args != null && !Array.isArray(args)) {
+      if (typeof args !== "object") throw invalidType("args", "an array or an object");
+      options = args;
+      args = undefined;
+    }
+    options ??= {};
+    if (typeof options !== "object" || Array.isArray(options)) throw invalidType("options", "of type object");
+    const exec = options.execPath ?? proc.execPath;
+    if (exec === proc.execPath && !handle._ctx.canFork?.())
+      throw Object.assign(new Error("fork requires a source executable"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
+    const execArgv = options.execArgv ?? proc.execArgv;
+    if (!Array.isArray(execArgv)) throw invalidType("options.execArgv", "an array");
+    let stdio = options.stdio ?? (options.silent ? "pipe" : "inherit");
+    if (typeof stdio === "string") stdio = [stdio, stdio, stdio, "ipc"];
+    if (!Array.isArray(stdio)) throw invalidType("options.stdio", "a string or an array");
+    if (!stdio.includes("ipc")) throw Object.assign(new Error("Forked processes must have an IPC channel"),
+      {code:"ERR_CHILD_PROCESS_IPC_REQUIRED"});
+    return spawn(exec, [...execArgv, modulePath, ...(args || [])], {...options, stdio, shell:false});
+  }
+  const childProcessMod = { ChildProcess, spawnSync, execFileSync, spawn, fork };
 
   modules["node:path"] = pathMod;
   modules["node:path/posix"] = posix;

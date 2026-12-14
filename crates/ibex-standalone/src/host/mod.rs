@@ -7,6 +7,10 @@
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
 mod child_io;
+#[cfg(unix)]
+mod ipc;
+#[cfg(unix)]
+pub use ipc::capture_parent_channel;
 mod child_ops;
 #[cfg(feature = "workers")]
 mod workers;
@@ -170,6 +174,8 @@ impl Drop for CliHostHandle {
         let _ = EVENT_LOOP.try_with(|el| {
             if let Ok(mut el) = el.try_borrow_mut() {
                 el.children.clear();
+                #[cfg(unix)]
+                el.channels.clear();
                 el.shutdown_network();
             }
         });
@@ -300,6 +306,8 @@ impl CliHostHandle {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
                 self.call_hook(vm, "onStdinEof", &[])
             }
+            #[cfg(unix)]
+            HostEvent::Ipc(id, event) => ipc::deliver(self, vm, id, event),
             HostEvent::ChildRead(id, fd, bytes) => {
                 let data = if bytes.is_empty() {
                     Value::NULL
@@ -867,6 +875,8 @@ fn install_cli_host_inner(
 
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
+        #[cfg(unix)]
+        ops.push(("ipc", ipc::IPC));
         ops.push(("asyncContext", proc_ops::OP_ASYNC_CONTEXT));
         ops.push(("heapStats", proc_ops::OP_HEAP_STATS));
         ops.push(("rss", proc_ops::OP_RSS));
@@ -988,6 +998,10 @@ fn install_cli_host_inner(
     }
     install(vm, CLI_DIAGNOSTICS_IBC)?;
     install(vm, CLI_FS_PATH_IBC)?;
+    #[cfg(unix)]
+    if standalone {
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ipc.ibc")))?;
+    }
     #[cfg(any(feature = "zlib", feature = "crypto"))]
     install(vm, CLI_EXTRAS_IBC)?;
     #[cfg(feature = "sqlite")]
@@ -1016,7 +1030,9 @@ fn install_cli_host_inner(
     #[cfg(not(feature = "net"))]
     let http_server_root: Option<usize> = None;
     // Finalize node:module.builtinModules only after optional modules register.
-    install(vm, CLI_UTILS_IBC)?;
+    let access = if standalone { ibex_web_core::event_listener_access(vm) } else { Value::UNDEFINED };
+    let args = [vm.root_at(r_b), vm.root_at(r_h), access];
+    run_shim_init(vm, CLI_UTILS_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
     let final_h = vm.root_at(r_h);
     let server = http_server_root.map(|root| vm.root_at(root));
     vm.pop_roots(r_b);
@@ -1038,6 +1054,8 @@ fn dispatch_cli_host(
     match op {
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
+        #[cfg(unix)]
+        ipc::IPC => ipc::dispatch(vm, args),
         child_ops::SPAWN_SYNC | child_ops::SPAWN..=child_ops::KILL => child_ops::dispatch(vm, args, op),
         1..=9
         | 22..=23

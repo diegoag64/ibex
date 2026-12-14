@@ -1,8 +1,63 @@
 // Pure-JS Tier 1 Node utility modules: util, assert, readline, querystring, perf_hooks,
 // stream/web, stream/promises, string_decoder, tty, console, module (`LLP 0019`).
 
-export function init(host, handle) {
+export function init(host, handle, listenerAccess) {
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
+
+  const eventTypeError = what => Object.assign(new TypeError("Invalid " + what), {code:"ERR_INVALID_ARG_TYPE"});
+  if (listenerAccess) {
+    EventEmitter.getEventListeners = (emitter, name) => {
+      if (typeof emitter?.listeners === "function") return emitter.listeners(name);
+      if (emitter instanceof EventTarget) return listenerAccess.list(emitter, name);
+      throw eventTypeError("emitter");
+    };
+    EventEmitter.listenerCount = (emitter, name) => typeof emitter?.listenerCount === "function"
+      ? emitter.listenerCount(name) : EventEmitter.getEventListeners(emitter, name).length;
+    EventEmitter.addAbortListener = (signal, listener) => {
+      if (!(signal instanceof EventTarget) || typeof signal.aborted !== "boolean") throw eventTypeError("signal");
+      if (typeof listener !== "function") throw eventTypeError("listener");
+      if (signal.aborted) queueMicrotask(listener);
+      else listenerAccess.watchAbort(signal, listener);
+      return { [Symbol.dispose]() { signal.removeEventListener("abort", listener); } };
+    };
+  }
+
+  // @ref LLP 0019.003#44-child-processes — a worker pool can forward
+  // on/once to a subprocess without forwarding its removal methods.
+  EventEmitter.once = function (emitter, name, options = {}) {
+    return new Promise((resolve, reject) => {
+      if (!options || typeof options !== "object" || Array.isArray(options))
+        throw Object.assign(new TypeError('The "options" argument must be of type object'), {code:"ERR_INVALID_ARG_TYPE"});
+      const {signal} = options;
+      const web = typeof emitter?.on !== "function";
+      if (web && typeof emitter?.addEventListener !== "function") throw eventTypeError("emitter");
+      if (signal !== undefined && (!(signal instanceof EventTarget) || typeof signal.aborted !== "boolean"))
+        throw eventTypeError("options.signal");
+      function cleanup() {
+        if (web) emitter.removeEventListener(name, onEv);
+        else {
+          const remove = emitter.removeListener || emitter.off;
+          remove?.call(emitter, name, onEv);
+          if (name !== "error") remove?.call(emitter, "error", onErr);
+        }
+        signal?.removeEventListener("abort", abort);
+      }
+      function onEv(...args) { cleanup(); resolve(args); }
+      function onErr(err) { cleanup(); reject(err); }
+      function abort() {
+        onErr(Object.assign(new Error("The operation was aborted"),
+          {name:"AbortError", code:"ABORT_ERR", cause:signal.reason}));
+      }
+      if (signal?.aborted) return abort();
+      if (signal && listenerAccess) listenerAccess.watchAbort(signal, abort);
+      else signal?.addEventListener("abort", abort, {once:true});
+      if (web) emitter.addEventListener(name, onEv, {once:true});
+      else {
+        emitter.once(name, onEv);
+        if (name !== "error") emitter.once("error", onErr);
+      }
+    });
+  };
 
   const _abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
   const _sabByteLength = typeof SharedArrayBuffer === "function"

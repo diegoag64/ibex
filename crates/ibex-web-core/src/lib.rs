@@ -71,6 +71,14 @@ pub(crate) const WEB_SLOT_WS: usize = 2;
 static WEB_CORE_CLASSES_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web_core_classes.ibc"));
 
+/// Read the per-VM EventTarget listener helpers without exposing the other
+/// private Web host operations to an installer. Root before any allocation.
+pub fn event_listener_access(vm: &mut Vm) -> Value {
+    let core = vm.web_slot(WEB_SLOT_CORE);
+    let key = vm.roots.atoms.intern("listenerAccess");
+    get_prop_by_atom(vm, core, key)
+}
+
 /// Named external native dispatchers for restoring an `IBS0` snapshot with `ibex-web-core`.
 #[allow(unused_mut)]
 pub fn snapshot_natives() -> Vec<(&'static str, ExternalNativeFn)> {

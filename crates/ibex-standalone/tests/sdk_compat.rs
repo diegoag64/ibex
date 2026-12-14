@@ -1036,9 +1036,9 @@ stream.end(compressed.slice(1));
     check_node_entry(&entry, "onetwo\n");
 }
 
-#[cfg(feature = "workers")]
-fn check_worker(name: &str, source: &str, expected: &str) {
-    let dir = TempDir::new("workers");
+#[cfg(any(unix, feature = "workers"))]
+fn check_source(name: &str, source: &str, expected: &str) {
+    let dir = TempDir::new("source");
     let file = dir.path().join(name);
     std::fs::write(&file, source).unwrap();
     let out = Command::new(ibex_bin())
@@ -1056,7 +1056,7 @@ fn check_worker(name: &str, source: &str, expected: &str) {
 #[cfg(feature = "workers")]
 #[test]
 fn node_workers_shared_memory_and_transfer() {
-    check_worker(
+    check_source(
         "service.cjs",
         r#"const assert = require("node:assert/strict");
 const {Worker, isMainThread, workerData, parentPort, threadId, MessageChannel,
@@ -1117,7 +1117,7 @@ if (isMainThread) {
 #[cfg(feature = "workers")]
 #[test]
 fn node_workers_shutdown_and_errors() {
-    check_worker(
+    check_source(
         "lifetime.mjs",
         r#"import {Worker,isMainThread,parentPort,workerData} from "node:worker_threads";
 import assert from "node:assert/strict";
@@ -1154,7 +1154,7 @@ if (isMainThread) {
 #[cfg(feature = "workers")]
 #[test]
 fn node_workers_pool_primitives() {
-    check_worker(
+    check_source(
         "pool.cjs",
         r#"const assert = require("node:assert/strict");
 const {AsyncLocalStorage, executionAsyncResource} = require("node:async_hooks");
@@ -1224,7 +1224,7 @@ console.log(w.isMainThread,typeof w.Worker,typeof SharedArrayBuffer,typeof Atomi
 #[cfg(feature = "workers")]
 #[test]
 fn node_workers_rapid_port_transfers() {
-    check_worker(
+    check_source(
         "rapid.cjs",
         r#"const { Worker, MessageChannel, isMainThread } = require('node:worker_threads');
 if (isMainThread) {
@@ -1237,5 +1237,132 @@ if (isMainThread) {
   Promise.all(stops).then(codes => console.log(codes.length));
 }"#,
         "8\n",
+    );
+}
+
+// @ref LLP 0019.003#44-child-processes — fill both socket buffers. Each peer
+// needs to keep reading while its own pending writes progress in order.
+#[cfg(unix)]
+#[test]
+fn node_fork_duplex_ipc_and_close() {
+    check_source(
+        "echo.mjs",
+        r#"import {fork, ChildProcess} from 'node:child_process';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+const text = 'λ\n🌲'.repeat(90000);
+const value = i => i % 2 ? i : text;
+if (process.argv[2] === 'echo') {
+  assert.equal(process.env.NODE_CHANNEL_FD, undefined);
+  assert.equal(process.env.NODE_CHANNEL_SERIALIZATION_MODE, undefined);
+  assert.equal(process.env.LABEL, 'child');
+  assert.equal(process.connected, true);
+  let count = 0;
+  process.on('message', ({i, data}) => {
+    assert.equal(i, count++);
+    assert.equal(data, value(i));
+    process.send({i, data}, err => {
+      assert.equal(err, null);
+      if (i === 5) process.disconnect();
+    });
+  });
+  process.on('disconnect', () => console.log('echoed', count));
+} else {
+  const ch = fork(new URL(import.meta.url), ['echo'], {silent:true, env:{...process.env, LABEL:'child'}});
+  assert(ch instanceof ChildProcess);
+  assert(ch.channel && ch.connected);
+  const wrapped = {on:ch.on.bind(ch), once:ch.once.bind(ch)};
+  let count = 0, sent = 0, disconnected = 0, output = '';
+  ch.stdout.on('data', chunk => { output += chunk; });
+  ch.stderr.on('data', chunk => { throw Error(String(chunk)); });
+  ch.on('message', ({i,data}) => {
+    assert.equal(i, count++);
+    assert.equal(data, value(i));
+  });
+  ch.on('disconnect', () => { assert.equal(ch.connected, false); disconnected++; });
+  once(wrapped, 'close').then(([code, sig]) => {
+    assert.equal(code, 0);
+    assert.equal(sig, null);
+    assert.equal(ch.channel, null);
+    assert.equal(disconnected, 1);
+    assert.equal(output, 'echoed 6\n');
+    assert.equal(count, 6);
+    assert.equal(sent, count);
+    assert.equal(ch.send('later', err => console.log(count, err.code)), false);
+  });
+  for (let i = 0; i < 6; i++) {
+    const ok = ch.send({i, data:value(i)}, err => {
+      assert.equal(err, null);
+      sent++;
+    });
+    assert.equal(typeof ok, 'boolean');
+  }
+}"#,
+        "6 ERR_IPC_CHANNEL_CLOSED\n",
+    );
+}
+
+// @ref LLP 0019.003#44-child-processes — a one-shot receive should release
+// the child. A handled callback exception must not lose the following frame.
+#[cfg(unix)]
+#[test]
+fn node_fork_receive_lifetime_and_callback_errors() {
+    check_source(
+        "turn.cjs",
+        r#"const {spawn} = require('node:child_process');
+const assert = require('node:assert/strict');
+if (process.send) {
+  process.once('uncaughtException', (err, origin) => {
+    assert.equal(origin, 'uncaughtException');
+    assert.equal(err.message, 'first');
+    process.once('message', msg => process.send(msg));
+  });
+  process.once('message', msg => { throw Error(msg); });
+} else {
+  const ch = spawn(process.execPath, [__filename], {stdio:['ignore','ignore','inherit','ipc']});
+  ch.on('message', msg => console.log(msg));
+  ch.on('close', code => console.log('closed', code));
+  ch.send('first');
+  ch.send('second');
+}"#,
+        "second\nclosed 0\n",
+    );
+}
+
+// @ref LLP 0019.003#44-child-processes — abort a ready child and distinguish
+// signal death from an explicit exit code. Remove the abort hook before exit.
+#[cfg(unix)]
+#[test]
+fn node_fork_abort_and_listener_cleanup() {
+    check_source(
+        "abort.cjs",
+        r#"const {fork} = require('child_process');
+const {listenerCount, once, EventEmitter, getEventListeners, addAbortListener} = require('events');
+const assert = require('assert/strict');
+if (process.send) {
+  process.on('message', () => {});
+  process.send('ready');
+} else {
+  const controller = new AbortController();
+  const {signal} = controller;
+  const ee = new EventEmitter();
+  signal.addEventListener('abort', event => event.stopImmediatePropagation(), {once:true});
+  const unused = addAbortListener(signal, () => assert.fail('disposed'));
+  unused[Symbol.dispose]();
+  once(ee, 'data', {signal}).catch(err => {
+    assert.equal(err.code, 'ABORT_ERR');
+    assert.equal(ee.listenerCount('data'), 0);
+    assert.equal(ee.listenerCount('error'), 0);
+  });
+  const ch = fork(__filename, {signal});
+  assert.equal(listenerCount(signal, 'abort'), 3);
+  ch.once('message', () => controller.abort(new Error('cancel')));
+  ch.once('error', err => console.log(err.code, err.cause.message));
+  ch.once('exit', (code, sig) => {
+    assert.equal(getEventListeners(signal, 'abort').length, 0);
+    console.log(code, sig);
+  });
+}"#,
+        "ABORT_ERR cancel\nnull SIGTERM\n",
     );
 }

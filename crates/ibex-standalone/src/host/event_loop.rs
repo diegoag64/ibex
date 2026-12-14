@@ -37,6 +37,8 @@ pub enum HostEvent {
     ChildRead(u64, u8, Vec<u8>),
     ChildWritten(u64, Option<io::ErrorKind>),
     ChildExit(u64, i32),
+    #[cfg(unix)]
+    Ipc(u64, super::ipc::Event),
     Signal(&'static str),
     #[cfg(feature = "net")]
     Net(NetEvent),
@@ -94,6 +96,8 @@ pub struct EventLoop {
     stdin_eof: bool,
     next_child_id: u64,
     pub children: HashMap<u64, ChildControl>,
+    #[cfg(unix)]
+    pub(super) channels: HashMap<u64, super::ipc::Channel>,
     pub(super) pending_fs: usize,
     active_net_handles: usize,
     #[cfg(feature = "net")]
@@ -123,6 +127,8 @@ impl EventLoop {
             stdin_eof: false,
             next_child_id: 1,
             children: HashMap::new(),
+            #[cfg(unix)]
+            channels: HashMap::new(),
             pending_fs: 0,
             active_net_handles: 0,
             #[cfg(feature = "net")]
@@ -342,6 +348,10 @@ impl EventLoop {
             || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]
         let has_net_server = false;
+        #[cfg(unix)]
+        if self.channels.values().any(super::ipc::Channel::active) {
+            return true;
+        }
         self.ref_timers > 0
             || self.stdin_refed
             || self.children.values().any(ChildControl::active)
@@ -361,6 +371,10 @@ impl EventLoop {
         let has_net_server = false;
         if self.pending_fs > 0 || super::fs_ops::has_open_files() {
             return Err("cannot capture --snapshot with pending filesystem operations or open files".to_string());
+        }
+        #[cfg(unix)]
+        if !self.channels.is_empty() {
+            return Err("cannot capture --snapshot with an open IPC channel".to_string());
         }
         if !self.timers.is_empty()
             || self.stdin_started
@@ -515,19 +529,25 @@ pub fn attach_signal_bridge(tx: Sender<HostEvent>, interrupt: ibex_vm::Interrupt
                         }
                         continue;
                     }
-                    let (sig_name, bit, exit_code) = if b == 1 {
-                        ("SIGINT", 1usize, 130)
+                    let (sig_name, bit, signal) = if b == 1 {
+                        ("SIGINT", 1usize, libc::SIGINT)
                     } else {
-                        ("SIGTERM", 2usize, 143)
+                        ("SIGTERM", 2usize, libc::SIGTERM)
                     };
                     let watched = (SIGNAL_WATCH_MASK.load(Ordering::Relaxed) & bit) != 0;
                     if let Some((ref tx, ref intr)) = *SIGNAL_TX.lock().unwrap() {
                         if watched {
                             let _ = tx.send(HostEvent::Signal(sig_name));
                         } else {
-                            intr.request_abort();
+                            // @ref LLP 0019.003#44-child-processes — preserve signal
+                            // status for waitpid. A numeric exit is a different event.
                             crate::host::proc_ops::restore_tty_on_exit();
-                            std::process::exit(exit_code);
+                            unsafe {
+                                libc::signal(signal, libc::SIG_DFL);
+                                libc::raise(signal);
+                            }
+                            intr.request_abort();
+                            std::process::exit(128 + signal);
                         }
                     }
                 }

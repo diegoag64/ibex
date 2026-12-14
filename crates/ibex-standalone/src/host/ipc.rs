@@ -1,0 +1,319 @@
+//! @ref LLP 0019.003#44-child-processes — Unix IPC with Node's newline-delimited JSON framing.
+use super::{CliHostHandle, EVENT_LOOP, alloc_str_val, event_loop::HostEvent, throw_errno};
+use ibex_value::Value;
+use ibex_vm::{Vm, VmError, coerce::to_string_val};
+use std::{
+    cell::RefCell,
+    io::{self, BufRead, BufReader, Write},
+    net::Shutdown,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    process::Command,
+    sync::{
+        OnceLock,
+        mpsc::{self, Sender},
+    },
+    thread,
+};
+
+pub(super) const IPC: u16 = 130;
+static SOURCE_EXECUTABLE: OnceLock<bool> = OnceLock::new();
+thread_local! {
+    // Only the main CLI thread can claim the parent's endpoint. A file worker
+    // shares the OS environment but owns a different VM and event loop.
+    static INHERITED: RefCell<Option<(i32, UnixStream)>> = const { RefCell::new(None) };
+}
+
+/// Take the channel supplied by a parent before opening files or starting threads.
+///
+/// # Safety
+/// Called once, at CLI startup. The parent transfers exclusive ownership of
+/// the inherited socket above stderr. Never call after opening runtime handles.
+pub unsafe fn capture_parent_channel(source: bool) -> io::Result<()> {
+    let _ = SOURCE_EXECUTABLE.set(source);
+    let Some(fd) = std::env::var("NODE_CHANNEL_FD")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+    else {
+        return Ok(());
+    };
+    if std::env::var("NODE_CHANNEL_SERIALIZATION_MODE").is_ok_and(|s| s != "json") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported IPC serialization mode",
+        ));
+    }
+    let mut peer = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if fd < 0
+        || unsafe { libc::getsockname(fd, peer.as_mut_ptr().cast(), &mut len) } != 0
+        || unsafe { peer.assume_init().ss_family as i32 } != libc::AF_UNIX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an inherited Unix IPC socket",
+        ));
+    }
+    // Leave the standard descriptors owned by stdio. All other inherited
+    // channels belong exclusively to this CLI and must not leak into exec.
+    let owned = if fd < 3 {
+        unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) }
+    } else {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fd
+    };
+    if owned < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = unsafe { UnixStream::from_raw_fd(owned) };
+    INHERITED.with_borrow_mut(|slot| *slot = Some((fd, stream)));
+    Ok(())
+}
+
+pub(super) fn prepare(cmd: &mut Command, fd: i32) -> io::Result<UnixStream> {
+    let (local, peer) = UnixStream::pair()?;
+    cmd.env("NODE_CHANNEL_FD", fd.to_string())
+        .env("NODE_CHANNEL_SERIALIZATION_MODE", "json");
+    // Both ends remain close-on-exec in this process. Only async-signal-safe
+    // descriptor operations may run in the child between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            let raw = peer.as_raw_fd();
+            let rc = if raw == fd {
+                libc::fcntl(raw, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(raw, fd)
+            };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    Ok(local)
+}
+
+pub enum Event {
+    Read(Option<String>),
+    Written(Option<io::Error>),
+}
+
+pub struct Channel {
+    socket: UnixStream,
+    next: Sender<()>,
+    referenced: bool,
+    writing: bool,
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+// Only helper threads wait. The descriptors share O_NONBLOCK, including
+// the copy used for immediate writes on the JS thread.
+fn wait(socket: &UnixStream, events: i16) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    loop {
+        if unsafe { libc::poll(&mut fd, 1, -1) } > 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+fn read_frame(reader: &mut BufReader<UnixStream>) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    loop {
+        // Partial UTF-8 sequences can straddle socket reads.
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(_) if bytes.last() == Some(&b'\n') => {
+                return String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into());
+            }
+            Ok(_) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wait(reader.get_ref(), libc::POLLIN)?
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_tail(writer: &mut UnixStream, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(writer, libc::POLLOUT)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+impl Channel {
+    pub(super) fn active(&self) -> bool {
+        self.referenced || self.writing
+    }
+
+    pub(super) fn start(
+        id: u64,
+        socket: UnixStream,
+        events: Sender<HostEvent>,
+    ) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        let mut reader = BufReader::new(socket.try_clone()?);
+        let (next, ready) = mpsc::channel();
+        thread::Builder::new()
+            .name("ibex-ipc-read".into())
+            .spawn(move || {
+                // Acknowledge one frame per event-loop turn. Never accumulate an
+                // unbounded queue of owned messages behind a blocked JS thread.
+                loop {
+                    let Ok(line) = read_frame(&mut reader) else {
+                        let _ = events.send(HostEvent::Ipc(id, Event::Read(None)));
+                        break;
+                    };
+                    if events
+                        .send(HostEvent::Ipc(id, Event::Read(Some(line))))
+                        .is_err()
+                        || ready.recv().is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            socket,
+            next,
+            referenced: id != 0,
+            writing: false,
+        })
+    }
+
+    fn send(&mut self, id: u64, mut line: String, events: Sender<HostEvent>) -> io::Result<usize> {
+        if self.writing {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        line.push('\n');
+        // Small sends must already be in the kernel if JS immediately calls
+        // process.exit(). Never let a full socket stall the VM or its reader.
+        let bytes = line.as_bytes();
+        let offset = loop {
+            match self.socket.write(bytes) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break 0,
+                Err(e) => return Err(e),
+            }
+        };
+        let remaining = bytes.len() - offset;
+        if remaining != 0 {
+            let mut writer = self.socket.try_clone()?;
+            thread::Builder::new()
+                .name("ibex-ipc-write".into())
+                .spawn(move || {
+                    let error = write_tail(&mut writer, &line.as_bytes()[offset..]).err();
+                    let _ = events.send(HostEvent::Ipc(id, Event::Written(error)));
+                })?;
+            self.writing = true;
+        }
+        Ok(remaining)
+    }
+}
+
+pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or(0.);
+    let id = number(0) as u64;
+    let action = number(1) as u8;
+    if action == 0 {
+        let Some((fd, socket)) = INHERITED.with_borrow_mut(Option::take) else {
+            return Ok(Value::from_f64(-1.));
+        };
+        let tx = EVENT_LOOP.with_borrow(|el| el.sender());
+        let channel =
+            Channel::start(0, socket, tx).map_err(|e| throw_errno(vm, &e, "open", None))?;
+        EVENT_LOOP.with_borrow_mut(|el| el.channels.insert(0, channel));
+        return Ok(Value::from_f64(fd as f64));
+    }
+    if action == 5 {
+        return Ok(Value::from_bool(SOURCE_EXECUTABLE.get() == Some(&true)));
+    }
+    let line = if action == 3 {
+        Some(to_string_val(
+            vm,
+            args.get(2).copied().unwrap_or(Value::UNDEFINED),
+        )?)
+    } else {
+        None
+    };
+    let result = EVENT_LOOP.with_borrow_mut(|el| {
+        if action == 4 {
+            el.channels.remove(&id);
+            return Ok(0);
+        }
+        let tx = el.sender();
+        let Some(ch) = el.channels.get_mut(&id) else {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        };
+        if let Some(line) = line {
+            return ch.send(id, line, tx);
+        }
+        ch.referenced = action == 1;
+        Ok(0)
+    });
+    result
+        .map(|n| Value::from_f64(n as f64))
+        .map_err(|e| throw_errno(vm, &e, "write", None))
+}
+
+pub(super) fn deliver(
+    handle: &CliHostHandle,
+    vm: &mut Vm,
+    id: u64,
+    event: Event,
+) -> Result<(), VmError> {
+    let Some(next) = EVENT_LOOP.with_borrow_mut(|el| {
+        let ch = el.channels.get_mut(&id)?;
+        if matches!(event, Event::Written(_)) {
+            ch.writing = false;
+        }
+        Some(ch.next.clone())
+    }) else {
+        return Ok(());
+    };
+    let (kind, value) = match event {
+        Event::Read(Some(line)) => (
+            4.,
+            alloc_str_val(vm, &line).map_err(|_| VmError::OutOfMemory)?,
+        ),
+        Event::Read(None) => (4., Value::NULL),
+        Event::Written(error) => (
+            5.,
+            error.map_or(Value::NULL, |e| throw_errno(vm, &e, "write", None)),
+        ),
+    };
+    let result = handle.call_hook(
+        vm,
+        "onChildEvent",
+        &[Value::from_f64(id as f64), Value::from_f64(kind), value],
+    );
+    if kind == 4. {
+        let _ = next.send(());
+    }
+    result
+}

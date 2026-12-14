@@ -626,12 +626,23 @@ fn report_vm_error(vm: &Vm, err: &VmError) {
 fn execute_run(opts: RunOpts) -> i32 {
     let mut print_result = false;
     let mut source_entry = None;
+    let js_entry;
     let (ibc_bytes, required_profile, script_label) = match opts.source {
-        RunSource::File(ref path) => {
-            let meta = match fs::metadata(path) {
-                Ok(m) => m,
+        RunSource::File(ref requested) => {
+            // @ref LLP 0019.003#6-source-loader — extensionless main scripts
+            // also occur in fork(). argv[1] keeps the spelling passed by the caller.
+            let (path, meta) = match fs::metadata(requested) {
+                Ok(meta) => (requested, meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && requested.extension().is_none() => {
+                    js_entry = requested.with_extension("js");
+                    let Ok(meta) = fs::metadata(&js_entry) else {
+                        eprintln!("ibex: {}: {e}", requested.display());
+                        return EXIT_USAGE_OR_IO;
+                    };
+                    (&js_entry, meta)
+                }
                 Err(e) => {
-                    eprintln!("ibex: {}: {e}", path.display());
+                    eprintln!("ibex: {}: {e}", requested.display());
                     return EXIT_USAGE_OR_IO;
                 }
             };
@@ -639,8 +650,8 @@ fn execute_run(opts: RunOpts) -> i32 {
                 eprintln!("ibex: {}: is a directory", path.display());
                 return EXIT_USAGE_OR_IO;
             }
-            let label = std::path::absolute(path)
-                .unwrap_or_else(|_| path.clone())
+            let label = std::path::absolute(requested)
+                .unwrap_or_else(|_| requested.clone())
                 .to_string_lossy()
                 .into_owned();
             if !meta.is_file() {
@@ -1224,6 +1235,12 @@ fn execute_build(opts: BuildOpts) -> i32 {
 }
 
 fn main() {
+    // SAFETY: claim any inherited IPC socket before opening files or launching threads.
+    #[cfg(unix)]
+    if let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(true) } {
+        eprintln!("ibex: {e}");
+        process::exit(1);
+    }
     let raw_cli: Vec<String> = env::args().skip(1).collect();
     let wants_json = raw_cli.first().map(String::as_str) == Some("build")
         && raw_cli.iter().any(|a| a == "--json");

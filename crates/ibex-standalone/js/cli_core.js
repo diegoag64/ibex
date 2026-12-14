@@ -447,7 +447,12 @@ export function init(host, standalone) {
     }
     listeners(type) { return (this._events?.[type] || []).map((f) => f._orig || f); }
     rawListeners(type) { return (this._events?.[type] || []).slice(); }
-    listenerCount(type) { return (this._events?.[type] || []).length; }
+    listenerCount(type, listener) {
+      const list = this._events?.[type];
+      if (!list) return 0;
+      if (typeof listener !== "function") return list.length;
+      return list.filter(fn => fn === listener || fn._orig === listener).length;
+    }
     eventNames() { return Object.keys(this._events || {}); }
     emit(type, ...args) {
       const list = this._events?.[type];
@@ -462,15 +467,6 @@ export function init(host, standalone) {
       return true;
     }
   }
-  EventEmitter.once = function (emitter, name) {
-    return new Promise((resolve, reject) => {
-      const onEv = (...args) => { emitter.off("error", onErr); resolve(args); };
-      const onErr = (err) => { emitter.off(name, onEv); reject(err); };
-      emitter.once(name, onEv);
-      if (name !== "error") emitter.once("error", onErr);
-    });
-  };
-
   class Stream extends EventEmitter { static Stream = Stream; }
   // @ref LLP 0019.003#51-duplex-tcp — expose live queue state to older stream consumers.
   function writableState(s) {
@@ -1259,6 +1255,7 @@ export function init(host, standalone) {
   proc.title = "ibex";
   proc.exitCode = undefined;
   proc.stdin = stdinStream;
+  proc.openStdin = () => stdinStream.resume();
   proc.stdout = stdoutStream;
   proc.stderr = stderrStream;
   proc.cwd = () => host.cwd();
@@ -1384,6 +1381,7 @@ export function init(host, standalone) {
       ? handle._ctx.pathToFileURL(proc.argv[1]).href
       : "file://" + (proc.argv[1] || "");
     loadEnv();
+    handle._ctx.restoreIpc?.();
     const sz = host.ttySize();
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
@@ -1438,8 +1436,21 @@ export function init(host, standalone) {
   globalThis.__ibex_main_url = "file://" + (proc.argv[1] || "");
   globalThis.__ibex_node_modules = modules;
 
+  // @ref LLP 0019.003#4-scheduling — let the next event run after a handled
+  // exception. Keep the original throw when no uncaughtException handler exists.
+  function turn(fn) {
+    if (!standalone) return fn;
+    return (...args) => {
+      try { return fn(...args); }
+      catch (err) {
+        proc.emit("uncaughtExceptionMonitor", err, "uncaughtException");
+        if (!proc.emit("uncaughtException", err, "uncaughtException")) throw err;
+      }
+    };
+  }
   const handle = {
-    onTimer, onStdinChunk, onStdinEof, onChildEvent, onSignal, onBeforeExit, onExit,
+    onTimer:turn(onTimer), onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
+    onChildEvent:turn(onChildEvent), onSignal:turn(onSignal), onBeforeExit, onExit,
     refreshRuntime, getExitCode, drainTicks,
     _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, getOsInfo: () => osInfo, activeChildren, modules },
   };

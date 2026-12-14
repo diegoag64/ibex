@@ -169,6 +169,8 @@ export function init(bridge) {
   let signalAddInternalHook;
   let signalRemoveInternalHook;
   let targetDispatchTrusted;
+  let listenerAccess;
+  const protectedOnce = Object.freeze({once:true});
 
   function parseListenerOptions(options) {
     if (options === undefined || options === null) {
@@ -195,6 +197,16 @@ export function init(bridge) {
     #listeners = new Map();
 
     static {
+      // @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — the standalone
+      // host needs copies of callbacks, never the private listener records or trusted dispatch.
+      const add = EventTarget.prototype.addEventListener;
+      listenerAccess = {
+        list(target, type) {
+          const entries = target.#listeners.get(String(type));
+          return entries ? entries.map(entry => entry.callback) : [];
+        },
+        watchAbort(target, fn) { add.call(target, "abort", fn, protectedOnce); },
+      };
       targetDispatchTrusted = (target, ev) => {
         return target.#dispatchInner(ev, true);
       };
@@ -236,6 +248,7 @@ export function init(bridge) {
         callback,
         capture: opts.capture,
         once: opts.once,
+        resistStop: options === protectedOnce,
         passive: opts.passive,
         removed: false,
         signal: opts.signal,
@@ -295,9 +308,8 @@ export function init(bridge) {
           // Snapshot current listeners so add/remove during dispatch follows DOM §2.9.
           const snapshot = list.slice();
           for (let i = 0; i < snapshot.length; i++) {
-            if (eventIsImmediateStopped(event)) break;
             const entry = snapshot[i];
-            if (entry.removed) continue;
+            if (entry.removed || (eventIsImmediateStopped(event) && !entry.resistStop)) continue;
             if (entry.once) {
               entry.removed = true;
               if (entry.signal !== undefined && entry.abortRemover !== null) {
@@ -568,6 +580,7 @@ export function init(bridge) {
     signalAddInternalHook,
     signalRemoveInternalHook,
     targetDispatchTrusted,
+    listenerAccess,
     eventMakeTrusted,
   };
 }

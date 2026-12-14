@@ -308,6 +308,10 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_GET_ENV_PAIRS => {
             let mut pairs = Vec::new();
             for (k, v) in env::vars() {
+                #[cfg(unix)]
+                if matches!(k.as_str(), "NODE_CHANNEL_FD" | "NODE_CHANNEL_SERIALIZATION_MODE") {
+                    continue;
+                }
                 pairs.push(k);
                 pairs.push(v);
             }
