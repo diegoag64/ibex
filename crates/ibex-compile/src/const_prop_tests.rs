@@ -985,3 +985,58 @@ function benchMain() { return makeAdder((n) => n * 3)(15); }
     // (15 >>> 1) + 30 + 60 = 7 + 90 = 97
     assert_eq!(run_script(factory_src).unwrap(), "97");
 }
+
+#[test]
+fn classic_jsx_preserves_implicit_factory_hoisting_and_tdz() {
+    let source = r#"
+Function.prototype.createElement = function () { return this(); };
+function plain() {
+    return <div />;
+    function React() { return 42; }
+}
+function early() {
+    return <div />;
+    let x = 1;
+    function React() { return x; }
+}
+function viaHelper() {
+    return <></>;
+    const x = 1;
+    function React() { return read(); }
+    function read() { return x; }
+}
+function result(fn) {
+    try { return fn(); } catch (e) { return e.name; }
+}
+globalThis.answer = [result(plain), result(early), result(viaHelper)].join(",");
+"#;
+    let opts = CompileOptions {
+        filename: "factory.jsx".into(),
+        ..Default::default()
+    };
+    let bytes = compile_source(source, &opts).unwrap();
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+        lockdown: false,
+        ..Default::default()
+    })
+    .unwrap();
+    vm.run_module(bytes).unwrap();
+    let answer = vm.get_global("answer");
+    assert_eq!(vm.format_value(answer), "42,ReferenceError,ReferenceError");
+}
+
+#[test]
+fn flat_function_chain_reaches_the_function_limit_without_recursion() {
+    use std::fmt::Write;
+
+    // Analysis runs before the function count check. Only the reference graph is deep.
+    let mut src = String::from("function make() { let x = 1; function f0() { return x; }");
+    for i in 1..4096 {
+        write!(src, "function f{i}() {{ return f{}(); }}", i - 1).unwrap();
+    }
+    src.push_str("return f4095; }");
+    let mut opts = CompileOptions::default();
+    opts.limits.max_functions = 100;
+    let err = compile_source(&src, &opts).unwrap_err();
+    assert_eq!(err.diagnostics[0].code, "E_TOO_MANY_FUNCTIONS");
+}

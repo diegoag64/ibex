@@ -850,9 +850,13 @@ impl<'a> Analysis<'a> {
             result.writes.insert(symbol, writes);
             result.all_refs.insert(symbol, all_refs);
         }
-        result.compute_tdz(&nodes, root);
-        result.finalize_class_field_captures(&nodes)?;
-        result.propagate_const_literals(&nodes);
+        // The script-root TDZ check also consults the positions of direct references.
+        if result.jsx_runtime_mod.is_none() {
+            for (&pos, &sym) in &result.jsx_react_symbols {
+                result.all_refs.entry(sym).or_default().push(Span::new(pos, pos + 1));
+            }
+        }
+        result.analyze_initialization(&nodes)?;
         if !result.tdz.is_empty() || result.has_module_default_synth {
             result.atoms.push("ReferenceError".into());
         }
@@ -1268,7 +1272,8 @@ impl<'a> Analysis<'a> {
         self.tdz.contains(&symbol)
     }
 
-    fn compute_tdz(&mut self, nodes: &oxc_semantic::AstNodes<'a>, root: ScopeId) {
+    pub(crate) fn compute_tdz(&mut self, nodes: &oxc_semantic::AstNodes<'a>, earliest: &[u32]) {
+        let root = self.scoping.root_scope_id();
         fn collect_pat_syms(pat: &BindingPattern<'_>, out: &mut Vec<SymbolId>) {
             match pat {
                 BindingPattern::BindingIdentifier(id) => {
@@ -1340,7 +1345,6 @@ impl<'a> Analysis<'a> {
             }
         }
         let mut root_promotions = Vec::new();
-        let mut tdz_visited = Vec::new();
         for (symbol, (init_done_pos, in_switch, in_fn_body)) in decl_info {
             let scope = self.scoping.symbol_scope_id(symbol);
             if scope == root {
@@ -1404,26 +1408,14 @@ impl<'a> Analysis<'a> {
                         needs = true;
                         break;
                     }
-                } else if in_fn_body {
-                    tdz_visited.clear();
-                    if crate::spill::fn_reachable_before(
-                        self,
-                        nodes,
-                        owner,
-                        r_fn,
-                        init_done_pos,
-                        &mut tdz_visited,
-                    ) {
-                        needs = true;
-                        break;
-                    }
                 } else {
                     let mut cur = r_fn;
                     while cur != owner {
                         let before_or_hoisted = match self.functions[cur as usize] {
                             Unit::Function(f) => {
-                                f.r#type == FunctionType::FunctionDeclaration
-                                    || f.span.start < init_done_pos
+                                f.span.start < init_done_pos
+                                    || (f.r#type == FunctionType::FunctionDeclaration
+                                        && (!in_fn_body || earliest[cur as usize] < init_done_pos))
                             }
                             Unit::Arrow(f) => f.span.start < init_done_pos,
                             _ => true,
