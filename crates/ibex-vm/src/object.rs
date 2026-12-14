@@ -642,12 +642,14 @@ pub fn get_prop_result(
                     return crate::descriptor::read_own_prop_value(vm, receiver, arr_props, desc);
                 }
             }
-            if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+            let arr_idx = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom));
+            if let Some(i) = arr_idx
                 && array_has(vm, ptr, i as usize)
             {
                 return Ok(array_get(vm, ptr, i as usize));
             }
-            let synth = if arr_proto == vm.roots.intrinsics.array_proto {
+            // @ref LLP 0007.016#21-length-lowering--synth_shape_array-pic_coll_size-lowerrs-objectrs — never cache array-index misses on SYNTH_SHAPE_ARRAY
+            let synth = if arr_idx.is_none() && arr_proto == vm.roots.intrinsics.array_proto {
                 if arr_props.is_null() {
                     crate::abi::SYNTH_SHAPE_ARRAY
                 } else {
@@ -655,7 +657,6 @@ pub fn get_prop_result(
                     if !vm.shapes.is_dict(ph_sh)
                         && ph_sh < 0x8000_0000
                         && atom != vm.wk.proto_key
-                        && crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)).is_none()
                     {
                         ph_sh | 0x8000_0000
                     } else {

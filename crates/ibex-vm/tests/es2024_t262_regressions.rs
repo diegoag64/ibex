@@ -210,3 +210,133 @@ fn cyclic_static_esm_namespace_tdz_and_default_name() {
     );
     assert_eq!(out, "Module,a|default|z,default,ReferenceError:42,99");
 }
+
+#[test]
+fn array_index_destructuring_does_not_poison_synth_pic() {
+    // 1. Default lockdown: empty -> non-empty, holes, delete, length changes, own getter, megamorphic, ordinary reads.
+    let out = eval_str(
+        r#"
+        function get0Empty(a) { const { "0": v } = a; return v; }
+        function get2Short(a) { const { "2": v } = a; return v; }
+        function get0Hole(a) { const { "0": v } = a; return v; }
+        function get0Del(a) { const { "0": v } = a; return v; }
+        function get0Len(a) { const { "0": v } = a; return v; }
+        function get0Getter(a) { const { "0": v } = a; return v; }
+        function get0Mega(a) { const { "0": v } = a; return v; }
+
+        const emptyThenFull = [get0Empty([]), get0Empty([42]), get2Short([1]), get2Short([1, 2, 77])];
+
+        const sparse = [, 2];
+        const holeCase = [get0Hole(sparse), get0Hole([99]), get0Hole(new Array(3)), get0Hole([88])];
+
+        const mut = [10, 20];
+        const beforeDel = get0Del(mut);
+        delete mut[0];
+        const afterDel = get0Del(mut);
+        mut[0] = 30;
+        const afterReassign = get0Del(mut);
+
+        const lenArr = [11];
+        const l1 = get0Len(lenArr);
+        lenArr.length = 0;
+        const l2 = get0Len(lenArr);
+        lenArr.push(42);
+        const l3 = get0Len(lenArr);
+        lenArr.pop();
+        const l4 = get0Len(lenArr);
+        lenArr.push(99);
+        const l5 = get0Len(lenArr);
+
+        let ownGetterHits = 0;
+        const withGetter = [];
+        Object.defineProperty(withGetter, "0", {
+            get() { ownGetterHits++; return 500 + ownGetterHits; },
+            configurable: true,
+        });
+        const ownG = [get0Getter(withGetter), get0Getter([55]), get0Getter(withGetter), ownGetterHits];
+
+        // Overflow 4-entry PIC into mega_get, then read [] followed by [42].
+        const megaObjs = [{ "0": 1 }, { a: 1, "0": 2 }, { a: 1, b: 2, "0": 3 }, { a: 1, b: 2, c: 3, "0": 4 }];
+        let megaSum = 0;
+        for (let i = 0; i < megaObjs.length; i++) megaSum += get0Mega(megaObjs[i]);
+        const megaCase = [megaSum, get0Mega([]), get0Mega([42])];
+
+        const ord = [7, 8];
+        const ordReads = [ord[0], ord["0"], ord.length, ord.slice(0).join(":")];
+
+        const fmt = (xs) => xs.map(String).join(":");
+        return [
+            fmt(emptyThenFull),
+            fmt(holeCase),
+            fmt([beforeDel, afterDel, afterReassign]),
+            fmt([l1, l2, l3, l4, l5]),
+            fmt(ownG),
+            fmt(megaCase),
+            fmt(ordReads),
+        ].join("|");
+        "#,
+    );
+    assert_eq!(
+        out,
+        "undefined:42:undefined:77|undefined:99:undefined:88|10:undefined:30|11:undefined:42:undefined:99|501:55:502:2|10:undefined:42|7:7:2:7:8"
+    );
+
+    // 2. Mutable prototype (--no-lockdown): inherited Array.prototype[0] data, getter, and write-only accessor (incl. mega_get).
+    let proto_src = r#"
+        globalThis.__out = String((function() {
+            function get0Data(a) { const { "0": v } = a; return v; }
+            function get0Get(a) { const { "0": v } = a; return v; }
+            function get0Wo(a) { const { "0": v } = a; return v; }
+            const fmt = (xs) => xs.map(String).join(":");
+
+            Array.prototype[0] = "proto";
+            const d = [get0Data([]), get0Data([42]), get0Data([, 1])];
+            delete Array.prototype[0];
+
+            let hits = 0;
+            Object.defineProperty(Array.prototype, "0", {
+                get() { hits++; return "g" + this.length; },
+                configurable: true,
+            });
+            const g = [get0Get([]), get0Get([42]), get0Get([, 1]), hits];
+            delete Array.prototype[0];
+
+            Object.defineProperty(Array.prototype, "0", {
+                set() {},
+                configurable: true,
+            });
+            // Fill PIC to exercise mega_get path too.
+            get0Wo({ "0": 1 }); get0Wo({ a: 1, "0": 2 }); get0Wo({ a: 1, b: 2, "0": 3 }); get0Wo({ a: 1, b: 2, c: 3, "0": 4 });
+            const wo = [get0Wo([]), get0Wo([42])];
+            delete Array.prototype[0];
+
+            return [fmt(d), fmt(g), fmt(wo)].join("|");
+        })());
+    "#;
+    let bc = compile_source(proto_src, &CompileOptions::default()).expect("compile");
+    let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).expect("vm");
+    vm.run_module(bc).expect("run");
+    let v = vm.get_global("__out");
+    let proto_out = unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) };
+    assert_eq!(proto_out, "proto:42:proto|g0:42:g2:2|undefined:42");
+
+    // 3. Cache preservation: non-index Array property reads still hit SYNTH_SHAPE_ARRAY PIC.
+    let cache_src = r#"
+        function readNonIdx(a) {
+            return (a.push === Array.prototype.push ? 1 : 0) + (a.nonExistent === undefined ? 1 : 0);
+        }
+        let s = 0;
+        for (let i = 0; i < 100; i++) s += readNonIdx([i]);
+        globalThis.__out = String(s);
+    "#;
+    let bc_cache = compile_source(cache_src, &CompileOptions::default()).expect("compile");
+    let mut vm_cache = Vm::new(VmConfig::default()).expect("vm");
+    vm_cache.run_module(bc_cache).expect("run");
+    let vc = vm_cache.get_global("__out");
+    assert_eq!(unsafe { heap_string_to_rust(&vm_cache.heap, vc.as_ptr().unwrap()) }, "200");
+    assert!(
+        vm_cache.slow_get_by_id_cnt <= 10,
+        "non-index Array reads must remain PIC-cached on SYNTH_SHAPE_ARRAY, got {} slow_get_by_id",
+        vm_cache.slow_get_by_id_cnt
+    );
+}
