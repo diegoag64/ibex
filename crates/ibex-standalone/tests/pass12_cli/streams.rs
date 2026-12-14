@@ -20,6 +20,146 @@ fn check(script: &str, flags: &[&str], stress: bool) {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#45-worker-threads — exercise both standalone graph consumers.
+#[test]
+fn structured_clone_graph_and_buffer_ownership() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+import {isAscii, isUtf8} from "node:buffer";
+const b = new ArrayBuffer(12), v = new Uint8Array(b,2,6), spare = new ArrayBuffer(1);
+v.set([1,2,3,4]);
+const root = {v, b, d:new DataView(b,4,2), error:new TypeError("test"), hole:[,42],
+  bytes:Buffer.from([1,2]), boxed:Object(42n), m:new Map(), s:new Set()};
+root.m.set(root,v);
+root.s.add(root);
+root.error.cause = root;
+const copy = structuredClone(root);
+assert.notEqual(copy.b,b);
+assert.equal(copy.d.buffer,copy.v.buffer);
+v[0] = 9;
+assert.equal(copy.v[0],1);
+
+const list = new Set([b,spare]);
+const clone = structuredClone(root,{transfer:list});
+assert.ok(b.detached && spare.detached);
+assert.equal(v.byteLength,0);
+assert.equal(clone.v.byteOffset,2);
+assert.equal(clone.v[0],9);
+assert.equal(clone.d.getUint8(0),3);
+assert.equal(clone.d.buffer,clone.b);
+assert.equal(clone.m.get(clone),clone.v);
+assert.ok(clone.s.has(clone));
+assert.equal(clone.error.cause,clone);
+assert.equal(clone.bytes.constructor,Uint8Array);
+assert.equal(clone.boxed.valueOf(),42n);
+assert.ok(!(0 in clone.hole));
+for (const validate of [isUtf8,isAscii]) assert.throws(() => validate(b),{code:"ERR_INVALID_STATE"});
+
+const valid = new ArrayBuffer(9,{maxByteLength:16});
+const opts = {transfer:[valid]};
+assert.equal(structuredClone(valid).maxByteLength,16);
+for (const bad of [b, v, () => {}, Promise.resolve(), new Proxy({},{}), Symbol("fail")])
+  assert.throws(() => structuredClone({bad},opts),{name:"DataCloneError",code:25});
+assert.throws(() => structuredClone({get fail(){ throw Error("failure"); }},opts),/failure/);
+assert.throws(() => structuredClone(valid,{transfer:[valid,valid]}),{name:"DataCloneError"});
+assert.equal(valid.byteLength,9);
+const ex = new DOMException("message","DataCloneError");
+const err = structuredClone(ex);
+assert.ok(err instanceof DOMException);
+assert.equal(err.stack,ex.stack);
+assert.equal(err.code,25);
+console.log("ok");
+"#,
+        &[],
+        true,
+    );
+}
+
+#[cfg(feature = "web-fetch")]
+#[test]
+fn structured_clone_web_streams_and_file() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+const f = new File(["test"],"x",{lastModified:123,type:"TEXT/plain"});
+const file = structuredClone(f);
+assert.ok(file instanceof File);
+assert.equal(file.name,"x");
+assert.equal(file.lastModified,123);
+assert.equal(file.type,"text/plain");
+assert.equal(await file.text(),"test");
+for (const bad of [new Headers(), new Request("http://localhost/"), new Response(), new FormData()])
+  assert.throws(() => structuredClone(bad),{name:"DataCloneError"});
+const input = {n:42};
+const r = new ReadableStream({start(c){ c.enqueue(input); c.close(); }});
+const t = new TransformStream({transform(v,c){ c.enqueue({n:v.n+1}); }});
+const received = [];
+let done;
+// Node's transferred streams do not keep the process alive on their own.
+const guard = setTimeout(() => assert.fail("sink did not close"),5000);
+const finished = new Promise(resolve => done = resolve);
+const w = new WritableStream({write(x){ received.push(x); },close(){ done(); }});
+assert.throws(() => structuredClone(t,{transfer:[t,t.readable]}),{name:"DataCloneError"});
+const x = structuredClone({r,w,t},{transfer:[r,w,t]});
+assert.ok(r.locked && w.locked && t.readable.locked && t.writable.locked);
+const reader = x.r.getReader(), obj = (await reader.read()).value;
+assert.deepEqual(obj,input);
+assert.notEqual(obj,input);
+assert.ok((await reader.read()).done);
+assert.ok(!r.locked);
+const sink = x.t.readable.pipeTo(x.w), writer = x.t.writable.getWriter();
+await writer.write(obj);
+await writer.close();
+await sink;
+await finished;
+clearTimeout(guard);
+assert.deepEqual(received,[{n:43}]);
+console.log("ok");
+"#,
+        &[],
+        true,
+    );
+}
+
+#[cfg(all(feature = "workers", feature = "web-fetch"))]
+#[test]
+fn structured_clone_worker_marks_and_queued_ports() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+import {MessageChannel,receiveMessageOnPort,markAsUncloneable,markAsUntransferable} from "node:worker_threads";
+const {port1:a,port2:b} = new MessageChannel();
+a.postMessage("pending");
+const marked = {};
+markAsUncloneable(marked);
+assert.throws(() => structuredClone({marked},{transfer:[b]}),{name:"DataCloneError"});
+assert.throws(() => a.postMessage({marked}),{name:"DataCloneError"});
+const {p,q} = structuredClone({p:b,q:b},{transfer:[b]});
+assert.equal(p,q);
+assert.equal(receiveMessageOnPort(p).message,"pending");
+const shared = new SharedArrayBuffer(8);
+const {v,mem} = structuredClone({v:new Int32Array(shared),mem:shared});
+assert.notEqual(mem,shared);
+assert.equal(v.buffer,mem);
+v[0] = 7;
+assert.equal(new Int32Array(shared)[0],7);
+const blob = new Blob(["bytes"]);
+p.postMessage({blob,again:blob});
+const h = receiveMessageOnPort(a).message;
+assert.equal(h.blob,h.again);
+assert.equal(await h.blob.text(),"bytes");
+markAsUntransferable(p);
+assert.throws(() => structuredClone(p,{transfer:[p]}),{name:"DataCloneError"});
+p.close();
+a.close();
+console.log("ok");
+"#,
+        &[],
+        true,
+    );
+}
+
 #[test]
 fn stream_construction_gates_demand_and_teardown() {
     check(

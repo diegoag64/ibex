@@ -228,6 +228,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   let responseMakeInternal;
   let responseMakeStreaming;
   let responseTakeForServer;
+  let responseIsResponse;
 
   class Response {
     #status = 200;
@@ -242,6 +243,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     #bodyUsed = false;
 
     static {
+      responseIsResponse = v => v !== null && typeof v === "object" && (#status in v);
       responseMakeInternal = (status, statusText, url, redirected, headerPairs, bodyBytesOrNull, respType) => {
         const r = new Response(null, { status: status === 0 ? 200 : status, statusText: statusText ?? "" });
         r.#status = status;
@@ -282,7 +284,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       };
       // @ref LLP 0019.002#2-pay-for-what-you-use-guarantees--upstream-change-ledger — zero-stream buffered/streaming Response extraction for Ibex.serve
       responseTakeForServer = (resp) => {
-        if (resp === null || resp === undefined || typeof resp !== "object" || !(#status in resp)) {
+        if (!responseIsResponse(resp)) {
           throw new TypeError("Ibex.serve fetch handler must return a Response");
         }
         if (resp.#status === 0 || resp.#type === "error") {
@@ -771,7 +773,16 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   globalThis.Request = Request;
 
   return {
-    streamAccess: streamsInternal.streamAccess,
+    // @ref LLP 0019.003#45-worker-threads — keep the byte store private to
+    // Web Core. The message encoder can only take a snapshot of a real Blob.
+    streamAccess: {
+      ...streamsInternal.streamAccess,
+      isBlob: dataInternal.blobIsBlob,
+      isFile: dataInternal.fileIsFile,
+      isUncloneable: x => requestIsRequest(x) || responseIsResponse(x) ||
+        dataInternal.headersIsHeaders(x) || dataInternal.formDataIsFormData(x),
+      copyBlob: value => dataInternal.blobGetBytes(value).slice().buffer,
+    },
     responseMakeInternal,
     responseMakeStreaming,
     responseTakeForServer,

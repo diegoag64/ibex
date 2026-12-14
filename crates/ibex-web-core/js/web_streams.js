@@ -74,7 +74,7 @@ export function init(bridge) {
     get [Symbol.toStringTag]() { return "CountQueuingStrategy"; }
   }
 
-  let getRS, getWS, byobInvalidate;
+  let getRS, getWS, transformEnds, byobInvalidate;
 
   // ---- ReadableStream core & controllers ----
   const rsHasDefault = (rs) => rs.reader !== null && rs.reader.kind === "default";
@@ -991,7 +991,18 @@ export function init(bridge) {
 
   class TransformStream {
     #readable; #writable;
+    static {
+      transformEnds = v => v !== null && typeof v === "object" && (#readable in v)
+        ? [v.#readable, v.#writable] : undefined;
+    }
     constructor(transformer = undefined, writableStrategy = undefined, readableStrategy = undefined) {
+      // @ref LLP 0019.003#45-worker-threads — the original transform still
+      // runs its algorithms. Only its two public endpoints have moved.
+      if (transformer === INTERNAL) {
+        this.#writable = writableStrategy;
+        this.#readable = readableStrategy;
+        return;
+      }
       const tf = objectArg(transformer, "transformer"), wStrat = dictArg(writableStrategy, "writableStrategy"),
         rStrat = dictArg(readableStrategy, "readableStrategy");
       if (tf.readableType !== undefined) throw new RangeError("Invalid TransformStream readableType");
@@ -1188,6 +1199,8 @@ export function init(bridge) {
 
   const streamAccess = {
     isReadableStream, isWritableStream: v => getWS(v) !== null,
+    transformEnds, joinTransform: (readable, writable) => new TransformStream(INTERNAL, writable, readable),
+    isLocked: v => !!(getRS(v)?.reader || getWS(v)?.writer),
     isDisturbed:isReadableStreamDisturbed,
     state: v => (getRS(v) || getWS(v))?.state,
     observe,

@@ -7,135 +7,14 @@ export function init(host, handle) {
   const SPAWN = 7, INITIAL = 8, KEEP = 9, STOP = 10, ARGV = 11, WAIT = 12;
   const ports = new Map(), workers = new Map();
   const owned = new WeakMap(), key = Symbol("MessagePort");
-  const uncloneable = new WeakSet(), untransferable = new WeakSet();
   let environment = new Map();
-  function cloneError(message) { return new DOMException(message, "DataCloneError"); }
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
-  // One flat stream of scalars and buffer owners. Assign a graph index before
-  // visiting children so references can point back to their enclosing object.
-  const UNDEFINED=0, NULL=1, BOOL=2, NUMBER=3, TEXT=4, BIG=5, BACK=6,
-    ARRAY=7, RECORD=8, MAP=9, SET=10, DATE=11, REGEXP=12, ERROR=13, BINARY=14, VIEW=15, PORT=16;
   function send(op, target, value, transfer) {
-    const fields = [], ids = [], buffers = [], seen = new Map(), moved = new Set();
-    for (const item of transfer || []) {
-      if (moved.has(item)) throw cloneError("Transfer list contains duplicate " +
-        (item instanceof MessagePort ? "MessagePort" : "ArrayBuffer"));
-      if (untransferable.has(item)) throw cloneError("Cannot transfer object of unsupported type");
-      if (item instanceof MessagePort) {
-        if (!owned.has(item)) throw cloneError("MessagePort in transfer list is already detached");
-        const id = owned.get(item);
-        if (id === target) throw cloneError("Transfer list contains source port");
-        ids.push(id);
-      } else if (item instanceof ArrayBuffer) {
-        try { new Uint8Array(item); }
-        catch { throw cloneError("Cannot transfer object of unsupported type"); }
-        buffers.push(item);
-      } else throw cloneError("Found invalid object in transferList");
-      moved.add(item);
-    }
-    function encode(x) {
-      if (x === undefined) return fields.push(UNDEFINED);
-      if (x === null) return fields.push(NULL);
-      if (typeof x === "boolean") return fields.push(BOOL, x ? 1 : 0);
-      if (typeof x === "number") return fields.push(NUMBER, x);
-      if (typeof x === "string") return fields.push(TEXT, x);
-      if (typeof x === "bigint") return fields.push(BIG, String(x));
-      if (typeof x !== "object" || uncloneable.has(x) || x instanceof Promise ||
-          x instanceof WeakMap || x instanceof WeakSet || x instanceof WeakRef)
-        throw cloneError("Value could not be cloned");
-      if (seen.has(x)) return fields.push(BACK, seen.get(x));
-      seen.set(x, seen.size);
-      if (x instanceof MessagePort) {
-        if (!moved.has(x)) throw cloneError("Object that needs transfer was found in message but not listed in transferList");
-        fields.push(PORT, owned.get(x));
-      } else if (x instanceof SharedArrayBuffer || x instanceof ArrayBuffer) {
-        fields.push(BINARY, x);
-      } else if (ArrayBuffer.isView(x)) {
-        const name = handle._ctx.viewType.call(x) ?? "DataView";
-        fields.push(VIEW, name, x.byteOffset, name === "DataView" ? x.byteLength : x.length);
-        encode(x.buffer);
-      } else if (x instanceof Map) {
-        fields.push(MAP, x.size);
-        for (const [k,v] of x) { encode(k); encode(v); }
-      } else if (x instanceof Set) {
-        fields.push(SET, x.size);
-        for (const v of x) encode(v);
-      } else if (x instanceof Date) fields.push(DATE, x.getTime());
-      else if (x instanceof RegExp) fields.push(REGEXP, x.source, x.flags);
-      else if (x instanceof Error) {
-        fields.push(ERROR, String(x.name), String(x.message), String(x.stack || ""), "cause" in x ? 1 : 0);
-        if ("cause" in x) encode(x.cause);
-      } else {
-        if (Array.isArray(x)) fields.push(ARRAY,x.length);
-        else fields.push(RECORD);
-        const keys = Object.keys(x);
-        fields.push(keys.length);
-        for (const k of keys) { fields.push(k); encode(x[k]); }
-      }
-    }
-    encode(value);
-    // A web listener also receives ports passed only in the transfer list.
-    // Encode them in transfer order, using back-references into the message.
-    if (op === POST && ids.length) for (const item of moved) if (owned.has(item)) encode(item);
+    const {fields, ids, buffers, movedPorts} = pack(value,transfer,false,target,op === POST);
     const result = host(op, target, fields, ids, buffers);
-    for (const port of moved) {
-      if (owned.has(port)) release(port);
-    }
+    for (const port of movedPorts) release(port);
     return result;
-  }
-
-  const views = {DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
-    Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array,
-    BigInt64Array:globalThis.BigInt64Array, BigUint64Array:globalThis.BigUint64Array};
-  const errors = {Error, TypeError, RangeError, ReferenceError, SyntaxError, URIError, EvalError};
-  function decode(fields, transfers) {
-    let i = 0;
-    const refs = [];
-    function read() {
-      const tag = fields[i++];
-      switch (tag) {
-        case UNDEFINED: return undefined;
-        case NULL: return null;
-        case BOOL: return !!fields[i++];
-        case NUMBER: case TEXT: return fields[i++];
-        case BIG: return BigInt(fields[i++]);
-        case BACK: return refs[fields[i++]];
-      }
-      const index = refs.length;
-      refs.push(null);
-      let out;
-      if (tag === BINARY) out = fields[i++];
-      else if (tag === PORT) out = new MessagePort(key, fields[i++]);
-      else if (tag === VIEW) {
-        const type = fields[i++], offset = fields[i++], length = fields[i++];
-        if (!Object.hasOwn(views,type)) throw cloneError("Invalid view type");
-        out = new views[type](read(), offset, length);
-      } else if (tag === DATE) out = new Date(fields[i++]);
-      else if (tag === REGEXP) out = new RegExp(fields[i++],fields[i++]);
-      else if (tag === ERROR) {
-        const name = fields[i++], Ctor = Object.hasOwn(errors,name) ? errors[name] : Error;
-        refs[index] = out = new Ctor(fields[i++]);
-        out.stack = fields[i++];
-        if (fields[i++]) out.cause = read();
-      } else {
-        refs[index] = out = tag === ARRAY ? new Array(fields[i++]) : tag === MAP ? new Map()
-          : tag === SET ? new Set() : {};
-        const size = fields[i++];
-        for (let n = 0; n < size; n++) {
-          if (tag === MAP) out.set(read(), read());
-          else if (tag === SET) out.add(read());
-          else {
-            const k = fields[i++], value = read();
-            Object.defineProperty(out,k,{value,enumerable:true,writable:true,configurable:true});
-          }
-        }
-      }
-      return refs[index] = out;
-    }
-    const value = read();
-    if (transfers) while (i < fields.length) transfers.push(read());
-    return value;
   }
 
   // Active listeners stay reachable even after unref. Sweep a bounded number
@@ -306,6 +185,20 @@ export function init(host, handle) {
       }
     }
   }
+  const {pack, decode, untransferable, uncloneable} = handle._ctx.attachPorts({
+    MessagePort, owned, create: id => new MessagePort(key,id),
+    // Local clones retain the same inbox without sending a packet to it.
+    move(port, used) {
+      const id = owned.get(port);
+      if (!used) host(CLOSE,id);
+      else {
+        host(LISTEN,id,false);
+        host(REF,id,false);
+      }
+      release(port);
+    }
+  });
+  delete handle._ctx.attachPorts;
   class MessageChannel {
     constructor() {
       const id = host(PAIR);

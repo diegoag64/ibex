@@ -13,6 +13,7 @@ export function init(bridge, streamsInternal) {
   let headersGetRawEntries;
   let headersMakeImmutable;
   let headersCheckBrand;
+  let headersIsHeaders;
   let blobGetBytes;
   let blobIsBlob;
   let fileIsFile;
@@ -35,8 +36,9 @@ export function init(bridge, streamsInternal) {
     #guard = "none";
 
     static {
+      headersIsHeaders = h => h !== null && typeof h === "object" && (#entries in h);
       headersCheckBrand = (h) => {
-        if (h === null || h === undefined || typeof h !== "object" || !(#entries in h)) {
+        if (!headersIsHeaders(h)) {
           throw new TypeError("Expected a Headers object");
         }
       };
@@ -562,6 +564,7 @@ export function init(bridge, streamsInternal) {
   return {
     Headers,
     headersCheckBrand,
+    headersIsHeaders,
     headersSetGuard,
     headersIsImmutable,
     headersGetRawEntries,

@@ -122,6 +122,8 @@ static CLI_STACK_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_stac
 static CLI_ASYNC_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_async.ibc"));
 static CLI_DIAGNOSTICS_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cli_diagnostics.ibc"));
+static CLI_CLONE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_clone.ibc"));
+static CLI_STREAMS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_streams.ibc"));
 static CLI_CORE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_core.ibc"));
 static CLI_FS_PATH_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc"));
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
@@ -802,6 +804,13 @@ fn install_tui_global(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     Ok(())
 }
 
+fn bind_web_global(vm: &mut Vm, name: &str, value: Value) -> Result<(), VmError> {
+    let atom = vm.roots.atoms.intern(name);
+    let global = vm.roots.intrinsics.global_obj;
+    ibex_vm::object::put_own_prop_with_attrs(vm, global, atom, value, ibex_vm::shape::PROP_NON_ENUM)
+        .map_err(|_| VmError::OutOfMemory)
+}
+
 fn install_cli_host_inner(
     vm: &mut Vm,
     argv: Vec<String>,
@@ -937,15 +946,7 @@ fn install_cli_host_inner(
                 if !constructor.is_object() {
                     continue;
                 }
-                let atom = vm.roots.atoms.intern(name);
-                ibex_vm::object::put_own_prop_with_attrs(
-                    vm,
-                    vm.roots.intrinsics.global_obj,
-                    atom,
-                    constructor,
-                    ibex_vm::shape::PROP_NON_ENUM,
-                )
-                .map_err(|_| VmError::OutOfMemory)?;
+                bind_web_global(vm, name, constructor)?;
             }
         }
     }
@@ -1212,9 +1213,16 @@ fn install_cli_host_inner(
         let streams = ibex_web_core::stream_access(vm);
         #[cfg(not(feature = "web-fetch"))]
         let streams = Value::UNDEFINED;
-        let args = [vm.root_at(r_b), vm.root_at(r_h), streams];
-        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_streams.ibc")), &args)
-            .inspect_err(|_| vm.pop_roots(r_b))?;
+        let web = vm.push_root(streams);
+        let install_web = |vm: &mut Vm, bytes: &[u8]| {
+            let args = [vm.root_at(r_b), vm.root_at(r_h), vm.root_at(web)];
+            run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
+        };
+        install_web(vm, CLI_STREAMS_IBC)?;
+        // @ref LLP 0019.003#45-worker-threads — keep the VM clone in embedded hosts.
+        let clone = install_web(vm, CLI_CLONE_IBC)?;
+        vm.pop_roots(web);
+        bind_web_global(vm, "structuredClone", clone).inspect_err(|_| vm.pop_roots(r_b))?;
     }
     let comparisons = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_assert.ibc")))?;
     let r_comparisons = vm.push_root(comparisons);
