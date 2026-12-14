@@ -424,6 +424,10 @@ impl<'a> Facts<'a> {
                 continue;
             }
             let decl_end = d.span.end;
+            let in_top_body = matches!(
+                nodes.parent_kind(decl_node.id()),
+                AstKind::FunctionBody(_) | AstKind::Program(_)
+            );
             let all_after = analysis
                 .upvalues
                 .iter()
@@ -432,6 +436,13 @@ impl<'a> Facts<'a> {
                 .all(|(fn_id, _)| match analysis.functions[fn_id] {
                     Unit::Arrow(f) => f.span.start >= decl_end,
                     Unit::Function(f) if f.r#type == FunctionType::FunctionExpression => {
+                        f.span.start >= decl_end
+                    }
+                    Unit::Function(f)
+                        if in_top_body
+                            && f.r#type == FunctionType::FunctionDeclaration
+                            && analysis.deferred_fn_decls.contains(&(fn_id as u16)) =>
+                    {
                         f.span.start >= decl_end
                     }
                     _ => false,

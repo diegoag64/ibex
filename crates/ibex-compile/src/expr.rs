@@ -178,18 +178,15 @@ impl<'a> Lower<'_, '_, 'a> {
                         .is_const_variable()
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
-                let old = self.alloc()?;
-                self.mov(old, local);
-                let right = self.expr(&e.right)?;
+                let op = e.operator.to_binary_operator().unwrap().as_str();
                 let numeric = self.numbers.contains(&symbol)
                     && opt::is_number(&e.right, self.analysis, &self.numbers);
-                self.binary_regs(
-                    e.operator.to_binary_operator().unwrap().as_str(),
-                    local,
-                    old,
-                    right,
-                    numeric,
-                )?;
+                if !self.try_binary_imm(op, local, local, &e.right, numeric) {
+                    let old = self.alloc()?;
+                    self.mov(old, local);
+                    let right = self.expr(&e.right)?;
+                    self.binary_regs(op, local, old, right, numeric)?;
+                }
             }
             Expression::UpdateExpression(e)
                 if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &e.argument
@@ -487,12 +484,11 @@ impl<'a> Lower<'_, '_, 'a> {
             self.release_spill(spill_mark);
             return Ok(());
         }
-        // Commutative `imm8 & expr`: pure numeric left operand has no side effects,
-        // and BitAndI8N applies ToNumber (matching ToNumeric + TypeError on BigInt/Symbol).
-        if op == "&"
+        // Commutative `imm & expr` or `0 | expr` / `0 ^ expr`.
+        if matches!(op, "&" | "|" | "^")
             && let Some(n) = self.numeric_constant(left)
             && n.fract() == 0.0
-            && (-128.0..=65535.0).contains(&n)
+            && ((op == "&" && (-128.0..=65535.0).contains(&n)) || (op != "&" && n == 0.0))
         {
             let b = if self.is_temp(dst) {
                 self.expr_into(right, dst)?;
@@ -500,7 +496,9 @@ impl<'a> Lower<'_, '_, 'a> {
             } else {
                 self.expr(right)?
             };
-            if (-128.0..=127.0).contains(&n) {
+            if op != "&" {
+                self.emit(Opcode::ShlI8, &[dst, b, 0]);
+            } else if (-128.0..=127.0).contains(&n) {
                 self.emit(Opcode::BitAndI8N, &[dst, b, (n as i8) as u8]);
             } else {
                 let [lo, hi] = (n as u16).to_le_bytes();
@@ -514,43 +512,36 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             self.expr(left)?
         };
-        if let Some(n) = self.numeric_constant(right)
-            && n.fract() == 0.0
-        {
-            if op == "&" && (-128.0..=127.0).contains(&n) {
-                self.emit(Opcode::BitAndI8N, &[dst, a, (n as i8) as u8]);
-                return Ok(());
-            }
-            if op == "&" && (128.0..=65535.0).contains(&n) {
-                let [lo, hi] = (n as u16).to_le_bytes();
-                self.emit(Opcode::BitAndU16N, &[dst, a, lo, hi]);
-                return Ok(());
-            }
-            if matches!(op, "<<" | ">>" | ">>>") && (-2147483648.0..=4294967295.0).contains(&n) {
-                let sh = ((n as i64) as u32 & 31) as u8;
-                let opc = match op {
-                    "<<" => Opcode::ShlI8,
-                    ">>" => Opcode::ShrI8,
-                    _ => Opcode::UShrI8,
-                };
-                self.emit(opc, &[dst, a, sh]);
-                return Ok(());
-            }
-            if op == "-" && (-127.0..=127.0).contains(&n) && n != 0.0 {
-                self.emit(Opcode::AddI8N, &[dst, a, (-(n as i8)) as u8]);
-                return Ok(());
-            }
-            if op == "+"
-                && numeric
-                && (-128.0..=127.0).contains(&n)
-                && !(n == 0.0 && n.is_sign_negative())
-            {
-                self.emit(Opcode::AddI8N, &[dst, a, (n as i8) as u8]);
-                return Ok(());
-            }
+        if self.try_binary_imm(op, dst, a, right, numeric) {
+            return Ok(());
         }
         let b = self.expr(right)?;
         self.binary_regs(op, dst, a, b, numeric)
+    }
+
+    fn try_binary_imm(&mut self, op: &str, dst: u8, a: u8, right: &Expression<'a>, numeric: bool) -> bool {
+        let Some(n) = self.numeric_constant(right).filter(|n| n.fract() == 0.0) else {
+            return false;
+        };
+        if op == "&" && (-128.0..=127.0).contains(&n) {
+            self.emit(Opcode::BitAndI8N, &[dst, a, (n as i8) as u8]);
+        } else if op == "&" && (128.0..=65535.0).contains(&n) {
+            let [lo, hi] = (n as u16).to_le_bytes();
+            self.emit(Opcode::BitAndU16N, &[dst, a, lo, hi]);
+        } else if matches!(op, "|" | "^") && n == 0.0 {
+            self.emit(Opcode::ShlI8, &[dst, a, 0]);
+        } else if matches!(op, "<<" | ">>" | ">>>") && (-2147483648.0..=4294967295.0).contains(&n) {
+            let sh = ((n as i64) as u32 & 31) as u8;
+            let opc = match op { "<<" => Opcode::ShlI8, ">>" => Opcode::ShrI8, _ => Opcode::UShrI8 };
+            self.emit(opc, &[dst, a, sh]);
+        } else if op == "-" && (-127.0..=127.0).contains(&n) && n != 0.0 {
+            self.emit(Opcode::AddI8N, &[dst, a, (-(n as i8)) as u8]);
+        } else if op == "+" && numeric && (-128.0..=127.0).contains(&n) && !(n == 0.0 && n.is_sign_negative()) {
+            self.emit(Opcode::AddI8N, &[dst, a, (n as i8) as u8]);
+        } else {
+            return false;
+        }
+        true
     }
 
     pub fn binary_regs(&mut self, op: &str, dst: u8, a: u8, b: u8, numeric: bool) -> Result<()> {
@@ -1019,11 +1010,13 @@ impl<'a> Lower<'_, '_, 'a> {
             self.store_place(&place, dst)?;
             self.ir.bind(end);
         } else {
-            let right = self.expr(&expression.right)?;
+            let operator = expression.operator.to_binary_operator().unwrap().as_str();
             let numeric = matches!(&place, Place::Binding(Some(symbol), _) if self.numbers.contains(symbol))
                 && opt::is_number(&expression.right, self.analysis, &self.numbers);
-            let operator = expression.operator.to_binary_operator().unwrap();
-            self.binary_regs(operator.as_str(), dst, old, right, numeric)?;
+            if !self.try_binary_imm(operator, dst, old, &expression.right, numeric) {
+                let right = self.expr(&expression.right)?;
+                self.binary_regs(operator, dst, old, right, numeric)?;
+            }
             self.store_place(&place, dst)?;
         }
         Ok(())

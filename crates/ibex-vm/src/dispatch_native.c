@@ -36,6 +36,22 @@ static inline int ibex_try_str_indexof_1_inline(
     return 1;
 }
 
+static __attribute__((noinline)) int ibex_call_str_split_fast(
+    VmState *vm, uint8_t *cage, uint64_t slow_this, uint64_t sep, uint64_t *out_res
+) {
+    return inline_try_str_split_fast(vm, cage, slow_this, sep, out_res);
+}
+
+static __attribute__((noinline)) int ibex_try_call_native_fast_tail(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t bid,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+);
+
 int ibex_try_call_native_fast(
     VmState *vm,
     uint8_t *cage,
@@ -47,6 +63,107 @@ int ibex_try_call_native_fast(
 ) {
     IBEX_ASSERT(vm != NULL && cage != NULL && out_res != NULL);
     IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
+    if (bid >= BID_MATH_ABS && bid <= BID_MATH_CLZ32) {
+        switch (bid) {
+        case BID_MATH_ABS:
+            if (slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(fabs(u64_to_f64(slow_args[0]))); return 1; }
+            return 0;
+        case BID_MATH_FLOOR:
+            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(floor(u64_to_f64(slow_args[0]))); return 1; }
+            return 0;
+        case BID_MATH_CEIL:
+            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(ceil(u64_to_f64(slow_args[0]))); return 1; }
+            return 0;
+        case BID_MATH_TRUNC:
+            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(trunc(u64_to_f64(slow_args[0]))); return 1; }
+            return 0;
+        case BID_MATH_ROUND:
+            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+                double x = u64_to_f64(slow_args[0]), r;
+                if (x != x || !isfinite(x) || x == 0.0 || fabs(x) >= 4503599627370496.0) r = x;
+                else if (x > 0.0 && x < 0.5) r = 0.0;
+                else if (x >= -0.5 && x < 0.0) r = -0.0;
+                else { double f = floor(x); r = (x - f >= 0.5) ? (f + 1.0) : f; }
+                *out_res = f64_to_u64(r);
+                return 1;
+            }
+            return 0;
+        case BID_MATH_SQRT:
+            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(sqrt(u64_to_f64(slow_args[0]))); return 1; }
+            return 0;
+        case BID_MATH_LOG:
+            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(log(u64_to_f64(slow_args[0]))); return 1; }
+            return 0;
+        case BID_MATH_IMUL:
+            if (slow_argc >= 2u && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+                int32_t ia = js_to_i32(u64_to_f64(slow_args[0])), ib = js_to_i32(u64_to_f64(slow_args[1]));
+                *out_res = f64_to_u64((double)(int32_t)((uint32_t)ia * (uint32_t)ib));
+                return 1;
+            }
+            return 0;
+        case BID_MATH_CLZ32:
+            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+                uint32_t u = (uint32_t)js_to_i32(u64_to_f64(slow_args[0]));
+                *out_res = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
+                return 1;
+            }
+            return 0;
+        case BID_MATH_POW:
+            if (slow_argc >= 2u && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+                double x = u64_to_f64(slow_args[0]), y = u64_to_f64(slow_args[1]), r;
+                if (y != y) r = NAN;
+                else if (y == 0.0) r = 1.0;
+                else if (x != x) r = NAN;
+                else if (fabs(x) == 1.0 && isinf(y)) r = NAN;
+                else if (y == 2.0) r = x * x;
+                else if (y == 0.5) r = (x == 0.0) ? 0.0 : (isinf(x) && x < 0.0 ? INFINITY : sqrt(x));
+                else r = pow(x, y);
+                *out_res = f64_to_u64(r);
+                return 1;
+            }
+            return 0;
+        case BID_MATH_MIN:
+        case BID_MATH_MAX:
+            if (slow_argc >= 1u && slow_argc <= 8u) {
+                for (uint32_t _i = 0; _i < slow_argc; _i++) {
+                    if (slow_args[_i] >= FIRST_TAG_BITS) return 0;
+                }
+                uint64_t out = slow_args[0];
+                double cur = u64_to_f64(out);
+                if (cur != cur) { *out_res = CANONICAL_NAN_BITS; return 1; }
+                for (uint32_t _i = 1; _i < slow_argc; _i++) {
+                    uint64_t av = slow_args[_i];
+                    double d = u64_to_f64(av);
+                    if (d != d) { *out_res = CANONICAL_NAN_BITS; return 1; }
+                    if (cur == 0.0 && d == 0.0) {
+                        out = (bid == BID_MATH_MIN) ? (out | av) : (out & av);
+                        cur = u64_to_f64(out);
+                    } else if ((bid == BID_MATH_MIN) ? (d < cur) : (d > cur)) {
+                        out = av; cur = d;
+                    }
+                }
+                *out_res = out;
+                return 1;
+            }
+            return 0;
+        default:
+            return 0;
+        }
+    }
+    if (bid == BID_MATH_ATAN2 && slow_argc >= 2u && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(atan2(u64_to_f64(slow_args[0]), u64_to_f64(slow_args[1])));
+        return 1;
+    }
+    if (bid == BID_MATH_SIGN && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+        double x = u64_to_f64(slow_args[0]);
+        *out_res = f64_to_u64((x != x || x == 0.0) ? x : (x > 0.0 ? 1.0 : -1.0));
+        return 1;
+    }
+    if (bid == BID_MATH_HYPOT && slow_argc == 2u && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+        double x = u64_to_f64(slow_args[0]), y = u64_to_f64(slow_args[1]);
+        *out_res = f64_to_u64((isinf(x) || isinf(y)) ? INFINITY : hypot(x, y));
+        return 1;
+    }
     if ((bid == BID_STRING_INDEX_OF || bid == BID_STRING_INCLUDES) && slow_argc == 1u) {
         if (ibex_try_str_indexof_1_inline(cage, bid, slow_this, slow_args[0], out_res)) return 1;
     }
@@ -76,6 +193,18 @@ int ibex_try_call_native_fast(
     if ((bid >= BID_MAP_GET && bid <= BID_WEAKMAP_CTOR) || bid == BID_ARRAY_VALUES || bid == BID_ITERATOR_NEXT) {
         return ibex_try_call_coll_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
+    return ibex_try_call_native_fast_tail(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+}
+
+static __attribute__((noinline)) int ibex_try_call_native_fast_tail(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t bid,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+) {
     if (bid == BID_STRING_CHAR_CODE_AT && (slow_this & PTAG_MASK) == PTAG_STRING) {
         /* String.prototype.charCodeAt inline C fast path */
         int32_t idx = 0;
@@ -118,90 +247,15 @@ int ibex_try_call_native_fast(
                 }
             }
         }
-    } else if (bid == BID_MATH_IMUL && slow_argc >= 2u
-        && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
-        /* Math.imul inline C fast path */
-        double da = u64_to_f64(slow_args[0]), db = u64_to_f64(slow_args[1]);
-        int32_t ia = js_to_i32(da);
-        int32_t ib = js_to_i32(db);
-        double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);
-        uint64_t u; memcpy(&u, &d, 8);
-        *out_res = u;
-        return 1;
-    } else if (bid == BID_MATH_FLOOR && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(floor(u64_to_f64(slow_args[0])));
-        return 1;
-    } else if (bid == BID_MATH_CEIL && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(ceil(u64_to_f64(slow_args[0])));
-        return 1;
-    } else if (bid == BID_MATH_ROUND && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        double x = u64_to_f64(slow_args[0]), r;
-        if (x != x || !isfinite(x) || x == 0.0 || fabs(x) >= 4503599627370496.0) r = x;
-        else if (x > 0.0 && x < 0.5) r = 0.0;
-        else if (x >= -0.5 && x < 0.0) r = -0.0;
-        else { double f = floor(x); r = (x - f >= 0.5) ? (f + 1.0) : f; }
-        *out_res = f64_to_u64(r);
-        return 1;
-    } else if (bid == BID_MATH_LOG && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(log(u64_to_f64(slow_args[0])));
-        return 1;
-    } else if (bid == BID_MATH_CLZ32 && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        uint32_t u = (uint32_t)js_to_i32(u64_to_f64(slow_args[0]));
-        *out_res = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
-        return 1;
-    } else if (bid == BID_MATH_SQRT && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(sqrt(u64_to_f64(slow_args[0])));
-        return 1;
-    } else if (bid == BID_MATH_POW && slow_argc >= 2u
-        && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
-        double x = u64_to_f64(slow_args[0]), y = u64_to_f64(slow_args[1]), r;
-        if (y != y) r = NAN;
-        else if (y == 0.0) r = 1.0;
-        else if (x != x) r = NAN;
-        else if (fabs(x) == 1.0 && isinf(y)) r = NAN;
-        else if (y == 2.0) r = x * x;
-        else if (y == 0.5) r = (x == 0.0) ? 0.0 : (isinf(x) && x < 0.0 ? INFINITY : sqrt(x));
-        else r = pow(x, y);
-        *out_res = f64_to_u64(r);
-        return 1;
-    } else if ((bid == BID_MATH_MIN || bid == BID_MATH_MAX) && slow_argc >= 1u && slow_argc <= 8u) {
-        int all_num = 1;
-        for (uint32_t _i = 0; _i < slow_argc; _i++) {
-            if (slow_args[_i] >= FIRST_TAG_BITS) { all_num = 0; break; }
-        }
-        if (all_num) {
-            uint64_t out = slow_args[0];
-            double cur = u64_to_f64(out);
-            if (cur != cur) { *out_res = CANONICAL_NAN_BITS; return 1; }
-            for (uint32_t _i = 1; _i < slow_argc; _i++) {
-                uint64_t av = slow_args[_i];
-                double d = u64_to_f64(av);
-                if (d != d) { *out_res = CANONICAL_NAN_BITS; return 1; }
-                if (cur == 0.0 && d == 0.0) {
-                    out = (bid == BID_MATH_MIN) ? (out | av) : (out & av);
-                    cur = u64_to_f64(out);
-                } else if ((bid == BID_MATH_MIN) ? (d < cur) : (d > cur)) {
-                    out = av; cur = d;
-                }
-            }
-            *out_res = out;
-            return 1;
-        }
     } else if (bid == BID_RETURN_THIS) {
         *out_res = slow_this;
         return 1;
-    } else if (bid == BID_STRING_FROM_CHAR_CODE && slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
-        uint16_t u = (uint16_t)(uint32_t)js_to_i32(u64_to_f64(slow_args[0]));
-        if (u < 128u && vm->ascii_chars[u] != 0u) {
-            *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[u];
-            return 1;
-        }
     } else if (bid == BID_STRING_CTOR && slow_argc <= 1u) {
         if (inline_try_string_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
     } else if (bid == BID_ARRAY_CTOR && slow_argc <= 1u) {
         if (inline_try_array_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
     } else if (bid == BID_STRING_SPLIT && slow_argc == 1u) {
-        if (inline_try_str_split_fast(vm, cage, slow_this, slow_args[0], out_res)) return 1;
+        return ibex_call_str_split_fast(vm, cage, slow_this, slow_args[0], out_res);
     } else if ((bid == BID_ARRAY_FOR_EACH || bid == BID_ARRAY_SOME || bid == BID_ARRAY_EVERY) && slow_argc >= 1u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
         /* @ref LLP 0007.020#25-mapset212-nursery-growth-new-setarray-unicode-class-stringsplit68-gvalpval--arraymap39-dispatch_collc-dispatch_fast_w18c-dispatch_callincc-dispatch_nativec-regexp_fastrs-regexp_es2024rs-fast_pathsrs — 0-length C fast path for Array.prototype.{forEach,some,every} */
@@ -287,10 +341,6 @@ int ibex_try_call_native_fast(
             ok = (uint32_t)(d != d);
         }
         *out_res = ETAG_BOOL | (uint64_t)ok;
-        return 1;
-    } else if (bid == BID_MATH_ABS && slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
-        /* Math.abs(x) inline C fast path */
-        *out_res = f64_to_u64(fabs(u64_to_f64(slow_args[0])));
         return 1;
     } else if (bid == BID_ARRAY_IS_ARRAY) {
         /* Array.isArray(x) inline C fast path (falls back to Rust only for nested/revoked Proxy) */
@@ -1392,6 +1442,20 @@ int ibex_try_call_native_or_cap_fast(
     }
     if (nbid == BID_MATH_CEIL && argc >= 1u && args[0] < FIRST_TAG_BITS) {
         *out_res = f64_to_u64(ceil(u64_to_f64(args[0])));
+        return 1;
+    }
+    if (nbid == BID_MATH_TRUNC && argc >= 1u && args[0] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(trunc(u64_to_f64(args[0])));
+        return 1;
+    }
+    if (nbid == BID_MATH_IMUL && argc >= 2u && args[0] < FIRST_TAG_BITS && args[1] < FIRST_TAG_BITS) {
+        int32_t ia = js_to_i32(u64_to_f64(args[0])), ib = js_to_i32(u64_to_f64(args[1]));
+        *out_res = f64_to_u64((double)(int32_t)((uint32_t)ia * (uint32_t)ib));
+        return 1;
+    }
+    if (nbid == BID_MATH_CLZ32 && argc >= 1u && args[0] < FIRST_TAG_BITS) {
+        uint32_t u = (uint32_t)js_to_i32(u64_to_f64(args[0]));
+        *out_res = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
         return 1;
     }
     if ((nbid == BID_STRING_INDEX_OF || nbid == BID_STRING_INCLUDES) && argc == 1u) {

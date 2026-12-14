@@ -88,7 +88,23 @@
     case OP_DIV_N:
 #endif
     OP_LABEL(OP_DIV, div) { NUM_BINOP(3u, da / db); }
-    OP_LABEL(OP_MOD, mod) { NUM_BINOP(4u, fmod(da, db)); }
+    OP_LABEL(OP_MOD, mod) {
+        NUM_BINOP(4u, ({
+            double _mr;
+            if (__builtin_expect(da >= -2147483647.0 && da <= 2147483647.0 && db >= -2147483647.0 && db <= 2147483647.0, 1)) {
+                int32_t _ia = (int32_t)da, _ib = (int32_t)db;
+                if (__builtin_expect((double)_ia == da && (double)_ib == db && _ib != 0, 1)) {
+                    int32_t _rem = _ia % _ib;
+                    _mr = (_rem == 0 && signbit(da)) ? -0.0 : (double)_rem;
+                } else {
+                    _mr = fmod(da, db);
+                }
+            } else {
+                _mr = fmod(da, db);
+            }
+            _mr;
+        }));
+    }
     OP_LABEL(OP_NEG, neg) { NUM_UNOP(0u, -da); }
     OP_LABEL(OP_BIT_AND, bit_and) { NUM_BINOP(5u, (double)(js_to_i32(da) & js_to_i32(db))); }
     OP_LABEL(OP_BIT_OR, bit_or) { NUM_BINOP(6u, (double)(js_to_i32(da) | js_to_i32(db))); }

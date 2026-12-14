@@ -357,6 +357,7 @@ pub(crate) struct Analysis<'a> {
     pub tdz_init_done: FxHashMap<SymbolId, u32>,
     pub(crate) const_literals: FxHashMap<SymbolId, crate::const_prop::ConstPrim<'a>>,
     pub(crate) exported_local_syms: FxHashSet<SymbolId>,
+    pub(crate) deferred_fn_decls: FxHashSet<u16>,
     pub facts: Facts<'a>,
     pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
     pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
@@ -588,6 +589,7 @@ impl<'a> Analysis<'a> {
             tdz_init_done: FxHashMap::default(),
             const_literals: FxHashMap::default(),
             exported_local_syms: FxHashSet::default(),
+            deferred_fn_decls: FxHashSet::default(),
             facts: Facts::default(),
             inline_leaves: FxHashMap::default(),
             immutable_upvalues: FxHashSet::default(),
@@ -848,9 +850,13 @@ impl<'a> Analysis<'a> {
             result.writes.insert(symbol, writes);
             result.all_refs.insert(symbol, all_refs);
         }
-        result.compute_tdz(&nodes, root);
-        result.finalize_class_field_captures(&nodes)?;
-        result.propagate_const_literals(&nodes);
+        // The script-root TDZ check also consults the positions of direct references.
+        if result.jsx_runtime_mod.is_none() {
+            for (&pos, &sym) in &result.jsx_react_symbols {
+                result.all_refs.entry(sym).or_default().push(Span::new(pos, pos + 1));
+            }
+        }
+        result.analyze_initialization(&nodes)?;
         if !result.tdz.is_empty() || result.has_module_default_synth {
             result.atoms.push("ReferenceError".into());
         }
@@ -1266,7 +1272,8 @@ impl<'a> Analysis<'a> {
         self.tdz.contains(&symbol)
     }
 
-    fn compute_tdz(&mut self, nodes: &oxc_semantic::AstNodes<'a>, root: ScopeId) {
+    pub(crate) fn compute_tdz(&mut self, nodes: &oxc_semantic::AstNodes<'a>, earliest: &[u32]) {
+        let root = self.scoping.root_scope_id();
         fn collect_pat_syms(pat: &BindingPattern<'_>, out: &mut Vec<SymbolId>) {
             match pat {
                 BindingPattern::BindingIdentifier(id) => {
@@ -1293,7 +1300,7 @@ impl<'a> Analysis<'a> {
                 BindingPattern::AssignmentPattern(a) => collect_pat_syms(&a.left, out),
             }
         }
-        let mut decl_info = HashMap::<SymbolId, (u32, bool)>::new();
+        let mut decl_info = HashMap::<SymbolId, (u32, bool, bool)>::new();
         let mut syms = Vec::new();
         for node in nodes.iter() {
             match node.kind() {
@@ -1306,37 +1313,39 @@ impl<'a> Analysis<'a> {
                         continue;
                     }
                     let grandparent = nodes.parent_kind(parent.id());
-                    let (init_done_pos, in_switch) = match grandparent {
-                        AstKind::ForInStatement(fi) => (fi.right.span().end, false),
-                        AstKind::ForOfStatement(fo) => (fo.right.span().end, false),
-                        AstKind::SwitchCase(_) => (d.span.end, true),
-                        _ => (d.span.end, false),
+                    let (init_done_pos, in_switch, in_fn_body) = match grandparent {
+                        AstKind::ForInStatement(fi) => (fi.right.span().end, false, false),
+                        AstKind::ForOfStatement(fo) => (fo.right.span().end, false, false),
+                        AstKind::SwitchCase(_) => (d.span.end, true, false),
+                        AstKind::FunctionBody(_) => (d.span.end, false, true),
+                        _ => (d.span.end, false, false),
                     };
                     syms.clear();
                     collect_pat_syms(&d.id, &mut syms);
                     for &symbol in &syms {
-                        decl_info.insert(symbol, (init_done_pos, in_switch));
+                        decl_info.insert(symbol, (init_done_pos, in_switch, in_fn_body));
                     }
                 }
                 AstKind::Class(c) => {
                     if let Some(symbol) = c.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                        let in_switch =
-                            matches!(nodes.parent_kind(node.id()), AstKind::SwitchCase(_));
-                        decl_info.insert(symbol, (c.span.end, in_switch));
+                        let parent_kind = nodes.parent_kind(node.id());
+                        let in_switch = matches!(parent_kind, AstKind::SwitchCase(_));
+                        let in_fn_body = matches!(parent_kind, AstKind::FunctionBody(_));
+                        decl_info.insert(symbol, (c.span.end, in_switch, in_fn_body));
                     }
                 }
                 AstKind::FormalParameter(p) => {
                     syms.clear();
                     collect_pat_syms(&p.pattern, &mut syms);
                     for &symbol in &syms {
-                        decl_info.insert(symbol, (p.span.end, false));
+                        decl_info.insert(symbol, (p.span.end, false, true));
                     }
                 }
                 _ => {}
             }
         }
         let mut root_promotions = Vec::new();
-        for (symbol, (init_done_pos, in_switch)) in decl_info {
+        for (symbol, (init_done_pos, in_switch, in_fn_body)) in decl_info {
             let scope = self.scoping.symbol_scope_id(symbol);
             if scope == root {
                 let mut needs = self.module_exports.iter().any(|(e, _)| {
@@ -1404,8 +1413,9 @@ impl<'a> Analysis<'a> {
                     while cur != owner {
                         let before_or_hoisted = match self.functions[cur as usize] {
                             Unit::Function(f) => {
-                                f.r#type == FunctionType::FunctionDeclaration
-                                    || f.span.start < init_done_pos
+                                f.span.start < init_done_pos
+                                    || (f.r#type == FunctionType::FunctionDeclaration
+                                        && (!in_fn_body || earliest[cur as usize] < init_done_pos))
                             }
                             Unit::Arrow(f) => f.span.start < init_done_pos,
                             _ => true,

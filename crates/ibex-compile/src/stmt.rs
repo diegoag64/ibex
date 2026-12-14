@@ -155,6 +155,15 @@ impl<'a> Lower<'_, '_, 'a> {
             if let Some(function) = hoisted_function(statement)
                 && function.body.is_some()
             {
+                if matches!(statement, Statement::FunctionDeclaration(_))
+                    && function
+                        .scope_id
+                        .get()
+                        .and_then(|s| self.analysis.function_ids.get(&s))
+                        .is_some_and(|fid| self.analysis.deferred_fn_decls.contains(fid))
+                {
+                    continue;
+                }
                 if function.id.is_some() {
                     self.function_declaration(function)?;
                 } else {
@@ -187,7 +196,12 @@ impl<'a> Lower<'_, '_, 'a> {
     pub fn statements_non_hoisted(&mut self, statements: &[Statement<'a>]) -> Result<()> {
         let mark = self.mark();
         for statement in statements {
-            if hoisted_function(statement).is_none() {
+            let is_deferred_fn = matches!(statement, Statement::FunctionDeclaration(f) if f.body.is_some()
+                && f.scope_id
+                    .get()
+                    .and_then(|s| self.analysis.function_ids.get(&s))
+                    .is_some_and(|fid| self.analysis.deferred_fn_decls.contains(fid)));
+            if hoisted_function(statement).is_none() || is_deferred_fn {
                 self.stmt(statement)?;
             }
             self.release(mark);

@@ -693,6 +693,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         self.release(mark);
                         return Ok(());
                     }
+                    if matches!(op, "|" | "^") && n == 0.0 {
+                        self.emit(Opcode::ShlI8, &[dst, a, 0]);
+                        self.release(mark);
+                        return Ok(());
+                    }
                     if matches!(op, "<<" | ">>" | ">>>") && (-2147483648.0..=4294967295.0).contains(&n) {
                         let sh = ((n as i64) as u32 & 31) as u8;
                         let opc = match op { "<<" => Opcode::ShlI8, ">>" => Opcode::ShrI8, _ => Opcode::UShrI8 };

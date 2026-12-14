@@ -594,8 +594,8 @@ fn eliding_many_const_literals_prevents_frame_overflow_and_array_boxing() {
         outer_meta.num_regs
     );
     assert_eq!(
-        hot_meta.num_upvalues, 20,
-        "hot should only capture the 10 mutable lets (10 cells + 10 tdz), not the 200 consts"
+        hot_meta.num_upvalues, 10,
+        "hot should only capture the 10 mutable lets (10 cells, 0 redundant tdz), not the 200 consts"
     );
     assert!(
         !hot_ops.contains(&Opcode::GetByIdx) && !hot_ops.contains(&Opcode::PutByIdx),
@@ -825,4 +825,218 @@ fn scaling_many_consts_hoisted_fns_and_classes_stays_near_linear() {
     );
     assert_eq!(fn_meta_by_name(&bytes, "f798").num_upvalues, 0);
     assert_eq!(run_script(&src).unwrap(), "301597");
+}
+
+#[test]
+fn non_root_hoisted_fn_tdz_elision_and_soundness() {
+    // Hoisted FunctionDeclarations in a factory function that are never referenced before
+    // const initialization must not emit TDZ cells or ThrowError checks.
+    let safe_src = r#"
+function factory(scale) {
+  const A = scale(10);
+  const B = scale(20);
+  function helper() { return A + B; }
+  function step() { return helper() + A; }
+  return { step };
+}
+function benchMain() { return factory((x) => x * 2).step(); }
+"#;
+    let bytes = compile_and_verify(safe_src);
+    let helper_meta = fn_meta_by_name(&bytes, "helper");
+    assert_eq!(
+        helper_meta.num_upvalues, 2,
+        "helper should capture only A and B without TDZ cells"
+    );
+    let helper_ops = fn_opcodes(&bytes, "helper");
+    assert!(
+        !helper_ops.contains(&Opcode::ThrowError) && !helper_ops.contains(&Opcode::ThrowError8),
+        "helper should have zero TDZ ThrowError instructions"
+    );
+    assert_eq!(run_script(safe_src).unwrap(), "80");
+
+    // Soundness checks: TDZ MUST still throw ReferenceError in every reachable-before-init case.
+    let tdz_cases = r#"
+function directBefore() {
+  let err = "";
+  try { readX(); } catch (e) { err = e.name; }
+  const x = 1;
+  function readX() { return x; }
+  return err;
+}
+function transitiveBefore() {
+  let err = "";
+  try { caller(); } catch (e) { err = e.name; }
+  const x = 1;
+  function callee() { return x; }
+  function caller() { return callee(); }
+  return err;
+}
+function inInitializer() {
+  let err = "";
+  function readX() { return x; }
+  try {
+    const x = readX();
+    return x;
+  } catch (e) {
+    err = e.name;
+  }
+  return err;
+}
+function throwBeforeInitInTry() {
+  let err = "";
+  try {
+    const boom = (() => { throw new Error("init"); })();
+    const x = boom;
+    function readX() { return x; }
+  } catch (e) {
+    err = e.message;
+  }
+  return err;
+}
+function benchMain() {
+  return [directBefore(), transitiveBefore(), inInitializer(), throwBeforeInitInTry()].join(",");
+}
+"#;
+    assert_eq!(
+        run_script(tdz_cases).unwrap(),
+        "ReferenceError,ReferenceError,ReferenceError,init"
+    );
+}
+
+#[test]
+fn ic_overflow_reuses_slots_for_repeated_atoms_across_shapes() {
+    let mut src = String::from("function many(a, b) {\n  let s = 0;\n");
+    for i in 0..260 {
+        src.push_str(&format!("  s += a.p{i} || 0;\n"));
+    }
+    src.push_str("  a.p0 = (a.p0 || 0) + 1;\n  b.p0 = (b.p0 || 0) + 2;\n");
+    src.push_str("  return s + a.p0 + b.p0;\n}\n");
+    src.push_str("function benchMain() { return many({ p0: 10 }, { q: 1, p0: 20 }); }\n");
+
+    let bytes = compile_and_verify(&src);
+    let meta = fn_meta_by_name(&bytes, "many");
+    assert_eq!(meta.num_ics, 256);
+    // Repeated `p0` reads after IC slot 255 reuse the existing `p0` IC slot (no GetByVal fallback for `p0`).
+    assert_eq!(run_script(&src).unwrap(), "43");
+}
+
+#[test]
+fn math_fast_paths_and_int_mod_edge_cases() {
+    let src = r#"
+function benchMain() {
+  const checks = [
+    Math.trunc(3.9) === 3,
+    Math.trunc(-3.9) === -3,
+    Object.is(Math.trunc(-0.5), -0),
+    Number.isNaN(Math.trunc(NaN)),
+    Math.sign(42) === 1,
+    Math.sign(-42) === -1,
+    Object.is(Math.sign(-0), -0),
+    Object.is(Math.sign(0), 0),
+    Number.isNaN(Math.sign(NaN)),
+    Math.hypot(3, 4) === 5,
+    Math.hypot(Infinity, NaN) === Infinity,
+    Math.hypot(NaN, -Infinity) === Infinity,
+    Math.abs(Math.atan2(1, 1) - Math.PI / 4) < 1e-12,
+    Object.is(-0 % 1, -0),
+    Object.is(-4 % 2, -0),
+    Object.is((-2147483648) % -1, -0),
+    (7 % 3) === 1,
+    (-7 % 3) === -1,
+    Number.isNaN(1 % 0),
+  ];
+  return checks.every(Boolean) ? "ok" : checks.map((v, i) => v ? "" : i).filter(Boolean).join(",");
+}
+"#;
+    assert_eq!(run_script(src).unwrap(), "ok");
+}
+
+#[test]
+fn deferred_fn_decl_by_value_and_bitop_immediates() {
+    // Unreachable hoisted FunctionDeclarations in a factory function defer NewClosure so
+    // unmutated consts declared above them are captured by value (0 LoadCell instructions).
+    let factory_src = r#"
+function makeAdder(scale) {
+  const A = scale(10);
+  const B = scale(20);
+  function add(x) {
+    let v = x | 0;
+    v >>>= 1;
+    return ((v + A) ^ 0) + (0 | B);
+  }
+  return add;
+}
+function benchMain() { return makeAdder((n) => n * 3)(15); }
+"#;
+    let bytes = compile_and_verify(factory_src);
+    let ops = fn_opcodes(&bytes, "add");
+    assert!(
+        !ops.contains(&Opcode::LoadCell),
+        "factory consts captured by unreachable hoisted fn should be by-value (got {ops:?})"
+    );
+    assert!(
+        ops.contains(&Opcode::ShlI8) && ops.contains(&Opcode::UShrI8),
+        "x | 0, x ^ 0, 0 | x and v >>>= 1 should lower to ShlI8 / UShrI8 (got {ops:?})"
+    );
+    assert!(
+        !ops.contains(&Opcode::BitOr) && !ops.contains(&Opcode::BitXor) && !ops.contains(&Opcode::UShr),
+        "zero-immediate bitops and constant compound shift should not emit reg-reg ops (got {ops:?})"
+    );
+    // (15 >>> 1) + 30 + 60 = 7 + 90 = 97
+    assert_eq!(run_script(factory_src).unwrap(), "97");
+}
+
+#[test]
+fn classic_jsx_preserves_implicit_factory_hoisting_and_tdz() {
+    let source = r#"
+Function.prototype.createElement = function () { return this(); };
+function plain() {
+    return <div />;
+    function React() { return 42; }
+}
+function early() {
+    return <div />;
+    let x = 1;
+    function React() { return x; }
+}
+function viaHelper() {
+    return <></>;
+    const x = 1;
+    function React() { return read(); }
+    function read() { return x; }
+}
+function result(fn) {
+    try { return fn(); } catch (e) { return e.name; }
+}
+globalThis.answer = [result(plain), result(early), result(viaHelper)].join(",");
+"#;
+    let opts = CompileOptions {
+        filename: "factory.jsx".into(),
+        ..Default::default()
+    };
+    let bytes = compile_source(source, &opts).unwrap();
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+        lockdown: false,
+        ..Default::default()
+    })
+    .unwrap();
+    vm.run_module(bytes).unwrap();
+    let answer = vm.get_global("answer");
+    assert_eq!(vm.format_value(answer), "42,ReferenceError,ReferenceError");
+}
+
+#[test]
+fn flat_function_chain_reaches_the_function_limit_without_recursion() {
+    use std::fmt::Write;
+
+    // Analysis runs before the function count check. Only the reference graph is deep.
+    let mut src = String::from("function make() { let x = 1; function f0() { return x; }");
+    for i in 1..4096 {
+        write!(src, "function f{i}() {{ return f{}(); }}", i - 1).unwrap();
+    }
+    src.push_str("return f4095; }");
+    let mut opts = CompileOptions::default();
+    opts.limits.max_functions = 100;
+    let err = compile_source(&src, &opts).unwrap_err();
+    assert_eq!(err.diagnostics[0].code, "E_TOO_MANY_FUNCTIONS");
 }

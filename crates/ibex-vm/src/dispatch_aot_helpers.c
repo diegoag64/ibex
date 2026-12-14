@@ -432,32 +432,36 @@ int ibex_aot_cold_pic_put_poly(
     const Pic4 *pic,
     uint64_t val
 ) {
+    const PicEntry *e = pic->entries;
     uint32_t ke = 0u, kd = 0u, sl = 0u, aux = 0u;
-    int found = 0;
-    for (int k = 0; k < 4; k++) {
-        if (pic->entries[k].shape_id == sh) {
-            ke = pic->entries[k].kind_epoch;
-            kd = ke & 0xffu;
-            sl = pic->entries[k].slot;
-            aux = pic->entries[k].aux_u32;
-            found = 1;
-            break;
-        }
-    }
-    if (!found && pic->entries[3].shape_id != 0u) {
+    if (__builtin_expect(e[0].shape_id == sh, 1)) {
+        ke = e[0].kind_epoch; sl = e[0].slot; aux = e[0].aux_u32;
+    } else if (e[1].shape_id == sh) {
+        ke = e[1].kind_epoch; sl = e[1].slot; aux = e[1].aux_u32;
+    } else if (e[2].shape_id == sh) {
+        ke = e[2].kind_epoch; sl = e[2].slot; aux = e[2].aux_u32;
+    } else if (e[3].shape_id == sh) {
+        ke = e[3].kind_epoch; sl = e[3].slot; aux = e[3].aux_u32;
+    } else if (e[3].shape_id != 0u) {
         uint32_t mkey = (vm->cur_module_id << 16) | atom_id;
         const MegaGetEntry *mp = &vm->mega_put[((sh * 2654435761u) ^ (mkey * 40503u)) & 1023u];
-        if (mp->shape_id == sh && mp->mod_key == mkey) {
-            ke = mp->kind_epoch;
-            kd = ke & 0xffu;
-            sl = mp->slot;
-            aux = mp->aux_u32;
-            found = 1;
-        }
+        if (mp->shape_id != sh || mp->mod_key != mkey) return 0;
+        ke = mp->kind_epoch; sl = mp->slot; aux = mp->aux_u32;
+    } else {
+        return 0;
     }
-    if (!found) return 0;
-    if (kd == PIC_OWN_INLINE || kd == PIC_OWN_OVERFLOW) {
-        uint32_t rsl = (kd == PIC_OWN_INLINE) ? sl : (aux + sl), sv;
+    kd = ke & 0xffu;
+    if (__builtin_expect(kd == PIC_OWN_INLINE, 1)) {
+        uint32_t sv;
+        if (__builtin_expect(sl < ic && try_pack_sv_fast(vm, cage, val, &sv), 1)) {
+            memcpy(cage + off + 16 + (size_t)sl * 4u, &sv, 4);
+            check_write_barrier(vm, cage, off, sv);
+            return 1;
+        }
+        return 0;
+    }
+    if (kd == PIC_OWN_OVERFLOW) {
+        uint32_t rsl = aux + sl, sv;
         if (!try_pack_sv_fast(vm, cage, val, &sv)) return 0;
         if (rsl < ic) {
             memcpy(cage + off + 16 + (size_t)rsl * 4u, &sv, 4);
@@ -663,15 +667,13 @@ int ibex_aot_compact_get_by_val(
 ) {
     if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS), 1)) {
         const uint8_t *o = cage + (uint32_t)ov;
-        uint32_t m;
-        memcpy(&m, o, 4);
-        uint32_t k = m & 0xffu;
-        double kd = u64_to_f64(kv);
-        if (kd >= 0.0 && kd <= 2147483647.0) {
-            int32_t si = (int32_t)kd;
-            if ((double)si == kd) {
-                uint32_t idx = (uint32_t)si, len;
-                memcpy(&len, o + 4, 4);
+        uint64_t hdr;
+        memcpy(&hdr, o, 8);
+        uint32_t m = (uint32_t)hdr, len = (uint32_t)(hdr >> 32), k = m & 0xffu;
+        if (__builtin_expect(kv < UINT64_C(0x41e0000000000000), 1)) {
+            double kd = u64_to_f64(kv);
+            uint32_t idx = (uint32_t)kd;
+            if (__builtin_expect((double)idx == kd, 1)) {
                 if (k == CELL_ARRAY && idx < len) {
                     uint32_t st;
                     memcpy(&st, o + 12, 4);
@@ -760,6 +762,11 @@ int ibex_aot_compact_get_by_val(
             uint32_t kp = (uint32_t)kv;
             const ByValEntry *be = inline_by_val_lookup_2way(vm, (uint8_t *)cage, vm->by_val_get, sh, kp);
             if (be != NULL) return inline_by_val_get_read(cage, o, m >> 16, be, out_val);
+            if (sh != 0u && sh == vm->null_proto_shape_id) {
+                uint32_t op;
+                memcpy(&op, o + 12, 4);
+                if (op == 0u) { *out_val = ETAG_UNDEFINED; return 1; }
+            }
         } else if ((m & 0xffu) == CELL_ARRAY) {
             uint32_t idx;
             if (parse_ascii_arr_idx(vm, cage, kv, &idx)) {
@@ -840,15 +847,13 @@ int ibex_aot_compact_put_by_val(
 ) {
     if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS), 1)) {
         uint8_t *o = cage + (uint32_t)ov;
-        uint32_t m;
-        memcpy(&m, o, 4);
-        uint32_t k = m & 0xffu;
-        double kd = u64_to_f64(kv);
-        if (kd >= 0.0 && kd <= 2147483647.0) {
-            int32_t si = (int32_t)kd;
-            if ((double)si == kd) {
-                uint32_t idx = (uint32_t)si, len;
-                memcpy(&len, o + 4, 4);
+        uint64_t hdr;
+        memcpy(&hdr, o, 8);
+        uint32_t m = (uint32_t)hdr, len = (uint32_t)(hdr >> 32), k = m & 0xffu;
+        if (__builtin_expect(kv < UINT64_C(0x41e0000000000000), 1)) {
+            double kd = u64_to_f64(kv);
+            uint32_t idx = (uint32_t)kd;
+            if (__builtin_expect((double)idx == kd, 1)) {
                 if (k == CELL_ARRAY && idx < len && (m & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u) {
                     uint32_t st;
                     memcpy(&st, o + 12, 4);
@@ -943,10 +948,7 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
     uint64_t *out_ret
 ) {
     uint8_t *cage = vm->cage_base;
-    FuncExecMeta *fm = &vm->funcs[fp->fn_id];
     uint32_t pc = AOT_SITE_PC(site), argc = AOT_SITE_X(site);
-    vm->fp = fp;
-    vm->cur_ip = fm->code + pc;
     if (__builtin_expect((cv & PTAG_MASK) == PTAG_OBJECT, 1)) {
         uint8_t *cl = cage + (uint32_t)cv;
         uint64_t cw0;
@@ -960,6 +962,9 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                 if (__builtin_expect(cfid < vm->num_funcs, 1)) {
                     FuncExecMeta *cfm = &vm->funcs[cfid];
                     if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {
+                        FuncExecMeta *fm = &vm->funcs[fp->fn_id];
+                        vm->fp = fp;
+                        vm->cur_ip = fm->code + pc;
                         if (__builtin_expect(cfm->code == NULL, 0)) {
                             if (!ibex_slow_verify_fn(vm, cfid)) return vm->status;
                             cfm = &vm->funcs[cfid];
@@ -1019,9 +1024,24 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                 }
             }
         } else if (kind == CELL_NATIVE_FN && argc <= 4u) {
+            uint32_t nbid = (uint32_t)(cw0 >> 32);
+            if (reg_args) {
+                if (nbid == BID_MATH_FLOOR && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(floor(u64_to_f64(a0))); return DISPATCH_OK; }
+                if (nbid == BID_MATH_TRUNC && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(trunc(u64_to_f64(a0))); return DISPATCH_OK; }
+                if (nbid == BID_MATH_ABS && argc == 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(fabs(u64_to_f64(a0))); return DISPATCH_OK; }
+                if (nbid == BID_MATH_IMUL && argc >= 2u && a0 < FIRST_TAG_BITS && a1 < FIRST_TAG_BITS) {
+                    *out_ret = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(a0)) * (uint32_t)js_to_i32(u64_to_f64(a1))));
+                    return DISPATCH_OK;
+                }
+                if (nbid == BID_MATH_CLZ32 && argc >= 1u && a0 < FIRST_TAG_BITS) {
+                    uint32_t u = (uint32_t)js_to_i32(u64_to_f64(a0));
+                    *out_ret = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
+                    return DISPATCH_OK;
+                }
+                if (nbid == BID_MATH_SQRT && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(sqrt(u64_to_f64(a0))); return DISPATCH_OK; }
+            }
             uint64_t ab[2] = { a0, a1 };
             const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
-            uint32_t nbid = (uint32_t)(cw0 >> 32);
             if (nbid == BID_INVOKE_HOST_CAP) {
                 if (ibex_try_call_cap_fast(vm, cl, cw0, ap, argc, out_ret)) return DISPATCH_OK;
             } else if ((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64)) {
@@ -1031,6 +1051,9 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
             }
         }
     }
+    FuncExecMeta *fm = &vm->funcs[fp->fn_id];
+    vm->fp = fp;
+    vm->cur_ip = fm->code + pc;
     uint64_t ab[2] = { a0, a1 };
     const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
     *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, ap, argc);

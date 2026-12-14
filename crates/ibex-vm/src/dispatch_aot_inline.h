@@ -77,6 +77,24 @@ IBEX_ALWAYS_INLINE int aot_get_callee(
     return ibex_aot_get_callee(vm, cage, ov, atom_id, pic, out_val);
 }
 
+/* ibex_aot_ool_truthy with booleans (ETAG_FALSE/ETAG_TRUE) inline. */
+IBEX_ALWAYS_INLINE uint32_t aot_truthy_fast(VmState *vm, const uint8_t *cage, uint64_t v) {
+    if (__builtin_expect((v & ~UINT64_C(1)) == ETAG_BOOL, 1)) return (uint32_t)(v & 1u);
+    return ibex_aot_ool_truthy(vm, cage, v);
+}
+
+/* Exact ES2024 `%` with integer fast path avoiding libm fmod() for int32 operands. */
+IBEX_ALWAYS_INLINE double aot_fmod(double da, double db) {
+    if (__builtin_expect(da >= -2147483647.0 && da <= 2147483647.0 && db >= -2147483647.0 && db <= 2147483647.0, 1)) {
+        int32_t ia = (int32_t)da, ib = (int32_t)db;
+        if (__builtin_expect((double)ia == da && (double)ib == db && ib != 0, 1)) {
+            int32_t rem = ia % ib;
+            return (rem == 0 && signbit(da)) ? -0.0 : (double)rem;
+        }
+    }
+    return fmod(da, db);
+}
+
 /* The headers above inline these for the interpreter, where each has a handful of users. */
 #define unpack_sv aot_unpack_sv
 #define inline_str_strict_eq ibex_aot_str_eq

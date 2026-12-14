@@ -440,7 +440,7 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
     // @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT OOL helpers
-    let _ = writeln!(out, "#define {prefix}_ool_truthy ibex_aot_ool_truthy");
+    let _ = writeln!(out, "#define {prefix}_ool_truthy aot_truthy_fast");
     ta_opt::emit_ta_hoist_helpers(out, prefix);
 }
 

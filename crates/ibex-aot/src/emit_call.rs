@@ -29,7 +29,7 @@ pub(super) fn resolve_call_hint_with_pgo(
 #[allow(clippy::too_many_arguments)]
 /// Statically infer a likely unique module-local callee `fn_id` for guarded AOT devirtualization.
 pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8) -> Option<u32> {
-    let start = inst_idx.saturating_sub(6);
+    let start = inst_idx.saturating_sub(16);
     for i in (start..inst_idx).rev() {
         let prev = &ctx.fa.insts[i];
         match prev.op {
@@ -153,10 +153,21 @@ fn emit_compact_call_site(
     out.push_str("{ ");
     spill_call_regs(out, ctx, inst_idx, live_after);
     let site = call_site(pc, len, dst, argc);
+    let skip_leaf_wrap = hint.is_some() && hint_leaf.is_none();
     if argc <= 2 {
-        let _ = write!(out, " int32_t _cst = {prefix}_compact_call_reg(vm, fp, _cv, _tv, {}, {}, {site}, &_cret); ", arg(0), arg(1));
+        let callee_fn = if skip_leaf_wrap {
+            "ibex_aot_compact_call_reg_noleaf".to_string()
+        } else {
+            format!("{prefix}_compact_call_reg")
+        };
+        let _ = write!(out, " int32_t _cst = {callee_fn}(vm, fp, _cv, _tv, {}, {}, {site}, &_cret); ", arg(0), arg(1));
     } else {
-        let _ = write!(out, " uint64_t _ca[{argc}] = {{ {} }}; int32_t _cst = {prefix}_compact_call(vm, fp, _cv, _tv, _ca, {site}, &_cret); ", arg_exprs.join(", "));
+        let callee_fn = if skip_leaf_wrap {
+            "ibex_aot_compact_call_noleaf".to_string()
+        } else {
+            format!("{prefix}_compact_call")
+        };
+        let _ = write!(out, " uint64_t _ca[{argc}] = {{ {} }}; int32_t _cst = {callee_fn}(vm, fp, _cv, _tv, _ca, {site}, &_cret); ", arg_exprs.join(", "));
     }
     ctx.check_call(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " }} r{dst} = _cret; }}");
@@ -529,7 +540,7 @@ fn resolve_ctor_hint_with_pgo(
     {
         return Some(cid);
     }
-    let start = inst_idx.saturating_sub(6);
+    let start = inst_idx.saturating_sub(16);
     for i in (start..inst_idx).rev() {
         let prev = &ctx.fa.insts[i];
         match prev.op {
@@ -600,6 +611,54 @@ pub(super) fn emit_call_prop(
         Some(crate::pgo_feedback::IcFeedbackKind::Cold)
     );
 
+    // Inline zero-IC fast path for hot pure `Math.*` calls (`floor`, `ceil`, `trunc`, `abs`,
+    // `sqrt`, `clz32`, `imul`, `min`, `max`) avoiding `aot_get_callee` + `ibex_try_call_native_fast`.
+    let inline_math: Option<(u32, &'static str)> = match (atom_raw, argc) {
+        (Some(b"abs"), 1) => Some((90, "f64_to_u64(fabs(u64_to_f64(_ma0)))")),
+        (Some(b"floor"), 1) => Some((91, "f64_to_u64(floor(u64_to_f64(_ma0)))")),
+        (Some(b"ceil"), 1) => Some((92, "f64_to_u64(ceil(u64_to_f64(_ma0)))")),
+        (Some(b"trunc"), 1) => Some((94, "f64_to_u64(trunc(u64_to_f64(_ma0)))")),
+        (Some(b"sqrt"), 1) => Some((97, "f64_to_u64(sqrt(u64_to_f64(_ma0)))")),
+        (Some(b"clz32"), 1) => Some((104, "({ uint32_t _cu = (uint32_t)js_to_i32(u64_to_f64(_ma0)); f64_to_u64((double)(_cu == 0u ? 32u : (uint32_t)__builtin_clz(_cu))); })")),
+        (Some(b"imul"), 2) => Some((103, "f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_ma0)) * (uint32_t)js_to_i32(u64_to_f64(_ma1))))")),
+        (Some(b"min"), 2) => Some((95, "({ double _da = u64_to_f64(_ma0), _db = u64_to_f64(_ma1); (_da != _da || _db != _db) ? CANONICAL_NAN_BITS : (_da == 0.0 && _db == 0.0) ? (_ma0 | _ma1) : (_db < _da ? _ma1 : _ma0); })")),
+        (Some(b"max"), 2) => Some((96, "({ double _da = u64_to_f64(_ma0), _db = u64_to_f64(_ma1); (_da != _da || _db != _db) ? CANONICAL_NAN_BITS : (_da == 0.0 && _db == 0.0) ? (_ma0 & _ma1) : (_db > _da ? _ma1 : _ma0); })")),
+        _ => None,
+    };
+    if let Some((bid, expr)) = inline_math {
+        let a0 = args[0];
+        let _ = writeln!(out, "    {{ int _m_hit = 0;");
+        if argc == 1 {
+            let _ = writeln!(out, "      uint64_t _ma0 = r{a0};");
+            let cond = if ctx.num_plan.is_num(inst_idx, a0) {
+                format!("(r{obj} & PTAG_MASK) == PTAG_OBJECT")
+            } else {
+                format!("((r{obj} & PTAG_MASK) == PTAG_OBJECT) & (_ma0 < FIRST_TAG_BITS)")
+            };
+            let _ = writeln!(out, "      if (__builtin_expect({cond}, 1)) {{");
+        } else {
+            let a1 = args[1];
+            let _ = writeln!(out, "      uint64_t _ma0 = r{a0}, _ma1 = r{a1};");
+            let cond = if ctx.num_plan.is_num(inst_idx, a0) && ctx.num_plan.is_num(inst_idx, a1) {
+                format!("(r{obj} & PTAG_MASK) == PTAG_OBJECT")
+            } else {
+                format!("((r{obj} & PTAG_MASK) == PTAG_OBJECT) & (_ma0 < FIRST_TAG_BITS) & (_ma1 < FIRST_TAG_BITS)")
+            };
+            let _ = writeln!(out, "      if (__builtin_expect({cond}, 1)) {{");
+        }
+        let _ = writeln!(out, "          const uint8_t *_mo = cage + (uint32_t)r{obj}; uint64_t _mhdr; memcpy(&_mhdr, _mo, 8);");
+        let _ = writeln!(out, "          const PicEntry *_me = &ics[{ic}u].entries[0];");
+        let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_mhdr & 0xffu) == CELL_OBJECT && (uint32_t)(_mhdr >> 32) == _me->shape_id && (_me->kind_epoch & 0xffu) == PIC_OWN_INLINE && _me->slot < ((uint32_t)_mhdr >> 16), 1)) {{");
+        let _ = writeln!(out, "              uint32_t _msv; memcpy(&_msv, _mo + 16 + (size_t)_me->slot * 4u, 4);");
+        let _ = writeln!(out, "              if (__builtin_expect((_msv & STAG_MASK) == STAG_OBJECT, 1)) {{");
+        let _ = writeln!(out, "                  uint64_t _nfh; memcpy(&_nfh, cage + (_msv & ~7u), 8);");
+        let _ = writeln!(out, "                  if (__builtin_expect(((uint32_t)_nfh & 0xffu) == CELL_NATIVE_FN && (uint32_t)(_nfh >> 32) == {bid}u, 1)) {{ r{dst} = {expr}; _m_hit = 1; }}");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect(!_m_hit, 0)) {{");
+    }
+
     // Inline zero-IC fast path for `str.charCodeAt(i)` in AOT functions (avoids PIC + native
     // dispatch overhead in lexers/parsers/hashers while falling back on non-inline/OOB/monkey-patched).
     if atom_raw == Some(b"charCodeAt") && argc == 1 {
@@ -638,6 +697,9 @@ pub(super) fn emit_call_prop(
     emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
     let _ = writeln!(out, "    }}");
     if atom_raw == Some(b"charCodeAt") && argc == 1 {
+        let _ = writeln!(out, "      }} }}");
+    }
+    if inline_math.is_some() {
         let _ = writeln!(out, "      }} }}");
     }
 }

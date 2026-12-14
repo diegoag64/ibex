@@ -254,9 +254,9 @@ pub fn emit_function(
             .any(|(_, &kind)| kind != crate::pgo_feedback::IcFeedbackKind::Cold)
     });
     let large_unselected = !hints.selective_mode && !pgo_hot && view.header.num_functions > 96;
-    let use_ool_helpers = frame_backed
-        || fa.meta.code_len > 4096
-        || (large_unselected && fa.meta.code_len > 128);
+    let use_ool_helpers = (large_unselected && fa.meta.code_len > 128)
+        || (!fa.has_loops && (frame_backed || fa.meta.code_len > 4096))
+        || fa.meta.code_len > 8192;
     if use_ool_helpers {
         let _ = writeln!(out, "#define inline_truthy {prefix}_ool_truthy");
     }
@@ -529,7 +529,7 @@ fn emit_inst(
             emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 3, "_da / _db", live_after);
         }
         DecodedOp::Mod { dst, a, b } => {
-            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 4, "fmod(_da, _db)", live_after);
+            emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 4, "aot_fmod(_da, _db)", live_after);
         }
         DecodedOp::Neg { dst, src } => {
             if ctx.num_plan.is_num(inst_idx, src) {

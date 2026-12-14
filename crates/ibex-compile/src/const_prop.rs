@@ -207,10 +207,8 @@ impl<'a> Analysis<'a> {
         self.const_literals.contains_key(&symbol) && !self.exported_local_syms.contains(&symbol)
     }
 
-    /// Analyze all `const` bindings, populate `const_literals` for TDZ-safe pure
-    /// primitive constants, and strip them from `captured`, `upvalues`, and `tdz`
-    /// (preserving `ModuleExportGetter` cells for `export const`).
-    pub(crate) fn propagate_const_literals(&mut self, nodes: &AstNodes<'a>) {
+    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — share the iterative reachability proof
+    pub(crate) fn analyze_initialization(&mut self, nodes: &AstNodes<'a>) -> Result<()> {
         // Record locally exported symbols once for fast lookup during lowering & spilling.
         for (exp, _) in &self.module_exports {
             if let ModuleExport::Local { symbol, .. } = exp {
@@ -224,7 +222,11 @@ impl<'a> Analysis<'a> {
         let mut declarations = FxHashMap::<SymbolId, usize>::default();
         for node in nodes.iter() {
             match node.kind() {
-                AstKind::WithStatement(_) => return,
+                AstKind::WithStatement(_) => {
+                    // Dynamic lookup can reach any hoisted declaration immediately.
+                    self.compute_tdz(nodes, &vec![0; self.functions.len()]);
+                    return self.finalize_class_field_captures(nodes);
+                }
                 AstKind::IdentifierReference(id) if id.name == "eval" => {
                     let is_direct_call = matches!(
                         nodes.parent_kind(node.id()),
@@ -245,7 +247,14 @@ impl<'a> Analysis<'a> {
             }
         }
 
+        // Propagate the earliest call through sibling declarations just once. A flat
+        // reference chain can be much deeper than either the AST or the native stack.
         let field_idx = FieldSpanIndex::new(self);
+        let parent_fn = field_idx.build_parent_map(self);
+        let earliest_reach =
+            self.compute_hoisted_earliest_reach(nodes, &declarations, &field_idx, &parent_fn);
+        self.compute_tdz(nodes, &earliest_reach);
+        self.finalize_class_field_captures(nodes)?;
 
         // Collect all eligible `const` candidates in Program, FunctionBody, and BlockStatement.
         let mut candidates = Vec::<ConstCandidate<'a>>::new();
@@ -312,15 +321,51 @@ impl<'a> Analysis<'a> {
             );
         }
 
-        if candidates.is_empty() {
-            return;
+        // Defer hoisting of FunctionDeclarations that are direct statements of a non-resumable
+        // FunctionBody/Program when they are unmutated, non-exported, untainted, and never
+        // reachable before their textual declaration. This lets unmutated `const`/`let` bindings
+        // declared above them be captured by value instead of heap-allocated UpvalCells.
+        for node in nodes.iter() {
+            let AstKind::Function(func) = node.kind() else {
+                continue;
+            };
+            if func.r#type != FunctionType::FunctionDeclaration || func.body.is_none() {
+                continue;
+            }
+            if !matches!(
+                nodes.parent_kind(node.id()),
+                AstKind::FunctionBody(_) | AstKind::Program(_)
+            ) {
+                continue;
+            }
+            let Some(scope_id) = func.scope_id.get() else {
+                continue;
+            };
+            let Some(&fid) = self.function_ids.get(&scope_id) else {
+                continue;
+            };
+            let Some(owner_fn) = parent_fn[fid as usize] else {
+                continue;
+            };
+            if self.resumable.contains_key(&owner_fn) {
+                continue;
+            }
+            let Some(fn_sym) = func.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+                continue;
+            };
+            let fn_decl_scope = self.scoping.symbol_scope_id(fn_sym);
+            if tainted_scopes.contains(&fn_decl_scope)
+                || !self.owners.contains_key(&fn_sym)
+                || self.exported_local_syms.contains(&fn_sym)
+                || declarations.get(&fn_sym) != Some(&1)
+                || !self.writes.get(&fn_sym).is_none_or(Vec::is_empty)
+            {
+                continue;
+            }
+            if earliest_reach[fid as usize] >= func.span.start {
+                self.deferred_fn_decls.insert(fid);
+            }
         }
-
-        // Precompute parent units and hoisted FunctionDeclaration earliest-reach positions
-        // once per module in O((V + E) log V) so every candidate check is O(refs).
-        let parent_fn = field_idx.build_parent_map(self);
-        let earliest_reach =
-            self.compute_hoisted_earliest_reach(nodes, &declarations, &field_idx, &parent_fn);
 
         // Filter candidates by structural TDZ safety (independent of initializer value).
         let tdz_safe_candidates: Vec<ConstCandidate<'a>> = candidates
@@ -329,6 +374,11 @@ impl<'a> Analysis<'a> {
                 self.is_candidate_tdz_safe(cand, nodes, &field_idx, &parent_fn, &earliest_reach)
             })
             .collect();
+        self.propagate_const_literals(&tdz_safe_candidates);
+        Ok(())
+    }
+
+    fn propagate_const_literals(&mut self, tdz_safe_candidates: &[ConstCandidate<'a>]) {
         if tdz_safe_candidates.is_empty() {
             return;
         }
@@ -338,7 +388,7 @@ impl<'a> Analysis<'a> {
         let mut resolved = FxHashMap::<SymbolId, ConstPrim<'a>>::default();
         loop {
             let mut changed = false;
-            for cand in &tdz_safe_candidates {
+            for cand in tdz_safe_candidates {
                 if resolved.contains_key(&cand.symbol) {
                     continue;
                 }
@@ -530,6 +580,12 @@ impl<'a> Analysis<'a> {
         field_idx: &FieldSpanIndex,
         parent_fn: &[Option<u16>],
     ) -> Vec<u32> {
+        // Classic JSX reads its factory without an Oxc IdentifierReference. Treat
+        // that binding as reachable on entry, including everything it can call.
+        let mut factories = FxHashSet::default();
+        if self.jsx_runtime_mod.is_none() {
+            factories.extend(self.jsx_react_symbols.values().copied());
+        }
         let n = self.functions.len();
         let mut earliest = vec![u32::MAX; n];
         let mut caller_to_callees: Vec<Vec<u16>> = vec![Vec::new(); n];
@@ -549,7 +605,8 @@ impl<'a> Analysis<'a> {
                 earliest[fid] = 0;
                 continue;
             };
-            if !self.owners.contains_key(&fn_sym)
+            if factories.contains(&fn_sym)
+                || !self.owners.contains_key(&fn_sym)
                 || self.exported_local_syms.contains(&fn_sym)
                 || declarations.get(&fn_sym) != Some(&1)
             {

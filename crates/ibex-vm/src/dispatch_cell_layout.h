@@ -278,6 +278,9 @@
 #define BID_MATH_IMUL               103u
 #define BID_MATH_CLZ32              104u
 #define BID_MATH_RANDOM             105u
+#define BID_MATH_ATAN2              305u
+#define BID_MATH_SIGN               309u
+#define BID_MATH_HYPOT              310u
 #define BID_FUNCTION_CALL           131u
 #define BID_FUNCTION_APPLY          132u
 #define BID_TYPED_ARRAY_FILL        154u

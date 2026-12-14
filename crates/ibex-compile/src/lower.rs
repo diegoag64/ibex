@@ -78,6 +78,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub(crate) local_top: u16,
     pub num_params: u16,
     num_ics: u16,
+    ic_by_key: FxHashMap<(u8, u16), u8>,
     pub controls: Vec<Control>,
     pub finalizers: Vec<Finally>,
     pub pending_labels: Vec<String>,
@@ -143,6 +144,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             local_top: 0,
             num_params: num_params as u16,
             num_ics: 0,
+            ic_by_key: FxHashMap::default(),
             controls: Vec::new(),
             finalizers: Vec::new(),
             pending_labels: Vec::new(),
@@ -491,6 +493,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Some(slot)
     }
 
+    pub(crate) fn try_ic_for(&mut self, kind: u8, atom: u16) -> Option<u8> {
+        if let Some(slot) = self.try_ic() {
+            self.ic_by_key.entry((kind, atom)).or_insert(slot);
+            return Some(slot);
+        }
+        self.ic_by_key.get(&(kind, atom)).copied()
+    }
+
     /// Intern `name` as a property key: `Ok(atom)` when it fits 16-bit atom operands,
     /// otherwise `Err(string_id)` for the `LoadStr` + by-value fallback.
     pub(crate) fn named_key(&mut self, name: &str) -> std::result::Result<u16, u32> {
@@ -518,7 +528,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 return Ok(());
             }
         };
-        if let Some(ic) = self.try_ic() {
+        if let Some(ic) = self.try_ic_for(0, atom) {
             let [a, b] = atom.to_le_bytes();
             self.emit(Opcode::GetGlobalById, &[dst, a, b, ic]);
         } else {
@@ -547,7 +557,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 return Ok(());
             }
         };
-        if let Some(ic) = self.try_ic() {
+        if let Some(ic) = self.try_ic_for(1, atom) {
             let [a, b] = atom.to_le_bytes();
             self.emit(Opcode::PutGlobalById, &[value, a, b, ic]);
         } else {
@@ -617,7 +627,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     self.emit(Opcode::GetLength, &[dst, obj]);
                     return Ok(());
                 }
-                if let Some(ic) = self.try_ic() {
+                if let Some(ic) = self.try_ic_for(2, atom) {
                     let [a, b] = atom.to_le_bytes();
                     self.emit(Opcode::GetById, &[dst, obj, a, b, ic]);
                 } else {
@@ -637,7 +647,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         match *key {
             Key::Register(key) => self.emit(Opcode::PutByVal, &[obj, key, value]),
             Key::Id(atom) => {
-                if let Some(ic) = self.try_ic() {
+                if let Some(ic) = self.try_ic_for(3, atom) {
                     let [a, b] = atom.to_le_bytes();
                     self.emit(Opcode::PutById, &[obj, value, a, b, ic]);
                 } else {
