@@ -368,15 +368,7 @@ impl<'a> Facts<'a> {
         nodes: &AstNodes<'a>,
         declarations: &FxHashMap<SymbolId, usize>,
     ) {
-        let mut self_bindings = FxHashSet::default();
-        for &unit in &analysis.functions {
-            if let Unit::Function(f) = unit
-                && f.r#type == FunctionType::FunctionExpression
-                && let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get())
-            {
-                self_bindings.insert(sym);
-            }
-        }
+        let self_bindings = &analysis.self_bindings;
         // Unmutated simple formal parameters (no default/rest initializers).
         for &unit in &analysis.functions {
             let Some(params) = unit.params() else {

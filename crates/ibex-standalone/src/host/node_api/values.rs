@@ -1,5 +1,6 @@
 //! @ref LLP 0019.003#61-native-addons — Node-API value conversions and property descriptors.
 use super::*;
+use ibex_vm::builtins::{BuiltinId, call_builtin};
 use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked};
 
 #[unsafe(no_mangle)]
@@ -368,6 +369,41 @@ unsafe extern "C" fn napi_new_instance(
     })
 }
 
+fn unary(env: *const Env, value: Raw, out: *mut Raw, op: BuiltinId) -> Status {
+    with_frame(env, |f| {
+        let Some(v) = f.get(value) else { return INVALID };
+        if out.is_null() {
+            return INVALID;
+        }
+        if matches!(op, BuiltinId::Eval) && !v.is_string() {
+            return STRING;
+        }
+        // Node-API reads a proxy's native prototype without invoking its JS trap.
+        if matches!(op, BuiltinId::ObjectGetProto) && ibex_vm::proxy::is_proxy(f.scope.vm_ref(), v) {
+            return f.finish(Ok(Value::NULL), out);
+        }
+        let result = call_builtin(f.scope.vm(), op, Value::UNDEFINED, &[v], 0);
+        f.finish(result, out)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_coerce_to_bool(env: *const Env, value: Raw, out: *mut Raw) -> Status {
+    unary(env, value, out, BuiltinId::BooleanCtor)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_prototype(env: *const Env, value: Raw, out: *mut Raw) -> Status {
+    unary(env, value, out, BuiltinId::ObjectGetProto)
+}
+
+// @ref LLP 0019.003#61-native-addons — script requests share the realm's eval policy.
+// Standalone disables eval, so the addon receives a pending exception.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_run_script(env: *const Env, script: Raw, out: *mut Raw) -> Status {
+    unary(env, script, out, BuiltinId::Eval)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_coerce_to_string(env: *const Env, value: Raw, out: *mut Raw) -> Status {
     with_frame(env, |f| {
@@ -654,6 +690,31 @@ unsafe extern "C" fn napi_set_property(
         };
         let result = put_prop_with_ic(f.scope.vm(), obj, atom, value, None);
         f.finish(result.map(|_| Value::UNDEFINED), ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_has_own_property(
+    env: *const Env,
+    object: Raw,
+    key: Raw,
+    out: *mut bool,
+) -> Status {
+    with_frame(env, |f| {
+        let (Some(obj), Some(name)) = (f.get(object), f.get(key)) else { return INVALID };
+        if out.is_null() {
+            return INVALID;
+        }
+        if !name.is_string() && !name.is_symbol() {
+            return 4; // napi_name_expected
+        }
+        match call_builtin(f.scope.vm(), BuiltinId::ObjectHasOwn, Value::UNDEFINED, &[obj, name], 0) {
+            Ok(value) => {
+                unsafe { out.write(value.as_bool() == Some(true)) };
+                OK
+            }
+            Err(err) => f.finish(Err(err), ptr::null_mut()),
+        }
     })
 }
 

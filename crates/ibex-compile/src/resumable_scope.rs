@@ -261,7 +261,10 @@ impl<'a> Analysis<'a> {
                 // Any block/loop-scoped `let`/`const` owned by a resumable function that is
                 // captured by a nested closure needs a per-iteration box-in-cell so each loop
                 // iteration captures its own fresh binding without mutating the driver's upval.
-                if !self.scoping.symbol_flags(sym).is_function_scoped_declaration()
+                // Named expressions already allocate a fresh recursion cell in Lower::closure.
+                // Preserve that representation across suspension and nested captures.
+                if !self.self_bindings.contains(&sym)
+                    && !self.scoping.symbol_flags(sym).is_function_scoped_declaration()
                     && self.upvalues.iter().enumerate().any(|(fid, uvs)| {
                         fid != outer_id as usize
                             && fid != driver_id as usize

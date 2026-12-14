@@ -339,6 +339,7 @@ pub(crate) struct Analysis<'a> {
     pub owned_synths_by_fn: Vec<Vec<SynthId>>,
     pub root_const_globals: Vec<(SymbolId, String)>,
     pub captured: FxHashSet<SymbolId>,
+    pub self_bindings: FxHashSet<SymbolId>,
     pub upvalues: Vec<Vec<SymbolId>>,
     pub synth_owners: FxHashMap<SynthId, u16>,
     pub synth_cells: FxHashSet<SynthId>,
@@ -605,6 +606,7 @@ impl<'a> Analysis<'a> {
             owned_synths_by_fn: Vec::new(),
             root_const_globals: Vec::new(),
             captured: FxHashSet::default(),
+            self_bindings: FxHashSet::default(),
             numeric: FxHashSet::default(),
             writes: FxHashMap::default(),
             all_refs: FxHashMap::default(),
@@ -637,16 +639,15 @@ impl<'a> Analysis<'a> {
                 result.owners.insert(symbol, result.owner(scope));
             }
         }
-        // A named expression needs its own cell, filled after NewClosure. That cell is
-        // created in the enclosing frame because the ISA has no LoadCurrentClosure.
+        // Named expressions fill their own cell after NewClosure. There is no LoadCurrentClosure.
         for node in nodes.iter() {
             if let AstKind::Function(f) = node.kind()
                 && f.r#type == FunctionType::FunctionExpression
                 && f.body.is_some()
                 && let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get())
             {
-                let parent = result.owner(node.scope_id());
-                result.owners.insert(symbol, parent);
+                result.self_bindings.insert(symbol);
+                result.owners.insert(symbol, result.owner(node.scope_id()));
                 result.captured.insert(symbol);
                 result.capture(result.function_ids[&f.scope_id.get().unwrap()], symbol);
             }

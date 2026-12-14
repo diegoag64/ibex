@@ -498,6 +498,44 @@ fn derived_constructor_initialization_and_return_rules() {
 }
 
 #[test]
+fn named_expressions_keep_their_recursion_cell_across_suspension() {
+    check(
+        r#"
+        function* outer() {
+          for (const x of [2, 3]) yield function* recur(n) {
+            if (n) return yield* recur(n - 1);
+            yield x;
+            return recur;
+          };
+        }
+        function benchMain() {
+          const [a, b] = [...outer()];
+          const it = a(2);
+          return it.next().value * 100 + (it.next().value === a) * 10 + b(1).next().value;
+        }
+        "#,
+        "213",
+    );
+    check(
+        r#"
+        async function benchMain() {
+          const fs = [];
+          for (let i = 0; i < 2; i++) {
+            await 0;
+            fs.push(async function recur(n) {
+              await 0;
+              if (n) return recur(n - 1);
+              return () => recur;
+            });
+          }
+          return ((await fs[0](2))() === fs[0]) * 10 + ((await fs[1](2))() === fs[1]);
+        }
+        "#,
+        "11",
+    );
+}
+
+#[test]
 fn generator_abrupt_resumes_preserve_pending_completion() {
     check(
         "function* f(){try{yield 1;}finally{yield 2;}}function benchMain(){const g=f();g.next();const a=g.return(5);const b=g.next(9);return a.value+b.value;}",

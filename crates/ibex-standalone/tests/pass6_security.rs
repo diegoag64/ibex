@@ -553,6 +553,114 @@ stream.once("end", () => {
     assert_eq!(out, "file0,file1 IBEX!");
 }
 
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+fn build_addon(dir: &std::path::Path, source: &str, output: &str) {
+    let mut cc = std::process::Command::new("cc");
+    if cfg!(target_os = "macos") {
+        cc.args(["-bundle", "-undefined", "dynamic_lookup"]);
+    } else {
+        cc.args(["-shared", "-fPIC"]);
+    }
+    let result = cc.current_dir(dir).args(["-pthread", source, "-o", output]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+// @ref LLP 0019.003#61-native-addons — exact code units, reentrant property probes and script policy.
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn addon_strings_own_properties_and_disabled_script_execution() {
+    let dir = std::env::temp_dir().join(format!("ibex-addon-values-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("values.c"),
+        r#"
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+typedef void* H;
+extern int napi_create_function(H,const char*,size_t,H(*)(H,H),H,H*);
+extern int napi_get_cb_info(H,H,size_t*,H*,H*,H*);
+extern int napi_create_string_latin1(H,const char*,size_t,H*);
+extern int napi_create_string_utf16(H,const uint16_t*,size_t,H*);
+extern int napi_set_named_property(H,H,const char*,H);
+extern int napi_coerce_to_bool(H,H,H*);
+extern int napi_get_prototype(H,H,H*);
+extern int napi_has_own_property(H,H,H,bool*);
+extern int napi_get_boolean(H,bool,H*);
+extern int napi_run_script(H,H,H*);
+static H probe(H env,H info) {
+  size_t n=4;
+  H a[4], value;
+  bool own;
+  assert(!napi_get_cb_info(env,info,&n,a,NULL,NULL));
+  if(n==1){
+    assert(napi_run_script(env,a[0],&value)==10);
+    return NULL;
+  }
+  assert(n==4);
+  if(napi_has_own_property(env,a[1],a[2],&own)) return NULL;
+  assert(!napi_get_boolean(env,own,&value));
+  assert(!napi_set_named_property(env,a[0],"own",value));
+  if(napi_get_prototype(env,a[1],&value)) return NULL;
+  assert(!napi_set_named_property(env,a[0],"proto",value));
+  assert(!napi_coerce_to_bool(env,a[3],&value));
+  assert(!napi_set_named_property(env,a[0],"truth",value));
+  return a[0];
+}
+H napi_register_module_v1(H env,H exports) {
+  H v;
+  const uint16_t u[]={0xd83d,0xde00,0,0xd800};
+  assert(!napi_create_string_utf16(env,u,4,&v));
+  assert(!napi_set_named_property(env,exports,"wide",v));
+  assert(!napi_create_string_utf16(env,u,SIZE_MAX,&v));
+  assert(!napi_set_named_property(env,exports,"terminated",v));
+  assert(!napi_create_string_latin1(env,"\xe9\0\xff",3,&v));
+  assert(!napi_set_named_property(env,exports,"latin",v));
+  assert(!napi_create_string_latin1(env,"\xe9\0\xff",SIZE_MAX,&v));
+  assert(!napi_set_named_property(env,exports,"short",v));
+  assert(!napi_create_function(env,"probe",5,probe,NULL,&v));
+  assert(!napi_set_named_property(env,exports,"probe",v));
+  return exports;
+}
+"#,
+    ).unwrap();
+    build_addon(&dir, "values.c", "values.node");
+    fs::write(
+        dir.join("main.cjs"),
+        r#"const assert = require('node:assert/strict');
+const {probe, wide, terminated, latin, short} = require('./values.node');
+assert.equal(wide, '😀\0\ud800');
+assert.equal(terminated, '😀');
+assert.equal(latin, 'é\0ÿ');
+assert.equal(short, 'é');
+const proto = {inherited: true}, obj = Object.create(proto), key = Symbol('key');
+Object.defineProperty(obj, key, {get(){throw Error('unexpected getter')}});
+const {own, truth, proto:p} = probe({},obj,key,0n);
+assert(own && !truth && p===proto);
+assert(!probe({},obj,'inherited',1).own);
+assert(probe({},Object.create(null),'x',{}).proto===null);
+assert(probe({},obj,'x','yes').truth);
+assert(probe({},'text','length',0).own);
+const trapped = new Proxy(obj, {getOwnPropertyDescriptor() { throw Error('trap'); }});
+assert.throws(()=>probe({},trapped,'x',null), /trap/);
+const proxy = new Proxy(obj, {getPrototypeOf() { throw Error('trap'); }});
+assert.equal(probe({},proxy,'x',null).proto, null);
+assert.throws(()=>Object.getPrototypeOf(proxy), /trap/);
+assert.throws(()=>probe('globalThis.unexpected = true'), TypeError);
+assert.equal(globalThis.unexpected, undefined);
+console.log('ok');"#,
+    ).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&dir)
+        .env("IBEX_GC_STRESS", "1")
+        .arg("main.cjs")
+        .output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"ok\n");
+}
+
 // @ref LLP 0019.003#61-native-addons — queued calls must not outlive the owning VM.
 #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
 #[test]
@@ -645,18 +753,7 @@ H napi_register_module_v1(H env,H exports) {
 "#,
     )
     .unwrap();
-    let mut cc = Command::new("cc");
-    if cfg!(target_os = "macos") {
-        cc.args(["-bundle", "-undefined", "dynamic_lookup"]);
-    } else {
-        cc.args(["-shared", "-fPIC"]);
-    }
-    let output = cc
-        .current_dir(&dir)
-        .args(["-pthread", "queue.c", "-o", "queue.node"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    build_addon(&dir, "queue.c", "queue.node");
     fs::write(
         dir.join("main.cjs"),
         r#"const start = require('./queue.node');

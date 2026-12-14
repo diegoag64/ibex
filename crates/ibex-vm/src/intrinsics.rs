@@ -316,6 +316,13 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     ] {
         def_method(vm, vm.roots.intrinsics.string_proto, n, id)?;
     }
+    // Legacy spellings share the exact function object and its canonical name.
+    for (alias, name) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let key = vm.roots.atoms.intern(name);
+        let proto = Value::from_object(vm.roots.intrinsics.string_proto);
+        let method = crate::object::get_prop_by_atom(vm, proto, key);
+        def_non_enum_val(vm, vm.roots.intrinsics.string_proto, alias, method)?;
+    }
     def_method(vm, vm.roots.intrinsics.string_proto, &iter_sym_key, BuiltinId::StringIterator)?;
     let sp = vm.roots.intrinsics.string_proto;
     def_prop_attrs(vm, sp, "length", Value::from_f64(0.0), false, false, false)?;

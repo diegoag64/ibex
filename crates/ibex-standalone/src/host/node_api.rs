@@ -650,6 +650,62 @@ unsafe extern "C" fn napi_get_buffer_info(
     })
 }
 
+// NAPI_AUTO_LENGTH terminates on a zero code unit. With explicit lengths
+// embedded zeros and unmatched UTF-16 surrogates are ordinary input.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_string_latin1(
+    env: *const Env, bytes: *const c_char, len: usize, out: *mut Raw,
+) -> Status {
+    if bytes.is_null() || out.is_null() {
+        return INVALID;
+    }
+    with_frame(env, |f| {
+        let bytes = if len == usize::MAX {
+            unsafe { CStr::from_ptr(bytes) }.to_bytes()
+        } else if len <= i32::MAX as usize {
+            unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), len) }
+        } else {
+            return INVALID;
+        };
+        let vm = f.scope.vm();
+        let result = vm.alloc_ascii(bytes).map(Value::from_string)
+            .map_err(|_| vm.make_range_error("Cannot allocate Latin-1 string"));
+        f.finish(result, out)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_string_utf16(
+    env: *const Env, units: *const u16, mut len: usize, out: *mut Raw,
+) -> Status {
+    if units.is_null() || out.is_null() {
+        return INVALID;
+    }
+    with_frame(env, |f| {
+        let max = (i32::MAX as usize).min(isize::MAX as usize / 2);
+        if len == usize::MAX {
+            len = 0;
+            while len < max && unsafe { *units.add(len) } != 0 {
+                len += 1;
+            }
+            if len == max {
+                return INVALID;
+            }
+        }
+        if len > max {
+            return INVALID;
+        }
+        let vm = f.scope.vm();
+        let result = if len > vm.heap.max_heap_bytes {
+            Err(vm.make_range_error("UTF-16 string exceeds heap limit"))
+        } else {
+            let units = unsafe { std::slice::from_raw_parts(units, len) };
+            ibex_vm::string_es2024::alloc_utf16_units(vm, units).map(Value::from_string)
+        };
+        f.finish(result, out)
+    })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_create_string_utf8(
     env: *const Env,

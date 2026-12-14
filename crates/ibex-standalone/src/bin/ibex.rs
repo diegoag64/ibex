@@ -792,6 +792,12 @@ fn execute_run(opts: RunOpts) -> i32 {
 
     let cfg = VmConfig {
         lockdown: false,
+        // @ref LLP 0019.003#6-source-loader — source builds retain plugin graphs and native buffers.
+        max_heap_bytes: if source_entry.is_some() {
+            256 * 1024 * 1024
+        } else {
+            ibex_heap::DEFAULT_MAX_HEAP_BYTES
+        },
         ..VmConfig::default()
     };
     let mut vm = match Vm::new(cfg) {
