@@ -1,7 +1,7 @@
 // Tier 1 FS, Path, OS and URL shims (`LLP 0019`).
 
 export function init(host, handle) {
-  const { Buffer, EventEmitter, Readable, Writable, normEnc, modules, getOsInfo } = handle._ctx;
+  const { Buffer, EventEmitter, normEnc, modules, getOsInfo } = handle._ctx;
 
   // @ref LLP 0019.003#31-paths — both dialects are lexical on every host.
   function received(value) {
@@ -592,15 +592,16 @@ export function init(host, handle) {
     if (typeof p !== "string") {
       if (p instanceof URL) p = fileURLToPath(p);
       else if (p instanceof Uint8Array) p = Buffer.from(p).toString();
-      else throw invalidType("path", "a string or an instance of Buffer or URL");
+      else throw handle._ctx.argumentTypeError("path", "string or an instance of Buffer or URL", p);
     }
     if (p.includes("\0")) throw fsError("ERR_INVALID_ARG_VALUE", "Path must not contain null bytes");
     return p;
   }
   function checkInt(n, key, max = 0x7fffffff, min = 0) {
-    if (typeof n !== "number") throw invalidType(key, "a number");
+    if (typeof n !== "number") throw handle._ctx.argumentTypeError(key, "number", n);
     if (!Number.isInteger(n) || n < min || n > max) {
-      const range = Number.isInteger(n) ? ">= " + min + " && <= " + max : "an integer";
+      const range = !Number.isInteger(n) ? "an integer" : key === "length" ?
+        (n < min ? ">= " + min : "<= " + max) : ">= " + min + " && <= " + max;
       throw fsError("ERR_OUT_OF_RANGE", 'The value of "' + key + '" is out of range. It must be ' +
         range + '. Received ' + n, RangeError);
     }
@@ -611,8 +612,18 @@ export function init(host, handle) {
   function filePosition(n) {
     return n == null || n === -1 ? undefined : checkInt(n, "position", Number.MAX_SAFE_INTEGER);
   }
+  function readPosition(n, length) {
+    if (n == null || n === -1 || n === -1n) return undefined;
+    if (typeof n !== "bigint") return checkInt(n, "position", Number.MAX_SAFE_INTEGER, -1);
+    const max = 0x7fffffffffffffffn - BigInt(length);
+    if (n < 0n || n > max)
+      throw fsError("ERR_OUT_OF_RANGE", 'The value of "position" is out of range. It must be >= -1 && <= ' +
+        max + ". Received " + n + "n", RangeError);
+    return n;
+  }
   function byteView(buf, offset, length) {
-    if (!ArrayBuffer.isView(buf)) throw invalidType("buffer","an instance of Buffer, TypedArray, or DataView");
+    if (!ArrayBuffer.isView(buf))
+      throw invalidType("buffer","an instance of Buffer, TypedArray, or DataView. Received " + received(buf));
     offset ??= 0;
     checkInt(offset, "offset", buf.byteLength);
     length ??= buf.byteLength - offset;
@@ -677,6 +688,7 @@ export function init(host, handle) {
   const pending = new Map();
   let sequence = 0;
   function fileError(err) {
+    if (err?.code === "ERR_FS_FILE_TOO_LARGE") return fsError(err.code, err.message, RangeError);
     if (err?.message) Object.defineProperty(err, "message", {enumerable:false});
     return err;
   }
@@ -708,8 +720,18 @@ export function init(host, handle) {
       else cb(null, value);
     }, signal);
   }
+  function checkSignal(signal) {
+    if (signal !== undefined && (typeof signal !== "object" || signal === null || !("aborted" in signal)))
+      throw fsError("ERR_INVALID_ARG_TYPE", 'The "options.signal" property must be an instance of AbortSignal. Received ' + received(signal));
+  }
+  function checkFlush(flush) {
+    if (flush != null && typeof flush !== "boolean")
+      throw handle._ctx.argumentTypeError("options.flush", "boolean", flush);
+    return !!flush;
+  }
   function readFile(cb, file, opts) {
     const enc = checkedEncoding(opts);
+    checkSignal(opts?.signal);
     const args = [fileTarget(file), fileFlags(opts?.flag ?? "r")];
     if (file !== 0 && enc && normEnc(enc) === "utf8")
       return run("fsReadFileUtf8", args, cb, null, opts?.signal);
@@ -720,14 +742,41 @@ export function init(host, handle) {
   }
   function writeFile(append, cb, file, data, opts) {
     const enc = checkedEncoding(opts);
+    checkSignal(opts?.signal);
+    const flush = checkFlush(opts?.flush);
     if (typeof data !== "string" && !ArrayBuffer.isView(data))
       throw invalidType("data", "a string or an instance of Buffer, TypedArray, or DataView");
     const bytes = typeof data !== "string" ? byteView(data)
       : !enc || normEnc(enc) === "utf8" ? data : Buffer.from(data, enc);
     const flags = fileFlags(opts?.flag ?? (append ? "a" : "w"));
     const mode = fileMode(opts?.mode ?? 0o666);
-    return run(append ? "fsAppendFile" : "fsWriteFile",
-      [fileTarget(file), bytes, flags, mode, !!opts?.flush], cb, null, opts?.signal);
+    const target = fileTarget(file);
+    const op = append ? "fsAppendFile" : "fsWriteFile";
+    if (!flush) return run(op, [target, bytes, flags, mode], cb, null, opts?.signal);
+    // @ref LLP 0019.003#41-file-io — flush the descriptor we wrote even if
+    // the path was renamed. Only close descriptors opened by this call.
+    const owned = typeof target === "string";
+    if (!cb) {
+      const fd = owned ? fsMod.openSync(target, flags, mode) : target;
+      try {
+        run(op, [fd, bytes]);
+        fsMod.fsyncSync(fd);
+      } finally {
+        if (owned) fsMod.closeSync(fd);
+      }
+      return;
+    }
+    const signal = opts?.signal;
+    if (signal?.aborted) return proc.nextTick(cb, abortError(signal));
+    function writeAndFlush(fd) {
+      function finish(err) {
+        if (owned) fsMod.close(fd, closeErr => cb(err || closeErr));
+        else cb(err);
+      }
+      run(op, [fd, bytes], err => err ? finish(err) : fsMod.fsync(fd, finish), null, signal);
+    }
+    if (owned) fsMod.open(target, flags, mode, (err, fd) => err ? cb(err) : writeAndFlush(fd));
+    else writeAndFlush(target);
   }
   function stat(link, cb, path, opts) {
     const optional = opts?.throwIfNoEntry === false;
@@ -764,21 +813,28 @@ export function init(host, handle) {
   function mkdir(cb, path, options) {
     const mode = options && typeof options === "object" ? options.mode : options;
     if (options?.recursive !== undefined && typeof options.recursive !== "boolean")
-      throw invalidType("options.recursive", "a boolean");
+      throw handle._ctx.argumentTypeError("options.recursive", "boolean", options.recursive);
     return run("fsMkdir", [toPathStr(path), !!options?.recursive, fileMode(mode ?? 0o777)], cb);
   }
+  const maxTransfer = 64 * 1024 * 1024;
   function read(cb, fd, buf, offset, length, pos) {
-    if (!ArrayBuffer.isView(buf) && cb) {
+    if (!ArrayBuffer.isView(buf) && cb && arguments.length <= 3) {
       offset = buf;
-      buf = offset?.buffer ?? Buffer.alloc(16384);
+      const target = offset?.buffer;
+      buf = target === undefined ? Buffer.alloc(16384) : target;
     }
-    if (offset && typeof offset === "object") {
+    if (cb && arguments.length === 4 && offset === undefined)
+      throw handle._ctx.argumentTypeError("options", "object", offset);
+    if (offset != null && arguments.length <= 4) {
+      if (typeof offset !== "object" || Array.isArray(offset))
+        throw handle._ctx.argumentTypeError("options", "object", offset);
       pos = offset.position;
       length = offset.length;
       offset = offset.offset;
     }
     const view = byteView(buf, offset, length);
-    const args = [fdValue(fd), Math.min(view.byteLength, 64 * 1024 * 1024), filePosition(pos)];
+    const args = [fdValue(fd), Math.min(view.byteLength, maxTransfer), readPosition(pos, view.byteLength)];
+    if (!view.byteLength) return cb ? proc.nextTick(cb, null, 0, buf) : 0;
     return run("fsReadFd", args, cb && ((err,n) => cb(err, n ?? 0, buf)), raw => {
       if (raw.byteLength) view.set(raw);
       return raw.byteLength;
@@ -802,10 +858,44 @@ export function init(host, handle) {
   }
 
 
+  // @ref LLP 0019.003#41-file-io — one request, one cursor update. Snapshot view
+  // ranges now, even if the caller changes the array before the reply arrives.
+  function vector(writing, cb, fd, buffers, position) {
+    fdValue(fd);
+    const views = [];
+    let size = 0;
+    if (!Array.isArray(buffers)) throw invalidType("buffers","an ArrayBufferView[]. Received " + received(buffers));
+    for (let i = 0; i < buffers.length; i++) {
+      const buf = buffers[i];
+      if (!ArrayBuffer.isView(buf)) throw invalidType("buffers","an ArrayBufferView[]. Received " + received(buffers));
+      const len = Math.min(maxTransfer - size, buf.byteLength);
+      if (len) views.push(new Uint8Array(buf.buffer, buf.byteOffset, len));
+      size += len;
+    }
+    const pos = typeof position === "number" && position >= 0 ? position : undefined;
+    const done = cb && ((err, n) => cb(err, n ?? 0, buffers));
+    if (writing) {
+      if (!buffers.length) return cb ? proc.nextTick(done, null, 0) : 0;
+      const bytes = views.length === 1 ? views[0] : Buffer.concat(views, size);
+      return run("fsWriteFd", [fd, bytes, pos], done);
+    }
+    return run("fsReadFd", [fd, size, pos, buffers.length === 0], done, raw => {
+      let offset = 0;
+      for (const view of views) {
+        if (offset >= raw.byteLength) break;
+        view.set(raw.subarray(offset, offset + view.byteLength));
+        offset += view.byteLength;
+      }
+      return raw.byteLength;
+    });
+  }
+
   // A directory owns a snapshot of the worker's entries. Release them on close or
   // early exit from for-await, without retaining an OS directory handle in the VM.
   class Dir {
     constructor(path, entries) {
+      if (entries === undefined)
+        throw fsError("ERR_MISSING_ARGS", 'The "handle" argument must be specified', TypeError);
       this.path = path;
       this._entries = entries;
       this._index = 0;
@@ -848,12 +938,12 @@ export function init(host, handle) {
       };
     }
   }
-  if (Symbol.asyncDispose) Dir.prototype[Symbol.asyncDispose] = Dir.prototype.close;
-  if (Symbol.dispose) Dir.prototype[Symbol.dispose] = Dir.prototype.closeSync;
+  if (Symbol.asyncDispose) Dir.prototype[Symbol.asyncDispose] = async function() { if (this._entries) await this.close(); };
+  if (Symbol.dispose) Dir.prototype[Symbol.dispose] = function() { if (this._entries) this.closeSync(); };
   const fsPromises = { get constants() { return getFsConstants(); } };
   const fsMod = {
     get constants() { return getFsConstants(); },
-    promises:fsPromises, Stats, Dir, Dirent, createReadStream, createWriteStream,
+    promises:fsPromises, Stats, Dir, Dirent,
     existsSync(path) {
       try { return host.fsExists(toPathStr(path)); } catch { return false; }
     },
@@ -869,6 +959,7 @@ export function init(host, handle) {
   function method(name, impl, promise = true) {
     fsMod[name+"Sync"] = (...args) => impl(null, ...args);
     const fn = fsMod[name] = (...args) => {
+      if (transfers.has(name)) fdValue(args[0]);
       const cb = name === "close" && args.length === 1 ? () => {} : checkCallback(args.pop());
       impl(cb, ...args);
     };
@@ -878,6 +969,11 @@ export function init(host, handle) {
   method("writeFile", (cb, ...args) => writeFile(false, cb, ...args));
   method("appendFile", (cb, ...args) => writeFile(true, cb, ...args));
   method("stat", (cb, path, opts) => stat(false, cb, path, opts));
+  class StatFs {}
+  method("statfs", (cb, path, opts) => {
+    return run("fsStatfs", [toPathStr(path), !!opts?.bigint], cb,
+      stats => Object.setPrototypeOf(stats, StatFs.prototype));
+  });
   method("lstat", (cb, path, opts) => stat(true, cb, path, opts));
   method("readdir", readdir);
   method("opendir", (cb, path, opts) => {
@@ -928,6 +1024,8 @@ export function init(host, handle) {
   method("open", (cb, path, flags, mode) => run("fsOpen",[toPathStr(path),fileFlags(flags),fileMode(mode??0o666)],cb), false);
   method("read", read, false);
   method("write", write, false);
+  method("readv", (cb, ...args) => vector(false, cb, ...args), false);
+  method("writev", (cb, ...args) => vector(true, cb, ...args), false);
   method("close", (cb, fd) => run("fsCloseFd",[fdValue(fd)],cb), false);
   method("fstat", (cb, fd, opts) => {
     const big = !!opts?.bigint;
@@ -1093,16 +1191,20 @@ export function init(host, handle) {
 
   const readFileSync = fsMod.readFileSync;
   const custom = Symbol.for("nodejs.util.promisify.custom");
-  function readPromise(fd, ...args) {
-    return new Promise((resolve,reject) => fsMod.read(fd, ...args, (err, bytesRead, buffer) =>
-      err ? reject(err) : resolve({bytesRead,buffer})));
+  function transfer(name, fromHandle, fd, args) {
+    const count = name.startsWith("read") ? "bytesRead" : "bytesWritten";
+    // @ref LLP 0019.003#41-file-io — promisified writev alone uses singular "buffer".
+    const data = name === "readv" || (fromHandle && name === "writev") ? "buffers" : "buffer";
+    return new Promise((resolve,reject) => fsMod[name](fd, ...args, (err, n, buf) => {
+      if (err) return reject(err);
+      const result = fromHandle ? Object.create(null) : {};
+      result[count] = n;
+      result[data] = buf;
+      resolve(result);
+    }));
   }
-  function writePromise(fd, ...args) {
-    return new Promise((resolve,reject) => fsMod.write(fd, ...args, (err, bytesWritten, buffer) =>
-      err ? reject(err) : resolve({bytesWritten,buffer})));
-  }
-  fsMod.read[custom] = readPromise;
-  fsMod.write[custom] = writePromise;
+  const transfers = new Set(["read", "write", "readv", "writev"]);
+  for (const name of transfers) fsMod[name][custom] = (fd,...args) => transfer(name, false, fd, args);
   fsMod.exists[custom] = path => new Promise(resolve => fsMod.exists(path, resolve));
 
   function iterableData(value) {
@@ -1111,11 +1213,13 @@ export function init(host, handle) {
   }
   async function writeIterable(fd, chunks, opts) {
     const options = {encoding:checkedEncoding(opts),signal:opts?.signal};
+    checkSignal(options.signal);
+    const flush = checkFlush(opts?.flush);
     if (options.signal?.aborted) throw abortError(options.signal);
     for await (const chunk of chunks) {
       await request(fsMod.writeFile, [fd, chunk, options]);
     }
-    if (opts?.flush) await request(fsMod.fsync,[fd]);
+    if (flush) await request(fsMod.fsync,[fd]);
   }
   class FileHandle extends EventEmitter {
     constructor(fd) {
@@ -1129,8 +1233,7 @@ export function init(host, handle) {
       }
       this._active++;
       try {
-        if (name === "read") return await readPromise(this.fd,...args);
-        if (name === "write") return await writePromise(this.fd,...args);
+        if (transfers.has(name)) return await transfer(name, true, this.fd, args);
         if ((name === "writeFile" || name === "appendFile") && iterableData(args[0]))
           return await writeIterable(this.fd,...args);
         return await request(fsMod[name],[this.fd,...args]);
@@ -1139,10 +1242,21 @@ export function init(host, handle) {
         if (!this._active && this._waiting) this._waiting();
       }
     }
-    createReadStream(opts) { return createReadStream(undefined, {...opts,fd:this}); }
-    createWriteStream(opts) { return createWriteStream(undefined, {...opts,fd:this}); }
-    read(...args) { return this._run("read", args); }
+    createReadStream(opts) { return fsMod.createReadStream(undefined, {...opts,fd:this}); }
+    createWriteStream(opts) { return fsMod.createWriteStream(undefined, {...opts,fd:this}); }
+    readLines(options) {
+      return modules["node:readline"].createInterface({input:this.createReadStream(options), crlfDelay:Infinity});
+    }
+    read(...args) {
+      // FileHandle accepts a lone numeric offset. The same callback overload
+      // treats the second argument after fd as a mandatory options object.
+      if (args.length === 2 && (typeof args[1] === "number" || args[1] === undefined))
+        args[1] = {offset:args[1]};
+      return this._run("read", args);
+    }
     write(...args) { return this._run("write", args); }
+    readv(...args) { return this._run("readv", args); }
+    writev(...args) { return this._run("writev", args); }
     stat(...args) { return this._run("fstat", args); }
     truncate(len) { return this._run("ftruncate", [len]); }
     sync() { return this._run("fsync", []); }
@@ -1175,6 +1289,8 @@ export function init(host, handle) {
       if (name !== "readFile" && iterableData(args[0])) {
         const [chunks,opts] = args;
         checkedEncoding(opts);
+        checkSignal(opts?.signal);
+        checkFlush(opts?.flush);
         if (opts?.signal?.aborted) throw abortError(opts.signal);
         const fh = await fsPromises.open(file, opts?.flag ?? (name === "appendFile" ? "a" : "w"), opts?.mode);
         try { await writeIterable(fh.fd, chunks, opts); }
@@ -1184,151 +1300,6 @@ export function init(host, handle) {
       return request(fsMod[name], [toPathStr(file),...args]);
     };
   }
-
-  // @ref LLP 0019.003#41-file-io — open asynchronously, close only after the last I/O completes.
-  function openStream(s, path, opts, writing) {
-    s._fs = opts.fs || fsMod;
-    s._handle = opts.fd instanceof FileHandle ? opts.fd : null;
-    s.fd = opts.fd == null ? null : fdValue(s._handle ? s._handle.fd : opts.fd);
-    s.flags = opts.flags ?? (writing ? "w" : "r");
-    s.mode = opts.mode ?? 0o666;
-    s.start = s.pos = opts.start == null ? undefined : checkInt(opts.start, "start", Number.MAX_SAFE_INTEGER);
-    s._emitClose = opts.emitClose !== false;
-    s.autoClose = opts.autoClose !== false;
-    s._opening = s.fd == null;
-    if (s._opening) {
-      s.path = toPathStr(path);
-      fileFlags(s.flags);
-      fileMode(s.mode);
-      proc.nextTick(() => s._fs.open(s.path, s.flags, s.mode, (err, fd) => {
-        s._opening = false;
-        if (!err) s.fd = fd;
-        if (s.destroyed) return s._afterOpen(err);
-        if (err) return s.destroy(err);
-        s.emit("open", fd);
-        s.emit("ready");
-        if (writing) s._pumpWrites();
-        else if (s._reading) s._read(s.readableHighWaterMark);
-      }));
-    }
-    if (opts.signal) {
-      const abort = () => s.destroy(abortError(opts.signal));
-      if (opts.signal.aborted) abort();
-      else {
-        opts.signal.addEventListener("abort", abort, {once:true});
-        s._detachSignal = () => opts.signal.removeEventListener("abort", abort);
-      }
-    }
-  }
-  function closeStream(s, err, done) {
-    s._detachSignal?.();
-    if (s._opening) {
-      s._afterOpen = openErr => closeStream(s, err || openErr, done);
-      return;
-    }
-    if (s.fd == null) return done(err);
-    const close = flushErr => {
-      const finish = closeErr => done(err || flushErr || closeErr);
-      if (s._handle) s._handle.close().then(() => finish(), finish);
-      else s._fs.close(s.fd, finish);
-      s.fd = null;
-    };
-    if (s._flushFile) s._fs.fsync(s.fd, close);
-    else close();
-  }
-  function onClose(s, cb) {
-    if (cb) {
-      if (s.closed) proc.nextTick(cb, s.errored);
-      else s.once("close", () => cb(s.errored));
-    }
-  }
-  class ReadStream extends Readable {
-    constructor(path, opts) {
-      opts = typeof opts === "string" ? {encoding:opts} : opts || {};
-      super({highWaterMark:checkInt(opts.highWaterMark ?? 65536,"highWaterMark")});
-      this.bytesRead = 0;
-      this.errored = null;
-      this.end = opts.end == null || opts.end === Infinity ? Infinity : checkInt(opts.end,"end",Number.MAX_SAFE_INTEGER);
-      if (opts.start > this.end)
-        throw fsError("ERR_OUT_OF_RANGE", 'The value of "start" is out of range. It must be <= "end" (here: ' + this.end + '). Received ' + opts.start, RangeError);
-      if (checkedEncoding(opts)) this.setEncoding(opts.encoding);
-      openStream(this, path, opts, false);
-    }
-    get pending() { return this.fd == null; }
-    _read(size) {
-      if (this._opening || this.destroyed) return;
-      const n = Math.min(size, 64 * 1024 * 1024, this.end - (this.pos ?? this.bytesRead) + 1);
-      if (n <= 0) return this.push(null);
-      this._inFlight = true;
-      const buf = Buffer.allocUnsafe(n);
-      this._fs.read(this.fd, buf, 0, n, this.pos, (err, count) => {
-        this._inFlight = false;
-        if (this.destroyed) return this._release(err);
-        if (err) return this.destroy(err);
-        if (this.pos != null) this.pos += count;
-        this.bytesRead += count;
-        this.push(count ? buf.subarray(0, count) : null);
-      });
-    }
-    close(cb) { onClose(this, cb); this.destroy(); }
-    _close() { if (this.autoClose) this.destroy(); }
-    destroy(err) {
-      if (this.destroyed) return this;
-      this.destroyed = true;
-      this.errored = err ?? null;
-      this.readable = false;
-      this.readableBuffer.length = this.readableLength = 0;
-      if (!this._inFlight) this._release();
-      return this;
-    }
-    _release(err) {
-      closeStream(this, this.errored || err, error => proc.nextTick(() => {
-        this.closed = true;
-        if (error) this.emit("error", error);
-        if (this._emitClose) this.emit("close");
-      }));
-    }
-  }
-  class WriteStream extends Writable {
-    constructor(path, opts) {
-      opts = typeof opts === "string" ? {encoding:opts} : opts || {};
-      super({highWaterMark:checkInt(opts.highWaterMark ?? 65536,"highWaterMark"),defaultEncoding:checkedEncoding(opts)});
-      this.bytesWritten = 0;
-      // Keep the descriptor live through a pending write even after destroy().
-      this._waitForWrite = true;
-      this._flushFile = !!opts.flush;
-      openStream(this, path, opts, true);
-    }
-    get autoClose() { return this._autoDestroy; }
-    set autoClose(v) { this._autoDestroy = v; }
-    get pending() { return this.fd == null; }
-    _write(chunk, enc, done) {
-      let offset = 0;
-      const write = () => this._fs.write(this.fd, chunk, offset, chunk.length - offset, this.pos, (err, n) => {
-        if (err) return done(err);
-        if (!n && chunk.length) return done(fsError("ERR_FS_WRITE_ZERO", "Unable to write file", Error));
-        this.bytesWritten += n;
-        offset += n;
-        if (this.pos != null) this.pos += n;
-        if (offset === chunk.length || this.destroyed) return done();
-        proc.nextTick(write);
-      });
-      write();
-    }
-    _destroy(err, done) { closeStream(this, err, done); }
-    close(cb) {
-      onClose(this, cb);
-      if (this.writableFinished) return this.destroy();
-      if (!this.autoClose) this.once("finish", () => this.destroy());
-      this.end();
-    }
-  }
-  function createReadStream(path, opts) { return new ReadStream(path, opts); }
-  function createWriteStream(path, opts) { return new WriteStream(path, opts); }
-  createReadStream.prototype = ReadStream.prototype;
-  createWriteStream.prototype = WriteStream.prototype;
-  fsMod.ReadStream = createReadStream;
-  fsMod.WriteStream = createWriteStream;
 
   modules["node:path"] = pathMod;
   modules["node:path/posix"] = posix;
@@ -1346,5 +1317,8 @@ export function init(host, handle) {
   if (handle._ctx.proc.argv[1]) {
     globalThis.__ibex_main_url = pathToFileURL(handle._ctx.proc.argv[1]).href;
   }
-  return { received, invalidType, fsError, checkInt, toPathStr, parseEncodingOpt, abortError };
+  return {
+    validators:{received, invalidType, fsError, checkInt, toPathStr, parseEncodingOpt, abortError},
+    FileHandle, fdValue, fileFlags, fileMode, checkedEncoding, checkSignal, checkFlush, maxTransfer,
+  };
 }

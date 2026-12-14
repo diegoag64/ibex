@@ -62,6 +62,7 @@ pub(super) const FCHOWN: u16 = 141;
 pub(super) const UTIMES: u16 = 143;
 pub(super) const LUTIMES: u16 = 144;
 pub(super) const FUTIMES: u16 = 145;
+pub(super) const STATFS: u16 = 146;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("fsReadFile", OP_FS_READ_FILE),
@@ -70,6 +71,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("fsAppendFile", OP_FS_APPEND_FILE),
     ("fsExists", OP_FS_EXISTS),
     ("fsStat", OP_FS_STAT),
+    ("fsStatfs", STATFS),
     ("fsReaddir", OP_FS_READDIR),
     ("fsMkdir", OP_FS_MKDIR),
     ("fsMkdtemp", OP_FS_MKDTEMP),
@@ -114,6 +116,24 @@ pub fn reset_fd_table() {
     });
 }
 
+fn stat_fields<'a>(
+    vm: &mut Vm,
+    root: usize,
+    fields: impl IntoIterator<Item = (&'a str, u64)>,
+    big: bool,
+) -> Result<(), Value> {
+    use ibex_vm::bigint::{BigIntVal, alloc_bigint};
+    for (key, n) in fields {
+        let val = if big {
+            alloc_bigint(vm, &BigIntVal::from_u64(n)).map_err(|_| throw_io(vm, "OOM"))?
+        } else {
+            Value::from_f64(n as f64)
+        };
+        set_prop(vm, root, key, val)?;
+    }
+    Ok(())
+}
+
 // @ref LLP 0019.003#41-file-io — preserve inode numbers and nanosecond
 // fractions before any conversion to a JavaScript Number.
 fn stat_value(vm: &mut Vm, meta: &fs::Metadata, big: bool) -> Result<Value, Value> {
@@ -147,14 +167,7 @@ fn stat_value(vm: &mut Vm, meta: &fs::Metadata, big: bool) -> Result<Value, Valu
             #[cfg(unix)]
             ("gid", u64::from(meta.gid())),
         ];
-        for (key, n) in fields {
-            let val = if big {
-                alloc_bigint(vm, &BigIntVal::from_u64(n)).map_err(|_| throw_io(vm, "OOM"))?
-            } else {
-                Value::from_f64(n as f64)
-            };
-            set_prop(vm, root, key, val)?;
-        }
+        stat_fields(vm, root, fields, big)?;
         let time = |value: io::Result<std::time::SystemTime>| -> i128 {
             let Ok(value) = value else { return 0 };
             match value.duration_since(UNIX_EPOCH) {
@@ -368,7 +381,13 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
     // @ref LLP 0019.003#41-file-io — uid_t/gid_t have a full unsigned
     // range. Both -1 and the all-ones value mean leave this field alone.
     let owner = |i| arg(i).as_f64().filter(|n| (0.0..u32::MAX as f64).contains(n)).map(|n| n as u32);
+    // @ref LLP 0019.003#41-file-io — keep a bigint offset exact through pread.
     let pos = |vm: &mut Vm| match arg(2).as_f64() {
+        None if arg(2).is_bigint() => ibex_vm::bigint::read_bigint(vm, arg(2).as_ptr().unwrap())
+            .to_i64_exact()
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| throw_io(vm, "Invalid file position")),
         Some(n) if !n.is_finite() || n < 0.0 => Err(throw_io(vm, "Invalid file position")),
         Some(n) => Ok(Some(n as u64)),
         None => Ok(None),
@@ -380,6 +399,8 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         OP_FS_OPEN => ("open", Operation::Open(int(1, 0), int(2, 0o666) as u32)),
         OP_FS_CLOSE_FD => ("close", descriptor(fd, FileOp::Close)),
         OP_FS_FSTAT => ("fstat", descriptor(fd, FileOp::Stat(flag(1)))),
+        STATFS => ("statfs", Operation::StatFs(flag(1))),
+        OP_FS_READ_FD if flag(3) => ("read", descriptor(fd, FileOp::EmptyReadVector)),
         OP_FS_READ_FD => {
             let size = arg(1).as_f64().unwrap_or(0.0);
             if !(0.0..=67108864.0).contains(&size) {
@@ -427,7 +448,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         OP_FS_WRITE_FILE | OP_FS_APPEND_FILE => {
             let bytes = extract_bytes(vm, arg(1))?;
             if arg(0).as_f64().is_some() {
-                ("write", descriptor(fd, FileOp::WriteAll(bytes, flag(4))))
+                ("write", descriptor(fd, FileOp::WriteAll(bytes)))
             } else {
                 let default = libc::O_WRONLY
                     | libc::O_CREAT
@@ -438,7 +459,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
                     };
                 (
                     "open",
-                    Operation::WriteFile(bytes, int(2, default), int(3, 0o666) as u32, flag(4)),
+                    Operation::WriteFile(bytes, int(2, default), int(3, 0o666) as u32),
                 )
             }
         }
@@ -518,6 +539,18 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
             Ok(Value::from_f64(id as f64))
         }
         Output::Stat(meta, big) => stat_value(vm, &meta, big),
+        Output::StatFs(fields, big) => {
+            let names = [
+                "type", "bsize", "frsize", "blocks", "bfree", "bavail", "files", "ffree",
+            ];
+            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
+                .map_err(|_| throw_io(vm, "OOM"))?;
+            let root = vm.push_root(Value::from_object(obj));
+            let result = stat_fields(vm, root, names.into_iter().zip(fields), big);
+            let out = vm.root_at(root);
+            vm.pop_roots(root);
+            result.map(|()| out)
+        }
         Output::AssetStat(size, dir) => asset_stat(vm, size, dir),
         Output::Entries(entries, types) => dir_values(vm, entries, types, proto),
         Output::Path(s) => alloc_str_val(vm, &s),

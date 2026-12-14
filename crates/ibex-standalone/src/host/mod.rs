@@ -1130,7 +1130,14 @@ fn install_cli_host_inner(
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_v8.ibc")))?;
     }
     install(vm, CLI_DIAGNOSTICS_IBC)?;
-    let validators = install(vm, CLI_FS_PATH_IBC)?;
+    let files = install(vm, CLI_FS_PATH_IBC)?;
+    let args = [vm.root_at(r_b), vm.root_at(r_h), files];
+    let validators = run_shim_init(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_streams.ibc")),
+        &args,
+    )
+    .inspect_err(|_| vm.pop_roots(r_b))?;
     let args = [vm.root_at(r_b), vm.root_at(r_h), validators];
     run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_child.ibc")), &args)
         .inspect_err(|_| vm.pop_roots(r_b))?;
@@ -1229,7 +1236,8 @@ fn dispatch_cli_host(
             proc_ops::dispatch_proc(vm, args, op)
         }
         10..=21 | 25..=28 | 40..=44 | 47 | 108..=116
-        | fs_ops::CHOWN..=fs_ops::FCHOWN | fs_ops::UTIMES..=fs_ops::FUTIMES => fs_ops::dispatch_fs(vm, args, op),
+        | fs_ops::CHOWN..=fs_ops::FCHOWN
+        | fs_ops::UTIMES..=fs_ops::STATFS => fs_ops::dispatch_fs(vm, args, op),
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
         #[cfg(feature = "crypto")]
@@ -1276,13 +1284,17 @@ pub(crate) fn throw_errno(
         io::ErrorKind::PermissionDenied => ("EACCES", -13),
         io::ErrorKind::AlreadyExists => ("EEXIST", -17),
         io::ErrorKind::InvalidInput => ("EINVAL", -22),
-        io::ErrorKind::FileTooLarge if syscall == "read" => ("ERR_FS_FILE_TOO_LARGE", -libc::EFBIG),
+        io::ErrorKind::FileTooLarge if err.raw_os_error().is_none() && syscall == "read" => {
+            ("ERR_FS_FILE_TOO_LARGE", -libc::EFBIG)
+        }
+        io::ErrorKind::FileTooLarge => ("EFBIG", -libc::EFBIG),
         io::ErrorKind::BrokenPipe => ("EPIPE", -32),
         io::ErrorKind::IsADirectory => ("EISDIR", -21),
         io::ErrorKind::NotADirectory => ("ENOTDIR", -20),
         io::ErrorKind::DirectoryNotEmpty => ("ENOTEMPTY", -39),
         _ => match err.raw_os_error() {
             Some(libc::ENOBUFS) => ("ENOBUFS", -libc::ENOBUFS),
+            Some(libc::EOVERFLOW) => ("EOVERFLOW", -libc::EOVERFLOW),
             Some(libc::ETIMEDOUT) => ("ETIMEDOUT", -libc::ETIMEDOUT),
             Some(libc::EBADF) => ("EBADF", -libc::EBADF),
             Some(libc::EMFILE) => ("EMFILE", -libc::EMFILE),

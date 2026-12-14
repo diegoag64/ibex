@@ -28,15 +28,17 @@ pub(super) enum Output {
     Path(String),
     File(Descriptor),
     Stat(fs::Metadata, bool),
+    StatFs([u64; 8], bool),
     AssetStat(u64, bool),
     Entries(Vec<Entry>, bool),
 }
 
 pub(super) enum FileOp {
     Read(usize, Option<u64>),
+    EmptyReadVector,
     ReadAll(bool),
     Write(Vec<u8>, Option<u64>),
-    WriteAll(Vec<u8>, bool),
+    WriteAll(Vec<u8>),
     Stat(bool),
     Sync(bool),
     Truncate(u64),
@@ -74,6 +76,7 @@ impl Descriptor {
             let bytes = vfs.read_file(path).ok_or_else(bad_fd)?;
             let (len, pos, text) = match op {
                 FileOp::Read(n, pos) => (n, pos, false),
+                FileOp::EmptyReadVector => (0, None, false),
                 FileOp::ReadAll(text) => (bytes.len(), None, text),
                 FileOp::Stat(_) => return Ok(Output::AssetStat(bytes.len() as u64, false)),
                 FileOp::Close => return Ok(Output::Done),
@@ -106,6 +109,11 @@ impl Descriptor {
                 }
                 return Ok(Output::Bytes(bytes, text));
             }
+            FileOp::EmptyReadVector => {
+                // Kernels differ on zero iovecs. Preserve the platform error.
+                let _ = file.read_vectored(&mut [])?;
+                return Ok(Output::Bytes(Vec::new(), false));
+            }
             FileOp::Read(size, pos) => {
                 let mut bytes = vec![0; size];
                 let count = match pos {
@@ -132,12 +140,7 @@ impl Descriptor {
                 };
                 return Ok(Output::Count(count));
             }
-            FileOp::WriteAll(bytes, flush) => {
-                file.write_all(&bytes)?;
-                if flush {
-                    file.sync_all()?;
-                }
-            }
+            FileOp::WriteAll(bytes) => file.write_all(&bytes)?,
             FileOp::Sync(true) => file.sync_data()?,
             FileOp::Sync(false) => file.sync_all()?,
             FileOp::Truncate(len) => file.set_len(len)?,
@@ -174,9 +177,10 @@ pub(super) enum Operation {
     Open(i32, u32),
     ReadFile(bool, i32),
     ReadStdin(bool),
-    WriteFile(Vec<u8>, i32, u32, bool),
+    WriteFile(Vec<u8>, i32, u32),
     Exists,
     Stat { link: bool, big: bool },
+    StatFs(bool),
     ReadDir(bool, bool),
     Mkdir(bool, u32),
     Mkdtemp,
@@ -250,6 +254,35 @@ fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
     opts.open(path)
 }
 
+// @ref LLP 0019.003#41-file-io — report the filesystem containing this path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::unnecessary_cast)] // The widths and signedness vary by platform.
+fn statfs(path: &str) -> io::Result<[u64; 8]> {
+    let name = std::ffi::CString::new(path)?;
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: name is NUL-terminated and the result is read only on success.
+    let stats = unsafe {
+        if libc::statfs(name.as_ptr(), stats.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        stats.assume_init()
+    };
+    #[cfg(target_os = "macos")]
+    let fragment = stats.f_bsize;
+    #[cfg(target_os = "linux")]
+    let fragment = stats.f_frsize;
+    Ok([
+        stats.f_type as u64,
+        stats.f_bsize as u64,
+        fragment as u64,
+        stats.f_blocks as u64,
+        stats.f_bfree as u64,
+        stats.f_bavail as u64,
+        stats.f_files as u64,
+        stats.f_ffree as u64,
+    ])
+}
+
 impl Operation {
     fn execute(
         self,
@@ -292,14 +325,18 @@ impl Operation {
                 *syscall = "read";
                 return Descriptor::Disk(file).run(FileOp::ReadAll(text));
             }
-            Self::WriteFile(bytes, flags, mode, flush) => {
+            Self::WriteFile(bytes, flags, mode) => {
                 let file = open(path, flags, mode)?;
                 *syscall = "write";
-                return Descriptor::Disk(file).run(FileOp::WriteAll(bytes, flush));
+                return Descriptor::Disk(file).run(FileOp::WriteAll(bytes));
             }
             Self::Exists => {
                 return Ok(Output::Exists(vfs.exists(path) || Path::new(path).exists()));
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::StatFs(big) => return statfs(path).map(|fields| Output::StatFs(fields, big)),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Self::StatFs(_) => return Err(io::ErrorKind::Unsupported.into()),
             Self::Stat { link, big } => {
                 if let Some((size, dir)) = vfs.stat(path) {
                     return Ok(Output::AssetStat(size, dir));

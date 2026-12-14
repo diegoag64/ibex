@@ -37,6 +37,185 @@ console.log(ids.join(","));"#,
 }
 
 #[test]
+fn node_vectors_preserve_views_positions_and_pending_handle_io() {
+    let dir = TempDir::new("fs_vector");
+    std::fs::write(
+        dir.path().join("main.mjs"),
+        r#"
+import fs, {readvSync, writevSync} from 'node:fs';
+import {open} from 'node:fs/promises';
+import {promisify} from 'node:util';
+import assert from 'node:assert/strict';
+const file = new URL('bytes', import.meta.url);
+const h = await open(file, 'w+');
+const bytes = Buffer.from('!1234!');
+const views = [bytes.subarray(1,3), new DataView(bytes.buffer, bytes.byteOffset+3, 2)];
+assert.equal(writevSync(h.fd, views), 4);
+const next = await promisify(fs.writev)(h.fd, [Buffer.from('56')]);
+assert.equal(next.bytesWritten, 2);
+assert.equal(next.buffer[0].toString(), '56');
+assert.equal(readvSync(h.fd, [Buffer.alloc(1)]), 0);
+const tail = Buffer.from('------');
+const dest = [new Uint16Array(tail.buffer, tail.byteOffset, 1), tail.subarray(2)];
+const res = await h.readv(dest, 2);
+assert.equal(Object.getPrototypeOf(res), null);
+assert.equal(res.buffers, dest);
+assert.equal(res.bytesRead, 4);
+assert.equal(tail.toString(), '3456--');
+const single = await h.read({length:1, position:3n});
+assert.equal(single.buffer[0], 52);
+const fresh = await open(file);
+const shifted = Buffer.from('----');
+assert.equal((await fresh.read(shifted, 1)).bytesRead, 3);
+assert.equal(shifted.toString(), '-123');
+await fresh.close();
+await assert.rejects(h.read(Buffer.alloc(2), {position:2n**63n-2n}), {code:'ERR_OUT_OF_RANGE'});
+const empty = [];
+let sync = true;
+const waiting = promisify(fs.readv)(h.fd, [Buffer.alloc(1)], 1);
+const reply = new Promise((resolve,reject) => fs.writev(h.fd, empty, (err,n,b) => {
+  assert(!sync);
+  assert.equal(n, 0);
+  assert.equal(b, empty);
+  if (err) reject(err); else resolve();
+}));
+sync = false;
+await reply;
+assert.equal((await waiting).buffers[0].toString(), '2');
+const started = h.writev([Buffer.from('a'),Buffer.from('bc')], 1);
+const closing = h.close();
+assert.equal((await started).bytesWritten, 3);
+await closing;
+assert.equal(h.fd,-1);
+await assert.rejects(h.readv(dest), {code:'EBADF'});
+assert.equal(fs.readFileSync(file, 'utf8'), '1abc56');
+console.log('ok');
+"#,
+    )
+    .unwrap();
+    assert_eq!(run_node_fixture(&dir, "main.mjs", &[]), "ok\n");
+}
+
+#[test]
+fn node_file_streams_retry_partial_vectors_and_close_after_flush() {
+    let dir = TempDir::new("fs_stream");
+    std::fs::write(
+        dir.path().join("main.mjs"),
+        r#"
+import fs from 'node:fs';
+import {open} from 'node:fs/promises';
+import {once} from 'node:events';
+import assert from 'node:assert/strict';
+const file = new URL('batch', import.meta.url);
+fs.writeFileSync(file, '----------');
+const calls = [];
+const writer = fs.createWriteStream(file, {flags:'r+', start:1, flush:true, fs:{
+  open:fs.open, close:fs.close, fsync:fs.fsync,
+  writev(fd, chunks, pos, cb) {
+    calls.push(pos);
+    if (calls.length === 1) return cb(Object.assign(new Error(), {code:'EAGAIN'}), 0, chunks);
+    const part = Buffer.concat(chunks).subarray(0,3);
+    fs.write(fd, part, 0, part.length, pos, (e,n) => cb(e,n,chunks));
+  }
+}});
+const closed = once(writer, 'close');
+writer.cork();
+writer.write('ab');
+writer.write('cdefg');
+writer.end('h');
+await closed;
+// Node 26.7.0 advances by the batch size on this custom stream and overwrites data.
+assert.deepEqual(calls, [1,1,4,7]);
+assert.equal(writer.bytesWritten, 8);
+assert.equal(writer.fd, null);
+assert.equal(fs.readFileSync(file,'utf8'), '-abcdefgh-');
+const owner = await open(file);
+const input = owner.createReadStream({autoClose:false});
+let count = 0;
+for await (const chunk of input) {
+  assert(chunk.buffer.byteLength < 65536);
+  count += chunk.length;
+}
+assert.equal(count, 10);
+await owner.close();
+const borrowed = await open(file);
+const stream = borrowed.createReadStream();
+const ended = once(stream, 'close');
+await borrowed.close();
+await ended;
+assert(stream.destroyed);
+// An overridden destroyed getter can flip before the open reply arrives.
+let closes = 0;
+const halt = fs.createWriteStream(file, {flags:'r+', fs:{
+  open:fs.open, write:fs.write,
+  close(fd, cb) { closes++; fs.close(fd,cb); }
+}});
+const stopped = new Promise(resolve => {
+  halt.on('error', e => assert.equal(e.code,'ERR_STREAM_DESTROYED'));
+  halt.once('close', resolve);
+});
+Object.defineProperty(halt, 'destroyed', {get:() => true});
+halt.end('dropped');
+await stopped;
+assert.equal(closes, 1);
+assert.equal(halt.fd, null);
+assert.equal(halt.bytesWritten, 0);
+const err = Object.assign(new Error('storage'), {code:'EIO'});
+const fsync = fs.fsync;
+let attempted;
+fs.fsync = (fd, cb) => { attempted = fd; process.nextTick(cb, err); };
+try {
+  await assert.rejects(new Promise((resolve,reject) => {
+    fs.writeFile(file, 'abc', {flush:true}, e => e ? reject(e) : resolve());
+  }), {code:'EIO'});
+  assert.throws(() => fs.fstatSync(attempted), {code:'EBADF'});
+} finally { fs.fsync = fsync; }
+fs.writeFileSync(file, 'one\r\n\ntwo', {flush:true});
+const lines = [];
+const reader = await open(file);
+for await (const line of reader.readLines({highWaterMark:2})) lines.push(line);
+await reader.close();
+assert.deepEqual(lines, ['one','','two']);
+console.log('ok');
+"#,
+    )
+    .unwrap();
+    assert_eq!(run_node_fixture(&dir, "main.mjs", &[]), "ok\n");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn node_statfs_reports_number_and_bigint_capacity() {
+    let dir = TempDir::new("fs_space");
+    std::fs::write(
+        dir.path().join("main.mjs"),
+        r#"
+import {statfsSync, statfs} from 'node:fs';
+import {statfs as space} from 'node:fs/promises';
+import assert from 'node:assert/strict';
+const file = new URL(import.meta.url);
+const info = statfsSync(file);
+const raw = await space(file, {bigint:true});
+assert.equal(raw.constructor,info.constructor);
+for (const key of ['type','bsize','frsize','blocks','bfree','bavail','files','ffree']) {
+  assert.equal(typeof info[key], 'number');
+  assert.equal(typeof raw[key], 'bigint');
+}
+assert(info.bsize > 0 && info.blocks > 0 && info.bavail <= info.blocks);
+assert.equal(BigInt(info.bsize),raw.bsize);
+await assert.rejects(space(new URL('missing',file)), {code:'ENOENT',syscall:'statfs'});
+statfs(file, (err, result) => {
+  assert.ifError(err);
+  assert.equal(info.type,result.type);
+  console.log('ok');
+});
+"#,
+    )
+    .unwrap();
+    assert_eq!(run_node_fixture(&dir, "main.mjs", &[]), "ok\n");
+}
+
+#[test]
 fn ownership_on_paths_open_files_and_dangling_symlinks() {
     let dir = TempDir::new("ownership");
     std::fs::write(
