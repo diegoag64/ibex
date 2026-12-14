@@ -42,6 +42,10 @@ export function init(host, handle) {
         return this;
       };
     }
+    // once() removes its wrapper via removeListener. Both spellings
+    // must update the channel reference after the last subscription.
+    target.addListener = target.on;
+    target.removeListener = target.off;
 
     function finish() {
       if (closing || pending || target.connected) return;

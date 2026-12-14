@@ -1057,10 +1057,27 @@ fn install_cli_host_inner(
         })?;
     }
 
-    let buffers = run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_buffer.ibc")), &[])
-        .inspect_err(|_| vm.pop_roots(r_b))?;
-    let args = [vm.root_at(r_b), Value::from_bool(standalone), buffers];
+    let events = run_shim_init(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_events.ibc")),
+        &[],
+    )
+    .inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_events = vm.push_root(events);
+    let buffers = run_shim_init(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_buffer.ibc")),
+        &[],
+    )
+    .inspect_err(|_| vm.pop_roots(r_b))?;
+    let args = [
+        vm.root_at(r_b),
+        Value::from_bool(standalone),
+        buffers,
+        vm.root_at(r_events),
+    ];
     let handle_val = run_shim_init(vm, CLI_CORE_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
+    vm.pop_roots(r_events);
     let r_h = vm.push_root(handle_val);
     if standalone {
         let process = vm.get_global("process");
@@ -1074,6 +1091,10 @@ fn install_cli_host_inner(
         let args = [vm.root_at(r_b), vm.root_at(r_h)];
         run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
     };
+    install(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_pipe.ibc")),
+    )?;
     if standalone {
         install(vm, CLI_ASYNC_IBC)?;
         // @ref LLP 0019.003#46-test-runner — only the standalone host can

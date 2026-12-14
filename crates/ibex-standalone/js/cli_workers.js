@@ -257,6 +257,8 @@ export function init(host, handle) {
       }
     }
   }
+  for (const [alias,name] of [["addListener","on"],["removeListener","off"]])
+    Object.defineProperty(MessagePort.prototype,alias,Object.getOwnPropertyDescriptor(MessagePort.prototype,name));
   class MessageChannel {
     constructor() {
       const id = host(PAIR);

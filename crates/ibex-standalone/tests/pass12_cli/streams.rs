@@ -21,6 +21,191 @@ fn check(script: &str, flags: &[&str], stress: bool) {
 }
 
 #[test]
+fn stream_construction_gates_demand_and_teardown() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {Duplex, Readable} from 'node:stream';
+const turn = () => new Promise(resolve => setImmediate(resolve));
+for (const mode of ['ready','destroy','fail']) {
+  const trace = [];
+  const bad = new Error(mode);
+  const record = name => err => {
+    if (err) assert.equal(err,bad);
+    trace.push(name + (err ? '!' : ''));
+  };
+  const stream = new Duplex({
+    construct(done) {
+      trace.push('construct');
+      if (mode === 'fail') throw bad;
+      process.nextTick(() => { trace.push('ready'); done(); });
+    },
+    read() { trace.push('read'); this.push(null); },
+    write(chunk,enc,done) { trace.push('write'); done(); },
+    final(done) { trace.push('final'); done(); },
+    destroy(err,done) { record('destroy')(err); done(err); }
+  });
+  for (const name of ['resume','prefinish','finish','end','error','close'])
+    stream.on(name,record(name));
+  stream.resume();
+  stream.write('a',record('written'));
+  stream.end(record('ended'));
+  if (mode === 'destroy') stream.destroy(bad,record('destroyed'));
+  process.nextTick(record('tick'));
+  assert.deepEqual(trace,[]);
+  await turn();
+  assert.equal(trace.join(' '), {
+    ready:'construct resume tick ready write final prefinish read written ended finish end destroy close',
+    destroy:'construct resume written! ended! tick ready destroy! destroyed! error! close',
+    fail:'construct resume tick destroy! written! ended! error! close'
+  }[mode]);
+}
+let setup = false;
+const idle = new Readable({construct(cb) { setup = true; cb(); }, read:assert.fail});
+await turn();
+assert.equal(setup,true);
+idle.destroy();
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
+fn writable_batch_and_callback_order() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {Writable} from 'node:stream';
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const bad = new Error('stop');
+for (const mode of ['mixed','async','error']) {
+  const trace = [];
+  const sink = new Writable({
+    highWaterMark:2,
+    write(chunk,enc,done) {
+      trace.push('write'+chunk);
+      if (mode === 'mixed' && String(chunk) !== 'a') done();
+      else process.nextTick(done,mode === 'error' ? bad : null);
+    },
+    final(done) { trace.push('final'); done(); }
+  });
+  for (const event of ['drain','prefinish','finish','error','close'])
+    sink.on(event,() => trace.push(event));
+  function callback(name) {
+    return function(err) {
+      if (name === 'end') assert(Array.isArray(this));
+      else assert.equal(this,undefined);
+      assert.equal(err,mode === 'error' ? bad : null);
+      trace.push(name);
+    };
+  }
+  for (const c of ['a','b','c']) assert.equal(sink.write(c,callback(c)),c === 'a');
+  sink.end(callback('end'));
+  process.nextTick(() => trace.push('tick'));
+  await turn();
+  assert.equal(trace.join(' '), {
+    mixed:'writea writeb writec a final prefinish tick b c end finish close',
+    async:'writea writeb a tick writec b c final prefinish end finish close',
+    error:'writea a b c end tick error close'
+  }[mode]);
+}
+let sent = 0, completed = 0;
+const batch = new Writable({objectMode:true,write(n,enc,done) { assert.equal(n,sent++); done(); }});
+function count(err) { assert.equal(err,null); completed++; }
+batch.cork();
+batch.cork();
+for (let i=0; i<1024; i++) batch.write(i,count);
+batch.uncork();
+assert.equal(sent,0);
+batch.end();
+assert.equal(sent,1024);
+assert.equal(completed,0);
+await turn();
+assert.equal(completed,sent);
+assert.equal(batch.writableFinished,true);
+let entries;
+const vector = new Writable({writev(items,done) {
+  entries = items.splice(0);
+  done();
+}});
+vector.cork();
+let returned = 0;
+for (const c of ['a','b']) vector.write(c,function() { assert.equal(this,entries[returned++]); });
+vector.end();
+process.nextTick(() => {
+  assert.equal(returned,2);
+  assert.equal(vector.writableFinished,false);
+});
+await turn();
+assert.equal(returned,2);
+assert.equal(vector.writableFinished,true);
+const trace = [];
+const twice = new Writable({final(cb) { process.nextTick(cb); process.nextTick(cb); }});
+twice.on('finish',() => trace.push('finish'));
+twice.on('error',err => trace.push(err.code));
+twice.end();
+await turn();
+assert.deepEqual(trace,['finish','ERR_MULTIPLE_CALLBACK']);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
+fn event_hooks_one_shot_listeners_and_rejected_promises() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import EventEmitter, {captureRejectionSymbol,errorMonitor} from 'node:events';
+import {Writable} from 'node:stream';
+const key = Symbol('data');
+const ee = new EventEmitter({captureRejections:true});
+const trace = [];
+function once(n) { trace.push(n); }
+ee.on('newListener',(type,fn) => {
+  if (type === key && fn === once) trace.push('add');
+});
+ee.on('removeListener',(type,fn) => {
+  if (type === key && fn.listener === once) trace.push('remove');
+});
+ee.on(key,n => { if (n === 1) ee.emit(key,2); });
+ee.once(key,once);
+assert.equal(ee.rawListeners(key)[1].listener,once);
+assert.equal(ee.listeners(key)[1],once);
+assert.deepEqual(ee.eventNames(),['newListener','removeListener',key]);
+ee.emit(key,1);
+assert.deepEqual(trace,['add','remove',2]);
+ee.removeAllListeners();
+const err = new Error('listener');
+ee.on(errorMonitor,e => trace.push(e));
+assert.throws(() => ee.emit('error',err),e => e === err);
+ee[captureRejectionSymbol] = function(e,type,n) {
+  assert.equal(this,ee);
+  trace.push(e,type,n);
+};
+ee.once(key,async () => { throw err; });
+ee.emit(key,42);
+const sink = new Writable({captureRejections:true});
+sink.on('work',async () => { throw err; });
+sink.on(errorMonitor,e => trace.push('monitor',e));
+sink.on('error',e => trace.push('error',e));
+sink.on('close',() => trace.push('close'));
+sink.emit('work');
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(sink.destroyed,true);
+assert.deepEqual(trace,['add','remove',2,err,err,key,42,'monitor',err,'error',err,'close']);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
 fn manual_read_demand_and_synchronous_iterator_order() {
     check(
         r#"

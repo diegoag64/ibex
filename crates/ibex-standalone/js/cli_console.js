@@ -108,15 +108,20 @@ function installConsole() {
     return {...opts,colors};
   }
   const ignore = () => {};
+  const guards = new WeakMap();
   function write(c,out,text) {
     const {indent,ignoreErrors} = c[state];
     const line = (indent ? indent + text.replace(/\n/g,"\n" + indent) : text) + "\n";
     if (ignoreErrors === false) { out.write(line); return; }
     // Protect just this write. The callback runs before an asynchronous
     // error event, so add at most one temporary handler per failed stream.
-    const guard = err => {
-      if (err && out.listenerCount?.("error") === 0) out.once("error",ignore);
-    };
+    let guard = guards.get(out);
+    if (!guard) {
+      guard = err => {
+        if (err && out.listenerCount?.("error") === 0) out.once("error",ignore);
+      };
+      guards.set(out,guard);
+    }
     const listen = out.listenerCount?.("error") === 0;
     try {
       if (listen) out.once("error",ignore);

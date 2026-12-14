@@ -731,6 +731,7 @@ export function init(host, handle) {
   function Socket(opts) { return Reflect.construct(SocketImpl, [opts], new.target || Socket); }
   function Server(opts, fn) { return Reflect.construct(ServerImpl, [opts, fn], new.target || Server); }
   Socket.prototype = SocketImpl.prototype;
+  Object.defineProperty(Socket.prototype,"addListener",Object.getOwnPropertyDescriptor(Socket.prototype,"on"));
   Server.prototype = ServerImpl.prototype;
   Object.defineProperty(Socket.prototype, "constructor", {value: Socket});
   Object.defineProperty(Server.prototype, "constructor", {value: Server});

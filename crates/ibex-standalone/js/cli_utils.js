@@ -314,6 +314,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   function argumentTypeError(name, type, value) {
     const arg = name === "last" ? "last argument" : '"' + name + (name.includes(".") ? '" property' : '" argument');
     const received = value == null ? String(value)
+      : typeof value === "function" ? "function " + value.name
       : typeof value === "object" && value.constructor?.name ? "an instance of " + value.constructor.name
       : "type " + typeof value + " (" + utilInspect(value) + ")";
     return Object.assign(new InvalidArgumentType("The " + arg + " must be of type " + type + ". Received " + received),

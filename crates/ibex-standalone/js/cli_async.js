@@ -178,7 +178,7 @@ export function init(host, handle) {
   // @ref LLP 0019.003#43-async-context — pool events run in the context of the pool's creation.
   class EventEmitterAsyncResource extends ctx.EventEmitter {
     constructor(options = {}) {
-      super();
+      super(options);
       if (typeof options === "string") options = {name:options};
       const name = options.name ?? (new.target === EventEmitterAsyncResource ? undefined : new.target.name);
       if (typeof name !== "string")
@@ -227,7 +227,8 @@ export function init(host, handle) {
     throw invalid("emitter");
   };
   events.setMaxListeners = (n = events.defaultMaxListeners, ...targets) => {
-    if (typeof n !== "number" || !(n >= 0))
+    if (typeof n !== "number") throw invalid("n");
+    if (!(n >= 0))
       throw Object.assign(new RangeError("Invalid listener count"), {code:"ERR_OUT_OF_RANGE"});
     if (!targets.length) events.defaultMaxListeners = n;
     for (const target of targets) {

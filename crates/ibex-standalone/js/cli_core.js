@@ -1,86 +1,9 @@
-// Core Tier 1 CLI shim: EventEmitter, Stream, process (with live incremental stdin +
-// real timers + ref/unref), and runtime event dispatcher (`LLP 0019`).
-
-export function init(host, standalone, buffers) {
+// Core Tier 1 CLI shim: streams, process, timers and runtime event dispatcher.
+export function init(host, standalone, buffers, createEvents) {
   const { bufferMod, normEnc, toUtf8Bytes } = buffers;
   const { Buffer } = bufferMod;
+  const EventEmitter = createEvents(() => handle._ctx);
 
-  function initEmitter(target) {
-    target._events = Object.create(null);
-    target._maxListeners = undefined;
-  }
-  // @ref LLP 0019.003#3-built-in-identity-and-discovery — legacy
-  // subclasses also initialize existing receivers via EventEmitter.call.
-  function EventEmitter() {
-    if (!Object.hasOwn(this, "_events") || !this._events) initEmitter(this);
-  }
-  class EmitterMethods {
-    setMaxListeners(n) { this._maxListeners = n; return this; }
-    getMaxListeners() { return this._maxListeners ?? EventEmitter.defaultMaxListeners; }
-    on(type, fn) {
-      if (typeof fn !== "function") throw new TypeError("listener must be a function");
-      if (!this._events) initEmitter(this);
-      (this._events[type] ||= []).push(fn);
-      return this;
-    }
-    addListener(type, fn) { return this.on(type, fn); }
-    prependListener(type, fn) {
-      if (typeof fn !== "function") throw new TypeError("listener must be a function");
-      if (!this._events) initEmitter(this);
-      (this._events[type] ||= []).unshift(fn);
-      return this;
-    }
-    once(type, fn) {
-      if (typeof fn !== "function") throw new TypeError("listener must be a function");
-      const wrap = (...args) => { this.off(type, wrap); fn.apply(this, args); };
-      wrap._orig = fn;
-      return this.on(type, wrap);
-    }
-    prependOnceListener(type, fn) {
-      if (typeof fn !== "function") throw new TypeError("listener must be a function");
-      const wrap = (...args) => { this.off(type, wrap); fn.apply(this, args); };
-      wrap._orig = fn;
-      return this.prependListener(type, wrap);
-    }
-    off(type, fn) {
-      const list = this._events?.[type];
-      if (!list) return this;
-      const idx = list.findIndex((f) => f === fn || f._orig === fn);
-      if (idx !== -1) list.splice(idx, 1);
-      if (list.length === 0) delete this._events[type];
-      return this;
-    }
-    removeListener(type, fn) { return this.off(type, fn); }
-    removeAllListeners(type) {
-      if (type === undefined) this._events = Object.create(null);
-      else if (this._events) delete this._events[type];
-      return this;
-    }
-    listeners(type) { return (this._events?.[type] || []).map((f) => f._orig || f); }
-    rawListeners(type) { return (this._events?.[type] || []).slice(); }
-    listenerCount(type, listener) {
-      const list = this._events?.[type];
-      if (!list) return 0;
-      if (typeof listener !== "function") return list.length;
-      return list.filter(fn => fn === listener || fn._orig === listener).length;
-    }
-    eventNames() { return Object.keys(this._events || {}); }
-    emit(type, ...args) {
-      const list = this._events?.[type];
-      if (!list || list.length === 0) {
-        if (type === "error") {
-          const err = args[0] instanceof Error ? args[0] : new Error(String(args[0] || "Unhandled error"));
-          throw err;
-        }
-        return false;
-      }
-      for (const fn of list.slice()) fn.apply(this, args);
-      return true;
-    }
-  }
-  EventEmitter.prototype = EmitterMethods.prototype;
-  Object.defineProperty(EventEmitter.prototype, "constructor", {value:EventEmitter});
-  EventEmitter.defaultMaxListeners = 10;
   let objectWaterMark = 16, byteWaterMark = 65536;
   function getDefaultHighWaterMark(objectMode) { return objectMode ? objectWaterMark : byteWaterMark; }
   function setDefaultHighWaterMark(objectMode, value) {
@@ -99,56 +22,28 @@ export function init(host, standalone, buffers) {
         modules["node:util"].inspect(n)), {code:"ERR_INVALID_ARG_VALUE"});
     return n;
   }
-  function Stream() { EventEmitter.call(this); }
+  function Stream(options) { EventEmitter.call(this,options); }
   Object.setPrototypeOf(Stream.prototype, EventEmitter.prototype);
   Object.setPrototypeOf(Stream, EventEmitter);
   Stream.Stream = Stream;
-  // @ref LLP 0019.003#47-node-and-web-streams — legacy Stream subclasses
-  // emit their own data and may have neither a Readable queue nor resume().
-  function listenFirst(stream, handler) {
-    if (typeof stream.prependListener === "function") stream.prependListener("error",handler);
-    else stream.on("error",handler);
+  // Node reserves the hot stream event names before user registrations.
+  function streamEventNames() {
+    const keys = EventEmitter.prototype.eventNames.call(this);
+    const reserved = ["close","error"];
+    if (this instanceof Writable) reserved.push("prefinish","finish","drain");
+    if (this instanceof Readable) reserved.push("data","end","readable");
+    return reserved.filter(k => keys.includes(k)).concat(keys.filter(k => !reserved.includes(k)));
   }
-  function hasErrorListener(stream) {
-    return typeof stream.listenerCount === "function"
-      ? stream.listenerCount("error") > 0 : stream.listeners("error").length > 0;
-  }
-  Stream.prototype.pipe = function(dest,options) {
-    const drain = () => { if (this.readable) this.resume?.(); };
-    const data = chunk => {
-      if (dest.writable && dest.write(chunk) === false) this.pause?.();
-    };
-    let done = false;
-    const cleanup = () => {
-      this.off("data",data).off("end",end).off("close",close).off("error",error);
-      this.off("end",cleanup).off("close",cleanup);
-      dest.removeListener("drain",drain);
-      dest.removeListener("close",cleanup);
-      dest.removeListener("error",error);
-    };
-    function error(err) {
-      cleanup();
-      if (!hasErrorListener(this)) throw err;
-    }
-    const end = () => {
-      if (!done) { done = true; dest.end(); }
-    };
-    const close = () => {
-      if (!done) { done = true; dest.destroy?.(); }
-    };
-    if (options?.end !== false && !dest._isStdio)
-      this.on("end",end).on("close",close);
-    listenFirst(this,error);
-    listenFirst(dest,error);
-    this.on("data",data).on("end",cleanup).on("close",cleanup);
-    dest.on("drain",drain).on("close",cleanup);
-    dest.emit("pipe",this);
-    return dest;
-  };
+  function rejectedListener(err) { this.destroy(err); }
   // @ref LLP 0019.003#51-duplex-tcp — expose live queue state to older stream consumers.
   function writableState(s) {
     return s._writeView ??= {
       get objectMode() { return s.writableObjectMode; },
+      get constructed() { return !s._constructing; },
+      get corked() { return s.writableCorked; },
+      get writing() { return !!s._writingItem; },
+      get prefinished() { return !!s._prefinished; },
+      get finalCalled() { return !!s._finalCalled; },
       get length() { return s.writableLength; },
       get highWaterMark() { return s.writableHighWaterMark; },
       get ended() { return s.writableEnded; },
@@ -170,6 +65,47 @@ export function init(host, standalone, buffers) {
     if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     throw handle._ctx.argumentTypeError("chunk","string or an instance of Buffer, TypedArray, or DataView",chunk);
   }
+  function multipleCallback() {
+    return Object.assign(new Error("Callback called multiple times"), {code:"ERR_MULTIPLE_CALLBACK"});
+  }
+  function streamFailure(s, err) {
+    s.errored ??= err;
+    if (s._autoDestroy ?? s._readAutoDestroy) s.destroy(err);
+    else if (!s._writeErrorEmitted) {
+      s._writeErrorEmitted = true;
+      s.emit("error",err);
+    }
+  }
+  // @ref LLP 0019.003#47-node-and-web-streams — construct once for
+  // both halves. A destroy requested during setup must still release
+  // the resource the setup callback eventually hands back.
+  function constructStream(s, opts) {
+    if (opts.construct) s._construct = opts.construct;
+    if (!s._construct || s._constructing) return;
+    s._constructing = true;
+    proc.nextTick(() => {
+      let called = false;
+      const done = err => {
+        if (called) return streamFailure(s,err || multipleCallback());
+        called = true;
+        proc.nextTick(() => {
+          s._constructing = false;
+          if (s.destroyed) return closeStream(s,s.errored || err);
+          if (err) {
+            if (s._writes && !s._autoDestroy) { s.errored = err; cancelWrites(s); }
+            return streamFailure(s,err);
+          }
+          if (s._writes) s._pumpWrites();
+          if (s._readPending && !s.destroyed) {
+            s._readPending = false;
+            s.read(0);
+            s._flowReadable();
+          }
+        });
+      };
+      try { s._construct(done); } catch (error) { done(error); }
+    });
+  }
   const readBuffer = Symbol("readableBuffer");
   function initReadable(s, options = {}) {
     s._readEncoding = options.defaultEncoding == null ? "utf8" : writeEncoding(options.defaultEncoding);
@@ -189,11 +125,12 @@ export function init(host, standalone, buffers) {
     s[readBuffer] = [];
     if (options.read) s._read = options.read;
     if (options.encoding) s.setEncoding(options.encoding);
+    constructStream(s,options);
     if (options.signal !== undefined && !(s instanceof Duplex))
       modules["node:stream"].addAbortSignal(options.signal,s);
   }
   class ReadableImpl extends Stream {
-    constructor(options) { super(); initReadable(this, options); }
+    constructor(options) { super(options); initReadable(this, options); }
     get readableEnded() { return !!this._readableEnded; }
     set readableEnded(value) { this._readableEnded = value; }
     get destroyed() { return !!this._destroyed; }
@@ -207,6 +144,7 @@ export function init(host, standalone, buffers) {
       const s = this;
       return this._readView ??= {
         get objectMode() { return s.readableObjectMode; },
+        get constructed() { return !s._constructing; },
         get flowing() { return s.readableFlowing; },
         get encoding() { return s._encoding; },
         get defaultEncoding() { return s._readEncoding; },
@@ -368,6 +306,7 @@ export function init(host, standalone, buffers) {
     }
     _requestRead() {
       if (this.destroyed || this.errored || this._eof || this._reading) return;
+      if (this._constructing) { this._readPending = true; return; }
       this._reading = this._syncRead = true;
       if (!this.readableLength) this._needReadable = true;
       try {
@@ -429,13 +368,8 @@ export function init(host, standalone, buffers) {
       this._readFailure(Object.assign(new Error(message), {code}));
     }
     _readFailure(err) {
-      this.errored = err;
       this.readable = false;
-      if (this._readAutoDestroy) this.destroy(err);
-      else {
-        this._writeErrorEmitted = true;
-        this.emit("error", err);
-      }
+      streamFailure(this,err);
     }
     unshift(chunk, enc) {
       if (this.destroyed) return false;
@@ -565,96 +499,18 @@ export function init(host, standalone, buffers) {
         this.readable = true;
         this._eof = this._ended = this.readableEnded = false;
       }
-      if (this instanceof Writable) this.writableEnded = this.writableFinished = false;
-    }
-    // @ref LLP 0019.003#51-duplex-tcp — connections can repeat, but a
-    // destination drains once for all of its outstanding writes.
-    pipe(dest, options) {
-      const pipes = this._pipes ??= [];
-      const waiting = this._waitingWriters ??= new Set();
-      pipes.push(dest);
-      let active = true, listening = false;
-      const drain = () => {
-        if (waiting.delete(dest) && !waiting.size && pipes.length && this.listenerCount("data")) this.resume();
-      };
-      const block = () => {
-        if (!active) return;
-        if (!listening) {
-          listening = true;
-          dest.on("drain", drain);
-        }
-        waiting.add(dest);
-        this.pause();
-      };
-      const data = chunk => {
-        let accepted;
-        try { accepted = dest.write(chunk); }
-        catch (err) {
-          if (typeof dest.destroy !== "function") throw err;
-          dest.destroy(err);
-          return;
-        }
-        if (accepted === false) block();
-      };
-      const detach = () => { if (active) this.unpipe(dest); };
-      const closeSource = () => { if (!this._eof || this.destroyed) detach(); };
-      const end = () => {
-        if (!active) return;
-        this.off("close",closeSource);
-        if (options?.end === false || dest === proc.stdout || dest === proc.stderr ||
-            dest._isStdio || typeof dest.end !== "function") detach();
-        else dest.end();
-      };
-      const error = err => {
-        detach();
-        if (hasErrorListener(dest)) return;
-        if (!dest.destroyed && (dest._autoDestroy || dest._readAutoDestroy)) dest.destroy(err);
-        else throw err;
-      };
-      const cleanup = (src, info) => {
-        if (src !== this || !info || info.hasUnpiped || !active) return;
-        info.hasUnpiped = true;
-        active = false;
-        this.off("data", data).off("end", end).off("close", closeSource);
-        dest.removeListener("unpipe", cleanup);
-        dest.removeListener("close", detach);
-        dest.removeListener("finish", detach);
-        dest.removeListener("error", error);
-        if (listening) dest.removeListener("drain", drain);
-        if (!this._pipes.includes(dest)) drain();
-      };
-      dest.on("unpipe", cleanup);
-      listenFirst(dest,error);
-      dest.once("close", detach).once("finish", detach);
-      if (this.readableEnded) proc.nextTick(end);
-      else this.once("end", end);
-      this.once("close", closeSource).on("data", data);
-      dest.emit("pipe", this);
-      if (active && dest.writableNeedDrain) block();
-      else if (active && !waiting.size && !this.readableFlowing) this.resume();
-      return dest;
-    }
-    unpipe(dest) {
-      const pipes = this._pipes;
-      if (!pipes?.length) return this;
-      const index = dest ? pipes.indexOf(dest) : 0;
-      if (index < 0) return this;
-      const removed = pipes.splice(index, dest ? 1 : pipes.length);
-      const blocked = !pipes.length && this._waitingWriters?.size;
-      if (!pipes.length) this.pause();
-      for (const target of removed) target.emit("unpipe", this, {hasUnpiped:false});
-      // Other data consumers can keep reading after the last blocked
-      // pipe detaches. Count them only after removing all pipe listeners.
-      if (blocked && !this._waitingWriters.size && this.listenerCount("data")) this.resume();
-      return this;
+      if (this instanceof Writable) {
+        this.writableEnded = this.writableFinished = this._prefinished = this._finalCalled = false;
+      }
     }
   }
   function Readable(options) {
-    if (!new.target && this instanceof Readable) { initEmitter(this); initReadable(this, options); return this; }
+    if (!new.target && this instanceof Readable) { Stream.call(this,options); initReadable(this, options); return this; }
     return Reflect.construct(ReadableImpl, [options], new.target || Readable);
   }
   Object.setPrototypeOf(Readable, Stream);
   Readable.prototype = ReadableImpl.prototype;
+  Object.defineProperty(Readable.prototype,"addListener",Object.getOwnPropertyDescriptor(Readable.prototype,"on"));
   Object.defineProperty(Readable.prototype,"off",Object.getOwnPropertyDescriptor(Readable.prototype,"removeListener"));
   Object.defineProperty(Readable.prototype, "constructor", {value:Readable});
   // @ref LLP 0019.003#41-file-io — serialize writes and account for the in-flight chunk.
@@ -673,12 +529,13 @@ export function init(host, standalone, buffers) {
     }
     // A sink may mutate its vector. Hold callbacks and byte counts separately.
     const batch = queue.splice(0);
-    const vector = batch.map(writeEntry);
+    const entries = batch.map(writeEntry);
+    const vector = entries.slice();
     vector.allBuffers = batch.every(entry => entry.enc === "buffer");
     return {
       vector,
       len:batch.reduce((n, entry) => n + entry.len, 0),
-      cb(err) { for (const entry of batch) if (entry.cb) entry.cb(err); },
+      cb(err) { for (const entry of entries) if (entry.callback) entry.callback(err); },
     };
   }
   function initWritable(s, opts = {}) {
@@ -698,10 +555,11 @@ export function init(host, standalone, buffers) {
     if (opts.writev) s._writev = opts.writev;
     if (opts.final) s._final = opts.final;
     if (opts.destroy) s._destroy = opts.destroy;
+    constructStream(s,opts);
     if (opts.signal !== undefined && !(s instanceof Duplex)) modules["node:stream"].addAbortSignal(opts.signal,s);
   }
   function closeStream(s, err) {
-    if (s._closingStream || s.closed) return;
+    if (s._constructing || s._closingStream || s.closed) return;
     s._closingStream = true;
     const finish = error => {
       if (s.closed) return;
@@ -733,14 +591,116 @@ export function init(host, standalone, buffers) {
   function finishCallbacks(s, err) {
     const callbacks = s._endCallbacks;
     s._endCallbacks = null;
-    if (callbacks) for (const cb of callbacks) cb(err);
+    if (callbacks) for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
   }
   function cancelWrites(s) {
-    for (const item of s._writes.splice(0)) {
-      s.writableLength -= item.len;
-      if (item.cb) item.cb(s.errored || destroyedError("write"));
+    for (const {len,cb} of s._writes.splice(0)) {
+      s.writableLength -= len;
+      if (cb) cb(s.errored || destroyedError("write"));
     }
     if (s._endCallbacks) finishCallbacks(s,s.errored || destroyedError("end"));
+  }
+  function drain(s) {
+    if (!s.writableLength && s.writableNeedDrain && s.writable) {
+      s.writableNeedDrain = false;
+      s.emit("drain");
+    }
+  }
+  function afterWrite(s, group) {
+    if (s._afterWrite === group) s._afterWrite = null;
+    drain(s);
+    const cb = group.callback;
+    if (cb) for (let i = 0; i < group.count; i++) cb(null);
+    if (!s._afterWrite && s._finishPending) {
+      s._finishPending = false;
+      proc.nextTick(finishWriter,s);
+    }
+  }
+  function dispatchWrite(s,item) {
+    s._writing = s._writingItem = true;
+    let sync = true, called = false;
+    const done = err => {
+      if (called) return streamFailure(s,multipleCallback());
+      called = true;
+      s.writableLength -= item.len;
+      s._writing = s._writingItem = false;
+      if (err) {
+        s.errored ??= err;
+        if (sync) proc.nextTick(writeFailed,s,item,err);
+        else writeFailed(s,item,err);
+      } else if (sync) {
+        // Repeated synchronous writes with a shared callback (notably
+        // console output) retain one tick and a count, never the bytes.
+        if (item.cb || s.writableNeedDrain) {
+          const last = s._afterWrite;
+          if (last && last.callback === item.cb) last.count++;
+          else {
+            s._afterWrite = {callback:item.cb,count:1};
+            proc.nextTick(afterWrite,s,s._afterWrite);
+          }
+        }
+        if (s.destroyed) proc.nextTick(cancelWrites,s);
+      } else {
+        if (s._writes.length) s._pumpWrites(true);
+        drain(s);
+        const cb = item.cb;
+        if (cb) cb(null);
+        if (s.destroyed) {
+          cancelWrites(s);
+          closeStream(s,s.errored);
+        } else if (s.writableEnded) s._pumpWrites();
+      }
+    };
+    if (item.vector) s._writev(item.vector,done);
+    else {
+      if (!s._write)
+        throw Object.assign(new Error("The _write() method is not implemented"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
+      s._write(item.chunk,item.enc,done);
+    }
+    sync = false;
+  }
+  function writeFailed(s,{cb},err) {
+    if (cb) cb(err);
+    cancelWrites(s);
+    if (s.destroyed) closeStream(s,s.errored);
+    else streamFailure(s,err);
+  }
+  function finishWriter(s) {
+    // A successful _final commits finish even if a second callback
+    // destroys the writer before this tick.
+    if (!s._finalCalled && (s.destroyed || s.errored)) return;
+    s.writableNeedDrain = false;
+    s.writableFinished = true;
+    finishCallbacks(s,null);
+    s.emit("finish");
+    if (s._autoDestroy && !s.readable) s.destroy();
+  }
+  function finalizeWriter(s) {
+    s._writing = true;
+    s._finalCalled = !!s._final || s instanceof Transform;
+    let called = false;
+    function done(err) {
+      if (called) return streamFailure(s,multipleCallback());
+      called = true;
+      s._writing = false;
+      if (s.destroyed) return closeStream(s,s.errored || err);
+      if (err) {
+        s.errored = err;
+        proc.nextTick(() => { cancelWrites(s); streamFailure(s,err); });
+        return;
+      }
+      s._prefinished = true;
+      s.emit("prefinish");
+      // With no _final hook the last pending write callback schedules
+      // finish. A tick queued just after end() must still run first.
+      if (!s._finalCalled && s._afterWrite) s._finishPending = true;
+      else proc.nextTick(finishWriter,s);
+    }
+    try {
+      if (s instanceof Transform) s._finishTransform(done);
+      else if (s._final) s._final(done);
+      else done();
+    } catch (e) { if (called) throw e; done(e); }
   }
   class WritableImpl extends Stream {
     get writableObjectMode() { return this._writeObjectMode; }
@@ -748,10 +708,13 @@ export function init(host, standalone, buffers) {
     get writableBuffer() { return this._writes.map(writeEntry); }
     get writableFinished() { return !!this._writableFinished; }
     set writableFinished(value) { this._writableFinished = value; }
-    constructor(opts) { super(); initWritable(this, opts); }
+    constructor(opts) { super(opts); initWritable(this, opts); }
     get writable() { return !this.destroyed && !this.writableEnded && !this.errored; }
     get writableAborted() { return !!(this.destroyed || this.errored) && !this.writableFinished; }
     _destroy(err, done) { done(err); }
+    pipe() {
+      streamFailure(this,Object.assign(new Error("Cannot pipe, not readable"),{code:"ERR_STREAM_CANNOT_PIPE"}));
+    }
     setDefaultEncoding(enc) {
       this._defaultEncoding = writeEncoding(enc);
       return this;
@@ -785,65 +748,20 @@ export function init(host, standalone, buffers) {
       if (!ready) this.writableNeedDrain = true;
       return ready && !this.destroyed && !this.errored;
     }
-    _pumpWrites() {
-      if (this._writing || this._opening || this.destroyed || this.writableCorked || this.writableFinished) return;
-      const item = nextWrite(this);
-      if (!item && !this.writableEnded) return;
-      this._writing = true;
-      this._writingItem = !!item;
-      let sync = true;
-      const notify = err => {
-        if (!err && !this.writableLength && this.writableNeedDrain && this.writable) {
-          this.writableNeedDrain = false;
-          this.emit("drain");
+    _pumpWrites(batchOnly = false) {
+      if (this._writing || this._flushingWrites || this._constructing || this._opening ||
+          this.destroyed || this.errored || this.writableCorked || this.writableFinished) return;
+      this._flushingWrites = true;
+      try {
+        // A synchronous writer releases its slot immediately. Drain in
+        // this turn without growing the JS stack for each pending write.
+        while (this._writes.length && !this.writableCorked && !this.destroyed && !this.errored) {
+          dispatchWrite(this,nextWrite(this));
+          if (this._writing) return;
         }
-        if (item.cb) item.cb(err ?? null);
-      };
-      const complete = err => {
-        if (item) {
-          this.writableLength -= item.len;
-          notify(err);
-        }
-        this._writing = false;
-        this._writingItem = false;
-        if (this.destroyed) {
-          cancelWrites(this);
-          return closeStream(this, this.errored || err);
-        }
-        if (err) return this.destroy(err);
-        if (item) return this._pumpWrites();
-        this.writableNeedDrain = false;
-        this.writableFinished = true;
-        finishCallbacks(this,null);
-        this.emit("finish");
-        if (this._autoDestroy && !this.readable) this.destroy();
-      };
-      let called = false;
-      const done = err => {
-        if (called) return this.destroy(Object.assign(new Error("Callback called multiple times"), {code:"ERR_MULTIPLE_CALLBACK"}));
-        called = true;
-        if (err) this.errored = err;
-        if (!item && !err && !this.destroyed) this.emit("prefinish");
-        if (!sync) return complete(err);
-        if (!item || err) return proc.nextTick(complete, err);
-        // A synchronous sink can accept another write immediately.
-        // User callbacks still run after write() returns.
-        this.writableLength -= item.len;
-        this._writing = this._writingItem = false;
-        if (item.cb || this.writableNeedDrain) proc.nextTick(notify);
-        if (this.destroyed) proc.nextTick(cancelWrites,this);
-        if (this._writes.length || this.writableEnded) proc.nextTick(() => this._pumpWrites());
-      };
-      if (item?.vector) this._writev(item.vector, done);
-      else if (item) {
-        if (!this._write)
-          throw Object.assign(new Error("The _write() method is not implemented"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
-        this._write(item.chunk, item.enc, done);
-      }
-      else if (this instanceof Transform) this._finishTransform(done);
-      else if (this._final) { try { this._final(done); } catch (e) { done(e); } }
-      else done();
-      sync = false;
+      } finally { this._flushingWrites = false; }
+      if (!batchOnly && this.writableEnded && !this.destroyed && !this.errored &&
+          !this._writes.length && !this._prefinished && !this._finalCalled) finalizeWriter(this);
     }
     end(chunk, enc, cb) {
       if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
@@ -880,11 +798,15 @@ export function init(host, standalone, buffers) {
   }
   // Older stream subclasses initialize the emitter with Writable.call(this).
   function Writable(options) {
-    if (!new.target && this instanceof Writable) { initEmitter(this); initWritable(this, options); return this; }
+    if (!new.target && this instanceof Writable) { Stream.call(this,options); initWritable(this, options); return this; }
     return Reflect.construct(WritableImpl, [options], new.target || Writable);
   }
   Object.setPrototypeOf(Writable, Stream);
   Writable.prototype = WritableImpl.prototype;
+  for (const proto of [Readable.prototype,Writable.prototype]) {
+    proto[EventEmitter.captureRejectionSymbol] = rejectedListener;
+    proto.eventNames = streamEventNames;
+  }
   Object.defineProperty(Writable.prototype, "constructor", {value:Writable});
   for (const key of ["destroyed","_undestroy",Symbol.asyncDispose])
     Object.defineProperty(Writable.prototype,key,Object.getOwnPropertyDescriptor(Readable.prototype,key));
@@ -953,7 +875,7 @@ export function init(host, standalone, buffers) {
       const before = this.readableLength;
       let called = false;
       this._transform(chunk, enc, (err, out) => {
-        if (called) return this.destroy(Object.assign(new Error("Callback called multiple times"), {code:"ERR_MULTIPLE_CALLBACK"}));
+        if (called) return streamFailure(this,multipleCallback());
         called = true;
         if (err) return done(err);
         if (out != null) this.push(out);
@@ -1162,6 +1084,8 @@ export function init(host, standalone, buffers) {
     s.on = function (type, fn) { oOn(type, fn); if (type === "resize") syncSigwinchWatch(); return this; };
     s.prependListener = function (type, fn) { oPre(type, fn); if (type === "resize") syncSigwinchWatch(); return this; };
     s.off = function (type, fn) { oOff(type, fn); if (type === "resize") syncSigwinchWatch(); return this; };
+    s.addListener = s.on;
+    s.removeListener = s.off;
     s.removeAllListeners = function (type) { oRm(type); if (type === undefined || type === "resize") syncSigwinchWatch(); return this; };
   }
   const origProcOn = proc.on.bind(proc);
@@ -1186,6 +1110,8 @@ export function init(host, standalone, buffers) {
     else if (type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
+  proc.addListener = proc.on;
+  proc.removeListener = proc.off;
   proc.removeAllListeners = function (type) {
     origProcRemoveAll(type);
     if (type === undefined || type === "SIGINT") host.signalWatch("SIGINT", false);
