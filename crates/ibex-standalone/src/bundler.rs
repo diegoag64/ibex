@@ -378,7 +378,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:readline/promises", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:sqlite", &["DatabaseSync","StatementSync"]),
     ("node:test", &["test","it","describe","suite","skip","todo","only","expectFailure","before","after","beforeEach","afterEach","getTestContext","assert","mock","run"]),
-    ("node:stream", &["promises","finished","pipeline","Stream","Readable","Writable","Duplex","Transform","PassThrough","getDefaultHighWaterMark","setDefaultHighWaterMark","isDisturbed","isReadable","isWritable","isErrored","isDestroyed","addAbortSignal"]),
+    ("node:stream", &["promises","finished","pipeline","destroy","Stream","Readable","Writable","Duplex","Transform","PassThrough","getDefaultHighWaterMark","setDefaultHighWaterMark","isDisturbed","isReadable","isWritable","isErrored","isDestroyed","addAbortSignal"]),
     ("node:stream/consumers", &["arrayBuffer","blob","buffer","bytes","json","text"]),
     ("node:stream/promises", &["pipeline","finished"]),
     ("node:stream/web", &["ReadableStream","ReadableStreamDefaultReader","ReadableStreamDefaultController","ReadableStreamBYOBReader","ReadableStreamBYOBRequest","ReadableByteStreamController","WritableStream","WritableStreamDefaultController","WritableStreamDefaultWriter","TransformStream","TransformStreamDefaultController","TextDecoderStream","TextEncoderStream","CompressionStream","DecompressionStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),

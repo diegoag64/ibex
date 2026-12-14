@@ -28,7 +28,7 @@ export function init(host, handle) {
     state.finished = true;
     // Finishing the response does not abort an unread upload. Keep
     // dispatching until EOF so the connection can be reused safely.
-    if (state.upload && !state.upload.complete && !state.upload.destroyed && !state.closed) {
+    if (state.upload && !state.upload.complete && (!state.upload.destroyed || state.discarding) && !state.closed) {
       if (state.upload.readableFlowing === null) state.upload.resume();
     } else activeReqs.delete(reqId);
     if (state.server.pending > 0) state.server.pending--;
@@ -500,7 +500,10 @@ function installNodeHttp(host, ctx, listen) {
       }
       this._chunks.length = this.readableLength = 0;
       this._cancelBody?.();
-      if (err && this.listenerCount("error")) proc.nextTick(() => this.emit("error", err));
+      if (err) {
+        this.errored = err;
+        proc.nextTick(() => { if (this.listenerCount("error")) this.emit("error",err); });
+      }
       this._close();
       return this;
     }
@@ -511,6 +514,10 @@ function installNodeHttp(host, ctx, listen) {
   function startUpload(req, state, id) {
     state.upload = req;
     const receive = part => {
+      if (state.discarding && !Array.isArray(part)) {
+        host.httpSrvRead(id);
+        return;
+      }
       req.socket?._touch();
       if (Array.isArray(part)) {
         req.complete = true;
@@ -525,6 +532,16 @@ function installNodeHttp(host, ctx, listen) {
     state.receive = ctx.bindContext(receive);
     req._read = () => host.httpSrvRead(id);
     req._cancelBody = () => req.socket?.destroy();
+    // @ref LLP 0019.003#5-http-server — stream.destroy(req) detaches
+    // the input while leaving the socket available for the response.
+    req._detachUpload = () => {
+      if (req.complete || state.closed) return;
+      state.discarding = true;
+      if (req.socket?._upload === req) req.socket._upload = null;
+      req.socket = null;
+      req._cancelBody = undefined;
+      if (!req._reading) host.httpSrvRead(id);
+    };
   }
 
   function initOutgoing(msg) {

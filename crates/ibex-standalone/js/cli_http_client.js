@@ -311,7 +311,9 @@ export function init(host, handle) {
         this._data = bind(data => this._parser.receive(data));
         this._end = bind(() => this._parser.eof());
         this._closed = bind(() => {
-          if (!this.destroyed && !this.res?.complete) this._fail(hangup());
+          if (this.destroyed) return;
+          if (!this.res?.complete) this._fail(hangup());
+          else if (!this.writableFinished) this.destroy();
         });
         socket.on("data", this._data).on("end", this._end).on("close", this._closed);
         const timeout = this._options.timeout ?? this.agent?.options?.timeout ?? 0;
@@ -470,7 +472,13 @@ export function init(host, handle) {
       this._maybeRelease();
     }
     _maybeRelease() {
-      if (!this.writableFinished || !this.res?.readableEnded || this.destroyed) return;
+      if (!this.res?.readableEnded || this.destroyed) return;
+      // An unframed request cannot send a body after the response ends.
+      // Release a producer still waiting for the request to finish.
+      if (!this.writableFinished) {
+        if (!this._hasBody && !this.writableEnded) this.destroy();
+        return;
+      }
       proc.nextTick(() => {
         if (this.destroyed) return;
         const pool = this.agent?._release ? this.agent : null;
@@ -506,7 +514,6 @@ export function init(host, handle) {
       this._detach();
       if (this.agent?.requests) remove(this.agent.requests, this._agentKey, this);
       this._assigned?.destroy();
-      if (this.res && !this.res.destroyed) this.res.destroy();
       if (!err && !this.aborted && !this.res) err = hangup();
       proc.nextTick(() => {
         for (const item of this._queue.splice(0)) if (item.cb) item.cb(err || hangup());
@@ -516,6 +523,10 @@ export function init(host, handle) {
         }
         this._close();
       });
+      // @ref LLP 0019.003#52-http-client — the request owns the caller's
+      // error. A reader of the interrupted response sees a reset.
+      if (this.res && !this.res.destroyed)
+        this.res.destroy(this.res.complete ? undefined : error("ECONNRESET","aborted"));
       return this;
     }
   }

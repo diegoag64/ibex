@@ -596,86 +596,157 @@ export function init(host, handle, listenerAccess, comparisons) {
   qsMod.decode = qsMod.parse;
   qsMod.encode = qsMod.stringify;
 
-  // Iterable adapters for node:stream.
+  // @ref LLP 0019.003#47-node-and-web-streams — leave unread chunks in
+  // the source queue. Only a pending next() can take a chunk out of it.
   const {Readable} = modules["node:stream"];
-  function asyncIterator() {
-    const stream = this;
-    const queue = [], waiting = [];
-    let done = this._ended || this.destroyed, err;
-    const wake = () => {
-      while (waiting.length && (queue.length || done)) {
-        const {resolve,reject} = waiting.shift();
-        if (err) reject(err);
-        else if (queue.length) resolve({ value:queue.shift(), done:false });
-        else resolve({ value:undefined, done:true });
+  function destroyStream(s, err) {
+    if (!s || s.destroyed) return;
+    if (!err && !s.readableEnded && !s.writableFinished) err = abortError();
+    if (typeof s.destroy === "function") {
+      s._detachUpload?.();
+      s.destroy(err);
+    }
+    else if (typeof s.close === "function") s.close();
+    else if (typeof s.emit === "function") proc.nextTick(() => {
+      if (err) s.emit("error",err);
+      s.emit("close");
+    });
+  }
+  function legacyReader(source) {
+    const input = new Readable({
+      objectMode:true,
+      read() { source.resume?.(); },
+      destroy(err,done) {
+        source.removeListener("data",data);
+        source.removeListener("end",end);
+        source.removeListener("close",close);
+        source.removeListener("error",fail);
+        if (source.destroy) source.destroy();
+        else source.close?.();
+        done(err);
+      },
+    });
+    const data = value => { if (!input.push(value)) source.pause?.(); };
+    const end = () => input.push(null);
+    const close = () => { if (!input._eof) input.destroy(prematureClose()); };
+    const fail = err => input.destroy(err);
+    source.on("data",data).on("end",end).on("close",close).on("error",fail);
+    return input;
+  }
+  function iterator(opts) {
+    if (opts !== undefined && (!opts || typeof opts !== "object"))
+      throw argumentTypeError("options","object",opts);
+    let stream = this;
+    const waiting = [];
+    let stop, done = false, error, pulling = false;
+    function wake() {
+      if (pulling) return;
+      pulling = true;
+      while (waiting.length) {
+        if (done) {
+          const request = waiting.shift();
+          if (error) { request.reject(error); error = null; }
+          else request.resolve({value:undefined,done:true});
+          continue;
+        }
+        const value = stream.read();
+        if (value === null) break;
+        waiting.shift().resolve({value,done:false});
       }
-    };
-    const data = chunk => {
-      // An iterator consumes the currently available byte stream as one
-      // read. Object mode preserves the producer's chunk boundaries.
-      if (!stream.readableObjectMode && stream.readableLength && stream._chunks?.length) {
-        const rest = stream.read(stream.readableLength);
-        if (rest !== null) chunk = typeof chunk === "string" ? chunk + rest : Buffer.concat([chunk,rest]);
-      }
-      queue.push(chunk);
+      pulling = false;
+    }
+    function finish(err) {
+      stream.removeListener("readable",wake);
+      if (!done) { done = true; error = err; }
       wake();
-      // Pull-based sources can stop reading while the consumer processes a chunk.
-      if (!waiting.length && stream._queuedStream) stream.pause();
-    };
-    const end = () => {
+    }
+    function close() {
+      if (done || !stop) { done = true; return; }
       done = true;
-      stream.off("data", data).off("end", end).off("close", end).off("error", fail);
+      stream.removeListener("readable",wake);
+      if (opts?.destroyOnReturn === false || stream.readableEnded) stop();
+      else destroyStream(stream);
       wake();
-    };
-    const fail = e => { err = e; end(); };
-    if (!done) this.on("data", data).on("end", end).on("close", end).on("error", fail);
+    }
     return {
+      get stream() { return stream; },
       [Symbol.asyncIterator]() { return this; },
       next() {
-        return new Promise((resolve, reject) => {
-          waiting.push({resolve, reject});
+        if (!stop && !done) {
+          if (typeof stream.read !== "function") stream = legacyReader(stream);
+          stop = finished(stream,{writable:false,cleanup:true},finish);
+          if (stream.readableFlowing === null) stream.readableFlowing = false;
+          stream.on("readable",wake);
+        }
+        return new Promise((resolve,reject) => {
+          waiting.push({resolve,reject});
           wake();
-          if (waiting.length && stream._paused) stream.resume();
         });
       },
-      async return() {
-        if (!done) {
-          queue.length = 0;
-          end();
-          stream.destroy();
-        }
-        return { value:undefined, done:true };
-      },
+      async return(value) { close(); return {value,done:true}; },
+      async throw(err) { close(); throw err; },
     };
   }
-  Object.defineProperty(Readable.prototype, Symbol.asyncIterator, {
-    value: asyncIterator, writable: true, configurable: true,
+  Object.defineProperty(Readable.prototype,"iterator",{value:iterator,writable:true,configurable:true});
+  Object.defineProperty(Readable.prototype,Symbol.asyncIterator,{
+    value() { return iterator.call(this); }, writable:true,configurable:true,
   });
   Readable.from = function (iterable, opts) {
     if (typeof iterable === "string" || Buffer.isBuffer(iterable)) iterable = [iterable];
-    const iterator = iterable[Symbol.asyncIterator]?.() || iterable[Symbol.iterator]();
-    const r = new Readable({objectMode:true, highWaterMark:1, ...opts});
-    r._read = async () => {
-      try {
-        const {value,done} = await iterator.next();
-        if (!done && value === null) throw Object.assign(new TypeError("Invalid null chunk"), {code:"ERR_STREAM_NULL_VALUES"});
-        r.push(done ? null : await value);
-      } catch (e) {
-        r.destroy(e);
+    const method = iterable?.[Symbol.asyncIterator] ?? iterable?.[Symbol.iterator];
+    if (typeof method !== "function") throw argumentTypeError("iterable","Iterable",iterable);
+    const it = method.call(iterable);
+    let exhausted = false;
+    async function release(err) {
+      if (err && typeof it.throw === "function") {
+        const result = await it.throw(err);
+        await result.value;
+        if (result.done) return;
       }
-    };
-    r.destroy = function (err) {
-      if (!this.destroyed && !this._eof && iterator.return)
-        Promise.resolve().then(() => iterator.return()).catch(e => this.emit("error", e));
-      return Readable.prototype.destroy.call(this, err);
-    };
-    return r;
+      if (typeof it.return === "function") await (await it.return()).value;
+    }
+    return new Readable({
+      objectMode:true,highWaterMark:1,...opts,
+      async read() {
+        let step;
+        try { step = await it.next(); }
+        catch (err) { exhausted = true; this.destroy(err); return; }
+        try {
+          if (step.done) { exhausted = true; this.push(null); return; }
+          const value = await step.value;
+          if (value === null) throw streamError(TypeError,"ERR_STREAM_NULL_VALUES","May not write null values to stream");
+          if (!this.destroyed) this.push(value);
+        } catch (err) { this.destroy(err); }
+      },
+      destroy(err,done) {
+        if (exhausted) done(err);
+        else release(err).then(() => done(err),done);
+      }
+    });
   };
 
   // --- node:stream/promises & node:stream/web ---
+  function streamError(Type,code,message) {
+    const e = new Type(message);
+    e.code = code;
+    Object.defineProperty(e,"toString",{value() { return this.name + " [" + this.code + "]: " + this.message; }});
+    return e;
+  }
+  function prematureClose() {
+    return streamError(Error,"ERR_STREAM_PREMATURE_CLOSE","Premature close");
+  }
+  function checkSignal(signal) {
+    if (signal !== undefined && typeof signal?.aborted !== "boolean")
+      throw argumentTypeError("options.signal","AbortSignal",signal);
+  }
+  function abortError(signal) {
+    return Object.assign(new Error("The operation was aborted"),{name:"AbortError",code:"ABORT_ERR",cause:signal?.reason});
+  }
   function finished(stream, opts, cb) {
     if (typeof opts === "function") { cb = opts; opts = {}; }
-    if (typeof cb !== "function") throw Object.assign(new TypeError("Expected a callback"), {code:"ERR_INVALID_ARG_TYPE"});
+    if (typeof cb !== "function") throw argumentTypeError("callback","function",cb);
+    if (opts != null && typeof opts !== "object") throw argumentTypeError("options","object",opts);
+    checkSignal(opts?.signal);
     const web = handle._ctx.webStreams;
     if (web?.state(stream)) {
       let called = false;
@@ -689,21 +760,29 @@ export function init(host, handle, listenerAccess, comparisons) {
         cancel();
         cb(err);
       };
-      const abort = () => settle(Object.assign(new Error("The operation was aborted"),
-        {name:"AbortError",code:"ABORT_ERR",cause:opts.signal.reason}));
+      const abort = () => settle(abortError(opts.signal));
       if (opts?.signal?.aborted) proc.nextTick(abort);
       else opts?.signal?.addEventListener("abort",abort,{once:true});
       const unsubscribe = web.observe(stream,err => proc.nextTick(settle,err));
       return cancel;
     }
+    if (typeof stream?.on !== "function" || typeof stream?.removeListener !== "function")
+      throw argumentTypeError("stream","Stream",stream);
     const {Readable, Writable} = modules["node:stream"];
     let reading = opts?.readable ?? (stream instanceof Readable);
     let writing = opts?.writable ?? (stream instanceof Writable);
     if (stream.readableEnded || stream._ended) reading = false;
     if (stream.writableFinished) writing = false;
+    const awaitClose = stream._emitClose && (stream.autoClose ||
+      (reading && stream.autoClose !== false && stream._readAutoDestroy &&
+       (!(stream instanceof Writable) || writing || stream.writableFinished)));
     let called = false;
     function cleanup() {
-      stream.off("error", fail).off("end", end).off("finish", finish).off("close", close);
+      called = true;
+      stream.removeListener("error",fail);
+      stream.removeListener("end",end);
+      stream.removeListener("finish",finish);
+      stream.removeListener("close",close);
       opts?.signal?.removeEventListener("abort", abort);
     }
     function done(err) {
@@ -715,19 +794,23 @@ export function init(host, handle, listenerAccess, comparisons) {
     }
     const check = () => {
       if (reading || writing) return;
-      if (stream.autoClose && stream._emitClose && !stream.closed) return;
+      if (awaitClose && !stream.closed) return;
       done();
     };
-    const end = () => { reading = false; check(); };
+    const end = () => {
+      reading = false;
+      if (!(stream instanceof Writable) && !stream.writable) writing = false;
+      check();
+    };
     const finish = () => { writing = false; check(); };
     const close = () => {
+      if (reading && stream._eof && !stream.destroyed && !stream.errored) return;
       if (stream.errored) done(stream.errored);
-      else if (reading || writing) done(Object.assign(new Error("Premature close"), {code:"ERR_STREAM_PREMATURE_CLOSE"}));
+      else if (reading || writing) done(prematureClose());
       else done();
     };
     const fail = err => done(err);
-    const abort = () => done(Object.assign(new Error("The operation was aborted"),
-      {name:"AbortError",code:"ABORT_ERR",cause:opts.signal.reason}));
+    const abort = () => done(abortError(opts.signal));
     stream.on("end", end).on("finish", finish).on("close", close);
     if (opts?.error !== false) stream.on("error", fail);
     if (opts?.signal?.aborted) proc.nextTick(abort);
@@ -737,39 +820,102 @@ export function init(host, handle, listenerAccess, comparisons) {
     return cleanup;
   }
   function finishedPromise(stream, opts) {
+    if (opts?.cleanup !== undefined && typeof opts.cleanup !== "boolean")
+      throw argumentTypeError("cleanup","boolean",opts.cleanup);
     return new Promise((resolve, reject) => finished(stream, opts, err => err ? reject(err) : resolve()));
   }
   function pipeStreams(streams, cb, opts) {
-    if (Array.isArray(streams[0])) streams = streams[0].slice();
-    if (streams.length < 2 || typeof cb !== "function")
-      throw Object.assign(new TypeError("Expected streams and a callback"), {code:"ERR_INVALID_ARG_TYPE"});
+    if (typeof cb !== "function") throw argumentTypeError("streams[stream.length - 1]","function",cb);
+    if (streams.length === 1 && Array.isArray(streams[0])) streams = streams[0].slice();
+    if (streams.length < 2)
+      throw streamError(TypeError,"ERR_MISSING_ARGS",'The "streams" argument must be specified');
+    const signal = opts?.signal;
+    checkSignal(signal);
     const graph = handle._ctx.preparePipeline?.(streams,opts);
-    if (!streams[0]?.pipe) streams[0] = modules["node:stream"].Readable.from(streams[0]);
-    const last = streams.length - 1;
-    let remaining = streams.length, error;
-    streams.forEach((s, i) => {
-      const writing = i > 0 && (i === last || !graph?.consumes.has(i));
-      finished(s, {readable:i < last, writable:writing, signal:opts?.signal}, err => {
-        if (err && !error) {
-          error = err;
-          graph?.abort(err);
-          for (const other of streams) if (!other.destroyed) other.destroy?.(err);
+    if (!streams[0]?.pipe) streams[0] = Readable.from(streams[0]);
+    const last = streams.length - 1, output = streams[last];
+    const leaveOpen = opts?.end === false && !graph?.ownsOutput;
+    const cleanups = [];
+    let remaining = streams.length, error, scheduled = false;
+    // @ref LLP 0019.003#47-node-and-web-streams — the pipeline owns one
+    // abort listener. Keep observing each stage while destroy hooks run.
+    function fail(err) {
+      if (error) {
+        if (error.code === "ERR_STREAM_PREMATURE_CLOSE" && err.code !== "ABORT_ERR") error = err;
+        return;
+      }
+      error = err;
+      graph?.abort(err);
+      for (const s of streams) destroyStream(s,err);
+    }
+    function abort() { fail(abortError(signal)); }
+    function complete(err) {
+      if (err) fail(err);
+      if (--remaining || scheduled) return;
+      scheduled = true;
+      proc.nextTick(() => {
+        signal?.removeEventListener("abort",abort);
+        for (const remove of cleanups) remove();
+        if (graph && !error) for (const i of graph.consumes) {
+          const input = streams[i-1];
+          if (!input.readableEnded && !input.destroyed) destroyStream(input);
         }
-        if (!--remaining) cb(error,graph?.value);
+        graph?.abort(error);
+        cb(error,graph?.value);
       });
+    }
+    for (let i = 0; i <= last; i++) {
+      const s = streams[i];
+      if (!s || typeof s.on !== "function" || (i && !graph?.consumes.has(i) && typeof s.write !== "function"))
+        throw argumentTypeError("streams[" + i + "]","Stream",s);
+    }
+    streams.forEach((s,i) => {
+      const writing = i > 0 && (i === last || !graph?.consumes.has(i));
+      if (i === last && leaveOpen) {
+        // There will be no finish event. The upstream end releases this
+        // pipe, leaving in-flight writes in the caller's original queue.
+        const early = () => { if (!streams[i-1].readableEnded) fail(prematureClose()); };
+        s.on("error",fail).on("close",early).on("finish",early);
+        cleanups.push(() => s.off("error",fail).off("close",early).off("finish",early));
+        remaining--;
+        return;
+      }
+      // A function stage drives its own input and may return early. Its
+      // result decides whether iterator cancellation represents an error.
+      const consumed = graph?.consumes.has(i+1);
+      const remove = finished(s,{readable:i < last && !consumed,writable:writing},
+        err => complete(consumed && err?.code === "ABORT_ERR" ? undefined : err));
+      if (i === last && s instanceof Readable) cleanups.push(remove);
     });
+    if (signal?.aborted) {
+      proc.nextTick(abort);
+      return graph?.destination ?? output;
+    }
+    signal?.addEventListener("abort",abort,{once:true});
     for (let i = 0; i < last; i++) {
       if (graph?.consumes.has(i+1)) continue;
       const source = streams[i], sink = streams[i+1];
-      // Standard output stays open under plain pipe(), but pipeline owns
-      // the finish signal for its destination.
-      if (sink === proc.stdout || sink === proc.stderr) {
-        if (source.readableEnded) proc.nextTick(() => sink.end());
-        else source.once("end", () => sink.end());
+      if (sink.destroyed || sink.closed || sink.writableFinished) {
+        fail(streamError(Error,"ERR_STREAM_UNABLE_TO_PIPE","Cannot pipe to a closed or destroyed stream"));
+        break;
       }
-      source.pipe(sink);
+      const end = i + 1 !== last || !leaveOpen;
+      if (end) {
+        const early = () => {
+          if (source.readableEnded === false && !source._ended) fail(prematureClose());
+        };
+        sink.once("finish",early);
+        cleanups.push(() => sink.off("finish",early));
+        // Standard output stays open under plain pipe(). A pipeline
+        // owns the finish signal for these destinations.
+        if (sink === proc.stdout || sink === proc.stderr) {
+          if (source.readableEnded) proc.nextTick(() => sink.end());
+          else source.once("end", () => sink.end());
+        }
+      }
+      source.pipe(sink,{end});
     }
-    return graph?.destination ?? streams[last];
+    return graph?.destination ?? output;
   }
   function pipeline(...streams) {
     const cb = streams.pop();
@@ -782,6 +928,8 @@ export function init(host, handle, listenerAccess, comparisons) {
       ? streams.pop() : undefined;
     return new Promise((resolve, reject) => pipeStreams(streams, (err,value) => err ? reject(err) : resolve(value), opts));
   }
+  Object.defineProperty(pipeline,promisify.custom,{value:pipelinePromise,configurable:true});
+  Object.defineProperty(finished,promisify.custom,{value:finishedPromise,configurable:true});
   const streamWeb = {
     ReadableStream: globalThis.ReadableStream,
     WritableStream: globalThis.WritableStream,
@@ -1158,6 +1306,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   modules["node:querystring"] = qsMod;
   modules["node:perf_hooks"] = perfHooks;
   modules["node:stream/web"] = streamWeb;
+  modules["node:stream"].destroy = destroyStream;
   modules["node:stream"].finished = finished;
   modules["node:stream"].pipeline = pipeline;
   modules["node:stream/promises"] = modules["node:stream"].promises = { pipeline:pipelinePromise, finished:finishedPromise };

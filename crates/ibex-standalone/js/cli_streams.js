@@ -26,9 +26,12 @@ export function init(host, handle, web) {
     if (!input || !(input[Symbol.asyncIterator] || input[Symbol.iterator])) throw invalid("stream");
     return input;
   }
-  async function collect(input) {
+  async function collect(input,signal) {
     const parts = [];
-    for await (const chunk of iterable(input)) parts.push(chunk);
+    for await (const chunk of iterable(input)) {
+      if (signal?.aborted) throw aborted(signal);
+      parts.push(chunk);
+    }
     return parts;
   }
   async function blob(input) {
@@ -77,6 +80,254 @@ export function init(host, handle, web) {
     }
     return s;
   };
+  // @ref LLP 0019.003#47-node-and-web-streams — preserve each half's
+  // queue and propagate a failure across both halves of a joined stream.
+  function joinStreams(input, output, job, controller) {
+    const target = new Duplex({
+      readable:!!input, writable:!!output,
+      readableObjectMode:!!input?.readableObjectMode,
+      writableObjectMode:!!output?.writableObjectMode,
+      read:pull,
+      write(chunk,enc,done) { output.write(chunk,enc,done); },
+      final(done) {
+        output.end(err => {
+          if (err || !job) return done(err);
+          job.then(() => done(),done);
+        });
+      },
+      destroy(err,done) {
+        controller?.abort(err);
+        if (input) input.removeListener("readable",pull);
+        if (input && !input.destroyed && !input.readableEnded) input.destroy(err);
+        if (output && !output.destroyed && !output.writableFinished) output.destroy(err);
+        done(err);
+      },
+    });
+    function pull() {
+      if (!target._reading || target.destroyed) return;
+      const chunk = input.read();
+      if (chunk !== null) target.push(chunk);
+    }
+    const fail = err => target.destroy(err);
+    if (input) {
+      input.on("readable",pull);
+      stream.finished(input,{writable:false,cleanup:true},err => {
+        if (err) fail(err);
+        else target.push(null);
+      });
+    }
+    if (output) stream.finished(output,{readable:false,cleanup:true},err => {
+      if (err) fail(err);
+      else if (!target.writableEnded) target.end();
+    });
+    job?.catch(fail);
+    return target;
+  }
+  Duplex.from = body => {
+    if (body instanceof Duplex) return body;
+    if (typeof body === "function") {
+      const controller = new AbortController();
+      const input = new stream.PassThrough({objectMode:true,highWaterMark:1});
+      const result = body(input,{signal:controller.signal});
+      if (result?.[Symbol.asyncIterator] || result?.[Symbol.iterator])
+        return joinStreams(Readable.from(result),input,null,controller);
+      if (typeof result?.then !== "function")
+        throw Object.assign(new TypeError("Expected an iterable or promise"),{code:"ERR_INVALID_RETURN_VALUE"});
+      const job = Promise.resolve(result).then(value => {
+        if (value != null)
+          throw Object.assign(new TypeError("Expected a void result"),{code:"ERR_INVALID_RETURN_VALUE"});
+      });
+      return joinStreams(null,input,job,controller);
+    }
+    if (body instanceof Readable) return joinStreams(body,null);
+    if (body instanceof Writable) return joinStreams(null,body);
+    if (web?.isReadableStream(body)) return joinStreams(Readable.fromWeb(body),null);
+    if (web?.isWritableStream(body)) return joinStreams(null,Writable.fromWeb(body));
+    if (globalThis.Blob && body instanceof Blob) body = body.arrayBuffer();
+    if (typeof body?.then === "function") {
+      const input = new Duplex({objectMode:true,writable:false,read(){}});
+      Promise.resolve(body).then(value => {
+        if (value != null) input.push(value);
+        input.push(null);
+      },err => input.destroy(err));
+      return input;
+    }
+    if (body?.[Symbol.iterator] || body?.[Symbol.asyncIterator])
+      return joinStreams(Readable.from(body),null);
+    if (body?.readable || body?.writable) {
+      let {readable,writable} = body;
+      if (readable && !(readable instanceof Readable)) readable = Duplex.from(readable);
+      if (writable && !(writable instanceof Writable)) writable = Duplex.from(writable);
+      return joinStreams(readable,writable);
+    }
+    throw invalid("body");
+  };
+
+  // @ref LLP 0019.003#47-node-and-web-streams — limit work in flight
+  // independently of completed values waiting behind an earlier item.
+  function operationOptions(opts) {
+    if (opts === undefined) return;
+    if (!opts || typeof opts !== "object") throw ctx.argumentTypeError("options","object",opts);
+    if (opts.signal !== undefined && typeof opts.signal?.aborted !== "boolean")
+      throw ctx.argumentTypeError("options.signal","AbortSignal",opts.signal);
+  }
+  function checkCallback(fn) {
+    if (typeof fn !== "function") throw ctx.argumentTypeError("fn","function",fn);
+  }
+  function range(name) {
+    const e = Object.assign(new RangeError("Invalid " + name),{code:"ERR_OUT_OF_RANGE"});
+    Object.defineProperty(e,"toString",{value() { return "RangeError [ERR_OUT_OF_RANGE]: " + this.message; }});
+    return e;
+  }
+  function ordered(source,fn,opts) {
+    checkCallback(fn);
+    operationOptions(opts);
+    const concurrency = Math.floor(opts?.concurrency ?? 1);
+    const buffer = Math.floor(opts?.highWaterMark ?? concurrency - 1);
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw range("options.concurrency");
+    if (!Number.isSafeInteger(buffer) || buffer < 0) throw range("options.highWaterMark");
+    return run();
+    async function* run() {
+      const controller = new AbortController();
+      const context = {signal:controller.signal};
+      const iter = source[Symbol.asyncIterator]();
+      const queue = [];
+      let active = 0, pulling = false, ended = false, stopped = false;
+      let failed = false, failure, waiting;
+      function wake() {
+        const resolve = waiting;
+        waiting = null;
+        resolve?.();
+      }
+      function fail(err) {
+        if (failed || stopped) return;
+        failed = true;
+        failure = err;
+        wake();
+      }
+      function abort() {
+        // Notify active mappers now. A pending read observes cancellation
+        // when it supplies a value, and an empty stream can still finish.
+        controller.abort(opts.signal.reason);
+      }
+      function pump() {
+        if (pulling || failed || ended || stopped || active >= concurrency ||
+            queue.length >= concurrency + buffer) return;
+        pulling = true;
+        iter.next().then(({value,done}) => {
+          pulling = false;
+          if (stopped || failed) return;
+          if (done) { ended = true; wake(); return; }
+          if (opts?.signal?.aborted) { fail(aborted(opts.signal)); return; }
+          const slot = {value,ready:false};
+          queue.push(slot);
+          active++;
+          let result;
+          try { result = fn(value,context); }
+          catch (err) { fail(err); return; }
+          Promise.resolve(result).then(mapped => {
+            active--;
+            slot.result = mapped;
+            slot.ready = true;
+            wake();
+            pump();
+          },fail);
+          pump();
+        },fail);
+      }
+      if (opts?.signal?.aborted) abort();
+      else opts?.signal?.addEventListener("abort",abort,{once:true});
+      try {
+        while (true) {
+          if (failed) throw failure;
+          pump();
+          if (queue[0]?.ready) {
+            if (opts?.signal?.aborted) throw aborted(opts.signal);
+            yield queue.shift();
+          }
+          else if (ended && !queue.length) return;
+          else await new Promise(resolve => { waiting = resolve; });
+        }
+      } finally {
+        stopped = true;
+        opts?.signal?.removeEventListener("abort",abort);
+        controller.abort();
+        if (!ended) await iter.return?.();
+      }
+    }
+  }
+  async function* results(items,mode) {
+    for await (const item of items) {
+      if (mode === "filter") {
+        if (item.result) yield item.value;
+      } else if (mode === "flatMap") {
+        for await (const value of item.result) yield value;
+      } else yield item.result;
+    }
+  }
+  function operator(name,fn) {
+    Object.defineProperty(Readable.prototype,name,{value:fn,writable:true,configurable:true});
+  }
+  for (const mode of ["map","filter","flatMap"]) operator(mode,function(fn,opts) {
+    return Readable.from(results(ordered(this,fn,opts),mode));
+  });
+  for (const mode of ["forEach","some","every","find"]) operator(mode,async function(fn,opts) {
+    for await (const item of ordered(this,fn,opts)) {
+      if (mode === "some" && item.result) return true;
+      if (mode === "every" && !item.result) return false;
+      if (mode === "find" && item.result) return item.value;
+    }
+    if (mode === "some" || mode === "every") return mode === "every";
+  });
+  async function* slice(source,count,take,signal) {
+    if (signal?.aborted) throw aborted(signal);
+    if (take && !count) return;
+    for await (const value of source) {
+      if (signal?.aborted) throw aborted(signal);
+      if (!take && count > 0) { count--; continue; }
+      yield value;
+      if (take && !--count) return;
+    }
+  }
+  for (const mode of ["take","drop"]) operator(mode,function(n,opts) {
+    operationOptions(opts);
+    const count = Math.trunc(Number(n)) || 0;
+    if (count < 0) throw range("number");
+    return Readable.from(slice(this,count,mode === "take",opts?.signal));
+  });
+  operator("toArray",async function(opts) {
+    operationOptions(opts);
+    return collect(this,opts?.signal);
+  });
+  operator("reduce",async function(fn,initial,opts) {
+    checkCallback(fn);
+    operationOptions(opts);
+    const controller = new AbortController();
+    const context = {signal:controller.signal};
+    const signal = opts?.signal;
+    const abort = () => controller.abort(signal.reason);
+    let seen = arguments.length > 1;
+    let result = initial;
+    if (signal?.aborted) {
+      this.destroy();
+      throw aborted(signal);
+    }
+    signal?.addEventListener("abort",abort,{once:true});
+    try {
+      for await (const value of this) {
+        if (signal?.aborted) throw aborted(signal);
+        result = seen ? await fn(result,value,context) : value;
+        seen = true;
+      }
+      if (!seen) throw Object.assign(new TypeError("Reduce of an empty stream requires an initial value"),
+        {code:"ERR_MISSING_ARGS"});
+      return result;
+    } finally {
+      signal?.removeEventListener("abort",abort);
+      controller.abort();
+    }
+  });
+
   // Web stages use object mode internally. A pair of strings must remain
   // two strings when both the source and destination are Web streams.
   ctx.preparePipeline = stages => {
@@ -89,14 +340,24 @@ export function init(host, handle, web) {
     for (let i = 0; i <= last; i++) {
       const stage = stages[i];
       if (typeof stage === "function") {
-        const result = i ? stage(stages[i-1],options) : stage(options);
+        const input = stages[i-1];
+        const result = i ? stage(input[Symbol.asyncIterator] ? input :
+          Readable.prototype[Symbol.asyncIterator].call(input),options) : stage(options);
         if (i) graph.consumes.add(i);
-        if (i === last && result?.then) {
+        if (i === last) graph.ownsOutput = true;
+        if (i === last && typeof result?.then === "function") {
           const sink = stages[i] = new stream.PassThrough({objectMode:true});
           Promise.resolve(result).then(value => {
             if (!sink.destroyed) { graph.value = value; sink.end(value); }
           },err => sink.destroy(err));
-        } else stages[i] = Readable.from(result);
+        } else {
+          if (!result?.[Symbol.asyncIterator] && (i || !result?.[Symbol.iterator]))
+            throw Object.assign(new TypeError("Invalid pipeline function result"),{code:"ERR_INVALID_RETURN_VALUE"});
+          stages[i] = result instanceof Readable ? result : Readable.from(result);
+          // A generator at the end still needs a consumer. Expose its
+          // output through a duplex so pipeline can track the write side.
+          if (i === last) stages.push(new stream.PassThrough({objectMode:true}));
+        }
       } else if (web?.isReadableStream(stage)) {
         stages[i] = Readable.fromWeb(stage,bridge);
       } else if (web?.isWritableStream(stage)) {
@@ -105,7 +366,7 @@ export function init(host, handle, web) {
       } else if (web?.isWritableStream(stage?.writable) && web.isReadableStream(stage.readable)) {
         stages[i] = Duplex.fromWeb(stage,bridge);
         if (i === last) graph.destination = stage;
-      } else if (!i && !stage?.pipe) stages[i] = Readable.from(stage);
+      } else if (!i && !stage?.pipe) stages[i] = Readable.from(Buffer.isBuffer(stage) ? stage.values() : stage);
     }
     return graph;
   };

@@ -21,6 +21,166 @@ fn check(script: &str, flags: &[&str], stress: bool) {
 }
 
 #[test]
+fn pipeline_reuses_sinks_and_settles_after_abort() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {Readable, Writable, PassThrough, Duplex, pipeline, finished} from 'node:stream';
+import * as promises from 'node:stream/promises';
+import {promisify} from 'node:util';
+
+assert.equal(promisify(pipeline),promises.pipeline);
+assert.equal(promisify(finished),promises.finished);
+const chunks = [];
+const dest = new Writable({highWaterMark:1,write(chunk,enc,done) {
+  setImmediate(() => { chunks.push(chunk.toString()); done(); });
+}});
+for (const value of ['one','two']) {
+  await promises.pipeline(Readable.from([value]),dest,{end:false});
+  assert.equal(dest.writableEnded,false);
+  assert.ok(dest.writableLength > 0);
+}
+dest.end('three');
+await promises.finished(dest,{cleanup:true});
+assert.deepEqual(chunks,['one','two','three']);
+
+const ac = new AbortController();
+const reason = new Error('cancel');
+const reader = new Readable({read(){}});
+const sink = new Writable({destroy(err,done){ setImmediate(() => done(err)); }});
+const cancelled = promises.pipeline(reader,sink,{signal:ac.signal});
+ac.abort(reason);
+await assert.rejects(cancelled,err => err.code === 'ABORT_ERR' && err.cause === reason);
+assert.ok(reader.closed && sink.closed);
+
+const a = new PassThrough();
+const b = new Duplex({read(){},write(chunk,enc,done){ done(); }});
+const circle = promises.pipeline(a,b,a);
+a.end();
+await assert.rejects(circle,{code:'ERR_STREAM_PREMATURE_CLOSE'});
+const output = new PassThrough();
+await promises.pipeline(Readable.from([]),output);
+assert.equal(output.destroyed,false);
+assert.equal(output.listenerCount('error'),0);
+output.destroy();
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
+fn readable_operators_preserve_order_and_iterator_ownership() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {Readable, Duplex} from 'node:stream';
+import {pipeline} from 'node:stream/promises';
+
+const input = Readable.from([1,2,3,4]);
+const it = input.iterator({destroyOnReturn:false});
+assert.equal(it.stream,input);
+assert.equal((await it.next()).value,1);
+await it.return();
+assert.equal(input.destroyed,false);
+assert.equal(input.listenerCount('readable'),0);
+
+const gate = Promise.withResolvers();
+let active = 0, peak = 0;
+const result = await input.map(async n => {
+  peak = Math.max(peak,++active);
+  if (n === 2) await gate.promise;
+  if (n === 3) gate.resolve();
+  active--;
+  return n * 2;
+},{concurrency:2,highWaterMark:0}).toArray();
+assert.equal(peak,2);
+assert.deepEqual(result,[4,6,8]);
+assert.equal(await Readable.from(result).filter(n => n > 4)
+  .flatMap(n => [n,n]).drop(1).take(2).reduce((a,b) => a+b),14);
+
+const stage = Duplex.from(async function*(source) {
+  for await (const chunk of source) yield chunk.toUpperCase();
+});
+const word = await pipeline(['a','b'],stage,async source => {
+  let text = '';
+  for await (const chunk of source) text += chunk;
+  return text;
+});
+assert.equal(word,'AB');
+const failure = new Error('consumer failed');
+await assert.rejects(pipeline(Readable.from(['x','y']),async source => {
+  for await (const chunk of source) throw failure;
+}),err => err === failure);
+const ac = new AbortController();
+const idle = new Readable({read(){}});
+const collected = idle.map(() => assert.fail('mapper ran after abort'),{signal:ac.signal}).toArray();
+const rejected = assert.rejects(collected,{code:'ABORT_ERR'});
+await new Promise(resolve => setImmediate(resolve));
+ac.abort();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(idle.destroyed,false);
+idle.push('late');
+await rejected;
+assert.equal(idle.destroyed,true);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn http_stream_destroy_keeps_the_response_and_reports_interruptions() {
+    check(
+        r#"
+import assert from 'node:assert/strict';
+import {createServer,request} from 'node:http';
+import {destroy} from 'node:stream';
+
+const guard = setTimeout(() => process.exit(2),5000);
+const server = createServer((req,res) => {
+  if (req.url === '/discard') {
+    destroy(req);
+    req.on('error',err => assert.equal(err.code,'ABORT_ERR'));
+    req.on('close',() => res.end('ok'));
+  } else res.write('first');
+});
+await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+const options = {host:'127.0.0.1',port:server.address().port,method:'POST',agent:false};
+const first = await new Promise((resolve,reject) => {
+  request({...options,path:'/discard'},resolve).on('error',reject).end('discard me');
+});
+let body = '';
+for await (const chunk of first) body += chunk;
+assert.equal(body,'ok');
+
+let req;
+const reason = new Error('cancel');
+const failure = Promise.withResolvers();
+const second = await new Promise(resolve => {
+  req = request(options,resolve);
+  req.on('error',failure.resolve);
+  req.end();
+});
+const it = second[Symbol.asyncIterator]();
+assert.equal((await it.next()).value.toString(),'first');
+const next = it.next();
+req.destroy(reason);
+await assert.rejects(next,{code:'ECONNRESET'});
+assert.equal(await failure.promise,reason);
+await new Promise(resolve => server.close(resolve));
+clearTimeout(guard);
+console.log('ok');
+"#,
+        &[],
+        true,
+    );
+}
+
+#[test]
 fn pipe_waits_for_distinct_writers_and_removes_one_connection_at_a_time() {
     check(
         r#"

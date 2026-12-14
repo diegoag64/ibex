@@ -288,7 +288,8 @@ export function init(host, standalone, buffers) {
           this._transformDone = null;
           done();
         }
-        if (this._eof && !this.readableLength && !this.readableEnded) {
+        if (this._eof && !this.readableLength && !this.readableEnded &&
+            (this.readableFlowing || this._didRead || this._readRequested || this.listenerCount("readable"))) {
           this.readable = false;
           this._ended = this.readableEnded = true;
           this._onConsumed?.();
@@ -296,7 +297,8 @@ export function init(host, standalone, buffers) {
           if (this.allowHalfOpen === false && this.writable)
             proc.nextTick(() => { if (this.writable) this.end(); });
           if (this._readAutoDestroy && (!this._canWrite || this.writableFinished)) this._close();
-        } else if (!this._paused && (this.readableLength < this.readableHighWaterMark ||
+        } else if ((!this._paused || this._waitingWriters?.size) &&
+                   (this.readableLength < this.readableHighWaterMark ||
                    (!this.readableLength && this.readableFlowing))) {
           this._requestRead();
         }
@@ -311,7 +313,8 @@ export function init(host, standalone, buffers) {
       } else if (this._pullBody) this._pullBody();
       else if (this._read) {
         this._reading = true;
-        this._read(this.readableHighWaterMark);
+        try { this._read(this.readableHighWaterMark); }
+        catch (err) { this._reading = false; this._readFailure(err); }
       }
     }
     push(chunk, enc) {
@@ -382,28 +385,36 @@ export function init(host, standalone, buffers) {
       return !this._eof && this.readableLength < this.readableHighWaterMark;
     }
     _afterUnshift() { this._schedule(true); }
+    _consume(data) {
+      this._didRead = true;
+      this._schedule(false);
+      // A manual read on a paused pipe still delivers the consumed
+      // chunk to data listeners, including the connected writers.
+      if (this.listenerCount("data")) {
+        this._waitingWriters?.clear();
+        this.emit("data",data);
+      }
+      return data;
+    }
     read(size) {
-      if (this.destroyed) return null;
+      this._readRequested = true;
+      if (this._eof && !this.readableLength && !this.readableEnded) this._schedule(false);
       if (size !== undefined && !Number.isInteger(size)) size = parseInt(size, 10);
       if (size > this.readableHighWaterMark) {
         if (size > 0x40000000) throw Object.assign(new RangeError(
           'The value of "size" is out of range. It must be <= 1GiB. Received ' + size), {code:"ERR_OUT_OF_RANGE"});
         this.readableHighWaterMark = 2 ** Math.ceil(Math.log2(size));
       }
-      if (!this.readableLength || size <= 0) {
+      if (!this.readableLength || size <= 0 || (!this.readableObjectMode && size > this.readableLength && !this._eof)) {
         this._requestRead();
-        return null;
+        // _read can push synchronously, even immediately before destroy.
+        if (!this.readableLength || size <= 0) return null;
       }
       if (this.readableObjectMode) {
         this.readableLength--;
-        this._didRead = true;
-        this._schedule(false);
-        return this._chunks.shift();
+        return this._consume(this._chunks.shift());
       }
-      if (size > this.readableLength && !this._eof) {
-        this._requestRead();
-        return null;
-      }
+      if (size > this.readableLength && !this._eof) return null;
       // Without a size Node 26 reads one binary chunk or all buffered text.
       const first = this._chunks[0];
       const n = size === undefined || Number.isNaN(size)
@@ -428,9 +439,7 @@ export function init(host, standalone, buffers) {
         data = this._decoder ? parts.join("") : Buffer.concat(parts, n);
       }
       this.readableLength -= n;
-      this._didRead = true;
-      this._schedule(false);
-      return data;
+      return this._consume(data);
     }
     async [Symbol.asyncDispose]() {
       if (this.closed) return;
@@ -453,7 +462,6 @@ export function init(host, standalone, buffers) {
         if (cb) cb();
         return this;
       }
-      this._chunks.length = this.readableLength = 0;
       this.errored = err ?? null;
       if (cb) this._onDestroyed = cb;
       this._close(err);
@@ -499,9 +507,10 @@ export function init(host, standalone, buffers) {
         if (accepted === false) block();
       };
       const detach = () => { if (active) this.unpipe(dest); };
+      const closeSource = () => { if (!this._eof || this.destroyed) detach(); };
       const end = () => {
         if (!active) return;
-        this.off("close",detach);
+        this.off("close",closeSource);
         if (options?.end === false || dest === proc.stdout || dest === proc.stderr ||
             dest._isStdio || typeof dest.end !== "function") detach();
         else dest.end();
@@ -516,7 +525,7 @@ export function init(host, standalone, buffers) {
         if (src !== this || !info || info.hasUnpiped || !active) return;
         info.hasUnpiped = true;
         active = false;
-        this.off("data", data).off("end", end).off("close", detach);
+        this.off("data", data).off("end", end).off("close", closeSource);
         dest.removeListener("unpipe", cleanup);
         dest.removeListener("close", detach);
         dest.removeListener("finish", detach);
@@ -529,7 +538,7 @@ export function init(host, standalone, buffers) {
       dest.once("close", detach).once("finish", detach);
       if (this.readableEnded) proc.nextTick(end);
       else this.once("end", end);
-      this.once("close", detach).on("data", data);
+      this.once("close", closeSource).on("data", data);
       dest.emit("pipe", this);
       if (active && dest.writableNeedDrain) block();
       else if (active && !waiting.size && !this.readableFlowing) this.resume();
