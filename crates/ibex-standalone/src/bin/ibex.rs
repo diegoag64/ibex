@@ -58,6 +58,7 @@ Usage:
 Run Options:
   -r, --require <module>     Require before running a native source file (repeatable)
   --import <module>          Import after all requires and before the entry (repeatable)
+  --enable-source-maps       Use source maps for stack traces in native source files
   -e, --eval <code>          Evaluate TypeScript/JS code directly
   -p, --print <expr>         Evaluate expression and print formatted result (also -pe, -ep)
   --profile <p>              auto | cli | crypto | net | sqlite (default: auto)
@@ -235,6 +236,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         match arg {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-V" | "--version" => return Ok(CliCommand::Version),
+            "--enable-source-maps" | "--no-enable-source-maps" => preloads.push(arg.to_owned()),
             // @ref LLP 0019.003#6-source-loader — preserve spelling for process.execArgv and fork.
             "-r" | "--require" | "--import" => {
                 i += 1;
@@ -780,7 +782,7 @@ fn execute_run(opts: RunOpts) -> i32 {
     };
 
     if source_entry.is_none() && !opts.preloads.is_empty() {
-        eprintln!("ibex: --require and --import require a native source file");
+        eprintln!("ibex: preload and source map options require a native source file");
         return EXIT_USAGE_OR_IO;
     }
     let chosen_profile = match validate_profile(opts.profile, required_profile) {

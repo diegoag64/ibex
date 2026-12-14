@@ -387,6 +387,8 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_builtin(dst, crate::class::BUILTIN_CALL_ARGC, &[])?;
                 } else if self.try_inline_leaf_call(e, dst)? {
                 } else {
+                    let pos = crate::debug_info::source_call_offset(self.analysis, e);
+                    self.ir.set_span(Some(pos));
                     self.call(&e.callee, &e.arguments, dst, false, e.optional)?;
                 }
             }

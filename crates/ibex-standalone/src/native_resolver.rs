@@ -65,7 +65,7 @@ pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
         ".jsx".into(),
         ".json".into(),
     ];
-    let extension_alias: Vec<(String, Vec<String>)> = vec![
+    let mut extension_alias: Vec<(String, Vec<String>)> = vec![
         (".js".into(), vec![".ts".into(), ".tsx".into(), ".js".into()]),
         (".jsx".into(), vec![".tsx".into(), ".jsx".into()]),
         (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
@@ -77,6 +77,12 @@ pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
     let mut import = vec!["node".into(), "import".into(), "module".into(), "default".into()];
     let mut require = vec!["node".into(), "require".into(), "default".into()];
     if source {
+        // @ref LLP 0019.003#6-source-loader — an emitted JS file and the
+        // TypeScript source referenced by its map often live side by side.
+        // Prefer the explicit extension, keeping TS as a fallback.
+        for (_, choices) in &mut extension_alias {
+            choices.rotate_right(1);
+        }
         import.push("module-sync".into());
         require.push("module-sync".into());
     }
@@ -474,9 +480,15 @@ impl ModuleResolver for StandaloneResolver {
         (!matches!(self.mode, GraphMode::Closed)).then_some(SOURCE_LOADER)
     }
 
-    fn record_function_sources(&mut self, base: u16, text: &str, ranges: Vec<std::ops::Range<u32>>) {
+    fn record_function_sources(
+        &mut self,
+        base: u16,
+        text: &str,
+        ranges: Vec<std::ops::Range<u32>>,
+        source_map: Option<std::ops::Range<u32>>,
+    ) {
         self.source_files.push(ibex_vm::modules_rt::FunctionSourceFile {
-            base, text: text.to_owned(), ranges,
+            base, text: text.to_owned(), ranges, source_map,
         });
     }
 

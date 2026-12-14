@@ -102,6 +102,11 @@ pub fn install_source_loader_with_preloads(
         })?
     };
     let flags_root = vm.push_root(flags);
+    let info = alloc_external_native_fn(vm, "sourceMapInfo", module, 2).map_err(|_| {
+        vm.pop_roots(root);
+        VmError::OutOfMemory
+    })?;
+    let info_root = vm.push_root(Value::from_object(info));
     #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
     let addon = {
         let ptr = alloc_external_native_fn(vm, "loadAddon", module, 1).map_err(|_| {
@@ -112,7 +117,9 @@ pub fn install_source_loader_with_preloads(
     };
     #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
     let addon = Value::UNDEFINED;
-    let args = [vm.root_at(root), vm.root_at(file_root), addon, vm.root_at(flags_root)];
+    let args = [
+        vm.root_at(root), vm.root_at(file_root), addon, vm.root_at(flags_root), vm.root_at(info_root),
+    ];
     let result = run_shim_init(
         vm,
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_loader.ibc")),
@@ -142,6 +149,31 @@ pub fn install_source_loader_with_preloads(
 }
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    // @ref LLP 0019.003#6-source-loader — only the source host holds the text.
+    // Delay the UTF-16 scan until the application actually asks for a map.
+    if op == 2 {
+        let Some((source, url)) = vm.module_source_map(args.first().copied().unwrap_or(Value::UNDEFINED)) else {
+            return Ok(Value::UNDEFINED);
+        };
+        if args.get(1).and_then(|v| v.as_bool()) != Some(true) {
+            let url = url.to_owned();
+            return alloc_str_val(vm, &url);
+        }
+        let lengths: Vec<u32> = source.split('\n').map(|line| line.encode_utf16().count() as u32).collect();
+        let array = super::alloc_array(vm, lengths.len(), super::ElementsKind::PackedValues)
+            .map_err(|_| throw_io(vm, "Cannot allocate source map line lengths"))?;
+        let root = vm.push_root(Value::from_object(array));
+        for n in lengths {
+            let ptr = vm.root_at(root).as_ptr().unwrap();
+            super::array_push(vm, ptr, Value::from_f64(n as f64)).map_err(|_| {
+                vm.pop_roots(root);
+                throw_io(vm, "Cannot store source map line lengths")
+            })?;
+        }
+        let result = vm.root_at(root);
+        vm.pop_roots(root);
+        return Ok(result);
+    }
     if op == 1 {
         #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
         return super::node_api::load(vm, args);

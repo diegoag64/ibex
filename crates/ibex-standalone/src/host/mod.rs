@@ -1072,6 +1072,9 @@ fn install_cli_host_inner(
     let access = if standalone { ibex_web_core::event_listener_access(vm) } else { Value::UNDEFINED };
     let args = [vm.root_at(r_b), vm.root_at(r_h), access];
     run_shim_init(vm, CLI_UTILS_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
+    if standalone {
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_source_maps.ibc")))?;
+    }
     let final_h = vm.root_at(r_h);
     let server = http_server_root.map(|root| vm.root_at(root));
     vm.pop_roots(r_b);

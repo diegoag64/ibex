@@ -415,7 +415,8 @@ export function init(host, handle, listenerAccess) {
       if (options.sourceMap !== undefined && typeof options.sourceMap !== "boolean")
         invalid("options.sourceMap", "boolean");
     }
-    return host.callSites(frameCount);
+    const sites = host.callSites(frameCount);
+    return handle._ctx.mapCallSites?.(sites, options?.sourceMap) ?? sites;
   }
 
   // @ref LLP 0019.003#44-child-processes — use the same errno table as node:os.
@@ -450,14 +451,18 @@ export function init(host, handle, listenerAccess) {
     return log;
   }
 
+  class InvalidArgumentType extends TypeError {
+    toString() { return this.name + " [ERR_INVALID_ARG_TYPE]: " + this.message; }
+  }
   function argumentTypeError(name, type, value) {
-    const arg = name === "last" ? "last argument" : '"' + name + '" argument';
+    const arg = name === "last" ? "last argument" : '"' + name + (name.includes(".") ? '" property' : '" argument');
     const received = value == null ? String(value)
       : typeof value === "object" && value.constructor?.name ? "an instance of " + value.constructor.name
       : "type " + typeof value + " (" + utilInspect(value) + ")";
-    return Object.assign(new TypeError("The " + arg + " must be of type " + type + ". Received " + received),
+    return Object.assign(new InvalidArgumentType("The " + arg + " must be of type " + type + ". Received " + received),
       {code:"ERR_INVALID_ARG_TYPE"});
   }
+  handle._ctx.argumentTypeError = argumentTypeError;
   function callbackify(original) {
     if (typeof original !== "function") throw argumentTypeError("original", "function", original);
     function callbackified(...args) {

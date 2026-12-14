@@ -2,7 +2,7 @@
 //! and compact `.ibc` line-table builder.
 
 use ibex_bc::{LineEntry, Opcode};
-use oxc_ast::ast::ClassElement;
+use oxc_ast::ast::{CallExpression, ClassElement, Expression};
 use oxc_span::GetSpan;
 
 use crate::{
@@ -10,6 +10,30 @@ use crate::{
     scope::{Analysis, Unit},
     sourcemap::SourceMapV3,
 };
+
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — the generated call
+/// position selects the source map segment. In particular, bundlers often
+/// emit `(0, ns.fn)(arg)` and associate the argument list with the call.
+pub(crate) fn source_call_offset(analysis: &Analysis<'_>, call: &CallExpression<'_>) -> u32 {
+    if analysis.source_loader.is_none() {
+        return call.span.start;
+    }
+    if !call.optional {
+        match &call.callee {
+            Expression::Identifier(id) => return id.span.start,
+            Expression::StaticMemberExpression(member) => return member.property.span.start,
+            _ => {}
+        }
+    }
+    let start = call.callee.span().end;
+    let Some(Unit::Script(program)) = analysis.functions.first() else { return start };
+    let Some(rest) = program.source_text.get(start as usize..call.span.end as usize) else {
+        return start;
+    };
+    let tail = rest.trim_start();
+    let args = tail.strip_prefix("?.").unwrap_or(tail).trim_start();
+    call.span.end - args.len() as u32
+}
 
 /// Precomputed byte offsets of line starts for O(log N) span-to-(line, col) lookups,
 /// optionally remapped through an ECMA-426 / Source Map v3 table or a constant `line_offset`

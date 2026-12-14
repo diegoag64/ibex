@@ -41,7 +41,13 @@ export function init(callSites) {
 
   function ErrorPrepareStackTrace(error, sites) {
     let str = apply(errorString, error, []);
-    for (const site of sites) str += "\n    at " + site;
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — leave generated
+    // positions intact for application-provided formatters and their caches.
+    const map = globalThis.__ibex_cli_handle?._ctx?.mapStackFrame;
+    for (const site of sites) {
+      const frame = map?.(site._frame);
+      str += "\n    at " + (frame ? new CallSite(frame) : site);
+    }
     return str;
   }
 

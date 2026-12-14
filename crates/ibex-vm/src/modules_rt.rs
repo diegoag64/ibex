@@ -172,6 +172,7 @@ pub struct FunctionSourceFile {
     pub base: u16,
     pub text: String,
     pub ranges: Vec<std::ops::Range<u32>>,
+    pub source_map: Option<std::ops::Range<u32>>,
 }
 
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
@@ -214,7 +215,7 @@ impl LoadedModule {
 
 impl Vm {
     #[cfg(feature = "host-source-text")]
-    pub(crate) fn function_source_text(&self, val: Value) -> Option<String> {
+    fn function_source_file(&self, val: Value) -> Option<(&FunctionSourceFile, usize)> {
         let ptr = val.as_ptr().filter(|_| val.is_object())?;
         // SAFETY: only ClosureCell carries a module ID and function index.
         let (module, id) = unsafe {
@@ -228,7 +229,23 @@ impl Vm {
         let files = &self.modules.get(module)?.source_files;
         let index = files.partition_point(|f| u32::from(f.base) <= id);
         let file = files.get(index.checked_sub(1)?)?;
-        let span = file.ranges.get((id - u32::from(file.base)) as usize)?;
+        let index = (id - u32::from(file.base)) as usize;
+        (index < file.ranges.len()).then_some((file, index))
+    }
+
+    /// @ref LLP 0019.003#6-source-loader — inspect the exact compiled input
+    /// without re-opening a possibly changed file or retaining another copy.
+    #[cfg(feature = "host-source-text")]
+    pub fn module_source_map(&self, initializer: Value) -> Option<(&str, &str)> {
+        let (file, 0) = self.function_source_file(initializer)? else { return None };
+        let span = file.source_map.as_ref()?;
+        Some((&file.text, file.text.get(span.start as usize..span.end as usize)?))
+    }
+
+    #[cfg(feature = "host-source-text")]
+    pub(crate) fn function_source_text(&self, val: Value) -> Option<String> {
+        let (file, index) = self.function_source_file(val)?;
+        let span = &file.ranges[index];
         if span.is_empty() {
             return None;
         }

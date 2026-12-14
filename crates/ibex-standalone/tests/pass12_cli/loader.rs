@@ -281,3 +281,159 @@ Promise.all([import(spec), import('conditional')]).then(([b,c]) => console.log(b
         "true sync true\ntrue\nsync true\n"
     );
 }
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — the public source map
+// API takes zero-based coordinates. findOrigin and call sites use one-based.
+#[test]
+fn source_map_api_indexes_sections_and_preserves_coordinates() {
+    let dir = TempDir::new("map-api");
+    fs::write(
+        dir.path().join("app.mjs"),
+        r#"
+import { SourceMap, getSourceMapsSupport, setSourceMapsSupport } from 'node:module';
+import assert from 'node:assert/strict';
+const map = {version:3, sources:['input.ts'], names:['fn'], mappings:'EAAAA,G,KAEM;'};
+const payload = {version:3, sections:[{offset:{line:2,column:6},map}]};
+const raw = new SourceMap(payload, {lineLengths:[10,5,23]});
+map.sources[0] = 'changed';
+assert.equal(raw.payload.sections[0].map.sources[0], 'input.ts');
+assert.deepEqual(raw.findEntry(2,7), {});
+assert.deepEqual(raw.findOrigin(3,10), {name:"fn",fileName:"input.ts",lineNumber:1,columnNumber:2});
+assert.deepEqual(raw.findOrigin(3,12), {});
+assert.equal(raw.findEntry(2,16).originalColumn, 6);
+assert.deepEqual(raw.lineLengths, [10,5,23]);
+assert.equal(new SourceMap({sources:['x'],mappings:'AAAB'}).findEntry(0,0).originalColumn, -2147483648);
+const sorted = new SourceMap({sources:['x'],mappings:'UAAA,FAAE,FAAE'});
+assert.equal(sorted.findEntry(0,6).originalColumn, 4);
+assert.equal(sorted.findEntry(0,8).originalColumn, 2);
+assert.equal(sorted.findEntry(0,10).originalColumn, 0);
+assert.equal(process.sourceMapsEnabled, true);
+assert.equal(getSourceMapsSupport().nodeModules, true);
+assert.throws(() => process.setSourceMapsEnabled(1), /ERR_INVALID_ARG_TYPE/);
+assert.throws(() => setSourceMapsSupport(true,{generatedCode:1}), /ERR_INVALID_ARG_TYPE/);
+setSourceMapsSupport(true);
+assert.equal(getSourceMapsSupport().nodeModules, false);
+process.setSourceMapsEnabled(false);
+console.log(process.sourceMapsEnabled, getSourceMapsSupport().generatedCode);
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&dir, &["--enable-source-maps", "app.mjs"], 0),
+        "false false\n"
+    );
+}
+
+#[test]
+fn source_maps_follow_execution_and_leave_custom_formatters_raw() {
+    let dir = TempDir::new("maps");
+    let base = dir.path();
+    fs::create_dir_all(base.join("node_modules/dependency")).unwrap();
+    let generated = r#"module.exports={value:42, fail:()=>new Error("mapped")};
+//# sourceMappingURL=compiled.js.map"#;
+    let map = r#"{"version":3,"sources":["compiled.ts"],"names":[],"mappings":"AAUE"}"#;
+    let inline = format!(
+        "export const value = 21;\n//# sourceMappingURL=data:application/json,{}",
+        map.replace('"', "%22")
+    );
+    for (name, code) in [
+        ("compiled.js", generated),
+        ("before.cjs", generated),
+        ("compiled.ts", "throw Error('incorrect extension');"),
+        ("compiled.js.map", map),
+        ("node_modules/dependency/index.js", generated),
+        ("node_modules/dependency/compiled.js.map", map),
+        ("inline.mjs", inline.as_str()),
+        (
+            "invalid.cjs",
+            "//# sourceMappingURL=data:application/json;base64,AAAA",
+        ),
+        ("missing.cjs", "//# sourceMappingURL=not-found.map"),
+        (
+            "literal.cjs",
+            "const s=\x60\n//# sourceMappingURL=compiled.js.map\n\x60;",
+        ),
+    ] {
+        fs::write(base.join(name), code).unwrap();
+    }
+    fs::write(
+        base.join("app.cjs"),
+        r#"
+const {findSourceMap, setSourceMapsSupport} = require('module');
+const assert = require('assert/strict');
+const {pathToFileURL} = require('url');
+require('./before.cjs');
+setSourceMapsSupport(true);
+assert.equal(findSourceMap(require.resolve('./before.cjs')), undefined);
+require('dependency');
+assert.equal(findSourceMap(require.resolve('dependency')), undefined);
+const mod = require('./compiled.js');
+const file = require.resolve('./compiled.js');
+assert.equal(mod.value, 42);
+assert.equal(require(process.argv[2]), mod);
+const map = findSourceMap(file);
+assert.equal(findSourceMap(pathToFileURL(file).href), map);
+assert.equal(map.lineLengths.length, 2);
+assert.equal(map.findEntry(0,0).originalLine, 10);
+assert.match(mod.fail().stack.split('\n')[1], /compiled\.ts:11:3/);
+const save = Error.prepareStackTrace;
+Error.prepareStackTrace = (error, frames) => frames[0].getFileName();
+assert.equal(mod.fail().stack, file);
+Error.prepareStackTrace = save;
+for (const name of ['./invalid.cjs','./missing.cjs','./literal.cjs']) {
+  require(name);
+  assert.equal(findSourceMap(require.resolve(name)), undefined);
+}
+import('./inline.mjs').then(({value})=>{
+  assert.equal(value, 21);
+  const mapped = findSourceMap(require.resolve('./inline.mjs'));
+  assert.match(mapped.findEntry(0,0).originalSource, /compiled\.ts$/);
+  process.setSourceMapsEnabled(false);
+  assert.equal(findSourceMap(file), map);
+  assert.match(mod.fail().stack.split('\n')[1], /compiled\.js:1:/);
+  console.log('ok');
+});
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["app.cjs", "./compiled.js"], 0), "ok\n");
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — report each generated call position.
+#[test]
+fn source_call_sites_point_to_the_generated_callee() {
+    let dir = TempDir::new("call-sites");
+    fs::write(
+        dir.path().join("positions.cjs"),
+        r#"const util = require('node:util');
+const {getCallSites} = util;
+const a = util.getCallSites(1);
+const b = (0, util.getCallSites)(1);
+const c = getCallSites(1);
+const d = (getCallSites)(1);
+const e = (util.getCallSites)(1);
+const f = util['getCallSites'](1);
+const g = util.getCallSites?.(1);
+const h = (true ? getCallSites : null)(1);
+console.log([a,b,c,d,e,f,g,h].map(x=>[x[0].lineNumber,x[0].columnNumber].join(':')).join(' '));
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(&dir, &["positions.cjs"], 0),
+        "3:16 4:33 5:11 6:25 7:30 8:31 9:30 10:39\n"
+    );
+    fs::write(
+        dir.path().join("chain.cjs"),
+        r#"const x=require("util");const f=x.getCallSites;
+const y = x?.getCallSites(1);
+const z = x.getCallSites?.(1);
+const w = f?.(1);
+const u = x?.getCallSites?.(1);
+const v = (0,x.getCallSites)?.(1);
+console.log([y,z,w,u,v].map(a=>a[0].columnNumber).join(','));
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["chain.cjs"], 0), "14,27,14,28,31\n");
+}

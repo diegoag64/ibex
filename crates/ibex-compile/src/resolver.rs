@@ -127,7 +127,13 @@ pub trait ModuleResolver {
 
     /// @ref LLP 0019.003#6-source-loader — source hosts may retain the parsed file
     /// and byte ranges indexed by local function ID. Never serialized in IBC.
-    fn record_function_sources(&mut self, _base: u16, _text: &str, _ranges: Vec<std::ops::Range<u32>>) {}
+    fn record_function_sources(
+        &mut self,
+        _base: u16,
+        _text: &str,
+        _ranges: Vec<std::ops::Range<u32>>,
+        _source_map: Option<std::ops::Range<u32>>,
+    ) {}
 
     /// Allow a closed graph to read the CommonJS entry's module record.
     /// Does not provide a runtime resolver or a callable require binding.
@@ -1097,7 +1103,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         .flatten()
                         .and_then(crate::sourcemap::SourceMapV3::parse)
                         .or_else(|| {
-                            if mod_idx == new_entry && self.opts.line_offset != 0 {
+                            // @ref LLP 0019.003#6-source-loader — runtime source maps
+                            // need generated positions even when a map is inline.
+                            if registration.is_some()
+                                || (mod_idx == new_entry && self.opts.line_offset != 0)
+                            {
                                 None
                             } else {
                                 crate::sourcemap::SourceMapV3::from_source_inline(node.source)
@@ -1115,8 +1125,21 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         && let Some(host) = resolver.as_deref_mut()
                     {
                         let ranges = crate::debug_info::function_ranges(analysis, node.source);
-                        if ranges.iter().any(|r| !r.is_empty()) {
-                            host.record_function_sources(fn_base, node.source, ranges);
+                        // Only actual comments can direct the loader to a map.
+                        // Keep a byte range into the already retained source.
+                        let comments = &node.program.unwrap().comments;
+                        let directive = comments.iter().rev().find_map(|comment| {
+                            let span = comment.span;
+                            let text = node.source.get(span.start as usize..span.end as usize)?;
+                            if !matches!(text.as_bytes().get(2), Some(b'#' | b'@')) {
+                                return None;
+                            }
+                            let url = crate::sourcemap::SourceMapV3::external_url(text)?;
+                            let start = span.start + text.find(url)? as u32;
+                            Some(start..start + url.len() as u32)
+                        });
+                        if directive.is_some() || ranges.iter().any(|r| !r.is_empty()) {
+                            host.record_function_sources(fn_base, node.source, ranges, directive);
                         }
                     }
                     let boundary_ctx = if self.opts.check_boundaries {

@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(load, entry, loadAddon, preloads) {
+export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
   const Module = modules["node:module"];
@@ -255,8 +255,13 @@ export function init(load, entry, loadAddon, preloads) {
   // any user code can change process.execArgv. Workers can override the list.
   function parsePreloads(flags) {
     const requires = [], imports = [];
+    let sourceMaps = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
+      if (flag === "--enable-source-maps" || flag === "--no-enable-source-maps") {
+        sourceMaps = flag === "--enable-source-maps";
+        continue;
+      }
       const eq = flag.indexOf("=");
       const name = eq < 0 ? flag : flag.slice(0, eq);
       const valid = name === "--require" || name === "--import" || (name === "-r" && eq < 0);
@@ -268,7 +273,7 @@ export function init(load, entry, loadAddon, preloads) {
       }
       (name === "--import" ? imports : requires).push(spec);
     }
-    return {requires, imports};
+    return {requires, imports, sourceMaps};
   }
   const inherited = preloads ?? proc.execArgv;
   ctx.workerExecArgv = flags => {
@@ -281,6 +286,8 @@ export function init(load, entry, loadAddon, preloads) {
   };
   proc.execArgv = inherited.slice();
   let startup = inherited.length ? parsePreloads(inherited) : undefined;
+  if (startup?.sourceMaps) proc.setSourceMapsEnabled(true);
+  if (startup && !startup.requires.length && !startup.imports.length) startup = undefined;
 
   // @ref LLP 0019.003#6-source-loader — start after the graph has registered
   // its modules, before calling the entry. Nested loads must never replay flags.
@@ -331,7 +338,13 @@ export function init(load, entry, loadAddon, preloads) {
         let record = esm.get(key);
         if (record) mods[id] = record.ns;
         else {
-          record = { key, async: asyncFlags[id], ns: mods[id], evaluate: () => original(id) };
+          record = { key, async: asyncFlags[id], ns: mods[id], evaluate() {
+            if (!record.started) {
+              record.started = true;
+              ctx.registerSourceMap(key, initializers[id], sourceMapInfo);
+            }
+            return original(id);
+          }};
           esm.set(key, record);
         }
         paths[id] = record;
@@ -344,6 +357,7 @@ export function init(load, entry, loadAddon, preloads) {
           mod.exports = mods[id].default;
         } else {
           mods[count + 2][id] = mod;
+          ctx.registerSourceMap(path, initializers[id], sourceMapInfo);
           initializers[id].call(mod.exports, mods);
         }
       };

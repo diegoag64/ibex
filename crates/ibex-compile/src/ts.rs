@@ -817,6 +817,17 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     fn chain_call(&mut self, c: &CallExpression<'a>, dst: u8, skip: Label) -> Result<()> {
+        if self.analysis.source_loader.is_none() {
+            return self.chain_call_inner(c, dst, skip);
+        }
+        let offset = crate::debug_info::source_call_offset(self.analysis, c);
+        let previous = self.ir.set_span(Some(offset));
+        let result = self.chain_call_inner(c, dst, skip);
+        self.ir.set_span(previous);
+        result
+    }
+
+    fn chain_call_inner(&mut self, c: &CallExpression<'a>, dst: u8, skip: Label) -> Result<()> {
         if !c.optional && matches!(unwrap_parens_and_ts(&c.callee), Expression::Super(_)) {
             return self.emit_super_call(&c.arguments, dst);
         }
