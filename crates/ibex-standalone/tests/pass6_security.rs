@@ -1139,12 +1139,15 @@ fn intl_package_sort_uses_bound_compare_and_locale() {
         run_cli_js(r#"
             const en = new Intl.Collator("en", {numeric:true});
             const compare = en.compare;
-            const sv = Intl.Collator("sv");
+            const sv = Intl.Collator(["generic", "sv"]);
+            const fallback = Intl.Collator("generic", {sensitivity:"base"});
             const names = ['pkg10', 'pkg2', 'ä', 'z'];
             globalThis.__p6_out = [compare === en.compare, names.slice().sort(compare).join(),
-              names.slice().sort(sv.compare).join(), Object.keys(globalThis).includes("Intl")].join('/');
+              names.slice().sort(sv.compare).join(), Object.keys(globalThis).includes("Intl"),
+              fallback.resolvedOptions().locale === Intl.Collator().resolvedOptions().locale,
+              fallback.compare("é", "e")].join('/');
         "#),
-        "true/ä,pkg2,pkg10,z/pkg10,pkg2,z,ä/false"
+        "true/ä,pkg2,pkg10,z/pkg10,pkg2,z,ä/false/true/0"
     );
 }
 

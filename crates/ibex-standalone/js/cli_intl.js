@@ -5,7 +5,10 @@ export function init(compare, lockdown) {
   const slots = new WeakMap();
   function Collator(locales, options = {}) {
     if (!new.target) return new Collator(locales, options);
-    const locale = Intl.getCanonicalLocales(locales)[0] || new Intl.NumberFormat().resolvedOptions().locale;
+    // ICU4X can represent only two- or three-letter languages. Keep
+    // looking through the validated list before using the realm default.
+    const locale = Intl.getCanonicalLocales(locales).find(tag => tag.split("-")[0].length <= 3)
+      || new Intl.NumberFormat().resolvedOptions().locale;
     const opt = (key, allowed, fallback) => {
       const value = options[key];
       if (value === undefined) return fallback;
