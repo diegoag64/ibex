@@ -400,12 +400,12 @@ export function init(host, standalone) {
 
   function initEmitter(target) {
     target._events = Object.create(null);
-    target._maxListeners = 10;
+    target._maxListeners = undefined;
   }
   class EventEmitter {
     constructor() { initEmitter(this); }
     setMaxListeners(n) { this._maxListeners = n; return this; }
-    getMaxListeners() { return this._maxListeners; }
+    getMaxListeners() { return this._maxListeners ?? EventEmitter.defaultMaxListeners; }
     on(type, fn) {
       if (typeof fn !== "function") throw new TypeError("listener must be a function");
       if (!this._events) initEmitter(this);
@@ -467,11 +467,31 @@ export function init(host, standalone) {
       return true;
     }
   }
+  EventEmitter.defaultMaxListeners = 10;
+  let objectWaterMark = 16, byteWaterMark = 65536;
+  function getDefaultHighWaterMark(objectMode) { return objectMode ? objectWaterMark : byteWaterMark; }
+  function setDefaultHighWaterMark(objectMode, value) {
+    if (typeof value !== "number")
+      throw Object.assign(new TypeError("Expected a number"), {code:"ERR_INVALID_ARG_TYPE"});
+    if (!Number.isSafeInteger(value) || value < 0)
+      throw Object.assign(new RangeError("Invalid high water mark"), {code:"ERR_OUT_OF_RANGE"});
+    if (objectMode) objectWaterMark = value;
+    else byteWaterMark = value;
+  }
+  function waterMark(stream, options, side, objectMode) {
+    const key = stream instanceof Duplex && options.highWaterMark == null ? side + "HighWaterMark" : "highWaterMark";
+    const n = options[key] ?? getDefaultHighWaterMark(objectMode);
+    if (!Number.isInteger(n) || n < 0)
+      throw Object.assign(new TypeError("The property 'options." + key + "' is invalid. Received " +
+        modules["node:util"].inspect(n)), {code:"ERR_INVALID_ARG_VALUE"});
+    return n;
+  }
   class Stream extends EventEmitter { static Stream = Stream; }
   // @ref LLP 0019.003#51-duplex-tcp — expose live queue state to older stream consumers.
   function writableState(s) {
     return s._writeView ??= {
       get length() { return s.writableLength; },
+      get highWaterMark() { return s.writableHighWaterMark; },
       get finished() { return s.writableFinished; },
       get needDrain() { return s.writableNeedDrain; },
       get errorEmitted() { return !!s._writeErrorEmitted; },
@@ -485,8 +505,8 @@ export function init(host, standalone) {
     s.readableEnded = false;
     s.readableFlowing = null;
     s.readableLength = 0;
-    s.readableObjectMode = !!options.objectMode;
-    s.readableHighWaterMark = options.highWaterMark ?? (s.readableObjectMode ? 16 : 65536);
+    s.readableObjectMode = !!options.objectMode || (s instanceof Duplex && !!options.readableObjectMode);
+    s.readableHighWaterMark = waterMark(s, options, "readable", s.readableObjectMode);
     s._chunks = [];
     if (options.read) s._read = options.read;
     if (options.encoding) s.setEncoding(options.encoding);
@@ -498,6 +518,7 @@ export function init(host, standalone) {
       return this._readView ??= {
         get endEmitted() { return s.readableEnded; },
         get length() { return s.readableLength; },
+        get highWaterMark() { return s.readableHighWaterMark; },
       };
     }
     // @ref LLP 0019.003#52-http-client — buffer bytes until consumers attach and propagate read demand.
@@ -592,7 +613,7 @@ export function init(host, standalone) {
         this.readableLength += this.readableObjectMode ? 1 : chunk.length;
       }
       this._schedule(true);
-      return !this._paused && this.readableLength < this.readableHighWaterMark;
+      return !this._paused && !this._eof && (!this.readableLength || this.readableLength < this.readableHighWaterMark);
     }
     _readError(code, message) {
       const err = Object.assign(new Error(message), {code});
@@ -626,6 +647,12 @@ export function init(host, standalone) {
     _afterUnshift() { this._schedule(true); }
     read(size) {
       if (this.destroyed) return null;
+      if (typeof size === "string") size = parseInt(size, 10);
+      if (size > this.readableHighWaterMark) {
+        if (size > 0x40000000) throw Object.assign(new RangeError(
+          'The value of "size" is out of range. It must be <= 1GiB. Received ' + size), {code:"ERR_OUT_OF_RANGE"});
+        this.readableHighWaterMark = 2 ** Math.ceil(Math.log2(size));
+      }
       if (!this.readableLength || size === 0) {
         this._requestRead();
         return null;
@@ -636,7 +663,6 @@ export function init(host, standalone) {
         return this._chunks.shift();
       }
       if (size > this.readableLength && !this._eof) {
-        this.readableHighWaterMark = Math.max(this.readableHighWaterMark, size);
         this._requestRead();
         return null;
       }
@@ -787,8 +813,8 @@ export function init(host, standalone) {
   function initWritable(s, opts = {}) {
     s._writes = [];
     s.writableLength = s.writableCorked = 0;
-    s.writableObjectMode = !!opts.objectMode;
-    s.writableHighWaterMark = opts.highWaterMark ?? (s.writableObjectMode ? 16 : 65536);
+    s.writableObjectMode = !!opts.objectMode || (s instanceof Duplex && !!opts.writableObjectMode);
+    s.writableHighWaterMark = waterMark(s, opts, "writable", s.writableObjectMode);
     s.writableEnded = s.writableFinished = s.writableNeedDrain = false;
     s._writeErrorEmitted = false;
     s.closed = s.destroyed = false;
@@ -814,6 +840,7 @@ export function init(host, standalone) {
     get _writableState() { return writableState(this); }
     constructor(opts) { super(); initWritable(this, opts); }
     get writable() { return !this.destroyed && !this.writableEnded; }
+    _destroy(err, done) { done(err); }
     setDefaultEncoding(enc) {
       if (!Buffer.isEncoding(enc)) throw Object.assign(new TypeError("Unknown encoding: " + enc), {code:"ERR_UNKNOWN_ENCODING"});
       this._defaultEncoding = enc;
@@ -920,6 +947,9 @@ export function init(host, standalone) {
     },
   });
   class Duplex extends Readable {
+    constructor(opts = {}) { super(opts); initWritable(this, opts); this._canWrite = opts.writable !== false; }
+    get writable() { return this._canWrite && !this.destroyed && !this.writableEnded; }
+    set writable(value) { this._canWrite = value; }
     get _writableState() { return writableState(this); }
     write(chunk, enc, cb) {
       const fn = typeof enc === "function" ? enc : cb;
@@ -932,6 +962,7 @@ export function init(host, standalone) {
     }
     end(chunk, enc, cb) {
       if (chunk !== undefined && typeof chunk !== "function") this.write(chunk, enc);
+      this.writableEnded = this.writableFinished = true;
       this.emit("finish");
       const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
       if (typeof fn === "function") fn();
@@ -953,6 +984,7 @@ export function init(host, standalone) {
     end(chunk, enc, cb) {
       if (chunk !== undefined && typeof chunk !== "function") this.write(chunk, enc);
       this._ended = true;
+      this.writableEnded = this.writableFinished = true;
       this.emit("finish");
       this.emit("end");
       this.emit("close");
@@ -1400,7 +1432,7 @@ export function init(host, standalone) {
     "node:buffer": bufferMod,
     "node:events": Object.assign(EventEmitter, { EventEmitter }),
     "node:process": proc,
-    "node:stream": Object.assign(Stream, { Readable, Writable, Duplex, Transform, PassThrough }),
+    "node:stream": Object.assign(Stream, { Readable, Writable, Duplex, Transform, PassThrough, getDefaultHighWaterMark, setDefaultHighWaterMark }),
     "node:timers": {
       setTimeout: _setTimeout, clearTimeout: _clearTimer,
       setInterval: _setInterval, clearInterval: _clearTimer,

@@ -414,7 +414,49 @@ export function init(host, handle, listenerAccess) {
     return log;
   }
 
+  function argumentTypeError(name, type, value) {
+    const arg = name === "last" ? "last argument" : '"' + name + '" argument';
+    const received = value == null ? String(value)
+      : typeof value === "object" && value.constructor?.name ? "an instance of " + value.constructor.name
+      : "type " + typeof value + " (" + utilInspect(value) + ")";
+    return Object.assign(new TypeError("The " + arg + " must be of type " + type + ". Received " + received),
+      {code:"ERR_INVALID_ARG_TYPE"});
+  }
+  function callbackify(original) {
+    if (typeof original !== "function") throw argumentTypeError("original", "function", original);
+    function callbackified(...args) {
+      const callback = args.pop();
+      if (typeof callback !== "function") throw argumentTypeError("last", "function", callback);
+      original.apply(this, args).then(
+        value => proc.nextTick(() => callback.call(this, null, value)),
+        reason => proc.nextTick(() => callback.call(this,
+          reason || Object.assign(new Error("Promise was rejected with falsy value"),
+            {code:"ERR_FALSY_VALUE_REJECTION", reason}))));
+    }
+    const descriptors = Object.getOwnPropertyDescriptors(original);
+    if (typeof descriptors.length?.value === "number") descriptors.length.value++;
+    if (typeof descriptors.name?.value === "string") descriptors.name.value += "Callbackified";
+    Object.defineProperties(callbackified, descriptors);
+    return callbackified;
+  }
+
+  // The listener must not capture the resource whose lifetime it observes.
+  function waitForAbort(signal, weak) {
+    return new Promise(resolve => {
+      EventEmitter.addAbortListener(signal, () => {
+        if (weak.deref() !== undefined) resolve();
+      });
+    });
+  }
+  async function aborted(signal, resource) {
+    if (!(signal instanceof AbortSignal)) throw eventTypeError("signal");
+    if (resource === null || !["object","function"].includes(typeof resource))
+      throw argumentTypeError("resource", "object", resource);
+    if (!signal.aborted) return waitForAbort(signal, new WeakRef(resource));
+  }
+
   const utilMod = {
+    callbackify, aborted,
     getSystemErrorName, debuglog, debug:debuglog,
     getCallSites,
     format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate: (fn) => fn,

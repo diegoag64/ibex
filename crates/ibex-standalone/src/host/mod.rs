@@ -995,6 +995,7 @@ fn install_cli_host_inner(
     };
     if standalone {
         install(vm, CLI_ASYNC_IBC)?;
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_v8.ibc")))?;
     }
     install(vm, CLI_DIAGNOSTICS_IBC)?;
     let validators = install(vm, CLI_FS_PATH_IBC)?;

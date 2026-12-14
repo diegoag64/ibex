@@ -91,10 +91,58 @@ assert.equal(data.toString("hex"), "424203e80102030405064242");
 assert.throws(() => view.writeUIntBE(1, 3, 6), {code:"ERR_OUT_OF_RANGE"});
 assert.throws(() => view.writeInt8(128), {code:"ERR_OUT_OF_RANGE"});
 assert.throws(() => view.readUInt32LE("1"), {code:"ERR_INVALID_ARG_TYPE"});
+// Node v26.7.0 wire fixture. A symmetric encoder/decoder bug must fail here.
+const {serialize,deserialize} = require("node:v8");
+const hex = "ff0f6f2201625c0a0200ff2201736302032622016e5a11030000000000000022056974656d73610349004902490446400203220473656c665e007b05";
+const obj = {b:Buffer.from([0,255]),s:"☃",n:-3n,items:[1,,false]};
+obj.self = obj;
+assert.equal(serialize(obj).toString("hex"),hex);
+const result = deserialize(Buffer.from("00"+hex,"hex").subarray(1));
+assert.equal(result.self,result);
+assert(Buffer.isBuffer(result.b) && result.b.equals(obj.b));
+assert.equal(result.s,obj.s);
+assert.equal(result.n,-3n);
+assert(!(1 in result.items) && result.items[2] === false);
+assert.throws(() => deserialize(Buffer.from("ff0f5e00","hex")));
+assert.throws(() => serialize(() => {}));
 console.log(view.readUInt16BE(), view.readUInt32LE(2));"#,
     )
     .unwrap();
     check_node_entry(&entry, "1000 67305985\n");
+}
+
+// @ref LLP 0019.003#4-scheduling — command wrappers combine streams, events and cancellation.
+#[test]
+fn node_async_iterators_release_subscriptions_and_timer_handles() {
+    let dir = TempDir::new("async-events");
+    let entry = dir.path().join("events.mjs");
+    std::fs::write(
+        &entry,
+        r#"import assert from "node:assert/strict";
+import {on,EventEmitter,getMaxListeners,setMaxListeners} from "node:events";
+import {PassThrough,Writable} from "node:stream";
+import {setTimeout,setInterval,scheduler} from "node:timers/promises";
+import {aborted,callbackify} from "node:util";
+const e = new EventEmitter(), ac = new AbortController(), {signal} = ac;
+setMaxListeners(20,e,signal);
+assert.equal(getMaxListeners(signal),20);
+const p = on(e,"line",{signal}).next().catch(err=>err.code);
+const sleep = setTimeout(10000,1,{signal}).catch(err=>err.code);
+const stopped = aborted(signal,e);
+ac.abort();
+await stopped;
+assert.equal(await p,"ABORT_ERR");
+assert.equal(await sleep,"ABORT_ERR");
+assert.equal(e.listenerCount("line"),0);
+const pipe = new PassThrough({readableHighWaterMark:12,writableHighWaterMark:34});
+assert(pipe.writable && pipe.writableHighWaterMark === 34 && pipe.readableHighWaterMark === 12);
+assert.equal(typeof new Writable()._destroy,"function");
+for await (const n of setInterval(1,42)) { pipe.end(String(n)); break; }
+await scheduler.yield();
+callbackify(async () => pipe.read().toString())((err,v) => console.log(err,v));"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "null 42\n");
 }
 
 #[cfg(all(unix, feature = "crypto"))]

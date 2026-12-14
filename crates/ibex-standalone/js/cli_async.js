@@ -204,4 +204,163 @@ export function init(host, handle) {
     triggerAsyncId: () => current.trigger,
     executionAsyncResource: () => current.resource,
   };
+
+  // @ref LLP 0019.003#4-scheduling — async iteration owns its listeners and
+  // releases them on return, abort, stream closure or error.
+  const events = ctx.EventEmitter;
+  const limits = new WeakMap();
+  const invalid = name => Object.assign(new TypeError("Invalid " + name), {code:"ERR_INVALID_ARG_TYPE"});
+  const abortError = signal => Object.assign(new Error("The operation was aborted"),
+    {name:"AbortError", code:"ABORT_ERR", cause:signal.reason});
+  function checkOptions(options) {
+    if (!options || typeof options !== "object" || Array.isArray(options)) throw invalid("options");
+    const {signal} = options;
+    if (signal !== undefined && !(signal instanceof AbortSignal)) throw invalid("options.signal");
+    if (signal?.aborted) throw abortError(signal);
+    return signal;
+  }
+  events.getMaxListeners = emitter => {
+    if (typeof emitter?.getMaxListeners === "function") return emitter.getMaxListeners();
+    if (emitter instanceof EventTarget)
+      return limits.get(emitter) ?? (emitter instanceof AbortSignal ? 0 : events.defaultMaxListeners);
+    throw invalid("emitter");
+  };
+  events.setMaxListeners = (n = events.defaultMaxListeners, ...targets) => {
+    if (typeof n !== "number" || !(n >= 0))
+      throw Object.assign(new RangeError("Invalid listener count"), {code:"ERR_OUT_OF_RANGE"});
+    if (!targets.length) events.defaultMaxListeners = n;
+    for (const target of targets) {
+      if (typeof target?.setMaxListeners === "function") target.setMaxListeners(n);
+      else if (target instanceof EventTarget) limits.set(target,n);
+      else throw invalid("event target");
+    }
+  };
+  events.on = (emitter, name, options = {}) => {
+    const signal = checkOptions(options);
+    const high = options.highWaterMark ?? options.highWatermark ?? Number.MAX_SAFE_INTEGER;
+    const low = options.lowWaterMark ?? options.lowWatermark ?? 1;
+    const web = typeof emitter?.on !== "function";
+    if (web && typeof emitter?.addEventListener !== "function") throw invalid("emitter");
+    if (!Number.isSafeInteger(high) || !Number.isSafeInteger(low) || low < 1 || high < 1)
+      throw Object.assign(new RangeError("Invalid event queue water mark"), {code:"ERR_OUT_OF_RANGE"});
+    if (options.close !== undefined && !Array.isArray(options.close)) throw invalid("options.close");
+    const queue = [], waiters = [], subscriptions = [];
+    let done = false, paused = false, error, abort;
+    function listen(type, fn) {
+      if (web) emitter.addEventListener(type, fn);
+      else emitter.on(type, fn);
+      subscriptions.push([type,fn]);
+    }
+    function put(...args) {
+      if (done) return;
+      if (waiters.length) return waiters.shift().resolve({value:args, done:false});
+      queue.push(args);
+      if (!paused && queue.length > high) { paused = true; emitter.pause(); }
+    }
+    function close() {
+      if (done) return;
+      done = true;
+      for (const [type,fn] of subscriptions) {
+        if (web) emitter.removeEventListener(type,fn);
+        else emitter.removeListener(type,fn);
+      }
+      abort?.[Symbol.dispose]();
+      if (paused) { paused = false; emitter.resume(); }
+      for (const waiter of waiters) waiter.resolve({done:true,value:undefined});
+      waiters.length = 0;
+    }
+    function fail(err) {
+      if (waiters.length) waiters.shift().reject(err);
+      else error = err;
+      close();
+    }
+    listen(name, put);
+    if (!web && name !== "error") listen("error",fail);
+    for (const event of options.close || []) listen(event,close);
+    if (signal) abort = events.addAbortListener(signal, () => fail(abortError(signal)));
+    return {
+      [Symbol.asyncIterator]() { return this; },
+      next() {
+        if (queue.length) {
+          const value = queue.shift();
+          if (paused && queue.length < low) { paused = false; emitter.resume(); }
+          return Promise.resolve({value,done:false});
+        }
+        if (error !== undefined) {
+          const reason = error;
+          error = undefined;
+          return Promise.reject(reason);
+        }
+        if (done) return Promise.resolve({done:true,value:undefined});
+        return new Promise((resolve,reject) => waiters.push({resolve,reject}));
+      },
+      return() { close(); return Promise.resolve({done:true,value:undefined}); },
+      throw(err) {
+        if (!(err instanceof Error)) throw invalid("EventEmitter.AsyncIterator");
+        fail(err);
+      },
+    };
+  };
+
+  const timers = ctx.modules["node:timers"];
+  function promiseTimer(delay, value, options, immediate) {
+    return new Promise((resolve, reject) => {
+      const signal = checkOptions(options);
+      if (options.ref !== undefined && typeof options.ref !== "boolean") throw invalid("options.ref");
+      let abort;
+      function complete() { abort?.[Symbol.dispose](); resolve(value); }
+      const timer = immediate ? timers.setImmediate(complete) : timers.setTimeout(complete, delay);
+      if (options.ref === false) timer.unref();
+      if (signal) abort = events.addAbortListener(signal, () => {
+        timers.clearTimeout(timer);
+        reject(abortError(signal));
+      });
+    });
+  }
+  class Scheduler {
+    constructor() { throw Object.assign(new TypeError("Illegal constructor"), {code:"ERR_ILLEGAL_CONSTRUCTOR"}); }
+    yield() {
+      checkScheduler(this);
+      return promiseTimer(0, undefined, {}, true);
+    }
+    wait(delay, options = {}) {
+      checkScheduler(this);
+      return promiseTimer(delay, undefined, options, false);
+    }
+  }
+  const scheduler = Object.create(Scheduler.prototype);
+  function checkScheduler(receiver) {
+    if (receiver !== scheduler)
+      throw Object.assign(new TypeError("Value of this must be a Scheduler"), {code:"ERR_INVALID_THIS"});
+  }
+  Object.assign(timers.promises, {
+    scheduler,
+    setTimeout(delay = 1, value, options = {}) { return promiseTimer(delay, value, options, false); },
+    setImmediate(value, options = {}) { return promiseTimer(0, value, options, true); },
+    async *setInterval(delay = 1, value, options = {}) {
+      const signal = checkOptions(options);
+      if (options.ref !== undefined && typeof options.ref !== "boolean") throw invalid("options.ref");
+      let count = 0, wake;
+      const interval = timers.setInterval(() => { count++; wake?.(); }, delay);
+      if (options.ref === false) interval.unref();
+      const abort = signal && events.addAbortListener(signal, () => {
+        timers.clearInterval(interval);
+        wake?.();
+      });
+      try {
+        while (!signal?.aborted) {
+          if (!count) await new Promise(resolve => { wake = resolve; });
+          wake = undefined;
+          while (count) { count--; yield value; }
+        }
+        throw abortError(signal);
+      } finally {
+        timers.clearInterval(interval);
+        abort?.[Symbol.dispose]();
+      }
+    },
+  });
+  const custom = Symbol.for("nodejs.util.promisify.custom");
+  timers.setTimeout[custom] = timers.promises.setTimeout;
+  timers.setImmediate[custom] = timers.promises.setImmediate;
 }
