@@ -34,6 +34,52 @@ pub(super) fn check_http_client(name: &str, script: &str, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#42-diagnostics-channels — expose the connected sockets
+// and wait for the server to close before its caller resumes.
+#[test]
+fn server_cleanup_and_tcp_diagnostics() {
+    check_http_client(
+        "scope.mjs",
+        r#"
+import assert from "node:assert/strict";
+import dc from "node:diagnostics_channel";
+import net from "node:net";
+import http from "node:http";
+import {once} from "node:events";
+const seen = [];
+let accepted, client, listening;
+dc.subscribe("net.client.socket", ({socket}) => { client = socket; });
+dc.subscribe("net.server.socket", ({socket}) => {
+  assert.equal(socket, accepted);
+  seen.push("accepted");
+});
+dc.tracingChannel("net.server.listen").subscribe({
+  asyncStart({server, options}) { assert.equal(options.tag, 42); listening = server; seen.push("start"); },
+  asyncEnd({server}) { assert.equal(server, listening); seen.push("bound"); },
+});
+for (const transport of [net, http]) {
+  const server = transport.createServer();
+  server.on("connection", socket => { accepted = socket; });
+  server.once("close", () => seen.push("closed"));
+  {
+    await using listener = server.listen({host:"127.0.0.1", port:0, tag:42});
+    await once(server, "listening");
+    const peer = net.connect(server.address().port, "127.0.0.1");
+    assert.equal(peer, client);
+    await once(peer, "connect");
+    peer.end();
+    await once(peer, "close");
+  }
+  assert.equal(server.listening, false);
+  if (transport === net) await server[Symbol.asyncDispose]();
+  else await assert.rejects(server[Symbol.asyncDispose](), {code:"ERR_SERVER_NOT_RUNNING"});
+}
+console.log(seen.join());
+"#,
+        "start,bound,accepted,closed,start,bound,accepted,closed\n",
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — notify the upload, response and listener in order.
 #[test]
 fn timeout_during_an_unfinished_upload() {

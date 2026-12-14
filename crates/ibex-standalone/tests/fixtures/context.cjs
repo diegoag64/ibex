@@ -46,7 +46,69 @@ function task(name) {
   });
 }
 
+async function disposal() {
+  const events = [];
+  const group = dc.boundedChannel("scope");
+  group.start.bindStore(storage, item => item.name);
+  group.subscribe({start() { events.push("start-" + get()); }, end() { events.push("end-" + get()); }});
+  const resource = name => ({name, [Symbol.dispose]() { events.push(this.name); }});
+  async function work() {
+    using scope = group.withScope({name:"request"});
+    using one = resource("one"), two = resource("two");
+    one[Symbol.dispose] = () => assert.fail("looked up twice");
+    await using last = {
+      async [Symbol.asyncDispose]() {
+        await Promise.resolve();
+        events.push("async-" + get());
+      }
+    };
+    await 0;
+    return get();
+  }
+  assert.equal(await storage.run("outer", work), "request");
+  assert.equal(get(), "outside");
+  assert.equal(events.join(), "start-request,async-request,two,one,end-request");
+  const manual = storage.withScope("manual");
+  manual.dispose();
+  manual[Symbol.dispose]();
+  assert.equal(get(), "outside");
+
+  events.length = 0;
+  function* items() {
+    try { yield resource("a"); yield resource("b"); }
+    finally { events.push("closed"); }
+  }
+  for (using item of items()) {
+    if (item.name === "a") continue;
+    break;
+  }
+  assert.throws(() => { using a = resource("good"), b = {}; }, TypeError);
+  assert.equal(events.join(), "a,b,closed,good");
+  try {
+    using sync = { [Symbol.dispose]() { throw "sync"; } };
+    await using asyncItem = { async [Symbol.asyncDispose]() { await 0; throw "async"; } };
+    throw undefined;
+  } catch (err) {
+    assert(err instanceof SuppressedError);
+    assert.equal(err.error, "sync");
+    assert.equal(err.suppressed.error, "async");
+    assert.equal(err.suppressed.suppressed, undefined);
+  }
+
+  events.length = 0;
+  {
+    using timeout = setTimeout(() => assert.fail("cancelled"), 10000);
+    using sync = resource("sync");
+    await using a = null, b = undefined;
+    queueMicrotask(() => { events.push(1); queueMicrotask(() => events.push(2)); });
+  }
+  events.push("after");
+  await 0;
+  assert.equal(events.join(), "1,sync,after,2");
+}
+
 async function main() {
+  await disposal();
   const jobs = [task("A"), task("B")];
   storage.run("release", release);
   assert.equal((await Promise.all(jobs)).join(","), "A,B");

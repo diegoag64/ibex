@@ -926,7 +926,10 @@ export function init(host, standalone, buffers, createEvents) {
       this._id = id;
       this._repeat = repeat;
       this._refed = true;
+      this._destroyed = false;
     }
+    [Symbol.dispose]() { _clearTimer(this); }
+    close() { _clearTimer(this); return this; }
     ref() { if (!this._refed) { this._refed = true; host.timerSetRef(this._id, true); } return this; }
     unref() { if (this._refed) { this._refed = false; host.timerSetRef(this._id, false); } return this; }
     hasRef() { return this._refed; }
@@ -955,9 +958,12 @@ export function init(host, standalone, buffers, createEvents) {
     if (handle == null) return;
     const id = typeof handle === "object" ? handle._id : Number(handle);
     if (!Number.isFinite(id)) return;
-    timerCallbacks.get(id)?.cleanup?.();
+    const entry = timerCallbacks.get(id);
+    if (!entry) return;
     timerCallbacks.delete(id);
+    entry.timer._destroyed = true;
     host.timerCancel(id);
+    entry.cleanup?.();
   }
   function _setImmediate(fn, ...args) {
     if (typeof fn !== "function") throw new TypeError("setImmediate callback must be a function");
@@ -1275,7 +1281,8 @@ export function init(host, standalone, buffers, createEvents) {
     const entry = timerCallbacks.get(id);
     if (!entry) return;
     if (!entry.repeat) timerCallbacks.delete(id);
-    entry.fn.apply(entry.timer,entry.args);
+    try { entry.fn.apply(entry.timer,entry.args); }
+    finally { if (!entry.repeat) entry.timer._destroyed = true; }
   }
   function onStdinChunk(raw) {
     stdinStream.push(new Buffer(raw.buffer, raw.byteOffset, raw.byteLength));

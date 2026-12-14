@@ -34,7 +34,18 @@ export function init(host, handle) {
     },
   };
 
+  // @ref LLP 0019.003#43-async-context — both implementations wait for
+  // outstanding connections. Only TCP skips close on an inactive listener.
+  handle._ctx.disposeServer = async server => {
+    await new Promise((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+  };
   if (!host.tcpListen) return;
+  // @ref LLP 0019.003#42-diagnostics-channels — publish the live socket
+  // at connect and after the connection listener has seen an accepted peer.
+  const dc = modules["node:diagnostics_channel"];
+  const clientSocket = dc.channel("net.client.socket");
+  const serverSocket = dc.channel("net.server.socket");
+  const serverListen = dc.tracingChannel("net.server.listen");
   const handles = new Map();
   const CHUNK = 65536;
   function error(code, message, Type = Error) {
@@ -291,6 +302,7 @@ export function init(host, handle) {
       if (this._id || this.connecting) throw error("ERR_SOCKET_ALREADY_BOUND", "Socket is already connected");
       const cb = callback(args);
       const opts = options(args);
+      if (clientSocket.hasSubscribers) clientSocket.publish({socket:this});
       // A local socket can carry HTTP options including a host and port.
       // Never resolve that host or select a TCP address as a fallback.
       if (opts.path != null) {
@@ -654,10 +666,12 @@ export function init(host, handle) {
     unref() { return handleRef(this, false); }
     address() { return typeof this._address === "string" ? this._address : this._address ? {...this._address} : null; }
     getConnections(cb) { proc.nextTick(() => cb(null, this._connections)); return this; }
+    [Symbol.asyncDispose]() { return this.listening ? handle._ctx.disposeServer(this) : Promise.resolve(); }
     listen(...args) {
       if (this.listening) throw error("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
       const cb = callback(args);
       const opts = options(args);
+      if (serverListen.asyncStart.hasSubscribers) serverListen.asyncStart.publish({server:this, options:opts});
       const missing = !("port" in opts) && !("path" in opts);
       if (missing || (!("port" in opts) && (typeof opts.path !== "string" || !opts.path)) ||
           (opts.port != null && !["number","string"].includes(typeof opts.port))) {
@@ -677,6 +691,7 @@ export function init(host, handle) {
       } catch (err) {
         if (pipe) err = pipeError(err, address);
         else { err.address = address; err.port = port; }
+        if (serverListen.error.hasSubscribers) serverListen.error.publish({server:this, error:err});
         proc.nextTick(() => this.emit("error", err));
         return this;
       }
@@ -685,6 +700,7 @@ export function init(host, handle) {
       this.listening = true;
       this._closing = false;
       this._address = pipe?.path ?? local(info);
+      if (serverListen.asyncEnd.hasSubscribers) serverListen.asyncEnd.publish({server:this});
       this._connectionKey = pipe ? "-1:" + address + ":-1" : this._address.family.slice(-1) + ":" + info.address + ":" + port;
       watchAbort(this, opts.signal, () => this.close());
       proc.nextTick(() => { if (this.listening && info.id === this._id) this.emit("listening"); });
@@ -726,6 +742,7 @@ export function init(host, handle) {
       if (this.pauseOnConnect) socket.pause();
       socket._open(info, true);
       this.emit("connection", socket);
+      if (serverSocket.hasSubscribers) serverSocket.publish({socket});
     }
     _disconnected() {
       this._connections--;

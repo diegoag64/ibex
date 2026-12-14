@@ -2,6 +2,7 @@
 // the stores. Writes fork the map so sibling continuations cannot share changes.
 export function init(host, handle) {
   const ctx = handle._ctx;
+  installSuppressedError();
   installFinalizers(handle);
   installRejections(handle);
   const hooks = new Set();
@@ -80,11 +81,12 @@ export function init(host, handle) {
       const entered = update(this,value);
       let disposed = false;
       activate(entered);
-      return { [Symbol.dispose]() {
+      function dispose() {
         if (disposed) return;
         disposed = true;
         restore(key,saved,entered);
-      } };
+      }
+      return { dispose, [Symbol.dispose]:dispose };
     }
     disable() {
       const stores = new Map(current.stores);
@@ -366,6 +368,27 @@ export function init(host, handle) {
   const custom = Symbol.for("nodejs.util.promisify.custom");
   timers.setTimeout[custom] = timers.promises.setTimeout;
   timers.setImmediate[custom] = timers.promises.setImmediate;
+}
+
+// @ref LLP 0019.003#43-async-context — cleanup errors retain the original
+// abrupt completion, including errors from earlier cleanup calls.
+function installSuppressedError() {
+  function SuppressedError(error, suppressed, message) {
+    const result = Reflect.construct(Error, [message], new.target || SuppressedError);
+    Object.defineProperties(result, {
+      error:{value:error, writable:true, configurable:true},
+      suppressed:{value:suppressed, writable:true, configurable:true},
+    });
+    return result;
+  }
+  Object.setPrototypeOf(SuppressedError, Error);
+  Object.setPrototypeOf(SuppressedError.prototype, Error.prototype);
+  Object.defineProperties(SuppressedError.prototype, {
+    name:{value:"SuppressedError", writable:true, configurable:true},
+    message:{value:"", writable:true, configurable:true},
+  });
+  Object.defineProperty(globalThis,"SuppressedError",
+    {value:SuppressedError, writable:true, configurable:true});
 }
 
 // @ref LLP 0019.003#4-scheduling — only promises still unobserved at

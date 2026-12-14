@@ -980,6 +980,34 @@ console.log(require('./original.js'));
 }
 
 #[test]
+fn scoped_loader_hooks_restore_file_format_and_preserve_live_imports() {
+    let dir = TempDir::new("scoped_loader_hooks");
+    fs::write(
+        dir.path().join("data.js"),
+        "module.exports = {source:'file'}",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.cjs"),
+        r#"
+const {registerHooks} = require('node:module');
+{
+  using hook = registerHooks({load(url, context, next) {
+    next(url, context);
+    return {format:'module', source:'export const source = "hook"'};
+  }});
+  console.log(require('./data.js').source);
+}
+delete require.cache[require.resolve('./data.js')];
+console.log(require('./data.js').source);
+import('./data.js').then(mod => console.log(mod.source));
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["main.cjs"], 0), "hook\nfile\nhook\n");
+}
+
+#[test]
 fn synchronous_hooks_retry_failed_loads_and_reject_async_graphs() {
     let dir = TempDir::new("hook-retry");
     fs::write(dir.path().join("value.custom"), "raw bytes").unwrap();

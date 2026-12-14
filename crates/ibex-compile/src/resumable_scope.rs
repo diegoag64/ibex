@@ -78,6 +78,9 @@ impl<'a> Analysis<'a> {
                 continue;
             }
             match node.kind() {
+                AstKind::VariableDeclaration(d) if d.kind.is_using() => {
+                    needs_spill_set.insert(owner);
+                }
                 AstKind::TryStatement(t) if t.finalizer.is_some() => {
                     needs_spill_set.insert(owner);
                 }

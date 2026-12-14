@@ -116,10 +116,11 @@ struct File<'a> {
     has_own_tla: bool,
 }
 
-// @ref LLP 0019.003#6-source-loader — for-await loops suspend without an AwaitExpression node.
+// @ref LLP 0019.003#6-source-loader — iteration and disposal can suspend implicitly.
 pub(crate) fn is_await(kind: AstKind<'_>) -> bool {
     matches!(kind, AstKind::AwaitExpression(_))
         || matches!(kind, AstKind::ForOfStatement(statement) if statement.r#await)
+        || matches!(kind, AstKind::VariableDeclaration(d) if d.kind.is_await_using())
 }
 
 pub(crate) fn has_top_level_await(semantic: &Semantic<'_>) -> bool {

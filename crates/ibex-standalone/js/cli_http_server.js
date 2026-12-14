@@ -343,7 +343,9 @@ export function init(host, handle) {
 // @ref LLP 0019.003#5-http-server — a second consumer of the bounded HTTP/1 transport.
 function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const { EventEmitter, Readable, Writable, Buffer, modules, proc } = ctx;
-  const {channel} = modules["node:diagnostics_channel"];
+  const {channel, tracingChannel} = modules["node:diagnostics_channel"];
+  const serverListen = tracingChannel("net.server.listen");
+  const serverSocket = channel("net.server.socket");
   const created = channel("http.server.response.created");
   const started = channel("http.server.request.start");
   const finished = channel("http.server.response.finish");
@@ -1004,6 +1006,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         port = {path:port, backlog:hostname};
         hostname = undefined;
       }
+      if (serverListen.asyncStart.hasSubscribers) {
+        const options = port && typeof port === "object" ? port : {port, host:hostname};
+        serverListen.asyncStart.publish({server:this, options});
+      }
       if (port && typeof port === "object") {
         // Frameworks attach their own metadata to TCP listen options.
         if (port.port == null && port.path != null) {
@@ -1029,6 +1035,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           const socket = new Socket(this, cid, ...endpoints);
           connections.set(cid, socket);
           this.emit("connection", socket);
+          if (serverSocket.hasSubscribers) serverSocket.publish({socket});
           if (tls && !socket.destroyed) this.emit("secureConnection", socket);
         };
         const request = (id, method, url, pairs, body, state, done, cid, minor) => {
@@ -1137,10 +1144,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         this._socketPath = pipe?.path;
       } catch (e) {
         if (pipe && e.syscall === "listen") e = ctx.pipeError(e, pipe.path);
+        if (serverListen.error.hasSubscribers) serverListen.error.publish({server:this, error:e});
         proc.nextTick(() => this.emit("error", e));
         return this;
       }
       this.listening = true;
+      if (serverListen.asyncEnd.hasSubscribers) serverListen.asyncEnd.publish({server:this});
       if (callback) this.once("listening", callback);
       proc.nextTick(() => { if (this.listening) this.emit("listening"); });
       return this;
@@ -1151,6 +1160,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       const { hostname, port } = this._server;
       return { address: hostname, family: hostname.includes(":") ? "IPv6" : "IPv4", port };
     }
+    [Symbol.asyncDispose]() { return ctx.disposeServer(this); }
     close(callback) {
       if (!this.listening) {
         if (callback) proc.nextTick(callback, error("ERR_SERVER_NOT_RUNNING", "Server is not running."));

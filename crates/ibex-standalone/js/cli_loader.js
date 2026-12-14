@@ -133,7 +133,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       if (redirects.size) {
         const key = dir + "\0" + spec;
         const path = redirects.get(key);
-        if (path && (cache[path] || esm.get(path)?.started)) return requireFile(path, parent);
+        if (path && cache[path]) return requireFile(path, parent);
         if (path) redirects.delete(key);
       }
       const hook = hooks();
@@ -197,14 +197,18 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     }
   }
 
-  function requireFile(path, parent) {
-    const record = esm.get(path);
+  function requireFile(path, parent, linkedESM = false) {
+    let record = esm.get(path);
     if (record?.evaluating) throw requireCycle(record, parent);
     const cached = cache[path];
     if (cached) {
       if (parent && !parent.children.includes(cached)) parent.children.push(cached);
       return cached.exports;
     }
+    // @ref LLP 0019.003#6-source-loader — a hook can give a CommonJS file
+    // ES module syntax. After eviction, determine its format again without
+    // losing the live ES namespace that import() may still need.
+    if (record?.hooked && !linkedESM) record = undefined;
     if (record) checkRequire(path, record.async, parent);
     const init = pending[path];
     const dot = path.lastIndexOf(".");
@@ -519,7 +523,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
         if (parent) return requireFile(path.key, parent);
         if (root && !root.entered && path.key === root.path) {
           root.entered = true;
-          return requireFile(path.key, root.parent);
+          return requireFile(path.key, root.parent, true);
         }
         return path.evaluate();
       }
@@ -548,6 +552,13 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       }
       if (path === entry || (root && path === root.path)) {
         requireFile(path, root ? root.parent : null);
+        return;
+      }
+      // A literal import can have a prelinked CommonJS slot from before
+      // the hook ran. Computed imports already consult the live ES record.
+      const live = esm.get(path);
+      if (live?.hooked) {
+        mods[id] = live.ns;
         return;
       }
       if (!namespaces.has(path)) {
@@ -698,11 +709,14 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     const key = parent.path + "\0" + spec;
     redirects.set(key, id);
     try {
-      if (cache[id] || esm.get(id)?.started || !prepare) return requireFile(id, parent);
+      if (cache[id] || !prepare) return requireFile(id, parent);
       const rows = prepare();
       if (!rows) return requireFile(id, parent);
       replaceInitializers(rows);
-      return requireGraph(id, parent, rows);
+      const value = requireGraph(id, parent, rows);
+      const record = esm.get(id);
+      if (record) record.hooked = true;
+      return value;
     } catch (error) {
       redirects.delete(key);
       throw error;

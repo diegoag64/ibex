@@ -1,5 +1,8 @@
 //! Structured statements become labeled control flow; abrupt completion crosses finally pads.
 
+mod disposal;
+
+use disposal::Finalizer;
 use ibex_bc::Opcode;
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
@@ -186,7 +189,12 @@ impl<'a> Lower<'_, '_, 'a> {
 
     pub fn statements_non_hoisted(&mut self, statements: &[Statement<'a>]) -> Result<()> {
         let mark = self.mark();
-        for statement in statements {
+        for (index, statement) in statements.iter().enumerate() {
+            if let Statement::VariableDeclaration(d) = statement
+                && d.kind.is_using()
+            {
+                return self.resource_statements(&statements[index..]);
+            }
             if hoisted_function(statement).is_none() {
                 self.stmt(statement)?;
             }
@@ -767,6 +775,19 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     fn try_statement(&mut self, statement: &TryStatement<'a>) -> Result<()> {
+        self.protected_block(
+            |lower| lower.block(&statement.block),
+            statement.handler.as_deref(),
+            statement.finalizer.as_deref().map(Finalizer::Block),
+        )
+    }
+
+    fn protected_block(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<()>,
+        handler: Option<&CatchClause<'a>>,
+        finalizer: Option<Finalizer<'_, 'a>>,
+    ) -> Result<()> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
         let start = self.ir.label();
@@ -776,7 +797,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let end = self.ir.label();
         let exception = self.alloc()?;
         let final_entry = self.ir.label();
-        if statement.finalizer.is_some() {
+        if finalizer.is_some() {
             let kind = self.alloc()?;
             let value = self.alloc()?;
             let (kind_slot, value_slot) = if self.is_resumable() {
@@ -794,10 +815,10 @@ impl<'a> Lower<'_, '_, 'a> {
             });
         }
         self.ir.bind(start);
-        self.block(&statement.block)?;
+        body(self)?;
         self.ir.jump(normal);
         self.ir.bind(try_end);
-        if let Some(handler) = &statement.handler {
+        if let Some(handler) = handler {
             self.ir.bind(caught);
             self.ir.handler(start, try_end, caught, exception);
             if let Some(scope) = handler.scope_id.get() {
@@ -814,12 +835,12 @@ impl<'a> Lower<'_, '_, 'a> {
             self.statements_with_type_shadows(&handler.body.body)?;
             self.ir.jump(normal);
         }
-        if let Some(finalizer) = &statement.finalizer {
+        if let Some(finalizer) = finalizer {
             let catch_end = self.ir.label();
             self.ir.bind(catch_end);
             let exceptional = self.ir.label();
             self.ir.bind(exceptional);
-            if statement.handler.is_some() {
+            if handler.is_some() {
                 self.ir.handler(caught, catch_end, exceptional, exception);
             } else {
                 self.ir.handler(start, try_end, exceptional, exception);
@@ -851,7 +872,10 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.jump(final_entry);
             self.ir.bind(final_entry);
             let context = self.finalizers.pop().unwrap();
-            self.block(finalizer)?;
+            match finalizer {
+                Finalizer::Block(block) => self.block(block)?,
+                Finalizer::Resources(scope) => self.dispose_resources(scope, &context)?,
+            }
             let kind_val = if let Some(slot) = kind_slot {
                 let r = self.alloc()?;
                 self.load_spill(r, slot)?;
@@ -1042,17 +1066,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::LoadFalse, &[done]);
             }
         }
-        match &statement.left {
-            ForStatementLeft::VariableDeclaration(d) => {
-                if let Some(scope) = statement.scope_id.get() {
-                    self.enter_scope(scope)?;
-                }
-                self.bind_pattern(&d.declarations[0].id, value)?;
-            }
-            target => self.assign_pattern(target.to_assignment_target(), value)?,
-        }
-        self.release(step_mark);
-        self.stmt(&statement.body)?;
+        self.for_of_body(statement, value, step_mark)?;
         self.ir.jump(top);
         self.ir.bind(try_end);
 

@@ -433,17 +433,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.emit(Opcode::LoadFalse, &[f_flag]);
         self.store_spill(done_s, f_flag)?;
 
-        match &statement.left {
-            ForStatementLeft::VariableDeclaration(d) => {
-                if let Some(scope) = statement.scope_id.get() {
-                    self.enter_scope(scope)?;
-                }
-                self.bind_pattern(&d.declarations[0].id, value)?;
-            }
-            target => self.assign_pattern(target.to_assignment_target(), value)?,
-        }
-        self.release(step_mark);
-        self.stmt(&statement.body)?;
+        self.for_of_body(statement, value, step_mark)?;
         self.ir.jump(top);
         self.ir.bind(try_end);
 
