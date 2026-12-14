@@ -78,9 +78,16 @@ pub(super) struct CallbackQueue {
     pub(super) referenced: bool,
 }
 
+impl Drop for CallbackQueue {
+    fn drop(&mut self) {
+        // The finalizer may join a producer that has acquired the queue
+        // but has yet to read its context. Keep the ID until it returns.
+        QUEUES.lock().unwrap().remove(&self.shared.id);
+    }
+}
+
 impl CallbackQueue {
     pub(super) fn close(&self) {
-        QUEUES.lock().unwrap().remove(&self.shared.id);
         let mut state = self.shared.state.lock().unwrap();
         state.aborted = true;
         state.sender = None;
@@ -315,13 +322,13 @@ pub(super) fn deliver(vm: &mut Vm, id: usize) -> Result<Value, Value> {
         }
     };
     let Some(item) = item else {
-        let cb = host(vm).unwrap().callbacks.remove(&id).unwrap();
+        let mut cb = host(vm).unwrap().callbacks.remove(&id).unwrap();
         cb.close();
         cb.discard();
-        if let Some(root) = cb.callback {
+        if let Some(root) = cb.callback.take() {
             vm.unpin_host_root(root);
         }
-        if let Some(root) = cb.async_context {
+        if let Some(root) = cb.async_context.take() {
             vm.unpin_host_root(root);
         }
         if let Some(finalize) = cb.finalize {

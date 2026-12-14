@@ -1009,9 +1009,15 @@ extern int napi_create_buffer_copy(H,size_t,const void*,H*,H*);
 extern int napi_get_typedarray_info(H,H,int*,size_t*,H*,H*,size_t*);
 extern int napi_call_function(H,H,H,size_t,H*,H*);
 static pthread_t owner, child;
+static pthread_mutex_t start_gate = PTHREAD_MUTEX_INITIALIZER;
 static char items[] = "abcd";
 static int seen, discarded, mode;
 static void *producer(H q) {
+  // Force the late producer to read its context during finalization.
+  if (mode) {
+    assert(!pthread_mutex_lock(&start_gate));
+    assert(!pthread_mutex_unlock(&start_gate));
+  }
   H ctx;
   assert(!napi_get_threadsafe_function_context(q,&ctx) && ctx == items);
   for (int i=1; i<4; ++i) {
@@ -1039,6 +1045,7 @@ static void deliver(H env,H fn,H ctx,H item) {
   assert(!napi_call_function(env,fn,fn,1,&buf,NULL));
 }
 static void finish(H env,H data,H ctx) {
+  if (mode) assert(!pthread_mutex_unlock(&start_gate));
   assert(!pthread_join(child,NULL));
   assert(ctx == items && data == &mode);
   assert(mode ? discarded == 1 && !seen : seen == 4 && !discarded);
@@ -1061,6 +1068,7 @@ static H start(H env,H info) {
   assert(!napi_call_threadsafe_function(q,items,0));
   assert(napi_call_threadsafe_function(q,items+1,0) == 15);
   assert(!napi_acquire_threadsafe_function(q));
+  if (mode) assert(!pthread_mutex_lock(&start_gate));
   assert(!pthread_create(&child,NULL,producer,q));
   assert(!napi_release_threadsafe_function(q,mode==1));
   return NULL;
