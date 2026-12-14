@@ -278,6 +278,12 @@ export function init(host, handle) {
       host.tcpClose(socket._id, !!socket._resetPeer);
     }
   }
+  function onReadableStreamEnd() {
+    if (idleSockets.has(this)) return this.destroy();
+    if (!this.allowHalfOpen && !this.writableEnded) proc.nextTick(() => {
+      if (!this.destroyed && !this.writableEnded) this.end();
+    });
+  }
   class SocketImpl extends Duplex {
     constructor(opts = {}) {
       super();
@@ -297,6 +303,7 @@ export function init(host, handle) {
       this._keepAlive = !!opts.keepAlive;
       this._keepAliveDelay = keepAliveDelay(opts.keepAliveInitialDelay);
       this._reset();
+      this.on("end", onReadableStreamEnd);
       if (opts.fd !== undefined) {
         const fd = opts.fd;
         if (typeof fd !== "number") throw error("ERR_INVALID_ARG_TYPE", "fd must be a number", TypeError);
@@ -684,7 +691,6 @@ export function init(host, handle) {
       this._ended = this.readableEnded = true;
       this.readable = false;
       this.emit("end");
-      if (!this.allowHalfOpen && !this.writableEnded) proc.nextTick(() => this.end());
       if (this.writableFinished) this.destroy();
     }
     cork() { this.writableCorked++; }
@@ -995,6 +1001,13 @@ export function init(host, handle) {
     },
   };
   handle._ctx.SocketImpl = SocketImpl;
+  handle._ctx.startTls = socket => {
+    const wire = new Socket({allowHalfOpen:true}).unref();
+    const [appId, wireId] = host.tcpTlsPair(socket._tlsName, socket._tlsCa);
+    bindHandle(socket, appId);
+    bindHandle(wire, wireId);
+    return wire;
+  };
   handle._ctx.childPipe = id => {
     const socket = new Socket();
     bindHandle(socket, id);
@@ -1041,6 +1054,7 @@ export function init(host, handle) {
         break;
       }
       case "connect": target._open(value, false); break;
+      case "secure": target._secure(); break;
       case "upgrade": {
         const callback = target._onUpgrade;
         target._onUpgrade = undefined;

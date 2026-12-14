@@ -19,6 +19,141 @@ const open = server => connect(server.address().port,'127.0.0.1');
 }
 
 #[test]
+fn connect_detaches_both_sockets_with_binary_read_ahead() {
+    check(
+        "connect.mjs",
+        r#"import {request, Agent} from 'node:http';
+const server = createServer({shouldUpgradeCallback(){ assert.fail('unexpected upgrade'); }},
+  () => assert.fail('unexpected request'));
+await listen(server);
+const agent = new Agent({keepAlive:true, maxSockets:1});
+const target = 'service.example:443';
+const opts = {host:'127.0.0.1', port:server.address().port, method:'CONNECT', path:target, agent};
+const prefix = Buffer.from([0,255,13,10,42]);
+server.once('connect',(req,socket,head)=>{
+  assert.equal(req.method,'CONNECT');
+  assert.equal(req.url,target);
+  assert.equal(req.headers.host,target);
+  assert.equal(req.socket,socket);
+  assert(req.upgrade && req.complete && socket.allowHalfOpen);
+  const parts = [head];
+  socket.write('HTTP/1.1 200 OK\r\n\r\nwelcome');
+  socket.on('data',chunk=>parts.push(chunk));
+  socket.on('end',()=>socket.end(Buffer.concat(parts)));
+});
+const req = request(opts,()=>assert.fail('unexpected response'));
+req.end(prefix);
+const [res,socket,head] = await once(req,'connect');
+assert(res.complete && res.upgrade);
+assert.equal(socket.readableFlowing,null);
+assert.equal(agent.totalSocketCount,0);
+const chunks = [head];
+socket.on('data',chunk=>chunks.push(chunk));
+socket.end('done');
+await once(socket,'end');
+assert.deepEqual(Buffer.concat(chunks),Buffer.concat([Buffer.from('welcome'),prefix,Buffer.from('done')]));
+server.once('connect',(req,socket)=>{
+  assert.equal(req.headers.host,'localhost');
+  socket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+});
+const denied = request({...opts,headers:{host:'localhost'}});
+denied.end();
+const [reply,peer] = await once(denied,'connect');
+assert.equal(reply.statusCode,407);
+peer.destroy();
+// Without a connect listener, close without dispatching a request.
+const raw = open(server);
+raw.on('data',()=>assert.fail('unexpected data'));
+raw.write('CONNECT '+target+' HTTP/1.1\r\nHost: '+target+'\r\n\r\n');
+await once(raw,'close');
+// Only the destination of an authority-form CONNECT can be nonlocal.
+for (const [start,host,status] of [
+  ['GET /',target,403],
+  ['CONNECT '+target,'other.example:443',403],
+  ['CONNECT /path','localhost',400],
+]) {
+  const client = open(server);
+  let wire = '';
+  client.on('data',chunk=>wire+=chunk);
+  client.write(start+' HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n');
+  await once(client,'close');
+  assert.equal(Number(wire.split(' ')[1]),status);
+}
+agent.destroy();
+server.close();"#,
+    );
+}
+
+pub(super) fn verify_tunnel(dir: &std::path::Path) {
+    let script = r#"import https from 'node:https';
+import tls from 'node:tls';
+import {readFileSync} from 'node:fs';
+import {request} from 'node:http';
+const cert = readFileSync(DIR+'/dev.cert'), key = readFileSync(DIR+'/dev.key');
+const body = Buffer.alloc(384*1024+1,97);
+let hits = 0;
+const origin = https.createServer({cert,key}, (req,res)=>{
+  hits++;
+  assert.equal(req.url,'/wrapped');
+  const chunks = [];
+  req.on('data',chunk=>chunks.push(chunk));
+  req.on('end',()=>{
+    assert.deepEqual(Buffer.concat(chunks),body);
+    res.writeHead(200,{'Content-Length':body.length, Connection:'close'});
+    res.end(body);
+  });
+});
+await listen(origin);
+for (const nested of [false,true]) {
+  const proxy = nested ? https.createServer({cert,key}) : createServer();
+  await listen(proxy);
+  const target = 'localhost:'+origin.address().port;
+  proxy.on('connect',(req,client,head)=>{
+    assert.equal(req.url,target);
+    const local = open(origin);
+    local.on('connect',()=>{
+      client.write('HTTP/1.1 200 OK\r\n\r\n');
+      if (head.length) local.write(head);
+      local.pipe(client).pipe(local);
+    });
+  });
+  const send = nested ? https.request : request;
+  const req = send({ca:cert,host:'127.0.0.1',port:proxy.address().port,method:'CONNECT',path:target});
+  req.end();
+  const [,socket,head] = await once(req,'connect');
+  if (head.length) socket.unshift(head);
+  const secure = tls.connect({socket,servername:'localhost',ca:cert});
+  assert(secure.encrypted && !secure.authorized);
+  const response = [];
+  secure.on('data',chunk=>response.push(chunk));
+  const verified = once(secure,'secureConnect');
+  secure.write('POST /wrapped HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: '+body.length+'\r\n\r\n');
+  secure.write(body);
+  await verified;
+  assert(secure.authorized);
+  assert.equal(secure.remotePort,proxy.address().port);
+  await once(secure,'end');
+  const bytes = Buffer.concat(response);
+  const split = bytes.indexOf('\r\n\r\n');
+  assert(split > 0);
+  assert.deepEqual(bytes.subarray(split+4),body);
+  proxy.close();
+}
+for (const options of [{servername:'wrong.example',ca:cert},{servername:'localhost'}]) {
+  const raw = open(origin);
+  const bad = tls.connect({...options,socket:raw},()=>assert.fail('unexpected verification'));
+  const closed = new Promise(resolve=>raw.once('close',resolve));
+  bad.write('GET /unverified HTTP/1.1\r\nHost: localhost\r\n\r\n');
+  await once(bad,'error');
+  await closed;
+  assert(!bad.authorized);
+}
+assert.equal(hits,2);
+origin.close();"#;
+    check("tunnel.mjs", &script.replace("DIR", &format!("{dir:?}")));
+}
+
+#[test]
 fn server_message_classes_control_streaming_limits() {
     check(
         "message-constructors.mjs",

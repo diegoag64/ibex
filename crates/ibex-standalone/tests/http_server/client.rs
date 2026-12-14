@@ -268,8 +268,10 @@ server.on("connection", () => serial++);
 function get(path) {
   const req = http.get({agent, port:server.address().port, path}, res => {
     const socket = res.socket;
+    assert.equal(socket.listenerCount("end"), 2);
     res.resume();
     socket.once("free", () => {
+      if (!socket.destroyed) assert.equal(socket.listenerCount("end"), 1);
       console.log(path, serial, req.reusedSocket, res.headers["keep-alive"], socket.timeout, socket.destroyed);
       if (path === "/first") get("/last");
       else if (path === "/last") get("/new");

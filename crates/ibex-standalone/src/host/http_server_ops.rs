@@ -557,6 +557,19 @@ async fn handle_hyper_request(
     let exchange = connection
         .as_ref()
         .map(|c| c.begin(req_id, !hyper::body::Body::is_end_stream(req.body())));
+    // @ref LLP 0019.003#5-http-server — only a Node listener can hand
+    // CONNECT to the application. Its Host may name the tunnel target.
+    let tunnel = if cfg.node_http && req.method() == http::Method::CONNECT {
+        let Some(target) = req.uri().authority().filter(|a| {
+            req.uri().scheme().is_none() && req.uri().path_and_query().is_none()
+                && validate_host_header(a.as_str()).is_ok()
+        }) else {
+            return Ok(simple_response(StatusCode::BAD_REQUEST, "Bad CONNECT target"));
+        };
+        Some(target.as_str().to_owned())
+    } else {
+        None
+    };
     // 1. Validate Host header (RFC 9112 + loopback DNS-rebinding protection).
     let host_authority = match req.headers().get(http::header::HOST) {
         Some(hv) => {
@@ -570,7 +583,9 @@ async fn handle_hyper_request(
                 if !list.iter().any(|h| h == &host_lc || h == &auth.to_ascii_lowercase()) {
                     return Ok(simple_response(StatusCode::FORBIDDEN, "Host not allowed"));
                 }
-            } else if cfg.is_loopback && !is_allowed_loopback_host(&host_lc) {
+            } else if cfg.is_loopback && !is_allowed_loopback_host(&host_lc)
+                && !tunnel.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(&auth))
+            {
                 return Ok(simple_response(
                     StatusCode::FORBIDDEN,
                     "DNS rebinding rejected: non-loopback Host header",
@@ -579,7 +594,7 @@ async fn handle_hyper_request(
             auth
         }
         None => {
-            if cfg.require_host && req.version() == http::Version::HTTP_11 {
+            if tunnel.is_none() && cfg.require_host && req.version() == http::Version::HTTP_11 {
                 return Ok(simple_response(StatusCode::BAD_REQUEST, "Missing Host header"));
             }
             cfg.bound_addr.map_or_else(|| "localhost".into(), |addr| addr.to_string())
@@ -614,7 +629,7 @@ async fn handle_hyper_request(
     let method = req.method().as_str().to_string();
     let minor = u8::from(req.version() == http::Version::HTTP_11);
     let upgrade = connection.as_ref().filter(|_| {
-        req.version() == http::Version::HTTP_11
+        tunnel.is_some() || req.version() == http::Version::HTTP_11
             && req.headers().contains_key(http::header::UPGRADE)
             && req.headers().get_all(http::header::CONNECTION).iter().any(|v| {
                 v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
@@ -631,7 +646,7 @@ async fn handle_hyper_request(
         format!("/{path_and_query}")
     };
     let scheme = if cfg.tls.is_some() { "https" } else { "http" };
-    let full_url = format!("{scheme}://{host_authority}{path_norm}");
+    let full_url = tunnel.unwrap_or_else(|| format!("{scheme}://{host_authority}{path_norm}"));
 
     let headers = if let Some(fields) = req.extensions_mut().remove::<pipeline::WireFields>() {
         fields.0

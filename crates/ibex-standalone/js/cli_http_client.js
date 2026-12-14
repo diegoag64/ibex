@@ -160,15 +160,10 @@ export function init(host, handle) {
       this.totalSocketCount++;
       (this.sockets[opts._agentKey] ||= []).push(socket);
       const onTimeout = () => { if (idleSockets.has(socket)) socket.destroy(); };
-      const onEnd = () => {
-        if (idleSockets.has(socket)) socket.destroy();
-        else if (socket._httpMessage) socket._httpMessage.shouldKeepAlive = false;
-      };
       const onFree = () => this.emit("free", socket, opts);
       const detach = () => {
         if (!this._owners.delete(socket)) return;
         socket.off("close", detach).off("agentRemove", detach).off("timeout", onTimeout).off("free", onFree);
-        socket.off("end", onEnd);
         this._detachIdle(socket);
         remove(this.freeSockets, opts._agentKey, socket);
         this.totalSocketCount--;
@@ -176,7 +171,6 @@ export function init(host, handle) {
       };
       this._owners.set(socket, {opts,detach});
       socket.on("close", detach).on("agentRemove", detach).on("timeout", onTimeout).on("free", onFree);
-      socket.on("end", onEnd);
     }
     _shift(key) {
       const list = this.requests[key];
@@ -203,7 +197,7 @@ export function init(host, handle) {
       const close = idleSockets.get(socket);
       if (!close) return;
       idleSockets.delete(socket);
-      socket.off("readable", close).off("error", close);
+      socket.off("readable", close).off("end", close).off("error", close);
     }
     keepSocketAlive(socket) {
       socket.setKeepAlive(true, this.keepAliveMsecs);
@@ -251,7 +245,7 @@ export function init(host, handle) {
         // a listener. Native TCP and TLS check before emitting input.
         const close = () => socket.destroy();
         idleSockets.set(socket, close);
-        if (!(socket instanceof SocketImpl)) socket.on("readable", close);
+        if (!(socket instanceof SocketImpl)) socket.on("readable", close).on("end", close);
         socket.once("error", close);
         (this.freeSockets[key] ||= []).push(socket);
         this.removeSocket(socket, opts);
@@ -299,7 +293,14 @@ export function init(host, handle) {
       if (this.agent != null && typeof this.agent.addRequest !== "function")
         throw handle._ctx.argumentTypeError("options.agent","one of Agent-like Object, undefined, or false",this.agent);
       const protocol = this.protocol = opts.protocol || defaults.globalAgent.protocol;
-      const expected = this.agent?.protocol || defaults.globalAgent.protocol;
+      // Multi-protocol agents may infer the protocol from a Node core
+      // stack frame. Supply it explicitly when they support that query.
+      const agentProtocol = this.agent?.protocol;
+      const multi = defaults === https && protocol === "https:" && agentProtocol === "http:" &&
+        typeof this.agent?.isSecureEndpoint === "function" &&
+        this.agent.isSecureEndpoint({...opts, protocol}) === true;
+      if (multi) opts.protocol = protocol;
+      const expected = multi ? protocol : agentProtocol || defaults.globalAgent.protocol;
       if (protocol !== expected)
         throw error("ERR_INVALID_PROTOCOL", 'Protocol "' + protocol + '" not supported. Expected "' + expected + '"', TypeError);
       this.socketPath = opts.socketPath;
@@ -317,7 +318,7 @@ export function init(host, handle) {
         throw error("ERR_UNESCAPED_CHARACTERS", "Request path contains unescaped characters", TypeError);
       const hostname = this.host = opts.host = opts.hostname || opts.host || "localhost";
       if (typeof hostname !== "string") throw error("ERR_INVALID_ARG_TYPE", "Invalid hostname", TypeError);
-      const defaultPort = opts.defaultPort || this.agent?.defaultPort || defaults.globalAgent.defaultPort;
+      const defaultPort = opts.defaultPort || (!multi && this.agent?.defaultPort) || defaults.globalAgent.defaultPort;
       const port = opts.port = opts.port || defaultPort;
       if (opts.timeout !== undefined) validateTimeout(opts.timeout);
       if (opts.maxHeaderSize !== undefined && (!Number.isInteger(opts.maxHeaderSize) || opts.maxHeaderSize < 0))
@@ -346,7 +347,7 @@ export function init(host, handle) {
       if (!this._rawFields && !authorityHeader && setHost) {
         let authority = hostname.includes(":") && !hostname.startsWith("[") ? "[" + hostname + "]" : hostname;
         if (+port !== +defaultPort) authority += ":" + port;
-        this.setHeader("Host", authority);
+        this.setHeader("Host", this.method === "CONNECT" ? this.path : authority);
       }
       if (opts.auth && !Array.isArray(opts.headers) && !this.hasHeader("authorization"))
         this.setHeader("Authorization", "Basic " + Buffer.from(opts.auth).toString("base64"));
@@ -399,7 +400,10 @@ export function init(host, handle) {
         socket._httpMessage = this;
         socket.parser = this._parser = new ResponseParser(this);
         this._data = bind(data => this._parser.receive(data));
-        this._end = bind(() => this._parser.eof());
+        this._end = bind(() => {
+          this.shouldKeepAlive = false;
+          this._parser.eof();
+        });
         this._closed = bind(() => {
           if (this.destroyed) return;
           if (!this.res?.complete) this._fail(hangup());
@@ -494,7 +498,8 @@ export function init(host, handle) {
         }
       }
       this.chunkedEncoding = /\bchunked\b/i.test(transfer);
-      this._hasBody = this.chunkedEncoding || sized;
+      // Bytes after a CONNECT head belong to the tunnel, even without a length.
+      this._hasBody = this.method === "CONNECT" || this.chunkedEncoding || sized;
       if (transfer !== undefined && sized)
         throw error("ERR_HTTP_CONTENT_LENGTH_MISMATCH", "Conflicting request body framing");
       let wire = this.method + " " + this.path + " HTTP/1.1\r\n";
@@ -740,10 +745,12 @@ export function init(host, handle) {
       if (req.method === "CONNECT" || status === 101) {
         const name = req.method === "CONNECT" ? "connect" : "upgrade";
         req.res = res;
+        res.upgrade = res.complete = true;
         this.state = "done";
         req._detach();
         req.destroyed = true;
         req.socket.emit("agentRemove");
+        req.socket.readableFlowing = null;
         if (!req.emit(name, res, req.socket, this.buffer)) req.socket.destroy();
         this.buffer = null;
         req._close();
@@ -869,22 +876,76 @@ export function init(host, handle) {
     return (Array.isArray(ca) ? ca : [ca]).map(item =>
       typeof item === "string" ? item : Buffer.from(item).toString("utf8")).join("\n");
   }
-  function validateTls(opts) {
+  function validateTls(opts, wrapping = false) {
     if (opts.rejectUnauthorized === false || opts.checkServerIdentity ||
-        opts.cert || opts.key || opts.pfx || opts.secureContext || opts.socket || opts.isServer)
-      throw error("ERR_NOT_IMPLEMENTED", "Only verified TLS client connections on new sockets are supported");
+        opts.cert || opts.key || opts.pfx || opts.secureContext || (opts.socket && !wrapping) || opts.isServer)
+      throw error("ERR_NOT_IMPLEMENTED", "Only verified TLS client connections are supported");
   }
   handle._ctx.validateTls = validateTls;
   handle._ctx.caBundle = caBundle;
   class TLSSocket extends net.Socket {
     constructor(socket, opts = {}) {
-      if (socket) throw error("ERR_NOT_IMPLEMENTED", "Upgrading an existing socket is unsupported");
-      validateTls(opts);
+      validateTls(opts, !!socket);
+      if (socket && ["pipe","write","end","destroy","on","once","off"].some(k => typeof socket[k] !== "function"))
+        throw handle._ctx.argumentTypeError("options.socket","Duplex",socket);
       super(opts);
       this.encrypted = true;
       this.authorized = false;
-      this._tlsName = this.servername = String(opts.servername || opts.host || "localhost");
+      this._tlsName = this.servername = String(opts.servername || opts.host || socket?._host || "localhost");
       this._tlsCa = caBundle(opts.ca);
+      if (socket) this._wrap(socket);
+    }
+    // @ref LLP 0019.003#52-http-client — tls.connect({socket}) consumes
+    // the supplied stream, including unshifted input and queued writes.
+    _wrap(parent) {
+      this._parent = parent;
+      this.connecting = true;
+      const wire = handle._ctx.startTls(this);
+      const fail = err => this.destroy(err);
+      const eof = () => wire.end();
+      parent.on("error", fail).once("close", eof);
+      wire.on("error", fail);
+      this.once("close", () => {
+        const release = () => {
+          parent.off("error", fail).off("close", eof).off("finish", release).off("close", release);
+          wire.destroy();
+          parent.destroy();
+        };
+        // A graceful TLS shutdown may still have ciphertext in flight.
+        // Even if the agent discarded the inner connection, an HTTPS
+        // proxy still needs its own close_notify before the TCP close.
+        if (!parent.destroyed && !parent.writableFinished &&
+            (this.writableFinished || parent.encrypted && !parent.connecting)) {
+          parent.once("finish", release).once("close", release);
+          if (!this.writableFinished) {
+            wire.destroy();
+            parent.end();
+          }
+        } else release();
+      });
+      if (parent.destroyed) proc.nextTick(() => this.destroy(hangup()));
+      else {
+        try { parent.pipe(wire).pipe(parent); }
+        catch (err) { this.destroy(); throw err; }
+      }
+    }
+    _secure() {
+      for (const key of ["localAddress","localFamily","localPort","remoteAddress","remoteFamily","remotePort"])
+        this[key] = this._parent[key];
+      this.connecting = false;
+      this.authorized = true;
+      this._options(this._noDelay, this._keepAlive);
+      this._touch();
+      this.emit("secureConnect");
+      this._flush();
+      this._pull();
+    }
+    ref() { this._parent?.ref?.(); return super.ref(); }
+    unref() { this._parent?.unref?.(); return super.unref(); }
+    _options(delay, keepAlive) {
+      if (!this._parent) return super._options(delay,keepAlive);
+      if (delay) this._parent.setNoDelay?.(this._noDelay);
+      if (keepAlive) this._parent.setKeepAlive?.(this._keepAlive, this._keepAliveDelay);
     }
   }
   function connectTls(...args) {
@@ -899,9 +960,9 @@ export function init(host, handle) {
       opts = {...args[0], port};
       if (host) opts.host = host;
     }
-    const socket = new TLSSocket(null, opts);
+    const socket = new TLSSocket(opts.socket, opts);
     if (cb) socket.once("secureConnect", cb);
-    return socket.connect(opts);
+    return opts.socket ? socket : socket.connect(opts);
   }
   modules["node:tls"] = {TLSSocket, connect:connectTls};
 

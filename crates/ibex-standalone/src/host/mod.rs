@@ -1057,6 +1057,7 @@ fn install_cli_host_inner(
             ops.extend_from_slice(&[
                 ("tcpListen", tcp_ops::LISTEN),
                 ("tcpConnect", tcp_ops::CONNECT),
+                ("tcpTlsPair", tcp_ops::TLS_PAIR),
                 ("tcpRead", tcp_ops::READ),
                 ("tcpWrite", tcp_ops::WRITE),
                 ("tcpClose", tcp_ops::CLOSE),
@@ -1291,7 +1292,7 @@ fn dispatch_cli_host(
         #[cfg(all(feature = "net", unix))]
         dns_ops::LOOKUP => dns_ops::dispatch(vm, args),
         #[cfg(feature = "net")]
-        tcp_ops::LISTEN..=tcp_ops::OPTIONS => tcp_ops::dispatch(vm, args, op),
+        tcp_ops::LISTEN..=tcp_ops::OPTIONS | tcp_ops::TLS_PAIR => tcp_ops::dispatch(vm, args, op),
         #[cfg(all(feature = "net", unix))]
         tcp_ops::ADOPT => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]

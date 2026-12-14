@@ -34,6 +34,7 @@ pub(super) const SET_REF: u16 = 87;
 pub(super) const OPTIONS: u16 = 88;
 #[cfg(unix)]
 pub(super) const ADOPT: u16 = 148;
+pub(super) const TLS_PAIR: u16 = 149;
 
 const CHUNK: usize = 64 * 1024;
 const MAX_ACCEPTED: usize = 1024;
@@ -46,6 +47,7 @@ enum Notice {
     Accept(Transport, OwnedSemaphorePermit),
     Resolved(Vec<String>),
     Connected(Transport),
+    Secure,
     Upgrade(Transport, Vec<u8>),
     Data(Vec<u8>),
     Written,
@@ -66,6 +68,7 @@ struct Handle {
     // Idle, paused or read-ended sockets alone do not keep Node running.
     reading: bool,
     writing: bool,
+    tls_ready: bool,
     cancel: Option<oneshot::Sender<()>>,
     requests: Option<mpsc::Sender<Request>>,
     stream: Option<Transport>,
@@ -98,7 +101,7 @@ impl TcpHandles {
         self.entries.values().any(|h| {
             h.cancel.is_none()
                 || h.writing
-                || (h.refed && (h.requests.is_none() || h.stream.is_none() || h.reading))
+                || (h.refed && (h.requests.is_none() || (h.stream.is_none() && !h.tls_ready) || h.reading))
         })
     }
 }
@@ -126,6 +129,7 @@ impl Task {
                     refed: true,
                     reading: false,
                     writing: false,
+                    tls_ready: false,
                     cancel: Some(stop),
                     requests,
                     stream,
@@ -435,10 +439,10 @@ pub(super) fn client_config(ca: Option<String>) -> io::Result<Arc<rustls::Client
 }
 
 impl TlsOptions {
-    async fn handshake(
+    async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         self,
-        stream: Transport,
-    ) -> io::Result<tokio_rustls::client::TlsStream<Transport>> {
+        stream: S,
+    ) -> io::Result<tokio_rustls::client::TlsStream<S>> {
         let name = rustls_pki_types::ServerName::try_from(self.name).map_err(io::Error::other)?;
         let config = client_config(self.ca)?;
         tokio_rustls::TlsConnector::from(config)
@@ -505,6 +509,38 @@ async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+}
+
+// @ref LLP 0019.003#52-http-client — leave the supplied Duplex in charge
+// of its reads and writes, including any data it has already buffered.
+// Two bounded pipes carry ciphertext. Only the verified side sees plaintext.
+fn tls_pair(vm: &mut Vm, tls: TlsOptions) -> Result<Value, Value> {
+    use ibex_heap::ElementsKind;
+    use ibex_vm::array::{alloc_array, array_push};
+    let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
+        .map_err(|_| throw_io(vm, "Cannot allocate TLS handles"))?;
+    let (inner, outer) = tokio::io::duplex(CHUNK);
+    let (requests, rx) = mpsc::channel(2);
+    let client = Task::register(Some(requests), None, None);
+    let (packets, wire_rx) = mpsc::channel(2);
+    let wire = Task::register(Some(packets), None, None);
+    for id in [client.id, wire.id] {
+        // The two slots were allocated together before registering either task.
+        array_push(vm, pair, Value::from_f64(id as f64))
+            .map_err(|_| throw_io(vm, "Cannot store TLS handle"))?;
+    }
+    let (tx, id) = (wire.tx.clone(), wire.id);
+    wire.spawn("read", transfer(tx, id, outer, wire_rx));
+    let (tx, id) = (client.tx.clone(), client.id);
+    client.spawn("tls", async move {
+        let secure = tls.handshake(inner).await?;
+        post(&tx, id, Notice::Secure)?;
+        if let Err(e) = transfer(tx.clone(), id, secure, rx).await {
+            post(&tx, id, Notice::Error("read", e))?;
+        }
+        Ok(())
+    });
+    Ok(Value::from_object(pair))
 }
 
 fn connect(options: Connect, tls: Option<TlsOptions>, path: Option<String>) -> u64 {
@@ -779,6 +815,11 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 listen(listener, guard, boolean(7)).map_err(|e| error_value(vm, "listen", &e))?;
             addresses(vm, id, addr, None)
         }
+        TLS_PAIR => {
+            let name = to_string_val(vm, arg(0))?;
+            let ca = arg(1).is_string().then(|| to_string_val(vm, arg(1))).transpose()?;
+            tls_pair(vm, TlsOptions { name, ca })
+        }
         CONNECT => {
             let address = to_string_val(vm, arg(0))?;
             if arg(1).is_undefined() {
@@ -893,6 +934,7 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             return false;
         };
         match notice {
+            Notice::Secure => h.tls_ready = true,
             Notice::Written | Notice::Finish => h.writing = false,
             Notice::Data(_) | Notice::End => h.reading = false,
             _ => {}
@@ -974,6 +1016,7 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             "data",
             alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?,
         ),
+        Notice::Secure => ("secure", Value::UNDEFINED),
         Notice::Written => ("written", Value::UNDEFINED),
         Notice::End => ("end", Value::UNDEFINED),
         Notice::Finish => ("finish", Value::UNDEFINED),

@@ -387,12 +387,13 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       this.remotePort = peerPort;
       this.remoteFamily = peer === undefined ? undefined : peer.includes(":") ? "IPv6" : "IPv4";
       if (server.timeout) this.setTimeout(server.timeout);
-      this.on("timeout", () => {
+      this._httpTimeout = () => {
         // @ref LLP 0019.003#5-http-server — run every applicable listener in order.
         const requestHandled = this._upload?.emit("timeout", this);
         const responseHandled = this._response?.emit("timeout", this);
         if (!server.emit("timeout", this) && !requestHandled && !responseHandled) this.destroy();
-      });
+      };
+      this.on("timeout", this._httpTimeout);
     }
     // @ref LLP 0019.003#5-http-server — applications can finish pipelined
     // replies out of order. The oldest response owns the socket timer.
@@ -688,7 +689,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           req.httpVersionMinor = minor;
           req.httpVersion = "1." + minor;
           req.method = method;
-          req.url = url.slice(url.indexOf("/", url.indexOf("://") + 3));
+          const tunnel = method === "CONNECT";
+          req.url = tunnel ? url : url.slice(url.indexOf("/", url.indexOf("://") + 3));
           req.joinDuplicateHeaders = this.joinDuplicateHeaders;
           for (const pair of pairs) req._addHeaderLines(pair);
           if (body === undefined) startUpload(req, state, id);
@@ -718,11 +720,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             }
             return;
           }
-          if (socket && !socket.destroyed && req.headers.upgrade &&
-              /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(req.headers.connection)) {
+          if (socket && !socket.destroyed && (tunnel || req.headers.upgrade &&
+              /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(req.headers.connection))) {
+            const event = tunnel ? "connect" : "upgrade";
             let accept;
             try {
-              accept = this.shouldUpgradeCallback ? this.shouldUpgradeCallback(req) : this.listenerCount("upgrade");
+              accept = tunnel || (this.shouldUpgradeCallback ? this.shouldUpgradeCallback(req) : this.listenerCount("upgrade"));
             } catch (err) {
               done();
               socket.destroy();
@@ -731,6 +734,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             const tcpId = accept && !socket.destroyed && host.httpSrvUpgrade(id);
             if (tcpId) {
               connections.delete(cid);
+              socket.off("timeout", socket._httpTimeout);
+              socket._httpTimeout = null;
+              socket.allowHalfOpen = true;
               socket.parser = null;
               req.upgrade = true;
               if (state.upload) {
@@ -740,17 +746,22 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
                   socket._connectionId = 0;
                   if (head.length) socket.unshift(head);
                 });
-                if (!this.emit("upgrade", req, socket, Buffer.alloc(0))) socket.destroy();
+                if (!this.emit(event, req, socket, Buffer.alloc(0))) socket.destroy();
                 else if (req.readableFlowing === null && !req.listenerCount("readable")) req.resume();
               } else {
                 done();
                 socket._connectionId = 0;
                 ctx.bindUpgradedSocket(socket, tcpId, head => {
-                  if (!this.emit("upgrade", req, socket, Buffer.from(head))) socket.destroy();
+                  if (!this.emit(event, req, socket, Buffer.from(head))) socket.destroy();
                 });
               }
               return;
             }
+          }
+          if (tunnel) {
+            socket?.destroy();
+            done();
+            return;
           }
           const res = state.response = this._responseFor(req, id, done);
           if (created.hasSubscribers) created.publish({request:req, response:res});
