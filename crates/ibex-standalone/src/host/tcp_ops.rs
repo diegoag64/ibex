@@ -943,7 +943,20 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             let (local, peer) = match stream.endpoints() {
                 Ok(pair) => pair.unzip(),
                 Err(e) => {
-                    let error = error_value(vm, "getpeername", &e);
+                    // @ref LLP 0019.003#51-duplex-tcp — connect succeeded on
+                    // the I/O thread. Prefer a pending reset over Darwin's
+                    // EINVAL if the peer vanished before this notification.
+                    // Keep getpeername as the syscall. Retrying another
+                    // address here would abandon the connected I/O task.
+                    let cause = stream.tcp().and_then(|s| s.take_error().ok().flatten());
+                    let err = cause.unwrap_or_else(|| {
+                        if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EINVAL) {
+                            io::Error::from_raw_os_error(libc::ECONNRESET)
+                        } else {
+                            e
+                        }
+                    });
+                    let error = error_value(vm, "getpeername", &err);
                     return emit(host, vm, id, "error", error);
                 }
             };

@@ -30,11 +30,53 @@ fn message(socket: &UnixStream, data: &mut libc::iovec, fd: &OwnedFd) -> io::Res
             .write_unaligned(fd.as_raw_fd());
         let n = libc::sendmsg(socket.as_raw_fd(), &msg, 0);
         if n < 0 {
-            Err(io::Error::last_os_error())
+            Err(transfer_error(socket, io::Error::last_os_error()))
         } else {
             Ok(n as usize)
         }
     }
+}
+
+// @ref LLP 0019.003#44-child-processes — a peer may exit between the
+// previous handle acknowledgement and this send. Darwin can return
+// EINVAL for SCM_RIGHTS during shutdown. Only translate it on hangup.
+fn transfer_error(socket: &UnixStream, err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        return io::Error::from_raw_os_error(libc::ECONNRESET);
+    }
+    if cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EINVAL) {
+        let mut fd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll borrows the single live descriptor without waiting.
+        if unsafe { libc::poll(&mut fd, 1, 0) } > 0 && fd.revents & libc::POLLHUP != 0 {
+            return io::Error::from_raw_os_error(libc::ECONNRESET);
+        }
+    }
+    err
+}
+
+#[test]
+fn sending_a_handle_to_a_departing_peer_reports_reset() {
+    let (mut sender, receiver) = UnixStream::pair().unwrap();
+    let (stream, _other) = UnixStream::pair().unwrap();
+    let mut handle = Some(stream.into());
+    let invalid = io::Error::from_raw_os_error(libc::EINVAL);
+    assert_eq!(
+        transfer_error(&sender, invalid).raw_os_error(),
+        Some(libc::EINVAL)
+    );
+    let mut expect_reset = || {
+        let err = write(&mut sender, b"frame", &mut handle).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+        assert!(handle.is_some());
+    };
+    receiver.shutdown(std::net::Shutdown::Both).unwrap();
+    expect_reset();
+    drop(receiver);
+    expect_reset();
 }
 
 // A short write transfers the descriptor exactly once, with the first byte.
