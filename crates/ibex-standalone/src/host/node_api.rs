@@ -1,4 +1,4 @@
-//! @ref LLP 0019.003#61-native-addons — synchronous Node-API calls in the trusted source host.
+//! @ref LLP 0019.003#61-native-addons — Node-API calls in the trusted source host.
 //!
 //! C callers own the validity of their pointers, strings, array capacities and callbacks,
 //! and must use the environment on its owning JS thread. No guest value is a code address.
@@ -21,7 +21,12 @@ use std::{
     rc::Rc,
 };
 
+mod lifetime;
 mod values;
+mod work;
+
+pub(super) use lifetime::sweep;
+pub(super) use work::{complete, has_work};
 
 type Raw = *mut c_void;
 type Init = unsafe extern "C" fn(*const Env, Raw) -> Raw;
@@ -119,6 +124,8 @@ impl Drop for Library {
 
 #[derive(Default)]
 struct Host {
+    workers: work::Pool,
+    last_major: u64,
     functions: Vec<Function>,
     environments: Vec<Rc<Env>>,
     libraries: HashMap<PathBuf, Library>,
@@ -126,6 +133,7 @@ struct Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.workers.shutdown();
         // All libraries must stay mapped until after the last environment cleanup.
         // No JS operations are permitted once the VM starts to tear down.
         for env in self.environments.iter().rev() {
@@ -136,6 +144,7 @@ impl Drop for Host {
                 };
                 unsafe { hook(data) };
             }
+            lifetime::teardown(env);
             if let Some((data, Some(finalize), hint)) = env.instance.take() {
                 unsafe { finalize(Rc::as_ptr(env), data, hint) };
             }
@@ -156,6 +165,8 @@ struct Function {
 #[derive(Default)]
 struct Env {
     active: Cell<Raw>,
+    lifetime: lifetime::State,
+    work: RefCell<HashMap<usize, work::Work>>,
     last: Cell<ErrorInfo>,
     deferred: RefCell<HashMap<usize, ibex_vm::HostRoot>>,
     next_id: Cell<usize>,
@@ -260,6 +271,7 @@ pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         scope.vm(),
         &env,
         exports,
+        None,
         &[],
         ptr::null_mut(),
         |env, _, this| {
@@ -274,9 +286,16 @@ fn dispatch(vm: &mut Vm, this: Value, args: &[Value], id: u16) -> Result<Value, 
     let Some(f) = host(vm).and_then(|h| h.functions.get(id as usize)).cloned() else {
         return Err(load_error(vm, "Native callback is no longer installed"));
     };
-    invoke(vm, &f.env, this, args, f.data, |env, info, _| unsafe {
-        (f.callback)(env, info)
-    })
+    let target = vm.take_external_new_target();
+    invoke(
+        vm,
+        &f.env,
+        this,
+        target,
+        args,
+        f.data,
+        |env, info, _| unsafe { (f.callback)(env, info) },
+    )
 }
 
 // napi_value is an opaque 1-based local index, never a pointer into moving VM memory.
@@ -286,6 +305,7 @@ struct Frame<'vm> {
     values: Vec<Handle<'vm>>,
     env: Rc<Env>,
     argc: usize,
+    target: Option<Handle<'vm>>,
     data: Raw,
     exception: Option<Handle<'vm>>,
     scopes: Vec<LocalScope>,
@@ -324,6 +344,7 @@ fn invoke(
     vm: &mut Vm,
     env: &Rc<Env>,
     this: Value,
+    target: Option<Value>,
     args: &[Value],
     data: Raw,
     call: impl FnOnce(*const Env, Raw, Raw) -> Raw,
@@ -333,6 +354,7 @@ fn invoke(
         values: Vec::with_capacity(args.len() + 2),
         env: env.clone(),
         argc: args.len(),
+        target: None,
         data,
         exception: None,
         scopes: Vec::new(),
@@ -341,12 +363,28 @@ fn invoke(
     for &arg in args {
         frame.local(arg);
     }
+    if let Some(target) = target {
+        frame.target = Some(frame.scope.root(target));
+        let vm = frame.scope.vm();
+        let key = vm.roots.atoms.intern("prototype");
+        let prototype = get_prop_result(vm, target, key, None)?;
+        let proto = prototype
+            .as_ptr()
+            .filter(|_| prototype.is_object())
+            .unwrap_or(vm.roots.intrinsics.object_proto);
+        let receiver = ibex_vm::object::alloc_object_with_proto(vm, proto, 4)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        frame.values[0] = frame.scope.root(Value::from_object(receiver));
+    }
     let info = ptr::from_mut(&mut frame).cast::<c_void>();
     let previous = env.active.replace(info);
     let result = call(Rc::as_ptr(env), info, this);
     env.active.set(previous);
     if let Some(err) = frame.exception {
         return Err(frame.scope.get(err));
+    }
+    if frame.target.is_some() && !frame.get(result).is_some_and(|v| v.is_object()) {
+        return Ok(frame.scope.get(frame.values[0]));
     }
     if result.is_null() {
         return Ok(Value::UNDEFINED);
@@ -367,8 +405,17 @@ fn with_frame(env: *const Env, f: impl FnOnce(&mut Frame<'_>) -> Status) -> Stat
     })
 }
 
+// The execute callback receives the original opaque env for ABI identity.
+// Reject attempts to use it on our worker threads before touching any Cell.
+unsafe fn owner<'a>(env: *const Env) -> Option<&'a Env> {
+    if work::on_worker() {
+        return None;
+    }
+    unsafe { env.as_ref() }
+}
+
 fn with_pending(env: *const Env, f: impl FnOnce(&mut Frame<'_>) -> Status) -> Status {
-    let Some(env) = (unsafe { env.as_ref() }) else {
+    let Some(env) = (unsafe { owner(env) }) else {
         return INVALID;
     };
     let Some(frame) = (unsafe { env.active.get().cast::<Frame<'_>>().as_mut() }) else {
@@ -386,8 +433,7 @@ unsafe extern "C" fn napi_get_cb_info(
     this: *mut Raw,
     data: *mut Raw,
 ) -> Status {
-    if env.is_null()
-        || unsafe { (*env).active.get() } != info
+    if unsafe { owner(env) }.is_none_or(|env| env.active.get() != info)
         || (!argv.is_null() && argc.is_null())
     {
         return INVALID;
@@ -656,10 +702,13 @@ unsafe extern "C" fn napi_get_last_error_info(
     env: *const Env,
     out: *mut *const ErrorInfo,
 ) -> Status {
-    if env.is_null() || out.is_null() {
+    let Some(env) = (unsafe { owner(env) }) else {
+        return INVALID;
+    };
+    if out.is_null() {
         return INVALID;
     }
-    unsafe { out.write((*env).last.as_ptr()) };
+    unsafe { out.write(env.last.as_ptr()) };
     OK
 }
 
@@ -706,12 +755,34 @@ unsafe extern "C" fn napi_throw_error(
     code: *const c_char,
     message: *const c_char,
 ) -> Status {
+    throw_error(env, code, message, false)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_throw_type_error(
+    env: *const Env,
+    code: *const c_char,
+    message: *const c_char,
+) -> Status {
+    throw_error(env, code, message, true)
+}
+
+fn throw_error(
+    env: *const Env,
+    code: *const c_char,
+    message: *const c_char,
+    type_error: bool,
+) -> Status {
     let Some(message) = utf8(message, usize::MAX) else {
         return INVALID;
     };
     with_frame(env, |frame| {
         let vm = frame.scope.vm();
-        let error = throw_io(vm, &message);
+        let error = if type_error {
+            vm.make_type_error(&message)
+        } else {
+            throw_io(vm, &message)
+        };
         if !error.is_object() {
             return FAILED;
         }
@@ -947,7 +1018,7 @@ unsafe extern "C" fn napi_add_env_cleanup_hook(
     hook: Option<Cleanup>,
     data: Raw,
 ) -> Status {
-    let (Some(env), Some(hook)) = (unsafe { env.as_ref() }, hook) else {
+    let (Some(env), Some(hook)) = (unsafe { owner(env) }, hook) else {
         return INVALID;
     };
     let mut hooks = env.cleanup.borrow_mut();
@@ -967,7 +1038,7 @@ unsafe extern "C" fn napi_remove_env_cleanup_hook(
     hook: Option<Cleanup>,
     data: Raw,
 ) -> Status {
-    let (Some(env), Some(hook)) = (unsafe { env.as_ref() }, hook) else {
+    let (Some(env), Some(hook)) = (unsafe { owner(env) }, hook) else {
         return INVALID;
     };
     let mut hooks = env.cleanup.borrow_mut();
@@ -988,7 +1059,7 @@ unsafe extern "C" fn napi_set_instance_data(
     finalize: Option<Finalize>,
     hint: Raw,
 ) -> Status {
-    let Some(env) = (unsafe { env.as_ref() }) else {
+    let Some(env) = (unsafe { owner(env) }) else {
         return INVALID;
     };
     env.instance.set(Some((data, finalize, hint)));
@@ -997,7 +1068,7 @@ unsafe extern "C" fn napi_set_instance_data(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_get_instance_data(env: *const Env, out: *mut Raw) -> Status {
-    let Some(env) = (unsafe { env.as_ref() }) else {
+    let Some(env) = (unsafe { owner(env) }) else {
         return INVALID;
     };
     if out.is_null() {

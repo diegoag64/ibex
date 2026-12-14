@@ -211,13 +211,20 @@ impl CliHostHandle {
                 self.idle_since.set(None);
             }
 
+            #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+            if vm.host_native_state.is_some() {
+                let idle = !has_active_work(vm);
+                node_api::sweep(vm, idle)?;
+                self.drain_jobs(vm)?;
+            }
+
             // 4. Exit when no active handles remain
-            let active = EVENT_LOOP.with(|el| el.borrow().has_active_work());
+            let active = has_active_work(vm);
             if !active {
                 let code = self.exit_code(vm);
                 self.call_hook(vm, "onBeforeExit", &[Value::from_f64(code as f64)])?;
                 self.drain_jobs(vm)?;
-                let still_active = EVENT_LOOP.with(|el| el.borrow().has_active_work());
+                let still_active = has_active_work(vm);
                 if !still_active {
                     let final_code = self.exit_code(vm);
                     // Exit listeners often perform final assertions. Surface a throw
@@ -335,6 +342,8 @@ impl CliHostHandle {
             HostEvent::HttpServer(srv_ev) => {
                 http_server_ops::handle_http_server_event(vm, self.http_server_root_idx, srv_ev)
             }
+            #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+            HostEvent::NativeWork(id) => node_api::complete(vm, id),
             HostEvent::Wake => Ok(()),
         }
     }
@@ -1242,4 +1251,12 @@ pub(crate) fn set_prop(vm: &mut Vm, obj_root: usize, key: &str, val: Value) -> R
     let obj_ptr = vm.root_at(obj_root).as_ptr().unwrap();
     put_own_prop_unchecked(vm, obj_ptr, atom, val)
         .map_err(|_| throw_io(vm, "Out of memory setting property"))
+}
+
+fn has_active_work(_vm: &mut Vm) -> bool {
+    #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+    if node_api::has_work(_vm) {
+        return true;
+    }
+    EVENT_LOOP.with(|el| el.borrow().has_active_work())
 }

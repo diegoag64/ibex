@@ -28,6 +28,8 @@ pub mod diagnostics;
 pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;
+#[cfg(feature = "host-native-state")]
+pub use es2024_wave2::construct_value;
 pub mod fast_host;
 pub mod fast_host_desc;
 pub mod fast_host_str;

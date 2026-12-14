@@ -40,7 +40,7 @@ pub fn put_prop_with_ic(
                             vm, shape_id, None, desc.slot, slot_val, pic,
                         );
                     }
-                    return crate::descriptor::invoke_setter(vm, receiver, slot_val, val);
+                    return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
                 }
                 if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) {
                     return Err(vm.make_type_error("cannot mutate frozen or immutable intrinsic object"));
@@ -106,7 +106,7 @@ pub fn put_prop_with_ic(
                                     );
                                 }
                                 return crate::descriptor::invoke_setter(
-                                    vm, receiver, slot_val, val,
+                                    vm, receiver, atom, slot_val, val,
                                 );
                             }
                             if (desc.attrs & PROP_WRITABLE) == 0
@@ -156,7 +156,7 @@ pub fn put_prop_with_ic(
                                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                                     let slot_val = read_own_slot(vm, props, desc.slot);
                                     return crate::descriptor::invoke_setter(
-                                        vm, receiver, slot_val, val,
+                                        vm, receiver, atom, slot_val, val,
                                     );
                                 }
                                 if (desc.attrs & PROP_WRITABLE) == 0
@@ -185,7 +185,7 @@ pub fn put_prop_with_ic(
                             if let Some(desc) = vm.shapes.lookup(ps, atom) {
                                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                                     let slot_val = read_own_slot(vm, props, desc.slot);
-                                    return crate::descriptor::invoke_setter(vm, receiver, slot_val, val);
+                                    return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
                                 }
                                 if (desc.attrs & PROP_WRITABLE) == 0 {
                                     return Err(vm.make_type_error("cannot assign to read-only property"));
@@ -290,7 +290,7 @@ pub fn put_prop_with_ic(
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
                     if (desc.attrs & PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        return crate::descriptor::invoke_setter(vm, receiver, slot_val, val);
+                        return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
                     }
                     if (desc.attrs & PROP_WRITABLE) == 0 {
                         return Err(vm.make_type_error("cannot assign to read-only property"));
@@ -343,7 +343,7 @@ pub fn put_prop_with_ic(
                     && (desc.attrs & PROP_ACCESSOR) != 0
                 {
                     let pair = read_own_slot(vm, props, desc.slot);
-                    return crate::descriptor::invoke_setter(vm, receiver, pair, val);
+                    return crate::descriptor::invoke_setter(vm, receiver, atom, pair, val);
                 }
             }
             if hdr.is_frozen_cell() {
@@ -362,7 +362,7 @@ pub fn put_prop_with_ic(
                 if let Some(desc) = vm.shapes.lookup(sh, atom) {
                     if (desc.attrs & PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        return crate::descriptor::invoke_setter(vm, receiver, slot_val, val);
+                        return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
                     }
                     if (desc.attrs & PROP_WRITABLE) == 0 {
                         return Err(vm.make_type_error("cannot assign to read-only property"));
@@ -422,7 +422,7 @@ pub fn put_prop_with_ic(
                 if let Some(desc) = vm.shapes.lookup(sh, atom) {
                     if (desc.attrs & PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        return crate::descriptor::invoke_setter(vm, receiver, slot_val, val);
+                        return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
                     }
                     if (desc.attrs & PROP_WRITABLE) == 0 {
                         return Err(vm.make_type_error("cannot assign to read-only property"));

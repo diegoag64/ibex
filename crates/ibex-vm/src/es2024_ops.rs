@@ -191,7 +191,7 @@ pub fn check_inherited_put(
             if let Some(desc) = vm.shapes.lookup(hdr.extra, atom) {
                 if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, cur, desc.slot);
-                    crate::descriptor::invoke_setter(vm, receiver, slot_val, val)?;
+                    crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val)?;
                     return Ok(true);
                 }
                 if (desc.attrs & crate::shape::PROP_WRITABLE) == 0 {
@@ -228,7 +228,7 @@ pub fn check_inherited_put(
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
                     if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        crate::descriptor::invoke_setter(vm, receiver, slot_val, val)?;
+                        crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val)?;
                         return Ok(true);
                     }
                     if (desc.attrs & crate::shape::PROP_WRITABLE) == 0 {

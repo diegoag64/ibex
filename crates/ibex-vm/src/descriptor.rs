@@ -108,12 +108,16 @@ pub fn invoke_getter(vm: &mut Vm, receiver: Value, slot_val: Value) -> Result<Va
 pub fn invoke_setter(
     vm: &mut Vm,
     receiver: Value,
+    atom: u32,
     slot_val: Value,
     val: Value,
 ) -> Result<(), Value> {
     let (_, setter) = read_accessor_pair(vm, slot_val);
     if setter.is_undefined() {
-        return Err(vm.make_type_error("Cannot set property which has only a getter"));
+        let name = crate::object::receiver_class_name(vm, receiver);
+        let key = vm.roots.atoms.try_get_str(atom).unwrap_or("<unknown>");
+        let msg = format!("Cannot set property {key} of #<{name}> which has only a getter");
+        return Err(vm.make_type_error(&msg));
     }
     vm.call_value(setter, receiver, &[val])?;
     Ok(())

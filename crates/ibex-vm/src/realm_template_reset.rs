@@ -82,6 +82,11 @@ impl Vm {
                 "cannot reset RealmTemplate while JS frames are active".into(),
             ));
         }
+        // @ref LLP 0019.003#61-native-addons — stop native work before replacing external storage.
+        #[cfg(feature = "host-native-state")]
+        {
+            self.host_native_state = None;
+        }
         let was_oom = self.heap.is_oom_latched();
         self.heap
             .restore_template_regions(
@@ -506,13 +511,9 @@ impl Vm {
                 subsystems: _subsystems_preserved,
                 host_seam_registry,
                 #[cfg(feature = "host-native-state")]
-                host_native_state,
+                host_native_state: _host_native_state_cleared,
             } = self;
             *host_seam_registry = None;
-            #[cfg(feature = "host-native-state")]
-            {
-                *host_native_state = None;
-            }
 
             let crate::vm::VmRoots {
                 reg_stack: _reg_stack_reused,

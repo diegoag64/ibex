@@ -1125,3 +1125,29 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
 pub(crate) use crate::pic_cache::insert_pic;
 pub use crate::pic_cache::to_int32;
 pub use crate::object_fast::{js_abstract_eq, js_strict_eq, value_to_array_index, value_to_number};
+
+// @ref LLP 0019.003#61-native-addons — report the receiver in getter-only write errors.
+// Read only a data slot and the stored function name. Reporting an error must
+// never run a user-defined constructor getter or a proxy trap.
+pub(crate) fn receiver_class_name(vm: &mut Vm, receiver: Value) -> String {
+    let name = (|| {
+        let proto = prototype_of(vm, receiver);
+        if proto.is_null() {
+            return None;
+        }
+        let header = unsafe { *vm.heap.ptr_to_raw(proto).cast::<CellHeader>() };
+        if header.kind() != Some(CellKind::Object) {
+            return None;
+        }
+        let desc = vm.shapes.lookup(header.extra, vm.wk.constructor)?;
+        if desc.attrs & PROP_ACCESSOR != 0 {
+            return None;
+        }
+        let ctor = read_own_slot(vm, proto, desc.slot);
+        let ptr = ctor.as_ptr().filter(|_| ctor.is_object())?;
+        let kind = unsafe { (*vm.heap.ptr_to_raw(ptr).cast::<CellHeader>()).kind()? };
+        let value = crate::descriptor::fn_implicit_prop(vm, ptr, kind, vm.wk.name)?;
+        Some(vm.format_value(value))
+    })();
+    name.filter(|s| !s.is_empty()).unwrap_or_else(|| "Object".into())
+}

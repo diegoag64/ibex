@@ -25,6 +25,8 @@ unsafe extern "C" fn napi_typeof(env: *const Env, value: Raw, out: *mut i32) -> 
             5
         } else if v.is_bigint() {
             9
+        } else if lifetime::is_external(f, v) {
+            8
         } else if ibex_vm::proxy::is_callable(f.scope.vm_ref(), v) {
             7
         } else {
@@ -254,5 +256,315 @@ unsafe extern "C" fn napi_define_properties(
             }
         }
         OK
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_define_class(
+    env: *const Env,
+    name: *const c_char,
+    length: usize,
+    constructor: Option<Callback>,
+    data: Raw,
+    count: usize,
+    properties: *const Property,
+    out: *mut Raw,
+) -> Status {
+    use ibex_vm::{
+        object::put_own_prop_with_attrs,
+        shape::{PROP_CONFIGURABLE, PROP_WRITABLE},
+    };
+    with_frame(env, |f| {
+        let (Some(name), Some(cb)) = (utf8(name, length), constructor) else {
+            return INVALID;
+        };
+        if out.is_null() || (count > 0 && properties.is_null()) {
+            return INVALID;
+        }
+        let Some(ctor) = function(f, &name, cb, data) else {
+            return FAILED;
+        };
+        let ctor = f.local(ctor);
+        let vm = f.scope.vm();
+        let Ok(ptr) = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4) else {
+            return FAILED;
+        };
+        let proto = f.local(Value::from_object(ptr));
+        for (obj, key, val, attrs) in [
+            (
+                proto,
+                "constructor",
+                ctor,
+                PROP_WRITABLE | PROP_CONFIGURABLE,
+            ),
+            (ctor, "prototype", proto, PROP_WRITABLE),
+        ] {
+            let ptr = f.get(obj).unwrap().as_ptr().unwrap();
+            let v = f.get(val).unwrap();
+            let vm = f.scope.vm();
+            let atom = vm.roots.atoms.intern(key);
+            if put_own_prop_with_attrs(vm, ptr, atom, v, attrs).is_err() {
+                return FAILED;
+            }
+        }
+        for i in 0..count {
+            let p = unsafe { &*properties.add(i) };
+            let obj = if p.attrs & (1 << 10) != 0 {
+                ctor
+            } else {
+                proto
+            };
+            let status = define(f, obj, p);
+            if status != OK {
+                return status;
+            }
+        }
+        unsafe { out.write(ctor) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_new_target(env: *const Env, info: Raw, out: *mut Raw) -> Status {
+    with_frame(env, |f| {
+        if f.env.active.get() != info || out.is_null() {
+            return INVALID;
+        }
+        let target = f
+            .target
+            .map_or(ptr::null_mut(), |h| f.local(f.scope.get(h)));
+        unsafe { out.write(target) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_new_instance(
+    env: *const Env,
+    ctor: Raw,
+    argc: usize,
+    argv: *const Raw,
+    out: *mut Raw,
+) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() || (argc > 0 && argv.is_null()) {
+            return INVALID;
+        }
+        let Some(ctor) = f.get(ctor) else {
+            return INVALID;
+        };
+        let mut args = Vec::new();
+        if args.try_reserve_exact(argc).is_err() {
+            return FAILED;
+        }
+        for i in 0..argc {
+            let Some(v) = f.get(unsafe { argv.add(i).read() }) else {
+                return INVALID;
+            };
+            args.push(v);
+        }
+        let result = ibex_vm::construct_value(f.scope.vm(), ctor, &args);
+        f.finish(result, out)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_coerce_to_string(env: *const Env, value: Raw, out: *mut Raw) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let Some(v) = f.get(value) else {
+            return INVALID;
+        };
+        if v.is_string() {
+            return f.finish(Ok(v), out);
+        }
+        let vm = f.scope.vm();
+        let result = ibex_vm::coerce::to_string_val(vm, v).and_then(|s| alloc_str_val(vm, &s));
+        f.finish(result, out)
+    })
+}
+
+fn error(env: *const Env, code: Raw, message: Raw, out: *mut Raw, type_error: bool) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let Some(v) = f.get(message) else {
+            return INVALID;
+        };
+        if !v.is_string() || (!code.is_null() && !f.get(code).is_some_and(|v| v.is_string())) {
+            return STRING;
+        }
+        let vm = f.scope.vm();
+        let Ok(msg) = ibex_vm::coerce::to_string_val(vm, v) else {
+            return FAILED;
+        };
+        let e = if type_error {
+            vm.make_type_error(&msg)
+        } else {
+            throw_io(vm, &msg)
+        };
+        let Some(ptr) = e.as_ptr().filter(|_| e.is_object()) else {
+            return FAILED;
+        };
+        let err = f.local(e);
+        if let Some(value) = f.get(code) {
+            let vm = f.scope.vm();
+            let atom = vm.roots.atoms.intern("code");
+            if put_own_prop_unchecked(vm, ptr, atom, value).is_err() {
+                return FAILED;
+            }
+        }
+        unsafe { out.write(err) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_error(
+    env: *const Env,
+    code: Raw,
+    msg: Raw,
+    out: *mut Raw,
+) -> Status {
+    error(env, code, msg, out, false)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_type_error(
+    env: *const Env,
+    code: Raw,
+    msg: Raw,
+    out: *mut Raw,
+) -> Status {
+    error(env, code, msg, out, true)
+}
+
+fn predicate(env: *const Env, value: Raw, out: *mut bool, check: fn(&Vm, Value) -> bool) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let Some(v) = f.get(value) else {
+            return INVALID;
+        };
+        unsafe { out.write(check(f.scope.vm_ref(), v)) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_is_error(env: *const Env, value: Raw, out: *mut bool) -> Status {
+    predicate(env, value, out, |vm, mut v| {
+        if !v.is_object() {
+            return false;
+        }
+        // The VM represents built-in errors as objects with Error prototypes.
+        for _ in 0..256 {
+            let proto = ibex_vm::es2024_ops::prototype_of(vm, v);
+            if proto.is_null() {
+                return false;
+            }
+            if proto == vm.roots.intrinsics.error_proto {
+                return true;
+            }
+            v = Value::from_object(proto);
+        }
+        false
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_is_buffer(env: *const Env, value: Raw, out: *mut bool) -> Status {
+    predicate(env, value, out, |vm, v| buffer(vm, v).is_some())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_array_with_length(
+    env: *const Env,
+    length: usize,
+    out: *mut Raw,
+) -> Status {
+    use ibex_vm::array::{alloc_array, array_set_length};
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let Ok(len) = u32::try_from(length) else {
+            return INVALID;
+        };
+        let vm = f.scope.vm();
+        let Ok(a) = alloc_array(vm, 4, ibex_heap::ElementsKind::HoleyValues) else {
+            return FAILED;
+        };
+        let arr = f.local(Value::from_object(a));
+        if array_set_length(f.scope.vm(), a, len).is_err() {
+            return FAILED;
+        }
+        unsafe { out.write(arr) };
+        OK
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_array(env: *const Env, out: *mut Raw) -> Status {
+    unsafe { napi_create_array_with_length(env, 0, out) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_is_array(env: *const Env, value: Raw, out: *mut bool) -> Status {
+    predicate(env, value, out, |vm, v| {
+        ibex_vm::array_generic::is_array_cell(vm, v).is_some()
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_array_length(env: *const Env, value: Raw, out: *mut u32) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let Some(v) = f.get(value) else {
+            return INVALID;
+        };
+        let vm = f.scope.vm_ref();
+        let Some(a) = ibex_vm::array_generic::is_array_cell(vm, v) else {
+            return 8;
+        };
+        unsafe { out.write(ibex_vm::array::array_len(vm, a) as u32) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_set_element(env: *const Env, obj: Raw, index: u32, value: Raw) -> Status {
+    with_frame(env, |f| {
+        let (Some(obj), Some(v)) = (f.get(obj), f.get(value)) else {
+            return INVALID;
+        };
+        if !obj.is_object() {
+            return OBJECT;
+        }
+        let result = ibex_vm::array_generic::elem_set(f.scope.vm(), obj, index.into(), v);
+        f.finish(result.map(|_| Value::UNDEFINED), ptr::null_mut())
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_element(
+    env: *const Env,
+    obj: Raw,
+    index: u32,
+    out: *mut Raw,
+) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let Some(obj) = f.get(obj) else {
+            return INVALID;
+        };
+        if !obj.is_object() {
+            return OBJECT;
+        }
+        let result = ibex_vm::array_generic::elem_get(f.scope.vm(), obj, index.into());
+        f.finish(result, out)
     })
 }

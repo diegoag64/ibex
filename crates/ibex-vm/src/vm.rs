@@ -172,6 +172,9 @@ pub fn laser_arith_dispatch_active() -> bool {
 }
 
 pub struct Vm {
+    /// @ref LLP 0019.003#61-native-addons — Drop first so native workers finish before heap storage is released.
+    #[cfg(feature = "host-native-state")]
+    pub host_native_state: Option<Box<dyn core::any::Any>>,
     pub heap: Heap,
     pub roots: VmRoots,
     pub shapes: ShapeTable,
@@ -274,9 +277,6 @@ pub struct Vm {
     /// Per-VM opaque storage for descriptor-driven native SEAM C leaves (`LLP 0020.027 §3.2`).
     /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
     pub host_seam_registry: Option<Box<dyn core::any::Any>>,
-    /// @ref LLP 0019.003#61-native-addons — VM-local host state, never copied to a new realm.
-    #[cfg(feature = "host-native-state")]
-    pub host_native_state: Option<Box<dyn core::any::Any>>,
 }
 
 impl Vm {

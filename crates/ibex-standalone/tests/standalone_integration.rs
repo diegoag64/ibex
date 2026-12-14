@@ -1245,3 +1245,171 @@ console.log('disabled');"#,
         "{out:?}"
     );
 }
+
+// @ref LLP 0019.003#61-native-addons — native work owns data until completion or shutdown.
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn native_work_keeps_wrapped_objects_alive_and_joins_before_cleanup() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("ibex-native-work-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("work.c"),
+        r#"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+typedef void *H;
+typedef H (*callback)(H,H);
+typedef void (*finalizer)(H,H,H);
+extern int napi_define_class(H,const char*,size_t,callback,H,size_t,H,H*);
+extern int napi_get_new_target(H,H,H*);
+extern int napi_get_cb_info(H,H,size_t*,H*,H*,H*);
+extern int napi_create_reference(H,H,unsigned,H*);
+extern int napi_reference_ref(H,H,unsigned*);
+extern int napi_reference_unref(H,H,unsigned*);
+extern int napi_delete_reference(H,H);
+extern int napi_get_reference_value(H,H,H*);
+extern int napi_wrap(H,H,H,finalizer,H,H*);
+extern int napi_unwrap(H,H,H*);
+extern int napi_remove_wrap(H,H,H*);
+extern int napi_create_external(H,H,finalizer,H,H*);
+extern int napi_get_value_external(H,H,H*);
+extern int napi_create_async_work(H,H,H,void(*)(H,H),void(*)(H,int,H),H,H*);
+extern int napi_queue_async_work(H,H);
+extern int napi_cancel_async_work(H,H);
+extern int napi_delete_async_work(H,H);
+extern int napi_call_function(H,H,H,size_t,H*,H*);
+extern int napi_add_env_cleanup_hook(H,void(*)(H),H);
+extern int napi_get_buffer_info(H,H,H*,size_t*);
+#define CHECK(x) do { if (!(x)) abort(); } while(0)
+static H owner, receiver, fn, buffer, jobs[5];
+static pthread_t main_thread;
+static atomic_int released, executed;
+static int completed, finalized;
+static unsigned char *bytes;
+
+static void execute(H env, H data) {
+  CHECK(owner==env && !pthread_equal(main_thread, pthread_self()));
+  CHECK(data!=jobs+4);
+  while (!atomic_load(&released)) usleep(100);
+  usleep(20000);
+  CHECK(bytes[0]==42);
+  atomic_fetch_add(&executed,1);
+}
+static void complete(H env, int status, H data) {
+  CHECK(owner==env && pthread_equal(main_thread, pthread_self()));
+  CHECK(status==(data==jobs+4 ? 11 : 0));
+  CHECK(!napi_delete_async_work(env,*(H*)data));
+  if (++completed!=5) return;
+  H obj, cb, state;
+  CHECK(!napi_get_reference_value(env,receiver,&obj) && obj);
+  CHECK(!napi_unwrap(env,obj,&state) && state==jobs);
+  CHECK(!napi_get_reference_value(env,fn,&cb) && cb);
+  CHECK(!napi_call_function(env,obj,cb,0,NULL,NULL));
+  CHECK(!napi_delete_reference(env,fn) && !napi_delete_reference(env,buffer));
+  unsigned count;
+  CHECK(!napi_reference_unref(env,receiver,&count) && count==0);
+}
+static void finalize(H env,H data,H hint) {
+  CHECK(data==jobs && hint==jobs+1 && !finalized++);
+  if (completed==5) {
+    H obj;
+    CHECK(!napi_get_reference_value(env,receiver,&obj) && !obj);
+    puts("collected"); fflush(stdout);
+  }
+  CHECK(!napi_delete_reference(env,receiver));
+}
+static H construct(H env,H info) {
+  H obj, target, args[3], ext, value;
+  size_t n=3, len;
+  CHECK(!napi_get_new_target(env,info,&target) && target);
+  CHECK(!napi_get_cb_info(env,info,&n,args,&obj,NULL) && n==3);
+  CHECK(!napi_create_external(env,jobs,NULL,NULL,&ext));
+  CHECK(!napi_get_value_external(env,ext,&value) && value==jobs);
+  CHECK(!napi_wrap(env,obj,jobs,finalize,jobs+1,NULL));
+  CHECK(!napi_remove_wrap(env,obj,&value) && value==jobs);
+  CHECK(!napi_wrap(env,obj,jobs,finalize,jobs+1,&receiver));
+  unsigned count;
+  CHECK(!napi_reference_ref(env,receiver,&count) && count==1);
+  CHECK(!napi_create_reference(env,args[0],1,&fn));
+  CHECK(!napi_create_reference(env,args[1],1,&buffer));
+  CHECK(!napi_get_buffer_info(env,args[1],&value,&len) && len==1);
+  bytes=value;
+  for(int i=0;i<5;i++) {
+    CHECK(!napi_create_async_work(env,NULL,args[2],execute,complete,jobs+i,jobs+i));
+    CHECK(!napi_queue_async_work(env,jobs[i]));
+  }
+  CHECK(!napi_cancel_async_work(env,jobs[4]));
+  atomic_store(&released,1);
+  return NULL;
+}
+static void cleanup(H data) {
+  CHECK(atomic_load(&executed)==4);
+  puts("joined"); fflush(stdout);
+}
+H napi_register_module_v1(H env,H exports) {
+  H ctor;
+  owner=env;
+  main_thread=pthread_self();
+  CHECK(!napi_add_env_cleanup_hook(env,cleanup,NULL));
+  CHECK(!napi_define_class(env,"Task",4,construct,NULL,0,NULL,&ctor));
+  return ctor;
+}
+"#,
+    )
+    .unwrap();
+    let mut cc = Command::new("cc");
+    if cfg!(target_os = "macos") {
+        cc.args(["-bundle", "-undefined", "dynamic_lookup"]);
+    } else {
+        cc.args(["-shared", "-fPIC"]);
+    }
+    let output = cc
+        .current_dir(&dir)
+        .args(["-pthread", "work.c", "-o", "work.node"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    fs::write(
+        dir.join("app.cjs"),
+        r#"'use strict';
+const Task = require('./work.node');
+const store = new (require('node:async_hooks').AsyncLocalStorage)();
+store.run('inside', () => {
+  const task = new Task(function () {
+    console.log(store.getStore(), this instanceof Task, this.n);
+  }, Buffer.from([42]), 'operation');
+  task.n = 99;
+});
+if (process.argv[2] === 'fail') throw new Error('early shutdown');
+process.on('beforeExit', () => console.log('idle'));
+console.log('queued');"#,
+    )
+    .unwrap();
+    for mode in ["ok", "fail"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ibex"))
+            .current_dir(&dir)
+            .env("IBEX_GC_STRESS", "1")
+            .args(["app.cjs", mode])
+            .output()
+            .unwrap();
+        if mode == "ok" {
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                "queued\ninside true 99\ncollected\nidle\njoined\n"
+            );
+        } else {
+            assert!(!out.status.success(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("early shutdown"),
+                "{out:?}"
+            );
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), "joined\n");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

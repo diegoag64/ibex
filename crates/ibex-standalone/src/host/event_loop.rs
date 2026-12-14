@@ -29,6 +29,8 @@ use crate::host::ws_ops::WsEvent;
 
 /// Events delivered from background helper threads into the single-threaded VM turn loop.
 pub enum HostEvent {
+    #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+    NativeWork(usize),
     Fs(Box<super::fs_ops::FsEvent>),
     StdinChunk(Vec<u8>),
     StdinEof,
