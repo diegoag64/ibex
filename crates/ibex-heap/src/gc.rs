@@ -189,7 +189,7 @@ impl Heap {
     ) -> Result<Self, &'static str> {
         // Reserve room for template + nursery + two old-gen semi-spaces so major GC can compact in-cage.
         // Live heap memory is bounded by `max_heap_bytes` (`charged_bytes()` <= `max_heap_bytes`);
-        // the second semi-space is virtual-only demand-paged VA released via `advise_dontneed` after major GC.
+        // Windows charges commit for both semi-spaces even after retired pages are discarded.
         let layout = Self::compute_layout(max_heap_bytes)?;
         let cage = Cage::reserve_with_mode(layout.cage_len, hardened_va)?;
         let gc_stress = std::env::var_os("IBEX_GC_STRESS").is_some_and(|v| v == "1");
