@@ -1040,7 +1040,137 @@ export function init(host, handle, listenerAccess) {
     }
   }
 
-  const ttyMod = { isatty: (fd) => host.isTty(fd | 0) };
+  // @ref LLP 0019.003#4-scheduling — readline and TTY streams write the same
+  // control sequences and propagate the destination's backpressure.
+  function control(stream, text, callback) {
+    if (callback !== undefined && typeof callback !== "function") throw eventTypeError("callback");
+    if (stream == null || !text) {
+      if (callback) proc.nextTick(callback, null);
+      return true;
+    }
+    return stream.write(text, callback);
+  }
+  function clearLine(stream, direction, callback) {
+    return control(stream, direction < 0 ? "\x1b[1K" : direction > 0 ? "\x1b[0K" : "\x1b[2K", callback);
+  }
+  function clearScreenDown(stream, callback) { return control(stream, "\x1b[0J", callback); }
+  function moveCursor(stream, dx, dy, callback) {
+    let text = "";
+    if (dx) text += "\x1b[" + Math.abs(dx) + (dx < 0 ? "D" : "C");
+    if (dy) text += "\x1b[" + Math.abs(dy) + (dy < 0 ? "A" : "B");
+    return control(stream, text, callback);
+  }
+  function cursorTo(stream, x, y, callback) {
+    if (typeof y === "function") { callback = y; y = undefined; }
+    if (Number.isNaN(x) || Number.isNaN(y))
+      throw Object.assign(new TypeError("Invalid cursor coordinate"), {code:"ERR_INVALID_ARG_VALUE"});
+    const row = typeof y === "number";
+    if (typeof x !== "number") {
+      if (row) throw Object.assign(new TypeError("Cannot set cursor row without setting its column"),
+        {code:"ERR_INVALID_CURSOR_POS"});
+      return control(stream, "", callback);
+    }
+    return control(stream, "\x1b[" + (row ? (y+1) + ";" + (x+1) + "H" : (x+1) + "G"), callback);
+  }
+  function colorDepth(env = proc.env) {
+    if (env.FORCE_COLOR !== undefined) {
+      switch (String(env.FORCE_COLOR)) {
+        case "": case "true": case "1": return 4;
+        case "2": return 8;
+        case "3": return 24;
+        default: return 1;
+      }
+    }
+    if (env.NODE_DISABLE_COLORS !== undefined || env.NO_COLOR !== undefined || env.TERM === "dumb") return 1;
+    if (env.TMUX) return 24;
+    if (env.CI !== undefined) {
+      if (env.GITHUB_ACTIONS !== undefined || env.CIRCLECI !== undefined) return 24;
+      if (env.TRAVIS !== undefined || env.GITLAB_CI !== undefined || env.APPVEYOR !== undefined ||
+          env.BUILDKITE !== undefined || env.DRONE !== undefined || env.CI_NAME === "codeship") return 8;
+      return 1;
+    }
+    if (env.TEAMCITY_VERSION) return /^(?:9\.(?!0\.)\d+\.|\d{2,}\.)/.test(env.TEAMCITY_VERSION) ? 4 : 1;
+    switch (env.TERM_PROGRAM) {
+      case "iTerm.app": return parseInt(env.TERM_PROGRAM_VERSION, 10) >= 3 ? 24 : 8;
+      case "HyperTerm": case "MacTerm": return 24;
+      case "Apple_Terminal": return 8;
+    }
+    const term = String(env.TERM || "").toLowerCase();
+    if (env.COLORTERM === "truecolor" || env.COLORTERM === "24bit" || term === "truecolor" || term === "xterm-kitty") return 24;
+    if (/^xterm-256/.test(term)) return 8;
+    if (env.COLORTERM || /^(ansi|color|console|cygwin|linux|rxvt|screen|vt100|vt220|xterm|konsole|gnome|putty|st$)|color/.test(term)) return 4;
+    return 1;
+  }
+  function isatty(fd) { return Number.isInteger(fd) && fd >= 0 && fd <= 2 && host.isTty(fd); }
+  function validateTerminal(fd, input) {
+    if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff)
+      throw Object.assign(new RangeError('"fd" must be a positive integer: ' + String(fd)), {code:"ERR_INVALID_FD"});
+    if (!isatty(fd) || input !== (fd === 0)) {
+      const info = {code:"EINVAL", message:"invalid argument", errno:-22, syscall:"uv_tty_init"};
+      throw Object.assign(new Error("TTY initialization failed: uv_tty_init returned EINVAL (invalid argument)"),
+        {name:"SystemError", code:"ERR_TTY_INIT_FAILED", info});
+    }
+  }
+  // @ref LLP 0019.001#31-process--tty-ownership-exact-terminal-is-sole-owner — use
+  // the existing input owner and output sinks, including after snapshot restore.
+  function ReadStream(fd) {
+    validateTerminal(fd, true);
+    return proc.stdin;
+  }
+  Object.setPrototypeOf(ReadStream.prototype, Readable.prototype);
+  function WriteStream(fd) {
+    validateTerminal(fd, false);
+    const output = fd === 1 ? proc.stdout : proc.stderr;
+    const stream = Reflect.construct(modules["node:stream"].Writable,
+      [{write(bytes, encoding, done) { output.write(bytes, encoding, done); }}], new.target || WriteStream);
+    stream.fd = fd;
+    stream.isTTY = true;
+    stream.columns = output.columns;
+    stream.rows = output.rows;
+    return stream;
+  }
+  const outputProto = WriteStream.prototype;
+  Object.setPrototypeOf(outputProto, modules["node:stream"].Writable.prototype);
+  Object.assign(outputProto, {
+    isTTY:true,
+    getColorDepth:colorDepth,
+    hasColors(count, env) {
+      if (arguments.length === 0 || arguments.length === 1 && (count === undefined || count && typeof count === "object")) {
+        env = count;
+        count = 16;
+      }
+      if (typeof count !== "number") {
+        const actual = count == null ? String(count) : "type " + typeof count + " (" + utilInspect(count) + ")";
+        throw Object.assign(new TypeError('The "count" argument must be of type number. Received ' + actual),
+          {code:"ERR_INVALID_ARG_TYPE"});
+      }
+      if (!Number.isSafeInteger(count) || count < 2) {
+        const rule = Number.isInteger(count) ? ">= 2 && <= 9007199254740991" : "an integer";
+        throw Object.assign(new RangeError('The value of "count" is out of range. It must be ' + rule + ". Received " + count),
+          {code:"ERR_OUT_OF_RANGE"});
+      }
+      return count <= 2 ** this.getColorDepth(env);
+    },
+    getWindowSize() { return [this.columns, this.rows]; },
+    cursorTo(...args) { return modules["node:readline"].cursorTo(this, ...args); },
+    moveCursor(...args) { return modules["node:readline"].moveCursor(this, ...args); },
+    clearLine(...args) { return modules["node:readline"].clearLine(this, ...args); },
+    clearScreenDown(...args) { return modules["node:readline"].clearScreenDown(this, ...args); },
+  });
+  function refreshTerminals() {
+    function refresh(stream, base, terminal) {
+      const current = Object.getPrototypeOf(stream);
+      if (current === (stream.isTTY ? base : terminal))
+        Object.setPrototypeOf(stream, stream.isTTY ? terminal : base);
+    }
+    const base = modules["node:stream"].Writable.prototype;
+    refresh(proc.stdout, base, outputProto);
+    refresh(proc.stderr, base, outputProto);
+    refresh(proc.stdin, Readable.prototype, ReadStream.prototype);
+  }
+  refreshTerminals();
+  handle._ctx.refreshTerminals = refreshTerminals;
+  const ttyMod = { isatty, ReadStream, WriteStream };
   // @ref LLP 0019.003#45-worker-threads — pool timings use a fixed number of bins
   // per power of two. Store counts instead of retaining every task duration.
   function histogramRange(name) {
@@ -1188,7 +1318,7 @@ export function init(host, handle, listenerAccess) {
     });
   }
 
-  modules["node:readline"] = { Interface, createInterface, emitKeypressEvents };
+  modules["node:readline"] = { Interface, createInterface, emitKeypressEvents, cursorTo, moveCursor, clearLine, clearScreenDown };
   modules["node:readline/promises"] = { Interface, createInterface: createPromiseInterface, emitKeypressEvents };
   modules["node:querystring"] = qsMod;
   modules["node:perf_hooks"] = perfHooks;

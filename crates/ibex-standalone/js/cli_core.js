@@ -755,6 +755,7 @@ export function init(host, standalone, buffers) {
     host.stdinStart();
     syncStdinRef();
   }});
+  stdinStream.fd = 0;
   stdinStream.isTTY = host.isTty(0);
   for (const method of ["pause", "resume", "destroy"]) {
     stdinStream[method] = function (...args) {
@@ -773,6 +774,7 @@ export function init(host, standalone, buffers) {
 
   const ttySz = host.ttySize();
   const stdoutStream = new Writable();
+  stdoutStream.fd = 1;
   stdoutStream.isTTY = host.isTty(1);
   stdoutStream.columns = ttySz.columns;
   stdoutStream.rows = ttySz.rows;
@@ -786,6 +788,7 @@ export function init(host, standalone, buffers) {
   };
 
   const stderrStream = new Writable();
+  stderrStream.fd = 2;
   stderrStream.isTTY = host.isTty(2);
   stderrStream.columns = ttySz.columns;
   stderrStream.rows = ttySz.rows;
@@ -1046,6 +1049,7 @@ export function init(host, standalone, buffers) {
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
     stderrStream.isTTY = host.isTty(2); stderrStream.columns = sz.columns; stderrStream.rows = sz.rows;
+    handle._ctx.refreshTerminals?.();
     stdinRefed = true;
     stdinStream._ended = false;
     proc.exitCode = undefined;
