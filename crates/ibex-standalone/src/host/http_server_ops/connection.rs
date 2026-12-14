@@ -293,7 +293,12 @@ impl AsyncWrite for Tracked {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let this = &mut *self;
+        this.pipeline
+            .lock()
+            .unwrap()
+            .writer
+            .poll_write(cx, &mut this.io, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_flush(cx)
@@ -407,7 +412,10 @@ impl Listener {
         }
 
         // Node allows sendDate to vary on every response.
-        builder.title_case_headers(true).auto_date_header(false);
+        builder
+            .title_case_headers(true)
+            .auto_date_header(false)
+            .writev(false);
         let pipeline = pipeline::Pipeline::new(cfg.clone(), c.clone(), tx.clone(), pending);
         let mut io = Tracked {
             io,

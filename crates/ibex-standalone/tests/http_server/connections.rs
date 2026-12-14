@@ -18,6 +18,146 @@ const open = server => connect(server.address().port,'127.0.0.1');
     check_http_client(name, &program, "ok\n");
 }
 
+// @ref LLP 0019.003#5-http-server — verify both directions at actual wire boundaries.
+#[test]
+fn chunked_response_trailers_survive_backpressure_and_socket_reuse() {
+    check(
+        "response-trailers.mjs",
+        r#"
+import {request} from 'node:http';
+const fragment = Buffer.from('0\r\n\r\nHTTP/1.1 200 OK\r\nX-CaSe: fake\r\n\r\n\xff','latin1');
+const payload = Buffer.concat(Array.from({length:1024},()=>fragment));
+const server = createServer({uniqueHeaders:['x-list']},(req,res)=>{
+  req.resume();
+  res.setHeader('x-CaSe','yes');
+  if (req.url === '/fixed') {
+    res.addTrailers({'X-Skip':'ignored'});
+    res.end('fixed');
+    return;
+  }
+  if (req.url === '/close') {
+    res.removeHeader('Connection');
+    res.removeHeader('Content-Length');
+    res.removeHeader('Transfer-Encoding');
+    res.end('until EOF');
+    return;
+  }
+  for (let i=0;i<128;i++) res.setHeader('X-extra'+i,'v');
+  res.setHeader('Trailer','X-a, X-list');
+  res.flushHeaders();
+  for (let i=0;i<48;i++) res.write(payload);
+  res.addTrailers({'Old':'discard'});
+  res.addTrailers([['x-A','one'],['X-a','two'],['X-list',['a','b']]]);
+  res.end();
+});
+await listen(server);
+async function get(path) {
+  const req = request({host:'127.0.0.1',port:server.address().port,path});
+  const reply = once(req,'response');
+  req.end();
+  const [res] = await reply;
+  assert.deepEqual(res.rawHeaders.slice(0,2),['x-CaSe','yes']);
+  const parts = [];
+  for await (const part of res) parts.push(part);
+  return {res,body:Buffer.concat(parts)};
+}
+const {body,res} = await get('/');
+assert.equal(res.headers['x-extra127'],'v');
+assert.equal(body.length,payload.length*48);
+for (let i=0; i<body.length; i+=payload.length)
+  assert.ok(body.subarray(i,i+payload.length).equals(payload));
+assert.deepEqual(res.rawTrailers,['x-A','one','X-a','two','X-list','a; b']);
+assert.deepEqual(res.trailersDistinct['x-a'],['one','two']);
+const next = await get('/fixed');
+assert.equal(next.body.toString(),'fixed');
+assert.deepEqual(next.res.rawTrailers,[]);
+const last = await get('/close');
+assert.equal(last.body.toString(),'until EOF');
+assert.equal(last.res.httpVersion,'1.1');
+for (const key of ['content-length','transfer-encoding','connection'])
+  assert.equal(last.res.headers[key],undefined);
+server.close();
+"#,
+    );
+}
+
+#[test]
+fn fragmented_upload_trailers_precede_the_next_pipelined_head() {
+    check(
+        "request-trailers.mjs",
+        r#"
+const server = createServer((req,res)=>{
+  if (req.url === '/first') {
+    req.once('end',()=>{
+      assert.deepEqual(req.rawTrailers,['X-t','one','x-T','two']);
+      assert.deepEqual(req.trailersDistinct['x-t'],['one','two']);
+      res.writeHead(200,{'X-FiRst':'a'});
+      res.addTrailers({'X-CheCk':'ok'});
+      res.end('done');
+    });
+    req.resume();
+  } else {
+    res.setHeader('X-SeConD','b');
+    res.end('second');
+  }
+});
+await listen(server);
+const socket = open(server);
+let text = '';
+socket.setEncoding('latin1');
+socket.on('data',x=>text+=x);
+const end = once(socket,'end');
+socket.write("POST /first HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n");
+const body = "0\r\nX-t: bad\r\n\r\n";
+socket.write(body.length.toString(16)+";k=v\r\n"+body+"\r\n0\r\nX-t: o");
+await new Promise(r=>setTimeout(r,10));
+socket.write("ne\r\nx-T: two\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+await end;
+assert.ok(text.includes('\r\nX-FiRst: a\r\n'));
+assert.ok(text.includes('4\r\ndone\r\n0\r\nX-CheCk: ok\r\n\r\nHTTP/1.1 200 OK\r\n'));
+assert.ok(text.includes('\r\nX-SeConD: b\r\n'));
+assert.ok(text.endsWith('\r\n\r\nsecond'));
+socket.destroy();
+server.close();
+"#,
+    );
+}
+
+#[test]
+fn early_response_still_delivers_buffered_request_trailers() {
+    check(
+        "early-trailers.mjs",
+        r#"
+import {request} from 'node:http';
+let done;
+const read = new Promise(resolve=>done=resolve);
+const server = createServer((req,res)=>{
+  server.close();
+  req.once('end',()=>{
+    assert.ok(req.complete);
+    assert.deepEqual(req.rawTrailers,['x-EnD','received']);
+    done();
+  });
+  req.resume();
+  res.setHeader('Trailer','X-Ack');
+  res.addTrailers({'X-Ack':'accepted'});
+  res.end('ok');
+});
+await listen(server);
+const req = request({host:'127.0.0.1',port:server.address().port,method:'POST',
+  headers:{'Transfer-Encoding':'chunked'}});
+const reply = once(req,'response');
+req.addTrailers({'x-EnD':'received'});
+req.end('hello');
+const [res] = await reply;
+const end = once(res,'end');
+res.resume();
+await Promise.all([read,end]);
+assert.deepEqual(res.rawTrailers,['X-Ack','accepted']);
+"#,
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — exercise both normal and read-ahead
 // dispatch with a real TCP peer. Assert the presentation as well as the map.
 #[test]

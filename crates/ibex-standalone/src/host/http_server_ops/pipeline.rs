@@ -37,6 +37,7 @@ impl Queued {
 }
 
 pub(super) struct Pipeline {
+    pub(super) writer: response::Writer,
     cfg: Arc<ServerConfig>,
     connection: Arc<HttpConnection>,
     tx: std::sync::mpsc::Sender<HostEvent>,
@@ -52,6 +53,7 @@ pub(super) struct Pipeline {
     searched: usize,
     observed: Vec<u8>,
     body_left: Option<u64>,
+    trailers: Option<Arc<Mutex<TrailerCapture>>>,
 }
 
 // @ref LLP 0019.003#5-http-server — retain wire spelling and interleaving
@@ -71,20 +73,25 @@ fn remember_fields(req: &mut Request, bytes: &[u8]) {
     {
         return;
     }
-    // HeaderMap groups repeated fields. Require byte equality within
-    // every group before exposing the original sequence.
+    if let Some(fields) = matched(head.headers, req.headers()) {
+        req.extensions_mut().insert(fields);
+    }
+}
+
+// HeaderMap groups repeated fields. Require byte equality within
+// every group before exposing the original sequence.
+fn matched(raw: &[httparse::Header<'_>], headers: &http::HeaderMap) -> Option<WireFields> {
+    if raw.len() != headers.len() {
+        return None;
+    }
     let mut seen = HashMap::new();
-    let mut fields = Vec::with_capacity(head.headers.len());
-    for field in head.headers {
-        let Ok(name) = HeaderName::from_bytes(field.name.as_bytes()) else {
-            return;
-        };
+    let mut fields = Vec::with_capacity(raw.len());
+    for field in raw {
+        let name = HeaderName::from_bytes(field.name.as_bytes()).ok()?;
         let index = seen.entry(name.clone()).or_insert(0);
-        let Some(value) = req.headers().get_all(name).iter().nth(*index) else {
-            return;
-        };
+        let value = headers.get_all(name).iter().nth(*index)?;
         if value.as_bytes() != field.value {
-            return;
+            return None;
         }
         *index += 1;
         fields.push((
@@ -92,7 +99,68 @@ fn remember_fields(req: &mut Request, bytes: &[u8]) {
             field.value.iter().copied().map(char::from).collect(),
         ));
     }
-    req.extensions_mut().insert(WireFields(fields));
+    Some(WireFields(fields))
+}
+
+// @ref LLP 0019.003#5-http-server — copy only chunk size lines and final
+// fields. No decision here changes the bytes or boundaries sent to Hyper.
+#[derive(Default)]
+pub(super) struct TrailerCapture {
+    line: Vec<u8>,
+    skip: u64,
+    final_chunk: bool,
+    stopped: bool,
+}
+
+impl TrailerCapture {
+    fn observe(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.stopped {
+            if self.skip > 0 {
+                let n = self.skip.min(bytes.len() as u64);
+                self.skip -= n;
+                bytes = &bytes[n as usize..];
+                continue;
+            }
+            let n = bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(bytes.len(), |i| i + 1);
+            if self.line.len() + n > MAX_BYTES {
+                self.stopped = true;
+                return;
+            }
+            self.line.extend_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            if self.final_chunk {
+                self.stopped = self.line == b"\r\n" || self.line.ends_with(b"\r\n\r\n");
+            } else if self.line.ends_with(b"\n") {
+                let Ok(httparse::Status::Complete((_, size))) =
+                    httparse::parse_chunk_size(&self.line)
+                else {
+                    self.stopped = true;
+                    return;
+                };
+                self.line.clear();
+                self.final_chunk = size == 0;
+                if size > 0 {
+                    self.skip = size.saturating_add(2);
+                }
+            }
+        }
+    }
+
+    pub(super) fn fields(&self, headers: &http::HeaderMap) -> Option<WireFields> {
+        if !self.final_chunk || !self.stopped {
+            return None;
+        }
+        let mut slots = [httparse::EMPTY_HEADER; 100];
+        let httparse::Status::Complete((_, raw)) =
+            httparse::parse_headers(&self.line, &mut slots).ok()?
+        else {
+            return None;
+        };
+        matched(raw, headers)
+    }
 }
 
 fn eligible(req: &Request) -> bool {
@@ -122,6 +190,7 @@ impl Pipeline {
         pending: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
     ) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
+            writer: response::Writer::default(),
             cfg,
             connection,
             tx,
@@ -135,6 +204,7 @@ impl Pipeline {
             searched: 0,
             observed: Vec::new(),
             body_left: Some(0),
+            trailers: None,
         }))
     }
 
@@ -154,6 +224,7 @@ impl Pipeline {
         mut req: Request,
     ) -> impl Future<Output = Reply> + use<> {
         let mut state = shared.lock().unwrap();
+        let head_only = req.method() == http::Method::HEAD;
         let next = state.queue.pop_front();
         if next.is_none() {
             remember_fields(&mut req, &state.observed);
@@ -170,6 +241,11 @@ impl Pipeline {
         };
         // Once an upload has begun, its framing and any bytes following
         // the body belong exclusively to the connection's own parser.
+        state.trailers = state.body_left.is_none().then(|| {
+            let capture = Arc::new(Mutex::new(TrailerCapture::default()));
+            req.extensions_mut().insert(capture.clone());
+            capture
+        });
         state.enabled &= eligible(&req);
         state.waiting = state.enabled && !closing(&req);
         let task = if let Some(Queued {
@@ -201,8 +277,11 @@ impl Pipeline {
         };
         let shared = shared.clone();
         futures_util::future::Either::Right(async move {
-            let result = task.await;
+            let mut result = task.await;
             let mut state = shared.lock().unwrap();
+            if let Ok(reply) = &mut result {
+                state.writer.enqueue(reply, head_only);
+            }
             // Once the service future has returned headers, Hyper can
             // still be waiting for writes from the same handler.
             if state.waiting
@@ -292,6 +371,9 @@ impl Pipeline {
         }
         if self.body_left.is_none() {
             self.observed.clear();
+            if let Some(capture) = &self.trailers {
+                capture.lock().unwrap().observe(buf);
+            }
         }
         // Hyper may have buffered the last body bytes before calling
         // the service. A completed upload supersedes our byte count.

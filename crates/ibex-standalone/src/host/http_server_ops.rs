@@ -45,6 +45,7 @@ use super::tcp_ops::{self, BoundListener, HttpIo, SocketPath, Upgrade};
 
 mod connection;
 mod pipeline;
+mod response;
 mod upload;
 
 pub const OP_HTTP_SRV_LISTEN: u16 = 90;
@@ -174,6 +175,8 @@ enum OutboundBody {
 }
 
 struct OutboundResponse {
+    close_delimited: bool,
+    trailers: Option<response::Trailers>,
     exhausted: bool,
     status: StatusCode,
     reason: Option<hyper::ext::ReasonPhrase>,
@@ -350,6 +353,7 @@ impl hyper::body::Body for HyperRespBody {
 }
 
 struct PendingReqChannels {
+    trailers: Option<response::Trailers>,
     upload: Option<upload::Reader>,
     upgrade: Option<Arc<HttpConnection>>,
     head_tx: Option<oneshot::Sender<OutboundResponse>>,
@@ -469,6 +473,7 @@ fn simple_response(status: StatusCode, body: &'static str) -> hyper::Response<Hy
 
 fn build_hyper_response(out: OutboundResponse, node_http: bool) -> hyper::Response<HyperRespBody> {
     let mut b = hyper::Response::builder().status(out.status);
+    let mut names = Vec::new();
     if let Some(reason) = out.reason {
         b = b.extension(reason);
     }
@@ -481,8 +486,28 @@ fn build_hyper_response(out: OutboundResponse, node_http: bool) -> hyper::Respon
             HeaderValue::from_str(&v).ok()
         };
         if let (Ok(hn), Some(hv)) = (HeaderName::from_bytes(k.as_bytes()), value) {
+            if node_http {
+                names.push(k);
+            }
             b = b.header(hn, hv);
         }
+    }
+    if node_http {
+        // @ref LLP 0019.003#5-http-server — select Hyper's close-delimited
+        // encoder when automatic framing was explicitly removed.
+        let close_delimited = out.close_delimited
+            && !names.iter().any(|name| {
+                name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("transfer-encoding")
+            });
+        if close_delimited {
+            b = b.version(http::Version::HTTP_10);
+        }
+        b = b.extension(response::Fields {
+            names,
+            trailers: out.trailers,
+            close_delimited,
+        });
     }
     let body = match out.body {
         OutboundBody::Full(bytes) => HyperRespBody::Full(FullRespBody {
@@ -627,10 +652,13 @@ async fn handle_hyper_request(
 
     // @ref LLP 0019.003#5-http-server — only the Node server pulls
     // request bodies incrementally. The Web listener gets a validated body.
+    let capture = req
+        .extensions_mut()
+        .remove::<Arc<Mutex<pipeline::TrailerCapture>>>();
     let mut incoming = req.into_body();
     let streaming = cfg.node_http && !hyper::body::Body::is_end_stream(&incoming);
     let (upload, source) = if streaming {
-        let (reader, source) = upload::channel();
+        let (reader, source) = upload::channel(capture);
         (Some(reader), Some(source))
     } else {
         (None, None)
@@ -669,6 +697,7 @@ async fn handle_hyper_request(
     pending_map.lock().unwrap().insert(
         req_id,
         PendingReqChannels {
+            trailers: None,
             upload,
             upgrade,
             head_tx: Some(head_tx),
@@ -1111,6 +1140,8 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 && let Some(tx) = ch.head_tx.take()
             {
                 let _ = tx.send(OutboundResponse {
+                    close_delimited: false,
+                    trailers: None,
                     exhausted: false,
                     status,
                     reason: None,
@@ -1168,8 +1199,13 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 } else {
                     ch.stream_tx = Some(stream_tx);
                 }
+                if args.get(8).and_then(|v| v.as_bool()) == Some(true) {
+                    ch.trailers = Some(response::Trailers::default());
+                }
                 let ok = head_tx
                     .send(OutboundResponse {
+                        close_delimited: args.get(9).and_then(|v| v.as_bool()) == Some(true),
+                        trailers: ch.trailers.clone(),
                         exhausted: args.get(7).and_then(|v| v.as_bool()) == Some(true),
                         status,
                         reason,
@@ -1236,11 +1272,20 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
         }
         OP_HTTP_SRV_RESP_END => {
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let trailers = match args.get(1).filter(|v| v.is_object()) {
+                Some(&v) => response::trailers(read_header_pairs(vm, v)?),
+                None => None,
+            };
             // Finish the outgoing stream now. Its request can still be
             // streaming and needs its read handle through the final frame.
             let pending = shared_pending_map();
             let mut map = pending.lock().unwrap();
             if let Some(p) = map.get_mut(&req_id) {
+                // Publish before dropping the sender. This also works when
+                // every slot in the body channel contains a queued chunk.
+                if let (Some(slot), Some(bytes)) = (p.trailers.take(), trailers) {
+                    let _ = slot.set(bytes);
+                }
                 p.stream_tx = None;
                 if p.upload.is_none() {
                     map.remove(&req_id);

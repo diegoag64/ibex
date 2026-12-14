@@ -11,11 +11,12 @@ pub(super) struct Reader {
 }
 
 pub(super) struct Source {
+    capture: Option<Arc<Mutex<pipeline::TrailerCapture>>>,
     demand: tokio_mpsc::Receiver<()>,
     cancel: oneshot::Receiver<()>,
 }
 
-pub(super) fn channel() -> (Reader, Source) {
+pub(super) fn channel(capture: Option<Arc<Mutex<pipeline::TrailerCapture>>>) -> (Reader, Source) {
     let (demand, rx) = tokio_mpsc::channel(1);
     let (stop, cancel) = oneshot::channel();
     (
@@ -24,7 +25,11 @@ pub(super) fn channel() -> (Reader, Source) {
             _lifetime: stop,
             handoff: None,
         },
-        Source { demand: rx, cancel },
+        Source {
+            demand: rx,
+            cancel,
+            capture,
+        },
     )
 }
 
@@ -36,7 +41,7 @@ impl Reader {
 
 pub enum Part {
     Data(Bytes, OwnedSemaphorePermit),
-    End(http::HeaderMap),
+    End(Vec<(String, String)>),
 }
 
 pub(super) fn rejected(status: StatusCode) -> hyper::Response<HyperRespBody> {
@@ -116,7 +121,7 @@ impl Source {
             let mut received = 0usize;
             while self.demand.recv().await.is_some() {
                 let Some(frame) = body.frame().await else {
-                    return send(Part::End(http::HeaderMap::new()));
+                    return send(Part::End(Vec::new()));
                 };
                 match frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() {
                     Ok(data) => {
@@ -130,7 +135,23 @@ impl Source {
                     Err(frame) => {
                         let trailers =
                             frame.into_trailers().map_err(|_| StatusCode::BAD_REQUEST)?;
-                        return send(Part::End(trailers));
+                        let fields = self
+                            .capture
+                            .as_ref()
+                            .and_then(|c| c.lock().unwrap().fields(&trailers));
+                        let pairs = match fields {
+                            Some(fields) => fields.0,
+                            None => trailers
+                                .iter()
+                                .map(|(k, v)| {
+                                    (
+                                        k.to_string(),
+                                        v.as_bytes().iter().copied().map(char::from).collect(),
+                                    )
+                                })
+                                .collect(),
+                        };
+                        return send(Part::End(pairs));
                     }
                 }
             }
@@ -152,8 +173,10 @@ impl Source {
         mut response: oneshot::Receiver<OutboundResponse>,
         conn: Arc<HttpConnection>,
     ) -> Result<Result<OutboundResponse, oneshot::error::RecvError>, StatusCode> {
+        let chunked = self.capture.is_some();
         let mut pump = Box::pin(self.pump(active, incoming, id, tx.clone()));
         tokio::select! {
+            biased;
             result = &mut pump => {
                 result?;
                 conn.received(id);
@@ -173,6 +196,11 @@ impl Source {
                             conn.received(id);
                         }
                     });
+                    // Let Hyper deliver any buffered final frame while
+                    // still writing this response. Never wait for the peer.
+                    if chunked {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 Ok(head)
             }
@@ -201,8 +229,7 @@ pub(super) fn deliver(vm: &mut Vm, root: usize, id: u64, part: Part) -> Result<(
                 .map_err(|_| VmError::OutOfMemory)?;
             let key = scope.root(Value::from_object(pairs));
             for (name, value) in &trailers {
-                let text: String = value.as_bytes().iter().copied().map(char::from).collect();
-                for field in [name.as_str(), &text] {
+                for field in [name, value] {
                     let s = scope
                         .vm()
                         .alloc_str(field)

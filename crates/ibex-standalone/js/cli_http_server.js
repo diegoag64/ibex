@@ -638,6 +638,15 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
     get finished() { return this.writableEnded; }
     get writable() { return !this.destroyed && !this.writableEnded; }
+    // @ref LLP 0019.003#5-http-server — snapshot values when addTrailers is
+    // called. A later call replaces the pending fields, even after writeHead.
+    addTrailers(headers) {
+      const entries = Array.isArray(headers) ? headerList(headers) : Object.entries(headers);
+      this._trailerPairs = headerPairs(entries,this._server?._uniqueHeaders || this._uniqueHeaders);
+    }
+    _trailerBlock() {
+      return (this._trailerPairs || []).map(([k,v]) => k + ": " + v + "\r\n").join("");
+    }
     setTimeout(ms, callback) {
       if (callback) this.on("timeout", callback);
       if (this.socket) this.socket.setTimeout(ms);
@@ -691,6 +700,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       this._checkHeaders("remove");
       const key = headerKey(name);
       if (key === "connection") this._removedConnection = true;
+      if (key === "content-length") this._removedLength = true;
+      if (key === "transfer-encoding") this._removedTransfer = true;
       if (key === "date") this.sendDate = false;
       delete this._names[key];
       delete this._headers[key];
@@ -767,12 +778,16 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       const pairs = this._headerPairs(this._server?._uniqueHeaders);
       if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", new Date().toUTCString()]);
+      this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
+      const implicit = this._hasBody && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding");
+      const knownLength = implicit && !this._removedLength && this._endBytes !== undefined && !this.hasHeader("trailer");
+      this._closeDelimited = implicit && !knownLength && this._removedTransfer && this.req.httpVersionMinor === 1;
       // @ref LLP 0019.003#5-http-server — advertise the per-socket
       // request limit and omit keep-alive hints on the final reply.
       if (this._server && !this._removedConnection && !this.hasHeader("connection")) {
         const {keepAliveTimeout:idle, maxRequestsPerSocket:max} = this._server;
         const requested = this.req.headers.connection;
-        const close = this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(requested) ||
+        const close = this._closeDelimited || this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(requested) ||
           /(?:^|,)\s*close\s*(?:,|$)/i.test(requested) ||
           (status === 204 || status === 304) && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
         this._lastAllowed = !close && max > 0 && this._requestNumber >= max;
@@ -782,24 +797,21 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           pairs.push(["Keep-Alive", "timeout=" + Math.floor(idle / 1000) + limit]);
         }
       }
-      this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
-      if (this.hasHeader("trailer") && (!this._hasBody || this.hasHeader("content-length") ||
+      if (this.hasHeader("trailer") && (this._closeDelimited || !this._hasBody || this.hasHeader("content-length") ||
           this.hasHeader("transfer-encoding") && !/\bchunked\b/i.test(this.getHeader("transfer-encoding")))) {
         throw error("ERR_HTTP_TRAILER_INVALID", "Trailers are invalid with this transfer encoding");
       }
-      const knownLength = this._hasBody && this._endBytes !== undefined &&
-        !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding") && !this.hasHeader("trailer");
       if (knownLength) pairs.push(["Content-Length", String(this._endBytes)]);
+      this.chunkedEncoding = this._hasBody && this.req.httpVersionMinor !== 0 &&
+        !this._closeDelimited && !knownLength && !this.hasHeader("content-length") &&
+        (!this.hasHeader("transfer-encoding") || /\bchunked\b/i.test(this.getHeader("transfer-encoding")));
       if (this._id === undefined) {
         // A user-created response can write to an assigned Writable. It
         // has no transport ID and must never enter the Hyper operations.
         if (!this.socket) throw error("ERR_SOCKET_CLOSED", "Response has no socket");
         if (!this.hasHeader("connection")) pairs.push(["Connection", "close"]);
-        if (this._hasBody && !knownLength && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
+        if (this.chunkedEncoding && !this.hasHeader("transfer-encoding")) {
           pairs.push(["Transfer-Encoding", "chunked"]);
-          this.chunkedEncoding = true;
-        } else {
-          this.chunkedEncoding = this._hasBody && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
         }
         this._header = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n" +
           pairs.map(([k, v]) => k + ": " + v + "\r\n").join("") + "\r\n";
@@ -828,10 +840,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       const {status,message,pairs} = this._pendingHead;
       this._pendingHead = null;
+      // Give an already resumed upload its first read before publishing an
+      // early response. A paused reader remains in control of its demand.
+      if (!this.req.complete && this.req.readableFlowing) this.req.read(0);
       this.socket?._touch();
       if (this._lastAllowed) this._transport._exhausted = true;
       if (!host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
-          this._hasBody && first?.length ? first : undefined, this._endBytes !== undefined, this._lastAllowed)) this.destroy();
+          this._hasBody && first?.length ? first : undefined, this._endBytes !== undefined && !this.chunkedEncoding,
+          this._lastAllowed, this.chunkedEncoding, this._closeDelimited)) this.destroy();
     }
     write(chunk, encoding, callback) {
       if (this.writableEnded) throw error("ERR_STREAM_WRITE_AFTER_END", "write after end");
@@ -917,13 +933,13 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
     _finish() {
       if (this._id === undefined) {
-        this.socket.write(this.chunkedEncoding ? "0\r\n\r\n" : "", () => {
+        this.socket.write(this.chunkedEncoding ? "0\r\n" + this._trailerBlock() + "\r\n" : "", "latin1", () => {
           this.writableFinished = true;
           this.emit("finish");
         });
         return;
       }
-      host.httpSrvRespEnd(this._id);
+      host.httpSrvRespEnd(this._id, this.chunkedEncoding ? this._trailerPairs : undefined);
       if (this._transport && this._transport._response !== this) {
         this._finishPending = true;
         return;
@@ -935,9 +951,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       this._finishPending = false;
       this._done();
       this.writableFinished = true;
-      // A 1.0 peer without a keep-alive agreement observes EOF after
-      // this reply, even if the application removed the Connection field.
-      if (this.socket && this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(this.req.headers.connection)) {
+      // A close-delimited response ends the socket even when the application
+      // removed the Connection field.
+      if (this.socket && (this._closeDelimited ||
+          this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(this.req.headers.connection))) {
         this.socket.writableEnded = true;
         this.socket.writable = false;
       }

@@ -248,7 +248,6 @@ export function init(host, handle) {
       this.writableHighWaterMark = opts.highWaterMark ?? 65536;
       this.writableCorked = this.writableLength = this._pending = 0;
       this._queue = [];
-      this._trailers = "";
       this._bodyDefault = !["GET","HEAD","DELETE","OPTIONS","TRACE","CONNECT"].includes(this.method);
       this._uniqueHeaders = uniqueHeaders(opts.uniqueHeaders);
       if (opts.joinDuplicateHeaders !== undefined && typeof opts.joinDuplicateHeaders !== "boolean")
@@ -388,7 +387,7 @@ export function init(host, handle) {
       let sized = fields["content-length"] !== undefined;
       let transfer = fields["transfer-encoding"];
       if (automatic && this._bodyDefault && !sized && transfer === undefined) {
-        if (length !== undefined && !this._trailers) {
+        if (length !== undefined && !this._trailerPairs?.length) {
           pairs.push(["Content-Length", String(length)]);
           sized = true;
         } else {
@@ -406,12 +405,6 @@ export function init(host, handle) {
       this._enqueue(Buffer.from(wire + "\r\n", "latin1"));
     }
     flushHeaders() { if (!this.destroyed) this._sendHead(); }
-    addTrailers(headers) {
-      const entries = Array.isArray(headers) ? headerList(headers) : Object.entries(headers);
-      this._trailers = "";
-      for (const [name,value] of headerPairs(entries,this._uniqueHeaders))
-        this._trailers += name + ": " + value + "\r\n";
-    }
     cork() { this.writableCorked++; }
     uncork() { if (this.writableCorked) this.writableCorked--; this._flush(); }
     _enqueue(data, cb) {
@@ -475,7 +468,7 @@ export function init(host, handle) {
       const data = chunk == null ? null : bodyBytes(chunk, encoding);
       this._sendHead(data?.length || 0);
       if (data) this.write(data);
-      if (this.chunkedEncoding) this._enqueue(Buffer.from("0\r\n" + this._trailers + "\r\n", "latin1"));
+      if (this.chunkedEncoding) this._enqueue(Buffer.from("0\r\n" + this._trailerBlock() + "\r\n", "latin1"));
       this.writableEnded = true;
       this.writableCorked = 0;
       this._flush();
