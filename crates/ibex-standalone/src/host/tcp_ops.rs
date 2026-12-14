@@ -20,6 +20,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream, lookup_host};
 
 mod listener;
+#[cfg(unix)]
+pub(super) use listener::cluster_listener;
 pub(super) use listener::{BoundListener, SocketPath, bind_path};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -68,18 +70,24 @@ struct Handle {
     requests: Option<mpsc::Sender<Request>>,
     stream: Option<Transport>,
     path: Option<Box<SocketPath>>,
+    #[cfg(unix)]
+    shared: Option<BoundListener>,
 }
 
 #[derive(Default)]
 pub(super) struct TcpHandles {
     next: u64,
     entries: HashMap<u64, Handle>,
+    #[cfg(unix)]
+    queues: HashMap<u64, mpsc::Sender<socket2::Socket>>,
 }
 
 impl TcpHandles {
     pub(super) fn clear(&mut self) {
         // Dropping the cancellation senders also interrupts connect, DNS and idle accepts.
         self.entries.clear();
+        #[cfg(unix)]
+        self.queues.clear();
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -122,6 +130,8 @@ impl Task {
                     requests,
                     stream,
                     path,
+                    #[cfg(unix)]
+                    shared: None,
                 },
             );
             Self {
@@ -186,7 +196,7 @@ fn bind(host: &str, port: u16, backlog: i32, only_v6: bool) -> io::Result<StdLis
 }
 
 async fn accept(tx: Sender<HostEvent>, id: u64, listener: BoundListener) -> io::Result<()> {
-    let listener = listener.register()?;
+    let mut listener = listener.register()?;
     let slots = Arc::new(Semaphore::new(MAX_ACCEPTED));
     loop {
         let slot = slots
@@ -655,7 +665,26 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
         LISTEN => {
             let host = to_string_val(vm, arg(0))?;
             let backlog = number(2) as i32;
-            let (listener, addr, guard) = if boolean(4) {
+            let cluster = number(6) as i64;
+            let (listener, addr, guard) = if cluster != 0 {
+                #[cfg(unix)]
+                {
+                    let listener =
+                        cluster_listener(cluster).map_err(|e| error_value(vm, "listen", &e))?;
+                    let addr = if boolean(4) {
+                        None
+                    } else {
+                        Some(SocketAddr::new(
+                            host.parse()
+                                .map_err(|_| throw_io(vm, "Invalid cluster address"))?,
+                            number(1) as u16,
+                        ))
+                    };
+                    (listener, addr, None)
+                }
+                #[cfg(not(unix))]
+                return Err(throw_io(vm, "Cluster requires Unix IPC"));
+            } else if boolean(4) {
                 let (listener, guard) = bind_path(&host, backlog, number(5) as u32)
                     .map_err(|e| error_value(vm, "listen", &e))?;
                 (listener, None, Some(guard))
@@ -669,6 +698,15 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             };
             let task = Task::register(None, None, guard);
             let id = task.id;
+            #[cfg(unix)]
+            if boolean(7) {
+                // In SCHED_NONE only workers accept on this same listener.
+                EVENT_LOOP.with_borrow_mut(|el| {
+                    el.tcp.entries.get_mut(&id).unwrap().shared = Some(listener)
+                });
+                task.spawn("listen", std::future::pending());
+                return addresses(vm, id, addr, None);
+            }
             let future = accept(task.tx.clone(), id, listener);
             task.spawn("accept", future);
             addresses(vm, id, addr, None)
@@ -743,6 +781,8 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     handle.refed = boolean(1);
                 } else if op == CLOSE {
                     let _cancel = handle.cancel.take();
+                    #[cfg(unix)]
+                    handle.shared.take();
                     handle.path.take();
                     if let Some(Transport::Tcp(stream)) = handle.stream.take()
                         && boolean(1)

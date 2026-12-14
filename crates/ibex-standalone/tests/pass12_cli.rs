@@ -1488,3 +1488,7 @@ mod assertions;
 #[cfg(unix)]
 #[path = "pass12_cli/files.rs"]
 mod files;
+
+#[cfg(unix)]
+#[path = "pass12_cli/cluster.rs"]
+mod cluster;

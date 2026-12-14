@@ -841,7 +841,7 @@ async fn run_server_loop(
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
 ) {
-    let listener = match std_listener.register() {
+    let mut listener = match std_listener.register() {
         Ok(l) => l,
         Err(_) => {
             let _ = event_tx.send(HostEvent::HttpServer(HttpServerEvent::Stopped {
@@ -995,7 +995,28 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 read_opt_string_vec(vm, args.get(6).copied().unwrap_or(Value::NULL))?;
 
             let node_http = args.get(7).and_then(|v| v.as_bool()).unwrap_or(false);
-            let (std_listener, bound_addr, path) = if let Some(v) = args.get(11).filter(|v| v.is_string()) {
+            let cluster = args.get(21).and_then(|v| v.as_f64()).unwrap_or(0.) as i64;
+            let (std_listener, bound_addr, path) = if cluster != 0 {
+                #[cfg(unix)]
+                {
+                    if !node_http || super::EMBEDDED_CONFIG.with(|c| c.borrow().is_some()) {
+                        return Err(throw_io(vm, "Cluster requires standalone Node networking"));
+                    }
+                    let addr = if args.get(11).is_some_and(|v| v.is_string()) {
+                        None
+                    } else {
+                        let ip = hostname
+                            .parse()
+                            .map_err(|_| throw_io(vm, "Invalid cluster address"))?;
+                        Some(SocketAddr::new(ip, port))
+                    };
+                    let listener = tcp_ops::cluster_listener(cluster)
+                        .map_err(|e| tcp_ops::error_value(vm, "listen", &e))?;
+                    (listener, addr, None)
+                }
+                #[cfg(not(unix))]
+                return Err(throw_io(vm, "Cluster requires Unix IPC"));
+            } else if let Some(v) = args.get(11).filter(|v| v.is_string()) {
                 if !node_http || super::EMBEDDED_CONFIG.with(|c| c.borrow().is_some()) {
                     return Err(throw_io(vm, "Local socket paths require standalone Node networking"));
                 }

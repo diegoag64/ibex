@@ -1167,6 +1167,10 @@ fn install_cli_host_inner(
     #[cfg(unix)]
     if standalone {
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ipc.ibc")))?;
+        install(
+            vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_cluster.ibc")),
+        )?;
     }
     #[cfg(feature = "zlib")]
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_zlib.ibc")))?;

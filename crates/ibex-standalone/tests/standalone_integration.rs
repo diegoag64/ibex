@@ -557,13 +557,13 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     let bad = dir.join("bad.mjs");
     fs::write(
         &bad,
-        "import cluster from 'node:cluster';\nconsole.log(cluster);\n",
+        "import inspector from 'node:inspector';\nconsole.log(inspector);\n",
     )
     .unwrap();
     let err = compile_entry(&bad, true, BundlerMode::Native, false)
         .err()
         .expect("unsupported built-in");
-    assert!(err.contains("node:cluster"), "unexpected err: {err}");
+    assert!(err.contains("node:inspector"), "unexpected err: {err}");
 
     // 3. Container format detection for cross-target stubs
     let elf = dir.join("stub-linux-x64");

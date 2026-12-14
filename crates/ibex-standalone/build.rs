@@ -91,6 +91,7 @@ fn main() {
     compile_shim(&out_dir, "js/cli_fs_streams.js", "cli_fs_streams.ibc");
     compile_shim(&out_dir, "js/cli_child.js", "cli_child.ibc");
     compile_shim(&out_dir, "js/cli_ipc.js", "cli_ipc.ibc");
+    compile_shim(&out_dir, "js/cli_cluster.js", "cli_cluster.ibc");
     compile_shim(&out_dir, "js/cli_assert.js", "cli_assert.ibc");
     compile_shim(&out_dir, "js/cli_utils.js", "cli_utils.ibc");
     compile_shim(&out_dir, "js/cli_readline.js", "cli_readline.ibc");

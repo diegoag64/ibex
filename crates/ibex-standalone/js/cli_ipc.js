@@ -5,6 +5,13 @@ export function init(host, handle) {
   const INHERIT = 0, REF = 1, UNREF = 2, SEND = 3, CLOSE = 4, CAN_FORK = 5;
   const error = (code, message) => Object.assign(new Error(message), {code});
   const invalid = (code, message) => Object.assign(new TypeError(message), {code});
+  // The handle belongs to a particular outbound frame, including
+  // when the channel is still finishing a previous partial write.
+  const sockets = new WeakMap();
+  handle._ctx.sendSocket = (target, message, socket, cb) => {
+    sockets.set(message, socket);
+    return target.send(message, cb);
+  };
 
   function connect(target, id, fd, onClose) {
     const channel = new EventEmitter();
@@ -16,11 +23,11 @@ export function init(host, handle) {
     channel.ref = () => { manual = true; if (target.channel) host.ipc(id, REF); };
     channel.unref = () => { manual = true; if (target.channel) host.ipc(id, UNREF); };
 
-    function emit(message) {
+    function emit(message, socket) {
       const cmd = message?.cmd;
       const internal = typeof cmd === "string" && cmd.length > 5 && cmd.startsWith("NODE_");
       if (!internal && !target.listenerCount("message")) incoming.push(message);
-      else target.emit(internal ? "internalMessage" : "message", message, undefined);
+      else target.emit(internal ? "internalMessage" : "message", message, socket);
     }
 
     // The child can exit without an IPC listener. A pending write keeps
@@ -76,7 +83,7 @@ export function init(host, handle) {
         const item = queue.shift();
         backlog -= item.text.length;
         try {
-          const bytes = host.ipc(id, SEND, item.text);
+          const bytes = host.ipc(id, SEND, item.text, item.socket?._id);
           if (bytes) pending = {bytes, cb:item.cb};
           else complete(item.cb, null);
         } catch (err) {
@@ -106,7 +113,7 @@ export function init(host, handle) {
         return false;
       }
       const text = JSON.stringify(message);
-      queue.push({text, cb});
+      queue.push({text, cb, socket:sockets.get(message)});
       backlog += text.length;
       flush();
       return (pending?.bytes || 0) + backlog < 128 * 1024;
@@ -120,6 +127,25 @@ export function init(host, handle) {
         flush();
       } else if (value === null) {
         if (target.connected) target.disconnect();
+      } else if (kind === 6 && target.channel) {
+        // Incoming descriptors are scoped to this dispatch. A listener
+        // can close a connection before the cluster server receives it.
+        let active = true;
+        try {
+          emit(JSON.parse(value), {
+            close(cb) {
+              if (!active) return;
+              active = false;
+              host.ipc(id, 7);
+              if (cb) proc.nextTick(cb);
+            },
+            accept(server) {
+              if (!active) return false;
+              active = false;
+              return !!host.ipc(id, 6, server);
+            },
+          });
+        } finally { active = false; }
       } else if (target.channel) {
         emit(JSON.parse(value));
       }

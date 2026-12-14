@@ -25,6 +25,8 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:async_hooks",
     "node:buffer",
     "node:child_process",
+    #[cfg(unix)]
+    "node:cluster",
     "node:console",
     "node:constants",
     "node:crypto",

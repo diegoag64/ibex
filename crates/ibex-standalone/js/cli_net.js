@@ -823,7 +823,8 @@ export function init(host, handle) {
     getConnections(cb) { proc.nextTick(() => cb(null, this._connections)); return this; }
     [Symbol.asyncDispose]() { return this.listening ? handle._ctx.disposeServer(this) : Promise.resolve(); }
     listen(...args) {
-      if (this.listening) throw error("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
+      if (this.listening || handle._ctx.clusterServers?.has(this))
+        throw error("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
       const cb = callback(args);
       const opts = options(args);
       if (serverListen.asyncStart.hasSubscribers) serverListen.asyncStart.publish({server:this, options:opts});
@@ -840,10 +841,26 @@ export function init(host, handle) {
       const address = pipe?.path ?? opts.host ?? "";
       if (typeof address !== "string") throw error("ERR_INVALID_ARG_TYPE", "Invalid hostname", TypeError);
       if (address.includes("\0")) throw error("ERR_INVALID_ARG_VALUE", "Invalid hostname", TypeError);
+      if (handle._ctx.clusterListen && !opts.exclusive && !opts.reusePort) {
+        const bind = pipe ? {path:address, readableAll:opts.readableAll, writableAll:opts.writableAll}
+          : {host:address, port, ipv6Only:opts.ipv6Only};
+        handle._ctx.clusterListen(this, {...bind, backlog:opts.backlog}, (err, binding) => {
+          this._listen(opts, cb, address, port, pipe, err, binding);
+        });
+        return this;
+      }
+      return this._listen(opts, cb, address, port, pipe);
+    }
+    _listen(opts, cb, address, port, pipe, failure, binding) {
       let info;
       try {
-        info = host.tcpListen(address, port, pipe?.backlog || Number(opts.backlog) || 511, !!opts.ipv6Only, !!pipe, pipe?.mode);
+        if (failure) throw failure;
+        const local = binding?.address;
+        info = host.tcpListen(local?.address ?? address, local?.port ?? port,
+          pipe?.backlog || Number(opts.backlog) || 511, !!opts.ipv6Only, !!pipe, pipe?.mode,
+          binding?.token, handle._ctx.sharedListeners?.has(this));
       } catch (err) {
+        handle._ctx.clusterServers?.get(this)?.release();
         if (pipe) err = pipeError(err, address);
         else { err.address = address; err.port = port; }
         if (serverListen.error.hasSubscribers) serverListen.error.publish({server:this, error:err});
@@ -863,6 +880,7 @@ export function init(host, handle) {
     }
     close(cb) {
       const active = this.listening;
+      handle._ctx.clusterServers?.get(this)?.release();
       if (typeof cb === "function") {
         this.once("close", () => {
           if (active) cb.call(this);
@@ -905,6 +923,7 @@ export function init(host, handle) {
     }
     _disconnected() {
       this._connections--;
+      handle._ctx.clusterServers?.get(this)?.capacity(false);
       this._maybeClose();
     }
   }
@@ -954,7 +973,10 @@ export function init(host, handle) {
       return;
     }
     if (target instanceof Server) {
-      if (kind === "accept") target._accept(value);
+      if (kind === "accept") {
+        target._accept(value);
+        handle._ctx.clusterServers?.get(target)?.capacity(true);
+      }
       else if (kind === "error") target.emit("error", value);
       return;
     }

@@ -285,6 +285,7 @@ export function init(host, handle) {
       onConnection && options.keepAlive,
       onConnection && options.keepAliveInitialDelay,
       options.requireHostHeader,
+      onConnection && options.clusterToken,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
@@ -1107,10 +1108,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       return this;
     }
     listen(port, hostname, callback) {
-      if (this._server) throw error("ERR_SERVER_ALREADY_LISTEN", "Server is already listening");
+      if (this._server || ctx.clusterServers?.has(this))
+        throw error("ERR_SERVER_ALREADY_LISTEN", "Server is already listening");
       if (typeof hostname === "function") { callback = hostname; hostname = undefined; }
       if (typeof port === "function") { callback = port; port = 0; }
       let pipe;
+      let exclusive = false;
       if (typeof port === "string" && !(Number(port) >= 0)) {
         port = {path:port, backlog:hostname};
         hostname = undefined;
@@ -1121,12 +1124,13 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       if (port && typeof port === "object") {
         // Frameworks attach their own metadata to TCP listen options.
+        exclusive = !!port.exclusive;
         if (port.port == null && port.path != null) {
           if (!ctx.pipeOptions) throw error("ERR_NOT_IMPLEMENTED", "Local sockets require standalone networking");
           pipe = ctx.pipeOptions(port);
         }
         if ((!pipe && port.port == null && Object.keys(port).some(k => k !== "host" && k !== "port")) ||
-            (!pipe && port.backlog != null) || ["fd", "handle", "exclusive",
+            (!pipe && port.backlog != null) || ["fd", "handle",
             "ipv6Only", "reusePort", "signal"].some(k => port[k] != null)) {
           throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTP listen options");
         }
@@ -1137,7 +1141,21 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       if (!Number.isInteger(Number(port)) || port < 0 || port > 65535) {
         throw error("ERR_SOCKET_BAD_PORT", "Invalid TCP port " + port);
       }
+      if (ctx.clusterListen && !exclusive) {
+        const host = hostname == null || hostname === "localhost" ? "127.0.0.1" : hostname;
+        const options = pipe ? {path:pipe.path, backlog:pipe.backlog,
+          readableAll:!!(pipe.mode & 0o444), writableAll:!!(pipe.mode & 0o222)} : {host,port:Number(port)};
+        ctx.clusterListen(this, options, (err, binding) => {
+          const local = binding?.address;
+          this._listen(local?.port ?? port, local?.address ?? hostname, callback, pipe, err, binding?.token);
+        });
+        return this;
+      }
+      return this._listen(port, hostname, callback, pipe);
+    }
+    _listen(port, hostname, callback, pipe, failure, clusterToken) {
       try {
+        if (failure) throw failure;
         const tls = secure.get(this);
         const accept = (cid, endpoints) => {
           const Socket = tls ? tls.Socket : HttpSocket;
@@ -1247,13 +1265,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           this.emit("request", req, res);
         };
         const {headersTimeout,requestTimeout,connectionsCheckingInterval,noDelay,keepAlive,keepAliveInitialDelay} = this;
-        this._server = listen({port, hostname, headersTimeout, requestTimeout, connectionsCheckingInterval,
+        this._server = listen({port, hostname, clusterToken, headersTimeout, requestTimeout, connectionsCheckingInterval,
           noDelay,keepAlive,keepAliveInitialDelay,requireHostHeader:this.requireHostHeader},
           ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe,
           ctx.bindContext ? ctx.bindContext(accept) : accept);
         this._socketPath = pipe?.path;
         if (this._unref) this._server.unref();
       } catch (e) {
+        ctx.clusterServers?.get(this)?.release();
         if (pipe && e.syscall === "listen") e = ctx.pipeError(e, pipe.path);
         if (serverListen.error.hasSubscribers) serverListen.error.publish({server:this, error:e});
         proc.nextTick(() => this.emit("error", e));
@@ -1273,6 +1292,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
     [Symbol.asyncDispose]() { return ctx.disposeServer(this); }
     close(callback) {
+      ctx.clusterServers?.get(this)?.release();
       if (!this.listening) {
         if (callback) proc.nextTick(callback, error("ERR_SERVER_NOT_RUNNING", "Server is not running."));
         return this;

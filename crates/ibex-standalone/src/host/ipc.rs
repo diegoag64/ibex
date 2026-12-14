@@ -4,7 +4,7 @@ use ibex_value::Value;
 use ibex_vm::{Vm, VmError, coerce::to_string_val};
 use std::{
     cell::RefCell,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader},
     net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -18,6 +18,7 @@ use std::{
     thread,
 };
 
+mod rights;
 pub(super) const IPC: u16 = 130;
 static SOURCE_EXECUTABLE: OnceLock<bool> = OnceLock::new();
 thread_local! {
@@ -173,12 +174,14 @@ pub(super) fn prepare(
 }
 
 pub enum Event {
-    Read(Option<String>),
+    Read(Option<(String, Option<OwnedFd>)>),
     Written(Option<io::Error>),
 }
 
 pub struct Channel {
     socket: UnixStream,
+    // A socket can only be claimed while delivering its associated frame.
+    pub(super) incoming: Option<OwnedFd>,
     next: Sender<()>,
     referenced: bool,
     writing: bool,
@@ -209,26 +212,47 @@ fn wait(socket: &UnixStream, events: i16) -> io::Result<()> {
     }
 }
 
-fn read_frame(reader: &mut BufReader<UnixStream>) -> io::Result<String> {
+fn read_frame(reader: &mut BufReader<rights::Reader>) -> io::Result<(String, Option<OwnedFd>)> {
     let mut bytes = Vec::new();
     loop {
         // Partial UTF-8 sequences can straddle socket reads.
         match reader.read_until(b'\n', &mut bytes) {
             Ok(_) if bytes.last() == Some(&b'\n') => {
-                return String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into());
+                // A literal NUL cannot begin JSON. Buffered reads may
+                // include the end of an earlier frame before the marker.
+                let fd = if bytes.first() == Some(&0) {
+                    bytes.remove(0);
+                    Some(
+                        reader
+                            .get_mut()
+                            .handles
+                            .pop_front()
+                            .ok_or(io::ErrorKind::InvalidData)?,
+                    )
+                } else {
+                    None
+                };
+                return Ok((
+                    String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?,
+                    fd,
+                ));
             }
             Ok(_) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                wait(reader.get_ref(), libc::POLLIN)?
+                wait(&reader.get_ref().socket, libc::POLLIN)?
             }
             Err(e) => return Err(e),
         }
     }
 }
 
-fn write_tail(writer: &mut UnixStream, mut bytes: &[u8]) -> io::Result<()> {
+fn write_tail(
+    writer: &mut UnixStream,
+    mut bytes: &[u8],
+    mut fd: Option<OwnedFd>,
+) -> io::Result<()> {
     while !bytes.is_empty() {
-        match writer.write(bytes) {
+        match rights::write(writer, bytes, &mut fd) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => bytes = &bytes[n..],
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait(writer, libc::POLLOUT)?,
@@ -250,7 +274,10 @@ impl Channel {
         events: Sender<HostEvent>,
     ) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
-        let mut reader = BufReader::new(socket.try_clone()?);
+        let mut reader = BufReader::new(rights::Reader {
+            socket: socket.try_clone()?,
+            handles: Default::default(),
+        });
         let (next, ready) = mpsc::channel();
         thread::Builder::new()
             .name("ibex-ipc-read".into())
@@ -273,22 +300,32 @@ impl Channel {
             })?;
         Ok(Self {
             socket,
+            incoming: None,
             next,
             referenced: id != 0,
             writing: false,
         })
     }
 
-    fn send(&mut self, id: u64, mut line: String, events: Sender<HostEvent>) -> io::Result<usize> {
+    fn send(
+        &mut self,
+        id: u64,
+        mut line: String,
+        events: Sender<HostEvent>,
+        mut fd: Option<OwnedFd>,
+    ) -> io::Result<usize> {
         if self.writing {
             return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if fd.is_some() {
+            line.insert(0, '\0');
         }
         line.push('\n');
         // Small sends must already be in the kernel if JS immediately calls
         // process.exit(). Never let a full socket stall the VM or its reader.
         let bytes = line.as_bytes();
         let offset = loop {
-            match self.socket.write(bytes) {
+            match rights::write(&mut self.socket, bytes, &mut fd) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break 0,
@@ -301,7 +338,7 @@ impl Channel {
             thread::Builder::new()
                 .name("ibex-ipc-write".into())
                 .spawn(move || {
-                    let error = write_tail(&mut writer, &line.as_bytes()[offset..]).err();
+                    let error = write_tail(&mut writer, &line.as_bytes()[offset..], fd).err();
                     let _ = events.send(HostEvent::Ipc(id, Event::Written(error)));
                 })?;
             self.writing = true;
@@ -345,7 +382,24 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         };
         if let Some(line) = line {
-            return ch.send(id, line, tx);
+            #[cfg(feature = "net")]
+            let fd = args
+                .get(3)
+                .and_then(|v| v.as_f64())
+                .map(|socket| el.tcp.duplicate(socket as u64))
+                .transpose()?;
+            #[cfg(not(feature = "net"))]
+            let fd = None;
+            return ch.send(id, line, tx, fd);
+        }
+        #[cfg(feature = "net")]
+        if action == 6 && id == 0 {
+            let fd = ch.incoming.take().ok_or(io::ErrorKind::InvalidInput)?;
+            return Ok(el.tcp.distribute(number(2) as u64, fd) as usize);
+        }
+        if action == 7 {
+            ch.incoming.take();
+            return Ok(0);
         }
         ch.referenced = action == 1;
         Ok(0)
@@ -371,10 +425,16 @@ pub(super) fn deliver(
         return Ok(());
     };
     let (kind, value) = match event {
-        Event::Read(Some(line)) => (
-            4.,
-            alloc_str_val(vm, &line).map_err(|_| VmError::OutOfMemory)?,
-        ),
+        Event::Read(Some((line, fd))) => {
+            let data = alloc_str_val(vm, &line).map_err(|_| VmError::OutOfMemory)?;
+            let kind = if fd.is_some() { 6. } else { 4. };
+            EVENT_LOOP.with_borrow_mut(|el| {
+                if let Some(ch) = el.channels.get_mut(&id) {
+                    ch.incoming = fd;
+                }
+            });
+            (kind, data)
+        }
         Event::Read(None) => (4., Value::NULL),
         Event::Written(error) => (
             5.,
@@ -386,8 +446,44 @@ pub(super) fn deliver(
         "onChildEvent",
         &[Value::from_f64(id as f64), Value::from_f64(kind), value],
     );
-    if kind == 4. {
+    if kind != 5. {
+        EVENT_LOOP.with_borrow_mut(|el| {
+            if let Some(ch) = el.channels.get_mut(&id) {
+                ch.incoming = None;
+            }
+        });
         let _ = next.send(());
     }
     result
+}
+
+#[test]
+fn descriptor_stays_with_its_frame_after_a_buffered_read() {
+    use std::io::{Read, Write};
+    let (mut sender, receiver) = UnixStream::pair().unwrap();
+    let mut reader = BufReader::new(rights::Reader {
+        socket: receiver,
+        handles: Default::default(),
+    });
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    sender.write_all(b"1\n").unwrap();
+    write_tail(&mut sender, b"\0{}\n", Some(socket.into())).unwrap();
+    sender.write_all(b"2\n").unwrap();
+    drop(sender);
+    let (line, fd) = read_frame(&mut reader).unwrap();
+    assert_eq!(line, "1\n");
+    assert!(fd.is_none());
+    let (line, fd) = read_frame(&mut reader).unwrap();
+    assert_eq!(line, "{}\n");
+    let mut socket = UnixStream::from(fd.unwrap());
+    // SAFETY: the socket is still owned here.
+    let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
+    assert_eq!(flags, libc::FD_CLOEXEC);
+    socket.write_all(b"x").unwrap();
+    let mut data = [0];
+    peer.read_exact(&mut data).unwrap();
+    assert_eq!(data, [b'x']);
+    let (line, fd) = read_frame(&mut reader).unwrap();
+    assert_eq!(line, "2\n");
+    assert!(fd.is_none());
 }
