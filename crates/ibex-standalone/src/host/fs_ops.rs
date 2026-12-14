@@ -59,6 +59,9 @@ const FTRUNCATE: u16 = 116;
 pub(super) const CHOWN: u16 = 139;
 pub(super) const LCHOWN: u16 = 140;
 pub(super) const FCHOWN: u16 = 141;
+pub(super) const UTIMES: u16 = 143;
+pub(super) const LUTIMES: u16 = 144;
+pub(super) const FUTIMES: u16 = 145;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("fsReadFile", OP_FS_READ_FILE),
@@ -92,6 +95,9 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("fsChown", CHOWN),
     ("fsLchown", LCHOWN),
     ("fsFchown", FCHOWN),
+    ("fsUtimes", UTIMES),
+    ("fsLutimes", LUTIMES),
+    ("fsFutimes", FUTIMES),
     ("fsTruncate", TRUNCATE),
     ("fsFtruncate", FTRUNCATE),
 ];
@@ -368,6 +374,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         None => Ok(None),
     };
     let fd = int(0, -1);
+    let times = || [1, 2].map(|i| arg(i).as_f64().unwrap_or(f64::NAN));
     let text = op == OP_FS_READ_FILE_UTF8;
     let (syscall, action) = match op {
         OP_FS_OPEN => ("open", Operation::Open(int(1, 0), int(2, 0o666) as u32)),
@@ -393,6 +400,9 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         ),
         FCHMOD => ("fchmod", descriptor(fd, FileOp::Chmod(int(1, 0) as u32))),
         FCHOWN => ("fchown", descriptor(fd, FileOp::Chown(owner(1), owner(2)))),
+        FUTIMES => ("futime", descriptor(fd, FileOp::Times(times()))),
+        UTIMES => ("utime", Operation::Times(times(), true)),
+        LUTIMES => ("lutime", Operation::Times(times(), false)),
         CHOWN => ("chown", Operation::Chown(owner(1), owner(2), true)),
         LCHOWN => ("lchown", Operation::Chown(owner(1), owner(2), false)),
         FTRUNCATE => (

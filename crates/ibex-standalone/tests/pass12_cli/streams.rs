@@ -266,3 +266,78 @@ console.log('ok');
         false,
     );
 }
+
+// @ref LLP 0019.003#52-http-client — output before end and bounded drain after pause.
+#[cfg(feature = "zlib")]
+#[test]
+fn node_zlib_flush_dictionaries_members_and_backpressure() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { promisify } from "node:util";
+import { Transform } from "node:stream";
+import zlib, { Gzip, Gunzip, crc32, codes, constants, gzipSync,
+  gunzipSync, deflateSync, inflateSync, inflateRawSync, deflateRawSync } from "node:zlib";
+
+const slow = Buffer.allocUnsafeSlow(7);
+assert(Buffer.isBuffer(slow));
+assert.equal(slow.byteOffset,0);
+assert.equal(slow.buffer.byteLength,7);
+assert(Object.keys(Buffer).includes("allocUnsafeSlow"));
+
+const dictionary = Buffer.from("hello dictionary");
+const compressed = deflateSync("hello dictionary!", {dictionary});
+assert.equal(inflateSync(compressed,{dictionary}).toString(),"hello dictionary!");
+assert.throws(()=>inflateSync(compressed),{code:"Z_NEED_DICT",errno:2});
+assert.throws(()=>inflateSync(compressed,{dictionary:Buffer.from("wrong")}),{code:"Z_NEED_DICT"});
+const raw = deflateRawSync("hello dictionary!", {dictionary});
+assert.equal(inflateRawSync(raw,{dictionary}).toString(),"hello dictionary!");
+assert.equal(crc32("456789",crc32("123")),0xcbf43926);
+assert.equal(crc32(new DataView(Uint8Array.of(1,97,2).buffer,1,1)),crc32("a"));
+assert.equal(codes[constants.Z_BUF_ERROR],"Z_BUF_ERROR");
+const member = gzipSync("rain");
+assert.equal(zlib.unzipSync(Buffer.concat([member,member])).toString(),"rainrain");
+assert.throws(()=>gunzipSync(Buffer.concat([member,member]),{rejectGarbageAfterEnd:true}),
+  {code:"ERR_TRAILING_JUNK_AFTER_STREAM_END",name:"TypeError"});
+assert.throws(()=>gunzipSync(member.subarray(0,-1)),{code:"Z_BUF_ERROR"});
+assert.equal(gunzipSync(member.subarray(0,-1),{finishFlush:constants.Z_SYNC_FLUSH}).toString(),"rain");
+assert.throws(()=>gunzipSync(member,{maxOutputLength:3}),{code:"ERR_BUFFER_TOO_LARGE"});
+await assert.rejects(promisify(zlib.gunzip)(member,{maxOutputLength:3}),{code:"ERR_BUFFER_TOO_LARGE"});
+const {buffer,engine} = await promisify(zlib.gzip)("hello",{info:true});
+assert.equal(engine.bytesWritten,5);
+assert.equal(gunzipSync(buffer).toString(),"hello");
+
+const zip = new Gzip({level:1,chunkSize:64});
+assert(zip instanceof Transform);
+const wire = [];
+zip.on("data",chunk=>wire.push(chunk));
+zip.write("before");
+await new Promise((resolve,reject)=>zip.flush(constants.Z_SYNC_FLUSH,err=>err?reject(err):resolve()));
+assert.equal(gunzipSync(Buffer.concat(wire),{finishFlush:constants.Z_SYNC_FLUSH}).toString(),"before");
+const ended = once(zip,"end");
+zip.end(" after");
+await ended;
+assert.equal(gunzipSync(Buffer.concat(wire)).toString(),"before after");
+
+const unzip = new Gunzip({chunkSize:256,readableHighWaterMark:256});
+const output = [];
+const block = Buffer.alloc(32768,65);
+const packed = gzipSync(block);
+assert.throws(()=>gunzipSync(packed,{chunkSize:64,maxOutputLength:block.length-1}),
+  {code:"ERR_BUFFER_TOO_LARGE"});
+assert.deepEqual(await promisify(zlib.gunzip)(packed,{chunkSize:64,maxOutputLength:block.length}),block);
+unzip.end(packed);
+await once(unzip,"readable");
+assert(unzip.readableLength > 0 && unzip.readableLength <= 256);
+const complete = once(unzip,"end");
+unzip.on("data",b=>output.push(b));
+unzip.resume();
+await complete;
+assert.deepEqual(Buffer.concat(output),block);
+console.log("ok");
+"#,
+        &[],
+        true,
+    );
+}

@@ -71,3 +71,48 @@ console.log('ok');
     .unwrap();
     assert_eq!(run_node_fixture(&dir, "main.mjs", &[]), "ok\n");
 }
+
+#[test]
+fn node_unix_timestamps_preserve_symlinks_and_open_files() {
+    let dir = TempDir::new("utimes");
+    std::fs::write(
+        dir.path().join("times.mjs"),
+        r#"
+import { utimesSync, lutimesSync, statSync, lstatSync, futimesSync } from "node:fs";
+import { open, rename, symlink, utimes, lutimes, writeFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+const file = process.argv[2];
+const link = file + ".link";
+await writeFile(file,"a");
+await symlink(file,link);
+utimesSync(file,new Date(1024000),"2048.25");
+lutimesSync(link,3030,3030);
+assert.equal(statSync(link).mtimeMs,2048250);
+assert.equal(lstatSync(link).mtimeMs,3030000);
+await utimes(link,4096,4096);
+await lutimes(link,5000,5000);
+assert.equal(statSync(file).mtimeMs,4096000);
+assert.equal(lstatSync(link).mtimeMs,5000000);
+const fd = await open(file,"r");
+await rename(file,file + ".renamed");
+await writeFile(file,"replacement");
+futimesSync(fd.fd,6000,6000);
+assert.equal((await fd.stat()).mtimeMs,6000000);
+await fd.utimes(new Date(1099511627776),2208988800);
+await fd.close();
+const before = statSync(file+".renamed");
+assert.equal(before.atimeMs,1099511627776);
+assert.equal(before.mtimeMs,2208988800000);
+assert.notEqual(statSync(file).mtimeMs,before.mtimeMs);
+assert.throws(()=>utimesSync(file,NaN,0),{code:"ERR_INVALID_ARG_TYPE"});
+await assert.rejects(utimes(file+".missing",1,2),{code:"ENOENT",syscall:"utime"});
+console.log("ok");
+"#,
+    )
+    .unwrap();
+    let file = dir.path().join("payload");
+    assert_eq!(
+        run_node_fixture(&dir, "times.mjs", &[file.to_str().unwrap()]),
+        "ok\n"
+    );
+}

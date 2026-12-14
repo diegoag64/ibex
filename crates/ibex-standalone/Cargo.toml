@@ -13,7 +13,7 @@ node-api = ["builder", "ibex-vm/host-native-state"]
 wasm = ["builder", "ibex-vm/host-native-state", "dep:wasmi", "dep:wasmparser"]
 intl = ["ibex-vm/intl", "dep:icu_collator", "dep:icu_locale"]
 web-fetch = ["ibex-web-core/web-fetch"]
-zlib = []
+zlib = ["dep:zlib-rs"]
 crypto = [
     "ibex-web-core/subtle-crypto",
     "dep:sha1",
@@ -54,6 +54,7 @@ path = "src/bin/ibex.rs"
 required-features = ["builder"]
 
 [dependencies]
+zlib-rs = { version = "0.6.9", default-features = false, features = ["std"], optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ibex-aot = { path = "../ibex-aot", optional = true }
 ibex-bc = { path = "../ibex-bc" }

@@ -91,7 +91,10 @@ fn main() {
     compile_shim(&out_dir, "js/cli_streams.js", "cli_streams.ibc");
     compile_shim(&out_dir, "js/cli_performance.js", "cli_performance.ibc");
 
-    if env::var_os("CARGO_FEATURE_ZLIB").is_some() || env::var_os("CARGO_FEATURE_CRYPTO").is_some() {
+    if env::var_os("CARGO_FEATURE_ZLIB").is_some() {
+        compile_shim(&out_dir, "js/cli_zlib.js", "cli_zlib.ibc");
+    }
+    if env::var_os("CARGO_FEATURE_CRYPTO").is_some() {
         compile_shim(&out_dir, "js/cli_extras.js", "cli_extras.ibc");
     }
     if env::var_os("CARGO_FEATURE_SQLITE").is_some() {

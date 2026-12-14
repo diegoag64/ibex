@@ -906,6 +906,21 @@ export function init(host, handle) {
     const fn = fsMod[name] = (file,uid,gid,cb) => run(op,args(file,uid,gid),checkCallback(cb));
     if (name !== "fchown") fsPromises[name] = (file,uid,gid) => request(fn,[file,uid,gid]);
   }
+  // @ref LLP 0019.003#41-file-io — only negative numeric times request now.
+  function timestamp(value) {
+    if (value instanceof Date) return value.getTime() / 1000;
+    if (typeof value === "string" && !Number.isNaN(Number(value))) return Number(value);
+    if (typeof value === "number" && Number.isFinite(value)) return value < 0 ? Date.now() / 1000 : value;
+    throw invalidType("time","an instance of Date or an Time in seconds");
+  }
+  fsMod._toUnixTimestamp = timestamp;
+  for (const [name,op] of [["utimes","fsUtimes"],["lutimes","fsLutimes"],["futimes","fsFutimes"]]) {
+    const target = name === "futimes" ? fdValue : toPathStr;
+    const args = (file,a,m) => [target(file),timestamp(a),timestamp(m)];
+    fsMod[name+"Sync"] = (file,a,m) => run(op,args(file,a,m));
+    const fn = fsMod[name] = (file,a,m,cb) => run(op,args(file,a,m),checkCallback(cb));
+    if (name !== "futimes") fsPromises[name] = (file,a,m) => request(fn,[file,a,m]);
+  }
   method("link", (cb, from, to) => run("fsLink",[toPathStr(from),toPathStr(to)],cb));
   method("symlink", (cb, from, to) => run("fsSymlink",[toPathStr(from),toPathStr(to)],cb));
   method("readlink", (cb, path, opts) => run("fsReadlink",[toPathStr(path)],cb,pathEncoding(opts)));
@@ -1134,6 +1149,7 @@ export function init(host, handle) {
     datasync() { return this._run("fdatasync", []); }
     chmod(mode) { return this._run("fchmod", [mode]); }
     chown(uid,gid) { return this._run("fchown", [uid,gid]); }
+    utimes(atime,mtime) { return this._run("futimes", [atime,mtime]); }
     readFile(...args) { return this._run("readFile", args); }
     writeFile(...args) { return this._run("writeFile", args); }
     appendFile(...args) { return this._run("appendFile", args); }

@@ -655,6 +655,15 @@ export function init(host, standalone, buffers) {
     }
   }
   function Transform(opts) {
+    if (!new.target && this instanceof Transform) {
+      opts ??= {};
+      Readable.call(this, opts);
+      initWritable(this, opts);
+      this._canWrite = opts.writable !== false;
+      if (opts.transform) this._transform = opts.transform;
+      if (opts.flush) this._flush = opts.flush;
+      return this;
+    }
     return Reflect.construct(TransformImpl, [opts], new.target || Transform);
   }
   Object.setPrototypeOf(Transform, Duplex);

@@ -42,11 +42,30 @@ pub(super) enum FileOp {
     Truncate(u64),
     Chmod(u32),
     Chown(Option<u32>, Option<u32>),
+    Times([f64; 2]),
     Close,
 }
 
 fn bad_fd() -> io::Error {
     io::Error::from_raw_os_error(libc::EBADF)
+}
+
+// @ref LLP 0019.003#41-file-io — preserve fractional seconds and dates
+// before the epoch without converting the whole timestamp to nanoseconds.
+#[cfg(unix)]
+fn timespecs(times: [f64; 2]) -> [libc::timespec; 2] {
+    times.map(|time| {
+        let seconds = time.floor();
+        let nanos = ((time - seconds) * 1e9) as libc::c_long;
+        libc::timespec {
+            tv_sec: seconds as libc::time_t,
+            tv_nsec: if time.is_nan() {
+                libc::UTIME_OMIT
+            } else {
+                nanos.min(999_999_999)
+            },
+        }
+    })
 }
 
 impl Descriptor {
@@ -133,6 +152,17 @@ impl Descriptor {
             FileOp::Chown(uid, gid) => std::os::unix::fs::fchown(file, uid, gid)?,
             #[cfg(not(unix))]
             FileOp::Chown(..) => return Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            FileOp::Times(times) => {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the request owns a reference to this file and
+                // the two timestamps live through the synchronous syscall.
+                if unsafe { libc::futimens(file.as_raw_fd(), timespecs(times).as_ptr()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            #[cfg(not(unix))]
+            FileOp::Times(_) => return Err(io::ErrorKind::Unsupported.into()),
             FileOp::Close => {}
         }
         Ok(Output::Done)
@@ -160,6 +190,7 @@ pub(super) enum Operation {
     Access(i32),
     Chmod(u32),
     Chown(Option<u32>, Option<u32>, bool),
+    Times([f64; 2], bool),
     Truncate(u64),
     Symlink,
     Readlink,
@@ -421,6 +452,29 @@ impl Operation {
             }
             #[cfg(not(unix))]
             Self::Chown(..) => return Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(unix)]
+            Self::Times(times, follow) => {
+                if vfs.read_file(path).is_some() {
+                    return Err(io::Error::from_raw_os_error(libc::EROFS));
+                }
+                let name = std::ffi::CString::new(path)?;
+                let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+                // SAFETY: name is terminated and both timespecs are valid
+                // for the call. The kernel handles the link atomically.
+                let rc = unsafe {
+                    libc::utimensat(
+                        libc::AT_FDCWD,
+                        name.as_ptr(),
+                        timespecs(times).as_ptr(),
+                        flags,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            #[cfg(not(unix))]
+            Self::Times(..) => return Err(io::ErrorKind::Unsupported.into()),
             Self::Truncate(len) => OpenOptions::new().write(true).open(path)?.set_len(len)?,
             Self::Symlink => {
                 #[cfg(unix)]

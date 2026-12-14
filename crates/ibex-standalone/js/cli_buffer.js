@@ -204,6 +204,13 @@ export function init() {
     }
 
     static allocUnsafe(size) { return new Buffer(size | 0); }
+    static allocUnsafeSlow(size) {
+      if (typeof size !== "number") throw Object.assign(new TypeError('The "size" argument must be of type number'),
+        {code:"ERR_INVALID_ARG_TYPE"});
+      if (size < 0 || size > Number.MAX_SAFE_INTEGER)
+        throw Object.assign(new RangeError('The value of "size" is out of range'),{code:"ERR_OUT_OF_RANGE"});
+      return new Buffer(size);
+    }
     static isBuffer(obj) { return obj instanceof Buffer; }
     static isEncoding(enc) {
       if (typeof enc !== "string") return false;
@@ -472,7 +479,7 @@ export function init() {
     viewMethods("BigUInt64", "BigUint64", 8, le);
   }
   // Packages such as safer-buffer copy Node's enumerable static methods.
-  for (const key of ["from", "copyBytesFrom", "alloc", "allocUnsafe", "isBuffer", "compare", "isEncoding", "concat", "byteLength"]) {
+  for (const key of ["from", "copyBytesFrom", "alloc", "allocUnsafe", "allocUnsafeSlow", "isBuffer", "compare", "isEncoding", "concat", "byteLength"]) {
     Object.defineProperty(Buffer, key, { enumerable: true });
   }
 

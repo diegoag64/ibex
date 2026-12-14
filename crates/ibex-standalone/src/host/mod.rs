@@ -2,7 +2,7 @@
 //!
 //! Organizes host operations into pay-for-what-you-use feature modules:
 //! - Always in `cli`: `event_loop`, `proc_ops`, `fs_ops`
-//! - `#[cfg(feature = "zlib")]`: `zlib_ops` (`node:zlib` over already-linked `flate2`)
+//! - `#[cfg(feature = "zlib")]`: `zlib_ops` (`node:zlib` over `zlib-rs`)
 //! - `#[cfg(feature = "crypto")]`: `crypto_ops` (`node:crypto` + `ibex-web-core/subtle-crypto`)
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
@@ -125,7 +125,7 @@ static CLI_DIAGNOSTICS_IBC: &[u8] =
 static CLI_CORE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_core.ibc"));
 static CLI_FS_PATH_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc"));
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
-#[cfg(any(feature = "zlib", feature = "crypto"))]
+#[cfg(feature = "crypto")]
 static CLI_EXTRAS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_extras.ibc"));
 #[cfg(feature = "sqlite")]
 static CLI_SQLITE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_sqlite.ibc"));
@@ -527,6 +527,8 @@ fn attach_restored_cli_host_inner(
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "zlib")]
+    zlib_ops::reset();
     #[cfg(feature = "sqlite")]
     sqlite_ops::reset_sqlite_conns();
     #[cfg(feature = "net")]
@@ -805,6 +807,8 @@ fn install_cli_host_inner(
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "zlib")]
+    zlib_ops::reset();
     #[cfg(feature = "sqlite")]
     sqlite_ops::reset_sqlite_conns();
     #[cfg(feature = "net")]
@@ -960,7 +964,13 @@ fn install_cli_host_inner(
     }
 
     #[cfg(feature = "zlib")]
-    ops.push(("zlibOp", zlib_ops::OP_ZLIB_OP));
+    ops.extend([
+        ("zlibOpen", zlib_ops::OPEN),
+        ("zlibWrite", zlib_ops::WRITE),
+        ("zlibClose", zlib_ops::CLOSE),
+        ("zlibParams", zlib_ops::PARAMS),
+        ("zlibCrc32", zlib_ops::CRC32),
+    ]);
 
     #[cfg(feature = "crypto")]
     if enable_crypto {
@@ -1081,7 +1091,9 @@ fn install_cli_host_inner(
     if standalone {
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ipc.ibc")))?;
     }
-    #[cfg(any(feature = "zlib", feature = "crypto"))]
+    #[cfg(feature = "zlib")]
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_zlib.ibc")))?;
+    #[cfg(feature = "crypto")]
     install(vm, CLI_EXTRAS_IBC)?;
     #[cfg(feature = "sqlite")]
     if enable_sqlite {
@@ -1170,7 +1182,7 @@ fn dispatch_cli_host(
             proc_ops::dispatch_proc(vm, args, op)
         }
         10..=21 | 25..=28 | 40..=44 | 47 | 108..=116
-        | fs_ops::CHOWN | fs_ops::LCHOWN | fs_ops::FCHOWN => fs_ops::dispatch_fs(vm, args, op),
+        | fs_ops::CHOWN..=fs_ops::FCHOWN | fs_ops::UTIMES..=fs_ops::FUTIMES => fs_ops::dispatch_fs(vm, args, op),
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
         #[cfg(feature = "crypto")]
