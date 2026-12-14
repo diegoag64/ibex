@@ -83,9 +83,25 @@ export function init(bridge) {
     const req = rs.reader.readRequests.shift();
     if (done) req.closeSteps(); else req.chunkSteps(chunk);
   };
+  // @ref LLP 0019.003#47-node-and-web-streams — finished() must observe
+  // the stream even when another caller holds or changes its reader lock.
+  function notifyClosed(state) {
+    const listeners = state.closeListeners;
+    if (!listeners) return;
+    state.closeListeners = undefined;
+    for (const fn of listeners) fn(state.storedError);
+  }
+  function observe(stream, fn) {
+    const state = getRS(stream) || getWS(stream);
+    if (!state) return;
+    if (state.state === "closed" || state.state === "errored") fn(state.storedError);
+    else (state.closeListeners ??= new Set()).add(fn);
+    return () => state.closeListeners?.delete(fn);
+  }
   function rsClose(rs) {
     if (rs.state !== "readable") return;
     rs.state = "closed";
+    notifyClosed(rs);
     const r = rs.reader;
     if (r === null) return;
     r.closed.resolve(undefined);
@@ -104,6 +120,7 @@ export function init(bridge) {
   function rsError(rs, e) {
     if (rs.state !== "readable") return;
     rs.state = "errored"; rs.storedError = e;
+    notifyClosed(rs);
     const r = rs.reader;
     if (r === null) return;
     r.closed.reject(e); markHandled(r.closed.promise);
@@ -757,6 +774,7 @@ export function init(bridge) {
   }
   function wsFinishErroring(ws) {
     ws.state = "errored"; resetQueue(ws.controller);
+    notifyClosed(ws);
     const err = ws.storedError, reqs = ws.writeRequests; ws.writeRequests = [];
     for (let i = 0; i < reqs.length; i++) reqs[i].reject(err);
     const abortReq = ws.pendingAbortRequest;
@@ -797,6 +815,7 @@ export function init(bridge) {
           if (ws.pendingAbortRequest) { ws.pendingAbortRequest.resolve(undefined); ws.pendingAbortRequest = null; }
         }
         ws.state = "closed";
+        notifyClosed(ws);
         if (ws.writer) ws.writer.closed.resolve(undefined);
         req.resolve(undefined);
       }, (e) => {
@@ -1167,5 +1186,21 @@ export function init(bridge) {
     TextDecoderStream, TextEncoderStream,
   });
 
-  return { createReadableStreamFromBytes, readAllBytesFromStream, isReadableStream, isReadableStreamDisturbed, isReadableStreamLocked, byteEnqueueOwnedCtrl };
+  const streamAccess = {
+    isReadableStream, isWritableStream: v => getWS(v) !== null,
+    isDisturbed:isReadableStreamDisturbed,
+    state: v => (getRS(v) || getWS(v))?.state,
+    observe,
+    error(stream, err) {
+      const rs = getRS(stream);
+      if (rs) {
+        if (rs.isByteStream) byteError(rs.controller, err);
+        else defaultError(rs.controller, err);
+      } else {
+        const ws = getWS(stream);
+        if (ws?.state === "writable") wsStartErroring(ws, err);
+      }
+    }
+  };
+  return { createReadableStreamFromBytes, readAllBytesFromStream, isReadableStream, isReadableStreamDisturbed, isReadableStreamLocked, byteEnqueueOwnedCtrl, streamAccess };
 }

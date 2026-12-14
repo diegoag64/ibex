@@ -858,6 +858,12 @@ export function init(host, handle, listenerAccess) {
       }
     };
     const data = chunk => {
+      // An iterator consumes the currently available byte stream as one
+      // read. Object mode preserves the producer's chunk boundaries.
+      if (!stream.readableObjectMode && stream.readableLength && stream._chunks?.length) {
+        const rest = stream.read(stream.readableLength);
+        if (rest !== null) chunk = typeof chunk === "string" ? chunk + rest : Buffer.concat([chunk,rest]);
+      }
       queue.push(chunk);
       wake();
       // Pull-based sources can stop reading while the consumer processes a chunk.
@@ -917,6 +923,26 @@ export function init(host, handle, listenerAccess) {
   function finished(stream, opts, cb) {
     if (typeof opts === "function") { cb = opts; opts = {}; }
     if (typeof cb !== "function") throw Object.assign(new TypeError("Expected a callback"), {code:"ERR_INVALID_ARG_TYPE"});
+    const web = handle._ctx.webStreams;
+    if (web?.state(stream)) {
+      let called = false;
+      const cancel = () => {
+        called = true;
+        unsubscribe();
+        opts?.signal?.removeEventListener("abort",abort);
+      };
+      const settle = err => {
+        if (called) return;
+        cancel();
+        cb(err);
+      };
+      const abort = () => settle(Object.assign(new Error("The operation was aborted"),
+        {name:"AbortError",code:"ABORT_ERR",cause:opts.signal.reason}));
+      if (opts?.signal?.aborted) proc.nextTick(abort);
+      else opts?.signal?.addEventListener("abort",abort,{once:true});
+      const unsubscribe = web.observe(stream,err => proc.nextTick(settle,err));
+      return cancel;
+    }
     const {Readable, Writable} = modules["node:stream"];
     let reading = opts?.readable ?? (stream instanceof Readable);
     let writing = opts?.writable ?? (stream instanceof Writable);
@@ -964,28 +990,35 @@ export function init(host, handle, listenerAccess) {
     if (Array.isArray(streams[0])) streams = streams[0].slice();
     if (streams.length < 2 || typeof cb !== "function")
       throw Object.assign(new TypeError("Expected streams and a callback"), {code:"ERR_INVALID_ARG_TYPE"});
+    const graph = handle._ctx.preparePipeline?.(streams,opts);
     if (!streams[0]?.pipe) streams[0] = modules["node:stream"].Readable.from(streams[0]);
     const last = streams.length - 1;
     let remaining = streams.length, error;
     streams.forEach((s, i) => {
-      finished(s, {readable:i < last, writable:i > 0, signal:opts?.signal}, err => {
+      const writing = i > 0 && (i === last || !graph?.consumes.has(i));
+      finished(s, {readable:i < last, writable:writing, signal:opts?.signal}, err => {
         if (err && !error) {
           error = err;
-          for (const other of streams) if (!other.destroyed) other.destroy?.();
+          graph?.abort(err);
+          for (const other of streams) if (!other.destroyed) other.destroy?.(err);
         }
-        if (!--remaining) cb(error);
+        if (!--remaining) cb(error,graph?.value);
       });
     });
-    for (let i = 0; i < last; i++) streams[i].pipe(streams[i+1]);
-    return streams[last];
+    for (let i = 0; i < last; i++)
+      if (!graph?.consumes.has(i+1)) streams[i].pipe(streams[i+1]);
+    return graph?.destination ?? streams[last];
   }
   function pipeline(...streams) {
     const cb = streams.pop();
     return pipeStreams(streams, cb);
   }
   function pipelinePromise(...streams) {
-    const opts = streams.length > 1 && !streams[streams.length-1]?.write ? streams.pop() : undefined;
-    return new Promise((resolve, reject) => pipeStreams(streams, err => err ? reject(err) : resolve(), opts));
+    const dest = streams[streams.length-1];
+    const opts = streams.length > 1 && typeof dest !== "function" && !dest?.write &&
+      !handle._ctx.webStreams?.isWritableStream(dest) && !handle._ctx.webStreams?.isWritableStream(dest?.writable)
+      ? streams.pop() : undefined;
+    return new Promise((resolve, reject) => pipeStreams(streams, (err,value) => err ? reject(err) : resolve(value), opts));
   }
   const streamWeb = {
     ReadableStream: globalThis.ReadableStream,
@@ -996,6 +1029,11 @@ export function init(host, handle, listenerAccess) {
     ByteLengthQueuingStrategy: globalThis.ByteLengthQueuingStrategy,
     CountQueuingStrategy: globalThis.CountQueuingStrategy,
   };
+  for (const name of ["ReadableStreamDefaultReader","ReadableStreamDefaultController","ReadableStreamBYOBReader",
+    "ReadableStreamBYOBRequest","ReadableByteStreamController","WritableStreamDefaultController",
+    "WritableStreamDefaultWriter","TransformStreamDefaultController","CompressionStream","DecompressionStream"]) {
+    if (globalThis[name]) streamWeb[name] = globalThis[name];
+  }
 
   function toDecoderBytes(buf) {
     if (ArrayBuffer.isView(buf)) return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -1304,6 +1342,10 @@ export function init(host, handle, listenerAccess) {
     }
   }
   const perfHooks = { createHistogram: options => new RecordableHistogram(options), performance: globalThis.performance, Performance: globalThis.Performance };
+  for (const key of ["PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver",
+    "PerformanceObserverEntryList","PerformanceResourceTiming"]) {
+    if (globalThis[key]) perfHooks[key] = globalThis[key];
+  }
 
   modules["node:util"] = utilMod;
   let warnedSys = false;

@@ -63,6 +63,7 @@ Run Options:
   -r, --require <module>     Require before running a native source file (repeatable)
   --import <module>          Import after all requires and before the entry (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
+  --no-warnings              Silence warning output while retaining warning events
   --experimental-import-meta-resolve
                              Accept a parent URL in import.meta.resolve
   -e, --eval <code>          Evaluate TypeScript/JS code directly
@@ -262,7 +263,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                     test_opts.push(value.clone());
                 }
             }
-            "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" => preloads.push(arg.to_owned()),
+            "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" | "--no-warnings" => preloads.push(arg.to_owned()),
             // @ref LLP 0019.003#6-source-loader — preserve spelling for process.execArgv and fork.
             "-r" | "--require" | "--import" => {
                 i += 1;

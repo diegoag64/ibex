@@ -370,7 +370,53 @@ export function init(host, handle) {
     if (listener) session.once("connect", listener);
     return session;
   }
+  // @ref LLP 0019.003#47-node-and-web-streams — HTTP adapters choose
+  // the authority and body reader by testing the incoming request type.
+  class Http2ServerRequest extends modules["node:stream"].Readable {
+    constructor(stream, headers, options, rawHeaders) {
+      super({highWaterMark:stream.readableHighWaterMark, autoDestroy:false});
+      this.stream = stream;
+      this.headers = headers;
+      this.rawHeaders = rawHeaders;
+      this.trailers = Object.create(null);
+      this.rawTrailers = [];
+      this.aborted = this.complete = false;
+      stream.pause();
+      stream.on("data",chunk => { if (!this.push(chunk)) stream.pause(); });
+      stream.on("trailers",(values,flags,raw) => {
+        Object.assign(this.trailers,values);
+        if (raw) this.rawTrailers.push(...raw);
+      });
+      stream.on("timeout",() => this.emit("timeout"));
+      stream.once("aborted",() => { this.aborted = true; this.emit("aborted"); });
+      stream.once("end",() => { this.complete = true; this.push(null); });
+      stream.once("error",err => this.destroy(err));
+      stream.once("close",() => {
+        if (this.readableEnded || !this.complete) this._close();
+        else this.once("end",() => this._close());
+      });
+    }
+    _read() { this.stream.resume(); }
+    _destroy(err,done) { this.stream.destroy(err); done(err); }
+    get method() { return this.headers[":method"]; }
+    set method(value) { this.headers[":method"] = String(value).trim().toUpperCase(); }
+    get authority() { return this.headers[":authority"] || this.headers.host; }
+    get scheme() { return this.headers[":scheme"]; }
+    get url() { return this.headers[":path"]; }
+    set url(value) { this.headers[":path"] = value; }
+    get socket() { return this.stream.session?.socket; }
+    get connection() { return this.socket; }
+    get httpVersion() { return "2.0"; }
+    get httpVersionMajor() { return 2; }
+    get httpVersionMinor() { return 0; }
+    setTimeout(ms,callback) {
+      if (callback) this.once("timeout",callback);
+      this.stream.setTimeout(ms);
+      return this;
+    }
+  }
   const http2 = modules["node:http2"] = {
+    Http2ServerRequest,
     connect, sensitiveHeaders, getDefaultSettings, getPackedSettings, getUnpackedSettings,
     get constants() {
       const value = makeConstants();

@@ -1483,3 +1483,6 @@ mod loader;
 
 #[path = "pass12_cli/test_runner.rs"]
 mod test_runner;
+
+#[path = "pass12_cli/streams.rs"]
+mod streams;

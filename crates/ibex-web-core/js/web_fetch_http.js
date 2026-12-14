@@ -768,6 +768,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   globalThis.Request = Request;
 
   return {
+    streamAccess: streamsInternal.streamAccess,
     responseMakeInternal,
     responseMakeStreaming,
     responseTakeForServer,

@@ -71,6 +71,18 @@ pub(crate) const WEB_SLOT_WS: usize = 2;
 static WEB_CORE_CLASSES_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web_core_classes.ibc"));
 
+/// @ref LLP 0019.003#47-node-and-web-streams — let a standalone installer
+/// observe completion without acquiring either Web stream lock.
+#[cfg(feature = "web-fetch")]
+pub fn stream_access(vm: &mut Vm) -> Value {
+    let fetch = vm.web_slot(WEB_SLOT_FETCH);
+    if fetch.is_undefined() {
+        return Value::UNDEFINED;
+    }
+    let key = vm.roots.atoms.intern("streamAccess");
+    get_prop_by_atom(vm, fetch, key)
+}
+
 /// Read the per-VM EventTarget listener helpers without exposing the other
 /// private Web host operations to an installer. Root before any allocation.
 pub fn event_listener_access(vm: &mut Vm) -> Value {

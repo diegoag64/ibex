@@ -182,6 +182,7 @@ pub struct CliHostHandle {
     http_server_root_idx: Option<usize>,
     idle_since: Cell<Option<Instant>>,
     last_idle_ext_epoch: Cell<u64>,
+    last_registry_major: Cell<u64>,
 }
 
 impl Drop for CliHostHandle {
@@ -207,6 +208,7 @@ impl CliHostHandle {
             http_server_root_idx,
             idle_since: Cell::new(None),
             last_idle_ext_epoch: Cell::new(0),
+            last_registry_major: Cell::new(0),
         }
     }
 
@@ -246,15 +248,12 @@ impl CliHostHandle {
                 self.idle_since.set(None);
             }
 
-            #[cfg(any(feature = "wasm", all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
-            if vm.host_native_state.is_some() {
-                let idle = !has_active_work(vm);
-                source_loader::NativeState::sweep(vm, idle)?;
-                self.drain_jobs(vm)?;
-            }
-
             // 4. Exit when no active handles remain
-            let active = has_active_work(vm);
+            let mut active = has_active_work(vm);
+            if self.sweep_weak_refs(vm, !active)? {
+                self.drain_jobs(vm)?;
+                active = has_active_work(vm);
+            }
             if !active {
                 let code = self.exit_code(vm);
                 self.call_hook(vm, "onBeforeExit", &[Value::from_f64(code as f64)])?;
@@ -309,6 +308,33 @@ impl CliHostHandle {
                 }
             }
         }
+    }
+
+    /// @ref LLP 0019.003#48-standalone-finalizers — use the same between-turn
+    /// weak pass as native resources. Registration alone never keeps a loop alive.
+    fn sweep_weak_refs(&self, vm: &mut Vm, idle: bool) -> Result<bool, VmError> {
+        let native_sweep = false;
+        #[cfg(any(feature = "wasm", all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
+        let native_sweep = if vm.host_native_state.is_some() {
+            source_loader::NativeState::sweep(vm, idle)?
+        } else {
+            native_sweep
+        };
+        let epoch = vm.reclaim_telemetry().3;
+        if !idle && !native_sweep && epoch == self.last_registry_major.get() {
+            return Ok(false);
+        }
+        self.last_registry_major.set(epoch);
+        let atom = vm.roots.atoms.intern("onFinalize");
+        if !get_prop_by_atom(vm, vm.root_at(self.root_idx), atom).is_object() {
+            return Ok(native_sweep);
+        }
+        if !native_sweep {
+            vm.clear_weak_refs()?;
+            self.last_registry_major.set(vm.reclaim_telemetry().3);
+        }
+        self.call_hook(vm, "onFinalize", &[])?;
+        Ok(true)
     }
 
     fn dispatch_event(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
@@ -839,6 +865,11 @@ fn install_cli_host_inner(
     // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
     if standalone {
         strings::install(vm, mod_id)?;
+        run_shim_init(
+            vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_performance.ibc")),
+            &[Value::from_bool(lockdown)],
+        )?;
         #[cfg(feature = "intl")]
         {
             let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
@@ -1073,6 +1104,15 @@ fn install_cli_host_inner(
     };
     #[cfg(not(feature = "net"))]
     let http_server_root: Option<usize> = None;
+    if standalone {
+        #[cfg(feature = "web-fetch")]
+        let streams = ibex_web_core::stream_access(vm);
+        #[cfg(not(feature = "web-fetch"))]
+        let streams = Value::UNDEFINED;
+        let args = [vm.root_at(r_b), vm.root_at(r_h), streams];
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_streams.ibc")), &args)
+            .inspect_err(|_| vm.pop_roots(r_b))?;
+    }
     // Finalize node:module.builtinModules only after optional modules register.
     let access = if standalone { ibex_web_core::event_listener_access(vm) } else { Value::UNDEFINED };
     let args = [vm.root_at(r_b), vm.root_at(r_h), access];

@@ -2,6 +2,7 @@
 // the stores. Writes fork the map so sibling continuations cannot share changes.
 export function init(host, handle) {
   const ctx = handle._ctx;
+  installFinalizers(handle);
   const hooks = new Set();
   let nextId = 1;
   const root = {id:1, trigger:0, resource:{}, stores:new Map()};
@@ -363,4 +364,69 @@ export function init(host, handle) {
   const custom = Symbol.for("nodejs.util.promisify.custom");
   timers.setTimeout[custom] = timers.promises.setTimeout;
   timers.setImmediate[custom] = timers.promises.setImmediate;
+}
+
+// @ref LLP 0019.003#48-standalone-finalizers — hold the registration
+// strongly only as long as its registry lives. Targets and tokens can die
+// independently. No JS callback runs inside the collector.
+function installFinalizers(handle) {
+  const active = new Set();
+  const states = new WeakMap();
+  const Ref = WeakRef;
+  function stateOf(value) {
+    const state = states.get(value);
+    if (!state) throw new TypeError("Incompatible FinalizationRegistry receiver");
+    return state;
+  }
+  function disarm(state) {
+    if (!state.cells.size) active.delete(state.owner);
+    if (!active.size) handle.onFinalize = undefined;
+  }
+  function sweep() {
+    for (const owner of active) {
+      const registry = owner.deref();
+      if (!registry) { active.delete(owner); continue; }
+      const state = stateOf(registry);
+      for (const cell of state.cells) {
+        if (cell.target.deref() !== undefined) continue;
+        handle._ctx.proc.nextTick(() => {
+          // An earlier cleanup may have unregistered this same token.
+          if (!state.cells.delete(cell)) return;
+          disarm(state);
+          Reflect.apply(state.cleanup,undefined,[cell.value]);
+        });
+      }
+    }
+    if (!active.size) handle.onFinalize = undefined;
+  }
+  class FinalizationRegistry {
+    constructor(cleanup) {
+      if (typeof cleanup !== "function") throw new TypeError("Expected a cleanup callback");
+      states.set(this,{owner:new Ref(this),cleanup,cells:new Set()});
+    }
+    register(target,value,token = undefined) {
+      const state = stateOf(this);
+      if (target === value) throw new TypeError("Target and holdings must differ");
+      state.cells.add({target:new Ref(target),value,token:token === undefined ? undefined : new Ref(token)});
+      active.add(state.owner);
+      handle.onFinalize = sweep;
+    }
+    unregister(token) {
+      const state = stateOf(this);
+      new Ref(token); // Same validity rules as a registration token.
+      let removed = false;
+      for (const cell of state.cells) {
+        if (cell.token?.deref() === token) {
+          state.cells.delete(cell);
+          removed = true;
+        }
+      }
+      disarm(state);
+      return removed;
+    }
+  }
+  Object.defineProperty(FinalizationRegistry.prototype, Symbol.toStringTag,
+    {value:"FinalizationRegistry",configurable:true});
+  Object.defineProperty(globalThis,"FinalizationRegistry",
+    {value:FinalizationRegistry,writable:true,configurable:true});
 }

@@ -74,27 +74,31 @@ function createTests(ctx) {
     return result;
   }
 
-  const states = new WeakMap();
+  // A test and all of its callbacks share this one context, including
+  // across the host's between-turn weak reference checkpoints.
+  let stateOf;
   class SuiteContext {
-    constructor(node) { states.set(this,node); }
-    get name() { return states.get(this).name; }
-    get fullName() { return states.get(this).fullName; }
+    #node;
+    static { stateOf = context => context.#node; }
+    constructor(node) { this.#node = node; }
+    get name() { return stateOf(this).name; }
+    get fullName() { return stateOf(this).fullName; }
     get filePath() { return file; }
-    get signal() { return states.get(this).controller.signal; }
-    get passed() { return states.get(this).passed; }
+    get signal() { return stateOf(this).controller.signal; }
+    get passed() { return stateOf(this).passed; }
     get attempt() { return 0; }
     diagnostic(message, options) {
-      states.get(this).messages.push({message:String(message),level:options?.level ?? "info"});
+      stateOf(this).messages.push({message:String(message),level:options?.level ?? "info"});
     }
     log(...args) { this.diagnostic(modules["node:util"].format(...args)); }
   }
   class TestContext extends SuiteContext {
-    get error() { return states.get(this).error; }
-    get tags() { return states.get(this).tags; }
+    get error() { return stateOf(this).error; }
+    get tags() { return stateOf(this).tags; }
     get workerId() { return config.workerId; }
-    get mock() { return states.get(this).tracker ??= ctx.mockTracker(); }
+    get mock() { return stateOf(this).tracker ??= ctx.mockTracker(); }
     get assert() {
-      const node = states.get(this);
+      const node = stateOf(this);
       return node.assertions ??= assertions(node);
     }
     plan(n, options = {}) {
@@ -104,19 +108,19 @@ function createTests(ctx) {
       if (wait !== undefined && typeof wait !== "boolean" && typeof wait !== "number")
         throw Object.assign(new TypeError('The "options.wait" property must be one of type boolean or number. Received type ' +
           typeof wait), {code:"ERR_INVALID_ARG_TYPE"});
-      const node = states.get(this);
+      const node = stateOf(this);
       if (node.plan != null) throw failure("planMismatch","Test plan already set");
       node.plan = n;
       node.wait = wait;
     }
-    skip(reason) { states.get(this).skip = reason || true; }
-    todo(reason) { states.get(this).todo = reason || true; }
-    runOnly(value) { states.get(this).runOnly = !!value; }
-    test(...args) { return register(states.get(this),false,{},args); }
-    before(fn,opts) { hook(states.get(this),"before",fn,opts); }
-    after(fn,opts) { hook(states.get(this),"after",fn,opts); }
-    beforeEach(fn,opts) { hook(states.get(this),"beforeEach",fn,opts); }
-    afterEach(fn,opts) { hook(states.get(this),"afterEach",fn,opts); }
+    skip(reason) { stateOf(this).skip = reason || true; }
+    todo(reason) { stateOf(this).todo = reason || true; }
+    runOnly(value) { stateOf(this).runOnly = !!value; }
+    test(...args) { return register(stateOf(this),false,{},args); }
+    before(fn,opts) { hook(stateOf(this),"before",fn,opts); }
+    after(fn,opts) { hook(stateOf(this),"after",fn,opts); }
+    beforeEach(fn,opts) { hook(stateOf(this),"beforeEach",fn,opts); }
+    afterEach(fn,opts) { hook(stateOf(this),"afterEach",fn,opts); }
     waitFor(fn, options = {}) {
       if (typeof fn !== "function") throw typeError("condition","function",fn);
       if (!options || typeof options !== "object") throw typeError("options","object",options);

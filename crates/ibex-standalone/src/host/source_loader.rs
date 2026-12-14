@@ -31,22 +31,22 @@ impl NativeState {
     }
 
     // @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — one checkpoint for all resources between turns.
-    pub(super) fn sweep(vm: &mut Vm, idle: bool) -> Result<(), VmError> {
+    pub(super) fn sweep(vm: &mut Vm, idle: bool) -> Result<bool, VmError> {
         let epoch = vm.reclaim_telemetry().3;
-        let Some(state) = Self::get(vm) else { return Ok(()) };
+        let Some(state) = Self::get(vm) else { return Ok(false) };
         #[cfg(feature = "wasm")]
         let (has_wasm, pressure) = state.wasm.needs_sweep();
         #[cfg(not(feature = "wasm"))]
         let (has_wasm, pressure) = (false, false);
         if !idle && !pressure && epoch == state.last_major {
-            return Ok(());
+            return Ok(false);
         }
         #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
         let has_addons = state.addons.as_ref().is_some_and(super::node_api::has_weak_roots);
         #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
         let has_addons = false;
         if !has_wasm && !has_addons {
-            return Ok(());
+            return Ok(false);
         }
         vm.clear_weak_refs()?;
         Self::get_mut(vm).unwrap().last_major = vm.reclaim_telemetry().3;
@@ -54,7 +54,7 @@ impl NativeState {
         if has_wasm { super::wasm::sweep(vm); }
         #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
         if has_addons { super::node_api::sweep(vm)?; }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn ensure(vm: &mut Vm) -> Result<&mut Self, Value> {

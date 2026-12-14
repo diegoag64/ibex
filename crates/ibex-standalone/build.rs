@@ -84,6 +84,8 @@ fn main() {
     compile_shim(&out_dir, "js/cli_child.js", "cli_child.ibc");
     compile_shim(&out_dir, "js/cli_ipc.js", "cli_ipc.ibc");
     compile_shim(&out_dir, "js/cli_utils.js", "cli_utils.ibc");
+    compile_shim(&out_dir, "js/cli_streams.js", "cli_streams.ibc");
+    compile_shim(&out_dir, "js/cli_performance.js", "cli_performance.ibc");
 
     if env::var_os("CARGO_FEATURE_ZLIB").is_some() || env::var_os("CARGO_FEATURE_CRYPTO").is_some() {
         compile_shim(&out_dir, "js/cli_extras.js", "cli_extras.ibc");

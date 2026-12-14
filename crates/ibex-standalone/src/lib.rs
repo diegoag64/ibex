@@ -52,6 +52,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:readline/promises",
     "node:sqlite",
     "node:stream",
+    "node:stream/consumers",
     "node:stream/promises",
     "node:stream/web",
     "node:string_decoder",

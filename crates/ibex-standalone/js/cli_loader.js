@@ -299,7 +299,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     let sourceMaps = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
-      if (flag === "--experimental-import-meta-resolve") continue;
+      if (flag === "--experimental-import-meta-resolve" || flag === "--no-warnings") continue;
       if (flag === "--enable-source-maps" || flag === "--no-enable-source-maps") {
         sourceMaps = flag === "--enable-source-maps";
         continue;
@@ -328,6 +328,7 @@ export function init(load, entry, loadAddon, preloads, sourceMapInfo) {
     return result;
   };
   proc.execArgv = inherited.slice();
+  ctx.silenceWarnings = inherited.includes("--no-warnings");
   let startup = inherited.length ? parsePreloads(inherited) : undefined;
   if (startup?.sourceMaps) proc.setSourceMapsEnabled(true);
   if (startup && !startup.requires.length && !startup.imports.length) startup = undefined;
