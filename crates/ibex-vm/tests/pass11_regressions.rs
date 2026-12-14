@@ -412,3 +412,33 @@ fn pass11_intl_datetimeformat_uses_ecma402_tonumber() {
         r#"{"forgedErr":"TypeError","overridden":"1/2/1970","objVal":"1/1/1970"}"#
     );
 }
+
+// @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — compaction can move entries without moving the keys.
+#[test]
+fn weak_collections_reindex_survivors_after_deletions() {
+    let src = r#"
+        const map = new WeakMap(), set = new WeakSet(), keep = [];
+        let misses = 0;
+        for (let batch = 0; batch < 16; batch++) {
+            for (let j = 0; j < 4; j++) {
+                const key = {};
+                map.set(key, keep.length);
+                set.add(key);
+                keep.push(key);
+            }
+            for (let i = 0; i < keep.length; i++) {
+                const live = i % 4 === 0 || i >= keep.length - 4;
+                if (map.has(keep[i]) !== live || set.has(keep[i]) !== live ||
+                    (live && map.get(keep[i]) !== i)) misses++;
+            }
+            for (let j = 1; j < 4; j++) {
+                map.delete(keep[keep.length - j]);
+                set.delete(keep[keep.length - j]);
+            }
+        }
+        globalThis.__out = misses;
+    "#;
+    for stress in [false, true] {
+        assert_eq!(run_js(src, stress), "0");
+    }
+}

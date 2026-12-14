@@ -208,9 +208,13 @@ pub(super) fn compact_weak_entries(vm: &mut Vm, col: HeapPtr32, entries: HeapPtr
         }
         slots[kept..].fill(SmallValue::EMPTY);
         (*ea).len = kept as u32;
-        (*(vm.heap.ptr_to_raw(col) as *mut CollectionCell))
-            .header
-            .extra = (kept / stride) as u32;
+        let collection = &mut *(vm.heap.ptr_to_raw(col) as *mut CollectionCell);
+        collection.header.extra = (kept / stride) as u32;
+        // @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — buckets store entry offsets. Deletion can shift these without a GC epoch change.
+        if kept != len {
+            collection.hash_table = HeapPtr32::NULL;
+            collection.pad = 0;
+        }
         kept as u32
     }
 }
