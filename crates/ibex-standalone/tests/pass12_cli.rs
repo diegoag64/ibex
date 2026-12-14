@@ -8,9 +8,13 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
+        // Parallel fixtures can start within the same clock tick.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
-            "ibex_p12_cli_{tag}_{}_{}",
+            "ibex_p12_cli_{tag}_{}_{}_{}",
             std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1469,6 +1473,8 @@ mod test_runner;
 
 #[path = "pass12_cli/streams.rs"]
 mod streams;
+#[path = "pass12_cli/readline.rs"]
+mod readline;
 
 #[path = "pass12_cli/vm.rs"]
 mod vm;

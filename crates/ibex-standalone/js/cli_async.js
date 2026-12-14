@@ -249,62 +249,10 @@ export function init(host, handle) {
     if (!Number.isSafeInteger(high) || !Number.isSafeInteger(low) || low < 1 || high < 1)
       throw Object.assign(new RangeError("Invalid event queue water mark"), {code:"ERR_OUT_OF_RANGE"});
     if (options.close !== undefined && !Array.isArray(options.close)) throw invalid("options.close");
-    const queue = [], waiters = [], subscriptions = [];
-    let done = false, paused = false, error, abort;
-    function listen(type, fn) {
-      if (web) emitter.addEventListener(type, fn);
-      else emitter.on(type, fn);
-      subscriptions.push([type,fn]);
-    }
-    function put(...args) {
-      if (done) return;
-      if (waiters.length) return waiters.shift().resolve({value:args, done:false});
-      queue.push(args);
-      if (!paused && queue.length > high) { paused = true; emitter.pause(); }
-    }
-    function close() {
-      if (done) return;
-      done = true;
-      for (const [type,fn] of subscriptions) {
-        if (web) emitter.removeEventListener(type,fn);
-        else emitter.removeListener(type,fn);
-      }
-      abort?.[Symbol.dispose]();
-      if (paused) { paused = false; emitter.resume(); }
-      for (const waiter of waiters) waiter.resolve({done:true,value:undefined});
-      waiters.length = 0;
-    }
-    function fail(err) {
-      if (waiters.length) waiters.shift().reject(err);
-      else error = err;
-      close();
-    }
-    listen(name, put);
-    if (!web && name !== "error") listen("error",fail);
-    for (const event of options.close || []) listen(event,close);
-    if (signal) abort = events.addAbortListener(signal, () => fail(abortError(signal)));
-    return {
-      [Symbol.asyncIterator]() { return this; },
-      next() {
-        if (queue.length) {
-          const value = queue.shift();
-          if (paused && queue.length < low) { paused = false; emitter.resume(); }
-          return Promise.resolve({value,done:false});
-        }
-        if (error !== undefined) {
-          const reason = error;
-          error = undefined;
-          return Promise.reject(reason);
-        }
-        if (done) return Promise.resolve({done:true,value:undefined});
-        return new Promise((resolve,reject) => waiters.push({resolve,reject}));
-      },
-      return() { close(); return Promise.resolve({done:true,value:undefined}); },
-      throw(err) {
-        if (!(err instanceof Error)) throw invalid("EventEmitter.AsyncIterator");
-        fail(err);
-      },
-    };
+    return ctx.iterateEvents(emitter, name, {
+      high, low, close:options.close,
+      onAbort:signal && (fail => events.addAbortListener(signal, () => fail(abortError(signal)))),
+    });
   };
 
   const timers = ctx.modules["node:timers"];

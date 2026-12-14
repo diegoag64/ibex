@@ -187,6 +187,89 @@ export function init() {
       captureRejectionSymbol:{enumerable:true,value:rejection},
       errorMonitor:{enumerable:true,value:monitor},
     });
-    return EventEmitter;
+    return { EventEmitter, iterateEvents };
   };
+}
+
+// @ref LLP 0019.003#4-scheduling — events.on and readline have the same
+// subscription lifetime. A line iterator yields the first argument directly.
+function iterateEvents(emitter, name, {high, low = 1, close = [], onAbort, first = false}) {
+  const web = typeof emitter.on !== "function";
+  const subscriptions = [], waiters = [];
+  let queue = [], head = 0, paused = false, done = false, failed = false, error, abort;
+  function listen(type, fn) {
+    if (web) emitter.addEventListener(type, fn);
+    else emitter.on(type, fn);
+    subscriptions.push([type, fn]);
+  }
+  function put(value) {
+    if (done) return;
+    if (waiters.length) return waiters.shift().resolve({value, done:false});
+    queue.push(value);
+    if (!paused && queue.length - head > high) { paused = true; emitter.pause(); }
+  }
+  function finish() {
+    if (done) return;
+    done = true;
+    for (const [type,fn] of subscriptions) {
+      if (web) emitter.removeEventListener(type, fn);
+      else emitter.removeListener(type, fn);
+    }
+    subscriptions.length = 0;
+    abort?.[Symbol.dispose]();
+    if (paused) { paused = false; emitter.resume(); }
+    for (const waiter of waiters) waiter.resolve({done:true, value:undefined});
+    waiters.length = 0;
+  }
+  function fail(err) {
+    if (done) return;
+    if (waiters.length) waiters.shift().reject(err);
+    else { failed = true; error = err; }
+    finish();
+  }
+  listen(name, first ? put : (...args) => put(args));
+  if (!web && name !== "error") listen("error", fail);
+  for (const type of close) listen(type, finish);
+  if (onAbort) abort = onAbort(fail);
+  const it = {
+    next() {
+      if (head < queue.length) {
+        const value = queue[head];
+        queue[head++] = undefined;
+        // A single chunk may contain thousands of lines. Release its
+        // consumed prefix without copying all remaining lines on each read.
+        if (head === queue.length || (head >= 1024 && head * 2 >= queue.length)) {
+          queue = queue.slice(head);
+          head = 0;
+        }
+        if (paused && queue.length - head < low) { paused = false; emitter.resume(); }
+        return Promise.resolve({value, done:false});
+      }
+      if (failed) {
+        const reason = error;
+        failed = false;
+        error = undefined;
+        return Promise.reject(reason);
+      }
+      if (done) return Promise.resolve({done:true, value:undefined});
+      return new Promise((resolve, reject) => waiters.push({resolve, reject}));
+    },
+    return() { finish(); return Promise.resolve({done:true, value:undefined}); },
+    throw(err) {
+      if (!(err instanceof Error)) throw Object.assign(new TypeError("Invalid EventEmitter.AsyncIterator"),
+        {code:"ERR_INVALID_ARG_TYPE"});
+      fail(err);
+    },
+  };
+  Object.defineProperties(it, {
+    [Symbol.asyncIterator]: {value() { return this; }},
+    [Symbol.asyncDispose]: {value:async function() { finish(); }},
+    [Symbol.for("nodejs.watermarkData")]: {value:{
+      get size() { return queue.length - head; },
+      get low() { return low; },
+      get high() { return high; },
+      get isPaused() { return paused; },
+    }},
+  });
+  return it;
 }

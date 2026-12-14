@@ -64,15 +64,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     mod.exports = loadAddon(filename, mod.exports);
   };
 
-  function searchPaths(dir) {
-    const paths = [];
-    for (;;) {
-      if (!dir.endsWith("/node_modules")) paths.push(pathResolve(dir, "node_modules"));
-      const up = pathDirname(dir);
-      if (up === dir) return paths;
-      dir = up;
-    }
-  }
+  const searchPaths = ctx.nodeModulePaths;
 
   function requireStack(parent) {
     const stack = [];

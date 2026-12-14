@@ -216,8 +216,13 @@ impl CliHostHandle {
             // 1. Finish the previous turn before selecting timers.
             self.drain_jobs(vm)?;
 
-            // 2. Fire all due timers
-            let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
+            // @ref LLP 0019.003#4-scheduling — an unref'ed immediate
+            // alone cannot start a turn, even if its deadline has passed.
+            let due = if has_active_work(vm) {
+                EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers())
+            } else {
+                Vec::new()
+            };
             let mut progressed = !due.is_empty();
             for id in due {
                 self.call_hook(vm, "onTimer", &[Value::from_f64(id as f64)])?;
@@ -1208,6 +1213,7 @@ fn install_cli_host_inner(
         vm.pop_roots(web);
         bind_cli_global(vm, "structuredClone", clone).inspect_err(|_| vm.pop_roots(r_b))?;
     }
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_readline.ibc")))?;
     let comparisons = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_assert.ibc")))?;
     let r_comparisons = vm.push_root(comparisons);
     // Finalize node:module.builtinModules only after optional modules register.

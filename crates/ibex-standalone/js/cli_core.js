@@ -2,7 +2,7 @@
 export function init(host, standalone, buffers, createEvents) {
   const { bufferMod, normEnc, toUtf8Bytes } = buffers;
   const { Buffer } = bufferMod;
-  const EventEmitter = createEvents(() => handle._ctx);
+  const { EventEmitter, iterateEvents } = createEvents(() => handle._ctx);
 
   let objectWaterMark = 16, byteWaterMark = 65536;
   function getDefaultHighWaterMark(objectMode) { return objectMode ? objectWaterMark : byteWaterMark; }
@@ -920,33 +920,61 @@ export function init(host, standalone, buffers, createEvents) {
   });
 
   // --- Real timers backed by Rust EventLoop min-heap ---
-  const timerCallbacks = new Map();
-  class TimeoutHandle {
-    constructor(id, repeat) {
+  const timerCallbacks = new Map(), timerNumbers = new Map();
+  const timerState = Symbol("timerState");
+  class TimerHandle {
+    constructor(id) {
       this._id = id;
-      this._repeat = repeat;
+      this._number = id;
       this._refed = true;
       this._destroyed = false;
     }
     [Symbol.dispose]() { _clearTimer(this); }
-    close() { _clearTimer(this); return this; }
     ref() { if (!this._refed) { this._refed = true; host.timerSetRef(this._id, true); } return this; }
     unref() { if (this._refed) { this._refed = false; host.timerSetRef(this._id, false); } return this; }
     hasRef() { return this._refed; }
-    [Symbol.toPrimitive]() { return this._id; }
+  }
+  class Immediate extends TimerHandle {}
+  // @ref LLP 0019.003#4-scheduling — a new host id makes a notification
+  // already in the current batch stale. Keep the active public number.
+  class Timeout extends TimerHandle {
+    close() { _clearTimer(this); return this; }
+    [Symbol.toPrimitive]() {
+      if (!this._destroyed) timerNumbers.set(this._number, this);
+      return this._number;
+    }
+    refresh() {
+      const entry = this[timerState];
+      if (!entry) return this;
+      timerCallbacks.delete(this._id);
+      host.timerCancel(this._id);
+      this._id = host.timerSchedule(entry.ms, entry.repeat);
+      if (!this._refed) host.timerSetRef(this._id, false);
+      if (this._destroyed) this._number = this._id;
+      if (!entry.fn) captureTimer(entry, "Timeout");
+      this._destroyed = false;
+      timerCallbacks.set(this._id, entry);
+      return this;
+    }
   }
 
   function _setTimeout(fn, delay = 0, ...args) {
     if (typeof fn !== "function") throw new TypeError("setTimeout callback must be a function");
     return scheduleTimer(fn, delay, args, false, "Timeout");
   }
+  function captureTimer(entry, type) {
+    const {callback, repeat} = entry;
+    entry.fn = handle._ctx.captureCallback?.(callback,type,repeat) || callback;
+  }
   function scheduleTimer(fn, delay, args, repeat, type) {
     const ms = Math.max(0, Number(delay) || 0);
-    const callback = turn(fn);
-    const run = handle._ctx.captureCallback?.(callback,type,repeat) || callback;
+    const entry = {callback:turn(fn), args, ms, repeat};
+    captureTimer(entry, type);
     const id = host.timerSchedule(ms, repeat);
-    const timer = new TimeoutHandle(id, repeat);
-    timerCallbacks.set(id, { fn:run, args, repeat, timer, cleanup:run !== callback ? run.destroy : undefined });
+    const timer = type === "Timeout" ? new Timeout(id) : new Immediate(id);
+    entry.timer = timer;
+    timer[timerState] = entry;
+    timerCallbacks.set(id, entry);
     return timer;
   }
   function _setInterval(fn, delay = 0, ...args) {
@@ -955,15 +983,19 @@ export function init(host, standalone, buffers, createEvents) {
     return scheduleTimer(fn,ms,args,true,"Timeout");
   }
   function _clearTimer(handle) {
-    if (handle == null) return;
-    const id = typeof handle === "object" ? handle._id : Number(handle);
-    if (!Number.isFinite(id)) return;
-    const entry = timerCallbacks.get(id);
+    const timer = typeof handle === "string" || typeof handle === "number"
+      ? timerNumbers.get(Number(handle)) : handle;
+    const entry = timer?.[timerState];
     if (!entry) return;
-    timerCallbacks.delete(id);
-    entry.timer._destroyed = true;
-    host.timerCancel(id);
-    entry.cleanup?.();
+    timer[timerState] = undefined;
+    timerNumbers.delete(timer._number);
+    timerCallbacks.delete(timer._id);
+    timer._destroyed = true;
+    host.timerCancel(timer._id);
+    if (entry.fn !== entry.callback) entry.fn?.destroy?.();
+  }
+  function _clearImmediate(value) {
+    if (value instanceof Immediate) _clearTimer(value);
   }
   function _setImmediate(fn, ...args) {
     if (typeof fn !== "function") throw new TypeError("setImmediate callback must be a function");
@@ -1059,6 +1091,8 @@ export function init(host, standalone, buffers, createEvents) {
   };
 
   const stderrStream = new Writable();
+  // Legacy Stream.pipe consults this flag before ending its destination.
+  stdoutStream._isStdio = stderrStream._isStdio = true;
   stderrStream.fd = 2;
   stderrStream.isTTY = host.isTty(2);
   stderrStream.columns = ttySz.columns;
@@ -1280,9 +1314,19 @@ export function init(host, standalone, buffers, createEvents) {
   function onTimer(id) {
     const entry = timerCallbacks.get(id);
     if (!entry) return;
-    if (!entry.repeat) timerCallbacks.delete(id);
-    try { entry.fn.apply(entry.timer,entry.args); }
-    finally { if (!entry.repeat) entry.timer._destroyed = true; }
+    const {timer, fn, args, repeat} = entry;
+    if (!repeat) {
+      timerCallbacks.delete(id);
+      entry.fn = undefined;
+    }
+    try { fn.apply(timer,args); }
+    finally {
+      if (!repeat && timer._id === id) {
+        timerNumbers.delete(timer._number);
+        timer._destroyed = true;
+        if (timer instanceof Immediate) timer[timerState] = undefined;
+      }
+    }
   }
   function onStdinChunk(raw) {
     stdinStream.push(new Buffer(raw.buffer, raw.byteOffset, raw.byteLength));
@@ -1349,7 +1393,7 @@ export function init(host, standalone, buffers, createEvents) {
     "node:timers": {
       setTimeout: _setTimeout, clearTimeout: _clearTimer,
       setInterval: _setInterval, clearInterval: _clearTimer,
-      setImmediate: _setImmediate, clearImmediate: _clearTimer, promises: timersPromises,
+      setImmediate: _setImmediate, clearImmediate: _clearImmediate, promises: timersPromises,
     },
     "node:timers/promises": timersPromises,
   };
@@ -1387,7 +1431,7 @@ export function init(host, standalone, buffers, createEvents) {
   globalThis.setInterval = _setInterval;
   globalThis.clearInterval = _clearTimer;
   globalThis.setImmediate = _setImmediate;
-  globalThis.clearImmediate = _clearTimer;
+  globalThis.clearImmediate = _clearImmediate;
   if (typeof globalThis.queueMicrotask === "undefined") globalThis.queueMicrotask = (fn) => Promise.resolve().then(fn);
   globalThis.__ibex_main_url = "file://" + (proc.argv[1] || "");
   globalThis.__ibex_node_modules = modules;
@@ -1432,7 +1476,7 @@ export function init(host, standalone, buffers, createEvents) {
     onChildEvent:turn(onChildEvent), onSignal:turn(onSignal), onBeforeExit, onExit,
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
-      Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
+      Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
       getOsInfo: () => osInfo, activeChildren, modules, closeStream,
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,

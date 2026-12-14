@@ -1,4 +1,4 @@
-// Pure-JS Tier 1 Node utility modules: util, readline, querystring, perf_hooks,
+// Pure-JS Tier 1 Node utility modules: util, querystring, perf_hooks,
 // stream/web, stream/promises, string_decoder, tty, console, module (`LLP 0019`).
 
 export function init(host, handle, listenerAccess, comparisons) {
@@ -393,99 +393,6 @@ export function init(host, handle, listenerAccess, comparisons) {
     utilMod.types["is" + kind] = x => viewType.call(x) === kind;
   }
 
-  // --- node:readline & node:readline/promises (live line-by-line over streaming stdin/Readable) ---
-  class Interface extends EventEmitter {
-    constructor(opts) {
-      super();
-      this.input = opts.input || proc.stdin;
-      this.output = opts.output || null;
-      this._prompt = opts.prompt !== undefined ? String(opts.prompt) : "> ";
-      this._buf = "";
-      this._closed = false;
-      this._questionQueue = [];
-      // @ref LLP 0019.003#47-node-and-web-streams — a line and a code point can both span input chunks.
-      const decoder = new StringDecoder();
-      this._onData = (chunk) => {
-        if (this._closed) return;
-        this._buf += decoder.write(chunk);
-        let idx;
-        while ((idx = this._buf.indexOf("\n")) !== -1) {
-          let line = this._buf.slice(0, idx);
-          if (line.endsWith("\r")) line = line.slice(0, -1);
-          this._buf = this._buf.slice(idx + 1);
-          this._deliverLine(line);
-        }
-      };
-      this._onEnd = () => {
-        if (this._closed) return;
-        // Node readline emits the decoded text and drops an incomplete final sequence.
-        if (this._buf.length > 0) {
-          const line = this._buf.endsWith("\r") ? this._buf.slice(0, -1) : this._buf;
-          this._buf = "";
-          this._deliverLine(line);
-        }
-        this.close();
-      };
-      this.input.on("data", this._onData);
-      this.input.on("end", this._onEnd);
-    }
-    _deliverLine(line) {
-      if (this._questionQueue.length > 0) {
-        const cb = this._questionQueue.shift();
-        cb(line);
-      } else {
-        this.emit("line", line);
-      }
-    }
-    setPrompt(prompt) { this._prompt = String(prompt); }
-    getPrompt() { return this._prompt; }
-    prompt() {
-      if (!this._closed && this.output && this._prompt) this.output.write(this._prompt);
-    }
-    write(data) {
-      if (!this._closed && data) this._onData(String(data));
-    }
-    question(query, cb) {
-      if (this.output && query) this.output.write(String(query));
-      this._questionQueue.push(cb);
-    }
-    close() {
-      if (this._closed) return;
-      this._closed = true;
-      this.input.off("data", this._onData);
-      this.input.off("end", this._onEnd);
-      if (typeof this.input.pause === "function") this.input.pause();
-      this.emit("close");
-    }
-    [Symbol.asyncIterator]() {
-      const lines = [];
-      let closed = this._closed;
-      let waiting = null;
-      const wake = () => {
-        if (!waiting) return;
-        const w = waiting;
-        waiting = null;
-        if (lines.length > 0) w({ value: lines.shift(), done: false });
-        else if (closed) w({ value: undefined, done: true });
-      };
-      this.on("line", (l) => { lines.push(l); wake(); });
-      this.on("close", () => { closed = true; wake(); });
-      return {
-        next() {
-          if (lines.length > 0) return Promise.resolve({ value: lines.shift(), done: false });
-          if (closed) return Promise.resolve({ value: undefined, done: true });
-          return new Promise((resolve) => { waiting = resolve; });
-        },
-      };
-    }
-  }
-  function createInterface(opts) { return new Interface(opts || {}); }
-  function createPromiseInterface(opts) {
-    const rl = new Interface(opts || {});
-    const origQ = rl.question.bind(rl);
-    rl.question = (query) => new Promise((resolve) => origQ(query, resolve));
-    return rl;
-  }
 
   // @ref LLP 0019.003#52-http-client — whatwg-url and tr46 use the low-level RFC 3492 codec.
   const ucs2 = {
@@ -1325,36 +1232,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     },
   });
   modules["node:util/types"] = utilMod.types;
-  function emitKeypressEvents(stream) {
-    if (!stream || stream._keypressAttached) return;
-    stream._keypressAttached = true;
-    stream.on("data", (chunk) => {
-      const s = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-      for (let i = 0; i < s.length; i++) {
-        const ch = s[i];
-        if (ch === "\x1b" && s[i + 1] === "[" && i + 2 < s.length) {
-          const code = s[i + 2];
-          const names = { A: "up", B: "down", C: "right", D: "left", H: "home", F: "end" };
-          stream.emit("keypress", undefined, { sequence: s.slice(i, i + 3), name: names[code] || "escape", ctrl: false, meta: false, shift: false });
-          i += 2;
-        } else if (ch === "\r" || ch === "\n") {
-          stream.emit("keypress", ch, { sequence: ch, name: ch === "\r" ? "return" : "enter", ctrl: false, meta: false, shift: false });
-        } else if (ch === "\x7f" || ch === "\b") {
-          stream.emit("keypress", ch, { sequence: ch, name: "backspace", ctrl: false, meta: false, shift: false });
-        } else if (ch === "\t") {
-          stream.emit("keypress", ch, { sequence: ch, name: "tab", ctrl: false, meta: false, shift: false });
-        } else if (ch.charCodeAt(0) < 32) {
-          const name = String.fromCharCode(ch.charCodeAt(0) + 96);
-          stream.emit("keypress", ch, { sequence: ch, name, ctrl: true, meta: false, shift: false });
-        } else {
-          stream.emit("keypress", ch, { sequence: ch, name: ch.toLowerCase(), ctrl: false, meta: false, shift: ch !== ch.toLowerCase() });
-        }
-      }
-    });
-  }
-
-  modules["node:readline"] = { Interface, createInterface, emitKeypressEvents, cursorTo, moveCursor, clearLine, clearScreenDown };
-  modules["node:readline/promises"] = { Interface, createInterface: createPromiseInterface, emitKeypressEvents };
+  Object.assign(modules["node:readline"], { cursorTo, moveCursor, clearLine, clearScreenDown });
   modules["node:querystring"] = qsMod;
   modules["node:perf_hooks"] = perfHooks;
   modules["node:stream/web"] = streamWeb;
@@ -1425,6 +1303,22 @@ export function init(host, handle, listenerAccess, comparisons) {
   }
   Module.prototype.require = function(spec) {
     return Module.createRequire(this.filename || pathResolve(this.id))(spec);
+  };
+  // @ref LLP 0019.003#6-source-loader — npm's promzard seeds a template
+  // module's lookup paths. Computing the list needs no loader or file access.
+  function nodeModulePaths(dir) {
+    const paths = [];
+    for (;;) {
+      if (!dir.endsWith("/node_modules")) paths.push(pathResolve(dir, "node_modules"));
+      const up = pathDirname(dir);
+      if (up === dir) return paths;
+      dir = up;
+    }
+  }
+  handle._ctx.nodeModulePaths = nodeModulePaths;
+  Module._nodeModulePaths = dir => {
+    if (typeof dir !== "string") throw argumentTypeError("paths[0]", "string", dir);
+    return nodeModulePaths(pathResolve(dir));
   };
   Object.assign(Module, { Module, createRequire, isBuiltin });
   modules["node:module"] = Module;

@@ -2,7 +2,7 @@
 //! including ESM named imports and completion before the process exits.
 use super::{ibex_bin, Command, TempDir};
 
-fn check(script: &str, flags: &[&str], stress: bool) {
+pub(super) fn check(script: &str, flags: &[&str], stress: bool) {
     let dir = TempDir::new("node_streams");
     std::fs::write(dir.path().join("entry.mjs"), script).unwrap();
     let mut cmd = Command::new(ibex_bin());
