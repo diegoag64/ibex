@@ -15,7 +15,7 @@
 use std::{borrow::Cow, cmp::Reverse, collections::HashMap};
 
 use ibex_bc::Opcode;
-use oxc_ast::ast::BindingPattern;
+use oxc_ast::ast::{AssignmentExpression, AssignmentTarget, BindingPattern, Expression};
 use oxc_semantic::SymbolId;
 
 use crate::{
@@ -577,6 +577,56 @@ impl<'a> Analysis<'a> {
 }
 
 impl<'m, 's, 'a> Lower<'m, 's, 'a> {
+    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — bound temporaries in generated assignment chains.
+    // In x.a = x.b = rhs, both references capture x before evaluating rhs.
+    // Share only plain binding reads. Global lookups, module imports and
+    // computed keys can run user code between those reads.
+    pub(crate) fn shared_assignment_receiver(
+        &mut self,
+        expression: &AssignmentExpression<'a>,
+        dst: u8,
+    ) -> Result<bool> {
+        let AssignmentTarget::StaticMemberExpression(first) = &expression.left else {
+            return Ok(false);
+        };
+        let Expression::Identifier(id) = &first.object else {
+            return Ok(false);
+        };
+        let symbol = self.analysis.symbol(id);
+        let plain = match symbol {
+            Some(s) => self.analysis.owners.contains_key(&s)
+                && !self.analysis.module_imports.contains_key(&s),
+            None => self.analysis.is_cjs && matches!(id.name.as_str(), "module" | "exports"),
+        };
+        if !plain || self.active_enum.is_some() {
+            return Ok(false);
+        }
+        let mut stores = Vec::new();
+        let mut rhs = &expression.right;
+        while let Expression::AssignmentExpression(inner) = rhs
+            && inner.operator.as_str() == "="
+            && let AssignmentTarget::StaticMemberExpression(member) = &inner.left
+            && let Expression::Identifier(other) = &member.object
+            && other.name == id.name
+            && self.analysis.symbol(other) == symbol
+        {
+            stores.push((inner.span.start, member.property.name.as_str()));
+            rhs = &inner.right;
+        }
+        if stores.is_empty() {
+            return Ok(false);
+        }
+        let receiver = self.expr(&first.object)?;
+        self.expr_into(rhs, dst)?;
+        for (start, name) in stores.into_iter().rev() {
+            let prev = self.ir.set_span(Some(start));
+            self.put_id(receiver, name, dst)?;
+            self.ir.set_span(prev);
+        }
+        self.put_id(receiver, first.property.name.as_str(), dst)?;
+        Ok(true)
+    }
+
     #[inline]
     pub(crate) fn is_array_boxed(&self, symbol: SymbolId) -> bool {
         self.analysis.array_boxed_cells.contains(&symbol)

@@ -1276,3 +1276,74 @@ for (const method of ['GET', 'HEAD']) {
         "GET true true 200 true 3\nHEAD true false 200 true 0\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — the TLS and HTTP listeners share request semantics.
+#[test]
+fn https_server_validates_before_dispatch_and_streams_a_reply() {
+    let dir = TempDir::new("https");
+    // A per-test certificate avoids a checked-in key or a fixed validity window.
+    let output = Command::new("openssl")
+        .current_dir(dir.path())
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-keyout", "dev.key", "-out", "dev.cert", "-subj", "/CN=localhost",
+            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-addext", "basicConstraints=critical,CA:FALSE",
+        ])
+        .output();
+    let output = match output {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("OpenSSL unavailable for temporary HTTPS certificate");
+            return;
+        }
+        result => result.unwrap(),
+    };
+    assert!(output.status.success(), "{output:?}");
+    let script = r#"import https, { createServer, Server } from 'node:https';
+import tls from 'node:tls';
+import net from 'node:net';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const guard = setTimeout(() => process.exit(1), 8000).unref();
+const cert = fs.readFileSync(DIR + '/dev.cert'), key = fs.readFileSync(DIR + '/dev.key');
+assert.throws(() => createServer({cert, key:'not a key'}));
+let handshakes = 0;
+const server = createServer({cert, key}, (req, res) => {
+  const s = req.socket;
+  console.log(req.method, req.url, s.encrypted, s instanceof tls.TLSSocket, s.servername);
+  let text = '';
+  req.on('data', part => text += part).on('end', () => {
+    res.setHeader('x-test', 'passed');
+    res.write('reply ');
+    res.end(text);
+  });
+});
+assert(server instanceof Server && Server === https.Server);
+server.on('secureConnection', () => handshakes++);
+server.listen(0, '127.0.0.1', () => {
+  const address = {host:'127.0.0.1', port:server.address().port};
+  const plain = net.connect(address, () => {
+    plain.write('GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  });
+  let response = '';
+  plain.on('data', part => response += part).on('error', () => {}).on('close', () => {
+    assert(!response.includes('HTTP/1.'));
+    const options = {...address, servername:'localhost', agent:false};
+    https.get(options, () => assert.fail('untrusted certificate accepted')).on('error', () => {
+      const req = https.request({...options, ca:cert, method:'POST', path:'/alpha?q=42'}, res => {
+        let data = '';
+        res.on('data', part => data += part).on('end', () => {
+          console.log(res.statusCode, res.headers['x-test'], data);
+          server.close(() => { clearTimeout(guard); console.log('closed', handshakes); });
+        });
+      });
+      req.end('hello');
+    });
+  });
+});"#;
+    check_http_client(
+        "secure.mjs",
+        &script.replace("DIR", &format!("{:?}", dir.path())),
+        "POST /alpha?q=42 true true localhost\n200 passed reply hello\nclosed 1\n",
+    );
+}

@@ -359,7 +359,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:fs/promises", &["constants","watch","readFile","writeFile","appendFile","stat","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","access","chmod","link","symlink","readlink","truncate","open"]),
     ("node:http2", &["connect","constants","sensitiveHeaders","getDefaultSettings","getPackedSettings","getUnpackedSettings"]),
     ("node:http", &["METHODS","STATUS_CODES","Agent","ClientRequest","OutgoingMessage","get","request","globalAgent","maxHeaderSize","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
-    ("node:https", &["Agent","request","get","globalAgent"]),
+    ("node:https", &["Agent","request","get","globalAgent","Server","createServer"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin"]),
     ("node:net", &["Server","Socket","Stream","createServer","createConnection","connect","isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
     ("node:os", &["constants","EOL","platform","arch","endianness","availableParallelism","homedir","tmpdir","hostname","type","cpus"]),

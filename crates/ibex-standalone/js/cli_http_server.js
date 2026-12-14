@@ -194,7 +194,7 @@ export function init(host, handle) {
     }
   }
 
-  function listen(options, onRequest) {
+  function listen(options, onRequest, tls) {
     if (!options || typeof options !== "object") {
       throw new TypeError("Ibex.serve(options) requires an options object");
     }
@@ -235,12 +235,15 @@ export function init(host, handle) {
       allowedHosts,
       allowedOrigins,
       !!onRequest && !!host.httpSrvCloseConnection,
+      tls !== undefined,
+      tls?.cert,
+      tls?.key,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
     const boundPort = bound.port;
     const urlHost = boundHost.includes(":") ? `[${boundHost}]` : boundHost;
-    const url = `http://${urlHost}:${boundPort}/`;
+    const url = `${tls ? "https" : "http"}://${urlHost}:${boundPort}/`;
 
     const srvState = {
       id: serverId,
@@ -298,7 +301,8 @@ function installNodeHttp(host, ctx, listen) {
 
   // Hyper owns the descriptor. Never pass these connection IDs to the TCP operations.
   const connections = new Map();
-  class HttpSocket extends (ctx.SocketImpl || EventEmitter) {
+  const secure = new WeakMap();
+  const httpSocket = Base => class HttpSocket extends Base {
     constructor(server, id, local, port, peer, peerPort) {
       super();
       this.server = server;
@@ -337,7 +341,8 @@ function installNodeHttp(host, ctx, listen) {
       if (!this.destroyed && this._connectionId) host.httpSrvCloseConnection(this._connectionId);
       return super.destroy(err);
     }
-  }
+  };
+  const HttpSocket = httpSocket(ctx.SocketImpl || EventEmitter);
 
   // Node v26.7.0 spellings. Routers use these to enumerate routes and
   // supply a response body when no handler accepted the request.
@@ -760,19 +765,22 @@ function installNodeHttp(host, ctx, listen) {
         throw error("ERR_SOCKET_BAD_PORT", "Invalid TCP port " + port);
       }
       try {
+        const tls = secure.get(this);
         const request = (id, method, url, pairs, body, state, done, connection) => {
           const cid = connection[0];
           let socket = connections.get(cid);
           if (cid && !socket) {
-            socket = new HttpSocket(this, ...connection);
+            const Socket = tls ? tls.Socket : HttpSocket;
+            socket = new Socket(this, ...connection);
             connections.set(cid, socket);
             this.emit("connection", socket);
+            if (tls) this.emit("secureConnection", socket);
           } else if (socket) {
             socket.setTimeout(this.timeout);
           }
           const req = new IncomingMessage(socket || null);
           req.method = method;
-          req.url = url.slice(url.indexOf("/", "http://".length));
+          req.url = url.slice(url.indexOf("/", url.indexOf("://") + 3));
           for (const pair of pairs) req._addHeaderLines(pair);
           req.complete = true;
           if (body?.length) req.push(Buffer.from(body));
@@ -788,7 +796,7 @@ function installNodeHttp(host, ctx, listen) {
           if (socket) socket._response = res;
           this.emit("request", req, res);
         };
-        this._server = listen({ port, hostname }, ctx.bindContext ? ctx.bindContext(request) : request);
+        this._server = listen({ port, hostname }, ctx.bindContext ? ctx.bindContext(request) : request, tls);
       } catch (e) {
         proc.nextTick(() => this.emit("error", e));
         return this;
@@ -825,6 +833,35 @@ function installNodeHttp(host, ctx, listen) {
   Server.prototype = ServerImpl.prototype;
   Object.defineProperty(Server.prototype, "constructor", {value:Server});
   function createServer(options, listener) { return new Server(options, listener); }
+  // @ref LLP 0019.003#5-http-server — the client module supplies the public TLSSocket class.
+  ctx.httpsServer = TLSSocket => {
+    class SecureSocket extends httpSocket(TLSSocket) {
+      constructor(server, id, local, port, peer, peerPort, name, alpn, version) {
+        super(server, id, local, port, peer, peerPort);
+        this.servername = name;
+        this.alpnProtocol = alpn ? "http/1.1" : false;
+        this._version = version;
+      }
+      getProtocol() { return this.destroyed ? null : this._version; }
+    }
+    return class Server extends ServerImpl {
+      constructor(options = {}, listener) {
+        if (typeof options === "function") { listener = options; options = {}; }
+        super(listener);
+        for (const k of Object.keys(options)) {
+          if (k !== "cert" && k !== "key") throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTPS option: " + k);
+        }
+        const cert = options.cert === undefined ? undefined : Buffer.from(options.cert);
+        const key = options.key === undefined ? undefined : Buffer.from(options.key);
+        host.httpsCheck(cert, key);
+        secure.set(this, {cert, key, Socket:SecureSocket});
+      }
+      listen(...args) {
+        if (!secure.has(this)) throw new TypeError("Invalid HTTPS server receiver");
+        return super.listen(...args);
+      }
+    };
+  };
   modules["node:http"] = {
     METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
     createServer, Server, IncomingMessage, ServerResponse, OutgoingMessage,

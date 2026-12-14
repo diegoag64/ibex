@@ -55,6 +55,7 @@ pub const OP_HTTP_SRV_RESP_ABORT: u16 = 97;
 pub const OP_HTTP_SRV_MAKE_REQUEST: u16 = 98;
 pub const OP_HTTP_SRV_TAKE_RESPONSE: u16 = 99;
 pub const OP_HTTP_SRV_CLOSE_CONNECTION: u16 = 118;
+pub const OP_HTTPS_CHECK: u16 = 132;
 
 const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -72,6 +73,7 @@ pub struct HttpConnection {
     id: u64,
     local: SocketAddr,
     peer: SocketAddr,
+    tls: Option<TlsInfo>,
     dispatched: AtomicBool,
     close: tokio::sync::Notify,
 }
@@ -126,6 +128,7 @@ impl HttpServerControl {
 
 struct ServerConfig {
     node_http: bool,
+    tls: Option<tokio_rustls::TlsAcceptor>,
     server_id: u64,
     bound_addr: SocketAddr,
     is_loopback: bool,
@@ -136,7 +139,6 @@ struct ServerConfig {
     allowed_origins: Option<Vec<String>>,
     body_budget: Arc<Semaphore>,
     dispatch_budget: Arc<Semaphore>,
-    active_conns: Arc<AtomicUsize>,
     in_flight_reqs: Arc<AtomicUsize>,
     drain_notify: Arc<tokio::sync::Notify>,
 }
@@ -537,7 +539,8 @@ async fn handle_hyper_request(
     } else {
         format!("/{path_and_query}")
     };
-    let full_url = format!("http://{host_authority}{path_norm}");
+    let scheme = if cfg.tls.is_some() { "https" } else { "http" };
+    let full_url = format!("{scheme}://{host_authority}{path_norm}");
 
     let mut headers: Vec<(String, String)> = Vec::with_capacity(req.headers().len());
     for (k, v) in req.headers() {
@@ -703,6 +706,46 @@ async fn handle_hyper_request(
     }
 }
 
+// @ref LLP 0019.003#5-http-server — validate before binding. Missing credentials
+// may create a server but can never send a connection to the plaintext parser.
+fn tls_acceptor(vm: &mut Vm, args: &[Value]) -> Result<tokio_rustls::TlsAcceptor, Value> {
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    // Same provider as the HTTPS and raw TLS clients.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| throw_io(vm, "HTTPS protocol configuration failed"))?
+        .with_no_client_auth();
+    let cert = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let mut config = if cert.is_undefined() && key.is_undefined() {
+        builder.with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()))
+    } else {
+        let chain = CertificateDer::pem_slice_iter(&extract_bytes(vm, cert)?)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| throw_io(vm, "Invalid HTTPS certificate chain"))?;
+        let mut bytes = extract_bytes(vm, key)?;
+        let private = PrivateKeyDer::from_pem_slice(&bytes);
+        bytes.fill(0);
+        let private = private.map_err(|_| throw_io(vm, "Invalid HTTPS private key"))?;
+        builder.with_single_cert(chain, private)
+            .map_err(|_| throw_io(vm, "Invalid or mismatched HTTPS credentials"))?
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+struct TlsInfo {
+    name: Option<String>,
+    alpn: bool,
+    version: &'static str,
+}
+
+// Share one HTTP/1 driver, including its cancellation and resource accounting.
+trait HttpIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> HttpIo for T {}
+
 async fn run_server_loop(
     std_listener: StdTcpListener,
     cfg: Arc<ServerConfig>,
@@ -743,18 +786,42 @@ async fn run_server_loop(
                 let cfg_c = cfg.clone();
                 let tx_c = event_tx.clone();
                 let pm_c = pending_map.clone();
-                let abort_c = conn_abort_notify.clone();
-                cfg.active_conns.fetch_add(1, Ordering::AcqRel);
+                let stopped = conn_abort_notify.clone().notified_owned();
                 tokio::task::spawn_local(async move {
                     let _permit = permit;
+                    let local = stream.local_addr().unwrap_or(cfg_c.bound_addr);
+                    tokio::pin!(stopped);
+                    let (io, tls): (Box<dyn HttpIo>, _) = if let Some(acceptor) = &cfg_c.tls {
+                        let stream = tokio::select! {
+                            _ = &mut stopped => return,
+                            result = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)) => {
+                                let Ok(Ok(stream)) = result else { return };
+                                stream
+                            }
+                        };
+                        let session = stream.get_ref().1;
+                        let info = TlsInfo {
+                            name: session.server_name().map(str::to_owned),
+                            alpn: session.alpn_protocol() == Some(b"http/1.1"),
+                            version: match session.protocol_version() {
+                                Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+                                Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+                                _ => return,
+                            },
+                        };
+                        (Box::new(stream), Some(info))
+                    } else {
+                        (Box::new(stream), None)
+                    };
                     let connection = cfg_c.node_http.then(|| Arc::new(HttpConnection {
                         id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
-                        local: stream.local_addr().unwrap_or(cfg_c.bound_addr),
+                        local,
                         peer,
+                        tls,
                         dispatched: AtomicBool::new(false),
                         close: tokio::sync::Notify::new(),
                     }));
-                    let io = TokioIo::new(stream);
+                    let io = TokioIo::new(io);
                     let mut builder = http1::Builder::new();
                     builder.timer(TokioHttpTimer);
                     if let Some(dur) = cfg_c.idle_timeout {
@@ -780,7 +847,7 @@ async fn run_server_loop(
                                 std::future::pending::<()>().await;
                             }
                         } => {}
-                        _ = abort_c.notified() => {
+                        _ = &mut stopped => {
                             conn.as_mut().graceful_shutdown();
                         }
                     }
@@ -790,7 +857,6 @@ async fn run_server_loop(
                             id: c.id,
                         }));
                     }
-                    cfg_c.active_conns.fetch_sub(1, Ordering::AcqRel);
                 });
             }
         }
@@ -831,6 +897,7 @@ async fn run_server_loop(
 
 pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        OP_HTTPS_CHECK => tls_acceptor(vm, args).map(|_| Value::UNDEFINED),
         OP_HTTP_SRV_CLOSE_CONNECTION => {
             let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             HTTP_CONNECTIONS.with(|m| {
@@ -841,6 +908,11 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             Ok(Value::UNDEFINED)
         }
         OP_HTTP_SRV_LISTEN => {
+            let tls = if args.get(8).and_then(|v| v.as_bool()) == Some(true) {
+                Some(tls_acceptor(vm, &args[9..])?)
+            } else {
+                None
+            };
             let hostname = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let port = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as u16;
             let idle_secs = args.get(2).and_then(|v| v.as_f64()).unwrap_or(30.0);
@@ -901,6 +973,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             };
             let cfg = Arc::new(ServerConfig {
                 node_http: args.get(7).and_then(|v| v.as_bool()).unwrap_or(false),
+                tls,
                 server_id,
                 bound_addr,
                 is_loopback: is_loopback_ip(bound_addr.ip()),
@@ -911,7 +984,6 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 allowed_origins,
                 body_budget: Arc::new(Semaphore::new(MAX_GLOBAL_BODY_PERMITS)),
                 dispatch_budget: Arc::new(Semaphore::new(MAX_PENDING_DISPATCH)),
-                active_conns: Arc::new(AtomicUsize::new(0)),
                 in_flight_reqs: Arc::new(AtomicUsize::new(0)),
                 drain_notify: Arc::new(tokio::sync::Notify::new()),
             });
@@ -1137,7 +1209,20 @@ pub fn handle_http_server_event(
                     .alloc_str(&c.peer.ip().to_string())
                     .map_err(|_| VmError::OutOfMemory)?;
                 let peer = scope.root(Value::from_string(peer));
-                Some((local, c.local.port(), peer, c.peer.port()))
+                let tls = if let Some(info) = &c.tls {
+                    let name = if let Some(name) = &info.name {
+                        let s = scope.vm().alloc_str(name).map_err(|_| VmError::OutOfMemory)?;
+                        Value::from_string(s)
+                    } else {
+                        Value::FALSE
+                    };
+                    let name = scope.root(name);
+                    let version = scope.vm().alloc_str(info.version).map_err(|_| VmError::OutOfMemory)?;
+                    Some((name, info.alpn, scope.root(Value::from_string(version))))
+                } else {
+                    None
+                };
+                Some((local, c.local.port(), peer, c.peer.port(), tls))
             } else {
                 None
             };
@@ -1190,12 +1275,20 @@ pub fn handle_http_server_event(
                     Value::UNDEFINED,
                     Value::UNDEFINED,
                     Value::UNDEFINED,
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
+                    Value::UNDEFINED,
                 ];
-                if let Some((local, local_port, peer, peer_port)) = endpoints {
+                if let Some((local, local_port, peer, peer_port, tls)) = endpoints {
                     args[7] = scope.get(local);
                     args[8] = Value::from_f64(local_port as f64);
                     args[9] = scope.get(peer);
                     args[10] = Value::from_f64(peer_port as f64);
+                    if let Some((name, alpn, version)) = tls {
+                        args[11] = scope.get(name);
+                        args[12] = Value::from_bool(alpn);
+                        args[13] = scope.get(version);
+                    }
                 }
                 let _ = scope.vm().call_value(fn_val, Value::UNDEFINED, &args);
             }

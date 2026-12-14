@@ -952,6 +952,7 @@ fn install_cli_host_inner(
                 ("h2Close", http2_ops::CLOSE),
                 ("h2Ref", http2_ops::SET_REF),
                 ("httpSrvCloseConnection", http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION),
+                ("httpsCheck", http_server_ops::OP_HTTPS_CHECK),
             ]);
         }
         ops.extend_from_slice(&[
@@ -1100,7 +1101,7 @@ fn dispatch_cli_host(
         #[cfg(feature = "net")]
         http2_ops::CONNECT..=http2_ops::SET_REF => http2_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
-        90..=99 | http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION => {
+        90..=99 | http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION | http_server_ops::OP_HTTPS_CHECK => {
             http_server_ops::dispatch_http_server(vm, args, op)
         }
         _ => Ok(Value::UNDEFINED),

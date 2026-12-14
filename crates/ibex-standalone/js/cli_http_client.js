@@ -735,7 +735,10 @@ export function init(host, handle) {
     }
     createConnection(opts, cb) { return connectTls(opts); }
   }
+  const Server = handle._ctx.httpsServer(TLSSocket);
   const https = modules["node:https"] = {
+    Server,
+    createServer(options, listener) { return new Server(options, listener); },
     Agent: HttpsAgent,
     globalAgent: new HttpsAgent({keepAlive:true, scheduling:"lifo", timeout:5000}),
     request(input, options, callback) { return new ClientRequest(input, options, callback, https); },

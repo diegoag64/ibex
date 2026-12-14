@@ -952,6 +952,11 @@ impl<'a> Lower<'_, '_, 'a> {
             return self.resumable_assignment(expression, dst);
         }
         if expression.operator.as_str() == "=" {
+            if matches!(expression.right, Expression::AssignmentExpression(_))
+                && self.shared_assignment_receiver(expression, dst)?
+            {
+                return Ok(());
+            }
             if expression.left.as_simple_assignment_target().is_some() {
                 let place = self.place(&expression.left)?;
                 // ES2024 PutValue in strict mode: check whether an unresolved global exists
