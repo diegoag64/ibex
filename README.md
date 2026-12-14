@@ -86,6 +86,10 @@ The default `workers` feature includes message ports, shared memory and Atomics
 for trusted source files. Worker scripts supplied as strings and workers in
 packaged applications remain unsupported.
 
+Use `execFile` or `execFileSync` for a program and a list of literal
+arguments. `exec` and `execSync` interpret a shell command. Both async
+helpers also work with `util.promisify`.
+
 On Unix, `child_process.fork()` runs child scripts in Ibex. The default
 JSON channel supports `send()`, message events and disconnect. Packaged
 programs can receive IPC messages or specify an external `execPath` to

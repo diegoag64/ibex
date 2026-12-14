@@ -10,10 +10,11 @@ use super::{
 use ibex_value::Value;
 use ibex_vm::{Vm, coerce::to_string_val, object::alloc_object_with_proto};
 use std::{
-    io::{self, Write},
+    io,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc::Sender},
     thread,
+    time::{Duration, Instant},
 };
 
 pub(super) const SPAWN_SYNC: u16 = 24;
@@ -182,6 +183,107 @@ fn stdio(mask: u8, fd: u8) -> Stdio {
     }
 }
 
+struct SyncOutput {
+    status: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    error: Option<io::Error>,
+}
+
+// @ref LLP 0019.003#44-child-processes — use the same nonblocking pipes as
+// spawn, with a private completion queue. No unrelated JS runs in spawnSync.
+fn collect_sync(
+    child: Child,
+    mask: u8,
+    input: Option<Vec<u8>>,
+    timeout: u64,
+    signal: i32,
+    limit: usize,
+) -> io::Result<SyncOutput> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (tx, rx) = channel();
+    let mut control = ChildControl::start(0, child, mask, tx)?;
+    let mut deadline = (timeout > 0).then(|| Instant::now() + Duration::from_millis(timeout));
+    let mut out = SyncOutput {
+        status: -1,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        error: None,
+    };
+    if mask & 1 != 0 {
+        if let Some(bytes) = input.filter(|v| !v.is_empty()) {
+            if !control.submit(Request::Write(bytes)) {
+                control.control(0, 0);
+            }
+        } else {
+            control.control(0, 0);
+        }
+    }
+    for fd in 1..=2 {
+        control.control(fd, 3);
+    }
+    while !control.closed() {
+        let next = if let Some(end) = deadline {
+            match end.checked_duration_since(Instant::now()) {
+                Some(wait) => rx.recv_timeout(wait),
+                None => Err(RecvTimeoutError::Timeout),
+            }
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        let reason = match next {
+            // A completion can already be queued when we cancel both pipes.
+            Ok(HostEvent::ChildRead(..) | HostEvent::ChildWritten(..))
+                if control.pipes.is_none() =>
+            {
+                continue;
+            }
+            Ok(HostEvent::ChildRead(_, fd, bytes)) => {
+                if bytes.is_empty() {
+                    control.control(fd, 0);
+                    continue;
+                }
+                let target = if fd == 1 {
+                    &mut out.stdout
+                } else {
+                    &mut out.stderr
+                };
+                target.extend_from_slice(&bytes);
+                // Node counts both streams together and returns the entire
+                // chunk crossing the synchronous limit, including that excess.
+                if limit == 0 || out.stdout.len() + out.stderr.len() <= limit {
+                    control.control(fd, 3);
+                    continue;
+                }
+                libc::ENOBUFS
+            }
+            Ok(HostEvent::ChildWritten(_, error)) => {
+                control.control(0, 0);
+                if let Some(kind) = error.filter(|k| *k != io::ErrorKind::BrokenPipe) {
+                    out.error.get_or_insert_with(|| kind.into());
+                }
+                continue;
+            }
+            Ok(HostEvent::ChildExit(_, code)) => {
+                control.control(3, 0);
+                out.status = code;
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => libc::ETIMEDOUT,
+            Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Ok(_) => unreachable!("private child completion queue"),
+        };
+        out.error = Some(io::Error::from_raw_os_error(reason));
+        control.signal(signal);
+        // A grandchild may hold the pipes open. Wait only for this process
+        // after termination, including when it handles the signal itself.
+        deadline = None;
+        control.pipes = None;
+        control.open &= 8;
+    }
+    Ok(out)
+}
+
 fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
     let roots = scope.root_slice(args);
@@ -223,11 +325,16 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         .stderr(stdio(mask, 2));
     #[cfg(unix)]
     let ipc = if !sync && let Some(fd) = get(&scope, 6).as_f64() {
-        Some(super::ipc::prepare(&mut command, fd as i32)
-            .map_err(|e| throw_errno(scope.vm(), &e, "socketpair", None))?)
+        Some(
+            super::ipc::prepare(&mut command, fd as i32)
+                .map_err(|e| throw_errno(scope.vm(), &e, "socketpair", None))?,
+        )
     } else {
         None
     };
+    let timeout = get(&scope, 7).as_f64().unwrap_or(0.) as u32;
+    let signal = get(&scope, 8).as_f64().unwrap_or(15.) as i32;
+    let limit = get(&scope, 9).as_f64().unwrap_or(1048576.) as usize;
     let input = get(&scope, 6);
     let input = if sync && !input.is_null() && !input.is_undefined() {
         Some(extract_bytes(scope.vm(), input)?)
@@ -251,37 +358,13 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         drop(command);
         let pid = child.id();
         if sync {
-            // Keep reading both output pipes while the child consumes input.
-            let writer = if let Some((mut stdin, bytes)) = child.stdin.take().zip(input) {
-                match thread::Builder::new().spawn(move || stdin.write_all(&bytes)) {
-                    Ok(writer) => Some(writer),
-                    Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(throw_errno(vm, &e, "write", None));
-                    }
-                }
-            } else {
-                None
-            };
-            let output = child
-                .wait_with_output()
-                .map_err(|e| throw_errno(vm, &e, "wait", Some(&cmd)))?;
-            if let Some(writer) = writer
-                && let Err(e) = writer
-                    .join()
-                    .unwrap_or_else(|_| Err(io::Error::other("stdin writer failed")))
-                && e.kind() != io::ErrorKind::BrokenPipe
-            {
-                let error = throw_errno(vm, &e, "write", None);
+            let output = collect_sync(child, mask, input, timeout.into(), signal, limit)
+                .map_err(|e| throw_errno(vm, &e, "spawnSync", Some(&cmd)))?;
+            if let Some(e) = output.error {
+                let error = throw_errno(vm, &e, "spawnSync", Some(&cmd));
                 set_prop(vm, root, "error", error)?;
             }
-            set_prop(
-                vm,
-                root,
-                "status",
-                Value::from_f64(exit_code(output.status) as f64),
-            )?;
+            set_prop(vm, root, "status", Value::from_f64(output.status as f64))?;
             for (fd, key, data) in [(1, "stdout", output.stdout), (2, "stderr", output.stderr)] {
                 if mask & (1 << fd) != 0 {
                     let value = alloc_u8_array(vm, data)?;

@@ -108,7 +108,9 @@ export function init(host, handle, listenerAccess) {
   function ownEnumerableKeys(obj, skipElements) {
     const keys = [];
     const names = skipElements && host.viewNames ? host.viewNames(obj) : Object.getOwnPropertyNames(obj);
+    const error = obj instanceof Error;
     for (let i = 0; i < names.length; i++) {
+      if (error && names[i] === "stack") continue;
       if (Object.prototype.propertyIsEnumerable.call(obj, names[i])) keys.push(names[i]);
     }
     const syms = Object.getOwnPropertySymbols(obj);
@@ -178,6 +180,11 @@ export function init(host, handle, listenerAccess) {
     if (!seen) seen = new Map();
     if (seen.get(a) === b) return true;
     seen.set(a, b);
+    // @ref LLP 0019.003#44-child-processes — compare cancellation reasons
+    // across call sites, even when the VM stores stack as an enumerable field.
+    if (a instanceof Error && (a.name !== b.name || a.message !== b.message ||
+        Object.hasOwn(a, "cause") !== Object.hasOwn(b, "cause") ||
+        !isDeepStrictEqual(a.cause, b.cause, seen))) return false;
 
     const aIsMap = isMapInstance(a);
     const bIsMap = isMapInstance(b);

@@ -1366,3 +1366,83 @@ if (process.send) {
         "ABORT_ERR cancel\nnull SIGTERM\n",
     );
 }
+
+// @ref LLP 0019.003#44-child-processes — commands use a shell only on request.
+// Keep callbacks and promisified executions consistent on success and failure.
+#[cfg(unix)]
+#[test]
+fn node_exec_commands_and_results() {
+    let dir = TempDir::new("exec");
+    let entry = dir.path().join("commands.mjs");
+    std::fs::write(
+        &entry,
+        r#"import { exec, execFile, execSync, execFileSync, spawnSync } from "node:child_process";
+import { promisify, isDeepStrictEqual } from "node:util";
+import assert from "node:assert/strict";
+const literal = "a b $LABEL";
+assert.equal(execFileSync("/usr/bin/printf", ["%s", literal], {encoding:"utf8"}), literal);
+assert.equal(execSync('printf "%s" "$LABEL" | tr a-z A-Z', {
+  encoding:"utf8", env:{...process.env, LABEL:"ibex"}
+}), "IBEX");
+assert.equal(spawnSync("printf hi | tr a-z A-Z", {shell:true, encoding:"utf8"}).stdout, "HI");
+const p = promisify(exec)("printf hello; printf warning >&2");
+assert.equal(typeof p.child.pid, "number");
+const q = promisify(execFile)("/usr/bin/printf", ["%s",literal], {encoding:null});
+const failure = promisify(exec)("printf kept; printf failed >&2; exit 6").then(
+  () => assert.fail(), err => {
+    assert.equal(err.stdout, "kept");
+    assert.equal(err.stderr, "failed");
+    assert.equal(err.signal, null);
+    assert.equal(err.code, 6);
+  });
+const cancelled = promisify(execFile)("/bin/cat", [], {signal:AbortSignal.abort()}).then(
+  () => assert.fail(), err => {
+    assert.equal(err.code, "ABORT_ERR");
+    assert(isDeepStrictEqual(err.cause, new DOMException("This operation was aborted","AbortError")));
+  });
+Promise.all([p,q,failure,cancelled]).then(([a,b]) => {
+  assert.deepEqual(a,{stdout:"hello",stderr:"warning"});
+  assert(Buffer.isBuffer(b.stdout));
+  assert.equal(String(b.stdout), literal);
+  console.log("commands ok");
+});"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "commands ok\n");
+}
+
+// @ref LLP 0019.003#44-child-processes — the synchronous queue must make
+// progress on all three pipes and cannot consume unrelated event-loop jobs.
+#[cfg(unix)]
+#[test]
+fn node_exec_limits_and_concurrent_pipes() {
+    let dir = TempDir::new("exec-limits");
+    let entry = dir.path().join("limits.cjs");
+    std::fs::write(
+        &entry,
+        r#"const {execFile, execFileSync, spawnSync} = require("child_process");
+const assert = require("assert/strict");
+let ticked = false;
+process.nextTick(() => { ticked = true; });
+const input = Buffer.alloc(512 * 1024, 97);
+const large = spawnSync("/bin/sh", ["-c", "head -c 524288 /dev/zero >&2; cat"], {input});
+assert.equal(large.status, 0);
+assert.equal(large.stdout.length, input.length);
+assert.equal(large.stdout[input.length - 1], 97);
+assert.equal(large.stderr.length, input.length);
+assert.equal(ticked, false);
+assert.throws(() => execFileSync("/usr/bin/printf", ["abcdef"], {maxBuffer:3, stdio:"pipe"}),
+  err => err.code === "ENOBUFS" && String(err.stdout) === "abcdef");
+const timed = spawnSync("/bin/sleep", ["5"], {timeout:20, killSignal:"SIGKILL"});
+assert.equal(timed.error.code, "ETIMEDOUT");
+assert.equal(timed.signal, "SIGKILL");
+execFile("/usr/bin/printf", ["abcdef"], {maxBuffer:3}, (err,out,stderr) => {
+  assert.equal(err.code, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+  assert.equal(out, "abc");
+  assert.equal(stderr, "");
+  console.log("limits ok");
+});"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "limits ok\n");
+}

@@ -55,7 +55,7 @@ Usage:
 
 Run Options:
   -e, --eval <code>          Evaluate TypeScript/JS code directly
-  -p, --print <expr>         Evaluate expression and print formatted result
+  -p, --print <expr>         Evaluate expression and print formatted result (also -pe, -ep)
   --profile <p>              auto | cli | crypto | net | sqlite (default: auto)
   --bundler <mode>           auto | native | bun (default: auto)
   --embed <src>[=<mount>]    Mount local file/dir into virtual FS (/$ibex/<mount>)
@@ -239,7 +239,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                     print_result: false,
                 });
             }
-            "-p" | "--print" => {
+            "-p" | "-pe" | "-ep" | "--print" => {
                 i += 1;
                 let code = args
                     .get(i)
@@ -1317,17 +1317,17 @@ mod tests {
             }
             other => panic!("expected Run, got {other:?}"),
         }
-        match parse_cli(&s(&["run", "-p", "1 + 2"])).unwrap() {
-            CliCommand::Run(opts) => {
-                assert_eq!(
-                    opts.source,
-                    RunSource::Eval {
-                        code: "1 + 2".into(),
-                        print_result: true,
-                    }
-                );
-            }
-            other => panic!("expected Run, got {other:?}"),
+        for flag in ["-p", "-pe", "-ep", "--print"] {
+            let CliCommand::Run(opts) = parse_cli(&s(&["run", flag, "1 + 2"])).unwrap() else {
+                panic!("expected Run for {flag}");
+            };
+            assert_eq!(
+                opts.source,
+                RunSource::Eval {
+                    code: "1 + 2".into(),
+                    print_result: true,
+                }
+            );
         }
         match parse_cli(&s(&["run", "-", "--", "x"])).unwrap() {
             CliCommand::Run(opts) => {

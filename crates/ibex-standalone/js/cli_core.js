@@ -1328,7 +1328,7 @@ export function init(host, standalone) {
   };
   proc.hrtime.bigint = () => BigInt(Math.floor(host.hrTimeNs()));
 
-  // Child registry shared with cli_fs_path.js for async spawn events
+  // Child registry shared with cli_child.js for async spawn events
   const activeChildren = new Map();
 
   // EventLoop callback dispatch hooks invoked from Rust

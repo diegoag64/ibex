@@ -55,7 +55,7 @@ All five panel seats sat blind (**Neon xhigh**, **Fable xhigh**, **Astra max**, 
 1. **Single in-process `ibex run` engine (zero stubs required!):**
    - `ibex [run]` compiles via `compile_entry` (or loads raw `.ibc` if input starts with `IBX3` magic bytes) and executes directly inside `ibex`'s own `Vm` + `install_cli_host_with_profile` + `run_event_loop` — mounting `--embed` VFS assets when passed and setting `process.argv` to `[exe, <entry>, args...]`.
    - Deletes the temp `/tmp/ibex-run-<pid>.ibc` stub-spawning code path completely. If a local stripped dev build lacks `net` or `sqlite` when a script requires them, fails closed with the exact `cargo build --features net,sqlite` hint (while `scripts/build-standalone-stubs.sh` and `.github/workflows/standalone-stubs.yml` build release `ibex` with full features).
-   - Supports `-e "<code>"`, `-p "<expr>"` (prints formatted expression result), and `-` (reads TypeScript from stdin).
+   - Supports `-e "<code>"`, `-p "<expr>"` (prints the formatted expression result, also spelled `-pe` or `-ep` by Node callers), and `-` (reads TypeScript from stdin).
 2. **Fix `locate_stub` for `ibex build`:**
    - Always search `~/.ibex/stubs/<host_target>/` (where `ibex stubs pull host` installs!) even when `--target` is not passed.
 3. **Default `-o` & `--no-emit` on `ibex build`:**

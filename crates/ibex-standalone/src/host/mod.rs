@@ -997,7 +997,10 @@ fn install_cli_host_inner(
         install(vm, CLI_ASYNC_IBC)?;
     }
     install(vm, CLI_DIAGNOSTICS_IBC)?;
-    install(vm, CLI_FS_PATH_IBC)?;
+    let validators = install(vm, CLI_FS_PATH_IBC)?;
+    let args = [vm.root_at(r_b), vm.root_at(r_h), validators];
+    run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_child.ibc")), &args)
+        .inspect_err(|_| vm.pop_roots(r_b))?;
     #[cfg(unix)]
     if standalone {
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ipc.ibc")))?;
@@ -1121,6 +1124,8 @@ pub(crate) fn throw_errno(
         io::ErrorKind::NotADirectory => ("ENOTDIR", -20),
         io::ErrorKind::DirectoryNotEmpty => ("ENOTEMPTY", -39),
         _ => match err.raw_os_error() {
+            Some(libc::ENOBUFS) => ("ENOBUFS", -libc::ENOBUFS),
+            Some(libc::ETIMEDOUT) => ("ETIMEDOUT", -libc::ETIMEDOUT),
             Some(libc::EBADF) => ("EBADF", -libc::EBADF),
             Some(libc::EMFILE) => ("EMFILE", -libc::EMFILE),
             Some(libc::ENOSPC) => ("ENOSPC", -libc::ENOSPC),
