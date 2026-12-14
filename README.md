@@ -85,7 +85,12 @@ uses `127.0.0.1` to stay local. Omitting the host in `net.Server.listen()`
 can expose the service on other interfaces.
 
 The [tested workflows and gaps](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
-include separate results for source and packaged execution. Native addons remain unsupported.
+include separate results for source and packaged execution.
+For trusted native dependencies, add `node-api` to the Cargo feature list
+to try the [experimental Node-API loader](./llp/0019.003-node-compatibility.rfc.md#61-native-addons)
+in source mode. Native code runs with the process's full permissions.
+Only a subset of Node-API is available. Packaged executables cannot load addons.
+
 For package engine checks, `process.version` reports the Node compatibility
 target, currently v26.7.0. Check `process.versions.ibex` for the actual runtime
 version and test the features your application needs.

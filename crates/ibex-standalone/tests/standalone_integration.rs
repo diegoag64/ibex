@@ -1052,3 +1052,196 @@ console.log(JSON.stringify({
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+// @ref LLP 0019.003#61-native-addons — exercise the executable's actual exported C ABI.
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn source_addon_reenters_js_survives_gc_and_cleans_up_before_unload() {
+    use std::process::Command;
+    let tmp = std::env::temp_dir().join(format!(
+        "ibex-addon-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&tmp).unwrap();
+    // No installed Node headers or runtime. These declarations describe the C ABI
+    // used by this fixture, including the constructor used by older prebuilds.
+    fs::write(
+        tmp.join("addon.c"),
+        r#"
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef void* handle;
+typedef handle (*callback)(handle, handle);
+typedef void (*cleanup)(void*);
+extern int napi_create_function(handle,const char*,size_t,callback,void*,handle*);
+extern int napi_get_cb_info(handle,handle,size_t*,handle*,handle*,void**);
+extern int napi_get_buffer_info(handle,handle,void**,size_t*);
+extern int napi_call_function(handle,handle,handle,size_t,handle*,handle*);
+extern int napi_set_instance_data(handle,void*,void(*)(handle,void*,void*),void*);
+extern int napi_get_instance_data(handle,void**);
+extern int napi_add_env_cleanup_hook(handle,cleanup,void*);
+extern int napi_remove_env_cleanup_hook(handle,cleanup,void*);
+extern int napi_throw_error(handle,const char*,const char*);
+static int token;
+static void print(void* msg) { puts(msg); }
+static void finish(handle env,void* data,void* hint) {
+  if (data != &token) abort();
+  print(hint);
+}
+static handle run(handle env,handle info) {
+  handle args[2], self, result;
+  size_t count=2, len;
+  void *data, *instance, *view;
+  if (napi_get_cb_info(env,info,&count,args,&self,&data) || count!=2 ||
+      napi_get_instance_data(env,&instance) || data!=&token || instance!=data) abort();
+  if (napi_get_buffer_info(env,args[0],&view,&len) || len!=2) {
+    napi_throw_error(env,"SIZE","expected two bytes");
+    return NULL;
+  }
+  ((unsigned char*)view)[1]++;
+  if (napi_call_function(env,self,args[1],1,args,&result)) return NULL;
+  return result;
+}
+static handle init(handle env,handle exports) {
+  handle result;
+  static char removed[] = "removed";
+  if (napi_set_instance_data(env,&token,finish,"final") ||
+      napi_add_env_cleanup_hook(env,print,"first") ||
+      napi_add_env_cleanup_hook(env,print,removed) ||
+      napi_add_env_cleanup_hook(env,print,"last") ||
+      napi_remove_env_cleanup_hook(env,print,removed) ||
+      napi_create_function(env,"run",3,run,&token,&result)) abort();
+  return result;
+}
+#ifdef LEGACY
+struct module { int version; unsigned flags; const char *file; callback init;
+                const char *name; void* data; void* reserved[4]; };
+extern void napi_module_register(struct module*);
+__attribute__((constructor)) static void reg(void) {
+  static struct module m = {1,0,__FILE__,init,"test",NULL,{0}};
+  napi_module_register(&m);
+}
+#else
+handle napi_register_module_v1(handle env,handle exports) { return init(env,exports); }
+#endif
+"#,
+    )
+    .unwrap();
+    for (file, legacy) in [("current.node", false), ("legacy.node", true)] {
+        let mut cmd = Command::new("cc");
+        if cfg!(target_os = "macos") {
+            cmd.args(["-bundle", "-undefined", "dynamic_lookup"]);
+        } else {
+            cmd.args(["-shared", "-fPIC"]);
+        }
+        if legacy {
+            cmd.arg("-DLEGACY");
+        }
+        let output = cmd
+            .current_dir(&tmp)
+            .args(["addon.c", "-o", file])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    fs::write(tmp.join("invalid.node"), b"invalid library").unwrap();
+    fs::write(
+        tmp.join("app.cjs"),
+        r#"const assert = require('node:assert/strict');
+const current = require('./current.node');
+const legacy = require('./legacy');
+const filename = require.resolve('./current.node');
+assert.equal(require(filename), current);
+assert.equal(require.cache[filename].loaded, true);
+const original = Buffer.from([10,20,30,40]), part = original.subarray(1,3);
+const owner = {current};
+const result = owner.current(part, function(view) {
+  assert.equal(this, owner);
+  assert.equal(view, part);
+  return current(part, other => legacy(other, x => x));
+});
+assert.equal(result, part);
+assert.equal(original.toString('hex'), '0a142128');
+assert.throws(() => current(original, () => {}), { code:'SIZE' });
+const expected = Error('inside callback');
+try { current(part, () => { throw expected; }); assert.fail(); }
+catch (err) { assert.equal(err, expected); }
+for(let i=0;i<2;i++) {
+  assert.throws(() => require('./invalid.node'), {code:'ERR_DLOPEN_FAILED'});
+  assert.equal(require.cache[require.resolve('./invalid.node')], undefined);
+}
+delete require.cache[filename];
+const again = require(filename);
+assert.notEqual(current, again);
+assert.equal(current(part, () => 'old'), 'old');
+console.log(again(part, () => 'new'));"#,
+    )
+    .unwrap();
+    let runner = env!("CARGO_BIN_EXE_ibex");
+    let out = Command::new(runner)
+        .current_dir(&tmp)
+        .arg("app.cjs")
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("new\n{}", "last\nfirst\nfinal\n".repeat(3))
+    );
+    fs::write(tmp.join("closed.cjs"), "require('./current.node');").unwrap();
+    let build = Command::new(runner)
+        .current_dir(&tmp)
+        .args([
+            "build",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+            "closed.cjs",
+            "-o",
+            "app",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !build.status.success() && !tmp.join("app").exists(),
+        "{build:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&build.stderr).contains("native addon requires source-mode"),
+        "{build:?}"
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[cfg(all(feature = "builder", not(feature = "node-api")))]
+#[test]
+fn source_runner_rejects_native_addons_without_opt_in() {
+    let dir = std::env::temp_dir().join(format!("ibex-disabled-addon-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("test.node"), b"not a library").unwrap();
+    fs::write(
+        dir.join("app.cjs"),
+        r#"const assert = require('node:assert/strict');
+assert.equal(process.dlopen, undefined);
+assert.throws(() => require('./test.node'), {code:'ERR_NOT_IMPLEMENTED'});
+console.log('disabled');"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&dir)
+        .arg("app.cjs")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        out.status.success() && out.stdout == b"disabled\n" && out.stderr.is_empty(),
+        "{out:?}"
+    );
+}

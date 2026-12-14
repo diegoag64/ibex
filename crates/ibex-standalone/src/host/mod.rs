@@ -22,6 +22,8 @@ mod http2_ops;
 pub mod http_server_ops;
 #[cfg(feature = "net")]
 pub mod net_ops;
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+mod node_api;
 pub mod proc_ops;
 mod strings;
 #[cfg(feature = "builder")]

@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(load, entry) {
+export function init(load, entry, loadAddon) {
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = globalThis.__ibex_cli_handle._ctx;
   const Module = modules["node:module"];
   const lookup = proc.getBuiltinModule;
@@ -8,6 +8,12 @@ export function init(load, entry) {
   const pending = Object.create(null);
   let main;
   let request;
+
+  // @ref LLP 0019.003#61-native-addons — cache and roll back .node files just like other CJS modules.
+  if (loadAddon) proc.dlopen = function dlopen(mod, filename, flags) {
+    if (flags !== undefined) throw Object.assign(new Error("Custom dlopen flags are unavailable"), {code:"ERR_NOT_IMPLEMENTED"});
+    mod.exports = loadAddon(filename, mod.exports);
+  };
 
   function searchPaths(dir) {
     const paths = [];
@@ -101,7 +107,8 @@ export function init(load, entry) {
       return cached.exports;
     }
     const init = pending[path];
-    if (!init && !path.endsWith(".json")) {
+    const native = loadAddon && path.endsWith(".node");
+    if (!init && !native && !path.endsWith(".json")) {
       if (!/\.(cjs|js)$/.test(path)) {
         const err = new Error("Unsupported runtime module: " + path);
         err.code = "ERR_NOT_IMPLEMENTED";
@@ -128,7 +135,8 @@ export function init(load, entry) {
       mod.filename = path;
       mod.paths = searchPaths(mod.path);
       Object.defineProperty(mod, "require", { value: bindRequire(mod), writable: true, configurable: true });
-      if (init) init(mod);
+      if (native) proc.dlopen(mod, path);
+      else if (init) init(mod);
       else mod.exports = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
       mod.loaded = true;
       return mod.exports;

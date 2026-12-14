@@ -505,8 +505,14 @@ impl Vm {
                 ephemeral_pic_dirty,
                 subsystems: _subsystems_preserved,
                 host_seam_registry,
+                #[cfg(feature = "host-native-state")]
+                host_native_state,
             } = self;
             *host_seam_registry = None;
+            #[cfg(feature = "host-native-state")]
+            {
+                *host_native_state = None;
+            }
 
             let crate::vm::VmRoots {
                 reg_stack: _reg_stack_reused,

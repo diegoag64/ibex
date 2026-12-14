@@ -86,6 +86,8 @@ pub(crate) fn build_resolvers() -> (Resolver, Resolver) {
         ..ResolveOptions::default()
     });
 
+    let mut extensions = extensions;
+    extensions.push(".node".into());
     let cjs = Resolver::new(ResolveOptions {
         condition_names: vec!["node".into(), "require".into(), "default".into()],
         main_fields: vec!["main".into(), "module".into()],
@@ -691,6 +693,15 @@ throw err;"#
             .unwrap_or_else(|| "app".to_string());
 
         let resolved_id = resolved_path.to_string_lossy().into_owned();
+        // @ref LLP 0019.003#61-native-addons — only require() in a live source host may open a library.
+        if resolved_path.extension().is_some_and(|ext| ext == "node") {
+            if can_defer {
+                return Err(ResolveError::deferred_load(resolved_id));
+            }
+            return Err(ResolveError::new(format!(
+                "native addon requires source-mode require(): {resolved_id}"
+            )));
+        }
         if in_dynamic_subgraph {
             self.dynamic_subgraphs.insert(resolved_id.clone());
         } else {

@@ -8,6 +8,7 @@ description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-s
 [features]
 default = ["builder", "web-fetch", "zlib", "crypto"]
 builder = ["dep:ibex-compile", "dep:ibex-aot", "dep:ibex-ts", "dep:oxc_resolver"]
+node-api = ["builder", "ibex-vm/host-native-state"]
 web-fetch = ["ibex-web-core/web-fetch"]
 zlib = []
 crypto = [

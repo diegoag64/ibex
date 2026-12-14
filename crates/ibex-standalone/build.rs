@@ -38,6 +38,15 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     println!("cargo:rerun-if-changed=build.rs");
 
+    // @ref LLP 0019.003#61-native-addons — keep just the C ABI visible to dlopen in the source CLI.
+    if env::var_os("CARGO_FEATURE_NODE_API").is_some() {
+        match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+            Ok("macos") => println!("cargo:rustc-link-arg-bin=ibex=-Wl,-exported_symbol,_napi_*"),
+            Ok("linux") => println!("cargo:rustc-link-arg-bin=ibex=-Wl,--export-dynamic-symbol=napi_*"),
+            _ => {}
+        }
+    }
+
     if env::var_os("CARGO_FEATURE_BUILDER").is_some() {
         compile_shim(&out_dir, "js/cli_loader.js", "cli_loader.ibc");
     }

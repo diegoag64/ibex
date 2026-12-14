@@ -22,7 +22,18 @@ pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
         vm.pop_roots(root);
         VmError::OutOfMemory
     })?;
-    let args = [vm.root_at(root), filename];
+    let file_root = vm.push_root(filename);
+    #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+    let addon = {
+        let ptr = alloc_external_native_fn(vm, "loadAddon", module, 1).map_err(|_| {
+            vm.pop_roots(root);
+            VmError::OutOfMemory
+        })?;
+        Value::from_object(ptr)
+    };
+    #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
+    let addon = Value::UNDEFINED;
+    let args = [vm.root_at(root), vm.root_at(file_root), addon];
     let result = run_shim_init(
         vm,
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_loader.ibc")),
@@ -32,7 +43,13 @@ pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
     result.map(|_| ())
 }
 
-fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
+fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == 1 {
+        #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+        return super::node_api::load(vm, args);
+        #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
+        return Err(throw_io(vm, "Native addons are disabled"));
+    }
     let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     if let Some(&spec) = args.get(1).filter(|arg| arg.is_string()) {
         let spec = to_string_val(vm, spec)?;
