@@ -264,11 +264,13 @@ pub(super) fn emit_call(
     let _ = writeln!(out, " SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); AOT_THROW_AT({pc}u);");
     let _ = writeln!(out, "              }}");
     let _ = write!(out, "              ");
-    // For argc <= 3 we pass args from C scalars directly, so only live_after needs spilling;
-    // for argc > 3 we read fp->regs[base + 2 + i], so spill live_in and clear dead args after copy.
-    ctx.spill(out, if argc <= 3 { live_after } else { live_in }, pc);
+    // Copy short argument lists directly from C locals so dead args skip
+    // caller fp->regs spill/reload; frame-backed regs already live in fp->regs.
+    // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — spill only values live after the call
+    let direct_args = argc <= 3 || (!ctx.frame_backed && argc <= 16);
+    ctx.spill(out, if direct_args { live_after } else { live_in }, pc);
     out.push('\n');
-    if argc <= 3 {
+    if direct_args {
         for i in 0..argc {
             let arg_r = base + 2 + i;
             let _ = writeln!(out, "              _nr[{i}u] = r{arg_r};");
@@ -280,7 +282,7 @@ pub(super) fn emit_call(
     }
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = r{this_r};");
-    if (ctx.frame_backed || argc > 3) && live_in != live_after {
+    if (ctx.frame_backed || !direct_args) && live_in != live_after {
         let _ = write!(out, "              ");
         emit_clear_dead(out, "fp->regs", ctx.fa.meta.num_regs as usize, live_after, ctx.prefix);
         out.push('\n');
