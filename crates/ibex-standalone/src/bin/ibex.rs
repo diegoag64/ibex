@@ -56,6 +56,10 @@ Usage:
   ibex stubs <pull <target|host> | list>     Manage prebuilt cross-target runtime stubs
 
 Run Options:
+  --test [files...]          Run tests in isolated Ibex processes (default: discover)
+  --test-name-pattern <re>   Select tests by name with --test
+  --test-reporter <format>   Print spec or tap results with --test
+  --test-concurrency <n>     Limit concurrent test files with --test
   -r, --require <module>     Require before running a native source file (repeatable)
   --import <module>          Import after all requires and before the entry (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
@@ -107,6 +111,7 @@ Note: For sandboxed untrusted execution (--fuel, --max-heap-mb, --timeout-ms, --
 
 #[derive(Debug, Eq, PartialEq)]
 enum RunSource {
+    Tests,
     File(PathBuf),
     Stdin,
     Eval { code: String, print_result: bool },
@@ -216,6 +221,7 @@ fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
 fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut source: Option<RunSource> = None;
     let mut run_args = Vec::new();
+    let mut test_opts = Vec::new();
     let mut preloads = Vec::new();
     let mut profile = StubProfile::Auto;
     let mut bundler = BundlerMode::Auto;
@@ -238,6 +244,24 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         match arg {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-V" | "--version" => return Ok(CliCommand::Version),
+            // @ref LLP 0019.003#46-test-runner — the precompiled entry
+            // passes source flags through to each isolated test process.
+            "--test" => {
+                source = Some(RunSource::Tests);
+                run_args.append(&mut test_opts);
+                run_args.append(&mut preloads);
+                run_args.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            flag if flag.starts_with("--test-") => {
+                test_opts.push(flag.to_owned());
+                if !flag.contains('=') && flag != "--test-only" {
+                    i += 1;
+                    let value = args.get(i).filter(|v| !v.is_empty() && !v.starts_with("--"))
+                        .ok_or_else(|| format!("{flag} requires an argument"))?;
+                    test_opts.push(value.clone());
+                }
+            }
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" => preloads.push(arg.to_owned()),
             // @ref LLP 0019.003#6-source-loader — preserve spelling for process.execArgv and fork.
             "-r" | "--require" | "--import" => {
@@ -322,6 +346,9 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         i += 1;
     }
 
+    if let Some(flag) = test_opts.first() {
+        return Err(format!("{flag} requires --test"));
+    }
     let source = source.ok_or_else(|| "missing script file, `-`, `-e <code>`, or `-p <expr>`".to_string())?;
     Ok(CliCommand::Run(Box::new(RunOpts {
         source,
@@ -654,6 +681,11 @@ fn execute_run(opts: RunOpts) -> i32 {
     let mut source_files = Vec::new();
     let js_entry;
     let (ibc_bytes, required_profile, script_label) = match opts.source {
+        RunSource::Tests => (
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_start.ibc")).to_vec(),
+            StubProfile::Cli,
+            "--test".to_owned(),
+        ),
         RunSource::File(ref requested) => {
             // @ref LLP 0019.003#6-source-loader — extensionless main scripts
             // also occur in fork(). argv[1] keeps the spelling passed by the caller.

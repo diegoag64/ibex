@@ -514,9 +514,18 @@ export function init(host, handle, listenerAccess) {
   };
 
   // --- node:assert ---
+  function assertionMessage(actual,expected,operator) {
+    const left = utilInspect(actual), right = utilInspect(expected);
+    if (operator !== "strictEqual") return "Expected " + left + " " + operator + " " + right;
+    if (left === right) return "Values have same structure but are not reference-equal:\n\n" + left + "\n";
+    const label = "Expected values to be strictly equal:\n";
+    if (left.length + right.length <= 14 && !(actual === 0 && expected === 0))
+      return label + "\n" + left + " !== " + right + "\n";
+    return label + "+ actual - expected\n\n+ " + left + "\n- " + right + "\n";
+  }
   class AssertionError extends Error {
     constructor({ actual, expected, operator, message }) {
-      super(message || "Expected " + utilInspect(actual) + " " + operator + " " + utilInspect(expected));
+      super(message || assertionMessage(actual,expected,operator));
       this.name = "AssertionError";
       this.code = "ERR_ASSERTION";
       this.actual = actual;
@@ -582,23 +591,44 @@ export function init(host, handle, listenerAccess) {
     }
     failure(actual, expected, operator, message);
   }
-  assertFn.throws = (fn, expected, message) => {
+  function unwanted(actual, expected, operator, message) {
+    if (actual === noError) return;
+    if (typeof expected === "string") { message = expected; expected = undefined; }
+    if (expected instanceof RegExp) {
+      if (!expected.test(String(actual))) throw actual;
+    } else if (typeof expected === "function") {
+      if (!(expected.prototype && actual instanceof expected) &&
+          (expected === Error || expected.prototype instanceof Error || expected(actual) !== true)) throw actual;
+    } else if (expected != null) {
+      throw Object.assign(new TypeError("Expected a function or RegExp"),{code:"ERR_INVALID_ARG_TYPE"});
+    }
+    const type = operator === "doesNotThrow" ? "exception" : "rejection";
+    failure(actual,expected,operator,"Got unwanted " + type + (message ? ": " + message : ".") +
+      '\nActual message: "' + actual?.message + '"');
+  }
+  function thrown(fn) {
     if (typeof fn !== "function") throw Object.assign(new TypeError("Expected a function"), {code:"ERR_INVALID_ARG_TYPE"});
-    let actual = noError;
-    try { fn(); } catch (error) { actual = error; }
-    expectError(actual, expected, "throws", message);
-  };
-  assertFn.rejects = async (fn, expected, message) => {
+    try { fn(); } catch (error) { return error; }
+    return noError;
+  }
+  function rejection(fn) {
     const promise = typeof fn === "function" ? fn() : fn;
     if (!promise || typeof promise.then !== "function") {
       const err = new TypeError("Expected a promise");
       err.code = typeof fn === "function" ? "ERR_INVALID_RETURN_VALUE" : "ERR_INVALID_ARG_TYPE";
       throw err;
     }
-    let actual = noError;
-    try { await promise; } catch (error) { actual = error; }
-    expectError(actual, expected, "rejects", message);
-  };
+    return Promise.resolve(promise).then(() => noError,error => ({error}));
+  }
+  for (const [sync,asyncName,check] of [
+    ["throws","rejects",expectError],["doesNotThrow","doesNotReject",unwanted]
+  ]) {
+    assertFn[sync] = (fn, expected, message) => check(thrown(fn),expected,sync,message);
+    assertFn[asyncName] = async (fn, expected, message) => {
+      const result = await rejection(fn);
+      check(result === noError ? noError : result.error,expected,asyncName,message);
+    };
+  }
   assertFn.fail = m => failure(undefined, undefined, "fail", m || "Failed");
 
   // --- node:readline & node:readline/promises (live line-by-line over streaming stdin/Readable) ---
@@ -1337,7 +1367,7 @@ export function init(host, handle, listenerAccess) {
 
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — discovery sees only installed modules.
   function isBuiltin(id) {
-    if (typeof id !== "string" || id === "sqlite") return false;
+    if (typeof id !== "string" || id === "sqlite" || id === "test") return false;
     return Object.hasOwn(modules, id.startsWith("node:") ? id : "node:" + id);
   }
 
@@ -1405,5 +1435,5 @@ export function init(host, handle, listenerAccess) {
   }
   Object.freeze(modules);
   Module.builtinModules = Object.freeze(Object.keys(modules)
-    .map((key) => key === "node:sqlite" ? key : key.slice(5)).sort());
+    .map((key) => key === "node:sqlite" || key === "node:test" ? key : key.slice(5)).sort());
 }

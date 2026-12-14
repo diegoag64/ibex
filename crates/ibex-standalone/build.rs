@@ -58,6 +58,9 @@ fn main() {
         let start = compile_source("globalThis.__ibex_link_source.start();", &CompileOptions::default())
             .expect("compile the source preload entry");
         fs::write(out_dir.join("cli_start.ibc"), start).expect("write source preload entry");
+        let tests = compile_source("globalThis.__ibex_cli_handle._ctx.testCLI(process.argv.slice(2));", &CompileOptions::default())
+            .expect("compile the test runner entry");
+        fs::write(out_dir.join("cli_test_start.ibc"), tests).expect("write test runner entry");
         compile_shim(&out_dir, "js/cli_eval.js", "cli_eval.ibc");
     }
     if env::var_os("CARGO_FEATURE_WASM").is_some() {
@@ -71,6 +74,9 @@ fn main() {
     compile_shim(&out_dir, "js/cli_source_maps.js", "cli_source_maps.ibc");
     compile_shim(&out_dir, "js/cli_diagnostics.js", "cli_diagnostics.ibc");
     compile_shim(&out_dir, "js/cli_async.js", "cli_async.ibc");
+    compile_shim(&out_dir, "js/cli_test.js", "cli_test.ibc");
+    compile_shim(&out_dir, "js/cli_test_files.js", "cli_test_files.ibc");
+    compile_shim(&out_dir, "js/cli_test_mock.js", "cli_test_mock.ibc");
     compile_shim(&out_dir, "js/cli_v8.js", "cli_v8.ibc");
     compile_shim(&out_dir, "js/cli_buffer.js", "cli_buffer.ibc");
     compile_shim(&out_dir, "js/cli_core.js", "cli_core.ibc");

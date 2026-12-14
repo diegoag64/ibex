@@ -675,10 +675,11 @@ export function init(host, standalone, buffers) {
   }
   function scheduleTimer(fn, delay, args, repeat, type) {
     const ms = Math.max(0, Number(delay) || 0);
-    const run = handle._ctx.captureCallback?.(fn,type,repeat) || fn;
+    const callback = turn(fn);
+    const run = handle._ctx.captureCallback?.(callback,type,repeat) || callback;
     const id = host.timerSchedule(ms, repeat);
     const timer = new TimeoutHandle(id, repeat);
-    timerCallbacks.set(id, { fn:run, args, repeat, timer, cleanup:run !== fn ? run.destroy : undefined });
+    timerCallbacks.set(id, { fn:run, args, repeat, timer, cleanup:run !== callback ? run.destroy : undefined });
     return timer;
   }
   function _setInterval(fn, delay = 0, ...args) {
@@ -956,17 +957,17 @@ export function init(host, standalone, buffers) {
       err.code = "ERR_INVALID_ARG_TYPE";
       throw err;
     }
-    ticks.push({ fn:handle._ctx.captureCallback?.(fn,"TickObject") || fn, args });
+    // @ref LLP 0019.003#46-test-runner — report a thrown assertion while
+    // the originating async context is still active, as for timers.
+    const callback = turn(fn);
+    ticks.push({ fn:handle._ctx.captureCallback?.(callback,"TickObject") || callback, args });
   };
   function drainTicks() {
     if (ticks.length === 0) return false;
     while (ticks.length !== 0) {
       const batch = ticks;
       ticks = [];
-      for (const { fn, args } of batch) {
-        try { fn(...args); }
-        catch (err) { uncaught(err); }
-      }
+      for (const { fn, args } of batch) fn(...args);
     }
     return true;
   }
@@ -1111,13 +1112,13 @@ export function init(host, standalone, buffers) {
   }
   function turn(fn) {
     if (!standalone) return fn;
-    return (...args) => {
-      try { return fn(...args); }
+    return function (...args) {
+      try { return Reflect.apply(fn,this,args); }
       catch (err) { uncaught(err); }
     };
   }
   const handle = {
-    onTimer:turn(onTimer), onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
+    onTimer, onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
     onChildEvent:turn(onChildEvent), onSignal:turn(onSignal), onBeforeExit, onExit,
     refreshRuntime, getExitCode, drainTicks,
     _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, turn, getOsInfo: () => osInfo, activeChildren, modules },

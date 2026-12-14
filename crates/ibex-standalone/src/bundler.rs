@@ -348,8 +348,8 @@ const PATH_EXPORTS: &[&str] = &["sep","delimiter","normalize","join","resolve","
 
 #[rustfmt::skip]
 const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
-    ("node:assert", &["ok","ifError","match","doesNotMatch","equal","notEqual","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail","strict"]),
-    ("node:assert/strict", &["strict","ifError","match","doesNotMatch","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","AssertionError","fail"]),
+    ("node:assert", &["ok","ifError","match","doesNotMatch","equal","notEqual","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","doesNotThrow","doesNotReject","AssertionError","fail","strict"]),
+    ("node:assert/strict", &["strict","ifError","match","doesNotMatch","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","doesNotThrow","doesNotReject","AssertionError","fail"]),
     ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["ChildProcess","spawnSync","execFileSync","execSync","spawn","execFile","exec","fork"]),
     ("node:console", &["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"]),
@@ -377,6 +377,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:readline", &["Interface","createInterface","emitKeypressEvents","cursorTo","moveCursor","clearLine","clearScreenDown"]),
     ("node:readline/promises", &["Interface","createInterface","emitKeypressEvents"]),
     ("node:sqlite", &["DatabaseSync","StatementSync"]),
+    ("node:test", &["test","it","describe","suite","skip","todo","only","expectFailure","before","after","beforeEach","afterEach","getTestContext","assert","mock","run"]),
     ("node:stream", &["promises","finished","pipeline","Stream","Readable","Writable","Duplex","Transform","PassThrough","getDefaultHighWaterMark","setDefaultHighWaterMark"]),
     ("node:stream/promises", &["pipeline","finished"]),
     ("node:stream/web", &["ReadableStream","WritableStream","TransformStream","TextDecoderStream","TextEncoderStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),

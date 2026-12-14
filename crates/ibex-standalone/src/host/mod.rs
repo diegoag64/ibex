@@ -1030,6 +1030,11 @@ fn install_cli_host_inner(
     };
     if standalone {
         install(vm, CLI_ASYNC_IBC)?;
+        // @ref LLP 0019.003#46-test-runner — only the standalone host can
+        // register tests. The runner stays dormant until the first request.
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_mock.ibc")))?;
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_files.ibc")))?;
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test.ibc")))?;
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_v8.ibc")))?;
     }
     install(vm, CLI_DIAGNOSTICS_IBC)?;

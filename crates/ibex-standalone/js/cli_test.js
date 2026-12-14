@@ -1,0 +1,436 @@
+// @ref LLP 0019.003#46-test-runner — registering the built-in must not
+// install process listeners or activate promise context in ordinary programs.
+export function init(host, handle) {
+  const ctx = handle._ctx;
+  let api;
+  Object.defineProperty(ctx.modules, "node:test", {
+    enumerable:true, get() { return api ??= createTests(ctx); }
+  });
+}
+
+function createTests(ctx) {
+  const {modules,proc} = ctx;
+  const {AsyncLocalStorage} = modules["node:async_hooks"];
+  const store = new AsyncLocalStorage();
+  const customAssertions = new Map();
+  const active = new Set();
+  const config = ctx.testOptions();
+  const hooks = () => ({before:[],beforeEach:[],afterEach:[],after:[]});
+  const root = {name:"<root>",fullName:"<root>",hooks:hooks(),children:[],limit:1,depth:-1};
+  const file = proc.argv[1];
+  const now = () => modules["node:perf_hooks"].performance.now();
+  const current = () => store.getStore() ?? root;
+  const failure = (type, message) => Object.assign(new Error(message), {code:"ERR_TEST_FAILURE",failureType:type});
+
+  function typeError(name, type, value) {
+    const desc = modules["node:util"].inspect(value);
+    const kind = name.includes(".") ? "property" : "argument";
+    return Object.assign(new TypeError('The "' + name + '" ' + kind + ' must be of type ' + type +
+      '. Received type ' + typeof value + ' (' + desc + ')'), {code:"ERR_INVALID_ARG_TYPE"});
+  }
+  function number(name, value, lower, upper, whole) {
+    if (typeof value !== "number") throw typeError(name,"number",value);
+    if (!(value >= lower && value <= upper) || (whole && !Number.isInteger(value)))
+      throw Object.assign(new RangeError('The value of "' + name + '" is out of range'),{code:"ERR_OUT_OF_RANGE"});
+  }
+  function validate(options) {
+    const {timeout,concurrency,signal} = options;
+    if (timeout != null && timeout !== Infinity) number("options.timeout",timeout,0,2147483647,false);
+    if (concurrency != null && typeof concurrency !== "boolean") number("options.concurrency",concurrency,1,4294967295,true);
+    if (signal != null && !(signal instanceof AbortSignal)) throw typeError("options.signal","AbortSignal",signal);
+    if (options.plan != null) number("options.plan",options.plan,0,Number.MAX_SAFE_INTEGER,true);
+  }
+  function recordError(node, err, kind = "testCodeFailure") {
+    if (node.error || node.finished) return;
+    const message = err?.message || String(err);
+    node.error = failure(err?.failureType || kind, message);
+    node.error.stack = err?.stack || message;
+    node.passed = false;
+  }
+  function cancel(node, reason, kind = "cancelledByParent") {
+    if (node.finished || node.cancelled) return;
+    node.cancelled = true;
+    recordError(node,reason,kind);
+    node.interrupt.reject(node.error);
+    node.controller.abort(node.error);
+    for (const child of node.children) if (child.running) cancel(child,reason);
+  }
+  function count(node) {
+    node.actual++;
+    if (node.actual === node.plan) node.met?.resolve();
+  }
+  function assertions(node) {
+    const result = Object.create(null);
+    const strict = modules["node:assert/strict"];
+    const entries = new Map(Object.entries(strict));
+    for (const [name, fn] of customAssertions) entries.set(name, fn);
+    for (const [name,fn] of entries) {
+      if (name === "AssertionError" || name === "strict" || typeof fn !== "function") continue;
+      result[name] = (...args) => {
+        count(node);
+        return fn.apply(node.context,args);
+      };
+    }
+    return result;
+  }
+
+  const states = new WeakMap();
+  class SuiteContext {
+    constructor(node) { states.set(this,node); }
+    get name() { return states.get(this).name; }
+    get fullName() { return states.get(this).fullName; }
+    get filePath() { return file; }
+    get signal() { return states.get(this).controller.signal; }
+    get passed() { return states.get(this).passed; }
+    get attempt() { return 0; }
+    diagnostic(message, options) {
+      states.get(this).messages.push({message:String(message),level:options?.level ?? "info"});
+    }
+    log(...args) { this.diagnostic(modules["node:util"].format(...args)); }
+  }
+  class TestContext extends SuiteContext {
+    get error() { return states.get(this).error; }
+    get tags() { return states.get(this).tags; }
+    get workerId() { return config.workerId; }
+    get mock() { return states.get(this).tracker ??= ctx.mockTracker(); }
+    get assert() {
+      const node = states.get(this);
+      return node.assertions ??= assertions(node);
+    }
+    plan(n, options = {}) {
+      number("count",n,0,Number.MAX_SAFE_INTEGER,true);
+      if (!options || typeof options !== "object") throw typeError("options","object",options);
+      const wait = options.wait;
+      if (wait !== undefined && typeof wait !== "boolean" && typeof wait !== "number")
+        throw Object.assign(new TypeError('The "options.wait" property must be one of type boolean or number. Received type ' +
+          typeof wait), {code:"ERR_INVALID_ARG_TYPE"});
+      const node = states.get(this);
+      if (node.plan != null) throw failure("planMismatch","Test plan already set");
+      node.plan = n;
+      node.wait = wait;
+    }
+    skip(reason) { states.get(this).skip = reason || true; }
+    todo(reason) { states.get(this).todo = reason || true; }
+    runOnly(value) { states.get(this).runOnly = !!value; }
+    test(...args) { return register(states.get(this),false,{},args); }
+    before(fn,opts) { hook(states.get(this),"before",fn,opts); }
+    after(fn,opts) { hook(states.get(this),"after",fn,opts); }
+    beforeEach(fn,opts) { hook(states.get(this),"beforeEach",fn,opts); }
+    afterEach(fn,opts) { hook(states.get(this),"afterEach",fn,opts); }
+    waitFor(fn, options = {}) {
+      if (typeof fn !== "function") throw typeError("condition","function",fn);
+      if (!options || typeof options !== "object") throw typeError("options","object",options);
+      const {interval = 50, timeout = 1000} = options;
+      if (typeof interval !== "number") throw typeError("options.interval","number",interval);
+      if (typeof timeout !== "number") throw typeError("options.timeout","number",timeout);
+      const signal = this.signal;
+      return new Promise((resolve,reject) => {
+        let last, retry, done = false;
+        const timer = setTimeout(() => finish(reject,Object.assign(new Error("waitFor() timed out"),{cause:last})),timeout);
+        const abort = () => finish(reject,signal.reason);
+        function finish(settle,value) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (retry) clearTimeout(retry);
+          signal.removeEventListener("abort",abort);
+          settle(value);
+        }
+        async function poll() {
+          try { finish(resolve,await fn()); }
+          catch (err) {
+            last = err;
+            if (!done) retry = setTimeout(poll,interval);
+          }
+        }
+        if (signal.aborted) return abort();
+        signal.addEventListener("abort",abort,{once:true});
+        poll();
+      });
+    }
+  }
+  function setup(node, suite) {
+    node.controller = new AbortController();
+    node.context = suite ? new SuiteContext(node) : new TestContext(node);
+    node.messages = [];
+    node.passed = false;
+    node.error = null;
+    node.actual = 0;
+    node.queue = [];
+    node.busy = 0;
+    node.interrupt = Promise.withResolvers();
+    // A cancellation between callbacks should be observed by the next step.
+    node.interrupt.promise.catch(() => {});
+  }
+  setup(root,true);
+
+  // Suite declarations collect tests eagerly. Hooks run in the registering
+  // scope, but receive the current test's context as their argument.
+  function invoke(scope, target, fn) {
+    return store.run(scope, () => {
+      const t = target.context;
+      if (fn.length < 2) return fn.call(t,t);
+      const callback = Promise.withResolvers();
+      let called = false;
+      function done(err) {
+        if (called) recordError(target, failure("multipleCallbackInvocations","callback invoked multiple times"));
+        called = true;
+        if (err) callback.reject(err);
+        else callback.resolve();
+      }
+      const result = fn.call(t,t,done);
+      if (result && typeof result.then === "function") {
+        Promise.resolve(result).catch(() => {});
+        throw failure("callbackAndPromisePresent","passed a callback but also returned a Promise");
+      }
+      return callback.promise;
+    });
+  }
+  function hook(node,kind,fn,options = {}) {
+    if (typeof fn !== "function") throw typeError("fn","function",fn);
+    validate(options);
+    if (kind === "before" && node.running && !node.suite) {
+      const result = invoke(node,node,fn);
+      if (result?.then) node.setupTasks.push(Promise.resolve(result).catch(e => recordError(node,e,"hookFailed")));
+    } else node.hooks[kind].push({fn,options});
+    schedule();
+  }
+  async function runHooks(scope,target,kind,cleanup = false,from = 0) {
+    for (const {fn,options} of scope.hooks[kind].slice(from)) {
+      let timer;
+      try {
+        const waits = [invoke(scope,target,fn)];
+        if (!target.cancelled) waits.push(target.interrupt.promise);
+        if (options.timeout && options.timeout !== Infinity) {
+          waits.push(new Promise((_,reject) => {
+            timer = setTimeout(() => reject(failure("testTimeoutFailure","hook timed out")),options.timeout);
+          }));
+        }
+        await Promise.race(waits);
+      } catch (e) {
+        recordError(target,e,"hookFailed");
+        if (!cleanup) break;
+      } finally { if (timer) clearTimeout(timer); }
+    }
+  }
+  function lineage(node) {
+    const scopes = [];
+    for (let parent = node.parent; parent; parent = parent.parent) scopes.push(parent);
+    return scopes;
+  }
+  function matches(node) {
+    return config.match.some(p => p.test(node.fullName) || p.test(node.name));
+  }
+  function containsMatch(node) {
+    return matches(node) || node.children.some(containsMatch);
+  }
+  function selected(node) {
+    const focus = node.parent.runOnly ?? (config.only || root.hasOnly);
+    node.focus = node.only || node.parent.focus;
+    if (focus && !node.focus && !node.hasOnly) return false;
+    if (config.skip?.some(p => p.test(node.fullName) || p.test(node.name))) return false;
+    node.matched = !config.match?.length || node.parent.matched || matches(node);
+    return node.matched || node.children.some(containsMatch);
+  }
+  async function checkPlan(node) {
+    if (node.plan == null) return;
+    let timer;
+    if (node.actual < node.plan && node.wait && !node.error) {
+      node.met = Promise.withResolvers();
+      if (typeof node.wait === "number") timer = setTimeout(node.met.resolve,node.wait);
+      try { await Promise.race([node.met.promise,node.interrupt.promise]); }
+      finally { if (timer) clearTimeout(timer); }
+    }
+    if (node.plan !== node.actual)
+      recordError(node,failure("planMismatch","plan expected " + node.plan + " assertions but received " + node.actual));
+  }
+
+  function pump(parent) {
+    while (parent.queue.length && parent.busy < parent.limit) {
+      const child = parent.queue.shift();
+      parent.busy++;
+      execute(child).catch(e => recordError(child,e)).then(() => {
+        child.finished = true;
+        parent.busy--;
+        child.done.resolve();
+        pump(parent);
+      });
+    }
+  }
+  function enqueue(node) {
+    node.parent.queue.push(node);
+    pump(node.parent);
+  }
+  async function execute(node) {
+    if (!selected(node)) { node.hidden = true; return; }
+    if (node.skip) { node.passed = true; return; }
+    const start = now();
+    node.running = true;
+    active.add(node);
+    const scopes = lineage(node);
+    const opts = node.options;
+    const abort = () => cancel(node,opts.signal.reason || "test aborted","testAborted");
+    let timer;
+    if (opts.signal?.aborted) abort();
+    else opts.signal?.addEventListener("abort",abort,{once:true});
+    if (node.timeout > 0 && node.timeout !== Infinity) {
+      timer = setTimeout(() => cancel(node,"test timed out after " + node.timeout + "ms","testTimeoutFailure"),node.timeout);
+    }
+    try {
+      if (node.suite) {
+        if (node.build) await Promise.race([node.build,node.interrupt.promise]);
+        if (!node.error) await runHooks(node,node,"before");
+        if (!node.error) {
+          node.queue.push(...node.children);
+          pump(node);
+        }
+      } else {
+        for (let i = scopes.length - 1; i >= 0 && !node.error; --i) {
+          if (scopes[i].hooks.beforeEach.length) await runHooks(scopes[i],node,"beforeEach");
+        }
+        if (!node.error) {
+          const result = invoke(node,node,node.fn);
+          // Even a synchronous body can queue an assertion in a reaction.
+          if (result?.then || node.plan != null) await Promise.race([result,node.interrupt.promise]);
+          if (node.setupTasks.length) await Promise.race([Promise.all(node.setupTasks),node.interrupt.promise]);
+          await checkPlan(node);
+        }
+      }
+    } catch (err) { recordError(node,err); }
+
+    if (node.error) {
+      for (const child of node.children) {
+        if (!child.finished && !child.passed) {
+          cancel(child,"test did not finish before its parent and was cancelled");
+          if (!child.running) child.done.resolve();
+        }
+      }
+    }
+    await Promise.all(node.children.map(c => c.done.promise));
+    const failed = node.children.filter(c => c.error && !c.todo);
+    if (failed.length) recordError(node, failure("subtestsFailed",failed.length + " subtests failed"));
+    if (opts.expectFailure && !node.cancelled) {
+      if (node.error) node.error = null;
+      else recordError(node, failure("expectedFailure","test was expected to fail but passed"));
+    }
+    node.passed = !node.error;
+    if (!node.suite) for (const scope of scopes) {
+      if (scope.hooks.afterEach.length) await runHooks(scope,node,"afterEach",true);
+    }
+    await runHooks(node,node,"after",true);
+    active.delete(node);
+    if (timer) clearTimeout(timer);
+    opts.signal?.removeEventListener("abort",abort);
+    node.controller.abort();
+    node.tracker?.reset();
+    node.duration = now() - start;
+  }
+
+  function result(node) {
+    const {name,suite,skip,todo,cancelled,duration,messages,tags,error} = node;
+    return {name,suite,skip,todo,cancelled,duration,messages,tags,file,
+      expectFailure:node.options.expectFailure,
+      error:error && {message:error.message,stack:error.stack,code:error.code,failureType:error.failureType},
+      children:node.children.filter(c => !c.hidden).map(result)};
+  }
+  let scheduled = false, started = false, afterIndex = 0, emitted = 0;
+  let report;
+  function schedule() {
+    if (!report) {
+      report = ctx.testReport();
+      proc.on("beforeExit", () => {
+        // A promise by itself is not a live handle. Never report an
+        // abandoned test as a successful zero-test run.
+        for (const node of active) cancel(node,"Promise resolution is still pending but the event loop has already resolved");
+        if (scheduled && !active.size) cancel(root,"test hook never settled");
+      });
+      proc.on("exit", () => {
+        if (scheduled || active.size) proc.exitCode = 1;
+        report.end();
+      });
+      proc.on("uncaughtException", err => {
+        const node = current();
+        if (!active.has(node)) throw err;
+        recordError(node,err,"uncaughtException");
+        node.interrupt.reject(err);
+      });
+    }
+    if (scheduled) return;
+    scheduled = true;
+    Promise.resolve().then(drain).catch(err => {
+      proc.exitCode = 1;
+      console.error(err);
+    });
+  }
+  async function drain() {
+    if (!started) {
+      started = true;
+      await runHooks(root,root,"before");
+    }
+    while (emitted < root.children.length) {
+      const child = root.children[emitted++];
+      if (root.error) cancel(child,root.error,"hookFailed");
+      enqueue(child);
+      await child.done.promise;
+      if (!child.hidden) report.add(result(child));
+    }
+    if (afterIndex < root.hooks.after.length) {
+      const from = afterIndex;
+      afterIndex = root.hooks.after.length;
+      await runHooks(root,root,"after",true,from);
+    }
+    scheduled = false;
+    if (emitted < root.children.length || afterIndex < root.hooks.after.length) schedule();
+    if (root.error) { proc.exitCode = 1; console.error(root.error.stack || root.error.message); }
+  }
+
+  function register(parent,suite,overrides,args) {
+    let [name,opts,fn] = args;
+    if (typeof name !== "string") { fn = opts; opts = name; name = undefined; }
+    if (typeof opts === "function") { fn = opts; opts = {}; }
+    opts = {...opts,...overrides};
+    validate(opts);
+    if (fn != null && typeof fn !== "function") throw typeError("fn","function",fn);
+    if (parent.finished) throw failure("parentAlreadyFinished","cannot create a test after its parent has finished");
+    name ||= fn?.name || "<anonymous>";
+    const fullName = parent === root ? name : parent.fullName + " > " + name;
+    const limit = opts.concurrency === true ? Infinity : opts.concurrency === false ? 1 : opts.concurrency ?? parent.limit;
+    const node = {name,fullName,fn:fn || (()=>{}),options:opts,suite,parent,limit,depth:parent.depth+1,
+      children:[],hooks:hooks(),setupTasks:[],done:Promise.withResolvers(),
+      tags:[...(parent.tags || []),...(opts.tags || [])],timeout:opts.timeout ?? parent.timeout ?? config.timeout,
+      only:opts.only,skip:opts.skip,todo:opts.todo,plan:opts.plan};
+    setup(node,suite);
+    parent.children.push(node);
+    if (node.only) for (let scope = parent; scope; scope = scope.parent) scope.hasOnly = true;
+    if (suite && !node.skip) {
+      try {
+        const value = store.run(node, () => node.fn.call(node.context,node.context));
+        if (value?.then) node.build = Promise.resolve(value).catch(e => recordError(node,e));
+      } catch (e) { recordError(node,e); }
+    }
+    if (parent === root) schedule();
+    else if (!parent.suite) {
+      count(parent);
+      enqueue(node);
+    }
+    return node.done.promise;
+  }
+
+  function entry(suite) {
+    const make = opts => (...args) => register(current(),suite,opts,args);
+    const fn = make({});
+    for (const key of ["skip","todo","only","expectFailure"]) fn[key] = make({[key]:true});
+    return fn;
+  }
+  const test = entry(false), describe = entry(true);
+  for (const key of Object.keys(root.hooks)) test[key] = (fn,opts) => hook(current(),key,fn,opts);
+  return Object.assign(test,{test,it:test,describe,suite:describe,run:ctx.runTests,
+    getTestContext:() => store.getStore()?.context,
+    mock:ctx.mockTracker(),
+    assert:{register(name,fn) {
+      if (typeof name !== "string") throw typeError("name","string",name);
+      if (typeof fn !== "function") throw typeError("fn","function",fn);
+      customAssertions.set(name,fn);
+    }}
+  });
+}

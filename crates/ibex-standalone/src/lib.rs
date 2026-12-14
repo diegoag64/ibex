@@ -56,6 +56,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:stream/web",
     "node:string_decoder",
     "node:sys",
+    "node:test",
     "node:timers",
     "node:timers/promises",
     "node:tls",

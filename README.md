@@ -95,6 +95,14 @@ JSON channel supports `send()`, message events and disconnect. Packaged
 programs can receive IPC messages or specify an external `execPath` to
 fork a script. Advanced serialization and handle transfer remain unsupported.
 
+On Unix, use `./target/release/ibex --test` to discover tests or pass file
+paths after the flag. For example, run
+`./target/release/ibex --test --test-reporter=tap test/routes.test.js`.
+Each file runs in a separate Ibex process. The experimental
+[`node:test` implementation](./llp/0019.003-node-compatibility.rfc.md#46-test-runner)
+supports suites, hooks, subtests and scoped mocks. Snapshot assertions,
+mock timers and coverage remain unsupported.
+
 The [TCP example](./llp/0019.003-node-compatibility.rfc.md#51-duplex-tcp)
 uses `127.0.0.1` to stay local. Omitting the host in `net.Server.listen()`
 can expose the service on other interfaces.
