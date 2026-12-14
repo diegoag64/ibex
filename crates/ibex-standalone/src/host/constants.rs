@@ -92,7 +92,7 @@ const DLOPEN: Group = &[
 ];
 
 #[cfg(unix)]
-const ERRNO: Group = &[
+pub(super) const ERRNO: Group = &[
     ("E2BIG", libc::E2BIG),
     ("EACCES", libc::EACCES),
     ("EADDRINUSE", libc::EADDRINUSE),

@@ -189,7 +189,7 @@ pub(super) enum Operation {
     Rmdir,
     Realpath,
     Rename,
-    Copy(bool),
+    Copy(u8),
     Link,
     Access(i32),
     Chmod(u32),
@@ -421,7 +421,7 @@ impl Operation {
                 ));
             }
             Self::Rename => fs::rename(path, dest)?,
-            Self::Copy(exclusive) => {
+            Self::Copy(flags) => {
                 let mut src = File::open(path)?;
                 let info = src.metadata()?;
                 if info.is_dir() {
@@ -430,7 +430,7 @@ impl Operation {
                 let mut dst = OpenOptions::new()
                     .write(true)
                     .create(true)
-                    .create_new(exclusive)
+                    .create_new(flags & 1 != 0)
                     .truncate(false)
                     .open(dest)?;
                 // Check the opened handles, including hard-link aliases, before truncation.
@@ -451,7 +451,24 @@ impl Operation {
                 } else {
                     dst.set_len(0)?;
                 }
-                io::copy(&mut src, &mut dst)?;
+                // @ref LLP 0019.003#41-file-io — a best-effort clone may
+                // fall back to copying bytes. A forced clone must not.
+                let cloned = if flags & 6 == 0 {
+                    false
+                } else {
+                    match clone_file(&src, &dst) {
+                        Ok(()) => true,
+                        Err(_) if flags & 4 == 0 => false,
+                        Err(err) => {
+                            drop(dst);
+                            let _ = fs::remove_file(dest);
+                            return Err(err);
+                        }
+                    }
+                };
+                if !cloned {
+                    io::copy(&mut src, &mut dst)?;
+                }
                 if dst.metadata()?.is_file() {
                     dst.set_permissions(info.permissions())?;
                 }
@@ -558,6 +575,23 @@ fn collect_readdir(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn clone_file(src: &File, dst: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: FICLONE takes a source descriptor. Both files stay open
+    // until the synchronous operation returns.
+    if unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clone_file(_: &File, _: &File) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 fn mkdtemp(prefix: &str) -> io::Result<String> {

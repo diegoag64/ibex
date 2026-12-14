@@ -1162,15 +1162,15 @@ fn install_cli_host_inner(
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_v8.ibc")))?;
     }
     install(vm, CLI_DIAGNOSTICS_IBC)?;
-    let files = install(vm, CLI_FS_PATH_IBC)?;
+    let mut files = install(vm, CLI_FS_PATH_IBC)?;
+    for shim in [
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_copy.ibc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_streams.ibc")).as_slice(),
+    ] {
+        let args = [vm.root_at(r_b), vm.root_at(r_h), files];
+        files = run_shim_init(vm, shim, &args).inspect_err(|_| vm.pop_roots(r_b))?;
+    }
     let args = [vm.root_at(r_b), vm.root_at(r_h), files];
-    let validators = run_shim_init(
-        vm,
-        include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_streams.ibc")),
-        &args,
-    )
-    .inspect_err(|_| vm.pop_roots(r_b))?;
-    let args = [vm.root_at(r_b), vm.root_at(r_h), validators];
     run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_child.ibc")), &args)
         .inspect_err(|_| vm.pop_roots(r_b))?;
     #[cfg(unix)]
@@ -1326,22 +1326,14 @@ pub(crate) fn throw_errno(
         io::ErrorKind::NotADirectory => ("ENOTDIR", -20),
         io::ErrorKind::DirectoryNotEmpty => ("ENOTEMPTY", -39),
         _ => match err.raw_os_error() {
-            Some(libc::ENOBUFS) => ("ENOBUFS", -libc::ENOBUFS),
-            Some(libc::EOVERFLOW) => ("EOVERFLOW", -libc::EOVERFLOW),
-            Some(libc::ETIMEDOUT) => ("ETIMEDOUT", -libc::ETIMEDOUT),
-            Some(libc::EBADF) => ("EBADF", -libc::EBADF),
-            Some(libc::EMFILE) => ("EMFILE", -libc::EMFILE),
-            Some(libc::ENOSPC) => ("ENOSPC", -libc::ENOSPC),
-            Some(libc::EROFS) => ("EROFS", -libc::EROFS),
-            Some(libc::ESPIPE) => ("ESPIPE", -libc::ESPIPE),
-            Some(2) => ("ENOENT", -2),
-            Some(13) => ("EACCES", -13),
-            Some(17) => ("EEXIST", -17),
-            Some(20) => ("ENOTDIR", -20),
-            Some(21) => ("EISDIR", -21),
-            Some(22) => ("EINVAL", -22),
-            Some(32) => ("EPIPE", -32),
-            Some(39 | 66) => ("ENOTEMPTY", -39),
+            // @ref LLP 0019.003#41-file-io — use the same platform errno
+            // names as node:os, including clone and path-length failures.
+            #[cfg(unix)]
+            Some(n) => constants::ERRNO
+                .iter()
+                .find(|(_, value)| *value == n)
+                .map_or(("EIO", -n), |(name, _)| (*name, -n)),
+            #[cfg(not(unix))]
             Some(n) => ("EIO", -n),
             None => ("EIO", -5),
         },

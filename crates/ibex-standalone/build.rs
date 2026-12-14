@@ -86,6 +86,7 @@ fn main() {
     compile_shim(&out_dir, "js/cli_core.js", "cli_core.ibc");
     compile_shim(&out_dir, "js/cli_pipe.js", "cli_pipe.ibc");
     compile_shim(&out_dir, "js/cli_fs_path.js", "cli_fs_path.ibc");
+    compile_shim(&out_dir, "js/cli_fs_copy.js", "cli_fs_copy.ibc");
     compile_shim(&out_dir, "js/cli_fs_streams.js", "cli_fs_streams.ibc");
     compile_shim(&out_dir, "js/cli_child.js", "cli_child.ibc");
     compile_shim(&out_dir, "js/cli_ipc.js", "cli_ipc.ibc");

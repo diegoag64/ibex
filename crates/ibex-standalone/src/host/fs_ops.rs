@@ -480,7 +480,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         RMDIR => ("rmdir", Operation::Rmdir),
         OP_FS_RENAME => ("rename", Operation::Rename),
         OP_FS_REALPATH => ("realpath", Operation::Realpath),
-        OP_FS_COPY_FILE => ("copyfile", Operation::Copy(int(2, 0) & 1 != 0)),
+        OP_FS_COPY_FILE => ("copyfile", Operation::Copy(int(2, 0) as u8)),
         OP_FS_CHMOD => ("chmod", Operation::Chmod(int(1, 0o644) as u32)),
         OP_FS_READLINK => ("readlink", Operation::Readlink),
         LINK => ("link", Operation::Link),

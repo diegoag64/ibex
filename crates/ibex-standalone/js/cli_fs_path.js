@@ -588,11 +588,11 @@ export function init(host, handle) {
       throw fsError("ERR_INVALID_ARG_VALUE", "Invalid encoding: " + enc);
     return enc;
   }
-  function toPathStr(p) {
+  function toPathStr(p, key = "path") {
     if (typeof p !== "string") {
       if (p instanceof URL) p = fileURLToPath(p);
       else if (p instanceof Uint8Array) p = Buffer.from(p).toString();
-      else throw handle._ctx.argumentTypeError("path", "string or an instance of Buffer or URL", p);
+      else throw handle._ctx.argumentTypeError(key, "string or an instance of Buffer or URL", p);
     }
     if (p.includes("\0")) throw fsError("ERR_INVALID_ARG_VALUE", "Path must not contain null bytes");
     return p;
@@ -689,6 +689,7 @@ export function init(host, handle) {
   let sequence = 0;
   function fileError(err) {
     if (err?.code === "ERR_FS_FILE_TOO_LARGE") return fsError(err.code, err.message, RangeError);
+    if (err?.dest !== undefined) err.message += " -> '" + err.dest + "'";
     if (err?.message) Object.defineProperty(err, "message", {enumerable:false});
     return err;
   }
@@ -991,7 +992,8 @@ export function init(host, handle) {
   fsMod.realpathSync.native = fsMod.realpathSync;
   fsMod.realpath.native = fsMod.realpath;
   method("rename", (cb, from, to) => run("fsRename",[toPathStr(from),toPathStr(to)],cb));
-  method("copyFile", (cb, from, to, flags) => run("fsCopyFile",[toPathStr(from),toPathStr(to),checkInt(flags??0,"mode",7)],cb));
+  method("copyFile", (cb, from, to, flags) =>
+    run("fsCopyFile",[toPathStr(from,"src"),toPathStr(to,"dest"),checkInt(flags??0,"mode",7)],cb));
   method("access", (cb, path, mode) => run("fsAccess",[toPathStr(path),checkInt(mode??0,"mode",7)],cb));
   method("chmod", (cb, path, mode) => run("fsChmod",[toPathStr(path),fileMode(mode)],cb));
   // @ref LLP 0019.003#41-file-io — validate ownership before the callback.

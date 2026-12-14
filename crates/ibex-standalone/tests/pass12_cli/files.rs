@@ -1,5 +1,121 @@
 //! @ref LLP 0019.003#41-file-io — metadata and ownership in a live filesystem.
-use super::{TempDir, run_node_fixture};
+use super::{TempDir, ibex_bin, run_node_fixture};
+use std::process::Command;
+
+// @ref LLP 0019.003#41-file-io — keep filters and callbacks on the VM thread.
+#[test]
+fn copy_trees_in_source_and_packaged_hosts() {
+    let dir = TempDir::new("copy");
+    let entry = dir.path().join("copy.mjs");
+    let exe = dir.path().join("copy");
+    std::fs::write(&entry, r#"
+import fs, {cp, cpSync} from "node:fs";
+import {cp as copy} from "node:fs/promises";
+import {promisify} from "node:util";
+import {pathToFileURL} from "node:url";
+import {resolve} from "node:path";
+import assert from "node:assert/strict";
+
+const root = fs.mkdtempSync("stage-");
+process.chdir(root);
+try {
+  fs.mkdirSync("src/sub", {recursive:true});
+  fs.mkdirSync("src/omit");
+  fs.writeFileSync("src/omit/private", "skip");
+  fs.writeFileSync("src/sub/data", Buffer.from([0,255,1]), {mode:0o444});
+  fs.utimesSync("src/sub/data", 1500000000, 1500000000);
+  fs.symlinkSync("sub/data", "src/link");
+
+  const seen = [];
+  await copy(pathToFileURL("src"), pathToFileURL("build/files"), Object.freeze({
+    recursive:true, preserveTimestamps:true, verbatimSymlinks:true,
+    async filter(src, dest) {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(dest, src.replace(resolve("src"), resolve("build/files")));
+      seen.push(src);
+      return !src.endsWith("/omit");
+    }
+  }));
+  assert.equal(seen.length, 5);
+  assert.equal(fs.existsSync("build/files/omit"), false);
+  assert.equal(fs.readlinkSync("build/files/link"), "sub/data");
+  assert.deepEqual(fs.readFileSync("build/files/link"), Buffer.from([0,255,1]));
+  const stat = fs.statSync("build/files/sub/data");
+  assert.equal(stat.mtimeMs, 1500000000000);
+  assert.equal(stat.mode & 0o777, 0o444);
+
+  cpSync("src", "out", {recursive:true});
+  fs.chmodSync("out/sub/data", 0o644);
+  fs.linkSync("out/sub/data", "previous");
+  fs.writeFileSync("previous","old");
+  cpSync("src", "out", {recursive:true});
+  assert.deepEqual(fs.readFileSync("previous"), Buffer.from([0,255,1]));
+  await copy("src","out",{recursive:true,verbatimSymlinks:true});
+  assert.notEqual(fs.statSync("previous").ino, fs.statSync("out/sub/data").ino);
+  cpSync("src","out", {recursive:true,filter:() => true});
+  assert.equal(fs.readlinkSync("out/link"), resolve("src/sub/data"));
+  await promisify(cp)("src/link", "dereferenced", {dereference:true});
+  assert.ok(fs.lstatSync("dereferenced").isFile());
+  fs.writeFileSync("saved", "keep");
+  await copy("src/sub/data", "saved", {force:false});
+  await assert.rejects(copy("src/sub/data","saved",{force:false,errorOnExist:true}),
+    {code:"ERR_FS_CP_EEXIST",syscall:"cp",path:"saved"});
+  assert.equal(fs.readFileSync("saved","utf8"), "keep");
+  assert.throws(() => cpSync("missing","saved",{filter:async () => true}), {code:"ERR_INVALID_RETURN_VALUE"});
+  assert.throws(() => cpSync("src","out",{recursive:undefined}), {code:"ERR_INVALID_ARG_TYPE"});
+  const stop = Error("stop");
+  await assert.rejects(copy("src","skipped",{filter:async () => {throw stop;}}), e => e === stop);
+  assert.equal(fs.existsSync("skipped"), false);
+
+  fs.linkSync("saved", "alias");
+  assert.throws(() => cpSync("saved","alias"), {code:"ERR_FS_CP_EINVAL"});
+  fs.symlinkSync("src", "back");
+  await assert.rejects(copy("src","back/missing",{recursive:true}), {code:"ERR_FS_CP_EINVAL"});
+  assert.ok(!fs.existsSync("src/missing"));
+  const {COPYFILE_EXCL,COPYFILE_FICLONE,COPYFILE_FICLONE_FORCE} = fs.constants;
+  await fs.promises.copyFile("saved","clone",COPYFILE_FICLONE);
+  await assert.rejects(fs.promises.copyFile("saved","clone",COPYFILE_EXCL),
+    {code:"EEXIST",syscall:"copyfile",path:"saved",dest:"clone",message:/saved.* -> .*clone/});
+  try {
+    cpSync("saved","forced",{mode:COPYFILE_FICLONE_FORCE});
+    assert.equal(fs.readFileSync("forced","utf8"), "keep");
+  } catch (err) {
+    assert.equal(err.syscall, "copyfile");
+    assert.ok(["ENOTSUP","ENOTTY","ENOSYS","EXDEV"].includes(err.code));
+    assert.equal(fs.existsSync("forced"), false);
+  }
+  console.log("ok");
+} finally {
+  process.chdir("..");
+  fs.rmSync(root, {recursive:true,force:true});
+}
+"#).unwrap();
+    let build = Command::new(ibex_bin())
+        .args([
+            "build",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+        ])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut source = Command::new(ibex_bin());
+    source.arg(entry);
+    for mut cmd in [source, Command::new(&exe)] {
+        let out = cmd
+            .current_dir(dir.path())
+            .env("IBEX_GC_STRESS", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, b"ok\n");
+    }
+}
 
 #[test]
 fn node_unix_process_ids_and_file_ownership() {
