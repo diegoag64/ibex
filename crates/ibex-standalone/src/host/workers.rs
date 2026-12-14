@@ -71,6 +71,7 @@ struct State {
     initial: Option<Packet>,
     stop: Arc<Stop>,
     ports: HashMap<u64, Port>,
+    rules: channel::SharedRules,
     children: HashMap<u64, Worker>,
     deadlines: Vec<Instant>,
 }
@@ -91,6 +92,7 @@ fn init(profile: Profile, id: u64, initial: Option<Packet>, stop: Arc<Stop>) {
             initial,
             stop,
             ports: HashMap::new(),
+            rules: channel::SharedRules::default(),
             children: HashMap::new(),
             deadlines: Vec::new(),
         })
@@ -165,6 +167,7 @@ pub(super) fn checkpoint(vm: &mut Vm) -> Result<(), VmError> {
     let pending = ibex_shared_mem::pending_wait_async_count(vm);
     STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot {
+            state.rules.sweep();
             if state.stop.cancelled.load(Ordering::Acquire)
                 || (state.id != 0 && CliHostHandle::explicit_exit_code().is_some())
             {
@@ -365,6 +368,7 @@ const KEEP: u64 = 9;
 const STOP: u64 = 10;
 const ARGV: u64 = 11;
 const WAIT: u64 = 12;
+const RULES: u64 = 13;
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
     let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or_default() as u64;
@@ -377,6 +381,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             .ok_or_else(|| throw_io(vm, "Worker host is closed"))?;
         match op {
             THREAD => return Ok(Value::from_f64(s.id as f64)),
+            RULES => return s.rules.sync(vm, args, id as usize),
             PAIR => return Ok(Value::from_f64(Port::pair(s) as f64)),
             POST => {
                 if s.ports.contains_key(&id) {

@@ -42,7 +42,7 @@ enum Notice {
     #[cfg(unix)]
     Adopted(Transport),
     Accept(Transport, OwnedSemaphorePermit),
-    Lookup(IpAddr),
+    Resolved(Vec<String>),
     Connected(Transport),
     Upgrade(Transport, Vec<u8>),
     Data(Vec<u8>),
@@ -199,98 +199,66 @@ async fn accept(tx: Sender<HostEvent>, id: u64, listener: BoundListener) -> io::
     }
 }
 
+// @ref LLP 0019.003#51-duplex-tcp — one host handle per attempt.
+// Deadlines cover the TCP handshake only. JS owns address selection and
+// can cancel before a new socket is opened, even on synchronous lookup.
 struct Connect {
-    host: String,
-    resolved: Option<Vec<String>>,
+    address: String,
     port: u16,
-    family: u8,
     local: String,
     local_port: u16,
-    auto_family: bool,
-    timeout: Duration,
+    timeout_ms: u64,
 }
 
 impl Connect {
-    async fn open(self, tx: &Sender<HostEvent>, id: u64) -> io::Result<TcpStream> {
-        let local = if self.local.is_empty() {
-            None
+    async fn open(self) -> io::Result<TcpStream> {
+        let ip = self
+            .address
+            .parse::<IpAddr>()
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let addr = SocketAddr::new(ip, self.port);
+        let socket = if addr.is_ipv6() {
+            TcpSocket::new_v6()
         } else {
-            Some(
+            TcpSocket::new_v4()
+        }?;
+        if !self.local.is_empty() || self.local_port != 0 {
+            let local = if !self.local.is_empty() {
                 self.local
                     .parse::<IpAddr>()
-                    .map_err(|_| io::ErrorKind::AddrNotAvailable)?,
-            )
-        };
-        // A caller-supplied lookup must never fall through to system DNS.
-        let notify_lookup = self.resolved.is_none() && self.host.parse::<IpAddr>().is_err();
-        let addresses = match self.resolved {
-            Some(ips) => ips
-                .into_iter()
-                .map(|s| {
-                    s.parse::<IpAddr>()
-                        .map(|ip| SocketAddr::new(ip, self.port))
-                        .map_err(|_| io::ErrorKind::InvalidInput)
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            None => lookup_host((self.host.as_str(), self.port))
-                .await
-                .map_err(|_| io::ErrorKind::NotFound)?
-                .collect(),
-        };
-        let mut candidates = Vec::new();
-        for addr in addresses {
-            if (self.family == 4 && addr.is_ipv6())
-                || (self.family == 6 && addr.is_ipv4())
-                || local.is_some_and(|ip| ip.is_ipv4() != addr.is_ipv4())
-                || candidates.contains(&addr)
-            {
-                continue;
-            }
-            if notify_lookup {
-                post(tx, id, Notice::Lookup(addr.ip()))?;
-            }
-            candidates.push(addr);
-            if !self.auto_family || local.is_some() || self.family != 0 {
-                break;
-            }
-        }
-        let mut last = io::ErrorKind::NotFound.into();
-        // Alternate families in resolver preference order. The final attempt
-        // gets the OS timeout, even when earlier addresses timed out.
-        let mut ipv6 = candidates.first().is_some_and(SocketAddr::is_ipv6);
-        while !candidates.is_empty() {
-            let pos = candidates
-                .iter()
-                .position(|a| a.is_ipv6() == ipv6)
-                .unwrap_or(0);
-            let addr = candidates.remove(pos);
-            ipv6 = !addr.is_ipv6();
-            let socket = if addr.is_ipv6() {
-                TcpSocket::new_v6()
+                    .map_err(|_| io::ErrorKind::AddrNotAvailable)?
+            } else if addr.is_ipv4() {
+                IpAddr::from([0; 4])
             } else {
-                TcpSocket::new_v4()
-            }?;
-            if local.is_some() || self.local_port != 0 {
-                let ip = local.unwrap_or_else(|| {
-                    if addr.is_ipv4() {
-                        IpAddr::from([0; 4])
-                    } else {
-                        IpAddr::from([0; 8])
-                    }
-                });
-                socket.bind(SocketAddr::new(ip, self.local_port))?;
-            }
-            if candidates.is_empty() {
-                return socket.connect(addr).await;
-            }
-            match tokio::time::timeout(self.timeout, socket.connect(addr)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => last = e,
-                Err(_) => last = io::ErrorKind::TimedOut.into(),
-            }
+                IpAddr::from([0; 8])
+            };
+            socket.bind(SocketAddr::new(local, self.local_port))?;
         }
-        Err(last)
+        if self.timeout_ms == 0 {
+            return socket.connect(addr).await;
+        }
+        let timeout = Duration::from_millis(self.timeout_ms.clamp(10, i32::MAX as u64));
+        tokio::time::timeout(timeout, socket.connect(addr))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
     }
+}
+
+// Hosts without the system DNS module still use the same JS selection
+// and error path. Never resolve an address returned by a custom lookup.
+fn resolve(host: String) -> u64 {
+    let task = Task::register(None, None, None);
+    let id = task.id;
+    let tx = task.tx.clone();
+    task.spawn("getaddrinfo", async move {
+        let ips = lookup_host((host.as_str(), 0))
+            .await
+            .map_err(|_| io::ErrorKind::NotFound)?
+            .map(|addr| addr.ip().to_string())
+            .collect();
+        post(&tx, id, Notice::Resolved(ips))
+    });
+    id
 }
 
 // @ref LLP 0019.003#52-http-client — share a single descriptor between
@@ -317,12 +285,7 @@ impl Transport {
             Self::Unix(_) => Ok(None),
         }
     }
-    async fn open(
-        options: Connect,
-        path: Option<String>,
-        tx: &Sender<HostEvent>,
-        id: u64,
-    ) -> io::Result<Self> {
+    async fn open(options: Connect, path: Option<String>) -> io::Result<Self> {
         if let Some(name) = path {
             if name.is_empty() || name.contains('\0') {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -334,7 +297,7 @@ impl Transport {
             #[cfg(not(unix))]
             return Err(io::ErrorKind::Unsupported.into());
         }
-        Ok(Self::Tcp(Arc::new(options.open(tx, id).await?)))
+        Ok(Self::Tcp(Arc::new(options.open().await?)))
     }
 }
 
@@ -515,7 +478,7 @@ fn connect(options: Connect, tls: Option<TlsOptions>, path: Option<String>) -> u
     let id = task.id;
     let tx = task.tx.clone();
     task.spawn("connect", async move {
-        let stream = Transport::open(options, path, &tx, id).await?;
+        let stream = Transport::open(options, path).await?;
         let io = stream.clone();
         let result = if let Some(tls) = tls {
             let secure = match tls.handshake(io).await {
@@ -711,25 +674,22 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             addresses(vm, id, addr, None)
         }
         CONNECT => {
+            let address = to_string_val(vm, arg(0))?;
+            if arg(1).is_undefined() {
+                return Ok(Value::from_f64(resolve(address) as f64));
+            }
             let options = Connect {
-                host: to_string_val(vm, arg(0))?,
-                resolved: if arg(7).is_object() {
-                    Some(super::proc_ops::read_js_string_array(vm, arg(7))?)
-                } else {
-                    None
-                },
+                address,
                 port: number(1) as u16,
-                family: number(2) as u8,
-                local: to_string_val(vm, arg(3))?,
-                local_port: number(4) as u16,
-                auto_family: boolean(5),
-                timeout: Duration::from_millis(number(6).clamp(10.0, i32::MAX as f64) as u64),
+                local: to_string_val(vm, arg(2))?,
+                local_port: number(3) as u16,
+                timeout_ms: number(4) as u64,
             };
-            let tls = if arg(8).is_string() {
+            let tls = if arg(5).is_string() {
                 Some(TlsOptions {
-                    name: to_string_val(vm, arg(8))?,
-                    ca: if arg(9).is_string() {
-                        Some(to_string_val(vm, arg(9))?)
+                    name: to_string_val(vm, arg(5))?,
+                    ca: if arg(6).is_string() {
+                        Some(to_string_val(vm, arg(6))?)
                     } else {
                         None
                     },
@@ -737,8 +697,8 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             } else {
                 None
             };
-            let path = if arg(10).is_string() {
-                Some(to_string_val(vm, arg(10))?)
+            let path = if arg(7).is_string() {
+                Some(to_string_val(vm, arg(7))?)
             } else {
                 None
             };
@@ -790,11 +750,16 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                         SockRef::from(&*stream).set_linger(Some(Duration::ZERO))?;
                     }
                 } else if let Some(stream) = handle.stream.as_ref().and_then(Transport::tcp) {
-                    stream.set_nodelay(boolean(1))?;
+                    if !arg(1).is_undefined() {
+                        stream.set_nodelay(boolean(1))?;
+                    }
+                    if arg(2).is_undefined() {
+                        return Ok(());
+                    }
                     let socket = SockRef::from(stream);
                     socket.set_keepalive(boolean(2))?;
-                    if boolean(2) && number(3) >= 1000.0 {
-                        let secs = (number(3) / 1000.0).min(i32::MAX as f64) as u64;
+                    if boolean(2) && number(3) >= 1.0 {
+                        let secs = number(3).min(i32::MAX as f64) as u64;
                         socket.set_tcp_keepalive(
                             &TcpKeepalive::new().with_time(Duration::from_secs(secs)),
                         )?;
@@ -850,9 +815,9 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
                 addresses(vm, child, local, peer).map_err(|_| VmError::OutOfMemory)?,
             )
         }
-        Notice::Lookup(ip) => (
-            "lookup",
-            alloc_str_val(vm, &ip.to_string()).map_err(|_| VmError::OutOfMemory)?,
+        Notice::Resolved(ips) => (
+            "resolved",
+            super::alloc_str_array(vm, &ips).map_err(|_| VmError::OutOfMemory)?,
         ),
         Notice::Upgrade(stream, head) => {
             EVENT_LOOP.with(|el| {

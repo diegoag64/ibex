@@ -434,8 +434,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
     _pull() { if (this._id && !this._connectionId) super._pull(); }
     _flush() { if (this._id) super._flush(); }
-    _options() {
-      if (this._id) return super._options();
+    _options(...args) {
+      if (this._id) return super._options(...args);
       throw error("ERR_NOT_IMPLEMENTED", "HTTP socket options are unsupported");
     }
     destroy(err) {

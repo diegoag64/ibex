@@ -836,6 +836,8 @@ export function main() {}
     assert!(String::from_utf8_lossy(&build.stderr).contains("TCP sockets"), "{build:?}");
 }
 
+#[path = "http_server/addresses.rs"]
+mod addresses;
 #[path = "http_server/client.rs"]
 mod client;
 #[path = "http_server/connections.rs"]

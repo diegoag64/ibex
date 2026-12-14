@@ -155,13 +155,69 @@ impl Port {
     }
 }
 
+// @ref LLP 0019.003#45-worker-threads — a cloned BlockList shares
+// appends. Its private shared buffer identifies the allocation across
+// VMs without exposing a numeric process-wide handle to JS.
+type Rules = Arc<Mutex<Vec<String>>>;
+
+#[derive(Default)]
+pub(super) struct SharedRules(Vec<(Weak<SharedBacking>, Rules)>);
+
+impl SharedRules {
+    pub(super) fn sweep(&mut self) {
+        self.0.retain(|(key, _)| key.strong_count() != 0);
+    }
+
+    fn find(&self, key: &Arc<SharedBacking>) -> Option<Rules> {
+        self.0
+            .iter()
+            .find(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(key)))
+            .map(|(_, rules)| rules.clone())
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        vm: &mut Vm,
+        args: &[Value],
+        offset: usize,
+    ) -> Result<Value, Value> {
+        let key = args
+            .get(2)
+            .and_then(|v| export_shared_buffer(vm, *v))
+            .ok_or_else(|| throw_io(vm, "Missing shared block list"))?;
+        let add = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+        if add.is_object() {
+            let items = crate::host::proc_ops::read_js_string_array(vm, add)?;
+            self.0
+                .push((Arc::downgrade(&key), Arc::new(Mutex::new(items))));
+            return Ok(Value::UNDEFINED);
+        }
+        let rules = self
+            .find(&key)
+            .ok_or_else(|| throw_io(vm, "Unknown shared block list"))?;
+        let item = if add.is_string() {
+            Some(ibex_vm::coerce::to_string_val(vm, add)?)
+        } else {
+            None
+        };
+        let pending = {
+            let mut entries = rules.lock().unwrap();
+            if let Some(text) = item {
+                entries.push(text);
+            }
+            entries.get(offset..).unwrap_or_default().to_vec()
+        };
+        crate::host::alloc_str_array(vm, &pending)
+    }
+}
+
 // No Value, heap pointer or borrowed slice escapes the sender. JS records
-// object identity and view offsets. Only shared memory aliases another VM.
+// object identity and view offsets.
 enum Field {
     Number(f64),
     Text(Vec<u16>),
     Bytes(Box<[u8]>),
-    Shared(Arc<SharedBacking>),
+    Shared(Arc<SharedBacking>, Option<Rules>),
 }
 pub(super) struct Packet {
     fields: Vec<Field>,
@@ -196,7 +252,8 @@ impl Packet {
             } else if value.is_string() {
                 Field::Text(value_to_utf16_units(vm, value)?)
             } else if let Some(backing) = export_shared_buffer(vm, value) {
-                Field::Shared(backing)
+                let rules = state.rules.find(&backing);
+                Field::Shared(backing, rules)
             } else {
                 Field::Bytes(extract_bytes(vm, value)?.into_boxed_slice())
             });
@@ -249,8 +306,15 @@ impl Packet {
                     alloc_array_buffer_from_box(vm, buf)
                         .map_err(|_| throw_io(vm, "Cannot allocate message buffer"))?,
                 ),
-                Field::Shared(backing) => import_shared_buffer(vm, backing)
-                    .map_err(|_| throw_io(vm, "Cannot import shared buffer"))?,
+                Field::Shared(backing, rules) => {
+                    if let Some(rules) = rules
+                        && state.rules.find(&backing).is_none()
+                    {
+                        state.rules.0.push((Arc::downgrade(&backing), rules));
+                    }
+                    import_shared_buffer(vm, backing)
+                        .map_err(|_| throw_io(vm, "Cannot import shared buffer"))?
+                }
             };
             let arr = scope.get(root).as_ptr().unwrap();
             array_push(scope.vm(), arr, value)

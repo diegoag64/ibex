@@ -171,7 +171,6 @@ export function init(host, handle) {
   function options(args) {
     const first = args[0];
     if (first && typeof first === "object") {
-      if (first.blockList != null) throw error("ERR_NOT_IMPLEMENTED", "BlockList is unavailable");
       if (first.fd !== undefined && first.fd >= 0)
         throw error("ERR_NOT_IMPLEMENTED", "Cannot adopt an existing descriptor");
       return first;
@@ -219,6 +218,7 @@ export function init(host, handle) {
   }
   function bindHandle(target, id) {
     target._id = id;
+    if (target instanceof Socket && !target._handle) target._handle = new SocketHandle(target);
     handles.set(id, handle._ctx.bindContext((kind,value) => deliver(target,id,kind,value)));
     if (!target._refed) host.tcpRef(id, false);
   }
@@ -235,6 +235,11 @@ export function init(host, handle) {
         typeof signal.addEventListener !== "function" || typeof signal.removeEventListener !== "function"))
       throw error("ERR_INVALID_ARG_TYPE", 'The "options.signal" property must be an AbortSignal', TypeError);
   }
+  function checkList(list) {
+    if (list != null && !net.BlockList.isBlockList(list))
+      throw error("ERR_INVALID_ARG_TYPE", "options.blockList must be a net.BlockList", TypeError);
+    return list ?? undefined;
+  }
   function waterMark(n) {
     if (n === undefined) return CHUNK;
     if (!Number.isInteger(n) || n < 0) throw error("ERR_INVALID_ARG_VALUE", "Invalid highWaterMark", TypeError);
@@ -244,11 +249,41 @@ export function init(host, handle) {
   // @ref LLP 0019.003#51-duplex-tcp — use the OS default for an
   // unbounded delay, including one supplied by an HTTP agent.
   const keepAliveDelay = ms => Number.isFinite(ms) ? Math.max(0,ms) : 0;
+  // @ref LLP 0019.003#51-duplex-tcp — keep a JS handle for this socket
+  // lifetime while individual TCP attempts acquire different host IDs.
+  class SocketHandle {
+    #socket;
+    constructor(socket) { this.#socket = socket; }
+    setNoDelay(value) {
+      const socket = this.#socket;
+      if (socket._handle === this && !socket.pending) host.tcpOptions(socket._id, !!value);
+    }
+    setKeepAlive(value, seconds) {
+      const socket = this.#socket;
+      if (socket._handle === this && !socket.pending)
+        host.tcpOptions(socket._id, undefined, !!value, seconds);
+    }
+    close(callback) {
+      const socket = this.#socket;
+      if (socket._handle !== this || socket.closed) {
+        if (callback) proc.nextTick(callback);
+        return;
+      }
+      if (!socket.destroyed) {
+        if (callback) socket.once("close", callback);
+        socket.destroy();
+        return;
+      }
+      socket._onHandleClose = callback;
+      host.tcpClose(socket._id, !!socket._resetPeer);
+    }
+  }
   class SocketImpl extends Duplex {
     constructor(opts = {}) {
       super();
       if (typeof opts === "number") opts = {fd:opts};
       checkSignal(opts.signal);
+      this.blockList = checkList(opts.blockList);
       for (const key of ["objectMode","readableObjectMode","writableObjectMode"]) {
         if (opts[key]) throw error("ERR_INVALID_ARG_VALUE",
           "The property 'options." + key + "' is not supported. Received " + String(opts[key]), TypeError);
@@ -289,13 +324,15 @@ export function init(host, handle) {
     }
     _reset() {
       this._id = 0;
+      this._handle = null;
       this.connecting = this.destroyed = this.closed = this._hadError = this._writeErrorEmitted = false;
       this.readable = this.writable = true;
       this.readableEnded = this.writableEnded = this.writableFinished = false;
       this._reading = this._eof = this._ended = this._paused = false;
       this.readableFlowing = this.listenerCount("data") ? true : null;
       this._resetPeer = false;
-      this._lookup = null;
+      this._lookup = this._dial = this._nativeLookup = null;
+      delete this.autoSelectFamilyAttemptedAddresses;
       this.readableBuffer.length = 0;
       this._outgoing = [];
       this._inFlight = this.writableNeedDrain = this._finSent = false;
@@ -306,7 +343,6 @@ export function init(host, handle) {
     }
     get readableEncoding() { return this._encoding; }
     get _connecting() { return this.connecting; }
-    get _handle() { return this._id || null; }
     get pending() { return !this._id || this.connecting || this.destroyed; }
     get readyState() {
       if (this.connecting) return "opening";
@@ -333,7 +369,7 @@ export function init(host, handle) {
         this._path = path;
         if (cb) this.once("connect", cb);
         if (opts.timeout) this.setTimeout(opts.timeout);
-        bindHandle(this, host.tcpConnect("", 0, 0, "", 0, false, 0, undefined, this._tlsName, this._tlsCa, path));
+        bindHandle(this, host.tcpConnect("", 0, "", 0, 0, this._tlsName, this._tlsCa, path));
         return this;
       }
       if (opts.port === undefined) throw error("ERR_MISSING_ARGS", 'The "options" or "port" or "path" argument must be specified', TypeError);
@@ -359,6 +395,7 @@ export function init(host, handle) {
       if (this.destroyed) this._reset();
       this.connecting = true;
       this._path = undefined;
+      this._handle = new SocketHandle(this);
       this._host = hostname;
       this._port = port;
       if (cb) this.once("connect", cb);
@@ -366,39 +403,128 @@ export function init(host, handle) {
       if (opts.keepAlive !== undefined) this._keepAlive = !!opts.keepAlive;
       if (opts.keepAliveInitialDelay !== undefined) this._keepAliveDelay = keepAliveDelay(opts.keepAliveInitialDelay);
       if (opts.timeout) this.setTimeout(opts.timeout);
-      const start = addresses => bindHandle(this, host.tcpConnect(hostname, port, family,
-        opts.localAddress || "", localPort, auto, limit, addresses, this._tlsName, this._tlsCa));
-      if (!lookup) {
-        start();
+      // @ref LLP 0019.003#51-duplex-tcp — lookup and attempt listeners
+      // can synchronously destroy the socket. Only the current lookup may
+      // start the first attempt, including after a close and reconnect.
+      const query = this._lookup = {family, hints:opts.hints || 0};
+      const multiple = !family && !opts.localAddress && auto;
+      if (multiple) query.all = true;
+      const start = candidates => {
+        this._lookup = null;
+        this._dial = {
+          candidates, index:0, errors:[], local:opts.localAddress || "", localPort, limit,
+        };
+        if (candidates.length > 1) this.autoSelectFamilyAttemptedAddresses = [];
+        this._tryAddress();
+      };
+      if (net.isIP(hostname)) {
+        proc.nextTick(() => {
+          if (this._lookup === query && !this.destroyed) start([hostname]);
+        });
         return this;
       }
-      const query = this._lookup = { family, hints:opts.hints || 0 };
-      if (!family && !opts.localAddress && auto) query.all = true;
-      lookup(hostname, query, (err, result, version) => {
+      const resolved = (err, result, version) => {
         if (this._lookup !== query || this.destroyed) return;
         this._lookup = null;
         if (err) {
           this.emit("lookup", err, undefined, undefined, hostname);
-          proc.nextTick(() => this.destroy(err));
+          this.destroy(err);
           return;
         }
-        const records = query.all ? result : [{address:result, family:version}];
-        const valid = [];
+        const records = multiple ? result : [{address:result, family:version}];
+        const first = new Set(), second = new Set();
+        let preferred;
         if (Array.isArray(records)) {
           for (const record of records) {
-            this.emit("lookup", null, record.address, record.family, hostname);
+            const ip = record?.address, kind = record?.family;
+            this.emit("lookup", null, ip, kind, hostname);
             if (this.destroyed) return;
-            if (typeof record.address === "string" && record.family && net.isIP(record.address) === record.family)
-              valid.push(record.address);
+            if (typeof ip !== "string" || !kind || net.isIP(ip) !== kind) continue;
+            preferred ??= kind;
+            (kind === preferred ? first : second).add(ip);
           }
         }
-        if (!valid.length) {
-          proc.nextTick(() => this.destroy(error("ERR_INVALID_IP_ADDRESS", "Invalid lookup result", TypeError)));
-        } else start(valid);
-      });
+        if (!first.size) {
+          const record = records?.[0];
+          const ip = record?.address;
+          const why = typeof ip === "string" && net.isIP(ip)
+            ? Object.assign(error("ERR_INVALID_ADDRESS_FAMILY",
+              "Invalid address family: " + record.family + " " + hostname + ":" + port, RangeError),
+              {host:hostname, port})
+            : error("ERR_INVALID_IP_ADDRESS", "Invalid IP address: " + ip, TypeError);
+          this.destroy(why);
+          return;
+        }
+        const a = [...first], b = [...second], candidates = [];
+        for (let i = 0; i < a.length || i < b.length; i++) {
+          if (i < a.length) candidates.push(a[i]);
+          if (i < b.length) candidates.push(b[i]);
+        }
+        start(candidates);
+      };
+      if (lookup) lookup(hostname, query, resolved);
+      else {
+        this._nativeLookup = ips => {
+          const records = ips.map(address => ({address, family:net.isIP(address)}))
+            .filter(record => !family || record.family === family);
+          if (!records.length) resolved(error("ENOTFOUND", "getaddrinfo ENOTFOUND " + hostname));
+          else if (multiple) resolved(null, records);
+          else resolved(null, records[0].address, records[0].family);
+        };
+        bindHandle(this, host.tcpConnect(hostname));
+      }
       return this;
     }
+    _tryAddress() {
+      const dial = this._dial;
+      const {candidates, local, localPort, errors} = dial;
+      const port = this._port;
+      while (!this.destroyed && dial.index < candidates.length) {
+        const address = candidates[dial.index++];
+        const kind = net.isIP(address);
+        const multiple = candidates.length > 1;
+        if (this.blockList?.check(address, "ipv" + kind)) {
+          const blocked = error("ERR_IP_BLOCKED", "IP(" + address + ") is blocked by net.BlockList");
+          if (!multiple) {
+            this.emit("connectionAttempt", address, port, kind);
+            this.destroy(blocked);
+            return;
+          }
+          errors.push(blocked);
+          this.emit("connectionAttemptFailed", address, port, kind, blocked);
+          continue;
+        }
+        this.emit("connectionAttempt", address, port, kind);
+        if (this.destroyed) return;
+        if (multiple) this.autoSelectFamilyAttemptedAddresses.push(address + ":" + port);
+        const timeout = dial.index < candidates.length ? dial.limit : 0;
+        bindHandle(this, host.tcpConnect(address, port, local, localPort, timeout, this._tlsName, this._tlsCa));
+        return;
+      }
+      if (!this.destroyed) {
+        const failure = new AggregateError(errors);
+        failure.code = errors[0].code;
+        this.destroy(failure);
+      }
+    }
+    _attemptFailed(err) {
+      const dial = this._dial;
+      const address = dial.candidates[dial.index - 1], port = this._port;
+      err.address = address;
+      err.port = port;
+      err.message = "connect " + err.code + " " + address + ":" + port;
+      if (err.code === "ETIMEDOUT" && dial.index < dial.candidates.length)
+        this.emit("connectionAttemptTimeout", address, port, net.isIP(address));
+      else this.emit("connectionAttemptFailed", address, port, net.isIP(address), err);
+      if (this.destroyed) return;
+      if (dial.candidates.length === 1) this.destroy(err);
+      else {
+        dial.errors.push(err);
+        this._tryAddress();
+      }
+    }
     _open(info, accepted) {
+      this._dial = null;
       this.localAddress = info.address;
       this.localFamily = family(info.address);
       this.localPort = info.port;
@@ -406,7 +532,7 @@ export function init(host, handle) {
       this.remoteFamily = family(info.remoteAddress);
       this.remotePort = info.remotePort;
       this.connecting = false;
-      this._options();
+      this._options(this._noDelay, this._keepAlive);
       this._touch();
       if (!accepted) {
         if (this.encrypted) this.authorized = true;
@@ -417,14 +543,19 @@ export function init(host, handle) {
       this._flush();
       this._pull();
     }
-    _options() {
-      if (!this.pending) host.tcpOptions(this._id, this._noDelay, this._keepAlive, this._keepAliveDelay);
+    _options(delay, keepAlive) {
+      if (delay) this._handle.setNoDelay(this._noDelay);
+      if (keepAlive) this._handle.setKeepAlive(this._keepAlive, Math.floor(this._keepAliveDelay / 1000));
     }
-    setNoDelay(value = true) { this._noDelay = !!value; this._options(); return this; }
+    setNoDelay(value = true) {
+      this._noDelay = !!value;
+      if (!this.pending) this._options(true, false);
+      return this;
+    }
     setKeepAlive(value = false, delay = 0) {
       this._keepAlive = !!value;
       this._keepAliveDelay = keepAliveDelay(delay);
-      this._options();
+      if (!this.pending) this._options(false, true);
       return this;
     }
     setTimeout(ms, cb) {
@@ -639,12 +770,13 @@ export function init(host, handle) {
       this.destroyed = true;
       this.connecting = this.readable = this.writable = false;
       if (this._timer) clearTimeout(this._timer);
+      this._lookup = this._dial = this._nativeLookup = null;
       this._hadError = !!err;
       const writes = this._outgoing;
       this._outgoing = [];
       this.readableBuffer.length = 0;
       this.writableLength = this.readableLength = 0;
-      if (this._id) host.tcpClose(this._id, !!this._resetPeer);
+      if (this._id) this._handle.close(() => this._closed());
       proc.nextTick(() => {
         for (const item of writes) {
           if (item.cb) item.cb(err || error("ERR_STREAM_DESTROYED", "Socket was destroyed"));
@@ -658,6 +790,7 @@ export function init(host, handle) {
       if (this.closed) return;
       this.closed = true;
       this._id = 0;
+      this._handle = null;
       this.emit("close", this._hadError);
       if (this.server) this.server._disconnected(this);
     }
@@ -674,7 +807,7 @@ export function init(host, handle) {
       super();
       if (typeof opts === "function") { listener = opts; opts = {}; }
       this._opts = opts || {};
-      if (this._opts.blockList != null) throw error("ERR_NOT_IMPLEMENTED", "BlockList is unavailable");
+      this.blockList = checkList(this._opts.blockList);
       waterMark(this._opts.highWaterMark);
       this.allowHalfOpen = !!this._opts.allowHalfOpen;
       this.pauseOnConnect = !!this._opts.pauseOnConnect;
@@ -750,6 +883,10 @@ export function init(host, handle) {
       }
     }
     _accept(info) {
+      if (info.remoteAddress && this.blockList?.check(info.remoteAddress, family(info.remoteAddress))) {
+        host.tcpClose(info.id, false);
+        return;
+      }
       if (!this.listening || this._connections >= this.maxConnections) {
         host.tcpClose(info.id, false);
         this.emit("drop", {localAddress:info.address, localPort:info.port,
@@ -808,7 +945,12 @@ export function init(host, handle) {
         target._id = 0;
         target.listening = false;
         target._maybeClose();
-      } else target._closed();
+      } else {
+        const onClose = target._onHandleClose;
+        target._onHandleClose = undefined;
+        if (onClose) onClose();
+        else target._closed();
+      }
       return;
     }
     if (target instanceof Server) {
@@ -818,7 +960,12 @@ export function init(host, handle) {
     }
     if (target.destroyed) return;
     switch (kind) {
-      case "lookup": target.emit("lookup", null, value, net.isIP(value), target._host); break;
+      case "resolved": {
+        const resolved = target._nativeLookup;
+        target._nativeLookup = null;
+        resolved(value);
+        break;
+      }
       case "connect": target._open(value, false); break;
       case "upgrade": {
         const callback = target._onUpgrade;
@@ -843,6 +990,8 @@ export function init(host, handle) {
         }
         else if (target.connecting && target._path) {
           value = pipeError(value, target._path);
+        } else if (target._dial && value.syscall === "connect") {
+          return target._attemptFailed(value);
         } else if (target.connecting) {
           value.address = target._host;
           value.port = target._port;

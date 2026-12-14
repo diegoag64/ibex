@@ -317,31 +317,40 @@ pub fn install_net_fetch(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
 }
 
 /// Node accepts a zone on an IPv6 address, but not on IPv4.
-fn ip_family(address: &str) -> u8 {
-    let (ip, zone) = match address.split_once('%') {
-        Some((ip, zone)) => (ip, Some(zone)),
-        None => (address, None),
+fn parse_ip(address: &str) -> Option<std::net::IpAddr> {
+    let Some((ip, zone)) = address.split_once('%') else {
+        return address.parse().ok();
     };
-    match ip.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(_)) if zone.is_none() => 4,
-        Ok(std::net::IpAddr::V6(_)) => {
-            if let Some(zone) = zone
-                && (zone.is_empty()
-                    || !zone.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b':' | b'-')))
-            {
-                return 0;
-            }
-            6
-        }
-        _ => 0,
+    if zone.is_empty()
+        || !zone
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b':' | b'-'))
+    {
+        return None;
     }
+    ip.parse().ok().map(std::net::IpAddr::V6)
 }
 
 pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     if op == OP_IP_FAMILY {
         let value = args.first().copied().unwrap_or(Value::UNDEFINED);
         let address = ibex_vm::coerce::to_string_val(vm, value)?;
-        return Ok(Value::from_f64(ip_family(&address) as f64));
+        let ip = parse_ip(&address);
+        // @ref LLP 0019.003#51-duplex-tcp — retain every bit of an IPv6
+        // literal. SocketAddress and isIP must agree about valid inputs.
+        if args.get(1).and_then(|v| v.as_bool()) == Some(true) {
+            let Some(ip) = ip else { return Ok(Value::NULL) };
+            let bits = match ip {
+                std::net::IpAddr::V4(ip) => u128::from(ip.to_ipv6_mapped()),
+                std::net::IpAddr::V6(ip) => u128::from(ip),
+            };
+            return super::alloc_str_array(vm, &[ip.to_string(), bits.to_string()]);
+        }
+        return Ok(Value::from_f64(match ip {
+            Some(std::net::IpAddr::V4(_)) => 4.,
+            Some(std::net::IpAddr::V6(_)) => 6.,
+            None => 0.,
+        }));
     }
     if op != OP_GLOBAL_FETCH {
         return Ok(Value::UNDEFINED);

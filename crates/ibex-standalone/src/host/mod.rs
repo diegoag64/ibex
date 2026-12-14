@@ -1179,6 +1179,10 @@ fn install_cli_host_inner(
     #[cfg(feature = "net")]
     let http_server_root = if enable_web_fetch && enable_net {
         install(vm, CLI_NET_IBC)?;
+        install(
+            vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_address.ibc")),
+        )?;
         let server = install(vm, CLI_HTTP_SERVER_IBC)?;
         let root = vm.push_root(server);
         if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {

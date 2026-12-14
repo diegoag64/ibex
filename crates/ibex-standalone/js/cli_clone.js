@@ -76,7 +76,7 @@ export function init(host, handle, web) {
   // visiting children so references can point back to their enclosing object.
   const UNDEFINED=0, NULL=1, BOOL=2, NUMBER=3, TEXT=4, BIG=5, BACK=6,
     ARRAY=7, RECORD=8, MAP=9, SET=10, DATE=11, REGEXP=12, ERROR=13, BINARY=14, VIEW=15, PORT=16,
-    EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21;
+    EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21, ADDRESS=22, BLOCK_LIST=23;
   function pack(value, transfer, local, source, includePorts) {
     const fields = [], ids = [], buffers = [], movedPorts = [];
     const seen = new Map(), moved = new Set(), streams = new Map(), ends = new Set();
@@ -129,6 +129,11 @@ export function init(host, handle, web) {
         const name = viewType.call(x) ?? "DataView";
         fields.push(VIEW, name, x.byteOffset, name === "DataView" ? x.byteLength : x.length);
         encode(x.buffer);
+      } else if (handle._ctx.netClone?.addresses.has(x)) {
+        const data = handle._ctx.netClone.addresses.get(x);
+        fields.push(ADDRESS, data.address, data.family, data.port, data.flowlabel);
+      } else if (handle._ctx.netClone?.lists.has(x)) {
+        fields.push(BLOCK_LIST, handle._ctx.netClone.exportList(x, local));
       } else if (x instanceof Map) {
         // Snapshot entries before a nested getter can change the collection.
         const entries = Array.from(Map.prototype.entries.call(x));
@@ -221,6 +226,11 @@ export function init(host, handle, web) {
       refs.push(null);
       let out;
       if (tag === BINARY || tag === STREAM) out = fields[i++];
+      else if (tag === ADDRESS) {
+        const {SocketAddress} = handle._ctx.modules["node:net"];
+        out = new SocketAddress({address:fields[i++],family:fields[i++],port:fields[i++],flowlabel:fields[i++]});
+      }
+      else if (tag === BLOCK_LIST) out = handle._ctx.netClone.importList(fields[i++]);
       else if (tag === BOX) out = Object(read());
       else if (tag === PORT) out = ports.create(fields[i++]);
       else if (tag === EXCEPTION) {

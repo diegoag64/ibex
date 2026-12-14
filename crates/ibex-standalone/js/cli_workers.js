@@ -4,7 +4,8 @@ export function init(host, handle) {
   const {MessageEvent} = globalThis;
   const api = modules["node:worker_threads"];
   const THREAD = 0, PAIR = 1, POST = 2, RECEIVE = 3, REF = 4, LISTEN = 5, CLOSE = 6;
-  const SPAWN = 7, INITIAL = 8, KEEP = 9, STOP = 10, ARGV = 11, WAIT = 12;
+  const SPAWN = 7, INITIAL = 8, KEEP = 9, STOP = 10, ARGV = 11, WAIT = 12, RULES = 13;
+  handle._ctx.sharedRules = (key, offset, add) => host(RULES, offset, key, add);
   const ports = new Map(), workers = new Map();
   const owned = new WeakMap(), key = Symbol("MessagePort");
   let environment = new Map();

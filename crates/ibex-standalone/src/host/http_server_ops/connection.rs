@@ -445,7 +445,17 @@ impl Listener {
                     } else { Action::Close }
                 },
                 _ = &mut stopped => Action::Close,
-                _ = c.close.notified() => Action::Close,
+                _ = c.close.notified() => {
+                    // @ref LLP 0019.003#5-http-server — a write and
+                    // next-tick destroy can wake this task together.
+                    // Give committed bytes one nonblocking chance to
+                    // reach the peer. Never wait for another frame.
+                    use futures_util::FutureExt;
+                    if c.state.borrow().phase == Phase::Responding {
+                        let _ = (&mut conn).now_or_never();
+                    }
+                    Action::Close
+                },
                 action = c.wait(cfg.limits, closing.clone()) => action,
             };
             if let Some(sender) = c.upgrade.lock().unwrap().take() {
