@@ -79,84 +79,287 @@ export function init(host, handle) {
       return host.cryptoTimingSafeEqual(ba, bb);
     }
 
-    class Hash {
-      constructor(alg) { this._alg = String(alg).toLowerCase(); this._chunks = []; this._done = false; }
-      update(data, enc) {
-        if (this._done) throw new Error("Digest already called");
-        this._chunks.push(toBuf(data,enc));
+    const { Transform } = modules["node:stream"];
+    const invalid = (name, type, value) => handle._ctx.argumentTypeError(name, type, value);
+    const valueError = message => Object.assign(new TypeError(message), {code:"ERR_INVALID_ARG_VALUE"});
+    const warnings = new Set();
+    function warn(code, msg) {
+      if (warnings.has(code)) return;
+      warnings.add(code);
+      handle._ctx.proc.emitWarning(msg, "DeprecationWarning", code);
+    }
+
+    // @ref LLP 0019.003#32-binary-data — a secret key owns a snapshot.
+    // Keep the backing bytes out of properties and copy on every export.
+    const secrets = new WeakMap();
+    handle._ctx.isKeyObject = key => secrets.has(key);
+    class KeyObject {
+      constructor() {
+        throw valueError("The argument 'type' is invalid");
+      }
+      get type() { return "secret"; }
+      get [Symbol.toStringTag]() { return "KeyObject"; }
+      equals(other) {
+        if (!secrets.has(other)) throw invalid("otherKeyObject", "KeyObject", other);
+        const a = secrets.get(this), b = secrets.get(other);
+        return a.length === b.length && host.cryptoTimingSafeEqual(a, b);
+      }
+    }
+    class SecretKeyObject extends KeyObject {
+      get symmetricKeySize() { return secrets.get(this).byteLength; }
+      export(options = {}) {
+        if (!options || typeof options !== "object" || Array.isArray(options))
+          throw invalid("options", "object", options);
+        const bytes = secrets.get(this);
+        if (options.format === "jwk") return {kty:"oct", k:bytes.toString("base64url")};
+        if (options.format !== undefined && options.format !== "buffer")
+          throw valueError("Invalid secret key format");
+        return Buffer.from(bytes);
+      }
+    }
+    function keyBytes(key, encoding, name = "key") {
+      if (typeof key === "string" || ArrayBuffer.isView(key)) return toBuf(key, encoding);
+      if (key instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && key instanceof SharedArrayBuffer))
+        return Buffer.from(new Uint8Array(key));
+      throw invalid(name, "string or a buffer source", key);
+    }
+    function createSecretKey(key, encoding) {
+      const obj = Object.create(SecretKeyObject.prototype);
+      secrets.set(obj, keyBytes(key, encoding));
+      return obj;
+    }
+
+    const sizes = {
+      md5:16, sha1:20, sha224:28, sha256:32, sha384:48, sha512:64,
+      "sha512-224":28, "sha512-256":32,
+      "sha3-224":28, "sha3-256":32, "sha3-384":48, "sha3-512":64,
+      shake128:16, shake256:32,
+    };
+    const aliases = {
+      dss1:"sha1", "sha-1":"sha1", "sha-224":"sha224", "sha-256":"sha256",
+      "sha-384":"sha384", "sha-512":"sha512", "sha-512/224":"sha512-224",
+      "sha-512/256":"sha512-256", "shake-128":"shake128", "shake-256":"shake256",
+    };
+    function canonical(name) {
+      const lower = name.toLowerCase();
+      return Object.hasOwn(aliases,lower) ? aliases[lower] : lower;
+    }
+    function algorithm(name, kind) {
+      if (typeof name !== "string") throw invalid(kind === "hmac" ? "hmac" : "algorithm", "string", name);
+      const alg = canonical(name);
+      if (kind === "hmac" && (!Object.hasOwn(sizes,alg) || alg.startsWith("shake")))
+        throw Object.assign(new Error("Invalid digest: " + name), {code:"ERR_CRYPTO_INVALID_DIGEST"});
+      if (!Object.hasOwn(sizes,alg))
+        throw new Error(kind === "once" ? "Digest method " + name + " is not supported" : "Digest method not supported");
+      return alg;
+    }
+    function digestLength(alg, options, once) {
+      const len = options?.outputLength;
+      const xof = alg.startsWith("shake");
+      if (len === undefined) {
+        if (xof) warn("DEP0198","Creating SHAKE128/256 digests without an explicit options.outputLength is deprecated.");
+        return sizes[alg];
+      }
+      if (typeof len !== "number") throw invalid("options.outputLength", "number", len);
+      if (!Number.isInteger(len) || len < 0 || len > 0xffffffff || (xof && len > 64 * 1024 * 1024))
+        throw Object.assign(new RangeError("Invalid outputLength"), {code:"ERR_OUT_OF_RANGE"});
+      if (!xof && sizes[alg] !== len) {
+        if (once) throw new Error("Output length " + len + " is invalid for " + alg + ", which does not support XOF");
+        throw Object.assign(new Error("Invalid digest length"), {code:"ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH"});
+      }
+      return len;
+    }
+    function inputBytes(data, enc) {
+      if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer,data.byteOffset,data.byteLength);
+      if (typeof data !== "string") throw invalid("data", "string or an instance of Buffer, TypedArray, or DataView", data);
+      if (typeof enc === "string" && enc.toLowerCase() === "hex" && data.length % 2)
+        throw valueError("The argument 'encoding' is invalid for data of length " + data.length + ". Received 'hex'");
+      return Buffer.from(data,Buffer.isEncoding(enc) ? enc : "utf8");
+    }
+    function asBuffer(raw) { return new Buffer(raw.buffer,raw.byteOffset,raw.byteLength); }
+    function hash(name, data, options = "hex") {
+      const alg = algorithm(name, "once");
+      if (typeof options !== "string" && (!options || typeof options !== "object" || Array.isArray(options)))
+        throw invalid("options", "object", options);
+      let enc = typeof options === "string" ? options : options.outputEncoding;
+      if (enc === undefined) enc = "hex";
+      if (typeof enc !== "string") throw invalid("outputEncoding", "string", enc);
+      if (enc && enc !== "buffer" && !Buffer.isEncoding(enc))
+        throw valueError("The argument 'outputEncoding' is invalid. Received '" + enc + "'");
+      const result = asBuffer(host.cryptoHash(alg, inputBytes(data), digestLength(alg,options,true)));
+      return enc === "buffer" ? result : result.toString(enc || "utf8");
+    }
+
+    // @ref LLP 0019.003#32-binary-data — the stream and update() advance
+    // one Rust digest. Finalization releases it even if the JS object lives on.
+    const states = new WeakMap();
+    const cleanup = typeof FinalizationRegistry === "function" ?
+      new FinalizationRegistry(id => host.cryptoHashFinish(id)) : null;
+    function finalized() {
+      return Object.assign(new Error("Digest already called"), {code:"ERR_CRYPTO_HASH_FINALIZED"});
+    }
+    function close(stream, state, len) {
+      const id = state.id;
+      state.id = undefined;
+      cleanup?.unregister(stream);
+      if (len === undefined) host.cryptoHashFinish(id);
+      else return asBuffer(host.cryptoHashFinish(id,len));
+    }
+    class DigestStream extends Transform {
+      update(data, encoding) {
+        const state = states.get(this);
+        if (state.done) throw finalized();
+        if (state.id === undefined)
+          throw Object.assign(new Error("Hash update failed"), {code:"ERR_CRYPTO_HASH_UPDATE_FAILED"});
+        host.cryptoHashUpdate(state.id, inputBytes(data, encoding));
         return this;
       }
-      digest(enc) {
-        if (this._done) throw new Error("Digest already called");
-        this._done = true;
-        const raw = host.cryptoHash(this._alg, Buffer.concat(this._chunks));
-        const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
-        return enc ? buf.toString(enc) : buf;
+      digest(encoding) {
+        const state = states.get(this);
+        if (state.done && !state.hmac) throw finalized();
+        const enc = encoding && String(encoding);
+        const result = state.id !== undefined ? close(this,state,state.length) : state.result ?? Buffer.alloc(0);
+        state.done = true;
+        state.result = undefined;
+        return Buffer.isEncoding(enc) ? result.toString(enc) : result;
+      }
+      _transform(data, encoding, done) {
+        try { this.update(data,encoding); }
+        catch (err) { done(err); return; }
+        done();
+      }
+      _flush(done) {
+        const state = states.get(this);
+        if (state.id === undefined) return done(finalized());
+        let result;
+        try {
+          result = close(this,state,state.length);
+          // Node allows one explicit digest after a hash stream finishes.
+          if (!state.hmac) state.result = Buffer.from(result);
+        } catch (err) { done(err); return; }
+        done(null,result);
+      }
+      _destroy(err, done) {
+        const state = states.get(this);
+        if (state?.id !== undefined) close(this,state);
+        done(err);
       }
     }
 
-    class Hmac {
-      constructor(alg, key) {
-        this._alg = String(alg).toLowerCase();
-        this._key = toBuf(key);
-        this._chunks = [];
-        this._done = false;
-      }
-      update(data, enc) {
-        if (this._done) throw new Error("Digest already called");
-        this._chunks.push(toBuf(data,enc));
-        return this;
-      }
-      digest(enc) {
-        if (this._done) throw new Error("Digest already called");
-        this._done = true;
-        const raw = host.cryptoHmac(this._alg, this._key, Buffer.concat(this._chunks));
-        const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
-        return enc ? buf.toString(enc) : buf;
-      }
+    function open(proto, alg, options, key, original) {
+      const hmac = key !== undefined;
+      const length = hmac ? sizes[alg] : digestLength(alg, options, false);
+      const stream = Object.create(proto);
+      Transform.call(stream,options && typeof options === "object" ? options : {});
+      const id = original ? host.cryptoHashCopy(original.id) :
+        hmac ? host.cryptoHashOpen(alg,key) : host.cryptoHashOpen(alg);
+      states.set(stream, {alg, id, hmac, length, done:false});
+      cleanup?.register(stream,id,stream);
+      return stream;
     }
+    function createHash(name, options) {
+      return open(Hash.prototype,algorithm(name,"hash"),options);
+    }
+    function createHmac(name, key, options) {
+      const alg = algorithm(name,"hmac");
+      return open(Hmac.prototype,alg,options,secrets.get(key) ?? keyBytes(key,options?.encoding));
+    }
+    function Hash(name, options) {
+      warn("DEP0179","crypto.Hash constructor is deprecated.");
+      return open(new.target?.prototype ?? Hash.prototype,algorithm(name,"hash"),options);
+    }
+    function Hmac(name, key, options) {
+      warn("DEP0181","crypto.Hmac constructor is deprecated.");
+      return open(new.target?.prototype ?? Hmac.prototype,algorithm(name,"hmac"),options,
+        secrets.get(key) ?? keyBytes(key,options?.encoding));
+    }
+    for (const ctor of [Hash,Hmac]) {
+      Object.setPrototypeOf(ctor.prototype,DigestStream.prototype);
+      Object.setPrototypeOf(ctor,Transform);
+    }
+    Hash.prototype.copy = function copy(options) {
+      const state = states.get(this);
+      if (state.id === undefined) throw finalized();
+      return open(Hash.prototype,state.alg,options,undefined,state);
+    };
 
-    function createHash(alg) { return new Hash(alg); }
-    function hash(algorithm, data, options = "hex") {
-      const invalid = msg => Object.assign(new TypeError(msg), {code:"ERR_INVALID_ARG_TYPE"});
-      if (typeof algorithm !== "string") throw invalid("Expected a hash algorithm");
-      if (typeof data !== "string" && !ArrayBuffer.isView(data)) throw invalid("Expected a string or view");
-      if (!options || (typeof options !== "string" && typeof options !== "object")) throw invalid("Expected encoding or options");
-      const enc = typeof options === "string" ? options : options.outputEncoding ?? "hex";
-      if (enc !== "buffer" && !Buffer.isEncoding(enc)) {
-        throw Object.assign(new TypeError("Invalid output encoding"), {code:"ERR_INVALID_ARG_VALUE"});
+    // @ref LLP 0019.003#32-binary-data — reject bad arguments on the
+    // calling stack, then keep only the callback and its context in JS.
+    const pending = new Map();
+    let sequence = 0;
+    handle.onCrypto = (id, err, bytes) => {
+      const {cb, convert} = pending.get(id);
+      pending.delete(id);
+      cb(err, err ? undefined : convert(bytes));
+    };
+    function submit(operation, args, cb, resource, convert) {
+      if (typeof cb !== "function") throw invalid("callback","function",cb);
+      const id = ++sequence;
+      const bound = handle._ctx.captureCallback?.(cb,resource) || cb;
+      operation(...args,id);
+      pending.set(id,{cb:bound,convert});
+    }
+    function integer(name, n, min, max) {
+      if (typeof n !== "number") throw invalid(name,"number",n);
+      if (!Number.isInteger(n) || n < min || n > max) {
+        const range = Number.isInteger(n) ? ">= " + min + " && <= " + max : "an integer";
+        throw Object.assign(new RangeError('The value of "' + name + '" is out of range. It must be ' +
+          range + ". Received " + n), {code:"ERR_OUT_OF_RANGE"});
       }
-      const raw = host.cryptoHash(algorithm.toLowerCase(), typeof data === "string"
-        ? Buffer.from(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-      if (options.outputLength !== undefined && options.outputLength !== raw.byteLength) {
-        throw new Error("Invalid digest length");
-      }
-      const result = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
-      return enc === "buffer" ? result : result.toString(enc);
+      return n;
     }
-    function createHmac(alg, key) { return new Hmac(alg, key); }
-
-    function pbkdf2Sync(password, salt, iterations, keylen, digest) {
-      const raw = host.cryptoPbkdf2(toBuf(password), toBuf(salt), Number(iterations), Number(keylen), String(digest).toLowerCase());
-      return new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
+    function kdfAlgorithm(name) {
+      if (typeof name !== "string") throw invalid("digest","string",name);
+      const alg = canonical(name);
+      if (!Object.hasOwn(sizes,alg) || alg.startsWith("shake"))
+        throw Object.assign(new TypeError("Invalid digest: " + name),{code:"ERR_CRYPTO_INVALID_DIGEST"});
+      return alg;
     }
-    function pbkdf2(password, salt, iterations, keylen, digest, cb) {
-      Promise.resolve().then(() => {
-        try { cb(null, pbkdf2Sync(password, salt, iterations, keylen, digest)); } catch (e) { cb(e); }
-      });
+    function pbkdfArgs(password, salt, iterations, length, digest) {
+      const pass = keyBytes(password,undefined,"password");
+      const bytes = keyBytes(salt,undefined,"salt");
+      integer("iterations",iterations,1,10000000);
+      integer("keylen",length,0,1048576);
+      return [kdfAlgorithm(digest),pass,bytes,iterations,length];
     }
-
-    function hkdfSync(digest, ikm, salt, info, keylen) {
-      const raw = host.cryptoHkdf(String(digest).toLowerCase(), toBuf(ikm), toBuf(salt), toBuf(info), Number(keylen));
-      return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+    function pbkdf2Sync(password, salt, iterations, length, digest) {
+      return asBuffer(host.cryptoPbkdf2(...pbkdfArgs(password,salt,iterations,length,digest)));
+    }
+    function pbkdf2(password, salt, iterations, length, digest, cb) {
+      if (typeof digest === "function") digest = undefined;
+      const args = pbkdfArgs(password,salt,iterations,length,digest);
+      submit(host.cryptoPbkdf2,args,cb,"PBKDF2REQUEST",asBuffer);
+    }
+    function hkdfArgs(digest, ikm, salt, info, length) {
+      if (typeof digest !== "string") throw invalid("digest","string",digest);
+      const key = secrets.get(ikm) ?? keyBytes(ikm,undefined,"ikm");
+      const bytes = keyBytes(salt,undefined,"salt");
+      const context = keyBytes(info,undefined,"info");
+      integer("length",length,0,modules["node:buffer"].kMaxLength);
+      integer("info",context.length,0,1024);
+      const alg = kdfAlgorithm(digest);
+      if (length > 255 * sizes[alg])
+        throw Object.assign(new RangeError("Invalid key length"), {code:"ERR_CRYPTO_INVALID_KEYLEN"});
+      return [alg,key,bytes,context,length];
+    }
+    function asArrayBuffer(raw) {
+      return raw.buffer.slice(raw.byteOffset,raw.byteOffset + raw.byteLength);
+    }
+    function hkdfSync(digest, ikm, salt, info, length) {
+      return asArrayBuffer(host.cryptoHkdf(...hkdfArgs(digest,ikm,salt,info,length)));
+    }
+    function hkdf(digest, ikm, salt, info, length, cb) {
+      const args = hkdfArgs(digest,ikm,salt,info,length);
+      submit(host.cryptoHkdf,args,cb,"HKDFREQUEST",asArrayBuffer);
     }
 
     const cryptoMod = {
       randomBytes, randomFill, randomFillSync, randomUUID, randomInt, timingSafeEqual,
-      hash, createHash, createHmac, pbkdf2Sync, pbkdf2, hkdfSync,
+      hash, createHash, createHmac, Hash, Hmac, KeyObject, createSecretKey, pbkdf2Sync, pbkdf2, hkdfSync, hkdf,
       getRandomValues: view => cryptoMod.webcrypto.getRandomValues(view),
       webcrypto: globalThis.crypto,
-      getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
+      getHashes: () => Object.keys(sizes),
+      getFips: () => 0,
     };
     modules["node:crypto"] = cryptoMod;
   }

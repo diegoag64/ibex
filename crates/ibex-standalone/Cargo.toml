@@ -18,6 +18,8 @@ crypto = [
     "ibex-web-core/subtle-crypto",
     "dep:sha1",
     "dep:sha2",
+    "dep:sha3",
+    "dep:md-5",
     "dep:hmac",
     "dep:pbkdf2",
     "dep:hkdf",
@@ -78,10 +80,12 @@ icu_locale = { version = "2.4", optional = true }
 wasmi = { version = "2.0.5", optional = true, default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }
 wasmparser = { version = "0.228", optional = true, default-features = false }
 
-# Optional pure-Rust `crypto` feature (crates already in Cargo.lock)
+# Optional pure-Rust `crypto` feature
 sha1 = { version = "0.10", optional = true }
 sha2 = { version = "0.10", optional = true }
-hmac = { version = "0.12", optional = true }
+sha3 = { version = "0.10", optional = true }
+md-5 = { version = "0.10", optional = true }
+hmac = { version = "0.12", features = ["reset"], optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 hkdf = { version = "0.12", optional = true }
 subtle = { version = "2.6", optional = true }
@@ -104,6 +108,11 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"],
 
 # Optional `+sqlite` feature: Node 22 `node:sqlite` (`DatabaseSync`) via bundled SQLite
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"], optional = true }
+
+# @ref LLP 0019.003#32-binary-data — opt into RustCrypto's runtime
+# dispatch to Arm SHA instructions in standalone crypto builds.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"], optional = true }
 
 [build-dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

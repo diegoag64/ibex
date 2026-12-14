@@ -374,6 +374,7 @@ export function init(host, handle, listenerAccess, comparisons) {
       // environment record uses an internal proxy for string coercion.
       isProxy: value => value !== processEnv && !moduleNamespaces.has(value) && host.isProxy(value),
       isModuleNamespaceObject: value => moduleNamespaces.has(value),
+      isKeyObject: handle._ctx.isKeyObject ?? (() => false),
       isArrayBufferView: ArrayBuffer.isView,
       isTypedArray: x => viewType.call(x) !== undefined,
       isDataView: x => ArrayBuffer.isView(x) && viewType.call(x) === undefined,

@@ -15,7 +15,7 @@ use std::io::{self, Read};
 pub use super::child_ops::ChildControl;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,8 @@ pub enum HostEvent {
     #[cfg(feature = "workers")]
     Worker(super::workers::Event),
     Fs(Box<super::fs_ops::FsEvent>),
+    #[cfg(feature = "crypto")]
+    Crypto(u64, Result<Vec<u8>, &'static str>),
     FsWatch(Box<super::fs_watch::Event>),
     StdinChunk(Vec<u8>),
     StdinEof,
@@ -100,7 +102,7 @@ pub struct EventLoop {
     pub children: HashMap<u64, ChildControl>,
     #[cfg(unix)]
     pub(super) channels: HashMap<u64, super::ipc::Channel>,
-    pub(super) pending_fs: usize,
+    pub(super) pending_work: usize,
     pub(super) watches: super::fs_watch::Watches,
     active_net_handles: usize,
     #[cfg(feature = "net")]
@@ -111,6 +113,44 @@ pub struct EventLoop {
     pub http_servers: HashMap<u64, HttpServerControl>,
     #[cfg(feature = "net")]
     pub in_flight_http_requests: usize,
+}
+
+// @ref LLP 0019.003#41-file-io — the four workers share a receiver, but
+// each job replies to its submitting loop, even after a host reset.
+type Job = Box<dyn FnOnce() + Send>;
+
+fn start_pool() -> io::Result<Sender<Job>> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..4 {
+        let rx = Arc::clone(&rx);
+        thread::Builder::new()
+            .name("ibex-work".into())
+            .spawn(move || {
+                loop {
+                    // Release the receiver lock before running a blocking job.
+                    let job = rx.lock().unwrap().recv();
+                    let Ok(job) = job else { break };
+                    job();
+                }
+            })?;
+    }
+    Ok(tx)
+}
+
+pub(super) fn submit(job: impl FnOnce() -> HostEvent + Send + 'static) -> io::Result<()> {
+    static POOL: OnceLock<io::Result<Sender<Job>>> = OnceLock::new();
+    let tx = POOL
+        .get_or_init(start_pool)
+        .as_ref()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let reply = super::EVENT_LOOP.with(|el| el.borrow().sender());
+    tx.send(Box::new(move || {
+        let _ = reply.send(job());
+    }))
+    .map_err(|_| io::Error::other("Worker pool stopped"))?;
+    super::EVENT_LOOP.with(|el| el.borrow_mut().pending_work += 1);
+    Ok(())
 }
 
 impl EventLoop {
@@ -132,7 +172,7 @@ impl EventLoop {
             children: HashMap::new(),
             #[cfg(unix)]
             channels: HashMap::new(),
-            pending_fs: 0,
+            pending_work: 0,
             watches: Default::default(),
             active_net_handles: 0,
             #[cfg(feature = "net")]
@@ -364,7 +404,7 @@ impl EventLoop {
         self.ref_timers > 0
             || self.stdin_refed
             || self.children.values().any(ChildControl::active)
-            || self.pending_fs > 0
+            || self.pending_work > 0
             || self.watches.active()
             || self.active_net_handles > 0
             || has_net_server
@@ -379,8 +419,12 @@ impl EventLoop {
             || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]
         let has_net_server = false;
-        if self.pending_fs > 0 || super::fs_ops::has_open_files() || !self.watches.is_empty() {
-            return Err("cannot capture --snapshot with pending filesystem operations or open files or watchers".to_string());
+        #[cfg(feature = "crypto")]
+        if super::crypto_ops::has_live_hashes() {
+            return Err("cannot capture --snapshot with an active digest".to_string());
+        }
+        if self.pending_work > 0 || super::fs_ops::has_open_files() || !self.watches.is_empty() {
+            return Err("cannot capture --snapshot with pending filesystem operations or open files, watchers or crypto jobs".to_string());
         }
         #[cfg(unix)]
         if !self.channels.is_empty() {

@@ -350,6 +350,8 @@ impl CliHostHandle {
             #[cfg(feature = "workers")]
             HostEvent::Worker(event) => workers::deliver(self, vm, event),
             HostEvent::Fs(event) => fs_ops::deliver(self, vm, *event),
+            #[cfg(feature = "crypto")]
+            HostEvent::Crypto(id, result) => crypto_ops::deliver(self, vm, id, result),
             HostEvent::FsWatch(event) => fs_watch::deliver(self, vm, *event),
             HostEvent::StdinEof => {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
@@ -553,6 +555,8 @@ fn attach_restored_cli_host_inner(
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "crypto")]
+    crypto_ops::reset();
     #[cfg(feature = "zlib")]
     zlib_ops::reset();
     #[cfg(feature = "sqlite")]
@@ -840,6 +844,8 @@ fn install_cli_host_inner(
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "crypto")]
+    crypto_ops::reset();
     #[cfg(feature = "zlib")]
     zlib_ops::reset();
     #[cfg(feature = "sqlite")]
@@ -1030,15 +1036,7 @@ fn install_cli_host_inner(
 
     #[cfg(feature = "crypto")]
     if enable_crypto {
-        ops.extend_from_slice(&[
-            ("cryptoRandomBytes", crypto_ops::OP_CRYPTO_RANDOM_BYTES),
-            ("cryptoRandomUUID", crypto_ops::OP_CRYPTO_RANDOM_UUID),
-            ("cryptoTimingSafeEqual", crypto_ops::OP_CRYPTO_TIMING_SAFE_EQ),
-            ("cryptoHash", crypto_ops::OP_CRYPTO_HASH),
-            ("cryptoHmac", crypto_ops::OP_CRYPTO_HMAC),
-            ("cryptoPbkdf2", crypto_ops::OP_CRYPTO_PBKDF2),
-            ("cryptoHkdf", crypto_ops::OP_CRYPTO_HKDF),
-        ]);
+        ops.extend_from_slice(crypto_ops::OPS);
     }
 
     #[cfg(feature = "sqlite")]

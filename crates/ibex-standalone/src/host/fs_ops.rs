@@ -18,10 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    mpsc::{self, Sender},
-};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 pub const OP_FS_READ_FILE: u16 = 10;
@@ -641,45 +638,11 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
     }
 }
 
-// @ref LLP 0019.003#41-file-io — a blocking syscall never owns the receiver lock.
-// The reply channel belongs to the submitting loop, even if the host is reset.
-struct Job {
-    id: u64,
-    reply: Sender<HostEvent>,
-    request: Request,
-}
-
-fn start_pool() -> io::Result<Sender<Job>> {
-    let (tx, rx) = mpsc::channel::<Job>();
-    let rx = Arc::new(Mutex::new(rx));
-    for _ in 0..4 {
-        let rx = Arc::clone(&rx);
-        std::thread::Builder::new()
-            .name("ibex-fs".into())
-            .spawn(move || {
-                loop {
-                    let job = rx.lock().unwrap().recv();
-                    let Ok(job) = job else { break };
-                    let result = job.request.run();
-                    let _ = job
-                        .reply
-                        .send(HostEvent::Fs(Box::new(FsEvent { id: job.id, result })));
-                }
-            })?;
-    }
-    Ok(tx)
-}
-
 pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     if op != OP_FS_ASYNC {
         let request = prepare(vm, args, op)?;
         return finish(vm, request.run(), args.get(3).copied());
     }
-    static POOL: OnceLock<io::Result<Sender<Job>>> = OnceLock::new();
-    let tx = POOL
-        .get_or_init(start_pool)
-        .as_ref()
-        .map_err(|e| throw_io(vm, &e.to_string()))?;
     let [name, id, args @ ..] = args else {
         return Err(throw_io(vm, "Invalid file request"));
     };
@@ -689,10 +652,13 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
     };
     let request = prepare(vm, args, op)?;
     let id = id.as_f64().unwrap_or(0.0) as u64;
-    let reply = EVENT_LOOP.with(|el| el.borrow().sender());
-    tx.send(Job { id, reply, request })
-        .map_err(|_| throw_io(vm, "Filesystem worker stopped"))?;
-    EVENT_LOOP.with(|el| el.borrow_mut().pending_fs += 1);
+    super::event_loop::submit(move || {
+        HostEvent::Fs(Box::new(FsEvent {
+            id,
+            result: request.run(),
+        }))
+    })
+    .map_err(|e| throw_io(vm, &e.to_string()))?;
     Ok(Value::UNDEFINED)
 }
 
@@ -706,7 +672,7 @@ pub(super) fn deliver(
     vm: &mut Vm,
     FsEvent { id, result }: FsEvent,
 ) -> Result<(), VmError> {
-    EVENT_LOOP.with(|el| el.borrow_mut().pending_fs -= 1);
+    EVENT_LOOP.with(|el| el.borrow_mut().pending_work -= 1);
     let (err, value) = match finish(vm, result, None) {
         Ok(value) => (Value::NULL, value),
         Err(err) => (err, Value::UNDEFINED),

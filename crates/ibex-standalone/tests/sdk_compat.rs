@@ -146,40 +146,8 @@ callbackify(async () => pipe.read().toString())((err,v) => console.log(err,v));"
 }
 
 #[cfg(all(unix, feature = "crypto"))]
-#[test]
-fn node_random_fill_respects_view_bounds() {
-    let dir = TempDir::new("random");
-    let entry = dir.path().join("fill.cjs");
-    std::fs::write(
-        &entry,
-        r#"const assert = require("node:assert/strict");
-const {randomFillSync, randomFill, getRandomValues, hash} = require("node:crypto");
-assert.equal(hash("sha256", Buffer.from("!abc?").subarray(1,4)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-assert.equal(hash("sha1", "abc", {outputEncoding:"buffer"}).toString("hex"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-const bytes = Buffer.alloc(80, 42);
-const words = new Uint16Array(bytes.buffer, bytes.byteOffset + 4, 36);
-const untouched = Buffer.alloc(8, 42);
-assert.equal(randomFillSync(words, 2, 32), words);
-assert.ok(bytes.subarray(0, 8).equals(untouched));
-assert.ok(bytes.subarray(-8).equals(untouched));
-assert.ok(!bytes.subarray(8, 72).equals(Buffer.alloc(64, 42)));
-assert.throws(() => randomFillSync(words, 1, 36), {code:"ERR_OUT_OF_RANGE"});
-const view = new DataView(bytes.buffer, bytes.byteOffset + 8, 64);
-let sync = true;
-randomFill(view, 1, 60, (err, target) => {
-  assert.equal(err, null);
-  assert.equal(sync, false);
-  assert.equal(target, view);
-  assert.ok(bytes.subarray(0, 8).equals(untouched));
-  assert.ok(bytes.subarray(-8).equals(untouched));
-  assert.equal(getRandomValues(words), words);
-  console.log("filled");
-});
-sync = false;"#,
-    )
-    .unwrap();
-    check_node_entry(&entry, "filled\n");
-}
+#[path = "sdk_compat/crypto.rs"]
+mod crypto;
 
 // @ref LLP 0019.003#51-duplex-tcp — the system resolver must stay live between VM turns.
 #[cfg(unix)]

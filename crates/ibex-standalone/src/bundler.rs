@@ -360,7 +360,8 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["ChildProcess","spawnSync","execFileSync","execSync","spawn","execFile","exec","fork"]),
     ("node:console", &["Console","log","info","warn","error","debug","dir","dirxml","trace","assert","time","timeEnd","timeLog","count","countReset","clear","group","groupCollapsed","groupEnd","table"]),
-    ("node:crypto", &["hash","getRandomValues","randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
+    ("node:crypto", &["hash","getRandomValues","randomBytes","randomFill","randomFillSync","randomUUID","randomInt","timingSafeEqual",
+        "createHash","createHmac","Hash","Hmac","KeyObject","createSecretKey","pbkdf2Sync","pbkdf2","hkdfSync","hkdf","webcrypto","getHashes","getFips"]),
     ("node:async_hooks", &["AsyncLocalStorage","AsyncResource","createHook","executionAsyncId","triggerAsyncId","executionAsyncResource"]),
     ("node:diagnostics_channel", &["Channel","channel","subscribe","unsubscribe","hasSubscribers","BoundedChannel","boundedChannel","tracingChannel"]),
     ("node:dns/promises", &["lookup","lookupService","getDefaultResultOrder","setDefaultResultOrder","NODATA","FORMERR","SERVFAIL","NOTFOUND","NOTIMP","REFUSED","BADQUERY","BADNAME","BADFAMILY","BADRESP","CONNREFUSED","TIMEOUT","EOF","FILE","NOMEM","DESTRUCTION","BADSTR","BADFLAGS","NONAME","BADHINTS","NOTINITIALIZED","LOADIPHLPAPI","ADDRGETNETWORKPARAMS","CANCELLED"]),
@@ -399,7 +400,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:util", &["getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &[
         "isModuleNamespaceObject","isNativeError","isProxy","isDate","isRegExp","isPromise","isArrayBuffer","isSharedArrayBuffer",
-        "isAnyArrayBuffer","isArrayBufferView","isDataView","isTypedArray",
+        "isAnyArrayBuffer","isArrayBufferView","isDataView","isTypedArray","isKeyObject",
         "isInt8Array","isUint8Array","isUint8ClampedArray","isInt16Array","isUint16Array",
         "isInt32Array","isUint32Array","isFloat16Array","isFloat32Array","isFloat64Array",
         "isBigInt64Array","isBigUint64Array",

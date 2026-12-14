@@ -1,7 +1,6 @@
 //! Feature-gated pure-Rust `node:crypto` host ops (`LLP 0019`).
 //!
-//! Reuses `sha1`, `sha2`, `hmac`, `pbkdf2`, `hkdf`, and `subtle` already in `Cargo.lock`
-//! alongside `ibex-web-core`'s `subtle-crypto` tier.
+//! RustCrypto supplies the same algorithms for both streaming and one-shot calls.
 
 use super::{alloc_str_val, alloc_u8_array, extract_bytes, throw_io};
 use hkdf::Hkdf;
@@ -9,18 +8,245 @@ use hmac::{Hmac, Mac};
 use ibex_value::Value;
 use ibex_vm::Vm;
 use ibex_vm::coerce::to_string_val;
-use pbkdf2::pbkdf2_hmac;
+use md5::Md5;
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::digest::{DynDigest, ExtendableOutput, FixedOutput, KeyInit, OutputSizeUser, Update};
+use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
+use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use subtle::ConstantTimeEq;
 
 pub const OP_CRYPTO_RANDOM_BYTES: u16 = 60;
 pub const OP_CRYPTO_RANDOM_UUID: u16 = 61;
 pub const OP_CRYPTO_TIMING_SAFE_EQ: u16 = 62;
-pub const OP_CRYPTO_HASH: u16 = 63;
-pub const OP_CRYPTO_HMAC: u16 = 64;
+const HASH: u16 = 63;
+const OPEN: u16 = 64;
 pub const OP_CRYPTO_PBKDF2: u16 = 65;
 pub const OP_CRYPTO_HKDF: u16 = 66;
+const UPDATE: u16 = 67;
+const COPY: u16 = 68;
+const FINISH: u16 = 69;
+
+pub(super) const OPS: &[(&str, u16)] = &[
+    ("cryptoRandomBytes", OP_CRYPTO_RANDOM_BYTES),
+    ("cryptoRandomUUID", OP_CRYPTO_RANDOM_UUID),
+    ("cryptoTimingSafeEqual", OP_CRYPTO_TIMING_SAFE_EQ),
+    ("cryptoHash", HASH),
+    ("cryptoHashOpen", OPEN),
+    ("cryptoPbkdf2", OP_CRYPTO_PBKDF2),
+    ("cryptoHkdf", OP_CRYPTO_HKDF),
+    ("cryptoHashUpdate", UPDATE),
+    ("cryptoHashCopy", COPY),
+    ("cryptoHashFinish", FINISH),
+];
+
+// @ref LLP 0019.003#32-binary-data — retain the compression state, never
+// the input or a borrowed view into the moving heap. Like zlib, each
+// standalone thread owns one host. Do not recycle ids when reattaching.
+thread_local! {
+    static HASHES: RefCell<HashMap<u64, Engine>> = RefCell::new(HashMap::new());
+    static NEXT: Cell<u64> = const { Cell::new(1) };
+}
+
+pub(super) fn reset() {
+    HASHES.with_borrow_mut(HashMap::clear);
+}
+
+#[derive(Clone)]
+enum Engine {
+    Fixed(Box<dyn DynDigest>),
+    Shake128(Box<Shake128>),
+    Shake256(Box<Shake256>),
+}
+
+pub(super) fn has_live_hashes() -> bool {
+    HASHES.with_borrow(|map| !map.is_empty())
+}
+
+// @ref LLP 0019.003#32-binary-data — both host modes own their inputs.
+// The callback path sends no GC pointers to the shared blocking pool.
+struct Derivation {
+    key: Vec<u8>,
+    salt: Vec<u8>,
+    kind: Derive,
+    length: usize,
+}
+
+enum Derive {
+    Pbkdf2(u32),
+    Hkdf(Vec<u8>),
+}
+
+impl Derivation {
+    fn run<D, M>(self) -> Result<Vec<u8>, &'static str>
+    where
+        D: OutputSizeUser,
+        M: hkdf::HmacImpl<D> + KeyInit + Update + FixedOutput + Clone + Sync,
+    {
+        if self.length == 0 {
+            return Err(match self.kind {
+                Derive::Pbkdf2(_) => "PBKDF2 derivation failed",
+                Derive::Hkdf(_) => "HKDF derivation failed",
+            });
+        }
+        let mut bytes = vec![0; self.length];
+        match self.kind {
+            Derive::Pbkdf2(rounds) => {
+                pbkdf2::pbkdf2::<M>(&self.key, &self.salt, rounds, &mut bytes)
+                    .map_err(|_| "Invalid key")?
+            }
+            Derive::Hkdf(info) => Hkdf::<D, M>::new(Some(&self.salt), &self.key)
+                .expand(&info, &mut bytes)
+                .map_err(|_| "Invalid key length")?,
+        }
+        Ok(bytes)
+    }
+}
+
+struct Algorithm {
+    start: fn(Option<&[u8]>) -> Option<Engine>,
+    derive: fn(Derivation) -> Result<Vec<u8>, &'static str>,
+}
+
+fn fixed<D, M>() -> Algorithm
+where
+    D: DynDigest + Default + OutputSizeUser + 'static,
+    M: DynDigest
+        + Mac
+        + hkdf::HmacImpl<D>
+        + KeyInit
+        + Update
+        + FixedOutput
+        + Clone
+        + Sync
+        + 'static,
+{
+    Algorithm {
+        start: |key| {
+            Some(Engine::Fixed(match key {
+                Some(k) => Box::new(<M as Mac>::new_from_slice(k).ok()?),
+                None => Box::<D>::default(),
+            }))
+        },
+        derive: Derivation::run::<D, M>,
+    }
+}
+
+fn fixed_algorithm(name: &str) -> Option<Algorithm> {
+    Some(match name {
+        "md5" => fixed::<Md5, Hmac<Md5>>(),
+        "sha1" => fixed::<Sha1, Hmac<Sha1>>(),
+        "sha224" => fixed::<Sha224, Hmac<Sha224>>(),
+        "sha256" => fixed::<Sha256, Hmac<Sha256>>(),
+        "sha384" => fixed::<Sha384, Hmac<Sha384>>(),
+        "sha512" => fixed::<Sha512, Hmac<Sha512>>(),
+        "sha512-224" => fixed::<Sha512_224, Hmac<Sha512_224>>(),
+        "sha512-256" => fixed::<Sha512_256, Hmac<Sha512_256>>(),
+        "sha3-224" => fixed::<Sha3_224, Hmac<Sha3_224>>(),
+        "sha3-256" => fixed::<Sha3_256, Hmac<Sha3_256>>(),
+        "sha3-384" => fixed::<Sha3_384, Hmac<Sha3_384>>(),
+        "sha3-512" => fixed::<Sha3_512, Hmac<Sha3_512>>(),
+        _ => return None,
+    })
+}
+
+fn derive(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
+    let [alg, key, salt, extra, len, callback @ ..] = args else {
+        return Err(throw_io(vm, "Missing key derivation argument"));
+    };
+    let name = to_string_val(vm, *alg)?;
+    let algorithm = fixed_algorithm(&name).ok_or_else(|| throw_io(vm, "Invalid digest"))?;
+    let length = len.as_f64().unwrap_or(-1.0);
+    if !(0.0..=1_048_576.0).contains(&length) || length.fract() != 0.0 {
+        return Err(throw_io(vm, "Invalid key length"));
+    }
+    let kind = if op == OP_CRYPTO_PBKDF2 {
+        let rounds = extra.as_f64().unwrap_or_default();
+        if !(1.0..=10_000_000.0).contains(&rounds) || rounds.fract() != 0.0 {
+            return Err(throw_io(vm, "Invalid iterations"));
+        }
+        Derive::Pbkdf2(rounds as u32)
+    } else {
+        let info = extract_bytes(vm, *extra)?;
+        if info.len() > 1024 {
+            return Err(throw_io(vm, "Invalid info length"));
+        }
+        Derive::Hkdf(info)
+    };
+    let request = Derivation {
+        key: extract_bytes(vm, *key)?,
+        salt: extract_bytes(vm, *salt)?,
+        kind,
+        length: length as usize,
+    };
+    if let Some(id) = callback.first() {
+        let id = id.as_f64().unwrap_or_default() as u64;
+        super::event_loop::submit(move || {
+            super::event_loop::HostEvent::Crypto(id, (algorithm.derive)(request))
+        })
+        .map_err(|e| throw_io(vm, &e.to_string()))?;
+        Ok(Value::UNDEFINED)
+    } else {
+        let bytes = (algorithm.derive)(request).map_err(|e| throw_io(vm, e))?;
+        alloc_u8_array(vm, bytes)
+    }
+}
+
+pub(super) fn deliver(
+    host: &super::CliHostHandle,
+    vm: &mut Vm,
+    id: u64,
+    result: Result<Vec<u8>, &'static str>,
+) -> Result<(), ibex_vm::VmError> {
+    super::EVENT_LOOP.with(|el| el.borrow_mut().pending_work -= 1);
+    let (err, value) = match result
+        .map_err(|e| throw_io(vm, e))
+        .and_then(|bytes| alloc_u8_array(vm, bytes))
+    {
+        Ok(value) => (Value::NULL, value),
+        Err(err) => (err, Value::UNDEFINED),
+    };
+    host.call_hook(vm, "onCrypto", &[Value::from_f64(id as f64), err, value])
+}
+
+impl Engine {
+    fn new(algorithm: &str, key: Option<&[u8]>) -> Option<Self> {
+        match algorithm {
+            "shake128" if key.is_none() => Some(Self::Shake128(Box::default())),
+            "shake256" if key.is_none() => Some(Self::Shake256(Box::default())),
+            _ => (fixed_algorithm(algorithm)?.start)(key),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Fixed(h) => h.update(bytes),
+            Self::Shake128(h) => h.update(bytes),
+            Self::Shake256(h) => h.update(bytes),
+        }
+    }
+
+    fn store(self) -> Value {
+        let id = NEXT.with(|next| next.replace(next.get() + 1));
+        HASHES.with_borrow_mut(|map| map.insert(id, self));
+        Value::from_f64(id as f64)
+    }
+
+    fn finish(self, vm: &mut Vm, length: Value) -> Result<Value, Value> {
+        let len = length.as_f64().unwrap_or(-1.0);
+        if !(0.0..=67_108_864.0).contains(&len) || len.fract() != 0.0 {
+            return Err(throw_io(vm, "Invalid digest length"));
+        }
+        let len = len as usize;
+        let bytes = match self {
+            Self::Fixed(h) => h.finalize(),
+            Self::Shake128(h) => h.finalize_boxed(len),
+            Self::Shake256(h) => h.finalize_boxed(len),
+        };
+        alloc_u8_array(vm, bytes.into_vec())
+    }
+}
 
 fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     #[cfg(unix)]
@@ -84,131 +310,52 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             }
             Ok(Value::from_bool(bool::from(a.ct_eq(&b))))
         }
-        OP_CRYPTO_HASH => {
-            let alg = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let data = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let digest = match alg.to_ascii_lowercase().as_str() {
-                "sha1" | "sha-1" => Sha1::digest(&data).to_vec(),
-                "sha256" | "sha-256" => Sha256::digest(&data).to_vec(),
-                "sha384" | "sha-384" => Sha384::digest(&data).to_vec(),
-                "sha512" | "sha-512" => Sha512::digest(&data).to_vec(),
-                other => {
-                    return Err(throw_io(
-                        vm,
-                        &format!("unsupported hash algorithm: {other}"),
-                    ));
-                }
+        HASH | OPEN => {
+            let [algorithm, rest @ ..] = args else {
+                return Err(throw_io(vm, "Missing digest algorithm"));
             };
-            alloc_u8_array(vm, digest)
-        }
-        OP_CRYPTO_HMAC => {
-            let alg = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let key = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let data = extract_bytes(vm, args.get(2).copied().unwrap_or(Value::UNDEFINED))?;
-            let out = match alg.to_ascii_lowercase().as_str() {
-                "sha1" | "sha-1" => {
-                    let mut m = Hmac::<Sha1>::new_from_slice(&key)
-                        .map_err(|e| throw_io(vm, &format!("hmac: {e}")))?;
-                    m.update(&data);
-                    m.finalize().into_bytes().to_vec()
-                }
-                "sha256" | "sha-256" => {
-                    let mut m = Hmac::<Sha256>::new_from_slice(&key)
-                        .map_err(|e| throw_io(vm, &format!("hmac: {e}")))?;
-                    m.update(&data);
-                    m.finalize().into_bytes().to_vec()
-                }
-                "sha384" | "sha-384" => {
-                    let mut m = Hmac::<Sha384>::new_from_slice(&key)
-                        .map_err(|e| throw_io(vm, &format!("hmac: {e}")))?;
-                    m.update(&data);
-                    m.finalize().into_bytes().to_vec()
-                }
-                "sha512" | "sha-512" => {
-                    let mut m = Hmac::<Sha512>::new_from_slice(&key)
-                        .map_err(|e| throw_io(vm, &format!("hmac: {e}")))?;
-                    m.update(&data);
-                    m.finalize().into_bytes().to_vec()
-                }
-                other => {
-                    return Err(throw_io(
-                        vm,
-                        &format!("unsupported hmac algorithm: {other}"),
-                    ));
-                }
-            };
-            alloc_u8_array(vm, out)
-        }
-        OP_CRYPTO_PBKDF2 => {
-            const MAX_PBKDF2_ITERS: f64 = 10_000_000.0;
-            const MAX_PBKDF2_KEYLEN: f64 = 1024.0 * 1024.0;
-            let pass = extract_bytes(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let salt = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let raw_iters = args.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0);
-            if !raw_iters.is_finite() || !(1.0..=MAX_PBKDF2_ITERS).contains(&raw_iters) {
-                return Err(throw_io(
-                    vm,
-                    "pbkdf2: iterations out of range (1..=10000000)",
-                ));
-            }
-            let raw_keylen = args.get(3).and_then(|v| v.as_f64()).unwrap_or(32.0);
-            if !raw_keylen.is_finite() || !(0.0..=MAX_PBKDF2_KEYLEN).contains(&raw_keylen) {
-                return Err(throw_io(vm, "pbkdf2: keylen out of range (0..=1 MiB)"));
-            }
-            let iters = raw_iters as u32;
-            let keylen = raw_keylen as usize;
-            let alg = to_string_val(vm, args.get(4).copied().unwrap_or(Value::UNDEFINED))?;
-            let mut out = vec![0u8; keylen];
-            match alg.to_ascii_lowercase().as_str() {
-                "sha1" | "sha-1" => pbkdf2_hmac::<Sha1>(&pass, &salt, iters, &mut out),
-                "sha256" | "sha-256" => pbkdf2_hmac::<Sha256>(&pass, &salt, iters, &mut out),
-                "sha384" | "sha-384" => pbkdf2_hmac::<Sha384>(&pass, &salt, iters, &mut out),
-                "sha512" | "sha-512" => pbkdf2_hmac::<Sha512>(&pass, &salt, iters, &mut out),
-                other => return Err(throw_io(vm, &format!("unsupported pbkdf2 digest: {other}"))),
-            }
-            alloc_u8_array(vm, out)
-        }
-        OP_CRYPTO_HKDF => {
-            let alg = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let ikm = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let salt = extract_bytes(vm, args.get(2).copied().unwrap_or(Value::UNDEFINED))?;
-            let info = extract_bytes(vm, args.get(3).copied().unwrap_or(Value::UNDEFINED))?;
-            let alg_lc = alg.to_ascii_lowercase();
-            let max_keylen: usize = match alg_lc.as_str() {
-                "sha1" | "sha-1" => 255 * 20,
-                "sha256" | "sha-256" => 255 * 32,
-                "sha384" | "sha-384" => 255 * 48,
-                "sha512" | "sha-512" => 255 * 64,
-                other => return Err(throw_io(vm, &format!("unsupported hkdf digest: {other}"))),
-            };
-            let raw_keylen = args.get(4).and_then(|v| v.as_f64()).unwrap_or(32.0);
-            if !raw_keylen.is_finite() || raw_keylen < 0.0 || raw_keylen > max_keylen as f64 {
-                return Err(throw_io(vm, "hkdf: keylen out of RFC 5869 range"));
-            }
-            let keylen = raw_keylen as usize;
-            let mut out = vec![0u8; keylen];
-            let salt_opt = if salt.is_empty() {
-                None
+            let name = to_string_val(vm, *algorithm)?;
+            let key = if op == OPEN && !rest.is_empty() {
+                Some(extract_bytes(vm, rest[0])?)
             } else {
-                Some(salt.as_slice())
+                None
             };
-            match alg_lc.as_str() {
-                "sha1" | "sha-1" => Hkdf::<Sha1>::new(salt_opt, &ikm)
-                    .expand(&info, &mut out)
-                    .map_err(|_| throw_io(vm, "hkdf expand failed"))?,
-                "sha256" | "sha-256" => Hkdf::<Sha256>::new(salt_opt, &ikm)
-                    .expand(&info, &mut out)
-                    .map_err(|_| throw_io(vm, "hkdf expand failed"))?,
-                "sha384" | "sha-384" => Hkdf::<Sha384>::new(salt_opt, &ikm)
-                    .expand(&info, &mut out)
-                    .map_err(|_| throw_io(vm, "hkdf expand failed"))?,
-                "sha512" | "sha-512" => Hkdf::<Sha512>::new(salt_opt, &ikm)
-                    .expand(&info, &mut out)
-                    .map_err(|_| throw_io(vm, "hkdf expand failed"))?,
-                _ => unreachable!(),
+            let mut engine = Engine::new(&name, key.as_deref())
+                .ok_or_else(|| throw_io(vm, "Unsupported digest"))?;
+            if op == OPEN {
+                return Ok(engine.store());
             }
-            alloc_u8_array(vm, out)
+            let [data, length] = rest else {
+                return Err(throw_io(vm, "Missing digest input"));
+            };
+            engine.update(&extract_bytes(vm, *data)?);
+            engine.finish(vm, *length)
         }
+        UPDATE | COPY | FINISH => {
+            let id = args.first().and_then(|v| v.as_f64()).unwrap_or_default() as u64;
+            if op == COPY {
+                let state = HASHES.with_borrow(|map| map.get(&id).cloned());
+                return state
+                    .map(Engine::store)
+                    .ok_or_else(|| throw_io(vm, "Digest already called"));
+            }
+            if op == FINISH {
+                let state = HASHES.with_borrow_mut(|map| map.remove(&id));
+                // An abandoned hash has no caller to receive a digest.
+                let Some(length) = args.get(1) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                return state
+                    .ok_or_else(|| throw_io(vm, "Digest already called"))?
+                    .finish(vm, *length);
+            }
+            let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
+            HASHES
+                .with_borrow_mut(|map| map.get_mut(&id).map(|h| h.update(&bytes)))
+                .ok_or_else(|| throw_io(vm, "Digest already called"))?;
+            Ok(Value::UNDEFINED)
+        }
+        OP_CRYPTO_PBKDF2 | OP_CRYPTO_HKDF => derive(vm, args, op),
         _ => Ok(Value::UNDEFINED),
     }
 }
