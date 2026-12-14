@@ -1307,6 +1307,7 @@ fn node_file_snapshots_reject_pending_requests_and_live_descriptors() {
     for start in [
         "fs.readFile('entry.mjs', () => {});",
         "fs.openSync('entry.mjs', 'r');",
+        "fs.watch('entry.mjs').unref();",
     ] {
         std::fs::write(
             &entry,

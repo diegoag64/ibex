@@ -42,6 +42,59 @@ fn run_cli_bytecode(ibc: Vec<u8>, argv: Vec<String>) -> (String, i32) {
     (out, code)
 }
 
+// @ref LLP 0019.003#41-file-io — releasing one subscription must leave its
+// siblings live. Stop all timers even if the OS drops a notification.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn filesystem_watch_subscriptions_polling_and_abort() {
+    let tmp = std::env::temp_dir().join(format!("ibex-watches-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("nested")).unwrap();
+    let js = r#"
+const fs = globalThis.__ibex_node_modules["node:fs"];
+const dir = process.argv[2], file = dir + "/nested/test.js";
+const checks = new Set();
+const stopped = fs.watch(dir, () => { throw Error("closed listener called"); });
+const live = fs.watch(dir, {recursive:true,encoding:"buffer",ignore:"*.log"});
+stopped.close();
+stopped.close();
+live.on("change", (type, name) => {
+  if (!Buffer.isBuffer(name) || name.toString().endsWith(".log")) throw Error("watch filter");
+  if (name.toString() !== "nested/test.js") return;
+  live.close();
+  record("native");
+});
+const control = new AbortController();
+fs.promises.watch(dir,{signal:control.signal}).next().catch(e => record(e.code));
+control.abort();
+const polled = fs.watchFile(file,{bigint:true,interval:20},(now,prev) => {
+  if (!now.isFile()) {
+    if (now.size !== 0n) throw Error("absent file");
+    fs.writeFileSync(dir+"/nested/ignore.log","skip");
+    fs.writeFileSync(file,"42");
+    return;
+  }
+  fs.unwatchFile(file);
+  if (now.size !== 2n || prev.ino !== 0n || now.mtimeNs !== fs.statSync(file,{bigint:true}).mtimeNs)
+    throw Error("stat metadata");
+  record("poll");
+});
+function record(name) {
+  checks.add(name);
+  if (checks.size === 3) {
+    clearTimeout(deadline);
+    globalThis.__test_out = Array.from(checks).sort().join(",");
+  }
+}
+const deadline = setTimeout(() => { live.close(); polled.stop(); },5000);
+"#;
+    let args = vec!["ibex".into(), "watch.js".into(), tmp.to_string_lossy().into_owned()];
+    let (out, code) = run_cli_js(js, args);
+    fs::remove_dir_all(&tmp).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(out, "ABORT_ERR,native,poll");
+}
+
 #[test]
 fn cli_host_fs_errno_streams_timers_spawn_readline_zlib_crypto() {
     let tmp = std::env::temp_dir().join(format!("ibex-standalone-it-{}", std::process::id()));

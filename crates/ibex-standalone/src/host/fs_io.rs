@@ -27,7 +27,7 @@ pub(super) enum Output {
     Bytes(Vec<u8>, bool),
     Path(String),
     File(Descriptor),
-    Stat(fs::Metadata),
+    Stat(fs::Metadata, bool),
     AssetStat(u64, bool),
     Entries(Vec<Entry>, bool),
 }
@@ -37,7 +37,7 @@ pub(super) enum FileOp {
     ReadAll(bool),
     Write(Vec<u8>, Option<u64>),
     WriteAll(Vec<u8>, bool),
-    Stat,
+    Stat(bool),
     Sync(bool),
     Truncate(u64),
     Chmod(u32),
@@ -55,7 +55,7 @@ impl Descriptor {
             let (len, pos, text) = match op {
                 FileOp::Read(n, pos) => (n, pos, false),
                 FileOp::ReadAll(text) => (bytes.len(), None, text),
-                FileOp::Stat => return Ok(Output::AssetStat(bytes.len() as u64, false)),
+                FileOp::Stat(_) => return Ok(Output::AssetStat(bytes.len() as u64, false)),
                 FileOp::Close => return Ok(Output::Done),
                 _ => return Err(bad_fd()),
             };
@@ -72,7 +72,7 @@ impl Descriptor {
         };
         let mut file = file;
         match op {
-            FileOp::Stat => return file.metadata().map(Output::Stat),
+            FileOp::Stat(big) => return file.metadata().map(|meta| Output::Stat(meta, big)),
             FileOp::ReadAll(text) => {
                 const MAX: u64 = i32::MAX as u64;
                 let meta = file.metadata()?;
@@ -141,7 +141,7 @@ pub(super) enum Operation {
     ReadStdin(bool),
     WriteFile(Vec<u8>, i32, u32, bool),
     Exists,
-    Stat(bool),
+    Stat { link: bool, big: bool },
     ReadDir(bool, bool),
     Mkdir(bool, u32),
     Mkdtemp,
@@ -263,7 +263,7 @@ impl Operation {
             Self::Exists => {
                 return Ok(Output::Exists(vfs.exists(path) || Path::new(path).exists()));
             }
-            Self::Stat(link) => {
+            Self::Stat { link, big } => {
                 if let Some((size, dir)) = vfs.stat(path) {
                     return Ok(Output::AssetStat(size, dir));
                 }
@@ -272,7 +272,7 @@ impl Operation {
                 } else {
                     fs::metadata(path)
                 };
-                return meta.map(Output::Stat);
+                return meta.map(|meta| Output::Stat(meta, big));
             }
             Self::ReadDir(types, recursive) => {
                 let mut entries = Vec::new();

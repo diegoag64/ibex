@@ -192,11 +192,13 @@ export function init(host, handle) {
 
   // Match components and globstars separately. One row of reachable offsets
   // avoids recursive backtracking through adjacent wildcards.
-  function globRow(values, pattern, wildcard, consumes, accepts) {
+  function globRow(values, pattern, wildcard, consumes, accepts, requireTail = false) {
     const row = new Uint8Array(values.length + 1);
     row[0] = 1;
-    for (const token of pattern) {
+    for (let j = 0; j < pattern.length; j++) {
+      const token = pattern[j];
       if (token === wildcard) {
+        if (requireTail && j === pattern.length-1) row[values.length] = 0;
         for (let i = 0; i < values.length; i++) {
           if (row[i] && consumes(values[i])) row[i+1] = 1;
         }
@@ -235,11 +237,11 @@ export function init(host, handle) {
 
   function pathGlob(win, input, pattern) {
     const parts = (win ? input.replaceAll("\\","/") : input).split(/\/+/);
-    const globs = pattern.split(/[\\/]+/);
+    const globs = pattern.split(/[\\/]+/).filter((g,i,a) => g !== "**" || a[i-1] !== "**");
     const last = globs[globs.length-1];
     if (parts.length > 1 && parts[parts.length-1] === "" && last && last !== "**") parts.pop();
-    if (last === "**" && globs.length > 1 && parts.length < globs.length) return false;
-    return globRow(parts, globs, "**", part => !part.startsWith("."), globComponent);
+    // A trailing /** needs a separator, even when an earlier ** matched no directories.
+    return globRow(parts, globs, "**", part => !part.startsWith("."), globComponent, globs.length > 1);
   }
 
   // --- node:os (reads live refreshed osInfo — safe across IBS0 snapshots!) ---
@@ -540,22 +542,51 @@ export function init(host, handle) {
     return new Uint8Array(buf.buffer, buf.byteOffset + offset, length);
   }
 
-  class Stats {
-    constructor(raw) {
-      for (const key of ["dev","mode","nlink","uid","gid","rdev","blksize","ino","size","blocks"])
-        this[key] = raw[key] ?? 0;
-      for (const key of ["atime","mtime","ctime","birthtime"]) {
-        const ms = this[key+"Ms"] = raw[key+"Ms"] ?? 0;
-        this[key] = new Date(ms);
-      }
+  const statKeys = ["dev","mode","nlink","uid","gid","rdev","blksize","ino","size","blocks"];
+  const timeKeys = ["atime","mtime","ctime","birthtime"];
+  class StatsBase {
+    isFile() { return (Number(this.mode) & 0o170000) === 0o100000; }
+    isDirectory() { return (Number(this.mode) & 0o170000) === 0o040000; }
+    isSymbolicLink() { return (Number(this.mode) & 0o170000) === 0o120000; }
+    isBlockDevice() { return (Number(this.mode) & 0o170000) === 0o060000; }
+    isCharacterDevice() { return (Number(this.mode) & 0o170000) === 0o020000; }
+    isFIFO() { return (Number(this.mode) & 0o170000) === 0o010000; }
+    isSocket() { return (Number(this.mode) & 0o170000) === 0o140000; }
+  }
+  // Polling and directory scans usually only inspect numeric fields. Cache
+  // each Date on first access, preserving assignments before or after a read.
+  for (const key of timeKeys) {
+    Object.defineProperty(StatsBase.prototype,key,{
+      configurable:true, enumerable:true,
+      get() {
+        const date = new Date(Math.round(Number(this[key+"Ms"])));
+        this[key] = date;
+        return date;
+      },
+      set(value) { Object.defineProperty(this,key,{value,configurable:true,writable:true,enumerable:true}); },
+    });
+  }
+  let warnedStats = false;
+  function Stats(...fields) {
+    if (!warnedStats) {
+      warnedStats = true;
+      proc.emitWarning("fs.Stats constructor is deprecated.", "DeprecationWarning", "DEP0180");
     }
-    isFile() { return (this.mode & 0o170000) === 0o100000; }
-    isDirectory() { return (this.mode & 0o170000) === 0o040000; }
-    isSymbolicLink() { return (this.mode & 0o170000) === 0o120000; }
-    isBlockDevice() { return (this.mode & 0o170000) === 0o060000; }
-    isCharacterDevice() { return (this.mode & 0o170000) === 0o020000; }
-    isFIFO() { return (this.mode & 0o170000) === 0o010000; }
-    isSocket() { return (this.mode & 0o170000) === 0o140000; }
+    const result = Object.create(Stats.prototype);
+    let i = 0;
+    for (const key of statKeys) result[key] = fields[i++];
+    for (const key of timeKeys) result[key+"Ms"] = fields[i++];
+    return result;
+  }
+  Object.setPrototypeOf(Stats.prototype, StatsBase.prototype);
+  class BigIntStats extends StatsBase {}
+  function makeStats(raw, big) {
+    const result = Object.create(big ? BigIntStats.prototype : Stats.prototype);
+    for (const key of statKeys) result[key] = big ? BigInt(raw[key] ?? 0) : raw[key] ?? 0;
+    for (const key of timeKeys)
+      result[key+"Ms"] = big ? (raw[key+"Ns"] ?? 0n) / 1000000n : raw[key+"Ms"] ?? 0;
+    if (big) for (const key of timeKeys) result[key+"Ns"] = raw[key+"Ns"] ?? 0n;
+    return result;
   }
   function abortError(signal) {
     return Object.assign(new Error("The operation was aborted"),
@@ -619,10 +650,16 @@ export function init(host, handle) {
       [fileTarget(file), bytes, flags, mode, !!opts?.flush], cb, null, opts?.signal);
   }
   function stat(link, cb, path, opts) {
+    const optional = opts?.throwIfNoEntry === false;
+    const missing = e => e?.code === "ENOENT" || (!link && e?.code === "ENOTDIR");
+    const complete = optional && cb && !link
+      ? (e, value) => missing(e) ? cb(null,undefined) : cb(e,value)
+      : cb;
     try {
-      return run("fsStat", [toPathStr(path),link], cb, raw => new Stats(raw));
+      const big = !!opts?.bigint;
+      return run("fsStat", [toPathStr(path),link,big], complete, raw => makeStats(raw,big));
     } catch (e) {
-      if (cb || opts?.throwIfNoEntry !== false || e.code !== "ENOENT") throw e;
+      if (cb || !optional || !missing(e)) throw e;
     }
   }
   function pathEncoding(opts) {
@@ -789,11 +826,168 @@ export function init(host, handle) {
   method("read", read, false);
   method("write", write, false);
   method("close", (cb, fd) => run("fsCloseFd",[fdValue(fd)],cb), false);
-  method("fstat", (cb, fd) => run("fsFstat",[fdValue(fd)],cb, raw => new Stats(raw)), false);
+  method("fstat", (cb, fd, opts) => {
+    const big = !!opts?.bigint;
+    return run("fsFstat",[fdValue(fd),big],cb, raw => makeStats(raw,big));
+  }, false);
   method("fsync", (cb, fd) => run("fsFsync",[fdValue(fd)],cb), false);
   method("fdatasync", (cb, fd) => run("fsFdatasync",[fdValue(fd)],cb), false);
   method("fchmod", (cb, fd, mode) => run("fsFchmod",[fdValue(fd),fileMode(mode)],cb), false);
   method("ftruncate", (cb, fd, len) => run("fsFtruncate",[fdValue(fd),checkInt(len??0,"len",Number.MAX_SAFE_INTEGER)],cb), false);
+  if (host.fsWatch) {
+    // @ref LLP 0019.003#41-file-io — native subscriptions share an OS monitor.
+    // A close can race a queued event, so check the ID again on delivery.
+    const watchers = new Map();
+    handle.onFsWatch = (id, rename, value) => watchers.get(id)?.(rename, value);
+    function watchOptions(options) {
+      if (options == null) return {};
+      if (typeof options === "string") return {encoding:options};
+      if (typeof options !== "object" || Array.isArray(options))
+        throw invalidType("options", "a string or object");
+      for (const key of ["persistent","recursive"])
+        if (options[key] !== undefined && typeof options[key] !== "boolean")
+          throw invalidType("options." + key, "a boolean");
+      if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
+        throw invalidType("options.signal", "an AbortSignal");
+      return options;
+    }
+    function ignoreTests(ignore) {
+      if (ignore == null) return [];
+      return (Array.isArray(ignore) ? ignore : [ignore]).map(test => {
+        if (typeof test === "function") return test;
+        if (test instanceof RegExp) return name => test.test(name);
+        if (typeof test !== "string") throw invalidType("options.ignore", "a glob, RegExp or function");
+        if (!test) throw fsError("ERR_INVALID_ARG_VALUE","Expected a non-empty glob");
+        return name => pathMod.matchesGlob(pathMod.basename(name),test) || pathMod.matchesGlob(name,test);
+      });
+    }
+    class FSWatcher extends EventEmitter {
+      ref() { if (this._id) host.fsWatch(this._id,1); return this; }
+      unref() { if (this._id) host.fsWatch(this._id,2); return this; }
+      close() {
+        const id = this._id;
+        if (!id) return;
+        this._id = 0;
+        host.fsWatch(id,3);
+        this._abort?.[Symbol.dispose]();
+        const callback = watchers.get(id);
+        watchers.delete(id);
+        proc.nextTick(() => { callback.destroy?.(); this.emit("close"); });
+      }
+    }
+    fsMod.watch = function watch(filename, options, listener) {
+      const path = toPathStr(filename);
+      if (typeof options === "function") { listener = options; options = undefined; }
+      const opts = watchOptions(options);
+      const convert = pathEncoding(opts);
+      const tests = ignoreTests(opts.ignore);
+      const watcher = new FSWatcher();
+      if (listener !== undefined) watcher.on("change", checkCallback(listener));
+      function dispatch(rename, value) {
+        if (rename === undefined) {
+          watcher.close();
+          watcher.emit("error",fileError(value));
+        } else if (!tests.some(test => test(value))) {
+          watcher.emit("change",rename ? "rename" : "change",convert ? convert(value) : value);
+        }
+      }
+      const id = ++sequence;
+      try { host.fsWatch(id,0,path,!!opts.recursive); }
+      catch (e) { e.filename = path; throw fileError(e); }
+      watcher._id = id;
+      watchers.set(id,handle._ctx.captureCallback(dispatch,"FSEVENTWRAP",true));
+      if (opts.persistent === false) watcher.unref();
+      if (opts.signal) watcher._abort = EventEmitter.addAbortListener(opts.signal, () => watcher.close());
+      return watcher;
+    };
+    fsPromises.watch = async function* watch(filename, options) {
+      const opts = watchOptions(options);
+      const max = checkInt(opts.maxQueue ?? 2048, "options.maxQueue");
+      const overflow = opts.overflow ?? "ignore";
+      if (overflow !== "ignore" && overflow !== "error")
+        throw fsError("ERR_INVALID_ARG_VALUE","Invalid overflow behavior");
+      if (opts.signal?.aborted) throw abortError(opts.signal);
+      const queue = [];
+      let wake, error, done = false;
+      const watcher = fsMod.watch(filename,opts,(eventType,name) => {
+        if (queue.length < max) queue.push({eventType, filename:name});
+        else if (overflow === "error") {
+          error = fsError("ERR_FS_WATCH_QUEUE_OVERFLOW","File watch queue overflow",Error);
+          watcher.close();
+        } else proc.emitWarning("File watch queue overflow");
+        wake?.();
+      });
+      watcher.on("error",err => { error = err; wake?.(); });
+      watcher.on("close",() => { done = true; wake?.(); });
+      try {
+        while (true) {
+          if (opts.signal?.aborted) throw abortError(opts.signal);
+          if (error) throw error;
+          if (queue.length) yield queue.shift();
+          else if (done) return;
+          else {
+            await new Promise(resolve => { wake = resolve; });
+            wake = undefined;
+          }
+        }
+      } finally { watcher.close(); }
+    };
+
+    // watchFile compares stat results even when a name has no inode to watch.
+    // Share one poll and never overlap requests for the same filename.
+    const polling = new Map();
+    class StatWatcher extends EventEmitter {
+      constructor(path, opts) {
+        super();
+        this._path = path;
+        this._ref = opts.persistent !== false;
+        this._interval = checkInt(opts.interval ?? 5007, "interval");
+        this._bigint = !!opts.bigint;
+        this._poll();
+      }
+      ref() { this._ref = true; this._timer?.ref(); return this; }
+      unref() { this._ref = false; this._timer?.unref(); return this; }
+      stop() {
+        if (polling.get(this._path) !== this) return;
+        polling.delete(this._path);
+        clearTimeout(this._timer);
+        proc.nextTick(() => this.emit("stop"));
+      }
+      _poll() {
+        fsMod.stat(this._path, {bigint:this._bigint}, (err, current) => {
+          if (polling.get(this._path) !== this) return;
+          const previous = this._previous;
+          const changed = previous ? !!err !== this._missing || (!err &&
+            ["mtimeMs","ctimeMs","mtimeNs","ctimeNs","size","ino","mode","nlink","uid","gid"].some(k => current[k] !== previous[k])) : !!err;
+          this._missing = !!err;
+          const now = current || makeStats({},this._bigint);
+          if (!err || !previous) this._previous = now;
+          this._timer = setTimeout(() => this._poll(), this._interval);
+          if (!this._ref) this._timer.unref();
+          if (changed) this.emit("change", now, previous || makeStats({},this._bigint));
+        });
+      }
+    }
+    fsMod.watchFile = function watchFile(filename, options, listener) {
+      const path = pathResolve(toPathStr(filename));
+      if (typeof options === "function") { listener = options; options = undefined; }
+      checkCallback(listener);
+      let watcher = polling.get(path);
+      if (!watcher) {
+        watcher = new StatWatcher(path,options ?? {});
+        polling.set(path,watcher);
+      }
+      return watcher.on("change",listener);
+    };
+    fsMod.unwatchFile = function unwatchFile(filename, listener) {
+      const watcher = polling.get(pathResolve(toPathStr(filename)));
+      if (!watcher) return;
+      if (typeof listener === "function") watcher.removeListener("change",listener);
+      else watcher.removeAllListeners("change");
+      if (!watcher.listenerCount("change")) watcher.stop();
+    };
+  }
+
   const readFileSync = fsMod.readFileSync;
   const custom = Symbol.for("nodejs.util.promisify.custom");
   function readPromise(fd, ...args) {

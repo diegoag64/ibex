@@ -102,75 +102,89 @@ pub fn reset_fd_table() {
     });
 }
 
-fn stat_value(vm: &mut Vm, meta: &fs::Metadata) -> Result<Value, Value> {
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0);
+// @ref LLP 0019.003#41-file-io — preserve inode numbers and nanosecond
+// fractions before any conversion to a JavaScript Number.
+fn stat_value(vm: &mut Vm, meta: &fs::Metadata, big: bool) -> Result<Value, Value> {
+    use ibex_vm::bigint::{BigIntVal, alloc_bigint};
     #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::MetadataExt;
-        meta.mode() as f64
-    };
-    #[cfg(not(unix))]
-    let mode = if meta.is_dir() {
-        0o40755 as f64
-    } else {
-        0o100644 as f64
-    };
-
-    let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
+    use std::os::unix::fs::MetadataExt;
+    let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 16)
         .map_err(|_| throw_io(vm, "OOM"))?;
-    let r_o = vm.push_root(Value::from_object(obj));
-    let set_res = (|| -> Result<(), Value> {
-        set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
-        set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            for (name, value) in [
-                ("dev", meta.dev() as f64),
-                ("ino", meta.ino() as f64),
-                ("rdev", meta.rdev() as f64),
-                ("nlink", meta.nlink() as f64),
-                ("blocks", meta.blocks() as f64),
-                ("blksize", meta.blksize() as f64),
-                (
-                    "ctimeMs",
-                    meta.ctime() as f64 * 1000.0 + meta.ctime_nsec() as f64 / 1e6,
-                ),
-                (
-                    "atimeMs",
-                    meta.atime() as f64 * 1000.0 + meta.atime_nsec() as f64 / 1e6,
-                ),
-                (
-                    "birthtimeMs",
-                    meta.created()
-                        .ok()
-                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0., |time| time.as_secs_f64() * 1000.0),
-                ),
-            ] {
-                set_prop(vm, r_o, name, Value::from_f64(value))?;
-            }
-            set_prop(vm, r_o, "uid", Value::from_f64(meta.uid() as f64))?;
-            set_prop(vm, r_o, "gid", Value::from_f64(meta.gid() as f64))?;
+    let root = vm.push_root(Value::from_object(obj));
+    let result = (|| -> Result<(), Value> {
+        let fields = [
+            ("size", meta.len()),
+            #[cfg(unix)]
+            ("mode", u64::from(meta.mode())),
+            #[cfg(not(unix))]
+            ("mode", if meta.is_dir() { 0o40755 } else { 0o100644 }),
+            #[cfg(unix)]
+            ("dev", meta.dev()),
+            #[cfg(unix)]
+            ("ino", meta.ino()),
+            #[cfg(unix)]
+            ("rdev", meta.rdev()),
+            #[cfg(unix)]
+            ("nlink", meta.nlink()),
+            #[cfg(unix)]
+            ("blocks", meta.blocks()),
+            #[cfg(unix)]
+            ("blksize", meta.blksize()),
+            #[cfg(unix)]
+            ("uid", u64::from(meta.uid())),
+            #[cfg(unix)]
+            ("gid", u64::from(meta.gid())),
+        ];
+        for (key, n) in fields {
+            let val = if big {
+                alloc_bigint(vm, &BigIntVal::from_u64(n)).map_err(|_| throw_io(vm, "OOM"))?
+            } else {
+                Value::from_f64(n as f64)
+            };
+            set_prop(vm, root, key, val)?;
         }
-        set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
-        set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
-        set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
-        set_prop(
-            vm,
-            r_o,
-            "isSymlink",
-            Value::from_bool(meta.file_type().is_symlink()),
-        )
+        let time = |value: io::Result<std::time::SystemTime>| -> i128 {
+            let Ok(value) = value else { return 0 };
+            match value.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            }
+        };
+        for (ms_key, ns_key, ns) in [
+            ("mtimeMs", "mtimeNs", time(meta.modified())),
+            ("atimeMs", "atimeNs", time(meta.accessed())),
+            ("birthtimeMs", "birthtimeNs", time(meta.created())),
+            #[cfg(unix)]
+            (
+                "ctimeMs",
+                "ctimeNs",
+                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            ),
+        ] {
+            if big {
+                let seconds = BigIntVal::from_i64((ns / 1_000_000_000) as i64);
+                let exact = seconds
+                    .mul(&BigIntVal::from_u64(1_000_000_000))
+                    .add(&BigIntVal::from_i64((ns % 1_000_000_000) as i64));
+                let value = alloc_bigint(vm, &exact).map_err(|_| throw_io(vm, "OOM"))?;
+                set_prop(vm, root, ns_key, value)?;
+            } else {
+                let millis = (ns / 1_000_000) as f64 + (ns % 1_000_000) as f64 / 1e6;
+                set_prop(vm, root, ms_key, Value::from_f64(millis))?;
+            }
+        }
+        for (key, value) in [
+            ("isFile", meta.is_file()),
+            ("isDirectory", meta.is_dir()),
+            ("isSymlink", meta.file_type().is_symlink()),
+        ] {
+            set_prop(vm, root, key, Value::from_bool(value))?;
+        }
+        Ok(())
     })();
-    let out = vm.root_at(r_o);
-    vm.pop_roots(r_o);
-    set_res?;
+    let out = vm.root_at(root);
+    vm.pop_roots(root);
+    result?;
     Ok(out)
 }
 
@@ -294,6 +308,25 @@ pub(super) fn has_open_files() -> bool {
 }
 
 fn descriptor(id: i32, op: FileOp) -> Operation {
+    // fstat may inspect a standard stream without adopting or closing it.
+    #[cfg(unix)]
+    if matches!(op, FileOp::Stat(_)) && (0..=2).contains(&id) {
+        use std::os::fd::AsFd;
+        let file = match id {
+            0 if EMBEDDED_CONFIG
+                .with(|c| c.borrow().as_ref().is_none_or(|cfg| cfg.allow_stdin)) =>
+            {
+                io::stdin().as_fd().try_clone_to_owned()
+            }
+            1 => io::stdout().as_fd().try_clone_to_owned(),
+            2 => io::stderr().as_fd().try_clone_to_owned(),
+            _ => return Operation::Descriptor(None, op),
+        };
+        return Operation::Descriptor(
+            file.ok().map(|fd| Arc::new(Descriptor::Disk(fd.into()))),
+            op,
+        );
+    }
     // Take an owned reference at submission, before close can remove this number.
     let file = FD_TABLE.with(|table| {
         if matches!(op, FileOp::Close) {
@@ -319,7 +352,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
     let (syscall, action) = match op {
         OP_FS_OPEN => ("open", Operation::Open(int(1, 0), int(2, 0o666) as u32)),
         OP_FS_CLOSE_FD => ("close", descriptor(fd, FileOp::Close)),
-        OP_FS_FSTAT => ("fstat", descriptor(fd, FileOp::Stat)),
+        OP_FS_FSTAT => ("fstat", descriptor(fd, FileOp::Stat(flag(1)))),
         OP_FS_READ_FD => {
             let size = arg(1).as_f64().unwrap_or(0.0);
             if !(0.0..=67108864.0).contains(&size) {
@@ -378,7 +411,10 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         }
         OP_FS_STAT => (
             if flag(1) { "lstat" } else { "stat" },
-            Operation::Stat(flag(1)),
+            Operation::Stat {
+                link: flag(1),
+                big: flag(2),
+            },
         ),
         OP_FS_READDIR => ("scandir", Operation::ReadDir(flag(1), flag(2))),
         OP_FS_EXISTS => ("access", Operation::Exists),
@@ -448,7 +484,7 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
             });
             Ok(Value::from_f64(id as f64))
         }
-        Output::Stat(meta) => stat_value(vm, &meta),
+        Output::Stat(meta, big) => stat_value(vm, &meta, big),
         Output::AssetStat(size, dir) => asset_stat(vm, size, dir),
         Output::Entries(entries, types) => dir_values(vm, entries, types, proto),
         Output::Path(s) => alloc_str_val(vm, &s),

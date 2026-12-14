@@ -64,6 +64,7 @@ ibex-vm = { path = "../ibex-vm", features = ["host-error-stack", "host-async-con
 ibex-web-core = { path = "../ibex-web-core", features = ["compressed-shims"] }
 ibex-web-data = { path = "../ibex-web-data", optional = true }
 libc = "0.2"
+notify = "9.0"
 oxc_resolver = { version = "11", optional = true }
 unicode-normalization = "0.1.26"
 

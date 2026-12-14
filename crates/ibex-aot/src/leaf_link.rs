@@ -253,14 +253,7 @@ fn link_driver_inner(
     {
         cmd.arg("-Wl,-dead_strip");
         cmd.args(["-lm", "-lpthread"]);
-        // Standalone AOT runtime with `+net` links `rustls-platform-verifier` / `security-framework`.
-        if rt_lib
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.contains("standalone"))
-        {
-            cmd.args(["-framework", "CoreFoundation", "-framework", "Security"]);
-        }
+        crate::link_standalone_frameworks(&mut cmd, rt_lib);
     }
 
     let out = cmd

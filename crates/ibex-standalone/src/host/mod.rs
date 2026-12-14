@@ -24,6 +24,7 @@ mod dns_ops;
 pub mod event_loop;
 mod fs_io;
 pub mod fs_ops;
+mod fs_watch;
 #[cfg(feature = "net")]
 mod http_client_ops;
 #[cfg(feature = "net")]
@@ -176,6 +177,7 @@ impl Drop for CliHostHandle {
                 el.children.clear();
                 #[cfg(unix)]
                 el.channels.clear();
+                el.watches = Default::default();
                 el.shutdown_network();
             }
         });
@@ -302,6 +304,7 @@ impl CliHostHandle {
             #[cfg(feature = "workers")]
             HostEvent::Worker(event) => workers::deliver(self, vm, event),
             HostEvent::Fs(event) => fs_ops::deliver(self, vm, *event),
+            HostEvent::FsWatch(event) => fs_watch::deliver(self, vm, *event),
             HostEvent::StdinEof => {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
                 self.call_hook(vm, "onStdinEof", &[])
@@ -879,6 +882,7 @@ fn install_cli_host_inner(
         ops.push(("ipc", ipc::IPC));
         ops.push(("asyncContext", proc_ops::OP_ASYNC_CONTEXT));
         ops.push(("heapStats", proc_ops::OP_HEAP_STATS));
+        ops.push(("fsWatch", fs_watch::WATCH));
         ops.push(("rss", proc_ops::OP_RSS));
         ops.push(("viewNames", proc_ops::OP_VIEW_NAMES));
     }
@@ -1058,6 +1062,7 @@ fn dispatch_cli_host(
     match op {
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
+        fs_watch::WATCH => fs_watch::dispatch(vm, args),
         #[cfg(unix)]
         ipc::IPC => ipc::dispatch(vm, args),
         child_ops::SPAWN_SYNC | child_ops::SPAWN..=child_ops::KILL => child_ops::dispatch(vm, args, op),

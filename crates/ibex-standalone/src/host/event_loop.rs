@@ -1,6 +1,7 @@
 //! Unified single-threaded `EventLoop` for `ibex-standalone` (`LLP 0019`).
 //!
-//! Zero `tokio` / `mio` bytes in the default `cli` stub:
+//! No Tokio runtime in the default `cli` stub. The optional filesystem activity
+//! on Linux uses mio inside notify's inotify backend.
 //! - Monotonic timer min-heap (`setTimeout`/`setInterval`/`setImmediate`, `.ref()`/`.unref()`).
 //! - Channel (`std::sync::mpsc`) fed by lazy helper threads: live non-EOF `process.stdin` chunks
 //!   (unblocking MCP `StdioServerTransport` & `node:readline`), real async `child_process.spawn`
@@ -32,6 +33,7 @@ pub enum HostEvent {
     #[cfg(feature = "workers")]
     Worker(super::workers::Event),
     Fs(Box<super::fs_ops::FsEvent>),
+    FsWatch(Box<super::fs_watch::Event>),
     StdinChunk(Vec<u8>),
     StdinEof,
     ChildRead(u64, u8, Vec<u8>),
@@ -99,6 +101,7 @@ pub struct EventLoop {
     #[cfg(unix)]
     pub(super) channels: HashMap<u64, super::ipc::Channel>,
     pub(super) pending_fs: usize,
+    pub(super) watches: super::fs_watch::Watches,
     active_net_handles: usize,
     #[cfg(feature = "net")]
     pub(super) tcp: super::tcp_ops::TcpHandles,
@@ -130,6 +133,7 @@ impl EventLoop {
             #[cfg(unix)]
             channels: HashMap::new(),
             pending_fs: 0,
+            watches: Default::default(),
             active_net_handles: 0,
             #[cfg(feature = "net")]
             tcp: Default::default(),
@@ -356,6 +360,7 @@ impl EventLoop {
             || self.stdin_refed
             || self.children.values().any(ChildControl::active)
             || self.pending_fs > 0
+            || self.watches.active()
             || self.active_net_handles > 0
             || has_net_server
     }
@@ -369,8 +374,8 @@ impl EventLoop {
             || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]
         let has_net_server = false;
-        if self.pending_fs > 0 || super::fs_ops::has_open_files() {
-            return Err("cannot capture --snapshot with pending filesystem operations or open files".to_string());
+        if self.pending_fs > 0 || super::fs_ops::has_open_files() || !self.watches.is_empty() {
+            return Err("cannot capture --snapshot with pending filesystem operations or open files or watchers".to_string());
         }
         #[cfg(unix)]
         if !self.channels.is_empty() {
