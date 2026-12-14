@@ -26,7 +26,7 @@ mod threadsafe;
 mod values;
 mod work;
 
-pub(super) use lifetime::sweep;
+pub(super) use lifetime::{has_weak_roots, sweep};
 pub(super) use work::{complete, has_work};
 
 type Raw = *mut c_void;
@@ -127,10 +127,9 @@ impl Drop for Library {
 }
 
 #[derive(Default)]
-struct Host {
+pub(super) struct Host {
     workers: work::Pool,
     callbacks: HashMap<usize, threadsafe::CallbackQueue>,
-    last_major: u64,
     functions: Vec<Function>,
     environments: Vec<Rc<Env>>,
     libraries: HashMap<PathBuf, Library>,
@@ -224,7 +223,7 @@ impl Env {
 }
 
 fn host(vm: &mut Vm) -> Option<&mut Host> {
-    vm.host_native_state.as_deref_mut()?.downcast_mut()
+    super::source_loader::NativeState::get_mut(vm)?.addons.as_mut()
 }
 
 fn load_error(vm: &mut Vm, message: &str) -> Value {
@@ -268,15 +267,8 @@ pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         lib.init
     } else {
         let lib = Library::open(&path).map_err(|e| load_error(vm, &e))?;
-        if vm.host_native_state.is_none() {
-            vm.host_native_state = Some(Box::<Host>::default());
-            // Neither snapshots nor templates can restore live library handles.
-            vm.abort_hooks.inc_live_resources();
-        }
         let init = lib.init;
-        let Some(h) = host(vm) else {
-            return Err(load_error(vm, "Native host unavailable"));
-        };
+        let h = super::source_loader::NativeState::ensure(vm)?.addons.get_or_insert_default();
         h.libraries.insert(path, lib);
         init
     };

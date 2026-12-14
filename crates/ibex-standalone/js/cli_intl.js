@@ -1,0 +1,34 @@
+// @ref LLP 0019.003#31-paths — locale sorting for package and dependency names.
+export function init(compare, lockdown) {
+  // An embedder may have locked the realm before installing the CLI host.
+  if (!Object.isExtensible(Intl)) return;
+  const slots = new WeakMap();
+  function Collator(locales, options = {}) {
+    if (!new.target) return new Collator(locales, options);
+    const locale = Intl.getCanonicalLocales(locales)[0] || new Intl.NumberFormat().resolvedOptions().locale;
+    const opt = (key, allowed, fallback) => {
+      const value = options[key];
+      if (value === undefined) return fallback;
+      const str = String(value);
+      if (!allowed.includes(str)) throw new RangeError("Invalid " + key);
+      return str;
+    };
+    const usage = opt("usage", ["sort"], "sort");
+    const sensitivity = opt("sensitivity", ["base","accent","case","variant"], "variant");
+    const numeric = !!options.numeric;
+    const caseFirst = opt("caseFirst", ["upper","lower","false"], "false");
+    const ignorePunctuation = !!options.ignorePunctuation;
+    const bound = (a,b) => compare(locale, sensitivity, numeric, caseFirst, ignorePunctuation, `${a}`, `${b}`);
+    slots.set(this, {bound, options:{locale, usage, sensitivity, ignorePunctuation, collation:"default", numeric, caseFirst}});
+  }
+  Object.defineProperties(Collator.prototype, {
+    compare:{get(){ return slots.get(this).bound; }, configurable:true},
+    resolvedOptions:{value:function resolvedOptions(){ return {...slots.get(this).options}; }, writable:true, configurable:true},
+    [Symbol.toStringTag]:{value:"Intl.Collator", configurable:true},
+  });
+  Object.defineProperty(Intl, "Collator", {value:Collator, writable:true, configurable:true});
+  if (lockdown) {
+    Object.freeze(Collator.prototype);
+    Object.freeze(Collator);
+  }
+}

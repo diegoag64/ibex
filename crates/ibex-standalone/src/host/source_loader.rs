@@ -9,6 +9,66 @@ use ibex_vm::coerce::to_string_val;
 use ibex_vm::{Vm, VmError, alloc_external_native_fn, register_named_external_native};
 use std::path::Path;
 
+// @ref LLP 0019.003#6-source-loader — live resources share the VM's reset and snapshot boundary.
+#[cfg(any(feature = "wasm", all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
+#[derive(Default)]
+pub(super) struct NativeState {
+    last_major: u64,
+    #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+    pub(super) addons: Option<super::node_api::Host>,
+    #[cfg(feature = "wasm")]
+    pub(super) wasm: super::wasm::State,
+}
+
+#[cfg(any(feature = "wasm", all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
+impl NativeState {
+    pub(super) fn get(vm: &Vm) -> Option<&Self> {
+        vm.host_native_state.as_deref()?.downcast_ref()
+    }
+
+    pub(super) fn get_mut(vm: &mut Vm) -> Option<&mut Self> {
+        vm.host_native_state.as_deref_mut()?.downcast_mut()
+    }
+
+    // @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — one checkpoint for all resources between turns.
+    pub(super) fn sweep(vm: &mut Vm, idle: bool) -> Result<(), VmError> {
+        let epoch = vm.reclaim_telemetry().3;
+        let Some(state) = Self::get(vm) else { return Ok(()) };
+        #[cfg(feature = "wasm")]
+        let (has_wasm, pressure) = state.wasm.needs_sweep();
+        #[cfg(not(feature = "wasm"))]
+        let (has_wasm, pressure) = (false, false);
+        if !idle && !pressure && epoch == state.last_major {
+            return Ok(());
+        }
+        #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+        let has_addons = state.addons.as_ref().is_some_and(super::node_api::has_weak_roots);
+        #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
+        let has_addons = false;
+        if !has_wasm && !has_addons {
+            return Ok(());
+        }
+        vm.clear_weak_refs()?;
+        Self::get_mut(vm).unwrap().last_major = vm.reclaim_telemetry().3;
+        #[cfg(feature = "wasm")]
+        if has_wasm { super::wasm::sweep(vm); }
+        #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+        if has_addons { super::node_api::sweep(vm)?; }
+        Ok(())
+    }
+
+    pub(super) fn ensure(vm: &mut Vm) -> Result<&mut Self, Value> {
+        if vm.host_native_state.is_none() {
+            vm.host_native_state = Some(Box::<Self>::default());
+            vm.abort_hooks.inc_live_resources();
+        }
+        if Self::get(vm).is_none() {
+            return Err(throw_io(vm, "Native host unavailable"));
+        }
+        Ok(Self::get_mut(vm).unwrap())
+    }
+}
+
 /// Install only for a trusted source file, after installing the normal CLI host.
 pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
     let entry = entry
@@ -41,6 +101,8 @@ pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
     );
     vm.pop_roots(root);
     result?;
+    #[cfg(feature = "wasm")]
+    super::wasm::install(vm)?;
     vm.function_compiler = Some(|vm, src| {
         let mut stack = Vec::new();
         vm.capture_raw_stack(&mut stack);
@@ -84,8 +146,19 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         } else {
             cjs
         };
-        let Ok(found) = resolver.resolve(Path::new(&path), &spec) else {
-            return Ok(Value::UNDEFINED);
+        let found = match resolver.resolve(Path::new(&path), &spec) {
+            Ok(found) => found,
+            Err(e @ oxc_resolver::ResolveError::PackagePathNotExported { .. }) => {
+                let err = throw_io(vm, &e.to_string());
+                let root = vm.push_root(err);
+                if let Ok(code) = alloc_str_val(vm, "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+                    let _ = super::set_prop(vm, root, "code", code);
+                }
+                let out = vm.root_at(root);
+                vm.pop_roots(root);
+                return Err(out);
+            }
+            Err(_) => return Ok(Value::UNDEFINED),
         };
         return alloc_str_val(vm, &found.path().to_string_lossy());
     }
@@ -110,7 +183,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             "ibex: this runtime dependency requires bundling",
         ));
     };
-    match vm.run_module(out.ibc_bytes) {
+    match vm.run_source_module(out.ibc_bytes, out.source_files) {
         Ok(namespace) => Ok(namespace),
         Err(VmError::Thrown(_)) => Err(vm.roots.pending_exception),
         Err(e) => Err(throw_io(vm, &e.to_string())),

@@ -9,6 +9,31 @@ export function init(load, entry, loadAddon) {
   let main;
   let request;
 
+  // @ref LLP 0019.003#6-source-loader — hooks may replace the source or
+  // delegate back to the precompiled initializer. Never run both by default.
+  const extensions = Module._extensions = Object.create(null);
+  const delegated = new WeakMap();
+  function compile(content, filename) {
+    if (typeof content !== "string" || typeof filename !== "string") throw new TypeError("Expected source and filename");
+    const body = content.replace(/^\uFEFF/, "").replace(/^#![^\r\n]*/, "");
+    const wrapper = Function("exports", "require", "module", "__filename", "__dirname", body);
+    return wrapper.call(this.exports, this.exports, bindRequire(this), this, filename, pathDirname(filename));
+  }
+  Module.prototype._compile = compile;
+  function javascript(mod, filename) {
+    const init = delegated.get(mod);
+    if (init && mod.filename === filename && mod._compile === compile) return init(mod);
+    return mod._compile(readFileSync(filename, "utf8"), filename);
+  }
+  function json(mod, filename) {
+    const init = delegated.get(mod);
+    if (init) return init(mod);
+    mod.exports = JSON.parse(readFileSync(filename, "utf8").replace(/^\uFEFF/, ""));
+  }
+  extensions[".js"] = javascript;
+  extensions[".json"] = json;
+  if (loadAddon) extensions[".node"] = (mod, path) => proc.dlopen(mod, path);
+
   // @ref LLP 0019.003#61-native-addons — cache and roll back .node files just like other CJS modules.
   if (loadAddon) proc.dlopen = function dlopen(mod, filename, flags) {
     if (flags !== undefined) throw Object.assign(new Error("Custom dlopen flags are unavailable"), {code:"ERR_NOT_IMPLEMENTED"});
@@ -78,6 +103,7 @@ export function init(load, entry, loadAddon) {
     }
     require.resolve = resolve;
     require.cache = cache;
+    require.extensions = extensions;
     require.main = main;
     return require;
   }
@@ -107,9 +133,13 @@ export function init(load, entry, loadAddon) {
       return cached.exports;
     }
     const init = pending[path];
-    const native = loadAddon && path.endsWith(".node");
-    if (!init && !native && !path.endsWith(".json")) {
-      if (!/\.(cjs|js)$/.test(path)) {
+    const dot = path.lastIndexOf(".");
+    const ext = dot > path.lastIndexOf("/") ? path.slice(dot) : "";
+    const loader = extensions[ext] || extensions[".js"];
+    const script = ext === ".js" || ext === ".cjs";
+    const direct = ext === ".json" || (ext === ".node" ? loadAddon : !script && loader !== javascript);
+    if (!init && !direct) {
+      if (!script) {
         const err = new Error("Unsupported runtime module: " + path);
         err.code = "ERR_NOT_IMPLEMENTED";
         throw err;
@@ -135,9 +165,12 @@ export function init(load, entry, loadAddon) {
       mod.filename = path;
       mod.paths = searchPaths(mod.path);
       Object.defineProperty(mod, "require", { value: bindRequire(mod), writable: true, configurable: true });
-      if (native) proc.dlopen(mod, path);
-      else if (init) init(mod);
-      else mod.exports = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+      if (init && (loader === javascript && mod._compile === compile || loader === json)) init(mod);
+      else {
+        if (init) delegated.set(mod, init);
+        try { loader(mod, path); }
+        finally { if (init) delegated.delete(mod); }
+      }
       mod.loaded = true;
       return mod.exports;
     } catch (err) {

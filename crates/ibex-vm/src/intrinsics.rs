@@ -751,6 +751,11 @@ pub(crate) fn dispatch_proto_misc(
             if !crate::proxy::is_callable(vm, this_val) {
                 return Err(vm.make_type_error("Function.prototype.toString requires a function"));
             }
+            #[cfg(feature = "host-source-text")]
+            if let Some(text) = vm.function_source_text(this_val) {
+                return vm.alloc_str(&text).map(Value::from_string)
+                    .map_err(|_| vm.make_range_error("Out of memory"));
+            }
             let a_name = vm.wk.name;
             let nv = crate::object::get_prop_by_atom(vm, this_val, a_name);
             let name = if nv.is_string() {

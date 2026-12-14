@@ -53,6 +53,12 @@ fn main() {
     if env::var_os("CARGO_FEATURE_BUILDER").is_some() {
         compile_shim(&out_dir, "js/cli_loader.js", "cli_loader.ibc");
     }
+    if env::var_os("CARGO_FEATURE_WASM").is_some() {
+        compile_shim(&out_dir, "js/cli_wasm.js", "cli_wasm.ibc");
+    }
+    if env::var_os("CARGO_FEATURE_INTL").is_some() {
+        compile_shim(&out_dir, "js/cli_intl.js", "cli_intl.ibc");
+    }
     compile_shim(&out_dir, "js/cli_console.js", "cli_console.ibc");
     compile_shim(&out_dir, "js/cli_stack.js", "cli_stack.ibc");
     compile_shim(&out_dir, "js/cli_diagnostics.js", "cli_diagnostics.ibc");

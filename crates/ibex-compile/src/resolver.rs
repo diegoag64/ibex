@@ -125,6 +125,10 @@ pub trait ModuleResolver {
         None
     }
 
+    /// @ref LLP 0019.003#6-source-loader — source hosts may retain the parsed file
+    /// and byte ranges indexed by local function ID. Never serialized in IBC.
+    fn record_function_sources(&mut self, _base: u16, _text: &str, _ranges: Vec<std::ops::Range<u32>>) {}
+
     /// Allow a closed graph to read the CommonJS entry's module record.
     /// Does not provide a runtime resolver or a callable require binding.
     fn allow_require_main(&self) -> bool {
@@ -168,7 +172,7 @@ pub fn compile_with_resolver(
         None
     };
     graph
-        .compile_with_report(entry_idx, checkpoint, resolver.source_loader())
+        .compile_with_report(entry_idx, checkpoint, Some(resolver))
         .map(|(b, _)| b)
 }
 
@@ -827,8 +831,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         self,
         entry_idx: usize,
         checkpoint: Option<&str>,
-        registration: Option<&'static str>,
+        mut resolver: Option<&mut dyn ModuleResolver>,
     ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
+        let registration = resolver.as_deref().and_then(ModuleResolver::source_loader);
         // 1. Analyze ESM export tables across all modules.
         let meta: Vec<ModMeta> = self
             .nodes
@@ -1098,6 +1103,14 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     let line_index =
                         LineIndex::with_source_map_and_offset(node.source, sm, line_offset);
                     let analysis = analyses[mod_idx].as_ref().unwrap();
+                    if registration.is_some()
+                        && let Some(host) = resolver.as_deref_mut()
+                    {
+                        let ranges = crate::debug_info::function_ranges(analysis, node.source);
+                        if ranges.iter().any(|r| !r.is_empty()) {
+                            host.record_function_sources(fn_base, node.source, ranges);
+                        }
+                    }
                     let boundary_ctx = if self.opts.check_boundaries {
                         node.program.map(|prog| {
                             crate::boundary_check::BoundaryCtx::from_program(

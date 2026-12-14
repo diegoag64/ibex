@@ -104,6 +104,32 @@ impl<'a> LineIndex<'a> {
     }
 }
 
+// @ref LLP 0019.003#6-source-loader — preserve original spelling, including comments.
+// Method functions start at their parameter list. Use the enclosing property
+// instead, and the entire class for an explicit or synthesized constructor.
+pub(crate) fn function_ranges(analysis: &Analysis<'_>, source: &str) -> Vec<std::ops::Range<u32>> {
+    analysis.functions.iter().enumerate().map(|(id, unit)| {
+        let id = id as u16;
+        let span = if let Some(&class) = analysis.ctor_class.get(&id) {
+            analysis.classes[class as usize].class.span
+        } else if let Some(&(mut span, is_static)) = analysis.method_spans.get(&id) {
+            if is_static && let Some(rest) = span.source_text(source).strip_prefix("static") {
+                span.start = span.end - rest.trim_start().len() as u32;
+            }
+            span
+        } else {
+            match unit {
+                Unit::Function(f) => f.span,
+                Unit::Arrow(f) => f.span,
+                Unit::EmptyConstructor(c) => c.span,
+                Unit::DerivedEmptyConstructor(cid) => analysis.classes[*cid as usize].class.span,
+                _ => return 0..0,
+            }
+        };
+        span.start..span.end
+    }).collect()
+}
+
 fn unit_span_start(unit: Unit<'_>, analysis: &Analysis<'_>) -> Option<u32> {
     match unit {
         Unit::Script(p) => p

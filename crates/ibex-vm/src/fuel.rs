@@ -364,6 +364,14 @@ impl Vm {
     /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution or while draining
     /// microtasks; call `resume_with_fuel(extra)` to continue cleanly until `Completed`.
     pub fn run_module_stepped(&mut self, ibc_bytes: Vec<u8>) -> Result<RunOutcome, VmError> {
+        self.run_module_stepped_with(ibc_bytes, |_| {})
+    }
+
+    pub(crate) fn run_module_stepped_with(
+        &mut self,
+        ibc_bytes: Vec<u8>,
+        init: impl FnOnce(&mut crate::modules_rt::LoadedModule),
+    ) -> Result<RunOutcome, VmError> {
         self.sync_heap_from_state();
         let reentrant = self.roots.active_frames > 0;
         if !reentrant {
@@ -374,6 +382,7 @@ impl Vm {
         }
         let prev_mod = self.active_module;
         let mod_id = self.load_module_id(ibc_bytes)?;
+        init(&mut self.modules[mod_id as usize]);
         let entry_fn = self.modules[mod_id as usize].entry_func;
         let code_ptr = match self.ensure_verified_in(mod_id, entry_fn) {
             Ok(p) => p,

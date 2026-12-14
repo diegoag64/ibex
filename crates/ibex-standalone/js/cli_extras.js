@@ -198,6 +198,23 @@ export function init(host, handle) {
     }
 
     function createHash(alg) { return new Hash(alg); }
+    function hash(algorithm, data, options = "hex") {
+      const invalid = msg => Object.assign(new TypeError(msg), {code:"ERR_INVALID_ARG_TYPE"});
+      if (typeof algorithm !== "string") throw invalid("Expected a hash algorithm");
+      if (typeof data !== "string" && !ArrayBuffer.isView(data)) throw invalid("Expected a string or view");
+      if (!options || (typeof options !== "string" && typeof options !== "object")) throw invalid("Expected encoding or options");
+      const enc = typeof options === "string" ? options : options.outputEncoding ?? "hex";
+      if (enc !== "buffer" && !Buffer.isEncoding(enc)) {
+        throw Object.assign(new TypeError("Invalid output encoding"), {code:"ERR_INVALID_ARG_VALUE"});
+      }
+      const raw = host.cryptoHash(algorithm.toLowerCase(), typeof data === "string"
+        ? Buffer.from(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      if (options.outputLength !== undefined && options.outputLength !== raw.byteLength) {
+        throw new Error("Invalid digest length");
+      }
+      const result = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
+      return enc === "buffer" ? result : result.toString(enc);
+    }
     function createHmac(alg, key) { return new Hmac(alg, key); }
 
     function pbkdf2Sync(password, salt, iterations, keylen, digest) {
@@ -217,7 +234,8 @@ export function init(host, handle) {
 
     const cryptoMod = {
       randomBytes, randomFill, randomFillSync, randomUUID, randomInt, timingSafeEqual,
-      createHash, createHmac, pbkdf2Sync, pbkdf2, hkdfSync,
+      hash, createHash, createHmac, pbkdf2Sync, pbkdf2, hkdfSync,
+      getRandomValues: view => cryptoMod.webcrypto.getRandomValues(view),
       webcrypto: globalThis.crypto,
       getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
     };

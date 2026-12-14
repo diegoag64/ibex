@@ -383,6 +383,37 @@ globalThis.__p6_out = [
     );
 }
 
+// @ref LLP 0019.003#6-source-loader — package exports constrain optional dependencies at execution.
+#[cfg(feature = "builder")]
+#[test]
+fn source_optional_imports_respect_package_exports() {
+    let tmp = std::env::temp_dir().join(format!("ibex-exports-{}", std::process::id()));
+    let pkg = tmp.join("node_modules/component");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("package.json"), r#"{"exports":{".":"./main.cjs"}}"#).unwrap();
+    fs::write(pkg.join("main.cjs"), "module.exports = 42;").unwrap();
+    fs::write(pkg.join("private.js"), "console.log('private');").unwrap();
+    fs::write(
+        tmp.join("main.cjs"),
+        r#"
+console.log(require('component'));
+try { require('component/private.js'); } catch (err) { console.log(err.code); }
+try { require.resolve('component/private.js'); } catch (err) { console.log(err.code); }
+import('component/private.js').catch(err => console.log(err.code));
+console.log('sync');
+"#,
+    ).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&tmp)
+        .args(["run", "--bundler", "native", "main.cjs"])
+        .env("IBEX_GC_STRESS", "1")
+        .output().unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let code = "ERR_PACKAGE_PATH_NOT_EXPORTED";
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("42\n{code}\n{code}\nsync\n{code}\n"));
+}
+
 // @ref LLP 0019.003#6-source-loader — generated validators execute in the global scope of a trusted file.
 #[cfg(feature = "builder")]
 #[test]
@@ -400,6 +431,42 @@ fn source_function_constructors_and_closed_host() {
         r#"
 const assert = require('node:assert/strict');
 const local = 7;
+function sample(/*argument*/ n) { return n * 2; }
+Object.defineProperty(sample, 'name', {get() {throw Error('unexpected access')}});
+assert.equal(String(sample), 'function sample(/*argument*/ n) { return n * 2; }');
+class Example { constructor(x) { this.x = x } static async read(o) { return o.x } }
+assert.equal(Example.toString(), 'class Example { constructor(x) { this.x = x } static async read(o) { return o.x } }');
+assert.equal(Example.read.toString(), 'async read(o) { return o.x }');
+assert.equal(({f() { return 42 }}).f.toString(), 'f() { return 42 }');
+assert.equal((x => x * 2).toString(), 'x => x * 2');
+const fs = require('node:fs');
+const dep = './late' + '.cjs';
+fs.writeFileSync(dep, 'module.exports = function later() { return 42 };');
+const later = require(dep);
+fs.unlinkSync(dep);
+assert.equal(later.toString(), 'function later() { return 42 }');
+const Module = require('node:module');
+assert.equal(require.extensions, Module._extensions);
+assert.equal(Module.createRequire(__filename).extensions, require.extensions);
+const original = require.extensions['.js'];
+let calls = 0;
+require.extensions['.js'] = (mod, file) => { calls++; original(mod, file); };
+const custom = './source.' + 'custom';
+fs.writeFileSync(custom, 'external input');
+fs.writeFileSync('sibling.cjs', 'module.exports = 40;');
+require.extensions['.custom'] = () => { throw Error('first load'); };
+assert.throws(() => require(custom), /first load/);
+assert.equal(require.cache[require.resolve(custom)], undefined);
+require.extensions['.custom'] = (mod, file) => mod._compile(
+  'exports.answer = require("./sibling.cjs") + 2;' +
+  'exports.link = this === module.exports && module === require.cache[__filename];', file);
+const obj = require(custom);
+assert.equal(obj.answer, 42);
+assert(obj.link);
+assert.equal(require(custom), obj);
+assert.equal(calls, 1);
+require.extensions['.js'] = original;
+delete require.extensions['.custom'];
 Object.defineProperty(globalThis, '__ibex_fn_ctor__', {value: 123});
 const make = Function('limit', 'return ({x}={}) => x >= limit');
 assert.equal(make(2)({x:3}), true);
@@ -658,4 +725,78 @@ w.end(() => {
 log.push('returned');"#,
     );
     assert_eq!(out, "false false 2 ab true returned one two failed 0 true");
+}
+
+// @ref LLP 0019.003#31-paths — npm uses the presence of Intl to select Collator.
+#[cfg(feature = "intl")]
+#[test]
+fn intl_package_sort_uses_bound_compare_and_locale() {
+    assert_eq!(
+        run_cli_js(r#"
+            const en = new Intl.Collator("en", {numeric:true});
+            const compare = en.compare;
+            const sv = Intl.Collator("sv");
+            const names = ['pkg10', 'pkg2', 'ä', 'z'];
+            globalThis.__p6_out = [compare === en.compare, names.slice().sort(compare).join(),
+              names.slice().sort(sv.compare).join(), Object.keys(globalThis).includes("Intl")].join('/');
+        "#),
+        "true/ä,pkg2,pkg10,z/pkg10,pkg2,z,ä/false"
+    );
+}
+
+// @ref LLP 0019.003#62-webassembly — move objects while using exported memory and functions.
+#[cfg(feature = "wasm")]
+#[test]
+fn source_webassembly_interprets_and_synchronizes_memory() {
+    let tmp = std::env::temp_dir().join(format!("ibex-wasm-{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let main = tmp.join("main.mjs");
+    // Original module with a 1..3 page memory, a byte increment exported
+    // twice, a trapping store, memory.grow, and numeric globals/functions.
+    fs::write(&main, r#"
+import assert from 'node:assert/strict';
+const W = WebAssembly;
+assert(!Object.keys(globalThis).includes('Intl'));
+const raw = Buffer.from('AGFzbQEAAAABGAVgAX8Bf2AAAGAAAX9gAX4BfmACfXwBfAMGBQABAgMEBQQBAQEDBgsCfwBBKgt+AUJ7CwdGCQZtZW1vcnkCAARiYXNlAwAHbXV0YWJsZQMBA2luYwAABWFsaWFzAAAEdHJhcAABBGdyb3cAAgRsb25nAAMFZmxvYXQABAo5BRQAIAAgAC0AAEEBajoAACAALQAACwoAQQFBBzoAAAALBgBBAUAACwcAIABCAn4LCAAgALsgAaAL', 'base64');
+assert(W.validate(raw));
+assert(!W.validate(raw.subarray(1)));
+assert.throws(() => new W.Module(raw.subarray(1)), W.CompileError);
+const module = await W.compile(raw);
+assert.equal(W.Module.exports(module).map(x => x.name).join(), 'memory,base,mutable,inc,alias,trap,grow,long,float');
+const {exports:e} = await W.instantiate(module);
+assert(e.memory instanceof W.Memory && e.base instanceof W.Global);
+assert(Object.isFrozen(e) && e.inc === e.alias);
+const a = new Uint8Array(e.memory.buffer);
+a[0] = e.base.value - 1;
+assert.equal(e.inc(0), 42);
+assert.equal(a[0], 42);
+assert.throws(() => e.trap(), W.RuntimeError);
+assert.equal(a[1], 7);
+assert.equal(e.grow(), 1);
+assert.equal(a.byteLength, 0);
+const prev = e.memory.buffer;
+assert.equal(e.memory.grow(0), 2);
+assert.equal(prev.byteLength, 0);
+assert.throws(() => e.memory.grow(2), RangeError);
+assert.equal(new Uint8Array(e.memory.buffer)[0], 42);
+e.mutable.value = 9n;
+assert.equal(e.long(e.mutable.value), 18n);
+assert.equal(e.float(2.5, 0.75), 3.25);
+const other = await W.instantiate(raw);
+assert.equal(other.instance.exports.inc(0), 1);
+const imported = new W.Module(Buffer.from("AGFzbQEAAAABBQFgAX8AAgkBA2VudgFmAAA=", "base64"));
+assert.equal(W.Module.imports(imported)[0].module, "env");
+assert.throws(() => new W.Instance(imported, {env:{}}), W.LinkError);
+const {inc} = new W.Instance(module).exports;
+setTimeout(() => console.log(inc(0), e.alias(0)), 1);
+"#).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .arg(main)
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(tmp);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"1 43\n");
+    assert_eq!(run_cli_js("globalThis.__p6_out = typeof WebAssembly;"), "undefined");
 }

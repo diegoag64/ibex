@@ -39,6 +39,8 @@ pub mod proc_ops;
 mod strings;
 #[cfg(feature = "builder")]
 mod source_loader;
+#[cfg(feature = "wasm")]
+mod wasm;
 #[cfg(feature = "net")]
 mod tcp_ops;
 #[cfg(feature = "builder")]
@@ -230,10 +232,10 @@ impl CliHostHandle {
                 self.idle_since.set(None);
             }
 
-            #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+            #[cfg(any(feature = "wasm", all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
             if vm.host_native_state.is_some() {
                 let idle = !has_active_work(vm);
-                node_api::sweep(vm, idle)?;
+                source_loader::NativeState::sweep(vm, idle)?;
                 self.drain_jobs(vm)?;
             }
 
@@ -823,6 +825,13 @@ fn install_cli_host_inner(
     // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
     if standalone {
         strings::install(vm, mod_id)?;
+        #[cfg(feature = "intl")]
+        {
+            let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
+                .map_err(|_| VmError::OutOfMemory)?;
+            run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")),
+                &[Value::from_object(collate), Value::from_bool(lockdown)])?;
+        }
         let sites = alloc_external_native_fn(vm, "callSites", mod_id, proc_ops::OP_CALL_SITES)
             .map_err(|_| VmError::OutOfMemory)?;
         let capture = run_shim_init(vm, CLI_STACK_IBC, &[Value::from_object(sites)])?;
@@ -1064,6 +1073,8 @@ fn dispatch_cli_host(
 ) -> Result<Value, Value> {
     match op {
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
+        #[cfg(feature = "intl")]
+        strings::COLLATE => strings::collate(vm, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
         fs_watch::WATCH => fs_watch::dispatch(vm, args),
         #[cfg(unix)]

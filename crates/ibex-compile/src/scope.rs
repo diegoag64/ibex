@@ -304,6 +304,7 @@ pub(crate) struct Analysis<'a> {
     pub class_ids: FxHashMap<u32, u16>,
     pub ctor_class: FxHashMap<u16, u16>,
     pub non_constructors: FxHashSet<u16>,
+    pub method_spans: FxHashMap<u16, (oxc_span::Span, bool)>,
     pub fn_class_ctx: FxHashMap<u16, MethodClassCtx>,
     pub obj_home_spans: FxHashSet<u32>,
     pub fn_home_obj: FxHashMap<u16, u32>,
@@ -445,6 +446,7 @@ impl<'a> Analysis<'a> {
         function_ids.insert(root, 0);
         let mut fn_names = FxHashMap::default();
         let mut non_constructors: FxHashSet<u16> = FxHashSet::default();
+        let mut method_spans = FxHashMap::default();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::Function(f) if f.body.is_some() => {
@@ -457,6 +459,9 @@ impl<'a> Analysis<'a> {
                         functions.push(Unit::Function(f));
                         match nodes.parent_kind(node.id()) {
                             AstKind::MethodDefinition(m) => {
+                                if source_loader.is_some() {
+                                    method_spans.insert(id, (m.span, m.r#static));
+                                }
                                 if m.kind == MethodDefinitionKind::Constructor {
                                     // Will be named after class in analyze_classes if available.
                                     fn_names.insert(id, "<ctor>".to_string());
@@ -477,6 +482,9 @@ impl<'a> Analysis<'a> {
                             AstKind::ObjectProperty(m) => {
                                 if m.method || m.kind != PropertyKind::Init {
                                     non_constructors.insert(id);
+                                    if source_loader.is_some() {
+                                        method_spans.insert(id, (m.span, false));
+                                    }
                                 }
                                 if f.id.is_none()
                                     && let Some(k) = crate::aggregate::static_key(&m.key)
@@ -548,6 +556,7 @@ impl<'a> Analysis<'a> {
             class_ids: FxHashMap::default(),
             ctor_class: FxHashMap::default(),
             non_constructors,
+            method_spans,
             fn_class_ctx: FxHashMap::default(),
             obj_home_spans: FxHashSet::default(),
             fn_home_obj: FxHashMap::default(),

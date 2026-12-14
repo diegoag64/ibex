@@ -74,3 +74,53 @@ pub(super) fn normalize(vm: &mut Vm, receiver: Value, args: &[Value]) -> Result<
     }
     Ok(Value::from_string(alloc_utf16_units(vm, &result)?))
 }
+
+#[cfg(feature = "intl")]
+pub(super) const COLLATE: u16 = 133;
+
+// @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — use compiled CLDR data across platforms.
+#[cfg(feature = "intl")]
+pub(super) fn collate(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    use icu_collator::{
+        Collator, CollatorPreferences,
+        options::{AlternateHandling, CaseLevel, CollatorOptions, Strength},
+        preferences::{CollationCaseFirst, CollationNumericOrdering},
+    };
+    let [locale, sensitivity, numeric, first, ignore, left, right] = args else {
+        return Err(vm.make_type_error("Expected collation options and two strings"));
+    };
+    if ![locale, sensitivity, first, left, right].iter().all(|s| s.is_string()) {
+        return Err(vm.make_type_error("Expected strings"));
+    }
+    let locale = to_string_val(vm, *locale)?.parse::<icu_locale::Locale>()
+        .map_err(|_| vm.make_range_error("Invalid collation locale"))?;
+    let mut prefs = CollatorPreferences::from(locale);
+    prefs.numeric_ordering = Some(if numeric.as_bool() == Some(true) {
+        CollationNumericOrdering::True
+    } else {
+        CollationNumericOrdering::False
+    });
+    prefs.case_first = Some(match to_string_val(vm, *first)?.as_str() {
+        "upper" => CollationCaseFirst::Upper,
+        "lower" => CollationCaseFirst::Lower,
+        _ => CollationCaseFirst::False,
+    });
+    let mut opts = CollatorOptions::default();
+    opts.strength = Some(match to_string_val(vm, *sensitivity)?.as_str() {
+        "base" => Strength::Primary,
+        "case" => {
+            opts.case_level = Some(CaseLevel::On);
+            Strength::Primary
+        }
+        "accent" => Strength::Secondary,
+        _ => Strength::Tertiary,
+    });
+    if ignore.as_bool() == Some(true) {
+        opts.alternate_handling = Some(AlternateHandling::Shifted);
+    }
+    let comp = Collator::try_new(prefs, opts)
+        .map_err(|_| vm.make_range_error("Unsupported collation"))?;
+    let a = value_to_utf16_units(vm, *left)?;
+    let b = value_to_utf16_units(vm, *right)?;
+    Ok(Value::from_f64(comp.compare_utf16(&a, &b) as i8 as f64))
+}

@@ -17,6 +17,7 @@ static BUNDLER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Result of compiling an entry (and its transitive module graph) directly to `.ibc` bytecode.
 pub struct CompiledEntry {
+    pub source_files: Vec<ibex_vm::modules_rt::FunctionSourceFile>,
     pub ibc_bytes: Vec<u8>,
     pub used_node: Vec<String>,
     pub required_profile: StubProfile,
@@ -156,6 +157,7 @@ fn compile_with_mode(
             NativeCompileResult::Compiled(out) => {
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
                 return Ok(CompiledEntry {
+                    source_files: out.source_files,
                     ibc_bytes: out.ibc_bytes,
                     used_node: out.used_node,
                     required_profile: out.required_profile,
@@ -204,6 +206,7 @@ fn compile_with_mode(
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
 
     Ok(CompiledEntry {
+        source_files: Vec::new(),
         ibc_bytes,
         used_node,
         required_profile,
@@ -350,7 +353,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["ChildProcess","spawnSync","execFileSync","execSync","spawn","execFile","exec","fork"]),
     ("node:console", &["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"]),
-    ("node:crypto", &["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
+    ("node:crypto", &["hash","getRandomValues","randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
     ("node:async_hooks", &["AsyncLocalStorage","AsyncResource","createHook","executionAsyncId","triggerAsyncId","executionAsyncResource"]),
     ("node:diagnostics_channel", &["Channel","channel","subscribe","unsubscribe","hasSubscribers","BoundedChannel","boundedChannel","tracingChannel"]),
     ("node:dns/promises", &["lookup","lookupService","getDefaultResultOrder","setDefaultResultOrder","NODATA","FORMERR","SERVFAIL","NOTFOUND","NOTIMP","REFUSED","BADQUERY","BADNAME","BADFAMILY","BADRESP","CONNREFUSED","TIMEOUT","EOF","FILE","NOMEM","DESTRUCTION","BADSTR","BADFLAGS","NONAME","BADHINTS","NOTINITIALIZED","LOADIPHLPAPI","ADDRGETNETWORKPARAMS","CANCELLED"]),

@@ -277,9 +277,8 @@ unsafe extern "C" fn napi_unref_threadsafe_function(env: *const Env, handle: Raw
 }
 
 fn callback(vm: &Vm, id: usize) -> Option<&CallbackQueue> {
-    vm.host_native_state
-        .as_deref()?
-        .downcast_ref::<Host>()?
+    crate::host::source_loader::NativeState::get(vm)?
+        .addons.as_ref()?
         .callbacks
         .get(&id)
 }

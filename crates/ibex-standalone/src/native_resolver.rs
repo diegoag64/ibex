@@ -39,6 +39,7 @@ pub struct CompiledIbxLeaf {
 
 /// Output of [`compile_entry_native`].
 pub struct NativeCompileOutcome {
+    pub source_files: Vec<ibex_vm::modules_rt::FunctionSourceFile>,
     pub ibc_bytes: Vec<u8>,
     pub used_node: Vec<String>,
     pub required_profile: StubProfile,
@@ -124,6 +125,7 @@ pub(crate) enum GraphMode {
 }
 
 struct StandaloneResolver {
+    source_files: Vec<ibex_vm::modules_rt::FunctionSourceFile>,
     mode: GraphMode,
     entry_canon: PathBuf,
     inline_entry: Option<(String, String)>,
@@ -155,6 +157,7 @@ impl StandaloneResolver {
             TrustedCacheDir::open(false)
         };
         Self {
+            source_files: Vec::new(),
             mode: GraphMode::Closed,
             entry_canon,
             inline_entry: None,
@@ -466,6 +469,12 @@ impl ModuleResolver for StandaloneResolver {
         (!matches!(self.mode, GraphMode::Closed)).then_some(SOURCE_LOADER)
     }
 
+    fn record_function_sources(&mut self, base: u16, text: &str, ranges: Vec<std::ops::Range<u32>>) {
+        self.source_files.push(ibex_vm::modules_rt::FunctionSourceFile {
+            base, text: text.to_owned(), ranges,
+        });
+    }
+
     fn allow_require_main(&self) -> bool {
         matches!(self.mode, GraphMode::Closed)
     }
@@ -660,7 +669,10 @@ impl StandaloneResolver {
 
         let resolution = match resolver.resolve(importer_dir, spec) {
             Ok(r) => r,
-            Err(e @ oxc_resolver::ResolveError::NotFound(_)) if can_defer => {
+            // @ref LLP 0019.003#6-source-loader — optional imports may probe a
+            // private subpath. Let JS handle the failure at the call site.
+            Err(e @ (oxc_resolver::ResolveError::NotFound(_)
+                | oxc_resolver::ResolveError::PackagePathNotExported { .. })) if can_defer => {
                 return Err(ResolveError::deferred_load(e.to_string()));
             }
             Err(e) => {
@@ -881,6 +893,7 @@ pub(crate) fn compile_graph(
             }
             let required_profile = resolver.required_profile();
             Ok(NativeCompileResult::Compiled(NativeCompileOutcome {
+                source_files: resolver.source_files,
                 ibc_bytes,
                 used_node: resolver.used_node.into_iter().collect(),
                 required_profile,
@@ -968,6 +981,7 @@ pub fn compile_inline_source(
             diagnostics: e.diagnostics,
         })?;
         return Ok(NativeCompileOutcome {
+            source_files: Vec::new(),
             ibc_bytes,
             used_node: Vec::new(),
             required_profile: resolver.required_profile(),
@@ -997,6 +1011,7 @@ pub fn compile_inline_source(
             }
             let required_profile = resolver.required_profile();
             Ok(NativeCompileOutcome {
+                source_files: resolver.source_files,
                 ibc_bytes,
                 used_node: resolver.used_node.into_iter().collect(),
                 required_profile,

@@ -4,7 +4,7 @@ export function init() {
   // Set enumerability before lockdown makes global descriptors permanent.
   // Leave any globals supplied by the application alone.
   for (const key of [
-    "console", "DOMException", "TextEncoder", "TextDecoder", "URLSearchParams", "URL",
+    "console", "Intl", "DOMException", "TextEncoder", "TextDecoder", "URLSearchParams", "URL",
     "Event", "CustomEvent", "EventTarget", "AbortSignal", "AbortController", "Performance",
     "ByteLengthQueuingStrategy", "CountQueuingStrategy", "ReadableStream",
     "ReadableStreamDefaultReader", "ReadableStreamDefaultController", "ReadableStreamBYOBReader",

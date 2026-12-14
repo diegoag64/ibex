@@ -353,27 +353,15 @@ pub(super) fn teardown(env: &Env) {
     }
 }
 
-// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — clear only between completed turns.
-pub(in crate::host) fn sweep(vm: &mut Vm, idle: bool) -> Result<(), VmError> {
-    let Some(h) = host(vm) else { return Ok(()) };
-    if !h.environments.iter().any(|e| {
+pub(in crate::host) fn has_weak_roots(h: &Host) -> bool {
+    h.environments.iter().any(|e| {
         !e.lifetime.bindings.borrow().is_empty()
-            || e.lifetime
-                .references
-                .borrow()
-                .values()
-                .any(|r| r.count == 0)
-    }) {
-        return Ok(());
-    }
-    let epoch = h.last_major;
-    if !idle && vm.reclaim_telemetry().3 == epoch {
-        return Ok(());
-    }
-    vm.clear_weak_refs()?;
-    let epoch = vm.reclaim_telemetry().3;
-    let h = host(vm).unwrap();
-    h.last_major = epoch;
+            || e.lifetime.references.borrow().values().any(|r| r.count == 0)
+    })
+}
+
+pub(in crate::host) fn sweep(vm: &mut Vm) -> Result<(), VmError> {
+    let Some(h) = host(vm) else { return Ok(()) };
     for env in h.environments.clone() {
         loop {
             let dead = env

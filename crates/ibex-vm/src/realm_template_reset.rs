@@ -355,6 +355,8 @@ impl Vm {
                 self.roots.mod_strings.push(tm.mod_strings.clone());
                 self.roots.obj_tmpl_slots.push(obj_slots);
                 self.modules.push(LoadedModule {
+                    #[cfg(feature = "host-source-text")]
+                    source_files: Vec::new(),
                     bytes: Arc::clone(&tm.bytes),
                     header: tm.header,
                     funcs: funcs.into_boxed_slice(),

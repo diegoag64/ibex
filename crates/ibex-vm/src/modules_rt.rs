@@ -166,8 +166,18 @@ where
     }
 }
 
+/// @ref LLP 0019.003#6-source-loader — optional original input for Function.prototype.toString.
+#[cfg(feature = "host-source-text")]
+pub struct FunctionSourceFile {
+    pub base: u16,
+    pub text: String,
+    pub ranges: Vec<std::ops::Range<u32>>,
+}
+
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
 pub struct LoadedModule {
+    #[cfg(feature = "host-source-text")]
+    pub(crate) source_files: Vec<FunctionSourceFile>,
     pub bytes: Arc<[u8]>,
     pub header: IbcHeader,
     pub funcs: Box<[FuncExecMeta]>,
@@ -203,6 +213,28 @@ impl LoadedModule {
 }
 
 impl Vm {
+    #[cfg(feature = "host-source-text")]
+    pub(crate) fn function_source_text(&self, val: Value) -> Option<String> {
+        let ptr = val.as_ptr().filter(|_| val.is_object())?;
+        // SAFETY: only ClosureCell carries a module ID and function index.
+        let (module, id) = unsafe {
+            let raw = self.heap.ptr_to_raw(ptr);
+            if (*(raw as *const CellHeader)).kind() != Some(CellKind::Closure) {
+                return None;
+            }
+            let cl = &*(raw as *const ibex_heap::ClosureCell);
+            (cl.module_id as usize, cl.header.extra)
+        };
+        let files = &self.modules.get(module)?.source_files;
+        let index = files.partition_point(|f| u32::from(f.base) <= id);
+        let file = files.get(index.checked_sub(1)?)?;
+        let span = file.ranges.get((id - u32::from(file.base)) as usize)?;
+        if span.is_empty() {
+            return None;
+        }
+        file.text.get(span.start as usize..span.end as usize).map(str::to_owned)
+    }
+
     #[inline]
     pub fn current_module(&self) -> Option<&LoadedModule> {
         self.modules.get(self.active_module as usize)
@@ -388,6 +420,8 @@ impl Vm {
         let empty_doubles: Arc<[f64]> = Arc::from([]);
         let header = view.header;
         self.modules.push(LoadedModule {
+            #[cfg(feature = "host-source-text")]
+            source_files: Vec::new(),
             bytes,
             header,
             funcs,

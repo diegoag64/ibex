@@ -1376,7 +1376,24 @@ impl Vm {
 
     /// Load and execute an `.ibc` module's entry function, returning its result `Value`.
     pub fn run_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
-        match self.run_module_stepped(ibc_bytes)? {
+        let result = self.run_module_stepped(ibc_bytes)?;
+        self.finish_module(result)
+    }
+
+    /// @ref LLP 0019.003#6-source-loader — attach original text before the entry runs,
+    /// including when a computed require loads another graph reentrantly.
+    #[cfg(feature = "host-source-text")]
+    pub fn run_source_module(
+        &mut self,
+        ibc_bytes: Vec<u8>,
+        files: Vec<crate::modules_rt::FunctionSourceFile>,
+    ) -> Result<Value, VmError> {
+        let result = self.run_module_stepped_with(ibc_bytes, |m| m.source_files = files)?;
+        self.finish_module(result)
+    }
+
+    fn finish_module(&mut self, result: RunOutcome) -> Result<Value, VmError> {
+        match result {
             RunOutcome::Completed(v) => Ok(v),
             RunOutcome::OutOfFuel => {
                 if self.last_stop_context.is_none() {

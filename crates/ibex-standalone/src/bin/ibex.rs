@@ -626,6 +626,7 @@ fn report_vm_error(vm: &Vm, err: &VmError) {
 fn execute_run(opts: RunOpts) -> i32 {
     let mut print_result = false;
     let mut source_entry = None;
+    let mut source_files = Vec::new();
     let js_entry;
     let (ibc_bytes, required_profile, script_label) = match opts.source {
         RunSource::File(ref requested) => {
@@ -702,6 +703,7 @@ fn execute_run(opts: RunOpts) -> i32 {
                         Ok(c) => {
                             if c.bundler_used == "native" {
                                 source_entry = Some(path);
+                                source_files = c.source_files;
                             }
                             (c.ibc_bytes, c.required_profile, label)
                         }
@@ -832,7 +834,7 @@ fn execute_run(opts: RunOpts) -> i32 {
         return EXIT_RUNTIME_ERROR;
     }
 
-    match vm.run_module(ibc_bytes) {
+    match vm.run_source_module(ibc_bytes, source_files) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);

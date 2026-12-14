@@ -250,7 +250,7 @@ fn run(
     let _ = parent.send(HostEvent::Worker(Event::Online(id)));
     let compiled = compile_for_run(&path, BundlerMode::Native).map_err(|e| e.message)?;
     install_source_loader(&mut vm, &path).map_err(|e| e.to_string())?;
-    let result = vm.run_module(compiled.ibc_bytes).and_then(|value| {
+    let result = vm.run_source_module(compiled.ibc_bytes, compiled.source_files).and_then(|value| {
         if let Some(reason) = vm.promise_rejection(value) {
             return Err(VmError::Thrown(vm.inspect_thrown(reason).summary));
         }
