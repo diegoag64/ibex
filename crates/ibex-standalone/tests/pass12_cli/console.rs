@@ -69,6 +69,45 @@ console.log('ok');
     }
 }
 
+// @ref LLP 0019.003#32-binary-data — binary delimiters, view bounds and partial writes.
+#[test]
+fn buffer_search_and_encoding_respect_slice_boundaries() {
+    let dir = TempDir::new("binary_frames");
+    fs::write(dir.path().join("frames.cjs"), r#"
+const assert = require('node:assert/strict');
+const head = new Uint8Array([1,2,3,4]).subarray(1,3);
+Object.defineProperty(head, 'length', {value:999});
+const bytes = Buffer.concat([head,Buffer.from('abcabc')]);
+assert.equal(bytes.toString('hex'), '0203616263616263');
+assert.equal(bytes.lastIndexOf('abc'), 5);
+assert.equal(bytes.lastIndexOf(Buffer.from('abc'), -4), 2);
+assert.equal(bytes.indexOf(new Uint8Array([98,99]), 4), 6);
+assert.equal(bytes.includes('abc', 3, 7), false);
+assert.equal(bytes.indexOf('', 10, 7), 7);
+assert.equal(bytes.toString('utf8', -4, 2), '\x02\x03');
+assert.equal(bytes.toString('utf8', 0, -1), '');
+const part = bytes.subarray(1,5);
+assert.equal(part.swap32(),part);
+assert.equal(bytes.toString('hex'), '0263626103616263');
+assert.throws(()=>bytes.subarray(1).swap16(), {code:'ERR_INVALID_BUFFER_SIZE'});
+const fields = Buffer.from('a猫:a猫','ucs2');
+assert.equal(fields.indexOf('猫',3,'ucs2'), 2);
+assert.equal(fields.lastIndexOf('猫','ucs2'), 8);
+assert.equal(fields.write('猫',8,2,'utf8'), 0);
+assert.equal(fields.toString('utf16le'), 'a猫:a猫');
+assert.equal(Buffer.byteLength('ffxx','hex'), 2);
+assert.equal(Buffer.from('ff1x','hex').toString('hex'), 'ff');
+assert.throws(()=>Buffer.from('a','bogus'), {code:'ERR_UNKNOWN_ENCODING'});
+assert.throws(()=>fields.write('x',11), {code:'ERR_OUT_OF_RANGE'});
+const pattern = Buffer.from('a'.repeat(75)+'b');
+const body = Buffer.concat([pattern,Buffer.alloc(4096,97),pattern]);
+assert.equal(body.lastIndexOf(pattern, body.length - pattern.length - 1),0);
+assert.equal(body.indexOf(pattern,1),body.length - pattern.length);
+console.log('frames');
+"#).unwrap();
+    assert_eq!(run_node_fixture(&dir, "frames.cjs", &[]), "frames\n");
+}
+
 // @ref LLP 0019.003#32-binary-data — JSON child IPC, element conversions and raw view ranges.
 #[test]
 fn buffers_round_trip_json_and_copy_selected_elements() {
