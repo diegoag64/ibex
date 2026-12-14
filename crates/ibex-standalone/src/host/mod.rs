@@ -12,6 +12,8 @@ mod ipc;
 #[cfg(unix)]
 pub use ipc::capture_parent_channel;
 mod child_ops;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod os_ops;
 #[cfg(feature = "workers")]
 mod workers;
 #[cfg(feature = "workers")]
@@ -45,6 +47,18 @@ mod wasm;
 mod tcp_ops;
 #[cfg(feature = "builder")]
 pub use source_loader::install_source_loader;
+
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — CLI expressions
+/// share installed built-ins but retain the closed module graph.
+#[cfg(feature = "builder")]
+pub fn install_inline_globals(vm: &mut Vm) -> Result<(), VmError> {
+    run_shim_init(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_eval.ibc")),
+        &[],
+    )?;
+    Ok(())
+}
 #[cfg(feature = "sqlite")]
 pub mod sqlite_ops;
 #[cfg(feature = "net")]
@@ -894,6 +908,8 @@ fn install_cli_host_inner(
         ops.push(("fsWatch", fs_watch::WATCH));
         ops.push(("rss", proc_ops::OP_RSS));
         ops.push(("viewNames", proc_ops::OP_VIEW_NAMES));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ops.push(("osQuery", os_ops::QUERY));
     }
     #[cfg(unix)]
     ops.extend_from_slice(&[
@@ -1077,6 +1093,8 @@ fn dispatch_cli_host(
         #[cfg(feature = "intl")]
         strings::COLLATE => strings::collate(vm, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        os_ops::QUERY => os_ops::dispatch(vm, args),
         fs_watch::WATCH => fs_watch::dispatch(vm, args),
         #[cfg(unix)]
         ipc::IPC => ipc::dispatch(vm, args),

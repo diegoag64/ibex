@@ -135,6 +135,12 @@ pub trait ModuleResolver {
         false
     }
 
+    /// Optional host-provided CommonJS entry record. A dependency always
+    /// receives its own module object, even when the entry shares a global.
+    fn cjs_entry_global(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Optional host global to invoke once after a synchronous CommonJS entry returns,
     /// before the VM drains jobs. Imported dependencies never end the host turn.
     fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
@@ -834,6 +840,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         mut resolver: Option<&mut dyn ModuleResolver>,
     ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
         let registration = resolver.as_deref().and_then(ModuleResolver::source_loader);
+        let entry_global = resolver.as_deref().and_then(ModuleResolver::cjs_entry_global);
         // 1. Analyze ESM export tables across all modules.
         let meta: Vec<ModMeta> = self
             .nodes
@@ -1043,6 +1050,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             has_cjs,
             self.opts.return_module_namespace,
             checkpoint,
+            entry_global,
             host_files,
         )?;
         let boot_id = module.add_function(bootstrap);

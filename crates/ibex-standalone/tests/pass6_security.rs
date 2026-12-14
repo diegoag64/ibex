@@ -414,7 +414,139 @@ console.log('sync');
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("42\n{code}\n{code}\nsync\n{code}\n"));
 }
 
-// @ref LLP 0019.003#6-source-loader — generated validators execute in the global scope of a trusted file.
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — inline globals are
+// preinstalled only for -e and -p. The module graph itself remains closed.
+#[cfg(feature = "builder")]
+#[test]
+fn source_inline_builtin_globals_and_arguments() {
+    use std::process::{Command, Stdio};
+    let binary = env!("CARGO_BIN_EXE_ibex");
+    let script = r#"
+const assert = require("assert/strict");
+assert.equal(module, globalThis.module);
+assert.equal(exports, module.exports);
+assert.equal(module.id, "[eval]");
+assert.equal(module.filename, path.resolve(__filename));
+assert.equal(__dirname, ".");
+assert.equal(os, require("os"));
+assert.equal(fs, process.getBuiltinModule("fs"));
+assert(!Object.keys(globalThis).includes("os"));
+assert.throws(() => eval("'str'"), TypeError);
+globalThis.os = 3;
+assert.equal(os, 3);
+console.log(process.argv.slice(1).join(","));
+"#;
+    let run = Command::new(binary)
+        .args(["-e", script, "first", "second"])
+        .output()
+        .unwrap();
+    assert!(run.status.success() && run.stderr.is_empty(), "{run:?}");
+    assert_eq!(run.stdout, b"first,second\n");
+    let print = Command::new(binary)
+        .args(["-p", "os.platform() === process.platform"])
+        .output()
+        .unwrap();
+    assert!(
+        print.status.success() && print.stderr.is_empty(),
+        "{print:?}"
+    );
+    assert_eq!(print.stdout, b"true\n");
+    let mut pipe = Command::new(binary)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pipe.stdin
+        .take()
+        .unwrap()
+        .write_all(b"console.log(typeof globalThis.os)")
+        .unwrap();
+    let out = pipe.wait_with_output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"undefined\n");
+}
+
+#[cfg(all(feature = "builder", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn source_os_queries_in_file_and_restored_cli() {
+    use std::process::Command;
+    let binary = env!("CARGO_BIN_EXE_ibex");
+    let dir = std::env::temp_dir().join(format!("ibex-os-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("info.mjs");
+    let exe = dir.join("info");
+    fs::write(
+        &file,
+        r#"
+import os, { networkInterfaces, totalmem, userInfo, cpus, getPriority, setPriority } from "node:os";
+import assert from "node:assert/strict";
+export function main() {
+  assert.equal(typeof globalThis.os, "undefined");
+  assert.equal(networkInterfaces, process.getBuiltinModule("os").networkInterfaces);
+  assert.equal(os.homedir(), "/live-home");
+  process.env.HOME = "";
+  assert.equal(os.homedir(), "");
+  process.env.TMPDIR = "/changed/";
+  assert.equal(os.tmpdir(), "/changed");
+  assert.equal(String(os.hostname), os.hostname());
+  assert.equal(+totalmem, totalmem());
+  assert(totalmem() > 0 && os.freemem() >= 0 && os.uptime() >= 0);
+  assert.equal(os.loadavg().length, 3);
+  const cpu = cpus()[0];
+  assert(cpu.model && cpu.speed >= 0 && cpu.times.idle >= 0);
+  const user = userInfo({encoding:"buffer"});
+  assert(Buffer.isBuffer(user.homedir));
+  assert.equal(user.homedir.toString(), userInfo().homedir);
+  assert.equal(user.uid, process.geteuid());
+  assert.equal(getPriority(), getPriority(process.pid));
+  assert.throws(()=>setPriority(20), RangeError);
+  assert.throws(()=>getPriority(null), TypeError);
+  for (const addresses of Object.values(networkInterfaces())) {
+    for (const a of addresses) {
+      assert(a.address && a.netmask && a.mac.length === 17);
+      assert(a.cidr === null || a.cidr.startsWith(a.address + "/"));
+      assert.equal("scopeid" in a, a.family === "IPv6");
+    }
+  }
+  console.log("live");
+}
+if (!globalThis.__ibex_snapshotting) main();
+"#,
+    )
+    .unwrap();
+    let build = Command::new(binary)
+        .args([
+            "build",
+            "--snapshot",
+            "--profile",
+            "cli",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+        ])
+        .arg(&file)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut source = Command::new(binary);
+    source.arg(&file);
+    for mut cmd in [source, Command::new(exe)] {
+        let out = cmd
+            .env("HOME", "/live-home")
+            .env("IBEX_GC_STRESS", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, b"live\n");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 // @ref LLP 0019.003#4-scheduling — an idle pipe must not keep a dev server alive.
 #[cfg(feature = "builder")]
 #[test]
@@ -467,6 +599,7 @@ fn source_stdin_starts_on_demand_and_decodes_across_reads() {
     let _ = fs::remove_dir_all(tmp);
 }
 
+// @ref LLP 0019.003#6-source-loader — generated validators execute in the global scope of a trusted file.
 #[cfg(feature = "builder")]
 #[test]
 fn source_function_constructors_and_closed_host() {

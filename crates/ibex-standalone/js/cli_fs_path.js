@@ -295,8 +295,88 @@ export function init(host, handle) {
       const p = getOsInfo().platform;
       return p === "darwin" ? "Darwin" : p === "win32" ? "Windows_NT" : "Linux";
     },
-    cpus: () => [{ model: "cpu", speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }],
   };
+  if (host.osQuery) {
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — read live system
+    // state only when requested, including after restoring a packaged VM.
+    const query = host.osQuery;
+    osMod.devNull = "/dev/null";
+    for (const key of ["hostname","type","machine","version","release","totalmem","freemem","uptime","loadavg"]) {
+      osMod[key] = () => query(key);
+    }
+    osMod.tmpdir = () => {
+      const env = handle._ctx.proc.env;
+      const dir = env.TMPDIR || env.TMP || env.TEMP || "/tmp";
+      return dir.length > 1 && dir.endsWith("/") ? dir.slice(0,-1) : dir;
+    };
+    osMod.homedir = () => handle._ctx.proc.env.HOME ?? osMod.userInfo().homedir;
+    osMod.userInfo = (options) => {
+      const enc = options?.encoding ?? "utf8";
+      const [uid,gid,name,home,shell] = query("userInfo");
+      const decode = bytes => enc === "buffer" ? Buffer.from(bytes) :
+        Buffer.from(bytes).toString(Buffer.isEncoding(enc) ? enc : "utf8");
+      return Object.assign(Object.create(null), {
+        uid, gid, username:decode(name), homedir:decode(home), shell:decode(shell),
+      });
+    };
+    function integer(name, n, min, max) {
+      if (typeof n !== "number") throw Object.assign(new TypeError(
+        'The "' + name + '" argument must be of type number. Received ' + received(n)),
+        {code:"ERR_INVALID_ARG_TYPE"});
+      if (!Number.isInteger(n) || n < min || n > max) {
+        const range = Number.isInteger(n) ? ">= " + min + " && <= " + max : "an integer";
+        throw Object.assign(new RangeError('The value of "' + name + '" is out of range. It must be ' +
+          range + ". Received " + n), {code:"ERR_OUT_OF_RANGE"});
+      }
+    }
+    function priority(op, pid, value) {
+      integer("pid",pid,-2147483648,2147483647);
+      if (op === "setPriority") integer("priority",value,-20,19);
+      const result = query(op,pid,value);
+      if (typeof result === "number") return result;
+      const [errno,code,message] = result, syscall = "uv_os_" + op.toLowerCase();
+      const err = new Error("A system error occurred: " + syscall + " returned " + code + " (" + message + ")");
+      err.name = "SystemError";
+      throw Object.assign(err,{code:"ERR_SYSTEM_ERROR", info:{errno,code,message,syscall}, errno,syscall});
+    }
+    osMod.getPriority = pid => priority("getPriority",pid === undefined ? 0 : pid);
+    osMod.setPriority = (pid,n) => {
+      if (n === undefined) priority("setPriority",0,pid);
+      else priority("setPriority",pid,n);
+    };
+    osMod.cpus = () => {
+      const rows = query("cpus"), result = [];
+      for (let i = 0; i < rows.length; i += 7) {
+        result.push({model:rows[i], speed:rows[i+1], times:{
+          user:rows[i+2], nice:rows[i+3], sys:rows[i+4], idle:rows[i+5], irq:rows[i+6],
+        }});
+      }
+      return result;
+    };
+    osMod.networkInterfaces = () => {
+      const rows = query("networkInterfaces"), result = {};
+      for (let i = 0; i < rows.length; i += 7) {
+        const name = rows[i], scope = rows[i+6];
+        const info = {
+          address:rows[i+1], netmask:rows[i+2], family:scope < 0 ? "IPv4" : "IPv6",
+          mac:rows[i+3], internal:rows[i+4], cidr:rows[i+5],
+        };
+        if (scope >= 0) info.scopeid = scope;
+        if (!Object.hasOwn(result, name)) {
+          Object.defineProperty(result, name, {value:[], enumerable:true, writable:true, configurable:true});
+        }
+        result[name].push(info);
+      }
+      return result;
+    };
+    for (const key of ["arch","platform","availableParallelism","endianness","homedir","tmpdir",
+      "hostname","type","machine","version","release","totalmem","freemem","uptime"]) {
+      const value = osMod[key];
+      value[Symbol.toPrimitive] = () => value();
+    }
+  } else {
+    osMod.cpus = () => [{model:"cpu", speed:0, times:{user:0, nice:0, sys:0, idle:0, irq:0}}];
+  }
 
   // --- node:url ---
   function encodeFilePathSegment(seg) {

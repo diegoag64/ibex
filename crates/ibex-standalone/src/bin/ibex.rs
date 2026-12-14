@@ -19,7 +19,9 @@ use ibex_standalone::bundler::{
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, proc_ops::restore_tty_on_exit, set_embedded_vfs,
 };
-use ibex_standalone::native_resolver::{CompiledIbxLeaf, IbxLinkMode, compile_inline_source};
+use ibex_standalone::native_resolver::{
+    CompiledIbxLeaf, IbxLinkMode, compile_eval_source, compile_inline_source,
+};
 use ibex_standalone::stubs_fetch::{host_target_name, run_stubs_command};
 use ibex_standalone::trailer::{
     FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
@@ -744,10 +746,9 @@ fn execute_run(opts: RunOpts) -> i32 {
             print_result = pr;
             let compile_res = if pr {
                 let wrapped = format!("globalThis.__ibex_print_result = (\n{code}\n);");
-                compile_inline_source(&wrapped, "<eval>.ts", false)
-                    .or_else(|_| compile_inline_source(code, "<eval>.ts", false))
+                compile_eval_source(&wrapped).or_else(|_| compile_eval_source(code))
             } else {
-                compile_inline_source(code, "<eval>.ts", false)
+                compile_eval_source(code)
             };
             match compile_res {
                 Ok(out) => (out.ibc_bytes, out.required_profile, "<eval>".to_owned()),
@@ -787,7 +788,10 @@ fn execute_run(opts: RunOpts) -> i32 {
         .unwrap_or_else(|_| "ibex".to_owned());
     let mut argv = Vec::with_capacity(opts.run_args.len() + 2);
     argv.push(exe_argv0);
-    argv.push(script_label);
+    let inline = matches!(opts.source, RunSource::Eval { .. });
+    if !inline {
+        argv.push(script_label);
+    }
     argv.extend(opts.run_args);
 
     let cfg = VmConfig {
@@ -833,6 +837,12 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
     };
 
+    if inline
+        && let Err(e) = ibex_standalone::cli_host::install_inline_globals(&mut vm)
+    {
+        eprintln!("ibex: failed to install inline globals: {e}");
+        return EXIT_RUNTIME_ERROR;
+    }
     if let Some(path) = source_entry
         && let Err(e) = ibex_standalone::cli_host::install_source_loader(&mut vm, path)
     {

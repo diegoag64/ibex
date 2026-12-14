@@ -129,6 +129,7 @@ struct StandaloneResolver {
     mode: GraphMode,
     entry_canon: PathBuf,
     inline_entry: Option<(String, String)>,
+    inline_command: bool,
     ibx_mode: IbxLinkMode,
     no_cache: bool,
     leaf_cache_dir: Option<TrustedCacheDir>,
@@ -161,6 +162,7 @@ impl StandaloneResolver {
             mode: GraphMode::Closed,
             entry_canon,
             inline_entry: None,
+            inline_command: false,
             ibx_mode,
             no_cache,
             leaf_cache_dir,
@@ -477,6 +479,10 @@ impl ModuleResolver for StandaloneResolver {
 
     fn allow_require_main(&self) -> bool {
         matches!(self.mode, GraphMode::Closed)
+    }
+
+    fn cjs_entry_global(&self) -> Option<&'static str> {
+        self.inline_command.then_some("module")
     }
 
     // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
@@ -965,6 +971,21 @@ pub fn compile_inline_source(
     virtual_name: &str,
     is_script: bool,
 ) -> Result<NativeCompileOutcome, NativeCompileError> {
+    compile_inline_entry(source, virtual_name, is_script, false)
+}
+
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — only -e and -p
+/// install an entry record on globalThis before the graph runs.
+pub fn compile_eval_source(source: &str) -> Result<NativeCompileOutcome, NativeCompileError> {
+    compile_inline_entry(source, "<eval>.ts", false, true)
+}
+
+fn compile_inline_entry(
+    source: &str,
+    virtual_name: &str,
+    is_script: bool,
+    inline_command: bool,
+) -> Result<NativeCompileOutcome, NativeCompileError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let anchor = cwd.join(virtual_name);
     if is_script {
@@ -993,6 +1014,7 @@ pub fn compile_inline_source(
 
     let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false);
     resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
+    resolver.inline_command = inline_command;
     let opts = CompileOptions {
         is_typescript: true,
         is_script: false,

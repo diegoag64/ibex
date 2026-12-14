@@ -131,6 +131,7 @@ pub(crate) fn build_bundle_entry(
     has_cjs: bool,
     return_module_namespace: bool,
     checkpoint: Option<&str>,
+    entry_global: Option<&str>,
     host_files: Option<(&str, Vec<Option<String>>)>,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
@@ -251,10 +252,18 @@ pub(crate) fn build_bundle_entry(
         let [ea, eb] = exp_atom.to_le_bytes();
         let exp_ic = num_ics as u8;
         num_ics += 1;
-        for _ in 0..m {
-            ir.emit(Opcode::NewObject, &[mod_obj, 1]);
-            ir.emit(Opcode::NewObject, &[exp_obj, 4]);
-            ir.emit(Opcode::PutById, &[mod_obj, exp_obj, ea, eb, exp_ic]);
+        for i in 0..m {
+            // @ref LLP 0019.003#3-built-in-identity-and-discovery — an inline
+            // CommonJS command shares its host's module and exports objects.
+            if i == entry_idx
+                && let Some(name) = entry_global
+            {
+                emit_get_global(&mut ir, module, &mut num_ics, mod_obj, name)?;
+            } else {
+                ir.emit(Opcode::NewObject, &[mod_obj, 1]);
+                ir.emit(Opcode::NewObject, &[exp_obj, 4]);
+                ir.emit(Opcode::PutById, &[mod_obj, exp_obj, ea, eb, exp_ic]);
+            }
             ir.emit(Opcode::ArrayPush, &[cjs_arr, mod_obj]);
         }
         ir.emit(Opcode::ArrayPush, &[mods_arr, cjs_arr]);
