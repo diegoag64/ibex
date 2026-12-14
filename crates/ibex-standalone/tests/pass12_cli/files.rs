@@ -5,10 +5,9 @@ use std::process::Command;
 // @ref LLP 0019.003#41-file-io — keep filters and callbacks on the VM thread.
 #[test]
 fn copy_trees_in_source_and_packaged_hosts() {
-    let dir = TempDir::new("copy");
-    let entry = dir.path().join("copy.mjs");
-    let exe = dir.path().join("copy");
-    std::fs::write(&entry, r#"
+    run_in_file_hosts(
+        "copy",
+        r#"
 import fs, {cp, cpSync} from "node:fs";
 import {cp as copy} from "node:fs/promises";
 import {promisify} from "node:util";
@@ -89,7 +88,76 @@ try {
   process.chdir("..");
   fs.rmSync(root, {recursive:true,force:true});
 }
-"#).unwrap();
+"#,
+    );
+}
+
+#[test]
+fn discover_files_in_source_and_packaged_hosts() {
+    run_in_file_hosts(
+        "glob",
+        r#"import fs, {glob, globSync, Dirent} from "node:fs";
+import {glob as discover} from "node:fs/promises";
+import {matchesGlob, resolve} from "node:path";
+import {pathToFileURL} from "node:url";
+import {promisify} from "node:util";
+import assert from "node:assert/strict";
+
+const root = fs.mkdtempSync("project-");
+process.chdir(root);
+try {
+  fs.mkdirSync("src/lib", {recursive:true});
+  fs.mkdirSync("src/skip");
+  for (const name of ["lib/math.ts","lib/math.test.ts","index.js",".hidden.js","skip/bad.js"])
+    fs.writeFileSync("src/"+name,"");
+  fs.writeFileSync("outside.js","");
+  fs.symlinkSync("lib","src/alias");
+  fs.symlinkSync("..","src/up");
+
+  const cwd = pathToFileURL("src");
+  const opts = Object.freeze({cwd,exclude:["**/skip/**","**/*.test.*"]});
+  const expected = ["index.js","lib/math.ts"];
+  assert.deepEqual(globSync(["**/*.{js,ts}","index.js"],opts).sort(),expected);
+  assert.deepEqual((await promisify(glob)("**/*.@(js|ts)",opts)).sort(),expected);
+  assert.deepEqual(globSync("*/",{cwd,exclude:["skip/**"]}),["lib"]);
+  assert.deepEqual(globSync("*",{cwd,exclude:["skip/**"]}).sort(),["alias","index.js","lib","skip","up"]);
+  const files = [];
+  for await (const entry of discover("**/!(*.test).{ts,js}",{...opts,withFileTypes:true})) {
+    assert.ok(entry instanceof Dirent && entry.isFile());
+    files.push(resolve(entry.parentPath,entry.name));
+  }
+  assert.deepEqual(files.sort(),expected.map(file=>resolve("src",file)));
+  assert.deepEqual(globSync("src/**/*.ts",{followSymlinks:true,exclude:["**/*.test.*"]}).sort(),
+    ["src/alias/math.ts","src/lib/math.ts"]);
+  assert.deepEqual(globSync("src/**/*.js",{followSymlinks:true,exclude:["**/skip/**"]}),["src/index.js"]);
+  assert(matchesGlob("src/lib/test03.js","{src,dist}/**/test{01..05..2}.@(js|ts)"));
+  assert(!matchesGlob("src/lib/math.test.js","**/!(*.test).js"));
+  assert(!matchesGlob("src/.cache/x.js","**/*.js"));
+  assert(matchesGlob("abcc","+(a|*(b|c))"));
+
+  const iter = discover("**",{cwd,exclude() { throw new Error("eager walk"); }});
+  assert.equal((await iter.next()).value,".");
+  assert((await iter.return()).done);
+  assert((await iter.next()).done);
+  const stop = new Error("cancel");
+  await assert.rejects(promisify(glob)("**",{cwd,exclude() { throw stop; }}),e=>e===stop);
+  assert.throws(()=>globSync(["src",42]),{code:"ERR_INVALID_ARG_TYPE"});
+  assert.throws(()=>glob("**",{}),{code:"ERR_INVALID_ARG_TYPE"});
+  assert.throws(()=>globSync("**",{exclude:"skip"}),{code:"ERR_INVALID_ARG_TYPE"});
+  console.log("ok");
+} finally {
+  process.chdir("..");
+  fs.rmSync(root,{recursive:true,force:true});
+}
+"#,
+    );
+}
+
+fn run_in_file_hosts(name: &str, script: &str) {
+    let dir = TempDir::new(name);
+    let entry = dir.path().join(format!("{name}.mjs"));
+    let exe = dir.path().join(name);
+    std::fs::write(&entry, script).unwrap();
     let build = Command::new(ibex_bin())
         .args([
             "build",

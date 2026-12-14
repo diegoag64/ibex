@@ -181,7 +181,6 @@ export function init(host, handle) {
       isAbsolute: input => rootOf(convert(pathString(input))).absolute,
       extname: input => extension(basename(input)), parse, format, toNamespacedPath,
       _makeLong:toNamespacedPath,
-      matchesGlob:(input, pattern) => pathGlob(win, pathString(input), pathString(pattern,"pattern")),
     };
   }
   const posix = pathDialect(false), win32 = pathDialect(true);
@@ -189,60 +188,6 @@ export function init(host, handle) {
   posix.win32 = win32.win32 = win32;
   const pathMod = getOsInfo().platform === "win32" ? win32 : posix;
   const pathResolve = pathMod.resolve, pathDirname = pathMod.dirname;
-
-  // Match components and globstars separately. One row of reachable offsets
-  // avoids recursive backtracking through adjacent wildcards.
-  function globRow(values, pattern, wildcard, consumes, accepts, requireTail = false) {
-    const row = new Uint8Array(values.length + 1);
-    row[0] = 1;
-    for (let j = 0; j < pattern.length; j++) {
-      const token = pattern[j];
-      if (token === wildcard) {
-        if (requireTail && j === pattern.length-1) row[values.length] = 0;
-        for (let i = 0; i < values.length; i++) {
-          if (row[i] && consumes(values[i])) row[i+1] = 1;
-        }
-      } else {
-        for (let i = values.length; i > 0; i--) {
-          row[i] = row[i-1] && accepts(values[i-1],token) ? 1 : 0;
-        }
-        row[0] = 0;
-      }
-    }
-    return !!row[values.length];
-  }
-
-  function globComponent(value, pattern) {
-    if (value === pattern) return true;
-    if (!value || (value[0] === "." && pattern[0] !== ".")) return false;
-    const tokens = [];
-    for (let i = 0; i < pattern.length; i++) {
-      if (pattern[i] === "[") {
-        const end = pattern.indexOf("]", i+1);
-        if (end > i+1) {
-          const body = pattern.slice(i+1,end);
-          const range = body[0] === "!" ? "^" + body.slice(1) : body;
-          try {
-            tokens.push(new RegExp("[" + range + "]"));
-            i = end;
-            continue;
-          } catch (_) { /* A malformed class is literal. */ }
-        }
-      }
-      tokens.push(pattern[i]);
-    }
-    return globRow(value, tokens, "*", () => true, (c,t) =>
-      t === "?" || c === t || (typeof t === "object" && t.test(c)));
-  }
-
-  function pathGlob(win, input, pattern) {
-    const parts = (win ? input.replaceAll("\\","/") : input).split(/\/+/);
-    const globs = pattern.split(/[\\/]+/).filter((g,i,a) => g !== "**" || a[i-1] !== "**");
-    const last = globs[globs.length-1];
-    if (parts.length > 1 && parts[parts.length-1] === "" && last && last !== "**") parts.pop();
-    // A trailing /** needs a separator, even when an earlier ** matched no directories.
-    return globRow(parts, globs, "**", part => !part.startsWith("."), globComponent, globs.length > 1);
-  }
 
   // --- node:os (reads live refreshed osInfo — safe across IBS0 snapshots!) ---
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — share target values

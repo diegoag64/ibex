@@ -1165,6 +1165,7 @@ fn install_cli_host_inner(
     let mut files = install(vm, CLI_FS_PATH_IBC)?;
     for shim in [
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_copy.ibc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_glob.ibc")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_streams.ibc")).as_slice(),
     ] {
         let args = [vm.root_at(r_b), vm.root_at(r_h), files];
