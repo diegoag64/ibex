@@ -3,9 +3,8 @@
 //! @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — fixed indices in the async generator state and request arrays
 //!
 //! Builds directly on the unified resumable state machine (`resumable.rs`):
-//! - Inside an `AsyncGenerator`, `await expr` suspends with `{ value: expr, done: 2 }`,
-//!   `yield expr` first awaits `expr` (`done: 2`) and then suspends with `{ value, done: false }`,
-//!   and completion returns `{ value, done: true }`.
+//! - A driver returns a raw await operand or a public iterator result. Its
+//!   resume state distinguishes the two without inspecting the guest value.
 //! - The outer `async function*` returns `{ next, return, throw, [Symbol.asyncIterator] }`,
 //!   each method returning a Promise driven by `AsyncGenExecutor` and `AsyncGenStep`.
 
@@ -15,40 +14,20 @@ use oxc_ast::ast::*;
 use crate::{
     CompileError, Result,
     lower::{Control, Finally, Lower},
-    scope::Unit,
+    resumable::{AWAIT_RETURN, COMPLETED},
+    scope::{SynthId, Unit},
 };
 
 // The active request lives in the generator. Only overlapping requests
 // allocate a FIFO node [mode, value, resolve, reject, next].
-const DRIVER: u8 = 0;
-const RESOLVE: u8 = 1;
-const AWAITING_RETURN: u8 = 2;
-const STEP: u8 = 3;
-const REJECT: u8 = 4;
-const HEAD: u8 = 5;
-const TAIL: u8 = 6;
+const RESOLVE: u8 = 0;
+const REJECT: u8 = 1;
+const STEP: u8 = 2;
+const HEAD: u8 = 3;
+const TAIL: u8 = 4;
 const NEXT_REQUEST: u8 = 4;
 
 impl<'m, 's, 'a> Lower<'m, 's, 'a> {
-    /// Emit `{ value: val_reg, done: done_const }` using a pre-shaped object template.
-    pub(crate) fn emit_iter_result_const(
-        &mut self,
-        dst: u8,
-        val_reg: u8,
-        done_const: LiteralConst,
-    ) -> Result<()> {
-        let val_key = self.module.intern_string("value");
-        let done_key = self.module.intern_string("done");
-        self.pools.object()?;
-        let tmpl = self.module.add_obj_template(vec![
-            (val_key, LiteralConst::Undefined),
-            (done_key, done_const),
-        ]);
-        self.emit_u16(Opcode::NewObjectWithBuffer, dst, tmpl);
-        self.emit(Opcode::PutOwnBySlot, &[dst, 0, val_reg]);
-        Ok(())
-    }
-
     /// Emit the outer `{ next, return, throw, [Symbol.asyncIterator] }` AsyncGenerator object.
     pub(crate) fn compile_async_gen_outer(&mut self, driver: u8) -> Result<()> {
         let helpers = self.analysis.async_gen_helpers.unwrap();
@@ -71,14 +50,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let ah = self.analysis.async_helpers.unwrap();
         let step = self.alloc()?;
         let [sa, sb] = (self.fn_base + helpers.step).to_le_bytes();
-        self.emit(Opcode::NewClosure, &[step, sa, sb, 3]);
+        let state_cell = self.synth_reg(SynthId::ResumableState(self.id))?;
+        self.emit(Opcode::NewClosure, &[step, sa, sb, 5]);
         self.emit(Opcode::SetClosureUpval, &[step, 0, ag_state]);
+        self.emit(Opcode::SetClosureUpval, &[step, 1, driver]);
+        self.emit(Opcode::SetClosureUpval, &[step, 2, state_cell]);
         let rejected = self.alloc()?;
         let [ra, rb] = (self.fn_base + ah.rejected).to_le_bytes();
         self.emit(Opcode::NewClosure1, &[rejected, ra, rb, step]);
-        self.emit(Opcode::SetClosureUpval, &[step, 1, step]);
-        self.emit(Opcode::SetClosureUpval, &[step, 2, rejected]);
-        for slot in [driver, empty, empty, step, empty, empty, empty] {
+        self.emit(Opcode::SetClosureUpval, &[step, 3, step]);
+        self.emit(Opcode::SetClosureUpval, &[step, 4, rejected]);
+        for slot in [empty, empty, step, empty, empty] {
             self.emit(Opcode::ArrayPush, &[ag_state, slot]);
         }
 
@@ -183,22 +165,23 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::RetUndef, &[]);
             }
             Unit::AsyncGenStep => {
-                // fn(val: r0, mode?: r1), captures [ag_state, fulfilled(self), rejected]
+                // fn(val: r0, mode?: r1), captures [ag_state, driver, state_cell, self, rejected]
                 // Invoked directly as onFulfilled(val) (r1=undefined -> mode=0), or step(val, 1/2)
                 // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — keep the await operands adjacent and the state live on throws
                 let ag_state = self.alloc()?;
+                let driver = self.alloc()?;
+                let state_cell = self.alloc()?;
                 let awaited = self.alloc()?;
                 let fulfilled = self.alloc()?;
                 let rejected = self.alloc()?;
                 self.emit(Opcode::GetUpval, &[ag_state, 0]);
+                self.emit(Opcode::GetUpval, &[driver, 1]);
+                self.emit(Opcode::GetUpval, &[state_cell, 2]);
                 self.emit(Opcode::LoadUndef, &[awaited]);
                 let mode_ok = self.ir.label();
                 self.ir.branch(Opcode::JStrictNeq, &[1, awaited], mode_ok);
                 self.emit(Opcode::LoadZero, &[1]);
                 self.ir.bind(mode_ok);
-
-                let driver = self.alloc()?;
-                self.emit(Opcode::GetByIdx, &[driver, ag_state, DRIVER]);
 
                 let loop_top = self.ir.label();
                 let try_start = self.ir.label();
@@ -220,16 +203,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 // request state and handler registers survive across arms.
                 let arm = self.mark();
                 self.ir.bind(loop_top);
-                // If returning from AsyncGeneratorAwaitReturn (done === 3), settle directly.
-                let ar_flag = self.alloc()?;
-                self.emit(Opcode::GetByIdx, &[ar_flag, ag_state, AWAITING_RETURN]);
-                self.ir.branch(Opcode::JFalse, &[ar_flag], not_await_ret);
-                let f_false = self.alloc()?;
-                self.emit(Opcode::LoadFalse, &[f_false]);
-                self.emit(Opcode::PutByIdx, &[ag_state, f_false, AWAITING_RETURN]);
+                // AsyncGeneratorAwaitReturn completes without reentering the driver.
+                let state = self.alloc()?;
+                self.emit(Opcode::LoadCell, &[state, state_cell]);
+                self.ir.branch(Opcode::JStrictNeqI8, &[state, AWAIT_RETURN as u8], not_await_ret);
+                self.number(state, f64::from(COMPLETED))?;
+                self.emit(Opcode::StoreCell, &[state_cell, state]);
                 self.ir.branch(Opcode::JStrictEqI8, &[1, 1], await_ret_rej);
                 let ar_res = self.alloc()?;
-                self.emit_iter_result_const(ar_res, 0, LiteralConst::Bool(true))?;
+                self.emit_iter_result(ar_res, 0, true)?;
                 let ar_resolve = self.alloc()?;
                 self.emit(Opcode::GetByIdx, &[ar_resolve, ag_state, RESOLVE]);
                 self.emit(Opcode::Call1, &[ign, ar_resolve, ar_res]);
@@ -245,41 +227,39 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.release(arm);
                 self.ir.bind(not_await_ret);
                 self.ir.bind(try_start);
-                let result = self.alloc()?;
-                self.emit(Opcode::Call2, &[result, driver, 0, 1]); // driver(val, mode)
-                let done = self.alloc()?;
-                self.get_id(done, result, "done")?;
-                self.ir.branch(Opcode::JStrictEqI8, &[done, 2], do_await);
-                self.ir.branch(Opcode::JStrictEqI8, &[done, 3], do_await_ret);
-                let with_result = self.mark();
+                // A reentrant request can only enqueue while this request is
+                // active. No other driver can change the state before this load.
+                self.emit(Opcode::Call2, &[awaited, driver, 0, 1]);
+                let state = self.alloc()?;
+                self.emit(Opcode::LoadCell, &[state, state_cell]);
+                let zero = self.alloc()?;
+                self.emit(Opcode::LoadZero, &[zero]);
+                self.ir.branch(Opcode::JLessN, &[zero, state], do_await);
+                self.ir.branch(Opcode::JStrictEqI8, &[state, AWAIT_RETURN as u8], do_await_ret);
 
                 // Yielded or completed. Keep this request active until resolve returns.
                 let resolve = self.alloc()?;
                 self.emit(Opcode::GetByIdx, &[resolve, ag_state, RESOLVE]);
-                self.emit(Opcode::Call1, &[ign, resolve, result]);
+                self.emit(Opcode::Call1, &[ign, resolve, awaited]);
                 self.ir.jump(check_next);
 
-                // AsyncGeneratorAwaitReturn on suspendedStart / completed (done === 3):
-                self.release(with_result);
+                // A return at suspendedStart or after completion awaits outside
+                // the body, so a synchronous throw must reject directly.
+                self.release(arm);
                 self.ir.bind(do_await_ret);
-                self.get_id(awaited, result, "value")?;
-                let t_true = self.alloc()?;
-                self.emit(Opcode::LoadTrue, &[t_true]);
-                self.emit(Opcode::PutByIdx, &[ag_state, t_true, AWAITING_RETURN]);
-                self.emit(Opcode::GetUpval, &[fulfilled, 1]);
-                self.emit(Opcode::GetUpval, &[rejected, 2]);
+                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
+                self.emit(Opcode::GetUpval, &[rejected, 4]);
                 self.call_builtin(ign, 572, &[awaited, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
 
-                // Suspended on internal `await` (done === 2): ES2024 §6.2.3.1 Await.
+                // Suspended on internal `await`: ES2024 §6.2.3.1 Await.
                 // If PromiseResolve throws synchronously (e.g. broken .constructor getter), feed
                 // the error back into driver(err, 1) so enclosing try/catch blocks observe it!
-                self.release(with_result);
+                self.release(arm);
                 self.ir.bind(do_await);
                 self.ir.bind(await_try_start);
-                self.get_id(awaited, result, "value")?;
-                self.emit(Opcode::GetUpval, &[fulfilled, 1]);
-                self.emit(Opcode::GetUpval, &[rejected, 2]);
+                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
+                self.emit(Opcode::GetUpval, &[rejected, 4]);
                 self.call_builtin(ign, 572, &[awaited, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
                 self.ir.bind(await_try_end);
@@ -293,9 +273,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.release(arm);
                 self.ir.bind(caught);
                 self.ir.handler(try_start, try_end, caught, exc);
-                let f_clr = self.alloc()?;
-                self.emit(Opcode::LoadFalse, &[f_clr]);
-                self.emit(Opcode::PutByIdx, &[ag_state, f_clr, AWAITING_RETURN]);
+                let completed = self.alloc()?;
+                self.number(completed, f64::from(COMPLETED))?;
+                self.emit(Opcode::StoreCell, &[state_cell, completed]);
                 let reject = self.alloc()?;
                 self.emit(Opcode::GetByIdx, &[reject, ag_state, REJECT]);
                 self.emit(Opcode::Call1, &[ign, reject, exc]);
@@ -628,12 +608,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         };
 
         let resume_label = self.ir.label();
-        let state_num = {
-            let r = self.resumable.as_mut().unwrap();
-            let num = (r.resume_points.len() as i32) + 1;
-            r.resume_points.push((num, resume_label));
-            num
-        };
+        let state_num = self.resumable.as_mut().unwrap().add_resume(resume_label, false);
         let st = self.alloc()?;
         self.number(st, state_num as f64)?;
         self.store_synth(crate::scope::SynthId::ResumableState(outer_id), st)?;
@@ -641,7 +616,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit(Opcode::Ret, &[yield_val]);
         } else {
             let res = self.alloc()?;
-            self.emit_iter_result_const(res, yield_val, LiteralConst::Bool(false))?;
+            self.emit_iter_result(res, yield_val, false)?;
             self.emit(Opcode::Ret, &[res]);
         }
 
@@ -983,14 +958,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let helpers = self.analysis.async_helpers.unwrap();
         match unit {
             Unit::AsyncRun => {
-                // fn(driver: r0) -> Fast-path inline first driver step BEFORE `new Promise(executor)`!
-                // 1. Run `driver(undefined, 0)` directly (0 closures, 0 cells, 0 bound callbacks!).
-                // 2. If `result.done` is truthy (zero-await async functions like `async () => x`),
-                //    return `Promise.resolve(result.value)` directly (1 PromiseCell nursery bump!).
-                // 3. If it throws synchronously, return `Promise.reject(exc)`.
-                // 4. Only if suspended on an `await` (`!result.done`), allocate `new Promise(executor)`
-                //    passing `(driver, first_val)` so `AsyncExecutor` skips re-calling `driver` and
-                //    directly calls `AwaitPromiseThen(first_val, fulfilled, rejected)`!
+                // Run the first step before constructing the executor. The driver
+                // stores -1 on completion and a positive state on suspension.
                 let try_start = self.ir.label();
                 let try_end = self.ir.label();
                 let caught = self.ir.label();
@@ -1001,14 +970,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::LoadUndef, &[undef]);
                 self.emit(Opcode::LoadZero, &[zero]);
 
+                let state_cell = self.alloc()?;
+                self.emit(Opcode::GetUpval, &[state_cell, 0]);
                 self.ir.bind(try_start);
-                let result = self.alloc()?;
-                self.emit(Opcode::Call2, &[result, 0, undef, zero]); // driver(undefined, 0)
-                let done = self.alloc()?;
-                self.get_id(done, result, "done")?;
                 let val = self.alloc()?;
-                self.get_id(val, result, "value")?;
-                self.ir.branch(Opcode::JFalse, &[done], not_done);
+                self.emit(Opcode::Call2, &[val, 0, undef, zero]);
+                let state = self.alloc()?;
+                self.emit(Opcode::LoadCell, &[state, state_cell]);
+                self.ir.branch(Opcode::JStrictNeqI8, &[state, COMPLETED as u8], not_done);
                 let after_value = self.mark();
                 // Synchronous completion -> `Promise.resolve(val)` (1-bump C fast path for primitives)!
                 let prom_ctor = self.alloc()?;
@@ -1021,14 +990,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.ir.bind(try_end);
 
                 self.ir.bind(not_done);
-                // Suspended on first `await val`: allocate `executor(resolve, reject)` with 2 upvals `(driver, val)`.
+                // Only a suspension needs callbacks for subsequent steps.
                 self.release(after_value);
                 let base = self.alloc_n(3)?;
                 let executor = base + 2;
                 let [a, b] = (self.fn_base + helpers.executor).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[executor, a, b, 2]);
+                self.emit(Opcode::NewClosure, &[executor, a, b, 3]);
                 self.emit(Opcode::SetClosureUpval, &[executor, 0, 0]);
-                self.emit(Opcode::SetClosureUpval, &[executor, 1, val]);
+                self.emit(Opcode::SetClosureUpval, &[executor, 1, state_cell]);
+                self.emit(Opcode::SetClosureUpval, &[executor, 2, val]);
                 self.get_global(base, "Promise")?;
                 self.emit(Opcode::LoadUndef, &[base + 1]);
                 let res_pend = self.alloc()?;
@@ -1047,16 +1017,20 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::Ret, &[res_rej]);
             }
             Unit::AsyncExecutor => {
-                // fn(resolve: r0, reject: r1), upval[0] = driver, upval[1] = first_awaited_val
+                // fn(resolve: r0, reject: r1), captures [driver, state_cell, first_val]
                 let driver = self.alloc()?;
+                let state_cell = self.alloc()?;
                 let first_val = self.alloc()?;
                 self.emit(Opcode::GetUpval, &[driver, 0]);
-                self.emit(Opcode::GetUpval, &[first_val, 1]);
+                self.emit(Opcode::GetUpval, &[state_cell, 1]);
+                self.emit(Opcode::GetUpval, &[first_val, 2]);
 
                 let fulfilled = self.alloc()?;
                 let [a, b] = (self.fn_base + helpers.step).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[fulfilled, a, b, 5]);
+                self.emit(Opcode::NewClosure, &[fulfilled, a, b, 6]);
                 self.emit(Opcode::SetClosureUpval, &[fulfilled, 0, driver]);
+                // Initialize the cell before the self capture publishes the closure.
+                self.emit(Opcode::SetClosureUpval, &[fulfilled, 5, state_cell]);
                 self.emit(Opcode::SetClosureUpval, &[fulfilled, 1, fulfilled]);
                 self.emit(Opcode::SetClosureUpval, &[fulfilled, 3, 0]); // resolve
                 self.emit(Opcode::SetClosureUpval, &[fulfilled, 4, 1]); // reject
@@ -1071,7 +1045,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::RetUndef, &[]);
             }
             Unit::AsyncStep => {
-                // fn(val: r0, mode?: r1), upvals: 0=driver, 1=fulfilled(self), 2=rejected, 3=resolve, 4=reject
+                // fn(val: r0, mode?: r1), upvals: 0=driver, 1=fulfilled(self), 2=rejected, 3=resolve, 4=reject, 5=state_cell
                 // Invoked directly as onFulfilled(val) (argc=1 -> r1=undefined -> mode=0) or by
                 // AsyncRejected(e) as step(e, 1) (r1=1 -> mode=1), eliminating an entire wrapper
                 // closure + JS call frame on every awaited microtask!
@@ -1080,11 +1054,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let rejected = self.alloc()?;
                 let resolve = self.alloc()?;
                 let reject = self.alloc()?;
+                let state_cell = self.alloc()?;
                 self.emit(Opcode::GetUpval, &[driver, 0]);
                 self.emit(Opcode::GetUpval, &[fulfilled, 1]);
                 self.emit(Opcode::GetUpval, &[rejected, 2]);
                 self.emit(Opcode::GetUpval, &[resolve, 3]);
                 self.emit(Opcode::GetUpval, &[reject, 4]);
+                self.emit(Opcode::GetUpval, &[state_cell, 5]);
 
                 let has_mode = self.ir.label();
                 self.ir.branch(Opcode::JStrictEqI8, &[1, 1], has_mode);
@@ -1098,15 +1074,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let exc = self.alloc()?;
 
                 self.ir.bind(try_start);
-                let result = self.alloc()?;
-                self.emit(Opcode::Call2, &[result, driver, 0, 1]); // driver(val, mode)
-                let done = self.alloc()?;
-                self.get_id(done, result, "done")?;
-                // The driver stays in upval zero for stack reconstruction.
-                // Its register is free after Call2 and precedes both callbacks.
+                // Keep the driver in capture zero for stack reconstruction.
+                // Its register precedes the callbacks and is dead after the call.
                 let val = driver;
-                self.get_id(val, result, "value")?;
-                self.ir.branch(Opcode::JFalse, &[done], not_done);
+                self.emit(Opcode::Call2, &[val, driver, 0, 1]);
+                let state = self.alloc()?;
+                self.emit(Opcode::LoadCell, &[state, state_cell]);
+                self.ir.branch(Opcode::JStrictNeqI8, &[state, COMPLETED as u8], not_done);
                 let ign = self.alloc()?;
                 self.emit(Opcode::Call1, &[ign, resolve, val]);
                 self.emit(Opcode::RetUndef, &[]);

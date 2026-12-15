@@ -252,6 +252,8 @@ fn synth_must_stay_in_reg(synth: SynthId) -> bool {
         synth,
         SynthId::ModulesArray
             | SynthId::ImportMeta
+            // Async helpers use LoadCell even when the frame spills.
+            | SynthId::ResumableState(_)
             | SynthId::ResumableSpill(_)
             | SynthId::ResumableThis(_)
             | SynthId::AsyncRawParam(_, _)

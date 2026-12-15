@@ -282,15 +282,15 @@ impl<'a> Unit<'a> {
         match self {
             Self::IterSelf => Some((0, 0)),
             Self::GenReturn | Self::GenThrow => Some((1, 1)),
-            Self::AsyncRun => Some((1, 0)),
+            Self::AsyncRun => Some((1, 1)),
             Self::AsyncTailExecutor(_) => Some((2, 1)),
             Self::AsyncTailResolve(_) => Some((1, 2)),
-            Self::AsyncExecutor => Some((2, 2)),
-            Self::AsyncStep => Some((2, 5)),
+            Self::AsyncExecutor => Some((2, 3)),
+            Self::AsyncStep => Some((2, 6)),
             Self::AsyncFulfilled | Self::AsyncRejected => Some((1, 1)),
             Self::AsyncGenNext | Self::AsyncGenReturn | Self::AsyncGenThrow => Some((1, 1)),
             Self::AsyncGenExecutor => Some((2, 3)),
-            Self::AsyncGenStep => Some((2, 3)),
+            Self::AsyncGenStep => Some((2, 5)),
             _ => None,
         }
     }

@@ -39,7 +39,7 @@ fn select(code: &[DecodedInst]) -> Option<Pair> {
     };
     if bid != BuiltinId::AwaitPromiseThen as u16
         || !matches!(ret.op, Op::RetUndef)
-        || !matches!(get.op, Op::GetUpvals { count: 2, .. })
+        || !matches!(get.op, Op::GetUpvals { count: 2 | 3, .. })
         || base.checked_add(1)? != first
         || base.checked_add(2)? != second
         || uv != first
@@ -133,7 +133,10 @@ pub(super) fn compile(
     a.movzx_rm8(SCR0, R_VM, VM_OFF_GC_STRESS as i32);
     a.test32_rr(SCR0, SCR0);
     a.jcc(Cc::Ne, miss);
-    // For ordinary object captures, compression is just taking the low word.
+    // The three-capture executor forwards [driver, state cell, operand].
+    // Treat that layout as a prediction and check each live tag before
+    // either nursery allocation. Other layouts can take the ordinary path.
+    let cell = if count == 3 { Some(dst.checked_add(1)?) } else { None };
     const _: () = assert!(SV_TAG_OBJECT == 0);
     a.mov_ri64(SCR2, VAL_PTAG_MASK);
     a.mov_ri64(SCR3, VAL_PTAG_OBJECT);
@@ -143,7 +146,12 @@ pub(super) fn compile(
         }
         a.mov_rm64(SCR0, REGS, offset(r));
         a.and_rr(SCR0, SCR2);
-        a.cmp_rr(SCR0, SCR3);
+        if Some(r) == cell {
+            a.mov_ri64(SCR1, VAL_PTAG_CELL);
+            a.cmp_rr(SCR0, SCR1);
+        } else {
+            a.cmp_rr(SCR0, SCR3);
+        }
         a.jcc(Cc::Ne, miss);
     }
     let size = ibex_heap::closure_size(p.captures.len() as u16) as i32;
@@ -165,6 +173,9 @@ pub(super) fn compile(
     a.mov_mr32(Gpr::R9, CL_OFF_UPVALS as i32, SCR0);
     for (i, &r) in p.captures.iter().enumerate() {
         a.mov_rm32(SCR1, REGS, offset(r));
+        if Some(r) == cell && r != p.first && r != p.second {
+            a.or32_ri(SCR1, SV_TAG_CELL);
+        }
         a.mov_mr32(Gpr::R8, (CL_OFF_UPVALS + i * 4) as i32, SCR1);
     }
     // A miss before enqueuing can retry the builtin using the frame's
@@ -183,17 +194,16 @@ pub(super) fn compile(
     b.finish(id)
 }
 
-// Extract the verified success path of an await step. It calls a resumable
-// driver with (value, 0), tests the result and forwards its value to resolve.
-fn completion(code: &[DecodedInst]) -> Option<(u8, u8, u16, u16)> {
-    let [get, mode, zero, run, test, load, branch, finish, ret, ..] = code else {
+// @ref LLP 0032.002#2.4 — the step reads the driver's completion cell before forwarding its result
+fn completion(code: &[DecodedInst]) -> Option<(u8, u8, u8)> {
+    let [get, mode, zero, run, test, branch, finish, ret, ..] = code else {
         return None;
     };
     let Op::GetUpvals { dst, start, count } = get.op else {
         return None;
     };
     let Op::Call2 {
-        dst: record,
+        dst: value,
         callee: driver,
         a0: 0,
         a1: 1,
@@ -201,42 +211,20 @@ fn completion(code: &[DecodedInst]) -> Option<(u8, u8, u16, u16)> {
     else {
         return None;
     };
-    let Op::GetById {
-        dst: done,
-        obj: obj1,
-        atom: done_key,
-        ..
-    } = test.op
-    else {
+    let Op::LoadCell { dst: state, cell } = test.op else {
         return None;
     };
-    let Op::GetById {
-        dst: value,
-        obj: obj2,
-        atom: value_key,
-        ..
-    } = load.op
-    else {
-        return None;
-    };
-    let Op::Call1 {
-        callee: resolve,
-        a0,
-        ..
-    } = finish.op
-    else {
+    let Op::Call1 { callee: resolve, a0, .. } = finish.op else {
         return None;
     };
     if dst < 2
         || !matches!(mode.op, Op::JStrictEqI8 { a: 1, imm: 1, .. })
         || !matches!(zero.op, Op::LoadZero(1))
-        || obj1 != record
-        || obj2 != record
-        || done == record
-        || value == done
-        || [record, done, value].contains(&resolve)
+        || value == cell
+        || value == state
+        || [state, value].contains(&resolve)
         || a0 != value
-        || !matches!(branch.op, Op::JFalse { cond, .. } if cond == done)
+        || !matches!(branch.op, Op::JStrictNeqI8 { a, imm: -1, .. } if a == state)
         || !matches!(ret.op, Op::RetUndef)
     {
         return None;
@@ -246,13 +234,12 @@ fn completion(code: &[DecodedInst]) -> Option<(u8, u8, u16, u16)> {
             .filter(|&v| v < count)
             .and_then(|v| start.checked_add(v))
     };
-    Some((uv(driver)?, uv(resolve)?, done_key, value_key))
+    Some((uv(driver)?, uv(resolve)?, uv(cell)?))
 }
 
-// The successful resume arm may only mark the captured state complete and
-// return a fresh { value: argument, done: true } record, which cannot escape.
-fn terminal(view: &ModuleView<'_>, meta: &FunctionMeta, done: u16, value: u16) -> Option<(u8, i8)> {
-    use ibex_bc::format::LiteralConst;
+// A terminal resume marks the captured state complete and returns its
+// argument unchanged. Any other operation retains the full driver call.
+fn terminal(view: &ModuleView<'_>, meta: &FunctionMeta) -> Option<(u8, i8)> {
     if meta.num_params != 2
         || meta.code_len > 256
         || meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NEEDS_ARGC) != 0
@@ -288,24 +275,16 @@ fn terminal(view: &ModuleView<'_>, meta: &FunctionMeta, done: u16, value: u16) -
     if a != state || target <= it.as_slice().first()?.pc || pass <= target {
         return None;
     }
-    let [end, write, alloc, put, ret, ..] = body.get(at(pass)?..)? else {
+    let [end, write, ret, ..] = body.get(at(pass)?..)? else {
         return None;
     };
     let Op::LoadI8 { dst: neg, imm: -1 } = end.op else {
         return None;
     };
-    let Op::NewObjectWithBuffer { dst: obj, tid } = alloc.op else {
-        return None;
-    };
     if neg == 0
         || neg == cell
-        || obj == 0
         || !matches!(write.op, Op::StoreCell { cell: c, val } if c == cell && val == neg)
-        || !matches!(put.op, Op::PutOwnBySlot { obj: o, slot: 0, val: 0 } if o == obj)
-        || !matches!(ret.op, Op::Ret(r) if r == obj)
-        || !matches!(view.obj_template(tid)?.as_slice(),
-            [(v, LiteralConst::Undefined), (d, LiteralConst::Bool(true))]
-            if *v == u32::from(value) && *d == u32::from(done))
+        || !matches!(ret.op, Op::Ret(0))
     {
         return None;
     }
@@ -314,17 +293,12 @@ fn terminal(view: &ModuleView<'_>, meta: &FunctionMeta, done: u16, value: u16) -
 
 fn complete(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Option<CompiledCode> {
     use ibex_value::SmallValue;
-    let (driver, resolve, done, value) = completion(code)?;
+    let (driver, resolve, step_cell) = completion(code)?;
     if std::env::var_os("IBEX_JIT_NO_COMPLETE").is_some() {
         return None;
     }
     let m = vm.modules.get(module as usize)?;
     let view = m.view();
-    if view.string_to_rust(u32::from(done))? != "done"
-        || view.string_to_rust(u32::from(value))? != "value"
-    {
-        return None;
-    }
     // Only previously verified functions can provide candidates. Bound
     // the decoding work even if many functions have been called.
     let mut choices = Vec::new();
@@ -337,7 +311,7 @@ fn complete(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Option<Compi
         .take(64)
     {
         let meta = view.function_meta(i as u32)?;
-        if let Some((cell, state)) = terminal(&view, &meta, done, value) {
+        if let Some((cell, state)) = terminal(&view, &meta) {
             choices.push((i, cell, state));
             slots = slots.max(i32::from(meta.num_regs));
             if choices.len() == 8 {
@@ -402,6 +376,11 @@ fn complete(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Option<Compi
     }
     a.jmp(miss);
     a.buf.bind(found);
+    // Only this exact cell will observe the driver's store. Check identity
+    // before resolving the promise or changing any resumable state.
+    load_small_upval(&mut a, step_cell, None);
+    a.cmp32_rr(SCR0, SCR2);
+    a.jcc(Cc::Ne, miss);
     a.mov32_rr(SCR1, SCR2);
     a.and32_ri(SCR1, SV_TAG_MASK);
     a.cmp32_ri(SCR1, SV_TAG_CELL as i32);

@@ -860,6 +860,30 @@ fn resumable_states_wider_than_i8_keep_their_full_number() {
 }
 
 #[test]
+fn async_steps_take_the_raw_value_and_only_read_the_resume_cell() {
+    let source = "async function copy(x){const v = await x; return v;}";
+    let bytes = compile(source);
+    assert!(!opcodes(&bytes).iter().any(|&op| canonical_op(op) == Opcode::NewObjectWithBuffer));
+    let bytes = compile(&format!("{source} async function* items(){{yield await copy(1);}}"));
+    for name in ["<async_step>", "<async_gen_step>"] {
+        let step = code(&bytes, name);
+        assert!(count(&step, Opcode::LoadCell) > 0);
+        assert_eq!(count(&step, Opcode::GetById), 0);
+    }
+}
+
+#[test]
+fn async_generator_dispatches_wide_await_and_yield_states() {
+    let source = format!(
+        "async function* items(){{{}yield 8;return 9;}}
+         async function benchMain(){{const it=items();return (await it.next()).value+(await it.next()).value;}}",
+        "await 0;".repeat(128),
+    );
+    let bytes = compile(&source);
+    crate::es2024_tests::check_bytes(&bytes, "17");
+}
+
+#[test]
 fn async_generator_uses_fixed_indices_for_the_request_queue() {
     let bytes = compile("async function* values(){yield 1;}");
     let step = code(&bytes, "<async_gen_step>");

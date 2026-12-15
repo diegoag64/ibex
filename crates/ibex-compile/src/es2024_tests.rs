@@ -116,6 +116,68 @@ fn async_generator_drains_overlapping_requests_and_reuses_the_empty_queue() {
 }
 
 #[test]
+fn await_operands_never_expose_the_private_resume_protocol() {
+    check(
+        r#"async function copy(v) { const result = await v; return result; }
+        async function* items(v) {
+            yield await copy(v);
+            yield* [Promise.resolve(2)];
+            return v;
+        }
+        async function benchMain() {
+            const v = { get done() { throw 7; }, get value() { throw 8; } };
+            const it = items(v);
+            const first = await it.next(), second = await it.next(), last = await it.next();
+            return [first.value === v, first.done, second.value, last.value === v,
+                    last.done, (await it.next()).done].join(',');
+        }"#,
+        "true,false,2,true,true,true",
+    );
+}
+
+#[test]
+fn await_return_drains_reentrant_requests_on_fulfillment_and_rejection() {
+    check(
+        r#"async function* items() { throw 99; }
+        async function benchMain() {
+            const it = items();
+            let pending;
+            const first = it.return({ get then() {
+                pending = it.next();
+                return resolve => resolve(1);
+            } });
+            const a = await first;
+            const b = await pending;
+            const c = it.return(Promise.reject(2)).catch(e => e);
+            const d = it.next();
+            const e = it.return(3);
+            return [a.value, a.done, b.done, await c, (await d).done,
+                    (await e).value, (await it.next()).done].join(',');
+        }"#,
+        "1,true,true,2,true,3,true",
+    );
+}
+
+#[test]
+fn synchronous_await_failure_resumes_the_body_only_for_internal_await() {
+    check(
+        r#"async function* items(p) {
+            try { await p; } catch (e) { yield e; }
+        }
+        async function benchMain() {
+            const p = Promise.resolve(0);
+            Object.defineProperty(p, "constructor", { get() { throw 7; } });
+            const it = items(p);
+            const a = (await it.next()).value;
+            const other = items(p);
+            const b = await other.return(p).catch(e => e);
+            return [a, b, (await other.next()).done].join(',');
+        }"#,
+        "7,7,true",
+    );
+}
+
+#[test]
 fn async_values_arrows_and_rejected_awaits() {
     for (body, expected) in [
         (

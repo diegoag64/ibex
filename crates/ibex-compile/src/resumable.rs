@@ -26,7 +26,24 @@ pub(crate) struct ResumableCtx {
     pub spill_top: u32,
 }
 
+pub(crate) const COMPLETED: i8 = -1;
+// Shared by the async generator driver and its step closure. Ordinary
+// generators use this code for their independent reentrancy check.
+pub(crate) const AWAIT_RETURN: i8 = -2;
+
 impl ResumableCtx {
+    // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — positive async generator states carry a raw await operand
+    pub(crate) fn add_resume(&mut self, label: Label, is_await: bool) -> i32 {
+        let n = self.resume_points.len() as i32 + 1;
+        let state = if self.kind == ResumableKind::AsyncGenerator && !is_await {
+            i32::from(AWAIT_RETURN) - n
+        } else {
+            n
+        };
+        self.resume_points.push((state, label));
+        state
+    }
+
     pub fn new(outer_id: u16, kind: ResumableKind) -> Self {
         Self {
             outer_id,
@@ -294,7 +311,7 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     /// Build `{ value: val_reg, done }` using a compact object literal template.
-    fn emit_iter_result(&mut self, dst: u8, val_reg: u8, done: bool) -> Result<()> {
+    pub(crate) fn emit_iter_result(&mut self, dst: u8, val_reg: u8, done: bool) -> Result<()> {
         let val_key = self.module.intern_string("value");
         let done_key = self.module.intern_string("done");
         self.pools.object()?;
@@ -413,7 +430,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 let runner = self.alloc()?;
                 let [a, b] =
                     (self.fn_base + self.analysis.async_helpers.unwrap().run).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[runner, a, b, 0]);
+                let state = self.synth_reg(SynthId::ResumableState(self.id))?;
+                self.emit(Opcode::NewClosure1, &[runner, a, b, state]);
                 let promise = self.alloc()?;
                 self.emit(Opcode::Call1, &[promise, runner, driver]);
                 self.emit(Opcode::Ret, &[promise]);
@@ -512,7 +530,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir
             .handler(outer_try_start, outer_try_end, outer_catch, exc);
         let neg1 = self.alloc()?;
-        self.number(neg1, -1.0)?;
+        self.number(neg1, f64::from(COMPLETED))?;
         self.store_synth(SynthId::ResumableState(outer_id), neg1)?;
         self.emit(Opcode::Throw, &[exc]);
         self.release(body_mark);
@@ -552,7 +570,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 .branch(Opcode::JStrictEq, &[st, tag], already_running);
         }
 
-        // Completed state (state == -1): never mutates state_cell.
+        // Completed state (state == -1).
         if is_gen_like {
             let not_throw = self.ir.label();
             let not_ret = self.ir.label();
@@ -562,21 +580,25 @@ impl<'a> Lower<'_, '_, 'a> {
 
             self.ir.bind(not_throw);
             self.ir.branch(Opcode::JStrictNeqI8, &[mode, 2], not_ret);
-            let res = self.alloc()?;
             if info.kind == ResumableKind::AsyncGenerator {
-                self.emit_iter_result_const(res, input, LiteralConst::F64(3.0))?;
+                self.number(tag, f64::from(AWAIT_RETURN))?;
+                self.store_synth(SynthId::ResumableState(outer_id), tag)?;
+                self.emit(Opcode::Ret, &[input]);
             } else {
+                let res = self.alloc()?;
                 self.emit_iter_result(res, input, true)?;
+                self.emit(Opcode::Ret, &[res]);
             }
-            self.emit(Opcode::Ret, &[res]);
 
             self.ir.bind(not_ret);
+            let u = self.alloc()?;
+            self.emit(Opcode::LoadUndef, &[u]);
+            let res = self.alloc()?;
+            self.emit_iter_result(res, u, true)?;
+            self.emit(Opcode::Ret, &[res]);
+        } else {
+            self.emit(Opcode::RetUndef, &[]);
         }
-        let u = self.alloc()?;
-        self.emit(Opcode::LoadUndef, &[u]);
-        let res = self.alloc()?;
-        self.emit_iter_result(res, u, true)?;
-        self.emit(Opcode::Ret, &[res]);
         self.release(body_mark);
 
         if info.kind == ResumableKind::Generator {
@@ -593,7 +615,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.branch(Opcode::JFalse, &[mode], start_run);
             self.ir.branch(Opcode::JStrictNeqI8, &[mode, 1], not_throw);
             // throw() before first next() finishes generator and rethrows without entering try/catch
-            self.number(tag, -1.0)?;
+            self.number(tag, f64::from(COMPLETED))?;
             self.store_synth(SynthId::ResumableState(outer_id), tag)?;
             self.emit(Opcode::Throw, &[input]);
 
@@ -601,11 +623,9 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.branch(Opcode::JStrictNeqI8, &[mode, 2], start_run);
             // return() before first next() finishes generator without entering finally
             if info.kind == ResumableKind::AsyncGenerator {
-                self.number(tag, -1.0)?;
+                self.number(tag, f64::from(AWAIT_RETURN))?;
                 self.store_synth(SynthId::ResumableState(outer_id), tag)?;
-                let res = self.alloc()?;
-                self.emit_iter_result_const(res, input, LiteralConst::F64(3.0))?;
-                self.emit(Opcode::Ret, &[res]);
+                self.emit(Opcode::Ret, &[input]);
             } else {
                 self.emit_resumable_return(input)?;
             }
@@ -627,22 +647,26 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Emit completion return `{ value: val_reg, done: true }` from a resumable driver.
+    /// Only a generator exposes an iterator result on completion.
     pub(crate) fn emit_resumable_return(&mut self, val_reg: u8) -> Result<()> {
-        let outer_id = self.resumable.as_ref().unwrap().outer_id;
+        let ctx = self.resumable.as_ref().unwrap();
+        let (outer_id, kind) = (ctx.outer_id, ctx.kind);
         let mark = self.mark();
         let neg1 = self.alloc()?;
-        self.number(neg1, -1.0)?;
+        self.number(neg1, f64::from(COMPLETED))?;
         self.store_synth(SynthId::ResumableState(outer_id), neg1)?;
-        let res = self.alloc()?;
-        self.emit_iter_result(res, val_reg, true)?;
-        self.emit(Opcode::Ret, &[res]);
+        if kind == ResumableKind::Async {
+            self.emit(Opcode::Ret, &[val_reg]);
+        } else {
+            let res = self.alloc()?;
+            self.emit_iter_result(res, val_reg, true)?;
+            self.emit(Opcode::Ret, &[res]);
+        }
         self.release(mark);
         Ok(())
     }
 
-    /// Emit a suspension point (`yield` or `await`), storing `state_num`, returning
-    /// `{ value, done: false }`, and handling resumed `next`/`throw`/`return` modes.
+    /// Store the suspension state and handle resumed `next`/`throw`/`return` modes.
     pub(crate) fn emit_suspend_kind(
         &mut self,
         arg: Option<&Expression<'a>>,
@@ -691,24 +715,18 @@ impl<'a> Lower<'_, '_, 'a> {
 
         let prev_span = self.ir.set_span(Some(span_start));
         let resume_label = self.ir.label();
-        let state_num = {
-            let r = self.resumable.as_mut().unwrap();
-            let num = (r.resume_points.len() as i32) + 1;
-            r.resume_points.push((num, resume_label));
-            num
-        };
+        let state_num = self.resumable.as_mut().unwrap().add_resume(resume_label, is_await);
 
         let st = self.alloc()?;
         self.number(st, state_num as f64)?;
         self.store_synth(SynthId::ResumableState(outer_id), st)?;
-        let res = self.alloc()?;
-        let done_const = if kind == ResumableKind::AsyncGenerator && is_await {
-            LiteralConst::F64(2.0)
+        if is_await {
+            self.emit(Opcode::Ret, &[val]);
         } else {
-            LiteralConst::Bool(false)
-        };
-        self.emit_iter_result_const(res, val, done_const)?;
-        self.emit(Opcode::Ret, &[res]);
+            let res = self.alloc()?;
+            self.emit_iter_result(res, val, false)?;
+            self.emit(Opcode::Ret, &[res]);
+        }
         self.release(mark);
 
         // Resumption point (lexically inside any enclosing try/catch/finally!)

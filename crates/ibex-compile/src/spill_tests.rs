@@ -289,6 +289,23 @@ fn overflow_tdz_for_let_resumable_and_immutable_hoist() {
 }
 
 #[test]
+fn async_helpers_share_the_resume_cell_when_locals_spill() {
+    let mut source = String::from("async function* items() {");
+    for i in 0..270 {
+        source.push_str(&format!("let x{i} = {i};"));
+    }
+    source.push_str(
+        "yield await x269; return x0; }
+         async function benchMain() {
+             const it = items();
+             return (await it.next()).value + (await it.next()).value;
+         }",
+    );
+    let bytes = compile_and_verify(&source);
+    crate::es2024_tests::check_bytes(&bytes, "269");
+}
+
+#[test]
 fn overflow_wide_call_headroom_spilled_synths_and_forwarding() {
     // 1. Wide 77-arg call inside an overflowing function with 200 captured `let`s
     //    must still fit inside the 256-register window (owned cap stays at 164).
