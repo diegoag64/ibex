@@ -8,15 +8,30 @@ use std::net::SocketAddr;
 use std::ptr;
 
 pub(super) const LOOKUP: u16 = 120;
+pub(super) const QUERY_ID: u16 = 152;
 const NOT_FOUND: i32 = -3008;
 const FAILED: i32 = -3004;
+
+// @ref LLP 0019.003#51-duplex-tcp — use the network profile's RNG
+// even if the application has no access to the crypto module.
+fn query_id(vm: &mut Vm) -> Result<Value, Value> {
+    let mut bytes = [0; 2];
+    #[allow(deprecated)]
+    static RANDOM: std::sync::LazyLock<&'static dyn rustls::crypto::SecureRandom> =
+        std::sync::LazyLock::new(|| rustls::crypto::ring::default_provider().secure_random);
+    RANDOM
+        .fill(&mut bytes)
+        .map_err(|_| super::throw_io(vm, "Cannot generate DNS query ID"))?;
+    Ok(Value::from_f64(u16::from_ne_bytes(bytes) as f64))
+}
 
 pub struct Completion {
     promise: HostPromise,
     result: Result<Vec<String>, i32>,
 }
 
-pub(super) fn install(vm: &mut Vm, root: usize) -> Result<(), VmError> {
+pub(super) fn install(vm: &mut Vm, root: usize, ops: &mut Vec<(&str, u16)>) -> Result<(), VmError> {
+    ops.extend([("dnsLookup", LOOKUP), ("dnsQueryId", QUERY_ID)]);
     for (name, flags) in [
         ("ADDRCONFIG", libc::AI_ADDRCONFIG),
         ("ALL", libc::AI_ALL),
@@ -28,7 +43,10 @@ pub(super) fn install(vm: &mut Vm, root: usize) -> Result<(), VmError> {
     Ok(())
 }
 
-pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == QUERY_ID {
+        return query_id(vm);
+    }
     let name =
         ibex_vm::coerce::to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;

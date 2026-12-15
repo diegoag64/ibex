@@ -76,7 +76,7 @@ export function init(host, handle) {
       return order;
     }
     function settings(hostname, options, callbackForm) {
-      if (hostname && typeof hostname !== "string") throw type("hostname", "string");
+      if (hostname && typeof hostname !== "string") throw handle._ctx.argumentTypeError("hostname","string",hostname);
       if (hostname && hostname.includes("\0")) throw invalid("The argument 'hostname' must be a string without null bytes.");
       if (options == null) options = {};
       if (typeof options === "number") options = {family:options};
@@ -116,12 +116,14 @@ export function init(host, handle) {
         else proc.nextTick(cb, null, hostname, ip);
         return {};
       }
+      const timing = host.dnsTiming();
       const request = host.dnsLookup(hostname, family, hints, -1).then(addresses => {
         const list = addresses.map(address => ({address, family:net.isIP(address)}));
         if (order !== "verbatim") {
           const direction = order === "ipv4first" ? 1 : -1;
           list.sort((a, b) => direction * (a.family - b.family));
         }
+        timing?.("lookup",{hostname,family,hints,verbatim:order === "verbatim",order,addresses});
         return all ? list : list[0];
       }, errno => { throw failure(errno, "getaddrinfo", hostname); });
       if (!cb) return request;
@@ -137,9 +139,19 @@ export function init(host, handle) {
       return resolve(hostname, settings(hostname, options, true), callback);
     }
     function service(address, port) {
-      if (typeof address !== "string" || !net.isIP(address)) throw invalid("The argument 'address' is invalid.");
-      return host.dnsLookup(address, 0, 0, portNumber(port)).then(
-        ([hostname, service]) => ({hostname, service}),
+      if (arguments.length !== 2)
+        throw error("ERR_MISSING_ARGS", 'The "address" and "port" arguments must be specified', TypeError);
+      if (typeof address !== "string" || !net.isIP(address))
+        throw invalid("The argument 'address' is invalid. Received " + modules["node:util"].inspect(address));
+      if (typeof port !== "string" && typeof port !== "number")
+        throw error("ERR_SOCKET_BAD_PORT","Port should be >= 0 and < 65536",RangeError);
+      port = portNumber(port);
+      const timing = host.dnsTiming();
+      return host.dnsLookup(address, 0, 0, port).then(
+        ([hostname, service]) => {
+          timing?.("lookupService",{host:address,port,hostname,service});
+          return {hostname, service};
+        },
         errno => { throw failure(errno, "getnameinfo", address); });
     }
     function lookupService(address, port, callback) {

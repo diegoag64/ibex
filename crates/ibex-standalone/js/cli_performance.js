@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#49-performance-timeline — augment the Web performance
 // object before lockdown. Clients cache the unbound markResourceTiming method.
-export function init(lockdown) {
+export function init(lockdown,host) {
   const clock = globalThis.performance;
   // Keep the timeline behind a getter during lockdown. Web Core rejects
   // dispatch on frozen EventTargets. The CLI installs its setter afterwards.
@@ -12,7 +12,7 @@ export function init(lockdown) {
   const token = {};
   const marks = new Map();
   const observers = new Set();
-  const types = Object.freeze(["mark","measure","resource"]);
+  const types = Object.freeze(["dns","mark","measure","resource"]);
   const clone = globalThis.structuredClone;
   const nodeTiming = Object.freeze({nodeStart:0,bootstrapComplete:clock.now()});
   let entries = [], secondary = [], resourceLimit = 250, resourceCount = 0;
@@ -124,6 +124,18 @@ export function init(lockdown) {
   for (const cls of [PerformanceEntry,PerformanceMark,PerformanceMeasure,PerformanceResourceTiming,
     PerformanceObserver,PerformanceObserverEntryList]) tagged(cls);
 
+  // @ref LLP 0019.003#49-performance-timeline — DNS entries go
+  // directly to observers. Never retain DNS answers in the timeline.
+  host.dnsTiming = () => {
+    if (!observers.size) return;
+    const startTime = clock.now();
+    return (name,detail) => {
+      const entry = new PerformanceEntry(token,{
+        name,entryType:"dns",startTime,duration:clock.now()-startTime,detail,
+      });
+      for (const observer of observers) observer._enqueue(entry);
+    };
+  };
   function record(entry) {
     for (const observer of observers) observer._enqueue(entry);
     if (entry.entryType === "resource") {

@@ -152,6 +152,10 @@ mod crypto;
 #[path = "sdk_compat/dgram.rs"]
 mod dgram;
 
+#[cfg(unix)]
+#[path = "sdk_compat/dns.rs"]
+mod dns;
+
 // @ref LLP 0019.003#51-duplex-tcp — the system resolver must stay live between VM turns.
 #[cfg(unix)]
 #[test]

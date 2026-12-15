@@ -895,11 +895,6 @@ fn install_cli_host_inner(
     if standalone {
         strings::install(vm, mod_id)?;
         run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_iterators.ibc")), &[])?;
-        run_shim_init(
-            vm,
-            include_bytes!(concat!(env!("OUT_DIR"), "/cli_performance.ibc")),
-            &[Value::from_bool(lockdown)],
-        )?;
         #[cfg(feature = "intl")]
         {
             let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
@@ -921,6 +916,11 @@ fn install_cli_host_inner(
     }
     let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 64).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
+    if standalone {
+        let args = [Value::from_bool(lockdown), vm.root_at(r_b)];
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_performance.ibc")), &args)
+            .inspect_err(|_| vm.pop_roots(r_b))?;
+    }
     // @ref LLP 0019.003#32-binary-data — protect pooled ArrayBuffers before lockdown.
     let limits = [Value::from_bool(standalone), Value::from_f64(vm.heap.max_heap_bytes as f64)];
     let buffers = run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_buffer.ibc")), &limits)
@@ -1050,8 +1050,7 @@ fn install_cli_host_inner(
         if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
             #[cfg(unix)]
             {
-                dns_ops::install(vm, r_b)?;
-                ops.push(("dnsLookup", dns_ops::LOOKUP));
+                dns_ops::install(vm, r_b, &mut ops)?;
                 ops.push(("tcpAdopt", tcp_ops::ADOPT));
             }
             ops.extend_from_slice(&[
@@ -1188,6 +1187,8 @@ fn install_cli_host_inner(
         let root = vm.push_root(server);
         if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
             install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_dgram.ibc")))?;
+            #[cfg(unix)]
+            install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_dns.ibc")))?;
             install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_client.ibc")))?;
             install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http2.ibc")))?;
         }
@@ -1285,7 +1286,7 @@ fn dispatch_cli_host(
         #[cfg(feature = "net")]
         80..=81 => net_ops::dispatch_net(vm, args, op),
         #[cfg(all(feature = "net", unix))]
-        dns_ops::LOOKUP => dns_ops::dispatch(vm, args),
+        dns_ops::LOOKUP | dns_ops::QUERY_ID => dns_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
         tcp_ops::LISTEN..=tcp_ops::OPTIONS | tcp_ops::TLS_PAIR => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
