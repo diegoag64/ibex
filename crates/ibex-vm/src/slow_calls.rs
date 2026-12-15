@@ -359,7 +359,15 @@ unsafe fn rooted_native(
                 }
             }
             Some(CellKind::Proxy) => {
-                crate::collections::proxy_apply(scope.vm(), ptr, live_this, live_args)
+                let res = crate::collections::proxy_apply(scope.vm(), ptr, live_this, live_args);
+                // @ref LLP 0001#8 — ibex_try_push_proxy_apply_frame charges its frame entry. Charge
+                // a declined call once it is over, so a native target can still pause and retry.
+                let vm = scope.vm();
+                if !vm.budget_exhausted() && !vm.memory_exhausted() && vm.charge_synchronous_fuel(1).is_err() {
+                    Err(Value::UNDEFINED)
+                } else {
+                    res
+                }
             }
             Some(CellKind::Closure) => scope.vm().call_value(live_callee, live_this, live_args),
             Some(CellKind::Object) if ptr == scope.vm_ref().roots.intrinsics.function_proto => Ok(Value::UNDEFINED),
