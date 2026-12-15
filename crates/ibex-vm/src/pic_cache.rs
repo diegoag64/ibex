@@ -7,6 +7,71 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ObjectCell};
 use ibex_value::{HeapPtr32, Value};
 
+impl Vm {
+    /// @ref LLP 0007.017#2.3 — index both banks and all ways by their common bucket.
+    #[inline]
+    pub(crate) fn note_lookup_write(&mut self, dirty: u16, shape: u32, bucket: usize) {
+        self.caches_dirty |= dirty;
+        let block = 1u128 << (bucket / 64);
+        let pair = 1u128 << (64 + (bucket % 64) / 2);
+        self.caches.lookup_blocks[shape as usize & 127] |= block | pair | (u128::from(dirty) << 96);
+    }
+
+    /// Clear a dictionary shape after deletion. Collisions only add blocks to
+    /// scan. Keep the bits until a full clear since other shapes can share them.
+    pub(crate) fn invalidate_dict_caches_for_shape(&mut self, shape_id: u32) {
+        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mask = self.caches.lookup_blocks[shape_id as usize & 127];
+        let mut blocks = mask as u64;
+        let pairs = (mask >> 64) as u32;
+        // @ref LLP 0007.017#2.3 — a pair covers both ways of a bucket.
+        // On a dense mask a sequential sweep costs less than visiting pairs.
+        let sparse = pairs.count_ones() < 16
+            && !*FULL.get_or_init(|| std::env::var_os("IBEX_JIT_NO_DICT_PAIRS").is_some());
+        let dirty = if sparse { (mask >> 96) as u16 } else { self.caches_dirty };
+        macro_rules! invalidate {
+            ($table:ident, $base:expr) => {
+                let entries = &mut self.caches.$table[$base..$base + 64];
+                if sparse {
+                    let mut bits = pairs;
+                    while bits != 0 {
+                        let start = 2 * bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        for e in &mut entries[start..start + 2] {
+                            if e.shape_id == shape_id {
+                                *e = Default::default();
+                            }
+                        }
+                    }
+                } else {
+                    for e in entries {
+                        if e.shape_id == shape_id {
+                            *e = Default::default();
+                        }
+                    }
+                }
+            };
+        }
+        while blocks != 0 {
+            let base = blocks.trailing_zeros() as usize * 64;
+            blocks &= blocks - 1;
+            if dirty & 1 != 0 {
+                invalidate!(by_val_get, base);
+                invalidate!(by_val_get, 4096 + base);
+            }
+            if dirty & 2 != 0 {
+                invalidate!(by_val_put, base);
+            }
+            if dirty & 4 != 0 {
+                invalidate!(mega_get, base);
+            }
+            if dirty & 16 != 0 && base < self.caches.mega_put.len() {
+                invalidate!(mega_put, base);
+            }
+        }
+    }
+}
+
 /// Return `true` iff walking `proto`'s prototype chain finds `atom` as an accessor whose
 /// getter is the intrinsic `NativeFn` with `expected_bid` (not shadowed or redefined).
 pub(crate) fn is_intrinsic_proto_getter_chain(
@@ -114,7 +179,7 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
             kind_epoch: e.kind_epoch,
             pad: 0,
         };
-        vm.caches_dirty |= 4;
+        vm.note_lookup_write(4, e.shape_id, base);
         let e0 = vm.caches.mega_get[base];
         if e0.shape_id == 0 || (e0.shape_id == e.shape_id && e0.mod_key == mkey) {
             vm.caches.mega_get[base] = entry;
@@ -394,6 +459,8 @@ pub(crate) fn assign_cache_precheck(
     if tgt_hdr.kind() != Some(ibex_heap::CellKind::Object)
         || tgt_hdr.is_frozen_cell()
         || vm.shapes.is_dict(tgt_hdr.extra)
+        // @ref LLP 0029#3.4 — cached C stores cannot bump proto_mutation_epoch.
+        || vm.shapes.is_proto(tgt_hdr.extra)
         || vm.shapes.has_accessor(tgt_hdr.extra)
         || vm.shapes.is_frozen(tgt_hdr.extra)
         || vm.shapes.is_non_extensible(tgt_hdr.extra)
@@ -733,10 +800,10 @@ pub(crate) fn try_fast_array_slice(
 ///
 /// @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — cache ObjectCell .length in mega_get
 #[inline]
-pub(crate) fn slow_get_length_impl(vm: &mut Vm, ov: Value) -> u64 {
+pub(crate) fn slow_get_length_impl(vm: &mut Vm, ov: Value, getter: Option<&mut u64>) -> u64 {
     crate::es2024_wave2::cache_obj_len_shape(vm, ov);
     let mut tmp_pic = crate::abi::Pic4::default();
-    let res = crate::object::get_prop_with_ic(vm, ov, vm.wk.length, Some(&mut tmp_pic));
+    let res = crate::object::get_prop_for_dispatch(vm, ov, vm.wk.length, Some(&mut tmp_pic), getter);
     if tmp_pic.entries[0].shape_id != 0 && tmp_pic.entries[0].shape_id < 0x8000_0000 {
         record_mega_get_key_impl(vm, 0xFFFF_FFFF, tmp_pic.entries[0]);
     }
@@ -835,7 +902,7 @@ pub(crate) fn record_mega_put_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
     {
         let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
         let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
-        vm.caches_dirty |= 16;
+        vm.note_lookup_write(16, e.shape_id, h as usize);
         vm.caches.mega_put[h as usize] = crate::abi::MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
@@ -1203,6 +1270,7 @@ mod byval;
 pub use byval::collect_own_property_names_impl;
 pub(crate) use byval::{
     has_own_shape_property, record_by_val_get, record_by_val_get_from_pic, record_by_val_get_raw, record_by_val_put,
+    tenured_by_val_key,
     record_by_val_put_from_pic, try_reflect_get_fast_and_cache,
 };
 

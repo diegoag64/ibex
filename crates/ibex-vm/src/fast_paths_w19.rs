@@ -30,6 +30,23 @@ mod tests {
     }
 
     #[test]
+    fn large_fills_stay_inside_unaligned_views() {
+        let (_, result) = run_vm(r#"
+            const bytes = new Uint8Array(5 * 1024 * 1024 + 17);
+            const view = bytes.subarray(7, bytes.length - 4);
+            view.fill(255, 2, -3);
+            const mid = 3 * 1024 * 1024;
+            const written = bytes[8] === 0 && bytes[9] === 255 &&
+                bytes[mid] === 255 && bytes[bytes.length - 8] === 255 &&
+                bytes[bytes.length - 7] === 0;
+            view.fill(0, 3);
+            globalThis.__out = written && bytes[9] === 255 &&
+                bytes[10] === 0 && bytes[mid] === 0 && bytes[bytes.length - 8] === 0;
+        "#, false);
+        assert_eq!(result, Value::TRUE);
+    }
+
+    #[test]
     fn wave19_call_prop_ta_fill_hof_pics_iter_and_c_microtasks() {
         let src = r#"
             // 1. OP_CALL_PROP1 / OP_CALL_PROP2: closures, natives, polymorphic, and eval order

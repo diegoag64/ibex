@@ -1257,6 +1257,41 @@ mod tests {
     use crate::vm::{Vm, VmConfig};
 
     #[test]
+    fn external_concat_reserves_prefix_space_and_keeps_old_tips() {
+        use crate::string_ops::string_concat_values as concat;
+
+        for stress in [false, true] {
+            for ch in ["a", "界"] {
+                let mut vm = Vm::new(VmConfig::default()).unwrap();
+                vm.heap.gc_stress = stress;
+                vm.state.gc_stress = u32::from(stress);
+                let body = ch.repeat(20_000);
+                let prefix = vm.alloc_str(":").unwrap();
+                let start = vm.push_root(Value::from_string(prefix));
+                let payload = vm.alloc_str(&body).unwrap();
+                let lhs = vm.root_at(start);
+                let base = concat(&mut vm, lhs, Value::from_string(payload)).unwrap();
+                let saved = vm.push_root(base);
+                let spare = vm.state.str_append_cap - vm.state.str_append_used;
+                assert!((64..128).contains(&spare));
+                let suffix = vm.alloc_str(&"x".repeat(63)).unwrap();
+                let lhs = vm.root_at(saved);
+                let added = concat(&mut vm, lhs, Value::from_string(suffix)).unwrap();
+                let current = vm.push_root(added);
+                let lhs = vm.root_at(saved);
+                let branch = concat(&mut vm, lhs, lhs).unwrap();
+                assert_eq!(vm.format_value(branch), format!(":{body}:{body}"));
+                assert_eq!(vm.format_value(vm.root_at(saved)), format!(":{body}"));
+                assert_eq!(
+                    vm.format_value(vm.root_at(current)),
+                    format!(":{body}{}", "x".repeat(63))
+                );
+                vm.pop_roots(start);
+            }
+        }
+    }
+
+    #[test]
     fn simd_string_index_of_all_encodings() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         let hay_ascii = vm

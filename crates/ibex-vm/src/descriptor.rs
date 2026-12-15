@@ -416,7 +416,10 @@ pub(crate) fn add_own_prop_with_attrs(
         write_own_slot(vm, obj_ptr, slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         vm.note_dict_shape_growth_no_gc();
-    } else if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, attrs) {
+    } else if let Some((new_shape, slot)) = vm.shapes.transition_add_for_receiver(
+        shape_id, atom, attrs,
+        obj_ptr == vm.roots.intrinsics.global_obj,
+    ) {
         write_own_slot(vm, obj_ptr, slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         let obj_live = vm.root_at(obj_root).as_ptr().unwrap();

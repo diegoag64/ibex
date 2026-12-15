@@ -590,6 +590,117 @@ fn issue_09_and_10_typedarray_buffer_views_subarray_and_set() {
 }
 
 #[test]
+fn numeric_fill_repacks_complete_arrays_and_survives_gc() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let a = alloc_array(&mut vm, 64, ElementsKind::HoleyValues).unwrap();
+    let root = vm.push_root(Value::from_object(a));
+    let live = |vm: &Vm| vm.root_at(root).as_ptr().unwrap();
+    array_set_length(&mut vm, a, 300).unwrap();
+    for i in 0..299 {
+        let p = live(&vm);
+        let n = match i {
+            0 => -0.0,
+            1 => f64::NAN,
+            2 => f64::INFINITY,
+            _ => -(i as f64),
+        };
+        array_set(&mut vm, p, i, Value::from_f64(n)).unwrap();
+    }
+    assert!(!array_has(&vm, live(&vm), 299));
+    vm.collect_minor().unwrap();
+    let p = live(&vm);
+    array_set(&mut vm, p, 299, Value::from_f64(9.5)).unwrap();
+    let kind = unsafe { (*vm.heap.ptr_to_raw(live(&vm)).cast::<ibex_heap::ArrayCell>()).header.aux() };
+    let expected = if vm.heap.gc_stress { ElementsKind::HoleyValues } else { ElementsKind::PackedDouble };
+    assert_eq!(kind, expected as u16);
+
+    // Old array points into the nursery after repacking.
+    vm.collect_minor().unwrap();
+    vm.collect_major().unwrap();
+    let p = live(&vm);
+    assert_eq!(array_len(&vm, p), 300);
+    assert_eq!(array_get(&vm, p, 0), Value::from_f64(-0.0));
+    assert!(array_get(&vm, p, 1).as_f64().unwrap().is_nan());
+    assert_eq!(array_get(&vm, p, 2).as_f64(), Some(f64::INFINITY));
+    assert_eq!(array_get(&vm, p, 298).as_f64(), Some(-298.0));
+    assert_eq!(array_get(&vm, p, 299).as_f64(), Some(9.5));
+    array_set(&mut vm, p, 5, Value::TRUE).unwrap();
+    let p = live(&vm);
+    assert_eq!(array_get(&vm, p, 5), Value::TRUE);
+    assert_eq!(array_get(&vm, p, 0), Value::from_f64(-0.0));
+    assert_eq!(array_get(&vm, p, 299).as_f64(), Some(9.5));
+    vm.pop_roots(root);
+}
+
+#[test]
+fn numeric_fill_can_repack_without_collecting_in_a_nearly_full_nursery() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    if vm.heap.gc_stress {
+        return; // Stress bypasses both forms of optional allocation.
+    }
+    let a = alloc_array(&mut vm, 256, ElementsKind::HoleyValues).unwrap();
+    let root = vm.push_root(Value::from_object(a));
+    array_set_length(&mut vm, a, 256).unwrap();
+    for i in 0..255 {
+        array_set(&mut vm, a, i, Value::from_i32(i as i32)).unwrap();
+    }
+    while vm.state.nursery_end - vm.state.nursery_ptr >= 2048 {
+        alloc_array(&mut vm, 128, ElementsKind::PackedValues).unwrap();
+    }
+    // The old backing will consume the last charged bytes while the
+    // physical nursery still has room for an inline allocation.
+    vm.sync_heap_from_state();
+    let charge = vm.heap.max_heap_bytes - vm.heap.charged_bytes() - ibex_heap::double_array_size(256);
+    vm.heap.charge_aux(charge).unwrap();
+    vm.sync_state_from_heap();
+    assert!(vm.state.nursery_end > vm.state.nursery_ptr);
+    let p = vm.root_at(root).as_ptr().unwrap();
+    let collections = (vm.heap.minor_gcs, vm.heap.major_gcs);
+    array_set(&mut vm, p, 255, Value::from_i32(-8)).unwrap();
+    assert_eq!((vm.heap.minor_gcs, vm.heap.major_gcs), collections);
+    let cell = unsafe { &*vm.heap.ptr_to_raw(p).cast::<ibex_heap::ArrayCell>() };
+    assert_eq!(cell.header.aux(), ElementsKind::PackedDouble as u16);
+    assert!(!vm.heap.is_nursery(cell.storage));
+    assert_eq!(vm.state.nursery_end, vm.state.nursery_ptr);
+    vm.heap.release_aux(charge);
+    vm.collect_major().unwrap();
+    let p = vm.root_at(root).as_ptr().unwrap();
+    assert_eq!(array_get(&vm, p, 255), Value::from_i32(-8));
+    array_delete(&mut vm, p, 1).unwrap();
+    let p = vm.root_at(root).as_ptr().unwrap();
+    assert!(!array_has(&vm, p, 1));
+    assert_eq!(array_get(&vm, p, 255), Value::from_i32(-8));
+    vm.pop_roots(root);
+}
+
+#[test]
+fn numeric_fill_preserves_holes_and_nonnumeric_slots() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    for except in [None, Some(Value::UNDEFINED), Some(Value::FALSE)] {
+        let a = alloc_array(&mut vm, 64, ElementsKind::HoleyValues).unwrap();
+        let root = vm.push_root(Value::from_object(a));
+        array_set_length(&mut vm, a, 256).unwrap();
+        for i in 0..256 {
+            let v = if i == 17 {
+                let Some(v) = except else { continue };
+                v
+            } else {
+                Value::from_i32(i as i32)
+            };
+            let p = vm.root_at(root).as_ptr().unwrap();
+            array_set(&mut vm, p, i, v).unwrap();
+        }
+        let p = vm.root_at(root).as_ptr().unwrap();
+        let kind = unsafe { (*vm.heap.ptr_to_raw(p).cast::<ibex_heap::ArrayCell>()).header.aux() };
+        assert_eq!(kind, ElementsKind::HoleyValues as u16);
+        assert_eq!(array_has(&vm, p, 17), except.is_some());
+        assert_eq!(array_get(&vm, p, 17), except.unwrap_or(Value::UNDEFINED));
+        assert_eq!(array_get(&vm, p, 255), Value::from_i32(255));
+        vm.pop_roots(root);
+    }
+}
+
+#[test]
 fn large_dense_holey_array_stays_dense_past_65536() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     let n = 200_000usize;
@@ -730,4 +841,71 @@ fn frozen_sealed_non_extensible_array_mutations_do_not_corrupt() {
     assert_eq!(array_get(&vm, sl_p, 1).as_f64(), Some(25.0));
     assert_eq!(array_get(&vm, sl_p, 2).as_f64(), Some(30.0));
     vm.pop_roots(r_fr);
+}
+
+#[test]
+fn script_declarations_extend_only_the_global_transition_chain() {
+    use crate::descriptor::add_own_prop_with_attrs;
+    use crate::shape::{PROP_ENUMERABLE, PROP_WRITABLE};
+    let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+    let global = vm.push_root(Value::from_object(vm.roots.intrinsics.global_obj));
+    let proto = vm.roots.intrinsics.object_proto;
+    let ordinary = alloc_object_with_proto(&mut vm, proto, 4).unwrap();
+    let object = vm.push_root(Value::from_object(ordinary));
+    let shape = |vm: &Vm, root| {
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        unsafe { (*vm.heap.ptr_to_raw(ptr).cast::<ibex_heap::ObjectCell>()).header.extra }
+    };
+    for (root, limit) in [(object, 256), (global, 1024)] {
+        let start = vm.shapes.get(shape(&vm, root)).prop_count;
+        for i in start..=limit {
+            let atom = vm.roots.atoms.intern(&format!("field_{i}"));
+            let value = Value::from_f64(i as f64);
+            if root == global && i > 256 && i % 2 == 1 {
+                let ptr = vm.root_at(root).as_ptr().unwrap();
+                put_own_prop_unchecked(&mut vm, ptr, atom, value).unwrap();
+            } else {
+                add_own_prop_with_attrs(&mut vm, root, atom, PROP_WRITABLE | PROP_ENUMERABLE, value)
+                    .unwrap();
+            }
+            assert_eq!(vm.shapes.is_dict(shape(&vm, root)), i == limit);
+            let receiver = vm.root_at(root);
+            assert_eq!(get_prop_by_atom(&mut vm, receiver, atom), value);
+        }
+    }
+    vm.pop_roots(global);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_preserves_first_constructor_overflow_slots() {
+    // The field initializer runs outside the constructor's direct PutById sequence.
+    let bytes = ibex_compile::compile_source(
+        r#"
+        class Wide {
+            a; b; c; d; e; f; g; h; i; j; k; l; m;
+            constructor(x) { this.m = x; }
+        }
+        class Small { constructor(x) { this.a = x; } }
+        const first = new Wide(4), second = new Wide(6);
+        globalThis.sum = first.m + second.m + new Small(2).a;
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    for jit in [false, true] {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        if jit {
+            vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+        }
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("sum").as_f64(), Some(12.0));
+        let caps: Vec<_> = vm.modules[0].funcs
+            .iter()
+            .map(|f| f.ctor_inline_cap)
+            .filter(|&cap| cap != 0)
+            .collect();
+        assert!(caps.contains(&4));
+        assert_eq!(caps.iter().copied().max(), Some(if jit { 12 } else { 14 }));
+    }
 }

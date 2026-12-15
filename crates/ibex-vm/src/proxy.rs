@@ -454,6 +454,36 @@ pub fn proxy_apply(
         return res;
     };
     let h_trap = scope.root(trap);
+    let hv_cache = scope.get(h_h);
+    if hv_cache.is_object() && trap.is_object() {
+        let hp = hv_cache.as_ptr().unwrap();
+        let tp = trap.as_ptr().unwrap();
+        let (hhdr, thdr) = unsafe {
+            (
+                *(scope.vm_ref().heap.ptr_to_raw(hp) as *const CellHeader),
+                *(scope.vm_ref().heap.ptr_to_raw(tp) as *const CellHeader),
+            )
+        };
+        if hhdr.kind() == Some(CellKind::Object)
+            && thdr.kind() == Some(CellKind::Closure)
+            && hhdr.extra != 0
+            && !scope.vm_ref().shapes.is_dict(hhdr.extra)
+        {
+            let a_apply = scope.vm().roots.atoms.intern("apply");
+            if let Some(desc) = scope.vm_ref().shapes.lookup(hhdr.extra, a_apply)
+                && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
+                && desc.slot < 0x10000
+            {
+                crate::pic_cache::record_by_val_get_raw(
+                    scope.vm(),
+                    hhdr.extra,
+                    0xFFFF_FFFB,
+                    desc.slot,
+                    0,
+                );
+            }
+        }
+    }
     let arr = alloc_array(scope.vm(), args.len().max(2), ElementsKind::PackedValues)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_arr = scope.root(Value::from_object(arr));

@@ -184,9 +184,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
             )?;
         }
         vm.pop_roots(r_tf);
-        // ES2024 %GeneratorPrototype% and %GeneratorFunction%.prototype
-        let op = vm.roots.intrinsics.object_proto;
-        let gen_proto = alloc_object_with_proto(vm, op, 8)?;
+        // ES2024 §27.5.1: %GeneratorPrototype% inherits from %IteratorPrototype% (which owns [Symbol.iterator] = ReturnThis).
+        let base_iter = crate::iter_ops::ensure_base_iterator_proto(vm)?;
+        let gen_proto = alloc_object_with_proto(vm, base_iter, 8)?;
         let r_gp = vm.push_root(Value::from_object(gen_proto));
         for m in ["next", "return", "throw"] {
             let f = alloc_native_fn(vm, BuiltinId::GeneratorProtoMethod as u32, m, 0)?;

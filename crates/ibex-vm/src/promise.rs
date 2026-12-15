@@ -425,6 +425,243 @@ fn is_js_invoking_native_job(vm: &Vm, cb: Value) -> bool {
     )
 }
 
+unsafe extern "C" {
+    fn ibex_try_drain_c_microtasks_fast(
+        vm: *mut crate::abi::VmState,
+        base_fp: *mut crate::abi::CallFrame,
+        base_regs: *mut u64,
+    ) -> i32;
+}
+
+// @ref LLP 0007.021#2.5 — batch verified continuations on the outer frame.
+// @ref LLP 0032.002#2.4 — load each live JIT entry anew and preserve the ordinary exit.
+#[cfg(feature = "jit")]
+struct VerifiedJob {
+    fn_id: u32,
+    mod_id: u32,
+    code: *const u8,
+    ics: *mut crate::abi::Pic4,
+    nregs: u16,
+    jit: Option<crate::abi::IbexAotFn>,
+}
+
+#[cfg(feature = "jit")]
+// Both callers pass a constant frame state. Inline the hot handoff so
+// the validator can reuse its guards and return the frame fields in registers.
+#[inline(always)]
+fn next_verified_job(vm: &Vm, in_frame: bool) -> Option<VerifiedJob> {
+    let job = vm.roots.microtasks.front()?;
+    if !job.child.is_null()
+        || !job.callback.is_object()
+        || vm.roots.active_frames != usize::from(in_frame)
+        || vm.roots.frames.is_empty()
+        || vm.profiler.is_some()
+        || vm.deadline.is_some()
+        || vm.interrupt_handle().is_some()
+        || vm.timed_out
+        || vm.interrupted_abort
+        || vm.pause_pending
+        || vm.memory_exhausted()
+        || vm.state.fuel_remaining_u64 != u64::MAX
+        || vm.heap.gc_stress
+        || vm.state.funcs.is_null()
+        || (!in_frame && vm.roots.handles.len() + 2 > vm.roots.handles.capacity())
+    {
+        return None;
+    }
+    // The job still roots its callback. No safepoint between checking
+    // the kind and reading the closure header.
+    let raw = vm.heap.ptr_to_raw(job.callback.as_ptr()?);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Closure) {
+        return None;
+    }
+    let mod_id = unsafe { (*(raw as *const ibex_heap::ClosureCell)).module_id };
+    let fn_id = hdr.extra;
+    if mod_id != vm.active_module {
+        return None;
+    }
+    let m = vm.current_module()?;
+    let i = fn_id as usize;
+    let fm = m.funcs.get(i)?;
+    let nregs = fm.num_regs.max(1);
+    let code = fm.code;
+    let ics = fm.ics;
+    if !m.verified[i]
+        || code.is_null()
+        || fm.aot_fn.is_some()
+        || nregs as usize > vm.roots.reg_stack.len()
+    {
+        return None;
+    }
+    let jit = m.jit_fns[i];
+    if vm.state.jit_depth != 0 || (jit.is_none() && m.jit_hotness[i] != u16::MAX) {
+        return None;
+    }
+    Some(VerifiedJob { fn_id, mod_id, code, ics, nregs, jit })
+}
+
+// @ref LLP 0032.002#2.4 — a verified handoff already reserved enough
+// queue capacity. Moving jobs cannot change the heap charge or collect.
+#[cfg(feature = "jit")]
+#[inline(always)]
+fn flush_reserved_jobs(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    if vm.heap.is_poisoned() {
+        return vm.flush_c_microtasks();
+    }
+    let count = (core::mem::take(&mut vm.state.c_microtasks_len) as usize)
+        .min(vm.roots.c_microtasks.len());
+    debug_assert!(count <= vm.roots.microtasks.capacity() - vm.roots.microtasks.len());
+    for slot in &mut vm.roots.c_microtasks[..count] {
+        let job = core::mem::take(slot);
+        vm.roots.microtasks.push_back(MicrotaskJob {
+            callback: job.callback,
+            arg: job.arg,
+            child: job.child,
+            is_reject: false,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jit")]
+#[inline(never)]
+fn drain_verified_jobs(
+    vm: &mut Vm,
+    handoff: bool,
+    renew: bool,
+) -> Result<Option<DrainStepOutcome>, VmError> {
+    loop {
+        if vm.state.c_microtasks_len != 0 {
+            if vm.roots.microtasks.len() + vm.state.c_microtasks_len as usize
+                > vm.roots.microtasks.capacity()
+            {
+                break;
+            }
+            flush_reserved_jobs(vm).map_err(|_| VmError::OutOfMemory)?;
+        }
+        let Some(mut next) = next_verified_job(vm, false) else { break };
+        let mod_id = next.mod_id;
+        vm.sync_heap_from_state();
+        vm.sync_state_from_heap();
+        vm.charge_fuel(1)?;
+        let mut job = vm.roots.microtasks.pop_front().unwrap();
+        let mut scope = vm.root_scope();
+        let callback = scope.root(job.callback);
+        let arg = scope.root(job.arg);
+        let vm = scope.vm();
+        let depth = vm.roots.handles.len();
+        let prev_entry_fp = vm.state.entry_fp;
+        let prev_fp = vm.state.fp;
+        let prev_ip = vm.state.cur_ip;
+        let prev_pause = vm.allow_pause_active;
+        let generation = vm.shapes.shape_generation;
+        // Bound the delay before the outer exit can reclaim retired JIT slabs.
+        let mut left = if renew { 128 } else if handoff { 32 } else { 1 };
+        let mut budget = vm.take_fuel_slice();
+        let status = loop {
+            let vm = scope.vm();
+            let VerifiedJob { fn_id, nregs, code, ics, jit, .. } = next;
+            vm.roots.reg_stack[0] = job.arg;
+            vm.roots.reg_stack[1..nregs as usize].fill(Value::UNDEFINED);
+            let regs = vm.roots.reg_stack.as_mut_ptr().cast();
+            vm.roots.frames[0] = crate::abi::CallFrame {
+                saved_ip: core::ptr::null(),
+                saved_regs: core::ptr::null_mut(),
+                saved_ics: core::ptr::null_mut(),
+                regs,
+                closure: job.callback,
+                this_val: Value::UNDEFINED,
+                fn_id,
+                num_regs: nregs,
+                dst_reg: 0,
+                call_len: 0,
+                argc: 1,
+                mod_id,
+            };
+            vm.roots.active_frames = 1;
+            vm.state.fp = vm.roots.frames.as_mut_ptr();
+            vm.state.entry_fp = vm.state.fp;
+            vm.state.cur_ip = code;
+            vm.state.status = DISPATCH_OK;
+            vm.allow_pause_active = true;
+            let cage = vm.state.cage_base;
+            // Same-module verified code and ICs. The frame and both live values
+            // are rooted before the single active C entry (LLP 0015 §4.2).
+            let status = if let Some(entry) = jit {
+                unsafe { vm.run_jit_frame(entry) }
+            } else {
+                unsafe { vm.enter_c_dispatch(code, regs, cage, ics, budget) }
+            };
+            left -= 1;
+            // Keep the frame active only on an ordinary return. A change to
+            // shape IDs must reach the lifecycle hook before the next entry.
+            if status != DISPATCH_OK
+                || left == 0
+                || vm.active_module != mod_id
+                || vm.state.status != DISPATCH_OK
+                || vm.state.fp != vm.state.entry_fp
+                || vm.shapes.shape_generation != generation
+                || vm.roots.handles.len() != depth
+                || vm.heap.remembered_overflow
+                || vm.roots.microtasks.len() + vm.state.c_microtasks_len as usize
+                    > vm.roots.microtasks.capacity()
+            {
+                break status;
+            }
+            vm.sync_heap_from_state();
+            // The dispatch heap limit must still fit after any host allocations.
+            let room = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+            if vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize > room {
+                break status;
+            }
+            if vm.state.c_microtasks_len != 0 && flush_reserved_jobs(vm).is_err() {
+                break DISPATCH_OOM;
+            }
+            let Some(target) = next_verified_job(vm, true) else { break status };
+            // Same one-tick charge as charge_fuel(1). The guards above ruled
+            // out finite fuel, an interrupt, or a deadline before dequeueing.
+            budget = if renew && !vm.overdraw_slice_active {
+                vm.renew_job_slice()
+            } else {
+                vm.settle_fuel_slice();
+                vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(1);
+                vm.take_fuel_slice()
+            };
+            next = target;
+            job = vm.roots.microtasks.pop_front().unwrap();
+            scope.set(callback, job.callback);
+            scope.set(arg, job.arg);
+        };
+        let vm = scope.vm();
+        let outcome = vm.finish_entry(
+            status,
+            true,
+            prev_pause,
+            0,
+            prev_entry_fp,
+            prev_fp,
+            prev_ip,
+            mod_id,
+            depth,
+        );
+        match outcome {
+            Ok(RunOutcome::Completed(_)) => (),
+            Ok(RunOutcome::OutOfFuel) => {
+                return Ok(Some(DrainStepOutcome::PausedFrame(HeapPtr32::NULL)));
+            }
+            Err(VmError::Thrown(msg)) => {
+                let exc = vm.roots.pending_exception;
+                clear_throw_status(vm);
+                vm.roots.pending_exception = exc;
+                return Err(VmError::Thrown(msg));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// Resumable microtask queue drainer used by `run_module_stepped` / `resume_with_fuel`.
 /// Never drops a queued job on fuel exhaustion; pauses cleanly before dequeueing or
 /// mid-execution inside a JS microtask closure.
@@ -432,7 +669,65 @@ pub(crate) fn drain_microtasks_stepped(
     vm: &mut Vm,
     allow_pause: bool,
 ) -> Result<DrainStepOutcome, VmError> {
+    #[cfg(feature = "jit")]
+    let staged = allow_pause
+        && vm.jit_compile_hook.is_some()
+        && vm.state.fuel_remaining_u64 == u64::MAX
+        && std::env::var_os("IBEX_JIT_NO_STAGED").is_none();
+    #[cfg(feature = "jit")]
+    let handoff = staged && std::env::var_os("IBEX_JIT_NO_HANDOFF").is_none();
+    #[cfg(feature = "jit")]
+    let renew = handoff && std::env::var_os("IBEX_JIT_NO_JOB_SLICE").is_none();
     loop {
+        #[cfg(feature = "jit")]
+        if staged
+            && let Some(stop) = drain_verified_jobs(vm, handoff, renew)?
+        {
+            return Ok(stop);
+        }
+        if !allow_pause
+            && vm.roots.microtasks.is_empty()
+            && vm.state.c_microtasks_len != 0
+            && vm.roots.active_frames == 0
+            && vm.state.fuel_remaining_u64 == u64::MAX
+            && !vm.heap.gc_stress
+            && vm.profiler.is_none()
+            && vm.deadline.is_none()
+            && !vm.state.funcs.is_null()
+        {
+            vm.sync_state_from_heap();
+            vm.state.vm_ptr = (vm as *mut Vm) as *mut core::ffi::c_void;
+            let base_fp = vm.roots.frames.as_mut_ptr();
+            let base_regs = vm.roots.reg_stack.as_mut_ptr() as *mut u64;
+            vm.roots.active_frames = 1;
+            // @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — preserve FIFO across JS callbacks
+            // A callback can queue a Rust job and then stage a later await in C.
+            let rc = loop {
+                let rc = unsafe { ibex_try_drain_c_microtasks_fast(&mut *vm.state, base_fp, base_regs) };
+                if rc != 0 || vm.state.c_microtasks_len == 0 || !vm.roots.microtasks.is_empty() {
+                    break rc;
+                }
+            };
+            vm.roots.active_frames = 0;
+            vm.sync_heap_from_state();
+            if rc < 0 {
+                let st = -rc;
+                if st == crate::abi::DISPATCH_THROW {
+                    let exc = vm.state.exception;
+                    clear_throw_status(vm);
+                    vm.roots.pending_exception = exc;
+                    let msg = vm.format_thrown(exc);
+                    return Err(VmError::Thrown(msg));
+                }
+                if st == crate::abi::DISPATCH_OOM {
+                    return Err(VmError::OutOfMemory);
+                }
+                if st == crate::abi::DISPATCH_BUDGET {
+                    return Err(VmError::BudgetExceeded);
+                }
+                return Err(VmError::Internal(format!("microtask fast-drain status {st}")));
+            }
+        }
         if vm.state.c_microtasks_len != 0 { vm.flush_c_microtasks().map_err(|_| VmError::OutOfMemory)?; }
         if vm.roots.microtasks.is_empty() { break; }
         if allow_pause && vm.pause_pending {
@@ -568,7 +863,50 @@ pub fn builtin_promise_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value>
     let exec_live = scope.get(h_exec);
     let res_live = scope.get(h_res);
     let rej_live = scope.get(h_rej);
-    if let Err(err) = scope.vm().call_value(exec_live, Value::UNDEFINED, &[res_live, rej_live]) {
+    // Fast direct closure entry for `new Promise(executor)` (avoids `call_value` root/arg-copy overhead).
+    let exec_res = if let Some(ep) = exec_live.as_ptr().filter(|_| exec_live.is_object())
+        && unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ep) as *const CellHeader)).kind() == Some(CellKind::Closure) }
+    {
+        let (fn_id, mod_id) = unsafe {
+            let cl = &*(scope.vm_ref().heap.ptr_to_raw(ep) as *const ibex_heap::ClosureCell);
+            (cl.header.extra, cl.module_id)
+        };
+        let fn_flags = scope.vm_ref().modules.get(mod_id as usize)
+            .and_then(|m| m.func_metas.get(fn_id as usize))
+            .map_or(0, |fm| fm.flags);
+        if (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0 {
+            match scope.vm().ensure_verified_in(mod_id, fn_id) {
+                Ok(code_ptr) => {
+                    let el = scope.get(h_exec);
+                    let r1 = scope.get(h_res);
+                    let r2 = scope.get(h_rej);
+                    match scope.vm().enter_closure_inner(mod_id, fn_id, code_ptr, el, Value::UNDEFINED, &[r1, r2], false) {
+                        Ok(RunOutcome::Completed(v)) => Ok(v),
+                        Ok(RunOutcome::OutOfFuel) => {
+                            scope.vm().state.status = DISPATCH_BUDGET;
+                            Err(Value::UNDEFINED)
+                        }
+                        Err(VmError::Thrown(_)) => Err(scope.vm_ref().roots.pending_exception),
+                        Err(VmError::BudgetExceeded) => {
+                            scope.vm().state.status = DISPATCH_BUDGET;
+                            Err(Value::UNDEFINED)
+                        }
+                        Err(VmError::OutOfMemory) => {
+                            scope.vm().state.status = DISPATCH_OOM;
+                            Err(Value::UNDEFINED)
+                        }
+                        Err(e) => Err(scope.vm().make_type_error(&e.to_string())),
+                    }
+                }
+                Err(e) => Err(scope.vm().make_type_error(&e.to_string())),
+            }
+        } else {
+            scope.vm().call_value(exec_live, Value::UNDEFINED, &[res_live, rej_live])
+        }
+    } else {
+        scope.vm().call_value(exec_live, Value::UNDEFINED, &[res_live, rej_live])
+    };
+    if let Err(err) = exec_res {
         if scope.vm_ref().state.status == DISPATCH_BUDGET || scope.vm_ref().state.status == DISPATCH_OOM {
             let is_budget =
                 scope.vm_ref().state.status == DISPATCH_BUDGET && scope.vm_ref().roots.active_frames > 0;

@@ -632,6 +632,30 @@ fn snapshot_preserves_tagged_template_object_identity_and_validates_entries() {
     );
 }
 
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn snapshot_checks_reserved_nursery_geometry_before_restore() {
+    let config = |grow_nursery| VmConfig {
+        grow_nursery,
+        max_heap_bytes: 768 << 20,
+        ..VmConfig::default()
+    };
+    for growth in [false, true] {
+        let mut vm = Vm::new(config(growth)).unwrap();
+        let old = vm.heap.old_start_for(false);
+        assert_eq!(vm.state.nursery_size, old - vm.heap.nursery_start);
+        assert_eq!(old > vm.heap.nursery_end, growth);
+        let snap = save_snapshot(&mut vm).unwrap();
+        drop(vm);
+        assert!(matches!(
+            ibex_vm::restore_snapshot(&snap, config(!growth)),
+            Err(ibex_vm::VmError::Verify(msg)) if msg.contains("geometry")
+        ));
+        let restored = ibex_vm::restore_snapshot(&snap, config(growth)).unwrap();
+        assert_eq!(restored.heap.old_start_for(false), old);
+    }
+}
+
 /// Regression for LLP 0028.003 §2.1: valid near-full heap snapshot AND snapshots with embedded
 /// modules + external buffers round-trip cleanly (passing post-sync `assert_heap_wf()`), while
 /// mismatched heap geometry / inflated header counts fail closed BEFORE allocating `SnapshotCells`.

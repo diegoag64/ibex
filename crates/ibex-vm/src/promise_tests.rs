@@ -376,3 +376,32 @@ fn promise_finally_awaits_and_adopts_cleanup_result() {
     assert_eq!(vm.format_value(v4), "cleanup_err2");
     vm.pop_roots(r_wr2);
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn job_slice_renewal_matches_settlement_charge_and_fresh_grant() {
+    use crate::vm::DEFAULT_FUEL_SLICE;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.state.fuel_remaining_u64 = u64::MAX;
+    for granted in [0, 1, DEFAULT_FUEL_SLICE, u32::MAX] {
+        for left in [0, 1, DEFAULT_FUEL_SLICE, u32::MAX] {
+            for spent in [0, u64::MAX - 2, u64::MAX] {
+                let mut run = |renew| {
+                    vm.state.fuel_spent = spent;
+                    vm.state.fuel_slice_granted = granted;
+                    vm.state.fuel_budget_left = left;
+                    let grant = if renew {
+                        vm.renew_job_slice()
+                    } else {
+                        vm.settle_fuel_slice();
+                        vm.charge_fuel(1).unwrap();
+                        vm.take_fuel_slice()
+                    };
+                    (grant, vm.fuel_spent(), vm.state.fuel_slice_granted, vm.state.fuel_budget_left)
+                };
+                assert_eq!(run(true), run(false));
+            }
+        }
+    }
+}

@@ -1015,6 +1015,7 @@ impl Vm {
             if let Some(p) = job.arg.as_ptr() {
                 emit(RootCategory::Microtasks, HeapEdgeLabel::Owned(format!("c_job[{ci}].arg")), p);
             }
+            emit(RootCategory::Microtasks, HeapEdgeLabel::Owned(format!("c_job[{ci}].child")), job.child);
         }
 
         drop(emit);
@@ -1261,6 +1262,13 @@ impl Vm {
                 emit_cell(HeapEdgeKind::Property, HeapEdgeLabel::Name("__proto__"), nf.proto);
                 emit_cell(HeapEdgeKind::Internal, HeapEdgeLabel::Name("properties"), nf.props);
                 emit_cell(HeapEdgeKind::Internal, HeapEdgeLabel::Name("name"), nf.name_str);
+                if (hdr.flags() & ibex_heap::FLAG_NF_BOUND_PTR) != 0 {
+                    emit_cell(
+                        HeapEdgeKind::Internal,
+                        HeapEdgeLabel::Name("promise"),
+                        HeapPtr32::new(nf.bound_cap),
+                    );
+                }
                 if hdr.extra == BuiltinId::BoundCallback as u32 {
                     let cap = nf.bound_cap as usize;
                     let mut captures = Vec::new();

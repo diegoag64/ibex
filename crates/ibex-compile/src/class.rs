@@ -1086,11 +1086,13 @@ impl<'a> Lower<'_, '_, 'a> {
             self.get_instance_private_record(rec, obj, class_id)?;
             match kind {
                 PrivateKind::Field => {
-                    // @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — a non-nullish private data field proves initialization
+                    // @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — the private record has only own data fields.
+                    // A non-nullish value proves initialization. For null or undefined,
+                    // check presence before overwriting a local visible to a catch.
                     let value = if self.is_temp(dst) { dst } else { self.alloc()? };
                     self.get_id(value, rec, &name)?;
                     let ok = self.ir.label();
-                    self.ir.branch(Opcode::JNotNullish, &[value], ok);
+                    self.branch_not_nullish(value, ok)?;
                     let k = self.alloc()?;
                     self.string(k, &name);
                     self.emit(Opcode::In, &[k, k, rec]);

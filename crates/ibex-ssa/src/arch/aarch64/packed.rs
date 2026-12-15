@@ -1,0 +1,368 @@
+//! @ref LLP 0032.003#2.2 — packed doubles use an exact index and a live backing.
+use super::*;
+
+impl Arm64Emitter<'_> {
+    pub(super) fn guard_packed(&mut self, dst: ValId, val: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_gp(X_SCR0, val);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
+        a.and_x(X_SCR2, X_SCR0, X_SCR1);
+        a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
+        a.cmp_x(X_SCR2, X_SCR1);
+        a.b_cond(ArmCond::Ne, miss);
+        a.mov_w(X_SCR2, X_SCR0);
+        a.add_x(X_SCR2, X_CAGE, X_SCR2);
+        a.ldr_w(X_SCR1, X_SCR2, 0);
+        const { assert!(ibex_heap::ElementsKind::PackedDouble as u32 == 0) }
+        a.mov_imm64(
+            X_SCR3,
+            u64::from(0xffff_00ff | C_FLAG_ARRAY_HAS_INDEX_PROPS),
+        );
+        a.and_w(X_SCR1, X_SCR1, X_SCR3);
+        a.cmp_w_imm(X_SCR1, u32::from(CELL_ARRAY));
+        a.b_cond(ArmCond::Ne, miss);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    // The tagged receiver has passed GuardPackedDoubleArr. Leave its
+    // live backing in X_SCR2 for either a single access or the entire loop.
+    fn backing(&mut self, arr: ValId, store: bool, miss: Label) {
+        self.load_gp(X_SCR0, arr);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_w(X_SCR0, X_SCR0);
+        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        if store {
+            a.ldr_w(X_SCR2, X_SCR0, 0);
+            a.mov_imm64(
+                X_SCR3,
+                u64::from(C_FLAG_FROZEN | C_FLAG_ARRAY_HAS_INDEX_PROPS),
+            );
+            a.and_w(X_SCR2, X_SCR2, X_SCR3);
+            a.cbnz_w(X_SCR2, miss);
+        }
+        a.ldr_w(X_SCR2, X_SCR0, ARR_OFF_STORAGE as u32);
+        a.cbz_w(X_SCR2, miss);
+        a.add_x(X_SCR2, X_CAGE, X_SCR2);
+    }
+
+    pub(super) fn guard_storage(&mut self, dst: ValId, arr: ValId, writable: bool, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.backing(arr, writable, miss);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        // Leave room for one increment after a successful access.
+        a.ldr_w(X_SCR3, X_SCR2, DA_OFF_LEN as u32);
+        a.cmp_w_imm(X_SCR3, 0);
+        a.b_cond(ArmCond::Lt, miss);
+        self.store_gp(dst, X_SCR2);
+    }
+
+    pub(super) fn guard_seed(&mut self, dst: ValId, val: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_fp(D_SCR0, val);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.fcvtzs_x_d(X_SCR0, D_SCR0);
+        a.mov_w(X_SCR0, X_SCR0);
+        a.scvtf_d_w(D_SCR1, X_SCR0);
+        // Bit equality rejects -0 as well as NaNs and fractions.
+        a.fmov_x_d(X_SCR1, D_SCR0);
+        a.fmov_x_d(X_SCR2, D_SCR1);
+        a.cmp_x(X_SCR1, X_SCR2);
+        a.b_cond(ArmCond::Ne, miss);
+        a.mov_imm64(X_SCR1, i32::MAX as u64);
+        a.cmp_w(X_SCR0, X_SCR1);
+        a.b_cond(ArmCond::Eq, miss);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    pub(super) fn packed_element(
+        &mut self,
+        arr: ValId,
+        idx: ValId,
+        val: ValId,
+        deopt: u32,
+        store: bool,
+    ) {
+        let miss = self.alloc_deopt_stub(deopt);
+        match self.hir.inst(arr).op {
+            HirOp::GuardPackedDoubleArr { .. } => self.backing(arr, store, miss),
+            HirOp::GuardDoubleStorage { writable, .. } if !store || writable => {
+                self.load_gp(X_SCR2, arr);
+            }
+            _ => {
+                Arm64Asm::new(&mut self.buf).b(miss);
+                return;
+            }
+        }
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | if store { 2 } else { 1 });
+        self.load_gp(X_SCR1, idx);
+        if store {
+            self.load_fp(D_SCR0, val);
+        }
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.ldr_w(X_SCR3, X_SCR2, DA_OFF_LEN as u32);
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Cs, miss);
+        a.mov_w(X_SCR1, X_SCR1);
+        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 3);
+        if store {
+            let ordered = a.buf.new_label();
+            a.fmov_x_d(X_SCR0, D_SCR0);
+            a.fcmp_d(D_SCR0, D_SCR0);
+            a.b_cond(ArmCond::Vc, ordered);
+            a.mov_imm64(X_SCR0, VAL_CANONICAL_NAN);
+            a.buf.bind(ordered);
+            a.str_x(X_SCR0, X_SCR2, DA_OFF_DATA as u32);
+        } else {
+            a.ldr_d(D_SCR0, X_SCR2, DA_OFF_DATA as u32);
+            self.store_fp(val, D_SCR0);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CompileConfig, driver_jit::install_runtime_jit};
+    use ibex_vm::{RunOutcome, Vm, VmConfig};
+    use std::sync::{Arc, Mutex};
+
+    fn run(src: &str, step: u64, jit: bool) -> (String, Vec<u64>) {
+        let code = ibex_compile::compile_source(
+            src,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: step,
+            ..Default::default()
+        })
+        .unwrap();
+        let result = Arc::new(Mutex::new(String::new()));
+        let log = result.clone();
+        vm.print_sink = Some(Box::new(move |s| log.lock().unwrap().push_str(s)));
+        if jit {
+            EMITTED.set(0);
+            install_runtime_jit(
+                &mut vm,
+                CompileConfig {
+                    verify_always: true,
+                    clobber_dead: true,
+                    ..Default::default()
+                },
+                4,
+            );
+        }
+        let roots = vm.state.jit_root_sp;
+        let exhaust = jit && step == 19;
+        if exhaust {
+            assert!(!roots.is_null());
+            vm.state.jit_root_end = roots;
+        }
+        let mut outcome = vm.run_module_stepped(code).unwrap();
+        let mut pauses = Vec::new();
+        while matches!(outcome, RunOutcome::OutOfFuel) {
+            pauses.push(vm.fuel_spent());
+            assert!(pauses.len() < 5000);
+            outcome = vm.resume_with_fuel(step).unwrap();
+        }
+        assert!(matches!(outcome, RunOutcome::Completed(_)));
+        if jit {
+            assert_eq!(roots, vm.state.jit_root_sp);
+        }
+        pauses.push(vm.fuel_spent());
+        (result.lock().unwrap().clone(), pauses)
+    }
+
+    #[test]
+    fn packed_values_and_exits_across_refills() {
+        let src = r#"
+          function copy(a,b,n) {
+            for(var i=0;i<n;++i) b[i]=a[i]*2;
+            return b[0];
+          }
+          var a=[1.25,2.25,3.25], b=[2.5,4.5,6.5];
+          for(var j=0;j<56;++j) copy(a,b,3);
+          print(copy(b,b,3), b[1], b[2]);
+          a[0]=-0; a[1]=0/0;
+          print(1/copy(a,b,3), b[1]!==b[1]);
+          var hits=0;
+          Object.defineProperty(b,"1",{set:function(v){ ++hits; }});
+          print(copy(a,b,3),hits);
+          var c=Object.freeze([1.25,2.25,3.25]);
+          try { copy(a,c,3); } catch(e) { print(e.name, c[1]); }
+          delete a[1];
+          var dst=[1.25,2.25];
+          print(copy(a,dst,3),dst.length,dst[1],dst[2]);
+        "#;
+        for step in [1, 7, 19, 23, 257, u64::MAX] {
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if packed_doubles() && std::env::var_os("IBEX_JIT_NO_DOUBLE_STORES").is_none() {
+            assert_eq!(EMITTED.get(), 3);
+        }
+    }
+
+    #[test]
+    fn indexed_overwrites_keep_aliases_holes_and_fallback_values() {
+        let src = r#"
+          function copy(a,b,i,x,n) {
+            var s=0;
+            for(var k=0;k<n;++k) {
+              var old=a[i];
+              b[i]=x;
+              s+=old;
+            }
+            return s;
+          }
+          var a=[2,null,4], b=[1,null,3], x=0, hits=0;
+          for(var j=0;j<68;++j) x+=copy(a,b,j&2,j,3);
+          print(x,b[0],b[2],copy(b,b,0,268435455,3));
+          print(copy(a,b,0,-268435456,2),b[0]);
+          print(copy(a,b,2,-0,1),1/b[2]);
+          print(copy(a,b,2,268435456,1),b[2]);
+          var d=[1.25,2.25];
+          print(copy(d,d,1,0/0,2),d[1]!==d[1]);
+          var z=[12,null,1];
+          delete z[0];
+          var p=Object.create(Array.prototype);
+          Object.defineProperty(p,"0",{get:function(){++hits;return 7;},
+                                        set:function(v){hits+=v;}});
+          Object.setPrototypeOf(z,p);
+          print(copy(z,z,0,9,2),hits);
+          print(copy(a,b,4,123,1),b.length,b[4]);
+          var key={valueOf:function(){++hits;return 2;}};
+          print(copy(a,b,key,45,1),hits,b[2]);
+          var f=Object.freeze([1,null,2]);
+          try { copy(a,f,0,8,2); } catch(e) { print(e.name); }
+          print(f[0]);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            indexed::EMITTED.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if indexed::enabled() {
+            assert_eq!(indexed::EMITTED.get(), 3);
+        }
+    }
+
+    #[test]
+    fn mixed_field_layouts_keep_getters_at_the_original_read() {
+        let src = r#"
+          function add(o,out,n) {
+            var x=out.x;
+            for(var k=0;k<n;k++) x=(x+o.v[0])|0;
+            return x;
+          }
+          var a={v:[3,null]}, b={y:1,v:[7,null]}, out={x:2}, hits=0;
+          for(var j=0;j<68;++j) out.x=add((j&1)?a:b,out,3);
+          print(out.x);
+          var c={get v() { ++hits; return [11,null]; }};
+          for(j=0;j<60;++j) out.x=add(c,out,2);
+          print(out.x,hits);
+          Object.defineProperty(c,"v",{get:function(){throw ++hits;}});
+          try { add(c,out,2); } catch(e) { print(e,out.x); }
+          Object.defineProperty(out,"x",{get:function(){++hits;return 2;}});
+          print(add(b,out,3),hits);
+        "#;
+        for step in [1, 5, 17, 137, u64::MAX] {
+            fields::EMITTED.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if indexed::enabled() && fields::enabled() {
+            assert_eq!(fields::EMITTED.get(), 3);
+        }
+    }
+
+    #[test]
+    fn unconditional_backedges_resume_at_the_next_iteration() {
+        let src = r#"
+          function sum(n) {
+            var s=0;
+            for(var i=0;i<n;i++) s+=i;
+            return s;
+          }
+          var z=0;
+          for(var j=0;j<32;j++) z+=sum(j);
+          print(z,sum(52007));
+        "#;
+        for step in [61, 16384, u64::MAX] {
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+    }
+
+    #[test]
+    fn caller_keeps_live_roots_and_stack_arguments_across_nested_pauses() {
+        let src = r#"
+          var hits=0;
+          function inc() { return ++hits; }
+          function add(a,b,c,d,e) {
+            var obj={sum:a+b+c+d+e};
+            if (e===37) throw obj.sum;
+            return obj.sum;
+          }
+          function change(a,n,get,op,b) {
+            for (var k=0;k<2;k++) a[k]=a[k]+0.5;
+            var count=get();
+            var value=op(a[0],a[1],count,1,n);
+            return value + b[0] + count;
+          }
+          var a=[0.25,1.25], b=[2.5,4.5], s=0;
+          for(var j=0;j<68;j++) {
+            try { s+=change(a,j,inc,add,b); } catch(e) { s-=e; }
+          }
+          print(s,hits,a[0],a[1],change(a,1,inc,Math.max,b));
+        "#;
+        for step in [1, 7, 19, 41, u64::MAX] {
+            call::CALL_ARITIES.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if packed_doubles()
+            && [
+                "IBEX_JIT_NO_DOUBLE_STORES",
+                "IBEX_JIT_NO_ARM_COLD",
+                "IBEX_JIT_NO_ARM_CALL",
+            ]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none())
+        {
+            let expected = (1 << 0) | (1 << 5);
+            assert_eq!(call::CALL_ARITIES.get() & expected, expected);
+        }
+    }
+
+    #[test]
+    fn loop_call_resumes_once_with_updated_values() {
+        let src = r#"
+          var calls=0;
+          function observe(a,n) {
+            ++calls;
+            if (n===41) throw a[0];
+            return a[1]+n;
+          }
+          function change(a,n) {
+            for (var k=0;k<2;k++) a[k]=a[k]+0.5;
+            return observe(a,n);
+          }
+          var a=[0.25,1.25], s=0;
+          for(var j=0;j<90;j++) {
+            try { s+=change(a,j); } catch(e) { s-=e; }
+            if(j===57) observe=function(a,n){ ++calls; return a[0]-n; };
+          }
+          print(s,calls,a[0],a[1]);
+        "#;
+        for step in [1, 7, 19, 41, u64::MAX] {
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+    }
+}

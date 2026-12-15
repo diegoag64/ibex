@@ -2,6 +2,121 @@
 
 use super::*;
 
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn growth_reserve_keeps_old_geometry_and_hard_cap() {
+    // @ref LLP 0029#3.5 — two moderately productive scans can expand the
+    // allocation window, including past the first write-barrier boundary.
+    const CAP: usize = 768 << 20;
+    for cap in [DEFAULT_MAX_HEAP_BYTES, 640 << 20, 2040 << 20] {
+        assert_eq!(Heap::growable_layout(cap), Heap::compute_layout(cap));
+    }
+    let mut heap = Heap::new_with_nursery_growth(CAP).unwrap();
+    heap.gc_stress = false;
+    let start = heap.nursery_start;
+    let initial_end = heap.nursery_end;
+    let old = heap.old_start_for(false);
+    assert_eq!(old - start, 32 << 20);
+    let mut roots = VecRoots(vec![]);
+
+    fn array(heap: &mut Heap, bytes: usize) -> HeapPtr32 {
+        let capacity = ((bytes - size_of::<DoubleArrayCell>()) / 8) as u32;
+        assert_eq!(double_array_size(capacity), bytes);
+        let ptr = heap.try_alloc_nursery(bytes).unwrap();
+        // SAFETY: this new cell has room for the header and the full backing.
+        unsafe {
+            heap.ptr_to_raw(ptr).cast::<DoubleArrayCell>().write(DoubleArrayCell {
+                header: CellHeader::new(CellKind::DoubleArray, 0, 0, capacity),
+                len: 0,
+                pad: 0,
+            });
+        }
+        ptr
+    }
+    let sample = |heap: &mut Heap, live| {
+        assert_eq!(heap.nursery_end, initial_end);
+        let mut roots = VecRoots(vec![]);
+        for i in 0..4 {
+            let ptr = array(heap, 1 << 20);
+            if i < live {
+                roots.0.push(Value::from_cell(ptr));
+            }
+        }
+        heap.collect_minor(&mut roots).unwrap();
+    };
+
+    let template = heap.template_snapshot().to_vec();
+    let reset = |heap: &mut Heap| {
+        heap.restore_snapshot_regions(&template, false, &[], vec![]).unwrap();
+        assert_eq!(heap.nursery_end, initial_end);
+        assert_eq!(heap.old_reserved, 0);
+    };
+    sample(&mut heap, 2);
+    reset(&mut heap);
+    sample(&mut heap, 2);
+    assert_eq!(heap.nursery_end, initial_end);
+    // A direct old reservation suppresses growth even without the
+    // independent old-generation collection target.
+    let ptr = heap.try_alloc_old(size_of::<BoxedDoubleCell>()).unwrap();
+    // SAFETY: the aligned reservation holds exactly one boxed double.
+    unsafe {
+        heap.ptr_to_raw(ptr).cast::<BoxedDoubleCell>().write(BoxedDoubleCell {
+            header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0),
+            value: 1.0,
+        });
+    }
+    sample(&mut heap, 2);
+    assert_eq!(heap.nursery_end, initial_end);
+    reset(&mut heap);
+    sample(&mut heap, 2);
+    sample(&mut heap, 2);
+    assert_eq!(heap.nursery_end, old);
+    reset(&mut heap);
+    heap.enable_old_growth_gc();
+    for live in [2, 0, 2, 4, 2, 2] {
+        sample(&mut heap, live);
+    }
+    assert_eq!(heap.nursery_end, old);
+    assert_eq!(heap.nursery_cell_limit(), 1 << 20);
+    assert_eq!(heap.nursery_ptr, start);
+    let charge = CAP - heap.charged_bytes() - 8;
+    heap.charge_aux(charge).unwrap();
+    assert!(heap.try_alloc_nursery(16).is_none());
+    heap.release_aux(charge);
+
+    array(&mut heap, DEFAULT_NURSERY_BYTES as usize);
+    let child = array(&mut heap, 128);
+    assert_eq!(child.raw(), initial_end);
+    let parent = heap.try_alloc_old(object_size(1)).unwrap();
+    let cell = heap.ptr_to_raw(parent).cast::<ObjectCell>();
+    let value = SmallValue::from_cell(child);
+    // SAFETY: a fresh one-slot record, rooted below before any collection.
+    unsafe {
+        cell.write(ObjectCell {
+            header: CellHeader::new(CellKind::Object, 0, 1, 0),
+            overflow: HeapPtr32::NULL,
+            proto: HeapPtr32::NULL,
+        });
+        cell.add(1).cast::<SmallValue>().write(value);
+    }
+    roots.0 = vec![Value::from_object(parent)];
+    heap.write_barrier_sv(parent, value);
+    heap.collect_minor(&mut roots).unwrap();
+    // SAFETY: the live old record did not move during the minor collection.
+    let moved = unsafe { *cell.add(1).cast::<SmallValue>() }.as_ptr().unwrap();
+    assert!(moved.raw() >= old);
+    assert_eq!(heap.old_start_for(false), old);
+    heap.old_gc_target = 16;
+    array(&mut heap, (old - start) as usize);
+    let fresh = heap.alloc_gc(size_of::<BoxedDoubleCell>(), &mut roots).unwrap();
+    assert_eq!(fresh.raw(), start);
+    assert_eq!(heap.major_gcs, 1);
+    assert_eq!(heap.old_reserved, 0);
+    assert_eq!(heap.nursery_end, initial_end);
+    assert_eq!(heap.nursery_dirty_bytes(), size_of::<BoxedDoubleCell>());
+    assert_eq!(heap.old_start_for(false), old);
+}
+
 #[test]
 fn llp0028_001_cheney_scan_dedups_shapes_forwards_shared_cells_and_clears_remembered() {
     struct ShapeCounter {

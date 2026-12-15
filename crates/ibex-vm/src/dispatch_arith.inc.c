@@ -43,6 +43,28 @@
     }
     OP_LABEL(OP_LOAD_THIS, load_this) {
         regs[ip[1]] = fp->this_val;
+#if defined(IBEX_JIT) && defined(__x86_64__)
+        /* @ref LLP 0032.002#2.4 — no intervening code before the first
+         * lookup. A miss can still use the ordinary field reads. */
+        const FuncExecMeta *caller = vm->funcs + fp->fn_id;
+        if (__builtin_expect(caller->init_kind == RETURN_APPEND, 0) && ip == caller->code && budget > 1u) {
+            const FuncExecMeta *parent = append_parent(vm, cage, fp, caller);
+            if (parent) {
+                ++fp;
+                regs = fp->regs;
+                ics = parent->ics;
+                --budget;
+                NEXT_AT(parent->code);
+            }
+        }
+        if (caller->init_kind == APPEND_CALLS && ip == caller->code && budget > 2u) {
+            uint32_t hits = append_calls(vm, fp, caller, budget);
+            if (hits) {
+                budget -= hits * 2u;
+                NEXT_AT(append_resume(ip, caller->init_data, hits));
+            }
+        }
+#endif
         NEXT_AT(ip + OP_LEN_LOAD_THIS);
     }
 
@@ -59,7 +81,8 @@
         }
         uint64_t cat;
         if (inline_short_ascii_concat(vm, cage, a, b, &cat)
-            || ibex_try_add_str_i32_fast(vm, cage, a, b, &cat)) {
+            || ibex_try_add_str_i32_fast(vm, cage, a, b, &cat)
+            || ibex_try_add_str_prim_fast(vm, cage, a, b, &cat)) {
             regs[ip[1]] = cat;
             NEXT_AT(ip + OP_LEN_ADD);
         }
@@ -225,7 +248,7 @@
         } else if (a == b && a >= FIRST_TAG_BITS) {
             r = 1u;
         } else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) {
-            r = inline_str_strict_eq(vm, cage, a, b);
+            r = dispatch_str_strict_eq(vm, cage, a, b);
         } else if (((a & PTAG_MASK) == PTAG_OBJECT) & ((b & PTAG_MASK) == PTAG_OBJECT)) {
             r = 0u;
         } else {
@@ -244,7 +267,7 @@
         } else if (a == b && a >= FIRST_TAG_BITS) {
             r = 0u;
         } else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) {
-            r = inline_str_strict_eq(vm, cage, a, b) ^ 1u;
+            r = dispatch_str_strict_eq(vm, cage, a, b) ^ 1u;
         } else if (((a & PTAG_MASK) == PTAG_OBJECT) & ((b & PTAG_MASK) == PTAG_OBJECT)) {
             r = 1u;
         } else {
@@ -258,7 +281,7 @@
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
         else if (a == b) r = 1u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = inline_str_strict_eq(vm, cage, a, b);
+        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = dispatch_str_strict_eq(vm, cage, a, b);
         else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) r = ibex_slow_strict_eq(vm, a, b);
         else r = 0u;
         regs[ip[1]] = ETAG_BOOL | r;
@@ -269,7 +292,7 @@
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) != u64_to_f64(b));
         else if (a == b) r = 0u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = inline_str_strict_eq(vm, cage, a, b) ^ 1u;
+        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = dispatch_str_strict_eq(vm, cage, a, b) ^ 1u;
         else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) r = ibex_slow_strict_eq(vm, a, b) ^ 1u;
         else r = 1u;
         regs[ip[1]] = ETAG_BOOL | r;
@@ -346,6 +369,13 @@
 
     OP_LABEL(OP_JMP, jmp) { sh_rel = rd_i16(ip + 1); goto L_jmp_body; }
     OP_LABEL(OP_JMP8, jmp8) {
+#ifdef IBEX_JIT
+        /* @ref LLP 0032.003#2.3 — the shared handler owns region entry and the backedge charge. */
+        if (vm->jit_loops) {
+            sh_rel = (int8_t)ip[1];
+            goto L_jmp_body;
+        }
+#endif
         int32_t rel = (int8_t)ip[1];
         if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
         NEXT_AT(ip + rel);
@@ -355,6 +385,10 @@
     OP_LABEL(OP_JTRUE8, jtrue8) {
         if (inline_truthy(vm, cage, regs[ip[1]])) {
             int32_t rel = (int8_t)ip[2];
+#ifdef IBEX_JIT
+            /* @ref LLP 0032.003#2.3 — the split for-of fast step is a region header. */
+            if (rel <= 0 && vm->jit_loops) { sh_rel = rel; goto L_jmp_body; }
+#endif
             if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
             NEXT_AT(ip + rel);
         }
@@ -383,6 +417,14 @@
     case OP_JLESS_N8:
 #endif
     OP_LABEL(OP_JLESS8, jless8) {
+#ifdef IBEX_JIT
+        /* @ref LLP 0032.003#2.3 — the shared handler owns region entry and the backedge charge. */
+        if (vm->jit_loops) {
+            sh_rel = (int8_t)ip[3];
+            sh_next = ip + OP_LEN_JLESS8;
+            goto L_jless_body;
+        }
+#endif
         uint64_t a = regs[ip[1]], b = regs[ip[2]];
         if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
             if (u64_to_f64(a) < u64_to_f64(b)) {
@@ -406,6 +448,14 @@
     OP_LABEL(OP_JSTRICT_NEQ_I8_8, jstrict_neq_i8_8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_NEQ_I8_8; goto L_jstrict_neq_i8_body; }
     OP_LABEL(OP_INC_AND_JLESS_N, inc_and_jless_n) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_INC_AND_JLESS_N; goto L_inc_and_jless_n_body; }
     OP_LABEL(OP_INC_AND_JLESS_N8, inc_and_jless_n8) {
+#ifdef IBEX_JIT
+        /* @ref LLP 0032.003#2.3 — the shared handler owns region entry and the backedge charge. */
+        if (vm->jit_loops) {
+            sh_rel = (int8_t)ip[3];
+            sh_next = ip + OP_LEN_INC_AND_JLESS_N8;
+            goto L_inc_and_jless_n_body;
+        }
+#endif
         uint8_t ra = ip[1], rb = ip[2];
         uint64_t a = regs[ra], b = regs[rb];
 #ifdef IBEX_LASER_ARITH_DISPATCH

@@ -7,10 +7,12 @@
  * @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT runtime helpers
  */
 #include "dispatch_abi.h"
+#include "dispatch_direct.h"
 /* Avoid a second call on compact AOT stores. Leave interpreter layout to Clang.
  * @ref LLP 0031.000#assessment — per-tier inlining costs */
 #define IBEX_ARRAY_STORE_INLINE IBEX_ALWAYS_INLINE
 #include "dispatch_fast_inline.h"
+#include "dispatch_ctor_inline.h"
 #include <string.h>
 
 uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {
@@ -706,21 +708,15 @@ int ibex_aot_compact_get_by_val(
                     }
                 } else if (k == CELL_TYPED_ARRAY && idx < len) {
                     if (inline_ta_get(vm, cage, o, m, idx, out_val)) return 1;
-                } else if (k == CELL_OBJECT && (m & FLAG_OBJ_NON_CONFIG) != 0u && idx < 8u) {
-                    for (uint32_t _ak = idx + 1u; _ak <= 8u; _ak++) {
-                        if (vm->args_shapes[_ak] == len) {
-                            if (idx < (m >> 16)) {
-                                uint32_t sv;
-                                memcpy(&sv, o + 16 + (size_t)idx * 4u, 4);
-                                *out_val = unpack_sv(cage, sv);
-                                return 1;
-                            }
-                            break;
-                        }
+                } else if (k == CELL_OBJECT && (m & FLAG_OBJ_NON_CONFIG) != 0u && len != 0u) {
+                    uint32_t aic = m >> 16;
+                    if (aic >= 5u && aic <= 20u && idx < aic - 4u && vm->args_shapes[aic - 4u] == len) {
+                        uint32_t sv; memcpy(&sv, o + 16 + (size_t)idx * 4u, 4);
+                        *out_val = unpack_sv(cage, sv); return 1;
                     }
                 }
                 if (k == CELL_OBJECT && idx < 0x7fff0000u) {
-                    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx);
+                    const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, len, 0x80000000u | idx);
                     if (be != NULL) return inline_by_val_get_read(cage, o, m >> 16, be, out_val);
                 }
                 if (k == CELL_ARRAY && (m & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u && (m >> 16) <= 2u
@@ -765,9 +761,8 @@ int ibex_aot_compact_get_by_val(
             uint32_t kp = (uint32_t)kv;
             const ByValEntry *be = inline_by_val_lookup_2way(vm, (uint8_t *)cage, vm->by_val_get, sh, kp);
             if (be != NULL) return inline_by_val_get_read(cage, o, m >> 16, be, out_val);
-            if (sh != 0u && sh == vm->null_proto_shape_id) {
-                uint32_t op;
-                memcpy(&op, o + 12, 4);
+            if (__builtin_expect(sh != 0u && sh == vm->null_proto_shape_id, 0)) {
+                uint32_t op; memcpy(&op, o + 12, 4);
                 if (op == 0u) { *out_val = ETAG_UNDEFINED; return 1; }
             }
         } else if ((m & 0xffu) == CELL_ARRAY) {
@@ -797,6 +792,8 @@ int ibex_aot_compact_get_by_val(
                 }
             }
         }
+    } else if ((ov == ETAG_TRUE || ov == ETAG_FALSE) && (kv & PTAG_MASK) == PTAG_STRING) {
+        if (ibex_try_get_by_val_bool_str(vm, (uint8_t *)cage, kv, out_val)) return 1;
     } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & ETAG_MASK) == ETAG_SYMBOL)) {
         uint32_t sym_id = (uint32_t)kv;
         if (sym_id < 0x7fffffffu) {
@@ -938,268 +935,293 @@ int ibex_aot_compact_put_by_val(
     return 0;
 }
 
-IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
+extern int32_t ibex_dispatch_enter(
     VmState *vm,
-    CallFrame *fp,
-    uint64_t cv,
-    uint64_t tv,
-    uint64_t a0,
-    uint64_t a1,
-    const uint64_t *args,
-    uint64_t site,
-    int reg_args,
-    uint64_t *out_ret
+    const uint8_t *ip,
+    uint64_t *regs,
+    uint8_t *cage,
+    Pic4 *ics,
+    uint32_t budget
+);
+
+#if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+#include "ibex_isa_gen.h"
+
+/* @ref LLP 0032.002#2.1 — the prepared frame owns the return boundary.
+ * Finish the bulk read, then follow published children in this same loop. */
+static int32_t capture_chain(VmState *vm, CallFrame *fp, const uint8_t *ip) {
+    const uint8_t *src = vm->cage_base + (uint32_t)fp->closure + OFF_CL_UPVALS;
+    uint64_t *dst = fp->regs + ip[1];
+    static const uint64_t tags[STAG_MASK + 1] = {
+        [STAG_OBJECT] = PTAG_OBJECT, [STAG_CELL] = PTAG_CELL,
+        [STAG_STRING] = PTAG_STRING, [STAG_BIGINT] = PTAG_BIGINT,
+    };
+    for (unsigned i = 0; i < ip[3]; ++i) {
+        uint32_t v;
+        memcpy(&v, src + i * 4, 4);
+        uint64_t tag = tags[v & STAG_MASK];
+        if (tag) dst[i] = tag | (v & ~STAG_MASK);
+        else if ((v & STAG_MASK) == STAG_SMI) dst[i] = f64_to_u64((double)((int32_t)v >> 3));
+        else dst[i] = unpack_sv(vm->cage_base, v);
+    }
+    // @ref LLP 0032.003#2.3 — the region owns each child debit. Follow
+    // a transfer from its published frame without charging or reading it again.
+    for (;;) {
+        struct JitLoop *slot = &vm->jit_loops[fp->fn_id];
+        uint64_t result;
+        ++vm->jit_depth;
+        int32_t status = slot->entry(vm, fp, &result);
+        --vm->jit_depth;
+        if (status != DISPATCH_OK) return status;
+        uint32_t pc = (uint32_t)result;
+        // A completed call can move the cage and replace the entire table.
+        // On throw route the saved call PC through the dispatch unwinder.
+        if (result >> 33) {
+            if (vm->jit_loops) vm->jit_loops[fp->fn_id].misses = 0;
+            ip = vm->funcs[fp->fn_id].code + pc;
+            if (result & (UINT64_C(1) << 32)) {
+                vm->cur_ip = ip;
+                ip = NULL;
+            }
+            break;
+        }
+        if (result == slot->header) {
+            if (++slot->misses >= 8) slot->entry = NULL;
+        } else slot->misses = 0;
+        if (result >> 32) {
+            fp = vm->fp;
+            slot = &vm->jit_loops[fp->fn_id];
+            if (slot->entry && slot->header == pc) continue;
+        }
+        ip = vm->funcs[fp->fn_id].code + pc;
+        break;
+    }
+    // Return only through ordinary frames. Install each result before
+    // reading the next return operand, which can select a different value.
+    while (ip && *ip == OP_RET && fp->mod_id == vm->cur_module_id) {
+        uint64_t value = fp->regs[ip[1]];
+        if (fp == vm->entry_fp) {
+            vm->fp = fp;
+            vm->cur_ip = ip;
+            vm->return_val = value;
+            return DISPATCH_OK;
+        }
+        fp->saved_regs[fp->dst_reg] = value;
+        ip = fp->saved_ip;
+        --fp;
+    }
+    vm->fp = fp;
+    return ibex_dispatch_enter(vm, ip, fp->regs, vm->cage_base, vm->funcs[fp->fn_id].ics,
+                               vm->fuel_budget_left);
+}
+#endif
+
+/* Direct prepared-frame C JIT/AOT -> INT entry (`LLP 0032.002` §2.1):
+ * bypasses Rust `ibex_aot_dispatch_interpreted` (`SlowEntryGuard` + redundant `ensure_verified`)
+ * once `cfm->code != NULL` is proven, bounding mutual `JIT <-> INT` recursion via `jit_depth`! */
+static int32_t enter_interpreted(
+    VmState *vm,
+    CallFrame *nxt,
+    FuncExecMeta *cfm,
+    uint64_t *out_ret, uint32_t *run, uint32_t seen
 ) {
-    uint8_t *cage = vm->cage_base;
-    uint32_t pc = AOT_SITE_PC(site), argc = AOT_SITE_X(site);
-    if (__builtin_expect((cv & PTAG_MASK) == PTAG_OBJECT, 1)) {
-        uint8_t *cl = cage + (uint32_t)cv;
-        uint64_t cw0;
-        memcpy(&cw0, cl, 8);
-        uint32_t kind = (uint32_t)cw0 & 0xffu;
-        if (__builtin_expect(kind == CELL_CLOSURE, 1)) {
-            uint32_t cl_mod;
-            memcpy(&cl_mod, cl + 20, 4);
-            if (__builtin_expect(cl_mod == vm->cur_module_id, 1)) {
-                uint32_t cfid = (uint32_t)(cw0 >> 32);
-                if (__builtin_expect(cfid < vm->num_funcs, 1)) {
-                    FuncExecMeta *cfm = &vm->funcs[cfid];
-                    if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {
-                        FuncExecMeta *fm = &vm->funcs[fp->fn_id];
-                        vm->fp = fp;
-                        vm->cur_ip = fm->code + pc;
-                        if (__builtin_expect(cfm->code == NULL, 0)) {
-                            if (!ibex_slow_verify_fn(vm, cfid)) return vm->status;
-                            cfm = &vm->funcs[cfid];
-                        }
-                        CallFrame *nxt = fp + 1;
-                        uint64_t *nr = fp->regs + fp->num_regs;
-                        uint16_t nregs = cfm->num_regs;
-                        uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
-                        if (__builtin_expect(nxt >= vm->frames_end
-                            || (size_t)(vm->reg_stack_end - nr) < (size_t)fregs
-                            || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {
-                            (void)ibex_slow_stack_overflow(vm);
-                            return DISPATCH_THROW;
-                        }
-                        if (reg_args) {
-                            if (argc >= 1u) nr[0] = a0;
-                            if (argc >= 2u) nr[1] = a1;
-                        } else {
-                            for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
-                        }
-                        aot_fill_undef_fast(nr, argc, nregs);
-                        nxt->saved_ip = fm->code + pc + AOT_SITE_LEN(site);
-                        nxt->saved_regs = fp->regs;
-                        nxt->saved_ics = fm->ics;
-                        nxt->regs = nr;
-                        nxt->closure = cv;
-                        nxt->this_val = tv;
-                        uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | (AOT_SITE_DST(site) << 8) | ((uint64_t)AOT_SITE_LEN(site) << 56);
-                        memcpy(&nxt->fn_id, &fmeta, 8);
-                        nxt->argc = argc;
-                        nxt->mod_id = vm->cur_module_id;
-                        uint32_t budget = vm->fuel_budget_left;
-                        if (__builtin_expect(--budget == 0u, 0)) {
-                            vm->fp = nxt;
-                            vm->cur_ip = cfm->code;
-                            budget = ibex_slow_budget(vm);
-                            if (__builtin_expect(budget == 0u, 0)) {
-                                vm->paused_regs = nr;
-                                vm->paused_ics = cfm->ics;
-                                vm->fuel_budget_left = 0u;
-                                return DISPATCH_BUDGET;
-                            }
-                        }
-                        vm->fp = nxt;
-                        vm->fuel_budget_left = budget;
-                        int32_t cst;
-                        if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
-                            vm->aot_depth++;
-                            cst = cfm->aot_fn(vm, nxt, out_ret);
-                            vm->aot_depth--;
-                        } else {
-                            cst = ibex_aot_dispatch_interpreted(vm, nxt, cfid, out_ret);
-                        }
-                        if (__builtin_expect(cst != DISPATCH_BUDGET, 1)) vm->fp = fp;
-                        return cst;
-                    }
-                }
+#ifdef IBEX_JIT
+    /* @ref LLP 0032.002#2.1 — the caller already paid for this frame.
+     * On a miss dispatch starts at entry with both arguments intact. */
+    if (cfm->init_kind == INIT_RECORD_UPDATES && (cfm->init_data & (1u << 18)) &&
+        nxt->argc == 2u && nxt->mod_id == vm->cur_module_id && out_ret && !cfm->aot_fn &&
+        vm->fuel_budget_left > 2u && vm->jit_fns && !vm->jit_fns[nxt->fn_id] &&
+        vm->jit_hotness && vm->jit_hotness[nxt->fn_id] == 0xffffu &&
+        ibex_init_factory(vm, vm->cage_base, cfm, nxt, nxt->regs, out_ret)) {
+        vm->fuel_budget_left -= 2u;
+        vm->return_val = *out_ret;
+        vm->status = DISPATCH_OK;
+        return DISPATCH_OK;
+    }
+#endif
+    CallFrame *prev_entry = vm->entry_fp;
+    vm->entry_fp = nxt;
+    vm->fp = nxt;
+    vm->status = DISPATCH_OK;
+    const uint8_t *ip = cfm->code;
+    int32_t cst;
+#ifdef IBEX_JIT
+    vm->jit_depth++;
+#ifdef __x86_64__
+#if defined(__unix__) || defined(__APPLE__)
+    if (vm->capture_chains && vm->jit_loops && ip && *ip == OP_GET_UPVALS &&
+        nxt->mod_id == vm->cur_module_id && vm->jit_depth < IBEX_AOT_MAX_DEPTH &&
+        nxt->fn_id < vm->num_funcs && vm->jit_loops[nxt->fn_id].entry &&
+        vm->jit_loops[nxt->fn_id].header == OP_LEN_GET_UPVALS &&
+        !cfm->flags && !cfm->aot_fn && vm->jit_fns && !vm->jit_fns[nxt->fn_id] &&
+        vm->jit_hotness && vm->jit_hotness[nxt->fn_id] == 0xffffu &&
+        ip[2] == 0 && ip[3] == cfm->num_upvalues && ip[3] <= 24 &&
+        (unsigned)ip[1] + ip[3] <= nxt->num_regs) {
+        cst = capture_chain(vm, nxt, ip);
+        goto complete;
+    }
+#endif
+    // @ref LLP 0032.002#2.1 — keep the outer constructor as the return boundary.
+    if (cfm->init_kind == INIT_PARENT_CALL && (int32_t)nxt->mod_id < 0) {
+        int prepared = 0;
+        const uint8_t *resume = ibex_prepare_parent(vm, nxt, cfm, &prepared, seen);
+        // Only a paid visit returns without entering a guest or safepoint.
+        if (run && prepared == 2) *run = seen | (1u << ((nxt->fn_id * 0x9e3779b1u) >> 28));
+        if (resume) {
+            ip = resume;
+            nxt = vm->fp;
+            cfm = vm->funcs + nxt->fn_id;
+#if defined(__unix__) || defined(__APPLE__)
+            if (ibex_parent_terminal(vm, nxt, ip, &cst, prepared)) {
+                if (cst != DISPATCH_THROW) goto complete;
+                // Rejoin ordinary exception handling at the saved CallThis1.
+                cfm = vm->funcs + nxt->fn_id;
+                ip = NULL;
             }
-        } else if (kind == CELL_NATIVE_FN && argc <= 4u) {
-            uint32_t nbid = (uint32_t)(cw0 >> 32);
-            if (reg_args) {
-                if (nbid == BID_MATH_FLOOR && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(floor(u64_to_f64(a0))); return DISPATCH_OK; }
-                if (nbid == BID_MATH_TRUNC && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(trunc(u64_to_f64(a0))); return DISPATCH_OK; }
-                if (nbid == BID_MATH_ABS && argc == 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(fabs(u64_to_f64(a0))); return DISPATCH_OK; }
-                if (nbid == BID_MATH_IMUL && argc >= 2u && a0 < FIRST_TAG_BITS && a1 < FIRST_TAG_BITS) {
-                    *out_ret = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(a0)) * (uint32_t)js_to_i32(u64_to_f64(a1))));
-                    return DISPATCH_OK;
-                }
-                if (nbid == BID_MATH_CLZ32 && argc >= 1u && a0 < FIRST_TAG_BITS) {
-                    uint32_t u = (uint32_t)js_to_i32(u64_to_f64(a0));
-                    *out_ret = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
-                    return DISPATCH_OK;
-                }
-                if (nbid == BID_MATH_SQRT && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(sqrt(u64_to_f64(a0))); return DISPATCH_OK; }
-            }
-            uint64_t ab[2] = { a0, a1 };
-            const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
-            if (nbid == BID_INVOKE_HOST_CAP) {
-                if (ibex_try_call_cap_fast(vm, cl, cw0, ap, argc, out_ret)) return DISPATCH_OK;
-            } else if ((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64)) {
-                if (ibex_try_call_dataview_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
-            } else if (nbid != BID_INVOKE_EXTERNAL_NATIVE && argc <= 3u) {
-                if (ibex_try_call_native_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
-            }
+#endif
         }
     }
-    FuncExecMeta *fm = &vm->funcs[fp->fn_id];
-    vm->fp = fp;
-    vm->cur_ip = fm->code + pc;
-    uint64_t ab[2] = { a0, a1 };
-    const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
-    *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, ap, argc);
-    return vm->status;
-}
-
-int32_t ibex_aot_compact_call_noleaf(
-    VmState *vm,
-    CallFrame *fp,
-    uint64_t cv,
-    uint64_t tv,
-    const uint64_t *args,
-    uint64_t site,
-    uint64_t *out_ret
-) {
-    return aot_compact_call_finish(vm, fp, cv, tv, ETAG_UNDEFINED, ETAG_UNDEFINED, args, site, 0, out_ret);
-}
-
-int32_t ibex_aot_compact_call_reg_noleaf(
-    VmState *vm,
-    CallFrame *fp,
-    uint64_t cv,
-    uint64_t tv,
-    uint64_t a0,
-    uint64_t a1,
-    uint64_t site,
-    uint64_t *out_ret
-) {
-    if (__builtin_expect(AOT_SITE_X(site) > 2u, 0)) __builtin_trap();
-    return aot_compact_call_finish(vm, fp, cv, tv, a0, a1, NULL, site, 1, out_ret);
-}
-
-int32_t ibex_aot_compact_get_id_slow(
-    VmState *vm,
-    CallFrame *fp,
-    uint64_t ov,
-    Pic4 *pic,
-    int gk,
-    uint64_t site,
-    uint64_t *io_cr
-) {
-    if (gk == 2) {
-        return ibex_aot_compact_call_noleaf(vm, fp, *io_cr, ov, NULL, site & UINT64_C(0xffffffffffff), io_cr);
+#endif
+#endif
+    cst = ibex_dispatch_enter(
+        vm, ip, nxt->regs, vm->cage_base, cfm->ics, vm->fuel_budget_left
+    );
+#ifdef IBEX_JIT
+#if defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+complete:
+#endif
+    vm->jit_depth--;
+#endif
+    vm->entry_fp = prev_entry;
+    if (__builtin_expect(cst == DISPATCH_OK && out_ret != NULL, 1)) {
+        *out_ret = vm->return_val;
     }
-    vm->fp = fp;
-    vm->cur_ip = vm->funcs[fp->fn_id].code + AOT_SITE_PC(site);
-    *io_cr = ibex_slow_get_by_id(vm, ov, AOT_SITE_X(site), pic);
-    return vm->status;
+    return cst;
 }
 
-int32_t ibex_aot_compact_construct(
-    VmState *vm,
-    CallFrame *fp,
-    uint64_t cv,
-    const uint64_t *args,
-    uint64_t site,
-    uint64_t *out_ret
+int32_t ibex_aot_enter_interp_prepared(VmState *vm, CallFrame *nxt, FuncExecMeta *cfm,
+                                       uint64_t *out_ret) {
+    return enter_interpreted(vm, nxt, cfm, out_ret, NULL, 0);
+}
+
+extern int ibex_try_bound_fn_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, const uint8_t *nf,
+    const uint64_t *call_args, uint32_t call_argc,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
+);
+
+IBEX_ALWAYS_INLINE int32_t aot_enter_compact_frame(
+    VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc,
+    CallFrame *nxt, FuncExecMeta *cfm, uint64_t *out_ret
 ) {
-    FuncExecMeta *fm = &vm->funcs[fp->fn_id];
-    uint32_t pc = AOT_SITE_PC(site), argc = AOT_SITE_X(site);
-    vm->fp = fp;
-    vm->cur_ip = fm->code + pc;
-    uint8_t *cage = vm->cage_base;
-    if (__builtin_expect(!vm->gc_stress && (cv & PTAG_MASK) == PTAG_OBJECT, 1)) {
-        const uint8_t *cl = cage + (uint32_t)cv;
-        uint64_t cw0;
-        memcpy(&cw0, cl, 8);
-        if (__builtin_expect((uint8_t)cw0 == CELL_CLOSURE, 1)) {
-            uint32_t ish, cpr, cmod;
-            memcpy(&ish, cl + 12, 4);
-            memcpy(&cpr, cl + 16, 4);
-            memcpy(&cmod, cl + 20, 4);
-            uint32_t cfid = (uint32_t)(cw0 >> 32);
-            if (__builtin_expect(ish != 0u && cpr != 0u && cmod == vm->cur_module_id
-                && cfid < vm->num_funcs && vm->funcs[cfid].code != NULL
-                && (vm->funcs[cfid].flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) == 0u
-                && vm->aot_depth < IBEX_AOT_MAX_DEPTH, 1)) {
-                FuncExecMeta *cfm = &vm->funcs[cfid];
-                CallFrame *nxt = fp + 1;
-                uint64_t *nr = fp->regs + fp->num_regs;
-                uint16_t nregs = cfm->num_regs;
-                uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
-                uint64_t inst_v = ETAG_UNDEFINED;
-                if (__builtin_expect(nxt < vm->frames_end && (size_t)(vm->reg_stack_end - nr) >= (size_t)fregs
-                    && inline_alloc_ctor_inst(vm, cage, ish, cpr, cfm->ctor_inline_cap, &inst_v), 1)) {
-                    for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
-                    aot_fill_undef_fast(nr, argc, nregs);
-                    nxt->saved_ip = fm->code + pc + AOT_SITE_LEN(site);
-                    nxt->saved_regs = fp->regs;
-                    nxt->saved_ics = fm->ics;
-                    nxt->regs = nr;
-                    nxt->closure = cv;
-                    nxt->this_val = inst_v;
-                    uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | (AOT_SITE_DST(site) << 8) | ((uint64_t)AOT_SITE_LEN(site) << 56);
-                    memcpy(&nxt->fn_id, &fmeta, 8);
-                    nxt->argc = argc;
-                    nxt->mod_id = cmod | 0x80000000u;
-                    uint32_t budget = vm->fuel_budget_left;
-                    if (__builtin_expect(--budget == 0u, 0)) {
-                        vm->fp = nxt;
-                        vm->cur_ip = cfm->code;
-                        budget = ibex_slow_budget(vm);
-                        if (__builtin_expect(budget == 0u, 0)) {
-                            vm->paused_regs = nr;
-                            vm->paused_ics = cfm->ics;
-                            vm->fuel_budget_left = 0u;
-                            return DISPATCH_BUDGET;
-                        }
-                    }
-                    vm->fp = nxt;
-                    vm->fuel_budget_left = budget;
-                    int32_t cst;
-                    if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
-                        vm->aot_depth++;
-                        cst = cfm->aot_fn(vm, nxt, out_ret);
-                        vm->aot_depth--;
-                    } else {
-                        cst = ibex_aot_dispatch_interpreted(vm, nxt, cfid, out_ret);
-                    }
-                    if (__builtin_expect(cst != DISPATCH_BUDGET, 1)) vm->fp = fp;
-                    if (__builtin_expect(cst == DISPATCH_OK && ((*out_ret) & PTAG_MASK) != PTAG_OBJECT, 0)) {
-                        if (__builtin_expect((cfm->flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
-                            vm->cur_ip = fm->code + pc;
-                            ibex_slow_derived_ctor_bad_ret(vm, *out_ret);
-                            return DISPATCH_THROW;
-                        }
-                        *out_ret = nxt->this_val;
-                    }
-                    return cst;
-                }
-            }
-        } else if ((uint8_t)cw0 == CELL_NATIVE_FN) {
-            uint32_t nbid = (uint32_t)(cw0 >> 32);
-            if (argc <= 1u && nbid == BID_ARRAY_CTOR && inline_try_array_ctor_fast(vm, cage, args, argc, out_ret)) return DISPATCH_OK;
-            if ((nbid == BID_WEAKMAP_CTOR || nbid == BID_MAP_CTOR || nbid == BID_SET_CTOR) && argc <= 1u
-                && ibex_try_construct_coll_fast(vm, cage, nbid, args, argc, out_ret)) return DISPATCH_OK;
-            if (argc == 1u && nbid == BID_SET_CTOR
-                && ibex_try_new_set_from_array_fast(vm, cage, args[0], out_ret)) return DISPATCH_OK;
+#ifdef IBEX_JIT
+    uint32_t cfid = nxt->fn_id;
+#else
+    (void)fm;
+    (void)pc;
+#endif
+    uint32_t budget = vm->fuel_budget_left;
+    if (__builtin_expect(--budget == 0u, 0)) {
+        vm->fp = nxt;
+        vm->cur_ip = cfm->code;
+        budget = ibex_slow_budget(vm);
+        if (__builtin_expect(budget == 0u, 0)) {
+            vm->paused_regs = nxt->regs;
+            vm->paused_ics = cfm->ics;
+            vm->fuel_budget_left = 0u;
+            return DISPATCH_BUDGET;
         }
     }
-    *out_ret = ibex_slow_construct(vm, cv, args, argc);
+    vm->fp = nxt;
+    vm->fuel_budget_left = budget;
+    int32_t cst;
+    if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
+        vm->aot_depth++;
+        cst = cfm->aot_fn(vm, nxt, out_ret);
+        vm->aot_depth--;
+#ifdef IBEX_JIT
+    } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+        IbexAotFn jf = vm->jit_fns[cfid];
+        if (jf == NULL && vm->jit_hotness != NULL) {
+            uint16_t hc = vm->jit_hotness[cfid];
+            if (hc != 0xffffu && --vm->jit_hotness[cfid] == 0u) {
+                vm->fp = fp;
+                vm->cur_ip = fm->code + pc;
+                jf = ibex_slow_jit_compile(vm, cfid);
+                vm->fp = nxt;
+            }
+        }
+        if (jf != NULL) {
+            vm->jit_depth++;
+            cst = jf(vm, nxt, out_ret);
+            vm->jit_depth--;
+        } else {
+            cst = ibex_aot_enter_interp_prepared(vm, nxt, cfm, out_ret);
+        }
+#endif
+    } else {
+        cst = ibex_aot_enter_interp_prepared(vm, nxt, cfm, out_ret);
+    }
+    if (__builtin_expect(cst != DISPATCH_BUDGET, 1)) vm->fp = fp;
+    return cst;
+}
+
+#include "dispatch_compact.inc.c"
+
+/*
+ * Fast-path + slow-path wrappers for `OP_ITER_OPEN` / `OP_ITER_NEXT` / `OP_ITER_CLOSE`
+ * called from `crates/ibex-ssa` JIT code (`for..of` loops).
+ */
+int32_t ibex_jit_iter_open(VmState *vm, uint64_t src, uint64_t *out_iter) {
+    uint8_t *cage = vm->cage_base;
+    if (__builtin_expect(ibex_try_iter_open_fast(vm, cage, src, out_iter), 1)) {
+        return DISPATCH_OK;
+    }
+    *out_iter = ibex_slow_iter_open(vm, src);
     return vm->status;
 }
+
+extern int ibex_try_iter_next_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint64_t next_v, uint32_t *io_budget, uint64_t *out_val);
+
+/* Returns: 0 = stepped (*out_val written), 1 = exhausted, <0 = error (status in vm->status). */
+int32_t ibex_jit_iter_next(VmState *vm, uint64_t iter_v, uint64_t next_v, uint64_t *out_val) {
+    uint8_t *cage = vm->cage_base;
+    int fk = ibex_try_iter_next_raw(vm, cage, iter_v, next_v, out_val);
+    if (__builtin_expect(fk == 1, 1)) return 0;
+    if (fk == 2) return 1;
+    if (vm->fp != NULL) {
+        uint32_t budget = vm->fuel_budget_left;
+        int ck = ibex_try_iter_next_closure_fast(vm, cage, vm->fp, vm->cur_ip, iter_v, next_v, &budget, out_val);
+        vm->fuel_budget_left = budget;
+        if (ck == 1) return 0;
+        if (ck == 2) return 1;
+        if (ck == 3) return -1;
+    }
+    uint32_t done = ibex_slow_iter_next(vm, iter_v, next_v, out_val);
+    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) return -1;
+    return done ? 1 : 0;
+}
+
+int32_t ibex_jit_iter_close(VmState *vm, uint64_t iter_v, uint32_t flags) {
+    uint8_t *cage = vm->cage_base;
+    if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, iter_v), 1)) {
+        return DISPATCH_OK;
+    }
+    if (vm->fp != NULL) {
+        uint32_t budget = vm->fuel_budget_left;
+        int ck = ibex_try_iter_close_closure_fast(vm, cage, vm->fp, vm->cur_ip, iter_v, flags, &budget);
+        vm->fuel_budget_left = budget;
+        if (ck == 1) return DISPATCH_OK;
+        if (ck == 2) return vm->status;
+    }
+    ibex_slow_iter_close(vm, iter_v, flags);
+    return vm->status;
+}
+
+#if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+#include "dispatch_parent_entry.h"
+#endif
 
 uint32_t ibex_vm_laser_arith_dispatch_active(void) {
 #ifdef IBEX_LASER_ARITH_DISPATCH

@@ -1,0 +1,415 @@
+IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
+    VmState *vm,
+    CallFrame *fp,
+    FuncExecMeta *fm,
+    uint32_t pc,
+    uint32_t post_pc,
+    uint64_t cv,
+    uint64_t tv,
+    uint64_t a0,
+    uint64_t a1,
+    const uint64_t *args,
+    uint32_t argc,
+    uint8_t dst,
+    int reg_args,
+    int jit_data_lookup,
+    uint64_t *out_ret
+) {
+    uint8_t *cage = vm->cage_base;
+    if (__builtin_expect((cv & PTAG_MASK) == PTAG_OBJECT, 1)) {
+        uint8_t *cl = cage + (uint32_t)cv;
+        uint64_t cw0;
+        memcpy(&cw0, cl, 8);
+        uint32_t kind = (uint32_t)cw0 & 0xffu;
+        if (__builtin_expect(kind == CELL_CLOSURE, 1)) {
+            uint32_t cl_mod;
+            memcpy(&cl_mod, cl + 20, 4);
+            if (__builtin_expect(cl_mod == vm->cur_module_id, 1)) {
+                uint32_t cfid = (uint32_t)(cw0 >> 32);
+                if (__builtin_expect(cfid < vm->num_funcs, 1)) {
+                    FuncExecMeta *cfm = &vm->funcs[cfid];
+                    if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {
+                        vm->fp = fp;
+                        vm->cur_ip = fm->code + pc;
+                        if (__builtin_expect(cfm->code == NULL, 0)) {
+                            if (!ibex_slow_verify_fn(vm, cfid)) return vm->status;
+                            cfm = &vm->funcs[cfid];
+                        }
+                        CallFrame *nxt = fp + 1;
+                        uint64_t *nr = fp->regs + fp->num_regs;
+                        uint16_t nregs = cfm->num_regs;
+                        uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
+                        if (__builtin_expect(nxt >= vm->frames_end
+                            || (size_t)(vm->reg_stack_end - nr) < (size_t)fregs
+                            || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {
+                            (void)ibex_slow_stack_overflow(vm);
+                            return DISPATCH_THROW;
+                        }
+                        if (reg_args) {
+                            if (argc >= 1u) nr[0] = a0;
+                            if (argc >= 2u) nr[1] = a1;
+                        } else {
+                            for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
+                        }
+                        aot_fill_undef_fast(nr, argc, nregs);
+                        nxt->saved_ip = fm->code + post_pc;
+                        nxt->saved_regs = fp->regs;
+                        nxt->saved_ics = fm->ics;
+                        nxt->regs = nr;
+                        nxt->closure = cv;
+                        nxt->this_val = tv;
+                        uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+                        memcpy(&nxt->fn_id, &fmeta, 8);
+                        nxt->argc = argc;
+                        nxt->mod_id = vm->cur_module_id;
+                        return aot_enter_compact_frame(vm, fp, fm, pc, nxt, cfm, out_ret);
+                    }
+                }
+            }
+        } else if (kind == CELL_NATIVE_FN) {
+            uint64_t ab[2] = { a0, a1 };
+            const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
+            uint32_t nbid = (uint32_t)(cw0 >> 32);
+            if (reg_args) {
+                if (nbid == BID_MATH_FLOOR && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(floor(u64_to_f64(a0))); return DISPATCH_OK; }
+                if (nbid == BID_MATH_TRUNC && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(trunc(u64_to_f64(a0))); return DISPATCH_OK; }
+                if (nbid == BID_MATH_ABS && argc == 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(fabs(u64_to_f64(a0))); return DISPATCH_OK; }
+                if (nbid == BID_MATH_IMUL && argc >= 2u && a0 < FIRST_TAG_BITS && a1 < FIRST_TAG_BITS) {
+                    *out_ret = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(a0)) * (uint32_t)js_to_i32(u64_to_f64(a1))));
+                    return DISPATCH_OK;
+                }
+                if (nbid == BID_MATH_CLZ32 && argc >= 1u && a0 < FIRST_TAG_BITS) {
+                    uint32_t u = (uint32_t)js_to_i32(u64_to_f64(a0));
+                    *out_ret = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
+                    return DISPATCH_OK;
+                }
+                if (nbid == BID_MATH_SQRT && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(sqrt(u64_to_f64(a0))); return DISPATCH_OK; }
+            }
+            /* @ref LLP 0031.007#charge — JIT property calls reach this native
+             * entry after a data read. A getter exits before running it. */
+            if (jit_data_lookup && nbid == BID_ARRAY_FILL && argc <= 2u
+                && ibex_may_defer_fill_lookup(vm, tv)) {
+                vm->fp = fp;
+                vm->cur_ip = fm->code + pc;
+                if (ibex_defer_fill_lookup(vm, tv, argc ? ap[0] : ETAG_UNDEFINED,
+                                           argc == 2u ? ap[1] : ETAG_UNDEFINED, argc)) return vm->status;
+            }
+            // @ref LLP 0032.002#2.4 — publish the bound target before charging entry fuel.
+            if (nbid == BID_BOUND_CALLBACK && vm->fuel_remaining_u64 != UINT64_MAX
+                && vm->aot_depth < IBEX_AOT_MAX_DEPTH) {
+                CallFrame *nxt = NULL;
+                const uint8_t *code = NULL;
+                int bk = ibex_try_bound_fn_fast(vm, cage, fp, fp->regs, fm->ics,
+                    fm->code + post_pc, dst, cl, ap, argc, &nxt, &code, out_ret);
+                if (bk == 1) {
+                    return aot_enter_compact_frame(vm, fp, fm, pc, nxt, &vm->funcs[nxt->fn_id], out_ret);
+                }
+                if (bk == 2) return DISPATCH_OK;
+            } else if (argc <= 4u && nbid == BID_INVOKE_HOST_CAP) {
+                if (ibex_try_call_cap_fast(vm, cl, cw0, ap, argc, out_ret)) return DISPATCH_OK;
+            } else if (argc <= 4u && ((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64))) {
+                if (ibex_try_call_dataview_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
+            } else if (nbid != BID_INVOKE_EXTERNAL_NATIVE && argc <= 3u) {
+                if (ibex_try_call_native_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
+            }
+        }
+    }
+    uint64_t ab[2] = { a0, a1 };
+    const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
+    vm->fp = fp;
+    vm->cur_ip = fm->code + pc;
+    *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, ap, argc);
+    return vm->status;
+}
+
+int32_t ibex_jit_compact_call_noleaf(
+    VmState *vm,
+    CallFrame *fp,
+    FuncExecMeta *fm,
+    uint32_t pc,
+    uint32_t post_pc,
+    uint64_t cv,
+    uint64_t tv,
+    const uint64_t *args,
+    uint32_t argc,
+    uint8_t dst,
+    uint64_t *out_ret
+) {
+    return aot_compact_call_finish(
+        vm, fp, fm, pc, post_pc, cv, tv, ETAG_UNDEFINED, ETAG_UNDEFINED, args, argc, dst, 0, 1, out_ret
+    );
+}
+
+int32_t ibex_jit_compact_call_reg_noleaf(
+    VmState *vm,
+    CallFrame *fp,
+    FuncExecMeta *fm,
+    uint32_t pc,
+    uint32_t post_pc,
+    uint64_t cv,
+    uint64_t tv,
+    uint64_t a0,
+    uint64_t a1,
+    uint32_t argc,
+    uint8_t dst,
+    uint64_t *out_ret
+) {
+    if (__builtin_expect(argc > 2u, 0)) __builtin_trap();
+    return aot_compact_call_finish(
+        vm, fp, fm, pc, post_pc, cv, tv, a0, a1, NULL, argc, dst, 1, 1, out_ret
+    );
+}
+
+int32_t ibex_jit_compact_get_id_slow(
+    VmState *vm,
+    CallFrame *fp,
+    FuncExecMeta *fm,
+    uint32_t pc,
+    uint32_t post_pc,
+    uint64_t ov,
+    uint16_t atom,
+    Pic4 *pic,
+    uint8_t dst,
+    int gk,
+    uint64_t *io_cr
+) {
+    if (gk == 2) {
+        return ibex_jit_compact_call_noleaf(vm, fp, fm, pc, post_pc, *io_cr, ov, NULL, 0u, dst, io_cr);
+    }
+    vm->fp = fp;
+    vm->cur_ip = fm->code + pc;
+    uint64_t getter = 0;
+    *io_cr = ibex_slow_get_by_id_dispatch(vm, ov, atom, pic, &getter);
+    if (getter != 0 && vm->status == DISPATCH_OK) {
+        return ibex_jit_compact_call_noleaf(vm, fp, fm, pc, post_pc, getter, *io_cr, NULL, 0u, dst, io_cr);
+    }
+    return vm->status;
+}
+
+// @ref LLP 0032.002#2.1 — consume the loop proof before any fallback.
+int32_t ibex_aot_compact_parent(
+    VmState *vm,
+    CallFrame *fp,
+    FuncExecMeta *fm,
+    uint32_t pc,
+    uint32_t post_pc,
+    uint64_t cv,
+    const uint64_t *args,
+    uint32_t argc,
+    uint8_t dst,
+    uint64_t *out_ret, uint32_t *run
+) {
+#ifdef IBEX_JIT
+    uint32_t seen = 0;
+    if (run) { seen = *run; *run = 0; }
+#endif
+    vm->fp = fp;
+    vm->cur_ip = fm->code + pc;
+    uint8_t *cage = vm->cage_base;
+    if (__builtin_expect(!vm->gc_stress
+        && (cv & PTAG_MASK) == PTAG_OBJECT, 1)) {
+        const uint8_t *cl = cage + (uint32_t)cv;
+        uint64_t cw0;
+        memcpy(&cw0, cl, 8);
+        if (__builtin_expect((uint8_t)cw0 == CELL_CLOSURE, 1)) {
+            uint32_t ish, cpr, cmod;
+            memcpy(&ish, cl + 12, 4);
+            memcpy(&cpr, cl + 16, 4);
+            memcpy(&cmod, cl + 20, 4);
+            if (__builtin_expect(ish != 0u && cpr != 0u && cmod == vm->cur_module_id, 1)) {
+                uint32_t proto_v;
+                if (__builtin_expect(ctor_proto_offset(vm, cage, cpr, &proto_v), 1)) {
+                    uint32_t cfid = (uint32_t)(cw0 >> 32);
+                    if (__builtin_expect(cfid < vm->num_funcs && vm->funcs[cfid].code != NULL
+                        && (vm->funcs[cfid].flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) == 0u
+                        && vm->aot_depth < IBEX_AOT_MAX_DEPTH, 1)) {
+                        FuncExecMeta *cfm = &vm->funcs[cfid];
+                        CallFrame *nxt = fp + 1;
+                        uint64_t *nr = fp->regs + fp->num_regs;
+                        uint16_t nregs = cfm->num_regs;
+                        uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
+                        uint32_t icap = cfm->ctor_inline_cap;
+#ifdef IBEX_JIT
+                        /* @ref LLP 0032.002#2.1 — the prepared parent also requires 12 slots. */
+                        if ((can_init_constructor(cfm) || cfm->init_kind == INIT_PARENT_CALL)
+                            && vm->jit_fns && !cfm->aot_fn) icap = 12u;
+#endif
+                        if (icap == 0u || icap > 32u || (icap & 1u) != 0u) icap = 12u;
+                        uint32_t size = 16u + icap * 4u;
+                        if (__builtin_expect(nxt < vm->frames_end && (size_t)(vm->reg_stack_end - nr) >= (size_t)fregs
+                            && vm->nursery_ptr <= vm->nursery_end && size <= vm->nursery_end - vm->nursery_ptr, 1)) {
+                            uint32_t off = vm->nursery_ptr;
+                            uint8_t *inst = cage + off;
+#ifdef IBEX_JIT
+                            /* @ref LLP 0007.019#2.2 — reserve two spare slots for growth.
+                             * Validate the transitions and pack both values before
+                             * writing the final shape. A miss leaves the cursor untouched. */
+                            if (argc == 2u && cfm->init_kind == INIT_DIRECT && (cfm->init_data >> 31) &&
+                                !cfm->aot_fn && vm->jit_fns && !vm->jit_fns[cfid] &&
+                                vm->fuel_budget_left > 1u &&
+                                ibex_init_pair(vm, cfm, inst, ish, proto_v, args)) {
+                                --vm->fuel_budget_left;
+                                *out_ret = PTAG_OBJECT | (uint64_t)off;
+                                return DISPATCH_OK;
+                            }
+#endif
+                            vm->nursery_ptr = off + size;
+                            uint64_t iw0 = (uint64_t)(CELL_OBJECT | (icap << 16)) | ((uint64_t)ish << 32);
+                            uint64_t iw1 = (uint64_t)proto_v << 32;
+                            memcpy(inst, &iw0, 8); memcpy(inst + 8, &iw1, 8);
+                            init_empty_obj_slots(inst, icap);
+#ifdef IBEX_JIT
+                            // @ref LLP 0007.019#2.2 — no guest frame or safepoint on success.
+                            if (can_init_constructor(cfm) &&
+                                !cfm->aot_fn && vm->jit_fns && !vm->jit_fns[cfid]) {
+                                uint32_t ticks = ibex_try_initialize(vm, cage, cfm, inst, ish, nxt, args, argc,
+                                    (size_t)(vm->reg_stack_end - nr) - fregs, vm->fuel_budget_left);
+                                if (ticks) {
+                                    vm->fuel_budget_left -= ticks;
+                                    *out_ret = PTAG_OBJECT | (uint64_t)off;
+                                    return DISPATCH_OK;
+                                }
+                            }
+#endif
+                            for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
+                            aot_fill_undef_fast(nr, argc, nregs);
+                            nxt->saved_ip = fm->code + post_pc;
+                            nxt->saved_regs = fp->regs;
+                            nxt->saved_ics = fm->ics;
+                            nxt->regs = nr;
+                            nxt->closure = cv;
+                            nxt->this_val = PTAG_OBJECT | (uint64_t)off;
+                            uint32_t call_len = (post_pc > pc && (post_pc - pc) <= 255u) ? (post_pc - pc) : 0u;
+                            uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
+                            memcpy(&nxt->fn_id, &fmeta, 8);
+                            nxt->argc = argc;
+                            nxt->mod_id = cmod | 0x80000000u;
+                            uint32_t budget = vm->fuel_budget_left;
+                            if (__builtin_expect(--budget == 0u, 0)) {
+                                vm->fp = nxt;
+                                vm->cur_ip = cfm->code;
+#ifdef IBEX_JIT
+                                seen = 0;
+#endif
+                                budget = ibex_slow_budget(vm);
+                                if (__builtin_expect(budget == 0u, 0)) {
+                                    vm->paused_regs = nr;
+                                    vm->paused_ics = cfm->ics;
+                                    vm->fuel_budget_left = 0u;
+                                    return DISPATCH_BUDGET;
+                                }
+                            }
+                            vm->fp = nxt;
+                            vm->fuel_budget_left = budget;
+                            int32_t cst;
+#ifdef IBEX_JIT
+                            if (__builtin_expect(cfm->aot_fn != NULL, 0)) {
+                                vm->aot_depth++;
+                                cst = cfm->aot_fn(vm, nxt, out_ret);
+                                vm->aot_depth--;
+                            } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+                                IbexAotFn jf = vm->jit_fns[cfid];
+                                if (jf == NULL && vm->jit_hotness != NULL) {
+                                    uint16_t hc = vm->jit_hotness[cfid];
+                                    if (hc != 0xffffu && --vm->jit_hotness[cfid] == 0u) {
+                                        vm->fp = fp;
+                                        vm->cur_ip = fm->code + pc;
+                                        seen = 0;
+                                        jf = ibex_slow_jit_compile(vm, cfid);
+                                        vm->fp = nxt;
+                                    }
+                                }
+                                if (jf != NULL) {
+                                    vm->jit_depth++;
+                                    cst = jf(vm, nxt, out_ret);
+                                    vm->jit_depth--;
+                                } else {
+                                    cst = enter_interpreted(vm, nxt, cfm, out_ret, run, seen);
+                                }
+                            } else {
+                                cst = ibex_aot_enter_interp_prepared(vm, nxt, cfm, out_ret);
+                            }
+#else
+                            if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
+                                vm->aot_depth++;
+                                cst = cfm->aot_fn(vm, nxt, out_ret);
+                                vm->aot_depth--;
+                            } else {
+                                cst = ibex_aot_enter_interp_prepared(vm, nxt, cfm, out_ret);
+                            }
+#endif
+                            if (__builtin_expect(cst != DISPATCH_BUDGET, 1)) vm->fp = fp;
+                            if (__builtin_expect(cst == DISPATCH_OK && ((*out_ret) & PTAG_MASK) != PTAG_OBJECT, 0)) {
+                                if (__builtin_expect((cfm->flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
+                                    vm->cur_ip = fm->code + pc;
+                                    ibex_slow_derived_ctor_bad_ret(vm, *out_ret);
+                                    return DISPATCH_THROW;
+                                }
+                                *out_ret = nxt->this_val;
+                            }
+                            return cst;
+                        }
+                    }
+                }
+            }
+        } else if ((uint8_t)cw0 == CELL_NATIVE_FN) {
+            uint32_t nbid = (uint32_t)(cw0 >> 32);
+            if (argc <= 1u && nbid == BID_ARRAY_CTOR && inline_try_array_ctor_fast(vm, cage, args, argc, out_ret)) return DISPATCH_OK;
+            if ((nbid == BID_WEAKMAP_CTOR || nbid == BID_MAP_CTOR || nbid == BID_SET_CTOR) && argc <= 1u
+                && ibex_try_construct_coll_fast(vm, cage, nbid, args, argc, out_ret)) return DISPATCH_OK;
+            if (argc == 1u && nbid == BID_SET_CTOR
+                && ibex_try_new_set_from_array_fast(vm, cage, args[0], out_ret)) return DISPATCH_OK;
+            if (argc >= 1u && nbid == BID_PROMISE_CTOR) {
+                uint32_t budget = vm->fuel_budget_left;
+                int pk = ibex_try_construct_promise_fast(vm, cage, fp, fm->code + post_pc, args[0], &budget, out_ret);
+                vm->fuel_budget_left = budget;
+                if (pk == 1) return DISPATCH_OK;
+                if (pk == 2) return vm->status;
+            }
+        }
+    }
+    // @ref LLP 0029#3.2 — reentrant constructors capture the caller at the Construct opcode.
+    vm->fp = fp;
+    vm->cur_ip = fm->code + pc;
+    *out_ret = ibex_slow_construct(vm, cv, args, argc);
+    return vm->status;
+}
+
+int32_t ibex_jit_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm,
+    uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc,
+    uint8_t dst, uint64_t *out_ret) {
+    return ibex_aot_compact_parent(vm, fp, fm, pc, post_pc, cv, args, argc, dst, out_ret, NULL);
+}
+
+
+/* Translate the packed AOT site at the boundary. Runtime JIT callers retain
+ * their explicit return PC, including continuations spanning several ops. */
+int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
+    const uint64_t *args, uint64_t site, uint64_t *out_ret) {
+    uint32_t pc = AOT_SITE_PC(site);
+    return aot_compact_call_finish(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
+        cv, tv, ETAG_UNDEFINED, ETAG_UNDEFINED, args, AOT_SITE_X(site), AOT_SITE_DST(site), 0, 0, out_ret);
+}
+
+int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
+    uint64_t a0, uint64_t a1, uint64_t site, uint64_t *out_ret) {
+    uint32_t pc = AOT_SITE_PC(site);
+    uint32_t argc = AOT_SITE_X(site);
+    if (__builtin_expect(argc > 2u, 0)) __builtin_trap();
+    return aot_compact_call_finish(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
+        cv, tv, a0, a1, NULL, argc, AOT_SITE_DST(site), 1, 0, out_ret);
+}
+
+int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pic4 *pic,
+    int gk, uint64_t site, uint64_t *io_cr) {
+    uint32_t pc = AOT_SITE_PC(site);
+    return ibex_jit_compact_get_id_slow(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
+        ov, (uint16_t)AOT_SITE_X(site), pic, AOT_SITE_DST(site), gk, io_cr);
+}
+
+int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, uint64_t cv,
+    const uint64_t *args, uint64_t site, uint64_t *out_ret) {
+    uint32_t pc = AOT_SITE_PC(site);
+    return ibex_aot_compact_parent(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
+        cv, args, AOT_SITE_X(site), AOT_SITE_DST(site), out_ret, NULL);
+}

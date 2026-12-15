@@ -2,6 +2,7 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — instruction-relative branches
 
+mod compact;
 mod literal_edges;
 
 use ibex_bc::{ExceptionHandler, LineEntry, Opcode};
@@ -146,6 +147,41 @@ impl Ir {
         self.finish_with_module(temp_start, num_params, max_regs, line_index, None)
     }
 
+    /// @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — private variables confined to a single resume
+    fn promote_step_cells(&mut self) {
+        if self.private_cells == Registers::default() {
+            return;
+        }
+        // Every resume starts at the same entry, including throws and returns.
+        // If all paths to a read first store a value, this cell's contents never
+        // cross that boundary. No other closure can observe a private cell.
+        let live = self.liveness_with_local_stores(self.private_cells);
+        let mut local = Registers::default();
+        for (instruction, after) in self.instructions.iter().zip(live.iter().skip(1)) {
+            if let Instruction::Bytes(b) = instruction
+                && b.first() == Some(&(Opcode::GetUpval as u8))
+                && self.private_cells.contains(b[1])
+                && !after.contains(b[1])
+            {
+                local.insert(b[1]);
+            }
+        }
+        // These opcodes already use Mov's operand order. Reuse the capture's
+        // register for the value and let dead-code removal drop its GetUpval.
+        for instruction in &mut self.instructions {
+            if let Instruction::Bytes(b) = instruction
+                && !b.is_empty()
+                && match Opcode::from_u8(b[0]) {
+                    Some(Opcode::StoreCell) => local.contains(b[1]),
+                    Some(Opcode::LoadCell) => local.contains(b[2]),
+                    _ => false,
+                }
+            {
+                b[0] = Opcode::Mov as u8;
+            }
+        }
+    }
+
     pub fn finish_with_module(
         mut self,
         temp_start: u16,
@@ -157,6 +193,7 @@ impl Ir {
         if self.pure_prop_reads.len() >= 2 {
             crate::opt::property_cse(&mut self, max_regs);
         }
+        self.promote_step_cells();
         let private_cells = self.private_cells;
         crate::peephole::optimize_cells(&mut self, private_cells, max_regs);
         let hoisted_this = self.hoist_load_this(temp_start, max_regs);
@@ -176,7 +213,7 @@ impl Ir {
             self.forward_moves(temp_start);
         }
         crate::opt::peephole(&mut self, temp_start);
-        crate::opt::dedupe_constant_loads(&mut self);
+        crate::opt::dedupe_register_writes(&mut self);
         if self.fold_const_branches_and_dce() {
             self.remove_fallthrough_jumps();
             crate::opt::peephole(&mut self, temp_start);
@@ -184,6 +221,7 @@ impl Ir {
             self.remove_fallthrough_jumps();
         }
         self.thread_literal_edges();
+        self.compact_locals(temp_start, num_params);
         *max_regs = self.compute_max_regs(num_params);
         crate::opt::fuse_upval_runs(&mut self);
         loop {
@@ -387,20 +425,22 @@ impl Ir {
                         } else {
                             &regs[..reg_n]
                         };
-                        let writes_dst =
-                            matches!(*op, Opcode::IncAndJLessN | Opcode::IterNext) && regs[0] == dst;
-                        let live_after = live[labels[*target]].contains(dst)
-                            || (*op != Opcode::Jmp
-                                && live.get(j + 1).is_some_and(|l| l.contains(dst)));
-                        if live_after
-                            || writes_dst
+                        // @ref LLP 0007.014#2.4 — continue only along fallthrough.
+                        // The taken edge must never observe the removed copy.
+                        if live[labels[*target]].contains(dst)
+                            || (matches!(*op, Opcode::IncAndJLessN | Opcode::IterNext)
+                                && (regs[0] == dst || regs[0] == src))
                             || (branch_reads.contains(&dst) && crossed_edge)
                         {
                             unsafe_move = true;
-                        } else if branch_reads.contains(&dst) {
+                            break;
+                        }
+                        if branch_reads.contains(&dst) {
                             uses.push(j);
                         }
-                        break;
+                        if *op == Opcode::Jmp || !live.get(j + 1).is_some_and(|l| l.contains(dst)) {
+                            break;
+                        }
                     }
                     Instruction::Label(_) => {
                         if live_at.contains(dst) {
@@ -729,10 +769,15 @@ impl Ir {
     /// @ref LLP 0007.013#23-faster-ibex-compile-precomputed-irliveness-ascii-lineindex--fast-limitsrs-irrs-debug_infors-limitsrs — precomputed InstMeta & single-pass acyclic liveness
     /// @ref LLP 0007.014#24-basic-block-backward-dataflow-in-irliveness-cratesibex-compilesrcirrs — basic-block fixpoint for cyclic/handler IR
     pub(crate) fn liveness(&self) -> Vec<Registers> {
+        self.liveness_with_local_stores(Registers::default())
+    }
+
+    fn liveness_with_local_stores(&self, local: Registers) -> Vec<Registers> {
         #[derive(Clone, Copy)]
         struct InstMeta {
             uses: Registers,
             def: u16,
+            yield_dst: Option<u8>,
             fallthrough: bool,
             branch_target: u32,
         }
@@ -757,6 +802,7 @@ impl Ir {
         for (index, instruction) in self.instructions.iter().enumerate() {
             let mut uses = Registers::default();
             let mut def = u16::MAX;
+            let mut yield_dst = None;
             let mut fallthrough = true;
             let mut branch_target = u32::MAX;
             match instruction {
@@ -774,7 +820,10 @@ impl Ir {
                     if tgt <= index {
                         has_backedge = true;
                     }
-                    if matches!(*op, Opcode::IncAndJLessN | Opcode::IterNext) {
+                    if *op == Opcode::IterNext {
+                        // @ref LLP 0007.014#2.4 — exhaustion preserves the old destination.
+                        yield_dst = Some(regs[0]);
+                    } else if *op == Opcode::IncAndJLessN {
                         def = regs[0] as u16;
                     }
                     let reg_n = branch_reg_count(*op, regs.len());
@@ -801,7 +850,13 @@ impl Ir {
                     ) {
                         fallthrough = false;
                     }
-                    let (reads, write) = operands(bytes);
+                    // To track cell contents, StoreCell defines the value
+                    // instead of reading the cell pointer. LoadCell still reads it.
+                    let (reads, write) = if op == Some(Opcode::StoreCell) && local.contains(bytes[1]) {
+                        ibex_bc::spec::reg_offsets(Opcode::Mov)
+                    } else {
+                        operands(bytes)
+                    };
                     if let Some(position) = write {
                         def = bytes[position] as u16;
                     }
@@ -827,6 +882,7 @@ impl Ir {
             metas.push(InstMeta {
                 uses,
                 def,
+                yield_dst,
                 fallthrough,
                 branch_target,
             });
@@ -841,6 +897,9 @@ impl Ir {
                 } else {
                     Registers::default()
                 };
+                if let Some(dst) = m.yield_dst {
+                    next.remove(dst);
+                }
                 if m.branch_target != u32::MAX {
                     next.union(live[m.branch_target as usize]);
                 }
@@ -945,19 +1004,26 @@ impl Ir {
             .iter()
             .map(|&(s, e, h, exc)| (s as u32, e as u32, inst_to_block[h], exc))
             .collect();
+        let live_out = |blk: &Block, inputs: &[Registers]| {
+            let mut out = if blk.fallthrough_succ != u32::MAX {
+                inputs[blk.fallthrough_succ as usize]
+            } else {
+                Registers::default()
+            };
+            if let Some(dst) = metas[blk.end as usize - 1].yield_dst {
+                out.remove(dst);
+            }
+            if blk.branch_succ != u32::MAX {
+                out.union(inputs[blk.branch_succ as usize]);
+            }
+            out
+        };
         let mut bb_live_in = vec![Registers::default(); n_blocks];
         loop {
             let mut changed = false;
             for b in (0..n_blocks).rev() {
                 let blk = &blocks[b];
-                let mut out = if blk.fallthrough_succ != u32::MAX {
-                    bb_live_in[blk.fallthrough_succ as usize]
-                } else {
-                    Registers::default()
-                };
-                if blk.branch_succ != u32::MAX {
-                    out.union(bb_live_in[blk.branch_succ as usize]);
-                }
+                let out = live_out(blk, &bb_live_in);
                 let mut in_set = out.diff(blk.bb_kill);
                 in_set.union(blk.bb_use);
                 if has_handlers {
@@ -982,14 +1048,7 @@ impl Ir {
         // Expand converged per-block liveness back to per-instruction `live` in one reverse pass.
         for b in 0..n_blocks {
             let blk = &blocks[b];
-            let mut cur = if blk.fallthrough_succ != u32::MAX {
-                bb_live_in[blk.fallthrough_succ as usize]
-            } else {
-                Registers::default()
-            };
-            if blk.branch_succ != u32::MAX {
-                cur.union(bb_live_in[blk.branch_succ as usize]);
-            }
+            let mut cur = live_out(blk, &bb_live_in);
             let mut exc_union = Registers::default();
             if has_handlers {
                 for &(s, e, h_bb, exc_reg) in &block_handlers {
@@ -1063,6 +1122,49 @@ mod tests {
     use crate::{CompileOptions, compile_source};
     use ibex_bc::spec::{OPCODE_SPECS, OperandKind};
     use ibex_bc::verify_module_header;
+
+    #[test]
+    fn forwards_optional_reads_and_comparison_chains_until_a_join() {
+        let mut ir = Ir::default();
+        let other = ir.label();
+        ir.emit(Opcode::Mov, &[4, 0]);
+        ir.branch(Opcode::JNullish, &[4], other);
+        ir.branch(Opcode::JStrictEq, &[4, 1], other);
+        ir.emit(Opcode::Call1, &[3, 4, 2]);
+        ir.emit(Opcode::Ret, &[3]);
+        ir.bind(other);
+        ir.emit(Opcode::RetUndef, &[]);
+        ir.forward_moves(4);
+        assert!(matches!(&ir.instructions[0], Instruction::Bytes(b) if b.is_empty()));
+        for i in [1, 2] {
+            assert!(matches!(&ir.instructions[i], Instruction::Branch { regs, .. } if regs[0] == 0));
+        }
+        assert!(matches!(&ir.instructions[3], Instruction::Bytes(b) if b[2] == 0));
+    }
+
+    #[test]
+    fn fallthrough_preserves_live_edges_writes_and_call_windows() {
+        for case in 0..6 {
+            let mut ir = Ir::default();
+            let other = ir.label();
+            ir.emit(Opcode::Mov, &[4, 0]);
+            ir.branch(Opcode::JNullish, &[4], other);
+            match case {
+                0 => ir.emit(Opcode::LoadZero, &[0]),
+                1 => ir.branch(Opcode::IncAndJLessN, &[0, 1], other),
+                2 => ir.branch_iter_next(0, 1, 2, other),
+                3 => ir.emit(Opcode::Call, &[0, 2, 1]),
+                4 => ir.branch(Opcode::JTrue, &[1], other),
+                _ => ir.emit(Opcode::CallBuiltin, &[3, 0, 0, 4, 1]),
+            }
+            ir.emit(Opcode::Ret, &[4]);
+            ir.bind(other);
+            ir.emit(Opcode::Ret, &[if case == 4 { 4 } else { 1 }]);
+            ir.forward_moves(4);
+            assert!(matches!(&ir.instructions[0], Instruction::Bytes(b) if !b.is_empty()));
+            assert!(matches!(&ir.instructions[1], Instruction::Branch { regs, .. } if regs[0] == 4));
+        }
+    }
 
     #[test]
     fn ir_operands_covers_every_opcode_without_catchall() {
@@ -1164,6 +1266,32 @@ mod tests {
         assert!(workloads >= 21);
         assert!(max_regs <= 256);
         assert!(max_consts <= u16::MAX as u32);
+    }
+
+    #[test]
+    fn iter_next_only_writes_a_yielded_value() {
+        for cyclic in [false, true] {
+            for reads_old in [false, true] {
+                let mut ir = Ir::default();
+                let step = ir.label();
+                let done = ir.label();
+                ir.emit(Opcode::Mov, &[4, 3]);
+                ir.branch(Opcode::JNullish, &[4], step);
+                ir.emit(Opcode::RetUndef, &[]);
+                ir.bind(step);
+                ir.branch_iter_next(4, 0, 1, done);
+                if cyclic {
+                    ir.branch(Opcode::JTrue, &[4], step);
+                }
+                ir.emit(Opcode::Ret, &[4]);
+                ir.bind(done);
+                ir.emit(Opcode::Ret, &[if reads_old { 4 } else { 2 }]);
+                let live = ir.liveness();
+                assert_eq!(live[4].contains(4), reads_old);
+                ir.forward_moves(4);
+                assert!(matches!(&ir.instructions[0], Instruction::Bytes(b) if b.is_empty() != reads_old));
+            }
+        }
     }
 
     #[test]

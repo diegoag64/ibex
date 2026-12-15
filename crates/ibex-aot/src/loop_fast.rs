@@ -683,7 +683,9 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
     // Only fresh number boxes are allocated by this loop. A changed bump
     // pointer between chunks invalidates the whole previous range.
     out.push_str(
-        "        uint32_t _box_floor = vm->record_box_floor;
+        // @ref LLP 0031.020#revised-ownership-boundary — compiled caches rely on immutable box payloads.
+        "        const int _keep_boxes = !vm->jit_stubs;
+        uint32_t _box_floor = _keep_boxes ? vm->record_box_floor : 0u;
         if (!_box_floor || _box_floor < vm->nursery_start || _box_floor > vm->nursery_ptr ||
             vm->record_box_end != vm->nursery_ptr) _box_floor = vm->nursery_ptr;
         uint32_t _box_bytes = vm->nursery_ptr - _box_floor;
@@ -716,7 +718,7 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
     let _ = writeln!(
         out,
         "        }}
-        vm->record_box_floor = _box_floor;
+        vm->record_box_floor = _keep_boxes ? _box_floor : 0u;
         vm->record_box_end = vm->nursery_ptr;
         r{index} = f64_to_u64((double)_i);
     }} while (0);"

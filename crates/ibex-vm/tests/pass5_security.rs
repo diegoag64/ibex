@@ -191,6 +191,133 @@ fn regexp_fast_matcher_and_single_atom_enforce_fuel_budget() {
 }
 
 #[test]
+fn regexp_replace_and_split_charge_the_same_scan_after_warmup_and_gc() {
+    // Unlimited execution can take the C miss after the first replace validates
+    // RegExp.prototype. A bounded turn always uses the Rust matcher.
+    let ibc = compile(
+        r#"
+        const re = /[&<>"']/g;
+        let z = 0;
+        for (let i = 0; i < 32; i++) {
+            re.lastIndex = 3;
+            z += 'potato'.replace(re, 'x').length + re.lastIndex;
+            z += 'one   two three four'.split(/[ ]+/).length;
+            z += 'start #INC-42 end'.split(/(`[^`]+`|#INC-\d+)/g).length;
+            z += ''.split(/[ ]+/).length;
+            z += ''.replace(re, 'x').length;
+            z += 'abc'.replace(/x/, 'x').length;
+            z += 'abc'.replace(/xyz/g, 'x').length;
+            z += 'abc'.replace(/[x]+/g, 'x').length;
+            z += 'abc'.replace(/^xyz/g, 'x').length;
+            z += 'abc'.replace(/[a]/g, 'xx').length;
+        }
+        globalThis.answer = z;
+        "#,
+    );
+    let run = |fuel_budget, stress| {
+        let mut vm = Vm::new(VmConfig { fuel_budget, ..VmConfig::default() }).unwrap();
+        vm.heap.gc_stress = stress;
+        vm.run_module(ibc.clone()).unwrap();
+        assert_eq!(vm.get_global("answer"), Value::from_f64(32.0 * 30.0));
+        vm.fuel_spent()
+    };
+    let expected = run(10_000, false);
+    assert_eq!(run(u64::MAX, false), expected);
+    assert_eq!(run(u64::MAX, true), expected);
+
+    let mut vm = Vm::new(VmConfig { fuel_budget: 40, ..VmConfig::default() }).unwrap();
+    assert!(matches!(vm.run_module(ibc), Err(VmError::BudgetExceeded)));
+}
+
+#[test]
+fn regexp_capture_hits_charge_the_matcher_even_with_nursery_space() {
+    let ibc = compile(
+        r#"
+        let total = 0;
+        const rx = /key:(id-[a-z0-9]+)/i;
+        for (let i = 0; i < 16; i++) {
+            const m = 'before KEY:id-12'.match(rx);
+            total += m.index + m[1].length + rx.exec('key:id-abc')[0].length;
+        }
+        globalThis.answer = total;
+        "#,
+    );
+    let run = |fuel_budget, stress| {
+        let mut vm = Vm::new(VmConfig { fuel_budget, ..VmConfig::default() }).unwrap();
+        vm.heap.gc_stress = stress;
+        vm.run_module(ibc.clone()).unwrap();
+        assert_eq!(vm.get_global("answer"), Value::from_f64(16.0 * 22.0));
+        vm.fuel_spent()
+    };
+    let expected = run(10_000, false);
+    assert_eq!(run(u64::MAX, false), expected);
+    assert_eq!(run(u64::MAX, true), expected);
+}
+
+#[test]
+fn regexp_prototype_check_survives_gc_but_never_a_mutation() {
+    let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+    let test = compile(r#"globalThis.hit = /[ab]|x(?=y)/g.test("000a");"#);
+    vm.run_module(test.clone()).unwrap();
+    assert_eq!(vm.get_global("hit"), Value::TRUE);
+    let measure = |vm: &mut Vm| {
+        let before = vm.fuel_spent();
+        vm.run_module(test.clone()).unwrap();
+        assert_eq!(vm.get_global("hit"), Value::TRUE);
+        vm.fuel_spent() - before
+    };
+    let warm = measure(&mut vm);
+    vm.collect_major().unwrap();
+    assert_eq!(measure(&mut vm), warm);
+    vm.run_module(compile("RegExp.prototype.exec = () => null;")).unwrap();
+    vm.collect_major().unwrap();
+    vm.run_module(test).unwrap();
+    assert_eq!(vm.get_global("hit"), Value::FALSE);
+}
+
+#[test]
+fn medium_string_appends_keep_prefixes_and_promote_a_growing_chain() {
+    use ibex_heap::{CellHeader, CellKind};
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(compile(
+        r#"
+        const s = "a".repeat(256);
+        const first = s + "b";
+        const wide = first + "界";
+        const third = wide + "c";
+        const fourth = third + "d";
+        globalThis.fourth = fourth;
+        globalThis.fifth = fourth + "e";
+        globalThis.branch = first + "!";
+        globalThis.both = wide + wide;
+        "#,
+    ))
+    .unwrap();
+    vm.collect_major().unwrap();
+    let prefix = "a".repeat(256);
+    for (name, expected) in [
+        ("fourth", format!("{prefix}b界cd")),
+        ("fifth", format!("{prefix}b界cde")),
+        ("branch", format!("{prefix}b!")),
+        ("both", format!("{prefix}b界").repeat(2)),
+    ] {
+        let v = vm.get_global(name);
+        assert_eq!(vm.format_value(v), expected);
+        if !vm.heap.gc_stress {
+            let raw = vm.heap.ptr_to_raw(v.as_ptr().unwrap());
+            // SAFETY: v remains rooted on the global throughout this header read.
+            let hdr = unsafe { *(raw as *const CellHeader) };
+            let kind = match name {
+                "fifth" => CellKind::StringExternal,
+                _ => CellKind::StringInline,
+            };
+            assert_eq!(hdr.kind(), Some(kind));
+        }
+    }
+}
+
+#[test]
 fn string_tail_append_self_concat_and_slice_integrity() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     let ibc = compile(

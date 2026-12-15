@@ -899,6 +899,22 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         let mark = self.mark();
+        // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — a bare optional call passes undefined as its receiver.
+        if c.optional
+            && !has_spread
+            && c.arguments.len() <= 3
+            && matches!(unwrap_parens_and_ts(&c.callee), Expression::Identifier(_))
+        {
+            let callee = self.expr(&c.callee)?;
+            self.branch_nullish(callee, skip)?;
+            let mut args = [0; 3];
+            for (reg, arg) in args.iter_mut().zip(&c.arguments) {
+                *reg = self.expr(arg.to_expression())?;
+            }
+            self.call_registers(dst, callee, None, &args[..c.arguments.len()])?;
+            self.release(mark);
+            return Ok(());
+        }
         let base = if has_spread {
             self.alloc_n(2)?
         } else {

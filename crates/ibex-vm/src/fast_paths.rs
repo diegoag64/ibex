@@ -30,7 +30,7 @@ pub(crate) fn record_mega_put_key(vm: &mut Vm, mkey: u32, e: PicEntry) {
     {
         let h = (((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023)
             as usize;
-        vm.caches_dirty |= 16;
+        vm.note_lookup_write(16, e.shape_id, h);
         vm.caches.mega_put[h] = MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
@@ -42,7 +42,8 @@ pub(crate) fn record_mega_put_key(vm: &mut Vm, mkey: u32, e: PicEntry) {
     }
 }
 
-/// Insert into 512x2-way `vm.by_val_put` for a raw key (e.g., `0x8000_0000 | idx`).
+/// Insert a raw key into the two-way `by_val_put` cache.
+/// @ref LLP 0007.023#2.2 — all integer-key writes share the dispatcher's 4K mask
 #[inline]
 pub(crate) fn record_by_val_put_raw(
     vm: &mut Vm,
@@ -54,7 +55,7 @@ pub(crate) fn record_by_val_put_raw(
     let base = ((sh.wrapping_mul(2654435761)
         ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503)))
         & 4094) as usize;
-    vm.caches_dirty |= 2;
+    vm.note_lookup_write(2, sh, base);
     let entry = ByValEntry {
         shape_id: sh,
         key_str: key_raw,
@@ -550,22 +551,8 @@ fn dense_fill_range(vm: &mut Vm, this_val: Value, args: &[Value]) -> Option<Fill
     })
 }
 
-/// @ref LLP 0031.007#charge — only a direct call with already evaluated operands may retry.
-pub(crate) fn defer_array_fill(vm: &mut Vm, this_val: Value, args: &[Value]) -> bool {
-    // In a mutable realm a fused property lookup can run a getter that replaces itself.
-    if vm.state.fuel_remaining_u64 == u64::MAX
-        || !vm.allow_pause_active
-        || vm.nested_rust_depth != 0
-        || vm.state.fuel_slice_granted == 0
-        || !vm.locked_down
-    {
-        return false;
-    }
-    let Some(range) = dense_fill_range(vm, this_val, args) else {
-        return false;
-    };
-    vm.defer_unpaid_charge(range.fuel())
-}
+mod fill_retry;
+pub(crate) use fill_retry::{defer_array_fill, defer_fill_lookup};
 
 /// Dense-storage Rust fast path for `Array.prototype.fill(val, start, end)` (handles `len > 64`
 /// and empty-storage `new Array(n).fill(x)` while warming `array_push_clean_epoch`).
@@ -1200,6 +1187,7 @@ pub(crate) fn build_regexp_fast_entry_ext(
                 mask_lo: m[0],
                 mask_hi: m[1],
                 kind: 8,
+                flat_replace: 0,
                 aux: ((a as u32) << 16) | ((b as u32) << 8) | bail,
                 lit_ptr: core::ptr::null(),
             };

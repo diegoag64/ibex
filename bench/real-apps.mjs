@@ -9,9 +9,15 @@
  *   4. graphql-engine         — Real GraphQL `buildSchema`/`parse`/`validate`/`executeSync`
  *   5. search-etl-minisearch  — Real MiniSearch full-text index + fuzzy search + JSON ETL
  *   6. css-linter-postcss     — Real PostCSS AST parse + 6 lint/autofix passes + CSS stringify
+ *   7. prettier-format-js    — Prettier JavaScript formatting
+ *   8. async-sse-pipeline    — Async server-sent event processing
+ *   9. protocols-msgpack-xml-csv — MessagePack, XML and CSV codecs
+ *  10. spatial-delaunay-rbush — Triangulation and spatial indexing
  *
  * Usage:
- *   node bench/real-apps.mjs [--samples 3] [--only react-dom-ssr,graphql-engine] [--bun] [--aot] [--pgo] [--no-detail] [--json out.json]
+ *   cargo build --release -p ibex-cli --features jit -p ibex-compiler-cli
+ *   node bench/real-apps.mjs --jit --bun --samples 7
+ *   node bench/real-apps.mjs [--samples 3] [--only react-dom-ssr,graphql-engine] [--bun] [--jit] [--aot] [--pgo] [--no-detail] [--json out.json]
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -21,6 +27,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const BUN = process.env.BUN_BIN || 'bun';
 const IBEX3C = process.env.IBEX3C_BIN || join(ROOT, 'target/release/ibex3c');
 const IBEX3 = process.env.IBEX3_BIN || join(ROOT, 'target/release/ibex3');
 const CACHE = join(homedir(), '.cache', 'ibex3-real-apps');
@@ -30,6 +37,7 @@ const args = process.argv.slice(2);
 let samples = 3;
 let only = null;
 let runBun = false;
+let runJit = false;
 let runAot = false;
 let runPgo = false;
 let showDetail = true;
@@ -40,10 +48,16 @@ for (let i = 0; i < args.length; i++) {
   if (a === '--samples') samples = Number(args[++i] || 3);
   else if (a === '--only') only = new Set(String(args[++i] || '').split(',').filter(Boolean));
   else if (a === '--bun') runBun = true;
+  else if (a === '--jit') runJit = true;
   else if (a === '--aot') runAot = true;
   else if (a === '--pgo') { runAot = true; runPgo = true; }
   else if (a === '--no-detail') showDetail = false;
   else if (a === '--json') jsonOut = args[++i];
+}
+
+if (!Number.isSafeInteger(samples) || samples < 1) {
+  console.error('--samples must be a positive integer');
+  process.exit(1);
 }
 
 function hasCmd(cmd) {
@@ -54,7 +68,7 @@ if (!existsSync(IBEX3C) || !existsSync(IBEX3)) {
   console.error('Missing release binaries. Run: cargo build --release -p ibex-cli -p ibex-compiler-cli -p ibex-aot-rt');
   process.exit(1);
 }
-if (!hasCmd('bun')) {
+if (!hasCmd(BUN)) {
   console.error('bun is required to bundle npm packages for parity across Node/Bun/ibex3.');
   process.exit(1);
 }
@@ -946,7 +960,8 @@ console.log(JSON.stringify({ name: 'spatial-delaunay-rbush', ms, check }));
 
 function median(arr) {
   const s = [...arr].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
 function parseJsonLine(out) {
@@ -978,7 +993,7 @@ function runTimed(cmd, cmdArgs, cwd) {
   const r = spawnSync(cmd, cmdArgs, { cwd, encoding: 'utf8', timeout: 60000 });
   const wallMs = performance.now() - t0;
   if (r.status !== 0) {
-    return { ok: false, error: (r.stderr || r.stdout || `exit ${r.status}`).trim().slice(0, 600), wallMs };
+    return { ok: false, error: (r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim().slice(0, 600), wallMs };
   }
   const parsed = parseJsonLine(r.stdout);
   if (!parsed) {
@@ -987,8 +1002,45 @@ function runTimed(cmd, cmdArgs, cwd) {
   return { ok: true, parsed, wallMs, stderr: r.stderr };
 }
 
+// @ref LLP 0032#82-interleaved-n--5-10-app-scoreboard--next-stage-decision-gate — rotate fresh processes and keep app and wall time separate
+function measureApp(bundlePath, ibcPath) {
+  const engines = [
+    ['node', 'node', [bundlePath]],
+    ['ibex', IBEX3, [ibcPath]],
+  ];
+  if (runJit) engines.push(['jit', IBEX3, ['--jit', ibcPath]]);
+  if (runBun) engines.push(['bun', BUN, [bundlePath]]);
+
+  const times = Object.fromEntries(engines.map(([name]) => [name, { app: [], wall: [] }]));
+  let check;
+  for (let s = 0; s < samples; s++) {
+    for (let i = 0; i < engines.length; i++) {
+      const [name, cmd, args] = engines[(s + i) % engines.length];
+      const r = runTimed(cmd, args, CACHE);
+      if (!r.ok) return { error: r.error, stage: name };
+      const { ms, check: answer } = r.parsed;
+      if (!Number.isFinite(ms) || ms < 0 || typeof answer !== 'string') {
+        return { error: 'invalid timing or checksum', stage: name };
+      }
+      // Node runs first in the first round. Check every sample, including repeats.
+      check ??= answer;
+      if (answer !== check) {
+        return { error: `${name} sample ${s + 1} returned ${answer}, expected ${check}`, stage: 'mismatch' };
+      }
+      times[name].app.push(ms);
+      times[name].wall.push(r.wallMs);
+    }
+  }
+  const metrics = {};
+  for (const [name, t] of Object.entries(times)) {
+    metrics[`${name}Ms`] = median(t.app);
+    metrics[`${name}WallMs`] = median(t.wall);
+  }
+  return { check, metrics };
+}
+
 const selected = only ? APPS.filter((a) => only.has(a.name)) : APPS;
-console.log(`Running ${selected.length} real-world messy apps (samples=${samples}, aot=${runAot}, bun=${runBun})\n`);
+console.log(`Running ${selected.length} real-world messy apps (samples=${samples}, jit=${runJit}, aot=${runAot}, bun=${runBun})\n`);
 
 const results = [];
 let failures = 0;
@@ -1001,46 +1053,17 @@ for (const app of selected) {
   try {
     if (app.nativeTsxPath) {
       // Bundle for Node/Bun using classic JSX so Node/Bun/ibex3c all run identical JSX lowering
-      execFileSync('bun', ['build', app.nativeTsxPath, '--target=browser', '--format=esm', '--jsx-runtime=classic', '--outfile', bundlePath], { cwd: ROOT, stdio: 'pipe' });
+      execFileSync(BUN, ['build', app.nativeTsxPath, '--target=browser', '--format=esm', '--jsx-runtime=classic', '--outfile', bundlePath], { cwd: ROOT, stdio: 'pipe' });
     } else {
       const entryPath = join(WORK, `${app.name}.entry.mjs`);
       writeFileSync(entryPath, app.code);
-      execFileSync('bun', ['build', entryPath, '--target=browser', '--format=esm', '--jsx-runtime=classic', '--define', 'process.env.NODE_ENV="production"', '--outfile', bundlePath], { cwd: CACHE, stdio: 'pipe' });
+      execFileSync(BUN, ['build', entryPath, '--target=browser', '--format=esm', '--jsx-runtime=classic', '--define', 'process.env.NODE_ENV="production"', '--outfile', bundlePath], { cwd: CACHE, stdio: 'pipe' });
     }
   } catch (e) {
     failures++;
     console.log(`[FAIL] ${app.name.padEnd(22)} bundle error: ${(e.stderr?.toString() || e.message).slice(0, 300)}`);
     results.push({ name: app.name, ok: false, stage: 'bundle', error: e.message });
     continue;
-  }
-
-  // Reference run on Node
-  const nodeRuns = [];
-  let refCheck = null;
-  let nodeErr = null;
-  for (let s = 0; s < samples; s++) {
-    const r = runTimed('node', [bundlePath], CACHE);
-    if (!r.ok) { nodeErr = r.error; break; }
-    nodeRuns.push(r.parsed.ms || r.wallMs);
-    refCheck = r.parsed.check;
-  }
-  if (nodeErr) {
-    failures++;
-    console.log(`[FAIL] ${app.name.padEnd(22)} node error: ${nodeErr}`);
-    results.push({ name: app.name, ok: false, stage: 'node', error: nodeErr });
-    continue;
-  }
-  const nodeMs = median(nodeRuns);
-
-  // Optional Bun run
-  let bunMs = null;
-  if (runBun) {
-    const bunRuns = [];
-    for (let s = 0; s < samples; s++) {
-      const r = runTimed('bun', [bundlePath], CACHE);
-      if (r.ok) bunRuns.push(r.parsed.ms || r.wallMs);
-    }
-    if (bunRuns.length) bunMs = median(bunRuns);
   }
 
   // Compile with ibex3c (native .tsx directly for react-tsx-native!)
@@ -1056,39 +1079,26 @@ for (const app of selected) {
   }
   const ibcKb = Math.round(statSync(ibcPath).size / 1024);
 
-  // Run on ibex3
-  const ibexRuns = [];
-  let ibexErr = null;
-  let ibexCheck = null;
-  let lastStats = {};
-  let lastDetail = [];
-  for (let s = 0; s < samples; s++) {
-    const ibexArgs = s === samples - 1 ? ['--stats', '--stats-detail', ibcPath] : [ibcPath];
-    const r = runTimed(IBEX3, ibexArgs, CACHE);
-    if (!r.ok) { ibexErr = r.error; break; }
-    ibexRuns.push(r.parsed.ms || r.wallMs);
-    ibexCheck = r.parsed.check;
-    if (s === samples - 1) {
-      const st = parseStats(r.stderr);
-      lastStats = st.stats;
-      lastDetail = st.detailLines;
-    }
-  }
-  if (ibexErr) {
+  const measured = measureApp(bundlePath, ibcPath);
+  if (measured.error !== undefined) {
     failures++;
-    console.log(`[FAIL] ${app.name.padEnd(22)} ibex3 runtime error: ${ibexErr}`);
-    results.push({ name: app.name, ok: false, stage: 'runtime', error: ibexErr });
+    console.log(`[FAIL] ${app.name.padEnd(22)} ${measured.stage} error: ${measured.error}`);
+    results.push({ name: app.name, ok: false, ...measured });
     continue;
   }
-  if (ibexCheck !== refCheck) {
+  const { check: refCheck, metrics } = measured;
+  const { ibexMs, nodeMs, jitMs, bunMs = null } = metrics;
+  // Collect diagnostic counters outside the timed rounds.
+  const diagnostic = runTimed(IBEX3, ['--stats', '--stats-detail', ibcPath], CACHE);
+  if (!diagnostic.ok || diagnostic.parsed.check !== refCheck) {
     failures++;
-    console.log(`[FAIL] ${app.name.padEnd(22)} OUTPUT MISMATCH!\n   node : ${refCheck}\n   ibex3: ${ibexCheck}`);
-    results.push({ name: app.name, ok: false, stage: 'mismatch', refCheck, ibexCheck });
+    const error = diagnostic.error ?? 'output mismatch with stats enabled';
+    console.log(`[FAIL] ${app.name.padEnd(22)} stats error: ${error}`);
+    results.push({ name: app.name, ok: false, stage: 'stats', error });
     continue;
   }
-
-  const ibexMs = median(ibexRuns);
-  const ratio = nodeMs > 0 ? (ibexMs / nodeMs).toFixed(2) + 'x' : '-';
+  const { stats: lastStats, detailLines: lastDetail } = parseStats(diagnostic.stderr);
+  const ratio = nodeMs > 0 ? ((runJit ? jitMs : ibexMs) / nodeMs).toFixed(2) + 'x' : '-';
 
   let aotMs = null;
   if (runAot) {
@@ -1105,7 +1115,7 @@ for (const app of selected) {
       const aotRuns = [];
       for (let s = 0; s < samples; s++) {
         const r = runTimed(aotPath, [], CACHE);
-        if (r.ok && r.parsed.check === refCheck) aotRuns.push(r.parsed.ms || r.wallMs);
+        if (r.ok && r.parsed.check === refCheck) aotRuns.push(r.parsed.ms ?? r.wallMs);
       }
       if (aotRuns.length) aotMs = median(aotRuns);
     }
@@ -1113,19 +1123,43 @@ for (const app of selected) {
 
   const gcStr = `gc=${lastStats.minor_gcs || 0}/${lastStats.major_gcs || 0}`;
   const slowStr = `slow[get=${lastStats.slow_get || 0} put=${lastStats.slow_put || 0} call=${lastStats.slow_call || 0} new=${lastStats.slow_construct || 0} add=${lastStats.slow_add || 0} gval=${lastStats.slow_get_val || 0} pval=${lastStats.slow_put_val || 0}]`;
+  const jitStr = runJit ? `  jit=${jitMs.toFixed(1).padStart(6)}ms` : '';
   const bunStr = bunMs !== null ? `  bun=${bunMs.toFixed(1).padStart(6)}ms` : '';
   const aotStr = aotMs !== null ? `  aot=${aotMs.toFixed(1).padStart(6)}ms` : '';
-  console.log(`[PASS] ${app.name.padEnd(22)} ibex3=${ibexMs.toFixed(1).padStart(6)}ms  node=${nodeMs.toFixed(1).padStart(6)}ms (${ratio.padStart(6)})${bunStr}${aotStr}  ibc=${String(ibcKb).padStart(4)}K  ${gcStr}  ${slowStr}`);
+  const comparison = runJit ? `jit/node=${ratio}` : ratio.padStart(6);
+  console.log(`[PASS] ${app.name.padEnd(22)} ibex3=${ibexMs.toFixed(1).padStart(6)}ms${jitStr}  node=${nodeMs.toFixed(1).padStart(6)}ms (${comparison})${bunStr}${aotStr}  ibc=${String(ibcKb).padStart(4)}K  ${gcStr}  ${slowStr}`);
   if (showDetail && lastDetail.length > 0) {
     for (const line of lastDetail) console.log(`       ${line}`);
   }
 
-  results.push({ name: app.name, ok: true, ibexMs, nodeMs, bunMs, aotMs, ibcKb, check: ibexCheck, stats: lastStats });
+  results.push({ name: app.name, ok: true, ...metrics, bunMs, aotMs, ibcKb, check: refCheck, stats: lastStats });
 }
 
 console.log(`\n=== SUMMARY: ${selected.length - failures}/${selected.length} passed, ${failures} failed ===`);
+if (runJit && !failures && results.length) {
+  const engines = ['ibex', 'jit', ...(runBun ? ['bun'] : []), 'node'];
+  const total = (key) => results.reduce((sum, r) => sum + r[key], 0);
+  console.log('Sum of per-app medians (execution / process wall, in ms)');
+  for (const name of engines) {
+    console.log(`  ${name.padEnd(5)} ${total(name + 'Ms').toFixed(1)} / ${total(name + 'WallMs').toFixed(1)}`);
+  }
+  // @ref LLP 0032#8.28 — count strict wins using each application's execution median
+  const score = (name, reference) => {
+    const wins = results.filter(r => r.jitMs < reference(r)).length;
+    const ties = results.filter(r => r.jitMs === reference(r)).length;
+    console.log(`  ${name.padEnd(19)} ${wins} / ${ties} / ${results.length - wins - ties}`);
+  };
+  console.log('JIT execution wins / ties / losses');
+  score('vs interpreter', r => r.ibexMs);
+  score('vs Node (V8)', r => r.nodeMs);
+  if (runBun) {
+    score('vs Bun (JSC)', r => r.bunMs);
+    score('vs faster of both', r => Math.min(r.bunMs, r.nodeMs));
+  }
+}
 if (jsonOut) {
-  writeFileSync(jsonOut, JSON.stringify({ timestamp: new Date().toISOString(), results }, null, 2));
+  const versions = { node: process.version, bun: execFileSync(BUN, ['--version'], { encoding: 'utf8' }).trim() };
+  writeFileSync(jsonOut, JSON.stringify({ timestamp: new Date().toISOString(), samples, versions, results }, null, 2));
   console.log(`Wrote JSON report to ${jsonOut}`);
 }
 if (failures > 0) process.exit(1);

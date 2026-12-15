@@ -20,7 +20,7 @@ cd "$ROOT"
 WRITE_JSON=1
 ALLOW_DIRTY=0
 CHECK_LEDGER=0
-MIN_LEAN_THEOREMS=42
+MIN_LEAN_THEOREMS=58
 MIN_VERUS_OBLIGATIONS=285
 MIN_CBMC_PROOFS=11
 
@@ -186,7 +186,8 @@ if [ "$WRITE_JSON" -eq 1 ]; then
         "formal/IbexFormal/ShapePic.lean",
         "formal/IbexFormal/CoreIsa.lean",
         "formal/IbexFormal/IbexTsSoundness.lean",
-        "formal/IbexFormal/FarkasChecker.lean"
+        "formal/IbexFormal/FarkasChecker.lean",
+        "formal/IbexFormal/JitOpt.lean"
       ]
     },
     "z3_qf_fpbv": {

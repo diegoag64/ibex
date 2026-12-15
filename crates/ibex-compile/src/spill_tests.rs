@@ -32,7 +32,11 @@ fn fn_opcodes(bytes: &[u8], name: &str) -> Vec<Opcode> {
 }
 
 fn run_vm(bytes: &[u8]) -> String {
-    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).unwrap();
+    run_with_config(bytes, ibex_vm::VmConfig::default())
+}
+
+fn run_with_config(bytes: &[u8], config: ibex_vm::VmConfig) -> String {
+    let mut vm = ibex_vm::Vm::new(config).unwrap();
     vm.run_module(bytes.to_vec()).unwrap();
     let bench = vm.get_global("benchMain");
     let answer = vm
@@ -348,6 +352,59 @@ fn overflow_wide_call_headroom_spilled_synths_and_forwarding() {
     let bytes_mp = compile_and_verify(&src_many_params);
     // c starts at 219 -> inc()=220, inc()=221 -> 441
     assert_eq!(run_vm(&bytes_mp), "441");
+}
+
+#[test]
+fn spilled_capture_hoist_preserves_live_boxes_and_writes() {
+    let mut src = String::from("function outer() {\n");
+    // Keep higher-frequency captures in the owner's fixed register window.
+    for i in 0..180 {
+        src.push_str(&format!("var x{i} = {i};\n"));
+    }
+    src.push_str("function cold() {\n");
+    for i in 0..180 {
+        src.push_str(&format!("x{i} = x{i} + x{i} + x{i} + x{i};\n"));
+    }
+    src.push_str(
+        r#"
+        }
+        // Keep k cell-backed even with by-value captures of top-level var declarations.
+        { var k = 7, v = 1; }
+        function increment() { v++; }
+        function sum() {
+            let result = 0;
+            for (let i = 0; i < 3; i++) {
+                result += k + v;
+                increment();
+            }
+            return result + (() => k)();
+        }
+        return sum() + sum();
+    }
+    function benchMain() {
+        let hits = 0;
+        Object.defineProperty(Array.prototype, 0, {
+            configurable: true,
+            set(value) { hits++; },
+            get() { hits++; return [9]; }
+        });
+        const answer = outer();
+        delete Array.prototype[0];
+        return answer + ':' + hits;
+    }
+    "#,
+    );
+    let bytes = compile_and_verify(&src);
+    let ops = fn_opcodes(&bytes, "sum");
+    let first = ops
+        .iter()
+        .find(|&&op| !matches!(op, Opcode::GetUpval | Opcode::GetUpvals));
+    assert_eq!(first, Some(&Opcode::GetByIdx));
+    let config = ibex_vm::VmConfig {
+        lockdown: false,
+        ..Default::default()
+    };
+    assert_eq!(run_with_config(&bytes, config), "77:0");
 }
 
 #[test]

@@ -2,15 +2,15 @@
   "schema_version": 1,
   "llp": "LLP 0015",
   "verified_tier": "Phases 0-1 (VM-granularity T1b server containment + verified out-of-cage kernel/verifier core)",
-  "git_sha": "8c4ae8a3efb82d5d1b8f0be250bce644092ba461",
+  "git_sha": "7f5e0e9dfe20f5a2a403a1ee9934fd11f6a04ed8",
   "dirty_files_at_generation": 0,
-  "generated_utc": "2026-12-09T08:37:21Z",
+  "generated_utc": "2026-12-15T11:16:14Z",
   "tcb_doc": "TCB.md",
   "release_binary_sha256": {
-    "target/release/ibex3": "468011426ba0dff821c497d33c48fe1fa1ec77dbe115aa1293892bd31f0c1bf9"
+    "target/release/ibex3": null
   },
   "provers": {
-    "lean4": "Lean (version 4.34.1, arm64-apple-darwin24.6.0, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)",
+    "lean4": "Lean (version 4.34.1, x86_64-unknown-linux-gnu, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)",
     "verus": "0.2026.11.29.f823b28",
     "z3": "Z3 version 4.16.0 - 64 bit",
     "cbmc": "6.11.0 (cbmc-6.11.0)"
@@ -18,7 +18,7 @@
   "results": {
     "lean4": {
       "status": "passed",
-      "audited_headline_theorems": 42,
+      "audited_headline_theorems": 58,
       "sorry_count": 0,
       "unexpected_axioms": 0,
       "modules": [
@@ -29,7 +29,8 @@
         "formal/IbexFormal/ShapePic.lean",
         "formal/IbexFormal/CoreIsa.lean",
         "formal/IbexFormal/IbexTsSoundness.lean",
-        "formal/IbexFormal/FarkasChecker.lean"
+        "formal/IbexFormal/FarkasChecker.lean",
+        "formal/IbexFormal/JitOpt.lean"
       ]
     },
     "z3_qf_fpbv": {

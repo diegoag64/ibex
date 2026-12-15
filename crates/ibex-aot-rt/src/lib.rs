@@ -31,6 +31,31 @@ pub unsafe extern "C" fn ibex_aot_main(
     unsafe { aot_rt::ibex_aot_main(ibc_ptr, ibc_len, expected_hash, abi_version, fns_ptr, num_fns) }
 }
 
+/// Full-ES2024 SSA Arm A entry point installing link-time `ibex_ssa_stubs` into `VmState::jit_stubs`.
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_aot_main_ssa(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    stubs_ptr: *const *const core::ffi::c_void,
+) -> i32 {
+    unsafe {
+        aot_rt::ibex_aot_main_ssa(
+            ibc_ptr,
+            ibc_len,
+            expected_hash,
+            abi_version,
+            fns_ptr,
+            num_fns,
+            stubs_ptr,
+        )
+    }
+}
+
 /// Trimmed entry point accepting a C-ABI [`SubsystemHooks`] table for link-time dead-stripping.
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
@@ -155,5 +180,6 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(ibex_vm::jit_rt::ibex_jit_deopt_to_interp as *const ()),
     Anchor(ibex_rt_instanceof_fast as *const ()),
 ];

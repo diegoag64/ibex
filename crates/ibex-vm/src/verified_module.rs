@@ -189,6 +189,24 @@ impl Vm {
                 preverified: true,
                 entry_func: inner.entry_func,
                 declared_caps: inner.declared_caps.clone(),
+                #[cfg(feature = "jit")]
+                jit_fns: vec![None; nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_hotness: vec![self.jit_hotness_threshold.max(1); nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_evictions: vec![0u8; nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_despec_pcs: vec![Vec::new(); nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_osr_fns: Vec::new(),
+                #[cfg(feature = "jit")]
+                jit_reads: None,
+                #[cfg(feature = "jit")]
+                batch_sample: Default::default(),
+                #[cfg(feature = "jit")]
+                jit_loops: None,
             },
             ns,
             no,

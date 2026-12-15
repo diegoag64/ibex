@@ -14,9 +14,7 @@ use crate::cell::{
     NativeFnCell, SmallValueArrayCell, StringExternalCell, StringInlineCell, WeakRefCell, align8,
     cell_byte_size, string_inline_size,
 };
-use crate::ept::{
-    EPT_KIND_STRING, ExternalPointerTable,
-};
+use crate::ept::{EPT_KIND_STRING, ExternalPointerTable};
 pub use crate::external::{ExternalBacking, ExternalPayload};
 pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{
@@ -30,6 +28,8 @@ use std::time::Instant;
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const TEMPLATE_END: u32 = 64 * 1024;
 pub const DEFAULT_NURSERY_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB demand-paged fast bump nursery
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+const GROWTH_FLOOR: u32 = 640 * 1024 * 1024;
 pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
 /// Minimum adaptive external-allocation GC trigger floor (`LLP 0026.001` §2.2).
 /// Kept at `2 MiB` so active streaming tabs stay well under budget while avoiding repeated
@@ -50,27 +50,9 @@ impl std::error::Error for OutOfMemory {}
 
 pub use crate::gc_telemetry::HostArena;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct HeapLayout {
-    pub max_heap_bytes: usize,
-    pub nursery_start: u32,
-    pub nursery_end: u32,
-    pub old_a_start: u32,
-    pub old_b_start: u32,
-    pub old_space_size: u32,
-    pub cage_len: usize,
-}
-
-impl HeapLayout {
-    #[inline]
-    pub const fn old_start_for(self, old_in_b: bool) -> u32 {
-        if old_in_b {
-            self.old_b_start
-        } else {
-            self.old_a_start
-        }
-    }
-}
+#[path = "gc_layout.rs"]
+mod layout;
+pub use layout::HeapLayout;
 
 /// Generational heap state. Hot fields (`cage_base`, `nursery_ptr`, `nursery_limit`) are kept
 /// accessible for `dispatch.c` inline bump allocation.
@@ -90,6 +72,14 @@ pub struct Heap {
     pub(crate) old_in_b: bool,
     pub(crate) old_ptr: u32,
     old_limit: u32,
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) old_gc_target: u32,
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) old_reserved: u32,
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    moderate_survival: bool,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) prefault_old: core::cell::Cell<bool>,
     /// Remembered old-gen cell offsets that may point into the nursery.
     remembered: Vec<u32>,
     remembered_charged_bytes: usize,
@@ -191,10 +181,13 @@ impl Heap {
         max_heap_bytes: usize,
         hardened_va: bool,
     ) -> Result<Self, &'static str> {
+        Self::new_from_layout(Self::compute_layout(max_heap_bytes)?, hardened_va)
+    }
+
+    fn new_from_layout(layout: HeapLayout, hardened_va: bool) -> Result<Self, &'static str> {
         // Reserve room for template + nursery + two old-gen semi-spaces so major GC can compact in-cage.
         // Live heap memory is bounded by `max_heap_bytes` (`charged_bytes()` <= `max_heap_bytes`);
         // Windows charges commit for both semi-spaces even after retired pages are discarded.
-        let layout = Self::compute_layout(max_heap_bytes)?;
         let cage = Cage::reserve_with_mode(layout.cage_len, hardened_va)?;
         let gc_stress = std::env::var_os("IBEX_GC_STRESS").is_some_and(|v| v == "1");
 
@@ -211,7 +204,15 @@ impl Heap {
             old_space_size: layout.old_space_size,
             old_in_b: false,
             old_ptr: layout.old_a_start,
+            #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+            old_gc_target: 0,
+            #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+            old_reserved: 0,
+            #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+            moderate_survival: false,
             old_limit: layout.old_a_start + layout.old_space_size,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            prefault_old: core::cell::Cell::new(false),
             remembered: Vec::with_capacity(256),
             remembered_charged_bytes: 0,
             remembered_overflow: false,
@@ -391,6 +392,33 @@ impl Heap {
                 self.evac_fault = Some(EvacFault::StickyAfter(n - 1));
                 Ok(())
             }
+        }
+    }
+
+    /// Prefer large pages for the reserved nursery and the first 2 MiB of promotions.
+    /// Call before the first allocation. Unsupported advice leaves normal paging in place.
+    /// @ref LLP 0001#3.2 — heap geometry and physical page use are independent
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn prefer_huge_pages(&self) {
+        const PROMOTIONS: u32 = 2 * 1024 * 1024;
+        let length = (self.old_a_start - TEMPLATE_END) as usize + PROMOTIONS as usize;
+        if self.cage.is_hardened_va()
+            || self.nursery_start != TEMPLATE_END
+            || self.nursery_end != TEMPLATE_END + DEFAULT_NURSERY_BYTES
+            || self.old_space_size < PROMOTIONS
+            || TEMPLATE_END as usize + length > self.cage.len()
+        {
+            return;
+        }
+        self.prefault_old.set(true);
+        // SAFETY: Both ends are page aligned and inside the owned anonymous
+        // mapping. This changes neither permissions nor the contents.
+        unsafe {
+            libc::madvise(
+                self.cage_base().add(TEMPLATE_END as usize).cast(),
+                length,
+                libc::MADV_HUGEPAGE,
+            );
         }
     }
 
@@ -593,12 +621,31 @@ impl Heap {
         }
     }
 
+    /// Optional old-generation allocation. Never collects or latches OOM.
+    pub fn try_alloc_old(&mut self, size: usize) -> Option<HeapPtr32> {
+        let size = u32::try_from(size.checked_add(7)?).ok()? & !7;
+        if self.is_poisoned() || self.gc_stress || self.remembered_overflow || size == 0 { return None; }
+        if self.charged_bytes().checked_add(size as usize)? > self.max_heap_bytes { return None; }
+        let ptr = self.alloc_old_raw(size as usize)?;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        if self.old_gc_target != 0 || self.old_a_start > self.nursery_start + DEFAULT_NURSERY_BYTES {
+            self.old_reserved += size;
+        }
+        Some(ptr)
+    }
+
     /// Allocate directly in old gen (used during GC evacuation or for cells > nursery size).
     fn alloc_old_raw(&mut self, size: usize) -> Option<HeapPtr32> {
         let size = align8(size) as u32;
         let next = self.old_ptr.checked_add(size)?;
         if next <= self.old_limit {
             let off = self.old_ptr;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if ((off ^ next) & !(Cage::BATCH - 1)) != 0 && self.prefault_old.get() {
+                // Only count headroom beyond the allocation that crossed into this batch.
+                let left = self.max_heap_bytes.saturating_sub(self.charged_bytes()).saturating_sub(size as usize);
+                self.cage.prefault_batch(next, self.active_old_start(), self.old_limit, left);
+            }
             self.old_ptr = next;
             self.clear_fresh_header(off);
             Some(unsafe { HeapPtr32::new_unchecked(off) })
@@ -665,10 +712,30 @@ impl Heap {
         Ok(())
     }
 
+    /// @ref LLP 0029#3.5 — bound physical growth between compactions on large JIT heaps.
+    /// Use the actual live set on both fresh and restored heaps. A zero target opts out.
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    pub fn enable_old_growth_gc(&mut self) {
+        if self.old_space_size > GROWTH_FLOOR && !self.cage.is_hardened_va() {
+            let live = self.old_ptr - self.active_old_start();
+            self.old_gc_target = GROWTH_FLOOR.max(live.saturating_mul(2));
+            self.old_reserved = 0;
+        }
+    }
+
+    /// Keep the large-cell cutoff independent of growth and collection history.
+    #[inline]
+    pub fn nursery_cell_limit(&self) -> usize {
+        let initial = self.nursery_end - self.nursery_start;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        let initial = initial.min(DEFAULT_NURSERY_BYTES);
+        initial as usize / 4
+    }
+
     /// Allocate `size` bytes with automatic minor/major GC and hard byte-cap enforcement.
     ///
-    /// Small cells (`<= nursery_size / 4`) bump-allocate in the fast young nursery.
-    /// Large GC-traced arrays (`SmallValueArray` / `DoubleArray` > nursery_size / 4) allocate
+    /// Small cells (up to a quarter of the initial nursery) bump-allocate in the young nursery.
+    /// Larger GC-traced arrays (`SmallValueArray` / `DoubleArray`) allocate
     /// directly in old gen while staying strictly inside the unified `max_heap_bytes` cap.
     pub fn alloc_gc(
         &mut self,
@@ -679,14 +746,13 @@ impl Heap {
             return Err(OutOfMemory);
         }
         let aligned = align8(size);
-        let nursery_size = (self.nursery_end - self.nursery_start) as usize;
         if aligned > self.max_heap_bytes {
             self.latch_oom();
             return Err(OutOfMemory);
         }
 
         // Large in-cage GC cells (e.g. 8K–100K element arrays) allocate directly in old gen.
-        if aligned > nursery_size / 4 {
+        if aligned > self.nursery_cell_limit() {
             if !self.gc_stress
                 && self.charged_bytes().saturating_add(aligned) <= self.max_heap_bytes
                 && let Some(p) = self.alloc_old_raw(aligned)
@@ -708,17 +774,25 @@ impl Heap {
         {
             return Ok(p);
         }
-        // Trigger minor GC (evacuates nursery into old gen).
-        self.collect_minor(roots)?;
-        if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)
-            && self.charged_bytes() + aligned <= self.max_heap_bytes
-        {
-            let off = self.nursery_ptr;
-            self.nursery_ptr += aligned as u32;
-            self.clear_fresh_header(off);
-            return Ok(HeapPtr32::new(off));
+        // Only change the choice of collector at an existing allocation safepoint.
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        let compact = self.old_gc_target != 0 && !self.gc_stress
+            && self.old_reserved >= self.old_gc_target / 2
+            && self.old_ptr - self.active_old_start() >= self.old_gc_target;
+        #[cfg(not(all(feature = "jit", target_os = "linux", target_arch = "x86_64")))]
+        let compact = false;
+        if !compact {
+            self.collect_minor(roots)?;
+            if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)
+                && self.charged_bytes() + aligned <= self.max_heap_bytes
+            {
+                let off = self.nursery_ptr;
+                self.nursery_ptr += aligned as u32;
+                self.clear_fresh_header(off);
+                return Ok(HeapPtr32::new(off));
+            }
         }
-        // Still over budget -> run major compacting GC.
+        // A proactive major also serves as the last retry at the hard limit.
         self.collect_major(roots)?;
         if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)
             && self.charged_bytes() + aligned <= self.max_heap_bytes
@@ -785,8 +859,7 @@ impl Heap {
             }
         }
 
-        // 3. Cheney scan newly evacuated old-gen objects until scan == old_ptr.
-        //    Track WeakMap/WeakSet cells encountered so we handle their weak keys cleanly!
+        // 3. Cheney scan promoted cells, tracking weak collections for the ephemeron pass.
         let mut scan = scan_start;
         self.scan_cheney::<false>(&mut scan, &mut weak_cells, None, &mut status);
 
@@ -946,6 +1019,8 @@ impl Heap {
         }
         self.ept.clear_borrowed_arena();
         self.minor_gcs += 1;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        self.consider_nursery_growth(old_nursery_ptr, scan_start);
         self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
@@ -1335,6 +1410,9 @@ impl Heap {
             self.nursery_hwm = self.nursery_start;
         }
 
+        // Release the high-water mark using the previous full extent before shrinking.
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        self.reset_growth_after_compaction();
         self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
@@ -1353,34 +1431,13 @@ impl Heap {
         }
         Ok(cleared_weak_refs)
     }
-
-    // Debug/`gc_stress` verifiers live in `gc_snapshot.rs` to keep `gc.rs` well under 1,500 lines.
-
-    /// Bytes of nursery VA touched since the last major-GC page release (`LLP 0026.001` §2.3).
-    pub fn nursery_dirty_bytes(&self) -> usize {
-        let hwm = self.nursery_hwm.max(self.nursery_ptr).min(self.nursery_end);
-        hwm.saturating_sub(self.nursery_start) as usize
-    }
-
-    /// Current live owned external buffer bytes (`LLP 0026.001` §2.3).
-    pub fn external_bytes(&self) -> usize {
-        self.external_bytes
-    }
-
-    /// Monotonic cumulative owned external payload bytes allocated (`LLP 0026.001` §2.3).
-    pub fn cumulative_external_alloc_bytes(&self) -> u64 {
-        self.cumulative_external_alloc_bytes
-    }
-
-    /// Current adaptive external-allocation major-GC trigger threshold in bytes.
-    pub fn external_gc_bytes(&self) -> usize {
-        self.external_gc_bytes
-    }
 }
 
 pub use crate::gc_telemetry::{RootVisitor, SlotVisitor};
 
 
+#[path = "gc_compact.rs"]
+mod gc_compact;
 #[path = "gc_snapshot.rs"]
 mod gc_snapshot;
 use gc_snapshot::{MajorEvac, MajorScanCtx, MinorEvac, record_live_shape};

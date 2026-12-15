@@ -36,6 +36,7 @@ enum Native {
     String,
     Pow,
     Error,
+    ReturnThis,
 }
 
 #[derive(Debug, Default)]
@@ -390,6 +391,7 @@ impl<'a> Oracle<'a> {
                             Value::Undefined
                         }
                     }
+                    Native::ReturnThis => this,
                 })
             }
             _ => Err(Value::String("not callable".into())),
@@ -1089,7 +1091,23 @@ impl<'a> Oracle<'a> {
                     }
                     CallBuiltin {
                         dst,
-                        bid: 502 | 503 | 549 | 563,
+                        bid: 503,
+                        base,
+                        ..
+                    } => {
+                        let target = regs[base as usize].clone();
+                        if let Value::Object(obj) = &target
+                            && obj.borrow().prototype.is_none()
+                        {
+                            let gen_proto = Value::Object(Rc::default());
+                            Self::put(&gen_proto, "@@iterator", Value::Native(Native::ReturnThis));
+                            obj.borrow_mut().prototype = Some(gen_proto);
+                        }
+                        Some((dst, target))
+                    }
+                    CallBuiltin {
+                        dst,
+                        bid: 502 | 549 | 563,
                         base,
                         ..
                     } => Some((dst, regs[base as usize].clone())),

@@ -1,0 +1,87 @@
+//! @ref LLP 0032.002#2.3 — read an own field or probe the live lookup cache.
+use super::*;
+
+pub(super) fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_FIELDS").is_none())
+}
+
+impl Arm64Emitter<'_> {
+    pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        if u16::from(ic) >= self.hir.num_ics {
+            Arm64Asm::new(&mut self.buf).b(miss);
+            return;
+        }
+        self.load_gp(2, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_CAGE);
+        a.mov_imm64(3, u64::from(atom));
+        a.ldr_x(4, X_VM, VM_OFF_FUNCS as u32);
+        a.mov_imm64(X_SCR0, self.hir.fn_id as u64 * SIZE_FUNC_EXEC_META as u64);
+        a.add_x(4, 4, X_SCR0);
+        a.ldr_x(4, 4, FM_OFF_ICS as u32);
+        a.mov_imm64(X_SCR0, u64::from(ic) * SIZE_PIC4 as u64);
+        a.add_x(4, 4, X_SCR0);
+        // The first sixteen bytes below the spills are reserved scratch.
+        a.add_x_imm(5, X_SP, 0);
+        self.emit_call_helper(JitHelperId::CompactGetById);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        // A getter hit is a request to call it, not a finished read.
+        a.cmp_w_imm(0, 1);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_x(X_SCR0, X_SP, 0);
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 1);
+    }
+
+    pub(super) fn inline_field(
+        &mut self,
+        dst: ValId,
+        obj: ValId,
+        slots: &crate::hir::InlineSlots,
+        deopt: u32,
+    ) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_gp(X_SCR0, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
+        a.and_x(X_SCR2, X_SCR0, X_SCR1);
+        a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
+        a.cmp_x(X_SCR2, X_SCR1);
+        a.b_cond(ArmCond::Ne, miss);
+        a.mov_w(X_SCR0, X_SCR0);
+        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.ldr_w(X_SCR1, X_SCR0, 0);
+        a.mov_imm64(X_SCR2, 0xff);
+        a.and_w(X_SCR2, X_SCR1, X_SCR2);
+        a.cmp_w_imm(X_SCR2, u32::from(CELL_OBJECT));
+        a.b_cond(ArmCond::Ne, miss);
+        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
+        a.ldr_w(X_SCR2, X_SCR0, 4);
+        let found = a.buf.new_label();
+        for &(shape, slot) in slots.entries() {
+            a.mov_imm64(X_TMP, u64::from(shape));
+            a.cmp_w(X_SCR2, X_TMP);
+            a.mov_imm64(X_SCR3, u64::from(slot));
+            a.b_cond(ArmCond::Eq, found);
+        }
+        a.b(miss);
+        a.buf.bind(found);
+        a.cmp_w(X_SCR3, X_SCR1);
+        a.b_cond(ArmCond::Cs, miss);
+        a.add_x_lsl(X_SCR0, X_SCR0, X_SCR3, 2);
+        a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_SLOTS as u32);
+        self.unpack_present(miss);
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 2);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}

@@ -458,9 +458,10 @@ fn validate_snapshot_image(
                 .kind()
                 .ok_or_else(|| VmError::Verify("unknown IBS0 CellKind".into()))?;
             let flags = hdr.flags();
-            // Bit 12 is FLAG_DATAVIEW on ObjectCell and FLAG_HOST_ARENA on StringExternal/ArrayBuffer.
+            // Bit 12 is FLAG_DATAVIEW on ObjectCell, FLAG_NF_BOUND_PTR on NativeFn, C-adopted sentinel on Promise, and FLAG_HOST_ARENA on StringExternal/ArrayBuffer.
             if (flags & (FLAG_FORWARDED | FLAG_REMEMBERED)) != 0
-                || ((flags & FLAG_HOST_ARENA) != 0 && kind != CellKind::Object)
+                || ((flags & FLAG_HOST_ARENA) != 0
+                    && !matches!(kind, CellKind::Object | CellKind::Promise | CellKind::NativeFn))
             {
                 return Err(VmError::Verify("illegal IBS0 cell flags".into()));
             }
@@ -632,6 +633,23 @@ fn validate_snapshot_image(
                     } else if aux != 0 {
                         return Err(VmError::Verify(
                             "IBS0 non-HostCap NativeFn has non-zero aux".into(),
+                        ));
+                    }
+                    if (flags & ibex_heap::FLAG_NF_BOUND_PTR) != 0
+                        && extra != BuiltinId::PromiseResolveDirect as u32
+                        && extra != BuiltinId::PromiseRejectDirect as u32
+                    {
+                        return Err(VmError::Verify(
+                            "IBS0 NativeFn FLAG_NF_BOUND_PTR requires PromiseResolveDirect/PromiseRejectDirect"
+                                .into(),
+                        ));
+                    }
+                    if (extra == BuiltinId::PromiseResolveDirect as u32
+                        || extra == BuiltinId::PromiseRejectDirect as u32)
+                        && (flags & ibex_heap::FLAG_NF_BOUND_PTR) == 0
+                    {
+                        return Err(VmError::Verify(
+                            "IBS0 direct Promise resolver NativeFn missing FLAG_NF_BOUND_PTR".into(),
                         ));
                     }
                     if extra == BuiltinId::BoundCallback as u32 {
@@ -1196,6 +1214,17 @@ fn validate_snapshot_image(
                     is_string_kind,
                     "NativeFn.name_str",
                 )?;
+                if (cell.flags & ibex_heap::FLAG_NF_BOUND_PTR) != 0 {
+                    let bp = rd_ptr(buf, off + 12)?;
+                    check_not_host_slots(bp)?;
+                    validate_ptr_kind(
+                        &cells,
+                        bp,
+                        true,
+                        |k| k == CellKind::Promise,
+                        "NativeFn.bound_ptr",
+                    )?;
+                }
             }
             CellKind::ArrayBuffer => {
                 let proto = rd_ptr(buf, off + 12)?;

@@ -410,6 +410,78 @@ fn issue_5_class_private_brand_checks() {
 }
 
 #[test]
+fn optional_calls_capture_the_callee_and_arguments_in_order() {
+    // The test-only JS bytecode interpreter creates sloppy closures and
+    // coerces undefined to globalThis. Compare the real VM with Node here.
+    let source = r#"
+        function benchMain() {
+            "use strict";
+            let a = 0, f = null;
+            f?.(++a);
+            f = function(x, y, z) {
+                return [this === undefined, arguments.length, x, y, z].join('/');
+            };
+            const result = (f)?.(++a, a += 2, (f = null, a += 4));
+            const obj = { a: 9, read() { return this.a; } };
+            return [result, f?.(++a), a, obj.read?.()].join(',');
+        }
+        "#;
+    let bytes = compile_source(source, &CompileOptions::default()).unwrap();
+    assert_eq!(run_node(source), "true/3/1/3/7,,7,9");
+    assert_eq!(run_vm(&bytes), "true/3/1/3/7,,7,9");
+}
+
+#[test]
+fn private_field_read_distinguishes_absent_null_and_undefined() {
+    check_vm_and_node(
+        r#"
+        class C {
+            before = this.read();
+            #toString;
+            read() {
+                let v = 'unchanged';
+                try { v = this.#toString; } catch (e) { return e.name + ':' + v; }
+                return String(v);
+            }
+            set(v) { this.#toString = v; }
+        }
+        function benchMain() {
+            const c = new C(), out = [c.before, c.read()];
+            for (const v of [null, 0, false, 17]) { c.set(v); out.push(c.read()); }
+            return out.join(',');
+        }
+        "#,
+        "TypeError:unchanged,undefined,null,0,false,17",
+    );
+}
+
+#[test]
+fn private_assignment_result_requires_same_receiver_and_data_field() {
+    check_vm_and_node(
+        r#"
+        class C {
+            #x;
+            #y = 23;
+            count = 0;
+            get #p() { return this.#x + 1; }
+            set #p(v) { this.#x = v * 2; }
+            lazy() { this.#x ??= ++this.count; return this.#x; }
+            other(o) { o.#x = 9; return this.#x; }
+            different() { this.#x = 10; return this.#y; }
+            accessor() { this.#p = 6; return this.#p; }
+            add() { try { this.#x += 2; return this.#x; } finally { this.#x = 0; } }
+        }
+        function benchMain() {
+            const c = new C(), d = new C();
+            return [c.lazy(), c.lazy(), c.count, c.other(d), d.lazy(),
+                    c.different(), c.accessor(), c.add(), c.lazy()].join(',');
+        }
+        "#,
+        "1,1,1,1,9,23,13,14,0",
+    );
+}
+
+#[test]
 fn issue_6_destructuring_iterator_protocol() {
     for (source, expected) in [
         // Exact issue repros

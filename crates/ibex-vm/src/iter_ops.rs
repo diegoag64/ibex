@@ -989,7 +989,7 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                         let dst_in_nursery = vm.heap.is_nursery(dst_now);
                         let src_ptr0 = vm.root_at(saved).as_ptr().unwrap();
                         let mut deferred_shape = false;
-                        let mut cache_ok = (1..=3).contains(&n_excl) && dst_inline_cap <= 16;
+                        let mut cache_ok = (1..=6).contains(&n_excl) && dst_inline_cap <= 16;
                         let mut copy_cnt = 0usize;
                         let mut src_slots = [0u8; crate::abi::REST_CACHE_MAX_COPY];
                         for i in (0..klen).rev() {

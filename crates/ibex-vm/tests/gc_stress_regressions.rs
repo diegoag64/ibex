@@ -435,3 +435,29 @@ fn llp0028_002_root_stack_balanced_across_throwing_descriptors_and_stepped_calls
     assert!(matches!(out, ibex_vm::RunOutcome::Completed(v) if v.as_f64() == Some(11.0)));
     assert_eq!(vm.roots.handles.len(), 0);
 }
+
+#[test]
+fn gc_stress_call_arguments_at_block_boundaries() {
+    let out = eval_gc_stress(
+        r#"
+        const a={v:1}, b={v:2}, c={v:3}, d={v:4}, e={v:5},
+              f={v:6}, g={v:7}, h={v:8}, i={v:9};
+        function pack(x,y,z,w,v,u,t,s,r,missing) {
+            const values=[x,y,z,w,v,u,t,s,r,missing];
+            return values.map(item=>item===undefined ? 0 : item.v).join("");
+        }
+        function extra(head,...tail) {
+            return head.v + ":" + tail.map(item=>item.v).join("");
+        }
+        globalThis.__out = [
+            pack(a,b,c,d,e,f,g,h,i), pack(a,b,c,d,e,f,g,h),
+            pack(a,b,c,d,e,f,g), pack(a,b,c,d,e,f), pack(a,b,c,d,e),
+            pack(a,b,c,d), pack(a,b,c), extra(a,b,c,d,e,f,g,h,i),
+        ].join(" ");
+        "#,
+    );
+    assert_eq!(
+        out,
+        "1234567890 1234567800 1234567000 1234560000 1234500000 1234000000 1230000000 1:23456789"
+    );
+}

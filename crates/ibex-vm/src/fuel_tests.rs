@@ -1,0 +1,606 @@
+use super::*;
+use crate::vm::VmConfig;
+use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
+
+#[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn shared_closure_entry_keeps_arguments_receivers_and_pauses() {
+    let source = r#"
+        function last(a,b,c,d,e) { return e === undefined ? 0 : e.x; }
+        function extra() { return arguments[10].x; }
+        let calls = 0;
+        const o = {
+            n: 9,
+            get f() { ++calls; return this.read; },
+            read(a,b) { return this.n + a + (b === undefined ? 0 : b); },
+            fail(v) { throw v; }
+        };
+        let sum = last(0,1,2,3,{x:4}) + last() + last(1) + last(2,3) + last(3,4,5);
+        sum += extra(0,1,2,3,4,5,6,7,8,9,{x:10});
+        sum += o.read(1,2) + o.f(3) + o.read.call(o,4) + o.read.apply(o,[5]);
+        try { o.fail({x:6}); } catch (e) { sum += e.x; }
+        globalThis.answer = sum + calls;
+    "#;
+    let code = ibex_compile::compile_source(source, &Default::default()).unwrap();
+    for step in [1, 3, 7, u64::MAX] {
+        let run = |shared| {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.state.shared_frames = shared;
+            vm.jit_hotness_threshold = 2;
+            vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut stops = Vec::new();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                stops.push(vm.fuel_spent());
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(72.0));
+            (stops, vm.fuel_spent())
+        };
+        assert_eq!(run(true), run(false));
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn unary_predicates_keep_late_reads_and_call_pauses() {
+    let src = r#"
+        function instance(x) { return x instanceof C; }
+        function callable(x) { return typeof x?.f === "function"; }
+        function A() {}
+        function B() {}
+        var C = A, x = new A(), y = new B(), hits = 0;
+        for (let i=0; i<32; ++i) {
+            if (!instance(x) || instance(y) || callable(null) || callable(3) || callable(x)) throw 1;
+        }
+        C = B;
+        if (instance(x) || !instance(y)) throw 2;
+        B.prototype = A.prototype;
+        if (!instance(x) || instance(y)) throw 3;
+        Object.defineProperty(A.prototype, "f", {
+            get() { ++hits; return function() {}; }
+        });
+        if (!callable(x) || hits !== 1) throw 4;
+        Object.defineProperty(C, Symbol.hasInstance, {
+            value(v) { ++hits; return v === y; }
+        });
+        if (instance(x) || !instance(y) || hits !== 3) throw 5;
+        globalThis.answer = hits;
+    "#;
+    let code = ibex_compile::compile_source(
+        src,
+        &ibex_compile::CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for step in [1, 7, u64::MAX] {
+        let run = |classify| {
+            let mut vm = Vm::new(VmConfig {
+                lockdown: false,
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            if classify {
+                vm.jit_hotness_threshold = 2;
+                vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+            }
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut stops = Vec::new();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                stops.push(vm.fuel_spent());
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(3.0));
+            if classify && std::env::var_os("IBEX_JIT_NO_UNARY_PREDICATE").is_none() {
+                let plans = vm.modules[0].funcs.iter().filter(|f| f.pad0 == 14).count();
+                assert_eq!(plans, 2);
+            }
+            (stops, vm.fuel_spent())
+        };
+        assert_eq!(run(true), run(false));
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn wide_captures_preserve_live_cells_and_overlapping_tail_on_resume() {
+    let src = r#"
+        function make(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r) {
+            return function read() {
+                a = {x:a.x+1};
+                return a.x+b.x+c.x+d.x+e.x+f.x+g.x+h.x+i.x+(typeof j === "number" ? j : j.x)
+                     +k.x+l.x+m.x+n.x+o.x+p.x+q.x+r.x;
+            };
+        }
+        const v = {x: 2};
+        const read = make(v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v,v);
+        let total = 0;
+        for (let t=0; t<8; ++t) total += read();
+        const mixed = make(v,v,v,v,v,v,v,v,v,2,v,v,v,v,v,v,v,v);
+        globalThis.answer = total + mixed();
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    for step in [1, 7, u64::MAX] {
+        let run = |enabled| {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            let stubs = [core::ptr::null(); crate::jit_rt::JIT_STUB_COUNT];
+            vm.state.jit_stubs = stubs.as_ptr();
+            vm.state.wide_captures = enabled;
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut stops = Vec::new();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                stops.push(vm.fuel_spent());
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(361.0));
+            (stops, vm.fuel_spent())
+        };
+        assert_eq!(run(1), run(0));
+    }
+}
+
+#[test]
+fn applied_array_methods_charge_once_on_success_throw_and_fallback() {
+    fn check(src: &str, steps: &[u64], answer: f64, ticks: u64) {
+        let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+        for &step in steps {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut pauses = 0;
+            while matches!(result, RunOutcome::OutOfFuel) {
+                pauses += 1;
+                assert!(pauses <= ticks, "step={step}");
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert_eq!(vm.get_global("answer").as_f64(), Some(answer));
+            assert_eq!(vm.fuel_spent(), ticks, "step={step}");
+        }
+    }
+
+    // Eight iterations × (four arguments + one catch entry) and seven backedges.
+    // The array-like receiver forces the last call through Rust.
+    let one = r#"
+        const a = [];
+        a.push(1, 2);
+        const match = () => true;
+        const fail = () => { throw 7; };
+        let sum = 0;
+        for (let i = 0; i < 8; ++i) {
+            sum += a.findLast.apply(a, [match]);
+            sum += Reflect.apply(a.findLast, a, [match]);
+            try { a.findLast.apply(a, [fail]); } catch (e) { sum += e; }
+            sum += a.findLast.apply({0: 4, length: 1}, [match]);
+        }
+        globalThis.answer = sum;
+    "#;
+    check(one, &[1, 7, 1000, u64::MAX], 120.0, 47);
+
+    // A supplied thisArg costs a second tick, even when ignored.
+    let two = r#"
+        const a = [];
+        a.push(1, 2);
+        const match = () => true;
+        let sum = 0;
+        for (let i = 0; i < 8; ++i) sum += Reflect.apply(a.findLast, a, [match, null]);
+        globalThis.answer = sum;
+    "#;
+    check(two, &[1, 2, 7, 1000, u64::MAX], 16.0, 23);
+
+    // Include both the small native argument buffer and the wider
+    // fromCharCode helper, plus a Rust fallback and two mutating calls.
+    let native = r#"
+        const small = [65, 66, 67];
+        const wide = [65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81];
+        const a = String.fromCharCode.apply(String, small);
+        const b = Reflect.apply(String.fromCharCode, String, wide);
+        const c = String.fromCharCode.apply(String, {length: 2, 0: 68, 1:69});
+        const target = [];
+        let n = target.push.apply(target, wide);
+        n += Reflect.apply(target.push, target, wide);
+        globalThis.answer = n + a.length + b.length + c.length;
+    "#;
+    check(native, &[1, 2, 3, 7, 19, 1000, u64::MAX], 73.0, 56);
+
+    // A length getter may have observable effects. A nested apply may
+    // have already consumed the entire slice preparing the outer list.
+    let nested = r#"
+        let reads = 0;
+        const x = {get length(){reads++;return 3},0:1,1:2,2:3};
+        const a = Math.max.apply(null,x);
+        const b = Function.prototype.apply.apply(Math.max,[null,[1,2,3]]);
+        const c = Reflect.apply(Reflect.apply,null,[Math.max,null,[1,2,3]]);
+        globalThis.answer = reads * 100 + a + b + c;
+    "#;
+    check(nested, &[1, 2, 3, 7, 1000, u64::MAX], 109.0, 14);
+}
+
+#[test]
+fn captured_matches_cost_the_same_when_the_nursery_cannot_fit_the_result() {
+    let src = r#"
+        const re = /([^\s=]+)\s*(=\s*(?:"([^"]*)"|'([^']*)'))?/gm;
+        let out = '';
+        for (const text of ['warmup="a"', '', '  ==', 'x', ' foo ', 'ab=""',
+                 " a  =  'b' xyz", 'id="330" stock="true"', "one='two", 'a = b',
+                 'z=  "a b" trailing', 'x="y" ==a=\'\'', 'a="é"', 'a=\t"zz"']) {
+            let match;
+            while ((match = re.exec(text)) !== null) {
+                out += match.index + ':' + match.join('|') + '@' + re.lastIndex + '/';
+            }
+            out += re.lastIndex + ';';
+        }
+        const number = /^([\-\+])?(0*)([0-9]*(\.[0-9]*)?)$/;
+        for (const text of ['-00.25', '+00', '00.125', '12.', '43', '']) {
+            out += number.exec(text).join('|') + '/';
+        }
+        globalThis.answer = out;
+    "#;
+    check_regexp_charge(src, &["9:stock=", "-00.25|-|00|.25|.25"]);
+}
+
+#[test]
+fn capturing_split_cost_is_independent_of_allocation_path() {
+    let src = r#"
+        const re = /(`[^`]+`|#INC-\d+)/g;
+        let out = '';
+        for (const text of ['warmup', '', 'x', '12345678', '123456789012345',
+                '1234567890123456', 'a#INC-42b', 'fix `abc` then #INC-12345',
+                'a `long unclosed span', '#INC-1'.repeat(32)]) {
+            out += text.split(re).join('|') + ';';
+        }
+        globalThis.answer = out;
+    "#;
+    check_regexp_charge(src, &["a|#INC-42|b"]);
+}
+
+fn check_regexp_charge(src: &str, expected: &[&str]) {
+    let bytes = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let run = |budget, stress| {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: budget, ..VmConfig::default()
+        }).unwrap();
+        vm.heap.gc_stress = stress;
+        vm.state.gc_stress = u32::from(stress);
+        vm.run_module(bytes.clone()).unwrap();
+        let answer = vm.get_global("answer");
+        (vm.format_value(answer), vm.fuel_spent())
+    };
+    // Bounded fuel forces every match through the regular expression engine.
+    let reference = run(1_000_000, false);
+    for needle in expected {
+        assert!(reference.0.contains(needle), "missing {needle}");
+    }
+    assert_eq!(run(u64::MAX, false), reference);
+    assert_eq!(run(u64::MAX, true), reference);
+}
+
+#[test]
+fn narrow_property_read_mixes_shapes_overflow_and_a_getter() {
+    // @ref LLP 0030.002#2 — the fifth shape at the same narrow site must
+    // preserve the receiver and charge exactly one entry per getter.
+    let code = ibex_compile::compile_source(
+        r#"
+        let hits = 0, sum = 0;
+        const proto = { get item() { ++hits; return this.number; } };
+        const child = Object.create(proto);
+        child.number = 4;
+        const large = {};
+        large.a=1; large.b=2; large.c=3; large.d=4; large.e=5;
+        large.f=6; large.g=7; large.h=8; large.i=9; large.j=10;
+        large.k=11; large.l=12; large.m=13; large.item=3;
+        const objects = [{item:1}, {other:0, item:2}, large, child];
+        for (let i = 0; i < 32; ++i) {
+            if (i === 16) objects[0] = {last:0, item:5};
+            sum += objects[i & 3].item;
+        }
+        if (hits !== 8) throw "getter count";
+        globalThis.answer = sum;
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    for stress in [false, true] {
+        for step in [1, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                assert!(vm.fuel_spent() <= 39);
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert_eq!(vm.get_global("answer").as_f64(), Some(96.0));
+            assert_eq!(vm.fuel_spent(), 39); // 31 backedges and eight calls.
+        }
+    }
+}
+
+#[test]
+fn throwing_getters_resume_at_the_correct_successor() {
+    // @ref LLP 0001#3.4 — a shared read site can dispatch to a data hit,
+    // a getter return or a catch handler, even after a one-tick pause.
+    let code = ibex_compile::compile_source(
+        r#"
+        let hits = 0, sum = 0;
+        const proto = {
+            get item() {
+                if (++hits % 4 === 3) throw this.n;
+                return this.n;
+            }
+        };
+        const child = Object.create(proto);
+        child.n = 11;
+        const values = [{item: 2}, {other: 1, item: 5}, child];
+        function read(obj, offset) {
+            try { return obj.item + offset; }
+            catch (x) { return -x; }
+        }
+        for (let i = 0; i !== 96; i++) {
+            if (i === 48) values[0] = {last: 1, item: 3};
+            const wrapper = {o: values[i % 3]};
+            sum += read(wrapper.o, i & 1);
+        }
+        if (hits !== 32) throw "getter count";
+        globalThis.answer = sum;
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [u64::MAX, 1, 7] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                assert!(vm.fuel_spent() <= total.unwrap());
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(464.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
+    }
+}
+
+#[test]
+fn cold_and_warm_getters_pause_at_the_same_call_boundary() {
+    check_getter_boundaries("item");
+    check_getter_boundaries("length");
+}
+
+fn check_getter_boundaries(name: &str) {
+    let code = ibex_compile::compile_source(
+        &r#"
+        let hits = 0;
+        const own = { get item() { ++hits; return this; } };
+        const inherited = Object.create(own);
+        for (let i = 0; i < 10; ++i) {
+            const pair = [own.item, inherited.item];
+            if (pair[0] !== own || pair[1] !== inherited) throw "receiver";
+        }
+        globalThis.answer = hits;
+        "#.replace("item", name),
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    for stress in [false, true] {
+        for step in [1, 2, 7, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut calls = 0;
+            while matches!(result, RunOutcome::OutOfFuel) {
+                assert!(vm.fuel_spent() <= 29);
+                if step == 1 {
+                    let stack = crate::stack_trace::format_stack_trace(&vm, "", "", None);
+                    calls += usize::from(stack.contains(&format!("at get {name} ")));
+                }
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            // 20 getter entries and 9 loop backedges, even after collection.
+            assert_eq!(vm.get_global("answer").as_f64(), Some(20.0));
+            assert_eq!(vm.fuel_spent(), 29, "stress={stress} step={step}");
+            if step == 1 {
+                assert_eq!(calls, 20, "stress={stress}");
+            }
+        }
+    }
+}
+
+#[test]
+fn constructor_entry_cost_is_independent_of_allocation_path() {
+    let code = ibex_compile::compile_source(
+        r#"
+        class Point { constructor(x) { this.x = x; } }
+        let sum = 0;
+        for (let i = 0; i < 40; ++i) sum += new Point(i).x;
+        globalThis.answer = sum;
+        "#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    for stress in [false, true] {
+        for step in [1, 2, 7, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut pauses = 0;
+            while matches!(result, RunOutcome::OutOfFuel) {
+                pauses += 1;
+                assert!(pauses <= 79, "stress={stress} step={step}");
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert_eq!(vm.get_global("answer").as_f64(), Some(780.0));
+            // 40 calls and 39 taken backedges, including the first cold call.
+            assert_eq!(vm.fuel_spent(), 79, "stress={stress} step={step}");
+        }
+    }
+}
+
+/// Build bytecode for:
+/// `globalThis.done = 0; queueMicrotask(() => { globalThis.done = 1 }); queueMicrotask(() => { globalThis.done = 2 });`
+fn build_two_microtasks_module() -> Vec<u8> {
+    let mut mb = ModuleBuilder::new();
+    let s_main = mb.intern_string("main");
+    let s_cb1 = mb.intern_string("cb1");
+    let s_cb2 = mb.intern_string("cb2");
+    let s_done = mb.intern_string("done") as u16;
+    let s_qm = mb.intern_string("queueMicrotask") as u16;
+
+    // fn#0: () => { globalThis.done = 1; }
+    let mut e1 = Emitter::new();
+    e1.emit_u8_i32(Opcode::LoadI32, 0, 1);
+    e1.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
+    e1.emit_u8(Opcode::LoadUndef, 0);
+    e1.emit_u8(Opcode::Ret, 0);
+    let f1 = mb.add_function(FuncBuild {
+        name_str: s_cb1,
+        num_regs: 2,
+        num_params: 0,
+        num_ics: 1,
+        num_upvalues: 0,
+        flags: 0,
+        code: e1.finish(),
+        handlers: vec![],
+    });
+
+    // fn#1: () => { globalThis.done = 2; }
+    let mut e2 = Emitter::new();
+    e2.emit_u8_i32(Opcode::LoadI32, 0, 2);
+    e2.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
+    e2.emit_u8(Opcode::LoadUndef, 0);
+    e2.emit_u8(Opcode::Ret, 0);
+    let f2 = mb.add_function(FuncBuild {
+        name_str: s_cb2,
+        num_regs: 2,
+        num_params: 0,
+        num_ics: 1,
+        num_upvalues: 0,
+        flags: 0,
+        code: e2.finish(),
+        handlers: vec![],
+    });
+
+    // entry: globalThis.done = 0; queueMicrotask(f1); queueMicrotask(f2); return 42;
+    let mut em = Emitter::new();
+    em.emit_u8(Opcode::LoadZero, 0);
+    em.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
+    em.emit_u8_u16_u8(Opcode::GetGlobalById, 1, s_qm, 1);
+    em.emit_u8_u16_u8(Opcode::NewClosure, 2, f1, 0);
+    em.emit_u8_u8_u8(Opcode::Call1, 3, 1, 2);
+    em.emit_u8_u16_u8(Opcode::NewClosure, 2, f2, 0);
+    em.emit_u8_u8_u8(Opcode::Call1, 3, 1, 2);
+    em.emit_u8_i32(Opcode::LoadI32, 0, 42);
+    em.emit_u8(Opcode::Ret, 0);
+    let fm = mb.add_function(FuncBuild {
+        name_str: s_main,
+        num_regs: 4,
+        num_params: 0,
+        num_ics: 2,
+        num_upvalues: 0,
+        flags: 0,
+        code: em.finish(),
+        handlers: vec![],
+    });
+    mb.set_entry(fm as u32);
+    mb.finish()
+}
+
+#[test]
+fn microtask_fuel_pause_and_resume_never_drops_jobs() {
+    let bytes = build_two_microtasks_module();
+
+    // Fuel = 1: pauses cleanly (OutOfFuel, NOT Err), then resume finishes BOTH jobs!
+    let mut vm1 = Vm::new(VmConfig {
+        fuel_budget: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let out1 = vm1.run_module_stepped(bytes.clone()).unwrap();
+    assert!(matches!(out1, RunOutcome::OutOfFuel));
+    assert_eq!(vm1.get_global("done").as_f64(), Some(0.0));
+    let done1 = vm1.resume_with_fuel(8).unwrap();
+    assert!(matches!(done1, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+    assert_eq!(vm1.get_global("done").as_f64(), Some(2.0));
+    assert!(vm1.roots.microtasks.is_empty());
+    // Calling resume after completion reports no paused execution.
+    assert!(vm1.resume_with_fuel(1).is_err());
+
+    // Fuel = 2: MUST pause before job2 completes (NOT return Completed with done=1!).
+    let mut vm2 = Vm::new(VmConfig {
+        fuel_budget: 2,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let out2 = vm2.run_module_stepped(bytes.clone()).unwrap();
+    assert!(matches!(out2, RunOutcome::OutOfFuel));
+    assert_eq!(vm2.get_global("done").as_f64(), Some(1.0));
+    let done2 = vm2.resume_with_fuel(1).unwrap();
+    assert!(matches!(done2, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+    assert_eq!(vm2.get_global("done").as_f64(), Some(2.0));
+    assert!(vm2.roots.microtasks.is_empty());
+
+    // Fuel = 3: completes both jobs in one turn.
+    let mut vm3 = Vm::new(VmConfig {
+        fuel_budget: 3,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let out3 = vm3.run_module_stepped(bytes.clone()).unwrap();
+    assert!(matches!(out3, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+    assert_eq!(vm3.get_global("done").as_f64(), Some(2.0));
+
+    // Fuel = 0 stepping 1 unit at a time finishes every queued job exactly once.
+    let mut vm0 = Vm::new(VmConfig {
+        fuel_budget: 0,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let mut out = vm0.run_module_stepped(bytes).unwrap();
+    let mut steps = 0u32;
+    while matches!(out, RunOutcome::OutOfFuel) {
+        steps += 1;
+        assert!(steps < 16);
+        out = vm0.resume_with_fuel(1).unwrap();
+    }
+    assert!(matches!(out, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+    assert_eq!(vm0.get_global("done").as_f64(), Some(2.0));
+    assert!(vm0.roots.microtasks.is_empty());
+}
