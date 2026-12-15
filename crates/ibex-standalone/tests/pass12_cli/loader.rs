@@ -15,10 +15,76 @@ fn node_large_bundled_dependency_loads_statically_and_at_runtime() {
     }
     std::fs::write(
         dir.path().join("main.cjs"),
-        "console.log(require('./a.cjs') + require(process.argv[2]));",
+        "const a = require('./a.cjs'); const b = require('./b.cjs');
+         console.log(a + b, b === require(process.argv[2]));",
     )
     .unwrap();
-    assert_eq!(run_node_fixture(&dir, "main.cjs", &["./b.cjs"]), "42\n");
+    assert_eq!(run_node_fixture(&dir, "main.cjs", &["./b.cjs"]), "42 true\n");
+}
+
+// @ref LLP 0019.003#6-source-loader — overflow the aggregate function
+// table without overflowing an individual file or the input byte budget.
+#[test]
+fn source_graph_splits_preserve_identity_cycles_and_the_outer_checkpoint() {
+    let dir = TempDir::new("split_source");
+    let root = dir.path();
+    fs::write(root.join("index.cjs"), r#"
+globalThis.order = ["entry"];
+process.nextTick(() => order.push("tick"));
+exports.x = 39;
+const a = require("./a.cjs");
+const b = require("./b.cjs");
+const c = require("./c.cjs");
+const d = require("./d.cjs");
+if (a.b !== b || b.c !== c || c.d !== d || d.parent !== module) throw Error("cycle");
+if (require(process.argv[2]) !== d) throw Error("duplicate");
+order.push("done");
+import("./read.mjs").then(({v}) => console.log(v, order.join(",")));
+"#).unwrap();
+    let functions = "void (() => 1);\n".repeat(16_400);
+    for (name, tail) in [
+        ("a", "exports.b = require('./b.cjs');"),
+        ("b", "exports.c = require('./c.cjs');"),
+        ("c", "exports.d = require('./d.cjs');"),
+        ("d", "exports.parent = module.parent.parent.parent.parent; exports.x = require('./index.cjs').x;"),
+    ] {
+        fs::write(root.join(format!("{name}.cjs")),
+            format!("order.push('{name}');\n{functions}{tail}")).unwrap();
+    }
+    fs::write(root.join("read.mjs"),
+        "import d from './d.cjs'; import {n} from './shared.mjs'; export const v = d.x + n;").unwrap();
+    fs::write(root.join("shared.mjs"), "order.push('shared'); export const n = 3;").unwrap();
+    assert_eq!(run_node_fixture(&dir, "index.cjs", &["./d.cjs"]),
+        "42 entry,a,b,c,d,done,tick,shared\n");
+}
+
+// @ref LLP 0019.003#6-source-loader — optional files can fail at the
+// call site. Static imports and closed builds still have to link up front.
+#[test]
+fn only_live_lazy_edges_can_defer_a_compile_failure() {
+    let dir = TempDir::new("lazy_compile_failure");
+    let root = dir.path();
+    fs::write(root.join("bad.cjs"), "module.exports = ;").unwrap();
+    fs::write(root.join("bad.mjs"), "export const x = ;").unwrap();
+    let source = r#"
+console.log("once");
+if (process.argv[2]) require("./bad.cjs");
+try { require("./bad.cjs"); } catch (e) { console.log("require", e.name); }
+import("./bad.mjs").catch(e => console.log("import", e.name));
+console.log("done");
+"#;
+    fs::write(root.join("index.cjs"), source).unwrap();
+    let expected = "once\nrequire SyntaxError\ndone\nimport SyntaxError\n";
+    assert_eq!(run_node_fixture(&dir, "index.cjs", &[]), expected);
+    assert_eq!(run(&dir, &["-e", source], 0), expected);
+    fs::write(root.join("static.mjs"), "import './bad.mjs'; console.log('ran');").unwrap();
+    for args in [
+        &["run", "--bundler", "native", "static.mjs"][..],
+        &["build", "--bundler", "native", "index.cjs", "-o", "closed"],
+    ] {
+        assert!(run(&dir, args, 7).contains("bad."));
+    }
+    assert!(!root.join("closed").exists());
 }
 
 // @ref LLP 0019.003#6-source-loader — defaults precede all preloads.

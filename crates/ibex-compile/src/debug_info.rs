@@ -43,8 +43,20 @@ pub(crate) fn source_call_offset(analysis: &Analysis<'_>, call: &CallExpression<
 pub(crate) struct LineIndex<'a> {
     source: &'a str,
     line_starts: Vec<u32>,
+    // (byte offset, one-based UTF-16 column) within long lines only.
+    columns: Vec<(u32, u32)>,
     source_map: Option<SourceMapV3>,
     line_offset: i32,
+}
+
+const COLUMN_STRIDE: usize = 256;
+
+fn utf16_len(text: &str) -> u32 {
+    if text.is_ascii() {
+        text.len() as u32
+    } else {
+        text.encode_utf16().count() as u32
+    }
 }
 
 impl<'a> LineIndex<'a> {
@@ -63,14 +75,28 @@ impl<'a> LineIndex<'a> {
     ) -> Self {
         let mut line_starts = Vec::with_capacity(source.len() / 32 + 2);
         line_starts.push(0u32);
-        for (idx, &b) in source.as_bytes().iter().enumerate() {
-            if b == b'\n' {
-                line_starts.push((idx + 1) as u32);
+        // @ref LLP 0019.003#6-source-loader — a minified dependency can
+        // put every instruction on one line. Never rescan that whole prefix
+        // for each instruction when building the debug table.
+        let mut columns = Vec::new();
+        let mut start = 0;
+        for line in source.split_inclusive('\n') {
+            let (mut pos, mut col) = (0, 1);
+            while line.len() - pos > COLUMN_STRIDE {
+                let next = line.floor_char_boundary(pos + COLUMN_STRIDE);
+                col += utf16_len(&line[pos..next]);
+                columns.push(((start + next) as u32, col));
+                pos = next;
+            }
+            start += line.len();
+            if line.ends_with('\n') {
+                line_starts.push(start as u32);
             }
         }
         Self {
             source,
             line_starts,
+            columns,
             source_map,
             line_offset,
         }
@@ -87,13 +113,15 @@ impl<'a> LineIndex<'a> {
             .line_starts
             .partition_point(|&start| start <= clamped)
             .saturating_sub(1);
-        let line_start = self.line_starts[line_idx] as usize;
-        let col_slice = self.source.get(line_start..clamped as usize).unwrap_or("");
-        let col = if col_slice.is_ascii() {
-            col_slice.len() as u32 + 1
-        } else {
-            col_slice.encode_utf16().count() as u32 + 1
-        };
+        let (mut start, mut col) = (self.line_starts[line_idx], 1);
+        if clamped - start > COLUMN_STRIDE as u32 {
+            let after = self.columns.partition_point(|&(pos, _)| pos <= clamped);
+            (start, col) = self.columns[after - 1];
+        }
+        let col = self
+            .source
+            .get(start as usize..clamped as usize)
+            .map_or(1, |text| col + utf16_len(text));
         (line_idx as u32 + 1, col)
     }
 
@@ -288,4 +316,29 @@ pub(crate) fn build_line_table(
         entries.push(LineEntry { pc, line, col });
     }
     entries
+}
+
+#[test]
+fn long_line_columns_match_utf16_at_every_byte() {
+    let text = format!(
+        "{}😀{}\nshort\r\n{}\n{}\n",
+        "a".repeat(255),
+        "b".repeat(512),
+        "é😀界".repeat(100),
+        "c".repeat(768)
+    );
+    let index = LineIndex::new(&text);
+    let (mut line, mut start) = (1, 0);
+    for offset in 0..=text.len() {
+        let col = text
+            .get(start..offset)
+            .map_or(1, |s| 1 + s.encode_utf16().count() as u32);
+        assert_eq!(index.raw_line_col(offset as u32), (line, col), "byte {offset}");
+        if text.as_bytes().get(offset) == Some(&b'\n') {
+            line += 1;
+            start = offset + 1;
+        }
+    }
+    assert_eq!(index.raw_line_col(u32::MAX), (line, 1));
+    assert_eq!(LineIndex::new("").raw_line_col(0), (1, 1));
 }

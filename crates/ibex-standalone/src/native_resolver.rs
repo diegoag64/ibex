@@ -166,6 +166,8 @@ pub(crate) struct HookGraph {
 }
 
 struct StandaloneResolver {
+    eager_bytes: usize,
+    followed_lazy_edge: bool,
     source_files: Vec<ibex_vm::modules_rt::FunctionSourceFile>,
     mode: GraphMode,
     entry_canon: PathBuf,
@@ -204,6 +206,8 @@ impl StandaloneResolver {
             TrustedCacheDir::open(false)
         };
         Self {
+            eager_bytes: CompileLimits::default().max_source_bytes,
+            followed_lazy_edge: false,
             source_files: Vec::new(),
             mode,
             entry_canon,
@@ -404,6 +408,32 @@ impl StandaloneResolver {
         };
         self.ibx_cache.insert(cache_key, js_src.clone());
         Ok(js_src)
+    }
+
+    // @ref LLP 0019.003#6-source-loader — a cold branch can bring in
+    // more code than the compiler can lower. Retry the static graph once
+    // before executing anything. Each actual call still verifies its unit.
+    fn compile(mut self, opts: &CompileOptions) -> (Self, Result<Vec<u8>, ibex_compile::CompileError>) {
+        let result = compile_with_resolver(&opts.filename, &mut self, opts);
+        if result.is_ok()
+            || !self.followed_lazy_edge
+            || self.ibx_error.is_some()
+            || !self.unsupported_node.is_empty()
+            || self.unresolved_reason.is_some()
+        {
+            return (self, result);
+        }
+
+        // Discard partial graph metadata. Keep the command text and any
+        // custom resolution conditions supplied at startup.
+        let mut retry = Self::new(self.entry_canon, self.ibx_mode, self.no_cache, self.mode);
+        retry.eager_bytes = 0;
+        retry.inline_entry = self.inline_entry;
+        retry.inline_format = self.inline_format;
+        retry.esm_resolver = self.esm_resolver;
+        retry.cjs_resolver = self.cjs_resolver;
+        let result = compile_with_resolver(&opts.filename, &mut retry, opts);
+        (retry, result)
     }
 
     fn required_profile(&self) -> StubProfile {
@@ -783,6 +813,12 @@ impl StandaloneResolver {
             });
         }
 
+        // @ref LLP 0019.003#6-source-loader — bound speculative reads of
+        // dependency files. Keep static imports and built-ins in this unit.
+        if can_defer && self.total_source_bytes >= self.eager_bytes {
+            return Err(ResolveError::deferred_load(spec));
+        }
+
         // @ref LLP 0019.003#6-source-loader — precompile literal data
         // modules with the graph. Keep lazy loads catchable and never
         // resolve a relative import against a data URL as a local path.
@@ -949,6 +985,7 @@ throw err;"#
             });
         }
 
+        self.followed_lazy_edge |= can_defer;
         let raw = fs::read_to_string(&resolved_path).map_err(|e| {
             ResolveError::new(format!("cannot read {}: {e}", resolved_path.display()))
         })?;
@@ -1048,7 +1085,7 @@ pub(crate) fn compile_graph(
             .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?
     };
     let entry_id = entry_canon.to_string_lossy().into_owned();
-    let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode, no_cache, mode);
+    let resolver = StandaloneResolver::new(entry_canon, ibx_mode, no_cache, mode);
     let mut limits = CompileLimits {
         max_functions: 65_536,
         ..CompileLimits::default()
@@ -1058,13 +1095,14 @@ pub(crate) fn compile_graph(
         limits.max_source_bytes = 16 * 1024 * 1024;
     }
     let opts = CompileOptions {
-        filename: entry_id.clone(),
+        filename: entry_id,
         return_module_namespace,
         limits,
         ..CompileOptions::default()
     };
 
-    match compile_with_resolver(&entry_id, &mut resolver, &opts) {
+    let (resolver, result) = resolver.compile(&opts);
+    match result {
         Ok(ibc_bytes) => {
             if let Some(err) = resolver.ibx_error {
                 return Err(err);
@@ -1211,7 +1249,8 @@ fn compile_inline_entry(
         filename: virtual_name.to_owned(),
         ..CompileOptions::default()
     };
-    match compile_with_resolver(virtual_name, &mut resolver, &opts) {
+    let (resolver, result) = resolver.compile(&opts);
+    match result {
         Ok(ibc_bytes) => {
             if let Some(err) = resolver.ibx_error {
                 return Err(err);
