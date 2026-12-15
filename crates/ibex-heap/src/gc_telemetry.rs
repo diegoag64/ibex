@@ -156,6 +156,20 @@ pub(crate) unsafe fn scan_cell_pointers_with<V: SlotVisitor>(
     cell: HeapPtr32,
     v: &mut V,
 ) {
+    unsafe { scan_cell_slots::<false, V>(cage_base, cell, v) }
+}
+
+/// GC defers weak entries until the ephemeron pass. Relocation must rewrite every
+/// surviving slot because the image has already been collected.
+///
+/// # Safety
+/// `cell` must point to a valid live cell inside `cage_base`.
+#[inline(always)]
+pub(crate) unsafe fn scan_cell_slots<const INCLUDE_WEAK_ENTRIES: bool, V: SlotVisitor>(
+    cage_base: *mut u8,
+    cell: HeapPtr32,
+    v: &mut V,
+) {
     let p = unsafe { cage_base.add(cell.offset() as usize) };
     let hdr = unsafe { *(p as *const CellHeader) };
     let _ = FLAG_MARKED;
@@ -184,7 +198,7 @@ pub(crate) unsafe fn scan_cell_pointers_with<V: SlotVisitor>(
             }
         }
         CellKind::SmallValueArray | CellKind::DictStorage => {
-            if (hdr.flags() & FLAG_WEAK_ENTRIES) != 0 {
+            if !INCLUDE_WEAK_ENTRIES && (hdr.flags() & FLAG_WEAK_ENTRIES) != 0 {
                 return;
             }
             let arr = unsafe { &*(p as *const SmallValueArrayCell) };

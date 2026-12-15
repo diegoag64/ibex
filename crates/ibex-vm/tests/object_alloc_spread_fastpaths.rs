@@ -622,8 +622,10 @@ fn array_callbacks_reload_roots_across_growth_and_collection() {
         BuiltinId::ArrayFilter,
         BuiltinId::ArrayFindIndex,
     ] {
-        assert!(
-            !vm.slow_stats.native_bids.contains_key(&(id as u32)),
+        // @ref LLP 0031.002#loop — stress mode deliberately dispatches through Rust.
+        assert_eq!(
+            vm.slow_stats.native_bids.contains_key(&(id as u32)),
+            vm.state.gc_stress != 0,
             "{id:?}"
         );
     }

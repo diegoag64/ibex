@@ -588,7 +588,16 @@ fn checkpoint_keeps_either_old_space_and_relocates_at_other_heap_limits() {
         r#"
         const bytes = new Uint8Array(8192);
         bytes[8191] = 41;
-        globalThis.read = () => "value:" + ++bytes[8191];
+        const key = {};
+        const map = new WeakMap();
+        const set = new WeakSet();
+        map.set(key, bytes);
+        set.add(key);
+        globalThis.read = () => {
+            if (!set.has(key)) return "missing set key";
+            if (map.get(key) !== bytes) return "wrong map entry";
+            return "value:" + ++bytes[8191];
+        };
         "#,
     )
     .unwrap();

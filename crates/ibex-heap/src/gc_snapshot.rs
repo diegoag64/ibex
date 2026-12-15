@@ -559,7 +559,14 @@ impl Heap {
                 while off < end {
                     let p = unsafe { base.add(off as usize) };
                     let sz = unsafe { cell_byte_size(p) };
-                    unsafe { scan_cell_pointers(base, HeapPtr32::new(off), &mut reloc) };
+                    // @ref LLP 0031.005#placement — include surviving WeakMap and WeakSet slots.
+                    unsafe {
+                        crate::gc_telemetry::scan_cell_slots::<true, _>(
+                            base,
+                            HeapPtr32::new(off),
+                            &mut reloc,
+                        )
+                    };
                     off += align8(sz) as u32;
                 }
             }
