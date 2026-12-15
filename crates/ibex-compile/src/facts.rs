@@ -382,20 +382,76 @@ impl<'a> Facts<'a> {
                 }
             }
         }
-        // Unmutated const/let declarators where every capturing closure is non-hoisted
-        // and starts strictly after the declarator finishes.
+        // Find only the functions that capture each binding, including captures
+        // forwarded to nested functions. Large bundles have many unrelated closures.
+        let mut users = FxHashMap::<SymbolId, Vec<usize>>::default();
+        for (fid, captures) in analysis.upvalues.iter().enumerate() {
+            for &sym in captures {
+                users.entry(sym).or_default().push(fid);
+            }
+        }
         for node in nodes.iter() {
-            let AstKind::VariableDeclarator(d) = node.kind() else {
-                continue;
-            };
-            let BindingPattern::BindingIdentifier(id) = &d.id else {
-                continue;
-            };
-            let (Some(sym), Some(_init)) = (id.symbol_id.get(), &d.init) else {
-                continue;
+            let (sym, initialized_at, in_top_body) = match node.kind() {
+                AstKind::VariableDeclarator(d) if d.init.is_some() => {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else {
+                        continue;
+                    };
+                    let Some(sym) = id.symbol_id.get() else {
+                        continue;
+                    };
+                    let parent = nodes.parent_node(node.id());
+                    let AstKind::VariableDeclaration(decl) = parent.kind() else {
+                        continue;
+                    };
+                    let container = nodes.parent_kind(parent.id());
+                    let top = matches!(container, AstKind::FunctionBody(_) | AstKind::Program(_));
+                    match decl.kind {
+                        VariableDeclarationKind::Var if top => {}
+                        VariableDeclarationKind::Let | VariableDeclarationKind::Const
+                            if !matches!(
+                                container,
+                                AstKind::SwitchCase(_)
+                                    | AstKind::ForStatement(_)
+                                    | AstKind::ForInStatement(_)
+                                    | AstKind::ForOfStatement(_)
+                            ) => {}
+                        _ => continue,
+                    }
+                    (sym, d.span.end, top)
+                }
+                AstKind::Function(f)
+                    if f.r#type == FunctionType::FunctionDeclaration
+                        && matches!(
+                            nodes.parent_kind(node.id()),
+                            AstKind::FunctionBody(_) | AstKind::Program(_)
+                        ) =>
+                {
+                    let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+                        continue;
+                    };
+                    let Some(fid) = f
+                        .scope_id
+                        .get()
+                        .and_then(|sc| analysis.function_ids.get(&sc))
+                    else {
+                        continue;
+                    };
+                    // A hoisted declaration is initialized before body statements run.
+                    let initialized_at = if analysis.deferred_fn_decls.contains(fid) {
+                        f.span.end
+                    } else {
+                        0
+                    };
+                    (sym, initialized_at, true)
+                }
+                _ => continue,
             };
             if !analysis.captured.contains(&sym)
                 || analysis.needs_tdz(sym)
+                || analysis
+                    .scoping
+                    .scope_flags(analysis.scoping.symbol_scope_id(sym))
+                    .contains_direct_eval()
                 || self.by_value.contains(&sym)
                 || self_bindings.contains(&sym)
                 || !analysis.owners.contains_key(&sym)
@@ -404,49 +460,20 @@ impl<'a> Facts<'a> {
             {
                 continue;
             }
-            let decl_node = nodes.parent_node(node.id());
-            let AstKind::VariableDeclaration(decl) = decl_node.kind() else {
-                continue;
-            };
-            if !matches!(
-                decl.kind,
-                VariableDeclarationKind::Const | VariableDeclarationKind::Let
-            ) {
-                continue;
-            }
-            if matches!(
-                nodes.parent_kind(decl_node.id()),
-                AstKind::SwitchCase(_)
-                    | AstKind::ForStatement(_)
-                    | AstKind::ForInStatement(_)
-                    | AstKind::ForOfStatement(_)
-            ) {
-                continue;
-            }
-            let decl_end = d.span.end;
-            let in_top_body = matches!(
-                nodes.parent_kind(decl_node.id()),
-                AstKind::FunctionBody(_) | AstKind::Program(_)
-            );
-            let all_after = analysis
-                .upvalues
-                .iter()
-                .enumerate()
-                .filter(|(_, uvs)| uvs.contains(&sym))
-                .all(|(fn_id, _)| match analysis.functions[fn_id] {
-                    Unit::Arrow(f) => f.span.start >= decl_end,
-                    Unit::Function(f) if f.r#type == FunctionType::FunctionExpression => {
-                        f.span.start >= decl_end
-                    }
+            let all_after = users.get(&sym).into_iter().flatten().all(|&fn_id| {
+                match analysis.functions[fn_id] {
+                    Unit::Arrow(f) => f.span.start >= initialized_at,
                     Unit::Function(f)
-                        if in_top_body
-                            && f.r#type == FunctionType::FunctionDeclaration
-                            && analysis.deferred_fn_decls.contains(&(fn_id as u16)) =>
+                        if f.r#type == FunctionType::FunctionExpression
+                            || (in_top_body
+                                && f.r#type == FunctionType::FunctionDeclaration
+                                && analysis.deferred_fn_decls.contains(&(fn_id as u16))) =>
                     {
-                        f.span.start >= decl_end
+                        f.span.start >= initialized_at
                     }
                     _ => false,
-                });
+                }
+            });
             if all_after {
                 self.by_value.insert(sym);
             }
