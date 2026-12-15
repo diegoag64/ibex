@@ -983,13 +983,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 #if defined(IBEX_USE_CGOTO) && (defined(__clang__) || defined(__GNUC__))
 #  define OP_LABEL(code, name) L_##name:
-#  define ENTER_WORD() do { \
-        memcpy(&word, ip, sizeof word); \
-        uint8_t op_ = (uint8_t)word; \
-        if (__builtin_expect(op_ == OP_CALL_PROP1 || op_ == OP_CALL_PROP2 || op_ == OP_CALL_PROP2_8, 0)) goto *jt[op_]; \
-        goto *(void *)((intptr_t)&&L_bad + (intptr_t)(int16_t)(word >> 48) * 4); \
-    } while (0)
-#  define NEXT_AT(next_ip) do { ip = (next_ip); ENTER_WORD(); } while (0)
+#  define NEXT_AT(next_ip) do { ip = (next_ip); goto *jt[*ip]; } while (0)
 #else
 #  define IBEX_PORTABLE_SWITCH 1
 #  define OP_LABEL(code, name) case code:
@@ -1080,20 +1074,20 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #ifdef IBEX_LASER_ARITH_DISPATCH
 #define NUM_BINOP(op_id_, expr_) \
     do { \
-        uint64_t _a = regs[((uint8_t)(word >> 16))], _b = regs[((uint8_t)(word >> 24))]; \
+        uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
         ArithFastResult _lr = {0}; \
         (void)laser_arith_binop_fast((op_id_), _a, _b, &_lr); \
         if (__builtin_expect(_lr.handled == 1u, 1)) { \
-            regs[((uint8_t)(word >> 8))] = _lr.value; \
+            regs[ip[1]] = _lr.value; \
         } else { \
             double da, db; \
             if (__builtin_expect(inline_prim_to_f64(_a, &da) && inline_prim_to_f64(_b, &db), 1)) { \
-                regs[((uint8_t)(word >> 8))] = f64_to_u64(expr_); \
+                regs[ip[1]] = f64_to_u64(expr_); \
             } else { \
                 PREP_SLOW(); \
                 uint64_t _r = ibex_slow_num_binop(vm, (op_id_), _a, _b); \
                 CHECK_SLOW_STATUS(); \
-                regs[((uint8_t)(word >> 8))] = _r; \
+                regs[ip[1]] = _r; \
             } \
         } \
         NEXT_AT(ip + 8); \
@@ -1101,20 +1095,20 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 #define NUM_UNOP(op_id_, expr_) \
     do { \
-        uint64_t _a = regs[((uint8_t)(word >> 16))]; \
+        uint64_t _a = regs[ip[2]]; \
         ArithFastResult _lr = {0}; \
         (void)laser_arith_unop_fast((op_id_), _a, &_lr); \
         if (__builtin_expect(_lr.handled == 1u, 1)) { \
-            regs[((uint8_t)(word >> 8))] = _lr.value; \
+            regs[ip[1]] = _lr.value; \
         } else { \
             double da; \
             if (__builtin_expect(inline_prim_to_f64(_a, &da), 1)) { \
-                regs[((uint8_t)(word >> 8))] = f64_to_u64(expr_); \
+                regs[ip[1]] = f64_to_u64(expr_); \
             } else { \
                 PREP_SLOW(); \
                 uint64_t _r = ibex_slow_num_unop(vm, (op_id_), _a); \
                 CHECK_SLOW_STATUS(); \
-                regs[((uint8_t)(word >> 8))] = _r; \
+                regs[ip[1]] = _r; \
             } \
         } \
         NEXT_AT(ip + 8); \
@@ -1122,19 +1116,19 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #else
 #define NUM_BINOP(op_id_, expr_) \
     do { \
-        uint64_t _a = regs[((uint8_t)(word >> 16))], _b = regs[((uint8_t)(word >> 24))]; \
+        uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
         if (__builtin_expect((_a < FIRST_TAG_BITS) & (_b < FIRST_TAG_BITS), 1)) { \
             double da = u64_to_f64(_a), db = u64_to_f64(_b); \
-            regs[((uint8_t)(word >> 8))] = f64_to_u64(expr_); \
+            regs[ip[1]] = f64_to_u64(expr_); \
         } else { \
             double da, db; \
             if (__builtin_expect(inline_prim_to_f64(_a, &da) && inline_prim_to_f64(_b, &db), 1)) { \
-                regs[((uint8_t)(word >> 8))] = f64_to_u64(expr_); \
+                regs[ip[1]] = f64_to_u64(expr_); \
             } else { \
                 PREP_SLOW(); \
                 uint64_t _r = ibex_slow_num_binop(vm, (op_id_), _a, _b); \
                 CHECK_SLOW_STATUS(); \
-                regs[((uint8_t)(word >> 8))] = _r; \
+                regs[ip[1]] = _r; \
             } \
         } \
         NEXT_AT(ip + 8); \
@@ -1142,19 +1136,19 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 #define NUM_UNOP(op_id_, expr_) \
     do { \
-        uint64_t _a = regs[((uint8_t)(word >> 16))]; \
+        uint64_t _a = regs[ip[2]]; \
         if (__builtin_expect(_a < FIRST_TAG_BITS, 1)) { \
             double da = u64_to_f64(_a); \
-            regs[((uint8_t)(word >> 8))] = f64_to_u64(expr_); \
+            regs[ip[1]] = f64_to_u64(expr_); \
         } else { \
             double da; \
             if (__builtin_expect(inline_prim_to_f64(_a, &da), 1)) { \
-                regs[((uint8_t)(word >> 8))] = f64_to_u64(expr_); \
+                regs[ip[1]] = f64_to_u64(expr_); \
             } else { \
                 PREP_SLOW(); \
                 uint64_t _r = ibex_slow_num_unop(vm, (op_id_), _a); \
                 CHECK_SLOW_STATUS(); \
-                regs[((uint8_t)(word >> 8))] = _r; \
+                regs[ip[1]] = _r; \
             } \
         } \
         NEXT_AT(ip + 8); \
@@ -1194,15 +1188,6 @@ int32_t ibex_dispatch_enter(
     Pic4 *ics,
     uint32_t budget
 ) {
-    static void *const jt[256] = IBEX_DISPATCH_TABLE_INIT;
-    if (!vm) {
-        for (unsigned i=0; i<256; ++i) {
-            int32_t delta = (int32_t)((intptr_t)jt[i] - (intptr_t)&&L_bad);
-            memcpy((uint8_t *)regs + i * sizeof(delta), &delta, sizeof(delta));
-        }
-        return 0;
-    }
-    uint64_t word;
     CallFrame *fp = vm->fp;
     uint32_t slow_fn_id = 0u;
     uint64_t slow_callee = ETAG_UNDEFINED, slow_this = ETAG_UNDEFINED;
@@ -1220,12 +1205,12 @@ int32_t ibex_dispatch_enter(
     const uint8_t *sh_next = NULL;
 #ifndef IBEX_PORTABLE_SWITCH
     /* @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — generated dispatch table */
-
-    ENTER_WORD();
+    static void *const jt[256] = IBEX_DISPATCH_TABLE_INIT;
+    goto *jt[*ip];
 #else
     dispatch_top:
     for (;;) {
-        switch (((uint8_t)word)) {
+        switch (*ip) {
 #endif
 
 #include "dispatch_arith.inc.c"
@@ -1291,8 +1276,8 @@ L_call_getter_slow: {
         }
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    uint16_t gatom = (((uint8_t)word) == OP_GET_BY_ID8) ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-    uint8_t gic = (((uint8_t)word) == OP_GET_BY_ID8) ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+    uint16_t gatom = (*ip == OP_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
+    uint8_t gic = (*ip == OP_GET_BY_ID8) ? ip[4] : ip[5];
     uint64_t gr = ibex_slow_get_by_id(vm, slow_this, gatom, &ics[gic]);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
     regs[slow_dst] = gr;
@@ -1312,8 +1297,8 @@ L_call_setter_slow: {
         NEXT_AT(scode);
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    uint16_t satom = (((uint8_t)word) == OP_PUT_BY_ID8) ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-    uint8_t sic = (((uint8_t)word) == OP_PUT_BY_ID8) ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+    uint16_t satom = (*ip == OP_PUT_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
+    uint8_t sic = (*ip == OP_PUT_BY_ID8) ? ip[4] : ip[5];
     int32_t serr = ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], satom, &ics[sic]);
     cage = vm->cage_base; budget = vm->fuel_budget_left;
     if (__builtin_expect(serr != 0, 0)) {
@@ -1335,10 +1320,10 @@ L_call_proxy_get_slow: {
         NEXT_AT(pcode);
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    uint64_t pr = (((uint8_t)word) == OP_GET_BY_ID)
-        ? ibex_slow_get_by_id(vm, slow_this, ((uint16_t)(word >> 24)), &ics[((uint8_t)(word >> 40))])
-        : (((uint8_t)word) == OP_GET_BY_ID8)
-            ? ibex_slow_get_by_id(vm, slow_this, (uint16_t)((uint8_t)(word >> 24)), &ics[((uint8_t)(word >> 32))])
+    uint64_t pr = (*ip == OP_GET_BY_ID)
+        ? ibex_slow_get_by_id(vm, slow_this, rd_u16(ip + 3), &ics[ip[5]])
+        : (*ip == OP_GET_BY_ID8)
+            ? ibex_slow_get_by_id(vm, slow_this, (uint16_t)ip[3], &ics[ip[4]])
             : ibex_slow_get_by_val(vm, slow_this, slow_callee);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
     regs[slow_dst] = pr;
@@ -1356,10 +1341,10 @@ L_call_proxy_set_slow: {
         return vm->status;
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    int32_t pserr = (((uint8_t)word) == OP_PUT_BY_ID)
-        ? ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], ((uint16_t)(word >> 24)), &ics[((uint8_t)(word >> 40))])
-        : (((uint8_t)word) == OP_PUT_BY_ID8)
-            ? ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], (uint16_t)((uint8_t)(word >> 24)), &ics[((uint8_t)(word >> 32))])
+    int32_t pserr = (*ip == OP_PUT_BY_ID)
+        ? ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], rd_u16(ip + 3), &ics[ip[5]])
+        : (*ip == OP_PUT_BY_ID8)
+            ? ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], (uint16_t)ip[3], &ics[ip[4]])
             : ibex_slow_put_by_val(vm, slow_this, slow_callee, slow_abuf[0]);
     cage = vm->cage_base; budget = vm->fuel_budget_left;
     if (__builtin_expect(pserr != 0, 0)) {
@@ -1510,8 +1495,4 @@ L_call_aot_slow: {
     if (st == DISPATCH_THROW) HANDLE_THROW(vm->exception);
     vm->fp = fp; return st;
 }
-}
-
-void ibex_get_thread_offsets(int32_t *table) {
-    ibex_dispatch_enter(NULL, NULL, (uint64_t *)(void *)table, NULL, NULL, 0);
 }

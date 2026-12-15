@@ -57,30 +57,7 @@ impl std::error::Error for VerifyError {}
 /// precedence on rejection). Under `--no-default-features` or Miri, runs the pure-Rust oracle
 /// [`verify_module_header_rust`].
 pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError> {
-    let view = verify_module_header_rust(bytes)?;
-    static OFFSETS: std::sync::OnceLock<[i32; 256]> = std::sync::OnceLock::new();
-    unsafe extern "C" { fn ibex_get_thread_offsets(table: *mut i32); }
-    let offsets = OFFSETS.get_or_init(|| {
-        let mut table = [0i32; 256];
-        unsafe { ibex_get_thread_offsets(table.as_mut_ptr()); }
-        table
-    });
-    for id in 0..view.header.num_functions {
-        let meta = view.function_meta(id).ok_or_else(|| VerifyError::new("func.meta", "missing metadata"))?;
-        if meta.code_off % 8 != 0 || meta.code_len % 8 != 0 {
-            return Err(VerifyError::new("func.align", "misaligned instruction word"));
-        }
-    }
-    let start = view.header.code_off as usize;
-    let length = view.header.code_len as usize;
-    if length % 8 != 0 { return Err(VerifyError::new("code.align", "truncated instruction word")); }
-    for ins in bytes[start..start + length].chunks_exact(8) {
-        let op = Opcode::from_u8(ins[0]).ok_or_else(|| VerifyError::new("inst.opcode", "unknown opcode"))?;
-        if op.byte_len() <= 6 && i32::from(i16::from_le_bytes([ins[6],ins[7]])) * 4 != offsets[ins[0] as usize] {
-            return Err(VerifyError::new("inst.target", "handler token does not match verified opcode"));
-        }
-    }
-    Ok(view)
+    verify_module_header_rust(bytes)
 }
 
 /// Returns `true` when `len` fits in Laser's `u32` slice length (`len <= u32::MAX`).
@@ -453,8 +430,7 @@ struct DecodedFunction {
     needs_type_analysis: bool,
     has_jumps: bool,
     num_leaders: usize,
-    inst_pcs: Vec<u32>,
-    pc_to_idx: Vec<u32>,
+    instruction_count: usize,
     leader_id: Vec<u32>,
     closure_targets: Vec<u32>,
     handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
@@ -514,8 +490,7 @@ fn verify_function_structure(
     }
 
     // Pass 1: record valid instruction boundaries and verify operands.
-    let mut pc_to_idx = vec![u32::MAX; code.len()];
-    let mut inst_pcs: Vec<u32> = Vec::with_capacity(code.len() / 3 + 1);
+    let instruction_count = code.len() / 8;
     let mut closure_targets = Vec::new();
     let mut jumps: Vec<(usize, isize)> = Vec::new();
     let mut pc = 0usize;
@@ -530,8 +505,6 @@ fn verify_function_structure(
     };
 
     while pc < code.len() {
-        pc_to_idx[pc] = inst_pcs.len() as u32;
-        inst_pcs.push(pc as u32);
         let op = Opcode::from_u8(code[pc]).ok_or_else(|| {
             VerifyError::new(
                 "inst.opcode",
@@ -815,7 +788,7 @@ fn verify_function_structure(
         ));
     }
 
-    let mut leader_id = vec![u32::MAX; inst_pcs.len()];
+    let mut leader_id = vec![u32::MAX; instruction_count];
     let mut num_leaders = 0usize;
     let mut mark_leader = |idx: usize| {
         if leader_id[idx] == u32::MAX {
@@ -823,7 +796,7 @@ fn verify_function_structure(
             num_leaders += 1;
         }
     };
-    if !inst_pcs.is_empty() {
+    if instruction_count != 0 {
         mark_leader(0);
     }
 
@@ -836,13 +809,13 @@ fn verify_function_structure(
                 format!("fn {func_id} pc {src}: invalid jump target"),
             ));
         };
-        if pc_to_idx[tgt] == u32::MAX {
+        if tgt % 8 != 0 {
             return Err(VerifyError::new(
                 "inst.jump_target",
                 format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
             ));
         }
-        mark_leader(pc_to_idx[tgt] as usize);
+        mark_leader((tgt / 8));
     }
 
     // Pass 3: verify exception handlers.
@@ -862,16 +835,16 @@ fn verify_function_structure(
             ));
         };
         if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
-            || pc_to_idx[s] == u32::MAX
-            || (e < code.len() && pc_to_idx[e] == u32::MAX)
-            || pc_to_idx[hp] == u32::MAX
+            || s % 8 != 0
+            || (e < code.len() && e % 8 != 0)
+            || hp % 8 != 0
         {
             return Err(VerifyError::new(
                 "func.exc",
                 "invalid exception handler offsets",
             ));
         }
-        let hidx = pc_to_idx[hp] as usize;
+        let hidx = (hp / 8);
         mark_leader(hidx);
         handlers.push((s, e, hidx, exc_reg));
     }
@@ -882,8 +855,7 @@ fn verify_function_structure(
         needs_type_analysis,
         has_jumps,
         num_leaders,
-        inst_pcs,
-        pc_to_idx,
+        instruction_count,
         leader_id,
         closure_targets,
         handlers,

@@ -11,18 +11,18 @@
 L_load_str_body: {
     uint32_t sp = vm->mod_strings[sh_u32];
     if (__builtin_expect(sp != 0u, 1)) {
-        regs[((uint8_t)(word >> 8))] = PTAG_STRING | (uint64_t)sp;
+        regs[ip[1]] = PTAG_STRING | (uint64_t)sp;
         NEXT_AT(sh_next);
     }
     PREP_SLOW();
     uint64_t r = ibex_slow_load_str(vm, sh_u32);
     CHECK_SLOW_STATUS();
-    regs[((uint8_t)(word >> 8))] = r;
+    regs[ip[1]] = r;
     NEXT_AT(ip + 8u);
 }
 
 L_get_global_by_id_body: {
-    uint8_t dst = ((uint8_t)(word >> 8));
+    uint8_t dst = ip[1];
     uint32_t g_off = vm->global_obj;
     uint8_t *gobj = cage + g_off;
     uint32_t sh; memcpy(&sh, gobj + 4, 4);
@@ -40,9 +40,9 @@ L_get_global_by_id_body: {
             NEXT_AT(sh_next);
         }
     }
-    int is8 = (((uint8_t)word) == OP_GET_GLOBAL_BY_ID8);
-    uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 16)) : ((uint16_t)(word >> 16));
-    Pic4 *spic = &ics[is8 ? ((uint8_t)(word >> 24)) : ((uint8_t)(word >> 32))];
+    int is8 = (*ip == OP_GET_GLOBAL_BY_ID8);
+    uint16_t atom = is8 ? (uint16_t)ip[2] : rd_u16(ip + 2);
+    Pic4 *spic = &ics[is8 ? ip[3] : ip[4]];
     if (__builtin_expect(spic->entries[3].shape_id != 0u, 0)) {
         uint32_t meta; memcpy(&meta, gobj, 4);
         uint64_t mv;
@@ -60,7 +60,7 @@ L_get_global_by_id_body: {
 }
 
 L_put_global_by_id_body: {
-    uint8_t val_r = ((uint8_t)(word >> 8));
+    uint8_t val_r = ip[1];
     uint64_t vv = regs[val_r];
     uint32_t g_off = vm->global_obj;
     uint8_t *gobj = cage + g_off;
@@ -94,9 +94,9 @@ L_put_global_by_id_body: {
             NEXT_AT(ip + 8u);
         }
     }
-    int is8 = (((uint8_t)word) == OP_PUT_GLOBAL_BY_ID8);
-    uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 16)) : ((uint16_t)(word >> 16));
-    Pic4 *spic = &ics[is8 ? ((uint8_t)(word >> 24)) : ((uint8_t)(word >> 32))];
+    int is8 = (*ip == OP_PUT_GLOBAL_BY_ID8);
+    uint16_t atom = is8 ? (uint16_t)ip[2] : rd_u16(ip + 2);
+    Pic4 *spic = &ics[is8 ? ip[3] : ip[4]];
     if (__builtin_expect(spic->entries[3].shape_id != 0u, 0)) {
         uint32_t meta; memcpy(&meta, gobj, 4);
         if ((meta & FLAG_FROZEN) == 0u && __builtin_expect(ibex_try_mega_put(vm, cage, g_off, gobj, meta, sh, atom, vv), 1)) {
@@ -122,7 +122,7 @@ L_jmp_body:
     NEXT_AT(ip + (ptrdiff_t)sh_rel * 8);
 
 L_jtrue_body:
-    if (inline_truthy(vm, cage, regs[((uint8_t)(word >> 8))])) {
+    if (inline_truthy(vm, cage, regs[ip[1]])) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8);
         }
@@ -131,7 +131,7 @@ L_jtrue_body:
     NEXT_AT(sh_next);
 
 L_jfalse_body:
-    if (!inline_truthy(vm, cage, regs[((uint8_t)(word >> 8))])) {
+    if (!inline_truthy(vm, cage, regs[ip[1]])) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8);
         }
@@ -140,7 +140,7 @@ L_jfalse_body:
     NEXT_AT(sh_next);
 
 L_jnullish_body: {
-    uint64_t v = regs[((uint8_t)(word >> 8))];
+    uint64_t v = regs[ip[1]];
     if (v == ETAG_UNDEFINED || v == ETAG_NULL) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8);
@@ -151,7 +151,7 @@ L_jnullish_body: {
 }
 
 L_jnot_nullish_body: {
-    uint64_t v = regs[((uint8_t)(word >> 8))];
+    uint64_t v = regs[ip[1]];
     if (v != ETAG_UNDEFINED && v != ETAG_NULL) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8);
@@ -162,7 +162,7 @@ L_jnot_nullish_body: {
 }
 
 L_jtypeof_body:
-    if (inline_typeof_matches(vm, cage, regs[((uint8_t)(word >> 8))], ((uint8_t)(word >> 16)))) {
+    if (inline_typeof_matches(vm, cage, regs[ip[1]], ip[2])) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8);
         }
@@ -171,7 +171,7 @@ L_jtypeof_body:
     NEXT_AT(sh_next);
 
 L_jless_body: {
-    uint64_t a = regs[((uint8_t)(word >> 8))], b = regs[((uint8_t)(word >> 16))];
+    uint64_t a = regs[ip[1]], b = regs[ip[2]];
     if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
         if (u64_to_f64(a) < u64_to_f64(b)) {
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8); }
@@ -181,7 +181,7 @@ L_jless_body: {
     }
     PREP_SLOW(); uint32_t cond = ibex_slow_lt(vm, a, b); CHECK_SLOW_STATUS();
     if (cond) {
-        int32_t r = (((uint8_t)word) == OP_JLESS8 || ((uint8_t)word) == OP_JLESS_N8) ? (int8_t)((uint8_t)(word >> 24)) : ((int16_t)(word >> 24));
+        int32_t r = (*ip == OP_JLESS8 || *ip == OP_JLESS_N8) ? (int8_t)ip[3] : rd_i16(ip + 3);
         if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + (ptrdiff_t)r * 8); }
         NEXT_AT(ip + (ptrdiff_t)r * 8);
     }
@@ -189,7 +189,7 @@ L_jless_body: {
 }
 
 L_jle_n_body: {
-    uint64_t a = regs[((uint8_t)(word >> 8))], b = regs[((uint8_t)(word >> 16))];
+    uint64_t a = regs[ip[1]], b = regs[ip[2]];
     if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
         if (u64_to_f64(a) <= u64_to_f64(b)) {
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8); }
@@ -199,7 +199,7 @@ L_jle_n_body: {
     }
     PREP_SLOW(); uint32_t cond = ibex_slow_le(vm, a, b); CHECK_SLOW_STATUS();
     if (cond) {
-        int32_t r = (((uint8_t)word) == OP_JLE_N8) ? (int8_t)((uint8_t)(word >> 24)) : ((int16_t)(word >> 24));
+        int32_t r = (*ip == OP_JLE_N8) ? (int8_t)ip[3] : rd_i16(ip + 3);
         if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + (ptrdiff_t)r * 8); }
         NEXT_AT(ip + (ptrdiff_t)r * 8);
     }
@@ -207,7 +207,7 @@ L_jle_n_body: {
 }
 
 L_jstrict_eq_body: {
-    uint64_t a = regs[((uint8_t)(word >> 8))], b = regs[((uint8_t)(word >> 16))];
+    uint64_t a = regs[ip[1]], b = regs[ip[2]];
     uint32_t eq;
     if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
     else if (a == b) eq = 1u;
@@ -215,7 +215,7 @@ L_jstrict_eq_body: {
     else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) {
         eq = ibex_slow_strict_eq(vm, a, b);
         if (eq) {
-            int32_t r = (((uint8_t)word) == OP_JSTRICT_EQ8) ? (int8_t)((uint8_t)(word >> 24)) : ((int16_t)(word >> 24));
+            int32_t r = (*ip == OP_JSTRICT_EQ8) ? (int8_t)ip[3] : rd_i16(ip + 3);
             if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + (ptrdiff_t)r * 8); }
             NEXT_AT(ip + (ptrdiff_t)r * 8);
         }
@@ -231,7 +231,7 @@ L_jstrict_eq_body: {
 }
 
 L_jstrict_neq_body: {
-    uint64_t a = regs[((uint8_t)(word >> 8))], b = regs[((uint8_t)(word >> 16))];
+    uint64_t a = regs[ip[1]], b = regs[ip[2]];
     uint32_t eq;
     if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
     else if (a == b) eq = 1u;
@@ -239,7 +239,7 @@ L_jstrict_neq_body: {
     else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) {
         eq = ibex_slow_strict_eq(vm, a, b);
         if (!eq) {
-            int32_t r = (((uint8_t)word) == OP_JSTRICT_NEQ8) ? (int8_t)((uint8_t)(word >> 24)) : ((int16_t)(word >> 24));
+            int32_t r = (*ip == OP_JSTRICT_NEQ8) ? (int8_t)ip[3] : rd_i16(ip + 3);
             if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + (ptrdiff_t)r * 8); }
             NEXT_AT(ip + (ptrdiff_t)r * 8);
         }
@@ -255,8 +255,8 @@ L_jstrict_neq_body: {
 }
 
 L_jstrict_eq_i8_body: {
-    uint64_t a = regs[((uint8_t)(word >> 8))];
-    if (a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)((uint8_t)(word >> 16))) {
+    uint64_t a = regs[ip[1]];
+    if (a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)ip[2]) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8);
         }
@@ -266,8 +266,8 @@ L_jstrict_eq_i8_body: {
 }
 
 L_jstrict_neq_i8_body: {
-    uint64_t a = regs[((uint8_t)(word >> 8))];
-    if (!(a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)((uint8_t)(word >> 16)))) {
+    uint64_t a = regs[ip[1]];
+    if (!(a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)ip[2])) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + (ptrdiff_t)sh_rel * 8);
         }
@@ -277,7 +277,7 @@ L_jstrict_neq_i8_body: {
 }
 
 L_inc_and_jless_n_body: {
-    uint8_t ra = ((uint8_t)(word >> 8)), rb = ((uint8_t)(word >> 16));
+    uint8_t ra = ip[1], rb = ip[2];
     uint64_t a = regs[ra], b = regs[rb];
     if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
         double da = u64_to_f64(a) + 1.0;
@@ -296,7 +296,7 @@ L_inc_and_jless_n_body: {
     da += 1.0;
     regs[ra] = f64_to_u64(da);
     if (da < db) {
-        int32_t r = (((uint8_t)word) == OP_INC_AND_JLESS_N8) ? (int8_t)((uint8_t)(word >> 24)) : ((int16_t)(word >> 24));
+        int32_t r = (*ip == OP_INC_AND_JLESS_N8) ? (int8_t)ip[3] : rd_i16(ip + 3);
         if (__builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + (ptrdiff_t)r * 8);
         }
@@ -306,7 +306,7 @@ L_inc_and_jless_n_body: {
 }
 
 L_new_object_buf_body: {
-    uint8_t dst = ((uint8_t)(word >> 8));
+    uint8_t dst = ip[1];
     uint16_t tid = (uint16_t)sh_u32;
     uint64_t obj_v;
     if (__builtin_expect(inline_new_object_buf_fast(vm, cage, tid, &obj_v), 1)) {
@@ -333,7 +333,7 @@ L_new_object_buf_body: {
 }
 
 L_get_by_id_body: {
-    uint8_t dst = ((uint8_t)(word >> 8)), obj_r = ((uint8_t)(word >> 16));
+    uint8_t dst = ip[1], obj_r = ip[2];
     uint64_t ov = regs[obj_r];
     if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
         uint8_t *obj = cage + (uint32_t)ov;
@@ -348,7 +348,7 @@ L_get_by_id_body: {
                 else if (e[3].shape_id == sh) e += 3;
                 else {
                     if (e[3].shape_id != 0u) {
-                        uint16_t atom = (((uint8_t)word) == OP_GET_BY_ID8) ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
+                        uint16_t atom = (*ip == OP_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
                         uint64_t mv;
                         int mr = ibex_try_mega_get(vm, cage, obj, meta, sh, atom, &mv);
                         const uint8_t *nx = ip + 8u;
@@ -405,7 +405,7 @@ L_get_by_id_body: {
                 }
             }
         } else if ((meta & 0xffu) == CELL_PROXY) {
-            uint16_t kid = (((uint8_t)word) == OP_GET_BY_ID8) ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
+            uint16_t kid = (*ip == OP_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
             if (kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u) {
                 uint8_t op_len = 8u;
                 slow_this = ov; slow_callee = PTAG_STRING | (uint64_t)vm->mod_strings[kid];
@@ -413,9 +413,9 @@ L_get_by_id_body: {
                 goto L_call_proxy_get_slow;
             }
         } else {
-            int is8 = (((uint8_t)word) == OP_GET_BY_ID8);
-            uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-            uint8_t ic = is8 ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+            int is8 = (*ip == OP_GET_BY_ID8);
+            uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
+            uint8_t ic = is8 ? ip[4] : ip[5];
             uint64_t sv_val;
             if (ibex_try_get_non_obj_cell(vm, cage, obj, ohdr, atom, &ics[ic], &sv_val)) {
                 regs[dst] = sv_val;
@@ -423,9 +423,9 @@ L_get_by_id_body: {
             }
         }
     } else if ((ov & PTAG_MASK) == PTAG_STRING) {
-        int is8 = (((uint8_t)word) == OP_GET_BY_ID8);
-        uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-        uint8_t ic = is8 ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+        int is8 = (*ip == OP_GET_BY_ID8);
+        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
+        uint8_t ic = is8 ? ip[4] : ip[5];
         uint64_t sv_val;
         if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[ic], &sv_val)
             || (ics[ic].entries[3].shape_id != 0u
@@ -434,9 +434,9 @@ L_get_by_id_body: {
             NEXT_AT(ip + 8u);
         }
     } else if (ov < FIRST_TAG_BITS) {
-        int is8 = (((uint8_t)word) == OP_GET_BY_ID8);
-        uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-        uint8_t ic = is8 ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+        int is8 = (*ip == OP_GET_BY_ID8);
+        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
+        uint8_t ic = is8 ? ip[4] : ip[5];
         uint64_t sv_val;
         if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, &ics[ic], &sv_val)
             || (ics[ic].entries[3].shape_id != 0u
@@ -445,9 +445,9 @@ L_get_by_id_body: {
             NEXT_AT(ip + 8u);
         }
     } else if (ov == ETAG_TRUE || ov == ETAG_FALSE || (ov & ETAG_MASK) == ETAG_SYMBOL) {
-        int is8 = (((uint8_t)word) == OP_GET_BY_ID8);
-        uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-        uint8_t ic = is8 ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+        int is8 = (*ip == OP_GET_BY_ID8);
+        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
+        uint8_t ic = is8 ? ip[4] : ip[5];
         uint32_t synth = ((ov & ETAG_MASK) == ETAG_SYMBOL) ? SYNTH_SHAPE_SYMBOL : SYNTH_SHAPE_BOOLEAN;
         uint64_t sv_val;
         if (inline_pic_get_proto_synth(vm, cage, synth, &ics[ic], &sv_val)
@@ -458,9 +458,9 @@ L_get_by_id_body: {
         }
     }
 L_get_by_id_slow: {
-    int is8 = (((uint8_t)word) == OP_GET_BY_ID8);
-    uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-    uint8_t ic = is8 ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+    int is8 = (*ip == OP_GET_BY_ID8);
+    uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
+    uint8_t ic = is8 ? ip[4] : ip[5];
     PREP_SLOW();
     uint64_t r = ibex_slow_get_by_id(vm, ov, atom, &ics[ic]);
     CHECK_SLOW_STATUS();
@@ -469,7 +469,7 @@ L_get_by_id_slow: {
 } }
 
 L_put_by_id_body: {
-    uint8_t obj_r = ((uint8_t)(word >> 8)), val_r = ((uint8_t)(word >> 16));
+    uint8_t obj_r = ip[1], val_r = ip[2];
     uint64_t ov = regs[obj_r];
     uint64_t vv = regs[val_r];
     if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -486,7 +486,7 @@ L_put_by_id_body: {
                 else if (e[3].shape_id == sh) e += 3;
                 else {
                     if (e[3].shape_id != 0u) {
-                        uint16_t atom = (((uint8_t)word) == OP_PUT_BY_ID8) ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
+                        uint16_t atom = (*ip == OP_PUT_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
                         if (ibex_try_mega_put(vm, cage, obj_off, obj, meta, sh, atom, vv)) {
                             NEXT_AT(ip + 8u);
                         }
@@ -568,7 +568,7 @@ L_put_by_id_body: {
                 }
             }
         } else if ((meta & 0xffu) == CELL_PROXY) {
-            uint16_t kid = (((uint8_t)word) == OP_PUT_BY_ID8) ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
+            uint16_t kid = (*ip == OP_PUT_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
             if (kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u) {
                 uint8_t op_len = 8u;
                 slow_this = ov; slow_callee = PTAG_STRING | (uint64_t)vm->mod_strings[kid];
@@ -578,9 +578,9 @@ L_put_by_id_body: {
         }
     }
 L_put_by_id_slow: {
-    int is8 = (((uint8_t)word) == OP_PUT_BY_ID8);
-    uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-    uint8_t ic = is8 ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+    int is8 = (*ip == OP_PUT_BY_ID8);
+    uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
+    uint8_t ic = is8 ? ip[4] : ip[5];
     PREP_SLOW();
     int32_t err = ibex_slow_put_by_id(vm, ov, vv, atom, &ics[ic]);
     cage = vm->cage_base;
@@ -593,7 +593,7 @@ L_put_by_id_slow: {
 } }
 
 L_get_by_idx_body: {
-    uint8_t dst = ((uint8_t)(word >> 8)), obj_r = ((uint8_t)(word >> 16));
+    uint8_t dst = ip[1], obj_r = ip[2];
     uint32_t idx = sh_u32;
     uint64_t ov = regs[obj_r];
     if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -659,7 +659,7 @@ L_get_by_idx_body: {
 }
 
 L_put_by_idx_body: {
-    uint8_t obj_r = ((uint8_t)(word >> 8)), val_r = ((uint8_t)(word >> 16));
+    uint8_t obj_r = ip[1], val_r = ip[2];
     uint32_t idx = sh_u32;
     uint64_t ov = regs[obj_r], vv = regs[val_r];
     if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -708,7 +708,7 @@ L_put_by_idx_body: {
 }
 
 L_new_array_body: {
-    uint8_t dst = ((uint8_t)(word >> 8));
+    uint8_t dst = ip[1];
     uint32_t cap = sh_u32;
     if (cap < 4u) cap = 4u;
     uint32_t da_sz = (16u + cap * 8u + 7u) & ~7u;
@@ -737,7 +737,7 @@ L_new_array_body: {
 }
 
 L_new_array_buf_body: {
-    uint8_t dst = ((uint8_t)(word >> 8));
+    uint8_t dst = ip[1];
     uint16_t tid = (uint16_t)sh_u32;
     uint64_t arr_v;
     if (__builtin_expect(inline_new_array_buf_fast(vm, cage, tid, &arr_v), 1)) {
@@ -752,7 +752,7 @@ L_new_array_buf_body: {
 }
 
 L_new_closure_body: {
-    uint8_t dst = ((uint8_t)(word >> 8));
+    uint8_t dst = ip[1];
     uint16_t fn_id = (uint16_t)sh_u32;
     uint8_t nuv = sh_u8;
     uint32_t sz = (24u + (uint32_t)nuv * 4u + 7u) & ~7u;
@@ -783,7 +783,7 @@ L_new_closure_body: {
 }
 
 L_new_closure1_body: {
-    uint8_t dst = ((uint8_t)(word >> 8)), uv_r = sh_u8;
+    uint8_t dst = ip[1], uv_r = sh_u8;
     uint16_t fn_id = (uint16_t)sh_u32;
     uint32_t sv;
     if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 32u <= vm->nursery_end && pack_sv_noalloc(regs[uv_r], &sv), 1)) {
@@ -805,12 +805,12 @@ L_new_closure1_body: {
 }
 
 L_call_prop0_body: {
-    uint8_t dst = ((uint8_t)(word >> 8));
-    uint64_t ov = regs[((uint8_t)(word >> 16))], callee_v = ETAG_UNDEFINED;
+    uint8_t dst = ip[1];
+    uint64_t ov = regs[ip[2]], callee_v = ETAG_UNDEFINED;
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
-        int is8 = (((uint8_t)word) == OP_CALL_PROP0_8);
-        uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 24)) : ((uint16_t)(word >> 24));
-        uint8_t ic = is8 ? ((uint8_t)(word >> 32)) : ((uint8_t)(word >> 40));
+        int is8 = (*ip == OP_CALL_PROP0_8);
+        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
+        uint8_t ic = is8 ? ip[4] : ip[5];
         if (!(ics[ic].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, atom, &callee_v))) {
             PREP_SLOW();
             uint64_t ov_tmp = ov;
@@ -833,12 +833,12 @@ L_call_prop0_body: {
 }
 
 L_call_prop1_body: {
-    uint8_t dst = ((uint8_t)(word >> 8)), a0_r = ((uint8_t)(word >> 24));
-    uint64_t ov = regs[((uint8_t)(word >> 16))], a0 = regs[a0_r], callee_v = ETAG_UNDEFINED;
+    uint8_t dst = ip[1], a0_r = ip[3];
+    uint64_t ov = regs[ip[2]], a0 = regs[a0_r], callee_v = ETAG_UNDEFINED;
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
-        int is8 = (((uint8_t)word) == OP_CALL_PROP1_8);
-        uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 32)) : ((uint16_t)(word >> 32));
-        uint8_t ic = is8 ? ((uint8_t)(word >> 40)) : ((uint8_t)(word >> 48));
+        int is8 = (*ip == OP_CALL_PROP1_8);
+        uint16_t atom = is8 ? (uint16_t)ip[4] : rd_u16(ip + 4);
+        uint8_t ic = is8 ? ip[5] : ip[6];
         if (!(ics[ic].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, atom, &callee_v))) {
             PREP_SLOW();
             uint64_t ov_tmp = ov;
@@ -889,12 +889,12 @@ L_call_prop1_body: {
 }
 
 L_call_prop2_body: {
-    uint8_t dst = ((uint8_t)(word >> 8)), a0_r = ((uint8_t)(word >> 24)), a1_r = ((uint8_t)(word >> 32));
-    uint64_t ov = regs[((uint8_t)(word >> 16))], a0 = regs[a0_r], a1 = regs[a1_r], callee_v = ETAG_UNDEFINED;
+    uint8_t dst = ip[1], a0_r = ip[3], a1_r = ip[4];
+    uint64_t ov = regs[ip[2]], a0 = regs[a0_r], a1 = regs[a1_r], callee_v = ETAG_UNDEFINED;
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
-        int is8 = (((uint8_t)word) == OP_CALL_PROP2_8);
-        uint16_t atom = is8 ? (uint16_t)((uint8_t)(word >> 40)) : ((uint16_t)(word >> 40));
-        uint8_t ic = is8 ? ((uint8_t)(word >> 48)) : ((uint8_t)(word >> 56));
+        int is8 = (*ip == OP_CALL_PROP2_8);
+        uint16_t atom = is8 ? (uint16_t)ip[5] : rd_u16(ip + 5);
+        uint8_t ic = is8 ? ip[6] : ip[7];
         if (!(ics[ic].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, atom, &callee_v))) {
             PREP_SLOW();
             uint64_t ov_tmp = ov;
@@ -917,8 +917,8 @@ L_call_prop2_body: {
 }
 
 L_iter_next_body: {
-    uint8_t dst = ((uint8_t)(word >> 8));
-    uint64_t iter_v = regs[((uint8_t)(word >> 16))], next_v = regs[((uint8_t)(word >> 24))];
+    uint8_t dst = ip[1];
+    uint64_t iter_v = regs[ip[2]], next_v = regs[ip[3]];
     uint64_t step_v = ETAG_UNDEFINED;
     int fk = ibex_try_iter_next_raw(vm, cage, iter_v, next_v, &step_v);
     if (__builtin_expect(fk == 1, 1)) {
@@ -932,7 +932,7 @@ L_iter_next_body: {
     uint32_t done = ibex_slow_iter_next(vm, iter_v, next_v, &step_v);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
     if (done) {
-        int32_t r = (((uint8_t)word) == OP_ITER_NEXT8) ? (int8_t)((uint8_t)(word >> 32)) : ((int16_t)(word >> 32));
+        int32_t r = (*ip == OP_ITER_NEXT8) ? (int8_t)ip[4] : rd_i16(ip + 4);
         if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + (ptrdiff_t)r * 8); }
         NEXT_AT(ip + (ptrdiff_t)r * 8);
     }
@@ -942,7 +942,7 @@ L_iter_next_body: {
 
 L_throw_error_body: {
     PREP_SLOW();
-    ibex_slow_throw_error(vm, ((uint8_t)(word >> 8)), sh_u32);
+    ibex_slow_throw_error(vm, ip[1], sh_u32);
     cage = vm->cage_base;
     budget = vm->fuel_budget_left;
     if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
@@ -950,8 +950,8 @@ L_throw_error_body: {
 }
 
 L_store_cell_slow: {
-    uint8_t cell_r = ((uint8_t)(word >> 8));
-    uint32_t sv = pack_sv(vm, fp, &cage, regs[((uint8_t)(word >> 16))]);
+    uint8_t cell_r = ip[1];
+    uint32_t sv = pack_sv(vm, fp, &cage, regs[ip[2]]);
     if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
     uint32_t cell_off = (uint32_t)regs[cell_r];
     memcpy(cage + cell_off + OFF_UPVAL_VALUE, &sv, 4);

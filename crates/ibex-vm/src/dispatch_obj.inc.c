@@ -6,8 +6,8 @@
  */
 
     OP_LABEL(OP_NEW_OBJECT, new_object) {
-        uint8_t dst = ((uint8_t)(word >> 8));
-        uint16_t cap = ((uint8_t)(word >> 16)) < 4 ? 4 : ((uint8_t)(word >> 16));
+        uint8_t dst = ip[1];
+        uint16_t cap = ip[2] < 4 ? 4 : ip[2];
         uint32_t sz = (16u + (uint32_t)cap * 4u + 7u) & ~7u;
         if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
             uint32_t off = vm->nursery_ptr;
@@ -33,12 +33,12 @@
         NEXT_AT(ip + OP_LEN_NEW_OBJECT);
     }
 
-    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER, new_object_buf) { sh_u32 = ((uint16_t)(word >> 16)); goto L_new_object_buf_body; }
-    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) { sh_u32 = ((uint8_t)(word >> 16)); goto L_new_object_buf_body; }
+    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER, new_object_buf) { sh_u32 = rd_u16(ip + 2); goto L_new_object_buf_body; }
+    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) { sh_u32 = ip[2]; goto L_new_object_buf_body; }
 
-    OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ((uint8_t)(word >> 40)); sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
+    OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
     OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
-        uint8_t dst = ((uint8_t)(word >> 8)), obj_r = ((uint8_t)(word >> 16));
+        uint8_t dst = ip[1], obj_r = ip[2];
         uint64_t ov = regs[obj_r];
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
             uint8_t *obj = cage + (uint32_t)ov;
@@ -46,12 +46,12 @@
             uint32_t meta = (uint32_t)ohdr;
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh = (uint32_t)(ohdr >> 32);
-                const PicEntry *e = ics[((uint8_t)(word >> 32))].entries;
+                const PicEntry *e = ics[ip[4]].entries;
                 if (__builtin_expect(e->shape_id != sh, 0)) {
                     if (e[1].shape_id == sh) e += 1;
                     else if (e[2].shape_id == sh) e += 2;
                     else if (e[3].shape_id == sh) e += 3;
-                    else { sh_u8 = ((uint8_t)(word >> 32)); sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
+                    else { sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
                 }
                 if (__builtin_expect((e->kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {
                     uint32_t sl = e->slot;
@@ -65,12 +65,12 @@
                 }
             }
         }
-        sh_u8 = ((uint8_t)(word >> 32)); sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body;
+        sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body;
     }
 
-    OP_LABEL(OP_PUT_BY_ID, put_by_id) { sh_u8 = ((uint8_t)(word >> 40)); sh_next = ip + OP_LEN_PUT_BY_ID; goto L_put_by_id_body; }
+    OP_LABEL(OP_PUT_BY_ID, put_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_PUT_BY_ID; goto L_put_by_id_body; }
     OP_LABEL(OP_PUT_BY_ID8, put_by_id8) {
-        uint8_t obj_r = ((uint8_t)(word >> 8)), val_r = ((uint8_t)(word >> 16));
+        uint8_t obj_r = ip[1], val_r = ip[2];
         uint64_t ov = regs[obj_r], vv = regs[val_r];
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
             uint32_t obj_off = (uint32_t)ov;
@@ -79,12 +79,12 @@
             uint32_t meta = (uint32_t)ohdr;
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh = (uint32_t)(ohdr >> 32);
-                const PicEntry *e = ics[((uint8_t)(word >> 32))].entries;
+                const PicEntry *e = ics[ip[4]].entries;
                 if (__builtin_expect(e->shape_id != sh, 0)) {
                     if (e[1].shape_id == sh) e += 1;
                     else if (e[2].shape_id == sh) e += 2;
                     else if (e[3].shape_id == sh) e += 3;
-                    else { sh_u8 = ((uint8_t)(word >> 32)); sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body; }
+                    else { sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body; }
                 }
                 if (__builtin_expect((e->kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {
                     uint32_t sl = e->slot;
@@ -99,16 +99,16 @@
                 }
             }
         }
-        sh_u8 = ((uint8_t)(word >> 32)); sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body;
+        sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body;
     }
 
-    OP_LABEL(OP_GET_BY_IDX, get_by_idx) { sh_u32 = ((uint8_t)(word >> 24)); sh_next = ip + OP_LEN_GET_BY_IDX; goto L_get_by_idx_body; }
-    OP_LABEL(OP_GET_BY_IDX16, get_by_idx16) { sh_u32 = ((uint16_t)(word >> 24)); sh_next = ip + OP_LEN_GET_BY_IDX16; goto L_get_by_idx_body; }
-    OP_LABEL(OP_PUT_BY_IDX, put_by_idx) { sh_u32 = ((uint8_t)(word >> 24)); sh_next = ip + OP_LEN_PUT_BY_IDX; goto L_put_by_idx_body; }
-    OP_LABEL(OP_PUT_BY_IDX16, put_by_idx16) { sh_u32 = ((uint16_t)(word >> 24)); sh_next = ip + OP_LEN_PUT_BY_IDX16; goto L_put_by_idx_body; }
+    OP_LABEL(OP_GET_BY_IDX, get_by_idx) { sh_u32 = ip[3]; sh_next = ip + OP_LEN_GET_BY_IDX; goto L_get_by_idx_body; }
+    OP_LABEL(OP_GET_BY_IDX16, get_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_GET_BY_IDX16; goto L_get_by_idx_body; }
+    OP_LABEL(OP_PUT_BY_IDX, put_by_idx) { sh_u32 = ip[3]; sh_next = ip + OP_LEN_PUT_BY_IDX; goto L_put_by_idx_body; }
+    OP_LABEL(OP_PUT_BY_IDX16, put_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_PUT_BY_IDX16; goto L_put_by_idx_body; }
 
     OP_LABEL(OP_GET_BY_VAL, get_by_val) {
-        uint8_t dst = ((uint8_t)(word >> 8)), obj_r = ((uint8_t)(word >> 16)), key_r = ((uint8_t)(word >> 24));
+        uint8_t dst = ip[1], obj_r = ip[2], key_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r];
         /* IEEE-754 bits < 0x41e0000000000000 <=> finite +0.0 <= kd < 2^31 (excludes NaN, -0, neg, >=2^31, all tags).
          * @ref LLP 0007.025#23-hardware-fp-to-u32-index-decode-in-op_get_by_val--op_put_by_val — hardware FP-to-u32 index decode */
@@ -261,7 +261,7 @@
     }
 
     OP_LABEL(OP_PUT_BY_VAL, put_by_val) {
-        uint8_t obj_r = ((uint8_t)(word >> 8)), key_r = ((uint8_t)(word >> 16)), val_r = ((uint8_t)(word >> 24));
+        uint8_t obj_r = ip[1], key_r = ip[2], val_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r], vv = regs[val_r];
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
             uint32_t idx;
@@ -363,13 +363,13 @@
         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
     }
 
-    OP_LABEL(OP_NEW_ARRAY, new_array) { sh_u32 = ((uint16_t)(word >> 16)); sh_next = ip + OP_LEN_NEW_ARRAY; goto L_new_array_body; }
-    OP_LABEL(OP_NEW_ARRAY8, new_array8) { sh_u32 = ((uint8_t)(word >> 16)); sh_next = ip + OP_LEN_NEW_ARRAY8; goto L_new_array_body; }
-    OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER, new_array_buf) { sh_u32 = ((uint16_t)(word >> 16)); goto L_new_array_buf_body; }
-    OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER8, new_array_buf8) { sh_u32 = ((uint8_t)(word >> 16)); goto L_new_array_buf_body; }
+    OP_LABEL(OP_NEW_ARRAY, new_array) { sh_u32 = rd_u16(ip + 2); sh_next = ip + OP_LEN_NEW_ARRAY; goto L_new_array_body; }
+    OP_LABEL(OP_NEW_ARRAY8, new_array8) { sh_u32 = ip[2]; sh_next = ip + OP_LEN_NEW_ARRAY8; goto L_new_array_body; }
+    OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER, new_array_buf) { sh_u32 = rd_u16(ip + 2); goto L_new_array_buf_body; }
+    OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER8, new_array_buf8) { sh_u32 = ip[2]; goto L_new_array_buf_body; }
 
     OP_LABEL(OP_ARRAY_PUSH, array_push) {
-        uint64_t av = regs[((uint8_t)(word >> 8))], vv = regs[((uint8_t)(word >> 16))];
+        uint64_t av = regs[ip[1]], vv = regs[ip[2]];
         if (__builtin_expect((av & PTAG_MASK) == PTAG_OBJECT, 1)) {
             uint32_t arr_off = (uint32_t)av;
             uint8_t *ar = cage + arr_off;
@@ -401,7 +401,7 @@
                     if (__builtin_expect(len < cap, 1)) {
                         uint32_t sv = pack_sv(vm, fp, &cage, vv);
                         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
-                        arr_off = (uint32_t)regs[((uint8_t)(word >> 8))];
+                        arr_off = (uint32_t)regs[ip[1]];
                         ar = cage + arr_off;
                         memcpy(&st_off, ar + 12, 4);
                         sva = cage + st_off;
@@ -425,7 +425,7 @@
     }
 
     OP_LABEL(OP_GET_LENGTH, get_length) {
-        uint64_t ov = regs[((uint8_t)(word >> 16))];
+        uint64_t ov = regs[ip[2]];
         if ((ov & PTAG_MASK) == PTAG_OBJECT) {
             uint8_t *obj = cage + (uint32_t)ov;
             uint32_t meta; memcpy(&meta, obj, 4);
@@ -433,17 +433,17 @@
             if (kind == CELL_ARRAY) {
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
-                regs[((uint8_t)(word >> 8))] = u;
+                regs[ip[1]] = u;
                 NEXT_AT(ip + OP_LEN_GET_LENGTH);
             }
             if (kind == CELL_OBJECT) {
                 uint64_t lv;
                 int lr = ibex_try_obj_get_length(vm, cage, obj, meta, &lv);
                 if (lr == 1) {
-                    regs[((uint8_t)(word >> 8))] = lv;
+                    regs[ip[1]] = lv;
                     NEXT_AT(ip + OP_LEN_GET_LENGTH);
                 } else if (lr == 2) {
-                    slow_callee = lv; slow_this = ov; slow_dst = ((uint8_t)(word >> 8)); slow_ret_ip = ip + OP_LEN_GET_LENGTH;
+                    slow_callee = lv; slow_this = ov; slow_dst = ip[1]; slow_ret_ip = ip + OP_LEN_GET_LENGTH;
                     goto L_call_getter_slow;
                 }
             }
@@ -459,7 +459,7 @@
                         && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
                         uint32_t len; memcpy(&len, obj + 4, 4);
                         double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
-                        regs[((uint8_t)(word >> 8))] = u;
+                        regs[ip[1]] = u;
                         NEXT_AT(ip + OP_LEN_GET_LENGTH);
                     }
                 }
@@ -467,18 +467,18 @@
         } else if ((ov & PTAG_MASK) == PTAG_STRING) {
             uint32_t len; memcpy(&len, cage + (uint32_t)ov + 4, 4);
             double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
-            regs[((uint8_t)(word >> 8))] = u;
+            regs[ip[1]] = u;
             NEXT_AT(ip + OP_LEN_GET_LENGTH);
         }
         PREP_SLOW();
         uint64_t r = ibex_slow_get_length(vm, ov);
         CHECK_SLOW_STATUS();
-        regs[((uint8_t)(word >> 8))] = r;
+        regs[ip[1]] = r;
         NEXT_AT(ip + OP_LEN_GET_LENGTH);
     }
 
     OP_LABEL(OP_PUT_OWN_BY_SLOT, put_own_slot) {
-        uint8_t obj_r = ((uint8_t)(word >> 8)), slot = ((uint8_t)(word >> 16)), val_r = ((uint8_t)(word >> 24));
+        uint8_t obj_r = ip[1], slot = ip[2], val_r = ip[3];
         uint64_t ov = regs[obj_r];
         uint64_t vv = regs[val_r];
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -501,27 +501,27 @@
 
     OP_LABEL(OP_NEW_OBJECT_WITH_PROTO, new_object_proto) {
         PREP_SLOW();
-        uint64_t r = ibex_slow_new_object_proto(vm, regs[((uint8_t)(word >> 16))], ((uint8_t)(word >> 24)));
+        uint64_t r = ibex_slow_new_object_proto(vm, regs[ip[2]], ip[3]);
         CHECK_SLOW_STATUS();
-        regs[((uint8_t)(word >> 8))] = r;
+        regs[ip[1]] = r;
         NEXT_AT(ip + OP_LEN_NEW_OBJECT_WITH_PROTO);
     }
     OP_LABEL(OP_DELETE_BY_ID, delete_by_id) {
         PREP_SLOW();
-        uint32_t r = ibex_slow_delete_by_id(vm, regs[((uint8_t)(word >> 16))], ((uint16_t)(word >> 24)));
+        uint32_t r = ibex_slow_delete_by_id(vm, regs[ip[2]], rd_u16(ip + 3));
         CHECK_SLOW_STATUS();
-        regs[((uint8_t)(word >> 8))] = ETAG_BOOL | r;
+        regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_DELETE_BY_ID);
     }
     OP_LABEL(OP_DELETE_BY_VAL, delete_by_val) {
         PREP_SLOW();
-        uint32_t r = ibex_slow_delete_by_val(vm, regs[((uint8_t)(word >> 16))], regs[((uint8_t)(word >> 24))]);
+        uint32_t r = ibex_slow_delete_by_val(vm, regs[ip[2]], regs[ip[3]]);
         CHECK_SLOW_STATUS();
-        regs[((uint8_t)(word >> 8))] = ETAG_BOOL | r;
+        regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_DELETE_BY_VAL);
     }
     OP_LABEL(OP_REQUIRE_OBJECT, require_object) {
-        uint64_t v = regs[((uint8_t)(word >> 8))];
+        uint64_t v = regs[ip[1]];
         if (__builtin_expect(v != ETAG_UNDEFINED && v != ETAG_NULL, 1)) {
             NEXT_AT(ip + OP_LEN_REQUIRE_OBJECT);
         }
@@ -533,12 +533,12 @@
     }
     OP_LABEL(OP_DEFINE_OWN, define_own) {
         /* @ref LLP 0007.026#3-settled-design — shared C CreateDataProperty fast path for flags == 0x1c */
-        if (__builtin_expect(((uint8_t)(word >> 32)) == 0x1cu
-            && ibex_try_create_data_prop_fast(vm, cage, regs[((uint8_t)(word >> 8))], regs[((uint8_t)(word >> 16))], regs[((uint8_t)(word >> 24))]), 1)) {
+        if (__builtin_expect(ip[4] == 0x1cu
+            && ibex_try_create_data_prop_fast(vm, cage, regs[ip[1]], regs[ip[2]], regs[ip[3]]), 1)) {
             NEXT_AT(ip + OP_LEN_DEFINE_OWN);
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
-        ibex_slow_define_own(vm, regs[((uint8_t)(word >> 8))], regs[((uint8_t)(word >> 16))], regs[((uint8_t)(word >> 24))], ((uint8_t)(word >> 32)));
+        ibex_slow_define_own(vm, regs[ip[1]], regs[ip[2]], regs[ip[3]], ip[4]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
         NEXT_AT(ip + OP_LEN_DEFINE_OWN);
     }
