@@ -54,11 +54,19 @@ pub(super) fn stringify_object_fast(
     val: Value,
     out: &mut Vec<u8>,
     ctx: &mut FastStringifyCtx,
+    mut cached: CachedShape,
 ) -> Result<bool, Value> {
     if ctx.visiting.len() > 512 {
         return Err(vm.make_range_error("JSON.stringify: maximum nesting depth exceeded"));
     }
-    if let Some(prim) = crate::es2024_ops::unbox_primitive(vm, val) {
+    let ptr = val.as_ptr().unwrap();
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Object) && matches!(cached, CachedShape::Unknown) {
+        cached = ctx.get_or_build_shape(vm, hdr.extra);
+    }
+    if matches!(cached, CachedShape::Uncacheable)
+        && let Some(prim) = crate::es2024_ops::unbox_primitive(vm, val)
+    {
         if prim.is_number() {
             let n = crate::coerce::to_number(vm, val)?;
             write_number_fast(out, n);
@@ -81,8 +89,6 @@ pub(super) fn stringify_object_fast(
         }
     }
 
-    let ptr = val.as_ptr().unwrap();
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Array) => {
             if ctx
@@ -190,7 +196,6 @@ pub(super) fn stringify_object_fast(
             let res: Result<bool, Value> = (|| {
                 out.push(b'{');
                 let shape_id = hdr.extra;
-                let cached = ctx.get_or_build_shape(scope.vm_ref(), shape_id);
                 match cached {
                     CachedShape::Ready {
                         start,

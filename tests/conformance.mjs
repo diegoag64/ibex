@@ -66,6 +66,23 @@ const values = [1879617340194654.25, -1566965896481983.25, -0, 5e-324, 1e-7, 1e-
 const object = {1879617340194654.25: 1};
 console.log(values.map(String).join(','), JSON.stringify(values), Object.keys(object)[0], object[values[0]]);
 ` },
+  { name: 'json-shape-after-tojson', src: `
+    const row = {first: 1, second: 2};
+    const boxed = Object(3);
+    boxed.valueOf = () => 4;
+    row.first = {toJSON() { delete row.second; row.extra = 5; return boxed; }};
+    const changing = {a: 1, toJSON() { delete this.a; this.b = 6; return this; }};
+    console.log(JSON.stringify([{first: 0, second: 0}, row, changing, Object(Symbol("x"))]));
+  ` },
+  { name: 'latin1-split-replace-boundaries', src: `
+    const fields = ("xé".repeat(40) + "|").repeat(16).split("|");
+    console.log(fields.length, fields[0].length, fields[15].charCodeAt(79), fields[16].length);
+    for (const length of [126, 127, 128, 129]) {
+      const text = "é".repeat(length) + "x";
+      console.log(text.replace(/x/, "ÿ").length, text.replace(/x/, "ÿ").charCodeAt(length));
+    }
+    console.log("aééb".replace(/é/g, "X"), "aéb".replace(/(é)/, "[$1]"));
+  ` },
   { name: 'json-roundtrip', src: `const obj = { s: "hi\\n\\"q\\"", n: [1, -2.5, 0], b: [true, false, null] }; const j = JSON.stringify(obj); console.log(j, JSON.parse(j).n[1]);` },
   { name: 'typed-arrays-all', src: `const u8 = new Uint8Array([1, 255]); const i16 = new Int16Array([-10, 300]); const f32 = new Float32Array([1.5]); const f64 = new Float64Array([3.25]); console.log(u8[1], i16[0], f32[0], f64[0], ArrayBuffer.isView(u8), ArrayBuffer.isView([]));` },
   { name: 'date-uri-clone', src: `const d = new Date(0); console.log(d.getTime(), d.toISOString(), encodeURIComponent("a b&c=1"), decodeURIComponent("a%20b%26c%3D1"), structuredClone({ k: [1, 2] }).k[1]);` },

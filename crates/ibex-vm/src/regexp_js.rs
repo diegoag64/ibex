@@ -1023,6 +1023,35 @@ pub fn string_replace_regexp(
         return Ok(orig);
     }
 
+    // @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — bounded single-match replacement
+    let replacement = vm.root_at(saved + 2);
+    if flat.len() == 1 && replacement.is_string() {
+        let original = vm.root_at(saved);
+        let (src, src_wide, _, _) = unsafe { string_parts(&vm.heap, original.as_ptr().unwrap()) };
+        let (rep, rep_wide, _, _) = unsafe { string_parts(&vm.heap, replacement.as_ptr().unwrap()) };
+        let (start, end) = flat.match_span(0);
+        if start == end && rep.is_empty() {
+            vm.pop_roots(saved);
+            return Ok(original);
+        }
+        let mut short = [0u8; 128];
+        if !src_wide && !rep_wide
+            && rep.len() <= short.len()
+            && src.len() - (end - start) <= short.len() - rep.len()
+            && !rep.contains(&b'$')
+        {
+            let suffix = start + rep.len();
+            let len = suffix + (src.len() - end);
+            short[..start].copy_from_slice(&src[..start]);
+            short[start..suffix].copy_from_slice(rep);
+            short[suffix..len].copy_from_slice(&src[end..]);
+            vm.pop_roots(saved);
+            return vm.alloc_ascii_fast(&short[..len])
+                .map(Value::from_string)
+                .map_err(|_| vm.make_range_error("Out of memory"));
+        }
+    }
+
     let repl_is_fn = is_callable(vm, vm.root_at(saved + 2));
     let repl_str = if repl_is_fn {
         String::new()

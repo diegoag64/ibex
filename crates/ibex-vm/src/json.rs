@@ -2,7 +2,7 @@
 //!
 //! - Single-pass SIMD `scan_json_string_ascii` (NEON / SSE2 / AVX2 / SWAR) finding both
 //!   special bytes (`< 0x20`, `"`, `\`) and non-ASCII (`>= 0x80`) in one memory pass.
-//! - Per-parse 256-entry shape key-prediction table matching raw `"key":` bytes in one `memcmp`.
+//! - Per-parse shape key-prediction table matching raw `"key":` bytes in one `memcmp`.
 //! - Exact-capacity `temp_roots`-staged `parse_array` (zero array resizes or over-allocation).
 //! - Serializer lives in `crate::json_stringify`.
 //!
@@ -214,14 +214,25 @@ pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
 }
 
 fn json_parse_bytes_inner(vm: &mut Vm, bytes: &[u8], allow_wtf8: bool) -> Result<Value, Value> {
-    let mut p = Parser {
+    if bytes.len() <= 256 {
+        return parse_with_caches::<1, 1>(vm, bytes, allow_wtf8);
+    }
+    parse_with_caches::<32, 64>(vm, bytes, allow_wtf8)
+}
+
+fn parse_with_caches<const KEYS: usize, const PRED: usize>(
+    vm: &mut Vm,
+    bytes: &[u8],
+    allow_wtf8: bool,
+) -> Result<Value, Value> {
+    let mut p = Parser::<KEYS, PRED> {
         bytes,
         pos: 0,
         depth: 0,
         allow_wtf8,
-        key_cache: [(0, 0, 0); 32],
-        trans_cache: [(0, 0, 0, 0); 32],
-        key_pred: [KeyPred::EMPTY; 64],
+        key_cache: [(0, 0, 0); KEYS],
+        trans_cache: [(0, 0, 0, 0); KEYS],
+        key_pred: [KeyPred::EMPTY; PRED],
     };
     let val = p.parse_value(vm)?;
     p.skip_ws();
@@ -297,20 +308,20 @@ impl KeyPred {
     };
 }
 
-struct Parser<'a> {
+struct Parser<'a, const KEYS: usize, const PRED: usize> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
     allow_wtf8: bool,
     /// Open-addressed cache mapping `(start, len)` of a previously seen JSON key slice -> `atom_id`.
-    key_cache: [(u32, u16, u32); 32],
+    key_cache: [(u32, u16, u32); KEYS],
     /// Open-addressed shape transition cache `(cur_shape, atom) -> (next_shape, slot)`.
-    trans_cache: [(u32, u32, u32, u16); 32],
+    trans_cache: [(u32, u32, u32, u16); KEYS],
     /// Per-parse direct-mapped key predictor: `parent_shape -> expected raw "\"key\":" slice + (next_shape, slot)`.
-    key_pred: [KeyPred; 64],
+    key_pred: [KeyPred; PRED],
 }
 
-impl<'a> Parser<'a> {
+impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
     #[inline(always)]
     fn skip_ws(&mut self) {
         if self.pos < self.bytes.len() && self.bytes[self.pos] > b' ' {
@@ -328,6 +339,7 @@ impl<'a> Parser<'a> {
         vm.make_error_with_proto(vm.roots.intrinsics.syntax_error_proto, "SyntaxError", msg)
     }
 
+    #[inline]
     fn parse_value(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.skip_ws();
         if self.pos >= self.bytes.len() {
@@ -385,6 +397,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_object(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '{'
         let obj = alloc_object_nursery_json(vm, vm.roots.intrinsics.object_proto, 8)
@@ -406,7 +419,7 @@ impl<'a> Parser<'a> {
             // @ref LLP 0007.012#22-tight-jsonparse-hot-loop-cratesibex-vmsrcjsonrs — inline word-wise key compare & deferred shape write
             if fast_inline {
                 let mut matched_pred: Option<(usize, u32, u16)> = None;
-                let pred = self.key_pred[(cur_shape as usize) & 63];
+                let pred = self.key_pred[(cur_shape as usize) & (PRED - 1)];
                 let plen = pred.raw_len as usize;
                 let rstart = pred.raw_start as usize;
                 if plen > 0
@@ -487,7 +500,7 @@ impl<'a> Parser<'a> {
                 }
             };
             if fast_inline {
-                let tslot = ((cur_shape.wrapping_mul(31) ^ atom) as usize) & 31;
+                let tslot = ((cur_shape.wrapping_mul(31) ^ atom) as usize) & (KEYS - 1);
                 let (cs, ca, ns, sl) = self.trans_cache[tslot];
                 let hit = if cs == cur_shape && ca == atom && ns != 0 {
                     Some((ns, sl))
@@ -507,8 +520,7 @@ impl<'a> Parser<'a> {
                 };
                 if let Some((next_shape, slot)) = hit {
                     if !had_escape && key_raw_len <= 64 && key_raw_start <= u32::MAX as usize {
-                        let slot_idx = (cur_shape as usize) & 63;
-                        self.key_pred[slot_idx] = KeyPred {
+                        self.key_pred[(cur_shape as usize) & (PRED - 1)] = KeyPred {
                             parent_shape: cur_shape,
                             raw_start: key_raw_start as u32,
                             next_shape,
@@ -519,7 +531,7 @@ impl<'a> Parser<'a> {
                             let mut raw_bytes = [0u8; 28];
                             raw_bytes[..key_raw_len]
                                 .copy_from_slice(&self.bytes[key_raw_start..key_raw_start + key_raw_len]);
-                            vm.caches.json_pred[slot_idx] = crate::abi::JsonKeyPredEntry {
+                            vm.caches.json_pred[(cur_shape as usize) & 63] = crate::abi::JsonKeyPredEntry {
                                 parent_shape: cur_shape,
                                 next_shape,
                                 slot,
@@ -577,6 +589,7 @@ impl<'a> Parser<'a> {
         Ok(res)
     }
 
+    #[inline(never)]
     fn parse_array(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '['
         self.skip_ws();
@@ -693,7 +706,7 @@ impl<'a> Parser<'a> {
                 let slice = &self.bytes[start..self.pos];
                 let len = slice.len();
                 self.pos += 1;
-                let slot = (h as usize) & 31;
+                let slot = (h as usize) & (KEYS - 1);
                 let (cs, cl, catom) = self.key_cache[slot];
                 let cs = cs as usize;
                 let cl = cl as usize;

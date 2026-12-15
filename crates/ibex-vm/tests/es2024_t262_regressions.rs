@@ -340,3 +340,25 @@ fn array_index_destructuring_does_not_poison_synth_pic() {
         vm_cache.slow_get_by_id_cnt
     );
 }
+
+#[test]
+fn string_split_rechecks_primitive_separator_method_after_prototype_changes() {
+    let src = r#"
+        const small = "a|b";
+        const large = small.repeat(512);
+        const sizes = [small.split("|").length, large.split("|").length];
+        Object.defineProperty(String.prototype, Symbol.split, {
+            configurable: true,
+            get() { return (text) => text.length; }
+        });
+        sizes.push(small.split("|"), large.split("|"));
+        delete String.prototype[Symbol.split];
+        sizes.push(small.split("|").length, large.split("|").length);
+        globalThis.__out = sizes.join(",");
+    "#;
+    let bc = compile_source(src, &CompileOptions::default()).expect("compile");
+    let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).expect("vm");
+    vm.run_module(bc).expect("run");
+    let out = vm.get_global("__out");
+    assert_eq!(unsafe { heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) }, "2,513,3,1536,2,513");
+}

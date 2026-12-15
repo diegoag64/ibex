@@ -408,6 +408,7 @@ impl Vm {
         self.state.args_cache_epoch = 0;
         self.state.iter_proto_clean_epoch = 0;
         self.state.ta_subarray_clean_epoch = 0;
+        self.state.string_split_clean_epoch = 0;
     }
 
     /// Complete shared intrinsic-graph hardening (`immutable_prototype` + frozen intrinsics,

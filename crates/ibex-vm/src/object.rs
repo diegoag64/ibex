@@ -27,6 +27,24 @@ pub use crate::typed_array::{
     alloc_array_buffer, alloc_typed_array, typed_array_get, typed_array_set,
 };
 
+pub(super) fn proto_chain_has_prop(vm: &Vm, start_proto: HeapPtr32, atom: u32) -> bool {
+    let mut cur = start_proto;
+    let mut depth = 0usize;
+    while !cur.is_null() && depth < 64 {
+        let raw = vm.heap.ptr_to_raw(cur);
+        let hdr = unsafe { *(raw as *const CellHeader) };
+        if hdr.kind() != Some(CellKind::Object) {
+            return true; // Conservative on non-ordinary prototype
+        }
+        if vm.shapes.lookup(hdr.extra, atom).is_some() {
+            return true;
+        }
+        cur = unsafe { (*(raw as *const ObjectCell)).proto };
+        depth += 1;
+    }
+    depth >= 64
+}
+
 /// Mutable slice over an `ObjectCell`'s inline `SmallValue` slots.
 ///
 /// # Safety

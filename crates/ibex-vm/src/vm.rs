@@ -418,6 +418,7 @@ impl Vm {
             uint8_array_proto: HeapPtr32::NULL,
             int32_array_proto: HeapPtr32::NULL,
             float64_array_proto: HeapPtr32::NULL,
+            string_split_clean_epoch: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);

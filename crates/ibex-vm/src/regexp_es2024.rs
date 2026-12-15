@@ -1109,6 +1109,56 @@ pub fn builtin_string_search(vm: &mut Vm, this_val: Value, arg: Value) -> Result
     scope.vm().call_value(s_fn, rx_live, &[s_live])
 }
 
+/// @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — one-byte separator and payload
+fn split_latin1_byte(vm: &mut Vm, subject: Value, separator: Value) -> Option<Result<Value, Value>> {
+    let delimiter = {
+        let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, separator.as_ptr()?) };
+        if wide || raw.len() != 1 {
+            return None;
+        }
+        raw[0]
+    };
+    let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, subject.as_ptr()?) };
+    if wide {
+        return None;
+    }
+    // Allocating the result and its substrings may move either input.
+    let bytes = raw.to_owned();
+    Some((|| {
+        let mut scope = vm.root_scope();
+        let arr = alloc_array(scope.vm(), 4, ElementsKind::PackedValues)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let result = scope.root(Value::from_object(arr));
+        let mut rest = bytes.as_slice();
+        loop {
+            let end = crate::simd::find_byte_simd(rest, delimiter);
+            let piece = &rest[..end.unwrap_or(rest.len())];
+            let ptr = scope.vm()
+                .alloc_ascii_fast(piece)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let arr = scope.get_ptr(result);
+            array_push(scope.vm(), arr, Value::from_string(ptr))
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let Some(end) = end else { break };
+            rest = &rest[end + 1..];
+        }
+        Ok(scope.get(result))
+    })())
+}
+
+fn string_proto_has_no_split(vm: &mut Vm) -> bool {
+    let epoch = vm.shapes.proto_epoch;
+    if epoch != 0 && vm.state.string_split_clean_epoch == epoch {
+        return true;
+    }
+    let split = vm.roots.atoms.intern_symbol(SYM_SPLIT);
+    if crate::object::proto_chain_has_prop(vm, vm.roots.intrinsics.string_proto, split) {
+        return false;
+    }
+    vm.state.string_split_clean_epoch = epoch;
+    true
+}
+
 /// ES2024 §22.1.3.22 `String.prototype.split(separator, limit)`.
 pub fn builtin_string_split(
     vm: &mut Vm,
@@ -1117,6 +1167,12 @@ pub fn builtin_string_split(
     lim_arg: Value,
 ) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "split")?;
+    let string_split_clean = sep_arg.is_string() && string_proto_has_no_split(vm);
+    if this_val.is_string() && string_split_clean && lim_arg.is_undefined()
+        && let Some(result) = split_latin1_byte(vm, this_val, sep_arg)
+    {
+        return result;
+    }
     if this_val.is_string()
         && (lim_arg.is_undefined() || lim_arg.is_number())
         && is_plain_fast_regexp(vm, sep_arg)
@@ -1144,7 +1200,7 @@ pub fn builtin_string_split(
     let h_this = scope.root(this_val);
     let h_sep = scope.root(sep_arg);
     let h_lim = scope.root(lim_arg);
-    if sep_arg.is_object() {
+    if !string_split_clean && !sep_arg.is_null() && !sep_arg.is_undefined() {
         let a_sym = scope.vm().roots.atoms.intern_symbol(SYM_SPLIT);
         let splitter = get_prop_result(scope.vm(), sep_arg, a_sym, None)?;
         if !splitter.is_undefined() && !splitter.is_null() {

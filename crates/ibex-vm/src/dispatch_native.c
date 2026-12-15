@@ -255,6 +255,8 @@ static __attribute__((noinline)) int ibex_try_call_native_fast_tail(
     } else if (bid == BID_ARRAY_CTOR && slow_argc <= 1u) {
         if (inline_try_array_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
     } else if (bid == BID_STRING_SPLIT && slow_argc == 1u) {
+        if ((slow_args[0] & PTAG_MASK) == PTAG_STRING
+            && (!vm->proto_epoch || vm->string_split_clean_epoch != vm->proto_epoch)) return 0;
         return ibex_call_str_split_fast(vm, cage, slow_this, slow_args[0], out_res);
     } else if ((bid == BID_ARRAY_FOR_EACH || bid == BID_ARRAY_SOME || bid == BID_ARRAY_EVERY) && slow_argc >= 1u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {

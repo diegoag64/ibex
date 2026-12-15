@@ -9,7 +9,7 @@
 //! @ref LLP 0008#12-targeted-rust-native-optimizations — zero-clone flat-arena JSON.stringify
 
 use crate::json::{write_escaped_ascii, write_i64};
-use crate::object::{alloc_object_with_proto, put_own_prop_unchecked};
+use crate::object::{alloc_object_with_proto, proto_chain_has_prop, put_own_prop_unchecked};
 use crate::root::VmScratch;
 use crate::shape::{PROP_ENUMERABLE, SHAPE_FLAG_DICT, SHAPE_FLAG_HAS_ACCESSOR};
 use crate::string::{heap_string_to_rust, js_f64_to_string, string_parts};
@@ -238,6 +238,12 @@ impl FastStringifyCtx {
         if (sh.flags & (SHAPE_FLAG_DICT | SHAPE_FLAG_HAS_ACCESSOR)) != 0 {
             return CachedShape::Uncacheable;
         }
+        // Boxed primitives require coercion before their own properties are considered.
+        if vm.roots.atoms.lookup_internal(crate::es2024_ops::PRIM_VALUE_KEY)
+            .is_some_and(|atom| vm.shapes.lookup(shape_id, atom).is_some())
+        {
+            return CachedShape::Uncacheable;
+        }
         let has_own_to_json = vm.shapes.lookup(shape_id, self.a_to_json).is_some();
         let keys = crate::descriptor::order_own_prop_keys(
             &vm.roots.atoms,
@@ -271,24 +277,6 @@ impl FastStringifyCtx {
             all_ascii_keys,
         }
     }
-}
-
-pub(super) fn proto_chain_has_prop(vm: &Vm, start_proto: HeapPtr32, atom: u32) -> bool {
-    let mut cur = start_proto;
-    let mut depth = 0usize;
-    while !cur.is_null() && depth < 64 {
-        let raw = vm.heap.ptr_to_raw(cur);
-        let hdr = unsafe { *(raw as *const CellHeader) };
-        if hdr.kind() != Some(CellKind::Object) {
-            return true; // Conservative on non-ordinary prototype
-        }
-        if vm.shapes.lookup(hdr.extra, atom).is_some() {
-            return true;
-        }
-        cur = unsafe { (*(raw as *const ObjectCell)).proto };
-        depth += 1;
-    }
-    depth >= 64
 }
 
 /// Full ECMA-262 `JSON.stringify(value, replacer?, space?)` supporting `toJSON(key)`,
@@ -739,7 +727,7 @@ pub(super) fn stringify_val_fast(
             return Ok(false);
         }
         // Serialize returned object WITHOUT re-invoking toJSON on it!
-        return stringify_object_fast(vm, converted, out, ctx);
+        return stringify_object_fast(vm, converted, out, ctx, CachedShape::Unknown);
     }
 
     if !val.is_object() {
@@ -751,12 +739,14 @@ pub(super) fn stringify_val_fast(
     let ptr0 = val.as_ptr().unwrap();
     let raw0 = vm.heap.ptr_to_raw(ptr0);
     let hdr0 = unsafe { *(raw0 as *const CellHeader) };
+    let mut cached = CachedShape::Unknown;
     let skip_to_json = match hdr0.kind() {
         Some(CellKind::Object) => {
             let proto = unsafe { (*(raw0 as *const ObjectCell)).proto };
             if proto == vm.roots.intrinsics.object_proto && !ctx.obj_proto_has_to_json {
+                cached = ctx.get_or_build_shape(vm, hdr0.extra);
                 matches!(
-                    ctx.get_or_build_shape(vm, hdr0.extra),
+                    cached,
                     CachedShape::Ready {
                         has_own_to_json: false,
                         ..
@@ -806,10 +796,11 @@ pub(super) fn stringify_val_fast(
             }
             return Ok(false);
         }
+        cached = CachedShape::Unknown; // A callback may replace the object or change its shape.
         converted
     };
 
-    stringify_object_fast(vm, val, out, ctx)
+    stringify_object_fast(vm, val, out, ctx, cached)
 }
 
 
