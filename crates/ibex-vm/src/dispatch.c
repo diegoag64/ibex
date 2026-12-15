@@ -18,11 +18,6 @@
 #include "dispatch_arith_laser.h"
 #endif
 
-/*
- * Shared zero-GC-safepoint C fast paths for hot native builtins.
- * Used by both `dispatch.c` (`L_call_native_slow`) and `ibex-aot` (avoiding
- * register spills and Rust FFI crossings on hot string/array/map/set/math calls).
- */
 /* 2-way set-associative unified mega_get probe (GetById, ObjectCell .length, Symbol GetByVal).
  * @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — 2-way unified mega_get probe
  */
@@ -1364,7 +1359,18 @@ L_call_native_slow: {
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
-            if (__builtin_expect(nbid == BID_INVOKE_HOST_CAP, 0)) {
+            /* @ref LLP 0007.019#25-high-frequency-c-builtins--op_add-str--i32-dispatch_fast_w16c-dispatch_nativec-dispatch_arithincc — direct native builtin selection */
+            uint64_t leaf;
+            if (nbid == BID_OBJECT_KEYS || nbid == BID_ARRAY_PUSH) {
+                int hit = nbid == BID_OBJECT_KEYS
+                    ? ibex_try_call_builtin_extra(vm, cage, nbid, slow_args, slow_argc, &leaf)
+                    : ibex_try_call_extra_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &leaf);
+                if (hit) { regs[slow_dst] = leaf; NEXT_AT(slow_ret_ip); }
+            } else if (nbid == BID_ARRAY_IS_ARRAY && slow_argc == 1u
+                && inline_try_array_is_array(vm, cage, slow_args[0], &leaf)) {
+                regs[slow_dst] = leaf;
+                NEXT_AT(slow_ret_ip);
+            } else if (__builtin_expect(nbid == BID_INVOKE_HOST_CAP, 0)) {
                 uint64_t nres = ETAG_UNDEFINED;
                 if (__builtin_expect(ibex_try_call_cap_fast(vm, nf, nhdr, slow_args, slow_argc, &nres), 1)) {
                     regs[slow_dst] = nres;
