@@ -98,6 +98,7 @@ pub struct HttpConnection {
 /// Events posted from the Tokio HTTP server tasks into the single-threaded VM `EventLoop`.
 pub enum HttpServerEvent {
     SocketData { id: u64, bytes: Bytes, ack: oneshot::Sender<bool> },
+    PeerEnd { id: u64 },
     Connected {
         ready: Option<oneshot::Sender<(bool, pipeline::HeaderLimits)>>,
         server_id: u64,
@@ -1358,6 +1359,7 @@ pub fn handle_http_server_event(
 ) -> Result<(), VmError> {
     match ev {
         HttpServerEvent::SocketData { id, bytes, ack } => input::deliver(vm, server_handle_root, id, bytes, ack)?,
+        HttpServerEvent::PeerEnd { id } => connection::peer_end(vm, server_handle_root, id)?,
         HttpServerEvent::Connected { server_id, connection, ready, .. } => {
             connection::deliver(vm, server_handle_root, server_id, connection, ready)?
         }

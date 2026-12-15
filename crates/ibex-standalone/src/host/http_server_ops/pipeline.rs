@@ -185,6 +185,7 @@ pub(super) struct Pipeline {
     streaming: std::sync::Weak<InFlight>,
     enabled: bool,
     rejected: bool,
+    peer_ended: bool,
     prefix: Prefix,
     limits: HeaderLimits,
     head: HeadBudget,
@@ -351,6 +352,7 @@ impl Pipeline {
             streaming: std::sync::Weak::new(),
             enabled: true,
             rejected: false,
+            peer_ended: false,
             prefix: Prefix::default(),
             limits,
             head: HeadBudget::default(),
@@ -515,6 +517,27 @@ impl Pipeline {
         self.rejected
     }
 
+    pub(super) fn awaiting_close(&self) -> bool {
+        self.peer_ended && self.buffered.is_empty()
+    }
+
+    // @ref LLP 0019.003#5-http-server — EOF can arrive before the VM
+    // has seen the request or after the last response has drained. Order
+    // it behind admitted heads and keep their bytes for Hyper replay.
+    pub(super) fn end_input(&mut self) -> bool {
+        if !self.enabled
+            || !self.observed.is_empty()
+            || (!self.holding() && !self.connection.upload_complete())
+        {
+            return false;
+        }
+        let event = HttpServerEvent::PeerEnd {
+            id: self.connection.id,
+        };
+        self.peer_ended = self.tx.send(HostEvent::HttpServer(event)).is_ok();
+        self.peer_ended
+    }
+
     pub(super) fn read(
         &mut self,
         cx: &mut Context<'_>,
@@ -522,6 +545,11 @@ impl Pipeline {
         bytes: &mut Vec<u8>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        // Return via Tracked's ordinary read-ahead path so each response
+        // registers a fresh reader wakeup for any remaining buffered heads.
+        if self.peer_ended {
+            return Poll::Pending;
+        }
         if let Some(admitted) = self.admitted.as_mut() {
             if ready!(Pin::new(admitted).poll(cx)).is_err() {
                 return Poll::Pending;
@@ -583,6 +611,9 @@ impl Pipeline {
             let mut input = buf.take(MAX_BYTES - bytes.len());
             ready!(Pin::new(&mut *io).poll_read(cx, &mut input))?;
             if input.filled().is_empty() {
+                if self.parsed == bytes.len() && self.end_input() {
+                    return Poll::Pending;
+                }
                 return Poll::Ready(Ok(()));
             }
             bytes.extend_from_slice(input.filled());

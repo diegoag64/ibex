@@ -356,6 +356,7 @@ export function init(host, handle) {
   return {
     onHttpConnection: handle._ctx.turn(onHttpConnection),
     onHttpSocketData: handle._ctx.turn((id, bytes) => handle._ctx.httpSocketData(id, bytes)),
+    onHttpPeerEnd: handle._ctx.turn(id => handle._ctx.httpPeerEnd(id)),
     onHttpRequest: handle._ctx.turn(onHttpRequest),
     onHttpUpload: handle._ctx.turn(onHttpUpload),
     onHttpClientClosed,
@@ -401,6 +402,20 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   ctx.httpSocketId = socket => {
     const id = socket?._connectionId;
     return id && connections.get(id) === socket && !socket.destroyed ? id : 0;
+  };
+  function pendingReply(socket) {
+    return (socket._response && !socket._response.writableEnded) ||
+      socket._following?.some(res => !res.writableEnded);
+  }
+  ctx.httpPeerEnd = id => {
+    const socket = connections.get(id);
+    if (!socket || socket.destroyed) return false;
+    const complete = !pendingReply(socket);
+    socket._endingHttp = complete;
+    socket.writableEnded = socket._eof = true;
+    socket.writable = false;
+    socket._endRead();
+    return complete && !socket.destroyed;
   };
   ctx.httpSocketData = (id, bytes) => {
     const socket = connections.get(id);
@@ -540,8 +555,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       // @ref LLP 0019.003#5-http-server — res.end() can leave a body
       // in both queues. Drain those writes before closing the transport.
       // With no completed reply the peer can only observe an abort.
-      if ((this._response && !this._response.writableEnded) ||
-          this._following?.some(res => !res.writableEnded)) return this.destroy();
+      if (pendingReply(this)) return this.destroy();
       this._endingHttp = this.writableEnded = true;
       this.writable = false;
       host.httpSrvCloseConnection(this._connectionId, false, true);

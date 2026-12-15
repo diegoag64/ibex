@@ -2,6 +2,69 @@
 use super::check_http_client;
 
 #[test]
+fn peer_eof_drains_completed_pipeline_replies_in_order() {
+    check_http_client(
+        "peer-end.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+setTimeout(() => { throw Error('timeout'); },10000).unref();
+const body = 'abc'.repeat(16384);
+let requests=0, ended=0, closed=0;
+const server = http.createServer((req,res) => {
+  requests++;
+  res.once('close',() => closed++);
+  if (req.url === '/wait') return;
+  const send = () => {
+    res.setHeader('Content-Length',body.length+1);
+    res.write(req.url.slice(1));
+    res.end(body);
+  };
+  if (+req.url.slice(1) % 2) process.nextTick(send);
+  else send();
+});
+server.on('connection',socket => socket.once('end',() => {
+  assert.equal(socket.readableEnded,true);
+  assert.equal(socket.writableEnded,true);
+  ended++;
+}));
+async function read(paths, late) {
+  const wire = paths.map(p=>'GET /'+p+' HTTP/1.1\r\nHost: localhost\r\n\r\n').join('');
+  const socket = net.connect(server.address().port,'127.0.0.1',()=>{
+    if (late) socket.write(wire);
+    else socket.end(wire);
+  });
+  let replies = '';
+  for await (const chunk of socket) {
+    replies += chunk;
+    if (late && replies.endsWith(body)) socket.end();
+  }
+  return replies;
+}
+server.listen(0,'127.0.0.1',async () => {
+  const burst = Array.from({length:35},(_,i)=>i%10);
+  for (const paths of [[0],[1],[2],burst]) {
+    let replies = await read(paths,paths[0]===2);
+    for (const path of paths) {
+      assert.match(replies,/^HTTP\/1.1 200 OK\r\n/);
+      const i = replies.indexOf('\r\n\r\n') + 4;
+      assert.equal(replies.slice(i,i+1+body.length),path+body);
+      replies = replies.slice(i+1+body.length);
+    }
+    assert.equal(replies,'');
+  }
+  assert.equal(await read(['wait']),'');
+  server.close(() => {
+    assert.deepEqual([requests,ended,closed],[39,5,39]);
+    console.log('drained');
+  });
+});
+"#,
+        "drained\n",
+    );
+}
+
+#[test]
 fn node_server_counts_request_fields_and_header_bytes_before_dispatch() {
     check_http_client(
         "server-limits.cjs",

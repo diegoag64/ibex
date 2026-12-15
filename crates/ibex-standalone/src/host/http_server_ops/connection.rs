@@ -321,7 +321,7 @@ impl AsyncRead for Tracked {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         let mut pipe = this.pipeline.lock().unwrap();
-        if pipe.stopped() {
+        if pipe.stopped() || pipe.awaiting_close() {
             return Poll::Pending;
         }
         let mut reader = input::Reader {
@@ -341,6 +341,9 @@ impl AsyncRead for Tracked {
         let result = if pipe.buffered.is_empty() {
             let result = Pin::new(&mut reader).poll_read(cx, buf);
             let bytes = &buf.filled()[n..];
+            if bytes.is_empty() && matches!(result, Poll::Ready(Ok(()))) && pipe.end_input() {
+                return Poll::Pending;
+            }
             let len = pipe.split(bytes, &this.tail);
             if len < bytes.len() {
                 pipe.buffered.extend_from_slice(&bytes[len..]);
@@ -690,6 +693,27 @@ impl Listener {
             id: c.id,
         }));
     }
+}
+
+// @ref LLP 0019.003#5-http-server — ask after the dispatched handlers
+// have run. Hyper must only drain replies that JS has actually ended.
+pub(super) fn peer_end(vm: &mut Vm, root: Option<usize>, id: u64) -> Result<(), VmError> {
+    let Some(c) = HTTP_CONNECTIONS.with_borrow(|m| m.get(&id).cloned()) else {
+        return Ok(());
+    };
+    let Some(root) = root else {
+        c.close.notify_one();
+        return Ok(());
+    };
+    let key = vm.roots.atoms.intern("onHttpPeerEnd");
+    let callback = get_prop_by_atom(vm, vm.root_at(root), key);
+    let result = vm.call_value(callback, Value::UNDEFINED, &[Value::from_f64(id as f64)]);
+    if result == Ok(Value::TRUE) {
+        c.drain();
+    } else {
+        c.close.notify_one();
+    }
+    result.map(|_| ()).map_err(|exc| VmError::Thrown(vm.format_value(exc)))
 }
 
 pub(super) fn closed(vm: &mut Vm, root: Option<usize>, id: u64) {
