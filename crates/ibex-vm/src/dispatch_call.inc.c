@@ -592,6 +592,17 @@
     OP_LABEL(OP_CALL2, call2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT && regs[ip[4]] == UINT64_C(0x4000000000000000)) {
+            uint64_t header;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            uint64_t x = regs[ip[3]];
+            if ((header & UINT64_C(0xffffffff000000ff)) == (((uint64_t)BID_MATH_POW << 32) | CELL_NATIVE_FN)
+                    && x < FIRST_TAG_BITS) {
+                double value = u64_to_f64(x);
+                regs[dst] = f64_to_u64(value * value);
+                NEXT_AT(ip + OP_LEN_CALL2);
+            }
+        }
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
             new_regs[0] = regs[ip[3]];
             new_regs[1] = regs[ip[4]];
