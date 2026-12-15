@@ -27,15 +27,16 @@ export function init(host, handle) {
     try { _reSource.call(x); _reFlags.call(x); return true; } catch { return false; }
   }
 
-  function isMapInstance(x) {
-    if (!_mapSize) return x instanceof Map;
-    try { _mapSize.call(x); return true; } catch { return false; }
+  // @ref LLP 0019.003#63-script-contexts — the local proxy target has
+  // neither the original prototype nor the collection's internal slots.
+  const reference = value => handle._ctx.contextReference?.(value);
+  const collectionKind = value => reference(value)?.collection ?? host.collectionKind(value);
+  function prototype(value) {
+    const ref = reference(value);
+    return ref ? ref.prototype() : Object.getPrototypeOf(value);
   }
-
-  function isSetInstance(x) {
-    if (!_setSize) return x instanceof Set;
-    try { _setSize.call(x); return true; } catch { return false; }
-  }
+  const contents = value => reference(value)?.snapshot() ?? value;
+  const isPromise = value => host.isProxy(value) ? reference(value)?.promise === true : value instanceof Promise;
 
   function isArrayIndexKey(k, len) {
     if (typeof k !== "string" || k.length === 0) return false;
@@ -176,14 +177,15 @@ export function init(host, handle) {
     const aError = host.isNativeError(a) || a instanceof Error;
     const bError = host.isNativeError(b) || b instanceof Error;
     if (aError || bError) return aError && bError && errors(a,b,state);
+    const kind = collectionKind(a);
+    if (kind !== collectionKind(b) || kind === 7 || kind === 8 || isPromise(a) || isPromise(b)) return false;
+    if (kind === 1 || kind === 2) {
+      return collection(contents(a),contents(b),state,kind === 1) && properties(a,b,state,false,false);
+    }
     // A user-supplied toStringTag alone is not evidence of internal slots.
     if (brand === "[object Object]" && !(Symbol.toStringTag in a) && !(Symbol.toStringTag in b))
       return properties(a,b,state,false,false);
-    if (isMapInstance(a) || isMapInstance(b)) {
-      if (!isMapInstance(a) || !isMapInstance(b) || !collection(a,b,state,true)) return false;
-    } else if (isSetInstance(a) || isSetInstance(b)) {
-      if (!isSetInstance(a) || !isSetInstance(b) || !collection(a,b,state,false)) return false;
-    } else if (isRegExpInstance(a) || isRegExpInstance(b)) {
+    if (isRegExpInstance(a) || isRegExpInstance(b)) {
       if (!isRegExpInstance(a) || !isRegExpInstance(b) || _reSource.call(a) !== _reSource.call(b) ||
           _reFlags.call(a) !== _reFlags.call(b) || a.lastIndex !== b.lastIndex) return false;
     } else if (isArrayBufferInstance(a) || isSharedArrayBufferInstance(a)) {
@@ -191,8 +193,6 @@ export function init(host, handle) {
           isSharedArrayBufferInstance(a) !== isSharedArrayBufferInstance(b) ||
           !bytes(new Uint8Array(a),new Uint8Array(b),state.mode)) return false;
     } else if (isArrayBufferInstance(b) || isSharedArrayBufferInstance(b)) return false;
-    else if (a instanceof WeakMap || b instanceof WeakMap || a instanceof WeakSet ||
-             b instanceof WeakSet || a instanceof Promise || b instanceof Promise) return false;
     else if (typeof URL === "function" && (a instanceof URL || b instanceof URL)) {
       if (!(a instanceof URL) || !(b instanceof URL) || a.href !== b.href) return false;
     } else {
@@ -208,7 +208,7 @@ export function init(host, handle) {
   function same(a,b,state) {
     if (Object.is(a,b)) return true;
     if (!object(a) || !object(b)) return state.mode === loose && !object(a) && !object(b) && equivalent(a,b);
-    if (state.mode === strict && !state.skipPrototype && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b))
+    if (state.mode === strict && !state.skipPrototype && prototype(a) !== prototype(b))
       return false;
     // Only active pairs constrain cycles. Shared references in independent
     // branches, and failed unordered candidates, must not affect each other.
@@ -263,17 +263,17 @@ export function init(host, handle) {
       }
       end = "]";
       keys = Object.getOwnPropertyNames(value).filter(k => enumerable(value,k));
-    } else if (isMapInstance(value) || isSetInstance(value)) {
-      const map = isMapInstance(value);
-      const size = (map ? _mapSize : _setSize).call(value);
-      if (size === 0 || size > 1000) return inspect(value);
+    } else if (collectionKind(value) === 1 || collectionKind(value) === 2) {
+      const map = collectionKind(value) === 1, data = contents(value);
+      const size = (map ? _mapSize : _setSize).call(data);
+      if (size === 0 || size > 1000) return inspect(data);
       seen.add(value);
       const entries = [];
       if (map) {
-        for (const [key,item] of Map.prototype.entries.call(value))
+        for (const [key,item] of Map.prototype.entries.call(data))
           entries.push(render(key,seen) + " => " + render(item,seen));
       } else {
-        for (const item of Set.prototype.values.call(value)) entries.push(render(item,seen));
+        for (const item of Set.prototype.values.call(data)) entries.push(render(item,seen));
       }
       seen.delete(value);
       return (map ? "Map" : "Set") + "(" + size + ") {\n  " +
@@ -589,5 +589,5 @@ export function init(host, handle) {
   Object.assign(strictAssert,assert,aliases);
   modules["node:assert"] = assert;
   modules["node:assert/strict"] = strictAssert;
-  return { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance };
+  return { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance, collectionKind, isPromise };
 }

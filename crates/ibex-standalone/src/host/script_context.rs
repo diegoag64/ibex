@@ -245,10 +245,6 @@ fn inspect(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value
     super::proc_ops::dispatch_proc(vm, args, super::proc_ops::OP_INSPECT)
 }
 
-fn is_proxy(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
-    super::proc_ops::dispatch_proc(vm, args, super::proc_ops::OP_IS_PROXY)
-}
-
 impl Realm {
     fn new(strings: bool, wasm: bool) -> Result<Self, VmError> {
         let mut vm = Box::new(Vm::new(VmConfig {
@@ -312,8 +308,12 @@ impl Realm {
         let writer = alloc_external_native_fn(&mut vm, "inspect", id, 0)
             .map_err(|_| VmError::OutOfMemory)?;
         let writer = vm.push_root(Value::from_object(writer));
-        let id = register_named_external_native(&mut vm, "ibex-standalone/context-proxy", is_proxy);
-        let check = alloc_external_native_fn(&mut vm, "isProxy", id, 0)
+        let id = register_named_external_native(
+            &mut vm,
+            "ibex-standalone/context-kind",
+            super::proc_ops::context_kind,
+        );
+        let check = alloc_external_native_fn(&mut vm, "contextKind", id, 0)
             .map_err(|_| VmError::OutOfMemory)?;
         let args = [
             vm.root_at(root),

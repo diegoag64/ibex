@@ -7,7 +7,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   // a replaced prototype. Never consult a caller's own 'type' property.
   const cryptoType = typeof CryptoKey === "function" &&
     Object.getOwnPropertyDescriptor(CryptoKey.prototype,"type").get;
-  const { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance } = comparisons;
+  const { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance, collectionKind, isPromise } = comparisons;
   const { viewType } = handle._ctx;
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
 
@@ -466,7 +466,8 @@ export function init(host, handle, listenerAccess, comparisons) {
       isNativeError: (value) => host.isNativeError(value),
       // @ref LLP 0019.003#3-built-in-identity-and-discovery — the original
       // environment record uses an internal proxy for string coercion.
-      isProxy: value => value !== processEnv && !moduleNamespaces.has(value) && host.isProxy(value),
+      isProxy: value => value !== processEnv && !moduleNamespaces.has(value) && host.isProxy(value) &&
+        (handle._ctx.contextReference?.(value)?.proxy ?? true),
       isModuleNamespaceObject: value => moduleNamespaces.has(value),
       isKeyObject: handle._ctx.isKeyObject ?? (() => false),
       isCryptoKey(value) {
@@ -475,12 +476,12 @@ export function init(host, handle, listenerAccess, comparisons) {
       },
       // @ref LLP 0019.003#3-built-in-identity-and-discovery — InspectContainer
       // reads the internal kind even if the prototype or tag has changed.
-      isMap: value => host.collectionKind(value) === 1,
-      isSet: value => host.collectionKind(value) === 2,
-      isMapIterator: value => { const k=host.collectionKind(value); return k===3 || k===4; },
-      isSetIterator: value => { const k=host.collectionKind(value); return k===5 || k===6; },
-      isWeakMap: value => host.collectionKind(value) === 7,
-      isWeakSet: value => host.collectionKind(value) === 8,
+      isMap: value => collectionKind(value) === 1,
+      isSet: value => collectionKind(value) === 2,
+      isMapIterator: value => { const k=collectionKind(value); return k===3 || k===4; },
+      isSetIterator: value => { const k=collectionKind(value); return k===5 || k===6; },
+      isWeakMap: value => collectionKind(value) === 7,
+      isWeakSet: value => collectionKind(value) === 8,
       isArrayBufferView: ArrayBuffer.isView,
       isTypedArray: x => viewType.call(x) !== undefined,
       isDataView: x => ArrayBuffer.isView(x) && viewType.call(x) === undefined,
@@ -488,7 +489,7 @@ export function init(host, handle, listenerAccess, comparisons) {
       isSharedArrayBuffer: x => isSharedArrayBufferInstance(x),
       isDate: (x) => x instanceof Date,
       isRegExp: (x) => x instanceof RegExp,
-      isPromise: (x) => x instanceof Promise,
+      isPromise,
       isArrayBuffer: (x) => isArrayBufferInstance(x),
     },
   };

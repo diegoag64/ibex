@@ -185,6 +185,13 @@ export function init(host, handle) {
     const {depth,colors,maxArrayLength,maxStringLength,breakLength,numericSeparator} = options;
     const detailed = level > 0 || options.showHidden || options.getters || options.sorted ||
       options.compact === false || depth < 0;
+    // @ref LLP 0019.003#63-script-contexts — only the owning VM can
+    // inspect a collection's slots without invoking the reference traps.
+    const ref = object && ctx.contextReference?.(value);
+    if (ref && !ref.proxy) return ref.inspect([
+      depth === null ? Infinity : (depth ?? defaults.depth)+1-level, !!colors,
+      maxArrayLength ?? Infinity, maxStringLength ?? Infinity, breakLength, !!numericSeparator,
+    ]);
     const result = host.inspect(value,depth === null ? Infinity : (depth ?? defaults.depth)+1-level,
       !!colors, maxArrayLength === null ? Infinity : maxArrayLength, maxStringLength === null ? Infinity : maxStringLength,
       breakLength,!!numericSeparator,ctx.standalone && object ? !!detailed : undefined);

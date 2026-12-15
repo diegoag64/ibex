@@ -2,7 +2,7 @@
 // reference names an object in its owning VM. Sending a proxy back to
 // that VM recovers the original object, including on a nested callback.
 export function init() {
-  const {Array,ArrayBuffer,Date,Error,Map,Object,Proxy,Reflect,RegExp,Set,Symbol,TypeError} = globalThis;
+  const {Array,ArrayBuffer,Date,Error,Map,Object,Proxy,Reflect,RegExp,Set,Symbol,TypeError,WeakMap} = globalThis;
   const known = new Map();
   for (const key of Object.getOwnPropertyNames(Symbol))
     if (typeof Symbol[key] === "symbol") known.set(Symbol[key],key);
@@ -27,12 +27,26 @@ export function init() {
     }
     return [...names];
   }
+  const mapEach = Map.prototype.forEach, setEach = Set.prototype.forEach;
+  const foreign = new WeakMap();
+  connect.reference = value => foreign.get(value);
+  // @ref LLP 0019.003#63-script-contexts — reuse native copies only for
+  // one graph traversal. A getter can start an independent nested clone.
+  let copies;
+  connect.walk = (visit,value) => {
+    const previous = copies;
+    copies = new Map();
+    try { return visit(value); } finally { copies = previous; }
+  };
   connect.members = members;
   return connect;
-  function connect(root,inner,request,inspect,isProxy) {
+  function connect(root,inner,request,inspect,kindOf) {
+    const isProxy = value => kindOf(value) === -1;
     let direct = false;
     const locals = [root], ids = new Map([[root,0]]);
     const proxies = new Map(), refs = new Map();
+    const copyIds = new WeakMap();
+    let nextCopy = 0;
     function encode(value) {
       if (refs.has(value)) return ["back",refs.get(value)];
       if (!inner && value === root) return ["back",0];
@@ -41,10 +55,15 @@ export function init() {
         if (known.has(value)) return ["known",known.get(value)];
         const key = Symbol.keyFor(value);
         if (key !== undefined) return ["registry",key];
-      } else if (value === null || (type !== "object" && type !== "function") ||
-                 value instanceof Date || value instanceof RegExp ||
-                 value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+      } else if (value === null || (type !== "object" && type !== "function")) {
         return ["copy",value];
+      }
+      const tag = inner ? kindOf(value) : 0;
+      if (tag === 0 && (value instanceof Date || value instanceof RegExp ||
+          value instanceof ArrayBuffer || ArrayBuffer.isView(value))) {
+        if (!inner) return ["copy",value];
+        if (!copyIds.has(value)) copyIds.set(value,++nextCopy);
+        return ["copy",value,copyIds.get(value)];
       }
       if (!ids.has(value)) {
         ids.set(value,locals.length);
@@ -52,22 +71,41 @@ export function init() {
       }
       // Keep a native error copy, but recover the original when the
       // caller tests it against a constructor belonging to this realm.
-      if (value instanceof Error) return ["error",ids.get(value),[value,value.name]];
+      if (tag === 0 && value instanceof Error) return ["error",ids.get(value),[value,value.name]];
       if (type === "symbol") return ["symbol",ids.get(value),value.description];
-      return [Array.isArray(value) ? "array" : type,ids.get(value)];
+      if (tag === -4) return ["box",ids.get(value),encode(kindOf(value,true))];
+      // IsArray looks through proxies without calling traps, but throws
+      // on revocation. The reference itself can still cross the boundary.
+      let array;
+      try { array = Array.isArray(value); }
+      catch (err) {
+        if (tag !== -1) throw err;
+        return ["revoked",ids.get(value),type];
+      }
+      return [array ? "array" : type,ids.get(value),tag];
     }
     function decode([kind,value,description]) {
       switch (kind) {
-        case "copy": return value;
+        case "copy": {
+          if (!copies || description === undefined) return value;
+          // Each context numbers its copies independently.
+          if (!copies.has(copyIds)) copies.set(copyIds,new Map());
+          const table = copies.get(copyIds);
+          if (!table.has(description)) table.set(description,value);
+          return table.get(description);
+        }
         case "back": return locals[value];
         case "registry": return Symbol.for(value);
         case "known": return Symbol[value];
         case "keys": return value.map(decode);
+        case "map": return new Map(value.map(([k,v]) => [decode(k),decode(v)]));
+        case "set": return new Set(value.map(decode));
         case "descriptor": return descriptor(value,decode);
       }
       if (!proxies.has(value)) {
         const proxy = kind === "symbol" ? Symbol(description) :
-          kind === "error" ? description[0] : makeProxy(kind,value);
+          kind === "error" ? description[0] : kind === "box" ? Object(decode(description)) :
+          makeProxy(kind,value,description);
         if (kind === "error" && description[1] !== proxy.name)
           Object.defineProperty(proxy,"name",{value:description[1],configurable:true,writable:true});
         proxies.set(value,proxy);
@@ -86,6 +124,17 @@ export function init() {
       const obj = locals[id];
       if (op === "inspect" && inner) return encode(inspect(obj,...arg));
       if (op === "members" && inner) return ["keys", members(obj,key,arg,isProxy).map(encode)];
+      // @ref LLP 0019.003#63-script-contexts — snapshot only this level.
+      // Encode members as references so aliases and cycles survive the trip.
+      if (op === "entries" && inner) {
+        const entries = [];
+        if (kindOf(obj) === 1) {
+          mapEach.call(obj,(v,k) => entries.push([encode(k),encode(v)]));
+          return ["map",entries];
+        }
+        setEach.call(obj,v => entries.push(encode(v)));
+        return ["set",entries];
+      }
       if (op === "apply") return encode(Reflect.apply(obj,decode(key),arg.map(decode)));
       if (op === "construct") return encode(Reflect.construct(obj,arg.map(decode)));
       if (op === "keys") return ["keys",Reflect.ownKeys(obj).map(encode)];
@@ -104,7 +153,12 @@ export function init() {
         default: throw new TypeError("Unknown context operation");
       }
     }
-    function makeProxy(kind,id) {
+    function makeProxy(kind,id,tag) {
+      if (kind === "revoked") {
+        const pair = Proxy.revocable(tag === "function" ? function() {} : {},{});
+        pair.revoke();
+        return pair.proxy;
+      }
       // A bound function is constructible and has no fixed prototype property.
       const target = kind === "function" ? (function() {}).bind(null) : kind === "array" ? [] : {};
       const ask = (op,key,value) => request([id,op,encode(key),value]);
@@ -133,7 +187,7 @@ export function init() {
           Reflect.preventExtensions(target);
         }
       }
-      return new Proxy(target,{
+      const proxy = new Proxy(target,{
         getPrototypeOf(t) {
           return direct && id === 0 ? ask("prototype") : Reflect.getPrototypeOf(t);
         },
@@ -169,6 +223,16 @@ export function init() {
           return ok;
         }
       });
+      if (!inner) foreign.set(proxy,{
+        collection:tag > 0 ? tag : 0,
+        proxy:tag === -1,
+        promise:tag === -2,
+        cloneable:id !== 0 && (tag === 0 || tag === 1 || tag === 2),
+        prototype:() => ask("prototype"),
+        snapshot:() => ask("entries"),
+        inspect:options => request([id,"inspect",undefined,options]),
+      });
+      return proxy;
     }
 
     // Publish only changes since the last crossing. Enumerating descriptors

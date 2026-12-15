@@ -216,6 +216,36 @@ enum InspectContainer {
     WeakSet = 8,
 }
 
+fn object_kind(vm: &Vm, value: Value) -> Option<ibex_heap::CellKind> {
+    let ptr = value.as_ptr().filter(|_| value.is_object())?;
+    // SAFETY: only read the live argument's header, without allocation.
+    unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader)).kind() }
+}
+
+// @ref LLP 0019.003#63-script-contexts — only the owning heap can
+// distinguish a user proxy from the transparent reference in the caller.
+// Positive tags are the same InspectContainer values as OP_COLLECTION.
+#[cfg(feature = "builder")]
+pub(super) fn context_kind(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
+    use ibex_heap::CellKind;
+    let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if let Some(inner) = ibex_vm::es2024_ops::unbox_primitive(vm, value) {
+        return Ok(if args.get(1) == Some(&Value::TRUE) {
+            inner
+        } else {
+            Value::from_f64(-4.0)
+        });
+    }
+    let tag = match object_kind(vm, value) {
+        Some(CellKind::Proxy) => -1,
+        Some(CellKind::Promise) => -2,
+        Some(CellKind::WeakRef) => -3,
+        Some(k) => collection_kind(vm, value, k).map_or(0, |kind| kind as i32),
+        None => 0,
+    };
+    Ok(Value::from_f64(tag as f64))
+}
+
 fn collection_kind(vm: &Vm, value: Value, kind: ibex_heap::CellKind) -> Option<InspectContainer> {
     use ibex_heap::CellKind;
     use ibex_vm::callbacks::IterKind;
@@ -580,10 +610,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     .map(|v| v.unwrap_or(Value::UNDEFINED))
                     .map_err(|_| throw_io(vm, "Cannot preview collection iterator"));
             }
-            let kind = value.as_ptr().filter(|_| value.is_object()).and_then(|ptr| {
-                // SAFETY: only read the live argument's header, without allocation.
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader)).kind() }
-            });
+            let kind = object_kind(vm, value);
             let id = kind.and_then(|k| collection_kind(vm, value, k)).map_or(0, |k| k as u8);
             Ok(Value::from_f64(id as f64))
         }

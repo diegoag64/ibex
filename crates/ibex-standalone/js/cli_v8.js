@@ -85,6 +85,10 @@ export function init(host, handle) {
       }
       if (ids.has(value)) { tag("^"); return uint(ids.get(value)); }
       ids.set(value, ids.size);
+      // @ref LLP 0019.003#63-script-contexts — index the original
+      // reference before materializing any entries that point back to it.
+      const ref = handle?._ctx.contextReference?.(value);
+      if (ref && !ref.cloneable) throw new Error("Object could not be cloned.");
       if (Array.isArray(value)) {
         const length = value.length, keys = Object.keys(value);
         const dense = length <= keys.length && keys.slice(0, length).every((k,i) => k === String(i));
@@ -120,10 +124,11 @@ export function init(host, handle) {
         for (const flag of value.flags) bits |= 1 << flagBits.indexOf(flag);
         return uint(bits);
       }
-      if (value instanceof Map || value instanceof Set) {
-        const map = value instanceof Map;
+      if (ref ? ref.collection : value instanceof Map || value instanceof Set) {
+        const map = ref ? ref.collection === 1 : value instanceof Map;
         tag(map ? ";" : "'");
-        const entries = Array.from(value);
+        const data = ref ? ref.snapshot() : value;
+        const entries = Array.from((map ? Map.prototype.entries : Set.prototype.values).call(data));
         for (const item of entries) {
           if (map) { write(item[0]); write(item[1]); }
           else write(item);
@@ -151,7 +156,8 @@ export function init(host, handle) {
       properties(value, Object.keys(value), "{");
     }
     byte(255); uint(15);
-    write(root);
+    if (handle?._ctx.walkContextGraph) handle._ctx.walkContextGraph(write,root);
+    else write(root);
     return Buffer.from(bytes.buffer, 0, pos);
   }
 

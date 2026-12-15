@@ -14,6 +14,148 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#63-script-contexts — live references and native
+// copies have different lifetimes when a graph leaves its owning context.
+#[test]
+fn context_comparisons_use_the_owners_collection_slots() {
+    check("case.cjs", r#"
+const assert = require('node:assert/strict');
+const {types,isDeepStrictEqual} = require('node:util');
+const vm = require('node:vm');
+const ctx = vm.createContext({});
+const graph = vm.runInContext(`
+  const key = {id:7}, map = new Map(), set = new Set([key,map]);
+  map.set(key,set);
+  map.set("self",map);
+  const list = [key,map,set];
+  list.push(list);
+  ({key,map,set,list})
+`,ctx);
+assert.equal(types.isProxy(graph),false);
+assert.equal(types.isMap(graph.map),true);
+assert.equal(types.isSet(graph.set),true);
+assert.equal(types.isMapIterator(graph.map.values()),true);
+assert.equal(types.isSetIterator(graph.set.entries()),true);
+assert.equal(types.isWeakSet(vm.runInContext("new WeakSet()",ctx)),true);
+assert.equal(types.isWeakMap(vm.runInContext("new WeakMap()",ctx)),true);
+assert.equal(types.isPromise(vm.runInContext("Promise.resolve(1)",ctx)),true);
+const local = {id:7};
+assert.equal(isDeepStrictEqual(graph.key,local),false);
+assert.equal(isDeepStrictEqual(graph.key,local,true),true);
+assert.equal(isDeepStrictEqual(graph.key,vm.runInContext("({id:7})",ctx)),true);
+assert.equal(isDeepStrictEqual(graph.key,vm.runInNewContext("({id:7})")),false);
+assert.partialDeepStrictEqual(graph.map,new Map([[local,new Set([local])]]));
+assert.partialDeepStrictEqual(new Set([local,1]), vm.runInContext("new Set([{id:7}])",ctx));
+assert.throws(() => assert.partialDeepStrictEqual(graph.map,new Map([[local,2]])),{code:"ERR_ASSERTION"});
+assert.equal(isDeepStrictEqual(graph,structuredClone(graph),true),true);
+assert.equal(graph.map.set("answer",42),graph.map);
+assert.partialDeepStrictEqual(graph.map,new Map([["answer",42]]));
+const proxy = vm.runInContext(`new Proxy(new Set(),{
+  get(){throw Error("get")},getPrototypeOf(){throw Error("proto")},ownKeys(){throw Error("keys")}
+})`,ctx);
+assert.equal(types.isProxy(proxy),true);
+assert.equal(types.isSet(proxy),false);
+const revoked = vm.runInContext("const pair = Proxy.revocable([],{}); pair.revoke(); pair.proxy",ctx);
+assert.ok(types.isProxy(revoked));
+assert.throws(() => Array.isArray(revoked),{name:"TypeError"});
+const fake = vm.runInContext("({ get [Symbol.toStringTag](){ throw Error('read') } })",ctx);
+assert.equal(types.isMap(fake),false);
+for (const bad of [proxy,vm.runInContext("new WeakMap()",ctx),graph.map.entries(),
+                   vm.runInContext("Promise.resolve(42)",ctx),new Proxy(graph,{})])
+  assert.throws(() => structuredClone(bad),{name:"DataCloneError"});
+for (const source of ["Object(5)","Object(2n)","Object('text')","Object(true)"]) {
+  const boxed = vm.runInContext(source,ctx);
+  assert.equal(structuredClone(boxed).valueOf(),boxed.valueOf());
+}
+const {inspect} = require('node:util');
+assert.equal(inspect(vm.runInContext("new Map([['n',42]])",ctx)), "Map(1) { 'n' => 42 }");
+console.log("ok");
+"#, true);
+}
+
+#[test]
+fn context_native_copies_are_shared_only_within_one_clone() {
+    check("copies.cjs", r#"
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const {serialize,deserialize} = require("node:v8");
+const make = n => vm.runInNewContext(`
+  const view = Uint8Array.of(${n}), date = new Date(${n}), re = /abc/g;
+  ({view,date,re,again:[view,date,re],map:new Map([[view,date]]),inc(){view[0]++}})
+`);
+const a = make(7), b = make(5);
+delete b.inc;
+const inc = a.inc;
+delete a.inc;
+for (const clone of [structuredClone, value => deserialize(serialize(value))]) {
+  const graph = {a, get nested(){ return clone(a); }, b, again:a};
+  const first = clone(graph);
+  assert.equal(first.a,first.again);
+  assert.notEqual(first.a.view,first.b.view);
+  assert.notEqual(first.a.view,first.nested.view);
+  for (const x of [first.a,first.b,first.nested]) {
+    assert.equal(x.view,x.again[0]);
+    assert.equal(x.date,x.again[1]);
+    assert.equal(x.re,x.again[2]);
+    assert.equal(x.map.get(x.view),x.date);
+  }
+  const n = first.a.view[0];
+  inc();
+  assert.equal(clone(a).view[0],n+1);
+  assert.equal(first.a.view[0],n);
+}
+console.log("ok");
+"#, false);
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn context_graph_round_trips_through_worker_and_v8() {
+    check("worker.cjs", r#"
+const assert = require('node:assert/strict');
+const {Worker} = require('node:worker_threads');
+const vm = require('node:vm');
+const graph = vm.runInNewContext(`
+  const key = {name:"test"}, map = new Map(), set = new Set([map,key]);
+  const list = [key,,set];
+  list.push(list);
+  map.set(key,set);
+  map.set("cycle",map);
+  Object.defineProperty(map, "entries", { get(){throw Error("entries")} });
+  Object.defineProperty(set, Symbol.iterator, { get(){throw Error("iterator")} });
+  ({key,map,set,list,get label(){return key.name}})
+`);
+function check(copy) {
+  assert.notEqual(copy.key,graph.key);
+  assert.equal(copy.map.get(copy.key),copy.set);
+  assert.equal(copy.map.get("cycle"),copy.map);
+  assert.ok(copy.set.has(copy.map));
+  assert.ok(copy.set.has(copy.key));
+  assert.equal(copy.list[0],copy.key);
+  assert.equal(1 in copy.list,false);
+  assert.equal(copy.list[2],copy.set);
+  assert.equal(copy.list[3],copy.list);
+  assert.equal(copy.label,"test");
+}
+check(structuredClone(graph));
+const {serialize, deserialize} = require("node:v8");
+check(deserialize(serialize(graph)));
+const worker = new Worker(`
+  const {parentPort,workerData} = require("node:worker_threads");
+  parentPort.postMessage(workerData);
+  parentPort.once("message",value => parentPort.postMessage(value));
+`,{eval:true,workerData:graph});
+let seen = 0;
+worker.on("message",copy => { check(copy); seen++; });
+worker.on("exit",code => {
+  assert.equal(code,0);
+  assert.equal(seen,2);
+  console.log("ok");
+});
+worker.postMessage(graph);
+"#, false);
+}
+
 #[test]
 fn context_escapes_dynamic_regular_expressions() {
     check("expressions.cjs", r#"

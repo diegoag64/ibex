@@ -222,8 +222,12 @@ export function init(host, handle, web) {
       if (typeof x === "string") return fields.push(TEXT, x);
       if (typeof x === "bigint") return fields.push(BIG, String(x));
       if (typeof x === "symbol") throw cloneError(String(x) + " could not be cloned.");
-      if (typeof x !== "object" || (x !== env && host.isProxy(x)) ||
-          x instanceof Promise || x instanceof WeakMap || x instanceof WeakSet || x instanceof WeakRef)
+      // @ref LLP 0019.003#63-script-contexts — reject actual user proxies,
+      // but use the owner's type for a reference returned by node:vm.
+      const proxy = host.isProxy(x) && x !== env;
+      const ref = proxy ? handle._ctx.contextReference?.(x) : undefined;
+      if (typeof x !== "object" || (proxy ? !ref?.cloneable :
+          x instanceof Promise || x instanceof WeakMap || x instanceof WeakSet || x instanceof WeakRef))
         throw cloneError("Value could not be cloned");
       if (seen.has(x)) return fields.push(BACK, seen.get(x));
       seen.set(x, seen.size);
@@ -249,13 +253,13 @@ export function init(host, handle, web) {
         fields.push(ADDRESS, data.address, data.family, data.port, data.flowlabel);
       } else if (handle._ctx.netClone?.lists.has(x)) {
         fields.push(BLOCK_LIST, handle._ctx.netClone.exportList(x, local));
-      } else if (x instanceof Map) {
+      } else if (ref ? ref.collection === 1 : x instanceof Map) {
         // Snapshot entries before a nested getter can change the collection.
-        const entries = Array.from(Map.prototype.entries.call(x));
+        const entries = Array.from(Map.prototype.entries.call(ref ? ref.snapshot() : x));
         fields.push(MAP, entries.length);
         for (const [k,v] of entries) { encode(k); encode(v); }
-      } else if (x instanceof Set) {
-        const items = Array.from(Set.prototype.values.call(x));
+      } else if (ref ? ref.collection === 2 : x instanceof Set) {
+        const items = Array.from(Set.prototype.values.call(ref ? ref.snapshot() : x));
         fields.push(SET, items.length);
         for (const v of items) encode(v);
       } else if (x instanceof Date) fields.push(DATE, Date.prototype.getTime.call(x));
@@ -306,7 +310,8 @@ export function init(host, handle, web) {
         }
       }
     }
-    encode(value);
+    if (handle._ctx.walkContextGraph) handle._ctx.walkContextGraph(encode,value);
+    else encode(value);
     if (includePorts) for (const port of movedPorts) encode(port);
     // Enumeration can run getters, which may themselves transfer an item.
     // Recheck all senders before consuming the first one.

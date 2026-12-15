@@ -3,6 +3,8 @@
 export function init(host,connect,createRepl) {
   const {queueMicrotask} = globalThis;
   const ctx = globalThis.__ibex_cli_handle._ctx;
+  ctx.contextReference = connect.reference;
+  ctx.walkContextGraph = connect.walk;
   const {serialize,deserialize} = ctx.modules["node:v8"];
   const contexts = new WeakMap();
   const constants = Object.freeze(Object.assign(Object.create(null), {
@@ -127,7 +129,7 @@ export function init(host,connect,createRepl) {
   let repl;
   const preview = (context,value,options) => contexts.get(context)?.preview(value,options);
   const complete = (context,value,keys,lexical) => context === globalThis
-    ? connect.members(value,keys,lexical,modules["node:util"].types.isProxy)
+    ? connect.members(value,keys,lexical,v => connect.reference(v) || modules["node:util"].types.isProxy(v))
     : contexts.get(context)?.complete(value,keys,lexical);
   Object.defineProperty(modules,"node:repl", {
     enumerable:true, get() { return repl ??= createRepl(ctx,api,(source,names = "") => host(5,source,names),preview,complete); },
