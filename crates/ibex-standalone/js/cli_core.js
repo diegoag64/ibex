@@ -739,7 +739,19 @@ export function init(host) {
   proc.stdout = stdoutStream;
   proc.stderr = stderrStream;
   proc.cwd = () => host.cwd();
-  proc.chdir = (dir) => host.chdir(String(dir));
+  function expandDrivePath(path) {
+    if (osInfo.platform !== "win32" || !/^[a-z]:(?![\\/])/i.test(path)) return path;
+    const base = envObj["=" + path.slice(0, 2).toUpperCase()];
+    if (!base) return path;
+    const tail = path.slice(2);
+    return !tail ? base : base + (base.endsWith("\\") ? "" : "\\") + tail;
+  }
+  proc.chdir = (dir) => {
+    host.chdir(expandDrivePath(String(dir)));
+    if (osInfo.platform !== "win32") return;
+    const cwd = host.cwd();
+    if (/^[a-z]:/i.test(cwd)) putEnv("=" + cwd.slice(0, 2).toUpperCase(), cwd);
+  };
   proc.uptime = () => host.hrTimeNs() / 1e9;
   proc.memoryUsage = () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
   proc.exit = (code) => {
@@ -820,6 +832,7 @@ export function init(host) {
 
   function refreshRuntime() {
     osInfo = host.osInfo();
+    loadEnv();
     proc.argv = host.getArgv();
     proc.argv0 = proc.argv[0] || "ibex";
     proc.execPath = proc.argv[0] || "ibex";
@@ -829,7 +842,6 @@ export function init(host) {
     proc.pid = host.pid();
     proc.platform = osInfo.platform;
     proc.arch = osInfo.arch;
-    loadEnv();
     const sz = host.ttySize();
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
@@ -868,7 +880,7 @@ export function init(host) {
     onTimer, onStdinChunk, onStdinEof, onChildEvent, onSignal, onBeforeExit, onExit,
     refreshRuntime, getExitCode,
     _ctx: {
-      Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, activeChildren, modules,
+      Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, expandDrivePath, activeChildren, modules,
       getOsInfo: () => osInfo,
       changedEnv() {
         if (proc.env !== envObj) return proc.env;

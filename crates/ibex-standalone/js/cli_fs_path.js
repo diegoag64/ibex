@@ -1,6 +1,6 @@
 // Tier 1 FS, Path, OS, URL, and real async child_process shims (`LLP 0019`).
 
-export function init(host, handle) {
+export function init(host, handle, windowsPaths) {
   const { Buffer, EventEmitter, Readable, Writable, normEnc, activeChildren, modules, getOsInfo } = handle._ctx;
 
   // --- node:path (POSIX) ---
@@ -50,7 +50,8 @@ export function init(host, handle) {
     let resolved = "";
     let isAbs = false;
     for (let i = args.length - 1; i >= -1 && !isAbs; i--) {
-      const p = i >= 0 ? args[i] : host.cwd();
+      let p = i >= 0 ? args[i] : host.cwd();
+      if (i < 0 && getOsInfo().platform === "win32") p = p.replace(/\\/g, "/").replace(/^[a-z]:/i, "");
       if (typeof p !== "string") throw new TypeError("Path must be a string");
       if (!p) continue;
       resolved = p + "/" + resolved;
@@ -108,13 +109,128 @@ export function init(host, handle) {
     return dir === obj.root ? dir + base : dir + "/" + base;
   }
 
-  const pathMod = {
+  const posix = {
     sep: "/", delimiter: ":",
     normalize: pathNormalize, join: pathJoin, resolve: pathResolve, isAbsolute: pathIsAbsolute,
     dirname: pathDirname, basename: pathBasename, extname: pathExtname, relative: pathRelative,
     parse: pathParse, format: pathFormat,
   };
-  pathMod.posix = pathMod;
+  // Keep the original root spelling for parse and dirname. Resolution uses
+  // the canonical device separately so a rooted path can inherit a drive.
+  function winParts(value, lexical = false) {
+    if (typeof value !== "string") throw new TypeError("Path must be a string");
+    const s = value.replace(/\//g, "\\");
+    // parse preserves the entire root, but normalization treats the part
+    // after a device namespace prefix as ordinary path components.
+    if (!lexical && /^\\\\[?.]\\/.test(s)) {
+      return { device: s.slice(0, 3), absolute: true, tail: s.slice(4) };
+    }
+    const unc = /^\\\\([^\\]+)\\+([^\\]+)/.exec(s);
+    const device = unc ? "\\\\" + unc[1] + "\\" + unc[2] : /^[a-z]:/i.test(s) ? s.slice(0, 2) : "";
+    let end = unc ? unc[0].length : device.length;
+    const absolute = !!unc || s[end] === "\\";
+    if (s[end] === "\\") end++;
+    return { device, absolute, root: value.slice(0, end), tail: s.slice(end) };
+  }
+
+  function winNormalize(value) {
+    const { device, absolute, tail } = winParts(value);
+    let text = normalizeArray(tail.split("\\"), !absolute).join("\\");
+    if (!text && !absolute) text = ".";
+    if (text && tail.endsWith("\\")) text += "\\";
+    // Removing dot segments must not turn a relative name into a drive path.
+    if (!device && !absolute && (/^[a-z]:/i.test(text) || /:([\\/]|$)/.test(value))) {
+      return ".\\" + text;
+    }
+    return device + (absolute ? "\\" : "") + text;
+  }
+
+  function winJoin(...args) {
+    const parts = [];
+    for (const p of args) {
+      if (typeof p !== "string") throw new TypeError("Path must be a string");
+      if (p) parts.push(p);
+    }
+    if (!parts.length) return ".";
+    let joined = parts.join("\\");
+    // Only an explicit server in the first argument can start a UNC path.
+    if (!/^[\\/]{2}[^\\/]/.test(parts[0])) joined = joined.replace(/^[\\/]+/, "\\");
+    return winNormalize(joined);
+  }
+
+  function winResolve(...args) {
+    let device = "", absolute = false, tail = "";
+    for (let i = args.length - 1; i >= -1; i--) {
+      let p = i < 0 ? host.cwd() : args[i];
+      if (i < 0 && device) {
+        const key = device.toUpperCase();
+        p = handle._ctx.proc.env["=" + key] || p;
+        if (winParts(p).device.toUpperCase() !== key) p = device + "\\";
+      }
+      const part = winParts(p);
+      if (part.device) {
+        if (device && part.device.toLowerCase() !== device.toLowerCase()) continue;
+        if (!device) device = part.device;
+      }
+      if (!absolute) {
+        tail = part.tail + "\\" + tail;
+        absolute = part.absolute;
+      }
+      if (absolute && device) break;
+    }
+    return device + (absolute ? "\\" : "") + normalizeArray(tail.split("\\"), !absolute).join("\\") || ".";
+  }
+
+  function winRelative(from, to) {
+    const dest = winResolve(to);
+    const a = winResolve(from).split("\\").filter(Boolean);
+    const b = dest.split("\\").filter(Boolean);
+    let i = 0;
+    while (i < a.length && i < b.length && a[i].toLowerCase() === b[i].toLowerCase()) i++;
+    if (!i) return dest;
+    return new Array(a.length - i).fill("..").concat(b.slice(i)).join("\\");
+  }
+
+  function winBasename(p, suffix) {
+    if (typeof p !== "string") throw new TypeError("Path must be a string");
+    if (p === suffix) return "";
+    const s = p.replace(/^[a-z]:/i, "").replace(/\\/g, "/");
+    return pathBasename(s, suffix);
+  }
+
+  function winExtname(p) {
+    const base = winBasename(p);
+    const dot = base.lastIndexOf(".");
+    return dot <= 0 || base === ".." ? "" : base.slice(dot);
+  }
+
+  function winParse(p) {
+    const { root, tail } = winParts(p, true);
+    const text = tail.replace(/\\+$/, "");
+    const idx = text.lastIndexOf("\\");
+    const dir = idx < 0 ? root : p.slice(0, root.length + idx);
+    const base = text.slice(idx + 1);
+    const ext = winExtname(base);
+    return { root, dir, base, ext, name: base.slice(0, base.length - ext.length) };
+  }
+
+  function winFormat(obj) {
+    const dir = obj.dir || obj.root || "";
+    const ext = obj.ext || "";
+    const base = obj.base || (obj.name || "") + (ext && !ext.startsWith(".") ? "." : "") + ext;
+    return dir && dir !== obj.root ? dir + "\\" + base : dir + base;
+  }
+
+  const win32 = {
+    sep: "\\", delimiter: ";",
+    normalize: winNormalize, join: winJoin, resolve: winResolve,
+    isAbsolute: p => winParts(p).absolute, dirname: p => winParse(p).dir || ".",
+    basename: winBasename, extname: winExtname, relative: winRelative,
+    parse: winParse, format: winFormat,
+  };
+  posix.posix = win32.posix = posix;
+  posix.win32 = win32.win32 = win32;
+  const pathMod = (windowsPaths ?? (getOsInfo().platform === "win32")) ? win32 : posix;
 
   // --- node:os (reads live refreshed osInfo — safe across IBS0 snapshots!) ---
   const osMod = {
@@ -216,7 +332,14 @@ export function init(host, handle) {
     return null;
   }
   function toPathStr(p) {
-    return String(p instanceof URL ? fileURLToPath(p) : p);
+    return handle._ctx.expandDrivePath(String(p instanceof URL ? fileURLToPath(p) : p));
+  }
+  // VFS lookup needs the original spelling. Only the disk fallback may
+  // expand a drive-relative name into an absolute path.
+  function readPath(op, p, ...args) {
+    const raw = String(p instanceof URL ? fileURLToPath(p) : p);
+    const disk = handle._ctx.expandDrivePath(raw);
+    return disk === raw ? op(raw, ...args) : op(raw, ...args, disk);
   }
   function makeStatObj(raw) {
     return {
@@ -256,9 +379,9 @@ export function init(host, handle) {
   function readFileSync(pathOrFd, opts) {
     const enc = parseEncodingOpt(opts);
     if (pathOrFd !== 0 && enc && normEnc(enc) === "utf8") {
-      return host.fsReadFileUtf8(toPathStr(pathOrFd));
+      return readPath(host.fsReadFileUtf8, pathOrFd);
     }
-    const raw = pathOrFd === 0 ? host.readStdinAll() : host.fsReadFile(toPathStr(pathOrFd));
+    const raw = pathOrFd === 0 ? host.readStdinAll() : readPath(host.fsReadFile, pathOrFd);
     const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
     return enc ? buf.toString(enc) : buf;
   }
@@ -280,28 +403,26 @@ export function init(host, handle) {
     const bytes = typeof data === "string" ? Buffer.from(data, enc || "utf8") : Buffer.from(data);
     host.fsAppendFile(toPathStr(path), bytes);
   }
-  function existsSync(path) { return host.fsExists(toPathStr(path)); }
-  function statSync(path) { return makeStatObj(host.fsStat(toPathStr(path), false)); }
-  function lstatSync(path) { return makeStatObj(host.fsStat(toPathStr(path), true)); }
+  function existsSync(path) { return readPath(host.fsExists, path); }
+  function statSync(path) { return makeStatObj(readPath(host.fsStat, path, false)); }
+  function lstatSync(path) { return makeStatObj(readPath(host.fsStat, path, true)); }
   function readdirSync(path, opts) {
     const withTypes = !!(opts && typeof opts === "object" && opts.withFileTypes);
     const recursive = !!(opts && typeof opts === "object" && opts.recursive);
-    return withTypes
-      ? host.fsReaddir(toPathStr(path), true, recursive, Dirent.prototype)
-      : host.fsReaddir(toPathStr(path), false, recursive);
+    return readPath(host.fsReaddir, path, withTypes, recursive, Dirent.prototype);
   }
   function mkdirSync(path, opts) {
     host.fsMkdir(toPathStr(path), !!(opts && typeof opts === "object" && opts.recursive));
   }
-  function mkdtempSync(prefix) { return host.fsMkdtemp(String(prefix)); }
+  function mkdtempSync(prefix) { return host.fsMkdtemp(toPathStr(prefix)); }
   function rmSync(path, opts) {
     host.fsRm(toPathStr(path), !!(opts && opts.recursive), !!(opts && opts.force));
   }
   function unlinkSync(path) { rmSync(path, { recursive: false, force: false }); }
-  function realpathSync(path) { return host.fsRealpath(toPathStr(path)); }
+  function realpathSync(path) { return readPath(host.fsRealpath, path); }
   function renameSync(oldPath, newPath) { host.fsRename(toPathStr(oldPath), toPathStr(newPath)); }
   function copyFileSync(src, dest) { host.fsCopyFile(toPathStr(src), toPathStr(dest)); }
-  function accessSync(path) { host.fsAccess(toPathStr(path)); }
+  function accessSync(path) { readPath(host.fsAccess, path); }
   function chmodSync(path, mode) { host.fsChmod(toPathStr(path), Number(mode) | 0); }
   function symlinkSync(target, path) { host.fsSymlink(toPathStr(target), toPathStr(path)); }
   function readlinkSync(path) { return host.fsReadlink(toPathStr(path)); }
@@ -335,7 +456,7 @@ export function init(host, handle) {
     const chunkSize = (opts && opts.highWaterMark) || 65536;
     Promise.resolve().then(() => {
       try {
-        const raw = host.fsReadFile(toPathStr(path));
+        const raw = readPath(host.fsReadFile, path);
         const full = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
         for (let off = 0; off < full.length; off += chunkSize) {
           const slice = full.slice(off, Math.min(off + chunkSize, full.length));
@@ -545,15 +666,16 @@ export function init(host, handle) {
   const childProcessMod = { spawnSync, execFileSync, spawn };
 
   modules["node:path"] = Object.assign({}, pathMod, { default: pathMod });
-  modules["node:path/posix"] = Object.assign({}, pathMod, { default: pathMod });
+  modules["node:path/posix"] = Object.assign({}, posix, { default: posix });
+  modules["node:path/win32"] = Object.assign({}, win32, { default: win32 });
   modules["node:os"] = Object.assign({}, osMod, { default: osMod });
   modules["node:url"] = Object.assign({}, urlMod, { default: urlMod });
   modules["node:fs"] = Object.assign({}, fsMod, { default: fsMod });
   modules["node:fs/promises"] = Object.assign({}, fsPromises, { default: fsPromises });
   modules["node:child_process"] = Object.assign({}, childProcessMod, { default: childProcessMod });
 
-  handle._ctx.pathDirname = pathDirname;
-  handle._ctx.pathResolve = pathResolve;
+  handle._ctx.pathDirname = pathMod.dirname;
+  handle._ctx.pathResolve = pathMod.resolve;
   handle._ctx.fileURLToPath = fileURLToPath;
   handle._ctx.pathToFileURL = pathToFileURL;
   handle._ctx.readFileSync = readFileSync;

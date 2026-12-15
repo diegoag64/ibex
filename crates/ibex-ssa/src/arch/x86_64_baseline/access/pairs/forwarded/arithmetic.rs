@@ -240,11 +240,15 @@ pub(super) fn number(a: &mut X64Asm<'_>, obj: Gpr, slot: u16, dst: Xmm, miss: La
         a.jcc(Cc::E, boxed);
     }
     if untag {
-        // Removing the remaining tag difference leaves the signed integer
-        // shifted by three, including at the two signed 29-bit endpoints.
-        const { assert!(SV_TAG_SMI == SV_TAG_BOXED_DOUBLE + 1) };
-        a.sub_ri32(SCR0, 1);
-        a.test32_ri(SCR0, SV_TAG_MASK);
+        // @ref LLP 0032.002#2.4 — the box test already ruled out residue
+        // zero. Only one can pass this mask, and SAR discards that bit.
+        const { assert!(SV_TAG_SMI == SV_TAG_BOXED_DOUBLE + 1 && SV_TAG_MASK == 7) };
+        const MASK: u32 = SV_TAG_MASK & !1;
+        if a.buf.compact_immediates {
+            a.test8_ri(SCR0, MASK as u8);
+        } else {
+            a.test32_ri(SCR0, MASK);
+        }
     } else {
         a.cmp32_ri(SCR1, SV_TAG_SMI as i32);
     }

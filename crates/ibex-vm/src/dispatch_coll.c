@@ -389,27 +389,27 @@ int ibex_try_call_coll_fast(
     return 0;
 }
 
-/* Bounded exact-width inline copy for 1..=16 bytes: avoids libc `_memcpy` call overhead on
- * short Latin-1 strings while reading/writing strictly inside `[0, n)` (zero OOB, zero UB). */
-IBEX_ALWAYS_INLINE void copy_short_le16(uint8_t *d, const uint8_t *s, uint32_t n) {
+/* @ref LLP 0024.002#2.1 — the operands are nonempty and their sum is at most 64.
+ * Choose a constant width w with w <= n <= 2w. The head and tail may write
+ * the same bytes twice in the fresh result, but never touch source padding. */
+IBEX_ALWAYS_INLINE void copy_short_le64(uint8_t *d, const uint8_t *s, uint32_t n) {
     if (n >= 8u) {
-        uint64_t w0, w1;
-        memcpy(&w0, s, 8);
-        memcpy(&w1, s + n - 8u, 8);
-        memcpy(d, &w0, 8);
-        memcpy(d + n - 8u, &w1, 8);
+        if (n < 16u) {
+            memcpy(d, s, 8);
+            memcpy(d + n - 8u, s + n - 8u, 8);
+        } else if (n < 32u) {
+            memcpy(d, s, 16);
+            memcpy(d + n - 16u, s + n - 16u, 16);
+        } else {
+            memcpy(d, s, 32);
+            memcpy(d + n - 32u, s + n - 32u, 32);
+        }
     } else if (n >= 4u) {
-        uint32_t w0, w1;
-        memcpy(&w0, s, 4);
-        memcpy(&w1, s + n - 4u, 4);
-        memcpy(d, &w0, 4);
-        memcpy(d + n - 4u, &w1, 4);
+        memcpy(d, s, 4);
+        memcpy(d + n - 4u, s + n - 4u, 4);
     } else if (n >= 2u) {
-        uint16_t w0, w1;
-        memcpy(&w0, s, 2);
-        memcpy(&w1, s + n - 2u, 2);
-        memcpy(d, &w0, 2);
-        memcpy(d + n - 2u, &w1, 2);
+        memcpy(d, s, 2);
+        memcpy(d + n - 2u, s + n - 2u, 2);
     } else {
         d[0] = s[0];
     }
@@ -417,7 +417,7 @@ IBEX_ALWAYS_INLINE void copy_short_le16(uint8_t *d, const uint8_t *s, uint32_t n
 
 /* In-cage-safe short Latin-1 `CELL_STRING_INLINE + CELL_STRING_INLINE` fast path (`<= 64` bytes).
  * Enforces `LLP 0015` `ua <= 64 && ub <= 64 && ua <= ba && ub <= bb` and `cage_size` clamps.
- * Returns 1 on hit (`*out_val` written), 0 to fall through to full `ibex_try_add_str_fast`.
+ * Returns 1 on hit (`*out_val` written), 0 to try the general string path.
  * @ref LLP 0024.002#21-in-cage-safe-short-latin-1-concat-fast-path-zero-aot-text-bloat — safe short Latin-1 concat
  */
 IBEX_ALWAYS_INLINE int inline_latin1_concat_le64(
@@ -427,11 +427,11 @@ IBEX_ALWAYS_INLINE int inline_latin1_concat_le64(
     uint64_t b,
     uint64_t *out_val
 ) {
-    if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
-    if (__builtin_expect(((a & PTAG_MASK) != PTAG_STRING) | ((b & PTAG_MASK) != PTAG_STRING), 0)) return 0;
     uint32_t a_off = (uint32_t)a, b_off = (uint32_t)b;
     uint32_t csz = vm->cage_size;
-    if (__builtin_expect(csz < 16u || a_off > csz - 16u || b_off > csz - 16u, 0)) return 0;
+    if (__builtin_expect(csz < 16u, 0)) return 0;
+    uint32_t limit = csz - 16u;
+    if (__builtin_expect(a_off > limit || b_off > limit, 0)) return 0;
     const uint8_t *pa = cage + a_off, *pb = cage + b_off;
     uint64_t ha, hb;
     memcpy(&ha, pa, 8);
@@ -444,15 +444,13 @@ IBEX_ALWAYS_INLINE int inline_latin1_concat_le64(
     uint32_t ba, bb;
     memcpy(&ba, pa + 12, 4);
     memcpy(&bb, pb + 12, 4);
-    if (__builtin_expect(ua > 64u || ub > 64u || ua > ba || ub > bb, 0)) return 0;
+    uint64_t sum = (uint64_t)ua + ub;
+    if (__builtin_expect(sum > 64u || ua > ba || ub > bb, 0)) return 0;
     if (__builtin_expect(ua == 0u, 0)) { *out_val = b; return 1; }
     if (__builtin_expect(ub == 0u, 0)) { *out_val = a; return 1; }
-    uint32_t tot = ua + ub; /* guaranteed 2..=128, cannot overflow u32 */
-    if (__builtin_expect(tot > 64u, 0)) return 0;
-    if (__builtin_expect((uint64_t)a_off + 16u + (uint64_t)ua > (uint64_t)csz
-                      || (uint64_t)b_off + 16u + (uint64_t)ub > (uint64_t)csz, 0)) {
-        return 0;
-    }
+    uint32_t tot = (uint32_t)sum;
+    /* Both headers fit, so these remaining payload capacities cannot wrap. */
+    if (__builtin_expect(ua > limit - a_off || ub > limit - b_off, 0)) return 0;
     uint32_t sz = (16u + tot + 7u) & ~7u;
     if (__builtin_expect(vm->nursery_ptr > vm->nursery_end || vm->nursery_end - vm->nursery_ptr < sz, 0)) {
         return 0;
@@ -474,13 +472,8 @@ IBEX_ALWAYS_INLINE int inline_latin1_concat_le64(
     uint64_t h1 = (uint64_t)tot << 32;
     memcpy(dst, &h0, 8);
     memcpy(dst + 8, &h1, 8);
-    if (__builtin_expect(ua <= 16u && ub <= 16u, 1)) {
-        copy_short_le16(dst + 16, pa + 16, ua);
-        copy_short_le16(dst + 16 + ua, pb + 16, ub);
-    } else {
-        memcpy(dst + 16, pa + 16, ua);
-        memcpy(dst + 16 + ua, pb + 16, ub);
-    }
+    copy_short_le64(dst + 16, pa + 16, ua);
+    copy_short_le64(dst + 16 + ua, pb + 16, ub);
     vm->concat_keys[1] = vm->concat_keys[0];
     vm->concat_results[1] = vm->concat_results[0];
     vm->concat_keys[0] = key;
@@ -497,11 +490,11 @@ int ibex_try_add_str_fast(
     uint64_t b,
     uint64_t *out_val
 ) {
-    if (__builtin_expect(inline_latin1_concat_le64(vm, cage, a, b, out_val), 1)) return 1;
     if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
     int a_str = ((a & PTAG_MASK) == PTAG_STRING);
     int b_str = ((b & PTAG_MASK) == PTAG_STRING);
     if (__builtin_expect(a_str && b_str, 1)) {
+        if (__builtin_expect(inline_latin1_concat_le64(vm, cage, a, b, out_val), 1)) return 1;
         const uint8_t *pa = cage + (uint32_t)a, *pb = cage + (uint32_t)b;
         uint32_t ma, mb;
         memcpy(&ma, pa, 4);

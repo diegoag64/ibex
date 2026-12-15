@@ -279,7 +279,7 @@ function extractArrayLiteral(filePath, constName) {
       depth--;
       if (depth === 0) {
         const expr = src.slice(idx + startMarker.length - 1, i + 1);
-        return vm.runInNewContext(`(${expr})`);
+        return vm.runInNewContext(`(${expr})`, { readFileSync, join, ROOT });
       }
     }
   }
@@ -328,6 +328,15 @@ async function testZeroDiagnosticOracle() {
         if (!isIntentional) {
           unexpectedWarnings.push({ suite: c.suite, name: c.name, w });
         }
+      }
+      if (c.name === 'cached-field-order-and-receiver-changes') {
+        // It uses a global created at run time. Preflight and compilation must both report just these two uses.
+        const unbound = ['13:26', '17:1'].map(
+          (at) => `E_UNBOUND_IDENT ${at} unbound identifier 'fieldRoot' is not defined in this session`,
+        );
+        const seen = (diags) => diags.map((d) => `${d.code} ${d.line}:${d.col} ${d.message}`);
+        assert.deepEqual([res.ok, seen(preDiags), seen(compDiags)], [false, unbound, unbound]);
+        continue;
       }
       if (!res.ok || errors.length > 0) {
         failures.push({ suite: c.suite, name: c.name, filename, res });

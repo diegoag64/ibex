@@ -86,6 +86,14 @@ the VM passes those digits to its ordinary string allocator. That allocator
 synchronizes the heap and invalidates weak offsets. The JIT decimal probe falls
 back to it on constrained heaps and pending external appends (LLP 0032.002 §2.1).
 
+Builds without the JIT keep primitive `String(n)` and `Number.prototype.toString`
+with radix 10 in native dispatch for every number. What the existing probes miss
+is formatted into a stack buffer and bumps the nursery once. These conversions
+discard the concatenation cache like the VM allocator, so later concatenations
+allocate as before. This path declines to the VM under GC stress, with a full
+nursery or with extra `toString` arguments. JIT builds keep their own probe
+(LLP 0032.002 §2.1).
+
 ### 1.3 Part 1 Acceptance Criteria
 - `j3-json-1m` improves substantially on both Linux x86-64 and Apple M5 Pro (targeting `<= 1.6 ms` on M5 Pro, `>= 2×` faster than `3.19 ms`), with zero regressions on small/nested/escaped/Unicode JSON.
 - 100% pass on `json-roundtrip`, `audit-json-surrogates-cycles`, all `ibex-vm` JSON tests, Test262-core, and `IBEX_GC_STRESS=1` (including tests for inherited `toJSON` on intermediate prototypes, `SHAPE_FLAG_DICT`, getters mutating sibling keys during `JSON.stringify`, and invalid UTF-8 keys).
