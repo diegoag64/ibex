@@ -6,7 +6,7 @@
 //! - Binds TCP listeners and Node socket paths on the calling JS thread so `port: 0` returns
 //!   the OS-assigned ephemeral port immediately and `EADDRINUSE`/`EACCES` throw synchronously.
 //! - Enforces RFC 9112 `Host` validation, default loopback DNS-rebinding protection (`403`),
-//!   opt-in `allowedOrigins` checking (`403`), per-request `maxRequestBodyBytes` (`413`),
+//!   opt-in `allowedOrigins` checking (`403`), Web listener `maxRequestBodyBytes` (`413`),
 //!   server-wide 32 MiB aggregate buffered-body byte semaphore, and bounded 64-request pending
 //!   dispatch semaphore. Only the Node listener receives body frames after dispatch.
 //! - Outbound streaming uses non-blocking `try_send` fast path + `HostPromise`-backed
@@ -162,7 +162,7 @@ struct ServerConfig {
     bound_addr: Option<SocketAddr>,
     is_loopback: bool,
     idle_timeout: Option<Duration>,
-    max_body_bytes: usize,
+    max_buffered_body_bytes: usize,
     slots: Arc<Semaphore>,
     allowed_hosts: Option<Vec<String>>,
     allowed_origins: Option<Vec<String>>,
@@ -616,11 +616,13 @@ async fn handle_hyper_request(
         }
     }
 
-    // 3. Early Content-Length 413 check before reading any body bytes.
-    if let Some(cl_val) = req.headers().get(http::header::CONTENT_LENGTH)
+    // @ref LLP 0019.003#5-http-server — only a buffered Web request has
+    // to fit in full. Charge streamed Node requests one frame at a time.
+    if !cfg.node_http
+        && let Some(cl_val) = req.headers().get(http::header::CONTENT_LENGTH)
         && let Ok(s) = cl_val.to_str()
-        && let Ok(cl) = s.trim().parse::<usize>()
-        && cl > cfg.max_body_bytes
+        && let Ok(cl) = s.trim().parse::<u64>()
+        && cl > cfg.max_buffered_body_bytes as u64
     {
         return Ok(simple_response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -680,7 +682,7 @@ async fn handle_hyper_request(
     } else {
         (None, None)
     };
-    let (body, body_permits) = if streaming {
+    let (body, body_permits) = if cfg.node_http {
         (None, Vec::new())
     } else {
         match upload::collect(&cfg, &mut incoming).await {
@@ -1052,7 +1054,9 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 el.sender()
             });
 
-            let idle_timeout = if idle_secs > 0.0 {
+            // Node's connection task already tracks headersTimeout and
+            // requestTimeout. A second Web deadline cuts off slow uploads.
+            let idle_timeout = if !node_http && idle_secs > 0.0 {
                 Some(Duration::from_secs_f64(idle_secs.clamp(0.1, 300.0)))
             } else {
                 None
@@ -1067,7 +1071,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 bound_addr,
                 is_loopback: bound_addr.is_none_or(|addr| is_loopback_ip(addr.ip())),
                 idle_timeout,
-                max_body_bytes: max_body.min(64 * 1024 * 1024),
+                max_buffered_body_bytes: max_body.min(64 * 1024 * 1024),
                 slots,
                 allowed_hosts,
                 allowed_origins,

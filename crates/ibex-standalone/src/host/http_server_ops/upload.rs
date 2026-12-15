@@ -88,7 +88,7 @@ pub(super) async fn collect(
             let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
             if let Ok(data) = frame.into_data() {
                 let len = bytes.len().saturating_add(data.len());
-                if len > cfg.max_body_bytes {
+                if len > cfg.max_buffered_body_bytes {
                     return Err(StatusCode::PAYLOAD_TOO_LARGE);
                 }
                 let units = len.div_ceil(BODY_BUDGET_UNIT);
@@ -117,18 +117,13 @@ impl Source {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         };
         let cfg = &active.config;
-        let read = timed(cfg, async {
-            let mut received = 0usize;
+        let read = async {
             while self.demand.recv().await.is_some() {
                 let Some(frame) = body.frame().await else {
                     return send(Part::End(Vec::new()));
                 };
                 match frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() {
                     Ok(data) => {
-                        received = received.saturating_add(data.len());
-                        if received > cfg.max_body_bytes {
-                            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-                        }
                         let permit = reserve(cfg, data.len().div_ceil(BODY_BUDGET_UNIT)).await?;
                         send(Part::Data(data, permit))?;
                     }
@@ -156,7 +151,7 @@ impl Source {
                 }
             }
             Ok(())
-        });
+        };
         tokio::select! {
             biased;
             _ = &mut self.cancel => Ok(()),
@@ -184,7 +179,7 @@ impl Source {
             }
             head = &mut response => {
                 // A handler can pipe the request straight to the response.
-                // After sending headers, a size/timeout failure must close
+                // After sending headers, a read failure must close
                 // this connection. No second response can be sent.
                 if head.is_ok() {
                     conn.committed(id);

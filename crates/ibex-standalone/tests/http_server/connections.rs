@@ -895,6 +895,52 @@ await new Promise(resolve => server.close(resolve));
     );
 }
 
+// @ref LLP 0019.003#5-http-server — a Node receiver can consume more
+// than the per-request limit for a buffered Web handler.
+#[test]
+fn node_uploads_can_exceed_the_web_body_limit() {
+    check(
+        "large-upload.mjs",
+        r#"const seen = [];
+const server = createServer((req,res) => {
+  let bytes = 0;
+  req.on('data', chunk => {
+    if (!bytes) {
+      req.pause();
+      setImmediate(() => req.resume());
+    }
+    bytes += chunk.length;
+  });
+  req.on('end', () => {
+    seen.push([req.url,req.complete,bytes]);
+    res.end(String(bytes));
+  });
+});
+await listen(server);
+const url = 'http://127.0.0.1:' + server.address().port;
+const block = new Uint8Array(64 * 1024);
+const size = 65 * block.length + 3;
+for (const path of ['/sized','/chunked']) {
+  let left = size;
+  const body = new ReadableStream({
+    pull(c) {
+      if (left === 0) return c.close();
+      const chunk = block.subarray(0,left);
+      left -= chunk.length;
+      c.enqueue(chunk);
+    }
+  });
+  const headers = path === '/sized' ? {'content-length': String(size)} : {};
+  const r = await fetch(url + path,{method:'POST',duplex:'half',body,headers});
+  assert.equal(r.status,200);
+  assert.equal(await r.text(),String(size));
+}
+assert.deepEqual(seen,[['/sized',true,size],['/chunked',true,size]]);
+await new Promise(resolve => server.close(resolve));
+"#,
+    );
+}
+
 #[test]
 fn headers_and_upload_have_distinct_timeouts() {
     check(
