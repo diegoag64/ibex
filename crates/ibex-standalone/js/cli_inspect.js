@@ -2,6 +2,7 @@
 // terminal conventions separate from the VM's bounded object inspector.
 export function init(host, handle) {
   const ctx = handle._ctx;
+  const processEnv = ctx.proc.env;
   const defaults = Object.seal({
     showHidden:false, depth:2, colors:false, customInspect:true, showProxy:false,
     maxArrayLength:100, maxStringLength:10000, breakLength:80, compact:3,
@@ -172,6 +173,9 @@ export function init(host, handle) {
         val = result;
       }
     }
+    // @ref LLP 0019.003#45-worker-threads — only snapshot the original
+    // host-owned environment. Arbitrary proxies must stay opaque.
+    if (ctx.standalone && val === processEnv) val = {...processEnv};
     let text = host.inspect(val, depth === null ? Infinity : (depth ?? 2) + 1, !!colors,
       items === null ? Infinity : items, length === null ? Infinity : length,
       opts?.breakLength ?? defaults.breakLength, !!(opts?.numericSeparator ?? defaults.numericSeparator));

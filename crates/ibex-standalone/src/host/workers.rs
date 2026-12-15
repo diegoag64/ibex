@@ -65,6 +65,27 @@ struct Worker {
     handle: thread::JoinHandle<()>,
     referenced: bool,
 }
+// @ref LLP 0019.003#45-worker-threads — share only owned strings, never
+// VM values or the Rust process environment. Preserve insertion order.
+#[derive(Default)]
+struct Environment {
+    keys: Vec<String>,
+    values: HashMap<String, String>,
+}
+
+impl Environment {
+    fn set(&mut self, name: String, value: Option<String>) {
+        if let Some(value) = value {
+            if self.values.insert(name.clone(), value).is_none() {
+                self.keys.push(name);
+            }
+        } else if self.values.remove(&name).is_some() {
+            self.keys.retain(|key| key != &name);
+        }
+    }
+}
+type SharedEnv = Arc<Mutex<Environment>>;
+
 struct State {
     profile: Profile,
     id: u64,
@@ -72,6 +93,7 @@ struct State {
     stop: Arc<Stop>,
     ports: HashMap<u64, Port>,
     rules: channel::SharedRules,
+    env: Option<SharedEnv>,
     children: HashMap<u64, Worker>,
     deadlines: Vec<Instant>,
 }
@@ -84,13 +106,20 @@ fn sender() -> Sender<HostEvent> {
     EVENT_LOOP.with(|el| el.borrow().sender())
 }
 
-fn init(profile: Profile, id: u64, initial: Option<Packet>, stop: Arc<Stop>) {
+fn init(
+    profile: Profile,
+    id: u64,
+    initial: Option<Packet>,
+    stop: Arc<Stop>,
+    env: Option<SharedEnv>,
+) {
     STATE.with_borrow_mut(|slot| {
         *slot = Some(State {
             profile,
             id,
             initial,
             stop,
+            env,
             ports: HashMap::new(),
             rules: channel::SharedRules::default(),
             children: HashMap::new(),
@@ -112,7 +141,7 @@ pub fn install_source_host(
         lockdown,
     };
     let stop = Arc::new(Stop::new());
-    init(profile, 0, None, stop.clone());
+    init(profile, 0, None, stop.clone(), None);
     profile.install(vm, argv, stop).inspect_err(|_| shutdown())
 }
 
@@ -235,6 +264,7 @@ fn run(
     initial: Packet,
     stop: Arc<Stop>,
     parent: &Sender<HostEvent>,
+    env: Option<SharedEnv>,
 ) -> Result<i32, String> {
     let mut vm = Vm::new(VmConfig {
         lockdown: false,
@@ -247,7 +277,7 @@ fn run(
     if !path.as_os_str().is_empty() {
         argv.push(path.to_string_lossy().into_owned());
     }
-    init(profile, id, Some(initial), stop.clone());
+    init(profile, id, Some(initial), stop.clone(), env);
     let handle = profile
         .install(&mut vm, argv, stop.clone())
         .map_err(|e| e.to_string())?;
@@ -293,19 +323,20 @@ fn run(
     Ok(handle.exit_code(&mut vm))
 }
 
-fn launch(state: &mut State, path: PathBuf, packet: Packet) -> std::io::Result<u64> {
+fn launch(state: &mut State, path: PathBuf, packet: Packet, share: bool) -> std::io::Result<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let stop = Arc::new(Stop::new());
     let child = stop.clone();
     let profile = state.profile;
+    let env = if share { state.env.clone() } else { None };
     let parent = sender();
     let handle = thread::Builder::new()
         .name(format!("ibex-worker-{id}"))
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(path, profile, id, packet, child.clone(), &parent)
+                run(path, profile, id, packet, child.clone(), &parent, env)
             }))
             .unwrap_or_else(|_| Err("Worker panicked".into()));
             shutdown();
@@ -373,6 +404,10 @@ const STOP: u64 = 10;
 const ARGV: u64 = 11;
 const WAIT: u64 = 12;
 const RULES: u64 = 13;
+const ENV_INIT: u64 = 14;
+const ENV_GET: u64 = 15;
+const ENV_SET: u64 = 16;
+const ENV_KEYS: u64 = 17;
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
     let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or_default() as u64;
@@ -386,6 +421,35 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
         match op {
             THREAD => return Ok(Value::from_f64(s.id as f64)),
             RULES => return s.rules.sync(vm, args, id as usize),
+            ENV_INIT => {
+                let mut items = super::proc_ops::read_js_string_array(vm, args[1])?.into_iter();
+                let mut env = Environment::default();
+                while let (Some(key), Some(value)) = (items.next(), items.next()) {
+                    env.set(key, Some(value));
+                }
+                s.env = Some(Arc::new(Mutex::new(env)));
+            }
+            ENV_GET | ENV_SET | ENV_KEYS => {
+                // Release the lock before allocating in the receiving VM.
+                let env = s
+                    .env
+                    .as_ref()
+                    .ok_or_else(|| throw_io(vm, "No shared worker environment"))?;
+                if op == ENV_KEYS {
+                    let keys = env.lock().unwrap().keys.clone();
+                    return super::alloc_str_array(vm, &keys);
+                }
+                let mut name = to_string_val(vm, args[1])?;
+                if let Some(end) = name.find('\0') {
+                    name.truncate(end);
+                }
+                if op == ENV_GET {
+                    let value = env.lock().unwrap().values.get(&name).cloned();
+                    return value.map_or(Ok(Value::UNDEFINED), |v| alloc_str_val(vm, &v));
+                }
+                let value = args.get(2).map(|v| to_string_val(vm, *v)).transpose()?;
+                env.lock().unwrap().set(name, value);
+            }
             PAIR => return Ok(Value::from_f64(Port::pair(s) as f64)),
             POST => {
                 // Even after close, serialize and consume transfers. Dropping
@@ -431,7 +495,8 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             SPAWN => {
                 let path = PathBuf::from(to_string_val(vm, args[1])?);
                 let packet = Packet::encode(vm, s, args, None)?;
-                let id = launch(s, path, packet).map_err(|e| throw_io(vm, &e.to_string()))?;
+                let share = args.get(6).and_then(|v| v.as_bool()).unwrap_or(false);
+                let id = launch(s, path, packet, share).map_err(|e| throw_io(vm, &e.to_string()))?;
                 return Ok(Value::from_f64(id as f64));
             }
             INITIAL => {

@@ -5,6 +5,7 @@ export function init(host, handle) {
   const api = modules["node:worker_threads"];
   const THREAD = 0, PAIR = 1, POST = 2, RECEIVE = 3, REF = 4, LISTEN = 5, CLOSE = 6;
   const SPAWN = 7, INITIAL = 8, KEEP = 9, STOP = 10, ARGV = 11, WAIT = 12, RULES = 13;
+  const ENV_INIT = 14, ENV_GET = 15, ENV_SET = 16, ENV_KEYS = 17;
   handle._ctx.sharedRules = (key, offset, add) => host(RULES, offset, key, add);
   const ports = new Map(), workers = new Map();
   const owned = new WeakMap(), key = Symbol("MessagePort");
@@ -14,7 +15,7 @@ export function init(host, handle) {
   function send(op, target, value, transfer) {
     const {fields, ids, buffers, movedPorts, links, files, fileMoves} = pack(value,transfer,false,target,op === POST);
     let result;
-    try { result = host(op, target, fields, ids, buffers, fileMoves); }
+    try { result = host(op, target, fields, ids, buffers, fileMoves, op === SPAWN && value.env === null); }
     catch (err) {
       for (const finish of links) finish(false);
       throw err;
@@ -224,7 +225,7 @@ export function init(host, handle) {
     }
     return copy;
   };
-  const {pack, decode, untransferable, uncloneable} = handle._ctx.attachPorts({
+  const {pack, decode, untransferable, uncloneable, errors} = handle._ctx.attachPorts({
     MessagePort, owned, create: id => new Port(id), channel: () => new MessageChannel(),
     // Local clones retain the same inbox without sending a packet to it.
     move(port, used) {
@@ -307,9 +308,9 @@ export function init(host, handle) {
       done?.();
     }
     function deliver(message) {
-      const [fd,data,full] = message;
+      const [fd,data,full,code] = message;
       if (fd === -1) {
-        owner._failure = {value:full ? Symbol.for(data) : data};
+        owner._failure = {value:full ? Symbol.for(data) : data,code};
         return;
       }
       if (message.length === 1) return resume(fd);
@@ -332,9 +333,9 @@ export function init(host, handle) {
       if (!stdin) owner.stdin.push(null);
       owner.stdout = writer(1);
       owner.stderr = writer(2);
-      handle._ctx.workerFailure = err => {
+      handle._ctx.workerFailure = (err,code) => {
         const key = typeof err === "symbol" ? Symbol.keyFor(err) : undefined;
-        try { port.postMessage([-1,key === undefined ? err : key,key !== undefined]); }
+        try { port.postMessage([-1,key === undefined ? err : key,key !== undefined,code]); }
         catch { /* Fall back to the host's exception summary. */ }
       };
       return;
@@ -354,15 +355,46 @@ export function init(host, handle) {
     };
   }
 
+  // @ref LLP 0019.003#45-worker-threads — a saved reference to the
+  // original environment stays live. Installing the extra traps lazily
+  // keeps ordinary (unshared) reads local to their VM.
+  const localEnv = proc.env, {envHandler} = handle._ctx;
+  function shareEnvironment(inherit) {
+    if (envHandler.write) return;
+    const keys = Object.keys(localEnv);
+    if (!inherit) {
+      const pairs = [];
+      for (const k of keys) pairs.push(k,localEnv[k]);
+      host(ENV_INIT,pairs);
+    }
+    // The target remains extensible and has no stale own properties.
+    for (const k of keys) delete localEnv[k];
+    const read = k => typeof k === "string" ? host(ENV_GET,k) : undefined;
+    Object.assign(envHandler,{
+      write(k,v) { host(ENV_SET,k,v); },
+      get(target,k,receiver) { return read(k) ?? Reflect.get(target,k,receiver); },
+      has(target,k) { return read(k) !== undefined || k in target; },
+      deleteProperty(target,k) {
+        if (typeof k === "string") host(ENV_SET,k);
+        return true;
+      },
+      ownKeys() { return host(ENV_KEYS); },
+      getOwnPropertyDescriptor(target,k) {
+        const value = read(k);
+        if (value !== undefined) return {value,configurable:true,writable:true,enumerable:true};
+      },
+    });
+  }
+
   class Worker extends EventEmitter {
     constructor(filename, options={}) {
       super();
       if (options.argv !== undefined && !Array.isArray(options.argv))
         throw Object.assign(new TypeError("Worker argv must be an array"), {code:"ERR_INVALID_ARG_TYPE"});
-      if (options.env === api.SHARE_ENV)
-        throw Object.assign(new Error("Shared worker environments are unavailable"), {code:"ERR_NOT_SUPPORTED"});
-      if (options.env != null && typeof options.env !== "object")
-        throw handle._ctx.argumentTypeError("options.env","object or one of undefined, null, or worker_threads.SHARE_ENV",options.env);
+      const requested = options.env;
+      const share = requested === api.SHARE_ENV;
+      if (!share && requested != null && typeof requested !== "object")
+        throw handle._ctx.argumentTypeError("options.env","object or one of undefined, null, or worker_threads.SHARE_ENV",requested);
       const path = modules["node:path"];
       const internal = filename === key;
       let entry;
@@ -386,7 +418,8 @@ export function init(host, handle) {
       const {execArgv, defaults} = internal
         ? {execArgv:proc.execArgv, defaults:handle._ctx.envDefaults}
         : handle._ctx.workerExecArgv(options.execArgv);
-      const env = Object.fromEntries(Object.entries(options.env ?? proc.env).map(([k,v]) => [k,String(v)]));
+      if (share) shareEnvironment(false);
+      const env = share ? null : Object.fromEntries(Object.entries(requested ?? localEnv).map(([k,v]) => [k,String(v)]));
       const argv = (options.argv ?? []).map(String);
       const {port1,port2} = new MessageChannel();
       const io = internal ? null : new MessageChannel();
@@ -430,8 +463,12 @@ export function init(host, handle) {
       this.threadName = null;
       this._port.close();
       this._finishIO?.();
-      if (error !== undefined && this._failure) this.emit("error",this._failure.value);
-      else if (error !== undefined) {
+      // @ref LLP 0019.003#45-worker-threads — exit listeners can change
+      // both the error and the final status before the parent sees them.
+      if (error !== undefined && this._failure) {
+        code = this._failure.code;
+        this.emit("error",this._failure.value);
+      } else if (error !== undefined) {
         const split = /^([A-Za-z]*Error): ([\s\S]*)/.exec(error);
         const Ctor = split && Object.hasOwn(errors,split[1]) ? errors[split[1]] : Error;
         const err = new Ctor(split ? split[2] : error);
@@ -472,8 +509,11 @@ export function init(host, handle) {
       handle._ctx.loaderFlags = initial.loaderFlags;
       Object.assign(api,{isInternalThread:true,parentPort:null,workerData:null});
     }
-    for (const k of Object.keys(proc.env)) delete proc.env[k];
-    Object.assign(proc.env,initial.env);
+    if (initial.env === null) shareEnvironment(true);
+    else {
+      for (const k of Object.keys(localEnv)) delete localEnv[k];
+      Object.assign(localEnv,initial.env);
+    }
     handle._ctx.envDefaults = initial.defaults;
     proc.execArgv = initial.execArgv;
     if (initial.entry) {

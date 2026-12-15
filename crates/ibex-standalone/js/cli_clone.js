@@ -433,7 +433,7 @@ export function init(host, handle, web) {
 
   handle._ctx.attachPorts = hooks => {
     ports = hooks;
-    return {pack, decode, untransferable, uncloneable};
+    return {pack, decode, untransferable, uncloneable, errors};
   };
   return structuredClone;
 }

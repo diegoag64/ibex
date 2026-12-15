@@ -3,6 +3,112 @@
 use super::check_source;
 
 #[test]
+fn worker_environment_follows_only_explicit_sharing() {
+    check_source(
+        "sharing.mjs",
+        r#"import assert from "node:assert/strict";
+import {inspect} from "node:util";
+import {once} from "node:events";
+import {Worker, SHARE_ENV, workerData, parentPort} from "node:worker_threads";
+
+const env = process.env;
+function worker(role,env) {
+  return new Worker(new URL(import.meta.url),{workerData:role,env});
+}
+const done = async w => assert.deepEqual(await once(w,"exit"),[0]);
+if (!parentPort) {
+  env.IBEX_FROM_MAIN = "initial";
+  env.IBEX_REMOVE = "old";
+  delete env.IBEX_FROM_CHILD;
+  const w = worker("shared",SHARE_ENV);
+  const ready = once(w,"message");
+  env.IBEX_FROM_MAIN = 42;
+  w.postMessage("start");
+  assert.deepEqual(await ready,["ready"]);
+  assert.equal(process.env,env);
+  assert.equal("IBEX_REMOVE" in env,false);
+  assert.equal(Object.hasOwn(env,"IBEX_FROM_CHILD"),true);
+  assert.equal(Object.getOwnPropertyDescriptor(env,"IBEX_FROM_CHILD").value,"✓");
+  // The bounded inspector may abbreviate long build environments.
+  assert.ok(inspect(env) === inspect({...env}));
+  assert.equal(structuredClone(env).IBEX_FROM_CHILD,"✓");
+  assert.equal({...env}.IBEX_FROM_CHILD,"✓");
+  assert.equal(Object.keys(env).includes("IBEX_REMOVE"),false);
+  await done(worker("copy"));
+  assert.equal(env.IBEX_FROM_CHILD,"✓");
+  assert.throws(()=>Object.defineProperty(env,"IBEX_BAD",{value:1}),
+                {code:"ERR_INVALID_OBJECT_DEFINE_PROPERTY"});
+  assert.throws(()=>Object.defineProperty(env,"IBEX_BAD",{get(){}}),
+                {code:"ERR_INVALID_OBJECT_DEFINE_PROPERTY",message:/accessor/});
+  const finished = done(w);
+  delete env.IBEX_FROM_MAIN;
+  w.postMessage("finish");
+  await finished;
+  assert.equal(env.IBEX_FROM_CHILD,"last");
+  console.log("shared");
+} else if (workerData === "shared") {
+  await once(parentPort,"message");
+  assert.equal(env.IBEX_FROM_MAIN,"42");
+  delete env.IBEX_REMOVE;
+  Object.defineProperty(env,"IBEX_FROM_CHILD",
+    {value:"✓",writable:true,enumerable:true,configurable:true});
+  const finish = once(parentPort,"message");
+  parentPort.postMessage("ready");
+  await finish;
+  assert.equal(env.IBEX_FROM_MAIN,undefined);
+  assert.equal(env.IBEX_FROM_CHILD,"✓");
+  env.IBEX_FROM_CHILD = "last";
+} else if (workerData === "copy") {
+  assert.equal(env.IBEX_FROM_CHILD,"✓");
+  await done(worker("nested",SHARE_ENV));
+  assert.equal(env.IBEX_FROM_CHILD,"nested");
+} else {
+  env.IBEX_FROM_CHILD = "nested";
+}"#,
+        "shared\n",
+    );
+}
+
+#[test]
+fn worker_startup_and_exit_errors_reach_the_parent_in_order() {
+    check_source(
+        "worker-failure.mjs",
+        r#"import {Worker} from "node:worker_threads";
+import {writeFileSync} from "node:fs";
+import assert from "node:assert/strict";
+
+function collect(entry,options) {
+  return new Promise(resolve=>{
+    const w = new Worker(entry,options);
+    const events = [];
+    w.on("error",e=>events.push(e));
+    w.once("exit",code=>resolve([...events,code]));
+  });
+}
+const broken = new URL("./broken.cjs",import.meta.url);
+writeFileSync(broken,"const value = ;");
+const [error,code] = await collect(broken);
+assert.equal(error.constructor,SyntaxError);
+assert.equal(code,1);
+for (const status of [0,98]) {
+  const [failure,final] = await collect(`
+    const e = new TypeError("before");
+    process.on("exit",code=>{
+      e.message = "after " + code;
+      process.exitCode = ${status};
+    });
+    throw e;
+  `,{eval:true});
+  assert.equal(failure.constructor,TypeError);
+  assert.equal(failure.message,"after 1");
+  assert.equal(final,status);
+}
+console.log("reported");"#,
+        "reported\n",
+    );
+}
+
+#[test]
 fn file_handle_round_trip_keeps_the_open_file_and_position() {
     check_source(
         "move.mjs",

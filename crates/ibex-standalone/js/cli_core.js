@@ -1024,30 +1024,30 @@ export function init(host, standalone, buffers, createEvents) {
   // --- process (with live streaming stdin, real TTY size, refreshed osInfo) ---
   const envObj = {};
   let osInfo = host.osInfo();
-
-  // Environment changes belong to this VM. Child launches copy its current
-  // entries without mutating the Rust process's shared environment.
+  // @ref LLP 0019.003#45-worker-threads — keep one proxy even after sharing.
   function putEnv(target, key, value) {
     if (typeof key === "symbol" || typeof value === "symbol")
       throw new TypeError("Cannot convert a Symbol value to a string");
     const name = String(key).split("\0", 1)[0];
     if (name && !name.includes("=")) {
-      Object.defineProperty(target, name, {
-        value:String(value).split("\0", 1)[0], writable:true, configurable:true, enumerable:true,
-      });
+      const text = String(value).split("\0", 1)[0];
+      if (envHandler.write) envHandler.write(name,text);
+      else Object.defineProperty(target,name,{value:text,writable:true,configurable:true,enumerable:true});
     }
     return true;
   }
-  const environment = standalone ? new Proxy(envObj, {
-    set:putEnv,
+  const envHandler = {__proto__:null, set:putEnv, preventExtensions() { return false; },
     defineProperty(target, key, descriptor) {
       if (!descriptor.configurable || !descriptor.writable || !descriptor.enumerable || !("value" in descriptor)) {
-        throw Object.assign(new TypeError("'process.env' only accepts a configurable, writable, and enumerable data descriptor"),
-          {code:"ERR_INVALID_OBJECT_DEFINE_PROPERTY"});
+        const message = "get" in descriptor || "set" in descriptor
+          ? "'process.env' does not accept an accessor(getter/setter) descriptor"
+          : "'process.env' only accepts a configurable, writable, and enumerable data descriptor";
+        throw Object.assign(new TypeError(message),{code:"ERR_INVALID_OBJECT_DEFINE_PROPERTY"});
       }
       return putEnv(target,key,descriptor.value);
     },
-  }) : envObj;
+  };
+  const environment = standalone ? new Proxy(envObj, envHandler) : envObj;
   function loadEnv() {
     for (const k of Object.keys(envObj)) delete envObj[k];
     const pairs = host.getEnvPairs();
@@ -1453,9 +1453,9 @@ export function init(host, standalone, buffers, createEvents) {
     if (!standalone) return false;
     proc.emit("uncaughtExceptionMonitor", err, origin);
     if (proc.emit("uncaughtException", err, origin)) return true;
-    handle._ctx.workerFailure?.(err);
     proc.exitCode = 1;
-    onExit(1);
+    try { onExit(1); }
+    finally { handle._ctx.workerFailure?.(err,getExitCode()); }
     return false;
   }
   function uncaught(err, origin = "uncaughtException") {
@@ -1488,7 +1488,7 @@ export function init(host, standalone, buffers, createEvents) {
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
-      getOsInfo: () => osInfo, activeChildren, timerCallbacks, modules, closeStream, standalone,
+      getOsInfo: () => osInfo, activeChildren, timerCallbacks, modules, closeStream, standalone, envHandler,
       untransferable: buffers.attach(host, proc, modules),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,
