@@ -605,12 +605,9 @@ IBEX_ALWAYS_INLINE float f64_to_f32_safe(double dv) {
 IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & STAG_MASK;
     /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — expand aligned pointers without a per-tag indirect branch */
-    static const uint64_t pointer_tags[] = {
-        [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
-        [STAG_BIGINT] = PTAG_BIGINT,
-    };
     if (__builtin_expect(tag <= STAG_BIGINT, 1)) {
-        return pointer_tags[tag] | (uint64_t)(sv & ~STAG_MASK);
+        const uint64_t tags = (PTAG_OBJECT >> 48) | ((PTAG_STRING >> 48) << 16) | ((PTAG_BIGINT >> 48) << 32);
+        return ((tags >> (tag << 4)) << 48) | (sv & ~STAG_MASK);
     }
     if (tag == STAG_SMI) {
         double d = (double)((int32_t)sv >> 3);
