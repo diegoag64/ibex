@@ -2,7 +2,7 @@
 // Usage: node bench/v8-v7.mjs [--samples 3] [--source-dir /path/to/v8/benchmarks]
 // IBEX3_BIN and IBEX3C_BIN select the VM and bytecode compiler.
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -34,11 +34,11 @@ const suite = [...inputs, driver.replace(load, '')].join('\n');
 const vm = process.env.IBEX3_BIN || resolve(import.meta.dirname, '../target/release/ibex3');
 const compiler = process.env.IBEX3C_BIN || resolve(import.meta.dirname, '../target/release/ibex3c');
 const work = await mkdtemp(join(tmpdir(), 'ibex-v8-v7-'));
-const js = join(work, 'suite.js');
 const ibc = join(work, 'suite.ibc');
 try {
-  await writeFile(js, suite);
-  execFileSync(compiler, ['--script', js, '-o', ibc], { stdio: 'inherit' });
+  execFileSync(compiler, ['--script', '--filename', 'suite.js', '-', '-o', ibc], {
+    input: suite, stdio: ['pipe', 'inherit', 'inherit'],
+  });
   const scores = [];
   for (let i = 0; i < samples; i++) {
     // The upstream driver replaces Math.random and modifies built-in prototypes.

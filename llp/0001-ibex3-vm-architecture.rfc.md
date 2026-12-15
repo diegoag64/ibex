@@ -59,7 +59,8 @@ The product bar in [rules/RULES.md](../rules/RULES.md) is **≤ 1.0× Hermes** o
 
 The application workloads measure CPU time on deterministic inputs. Run
 `node bench/run.mjs --apps --engines ibex3,node,bun --samples 5` to compare
-identical JS and check every engine against the expected digest.
+identical JS and check every engine against the expected digest. Each fresh
+process warms up twice and times eight iterations.
 
 | Workload | Timed work |
 |---|---|
@@ -76,7 +77,9 @@ runner fetches the sources at V8 tag 3.29.81, compiles them as a classic script,
 and runs the official warm-up, timing and scoring in fresh interpreter
 processes with a 512 MiB heap cap. Pass `--source-dir /path/to/v8/benchmarks`
 to use a local copy. `IBEX3_BIN` and `IBEX3C_BIN` select the binaries for
-before/after comparisons.
+before/after comparisons. The [M1 Max measurements](../bench/results-jitless-m1max.json)
+record the V8-v7 scores, application timings, engine versions, build profiles,
+and sample counts.
 
 ## 3. Core VM architecture
 

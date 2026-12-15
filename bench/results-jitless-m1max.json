@@ -1,0 +1,175 @@
+{
+  "machine": "Apple M1 Max, macOS 27.2.1 arm64, AC power, shared laptop, unpinned CPU",
+  "date_local": "2026-12-14",
+  "engines": {
+    "before": "361b8d491669293083941d1f896e9a40fb50a3d9, cargo build --release",
+    "release": "f400da7c5a0371e8d1de69288b1e4257ea3263cd, cargo build --release",
+    "pgo": "same source, scripts/build-pgo.sh, canonical suite and cached react-tsx-native, edge-api-hono, graphql-engine training",
+    "node": "22.23.2, normal JIT",
+    "bun": "1.3.12, normal JIT"
+  },
+  "toolchain": "rustc 1.99.1, Apple clang 21.0.0",
+  "vm_binary_bytes": {
+    "before": 2870416,
+    "release": 2886912,
+    "pgo": 3084384
+  },
+  "v8_v7": {
+    "method": "V8 3.29.81, classic script, 512 MiB cap, --no-lockdown. Each build ran once in each of the six possible orders, in fresh processes on identical bytecode. Higher scores are faster.",
+    "median_scores": {
+      "Richards": {
+        "before": 1095.5,
+        "release": 1228.0,
+        "pgo": 1238.0
+      },
+      "DeltaBlue": {
+        "before": 1441.5,
+        "release": 1550.5,
+        "pgo": 1608.5
+      },
+      "Crypto": {
+        "before": 1101.5,
+        "release": 1109.5,
+        "pgo": 1047.5
+      },
+      "RayTrace": {
+        "before": 2880.0,
+        "release": 3039.0,
+        "pgo": 3018.0
+      },
+      "EarleyBoyer": {
+        "before": 4390.0,
+        "release": 4470.5,
+        "pgo": 4488.5
+      },
+      "RegExp": {
+        "before": 1817.5,
+        "release": 1825.5,
+        "pgo": 1952.5
+      },
+      "Splay": {
+        "before": 4113.0,
+        "release": 4480.0,
+        "pgo": 4339.5
+      },
+      "NavierStokes": {
+        "before": 2094.0,
+        "release": 2105.5,
+        "pgo": 2039.5
+      },
+      "Score (version 7)": {
+        "before": 1970.0,
+        "release": 2155.0,
+        "pgo": 2137.5
+      }
+    },
+    "composite_by_round": [
+      {
+        "pgo": 2112.0,
+        "release": 2095.0,
+        "before": 2132.0
+      },
+      {
+        "pgo": 2256.0,
+        "before": 1902.0,
+        "release": 2200.0
+      },
+      {
+        "before": 2045.0,
+        "pgo": 2163.0,
+        "release": 2166.0
+      },
+      {
+        "release": 2048.0,
+        "before": 1797.0,
+        "pgo": 2103.0
+      },
+      {
+        "before": 1946.0,
+        "release": 2144.0,
+        "pgo": 2023.0
+      },
+      {
+        "release": 2191.0,
+        "pgo": 2203.0,
+        "before": 1994.0
+      }
+    ]
+  },
+  "application_cpu": {
+    "method": "Default lockdown, deterministic input and checked answers. Median of 15 fresh processes per engine, interleaving engine order. Each process ran two warm-ups and eight timed iterations. Lower times are faster.",
+    "median_ms": {
+      "exact3-shop-page": {
+        "before": 1.014,
+        "release": 1.019,
+        "pgo": 0.947,
+        "node": 1.505,
+        "bun": 0.805
+      },
+      "server-access-log": {
+        "before": 3.85,
+        "release": 3.853,
+        "pgo": 3.588,
+        "node": 3.019,
+        "bun": 2.071
+      },
+      "server-position-feed": {
+        "before": 9.375,
+        "release": 5.167,
+        "pgo": 5.088,
+        "node": 5.338,
+        "bun": 3.331
+      }
+    }
+  },
+  "framework_cpu": {
+    "method": "15 fresh processes per engine, interleaved. Timings and checked answers come from the existing real-apps JS programs. Hono uses in-memory request and response shims.",
+    "packages": {
+      "edge-api-hono": "hono 5.0.3",
+      "graphql-engine": "graphql 17.1.0",
+      "react-tsx-native": "repository TSX runtime and dashboard"
+    },
+    "median_ms": {
+      "react-tsx-native": {
+        "before": 42,
+        "release": 42,
+        "pgo": 38,
+        "node": 55,
+        "bun": 30
+      },
+      "edge-api-hono": {
+        "before": 21,
+        "release": 21,
+        "pgo": 19,
+        "node": 19,
+        "bun": 20
+      },
+      "graphql-engine": {
+        "before": 158,
+        "release": 156,
+        "pgo": 144,
+        "node": 102,
+        "bun": 84
+      }
+    }
+  },
+  "isolated_changes": {
+    "method": "Alternating pairs on identical bytecode. Values are median within-pair elapsed-time changes in percent. Negative is faster.",
+    "decimal_formatting_10_pairs": {
+      "server-position-feed": -44.38,
+      "server-access-log": 2.52,
+      "exact3-shop-page": 1.01
+    },
+    "arm64_index_conversion_8_pairs": {
+      "v8/navier-stokes": -8.09,
+      "v8/crypto": -6.73,
+      "exact3-shop-page": 1.41,
+      "server-access-log": -0.36,
+      "server-position-feed": -0.12
+    },
+    "fixed_v8_iterations": {
+      "NavierStokes": 25,
+      "Crypto": "encrypt once followed by 20 timed decrypt calls"
+    }
+  }
+}

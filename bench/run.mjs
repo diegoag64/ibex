@@ -183,7 +183,7 @@ function main() {
     ['server-access-log', '306537848'],
     ['server-position-feed', '-994722320'],
   ].map(([id, expected]) => ({
-    id, expected, kind: 'exec',
+    id, expected, kind: 'exec', innerRuns: 8,
     src: readFileSync(new URL(`./apps/${id}.js`, import.meta.url), 'utf8'),
   })) : allWorkloads();
   const workloads = suite.filter((w) => !opts.filter || w.id.includes(opts.filter));
@@ -230,7 +230,7 @@ function main() {
       const e = detected[eng];
       const isBoot = w.kind === 'boot';
       const warmup = isBoot ? 0 : (w.id === 'j3-json-1m' || w.id === 'j7-u8-16m' ? 1 : 2);
-      const innerRuns = isBoot ? 1 : (w.id.startsWith('m-') ? 3 : (w.id === 'j1-1shape' || w.id === 'j1-2shape' || w.id === 'j1-4shape' ? 5 : 3));
+      const innerRuns = w.innerRuns ?? (['j1-1shape', 'j1-2shape', 'j1-4shape'].includes(w.id) ? 5 : 3);
 
       const jsFile = join(workDir, `${w.id}.${eng}.js`);
       const body = isBoot ? wrapBoot(w.src, eng) : wrapWarm(w.src, eng, warmup, innerRuns);
