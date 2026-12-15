@@ -22,22 +22,6 @@ pub const OP_CRYPTO_HMAC: u16 = 64;
 pub const OP_CRYPTO_PBKDF2: u16 = 65;
 pub const OP_CRYPTO_HKDF: u16 = 66;
 
-fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::fs::File;
-        use std::io::Read;
-        let mut f = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
-        f.read_exact(buf)
-            .map_err(|e| format!("read /dev/urandom: {e}"))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = buf;
-        Err("OS CSPRNG not implemented for non-unix target yet".to_string())
-    }
-}
-
 pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_CRYPTO_RANDOM_BYTES => {
@@ -47,12 +31,14 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             }
             let len = raw_len as usize;
             let mut buf = vec![0u8; len];
-            fill_os_random(&mut buf).map_err(|e| throw_io(vm, &e))?;
+            vm.host_crypto_random_bytes(&mut buf)
+                .map_err(|e| throw_io(vm, &e))?;
             alloc_u8_array(vm, buf)
         }
         OP_CRYPTO_RANDOM_UUID => {
             let mut b = [0u8; 16];
-            fill_os_random(&mut b).map_err(|e| throw_io(vm, &e))?;
+            vm.host_crypto_random_bytes(&mut b)
+                .map_err(|e| throw_io(vm, &e))?;
             b[6] = (b[6] & 0x0f) | 0x40;
             b[8] = (b[8] & 0x3f) | 0x80;
             let uuid = format!(

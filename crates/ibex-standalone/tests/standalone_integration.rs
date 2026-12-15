@@ -12,6 +12,14 @@ use ibex_vm::{Vm, VmConfig};
 use std::fs;
 
 fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
+    run_cli_js_with_rng(src, argv, ibex_vm::HostCryptoRng::default())
+}
+
+fn run_cli_js_with_rng(
+    src: &str,
+    argv: Vec<String>,
+    crypto_rng: ibex_vm::HostCryptoRng,
+) -> (String, i32) {
     let ibc = compile_source(
         src,
         &CompileOptions {
@@ -23,6 +31,10 @@ fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
 
     let cfg = VmConfig {
         lockdown: false,
+        host_env: ibex_vm::HostEnv {
+            crypto_rng,
+            ..Default::default()
+        },
         ..VmConfig::default()
     };
     let mut vm = Vm::new(cfg).expect("Vm::new failed");
@@ -199,6 +211,52 @@ Promise.all([
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[cfg(feature = "crypto")]
+fn standalone_crypto_random_bytes_and_uuid() {
+    let src = r#"
+const crypto = globalThis.__ibex_node_modules["node:crypto"];
+const bytes = crypto.randomBytes(32);
+if (crypto.randomBytes(0).length !== 0 || bytes.length !== 32) throw Error("wrong byte count");
+if (crypto.timingSafeEqual(bytes, crypto.randomBytes(32))) throw Error("repeated random bytes");
+const uuid = crypto.randomUUID();
+if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid)) {
+  throw Error("invalid UUID v4");
+}
+if (uuid === crypto.randomUUID()) throw Error("repeated UUID");
+globalThis.__test_out = "ok";
+"#;
+    let (out, code) = run_cli_js(src, vec!["ibex".into()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+#[cfg(feature = "crypto")]
+fn standalone_crypto_respects_host_entropy_policy() {
+    use ibex_vm::{HostCryptoRng, HostRng};
+
+    let src = r#"
+const crypto = globalThis.__ibex_node_modules["node:crypto"];
+let bytes, uuid;
+try { bytes = crypto.randomBytes(4).toString("hex"); } catch { bytes = "blocked"; }
+try { uuid = crypto.randomUUID(); } catch { uuid = "blocked"; }
+globalThis.__test_out = bytes + "|" + uuid;
+"#;
+    let run = |rng| run_cli_js_with_rng(src, vec!["ibex".into()], rng).0;
+    assert_eq!(run(HostCryptoRng::Disabled), "blocked|blocked");
+    let failing = HostRng::from_callbacks(
+        || Err("no entropy".into()),
+        |_| Err("no entropy".into()),
+    );
+    assert_eq!(run(HostCryptoRng::Custom(failing)), "blocked|blocked");
+    let fixed = HostRng::from_next_u64(|| 0xabab_abab_abab_abab);
+    assert_eq!(
+        run(HostCryptoRng::Custom(fixed)),
+        "abababab|abababab-abab-4bab-abab-abababababab"
+    );
 }
 
 #[test]

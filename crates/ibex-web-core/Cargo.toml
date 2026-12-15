@@ -13,6 +13,7 @@ websocket = ["core", "dep:ibex-web-data"]
 compression = ["web-fetch", "dep:flate2"]
 compressed-shims = ["dep:flate2"]
 subtle-crypto = [
+    "ibex-vm/windows-crypto",
     "core",
     "dep:sha1",
     "dep:sha2",
