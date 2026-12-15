@@ -513,7 +513,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const serverOptions = ["IncomingMessage", "ServerResponse", "highWaterMark",
     "rejectNonStandardBodyWrites","requireHostHeader","joinDuplicateHeaders","uniqueHeaders","shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer",
     "headersTimeout", "requestTimeout", "connectionsCheckingInterval", "noDelay", "keepAlive", "keepAliveInitialDelay"];
-  class ServerImpl extends EventEmitter {
+  // Hosts without tcpListen install just the node:net address utilities.
+  const NetServer = modules["node:net"].Server ?? EventEmitter;
+  class ServerImpl extends NetServer {
     // @ref LLP 0019.003#5-http-server — never include headers from
     // a failed handler in a replacement response. Once committed the
     // status cannot change, even while writeHead is waiting for data.
@@ -531,7 +533,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
     }
     constructor(options, listener) {
-      super();
+      super({allowHalfOpen:true});
+      ServerImpl.initialize.call(this, options, listener);
+    }
+    static initialize(options, listener) {
       if (typeof options === "function") { listener = options; options = undefined; }
       else if (options) {
         if (Object.keys(options).some(k => !serverOptions.includes(k)))
@@ -630,7 +635,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         const host = hostname == null || hostname === "localhost" ? "127.0.0.1" : hostname;
         const options = pipe ? {path:pipe.path, backlog:pipe.backlog,
           readableAll:!!(pipe.mode & 0o444), writableAll:!!(pipe.mode & 0o222)} : {host,port:Number(port)};
-        ctx.clusterListen(this, options, (err, binding) => {
+        ctx.clusterListen(this, "http", options, (err, binding) => {
           const local = binding?.address;
           this._listen(local?.port ?? port, local?.address ?? hostname, callback, pipe, err, binding?.token);
         });
@@ -848,8 +853,16 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     unref() { this._unref = true; this._server?.unref(); return this; }
   }
   function Server(options, listener) {
+    // @ref LLP 0019.003#5-http-server — initialize the same object for
+    // http.Server.call(this, ...) as for a class extending http.Server.
+    if (!new.target && this instanceof Server) {
+      NetServer.call(this, {allowHalfOpen:true});
+      ServerImpl.initialize.call(this, options, listener);
+      return;
+    }
     return Reflect.construct(ServerImpl, [options, listener], new.target || Server);
   }
+  Object.setPrototypeOf(Server, NetServer);
   Server.prototype = ServerImpl.prototype;
   Object.defineProperty(Server.prototype, "constructor", {value:Server});
   function createServer(options, listener) { return new Server(options, listener); }

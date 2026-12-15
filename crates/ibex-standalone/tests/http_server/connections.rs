@@ -18,6 +18,73 @@ const open = server => connect(server.address().port,'127.0.0.1');
     check_http_client(name, &program, "ok\n");
 }
 
+// @ref LLP 0019.003#5-http-server — initialize the receiver provided by
+// a function subclass, including its listener and socket state.
+#[test]
+fn http_and_tcp_constructors_initialize_inherited_receivers() {
+    check(
+        "inherited.mjs",
+        r#"import http from 'node:http';
+import net from 'node:net';
+import {inherits} from 'node:util';
+import {Duplex} from 'node:stream';
+
+function Service(fn) {
+  this.tag = 'service';
+  assert.equal(http.Server.call(this, {keepAliveTimeout:1234}, fn), undefined);
+}
+inherits(Service, http.Server);
+const service = new Service(function(req, res) {
+  assert.equal(this, service);
+  assert.equal(this.tag, 'service');
+  assert.equal(req.socket.server, service);
+  res.end('served');
+});
+assert(service instanceof http.Server && service instanceof net.Server);
+assert.equal(Object.getPrototypeOf(http.Server), net.Server);
+assert.equal(service.keepAliveTimeout, 1234);
+assert.equal(service.allowHalfOpen, true);
+assert.equal(service.listenerCount('request'), 1);
+await listen(service);
+const [response] = await once(http.get({host:'127.0.0.1', port:service.address().port,
+  agent:false}), 'response');
+let body = '';
+for await (const chunk of response) body += chunk;
+assert.equal(body, 'served');
+await new Promise(resolve => service.close(resolve));
+
+function Echo(fn) {
+  assert.equal(net.Server.call(this, {allowHalfOpen:true}, fn), undefined);
+}
+Object.setPrototypeOf(Echo.prototype, net.Server.prototype);
+function Client() {
+  assert.equal(net.Socket.call(this, {highWaterMark:4096}), undefined);
+}
+inherits(Client, net.Socket);
+const echo = new Echo(function(socket) {
+  assert.equal(this, echo);
+  socket.pipe(socket);
+});
+await listen(echo);
+const client = new Client();
+assert(client instanceof Duplex && client instanceof net.Socket);
+assert.equal(client.readableHighWaterMark, 4096);
+client.connect(echo.address().port, '127.0.0.1');
+client.end('hello');
+let reply = '';
+for await (const chunk of client) reply += chunk;
+assert.equal(reply, 'hello');
+await new Promise(resolve => echo.close(resolve));
+
+class Derived extends http.Server {}
+const modern = new Derived();
+assert(modern instanceof Derived && modern instanceof net.Server);
+assert(http.Server() instanceof http.Server);
+assert(net.Server() instanceof net.Server);
+assert(net.Socket() instanceof net.Socket);"#,
+    );
+}
+
 #[test]
 fn connect_detaches_both_sockets_with_binary_read_ahead() {
     check(

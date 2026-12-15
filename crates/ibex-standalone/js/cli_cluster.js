@@ -274,7 +274,7 @@ export function init(host, handle) {
         else send(proc,"ack",{id,key,accepted});
       }
     });
-    ctx.clusterListen = (server, options, ready) => {
+    ctx.clusterListen = (server, transport, options, ready) => {
       if (options.path) options.path = modules["node:path"].resolve(options.path);
       // The Nth listen(0) in each worker denotes the same service.
       const base = JSON.stringify([options.path ?? options.host, options.port, !!options.ipv6Only]);
@@ -285,7 +285,9 @@ export function init(host, handle) {
       slots.add(index);
       const key = base + ":" + index;
       const id = ++serial;
-      const entry = {server, release, capacity, tcp:typeof server._accept === "function"};
+      // @ref LLP 0019.003#44-child-processes — HTTP inherits net.Server
+      // but only the TCP driver calls capacity after accepting a socket.
+      const entry = {server, release, capacity, tcp:transport === "tcp"};
       listeners.set(server,entry);
       servers.set(id,entry);
       function release() {

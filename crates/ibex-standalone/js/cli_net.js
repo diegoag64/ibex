@@ -285,8 +285,11 @@ export function init(host, handle) {
     });
   }
   class SocketImpl extends Duplex {
-    constructor(opts = {}) {
+    constructor(opts) {
       super();
+      SocketImpl.initialize.call(this, opts);
+    }
+    static initialize(opts = {}) {
       if (typeof opts === "number") opts = {fd:opts};
       checkSignal(opts.signal);
       this.blockList = checkList(opts.blockList);
@@ -811,8 +814,11 @@ export function init(host, handle) {
       if (event === "connection") socket.destroy(err);
       else this.emit("error",err);
     }
-    constructor(opts = {}, listener) {
+    constructor(opts, listener) {
       super();
+      ServerImpl.initialize.call(this, opts, listener);
+    }
+    static initialize(opts = {}, listener) {
       if (typeof opts === "function") { listener = opts; opts = {}; }
       this._opts = opts || {};
       this.blockList = checkList(this._opts.blockList);
@@ -868,7 +874,7 @@ export function init(host, handle) {
       if (handle._ctx.clusterListen && !opts.exclusive && !opts.reusePort) {
         const bind = pipe ? {path:address, readableAll:opts.readableAll, writableAll:opts.writableAll}
           : {host:address, port, ipv6Only:opts.ipv6Only};
-        handle._ctx.clusterListen(this, {...bind, backlog:opts.backlog}, (err, binding) => {
+        handle._ctx.clusterListen(this, "tcp", {...bind, backlog:opts.backlog}, (err, binding) => {
           this._listen(opts, cb, address, port, pipe, err, binding);
         });
         return this;
@@ -960,9 +966,24 @@ export function init(host, handle) {
     }
   }
 
-  // Node's constructors are callable with or without new.
-  function Socket(opts) { return Reflect.construct(SocketImpl, [opts], new.target || Socket); }
-  function Server(opts, fn) { return Reflect.construct(ServerImpl, [opts, fn], new.target || Server); }
+  // @ref LLP 0019.003#51-duplex-tcp — a function subclass passes its
+  // own receiver. Keep the listener map and bind callbacks to that object.
+  function Socket(opts) {
+    if (!new.target && this instanceof Socket) {
+      Duplex.call(this);
+      SocketImpl.initialize.call(this, opts);
+      return;
+    }
+    return Reflect.construct(SocketImpl, [opts], new.target || Socket);
+  }
+  function Server(opts, fn) {
+    if (!new.target && this instanceof Server) {
+      EventEmitter.call(this);
+      ServerImpl.initialize.call(this, opts, fn);
+      return;
+    }
+    return Reflect.construct(ServerImpl, [opts, fn], new.target || Server);
+  }
   Socket.prototype = SocketImpl.prototype;
   Object.defineProperty(Socket.prototype,"addListener",Object.getOwnPropertyDescriptor(Socket.prototype,"on"));
   Server.prototype = ServerImpl.prototype;
