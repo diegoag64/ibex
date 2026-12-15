@@ -539,10 +539,22 @@ export function init(host) {
   const envObj = {};
   let osInfo = host.osInfo();
 
+  // Windows drive directories are readable as process.env["=C:"] but must
+  // stay out of the environment enumerated for child processes.
+  function setDriveDirectory(key, value) {
+    Object.defineProperty(envObj, key, { value, writable: true, configurable: true, enumerable: false });
+  }
   function loadEnv() {
-    for (const k of Object.keys(envObj)) delete envObj[k];
+    for (const k of Object.getOwnPropertyNames(envObj)) delete envObj[k];
     const pairs = host.getEnvPairs();
-    for (let i = 0; i < pairs.length; i += 2) envObj[pairs[i]] = pairs[i + 1];
+    for (let i = 0; i < pairs.length; i += 2) {
+      const key = pairs[i];
+      if (osInfo.platform === "win32" && /^=[a-z]:$/i.test(key)) {
+        setDriveDirectory(key.toUpperCase(), pairs[i + 1]);
+      } else {
+        envObj[key] = pairs[i + 1];
+      }
+    }
   }
   loadEnv();
 
@@ -672,7 +684,17 @@ export function init(host) {
   proc.stdout = stdoutStream;
   proc.stderr = stderrStream;
   proc.cwd = () => host.cwd();
-  proc.chdir = (dir) => host.chdir(String(dir));
+  proc.chdir = (dir) => {
+    let path = String(dir);
+    if (osInfo.platform !== "win32") return host.chdir(path);
+    if (/^[a-z]:(?![\\/])/i.test(path)) {
+      const base = envObj["=" + path.slice(0, 2).toUpperCase()];
+      if (base) path = base + "\\" + path.slice(2);
+    }
+    host.chdir(path);
+    const cwd = host.cwd();
+    if (/^[a-z]:/i.test(cwd)) setDriveDirectory("=" + cwd.slice(0, 2).toUpperCase(), cwd);
+  };
   proc.uptime = () => host.hrTimeNs() / 1e9;
   proc.memoryUsage = () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
   proc.exit = (code) => {
@@ -753,6 +775,7 @@ export function init(host) {
 
   function refreshRuntime() {
     osInfo = host.osInfo();
+    loadEnv();
     proc.argv = host.getArgv();
     proc.argv0 = proc.argv[0] || "ibex";
     proc.execPath = proc.argv[0] || "ibex";
@@ -762,7 +785,6 @@ export function init(host) {
     proc.pid = host.pid();
     proc.platform = osInfo.platform;
     proc.arch = osInfo.arch;
-    loadEnv();
     const sz = host.ttySize();
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;

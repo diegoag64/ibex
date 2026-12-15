@@ -129,6 +129,48 @@ export function main() {
 }
 
 #[test]
+fn windows_chdir_remembers_each_drive_until_snapshot_restore() {
+    // Simulate two drives without changing the test process's working directory.
+    let mut src = include_str!("../js/cli_core.js").replacen("function init(", "function core(", 1);
+    src.push_str(include_str!("../js/cli_fs_path.js"));
+    src.push_str(
+        r#"
+let cwd = "C:\\work";
+const host = {
+  osInfo: () => ({ platform: "win32" }), getEnvPairs: () => [],
+  getArgv: () => ["ibex"], pid: () => 1, isTty: () => false, ttySize: () => [80, 24],
+  cwd: () => cwd,
+  chdir(dir) {
+    if (dir === "F:\\missing") throw Error("missing");
+    cwd = dir === "sub" ? cwd + "\\sub" : dir;
+  }
+};
+const handle = core(host);
+init(host, handle);
+const { proc, modules } = handle._ctx;
+const path = modules["node:path"];
+const url = modules["node:url"];
+proc.chdir("F:\\src");
+proc.chdir("sub");
+proc.chdir("C:\\work");
+try { proc.chdir("F:\\missing"); } catch {}
+if (path.resolve("F:file") !== "F:\\src\\sub\\file") throw Error(path.resolve("F:file"));
+if (url.pathToFileURL("f:file").href !== "file:///f:/src/sub/file") throw Error("file URL");
+if (Object.keys(proc.env).includes("=F:")) throw Error("enumerable drive");
+proc.chdir("f:next");
+if (cwd !== "F:\\src\\sub\\next") throw Error("drive-relative chdir");
+proc.chdir("C:\\work");
+handle.refreshRuntime();
+if (path.resolve("F:file") !== "F:\\file") throw Error("stale snapshot drive");
+globalThis.__test_out = "ok";
+"#,
+    );
+    let (out, code) = run_cli_js(&src, vec!["ibex".into()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "ok");
+}
+
+#[test]
 fn standalone_path_modules_follow_the_host_and_explicit_flavor() {
     let src = concat!(
         include_str!("../js/cli_fs_path.js"),
