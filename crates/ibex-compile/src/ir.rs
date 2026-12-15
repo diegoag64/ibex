@@ -2,6 +2,8 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — instruction-relative branches
 
+mod literal_edges;
+
 use ibex_bc::{ExceptionHandler, LineEntry, Opcode};
 
 use crate::{CompileError, Result, debug_info::{LineIndex, build_line_table}};
@@ -181,6 +183,7 @@ impl Ir {
         } else {
             self.remove_fallthrough_jumps();
         }
+        self.thread_literal_edges();
         *max_regs = self.compute_max_regs(num_params);
         crate::opt::fuse_upval_runs(&mut self);
         loop {
@@ -1026,6 +1029,9 @@ impl Registers {
     }
     pub(crate) fn contains(self, register: u8) -> bool {
         self.0[register as usize / 64] & (1 << (register % 64)) != 0
+    }
+    fn intersects(self, other: Self) -> bool {
+        self.0.iter().zip(other.0).any(|(a, b)| a & b != 0)
     }
     fn union(&mut self, other: Self) {
         for (a, b) in self.0.iter_mut().zip(other.0) {

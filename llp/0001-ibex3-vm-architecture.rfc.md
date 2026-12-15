@@ -149,6 +149,7 @@ and sample counts.
 
 ### 3.5 TypeScript frontend and AOT compiler (`ibex-compile`)
 
+- **Literal branch threading.** On a fallthrough edge carrying a boolean, null or undefined into a shared block, the bytecode compiler can bypass forward branches with known outcomes. It stops at effects and back edges. A retained comparison uses a known singleton operand and the compiler checks that each skipped register write is dead on every exit. Other incoming paths keep the original block.
 - **String switches.** For switches with at least twelve clauses, all case tests literal strings, and at least three distinct UTF-16 lengths, test for a primitive string before reading its length. Search the lengths with integer bytecode, then compare exact strings within the matching group in source order. The case bodies retain their original fallthrough order. Use ordinary comparisons when the search temporaries exceed the register window.
 - **Oxc frontend from Phase 1:** `oxc_parser`, `oxc_semantic`, and `oxc_transformer` parse full ES2024+ and strip/lower TypeScript in pure Rust.
 - **Compiler IR (`ibex-compile`):** Currently lowers Oxc AST into a compact label-relaxation bytecode IR (`crates/ibex-compile/src/ir.rs`) with scope/capture analysis, constant folding, property CSE, move forwarding, numeric loop specialization (`AddN`/`IncAndJLessN`), and `NewObjectWithBuffer`/`NewArrayWithBuffer` literal packing; remaining ES2024 source-text rewrites are replaced with AST-direct IR lowering in LLP 0005.003.

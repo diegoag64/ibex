@@ -501,3 +501,30 @@ fn issue_8_for_of_close_on_value_error() {
     let bytes = compile_source(setter_src, &CompileOptions::default()).unwrap();
     crate::es2024_tests::check_bytes(&bytes, "2:0:1");
 }
+
+#[test]
+fn optional_result_comparisons_preserve_opaque_sentinels_and_getters() {
+    let source = r#"
+        function visit(getter, sentinel) {
+            const result = getter?.value;
+            if (result === false) return "false";
+            if (result === sentinel) return "stop";
+            if (result === undefined) return "skip";
+            return "value";
+        }
+        function benchMain() {
+            let reads = 0;
+            const token = {};
+            const inputs = [null, {get value() { ++reads; return undefined; }},
+                {get value() { ++reads; return false; }}, {value: token}, {value: 3}];
+            const out = [];
+            for (const input of inputs)
+                for (const sentinel of [undefined, token]) out.push(visit(input, sentinel));
+            return out.join(",") + "/" + reads;
+        }
+    "#;
+    let bytes = compile_source(source, &CompileOptions::default()).unwrap();
+    let expected = "stop,skip,stop,skip,false,false,value,stop,value,value/4";
+    assert_eq!(run_node(source), expected);
+    assert_eq!(run_vm(&bytes), expected);
+}
