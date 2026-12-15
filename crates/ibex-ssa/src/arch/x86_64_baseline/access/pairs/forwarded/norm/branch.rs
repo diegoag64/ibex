@@ -337,6 +337,7 @@ fn guarded_consumer_preserves_identity_and_replays_only_uncommitted_reads() {
         for(let i=0;i<13;i++){
             if(host.evaluate(i&1?p:q,a,b)!==expected)throw 1;
             if(prev===host.last||host.last.x!==3/Math.sqrt(70))throw 2;
+            if(host.last.y!==5/Math.sqrt(70)||host.last.z!==6/Math.sqrt(70))throw 14;
             prev=host.last;
         }
         y.x=-0;
@@ -350,6 +351,13 @@ fn guarded_consumer_preserves_identity_and_replays_only_uncommitted_reads() {
         y.x=5;
         host.options.active=false;
         if(host.evaluate(q,a,b)!==5||prev===host.last)throw 3;
+        host.evaluate(p,b,a);
+        let reverse=host.last;
+        if(reverse.x!==-3/Math.sqrt(70)||reverse.y!==-5/Math.sqrt(70)
+            ||reverse.z!==-6/Math.sqrt(70))throw 15;
+        host.evaluate(q,a,a);
+        if(host.last===reverse||1/host.last.x!==Infinity
+            ||1/host.last.y!==Infinity||1/host.last.z!==Infinity)throw 16;
         host.options.active=true;
         Object.defineProperty(p,'axis',{get(){++hits;return y}});
         if(host.evaluate(p,a,b)!==expected||hits!==1)throw 4;
