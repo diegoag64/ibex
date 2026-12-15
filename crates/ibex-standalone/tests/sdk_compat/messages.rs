@@ -11,6 +11,33 @@ fn check_both(name: &str, script: &str, expected: &str) {
     check_node_entry(&entry, expected);
 }
 
+#[cfg(feature = "workers")]
+#[test]
+fn quota_errors_keep_optional_values_in_worker_packets() {
+    check_source(
+        "quota.mjs",
+        r#"import assert from "node:assert/strict";
+import {Worker, isMainThread, parentPort, workerData} from "node:worker_threads";
+if (isMainThread) {
+  const err = new QuotaExceededError("out of space", {requested:7});
+  const worker = new Worker(new URL(import.meta.url), {workerData:[err,err]});
+  worker.once("message", copy => {
+    assert.ok(copy instanceof QuotaExceededError);
+    assert.equal(copy.message, err.message);
+    assert.equal(copy.stack, err.stack);
+    assert.equal(copy.requested, 7);
+    assert.equal(copy.quota, null);
+    console.log("ok");
+  });
+} else {
+  assert.equal(workerData[0],workerData[1]);
+  assert.ok(workerData[0] instanceof QuotaExceededError);
+  parentPort.postMessage(workerData[0]);
+}"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — settings belong to the querying VM.
 #[cfg(all(feature = "workers", any(target_os = "macos", target_os = "linux")))]
 #[test]

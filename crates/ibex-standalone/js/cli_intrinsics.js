@@ -1,6 +1,10 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — install language
 // methods before lockdown in the CLI and in standalone script contexts.
-export function init() {
+export function init(isNativeError) {
+  if (isNativeError && Object.isExtensible(Error) && Error.isError === undefined) {
+    const methods = {isError(value) { return isNativeError(value); }};
+    Object.defineProperty(Error,"isError",{value:methods.isError,writable:true,configurable:true});
+  }
   if (Object.isExtensible(RegExp) && RegExp.escape === undefined) {
     const methods = {
       escape(text) {

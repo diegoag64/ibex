@@ -1,6 +1,7 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — collect immutable frame
 // information at capture time and run the application's formatter on first read.
 export function init(callSites) {
+  installQuotaError();
   if (Object.isFrozen(Error)) return;
   const define = Object.defineProperty;
   const apply = Reflect.apply;
@@ -105,4 +106,55 @@ export function init(callSites) {
     value:captureStackTrace, configurable:true, writable:true, enumerable:false,
   });
   return captureStackTrace;
+}
+
+// @ref LLP 0019.003#32-binary-data — specialize the Web Crypto quota
+// exception before lockdown. A DOMException with the same name stays plain.
+function installQuotaError() {
+  const details = new WeakMap();
+  function read(options, key) {
+    if (options == null || !(key in options)) return null;
+    const n = +options[key];
+    if (!Number.isFinite(n)) throw new TypeError("options." + key + " must be finite");
+    if (n < 0) throw new RangeError("options." + key + " must not be negative");
+    return n;
+  }
+  class QuotaExceededError extends DOMException {
+    constructor(message = "", options) {
+      super(message, "QuotaExceededError");
+      const quota = read(options, "quota"), requested = read(options, "requested");
+      if (quota !== null && requested !== null && requested < quota)
+        throw new RangeError("options.requested must not be less than options.quota");
+      details.set(this, {quota, requested});
+    }
+    get [Symbol.toStringTag]() { return "QuotaExceededError"; }
+  }
+  for (const key of ["quota", "requested"]) {
+    Object.defineProperty(QuotaExceededError.prototype, key, {
+      configurable:true, enumerable:true,
+      get() {
+        const data = details.get(this);
+        if (!data) throw Object.assign(new TypeError("Invalid QuotaExceededError receiver"), {code:"ERR_INVALID_THIS"});
+        return data[key];
+      }
+    });
+  }
+  Object.defineProperty(globalThis, "QuotaExceededError", {value:QuotaExceededError, writable:true, configurable:true});
+  if (typeof Crypto !== "function") return;
+  const provider = globalThis.crypto, original = Crypto.prototype.getRandomValues;
+  const methods = {
+    getRandomValues(typedArray) {
+      if (this !== provider)
+        throw Object.assign(new TypeError('Value of "this" must be of type Crypto'), {code:"ERR_INVALID_THIS"});
+      if (!arguments.length)
+        throw Object.assign(new TypeError("Failed to execute 'getRandomValues' on 'Crypto': 1 argument required, but only 0 present."), {code:"ERR_MISSING_ARGS"});
+      try { return original.call(this, typedArray); }
+      catch (err) {
+        if (err instanceof DOMException && err.name === "QuotaExceededError")
+          throw new QuotaExceededError("The requested length exceeds 65,536 bytes");
+        throw err;
+      }
+    }
+  };
+  Object.defineProperty(Crypto.prototype, "getRandomValues", {value:methods.getRandomValues});
 }

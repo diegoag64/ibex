@@ -4,6 +4,9 @@ export function init(host, handle, web) {
   const {proc, viewType, fileHandles} = handle._ctx;
   const env = proc.env;
   const {structuredClone:copyBuffer, SharedArrayBuffer, Blob, File, ReadableStream, WritableStream, TransformStream, Date, URL, URLSearchParams} = globalThis;
+  const {QuotaExceededError} = globalThis;
+  const quota = Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "quota").get;
+  const requested = Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "requested").get;
   const detach = ArrayBuffer.prototype.transfer;
   const detached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"detached").get;
   const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"resizable").get;
@@ -175,7 +178,7 @@ export function init(host, handle, web) {
   const UNDEFINED=0, NULL=1, BOOL=2, NUMBER=3, TEXT=4, BIG=5, BACK=6,
     ARRAY=7, RECORD=8, MAP=9, SET=10, DATE=11, REGEXP=12, ERROR=13, BINARY=14, VIEW=15, PORT=16,
     EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21, ADDRESS=22, BLOCK_LIST=23, WASM=24, READABLE=25, WRITABLE=26, TRANSFORM=27,
-    HANDLE=28;
+    HANDLE=28, QUOTA=29;
   function pack(value, transfer, local, source, includePorts) {
     const fields = [], ids = [], buffers = [], movedPorts = [], fileMoves = [];
     const files = new Map();
@@ -280,6 +283,11 @@ export function init(host, handle, web) {
         const file = web.isFile(x);
         fields.push(file ? FILE : BLOB, web.copyBlob(x,local), x.type);
         if (file) fields.push(x.name,x.lastModified);
+      } else if (x instanceof QuotaExceededError && host.isNativeError(x)) {
+        fields.push(QUOTA, String(x.message), String(x.stack || ""));
+        // Numeric fields in a worker packet cannot represent null directly.
+        encode(quota.call(x));
+        encode(requested.call(x));
       } else if (x instanceof DOMException && host.isNativeError(x)) {
         fields.push(EXCEPTION, String(x.name), String(x.message), String(x.stack || ""));
       } else if (x instanceof Error && host.isNativeError(x)) {
@@ -377,6 +385,14 @@ export function init(host, handle, web) {
       else if (tag === BLOCK_LIST) out = handle._ctx.netClone.importList(fields[i++]);
       else if (tag === BOX) out = Object(read());
       else if (tag === PORT) out = ports.create(fields[i++]);
+      else if (tag === QUOTA) {
+        const message = fields[i++], stack = fields[i++], quota = read(), requested = read();
+        const options = Object.create(null);
+        if (quota !== null) options.quota = quota;
+        if (requested !== null) options.requested = requested;
+        out = new QuotaExceededError(message, options);
+        out.stack = stack;
+      }
       else if (tag === EXCEPTION) {
         const name = fields[i++];
         out = new DOMException(fields[i++],name);

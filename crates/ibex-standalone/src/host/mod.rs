@@ -899,7 +899,10 @@ fn install_cli_host_inner(
     // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
     if standalone {
         strings::install(vm, mod_id)?;
-        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intrinsics.ibc")), &[])?;
+        let is_error = alloc_external_native_fn(vm, "isError", mod_id, proc_ops::OP_NATIVE_ERROR)
+            .map_err(|_| VmError::OutOfMemory)?;
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intrinsics.ibc")),
+            &[Value::from_object(is_error)])?;
         #[cfg(feature = "intl")]
         {
             let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
@@ -1280,7 +1283,8 @@ fn dispatch_cli_host(
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
         #[cfg(feature = "crypto")]
-        60..=69 | crypto_ops::CERTIFICATE | crypto_ops::CIPHER_OPEN..=crypto_ops::VERIFY => crypto_ops::dispatch_crypto(vm, args, op),
+        60..=69 | crypto_ops::CERTIFICATE | crypto_ops::RANDOM_INT
+        | crypto_ops::CIPHER_OPEN..=crypto_ops::VERIFY => crypto_ops::dispatch_crypto(vm, args, op),
         #[cfg(feature = "sqlite")]
         70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),
         #[cfg(feature = "net")]

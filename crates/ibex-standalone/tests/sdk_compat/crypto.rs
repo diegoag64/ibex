@@ -421,3 +421,111 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
         }
     }
 }
+
+// @ref LLP 0019.003#32-binary-data — exercise source and packaged programs under moving GC.
+#[test]
+fn random_data_and_generated_keys() {
+    let dir = TempDir::new("random_data_and_generated_keys");
+    let entry = dir.path().join("generated.mjs");
+    std::fs::write(
+        &entry,
+        r#"import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { promisify } from "node:util";
+import { randomInt, randomBytes, randomFill, randomUUID, randomUUIDv7, timingSafeEqual,
+         generateKey, generateKeySync, createHmac, createCipheriv, createDecipheriv } from "node:crypto";
+const min = Number.MIN_SAFE_INTEGER;
+assert.equal(randomInt(min, min + 1), min);
+assert.equal(randomInt(1), 0);
+assert.throws(() => randomInt(2 ** 48), {code:"ERR_OUT_OF_RANGE"});
+assert.throws(() => randomInt(0.25), {code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(() => randomUUID({disableEntropyCache:"true"}), {code:"ERR_INVALID_ARG_TYPE"});
+assert.match(randomUUIDv7({disableEntropyCache:true}), /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+let inline = false;
+randomBytes(0, (err, bytes) => { assert.ifError(err); inline = bytes.length === 0; });
+assert.equal(inline, true);
+const store = new AsyncLocalStorage();
+await new Promise((resolve, reject) => store.run("batch", () => {
+  let sync = true;
+  randomInt(-4, -3, (err, n) => {
+    if (err) return reject(err);
+    assert.equal(sync, false);
+    assert.equal(store.getStore(), "batch");
+    assert.equal(n, -4);
+    resolve();
+  });
+  sync = false;
+}));
+assert.equal(await promisify(randomInt)(1), 0);
+const buf = Buffer.alloc(1024 * 1024 + 96, 77);
+const view = new DataView(buf.buffer, buf.byteOffset + 4, buf.length - 8);
+assert.equal(await promisify(randomFill)(view, 4, view.byteLength - 8), view);
+assert.ok(timingSafeEqual(buf.subarray(0,8), new DataView(view.buffer, view.byteOffset + view.byteLength - 4, 8)));
+assert.ok(buf.subarray(-8).equals(Buffer.alloc(8, 77)));
+assert.ok(!buf.subarray(-72,-8).equals(Buffer.alloc(64, 77)));
+assert.throws(() => timingSafeEqual(buf, view), {code:"ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"});
+assert.throws(() => timingSafeEqual("", buf), {code:"ERR_INVALID_ARG_TYPE"});
+const mac = generateKeySync("hmac", {length:123});
+assert.equal(mac.symmetricKeySize, 15);
+const h = key => createHmac("sha256", key).update("sample").digest("hex");
+const expected = h(mac.export());
+mac.export().fill(0);
+assert.equal(h(mac), expected);
+assert.throws(() => generateKeySync("aes", {length:123}), {code:"ERR_INVALID_ARG_VALUE"});
+const aes = await promisify(generateKey)("aes", {length:256});
+assert.equal(aes.symmetricKeySize, 32);
+const iv = await promisify(randomBytes)(16);
+const enc = createCipheriv("aes-256-cbc", aes, iv);
+const encrypted = Buffer.concat([enc.update("fixture"), enc.final()]);
+const dec = createDecipheriv("aes-256-cbc", aes, iv);
+assert.equal(Buffer.concat([dec.update(encrypted),dec.final()]).toString(), "fixture");
+console.log("generated");"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "generated\n");
+}
+
+// @ref LLP 0019.003#32-binary-data — exercise source and packaged programs under moving GC.
+#[test]
+fn web_random_values_and_quota_errors() {
+    let dir = TempDir::new("web_random_values_and_quota_errors");
+    let entry = dir.path().join("quota.mjs");
+    std::fs::write(
+        &entry,
+        r#"import assert from "node:assert/strict";
+import {getRandomValues} from "node:crypto";
+const unbound = globalThis.crypto.getRandomValues;
+assert.throws(() => unbound(new Uint8Array(1)), {code:"ERR_INVALID_THIS"});
+assert.throws(() => globalThis.crypto.getRandomValues(), {code:"ERR_MISSING_ARGS"});
+for (const Kind of [BigInt64Array, BigUint64Array]) {
+  const bytes = new Uint8Array(65552).fill(42);
+  const view = new Kind(bytes.buffer, 8, 8192);
+  assert.equal(getRandomValues(view), view);
+  assert.equal(bytes[7], 42);
+  assert.equal(bytes[65544], 42);
+  assert.ok(bytes.subarray(8,72).some(n => n !== 42));
+}
+assert.throws(() => getRandomValues(new BigUint64Array(8193)), err => {
+  assert.ok(err instanceof QuotaExceededError && err instanceof DOMException);
+  assert.equal(err.code, 22);
+  assert.equal(err.quota, null);
+  assert.equal(structuredClone(err).requested, null);
+  return true;
+});
+assert.throws(() => getRandomValues(new Float64Array(1)), {name:"TypeMismatchError"});
+assert.throws(() => new QuotaExceededError("bad", {quota:2, requested:1}), RangeError);
+const original = new QuotaExceededError("space", {quota:"10", requested:12});
+const plain = new DOMException("space", "QuotaExceededError");
+const [err, again, other] = structuredClone([original, original, plain]);
+assert.equal(err, again);
+assert.ok(err instanceof QuotaExceededError && Error.isError(err));
+assert.equal(Error.isError(Object.create(Error.prototype)), false);
+assert.equal(err.stack, original.stack);
+assert.equal(err.quota, 10);
+assert.equal(err.requested, 12);
+assert.ok(!(other instanceof QuotaExceededError));
+console.log("quota");"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "quota\n");
+}

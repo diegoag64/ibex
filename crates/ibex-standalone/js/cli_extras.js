@@ -12,73 +12,120 @@ export function init(host, handle) {
 
   // --- node:crypto (when Rust crypto ops are linked) ---
   if (typeof host.cryptoRandomBytes === "function") {
-    function randomBytes(size, cb) {
-      const n = size | 0;
-      if (n < 0) throw new RangeError("size must be >= 0");
-      const raw = host.cryptoRandomBytes(n);
-      const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-      if (typeof cb === "function") { Promise.resolve().then(() => cb(null, buf)); return undefined; }
-      return buf;
+    // @ref LLP 0019.003#32-binary-data — a worker returns owned bytes.
+    // The VM alone holds the destination view and writes the selected range.
+    const maxBytes = 0x7fffffff, chunk = 1024 * 1024;
+    function rangeError(name, expected, value) {
+      let received = String(value);
+      if (Number.isInteger(value) && Math.abs(value) > 0x100000000)
+        received = received.replace(/\B(?=(\d{3})+(?!\d))/g, "_");
+      return Object.assign(new RangeError('The value of "' + name + '" is out of range. It must be ' +
+        expected + ". Received " + received), {code:"ERR_OUT_OF_RANGE"});
     }
-
-    // @ref LLP 0019.003#32-binary-data — size and offset count elements of the caller's view.
+    function byteCount(name, n, unit, max) {
+      if (typeof n !== "number") throw invalid(name, "number", n);
+      const bytes = n * unit;
+      if (!(bytes >= 0 && bytes <= max)) throw rangeError(name, ">= 0 && <= " + max, bytes);
+      return bytes;
+    }
+    function bufferSource(buf) {
+      return buf instanceof ArrayBuffer || ArrayBuffer.isView(buf) ||
+        (typeof SharedArrayBuffer === "function" && buf instanceof SharedArrayBuffer);
+    }
     function fillView(buf, offset = 0, size) {
-      const view = ArrayBuffer.isView(buf);
-      if (!view && !(buf instanceof ArrayBuffer) &&
-          !(typeof SharedArrayBuffer === "function" && buf instanceof SharedArrayBuffer))
-        throw Object.assign(new TypeError("Expected a buffer or view"), {code:"ERR_INVALID_ARG_TYPE"});
+      if (!bufferSource(buf)) throw invalid("buf", "an instance of ArrayBuffer or ArrayBufferView", buf);
       const unit = buf.BYTES_PER_ELEMENT || 1;
-      function bytes(name, n, max) {
-        if (typeof n !== "number") throw Object.assign(new TypeError(name + " must be a number"), {code:"ERR_INVALID_ARG_TYPE"});
-        if (!(n >= 0 && n * unit <= max)) throw Object.assign(new RangeError(name + " out of range"), {code:"ERR_OUT_OF_RANGE"});
-        return Math.trunc(n * unit);
-      }
-      const start = bytes("offset", offset, buf.byteLength);
-      const left = buf.byteLength - start;
-      const count = size === undefined ? left : bytes("size", size, left);
-      return new Uint8Array(view ? buf.buffer : buf, (view ? buf.byteOffset : 0) + start, count);
+      const start = Math.trunc(byteCount("offset", offset, unit, Math.min(maxBytes, buf.byteLength)));
+      const count = size === undefined ? buf.byteLength - start : byteCount("size", size, unit, maxBytes);
+      if (start + count > buf.byteLength)
+        throw rangeError("size + offset", "<= " + buf.byteLength, start + count);
+      return new Uint8Array(ArrayBuffer.isView(buf) ? buf.buffer : buf, (buf.byteOffset || 0) + start, count);
     }
-    function fillBytes(view) {
-      const limit = 65536;
-      for (let i = 0; i < view.length; i += limit)
-        view.set(host.cryptoRandomBytes(Math.min(limit, view.length - i)), i);
+    function fillSync(view) {
+      for (let i = 0; i < view.length; i += chunk)
+        view.set(host.cryptoRandomBytes(Math.min(chunk, view.length - i)), i);
+    }
+    function fillAsync(buf, view, cb) {
+      if (typeof cb !== "function") throw invalid("callback","function",cb);
+      const length = view.length;
+      if (!length) { cb(null, buf); return; }
+      let offset = 0;
+      function next(err, bytes) {
+        if (err) { cb(err); return; }
+        // A caller may detach the backing buffer while a request is in flight.
+        try { view.set(bytes, offset); } catch (e) { cb(e); return; }
+        offset += bytes.length;
+        if (offset === length) cb(null, buf);
+        else request();
+      }
+      function request() {
+        submit(host.cryptoRandomBytes, [Math.min(chunk, length - offset)], next, "RANDOMBYTESREQUEST", raw => raw);
+      }
+      request();
     }
     function randomFillSync(buf, offset, size) {
-      fillBytes(fillView(buf, offset, size));
+      fillSync(fillView(buf, offset, size));
       return buf;
     }
     function randomFill(buf, offset, size, cb) {
       if (typeof offset === "function") { cb = offset; offset = size = undefined; }
       else if (typeof size === "function") { cb = size; size = undefined; }
-      if (typeof cb !== "function") throw Object.assign(new TypeError("Expected a callback"), {code:"ERR_INVALID_ARG_TYPE"});
-      const view = fillView(buf, offset, size);
-      handle._ctx.proc.nextTick(() => {
-        try { fillBytes(view); } catch (err) { cb(err); return; }
-        cb(null, buf);
-      });
+      fillAsync(buf, fillView(buf, offset, size), cb);
+    }
+    function randomBytes(size, cb) {
+      const n = Math.trunc(byteCount("size", size, 1, maxBytes));
+      if (n && n <= chunk) {
+        if (cb === undefined) return asBuffer(host.cryptoRandomBytes(n));
+        return submit(host.cryptoRandomBytes, [n], cb, "RANDOMBYTESREQUEST", asBuffer);
+      }
+      if (cb !== undefined && typeof cb !== "function") throw invalid("callback","function",cb);
+      const buf = Buffer.allocUnsafe(n);
+      if (cb !== undefined) return fillAsync(buf, buf, cb);
+      fillSync(buf);
+      return buf;
     }
 
-    function randomUUID() { return host.cryptoRandomUUID(); }
-
-    function randomInt(min, max) {
-      let lo = 0, hi = min;
-      if (max !== undefined) { lo = min; hi = max; }
-      if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || hi <= lo) {
-        throw new RangeError("randomInt: invalid range");
+    function uuid(options, v7) {
+      if (options !== undefined) {
+        if (!options || typeof options !== "object" || Array.isArray(options))
+          throw invalid("options", "object", options);
+        const disable = options.disableEntropyCache;
+        if (disable !== undefined && typeof disable !== "boolean")
+          throw invalid("options.disableEntropyCache", "boolean", disable);
       }
-      const span = hi - lo;
-      const b = randomBytes(6);
-      const val = b[0] * 0x10000000000 + b[1] * 0x100000000 + b[2] * 0x1000000 + b[3] * 0x10000 + b[4] * 0x100 + b[5];
-      return lo + (val % span);
+      // The host draws fresh bytes on every call, including after a snapshot.
+      return host.cryptoRandomUUID(v7);
+    }
+    function randomUUID(options) { return uuid(options, false); }
+    function randomUUIDv7(options) { return uuid(options, true); }
+
+    function randomInt(min, max, cb) {
+      const single = max === undefined || typeof max === "function";
+      if (single) { cb = max; max = min; min = 0; }
+      if (cb !== undefined && typeof cb !== "function") throw invalid("callback","function",cb);
+      if (!Number.isSafeInteger(min)) throw invalid("min", "a safe integer", min);
+      if (!Number.isSafeInteger(max)) throw invalid("max", "a safe integer", max);
+      if (max <= min) throw rangeError("max", 'greater than the value of "min" (' + min + ')', max);
+      const span = max - min;
+      if (span > 0xffffffffffff)
+        throw rangeError(single ? "max" : "max - min", "<= 281474976710655", span);
+      if (!cb) return min + host.cryptoRandomInt(span);
+      submit(host.cryptoRandomInt, [span], cb, "RANDOMBYTESREQUEST",
+        raw => min + asBuffer(raw).readUIntBE(0, 6));
     }
 
     function timingSafeEqual(a, b) {
-      const ba = toBuf(a);
-      const bb = toBuf(b);
-      if (ba.length !== bb.length) throw new RangeError("Input buffers must have the same byte length");
-      return host.cryptoTimingSafeEqual(ba, bb);
+      if (!bufferSource(a) || !bufferSource(b)) {
+        const name = !bufferSource(a) ? "buf1" : "buf2";
+        throw Object.assign(new TypeError('The "' + name +
+          '" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.'),
+          {code:"ERR_INVALID_ARG_TYPE"});
+      }
+      if (a.byteLength !== b.byteLength)
+        throw cryptoError("ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH",
+          "Input buffers must have the same byte length", RangeError);
+      return host.cryptoTimingSafeEqual(toBuf(a), toBuf(b));
     }
-
     const { Transform, Writable } = modules["node:stream"];
     const invalid = (name, type, value) => handle._ctx.argumentTypeError(name, type, value);
     const valueError = message => Object.assign(new TypeError(message), {code:"ERR_INVALID_ARG_VALUE"});
@@ -126,10 +173,37 @@ export function init(host, handle) {
         return Buffer.from(new Uint8Array(key));
       throw invalid(name, "string or a buffer source", key);
     }
-    function createSecretKey(key, encoding) {
+    function secretKey(bytes) {
       const obj = Object.create(SecretKeyObject.prototype);
-      secrets.set(obj, keyBytes(key, encoding));
+      secrets.set(obj, bytes);
       return obj;
+    }
+    function createSecretKey(key, encoding) {
+      return secretKey(keyBytes(key, encoding));
+    }
+    function keyLength(type, options) {
+      if (typeof type !== "string") throw invalid("type","string",type);
+      if (!options || typeof options !== "object" || Array.isArray(options))
+        throw invalid("options","object",options);
+      const {length} = options;
+      if (type === "hmac") return Math.floor(integer("options.length", length, 8, maxBytes) / 8);
+      if (type !== "aes") throw valueError("The argument 'type' must be a supported key type. Received '" + type + "'");
+      if (length !== 128 && length !== 192 && length !== 256)
+        throw valueError("The property 'options.length' must be one of: 128, 192, 256. Received " +
+          modules["node:util"].inspect(length));
+      return length / 8;
+    }
+    function generateKeySync(type, options) {
+      return secretKey(randomBytes(keyLength(type, options)));
+    }
+    function generateKey(type, options, callback) {
+      if (typeof callback !== "function") throw invalid("callback","function",callback);
+      const bytes = keyLength(type, options);
+      if (bytes <= chunk) {
+        submit(host.cryptoRandomBytes, [bytes], callback, "KEYGENREQUEST", raw => secretKey(asBuffer(raw)));
+      } else {
+        randomBytes(bytes, (err, raw) => callback(err, err ? undefined : secretKey(raw)));
+      }
     }
 
     // @ref LLP 0019.003#32-binary-data — keep provider-validated encodings
@@ -884,13 +958,32 @@ export function init(host, handle) {
       createPrivateKey, createPublicKey, generateKeyPairSync, generateKeyPair,
       sign, verify, createSign, createVerify, Sign, Verify,
       getCiphers, getCipherInfo, createCipheriv, createDecipheriv, Cipheriv, Decipheriv,
-      randomBytes, randomFill, randomFillSync, randomUUID, randomInt, timingSafeEqual,
+      randomBytes, randomFill, randomFillSync, randomUUID, randomUUIDv7, randomInt, timingSafeEqual,
+      generateKey, generateKeySync,
       hash, createHash, createHmac, Hash, Hmac, KeyObject, createSecretKey, pbkdf2Sync, pbkdf2, hkdfSync, hkdf,
       getRandomValues: view => cryptoMod.webcrypto.getRandomValues(view),
       X509Certificate, webcrypto: globalThis.crypto, subtle: globalThis.crypto?.subtle,
       getHashes: () => Object.keys(sizes),
       getFips: () => 0,
     };
+    for (const name of ["pseudoRandomBytes", "rng", "prng"]) {
+      let fn;
+      Object.defineProperty(cryptoMod, name, {
+        configurable:true,
+        get() {
+          const {proc} = handle._ctx;
+          if (!proc.execArgv.includes("--pending-deprecation") && proc.env.NODE_PENDING_DEPRECATION !== "1")
+            return randomBytes;
+          return fn ??= function(size, cb) {
+            if (!proc.noDeprecation) warn("DEP0115", "crypto." + name + " is deprecated.");
+            return randomBytes(size, cb);
+          };
+        },
+        set(value) {
+          Object.defineProperty(cryptoMod, name, {value, writable:true, configurable:true});
+        }
+      });
+    }
     modules["node:crypto"] = cryptoMod;
   }
 }

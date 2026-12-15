@@ -40,9 +40,11 @@ const IMPORT_KEY: u16 = 161;
 const GENERATE_KEY: u16 = 162;
 const SIGN: u16 = 163;
 pub(super) const VERIFY: u16 = 164;
+pub(super) const RANDOM_INT: u16 = 169;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoRandomBytes", OP_CRYPTO_RANDOM_BYTES),
+    ("cryptoRandomInt", RANDOM_INT),
     ("cryptoRandomUUID", OP_CRYPTO_RANDOM_UUID),
     ("cryptoTimingSafeEqual", OP_CRYPTO_TIMING_SAFE_EQ),
     ("cryptoHash", HASH),
@@ -297,25 +299,72 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     }
 }
 
+// @ref LLP 0019.003#32-binary-data — keep a whole number of equal-sized
+// ranges from each 48-bit draw, retrying the incomplete final interval.
+const DRAW_COUNT: u64 = 1 << 48;
+
+fn sample_below(
+    span: u64,
+    mut draw: impl FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<u64, &'static str> {
+    let cutoff = DRAW_COUNT - DRAW_COUNT % span;
+    let mut bytes = [0; 8];
+    loop {
+        draw(&mut bytes[2..]).map_err(|_| "Cannot obtain random bytes")?;
+        let n = u64::from_be_bytes(bytes);
+        if n < cutoff {
+            return Ok(n % span);
+        }
+    }
+}
+
+fn random_integer(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let span = args.first().and_then(|v| v.as_f64()).unwrap_or_default() as u64;
+    if !(1..DRAW_COUNT).contains(&span) {
+        return Err(throw_io(vm, "Invalid random integer range"));
+    }
+    if args.len() == 1 {
+        return sample_below(span, fill_os_random)
+            .map(|n| Value::from_f64(n as f64))
+            .map_err(|msg| throw_io(vm, msg));
+    }
+    run_or_submit(vm, args.get(1).copied(), move || {
+        Ok(sample_below(span, fill_os_random)?.to_be_bytes()[2..].to_vec())
+    })
+}
+
 pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         IMPORT_KEY..=VERIFY => keys::dispatch(vm, args, op),
         CIPHER_OPEN..=CIPHER_FINISH => cipher::dispatch(vm, args, op),
         CERTIFICATE => certificate::parse(vm, args.first().copied().unwrap_or(Value::UNDEFINED)),
+        RANDOM_INT => random_integer(vm, args),
         OP_CRYPTO_RANDOM_BYTES => {
             let raw_len = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
             if !raw_len.is_finite() || raw_len < 0.0 || raw_len > (64 * 1024 * 1024) as f64 {
                 return Err(throw_io(vm, "randomBytes: size out of range (0..=64 MiB)"));
             }
             let len = raw_len as usize;
-            let mut buf = vec![0u8; len];
-            fill_os_random(&mut buf).map_err(|e| throw_io(vm, &e))?;
-            alloc_u8_array(vm, buf)
+            run_or_submit(vm, args.get(1).copied(), move || {
+                let mut buf = vec![0u8; len];
+                fill_os_random(&mut buf).map_err(|_| "Cannot obtain random bytes")?;
+                Ok(buf)
+            })
         }
         OP_CRYPTO_RANDOM_UUID => {
             let mut b = [0u8; 16];
             fill_os_random(&mut b).map_err(|e| throw_io(vm, &e))?;
-            b[6] = (b[6] & 0x0f) | 0x40;
+            let version = if args.first() == Some(&Value::TRUE) {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| throw_io(vm, "Cannot read UUID timestamp"))?
+                    .as_millis() as u64;
+                b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
+                0x70
+            } else {
+                0x40
+            };
+            b[6] = (b[6] & 0x0f) | version;
             b[8] = (b[8] & 0x3f) | 0x80;
             let uuid = format!(
                 "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -393,5 +442,38 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
         }
         OP_CRYPTO_PBKDF2 | OP_CRYPTO_HKDF => derive(vm, args, op),
         _ => Ok(Value::UNDEFINED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DRAW_COUNT, sample_below};
+
+    #[test]
+    fn random_integer_discards_the_incomplete_interval() {
+        let mut calls = 0;
+        let sampled = sample_below(3, |bytes| {
+            assert_eq!(bytes.len(), 6);
+            calls += 1;
+            match calls {
+                1 => bytes.fill(255),
+                2 => bytes.copy_from_slice(&[0, 0, 0, 0, 0, 5]),
+                _ => panic!("second draw should be accepted"),
+            }
+            Ok(())
+        });
+        assert_eq!(sampled, Ok(2));
+        assert_eq!(calls, 2);
+
+        // A power of two divides the whole space, including its last value.
+        let half = DRAW_COUNT / 2;
+        assert_eq!(
+            sample_below(half, |bytes| {
+                bytes.fill(255);
+                Ok(())
+            }),
+            Ok(half - 1)
+        );
+        assert!(sample_below(1, |_| Err("source failed".into())).is_err());
     }
 }
