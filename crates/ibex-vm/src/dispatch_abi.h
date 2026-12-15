@@ -1081,7 +1081,7 @@ extern int ibex_try_apply_push(VmState *vm, uint8_t *cage, uint64_t dst, uint64_
 IBEX_ALWAYS_INLINE void fill_undef_regs(uint64_t *dst, uint32_t from, uint32_t to) {
     uint32_t n = to - from;
     uint64_t *p = dst + from;
-#if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+#if 1
     /* @ref LLP 0032.002#2.2 — one vectorizable loop initializes every unused register */
     uint64_t u = ETAG_UNDEFINED;
     for (uint32_t _i = 0u; _i < n; _i++) p[_i] = u;
