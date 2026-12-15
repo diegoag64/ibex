@@ -649,10 +649,7 @@ fn guard_method_offset(
     guard_receiver_offset(a, miss, shape, epoch);
     guard_holder(a, miss);
     guard_slot(a, miss, slot, false);
-    // guard_slot checked the packed object tag. Reject zero before dereferencing.
-    a.test32_rr(SCR0, SCR0);
-    a.jcc(Cc::E, miss);
-    guard_known_closure(a, target, miss);
+    crate::arch::x86_64_call::guard_method_closure(a, target, miss);
 }
 
 impl Flag {
@@ -745,11 +742,17 @@ impl Flag {
         );
         if let Some(scan) = &scan {
             let single = e.buf.new_label();
-            scan.next(e, self, ticks, single);
+            let pair = scan.pair(e);
+            let excluded = pair.as_ref().map_or(single, |p| p.excluded);
+            scan.next(e, self, ticks, single, excluded);
             self.evaluate(e, inputs, &scalars, single, Pass::Next(scan), share_owners);
             #[cfg(test)]
             super::super::chains::EMITTED_SCAN.set(true);
-            scan.commit(e, ticks);
+            if let Some(pair) = pair {
+                scan.finish_pair(e, pair, charge, size);
+            } else {
+                scan.commit(e, ticks);
+            }
             e.buf.bind(single);
         }
         let mut a = X64Asm::new(&mut e.buf);

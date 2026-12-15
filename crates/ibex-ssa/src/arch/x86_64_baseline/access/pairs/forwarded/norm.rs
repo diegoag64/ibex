@@ -12,6 +12,7 @@ pub(super) struct Methods {
     calls: [(u16, u32); 2],
     consumer: Option<(u16, u32)>,
     producer: Option<(u16, u32)>,
+    pub(super) fields: Option<[Xmm; 3]>,
 }
 
 impl Methods {
@@ -389,6 +390,7 @@ pub(super) fn sample(
         calls: [(divide.slot, divide.id), (length.slot, length.id)],
         consumer: None,
         producer: None,
+        fields: None,
     });
     site.kind = Kind::Forwarded(plan);
     Some(Unit {
@@ -444,7 +446,7 @@ impl Unit {
         let Kind::Forwarded(mut plan) = self.site.kind else {
             unreachable!()
         };
-        let Inputs::Unit(methods) = plan.inputs else {
+        let Inputs::Unit(mut methods) = plan.inputs else {
             unreachable!()
         };
         plan.wrapper.saved_prototype = (e.saved_factory == Some(self.first)).then_some(SAVED_PROTOTYPE);
@@ -457,7 +459,13 @@ impl Unit {
         let fields = pair.map(|[a, _]| a);
         self.prepare(e, args, methods, miss, fields);
         if let Some(fields) = fields {
-            spill_fields(&mut X64Asm::new(&mut e.buf), fields);
+            // @ref LLP 0032.002#2.4 — the same registers survive all the
+            // publication checks and the optional direct consumer below.
+            if std::env::var_os("IBEX_JIT_NO_UNIT_RESULT").is_none() {
+                methods.fields = Some(fields);
+            } else {
+                spill_fields(&mut X64Asm::new(&mut e.buf), fields);
+            }
         }
         // Authenticate the extra prototype data slot alongside the
         // normalizing methods. Only this direct success edge retains
@@ -467,10 +475,9 @@ impl Unit {
             .zip(pair)
             .filter(|(p, _)| e.unit_resume.is_none() && p.allowed(e, self.site.result));
         if let Some((p, _)) = branch {
-            let mut guards = methods;
-            guards.consumer = Some(p.method);
-            plan.inputs = Inputs::Unit(guards);
+            methods.consumer = Some(p.method);
         }
+        plan.inputs = Inputs::Unit(methods);
         let fast = branch.map(|_| e.buf.new_label()).unwrap_or(done);
         e.finish_record(self.site, plan, &[], fast, miss);
         e.emit_inst(first)?;

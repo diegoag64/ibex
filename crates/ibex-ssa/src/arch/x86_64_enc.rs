@@ -1000,6 +1000,13 @@ impl<'a> X64Asm<'a> {
         self.emit_modrm_sib(dst as u8, base, idx, scale, disp);
     }
 
+    pub fn movsd_mr_sib(&mut self, base: Gpr, idx: Gpr, disp: i32, src: Xmm) {
+        self.buf.emit_u8(0xF2);
+        self.rex(false, src as u8, self.gpr_code(idx), self.gpr_code(base));
+        self.buf.emit_bytes(&[0x0F, 0x11]);
+        self.emit_modrm_sib(src as u8, base, idx, 1, disp);
+    }
+
     pub fn movsd_mr(&mut self, base: Gpr, disp: i32, src: Xmm) {
         self.buf.emit_u8(0xF2);
         self.rex(false, src as u8, 0, self.gpr_code(base));

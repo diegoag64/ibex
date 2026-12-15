@@ -497,6 +497,10 @@ impl Vm {
             parent_warm: [0; 16],
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             train_parent: None,
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            closure_keys: [u32::MAX; 64],
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            factory_owners: [[0; 4]; 4],
         });
 
         let mut atoms = AtomTable::with_capacity(0);

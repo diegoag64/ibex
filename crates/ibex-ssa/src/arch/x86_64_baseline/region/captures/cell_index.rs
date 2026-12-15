@@ -115,6 +115,63 @@ pub(super) fn false_target(
     Some(labels[body.binary_search_by_key(&target, |d| d.pc).ok()?])
 }
 
+// @ref LLP 0032.003#2.3 — the first load can be a loop header. Read its
+// current mirror on every visit and replay from the load on a type miss.
+pub(super) fn compare_fresh(
+    a: &mut X64Asm<'_>,
+    body: &[DecodedInst],
+    labels: &[Label],
+    i: usize,
+    slot: i32,
+    miss: Label,
+) -> Option<usize> {
+    let Op::LoadCell { dst, .. } = body[i].op else {
+        return None;
+    };
+    let zero = matches!(body.get(i + 1)?.op, Op::LoadZero(_));
+    let j = i + 1 + usize::from(zero);
+    let cmp = body.get(j)?;
+    let Op::Ge {
+        dst: out,
+        a: x,
+        b: y,
+    } = cmp.op
+    else {
+        return None;
+    };
+    if x != dst
+        || out != dst
+        || x == y
+        || (zero && !matches!(body[i + 1].op, Op::LoadZero(r) if r == y))
+        || body.iter().any(|d| {
+            d.op.jump_target()
+                .is_some_and(|pc| pc > body[i].pc && pc <= cmp.pc)
+        })
+    {
+        return None;
+    }
+    let target = false_target(body, labels, j, dst)?;
+    #[cfg(test)]
+    EMITTED.set(EMITTED.get() | if zero { 16 } else { 32 });
+    a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
+    a.mov_rm64(SCR0, Gpr::Rsp, slot);
+    a.cmp_rr(SCR0, SCR1);
+    a.jcc(Cc::Ae, miss);
+    a.movq_xmm_gpr(F_SCR0, SCR0);
+    if zero {
+        // The literal is still observable on either successor.
+        a.xor32_rr(SCR0, SCR0);
+        a.mov_mr64(REGS, offset(y), SCR0);
+    } else {
+        a.mov_rm64(SCR0, REGS, offset(y));
+        a.cmp_rr(SCR0, SCR1);
+        a.jcc(Cc::Ae, miss);
+    }
+    a.movq_xmm_gpr(F_SCR1, SCR0);
+    finish_compare(a, dst, Some(target));
+    Some(j + 2)
+}
+
 pub(super) fn compare(
     a: &mut X64Asm<'_>,
     [dst, x, y]: [u8; 3],
@@ -128,6 +185,10 @@ pub(super) fn compare(
         a.jcc(Cc::Ae, miss);
         a.movq_xmm_gpr(xmm, SCR0);
     }
+    finish_compare(a, dst, target);
+}
+
+fn finish_compare(a: &mut X64Asm<'_>, dst: u8, target: Option<Label>) {
     a.ucomisd(F_SCR0, F_SCR1);
     if let Some(target) = target {
         #[cfg(test)]
@@ -162,6 +223,7 @@ fn captured_offsets_keep_guest_keys_and_both_comparison_results() {
           return function scan(i, extra) {
             var next, value, index;
             index = i;
+            if (i === undefined) index = -1;
             if (index >= 0) {
               if (index >= weight) value = items[index];
               else value = items[index + 1];
@@ -175,6 +237,13 @@ fn captured_offsets_keep_guest_keys_and_both_comparison_results() {
         const items = ["zero","one","two","three"];
         const scan = bind(items, 2, {});
         for (let n = 0; n < 20; n++) print(scan((n % 5)-1, n)[2]);
+        print(scan(undefined, 0)[2]);
+        let conversions = 0;
+        const other = bind(items, {valueOf() { ++conversions; return 2; }}, {});
+        print(other(1,8)[2], other(-1,8)[2], conversions);
+        for (const limit of [0, -0, NaN, -Infinity, Infinity, "1"]) {
+          print(bind(items, limit, {})(0,8)[2]);
+        }
         items[2] = "changed";
         let hits = 0;
         Object.defineProperty(items, "1", { get() { ++hits; items[2]="seen"; return 3; } });
@@ -204,9 +273,10 @@ fn captured_offsets_keep_guest_keys_and_both_comparison_results() {
     {
         let store = std::env::var_os("IBEX_JIT_NO_CAPTURE_STORE").is_none();
         let packed = std::env::var_os("IBEX_JIT_NO_PACKED_HANDOFF").is_none();
+        let compare = std::env::var_os("IBEX_JIT_NO_CELL_COMPARE").is_none();
         assert_eq!(
             EMITTED.get(),
-            3 | (u8::from(store) << 2) | (u8::from(packed) << 3)
+            3 | (u8::from(store) << 2) | (u8::from(packed) << 3) | if compare { 48 } else { 0 }
         );
     }
 }

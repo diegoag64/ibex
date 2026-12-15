@@ -281,6 +281,11 @@ impl X64Emitter<'_> {
         }
         let miss = self.alloc_deopt_stub(deopt);
         let mut a = X64Asm::new(&mut self.buf);
+        if !previous && save_owner_before.is_none_or(|(n, _)| n == 2)
+            && owners::lookup(&mut a, path, Some(h), save_owner_before.map(|(_, slot)| slot), miss).is_some()
+        {
+            return Some(miss);
+        }
         let known = previous.then(|| {
             let known = a.buf.new_label();
             a.mov_rm32(SCR0, Gpr::Rbp, COMPOSITE_OWNER);

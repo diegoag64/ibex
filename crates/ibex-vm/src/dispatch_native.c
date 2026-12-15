@@ -1160,6 +1160,13 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                     }
                 }
             }
+#ifndef IBEX_JIT
+            if (slow_argc <= 1u && ibex_try_string_ctor_f64_fast(vm, cage, slow_this, out_res)) {
+                /* The VM allocator drops these too, so later concatenations allocate as before. */
+                vm->concat_keys[0] = vm->concat_keys[1] = 0ull;
+                return 1;
+            }
+#endif
         }
     } break; default: break; }
     return 0;

@@ -9,7 +9,8 @@
 //! - Hard code budget (`default 8 MiB`), charged to `Heap::charge_aux`.
 //! - Links **0 bytes** on iOS and in default/Exact3 builds (`#[cfg(feature = "jit")]`).
 
-use crate::{CompileConfig, build_cfg::call_heavy};
+use crate::CompileConfig;
+use crate::build_cfg::{CallProbe, call_heavy};
 use ibex_vm::abi::IbexAotFn;
 use ibex_vm::vm::Vm;
 #[cfg(all(unix, target_arch = "x86_64"))]
@@ -300,6 +301,8 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         .and_then(|s| s.parse::<u32>().ok());
     let env_trace = std::env::var_os("IBEX_JIT_TRACE").is_some();
     let filter = std::env::var_os("IBEX_JIT_NO_CALL_FILTER").is_none();
+    let state_filter = threshold.is_none() && env_max_fn.is_none()
+        && std::env::var_os("IBEX_JIT_NO_STATE_FILTER").is_none();
     let length_feedback = std::env::var_os("IBEX_JIT_NO_LEN_GET").is_none();
     #[cfg(all(unix, target_arch = "x86_64"))]
     let profile_layout = std::env::var_os("IBEX_JIT_NO_PROFILE_LAYOUT").is_none();
@@ -362,8 +365,13 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 || crate::arch::x86_64_baseline::access::forwards_append(vm, mod_id, fn_id, &insts)
                 || crate::arch::x86_64_baseline::access::loop_methods::indexed_call(vm, mod_id, fn_id, &insts); }
             finalized_record = cfg!(all(unix, target_arch = "x86_64")) && meta.exc_count == 0 && crate::build_cfg::rebuild::finalized_record(m, fn_id, &insts);
+            let probe = if state_filter && meta.exc_count != 0 {
+                CallProbe::ProtectedEntry
+            } else {
+                CallProbe::Entry
+            };
             let mut try_ssa = finalized_record || force_ssa || (crate::build_cfg::quick_profitability_precheck(&insts)
-                && !(filter && call_heavy(&insts, None)));
+                && !(filter && call_heavy(&insts, probe)));
             // @ref LLP 0032.003#2.1 — two field selectors followed by an argument choice.
             #[cfg(all(unix, target_arch = "x86_64"))]
             if !try_ssa && meta.exc_count == 0 && m.jit_despec_pcs.get(fn_id as usize)?.is_empty()
@@ -707,7 +715,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 if reset_on_osr && meta.code_len <= 512 && crate::build_cfg::rebuild::build_loop(&code) {
                     reset_delay(vm);
                 }
-                if call_heavy(&code, Some(osr_pc)) {
+                if call_heavy(&code, CallProbe::Loop(osr_pc)) {
                     #[cfg(all(unix, target_arch = "x86_64"))]
                     if regions {
                         try_loop_region(vm, mod_id, fn_id, &code, Some(osr_pc), env_stats);
@@ -1102,13 +1110,13 @@ mod tests {
             .iter()
             .find_map(|di| di.op.jump_target().filter(|&pc| pc < di.pc))
             .unwrap() as u32;
-        assert!(call_heavy(&code, None));
-        assert!(!call_heavy(&code, Some(header)));
+        assert!(call_heavy(&code, CallProbe::Entry));
+        assert!(!call_heavy(&code, CallProbe::Loop(header)));
 
         // Immediate bit masks and shifts count as work in an encoder.
         let meta = view.function_meta(2).unwrap();
         let encoder = ibex_bc::decode::decode_all(view.function_code(&meta).unwrap()).unwrap();
-        assert!(!call_heavy(&encoder, None));
+        assert!(!call_heavy(&encoder, CallProbe::Entry));
     }
 
     #[test]

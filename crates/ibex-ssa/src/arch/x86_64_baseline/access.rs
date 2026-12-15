@@ -257,6 +257,10 @@ fn check_backing(
         a.cmp32_ri(tmp, shape as i32);
         a.jcc(Cc::Ne, miss);
     }
+    live_backing(a, [cage, out, tmp], slot, miss);
+}
+
+fn live_backing(a: &mut X64Asm<'_>, [cage, out, tmp]: [Gpr; 3], slot: u16, miss: Label) {
     a.mov_rm32_sib(out, cage, out, 1, OBJ_OFF_OVERFLOW as i32);
     a.test32_rr(out, out);
     a.jcc(Cc::E, miss);

@@ -341,3 +341,39 @@ fn iterator_done_edge_preserves_the_previous_destination() {
     assert_eq!(before[0], ins[0]);
     assert_eq!(outs[0].iter().collect::<Vec<_>>(), [64, 255]);
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn protected_calls_distinguish_state_updates_from_numeric_work() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{Vm, VmConfig};
+
+    let src = r#"
+        let s = 0;
+        function advance(f) {
+            try { s = f(s); s = f(s); return s; }
+            catch (e) { return e; }
+        }
+        function once(f) {
+            try { s = f(s); return f(s); }
+            catch (e) { return e; }
+        }
+        function mix(f, x) {
+            try {
+                s = f(s); s = f(s);
+                return (x << 1) ^ (x >>> 3) ^ (x << 7) ^ (x >>> 11);
+            } catch (e) { return e; }
+        }
+    "#;
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(compile_source(src, &CompileOptions::default()).unwrap())
+        .unwrap();
+    let view = vm.modules[0].view();
+    for (id, reject) in [(1, true), (2, false), (3, false)] {
+        let meta = view.function_meta(id).unwrap();
+        assert_ne!(meta.exc_count, 0);
+        let code = ibex_bc::decode::decode_all(view.function_code(&meta).unwrap()).unwrap();
+        assert!(!call_heavy(&code, CallProbe::Entry));
+        assert_eq!(call_heavy(&code, CallProbe::ProtectedEntry), reject, "{id}");
+    }
+}
