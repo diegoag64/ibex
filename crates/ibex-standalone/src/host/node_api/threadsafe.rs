@@ -284,7 +284,7 @@ unsafe extern "C" fn napi_unref_threadsafe_function(env: *const Env, handle: Raw
 }
 
 fn callback(vm: &Vm, id: usize) -> Option<&CallbackQueue> {
-    crate::host::source_loader::NativeState::get(vm)?
+    crate::host::native_state::NativeState::get(vm)?
         .addons.as_ref()?
         .callbacks
         .get(&id)

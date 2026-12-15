@@ -789,7 +789,7 @@ impl StandaloneResolver {
                     } else { src };
                     #[cfg(feature = "workers")]
                     let src = if !commonjs && norm == "node:worker_threads" && !matches!(self.mode, GraphMode::Closed) {
-                        src + "export const {Worker,MessageChannel,MessagePort,receiveMessageOnPort,markAsUncloneable,markAsUntransferable,isMarkedAsUntransferable}=__m;\n"
+                        src + "export const {Worker}=__m;\n"
                     } else { src };
                     src
                 },

@@ -7,6 +7,9 @@
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
 mod child_io;
+mod ports;
+#[cfg(any(feature = "builder", feature = "wasm"))]
+mod native_state;
 #[cfg(unix)]
 mod ipc;
 #[cfg(unix)]
@@ -47,6 +50,8 @@ mod source_loader;
 mod script_context;
 #[cfg(feature = "wasm")]
 mod wasm;
+#[cfg(feature = "wasm")]
+pub use wasm::install as install_wasm;
 #[cfg(feature = "net")]
 mod tcp_ops;
 #[cfg(feature = "builder")]
@@ -167,10 +172,9 @@ pub struct CliHostHandle {
 
 impl Drop for CliHostHandle {
     fn drop(&mut self) {
-        #[cfg(feature = "workers")]
-        workers::shutdown();
         let _ = EVENT_LOOP.try_with(|el| {
             if let Ok(mut el) = el.try_borrow_mut() {
+                el.ports.clear();
                 el.children.clear();
                 #[cfg(unix)]
                 el.channels.clear();
@@ -178,6 +182,8 @@ impl Drop for CliHostHandle {
                 el.shutdown_network();
             }
         });
+        #[cfg(feature = "workers")]
+        workers::shutdown();
     }
 }
 
@@ -298,13 +304,10 @@ impl CliHostHandle {
     /// @ref LLP 0019.003#48-standalone-finalizers — use the same between-turn
     /// weak pass as native resources. Registration alone never keeps a loop alive.
     fn sweep_weak_refs(&self, vm: &mut Vm, idle: bool) -> Result<bool, VmError> {
+        #[cfg(any(feature = "builder", feature = "wasm"))]
+        let native_sweep = native_state::NativeState::sweep(vm, idle)?;
+        #[cfg(not(any(feature = "builder", feature = "wasm")))]
         let native_sweep = false;
-        #[cfg(feature = "builder")]
-        let native_sweep = if vm.host_native_state.is_some() {
-            source_loader::NativeState::sweep(vm, idle)?
-        } else {
-            native_sweep
-        };
         let epoch = vm.reclaim_telemetry().3;
         if !idle && !native_sweep && epoch == self.last_registry_major.get() {
             return Ok(false);
@@ -330,6 +333,7 @@ impl CliHostHandle {
             }
             #[cfg(feature = "workers")]
             HostEvent::Worker(event) => workers::deliver(self, vm, event),
+            HostEvent::MessagePort(id) => self.call_hook(vm, "onPortEvent", &[Value::from_f64(id as f64)]),
             HostEvent::Fs(event) => fs_ops::deliver(self, vm, *event),
             #[cfg(feature = "crypto")]
             HostEvent::Crypto(id, result) => crypto_ops::deliver(self, vm, id, result),
@@ -815,11 +819,7 @@ fn install_cli_host_inner(
     let _ = enable_sqlite;
     let standalone = embedded.is_none();
     #[cfg(feature = "workers")]
-    let embedded = if workers::is_worker() {
-        Some(EmbeddedHostConfig::default())
-    } else {
-        embedded
-    };
+    let embedded = if workers::is_worker() { Some(EmbeddedHostConfig::default()) } else { embedded };
     let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
@@ -1000,6 +1000,7 @@ fn install_cli_host_inner(
         ops.push(("fsWatch", fs_watch::WATCH));
         ops.push(("rss", proc_ops::OP_RSS));
         ops.push(("viewNames", proc_ops::OP_VIEW_NAMES));
+        ops.push(("messagePort", ports::OP));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         ops.push(("osQuery", os_ops::QUERY));
     }
@@ -1219,6 +1220,7 @@ fn install_cli_host_inner(
         let clone = install_web(vm, CLI_CLONE_IBC)?;
         vm.pop_roots(web);
         bind_cli_global(vm, "structuredClone", clone).inspect_err(|_| vm.pop_roots(r_b))?;
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ports.ibc")))?;
     }
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_readline.ibc")))?;
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_inspect.ibc")))?;
@@ -1254,6 +1256,7 @@ fn dispatch_cli_host(
         #[cfg(feature = "intl")]
         strings::COLLATE => strings::collate(vm, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
+        ports::OP => ports::dispatch(vm, args),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         os_ops::QUERY => os_ops::dispatch(vm, args),
         fs_watch::WATCH => fs_watch::dispatch(vm, args),
@@ -1311,7 +1314,6 @@ fn dispatch_cli_host(
 }
 
 // --- Shared GC-safe value & faithful Node errno helpers ---
-
 pub(crate) fn throw_io(vm: &mut Vm, msg: &str) -> Value {
     let proto = vm.roots.intrinsics.error_proto;
     make_error_with_proto(vm, proto, "Error", msg)
@@ -1492,8 +1494,6 @@ fn has_active_work(_vm: &mut Vm) -> bool {
         return true;
     }
     #[cfg(feature = "workers")]
-    if workers::active() {
-        return true;
-    }
+    if workers::active() { return true; }
     EVENT_LOOP.with(|el| el.borrow().has_active_work())
 }

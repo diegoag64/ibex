@@ -1,22 +1,25 @@
 //! @ref LLP 0019.003#45-worker-threads — each port has one owner. Messages remain
 //! in its inbox during transfer and can be consumed without pumping host events.
-use super::{Event, HostEvent, State};
+use super::{EVENT_LOOP, HostEvent, event_loop::EventLoop};
 use crate::host::{
     alloc_array, alloc_array_buffer_from_box, array_push, extract_bytes, fs_io::Descriptor, fs_ops,
     get_prop_by_atom, throw_io,
 };
 use ibex_heap::ElementsKind;
+#[cfg(feature = "workers")]
 use ibex_shared_mem::{SharedBacking, export_shared_buffer, import_shared_buffer};
 use ibex_value::Value;
 use ibex_vm::{
     Vm,
     string_es2024::{alloc_utf16_units, value_to_utf16_units},
 };
+#[cfg(feature = "workers")]
+use std::sync::{Condvar, atomic::AtomicBool};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
         mpsc::Sender,
     },
 };
@@ -27,16 +30,18 @@ struct Inbox {
     listening: bool,
     closed: bool,
     queue: VecDeque<Packet>,
+    #[cfg(feature = "workers")]
     waiter: Option<Arc<Condvar>>,
 }
 
 impl Inbox {
     fn notify(&self, id: u64) {
+        #[cfg(feature = "workers")]
         if let Some(waiter) = &self.waiter {
             waiter.notify_one();
         }
         if let Some(tx) = &self.owner {
-            let _ = tx.send(HostEvent::Worker(Event::Ready(id)));
+            let _ = tx.send(HostEvent::MessagePort(id));
         }
     }
 }
@@ -59,7 +64,7 @@ impl Drop for Port {
 }
 
 impl Port {
-    pub(super) fn pair(state: &mut State) -> u64 {
+    pub(super) fn pair(state: &mut EventLoop) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(2);
         let id = NEXT.fetch_add(2, Ordering::Relaxed);
         let a = Arc::<Mutex<Inbox>>::default();
@@ -75,10 +80,10 @@ impl Port {
         }
         id
     }
-    fn attach(self, state: &mut State) {
+    fn attach(self, state: &mut EventLoop) {
         {
             let mut inbox = self.inbox.lock().unwrap();
-            inbox.owner = Some(super::sender());
+            inbox.owner = Some(state.sender());
             if inbox.closed {
                 inbox.notify(self.id);
             }
@@ -122,19 +127,25 @@ impl Port {
             inbox.queue.push_back(packet);
             if inbox.listening {
                 inbox.notify(self.id ^ 1);
-            } else if let Some(waiter) = &inbox.waiter {
+            }
+            #[cfg(feature = "workers")]
+            if !inbox.listening && let Some(waiter) = &inbox.waiter {
                 waiter.notify_one();
             }
         }
     }
     // @ref LLP 0019.003#6-source-loader — register() must finish initialization
     // synchronously. Wait only on the private reply port, never run other jobs.
+    #[cfg(feature = "workers")]
     pub(super) fn wait(&self, cancelled: &AtomicBool) -> Result<Packet, ()> {
         let mut inbox = self.inbox.lock().unwrap();
         let ready = inbox.waiter.get_or_insert_with(Default::default).clone();
         while inbox.queue.is_empty() && !inbox.closed && !cancelled.load(Ordering::Acquire) {
             // A parent can terminate this worker independently of the peer.
-            inbox = ready.wait_timeout(inbox, std::time::Duration::from_millis(100)).unwrap().0;
+            inbox = ready
+                .wait_timeout(inbox, std::time::Duration::from_millis(100))
+                .unwrap()
+                .0;
         }
         inbox.queue.pop_front().ok_or(())
     }
@@ -159,11 +170,14 @@ impl Port {
 // @ref LLP 0019.003#45-worker-threads — a cloned BlockList shares
 // appends. Its private shared buffer identifies the allocation across
 // VMs without exposing a numeric process-wide handle to JS.
+#[cfg(feature = "workers")]
 type Rules = Arc<Mutex<Vec<String>>>;
 
+#[cfg(feature = "workers")]
 #[derive(Default)]
 pub(super) struct SharedRules(Vec<(Weak<SharedBacking>, Rules)>);
 
+#[cfg(feature = "workers")]
 impl SharedRules {
     pub(super) fn sweep(&mut self) {
         self.0.retain(|(key, _)| key.strong_count() != 0);
@@ -221,6 +235,7 @@ enum Field {
     Number(f64),
     Text(Vec<u16>),
     Bytes(Box<[u8]>),
+    #[cfg(feature = "workers")]
     Shared(Arc<SharedBacking>, Option<Rules>),
 }
 pub(super) struct Packet {
@@ -236,7 +251,7 @@ fn item(vm: &mut Vm, array: Value, key: &str) -> Value {
 impl Packet {
     pub(super) fn encode(
         vm: &mut Vm,
-        state: &mut State,
+        state: &mut EventLoop,
         args: &[Value],
         source: Option<u64>,
     ) -> Result<Self, Value> {
@@ -262,10 +277,13 @@ impl Packet {
                 Field::Number(n)
             } else if value.is_string() {
                 Field::Text(value_to_utf16_units(vm, value)?)
-            } else if let Some(backing) = export_shared_buffer(vm, value) {
-                let rules = state.rules.find(&backing);
-                Field::Shared(backing, rules)
             } else {
+                #[cfg(feature = "workers")]
+                if let Some(backing) = export_shared_buffer(vm, value) {
+                    let rules = state.rules.find(&backing);
+                    fields.push(Field::Shared(backing, rules));
+                    continue;
+                }
                 Field::Bytes(extract_bytes(vm, value)?.into_boxed_slice())
             });
         }
@@ -275,10 +293,7 @@ impl Packet {
             let id = item(scope.vm(), list, &i.to_string())
                 .as_f64()
                 .unwrap_or_default() as u64;
-            if !state.ports.contains_key(&id)
-                || source == Some(id)
-                || ids.contains(&id)
-            {
+            if !state.ports.contains_key(&id) || source == Some(id) || ids.contains(&id) {
                 return Err(throw_io(scope.vm(), "Invalid port transfer"));
             }
             ids.push(id);
@@ -291,7 +306,9 @@ impl Packet {
         for i in (0..count(scope.vm(), moves)).step_by(2) {
             let vm = scope.vm();
             let fd = item(vm, moves, &i.to_string()).as_f64().unwrap_or(-1.) as i32;
-            let slot = item(vm, moves, &(i + 1).to_string()).as_f64().unwrap_or(-2.) as i64;
+            let slot = item(vm, moves, &(i + 1).to_string())
+                .as_f64()
+                .unwrap_or(-2.) as i64;
             let Some(file) = fs_ops::lookup_fd(fd) else {
                 return Err(throw_io(vm, "File descriptor has been closed"));
             };
@@ -332,7 +349,7 @@ impl Packet {
         self.ports.iter().any(|p| p.id == (source ^ 1))
     }
 
-    pub(super) fn decode(self, vm: &mut Vm, state: &mut State) -> Result<Value, Value> {
+    pub(super) fn decode(self, vm: &mut Vm, state: &mut EventLoop) -> Result<Value, Value> {
         let mut scope = vm.root_scope();
         let vm = scope.vm();
         let array = alloc_array(vm, self.fields.len(), ElementsKind::PackedValues)
@@ -355,6 +372,7 @@ impl Packet {
                     alloc_array_buffer_from_box(vm, buf)
                         .map_err(|_| throw_io(vm, "Cannot allocate message buffer"))?,
                 ),
+                #[cfg(feature = "workers")]
                 Field::Shared(backing, rules) => {
                     if let Some(rules) = rules
                         && state.rules.find(&backing).is_none()
@@ -378,4 +396,63 @@ impl Packet {
         }
         Ok(scope.get(root))
     }
+}
+
+// @ref LLP 0019.003#45-worker-threads — port operations are available
+// in a compiler-free stub. Only the source dispatcher can start a worker.
+pub(super) const OP: u16 = 166;
+const PAIR: u64 = 1;
+const POST: u64 = 2;
+const RECEIVE: u64 = 3;
+const REF: u64 = 4;
+const LISTEN: u64 = 5;
+const CLOSE: u64 = 6;
+
+pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or_default() as u64;
+    let id = number(1);
+    let enable = args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+    EVENT_LOOP.with_borrow_mut(|state| {
+        match number(0) {
+            PAIR => return Ok(Value::from_f64(Port::pair(state) as f64)),
+            POST => {
+                // Even after close, serialize and consume transfers. Dropping
+                // an undeliverable packet also releases any stream endpoints.
+                let packet = Packet::encode(vm, state, args, Some(id))?;
+                // Never enqueue the receiver into its own inbox.
+                if packet.contains_target(id) {
+                    return Ok(Value::FALSE);
+                }
+                if let Some(port) = state.ports.get(&id) {
+                    port.send(packet);
+                }
+            }
+            RECEIVE => {
+                if let Some(port) = state.ports.get(&id) {
+                    return match port.receive(enable) {
+                        Ok(packet) => packet.decode(vm, state),
+                        Err(empty) => Ok(empty),
+                    };
+                }
+            }
+            REF => {
+                if let Some(port) = state.ports.get_mut(&id) {
+                    port.referenced = enable;
+                }
+            }
+            LISTEN => {
+                if let Some(port) = state.ports.get(&id) {
+                    port.listen(enable);
+                }
+            }
+            CLOSE => {
+                if enable && state.ports.get(&id).is_some_and(Port::drain_on_close) {
+                    return Ok(Value::TRUE);
+                }
+                state.ports.remove(&id);
+            }
+            _ => return Err(throw_io(vm, "Unknown message port operation")),
+        }
+        Ok(Value::UNDEFINED)
+    })
 }

@@ -1,4 +1,4 @@
-// @ref LLP 0019.003#62-webassembly — linked only into the optional source host.
+// @ref LLP 0019.003#62-webassembly — interpret binary modules only in hosts with Wasm enabled.
 export function init(host, compile) {
   class CompileError extends Error {}
   class LinkError extends Error {}

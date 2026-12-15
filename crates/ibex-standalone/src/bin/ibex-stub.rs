@@ -51,7 +51,9 @@ fn finish_cli_turn(vm: &mut Vm, handle: &CliHostHandle) -> i32 {
     handle.exit_code(vm)
 }
 
-fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: bool) -> i32 {
+fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, flags: u32, packaged: bool) -> i32 {
+    let no_lockdown = flags & FLAG_NO_LOCKDOWN != 0;
+    let web_fetch = flags & FLAG_WEB_FETCH != 0;
     let _tty_guard = TtyRestoreGuard;
     let cfg = VmConfig {
         lockdown: false,
@@ -74,6 +76,15 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: 
         }
     };
 
+    // @ref LLP 0019.003#62-webassembly — a packaged dependency such as
+    // Undici can interpret binary Wasm without a JS loader or compiler.
+    #[cfg(feature = "wasm")]
+    if packaged && let Err(e) = ibex_standalone::cli_host::install_wasm(&mut vm) {
+        report_error(&vm, &e);
+        return 1;
+    }
+    #[cfg(not(feature = "wasm"))]
+    let _ = packaged;
     let entry = vm.run_module(ibc_bytes);
     match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
@@ -195,9 +206,7 @@ fn main() {
             if (embedded.flags & FLAG_SNAPSHOT) != 0 {
                 exit_with_restore(run_snapshot(&embedded.ibc_bytes, argv));
             }
-            let no_lockdown = (embedded.flags & FLAG_NO_LOCKDOWN) != 0;
-            let web_fetch = (embedded.flags & FLAG_WEB_FETCH) != 0;
-            exit_with_restore(run_ibc(embedded.ibc_bytes, argv, no_lockdown, web_fetch));
+            exit_with_restore(run_ibc(embedded.ibc_bytes, argv, embedded.flags, true));
         }
         Ok(None) => {}
         Err(e) => {
@@ -241,5 +250,6 @@ fn main() {
     argv.push(ibc_path.clone());
     argv.extend(raw_args.into_iter().skip(idx + 1));
 
-    exit_with_restore(run_ibc(ibc_bytes, argv, no_lockdown, true));
+    let flags = FLAG_WEB_FETCH | if no_lockdown { FLAG_NO_LOCKDOWN } else { 0 };
+    exit_with_restore(run_ibc(ibc_bytes, argv, flags, false));
 }

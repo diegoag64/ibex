@@ -1,7 +1,17 @@
-//! @ref LLP 0019.003#45-worker-threads — exercise the source host, including
+//! @ref LLP 0019.003#45-worker-threads — exercise standalone message channels, including
 //! worker startup, synchronous receive and queued delivery under GC stress.
+#[cfg(feature = "workers")]
 use super::check_source;
+use super::{Command, TempDir, check_node_entry, ibex_bin};
 
+fn check_both(name: &str, script: &str, expected: &str) {
+    let dir = TempDir::new("ports");
+    let entry = dir.path().join(name);
+    std::fs::write(&entry, script).unwrap();
+    check_node_entry(&entry, expected);
+}
+
+#[cfg(feature = "workers")]
 #[test]
 fn worker_environment_follows_only_explicit_sharing() {
     check_source(
@@ -69,6 +79,7 @@ if (!parentPort) {
     );
 }
 
+#[cfg(feature = "workers")]
 #[test]
 fn worker_startup_and_exit_errors_reach_the_parent_in_order() {
     check_source(
@@ -108,6 +119,7 @@ console.log("reported");"#,
     );
 }
 
+#[cfg(feature = "workers")]
 #[test]
 fn file_handle_round_trip_keeps_the_open_file_and_position() {
     check_source(
@@ -169,6 +181,7 @@ if (isMainThread) {
 // @ref LLP 0019.003#44-child-processes — launches from worker threads
 // must handle ordinary stdio and the worker's own HTTP client.
 #[cfg(feature = "web-fetch")]
+#[cfg(feature = "workers")]
 #[test]
 fn worker_pipes_http_response_to_child() {
     check_source(
@@ -209,8 +222,87 @@ clearTimeout(guard);"#,
 }
 
 #[test]
+fn queued_ports_move_between_owners_and_share_one_inbox() {
+    check_both(
+        "inbox.mjs",
+        r#"import assert from "node:assert/strict";
+import {MessageChannel,MessagePort,markAsUntransferable,isMarkedAsUntransferable,
+  markAsUncloneable,receiveMessageOnPort} from "node:worker_threads";
+import {BlockList} from "node:net";
+assert.equal(globalThis.MessagePort, MessagePort);
+assert.equal(globalThis.MessageChannel, MessageChannel);
+const {port1:a,port2:b} = new MessageChannel();
+const {port1:c,port2:d} = new MessageChannel();
+const guard = setTimeout(()=>process.exit(2),10000);
+const marked = {}, bytes = new Uint8Array([4,2]), blocked = new ArrayBuffer(1);
+markAsUntransferable(blocked);
+assert(isMarkedAsUntransferable(blocked));
+markAsUncloneable(marked);
+assert.throws(()=>a.postMessage({marked},[c]),{name:"DataCloneError"});
+assert.throws(()=>a.postMessage(0,[bytes.buffer,blocked]),{name:"DataCloneError"});
+assert.equal(bytes.byteLength,2);
+d.postMessage("already queued");
+const rules = new BlockList();
+rules.addAddress("127.0.0.1");
+const obj = {c,bytes,rules};
+obj.self = obj;
+a.postMessage(obj,[c,bytes.buffer]);
+assert.equal(bytes.byteLength,0);
+a.postMessage("next");
+const dst = structuredClone(b,{transfer:[b]});
+assert.throws(()=>a.postMessage(c,[c]),{name:"DataCloneError"});
+dst.onmessage = ({data,ports})=>{
+  assert.equal(data.self,data);
+  assert.equal(data.c,ports[0]);
+  assert.deepEqual([...data.bytes],[4,2]);
+  assert.ok(data.rules.check("127.0.0.1"));
+  assert.equal(receiveMessageOnPort(data.c).message,"already queued");
+  assert.equal(receiveMessageOnPort(dst).message,"next");
+  assert.equal(receiveMessageOnPort(dst),undefined);
+  data.c.close();
+  d.close();
+  a.close();
+  dst.close();
+  clearTimeout(guard);
+  console.log("delivered");
+};"#,
+        "delivered\n",
+    );
+}
+
+#[test]
+fn snapshot_restores_port_operations_but_rejects_live_inboxes() {
+    let dir = TempDir::new("port_snapshot");
+    let file = dir.path().join("entry.mjs");
+    let exe = dir.path().join("snap");
+    let build = |script| {
+        std::fs::write(&file, script).unwrap();
+        Command::new(ibex_bin())
+            .args(["build", "--snapshot", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
+            .arg(&file).arg("-o").arg(&exe).output().unwrap()
+    };
+    let rejected = build(r#"const pair = new MessageChannel();
+pair.port1.postMessage("pending");
+export function main() { console.log(pair.port2.hasRef()); }"#);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("open MessagePort"), "{rejected:?}");
+    let ready = build(r#"import {MessageChannel,receiveMessageOnPort} from "node:worker_threads";
+export function main() {
+  const {port1,port2} = new MessageChannel();
+  port1.postMessage(42);
+  console.log(receiveMessageOnPort(port2).message);
+  port1.close();
+  port2.close();
+}"#);
+    assert!(ready.status.success(), "{ready:?}");
+    let out = Command::new(exe).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout,b"42\n");
+}
+
+#[test]
 fn port_ownership_and_async_hooks() {
-    check_source(
+    check_both(
         "channel.mjs",
         r#"import assert from "node:assert/strict";
 import {createHook,executionAsyncResource} from "node:async_hooks";
@@ -248,6 +340,7 @@ port1.postMessage(42);"#,
 }
 
 #[cfg(feature = "web-fetch")]
+#[cfg(feature = "workers")]
 #[test]
 fn transfer_web_pipeline_to_worker() {
     check_source(
@@ -291,7 +384,7 @@ console.log("pipeline");"#,
 #[cfg(feature = "web-fetch")]
 #[test]
 fn transferred_web_stream_demand_errors_and_cancel() {
-    check_source(
+    check_both(
         "pressure.mjs",
         r#"import assert from "node:assert/strict";
 import {MessageChannel,receiveMessageOnPort} from "node:worker_threads";
@@ -349,8 +442,38 @@ console.log("pressure");"#,
     );
 }
 
+// @ref LLP 0019.003#62-webassembly — both hosts interpret binary modules
+// and keep separate memories when the code crosses a message port.
+#[cfg(feature = "wasm")]
+#[test]
+fn webassembly_module_in_a_local_channel() {
+    check_both(
+        "parser.mjs",
+        r#"import assert from "node:assert/strict";
+import {MessageChannel,receiveMessageOnPort} from "node:worker_threads";
+const src = Buffer.from("0061736d010000000503010001070701036d656d0200","hex");
+const {module,instance} = await WebAssembly.instantiate(src);
+const memory = new Uint8Array(instance.exports.mem.buffer);
+memory[0] = 7;
+const {port1,port2} = new MessageChannel();
+assert.throws(()=>port1.postMessage(instance),{name:"DataCloneError"});
+port1.postMessage(module);
+const copy = receiveMessageOnPort(port2).message;
+assert(copy instanceof WebAssembly.Module);
+assert.notEqual(copy,module);
+const other = new WebAssembly.Instance(copy);
+assert.equal(new Uint8Array(other.exports.mem.buffer)[0],0);
+assert.equal(memory[0],7);
+port1.close();
+port2.close();
+console.log("independent");"#,
+        "independent\n",
+    );
+}
+
 // @ref LLP 0019.003#62-webassembly — share code, isolate the stores.
 #[cfg(feature = "wasm")]
+#[cfg(feature = "workers")]
 #[test]
 fn clone_module_into_independent_instances() {
     check_source(

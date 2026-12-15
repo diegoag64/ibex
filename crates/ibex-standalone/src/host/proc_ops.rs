@@ -190,12 +190,15 @@ pub(super) fn read_js_string_array(vm: &mut Vm, val: Value) -> Result<Vec<String
 }
 
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — resolve the caller in its original source file.
-fn call_sites(
+#[cfg(feature = "builder")]
+type ExpressionFinder = for<'a> fn(&'a str, &str, u32, u32) -> Option<&'a str>;
+
+pub(super) fn call_sites(
     vm: &mut Vm,
     count: usize,
     skip: Option<Value>,
     structured: bool,
-    #[cfg(feature = "builder")] mut expression: bool,
+    #[cfg(feature = "builder")] mut expression: Option<ExpressionFinder>,
 ) -> Result<Value, Value> {
     use ibex_heap::ElementsKind;
     use ibex_value::HeapPtr32;
@@ -230,15 +233,14 @@ fn call_sites(
             // @ref LLP 0019.003#33-assertions — only a failed assertion
             // requests the first application call, skipping internal wrappers.
             #[cfg(feature = "builder")]
-            if expression && !source.is_empty() {
-                expression = false;
-                if let Some(text) = vm.frame_source(raw).and_then(|text| {
-                    ibex_compile::limits::call_expression_at(text, &source, frame.line, frame.col)
-                        .map(str::to_owned)
-                }) {
-                    let value = alloc_str_val(vm, &text)?;
-                    set_prop(vm, site, "expression", value)?;
-                }
+            if !source.is_empty()
+                && let Some(find) = expression.take()
+                && let Some(text) = vm.frame_source(raw).and_then(|text| {
+                    find(text, &source, frame.line, frame.col).map(str::to_owned)
+                })
+            {
+                let value = alloc_str_val(vm, &text)?;
+                set_prop(vm, site, "expression", value)?;
             }
             if structured {
                 let index = vm.roots.active_frames - depth - 1;
@@ -381,7 +383,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             args.get(1).copied().filter(|v| v.is_object()),
             args.get(2).and_then(|v| v.as_bool()).unwrap_or(false),
             #[cfg(feature = "builder")]
-            args.get(3).and_then(|v| v.as_bool()).unwrap_or(false),
+            None,
         ),
         OP_GET_ARGV => {
             let argv = CLI_ARGV.with(|c| c.borrow().clone());

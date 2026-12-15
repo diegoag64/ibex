@@ -9,67 +9,6 @@ use ibex_vm::coerce::to_string_val;
 use ibex_vm::{Vm, VmError, alloc_external_native_fn, register_named_external_native};
 use std::path::Path;
 
-// @ref LLP 0019.003#6-source-loader — live resources share the VM's reset and snapshot boundary.
-#[derive(Default)]
-pub(super) struct NativeState {
-    last_major: u64,
-    pub(super) contexts: super::script_context::Contexts,
-    #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
-    pub(super) addons: Option<super::node_api::Host>,
-    #[cfg(feature = "wasm")]
-    pub(super) wasm: super::wasm::State,
-}
-
-impl NativeState {
-    pub(super) fn get(vm: &Vm) -> Option<&Self> {
-        vm.host_native_state.as_deref()?.downcast_ref()
-    }
-
-    pub(super) fn get_mut(vm: &mut Vm) -> Option<&mut Self> {
-        vm.host_native_state.as_deref_mut()?.downcast_mut()
-    }
-
-    // @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — one checkpoint for all resources between turns.
-    pub(super) fn sweep(vm: &mut Vm, idle: bool) -> Result<bool, VmError> {
-        let epoch = vm.reclaim_telemetry().3;
-        let Some(state) = Self::get(vm) else { return Ok(false) };
-        #[cfg(feature = "wasm")]
-        let (has_wasm, pressure) = state.wasm.needs_sweep();
-        #[cfg(not(feature = "wasm"))]
-        let (has_wasm, pressure) = (false, false);
-        let has_contexts = !state.contexts.is_empty();
-        if !idle && !pressure && !state.contexts.pressure() && epoch == state.last_major {
-            return Ok(false);
-        }
-        #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
-        let has_addons = state.addons.as_ref().is_some_and(super::node_api::has_weak_roots);
-        #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
-        let has_addons = false;
-        if !has_wasm && !has_addons && !has_contexts {
-            return Ok(false);
-        }
-        vm.clear_weak_refs()?;
-        Self::get_mut(vm).unwrap().last_major = vm.reclaim_telemetry().3;
-        if has_contexts { super::script_context::sweep(vm); }
-        #[cfg(feature = "wasm")]
-        if has_wasm { super::wasm::sweep(vm); }
-        #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
-        if has_addons { super::node_api::sweep(vm)?; }
-        Ok(true)
-    }
-
-    pub(super) fn ensure(vm: &mut Vm) -> Result<&mut Self, Value> {
-        if vm.host_native_state.is_none() {
-            vm.host_native_state = Some(Box::<Self>::default());
-            vm.abort_hooks.inc_live_resources();
-        }
-        if Self::get(vm).is_none() {
-            return Err(throw_io(vm, "Native host unavailable"));
-        }
-        Ok(Self::get_mut(vm).unwrap())
-    }
-}
-
 /// Install only for a trusted source file, after installing the normal CLI host.
 pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
     install_source_loader_with_preloads(vm, entry, &[])
@@ -196,6 +135,11 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     } else {
         None
     };
+    // @ref LLP 0019.003#33-assertions — only the source loader links
+    // the parser used to recover a failed assertion's call expression.
+    let sites = alloc_external_native_fn(vm, "assertionSites", module, 5)
+        .map_err(|_| { vm.pop_roots(root); VmError::OutOfMemory })?;
+    let sites = vm.push_root(Value::from_object(sites));
     let eval = if command {
         Value::UNDEFINED
     } else {
@@ -207,6 +151,7 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         vm.root_at(info_root), eval,
         test.map_or(Value::UNDEFINED, |(i, _)| vm.root_at(i)),
         test.map_or(Value::UNDEFINED, |(_, i)| vm.root_at(i)),
+        vm.root_at(sites),
     ];
     let result = run_shim_init(
         vm,
@@ -243,8 +188,7 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     });
     vm.pop_roots(root);
     let startup = result?;
-    // The file host alone installs native addons, script contexts, Wasm
-    // and the dynamic string compilers.
+    // Keep native addons, script contexts, Wasm and string compilers out of inline commands.
     if command {
         return Ok(startup);
     }
@@ -343,6 +287,12 @@ fn module_error(vm: &mut Vm, code: &str, message: &str) -> Value {
 }
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == 5 {
+        return super::proc_ops::call_sites(
+            vm, 3, args.first().copied(), false,
+            Some(ibex_compile::limits::call_expression_at),
+        );
+    }
     if op == 4 {
         let [source, names, strict, filename] = args else {
             return Err(vm.make_type_error("Invalid direct eval arguments"));

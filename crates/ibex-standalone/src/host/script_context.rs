@@ -1,6 +1,6 @@
 //! @ref LLP 0019.003#63-script-contexts — an independent heap and globals
 //! per context. Only owned byte strings cross between the two VMs.
-use super::{alloc_u8_array, extract_bytes, run_shim_init, source_loader::NativeState, throw_io};
+use super::{alloc_u8_array, extract_bytes, run_shim_init, native_state::NativeState, throw_io};
 use ibex_value::Value;
 use ibex_vm::{
     HostRoot, Vm, VmConfig, VmError, alloc_external_native_fn, coerce::to_string_val,

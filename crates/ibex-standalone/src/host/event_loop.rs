@@ -32,6 +32,7 @@ pub enum HostEvent {
     NativeWork(usize),
     #[cfg(feature = "workers")]
     Worker(super::workers::Event),
+    MessagePort(u64),
     Fs(Box<super::fs_ops::FsEvent>),
     #[cfg(feature = "crypto")]
     Crypto(u64, Result<Vec<u8>, &'static str>),
@@ -104,6 +105,9 @@ pub struct EventLoop {
     pub children: HashMap<u64, ChildControl>,
     #[cfg(unix)]
     pub(super) channels: HashMap<u64, super::ipc::Channel>,
+    pub(super) ports: HashMap<u64, super::ports::Port>,
+    #[cfg(feature = "workers")]
+    pub(super) rules: super::ports::SharedRules,
     pub(super) pending_work: usize,
     pub(super) watches: super::fs_watch::Watches,
     active_net_handles: usize,
@@ -176,6 +180,9 @@ impl EventLoop {
             children: HashMap::new(),
             #[cfg(unix)]
             channels: HashMap::new(),
+            ports: HashMap::new(),
+            #[cfg(feature = "workers")]
+            rules: Default::default(),
             pending_work: 0,
             watches: Default::default(),
             active_net_handles: 0,
@@ -413,6 +420,7 @@ impl EventLoop {
             || self.stdin_refed
             || self.children.values().any(ChildControl::active)
             || self.pending_work > 0
+            || self.ports.values().any(|port| port.referenced)
             || self.watches.active()
             || self.active_net_handles > 0
             || has_net_server
@@ -438,6 +446,10 @@ impl EventLoop {
         #[cfg(unix)]
         if !self.channels.is_empty() {
             return Err("cannot capture --snapshot with an open IPC channel".to_string());
+        }
+        // @ref LLP 0019.003#45-worker-threads — an unreferenced port can still own queued transfers.
+        if !self.ports.is_empty() {
+            return Err("cannot capture --snapshot with an open MessagePort".to_string());
         }
         if !self.timers.is_empty()
             || self.stdin_demand.is_some()

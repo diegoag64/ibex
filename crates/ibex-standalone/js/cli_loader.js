@@ -1,8 +1,9 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions) {
+export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions, assertionSites) {
   const {URL} = globalThis;
   const handle = globalThis.__ibex_cli_handle;
   const ctx = handle._ctx;
+  ctx.assertionSites = assertionSites;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
   const Module = modules["node:module"];
   // @ref LLP 0019.003#45-worker-threads — a worker program may arrive as

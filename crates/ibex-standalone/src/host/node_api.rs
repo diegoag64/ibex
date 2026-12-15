@@ -223,7 +223,7 @@ impl Env {
 }
 
 fn host(vm: &mut Vm) -> Option<&mut Host> {
-    super::source_loader::NativeState::get_mut(vm)?.addons.as_mut()
+    super::native_state::NativeState::get_mut(vm)?.addons.as_mut()
 }
 
 fn load_error(vm: &mut Vm, message: &str) -> Value {
@@ -268,7 +268,7 @@ pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     } else {
         let lib = Library::open(&path).map_err(|e| load_error(vm, &e))?;
         let init = lib.init;
-        let h = super::source_loader::NativeState::ensure(vm)?.addons.get_or_insert_default();
+        let h = super::native_state::NativeState::ensure(vm)?.addons.get_or_insert_default();
         h.libraries.insert(path, lib);
         init
     };

@@ -1,7 +1,7 @@
-//! @ref LLP 0019.003#62-webassembly — isolated interpreter stores for trusted source files.
+//! @ref LLP 0019.003#62-webassembly — isolated interpreter stores for standalone applications.
 use super::{
     ElementsKind, alloc_array, alloc_array_buffer_from_box, alloc_str_array, array_push,
-    extract_bytes, run_shim_init, source_loader::NativeState, throw_io,
+    extract_bytes, run_shim_init, native_state::NativeState, throw_io,
 };
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, EPT_KIND_BUFFER};
 use ibex_value::Value;
@@ -27,7 +27,7 @@ fn call_fuel(memory_bytes: usize) -> u64 {
     (memory_bytes as u64 * 128).clamp(BASE_FUEL, 512_000_000)
 }
 
-pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
+pub fn install(vm: &mut Vm) -> Result<(), VmError> {
     install_with_policy(vm, true)
 }
 
@@ -46,7 +46,7 @@ pub(super) fn install_with_policy(vm: &mut Vm, compile: bool) -> Result<(), VmEr
     Ok(())
 }
 
-// The erased destructor keeps interpreter code out of the stub's event loop.
+// Modules and instances share a weak owner table.
 // A JS token is retained by the instance and each of its exported objects.
 #[derive(Default)]
 pub(super) struct State {
@@ -89,7 +89,6 @@ pub(super) fn compiled(vm: &Vm, owner: Value) -> Option<Arc<Compiled>> {
     lookup(vm, owner)
 }
 
-#[cfg(feature = "workers")]
 pub(super) fn receive(vm: &mut Vm, module: Arc<Compiled>) -> Result<Value, Value> {
     let owner = ibex_vm::object::alloc_object_with_proto(vm, ibex_value::HeapPtr32::NULL, 0)
         .map_err(|_| throw_io(vm, "Cannot allocate WebAssembly module"))?;

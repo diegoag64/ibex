@@ -434,7 +434,7 @@ export function init(host, handle) {
     if (message == null && !args.length) {
       // @ref LLP 0019.003#33-assertions — look through assert(), strict()
       // and the test runner's plan-counting wrapper on the failure path.
-      const call = host.callSites(3,ok,false,true).find(site => site.expression);
+      const call = handle._ctx.assertionSites?.(ok).find(site => site.expression);
       if (call) failure(value,true,"==","The expression evaluated to a falsy value:\n\n  " +
         call.expression + "\n",this,true);
     }

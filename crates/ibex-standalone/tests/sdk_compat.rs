@@ -1062,7 +1062,6 @@ stream.end(compressed.slice(1));
     check_node_entry(&entry, "onetwo\n");
 }
 
-#[cfg(feature = "workers")]
 #[path = "sdk_compat/messages.rs"]
 mod messages;
 

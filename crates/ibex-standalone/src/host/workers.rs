@@ -1,12 +1,11 @@
 //! @ref LLP 0019.003#45-worker-threads — one trusted source VM and event loop per OS thread.
-mod channel;
 
 use super::{
     CLI_ARGV, CliHostHandle, EVENT_LOOP, HostEvent, alloc_str_val, install_cli_host_with_profile,
     run_shim_init, throw_io,
 };
 use crate::bundler::{BundlerMode, compile_for_run};
-use channel::{Packet, Port};
+use super::ports::Packet;
 use ibex_shared_mem::{SharedMemPolicy, SharedMemWakeup, WaiterRegistration};
 use ibex_value::Value;
 use ibex_vm::{
@@ -27,7 +26,6 @@ use std::{
 };
 
 pub enum Event {
-    Ready(u64),
     Online(u64),
     Exit(u64, i32, Option<String>),
     Wake,
@@ -91,8 +89,6 @@ struct State {
     id: u64,
     initial: Option<Packet>,
     stop: Arc<Stop>,
-    ports: HashMap<u64, Port>,
-    rules: channel::SharedRules,
     env: Option<SharedEnv>,
     children: HashMap<u64, Worker>,
     deadlines: Vec<Instant>,
@@ -120,8 +116,6 @@ fn init(
             initial,
             stop,
             env,
-            ports: HashMap::new(),
-            rules: channel::SharedRules::default(),
             children: HashMap::new(),
             deadlines: Vec::new(),
         })
@@ -150,7 +144,6 @@ pub(super) fn shutdown() {
         for worker in state.children.values() {
             worker.stop.request();
         }
-        drop(state.ports);
         for (_, worker) in state.children {
             let _ = worker.handle.join();
         }
@@ -163,9 +156,7 @@ pub(super) fn is_worker() -> bool {
 
 pub(super) fn active() -> bool {
     STATE.with_borrow(|slot| {
-        slot.as_ref().is_some_and(|s| {
-            s.children.values().any(|c| c.referenced) || s.ports.values().any(|p| p.referenced)
-        })
+        slot.as_ref().is_some_and(|s| s.children.values().any(|c| c.referenced))
     })
 }
 
@@ -196,7 +187,7 @@ pub(super) fn checkpoint(vm: &mut Vm) -> Result<(), VmError> {
     let pending = ibex_shared_mem::pending_wait_async_count(vm);
     STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot {
-            state.rules.sweep();
+            EVENT_LOOP.with_borrow_mut(|el| el.rules.sweep());
             if state.stop.cancelled.load(Ordering::Acquire)
                 || (state.id != 0 && CliHostHandle::explicit_exit_code().is_some())
             {
@@ -364,7 +355,6 @@ fn launch(state: &mut State, path: PathBuf, packet: Packet, share: bool) -> std:
 pub(super) fn deliver(handle: &CliHostHandle, vm: &mut Vm, event: Event) -> Result<(), VmError> {
     let (kind, id, code, error) = match event {
         Event::Wake => return Ok(()),
-        Event::Ready(id) => (0, id, 0, None),
         Event::Online(id) => (1, id, 0, None),
         Event::Exit(id, code, error) => {
             if let Some(worker) = STATE.with_borrow_mut(|s| s.as_mut()?.children.remove(&id)) {
@@ -391,12 +381,6 @@ pub(super) fn deliver(handle: &CliHostHandle, vm: &mut Vm, event: Event) -> Resu
 
 // Private operation numbers shared with the compiled cli_workers.js bridge.
 const THREAD: u64 = 0;
-const PAIR: u64 = 1;
-const POST: u64 = 2;
-const RECEIVE: u64 = 3;
-const REF: u64 = 4;
-const LISTEN: u64 = 5;
-const CLOSE: u64 = 6;
 const SPAWN: u64 = 7;
 const INITIAL: u64 = 8;
 const KEEP: u64 = 9;
@@ -420,7 +404,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             .ok_or_else(|| throw_io(vm, "Worker host is closed"))?;
         match op {
             THREAD => return Ok(Value::from_f64(s.id as f64)),
-            RULES => return s.rules.sync(vm, args, id as usize),
+            RULES => return EVENT_LOOP.with_borrow_mut(|el| el.rules.sync(vm, args, id as usize)),
             ENV_INIT => {
                 let mut items = super::proc_ops::read_js_string_array(vm, args[1])?.into_iter();
                 let mut env = Environment::default();
@@ -450,58 +434,21 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
                 let value = args.get(2).map(|v| to_string_val(vm, *v)).transpose()?;
                 env.lock().unwrap().set(name, value);
             }
-            PAIR => return Ok(Value::from_f64(Port::pair(s) as f64)),
-            POST => {
-                // Even after close, serialize and consume transfers. Dropping
-                // an undeliverable packet also releases any stream endpoints.
-                let packet = Packet::encode(vm, s, args, Some(id))?;
-                if let Some(port) = s.ports.get(&id) {
-                    // Never enqueue the receiver into its own inbox.
-                    if packet.contains_target(id) {
-                        return Ok(Value::FALSE);
-                    }
-                    port.send(packet);
-                }
-            }
-            RECEIVE => {
-                if let Some(port) = s.ports.get(&id) {
-                    return match port.receive(enable) {
-                        Ok(packet) => packet.decode(vm, s),
-                        Err(empty) => Ok(empty),
-                    };
-                }
-            }
-            WAIT => {
-                let packet = s.ports.get(&id).and_then(|p| p.wait(&s.stop.cancelled).ok())
+            WAIT => return EVENT_LOOP.with_borrow_mut(|el| {
+                let packet = el.ports.get(&id).and_then(|p| p.wait(&s.stop.cancelled).ok())
                     .ok_or_else(|| throw_io(vm, "Module loader thread exited during registration"))?;
-                return packet.decode(vm, s);
-            }
-            REF => {
-                if let Some(port) = s.ports.get_mut(&id) {
-                    port.referenced = enable;
-                }
-            }
-            LISTEN => {
-                if let Some(port) = s.ports.get(&id) {
-                    port.listen(enable);
-                }
-            }
-            CLOSE => {
-                if enable && s.ports.get(&id).is_some_and(Port::drain_on_close) {
-                    return Ok(Value::TRUE);
-                }
-                s.ports.remove(&id);
-            }
+                packet.decode(vm, el)
+            }),
             SPAWN => {
                 let path = PathBuf::from(to_string_val(vm, args[1])?);
-                let packet = Packet::encode(vm, s, args, None)?;
+                let packet = EVENT_LOOP.with_borrow_mut(|el| Packet::encode(vm, el, args, None))?;
                 let share = args.get(6).and_then(|v| v.as_bool()).unwrap_or(false);
                 let id = launch(s, path, packet, share).map_err(|e| throw_io(vm, &e.to_string()))?;
                 return Ok(Value::from_f64(id as f64));
             }
             INITIAL => {
                 if let Some(packet) = s.initial.take() {
-                    return packet.decode(vm, s);
+                    return EVENT_LOOP.with_borrow_mut(|el| packet.decode(vm, el));
                 }
             }
             KEEP => {

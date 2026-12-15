@@ -160,6 +160,9 @@ export function init(host, handle) {
     exportList(list, local) {
       const state = lists.get(list);
       if (local) return state;
+      // A standalone stub without shared memory can still send a snapshot
+      // of the rule strings. The source host shares subsequent additions.
+      if (!ctx.sharedRules) return JSON.stringify(state.entries.map(entry => entry.text));
       if (!state.key) {
         const key = new SharedArrayBuffer(1);
         ctx.sharedRules(key, 0, state.entries.map(entry => entry.text));
@@ -169,7 +172,8 @@ export function init(host, handle) {
     },
     importList(state) {
       const list = new BlockList();
-      lists.set(list, Object.hasOwn(state, "entries") ? state : {key:state, entries:[]});
+      if (typeof state === "string") list.fromJSON(state);
+      else lists.set(list, Object.hasOwn(state, "entries") ? state : {key:state, entries:[]});
       return list;
     },
   };
