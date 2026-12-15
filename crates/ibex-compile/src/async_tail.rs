@@ -7,7 +7,6 @@ use oxc_ast::{AstKind, ast::*};
 
 struct Tail<'a> {
     prefix: &'a [Statement<'a>],
-    ret: &'a ReturnStatement<'a>,
     awaited: &'a AwaitExpression<'a>,
 }
 
@@ -26,19 +25,14 @@ fn body<'a>(unit: Unit<'a>) -> Option<Tail<'a>> {
     let Expression::AwaitExpression(arg) = ret.argument.as_ref()? else {
         return None;
     };
-    Some(Tail {
-        prefix,
-        ret,
-        awaited: arg,
-    })
+    Some(Tail { prefix, awaited: arg })
 }
 
-// Only the final return and its direct await can bypass the state machine.
+// Earlier returns complete synchronously. An earlier await still needs a driver.
 // The caller has already attributed each node to its own enclosing function.
 pub(crate) fn needs_driver(unit: Unit<'_>, node: AstKind<'_>) -> bool {
     match node {
         AstKind::TryStatement(_) => true,
-        AstKind::ReturnStatement(r) => body(unit).is_none_or(|t| t.ret.span != r.span),
         AstKind::AwaitExpression(a) => body(unit).is_none_or(|t| t.awaited.span != a.span),
         _ => false,
     }
@@ -50,9 +44,7 @@ pub(crate) fn has_tail(unit: Unit<'_>) -> bool {
 
 impl<'a> Lower<'_, '_, 'a> {
     pub(crate) fn compile_tail_await(&mut self, unit: Unit<'a>, executor: u16) -> Result<()> {
-        let Tail {
-            prefix, awaited, ..
-        } = body(unit).expect("selected terminal await");
+        let Tail { prefix, awaited } = body(unit).expect("selected terminal await");
         let start = self.ir.label();
         let end = self.ir.label();
         let caught = self.ir.label();

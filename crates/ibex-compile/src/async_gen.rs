@@ -953,6 +953,18 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — ordinary returns share AsyncRun's synchronous completion inside the rejection handler.
+    pub(crate) fn complete_async_return(&mut self, value: u8) -> Result<()> {
+        let ctor = self.alloc()?;
+        self.get_global(ctor, "Promise")?;
+        let resolve = self.alloc()?;
+        self.get_id(resolve, ctor, "resolve")?;
+        let result = self.alloc()?;
+        self.emit(Opcode::CallThis1, &[result, resolve, ctor, value]);
+        self.emit(Opcode::Ret, &[result]);
+        Ok(())
+    }
+
     /// Compile the shared `async` Promise driver helpers (`AsyncRun`, `AsyncExecutor`, `AsyncStep`, `AsyncFulfilled`, `AsyncRejected`).
     pub(crate) fn compile_async_helper(&mut self, unit: Unit<'a>) -> Result<()> {
         let helpers = self.analysis.async_helpers.unwrap();
@@ -979,14 +991,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::LoadCell, &[state, state_cell]);
                 self.ir.branch(Opcode::JStrictNeqI8, &[state, COMPLETED as u8], not_done);
                 let after_value = self.mark();
-                // Synchronous completion -> `Promise.resolve(val)` (1-bump C fast path for primitives)!
-                let prom_ctor = self.alloc()?;
-                self.get_global(prom_ctor, "Promise")?;
-                let res_fn = self.alloc()?;
-                self.get_id(res_fn, prom_ctor, "resolve")?;
-                let res_done = self.alloc()?;
-                self.emit(Opcode::CallThis1, &[res_done, res_fn, prom_ctor, val]);
-                self.emit(Opcode::Ret, &[res_done]);
+                self.complete_async_return(val)?;
                 self.ir.bind(try_end);
 
                 self.ir.bind(not_done);

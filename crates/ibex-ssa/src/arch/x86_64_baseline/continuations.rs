@@ -447,8 +447,8 @@ fn complete(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Option<Compi
 mod tests {
     use super::super::{Op, tests::run_probing};
 
-    // The early return retains the driver whose completion the JIT inlines.
-    // The other form goes straight to the queued reaction. Each bytecode
+    // A conditional await retains the driver whose completion the JIT inlines.
+    // Both terminal awaits go straight to the queued reaction. Each bytecode
     // stream must agree with its own interpreter on every pause and debit.
     fn check_forwarders(src: &str, step: u64, stress: bool, check: fn(Op) -> bool) -> String {
         let run = |forward: &str, probe| {
@@ -458,9 +458,11 @@ mod tests {
             expected.0
         };
         let output = run(
-            "async function forward(v) { if (v === undefined) return; return await v; }",
+            "async function forward(v) { if (v !== undefined) return await v; }",
             Some(check),
         );
+        let early = "async function forward(v) { if (v === undefined) return; return await v; }";
+        assert_eq!(run(early, None), output);
         assert_eq!(run("async function forward(v) { return await v; }", None), output);
         output
     }

@@ -94,6 +94,43 @@ fn terminal_await_queues_one_reaction_and_keeps_a_fresh_result() {
 }
 
 #[test]
+fn terminal_await_keeps_early_completion_and_rejection_order() {
+    check(
+        r#"async function take(o) {
+            if (!o) return;
+            if (o.ready) return o.value;
+            return await o.read();
+        }
+        function benchMain() {
+            let log = '';
+            const p = Promise.resolve(7);
+            const q = take({ read() { log += 'r'; return p; } });
+            q.then(x => { log += x; });
+            take({ ready: true, value: 3 }).then(x => { log += x; });
+            take(null).then(x => { log += x === undefined ? 'u' : 'x'; });
+            take({ ready: true, get value() { throw 4; } }).catch(x => { log += x; });
+            return Promise.resolve().then(() => { log += 'a'; })
+                .then(() => log + (p === q));
+        }"#,
+        "r3u4a7false",
+    );
+    check(
+        r#"const choose = async (x, f) => {
+            const load = () => x + 1;
+            if (x) { if (x > 0) return load(); throw 6; }
+            return await f(load);
+        };
+        async function benchMain() {
+            const a = await choose(2);
+            const b = await choose(-1).catch(e => e);
+            const c = await choose(0, load => Promise.resolve(load()));
+            return a * 100 + b * 10 + c;
+        }"#,
+        "361",
+    );
+}
+
+#[test]
 fn async_generator_drains_overlapping_requests_and_reuses_the_empty_queue() {
     check(
         r#"async function* values() {

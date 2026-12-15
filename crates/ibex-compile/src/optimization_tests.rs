@@ -603,10 +603,16 @@ fn terminal_await_elides_only_an_empty_continuation() {
     );
     assert_eq!(count(&code(&bytes, "take"), Opcode::Construct), 1);
     assert_eq!(count(&code(&bytes, "<async_tail_executor>"), Opcode::CallBuiltin), 1);
+    let bytes = compile(
+        "async function choose(p) { if (!p) return 1; return await p; }",
+    );
+    let choose = code(&bytes, "choose");
+    assert_eq!(count(&choose, Opcode::Construct), 1);
+    assert_eq!(count(&choose, Opcode::NewCell), 0);
     for function in [
         "async function f(p) { await 1; return await p; }",
         "async function f(p) { return await (await p); }",
-        "async function f(p) { if (!p) return 1; return await p; }",
+        "async function f(p) { if (!p) return await 1; return await p; }",
         "async function f(p) { try { return await p; } finally { p.close(); } }",
         "async function f(p = 1) { return await p; }",
         "async function f(p) { for await (const x of p) {} return await p; }",

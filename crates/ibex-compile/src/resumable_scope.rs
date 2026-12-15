@@ -164,7 +164,7 @@ impl<'a> Analysis<'a> {
                 let resolve = self.push_helper_unit(Unit::AsyncTailResolve(outer_id));
                 let executor = self.push_helper_unit(Unit::AsyncTailExecutor(resolve));
                 self.tail_executors.insert(outer_id, executor);
-                self.add_atoms(["Promise", "reject"]);
+                self.add_atoms(["Promise", "reject", "resolve"]);
                 continue;
             }
             match kind {
