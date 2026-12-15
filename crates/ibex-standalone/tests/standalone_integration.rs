@@ -324,6 +324,7 @@ fn trailer_append_and_read_compiled_ibc() {
 
     let mut vfs = EmbeddedVfs::new();
     vfs.insert_file("/$ibex/assets/hello.txt", b"embedded-vfs-ok".to_vec());
+    vfs.insert_file("/custom/hello.txt", b"custom".to_vec());
     vfs.insert_file("/$ibex/assets/sub/info.json", b"{\"v\":1}".to_vec());
 
     let stats =
@@ -342,14 +343,19 @@ fn trailer_append_and_read_compiled_ibc() {
     // Verify transparent node:fs reads over EmbeddedVfs + fd API + zlib streams + keypress
     #[cfg(windows)]
     {
+        let cwd = std::env::current_dir().unwrap();
+        let other = if cwd.starts_with(r"C:\") { "D:" } else { "C:" };
+        assert!(!embedded.vfs.exists(&format!(r"{other}\custom\hello.txt")));
         for host_path in [
             r"assets\hello.txt",
+            r"custom\hello.txt",
+            r"\\host\share\custom\hello.txt",
             r"C:$ibex\assets\hello.txt",
             r"C:\assets\hello.txt",
             r"\\server\share\$ibex\assets\hello.txt",
             r"C:\$ibex-other\assets\hello.txt",
         ] {
-            assert_eq!(EmbeddedVfs::normalize_lookup_path(host_path), None);
+            assert!(!embedded.vfs.exists(host_path));
         }
     }
     set_embedded_vfs(embedded.vfs);
@@ -363,6 +369,11 @@ const {{ EventEmitter }} = globalThis.__ibex_node_modules["node:events"];
 
 const path = globalThis.__ibex_node_modules["node:path"];
 const vfsText = fs.readFileSync(path.join("/$ibex/assets", "hello.txt"), "utf8");
+for (const makePath of [path.join, path.resolve]) {{
+  const asset = makePath("/custom", "hello.txt");
+  if (fs.readFileSync(asset, "utf8") !== "custom") throw Error("custom mount mismatch");
+  if (fs.realpathSync(asset) !== "/custom/hello.txt") throw Error("unexpected asset path");
+}}
 const resolved = path.resolve("/$ibex/assets", "hello.txt");
 if (fs.readFileSync(resolved, "utf8") !== vfsText) throw Error("resolved asset mismatch");
 const vfsExists = fs.existsSync("/$ibex/assets/sub/info.json");

@@ -55,35 +55,39 @@ impl EmbeddedVfs {
     }
 
     pub(crate) fn lookup_path(&self, raw: &str) -> Option<String> {
-        Self::normalize_for_platform(raw, self.snapshot_windows_paths.unwrap_or(cfg!(windows)))
-    }
-
-    /// Normalize a host-supplied lookup path strictly for VFS queries.
-    /// Returns `None` for empty, relative, or NUL-containing paths so host OS paths
-    /// (`""`, `"."`, `".."`, relative names) are never hijacked by the embedded VFS.
-    pub fn normalize_lookup_path(raw: &str) -> Option<String> {
-        Self::normalize_for_platform(raw, cfg!(windows))
-    }
-
-    fn normalize_for_platform(raw: &str, windows: bool) -> Option<String> {
-        if raw.contains('\0') {
+        if !self.snapshot_windows_paths.unwrap_or(cfg!(windows)) {
+            return Self::normalize_lookup_path(raw);
+        }
+        // join returns a rooted path. resolve qualifies it with the working
+        // drive, so only that drive can name an explicit virtual mount.
+        let (drive, path) = match raw.as_bytes() {
+            [d, b':', ..] if d.is_ascii_alphabetic() => (Some(*d), &raw[2..]),
+            _ => (None, raw),
+        };
+        let rest = path.strip_prefix(['\\', '/'])?;
+        if rest.starts_with(['\\', '/']) {
             return None;
         }
-        if windows {
-            // join produces a rooted path and resolve adds a drive. Only the
-            // reserved mount may shadow a drive-qualified host path.
-            let path = match raw.as_bytes() {
-                [drive, b':', ..] if drive.is_ascii_alphabetic() => &raw[2..],
-                _ => raw,
-            };
-            if let Some(rest) = path.strip_prefix(['\\', '/'])
-                && rest.split(['\\', '/']).next() == Some("$ibex")
-            {
-                let key = Self::normalize_path(&path.replace('\\', "/"));
-                return (key == "/$ibex" || key.starts_with("/$ibex/")).then_some(key);
+        let key = Self::normalize_lookup_path(&path.replace('\\', "/"))?;
+        if let Some(drive) = drive {
+            if !self.files.contains_key(&key) && !self.dirs.contains(&key) {
+                return None;
+            }
+            let cwd = std::env::current_dir().ok()?;
+            let current = cwd.as_os_str().as_encoded_bytes();
+            if current.get(1) != Some(&b':') || !current[0].eq_ignore_ascii_case(&drive) {
+                return None;
             }
         }
-        raw.starts_with('/').then(|| Self::normalize_path(raw))
+        Some(key)
+    }
+
+    /// Normalize a slash-delimited VFS key without accepting relative host paths.
+    pub fn normalize_lookup_path(raw: &str) -> Option<String> {
+        if !raw.starts_with('/') || raw.contains('\0') {
+            return None;
+        }
+        Some(Self::normalize_path(raw))
     }
 
     fn validate_bundle_path(raw: &str, allow_root: bool) -> Result<(), String> {
