@@ -1046,7 +1046,7 @@ int32_t ibex_dispatch_enter(
     uint32_t budget
 ) {
     CallFrame *fp = vm->fp;
-#if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+#if 1
     FuncExecMeta *frame_meta;
     uint32_t frame_id, frame_size, frame_argc;
     uint64_t *frame_regs;

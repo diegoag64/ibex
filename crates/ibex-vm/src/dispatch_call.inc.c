@@ -18,9 +18,9 @@
     NEXT_AT(code_); \
 } while (0)
 
-#if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+#if 1
 #define ROUTE_CLOSURE_FRAME(meta_, id_, code_, regs_, argc_, size_) do { \
-    if (__builtin_expect(vm->shared_frames, 1)) { \
+    { \
         frame_size = (size_); frame_argc = (argc_); \
         frame_meta = (meta_); frame_id = (id_); frame_code = (code_); frame_regs = (regs_); \
         goto L_enter_closure; \
