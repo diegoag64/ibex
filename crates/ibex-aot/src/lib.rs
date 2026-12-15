@@ -58,8 +58,8 @@ const DISPATCH_CTOR_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_ct
 const DISPATCH_AOT_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_aot_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-/// @ref LLP 0004#settled-decisions-post-blind-panel — packed 8-arg compact_call_reg ABI (v7)
-pub const IBEX_AOT_ABI_VERSION: u32 = 7;
+/// @ref LLP 0031.020#revised-ownership-boundary — v9 places the private bounds before the JIT tables
+pub const IBEX_AOT_ABI_VERSION: u32 = 9;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {

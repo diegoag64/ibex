@@ -434,6 +434,8 @@ impl Vm {
             match_props_shape: 0,
             obj_hash_epoch: 1,
             regexp_split_valid_epoch: 0,
+            record_box_floor: 0,
+            record_box_end: 0,
             jit_root_sp: core::ptr::null_mut(),
             jit_root_end: core::ptr::null_mut(),
             jit_helpers: crate::jit_rt::jit_helper_table(),

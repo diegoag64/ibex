@@ -771,6 +771,8 @@ impl Vm {
         self.state.ta_subarray_clean_epoch = 0;
         self.state.string_split_clean_epoch = 0;
         self.state.regexp_split_valid_epoch = 0;
+        self.state.record_box_floor = 0;
+        self.state.record_box_end = 0;
         self.state.args_cache_epoch = 0;
         self.state.args_shapes = [0; 17];
         self.state.str_append_ext_id = u32::MAX;

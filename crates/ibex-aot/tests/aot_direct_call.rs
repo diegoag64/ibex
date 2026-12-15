@@ -793,3 +793,75 @@ fn numeric_record_loop_preserves_aliases_throw_order_and_partial_progress() {
     assert_eq!(code.matches("/* numeric record loop */").count(), 1);
     check_chunks(&ibc, "numeric_record_loop", 1, true);
 }
+
+// @ref LLP 0031.020#revised-ownership-boundary — copies retain old numbers,
+// including warmed Object.assign into an existing target without an allocation.
+#[test]
+fn private_record_storage_expires_before_raw_copies() {
+    let ibc = compile_ts(
+        r#"
+        const rows = [];
+        for (let j = 0; j < 12; j++)
+            rows.push({x:j + 0.25, y:j + 0.125, dx:0.5, dy:0.25});
+        function move(a) {
+            let sum = 0;
+            for (let i = 0; i < a.length; i++) {
+                const p = a[i];
+                p.x += p.dx;
+                p.y += p.dy;
+                sum += p.x + p.y;
+            }
+            return sum;
+        }
+        function check(a, target) {
+            const p = a[4];
+            move(a);
+            move(a);
+            Object.assign(target, p);
+            move(a);
+            print(p.x, target.x, p.y, target.y);
+            move(a);
+            const {dx, ...rest} = p;
+            move(a);
+            print(p.x, rest.x, p.y, rest.y);
+            move(a);
+            const spread = {...p};
+            move(a);
+            print(p.x, spread.x);
+            move(a);
+            const values = Object.values(p);
+            move(a);
+            print(p.x, values[0]);
+            move(a);
+            const entries = Object.entries(p);
+            move(a);
+            print(p.y, entries[1][1]);
+            const other = [a[0], a[1], target, spread];
+            move(other);
+            move(other);
+            print(p.x, target.x, spread.x);
+        }
+        const target = {x:0, y:0, dx:0, dy:0};
+        for (let t = 0; t < 4; t++) check(rows, target);
+        const p = rows[7];
+        p.x = 0.5; p.dx = 0.5;
+        p.y = 0.25; p.dy = 0.125;
+        move(rows);
+        move(rows);
+        move(rows);
+        const values = Object.values(p);
+        print(p.x === 2, values.includes(2), values.indexOf(2), JSON.stringify(values));
+        p.x = -0; p.dx = -0;
+        p.y = Infinity; p.dy = -Infinity;
+        move(rows); move(rows); move(rows);
+        print(1/p.x, p.y);
+    "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c.contains("aot_private_number(_sv"));
+    // The JIT may cache the unpacked value by box offset across calls.
+    assert!(c.contains("_keep_boxes = !vm->jit_stubs;"));
+    assert!(c.contains("_box_floor = _keep_boxes ? vm->record_box_floor : 0u;"));
+    assert!(c.contains("vm->record_box_floor = _keep_boxes ? _box_floor : 0u;"));
+    check_chunks(&ibc, "numeric_record_loop", 1, true);
+}

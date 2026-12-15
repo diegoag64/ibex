@@ -1053,6 +1053,8 @@ int ibex_try_object_rest_fast(
     uint64_t w1 = ((uint64_t)vm->object_proto) << 32;
     memcpy(dst, &w0, 8);
     memcpy(dst + 8, &w1, 8);
+    /* @ref LLP 0031.020#revised-ownership-boundary — rest copies raw fields */
+    vm->record_box_floor = 0u;
     const uint32_t *ssl = (const uint32_t *)(src + 16);
     uint32_t *dsl = (uint32_t *)(dst + 16);
     for (uint32_t i = 0u; i < copy_cnt; i++) {
