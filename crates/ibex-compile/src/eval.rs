@@ -10,13 +10,44 @@ use oxc_span::{GetSpan, SourceType};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-pub(crate) fn lift(
-    source: &str,
+// @ref LLP 0019.003#6-source-loader — the parser sees generated accessors,
+// while function source, call sites and source maps refer to the input.
+struct Edit {
+    generated: std::ops::Range<u32>,
+    input: std::ops::Range<u32>,
+}
+
+pub(crate) struct Original<'a> {
+    pub text: &'a str,
+    edits: Vec<Edit>,
+}
+
+impl Original<'_> {
+    pub fn offset(&self, at: u32) -> u32 {
+        let i = self.edits.partition_point(|edit| edit.generated.start <= at);
+        if i == 0 {
+            return at;
+        }
+        let edit = &self.edits[i - 1];
+        if at < edit.generated.end {
+            return edit.input.start;
+        }
+        edit.input.end + (at - edit.generated.end)
+    }
+
+    pub fn restore(&self, range: &mut std::ops::Range<u32>) {
+        *range = self.offset(range.start)..self.offset(range.end);
+    }
+}
+
+pub(crate) fn lift<'a>(
+    source: &'a str,
     loader: &str,
     ty: SourceType,
     limits: &CompileLimits,
-) -> Option<String> {
-    lift_calls(source, loader, ty, limits, None)
+) -> Option<(String, Original<'a>)> {
+    let (code, edits) = lift_calls(source, loader, ty, limits, None)?;
+    Some((code, Original { text: source, edits }))
 }
 
 fn lift_calls(
@@ -25,7 +56,7 @@ fn lift_calls(
     ty: SourceType,
     limits: &CompileLimits,
     enclosing: Option<(&str, bool)>,
-) -> Option<String> {
+) -> Option<(String, Vec<Edit>)> {
     if !source.contains("eval") {
         return None;
     }
@@ -69,7 +100,7 @@ fn lift_calls(
                 .get_reference(id.reference_id.get()?)
                 .symbol_id()
                 .is_some()
-            || scope.find_binding(node.scope_id(), loader.into()).is_some()
+            || (enclosing.is_none() && scope.find_binding(node.scope_id(), loader.into()).is_some())
         {
             continue;
         }
@@ -124,7 +155,10 @@ fn lift_calls(
         edits.push((
             call.span.start as usize,
             first,
-            format!("{loader}.directEval(eval,["),
+            match enclosing {
+                Some((env, _)) => format!("{env}[2].directEval(eval,["),
+                None => format!("{loader}.directEval(eval,["),
+            },
         ));
         edits.push((end - 1, end, tail));
     }
@@ -133,9 +167,16 @@ fn lift_calls(
     }
     edits.sort_unstable_by_key(|e| e.0);
     let mut out = String::new();
+    let mut locations = Vec::new();
     let mut cursor = 0;
     for (start, end, text) in edits {
         out.push_str(&source[cursor..start]);
+        if enclosing.is_none() {
+            locations.push(Edit {
+                generated: out.len() as u32..(out.len() + text.len()) as u32,
+                input: start as u32..end as u32,
+            });
+        }
         out.push_str(&text);
         cursor = end;
         if out.len() > limits.max_source_bytes && limits.max_source_bytes != 0 {
@@ -144,11 +185,13 @@ fn lift_calls(
     }
     out.push_str(&source[cursor..]);
     limits::check_source_limits(&out, "<source>", limits).ok()?;
-    Some(out)
+    Some((out, locations))
 }
 
 /// Compile a direct eval as a callable with one private environment parameter.
-/// Parse as a Script first so a top-level return cannot escape the wrapper.
+/// Pass [bindings, filename, loader] so even a wrapper declaring local
+/// copies of every global can evaluate a nested call. Parse as a Script
+/// first so a top-level return cannot escape the wrapper.
 pub fn compile_direct_eval(
     source: &str,
     bindings: &[String],
@@ -180,7 +223,7 @@ pub fn compile_direct_eval(
         &limits,
         Some((&env, strict)),
     );
-    let source = nested.as_deref().unwrap_or(source);
+    let source = nested.as_ref().map_or(source, |(text, _)| text.as_str());
     let arena = Allocator::default();
     let parsed = Parser::new(&arena, source, SourceType::script()).parse();
     if let Some(error) = parsed.diagnostics.first() {

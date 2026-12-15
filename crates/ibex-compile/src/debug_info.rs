@@ -70,6 +70,7 @@ impl ScriptOffsets {
 /// @ref LLP 0016.000#22-entry-only-compileoptionsline_offset-cratesibex-compilesrclibrsdebug_inforslimitsrsresolverrs — entry-only line_offset
 pub(crate) struct LineIndex<'a> {
     source: &'a str,
+    pub(crate) original: Option<&'a crate::eval::Original<'a>>,
     line_starts: Vec<u32>,
     // (byte offset, one-based UTF-16 column) within long lines only.
     columns: Vec<(u32, u32)>,
@@ -123,6 +124,7 @@ impl<'a> LineIndex<'a> {
         }
         Self {
             source,
+            original: None,
             line_starts,
             columns,
             source_map,
@@ -136,6 +138,7 @@ impl<'a> LineIndex<'a> {
     /// @ref LLP 0007.013#23-faster-ibex-compile-precomputed-irliveness-ascii-lineindex--fast-limitsrs-irrs-debug_infors-limitsrs — ASCII col fast path
     #[inline]
     pub fn raw_line_col(&self, offset: u32) -> (u32, u32) {
+        let offset = self.original.map_or(offset, |source| source.offset(offset));
         let clamped = (offset as usize).min(self.source.len()) as u32;
         let line_idx = self
             .line_starts

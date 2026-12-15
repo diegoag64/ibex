@@ -5,6 +5,7 @@ export function init(host, handle) {
   const ctx = handle._ctx;
   const {modules, proc, Buffer, pathResolve, fileURLToPath, pathToFileURL, readFileSync, argumentTypeError} = ctx;
   const Module = modules["node:module"];
+  installWrapper(Module,ctx);
   const clone = globalThis.structuredClone;
   const maps = new Map();
   const records = new WeakMap();
@@ -261,4 +262,35 @@ export function init(host, handle) {
     });
   };
   Object.assign(Module, {SourceMap, findSourceMap, getSourceMapsSupport, setSourceMapsSupport});
+}
+
+// @ref LLP 0019.003#6-source-loader — this part of node:module only
+// produces text. The file loader alone can compile a changed wrapper.
+function installWrapper(Module,ctx) {
+  const prefix = "(function (exports, require, module, __filename, __dirname) { ";
+  const suffix = "\n});";
+  const pair = [prefix,suffix];
+  function refresh() {
+    ctx.customWrapper = wrapFn !== wrap || parts !== original ||
+      Object.getOwnPropertyDescriptor(pair,"0")?.value !== prefix ||
+      Object.getOwnPropertyDescriptor(pair,"1")?.value !== suffix;
+  }
+  const original = new Proxy(pair,{
+    defineProperty(target,key,descriptor) {
+      const ok = Reflect.defineProperty(target,key,descriptor);
+      refresh();
+      return ok;
+    },
+    deleteProperty(target,key) {
+      const ok = Reflect.deleteProperty(target,key);
+      refresh();
+      return ok;
+    },
+  });
+  function wrap(script) { return parts[0] + script + parts[1]; }
+  let wrapFn = wrap, parts = original;
+  Object.defineProperties(Module,{
+    wrap:{get() { return wrapFn; }, set(fn) { wrapFn = fn; refresh(); }},
+    wrapper:{get() { return parts; }, set(value) { parts = value; refresh(); }},
+  });
 }

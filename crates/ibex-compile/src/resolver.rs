@@ -367,6 +367,7 @@ pub(crate) struct Node<'a> {
     pub(crate) format: ModuleFormat,
     pub(crate) side_effects: bool,
     pub(crate) source: &'a str,
+    original: Option<crate::eval::Original<'a>>,
     pub(crate) program: Option<&'a Program<'a>>,
     pub(crate) semantic: Option<Semantic<'a>>,
     pub(crate) dependencies: HashMap<u32, usize>,
@@ -500,6 +501,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             format: ModuleFormat::VirtualCap,
             side_effects: true,
             source: "",
+            original: None,
             program: None,
             semantic: None,
             dependencies: HashMap::new(),
@@ -572,6 +574,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     format: resolved.format,
                     side_effects: resolved.side_effects,
                     source,
+                    original: None,
                     program: None,
                     semantic: None,
                     dependencies: HashMap::new(),
@@ -641,16 +644,16 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         )?;
         // @ref LLP 0019.003#6-source-loader — only a trusted file host
         // can compile direct eval against the caller's live bindings.
-        let source = if let Some(loader) = resolver.source_loader()
+        let (source, original) = if let Some(loader) = resolver.source_loader()
             && self.opts.admit_policy.is_none()
             && self.opts.package_policy.is_none()
-            && let Some(rewritten) = crate::eval::lift(
+            && let Some((rewritten, input)) = crate::eval::lift(
                 source, loader, ty.with_unambiguous(detect), &self.opts.limits,
             )
         {
-            self.allocator.alloc_str(&rewritten)
+            (self.allocator.alloc_str(&rewritten) as &str, Some(input))
         } else {
-            source
+            (source, None)
         };
         let parsed = Parser::new(self.allocator, source, ty.with_unambiguous(detect))
             .with_options(ParseOptions {
@@ -772,6 +775,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             },
             side_effects: resolved.side_effects,
             source,
+            original,
             program: Some(program),
             semantic: None,
             dependencies: HashMap::new(),
@@ -1280,17 +1284,18 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     } else {
                         0
                     };
-                    let line_index =
-                        LineIndex::with_source_map_and_offset(node.source, sm, line_offset);
+                    let text = node.original.as_ref().map_or(node.source, |s| s.text);
+                    let mut line_index = LineIndex::with_source_map_and_offset(text, sm, line_offset);
+                    line_index.original = node.original.as_ref();
                     let analysis = analyses[mod_idx].as_ref().unwrap();
                     if registration.is_some()
                         && let Some(host) = resolver.as_deref_mut()
                     {
-                        let ranges = crate::debug_info::function_ranges(analysis, node.source);
+                        let mut ranges = crate::debug_info::function_ranges(analysis, node.source);
                         // Only actual comments can direct the loader to a map.
                         // Keep a byte range into the already retained source.
                         let comments = &node.program.unwrap().comments;
-                        let directive = comments.iter().rev().find_map(|comment| {
+                        let mut directive = comments.iter().rev().find_map(|comment| {
                             let span = comment.span;
                             let text = node.source.get(span.start as usize..span.end as usize)?;
                             if !matches!(text.as_bytes().get(2), Some(b'#' | b'@')) {
@@ -1300,6 +1305,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             let start = span.start + text.find(url)? as u32;
                             Some(start..start + url.len() as u32)
                         });
+                        if let Some(original) = &node.original {
+                            for range in ranges.iter_mut().chain(&mut directive) {
+                                original.restore(range);
+                            }
+                        }
                         let sloppy = if analysis.is_cjs && !analysis.strict_function(0) {
                             (0..ranges.len())
                                 .map(|id| !analysis.strict_function(id as u16))
@@ -1313,7 +1323,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         {
                             host.record_function_sources(
                                 fn_base,
-                                node.source,
+                                text,
                                 ranges,
                                 directive,
                                 sloppy,

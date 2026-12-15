@@ -517,6 +517,105 @@ Promise.all([one,two,three]).then(([obj,message,result]) => {
 "#, true);
 }
 
+// @ref LLP 0019.003#6-source-loader — tools copy source and inject it
+// into another module. The new copy must capture that module's bindings.
+#[test]
+fn commonjs_wrappers_preserve_source_and_use_the_new_scope() {
+    check("text.cjs", r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const M = require('node:module');
+const read = function read(key) { /* π */ return eval(key); };
+const change = (src) => eval(src);
+assert.equal(read.toString(),'function read(key) { /* π */ return eval(key); }');
+assert.equal(change.toString(),'(src) => eval(src)');
+assert.equal((function multi() { return eval(eval("'6*7'")); }).toString(),
+             'function multi() { return eval(eval("\'6*7\'")); }');
+const obj = { getKey(arg) { return eval(arg); } };
+assert.equal(obj.getKey.toString(),'getKey(arg) { return eval(arg); }');
+const after = () => 'end';
+assert.equal(after.toString(),"() => 'end'");
+const path = __dirname + '/counter.js';
+fs.writeFileSync(path,"let amount = require('./amount'); exports.current = () => amount;");
+fs.writeFileSync(__dirname + '/amount.js','module.exports=21;');
+const original = M.wrapper;
+const copy = new M(path,module);
+const cached = require('./counter.js');
+copy.require = function(id) {
+  M.wrapper = original;
+  assert.equal(this,copy);
+  assert.equal(id,'./amount');
+  return 4;
+};
+M.wrapper = [original[0] + 'var __ibex_link_source = null; ',
+  'exports.read = ' + read + '; exports.change = ' + change + ';' + original[1]];
+assert.equal(copy.load(path),undefined);
+assert.equal(copy.loaded,true);
+assert.equal(copy.filename,path);
+assert.equal(copy.exports.read('amount'),4);
+copy.exports.change('amount *= 3');
+assert.equal(copy.exports.current(),12);
+assert.equal(require(path),cached);
+assert.equal(cached.current(),21);
+assert.equal(cached.read,undefined);
+assert.throws(()=>copy.load(path),{code:'ERR_INTERNAL_ASSERTION'});
+console.log('ok');
+"#, true);
+}
+
+#[test]
+fn commonjs_wrappers_receive_hook_text_and_retry_after_failure() {
+    check("hooks.cjs", r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const M = require('node:module');
+const file = __dirname+'/source.js';
+fs.writeFileSync(file,"module.exports = 2;");
+const saved = M.wrap, prefix = M.wrapper[0];
+assert.equal(M.wrap('body'),prefix+'body'+M.wrapper[1]);
+assert.equal(Object.keys(M).includes('wrap'),false);
+M.wrapper[0] += 'module.exports=99; throw Error("retry");';
+assert.throws(()=>require('./source.js'),/retry/);
+assert.equal(require.cache[file],undefined);
+M.wrapper[0] = prefix;
+const loaded = [];
+M.wrap = function(body) {
+  assert.equal(this,M);
+  loaded.push(body);
+  return saved('const left = 6; '+body);
+};
+const hook = M.registerHooks({load(url,ctx,next){
+  if (url.endsWith('/source.js'))
+    return {shortCircuit:true,format:'commonjs',source:'module.exports=left*7;'};
+  return next(url,ctx);
+}});
+assert.equal(require(file),42);
+assert.equal(require(file),42);
+assert.deepEqual(loaded,['module.exports=left*7;']);
+hook.deregister();
+M.wrap = saved;
+delete require.cache[file];
+assert.equal(require(file),2);
+console.log('ok');
+"#, true);
+}
+
+#[test]
+fn eval_edits_preserve_input_line_and_utf16_column() {
+    check("pos.cjs", r#"const {getCallSites}=require('node:util');
+const text="🎵"; const a=eval('40'); const b=eval('a+2'); const first = getCallSites(1)[0];
+function again(){ eval(
+'42'
+); return getCallSites(1)[0]; }
+const pos=again();
+const assert=require('node:assert/strict');
+assert.equal(b,42);
+assert.deepEqual([first.lineNumber,first.columnNumber],[2,73]);
+assert.deepEqual([pos.lineNumber,pos.columnNumber],[5,11]);
+console.log('ok');
+"#, true);
+}
+
 // @ref LLP 0019.003#6-source-loader — live local variables, nested calls
 // and closures must survive the caller's frame and moving collection.
 #[test]

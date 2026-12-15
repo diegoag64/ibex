@@ -43,17 +43,25 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // delegate back to the precompiled initializer. Never run both by default.
   const extensions = Module._extensions = Object.create(null);
   const delegated = new WeakMap();
+  const hookText = new WeakMap();
   function compile(content, filename) {
     if (typeof content !== "string" || typeof filename !== "string") throw new TypeError("Expected source and filename");
-    const body = content.replace(/^\uFEFF/, "").replace(/^#![^\r\n]*/, "");
-    const wrapper = Function("exports", "require", "module", "__filename", "__dirname", body);
-    return wrapper.call(this.exports, this.exports, bindRequire(this), this, filename, pathDirname(filename));
+    if (!compileEval) throw Object.assign(new Error("Compiling CommonJS text requires a source file"),
+      {code:"ERR_NOT_IMPLEMENTED"});
+    // The wrapper is a script expression. Start with an empty lexical
+    // environment so nested eval sees its bindings, never the loader's.
+    const body = ctx.customWrapper ? content : content.replace(/^\uFEFF/, "").replace(/^#![^\r\n]*/, "");
+    const evaluate = compileEval(Module.wrap(body),[],false,filename);
+    const wrapper = Reflect.apply(evaluate,globalThis,[[Object.create(null),filename,link]]);
+    const exports = this.exports;
+    return Reflect.apply(wrapper,exports,[exports,bindRequire(this,true),this,filename,pathDirname(filename)]);
   }
   Module.prototype._compile = compile;
   function javascript(mod, filename) {
     const init = delegated.get(mod);
-    if (init && mod.filename === filename && mod._compile === compile) return init(mod);
-    return mod._compile(readFileSync(filename, "utf8"), filename);
+    if (init && mod.filename === filename && mod._compile === compile && !ctx.customWrapper) return init(mod);
+    const source = init && mod.filename === filename ? hookText.get(init) : undefined;
+    return mod._compile(source ?? readFileSync(filename, "utf8"), filename);
   }
   function json(mod, filename) {
     const init = delegated.get(mod);
@@ -73,6 +81,18 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   };
   extensions[".json"] = json;
   if (loadAddon) extensions[".node"] = (mod, path) => proc.dlopen(mod, path);
+
+  // @ref LLP 0019.003#6-source-loader — an explicit load uses the caller's
+  // module object. Only require() owns cache insertion and rollback.
+  function moduleLoad(filename) {
+    if (this.loaded) throw Object.assign(new Error("Module is already loaded"),{code:"ERR_INTERNAL_ASSERTION"});
+    this.filename = filename;
+    this.paths ??= searchPaths(pathDirname(filename));
+    const loader = extensions[loaderExtension(filename)];
+    loader(this,filename);
+    this.loaded = true;
+  }
+  Module.prototype.load = moduleLoad;
 
   // @ref LLP 0019.003#61-native-addons — cache and roll back .node files just like other CJS modules.
   if (loadAddon) proc.dlopen = function dlopen(mod, filename, flags) {
@@ -236,8 +256,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   Module.prototype.require = moduleRequire;
 
   const bindings = new WeakMap();
-  function bindRequire(parent) {
+  function bindRequire(parent, delegate = false) {
     function require(spec) {
+      if (delegate) return parent.require(spec);
       return Module.prototype.require.call(parent,spec);
     }
     function resolve(spec,options = {}) {
@@ -254,7 +275,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     require.cache = Module._cache;
     require.extensions = extensions;
     require.main = main;
-    bindings.set(parent,{require,paths:Module._nodeModulePaths === initialPaths && parent.paths?.slice()});
+    if (!delegate) bindings.set(parent,{require,paths:Module._nodeModulePaths === initialPaths && parent.paths?.slice()});
     return require;
   }
   function intercepted(parent,spec) {
@@ -385,13 +406,16 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       if (record) {
         record.evaluate(mod);
         mod.exports = requireExports(record);
-      } else if (init && (loader === javascript && mod._compile === compile || loader === json)) init(mod);
-      else {
+        mod.loaded = true;
+      } else if (init && mod.load === moduleLoad &&
+          (loader === javascript && mod._compile === compile && !ctx.customWrapper || loader === json)) {
+        init(mod);
+        mod.loaded = true;
+      } else {
         if (init) delegated.set(mod, init);
-        try { loader(mod, path); }
+        try { mod.load(path); }
         finally { if (init) delegated.delete(mod); }
       }
-      mod.loaded = true;
       const exports = mod.exports;
       if (circularPrototype && partial.delete(exports) && Object.getPrototypeOf(exports) === circularPrototype)
         Object.setPrototypeOf(exports,Object.prototype);
@@ -680,9 +704,23 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     if (requireModule && !startup.requires.length && !startup.imports.length &&
         !startup.loaders.length && !extra.length) startup = undefined;
   }
+  let hookSources;
   function load(path,input,mode,override) {
-    return nativeLoad(path,input,mode,override,extra.length ? extra : undefined,
-      requireModule,undefined,undefined,typescript);
+    const previous = hookSources;
+    hookSources = undefined;
+    // Wrapping must see a hook's replacement, even for a virtual file.
+    if (Array.isArray(mode)) {
+      hookSources = new Map();
+      for (let i = 0; i < mode.length;) {
+        const format = mode[i];
+        if (format === "commonjs" || format === "detect") hookSources.set(mode[i+1],mode[i+2]);
+        i += format === "edge" ? 4 : 3;
+      }
+    }
+    try {
+      return nativeLoad(path,input,mode,override,extra.length ? extra : undefined,
+        requireModule,undefined,undefined,typescript);
+    } finally { hookSources = previous; }
   }
 
   // @ref LLP 0019.003#6-source-loader — nested loads must never replay flags.
@@ -841,6 +879,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
           initializers[id].call(mod.exports, mods);
         }
       };
+      if (hookSources?.has(path)) hookText.set(pending[path],hookSources.get(path));
     }
 
     function run(id, parent, specifier) {
@@ -1156,7 +1195,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const names = [];
     for (const name in scope) names.push(name);
     const evaluate = compileEval(args[0], names, strict, file);
-    return Reflect.apply(evaluate, receiver, [[scope, file]]);
+    return Reflect.apply(evaluate, receiver, [[scope, file, link]]);
   };
   Object.defineProperty(globalThis, "__ibex_link_source", {value: link, configurable: true, writable: true});
   return {start:!!startup || !!workerEntry, heapMiB};
