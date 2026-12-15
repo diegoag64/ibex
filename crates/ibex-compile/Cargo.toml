@@ -9,6 +9,7 @@ default = []
 laser-bc-verify = ["ibex-bc/laser-bc-verify"]
 
 [dependencies]
+zmij_ecma = "1"
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 oxc_allocator = "0.158"

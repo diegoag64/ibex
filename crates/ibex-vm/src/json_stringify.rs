@@ -548,7 +548,7 @@ pub(super) fn write_number_fast(out: &mut Vec<u8>, n: f64) {
         if (i as f64) == n && i.unsigned_abs() < 1_000_000_000_000_000 {
             write_i64(out, i);
         } else {
-            out.extend_from_slice(js_f64_to_string(n).as_bytes());
+            out.extend_from_slice(zmij_ecma::Buffer::new().format_finite(n).as_bytes());
         }
     } else {
         out.extend_from_slice(b"null");

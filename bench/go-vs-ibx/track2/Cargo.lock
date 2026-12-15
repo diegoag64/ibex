@@ -165,12 +165,14 @@ name = "ibex-aot"
 version = "0.1.0"
 dependencies = [
  "ibex-bc",
+ "libc",
 ]
 
 [[package]]
 name = "ibex-bc"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "ibex-value",
 ]
 
@@ -186,6 +188,7 @@ dependencies = [
  "oxc_parser",
  "oxc_semantic",
  "oxc_span",
+ "zmij_ecma",
 ]
 
 [[package]]
@@ -200,6 +203,7 @@ dependencies = [
 name = "ibex-seam"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "ibex-heap",
  "ibex-value",
  "ibex-vm",
@@ -218,6 +222,7 @@ dependencies = [
  "ibex-bc",
  "ibex-heap",
  "ibex-value",
+ "zmij_ecma",
 ]
 
 [[package]]

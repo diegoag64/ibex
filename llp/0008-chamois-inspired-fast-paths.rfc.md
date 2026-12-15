@@ -71,6 +71,12 @@ Split `crates/ibex-vm/src/json.rs` (currently 1,400 lines) cleanly at its natura
 7. **Out-of-line `StringInline` parse stack buffer (`builtins.rs`):**
    - For `StringInline` 1-byte ASCII inputs (`<= 4 KiB`), copy bytes into an out-of-line `#[inline(never)]` `MaybeUninit<[u8; 4096]>` helper (`parse_inline_ascii_json`) instead of heap-allocating a fresh `String` on every `JSON.parse` call.
 
+The compact JSON writer keeps its integer path. For other finite numbers it
+writes the shortest ECMAScript decimal directly from a stack buffer into the
+output. Runtime number-to-string conversion and compiler numeric property keys
+use the same `zmij_ecma` formatter, including ties between equally short
+decimals.
+
 ### 1.3 Part 1 Acceptance Criteria
 - `j3-json-1m` improves substantially on both Linux x86-64 and Apple M5 Pro (targeting `<= 1.6 ms` on M5 Pro, `>= 2×` faster than `3.19 ms`), with zero regressions on small/nested/escaped/Unicode JSON.
 - 100% pass on `json-roundtrip`, `audit-json-surrogates-cycles`, all `ibex-vm` JSON tests, Test262-core, and `IBEX_GC_STRESS=1` (including tests for inherited `toJSON` on intermediate prototypes, `SHAPE_FLAG_DICT`, getters mutating sibling keys during `JSON.stringify`, and invalid UTF-8 keys).

@@ -13,6 +13,7 @@ laser-arith-dispatch = []
 laser-vm-simd = []
 
 [dependencies]
+zmij_ecma = "1"
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }

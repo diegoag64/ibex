@@ -61,6 +61,11 @@ const CASES = [
   { name: 'proxy-revocable', src: `const { proxy, revoke } = Proxy.revocable({ x: 7 }, {}); const before = proxy.x; revoke(); let threw = false; try { void proxy.x; } catch (e) { threw = true; } console.log(before, threw);` },
 
   // 8. JSON, TypedArrays, Date, URI, Math, structuredClone
+  { name: 'decimal-rounding-and-keys', src: `
+const values = [1879617340194654.25, -1566965896481983.25, -0, 5e-324, 1e-7, 1e-6, 1e20, 1e21, Infinity, NaN];
+const object = {1879617340194654.25: 1};
+console.log(values.map(String).join(','), JSON.stringify(values), Object.keys(object)[0], object[values[0]]);
+` },
   { name: 'json-roundtrip', src: `const obj = { s: "hi\\n\\"q\\"", n: [1, -2.5, 0], b: [true, false, null] }; const j = JSON.stringify(obj); console.log(j, JSON.parse(j).n[1]);` },
   { name: 'typed-arrays-all', src: `const u8 = new Uint8Array([1, 255]); const i16 = new Int16Array([-10, 300]); const f32 = new Float32Array([1.5]); const f64 = new Float64Array([3.25]); console.log(u8[1], i16[0], f32[0], f64[0], ArrayBuffer.isView(u8), ArrayBuffer.isView([]));` },
   { name: 'date-uri-clone', src: `const d = new Date(0); console.log(d.getTime(), d.toISOString(), encodeURIComponent("a b&c=1"), decodeURIComponent("a%20b%26c%3D1"), structuredClone({ k: [1, 2] }).k[1]);` },
