@@ -1080,3 +1080,140 @@ console.log(JSON.stringify({
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_terminal_redirected() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .args([
+            "-e",
+            r#"
+process.stdin.setRawMode(true);
+console.log(process.stdin.isRaw, process.stdout.getWindowSize().join("x"));
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "false 80x24"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_terminal_console() {
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::Console::*;
+
+    // Run the console mutations in a separate hidden console, never the caller's terminal.
+    const CHILD: &str = "IBEX_TEST_PRIVATE_CONSOLE";
+    if std::env::var_os(CHILD).is_none() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "windows_terminal_console", "--nocapture"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut pid = 0;
+    assert_eq!(unsafe { GetConsoleProcessList(&mut pid, 1) }, 1);
+    let open = |name| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+            .unwrap()
+    };
+    let input = open("CONIN$");
+    let output = open("CONOUT$");
+    let mode = || {
+        let mut flags = 0;
+        assert_ne!(
+            unsafe { GetConsoleMode(input.as_raw_handle(), &mut flags) },
+            0
+        );
+        flags
+    };
+    let original = mode();
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    assert_ne!(
+        unsafe { GetConsoleScreenBufferInfo(output.as_raw_handle(), &mut info) },
+        0
+    );
+    let mut window = info.srWindow;
+    let size = |w: SMALL_RECT| format!("{}x{}", w.Right - w.Left + 1, w.Bottom - w.Top + 1);
+    let run = |src: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ibex"))
+            .args(["-e", src])
+            .stdin(input.try_clone().unwrap())
+            .stdout(output.try_clone().unwrap())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut child = run(r#"
+const report = s => process.stderr.write(s + "\n");
+process.stdin.setRawMode(true).setRawMode(true);
+process.stdout.on("resize", () => report(process.stdout.columns + "x" + process.stdout.rows));
+process.stdin.on("data", b => {
+  process.stdin.setRawMode(false);
+  report(b.toString() + " " + process.stdin.isRaw);
+  process.stdin.setRawMode(true);
+  process.exit(0);
+});
+setTimeout(() => process.exit(42), 5000);
+report(process.stdin.isRaw + " " + process.stdout.getWindowSize().join("x"));
+"#);
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut next = || lines.next().unwrap().unwrap();
+    assert_eq!(next(), format!("true {}", size(window)));
+    assert_eq!(
+        mode() & (ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT),
+        0
+    );
+    window.Right -= 2;
+    assert_ne!(
+        unsafe { SetConsoleWindowInfo(output.as_raw_handle(), 1, &window) },
+        0
+    );
+    assert_eq!(next(), size(window));
+    let key = INPUT_RECORD {
+        EventType: KEY_EVENT as u16,
+        Event: INPUT_RECORD_0 {
+            KeyEvent: KEY_EVENT_RECORD {
+                bKeyDown: 1,
+                wRepeatCount: 1,
+                wVirtualKeyCode: b'X' as u16,
+                uChar: KEY_EVENT_RECORD_0 {
+                    UnicodeChar: b'x' as u16,
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let mut written = 0;
+    assert_ne!(
+        unsafe { WriteConsoleInputW(input.as_raw_handle(), &key, 1, &mut written) },
+        0
+    );
+    assert_eq!(next(), "x false");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(mode(), original);
+    let failed = run("process.stdin.setRawMode(true); throw Error('test');")
+        .wait_with_output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(mode(), original);
+}
