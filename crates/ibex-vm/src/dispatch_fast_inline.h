@@ -1084,7 +1084,7 @@ static inline int inline_try_str_split_fast(
         }
     } else if ((a0 & PTAG_MASK) == PTAG_OBJECT
         && vm->fuel_remaining_u64 == UINT64_MAX
-        && vm->regexp_replace_valid_epoch == vm->proto_epoch) {
+        && vm->regexp_split_valid_epoch != 0u && vm->regexp_split_valid_epoch == vm->proto_epoch) {
         const uint8_t *re = cage + (uint32_t)a0;
         uint64_t rhdr; memcpy(&rhdr, re, 8);
         uint32_t rproto, rflags, rprops;

@@ -165,9 +165,7 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
     if ctor_v != Value::from_object(vm.roots.intrinsics.regexp_ctor) {
         return false;
     }
-    let a_sp = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPECIES);
-    let sp = crate::object::get_prop_by_atom(vm, ctor_v, a_sp);
-    if sp != ctor_v && !sp.is_undefined() {
+    if !crate::regexp_es2024::regexp_species_is_intrinsic(vm) {
         return false;
     }
     for (name, bid) in [

@@ -121,9 +121,11 @@ pub(crate) fn refresh_regexp_proto_clean_epoch(vm: &mut Vm) -> bool {
         return false;
     }
     let proto = vm.roots.intrinsics.regexp_proto;
-    let rp = Value::from_object(proto);
     let a_test = vm.roots.atoms.intern("test");
-    let v = get_prop_by_atom(vm, rp, a_test);
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const CellHeader)).extra };
+    let Some(desc) = vm.shapes.lookup(sh, a_test) else { return false };
+    if desc.attrs & crate::shape::PROP_ACCESSOR != 0 { return false; }
+    let v = crate::object::read_own_slot(vm, proto, desc.slot);
     let test_ok = v.is_object() && unsafe {
         let h = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
         h.kind() == Some(CellKind::NativeFn) && h.extra == BuiltinId::RegExpTest as u32
@@ -560,6 +562,9 @@ fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
         return None;
     }
     let re_ptr = rx.as_ptr()?;
+    if vm.state.regexp_split_valid_epoch != 0 && vm.state.regexp_split_valid_epoch == vm.shapes.proto_epoch {
+        return Some(re_ptr);
+    }
     let rp = vm.roots.intrinsics.regexp_proto;
     let rctor = vm.roots.intrinsics.regexp_ctor;
     if rp.is_null() || rctor.is_null() {
@@ -572,29 +577,40 @@ fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
     {
         return None;
     }
+    if !regexp_species_is_intrinsic(vm) {
+        return None;
+    }
+    // @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — immutable split species proof
+    if vm.locked_down {
+        vm.state.regexp_split_valid_epoch = vm.shapes.proto_epoch;
+    }
+    Some(re_ptr)
+}
+
+// A constructor's own properties can change independently of its prototype's epoch.
+pub(crate) fn regexp_species_is_intrinsic(vm: &Vm) -> bool {
+    let rctor = vm.roots.intrinsics.regexp_ctor;
+    if rctor.is_null() { return false; }
     let (ctor_proto, ctor_props) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(rctor) as *const ibex_heap::NativeFnCell);
         (c.proto, c.props)
     };
     if ctor_proto != vm.roots.intrinsics.function_proto || ctor_props.is_null() {
-        return None;
+        return false;
     }
-    let &a_spec = vm.roots.atoms.by_symbol.get(&crate::collections::SYM_SPECIES)?;
+    let Some(&a_spec) = vm.roots.atoms.by_symbol.get(&SYM_SPECIES) else { return false };
     let cpsh = unsafe { (*(vm.heap.ptr_to_raw(ctor_props) as *const ibex_heap::ObjectCell)).header.extra };
-    let sd = vm.shapes.lookup(cpsh, a_spec)?;
+    let Some(sd) = vm.shapes.lookup(cpsh, a_spec) else { return false };
     if (sd.attrs & crate::shape::PROP_ACCESSOR) == 0 {
-        return None;
+        return false;
     }
     let sv = crate::object::read_own_slot(vm, ctor_props, sd.slot);
     let (getter, _) = crate::descriptor::read_accessor_pair(vm, sv);
     if !getter.is_object() {
-        return None;
+        return false;
     }
     let gh = unsafe { *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const CellHeader) };
-    if gh.kind() != Some(CellKind::NativeFn) || gh.extra != BuiltinId::ReturnThisSpecies as u32 {
-        return None;
-    }
-    Some(re_ptr)
+    gh.kind() == Some(CellKind::NativeFn) && gh.extra == BuiltinId::ReturnThisSpecies as u32
 }
 
 /// ES2024 §22.2.6.13 `RegExp.prototype[Symbol.split](string, limit)`.
@@ -1175,24 +1191,10 @@ pub fn builtin_string_split(
     }
     if this_val.is_string()
         && (lim_arg.is_undefined() || lim_arg.is_number())
-        && is_plain_fast_regexp(vm, sep_arg)
+        && let Some(re_ptr) = is_plain_fast_regexp_for_split(vm, sep_arg)
     {
-        let rp = Value::from_object(vm.roots.intrinsics.regexp_proto);
-        let a_sym = vm.roots.atoms.intern_symbol(SYM_SPLIT);
-        let s_fn = get_prop_by_atom(vm, rp, a_sym);
-        let split_builtin = s_fn.is_object() && {
-            let h = unsafe { *(vm.heap.ptr_to_raw(s_fn.as_ptr().unwrap()) as *const CellHeader) };
-            h.kind() == Some(CellKind::NativeFn) && h.extra == BuiltinId::RegExpSymbolSplit as u32
-        };
-        let a_ctor = vm.roots.atoms.intern("constructor");
-        let ctor_v = get_prop_by_atom(vm, rp, a_ctor);
-        let species_ok = if split_builtin && ctor_v.is_object() {
-            let a_sp = vm.roots.atoms.intern_symbol(SYM_SPECIES);
-            let sp = get_prop_by_atom(vm, ctor_v, a_sp);
-            sp == ctor_v || sp.is_undefined()
-        } else { false };
-        if species_ok {
-            let _ = refresh_regexp_proto_clean_epoch(vm);
+        let flags = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).flags };
+        if flags & crate::regexp::FLAG_Y == 0 {
             return crate::regexp_js::string_split_regexp(vm, this_val, sep_arg, lim_arg);
         }
     }

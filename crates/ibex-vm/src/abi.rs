@@ -720,6 +720,8 @@ pub struct VmState {
     pub float64_array_proto: HeapPtr32,
     /// Prototype epoch at which primitive string separators have no Symbol.split method.
     pub string_split_clean_epoch: u32,
+    /// Epoch at which a locked realm proved the intrinsic RegExp split method and species.
+    pub regexp_split_valid_epoch: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).

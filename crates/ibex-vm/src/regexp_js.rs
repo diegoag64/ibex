@@ -1385,7 +1385,7 @@ pub fn string_split_regexp(
     let limit = if limit_live.is_undefined() {
         u32::MAX as usize
     } else {
-        (value_to_number(vm, limit_live) as i64).max(0) as usize
+        crate::object::to_int32(value_to_number(vm, limit_live)) as u32 as usize
     };
     let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
