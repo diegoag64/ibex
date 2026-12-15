@@ -80,7 +80,7 @@ export function init(host, handle) {
     get signal() {
       if (!this._ac) {
         this._ac = new AbortController();
-        if (this.aborted) this._ac.abort();
+        if (this.aborted || this._dumped && this.destroyed) this._ac.abort();
       }
       return this._ac.signal;
     }
@@ -146,7 +146,7 @@ export function init(host, handle) {
     this.trailersDistinct = Object.create(null);
     this.rawHeaders = [];
     this.rawTrailers = [];
-    this.complete = this.aborted = this.destroyed = this.closed = false;
+    this._dumped = this.complete = this.aborted = this.destroyed = this.closed = false;
     this.readableHighWaterMark = socket?.readableHighWaterMark ?? this.readableHighWaterMark;
   }
   function IncomingMessage(socket) {
@@ -206,9 +206,9 @@ export function init(host, handle) {
     throw ctx.argumentTypeError("chunk","string or an instance of Buffer or Uint8Array",chunk);
   }
   function writeError(msg, callback) {
-    const err = msg.destroyed ?
-      error("ERR_STREAM_DESTROYED","Cannot call write after a stream was destroyed") :
-      error("ERR_STREAM_WRITE_AFTER_END","write after end");
+    const err = msg.writableEnded ?
+      error("ERR_STREAM_WRITE_AFTER_END","write after end") :
+      error("ERR_STREAM_DESTROYED","Cannot call write after a stream was destroyed");
     const report = !msg.destroyed;
     proc.nextTick(() => {
       if (callback) callback(err);
@@ -446,7 +446,7 @@ export function init(host, handle) {
       if (typeof chunk === "function") { callback = chunk; chunk = undefined; }
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
       if (this.writableEnded || this.destroyed) {
-        if (this.destroyed) {
+        if (this.destroyed && !this.writableFinished) {
           if (callback) proc.nextTick(callback, this._writeFailure || error("ERR_STREAM_DESTROYED", "Cannot call end after a stream was destroyed"));
         } else if (chunk != null) writeError(this, callback);
         else if (callback) {

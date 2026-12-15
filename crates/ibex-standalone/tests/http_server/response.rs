@@ -205,3 +205,125 @@ for (const method of ['GET','POST']) {
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#52-http-client — exercise real connection pooling in both hosts.
+#[test]
+fn agents_and_optimized_empty_requests_reuse_a_socket() {
+    check_http_client(
+        "agents_and_optimized_empty_requests_reuse_a_socket.cjs",
+        r#"const http = require('node:http'), https = require('node:https'), {inherits} = require('node:util');
+const assert = require('node:assert/strict');
+const {EventEmitter} = require('node:events');
+assert.equal(Object.getPrototypeOf(https.Agent),http.Agent);
+assert.equal(Object.getPrototypeOf(http.Agent),EventEmitter);
+for (const mod of [http, https]) {
+  const {Agent} = mod;
+  function Pool(opts) {
+    this.stamp = 42;
+    assert.equal(Agent.call(this,opts),undefined);
+    assert.equal(this.stamp,42);
+  }
+  inherits(Pool,Agent);
+  class Sub extends Agent {}
+  const opts = {keepAlive:true,maxSockets:1};
+  for (const a of [Agent(opts), new Agent(opts),new Pool(opts),new Sub(opts)]) {
+    assert.ok(a instanceof EventEmitter && a instanceof Agent && a instanceof http.Agent);
+    assert.equal(a.keepAlive,true);
+    assert.equal(a.maxSockets,1);
+    assert.equal(a.defaultPort,mod === http ? 80 : 443);
+    assert.equal(a.protocol,mod === http ? 'http:' : 'https:');
+    assert.equal(a.getName({host:'example.org',port:81}),mod.globalAgent.getName({host:'example.org',port:81}));
+    a.destroy();
+  }
+}
+const timer = setTimeout(() => process.exit(2),5000);
+const agent = http.Agent({keepAlive:true,maxSockets:1});
+assert.throws(()=>http.createServer({optimizeEmptyRequests:0}),{code:'ERR_INVALID_ARG_TYPE'});
+let socket, late = 0;
+const server = http.createServer({optimizeEmptyRequests:true},(req,res)=>{
+  if (socket) assert.equal(socket,req.socket);
+  socket = req.socket;
+  const empty = req.url === '/empty';
+  assert.equal(req._dumped,empty);
+  assert.equal(req.readableEnded,empty);
+  assert.equal(req.destroyed,empty);
+  assert.equal(req.closed,empty);
+  if (empty) {
+    assert.equal(req.aborted,false);
+    assert.equal(req.signal.aborted,true);
+    req.on('end',assert.fail);
+    req.on('close',assert.fail);
+  }
+  res.on('error',assert.fail);
+  res.on('close',()=>{
+    assert.equal(res.write('extra',err=>{
+      assert.equal(err.code,'ERR_STREAM_WRITE_AFTER_END');
+      late++;
+    }),false);
+  });
+  res.end(req.url);
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for (const path of ['/empty','/zero','/empty']) {
+    const headers = path === '/zero' ? {'Content-Length':'0'} : {};
+    await new Promise((resolve,reject)=>{
+      http.get({host:'127.0.0.1',port:server.address().port,path,agent,headers},res=>{
+        let body = '';
+        res.on('data',d=>body+=d);
+        res.on('end',()=>{assert.equal(body,path);resolve();});
+      }).on('error',reject);
+    });
+  }
+  assert.equal(late,3);
+  agent.destroy();
+  server.close(()=>{clearTimeout(timer);console.log('ok');});
+});"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — exercise real connection pooling in both hosts.
+#[test]
+fn socket_listeners_observe_both_sides_of_an_agent_handoff() {
+    check_http_client(
+        "socket_listeners_observe_both_sides_of_an_agent_handoff.cjs",
+        r#"const assert = require('node:assert/strict'), http = require('node:http');
+const guard = setTimeout(()=>process.exit(2),5000);
+const log = [];
+class Pool extends http.Agent {
+  createConnection(opts,callback) {
+    const socket = super.createConnection(opts,callback);
+    socket.on('free',()=>observe('connector',socket));
+    return socket;
+  }
+}
+const agent = new Pool({keepAlive:true,maxSockets:1});
+function observe(type,socket) {
+  log.push([type,socket._httpMessage?.path,Object.values(agent.requests).flat().length,
+    Object.values(agent.freeSockets).flat().length]);
+}
+agent.on('free',socket=>observe('agent',socket));
+const server = http.createServer((req,res)=>res.end(req.url));
+server.listen(0,'127.0.0.1',()=>{
+  let ended = 0;
+  for(let n=0;n<3;n++) {
+    const req = http.get({host:'127.0.0.1',port:server.address().port,path:'/'+n,agent},res=>{
+      res.resume();
+      res.on('end',()=>{
+        if (++ended === 3) setImmediate(()=>{
+          assert.deepEqual(log,[
+            ['connector','/0',2,0],['agent','/1',1,0],['request','/1',1,0],
+            ['connector','/1',1,0],['agent','/2',0,0],['request','/2',0,0],
+            ['connector','/2',0,0],['agent',undefined,0,1],['request',undefined,0,1],
+          ]);
+          agent.destroy();
+          server.close(()=>{clearTimeout(guard);console.log('ok');});
+        });
+      });
+    });
+    if (!n) req.once('socket',s=>s.on('free',()=>observe('request',s)));
+  }
+});"#,
+        "ok\n",
+    );
+}

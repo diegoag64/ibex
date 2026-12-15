@@ -544,7 +544,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       throw error("ERR_OUT_OF_RANGE", `The value of "${key}" must be a non-negative safe integer`, RangeError);
     return value;
   }
-  const serverOptions = ["IncomingMessage", "ServerResponse", "highWaterMark",
+  const serverOptions = ["IncomingMessage", "ServerResponse", "highWaterMark", "optimizeEmptyRequests",
     "rejectNonStandardBodyWrites","requireHostHeader","joinDuplicateHeaders","uniqueHeaders","shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer",
     "headersTimeout", "requestTimeout", "connectionsCheckingInterval", "noDelay", "keepAlive", "keepAliveInitialDelay"];
   // Hosts without tcpListen install just the node:net address utilities.
@@ -578,7 +578,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         if (options.shouldUpgradeCallback !== undefined && typeof options.shouldUpgradeCallback !== "function")
           throw new TypeError("shouldUpgradeCallback must be a function");
         this.shouldUpgradeCallback = options.shouldUpgradeCallback;
-        for (const key of ["requireHostHeader","joinDuplicateHeaders","rejectNonStandardBodyWrites"]) {
+        for (const key of ["requireHostHeader","joinDuplicateHeaders","rejectNonStandardBodyWrites","optimizeEmptyRequests"]) {
           if (options[key] !== undefined && typeof options[key] !== "boolean")
             throw ctx.argumentTypeError("options."+key,"boolean",options[key]);
         }
@@ -593,6 +593,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       this.highWaterMark = mark >= 0 ? mark : modules["node:stream"].getDefaultHighWaterMark(false);
       this.rejectNonStandardBodyWrites = options?.rejectNonStandardBodyWrites;
       this.requireHostHeader = options?.requireHostHeader !== false;
+      this._optimizeEmptyRequests = options?.optimizeEmptyRequests === true;
       this.joinDuplicateHeaders = options?.joinDuplicateHeaders;
       this._uniqueHeaders = uniqueHeaders(options?.uniqueHeaders);
       this.listening = false;
@@ -736,7 +737,16 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           req.joinDuplicateHeaders = this.joinDuplicateHeaders;
           for (const pair of pairs) req._addHeaderLines(pair);
           if (body === undefined) startUpload(req, state, id);
-          else {
+          else if (this._optimizeEmptyRequests && !body?.length && !tunnel &&
+              !req.headers.upgrade && req.headers["content-length"] === undefined &&
+              req.headers["transfer-encoding"] === undefined) {
+            // @ref LLP 0019.003#5-http-server — skip the empty stream's
+            // end and close events without cancelling the connection.
+            req._dumped = req._eof = req._ended = req.readableEnded = true;
+            req._closeEmitted = req.closed = req.destroyed = true;
+            req.readable = false;
+            proc.nextTick(() => { req.complete = true; });
+          } else {
             req.complete = true;
             if (body?.length) req.push(Buffer.from(body));
             req.push(null);
@@ -755,7 +765,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
               res.writeHead(503);
               res.end();
             };
-            if (req.complete) reject();
+            if (req.complete || req._dumped) reject();
             else {
               req.once("end", reject);
               req.resume();

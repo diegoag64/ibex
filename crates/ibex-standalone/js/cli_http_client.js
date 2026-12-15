@@ -32,9 +32,21 @@ export function init(host, handle) {
   }
 
   const queuedOptions = new WeakMap();
-  class Agent extends EventEmitter {
-    constructor(options = {}) {
-      super();
+  // @ref LLP 0019.003#52-http-client — both public Agents can be
+  // called as factories or used to initialize an inherited receiver.
+  function agentConstructor(Impl) {
+    function Agent(options) {
+      if (!(this instanceof Agent)) return new Agent(options);
+      Impl.initialize.call(this, options ?? {});
+    }
+    Object.setPrototypeOf(Agent, Object.getPrototypeOf(Impl));
+    Agent.prototype = Impl.prototype;
+    Object.defineProperty(Agent.prototype, "constructor", {value:Agent});
+    return Agent;
+  }
+  class AgentImpl extends EventEmitter {
+    static initialize(options) {
+      EventEmitter.call(this);
       this.options = Object.assign(Object.create(null), options);
       this.options.noDelay ??= true;
       this.options.path = null;
@@ -171,7 +183,19 @@ export function init(host, handle) {
       this.totalSocketCount++;
       (this.sockets[opts._agentKey] ||= []).push(socket);
       const onTimeout = () => { if (idleSockets.has(socket)) socket.destroy(); };
-      const onFree = () => this.emit("free", socket, opts);
+      // @ref LLP 0019.003#52-http-client — a connector can subscribe
+      // before the pool. It still sees the completed request. Listeners
+      // registered by a request see the pool's decision instead.
+      const onFree = () => {
+        const owner = this._owners.get(socket);
+        if (!owner) return;
+        const req = owner.releasing;
+        if (req) {
+          owner.releasing = null;
+          this._returnSocket(req, socket, owner);
+        }
+        this.emit("free", socket, opts);
+      };
       const detach = () => {
         if (!this._owners.delete(socket)) return;
         socket.off("close", detach).off("agentRemove", detach).off("timeout", onTimeout).off("free", onFree);
@@ -237,6 +261,11 @@ export function init(host, handle) {
     _release(req, socket) {
       const owner = this._owners.get(socket);
       if (!owner) return; // The application took ownership with agentRemove.
+      if (!req.shouldKeepAlive) return this._returnSocket(req, socket, owner);
+      owner.releasing = req;
+      socket.emit("free");
+    }
+    _returnSocket(req, socket, owner) {
       const {opts} = owner;
       const key = opts._agentKey;
       const reusable = !socket.destroyed && socket.readable && !socket.readableLength &&
@@ -245,9 +274,8 @@ export function init(host, handle) {
       // socket retrieved from the idle pool counts as reused in Node.
       const next = reusable && this.requests[key] && this._shift(key);
       if (next) {
-        socket._httpMessage = null;
+        socket._httpMessage = next.req;
         next.req.onSocket(socket);
-        socket.emit("free");
         return;
       }
       const needSlot = this.totalSocketCount >= this.maxTotalSockets &&
@@ -273,8 +301,6 @@ export function init(host, handle) {
         this.removeSocket(socket, opts);
         socket.resume();
       }
-      // Observers see the pool's decision, including rejection of a short hint.
-      if (req.shouldKeepAlive) socket.emit("free");
       if (excess) owner.detach();
     }
     destroy() {
@@ -282,6 +308,7 @@ export function init(host, handle) {
         for (const list of Object.values(table)) for (const socket of list) socket.destroy();
     }
   }
+  const Agent = agentConstructor(AgentImpl);
   Agent.defaultMaxSockets = Infinity;
 
   function requestOptions(input, options) {
@@ -1223,9 +1250,9 @@ export function init(host, handle) {
     convertALPNProtocols, SecureContext, createSecureContext,
     DEFAULT_MIN_VERSION:"TLSv1.2", DEFAULT_MAX_VERSION:"TLSv1.3"};
 
-  class HttpsAgent extends Agent {
-    constructor(opts = {}) {
-      super(opts);
+  class HttpsAgentImpl extends Agent {
+    static initialize(opts) {
+      Agent.call(this, opts);
       this.defaultPort = 443;
       this.protocol = "https:";
     }
@@ -1238,6 +1265,7 @@ export function init(host, handle) {
     }
     createConnection(opts, cb) { return connectTls(opts); }
   }
+  const HttpsAgent = agentConstructor(HttpsAgentImpl);
   const Server = handle._ctx.httpsServer(TLSSocket);
   const https = modules["node:https"] = {
     Server,
