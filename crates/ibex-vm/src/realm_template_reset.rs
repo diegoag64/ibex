@@ -83,7 +83,8 @@ impl Vm {
             ));
         }
         let was_oom = self.heap.is_oom_latched();
-        self.heap
+        let dst_old_start = self
+            .heap
             .restore_template_regions(
                 &tmpl.template_bytes,
                 tmpl.old_start,
@@ -92,7 +93,6 @@ impl Vm {
             )
             .map_err(|_| VmError::OutOfMemory)?;
 
-        let dst_old_start = self.heap.old_start_for(false);
         let same_tmpl = !was_oom && self.last_template_id == tmpl.id;
         let shapes_unchanged = same_tmpl
             && self.shapes.mutation_epoch == tmpl.shapes.mutation_epoch

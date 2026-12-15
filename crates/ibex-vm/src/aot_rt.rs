@@ -145,13 +145,8 @@ impl Vm {
                 self.state.pad0 = crate::fuel::TURN_PAUSED_MODULE;
                 Ok(RunOutcome::OutOfFuel)
             }
-            RunOutcome::Completed(res) => {
-                let saved = self.push_root(res);
-                self.drain_microtasks()?;
-                let final_res = self.root_at(saved);
-                self.pop_roots(saved);
-                Ok(RunOutcome::Completed(final_res))
-            }
+            // @ref LLP 0031.007#charge — a final synchronous call may still owe fuel.
+            RunOutcome::Completed(res) => self.begin_drain_phase(res),
         }
     }
 

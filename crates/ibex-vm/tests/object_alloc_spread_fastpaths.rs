@@ -711,3 +711,104 @@ fn array_callbacks_abort_when_the_loop_charge_exceeds_the_overdraw_cap() {
     }
     assert!(matches!(result, Err(ibex_vm::VmError::BudgetExceeded)));
 }
+
+#[test]
+fn array_fill_accumulates_grants_before_the_first_write() {
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1000,
+        nested_overdraw_cap: 0,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ibc = compile_js(
+        r#"
+        globalThis.done = 0;
+        const a = new Array(300000).fill(7);
+        globalThis.done = a[299999];
+        "#,
+    );
+    assert!(matches!(vm.run_module_stepped(ibc), Ok(RunOutcome::OutOfFuel)));
+    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1000, 0));
+    assert_eq!(vm.get_global("done").as_f64(), Some(0.0));
+    assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
+    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1001, 0));
+    assert!(matches!(vm.resume_with_fuel(74_000), Ok(RunOutcome::Completed(_))));
+    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1, 75_000));
+    assert_eq!(vm.get_global("done").as_f64(), Some(7.0));
+}
+
+#[test]
+fn array_fill_preserves_total_fuel_and_side_effects() {
+    for (src, expected) in [
+        ("var a=new Array(8192).fill(0), b=new Array(8192).fill(0); print(a.length+b.length);", "16384"),
+        // No backing store to patch. A partial fill takes the generic writes after the charge.
+        (r#"
+            let calls = 0;
+            function value() { ++calls; return 7; }
+            const a = new Array(8192);
+            const b = a.fill(value(), 1024, -3072);
+            print([calls, a === b, a[1023], a[1024], a[5119], a[5120]].join(","));
+        "#, "1,true,,7,7,"),
+        (r#"
+            let calls = 0;
+            const args = { length: 1, get 0() { ++calls; return 42; } };
+            const a = Array.prototype.fill.apply(new Array(8192), args);
+            print(calls + "," + a[8191]);
+        "#, "1,42"),
+    ] {
+        let ibc = compile_js(src);
+        let answer = run_vm(&ibc, false, true);
+        assert_eq!(answer.0, expected);
+        for step in [1, 1000, 2048, 4019, 4096, 8192] {
+            assert_eq!(run_vm_stepped(&ibc, step, true), answer, "step {step}");
+        }
+    }
+}
+
+#[test]
+fn array_fill_does_not_replay_a_mutating_getter_or_exceed_the_allowance() {
+    let ibc = compile_js(
+        r#"
+        let calls = 0;
+        Object.defineProperty(Array.prototype, "once", {
+            configurable: true,
+            get() { ++calls; delete Array.prototype.once; return Array.prototype.fill; }
+        });
+        const a = new Array(8192);
+        a.once(3);
+        print(calls + "," + a[8191]);
+        "#,
+    );
+    assert_eq!(run_vm_stepped(&ibc, 53, false), run_vm(&ibc, false, false));
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1000,
+        nested_overdraw_cap: 128,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let result = vm.run_module_stepped(compile_js(
+        r#"
+        const args = { length: 1, get 0() { return 3; } };
+        try { Array.prototype.fill.apply(new Array(8192), args); }
+        catch (e) { throw new Error("caught budget"); }
+        "#,
+    ));
+    assert!(matches!(result, Err(ibex_vm::VmError::BudgetExceeded)));
+}
+
+#[test]
+fn abandoning_an_unpaid_fill_clears_the_call_without_relaxing_other_charges() {
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 512,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let src = "globalThis.a = new Array(8192); a.fill(1);";
+    assert!(matches!(vm.run_module_stepped(compile_js(src)), Ok(RunOutcome::OutOfFuel)));
+    vm.abandon_paused_turn(None);
+    assert!(vm.resume_with_fuel(2048).is_err());
+    vm.set_fuel_budget(512);
+    vm.run_module(compile_js("if (0 in a) throw new Error('early write');")).unwrap();
+    assert!(matches!(vm.charge_runtime_fuel(1024), Err(ibex_vm::VmError::BudgetExceeded)));
+    assert_eq!(vm.fuel_remaining(), 0);
+}

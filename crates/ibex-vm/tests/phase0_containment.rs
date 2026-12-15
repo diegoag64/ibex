@@ -577,6 +577,51 @@ fn ocap_header_freeze_lockdown_and_custom_error_override() {
 // ============================================================================
 
 #[test]
+fn checkpoint_keeps_either_old_space_and_relocates_at_other_heap_limits() {
+    let config = |mib: usize| VmConfig {
+        max_heap_bytes: mib * 1024 * 1024,
+        ..VmConfig::default()
+    };
+    let mut source = Vm::new(config(64)).unwrap();
+    run_js(
+        &mut source,
+        r#"
+        const bytes = new Uint8Array(8192);
+        bytes[8191] = 41;
+        globalThis.read = () => "value:" + ++bytes[8191];
+        "#,
+    )
+    .unwrap();
+    // Populate module caches once. General-purpose templates always end in A.
+    let pooled = source.capture_realm_template().unwrap();
+    assert!(!source.heap.old_space_snapshot().1);
+    let mut other = Vm::from_template(&pooled, config(32)).unwrap();
+    assert!(!other.heap.old_space_snapshot().1);
+    for in_b in [true, false] {
+        let read = source.get_global("read");
+        let before = source.heap.major_gcs;
+        let checkpoint = source.capture_checkpoint_with_prelude_caps(read, &[]).unwrap();
+        assert_eq!(source.heap.major_gcs - before, 1);
+        assert_eq!(source.heap.old_space_snapshot().1, in_b);
+        let mut fresh = Vm::from_template(&checkpoint, config(64)).unwrap();
+        assert_eq!(fresh.heap.old_space_snapshot().1, in_b);
+        for (vm, expected_side) in [(&mut fresh, in_b), (&mut other, false)] {
+            for _ in 0..3 {
+                let root = vm.reset_from_template_with_root(&checkpoint).unwrap();
+                assert_eq!(vm.heap.old_space_snapshot().1, expected_side);
+                assert_eq!(root.raw(), vm.get_global("read").raw());
+                let first = vm.call_value(root, Value::UNDEFINED, &[]).unwrap();
+                assert_eq!(vm.format_value(first), "value:42");
+                vm.collect_major().unwrap();
+                let read = vm.get_global("read");
+                let next = vm.call_value(read, Value::UNDEFINED, &[]).unwrap();
+                assert_eq!(vm.format_value(next), "value:43");
+            }
+        }
+    }
+}
+
+#[test]
 fn realm_template_zero_mmap_100_resets_isolation_and_cross_geometry() {
     let mut tmpl_vm = Vm::new(VmConfig::default()).unwrap();
     let tmpl = tmpl_vm.capture_realm_template().unwrap();

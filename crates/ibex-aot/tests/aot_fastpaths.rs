@@ -1150,3 +1150,42 @@ print(emptyArr.join("|") + "|" + threw);
     }
     let _ = interp_fuel;
 }
+
+#[test]
+fn aot_array_fill_retains_the_unused_grant_on_resume() {
+    let dir = TempDir::new("fill-fuel");
+    let bin = dir.path().join("fill").with_extension(EXE_EXTENSION);
+    let ibc = compile_js(
+        "var a=new Array(8192).fill(0), b=new Array(8192).fill(0); print(a.length+b.length);",
+    );
+    let (output, fuel) = run_interpreted(&ibc);
+    assert_eq!(fuel, 4096);
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Each grant can pay for a single fill even if the unused balance were lost.
+    // Smaller-than-one-fill steps have a bounded resume loop in the VM regression.
+    for args in [
+        ["--fuel", "4096"],
+        ["--step-fuel", "2048"],
+        ["--step-fuel", "4019"],
+        ["--step-fuel", "8192"],
+    ] {
+        let run = Command::new(&bin)
+            .args(args)
+            .arg("--print-fuel")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), output);
+        assert!(stderr.lines().any(|line| line == format!("fuel_spent={fuel}")), "{stderr}");
+    }
+}

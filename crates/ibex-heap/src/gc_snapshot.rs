@@ -418,6 +418,7 @@ impl Heap {
     /// @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — zero-mmap reset
     /// Restore compacted `RealmTemplate` regions in-place, reusing existing `self.externals`
     /// capacity and matching-length `Owned` buffers to eliminate per-reset `malloc`/`free`.
+    /// Returns the old-space base for relocating the caller's roots.
     ///
     /// @ref LLP 0007.013#21-realmtemplate-parallel-content-id-in-place-external-reuse--module-prefix-reuse-realm_templaters-gcrs — in-place template external buffer reuse
     pub fn restore_template_regions(
@@ -426,7 +427,7 @@ impl Heap {
         saved_old_start: u32,
         old_bytes: &[u8],
         tmpl_externals: &[Option<std::sync::Arc<[u8]>>],
-    ) -> Result<(), OutOfMemory> {
+    ) -> Result<u32, OutOfMemory> {
         if self.corrupt || template.len() > TEMPLATE_END as usize || old_bytes.len() > self.old_space_size as usize {
             return Err(OutOfMemory);
         }
@@ -457,9 +458,12 @@ impl Heap {
                 None => self.externals.push(ExternalPayload::empty()),
             }
         }
-        let dst = self.old_a_start;
+        // @ref LLP 0031.005#placement — use B only when its offsets already match the image.
+        let in_b = saved_old_start == self.old_b_start;
+        let dst = self.old_start_for(in_b);
         let reloc = (saved_old_start != dst).then_some(saved_old_start);
-        self.restore_regions_commit(template, false, dst, old_bytes, reloc, ext_bytes, 0, 0)
+        self.restore_regions_commit(template, in_b, dst, old_bytes, reloc, ext_bytes, 0, 0)?;
+        Ok(dst)
     }
 
     fn restore_regions_inner(

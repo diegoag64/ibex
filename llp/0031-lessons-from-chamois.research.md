@@ -2,7 +2,7 @@
 
 **Type:** Research
 **Status:** Implemented (2026-12-14)
-**Systems:** VM, AOT, JSON, Benchmarks
+**Systems:** VM, AOT, JSON, Heap, Agent, Benchmarks
 **Author:** Codex
 **Implementer:** Codex
 **Date:** 2026-12-14
@@ -132,7 +132,7 @@ In these rounds the same solver took 277 ms on Hermes, 272 ms on Chamois and 69 
 
 The [adverse case](0031.000-dense-numeric-promotion.rfc.md#assessment) costs about 4 ms when eight maximum-size arrays immediately switch to strings. Repeated integer overwrites also cost about 5% more interpreted. Keep the bounded transition for repeatedly overwritten numeric data given the independent time and memory savings. Leave the threshold and maximum length alone until real workloads show a need to move them.
 
-The seven numeric and stress cases emitted identical bytecode and agreed on output and fuel across both revisions and tiers with 10,000-unit AOT steps. At one-unit steps the solver and FFT also matched exactly, spending 7,160,006 and 600,422 units. For a [pre-existing exception in stepped Array.fill](../issues/20261215-small-aot-fuel-steps-can-stall.md), the [loop RFC](0031.001-captured-limits-in-numeric-loops.rfc.md#assessment) separates initialization from the loop under test.
+The seven numeric and stress cases emitted identical bytecode and agreed on output and fuel across both revisions and tiers with 10,000-unit AOT steps. At one-unit steps the solver and FFT also matched exactly, spending 7,160,006 and 600,422 units. For a [stepping bug in Array.fill, since fixed](../issues/closed/20261215-small-aot-fuel-steps-can-stall.md), the [loop RFC](0031.001-captured-limits-in-numeric-loops.rfc.md#assessment) separates initialization from the loop under test.
 
 ## Array callback results
 
@@ -160,3 +160,17 @@ At 64 and 256 entries the named reduce control took 6–10% longer, about two to
 Compile `bench/apps/mini-react-runtime.tsx` directly with its sibling dashboard source. The 140-row stock input and variants changing only the seed count to 1,024 and 4,096 returned identical patch, HTML, snapshot and tick checks and identical fuel in each pair. Per-run wall times varied substantially during concurrent builds. Two sets of 17 alternating pairs on different CPUs measured total child CPU time including boot. Paired changes were +2.0% and −0.3% at 140, −3.9% and −1.1% at 1,024, and 0.0% and −5.4% at 4,096. At 4,096 the Rust filter count fell from 26 to two. A separate bundled replay gave inconsistent end-to-end gains. The stock dashboard is effectively unchanged.
 
 Run the three `bench/run.mjs --apps` sources with two warmups, eight measured runs and their checked digests. Across 17 CPU-time pairs, Exact3 shop, server access log and position feed moved −2.2%, −2.1% and −0.5%. Treat these as controls. The evidence supports faster callback traversal and listener removal. It does not establish a general application speedup or a ranking across engines.
+
+## Checkpoints and array follow-ups
+
+[Chamois checkpoint capture](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisVM/SnapshotState.swift#L453-L478) led to two savings in Ibex. [Keep either old semi-space for agent checkpoints](0031.005-checkpoint-semispace.rfc.md), so capture skips a full collection when it would only normalize placement. [Restore a fresh child once](0031.006-copy-on-write-forks.rfc.md#a-second-copy), recovering the artifact brand before guest entry. A Linux private mapping lost for single-child forks, so keep copying into the existing cage. The macOS mechanism remains untested.
+
+With both changes on 3584aa3, compare against that same parent in 13 alternating pairs on CPU 6 using [the agent workload](0031.005-checkpoint-semispace.rfc.md#assessment). Concurrent builds affected absolute latency. Report median paired change in time. Each warmed checkpoint and fork went from two major collections to one.
+
+| Records | Checkpoint | Fork | Checkpoint + rollback | Rollback alone |
+|---:|---:|---:|---:|---:|
+| 0 | −34% | −11% | −33% | +2% |
+| 12,000 | −43% | −31% | −44% | −4% |
+| 48,000 | −39% | −36% | −37% | +2% |
+
+Keep the [stepped fill fix](0031.007-stepped-array-fill.rfc.md). It resolves the chart initialization stall and preserves exact fuel. Withdraw the [small callback edit](0031.008-small-array-callbacks.rfc.md). On the combined build versus 3584aa3, 13 alternating CPU 8 pairs measured the three dashboard sizes within 1.3% on total child CPU time and the nine small callback kernels within 1.4% on in-VM elapsed time. All answer checks matched. Treat these as controls.
