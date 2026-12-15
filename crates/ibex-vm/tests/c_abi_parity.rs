@@ -766,3 +766,253 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
     let _ = std::fs::remove_file(&bin);
     assert!(status.success(), "cell layout & BuiltinId C parity probe failed");
 }
+
+#[test]
+fn aot_store_slot_boxed_double_boundaries_and_barrier() {
+    let c_src = r#"
+#define IBEX_DEBUG_ASSERTS 1
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "dispatch_abi.h"
+#include "dispatch_fast_inline.h"
+
+static uint64_t raw_unpack_sv(const uint8_t *cage, uint32_t sv) {
+    return unpack_sv(cage, sv);
+}
+
+static uint32_t wb_calls = 0;
+static uint32_t last_wb_off = 0;
+static uint32_t ool_store_calls = 0;
+static int wb_trigger_overflow = 0;
+
+void ibex_slow_write_barrier(VmState *vm, uint32_t container_off) {
+    wb_calls++;
+    last_wb_off = container_off;
+    if (wb_trigger_overflow) {
+        vm->nursery_end = vm->nursery_ptr;
+        return;
+    }
+    uint32_t meta = rd_u32(vm->cage_base + container_off);
+    meta |= FLAG_REMEMBERED;
+    memcpy(vm->cage_base + container_off, &meta, 4);
+}
+
+int ibex_aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, uint32_t slot_off, uint64_t v) {
+    (void)vm; (void)cage; (void)off; (void)slot_off; (void)v;
+    ool_store_calls++;
+    return 1;
+}
+
+#include "dispatch_aot_inline.h"
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", msg); return 1; } } while (0)
+
+int main(void) {
+    static uint8_t cage[2048];
+    memset(cage, 0, sizeof(cage));
+
+    VmState vm;
+    memset(&vm, 0, sizeof(vm));
+    vm.cage_base = cage;
+    vm.nursery_start = 256u;
+    vm.nursery_size = 512u;
+    /* Place nursery container at 256..288 (already allocated) and bump-allocate after it. */
+    vm.nursery_ptr = 288u;
+    vm.nursery_end = 768u;
+    vm.gc_stress = 0u;
+
+    const uint32_t tmpl_off = 64u;     /* < nursery_start (template region) */
+    const uint32_t nurs_off = 256u;    /* inside [256, 768), before nursery_ptr */
+    const uint32_t old_off  = 1024u;   /* >= nursery_start + nursery_size */
+    const uint32_t slot_off = OFF_OBJ_SLOTS;
+
+    uint32_t obj_meta = CELL_OBJECT | (2u << 16);
+    memcpy(cage + tmpl_off, &obj_meta, 4);
+    memcpy(cage + nurs_off, &obj_meta, 4);
+    memcpy(cage + old_off, &obj_meta, 4);
+
+    /* 1. SMI (+0.0, SMI_MAX, SMI_MIN) must NOT bump nursery or trigger WB. */
+    uint64_t smi_vals[] = {
+        UINT64_C(0x0000000000000000), /* +0.0 */
+        f64_to_u64(268435455.0),      /* SMI_MAX */
+        f64_to_u64(-268435456.0),     /* SMI_MIN */
+    };
+    for (size_t i = 0; i < sizeof(smi_vals) / sizeof(smi_vals[0]); i++) {
+        uint32_t before_ptr = vm.nursery_ptr;
+        CHECK(aot_store_slot(&vm, cage, old_off, slot_off, smi_vals[i]) == 1, "smi store ok");
+        CHECK(vm.nursery_ptr == before_ptr, "smi must not bump nursery");
+        CHECK(wb_calls == 0 && ool_store_calls == 0, "smi no wb/ool");
+        uint32_t sv = rd_u32(cage + old_off + slot_off);
+        CHECK((sv & STAG_MASK) == STAG_SMI, "smi tag");
+        CHECK(raw_unpack_sv(cage, sv) == smi_vals[i], "smi roundtrip");
+    }
+
+    /* 2. BoxedDouble values (-0.0, NaN, +/-Inf, SMI_MAX+1, SMI_MIN-1, fraction, subnormal)
+     *    stored into nursery container: allocates 16B cell, no WB, no OOL call. */
+    uint64_t boxed_vals[] = {
+        UINT64_C(0x8000000000000000), /* -0.0 */
+        CANONICAL_NAN_BITS,           /* canonical NaN */
+        UINT64_C(0x7ff0000000000000), /* +Inf */
+        UINT64_C(0xfff0000000000000), /* -Inf */
+        f64_to_u64(268435456.0),      /* SMI_MAX + 1 */
+        f64_to_u64(-268435457.0),     /* SMI_MIN - 1 */
+        f64_to_u64(3.141592653589793),
+        UINT64_C(0x0000000000000001), /* smallest subnormal */
+    };
+    for (size_t i = 0; i < sizeof(boxed_vals) / sizeof(boxed_vals[0]); i++) {
+        uint32_t before_ptr = vm.nursery_ptr;
+        CHECK(aot_store_slot(&vm, cage, nurs_off, slot_off, boxed_vals[i]) == 1, "nursery boxed ok");
+        CHECK(vm.nursery_ptr == before_ptr + SIZE_BOXED_DOUBLE_CELL, "bump by 16B");
+        CHECK(wb_calls == 0 && ool_store_calls == 0, "nursery container no wb/ool");
+        uint32_t sv = rd_u32(cage + nurs_off + slot_off);
+        CHECK(sv == (before_ptr | STAG_BOXED_DOUBLE), "boxed sv matches cell offset");
+        uint64_t hdr = 0, val = 0;
+        memcpy(&hdr, cage + before_ptr, 8);
+        memcpy(&val, cage + before_ptr + OFF_BD_VALUE, 8);
+        CHECK(hdr == (uint64_t)CELL_BOXED_DOUBLE, "BoxedDoubleCell header");
+        CHECK(val == boxed_vals[i], "BoxedDoubleCell payload exact bits");
+        CHECK(raw_unpack_sv(cage, sv) == boxed_vals[i], "unpack_sv exact bits");
+    }
+
+    /* Non-canonical NaN payloads (< FIRST_TAG_BITS): stored raw (matching try_pack_sv_fast),
+     * canonicalized on read by unpack_sv. */
+    uint64_t noncanon_nans[] = {
+        UINT64_C(0x7ff8000000000001),
+        UINT64_C(0xfff8000000000000),
+    };
+    for (size_t i = 0; i < 2; i++) {
+        uint32_t before_ptr = vm.nursery_ptr;
+        CHECK(aot_store_slot(&vm, cage, nurs_off, slot_off, noncanon_nans[i]) == 1, "noncanon nan ok");
+        uint32_t sv = rd_u32(cage + nurs_off + slot_off);
+        uint64_t raw = 0;
+        memcpy(&raw, cage + before_ptr + OFF_BD_VALUE, 8);
+        CHECK(raw == noncanon_nans[i], "noncanon nan stored raw");
+        CHECK(raw_unpack_sv(cage, sv) == CANONICAL_NAN_BITS, "noncanon nan canonical on read");
+    }
+
+    /* 3. Old-gen and template containers invoke ibex_slow_write_barrier once, then skip when FLAG_REMEMBERED is set. */
+    uint32_t bo_old = vm.nursery_ptr;
+    CHECK(aot_store_slot(&vm, cage, old_off, slot_off, f64_to_u64(1.5)) == 1, "old boxed ok");
+    CHECK(wb_calls == 1 && last_wb_off == old_off, "old container first wb");
+    CHECK(rd_u32(cage + old_off + slot_off) == (bo_old | STAG_BOXED_DOUBLE), "old slot updated");
+    CHECK(aot_store_slot(&vm, cage, old_off, slot_off, f64_to_u64(2.75)) == 1, "old boxed repeat ok");
+    CHECK(wb_calls == 1, "already-remembered old container skips wb call");
+    CHECK(ool_store_calls == 0, "old container no ool store");
+
+    CHECK(aot_store_slot(&vm, cage, tmpl_off, slot_off, UINT64_C(0x8000000000000000)) == 1, "tmpl boxed ok");
+    CHECK(wb_calls == 2 && last_wb_off == tmpl_off, "tmpl container first wb");
+    CHECK(aot_store_slot(&vm, cage, tmpl_off, slot_off, f64_to_u64(3.25)) == 1, "tmpl boxed repeat ok");
+    CHECK(wb_calls == 2, "already-remembered tmpl container skips wb call");
+
+    /* Clearing FLAG_REMEMBERED (as minor/major GC does) re-enables the barrier. */
+    memcpy(cage + old_off, &obj_meta, 4);
+    CHECK(aot_store_slot(&vm, cage, old_off, slot_off, f64_to_u64(4.25)) == 1, "old boxed after gc ok");
+    CHECK(wb_calls == 3 && last_wb_off == old_off, "cleared FLAG_REMEMBERED triggers wb again");
+
+    /* Barrier-triggered remembered-set overflow commits the current store and clamps nursery_end
+     * so the next boxed store fails closed without mutating nursery_ptr or the slot. */
+    memcpy(cage + old_off, &obj_meta, 4);
+    wb_trigger_overflow = 1;
+    uint32_t bo_ovf = vm.nursery_ptr;
+    CHECK(aot_store_slot(&vm, cage, old_off, slot_off, f64_to_u64(5.5)) == 1, "overflow-triggering store commits");
+    CHECK(wb_calls == 4 && vm.nursery_end == vm.nursery_ptr, "barrier overflow clamps nursery_end");
+    CHECK(rd_u32(cage + old_off + slot_off) == (bo_ovf | STAG_BOXED_DOUBLE), "committed slot preserved");
+    wb_trigger_overflow = 0;
+    CHECK(aot_store_slot(&vm, cage, old_off, slot_off, f64_to_u64(6.5)) == 0, "subsequent boxed store fails closed");
+    CHECK(vm.nursery_ptr == bo_ovf + SIZE_BOXED_DOUBLE_CELL, "ptr unchanged after overflow clamp");
+    CHECK(rd_u32(cage + old_off + slot_off) == (bo_ovf | STAG_BOXED_DOUBLE), "slot unchanged after overflow clamp");
+    vm.nursery_end = 768u;
+
+    /* 4. Exact nursery boundary checks (remaining = 0, 8, 15 fail; remaining = 16 succeeds once then fails). */
+    const uint32_t sentinel_sv = SV_NULL;
+    uint32_t rems[] = { 0u, 8u, 15u };
+    for (size_t i = 0; i < 3; i++) {
+        vm.nursery_ptr = 512u;
+        vm.nursery_end = 512u + rems[i];
+        memcpy(cage + old_off + slot_off, &sentinel_sv, 4);
+        CHECK(aot_store_slot(&vm, cage, old_off, slot_off, f64_to_u64(2.5)) == 0, "insufficient nursery fails");
+        CHECK(vm.nursery_ptr == 512u, "nursery_ptr unchanged on fail");
+        CHECK(rd_u32(cage + old_off + slot_off) == sentinel_sv, "slot unchanged on fail");
+        CHECK(wb_calls == 4 && ool_store_calls == 0, "no wb/ool on fail");
+    }
+    vm.nursery_ptr = 512u;
+    vm.nursery_end = 512u + SIZE_BOXED_DOUBLE_CELL;
+    CHECK(aot_store_slot(&vm, cage, nurs_off, slot_off, f64_to_u64(7.25)) == 1, "exact 16B succeeds");
+    CHECK(vm.nursery_ptr == vm.nursery_end, "nursery_ptr reaches nursery_end");
+    memcpy(cage + nurs_off + slot_off, &sentinel_sv, 4);
+    CHECK(aot_store_slot(&vm, cage, nurs_off, slot_off, f64_to_u64(7.25)) == 0, "next store at end fails");
+    CHECK(rd_u32(cage + nurs_off + slot_off) == sentinel_sv, "slot untouched at end");
+
+    /* 5. u32 wraparound boundary: 8-byte aligned ptr=0xfffffff0, end=0xffffffff (15B left, ptr+16 wraps to 0). */
+    vm.nursery_start = UINT32_MAX - 63u;
+    vm.nursery_size = 64u;
+    vm.nursery_ptr = UINT32_MAX - 15u;
+    vm.nursery_end = UINT32_MAX;
+    CHECK(aot_store_slot(&vm, cage, old_off, slot_off, f64_to_u64(9.5)) == 0, "u32 wraparound safe");
+    CHECK(vm.nursery_ptr == UINT32_MAX - 15u, "wraparound ptr unchanged");
+
+    /* 6. gc_stress forces fallback (returns 0) without mutating nursery_ptr or slot. */
+    vm.nursery_start = 256u;
+    vm.nursery_size = 512u;
+    vm.nursery_ptr = 288u;
+    vm.nursery_end = 768u;
+    vm.gc_stress = 1u;
+    memcpy(cage + old_off + slot_off, &sentinel_sv, 4);
+    CHECK(aot_store_slot(&vm, cage, old_off, slot_off, f64_to_u64(4.5)) == 0, "gc_stress falls back");
+    CHECK(vm.nursery_ptr == 288u, "gc_stress ptr unchanged");
+    CHECK(rd_u32(cage + old_off + slot_off) == sentinel_sv, "gc_stress slot unchanged");
+
+    /* 7. Non-inline tagged values (e.g. ETAG_TRUE) still delegate to ibex_aot_store_slot. */
+    vm.gc_stress = 0u;
+    CHECK(aot_store_slot(&vm, cage, nurs_off, slot_off, ETAG_TRUE) == 1, "ETAG_TRUE ok");
+    CHECK(ool_store_calls == 1, "ETAG_TRUE delegates to ibex_aot_store_slot");
+
+    return 0;
+}
+"#;
+    let bin = compile_c_probe(c_src, "aot_store_slot_boxed_double");
+    let output = Command::new(&bin)
+        .output()
+        .expect("run aot_store_slot C parity probe");
+    let _ = std::fs::remove_file(&bin);
+    assert!(
+        output.status.success(),
+        "aot_store_slot C probe failed:\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    /* 8. Release-mode fail-closed check when `nursery_ptr > nursery_end` (no unsigned underflow). */
+    let rel_probe = r#"
+#include <string.h>
+#include "dispatch_abi.h"
+#include "dispatch_fast_inline.h"
+void ibex_slow_write_barrier(VmState *vm, uint32_t container_off) { (void)vm; (void)container_off; }
+int ibex_aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, uint32_t slot_off, uint64_t v) {
+    (void)vm; (void)cage; (void)off; (void)slot_off; (void)v; return 1;
+}
+#include "dispatch_aot_inline.h"
+int main(void) {
+    static uint8_t cage[2048];
+    VmState vm;
+    memset(&vm, 0, sizeof(vm));
+    vm.cage_base = cage;
+    vm.nursery_start = 256u;
+    vm.nursery_size = 512u;
+    vm.nursery_ptr = 640u;
+    vm.nursery_end = 512u; /* ptr > end: must fail closed without underflow */
+    uint32_t sentinel = SV_NULL;
+    memcpy(cage + 1024u + OFF_OBJ_SLOTS, &sentinel, 4);
+    if (aot_store_slot(&vm, cage, 1024u, OFF_OBJ_SLOTS, f64_to_u64(3.5)) != 0) return 1;
+    if (vm.nursery_ptr != 640u || rd_u32(cage + 1024u + OFF_OBJ_SLOTS) != sentinel) return 2;
+    return 0;
+}
+"#;
+    let rel_bin = compile_c_probe(rel_probe, "aot_store_slot_ptr_gt_end");
+    let rel_status = Command::new(&rel_bin)
+        .status()
+        .expect("run release ptr > end C probe");
+    let _ = std::fs::remove_file(&rel_bin);
+    assert!(rel_status.success(), "release ptr > end fail-closed probe failed");
+}
