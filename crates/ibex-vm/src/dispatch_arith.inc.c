@@ -75,7 +75,7 @@
 
     OP_LABEL(OP_ADD, add) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+        if (__builtin_expect(!isunordered(u64_to_f64(a), u64_to_f64(b)), 1)) {
             regs[ip[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
             NEXT_AT(ip + OP_LEN_ADD);
         }
@@ -426,7 +426,7 @@
         }
 #endif
         uint64_t a = regs[ip[1]], b = regs[ip[2]];
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+        if (__builtin_expect(!isunordered(u64_to_f64(a), u64_to_f64(b)), 1)) {
             if (u64_to_f64(a) < u64_to_f64(b)) {
                 int32_t rel = (int8_t)ip[3];
                 if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }

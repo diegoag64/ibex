@@ -937,7 +937,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #define NUM_BINOP(op_id_, expr_) \
     do { \
         uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
-        if (__builtin_expect((_a < FIRST_TAG_BITS) & (_b < FIRST_TAG_BITS), 1)) { \
+        if (__builtin_expect(!isunordered(u64_to_f64(_a), u64_to_f64(_b)), 1)) { \
             double da = u64_to_f64(_a), db = u64_to_f64(_b); \
             regs[ip[1]] = f64_to_u64(expr_); \
         } else { \

@@ -283,7 +283,7 @@ L_jtypeof_body:
 
 L_jless_body: {
     uint64_t a = regs[ip[1]], b = regs[ip[2]];
-    if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+    if (__builtin_expect(!isunordered(u64_to_f64(a), u64_to_f64(b)), 1)) {
         if (u64_to_f64(a) < u64_to_f64(b)) {
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
 #ifdef IBEX_JIT
@@ -312,7 +312,7 @@ L_jless_body: {
 
 L_jle_n_body: {
     uint64_t a = regs[ip[1]], b = regs[ip[2]];
-    if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+    if (__builtin_expect(!isunordered(u64_to_f64(a), u64_to_f64(b)), 1)) {
         if (u64_to_f64(a) <= u64_to_f64(b)) {
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
             NEXT_AT(ip + sh_rel);
