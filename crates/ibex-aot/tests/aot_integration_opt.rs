@@ -760,8 +760,7 @@ fn fast_leaf_first_field_use_codegen_specializes_straight_line_only() {
 
     let num_c = emit_named("function numLeaf(o) { return o.x + o.y; }", "numLeaf");
     assert!(num_c.contains("OFF_BD_VALUE"), "expected numeric unpack: {num_c}");
-    assert!(num_c.contains("aot_fl_pic_probe_sv("), "numeric leaf should use inline probe: {num_c}");
-    assert!(!num_c.contains("aot_fl_pic_slow_sv("), "numeric leaf must not outline probe: {num_c}");
+    assert!(num_c.contains("aot_fl_pic_probe_sv("), "numeric leaf should use shared probe: {num_c}");
     assert!(!num_c.contains("unpack_sv("), "numeric leaf should skip generic unpack: {num_c}");
 
     let obj_c = emit_named("function nestedLeaf(o) { return o.inner.x + 1; }", "nestedLeaf");
@@ -787,7 +786,16 @@ fn fast_leaf_first_field_use_codegen_specializes_straight_line_only() {
 
     let put_val_c = emit_named("function copyField(dst, src) { dst.x = src.v; }", "copyField");
     assert!(put_val_c.contains("unpack_sv("), "PutById value must keep generic unpack: {put_val_c}");
-    assert!(put_val_c.contains("aot_fl_pic_slow_sv("), "generic load should outline slow probe: {put_val_c}");
+    assert!(
+        put_val_c.contains("_pic->entries[1].shape_id")
+            && put_val_c.contains("_pic->entries[2].shape_id")
+            && put_val_c.contains("_pic->entries[3].shape_id"),
+        "generic load must keep entries[1..3] own-inline probes on the hot path: {put_val_c}"
+    );
+    assert!(
+        !put_val_c.contains("aot_fl_pic_probe_sv(") && !put_val_c.contains("aot_fl_pic_slow_sv("),
+        "generic load must not route through specialized or outlined helpers: {put_val_c}"
+    );
     assert!(!put_val_c.contains("STAG_OBJECT"), "PutById value must not assume object: {put_val_c}");
 
     let by_val_c = emit_named("function idxField(o) { return o.arr[o.i]; }", "idxField");
@@ -914,8 +922,9 @@ fn aot_fast_leaf_first_field_use_parity_fallbacks_and_ubsan() {
         out.push(String(overwriteVal({ x: "ignored" })));
         out.push(String(cmpVal({ x: 1.5 }, { x: 2.5 })), String(cmpVal({ x: "b" }, { x: "a" })));
 
-        // Generic (unpack_sv) fast_leaf loads exercising `aot_fl_pic_slow_sv` via dedicated warmed
-        // PICs for polymorphic shapes, true overflow, prototype + epoch invalidation, absent, and getter.
+        // Generic (unpack_sv) fast_leaf loads exercising the 4-entry inline PIC and fallback
+        // loop for polymorphic shapes, true overflow, prototype + epoch invalidation, absent,
+        // and getter.
         for (let r = 0; r < 4; r++) {
             for (let i = 0; i < 4; i++) readGen(shapes[i]);
             readGenOvf(ovf);
@@ -975,8 +984,11 @@ fn aot_fast_leaf_first_field_use_parity_fallbacks_and_ubsan() {
         assert!(out.status.success(), "gc_stress={gc_stress} step={step:?}: {err}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
         if !gc_stress {
-            let (spent, _) = parse_fuel_from_stderr(&err);
+            let (spent, pauses) = parse_fuel_from_stderr(&err);
             assert_eq!(spent, interp_fuel, "fuel parity step={step:?}");
+            if step.is_some() {
+                assert!(pauses.unwrap_or(0) > 0, "stepped-fuel run should exercise at least one pause");
+            }
         }
     }
 }

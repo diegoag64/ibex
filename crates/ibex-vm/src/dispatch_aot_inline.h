@@ -95,87 +95,67 @@ IBEX_ALWAYS_INLINE double aot_fmod(double da, double db) {
     return fmod(da, db);
 }
 
-/* Read an own inline or overflow SmallValue slot before specialized AOT unpack.
+/* Read an own inline or overflow SmallValue slot before AOT unpack; returns SV_EMPTY on miss.
  * @ref LLP 0001#33-object-model-hidden-classes-and-inline-caches — own-slot bounds check */
-IBEX_ALWAYS_INLINE int aot_read_own_sv(
+IBEX_ALWAYS_INLINE uint32_t aot_read_own_sv(
     const uint8_t *cage,
     const uint8_t *obj,
     uint32_t icap,
-    uint32_t slot,
-    uint32_t *out_sv
+    uint32_t slot
 ) {
     if (__builtin_expect(slot < icap, 1)) {
         uint32_t sv;
         memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
-        if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
-        *out_sv = sv;
-        return 1;
+        return sv;
     }
     uint32_t ov_off;
     memcpy(&ov_off, obj + OFF_OBJ_OVERFLOW, 4);
-    if (__builtin_expect(ov_off == 0u, 0)) return 0;
+    if (__builtin_expect(ov_off == 0u, 0)) return SV_EMPTY;
     uint32_t ov_len;
     memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
     uint32_t ov_idx = slot - icap;
-    if (__builtin_expect(ov_idx >= ov_len, 0)) return 0;
+    if (__builtin_expect(ov_idx >= ov_len, 0)) return SV_EMPTY;
     uint32_t sv;
     memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)ov_idx * 4u, 4);
-    if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
-    *out_sv = sv;
-    return 1;
+    return sv;
 }
 
-/* Shared secondary fast_leaf PIC probe (entries 1..3, overflow, prototype, absent).
- * Used inline by specialized numeric/object loads and wrapped out-of-line by `aot_fl_pic_slow_sv`. */
-IBEX_ALWAYS_INLINE int aot_fl_pic_probe_sv(
+/* Shared secondary fast_leaf PIC probe (entries 1..3, overflow, prototype) for specialized
+ * numeric/object loads. Returns raw SmallValue on hit or SV_EMPTY on miss/bail (including
+ * PIC_ABSENT and getters). Caller contract: the return value must be checked by a numeric or
+ * object tag guard (which rejects SV_EMPTY = STAG_IMMEDIATE into FL_BAIL) and must never be
+ * passed directly to `unpack_sv` (which would turn a miss into ETAG_EMPTY and skips PIC_ABSENT). */
+IBEX_ALWAYS_INLINE uint32_t aot_fl_pic_probe_sv(
     const VmState *vm,
     const uint8_t *cage,
     const PicEntry *fe,
     const uint8_t *obj,
     uint32_t sh,
-    uint32_t icap,
-    uint32_t *out_sv
+    uint32_t icap
 ) {
     if (fe->shape_id != sh) {
         if (fe[1].shape_id == sh) fe++;
         else if (fe[2].shape_id == sh) fe += 2;
         else if (fe[3].shape_id == sh) fe += 3;
-        else return 0;
+        else return SV_EMPTY;
     }
     uint32_t ke = fe->kind_epoch, kd = ke & 0xffu, slot = fe->slot;
     if (kd == PIC_OWN_INLINE && slot < icap) {
-        memcpy(out_sv, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
-        return 1;
+        uint32_t sv;
+        memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
+        return sv;
     }
     if (kd == PIC_OWN_INLINE || kd == PIC_OWN_OVERFLOW) {
         if (kd == PIC_OWN_OVERFLOW) slot += fe->aux_u32;
-        return aot_read_own_sv(cage, obj, icap, slot, out_sv);
+        return aot_read_own_sv(cage, obj, icap, slot);
     }
-    if ((ke >> 8) != (vm->proto_epoch & 0x00ffffffu)) return 0;
+    if ((ke >> 8) != (vm->proto_epoch & 0x00ffffffu)) return SV_EMPTY;
     if (kd == PIC_PROTO_INLINE) {
-        memcpy(out_sv, cage + fe->aux_u32 + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
-        return 1;
+        uint32_t sv;
+        memcpy(&sv, cage + fe->aux_u32 + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
+        return sv;
     }
-    if (kd == PIC_ABSENT) {
-        *out_sv = SV_UNDEFINED;
-        return 1;
-    }
-    return 0;
-}
-
-/* Out-of-line slow PIC probe for generic fast_leaf GetById loads (everything outside an entry-0
- * own-inline hit). Kept `static` here rather than in `dispatch_aot_helpers.c` to avoid adding
- * an exported runtime ABI symbol; `cold` keeps register pressure low on monomorphic callers. */
-static IBEX_COLD __attribute__((noinline, unused)) int aot_fl_pic_slow_sv(
-    const VmState *vm,
-    const uint8_t *cage,
-    const PicEntry *fe,
-    const uint8_t *obj,
-    uint32_t sh,
-    uint32_t icap,
-    uint32_t *out_sv
-) {
-    return aot_fl_pic_probe_sv(vm, cage, fe, obj, sh, icap, out_sv);
+    return SV_EMPTY;
 }
 
 /* The headers above inline these for the interpreter, where each has a handful of users. */
