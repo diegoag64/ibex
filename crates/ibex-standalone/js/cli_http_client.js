@@ -1023,6 +1023,30 @@ export function init(host, handle) {
       if (socket) this._wrap(socket, server);
     }
     getProtocol() { return this.destroyed ? null : this._version ?? null; }
+    // @ref LLP 0019.003#51-duplex-tcp — expose the verified peer's
+    // transmitted chain, independent of the local trust configuration.
+    getPeerX509Certificate() {
+      if (this.destroyed || !this._id || this.server) return;
+      const der = host.tlsPeer(this._id,0);
+      const X509 = modules["node:crypto"]?.X509Certificate;
+      if (der && X509) return new X509(der);
+    }
+    getPeerCertificate(detailed = false) {
+      if (this.destroyed || !this._id) return null;
+      if (this.server) return {};
+      const X509 = modules["node:crypto"]?.X509Certificate;
+      let leaf, last;
+      for (let i=0;;i++) {
+        const der = host.tlsPeer(this._id,i);
+        if (!der) break;
+        const cert = X509 ? new X509(der).toLegacyObject() : {raw:Buffer.from(der)};
+        if (!leaf) leaf = cert;
+        else last.issuerCertificate = cert;
+        if (!detailed) break;
+        last = cert;
+      }
+      return leaf ?? {};
+    }
     // @ref LLP 0019.003#52-http-client — tls.connect({socket}) consumes
     // the supplied stream, including unshifted input and queued writes.
     _wrap(parent, server) {

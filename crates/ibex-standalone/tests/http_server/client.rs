@@ -116,12 +116,27 @@ for (const wrapped of [false,true]) {
   client.on('data',chunk=>data.push(chunk));
   await once(client,'secureConnect');
   assert.equal(client.getProtocol(),wrapped ? 'TLSv1.3' : 'TLSv1.2');
+  const legacy = client.getPeerCertificate();
+  assert.ok(Buffer.isBuffer(legacy.raw));
+  const original = Buffer.from(legacy.raw);
+  legacy.raw.fill(0);
+  assert.ok(client.getPeerCertificate(true).raw.equals(original));
+  const x509 = client.getPeerX509Certificate();
+  const Certificate = process.getBuiltinModule('crypto')?.X509Certificate;
+  if (Certificate) {
+    assert.ok(x509 instanceof Certificate);
+    assert.ok(x509.raw.equals(original));
+    assert.equal(legacy.subject.CN,'localhost');
+    assert.equal(legacy.fingerprint256,x509.fingerprint256);
+  } else assert.equal(x509,undefined);
   const ended = once(client,'end');
   client.write('ping');
   await ended;
   assert.equal(Buffer.concat(data).toString(),'pong');
 }
-const server = h2.createSecureServer({cert,key,allowHTTP1:true},(req,res)=>res.end(req.httpVersion));
+const server = h2.createSecureServer({cert:[cert],key:[key],requestCert:false,enableTrace:false,allowHTTP1:true},(req,res)=>res.end(req.httpVersion));
+assert.throws(()=>h2.createSecureServer({cert,key,requestCert:true}),{code:'ERR_NOT_IMPLEMENTED'});
+assert.throws(()=>h2.createSecureServer({cert,key:[key,key]}),{code:'ERR_NOT_IMPLEMENTED'});
 server.listen(0,host);
 await once(server,'listening');
 const port = server.address().port;

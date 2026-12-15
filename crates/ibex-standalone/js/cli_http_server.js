@@ -923,10 +923,18 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     return class Server extends ServerImpl {
       constructor(options = {}, listener) {
         if (typeof options === "function") { listener = options; options = {}; }
-        const {cert:certificate, key:privateKey, ...httpOptions} = options;
+        const {cert:certificate, key:privateKey, requestCert, enableTrace, ...httpOptions} = options;
+        if (requestCert || enableTrace)
+          throw error("ERR_NOT_IMPLEMENTED","Client certificate requests and TLS tracing are unavailable");
+        const single = value => {
+          if (!Array.isArray(value)) return value;
+          if (value.length !== 1)
+            throw error("ERR_NOT_IMPLEMENTED","Expected one TLS identity");
+          return value[0];
+        };
         super(httpOptions, listener);
-        const cert = certificate === undefined ? undefined : Buffer.from(certificate);
-        const key = privateKey === undefined ? undefined : Buffer.from(privateKey);
+        const cert = certificate === undefined ? undefined : Buffer.from(single(certificate));
+        const key = privateKey === undefined ? undefined : Buffer.from(single(privateKey));
         host.httpsCheck(cert, key);
         secure.set(this, {cert, key, Socket:SecureSocket});
       }

@@ -588,6 +588,29 @@ export function init(host, handle) {
     function fingerprint(data, algorithm) {
       return data[algorithm] ??= hash(algorithm,data.bytes).toUpperCase().match(/../g).join(":");
     }
+    function legacyName(text) {
+      const result = Object.create(null);
+      for (const field of text.split(/\n| \+ /)) {
+        const i = field.indexOf("=");
+        if (i < 1) continue;
+        const key = field.slice(0,i);
+        const value = field.slice(i+1).replace(/\\([,+"\\<>;=# ])/g,"$1");
+        if (result[key] === undefined) result[key] = value;
+        else result[key] = [].concat(result[key],value);
+      }
+      return result;
+    }
+    function legacyAccess(text) {
+      if (!text) return;
+      const result = Object.create(null);
+      for (const field of text.split("\n")) {
+        const i = field.indexOf(":");
+        if (i < 1) continue;
+        const value = field.slice(i+1);
+        (result[field.slice(0,i)] ??= []).push(value.startsWith('"') ? JSON.parse(value) : value);
+      }
+      return result;
+    }
     class X509Certificate {
       #data;
       constructor(buffer) {
@@ -618,6 +641,36 @@ export function init(host, handle) {
       get fingerprint256() { return fingerprint(this.#data,"sha256"); }
       get fingerprint512() { return fingerprint(this.#data,"sha512"); }
       get raw() { return this.#data.raw ??= Buffer.from(this.#data.bytes); }
+      // @ref LLP 0019.003#32-binary-data — TLS legacy objects use
+      // fresh buffers, even after a caller edits the cached raw view.
+      toLegacyObject() {
+        const data = this.#data;
+        const result = {
+          subject:legacyName(data.subject),issuer:legacyName(data.issuer),
+          subjectaltname:data.subjectAltName,infoAccess:legacyAccess(data.infoAccess),
+          ca:data.ca,modulus:undefined,exponent:undefined,
+          pubkey:data.pubkey && Buffer.from(data.pubkey),bits:undefined,
+          asn1Curve:undefined,nistCurve:undefined,
+          valid_from:data.validFrom,valid_to:data.validTo,
+          fingerprint:this.fingerprint,fingerprint256:this.fingerprint256,
+          fingerprint512:this.fingerprint512,ext_key_usage:data.keyUsage?.slice(),
+          serialNumber:data.serialNumber,raw:Buffer.from(data.bytes),
+        };
+        if (data.modulus?.length) {
+          result.modulus = asBuffer(data.modulus).toString("hex").toUpperCase();
+          result.bits = (data.modulus.length-1)*8 + 32-Math.clz32(data.modulus[0]);
+          result.exponent = "0x" + (asBuffer(data.exponent).toString("hex").replace(/^0+/,"") || "0");
+        } else if (data.curve) {
+          const curve = {
+            "1.2.840.10045.3.1.7":["prime256v1","P-256",256],
+            "1.3.132.0.34":["secp384r1","P-384",384],
+            "1.3.132.0.35":["secp521r1","P-521",521],
+            "1.3.132.0.10":["secp256k1",undefined,256],
+          }[data.curve];
+          if (curve) [result.asn1Curve,result.nistCurve,result.bits] = curve;
+        }
+        return result;
+      }
       toString() {
         const data = this.#data;
         if (!data.pem) {

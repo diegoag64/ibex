@@ -36,6 +36,20 @@ pub(super) const OPTIONS: u16 = 88;
 pub(super) const ADOPT: u16 = 148;
 pub(super) const TLS_PAIR: u16 = 149;
 pub(super) const TLS_CONTEXT: u16 = 165;
+pub(super) const TLS_PEER: u16 = 167;
+
+pub(super) const OPS: &[(&str, u16)] = &[
+    ("tcpListen", LISTEN),
+    ("tcpConnect", CONNECT),
+    ("tcpTlsPair", TLS_PAIR),
+    ("tlsContext", TLS_CONTEXT),
+    ("tlsPeer", TLS_PEER),
+    ("tcpRead", READ),
+    ("tcpWrite", WRITE),
+    ("tcpClose", CLOSE),
+    ("tcpRef", SET_REF),
+    ("tcpOptions", OPTIONS),
+];
 
 const CHUNK: usize = 64 * 1024;
 const MAX_ACCEPTED: usize = 1024;
@@ -70,6 +84,7 @@ struct Handle {
     reading: bool,
     writing: bool,
     tls_ready: bool,
+    peer: Box<[rustls_pki_types::CertificateDer<'static>]>,
     acceptor: Option<tokio_rustls::TlsAcceptor>,
     cancel: Option<oneshot::Sender<()>>,
     requests: Option<mpsc::Sender<Request>>,
@@ -134,6 +149,7 @@ impl Task {
                     reading: false,
                     writing: false,
                     tls_ready: false,
+                    peer: Box::default(),
                     acceptor: None,
                     cancel: Some(stop),
                     requests,
@@ -444,6 +460,7 @@ struct Negotiated {
     version: &'static str,
     alpn: Option<Vec<u8>>,
     name: Option<String>,
+    peer: Box<[rustls_pki_types::CertificateDer<'static>]>,
 }
 
 impl Negotiated {
@@ -456,6 +473,7 @@ impl Negotiated {
             },
             alpn: session.alpn_protocol().map(<[u8]>::to_vec),
             name: name.map(str::to_owned),
+            peer: session.peer_certificates().unwrap_or_default().into(),
         }
     }
 
@@ -1038,6 +1056,18 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             Ok(Value::UNDEFINED)
         }
         TLS_CONTEXT => create_context(vm, arg(0), arg(1), arg(2), number(3) as u8),
+        // @ref LLP 0019.003#51-duplex-tcp — copy the requested public
+        // certificate only when JS inspects a completed handshake.
+        TLS_PEER => {
+            let der = EVENT_LOOP.with_borrow(|el| {
+                let socket = el.tcp.entries.get(&id)?;
+                Some(socket.peer.get(number(1) as usize)?.as_ref().to_vec())
+            });
+            match der {
+                Some(bytes) => alloc_u8_array(vm, bytes),
+                None => Ok(Value::UNDEFINED),
+            }
+        }
         TLS_PAIR if arg(0).is_number() => {
             // Clone the listener's config before the application can close
             // it. Established connections outlive the listening socket.
@@ -1153,7 +1183,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
 }
 
 pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Result<(), VmError> {
-    let TcpEvent(id, notice) = event;
+    let TcpEvent(id, mut notice) = event;
     let live = EVENT_LOOP.with(|el| {
         let mut el = el.borrow_mut();
         if matches!(notice, Notice::Closed) {
@@ -1162,8 +1192,13 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
         let Some(h) = el.tcp.entries.get_mut(&id) else {
             return false;
         };
-        match notice {
-            Notice::Secure(_) => h.tls_ready = true,
+        if matches!(notice, Notice::Secure(_)) {
+            h.tls_ready = true;
+        }
+        match &mut notice {
+            Notice::Secure(info) | Notice::Connected(_, Some(info)) => {
+                h.peer = std::mem::take(&mut info.peer);
+            }
             Notice::Written | Notice::Finish => h.writing = false,
             Notice::Data(_) | Notice::End => h.reading = false,
             _ => {}

@@ -471,6 +471,17 @@ const y = new X509Certificate(der);
 const z = new X509Certificate(pem.toString()+pem.toString());
 padded.fill(0);
 x.raw.fill(0);
+const legacy = x.toLegacyObject();
+assert.equal(legacy.subject.CN,'localhost');
+assert.equal(legacy.issuer.CN,'localhost');
+assert.equal(legacy.subjectaltname,x.subjectAltName);
+assert.equal(legacy.bits,2048);
+assert.equal(legacy.exponent,'0x10001');
+assert.equal(legacy.modulus.length,512);
+assert.equal(legacy.fingerprint256,y.fingerprint256);
+assert.ok(legacy.raw.equals(y.raw));
+legacy.raw.fill(0);
+assert.ok(x.toLegacyObject().raw.equals(y.raw));
 for (const other of [y,z]) {
   assert.equal(other.toJSON(),pem.toString());
   assert.equal(x.toString(),other.toString());

@@ -1053,17 +1053,9 @@ fn install_cli_host_inner(
                 dns_ops::install(vm, r_b, &mut ops)?;
                 ops.push(("tcpAdopt", tcp_ops::ADOPT));
             }
+            ops.push(("dgram", dgram_ops::OP));
+            ops.extend_from_slice(tcp_ops::OPS);
             ops.extend_from_slice(&[
-                ("dgram", dgram_ops::OP),
-                ("tcpListen", tcp_ops::LISTEN),
-                ("tcpConnect", tcp_ops::CONNECT),
-                ("tcpTlsPair", tcp_ops::TLS_PAIR),
-                ("tlsContext", tcp_ops::TLS_CONTEXT),
-                ("tcpRead", tcp_ops::READ),
-                ("tcpWrite", tcp_ops::WRITE),
-                ("tcpClose", tcp_ops::CLOSE),
-                ("tcpRef", tcp_ops::SET_REF),
-                ("tcpOptions", tcp_ops::OPTIONS),
                 ("httpParseHead", http_client_ops::PARSE_HEAD),
                 ("h2Connect", http2_ops::CONNECT),
                 ("h2Request", http2_ops::REQUEST),
@@ -1292,7 +1284,7 @@ fn dispatch_cli_host(
         #[cfg(all(feature = "net", unix))]
         dns_ops::LOOKUP | dns_ops::QUERY_ID => dns_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
-        tcp_ops::LISTEN..=tcp_ops::OPTIONS | tcp_ops::TLS_PAIR | tcp_ops::TLS_CONTEXT => tcp_ops::dispatch(vm, args, op),
+        tcp_ops::LISTEN..=tcp_ops::OPTIONS | tcp_ops::TLS_PAIR | tcp_ops::TLS_CONTEXT | tcp_ops::TLS_PEER => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
         dgram_ops::OP => dgram_ops::dispatch(vm, args),
         #[cfg(all(feature = "net", unix))]

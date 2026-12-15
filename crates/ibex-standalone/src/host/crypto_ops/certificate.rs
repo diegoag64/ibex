@@ -9,7 +9,11 @@ use ibex_vm::{Vm, object::alloc_object_with_proto};
 use std::fmt::Write;
 use x509_cert::{
     Certificate,
-    der::{Decode, pem},
+    der::{
+        Decode, Encode, Reader,
+        asn1::{AnyRef, UintRef},
+        pem,
+    },
     ext::pkix::{
         AuthorityInfoAccessSyntax, BasicConstraints, ExtendedKeyUsage, SubjectAltName,
         name::GeneralName,
@@ -118,6 +122,19 @@ fn date(time: Time) -> String {
     )
 }
 
+// Decode the two public integers without importing a signing key. A
+// certificate can have valid metadata but an unsupported or invalid SPKI.
+fn rsa_parts(key: &[u8]) -> Option<(&[u8], &[u8])> {
+    AnyRef::from_der(key)
+        .ok()?
+        .sequence(|reader| {
+            let modulus: UintRef<'_> = reader.decode()?;
+            let exponent: UintRef<'_> = reader.decode()?;
+            Ok((modulus.as_bytes(), exponent.as_bytes()))
+        })
+        .ok()
+}
+
 pub(super) fn parse(vm: &mut Vm, input: Value) -> Result<Value, Value> {
     let Some(raw) = certificate_der(extract_bytes(vm, input)?) else {
         return Ok(Value::UNDEFINED);
@@ -195,6 +212,35 @@ pub(super) fn parse(vm: &mut Vm, input: Value) -> Result<Value, Value> {
             let oids = usage.0.iter().map(ToString::to_string).collect::<Vec<_>>();
             let list = alloc_str_array(vm, &oids)?;
             set_prop(vm, root, "keyUsage", list)?;
+        }
+        let key = &tbs.subject_public_key_info;
+        let algorithm = key.algorithm.oid.to_string();
+        if matches!(
+            algorithm.as_str(),
+            "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10"
+        ) {
+            if let Some((modulus, exponent)) = key.subject_public_key.as_bytes().and_then(rsa_parts)
+            {
+                let n = alloc_u8_array(vm, modulus.to_vec())?;
+                set_prop(vm, root, "modulus", n)?;
+                let e = alloc_u8_array(vm, exponent.to_vec())?;
+                set_prop(vm, root, "exponent", e)?;
+            }
+            if let Ok(spki) = key.to_der() {
+                let public = alloc_u8_array(vm, spki)?;
+                set_prop(vm, root, "pubkey", public)?;
+            }
+        } else if algorithm == "1.2.840.10045.2.1"
+            && let Some(point) = key.subject_public_key.as_bytes()
+        {
+            let public = alloc_u8_array(vm, point.to_vec())?;
+            set_prop(vm, root, "pubkey", public)?;
+            if let Some(parameters) = &key.algorithm.parameters
+                && let Ok(curve) = parameters.decode_as::<x509_cert::der::asn1::ObjectIdentifier>()
+            {
+                let name = alloc_str_val(vm, &curve.to_string())?;
+                set_prop(vm, root, "curve", name)?;
+            }
         }
         let bytes = alloc_u8_array(vm, raw)?;
         set_prop(vm, root, "bytes", bytes)?;
