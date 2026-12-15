@@ -1,4 +1,5 @@
 //! Standalone foreign toolchain fixture. See LLP 0011.000 § Evaluation.
+mod bytes;
 #[path = "../shared_pages.rs"]
 mod driver;
 mod measure;
@@ -37,6 +38,7 @@ fn run(name: &str, vt: IbexNativeVTable) {
 fn main() {
     if std::env::args().any(|arg| arg == "--time") {
         measure::direct();
+        measure::schema_sizes();
     }
     let mut data = driver::Data {
         slab: driver::page(4096),
@@ -59,6 +61,7 @@ fn main() {
             let mut vt = kotlin_inbox(std::env::args().any(|arg| arg == "--time") as i32);
             check_kotlin_tables(vt);
             run("Kotlin", vt);
+            bytes::run(std::env::args().any(|arg| arg == "--time" || arg == "--bytes"));
             kotlin_release(&mut vt);
         }
     }

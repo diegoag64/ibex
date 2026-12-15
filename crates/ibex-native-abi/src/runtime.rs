@@ -123,7 +123,8 @@ struct NoopHooks;
 impl NativeHostHooks for NoopHooks {}
 
 pub(crate) struct RegisteredModule {
-    pub(crate) binding: NativeModuleBinding,
+    // @ref LLP 0011.003#small-calls — keep declarations alive after releasing the host borrow.
+    pub(crate) binding: Rc<NativeModuleBinding>,
     pub(crate) class_protos: HashMap<u16, HostRoot>,
     pub(crate) class_atoms: HashMap<u16, u32>,
 }
@@ -339,7 +340,7 @@ impl NativeModuleHost {
                 .configure_event_ring(module_id, ev.event_id, ev.overflow, ev.capacity);
         }
         st.modules.push(RegisteredModule {
-            binding,
+            binding: Rc::new(binding),
             class_protos: HashMap::new(),
             class_atoms: HashMap::new(),
         });
@@ -397,15 +398,16 @@ impl NativeModuleHost {
         module_name: &str,
         principal: &str,
     ) -> Result<Value, VmError> {
-        let (module_id, schema) = {
+        let (module_id, binding) = {
             let st = self.state.borrow();
             let Some(&mid) = st.module_by_name.get(module_name) else {
                 return Err(VmError::Internal(format!(
                     "native module '{module_name}' is not registered"
                 )));
             };
-            (mid, st.modules[mid as usize].binding.schema.clone())
+            (mid, Rc::clone(&st.modules[mid as usize].binding))
         };
+        let schema = &binding.schema;
 
         let sym_dispose = ensure_symbol_dispose(vm)?;
         let ns_ptr = alloc_object_with_proto(vm, HeapPtr32::NULL, 32)
@@ -415,7 +417,7 @@ impl NativeModuleHost {
         // 1. Set up ES classes (shared prototype + private atom + per-package ctor).
         for cls in &schema.classes {
             if let Err(e) =
-                self.build_class(vm, module_id, &schema, cls, sym_dispose, r_ns, principal)
+                self.build_class(vm, module_id, schema, cls, sym_dispose, r_ns, principal)
             {
                 vm.pop_roots(r_ns);
                 return Err(e);
@@ -661,16 +663,16 @@ impl NativeModuleHost {
         this_val: Option<Value>,
         args: &[Value],
     ) -> Result<Value, Value> {
-        let (schema, vtable, op) = {
+        let binding = {
             let st = self.state.borrow();
             if st.in_sync_call {
                 return Err(vm.make_type_error("re-entrant native module sync call refused"));
             }
-            let m = &st.modules[module_id as usize];
-            let Some(op) = m.binding.schema.find_op(op_id).cloned() else {
-                return Err(vm.make_type_error("unknown native module operation"));
-            };
-            (m.binding.schema.clone(), m.binding.vtable, op)
+            Rc::clone(&st.modules[module_id as usize].binding)
+        };
+        let schema = &binding.schema;
+        let Some(op) = schema.find_op(op_id) else {
+            return Err(vm.make_type_error("unknown native module operation"));
         };
 
         // 1. Encode positional arguments into IBW1 (and track any Handle keys used in async calls).
@@ -720,7 +722,7 @@ impl NativeModuleHost {
         let explicit_params = &op.params[arg_offset..];
         for (i, param) in explicit_params.iter().enumerate() {
             let val = args.get(i).copied().unwrap_or(Value::UNDEFINED);
-            encode_js_value(vm, &schema, &param.ty, val, &mut writer, &mut codec, 0)?;
+            encode_js_value(vm, schema, &param.ty, val, &mut writer, &mut codec, 0)?;
         }
 
         // Check optional trailing `{ signal?: AbortSignal }` for async operations.
@@ -741,7 +743,7 @@ impl NativeModuleHost {
                 &effective_principal,
                 module_id,
                 &schema.module_name,
-                &op,
+                op,
                 &payload,
                 default_ctx,
             )
@@ -752,9 +754,9 @@ impl NativeModuleHost {
                 vm,
                 module_id,
                 &effective_principal,
-                &schema,
-                &vtable,
-                &op,
+                schema,
+                &binding.vtable,
+                op,
                 &payload,
                 decision,
             );
@@ -764,9 +766,9 @@ impl NativeModuleHost {
             vm,
             module_id,
             &effective_principal,
-            &schema,
-            &vtable,
-            &op,
+            schema,
+            &binding.vtable,
+            op,
             &payload,
             decision,
             opt_signal,

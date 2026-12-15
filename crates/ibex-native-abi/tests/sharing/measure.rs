@@ -56,6 +56,38 @@ fn time(name: &str, mut work: impl FnMut()) {
 }
 
 pub fn bench(vm: &mut Vm, host: &NativeModuleHost) {
+    // @ref LLP 0011.003#small-calls — same native operation and hooks for each access.
+    super::driver::eval(
+        vm,
+        r#"
+        const live = Object.defineProperty({}, "value", {get: inbox.sequence});
+        globalThis.method = () => inbox.sequence();
+        globalThis.property = () => live.value;
+        globalThis.add = () => inbox.increment(41);
+        globalThis.control = () => 42;
+        return property() + 1 === method() && add() === control();
+    "#,
+    );
+    for name in ["control", "add", "method", "property"] {
+        let first = Instant::now();
+        let mut last = vm.call_global(name, &[]).unwrap().as_f64().unwrap();
+        println!("{name} first timed call {} ns", first.elapsed().as_nanos());
+        for _ in 0..5000 {
+            last = vm.call_global(name, &[]).unwrap().as_f64().unwrap();
+        }
+        time(name, || {
+            let n = vm.call_global(name, &[]).unwrap().as_f64().unwrap();
+            assert_eq!(
+                n,
+                if matches!(name, "method" | "property") {
+                    last + 1.
+                } else {
+                    42.
+                }
+            );
+            last = n;
+        });
+    }
     super::driver::eval(
         vm,
         r#"
@@ -124,5 +156,37 @@ pub fn coupled_window(vm: &mut Vm, timing: bool) {
             let result = vm.call_global("windowOnly", &[]).unwrap();
             assert_eq!(result.as_f64(), Some(174.));
         });
+    }
+}
+
+// Vary unrelated declarations while keeping the first operation identical.
+pub fn schema_sizes() {
+    let mut data = super::driver::Data {
+        slab: super::driver::page(1),
+        saw_address: false,
+    };
+    for count in [1, 64] {
+        let mut s = super::driver::schema("inbox");
+        let op = s.find_op(9).unwrap().clone();
+        s.ops = vec![op.clone()];
+        for i in 1..count {
+            s.ops.push(OpDecl {
+                name: format!("other{i}"),
+                op_id: 9 + i,
+                ..op.clone()
+            });
+        }
+        let mut vm = Vm::new(Default::default()).unwrap();
+        let host = NativeModuleHost::new(1, 1, 1);
+        let vt = super::driver::rust_table(&mut data, &s);
+        super::driver::install(&host, &mut vm, s, vt);
+        super::driver::eval(
+            &mut vm,
+            "globalThis.add = () => inbox.increment(41); return add() === 42;",
+        );
+        time(&format!("schema({count})"), || {
+            assert_eq!(vm.call_global("add", &[]).unwrap().as_f64(), Some(42.));
+        });
+        host.teardown(&mut vm);
     }
 }
