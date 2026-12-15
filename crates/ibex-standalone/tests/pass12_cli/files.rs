@@ -390,6 +390,149 @@ fn run_in_file_hosts(name: &str, script: &str) {
     }
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — query live OS and VM counters after startup.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn process_resource_and_heap_samples() {
+    run_in_file_hosts(
+        "process_samples",
+        r#"
+import assert from 'node:assert/strict';
+import {cpuUsage,threadCpuUsage,resourceUsage,availableMemory,constrainedMemory} from 'node:process';
+import {getHeapStatistics,getHeapSpaceStatistics} from 'node:v8';
+assert.equal(cpuUsage, process.cpuUsage);
+for (const sample of [cpuUsage, threadCpuUsage]) {
+  const before = sample();
+  const diff = sample(before);
+  for (const value of [before.user, before.system, diff.user, diff.system])
+    assert.ok(Number.isInteger(value) && value >= 0);
+  assert.throws(() => sample({user:0}), {code:'ERR_INVALID_ARG_TYPE'});
+  assert.throws(() => sample({user:-1,system:0}), {code:'ERR_INVALID_ARG_VALUE'});
+}
+const cpu = cpuUsage(), usage = resourceUsage();
+assert.equal(Object.keys(usage).length, 16);
+assert.ok(usage.userCPUTime >= cpu.user && usage.systemCPUTime >= cpu.system);
+assert.ok(usage.maxRSS > 0);
+for (const value of [availableMemory(), constrainedMemory()])
+  assert.ok(Number.isInteger(value) && value >= 0);
+const spaces = getHeapSpaceStatistics();
+assert.deepEqual(spaces.map(s => s.space_name), ['template_space','new_space','old_space']);
+const limit = getHeapStatistics().heap_size_limit;
+for (const s of spaces) {
+  assert.ok(s.space_used_size >= 0 && s.space_used_size <= s.physical_space_size);
+  assert.ok(s.physical_space_size <= s.space_size);
+  assert.ok(s.space_available_size >= 0 && s.space_available_size <= limit);
+  assert.ok(s.space_available_size + s.space_used_size <= s.space_size);
+}
+console.log('ok');
+"#,
+    );
+}
+
+// @ref LLP 0019.003#45-worker-threads — query the worker thread without granting process control.
+#[cfg(all(feature = "workers", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn process_worker_thread_usage() {
+    let dir = TempDir::new("worker_samples");
+    std::fs::write(
+        dir.path().join("cpu.cjs"),
+        r#"
+const {Worker} = require('node:worker_threads');
+const assert = require('node:assert/strict');
+const worker = new Worker(`
+  const start = process.threadCpuUsage();
+  const usage = process.resourceUsage();
+  const {user, system} = process.threadCpuUsage(start);
+  require('node:worker_threads').parentPort.postMessage([user,system,usage.maxRSS,typeof process.kill]);
+`, {eval:true});
+worker.on('message', ([user,system,rss,kill]) => {
+  assert.ok(user >= 0 && system >= 0 && rss > 0);
+  assert.equal(kill, 'undefined');
+  console.log('ok');
+});
+"#,
+    )
+    .unwrap();
+    assert_eq!(run_node_fixture(&dir, "cpu.cjs", &[]), "ok\n");
+}
+
+// @ref LLP 0019.003#49-performance-timeline — sampling must never keep a program alive.
+#[test]
+fn process_ref_protocol_and_delay_histogram() {
+    run_in_file_hosts(
+        "process_delay",
+        r#"
+import assert from 'node:assert/strict';
+import {ref,unref} from 'node:process';
+import {monitorEventLoopDelay} from 'node:perf_hooks';
+const timer = setTimeout(() => process.exit(9), 10000);
+unref(timer);
+assert.equal(timer.hasRef(), false);
+ref(timer);
+assert.equal(timer.hasRef(), true);
+const target = {ref(){assert.fail()}, [Symbol.for('nodejs.ref')](){this.called = true}};
+ref(target);
+assert.ok(target.called);
+assert.throws(() => monitorEventLoopDelay({resolution:'1'}), {code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(() => monitorEventLoopDelay({resolution:0}), {code:'ERR_OUT_OF_RANGE'});
+const h = monitorEventLoopDelay({resolution:2});
+assert.equal(h.record, undefined);
+assert.equal(h.enable(), true);
+assert.equal(h.enable(), false);
+for (let i=0; i<2; ++i) {
+  while (!h.count) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(h.min > 0 && h.mean >= h.min && h.max >= h.mean);
+  assert.ok(h.percentile(90) > 0);
+  h.reset();
+  assert.equal(h.count, 0);
+}
+h[Symbol.dispose]();
+assert.equal(h.disable(), false);
+assert.equal(h.enable(), true);
+clearTimeout(timer);
+console.log('ok');
+"#,
+    );
+}
+
+// @ref LLP 0019.003#44-child-processes — probe only the child owned by this test.
+#[cfg(unix)]
+#[test]
+fn process_signal_zero_and_termination_by_pid() {
+    run_in_file_hosts(
+        "process_signal",
+        r#"
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {constants} from 'node:os';
+import {kill} from 'node:process';
+const guard = setTimeout(() => process.exit(9), 10000);
+const child = spawn('cat');
+const closed = once(child, 'close');
+try {
+  const ready = once(child.stdout, 'data');
+  child.stdin.write('ready');
+  await ready;
+  assert.ok(child.pid > 0);
+  assert.equal(kill(String(child.pid), 0), true);
+  assert.throws(() => kill(child.pid + 0.5, 0), {code:'ERR_INVALID_ARG_TYPE'});
+  assert.throws(() => kill(child.pid, 'NO_SIGNAL'), {code:'ERR_UNKNOWN_SIGNAL'});
+  assert.throws(() => kill(child.pid, 987), {code:'EINVAL', syscall:'kill'});
+  assert.equal(kill(child.pid), true);
+  assert.deepEqual(await closed, [null,'SIGTERM']);
+  assert.throws(() => kill(child.pid, 0), {
+    code:'ESRCH', errno:-constants.errno.ESRCH, syscall:'kill', message:'kill ESRCH'
+  });
+} finally {
+  if (child.exitCode === null && !child.signalCode) child.kill();
+  clearTimeout(guard);
+}
+console.log('ok');
+"#,
+    );
+}
+
 // @ref LLP 0019.003#44-child-processes — keep reads and writes independent across stdio slots.
 #[cfg(unix)]
 #[test]

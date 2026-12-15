@@ -471,12 +471,18 @@ impl Heap {
         }
     }
 
+    /// Occupied and reserved bytes of the active old generation. The
+    /// collector's evacuation destination is not a second allocation pool.
+    #[inline]
+    pub fn old_space_usage(&self) -> (usize, usize) {
+        ((self.old_ptr - self.active_old_start()) as usize, self.old_space_size as usize)
+    }
+
     /// Unified realm byte accounting (live cage + external >16 KiB + HostArena + aux tables).
     #[inline]
     pub fn charged_bytes(&self) -> usize {
         let nursery_used = (self.nursery_ptr - self.nursery_start) as usize;
-        let old_start = self.active_old_start();
-        let old_used = (self.old_ptr - old_start) as usize;
+        let (old_used, _) = self.old_space_usage();
         let arena_bytes = self
             .host_arena
             .as_ref()

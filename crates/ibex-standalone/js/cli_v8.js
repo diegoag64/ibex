@@ -320,5 +320,19 @@ export function init(host, handle) {
     encode(value) { return encode(value,true); },
     decode(input) { return decode(input,true); },
   };
-  Object.assign(handle._ctx.modules["node:v8"], {serialize, deserialize});
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — expose the
+  // collector's actual regions. They share one allocation budget.
+  function getHeapSpaceStatistics() {
+    const stats = host.heapStats(true);
+    function space(space_name, space_size, space_used_size, physical_space_size = space_used_size) {
+      return {space_name,space_size,space_used_size,
+        space_available_size:Math.min(space_size-space_used_size,stats.available),physical_space_size};
+    }
+    return [
+      space("template_space",stats.templateSize,stats.template),
+      space("new_space",stats.youngSize,stats.young,stats.youngTouched),
+      space("old_space",stats.oldSize,stats.old),
+    ];
+  }
+  Object.assign(handle._ctx.modules["node:v8"], {serialize, deserialize, getHeapSpaceStatistics});
 }

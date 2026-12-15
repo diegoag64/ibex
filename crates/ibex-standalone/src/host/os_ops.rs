@@ -306,7 +306,7 @@ mod platform {
         Ok(len)
     }
 
-    pub(super) fn free_memory() -> io::Result<f64> {
+    pub(super) fn memory(available: bool) -> io::Result<f64> {
         let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
         let mut count = libc::HOST_VM_INFO64_COUNT;
         // SAFETY: HOST_VM_INFO64_COUNT sizes this exact buffer in integer_t units.
@@ -321,7 +321,12 @@ mod platform {
             {
                 return Err(io::Error::other("Cannot read memory statistics"));
             }
-            stats.assume_init().free_count
+            let stats = stats.assume_init();
+            let mut pages = u64::from(stats.free_count);
+            if available {
+                pages += u64::from(stats.inactive_count) + u64::from(stats.purgeable_count);
+            }
+            pages
         };
         Ok(pages as f64 * sysconf(libc::_SC_PAGESIZE)? as f64)
     }
@@ -403,7 +408,13 @@ mod platform {
     use super::*;
     use std::fs::read_to_string;
 
-    pub(super) fn free_memory() -> io::Result<f64> {
+    pub(super) fn memory(available: bool) -> io::Result<f64> {
+        if available
+            && let Some((limit, Some(current))) = super::cgroup::memory()
+            && limit as f64 <= total_memory()?
+        {
+            return Ok(limit.saturating_sub(current) as f64);
+        }
         if let Ok(mem) = read_to_string("/proc/meminfo")
             && let Some(kb) = mem
                 .lines()
@@ -477,6 +488,107 @@ fn total_memory() -> io::Result<f64> {
     Ok(sysconf(libc::_SC_PHYS_PAGES)? as f64 * sysconf(libc::_SC_PAGESIZE)? as f64)
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod cgroup;
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — an OS constraint
+// is independent of the per-VM heap budget and of current free memory.
+fn constrained_memory() -> f64 {
+    let limits = [libc::RLIMIT_AS, libc::RLIMIT_DATA]
+        .into_iter()
+        .filter_map(|kind| {
+            let mut value = MaybeUninit::<libc::rlimit>::uninit();
+            // SAFETY: read the output only on a successful getrlimit call.
+            let soft = unsafe {
+                if libc::getrlimit(kind, value.as_mut_ptr()) != 0 {
+                    return None;
+                }
+                value.assume_init().rlim_cur
+            };
+            (soft != libc::RLIM_INFINITY).then_some(soft as f64)
+        });
+    #[cfg(target_os = "linux")]
+    let limits = limits.chain(cgroup::memory().map(|(limit, _)| limit as f64));
+    limits.reduce(f64::min).unwrap_or(0.0)
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — all CPU durations
+// are microseconds. Query the calling OS thread for worker-local usage.
+#[cfg(target_os = "macos")]
+fn thread_usage() -> io::Result<Vec<Field>> {
+    let mut info = MaybeUninit::<libc::thread_basic_info>::uninit();
+    let mut count = libc::THREAD_BASIC_INFO_COUNT;
+    // SAFETY: borrow the current pthread's Mach port, avoiding the new
+    // send right acquired by mach_thread_self on every sample.
+    let info = unsafe {
+        let port = libc::pthread_mach_thread_np(libc::pthread_self());
+        let status = libc::thread_info(
+            port,
+            libc::THREAD_BASIC_INFO as libc::thread_flavor_t,
+            info.as_mut_ptr().cast(),
+            &mut count,
+        );
+        if status != libc::KERN_SUCCESS || count != libc::THREAD_BASIC_INFO_COUNT {
+            return Err(io::Error::other("Cannot read thread CPU time"));
+        }
+        info.assume_init()
+    };
+    let micros = |t: libc::time_value_t| Number(t.seconds as f64 * 1e6 + t.microseconds as f64);
+    Ok(vec![micros(info.user_time), micros(info.system_time)])
+}
+
+fn usage(op: &str) -> io::Result<Vec<Field>> {
+    #[cfg(target_os = "macos")]
+    if op == "threadCpuUsage" {
+        return thread_usage();
+    }
+    let who = libc::RUSAGE_SELF;
+    #[cfg(target_os = "linux")]
+    let who = if op == "threadCpuUsage" {
+        libc::RUSAGE_THREAD
+    } else {
+        who
+    };
+    let mut sample = MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage writes to this caller-owned structure before we read it.
+    let r = unsafe {
+        if libc::getrusage(who, sample.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        sample.assume_init()
+    };
+    let micros = |t: libc::timeval| Number(t.tv_sec as f64 * 1e6 + t.tv_usec as f64);
+    let mut fields = vec![micros(r.ru_utime), micros(r.ru_stime)];
+    if op == "resourceUsage" {
+        // Darwin reports bytes. Node and Linux use KiB.
+        let rss = if cfg!(target_os = "macos") {
+            r.ru_maxrss / 1024
+        } else {
+            r.ru_maxrss
+        };
+        fields.extend(
+            [
+                rss,
+                r.ru_ixrss,
+                r.ru_idrss,
+                r.ru_isrss,
+                r.ru_minflt,
+                r.ru_majflt,
+                r.ru_nswap,
+                r.ru_inblock,
+                r.ru_oublock,
+                r.ru_msgsnd,
+                r.ru_msgrcv,
+                r.ru_nsignals,
+                r.ru_nvcsw,
+                r.ru_nivcsw,
+            ]
+            .map(|n| Number(n as f64)),
+        );
+    }
+    Ok(fields)
+}
+
 fn priority(vm: &mut Vm, args: &[Value], set: bool) -> Result<Value, Value> {
     let int = |index: usize| {
         args.get(index)
@@ -545,10 +657,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             let text = uname(op).map_err(|e| throw_errno(vm, &e, "uname", None))?;
             return alloc_str_val(vm, &text);
         }
-        "totalmem" | "freemem" | "uptime" => {
+        "cpuUsage" | "threadCpuUsage" | "resourceUsage" => usage(op),
+        "totalmem" | "freemem" | "availableMemory" | "constrainedMemory" | "uptime" => {
             let value = match op {
                 "totalmem" => total_memory(),
-                "freemem" => platform::free_memory(),
+                "freemem" | "availableMemory" => platform::memory(op == "availableMemory"),
+                "constrainedMemory" => Ok(constrained_memory()),
                 _ => platform::uptime(),
             }
             .map_err(|e| throw_errno(vm, &e, op, None))?;

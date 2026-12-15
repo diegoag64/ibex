@@ -311,6 +311,71 @@ export function init(host, handle, listenerAccess, comparisons) {
       {code:"ERR_INVALID_ARG_TYPE"});
   }
   handle._ctx.argumentTypeError = argumentTypeError;
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — query on each
+  // call so snapshots and workers measure their own process and thread.
+  if (host.osQuery) {
+    function cpuSample(query, previous) {
+      if (previous) {
+        if (typeof previous !== "object" || Array.isArray(previous))
+          throw argumentTypeError("prevValue","object",previous);
+        for (const field of ["user","system"]) {
+          const value = previous[field];
+          const key = "prevValue." + field;
+          if (typeof value !== "number") throw argumentTypeError(key,"number",value);
+          if (!(value >= 0 && value <= Number.MAX_SAFE_INTEGER)) {
+            throw Object.assign(new RangeError("The property '" + key + "' is invalid. Received " + value),
+              {code:"ERR_INVALID_ARG_VALUE"});
+          }
+        }
+      }
+      const [user,system] = host.osQuery(query);
+      return previous ? {user:user-previous.user, system:system-previous.system} : {user,system};
+    }
+    proc.cpuUsage = function cpuUsage(previous) { return cpuSample("cpuUsage",previous); };
+    proc.threadCpuUsage = function threadCpuUsage(previous) { return cpuSample("threadCpuUsage",previous); };
+    proc.resourceUsage = function resourceUsage() {
+      const [userCPUTime,systemCPUTime,maxRSS,sharedMemorySize,unsharedDataSize,unsharedStackSize,
+        minorPageFault,majorPageFault,swappedOut,fsRead,fsWrite,ipcSent,ipcReceived,signalsCount,
+        voluntaryContextSwitches,involuntaryContextSwitches] = host.osQuery("resourceUsage");
+      return {userCPUTime,systemCPUTime,maxRSS,sharedMemorySize,unsharedDataSize,unsharedStackSize,
+        minorPageFault,majorPageFault,swappedOut,fsRead,fsWrite,ipcSent,ipcReceived,signalsCount,
+        voluntaryContextSwitches,involuntaryContextSwitches};
+    };
+    proc.availableMemory = function availableMemory() { return host.osQuery("availableMemory"); };
+    proc.constrainedMemory = function constrainedMemory() { return host.osQuery("constrainedMemory"); };
+  }
+  if (handle._ctx.standalone) {
+    function toggleRef(target,key) {
+      if (target == null) return;
+      const fn = target[Symbol.for("nodejs." + key)] || target[key];
+      if (typeof fn === "function") Reflect.apply(fn,target,[]);
+    }
+    proc.ref = function ref(target) { toggleRef(target,"ref"); };
+    proc.unref = function unref(target) { toggleRef(target,"unref"); };
+  }
+  // @ref LLP 0019.003#44-child-processes — preserve the public method's
+  // return value and errno fields even for callers probing with signal 0.
+  if (host.processKill) {
+    proc._kill = (pid,signal) => host.processKill(Number(pid),signal);
+    proc.kill = function kill(pid,signal) {
+      if (pid != (pid | 0)) throw argumentTypeError("pid","number",pid);
+      if (signal !== (signal | 0)) {
+        const name = signal || "SIGTERM";
+        const signals = modules["node:os"].constants.signals;
+        if (!Object.hasOwn(signals,name)) {
+          const label = typeof name === "string" ? name : utilInspect(name);
+          throw Object.assign(new TypeError("Unknown signal: " + label),{code:"ERR_UNKNOWN_SIGNAL"});
+        }
+        signal = signals[name];
+      }
+      const errno = proc._kill(pid,signal);
+      if (errno) {
+        const code = getSystemErrorName(errno);
+        throw Object.assign(new Error("kill " + code),{errno,code,syscall:"kill"});
+      }
+      return true;
+    };
+  }
   function callbackify(original) {
     if (typeof original !== "function") throw argumentTypeError("original", "function", original);
     function callbackified(...args) {
@@ -1143,7 +1208,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   function histogramRange(name) {
     throw Object.assign(new RangeError(name + " is out of range"), {code:"ERR_OUT_OF_RANGE"});
   }
-  class RecordableHistogram {
+  class Histogram {
     constructor({lowest = 1, highest = Number.MAX_SAFE_INTEGER, figures = 3} = {}) {
       lowest = Number(lowest);
       highest = Number(highest);
@@ -1161,13 +1226,6 @@ export function init(host, handle, listenerAccess, comparisons) {
       this._min = Infinity;
       this._last = undefined;
     }
-    record(value) {
-      if (typeof value === "bigint") value = Number(value);
-      if (typeof value !== "number")
-        throw Object.assign(new TypeError("Value must be a number or bigint"), {code:"ERR_INVALID_ARG_TYPE"});
-      if (!Number.isSafeInteger(value) || value < 1) histogramRange("val");
-      this._record(value,1);
-    }
     _record(value, count) {
       if (value >= this._limit) { this._exceeds += count; return; }
       const width = 2 ** Math.max(this._unit,Math.floor(Math.log2(value)) - this._bits);
@@ -1182,15 +1240,6 @@ export function init(host, handle, listenerAccess, comparisons) {
       this._min = Math.min(this._min,low);
       this._max = Math.max(this._max,bin.high);
       this._sum += bin.center * count;
-    }
-    recordDelta() {
-      const now = host.hrTimeNs();
-      if (this._last !== undefined) this.record(Math.max(1, Math.floor(now - this._last)));
-      this._last = now;
-    }
-    add(other) {
-      if (!(other instanceof RecordableHistogram)) throw new TypeError("Expected a histogram");
-      for (const bin of other._bins.values()) this._record(bin.low,bin.count);
     }
     get count() { return this._count; }
     get min() { return this._count ? this._min : Number(this.minBigInt); }
@@ -1235,7 +1284,62 @@ export function init(host, handle, listenerAccess, comparisons) {
       return {count,min,max,mean,exceeds,stddev,percentiles:Object.fromEntries(percentiles)};
     }
   }
-  const perfHooks = { createHistogram: options => new RecordableHistogram(options), performance: globalThis.performance, Performance: globalThis.Performance };
+  class RecordableHistogram extends Histogram {
+    record(value) {
+      if (typeof value === "bigint") value = Number(value);
+      if (typeof value !== "number")
+        throw Object.assign(new TypeError("Value must be a number or bigint"), {code:"ERR_INVALID_ARG_TYPE"});
+      if (!Number.isSafeInteger(value) || value < 1) histogramRange("val");
+      this._record(value,1);
+    }
+    recordDelta() {
+      const now = host.hrTimeNs();
+      if (this._last !== undefined) this.record(Math.max(1, Math.floor(now - this._last)));
+      this._last = now;
+    }
+    add(other) {
+      if (!(other instanceof RecordableHistogram)) throw new TypeError("Expected a histogram");
+      for (const bin of other._bins.values()) this._record(bin.low,bin.count);
+    }
+  }
+  // @ref LLP 0019.003#49-performance-timeline — measure the elapsed time
+  // between turns. Neither the loop nor a discarded monitor should stay alive.
+  const {setInterval: startSample, clearInterval: stopSample} = modules["node:timers"];
+  function sampleDelay(ref) {
+    const monitor = ref.deref();
+    if (!monitor) return stopSample(this);
+    const now = host.hrTimeNs();
+    if (monitor._last !== undefined) monitor._record(Math.max(1, Math.floor(now - monitor._last)),1);
+    monitor._last = now;
+  }
+  class ELDHistogram extends Histogram {
+    constructor(resolution) {
+      super();
+      this._resolution = resolution;
+    }
+    enable() {
+      if (this._timer) return false;
+      this._last = undefined;
+      this._timer = startSample(sampleDelay,this._resolution,new WeakRef(this)).unref();
+      return true;
+    }
+    disable() {
+      if (!this._timer) return false;
+      stopSample(this._timer);
+      this._timer = undefined;
+      return true;
+    }
+    [Symbol.dispose]() { this.disable(); }
+  }
+  function monitorEventLoopDelay(options = {}) {
+    if (!options || typeof options !== "object" || Array.isArray(options))
+      throw argumentTypeError("options","object",options);
+    const {resolution = 10} = options;
+    if (typeof resolution !== "number") throw argumentTypeError("options.resolution","number",resolution);
+    if (!Number.isSafeInteger(resolution) || resolution < 1) histogramRange("options.resolution");
+    return new ELDHistogram(resolution);
+  }
+  const perfHooks = { monitorEventLoopDelay, createHistogram: options => new RecordableHistogram(options), performance: globalThis.performance, Performance: globalThis.Performance };
   for (const key of ["PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver",
     "PerformanceObserverEntryList","PerformanceResourceTiming"]) {
     if (globalThis[key]) perfHooks[key] = globalThis[key];

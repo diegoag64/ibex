@@ -1016,6 +1016,7 @@ fn install_cli_host_inner(
     #[cfg(unix)]
     if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
         ops.push(("umask", proc_ops::OP_UMASK));
+        ops.push(("processKill", proc_ops::OP_KILL));
     }
 
     #[cfg(feature = "zlib")]
@@ -1271,7 +1272,7 @@ fn dispatch_cli_host(
             proc_ops::dispatch_proc(vm, args, op)
         }
         #[cfg(unix)]
-        proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS | proc_ops::OP_UMASK => {
+        proc_ops::OP_GETUID..=proc_ops::OP_GETGROUPS | proc_ops::OP_UMASK | proc_ops::OP_KILL => {
             proc_ops::dispatch_proc(vm, args, op)
         }
         10..=21 | 25..=28 | 40..=44 | 47 | 108..=116

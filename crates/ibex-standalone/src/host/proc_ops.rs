@@ -88,6 +88,8 @@ pub const OP_NATIVE_ERROR: u16 = 142;
 pub const OP_IS_PROXY: u16 = 147;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
+#[cfg(unix)]
+pub const OP_KILL: u16 = 156;
 
 #[cfg(unix)]
 pub const OP_GETUID: u16 = 100;
@@ -298,16 +300,34 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let used = vm.heap.charged_bytes();
             let limit = vm.heap.max_heap_bytes;
             let external = vm.heap.external_bytes();
-            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
+            let available = limit.saturating_sub(used);
+            // Capture all region counters before any result allocation can collect.
+            let (old_used, old_size) = vm.heap.old_space_usage();
+            let spaces = args.first().and_then(|v| v.as_bool()) == Some(true);
+            let fields: &[_] = if spaces {
+                &[
+                    ("available", available),
+                    ("template", vm.heap.template_ptr as usize),
+                    ("templateSize", vm.heap.nursery_start as usize),
+                    ("young", (vm.heap.nursery_ptr - vm.heap.nursery_start) as usize),
+                    ("youngSize", (vm.heap.nursery_end - vm.heap.nursery_start) as usize),
+                    ("youngTouched", vm.heap.nursery_dirty_bytes()),
+                    ("old", old_used),
+                    ("oldSize", old_size),
+                ]
+            } else {
+                &[
+                    ("heap_size_limit", limit),
+                    ("used_heap_size", used),
+                    ("total_available_size", available),
+                    ("external_memory", external),
+                ]
+            };
+            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, fields.len() as u16)
                 .map_err(|_| throw_io(vm, "Cannot allocate heap statistics"))?;
             let root = vm.push_root(Value::from_object(obj));
             let result = (|| {
-                for (key, bytes) in [
-                    ("heap_size_limit", limit),
-                    ("used_heap_size", used),
-                    ("total_available_size", limit.saturating_sub(used)),
-                    ("external_memory", external),
-                ] {
+                for &(key, bytes) in fields {
                     set_prop(vm, root, key, Value::from_f64(bytes as f64))?;
                 }
                 Ok(vm.root_at(root))
@@ -548,6 +568,32 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_GETEGID => Ok(Value::from_f64(unsafe { libc::getegid() } as f64)),
         #[cfg(unix)]
         OP_GETGROUPS => getgroups(vm),
+        #[cfg(unix)]
+        OP_KILL => {
+            // @ref LLP 0019.003#44-child-processes — this is a PID, not
+            // a ChildProcess handle. In particular, signal zero probes
+            // existence and permissions without sending a signal.
+            if EMBEDDED_CONFIG.with(|config| config.borrow().is_some()) {
+                return Err(throw_io(vm, "Process signaling unavailable in embedded mode"));
+            }
+            let int = |index: usize| {
+                args.get(index)
+                    .and_then(|v| v.as_f64())
+                    .filter(|&n| n == (n as i32) as f64)
+                    .map(|n| n as i32)
+            };
+            let (Some(pid), Some(signal)) = (int(0), int(1)) else {
+                return Ok(Value::from_f64(-f64::from(libc::EINVAL)));
+            };
+            // SAFETY: kill takes two integers. The kernel checks permissions.
+            let rc = unsafe { libc::kill(pid, signal) };
+            let errno = if rc == 0 {
+                0
+            } else {
+                io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+            };
+            Ok(Value::from_f64(f64::from(-errno)))
+        }
         #[cfg(unix)]
         OP_UMASK => {
             // @ref LLP 0019.001#31-process--tty-ownership-exact-terminal-is-sole-owner — never change a parent's mask.
