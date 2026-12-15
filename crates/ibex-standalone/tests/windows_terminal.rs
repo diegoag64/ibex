@@ -169,10 +169,18 @@ process.stderr.write("ready\n");
     if case == "windows_terminal_switch_mode" {
         let mut child = run(r#"
 let step = 0;
+process.stdin.on("end", () => process.exit(43));
 process.stdin.on("data", b => {
   if (b.toString() === "q") process.exit(0);
   const toggle = () => {
-    process.stdin.setRawMode(!process.stdin.isRaw);
+    // A second restart can cancel console setup before the next read begins.
+    const wasRaw = process.stdin.isRaw;
+    if (step <= 2) {
+      for (let i = 0; i < 5; i++) {
+        process.stdin.setRawMode(true).setRawMode(false);
+      }
+    }
+    process.stdin.setRawMode(!wasRaw);
     process.stderr.write(b.toString("hex") + "\n");
   };
   // Exercise a pending read in each mode, then switch inside the callback.

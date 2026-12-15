@@ -64,6 +64,10 @@ impl Reader {
     }
 }
 
+fn cancelled(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32)
+}
+
 fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>) {
     // Cancelling a read alone can leave a cooked read in the console host that
     // consumes the next line. Closing our private handle retires that read.
@@ -90,12 +94,21 @@ fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>) {
             Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => {}
         }
-        if file.is_none() {
-            file = std::fs::File::open("CONIN$").ok();
-        }
-        let Some(handle) = &file else { break };
+        // A second mode change can cancel any synchronous I/O during setup.
+        // Return to the command queue so the reader acknowledges that restart.
+        let handle = match &file {
+            Some(handle) => handle,
+            None => match std::fs::File::open("CONIN$") {
+                Ok(handle) => file.insert(handle),
+                Err(e) if cancelled(&e) => continue,
+                Err(_) => break,
+            },
+        };
         let input = handle.as_raw_handle();
         if unsafe { GetConsoleMode(input, &mut mode) } == 0 {
+            if cancelled(&io::Error::last_os_error()) {
+                continue;
+            }
             break;
         }
         let line = mode & ENABLE_LINE_INPUT != 0;
@@ -119,7 +132,7 @@ fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>) {
             )
         };
         if ok == 0 {
-            if io::Error::last_os_error().raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
+            if cancelled(&io::Error::last_os_error()) {
                 continue;
             }
             break;
