@@ -1,16 +1,146 @@
 //! Windows console state owned by one standalone event loop (LLP 0019).
+use super::event_loop::HostEvent;
 use std::cell::Cell;
 use std::io;
 use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED};
 use windows_sys::Win32::System::Console::{
-    CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetConsoleScreenBufferInfo, SetConsoleMode,
+    CONSOLE_READCONSOLE_CONTROL, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+    ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode,
+    GetConsoleScreenBufferInfo, GetStdHandle, ReadConsoleW, STD_INPUT_HANDLE,
+    SetConsoleCtrlHandler, SetConsoleMode,
 };
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
+
+// Windows invokes process-wide control handlers on another thread, bypassing Drop.
+// Publish only the mode needed for restoration. All u32 modes, including zero, are valid.
+const INACTIVE: u64 = u64::MAX;
+static EXIT_MODE: AtomicU64 = AtomicU64::new(INACTIVE);
+
+unsafe extern "system" fn restore_on_control(_: u32) -> i32 {
+    let mode = EXIT_MODE.load(Ordering::Acquire);
+    if mode != INACTIVE {
+        unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode as u32) };
+    }
+    0 // Continue to the default handler.
+}
+
+struct Reader {
+    thread: JoinHandle<()>,
+    changes: Sender<Sender<()>>,
+}
+
+impl Reader {
+    fn restart(&self) {
+        let (done, ack) = mpsc::channel();
+        if self.changes.send(done).is_err() {
+            return;
+        }
+        // The reader may be between checking the channel and entering ReadConsoleW.
+        // Retry cancellation only until it has closed the old console handle.
+        loop {
+            if unsafe { CancelSynchronousIo(self.thread.as_raw_handle()) } == 0
+                && io::Error::last_os_error().raw_os_error() != Some(ERROR_NOT_FOUND as i32)
+            {
+                break;
+            }
+            if !matches!(
+                ack.recv_timeout(Duration::from_millis(5)),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
+        }
+    }
+}
+
+fn read_console(tx: Sender<HostEvent>, changes: Receiver<Sender<()>>) {
+    // Cancelling a read alone can leave a cooked read in the console host that
+    // consumes the next line. Closing our private handle retires that read.
+    let mut file = None;
+    const CTRL_Z: u16 = 26;
+    let mut buf = [0u16; 4096];
+    let mut carry = 0;
+    let mut mode = 0;
+    loop {
+        match changes.try_recv() {
+            Ok(done) => {
+                drop(file.take());
+                let _ = done.send(());
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => {}
+        }
+        if file.is_none() {
+            file = std::fs::File::open("CONIN$").ok();
+        }
+        let Some(handle) = &file else { break };
+        let input = handle.as_raw_handle();
+        if unsafe { GetConsoleMode(input, &mut mode) } == 0 {
+            break;
+        }
+        let line = mode & ENABLE_LINE_INPUT != 0;
+        let mut control = CONSOLE_READCONSOLE_CONTROL {
+            nLength: size_of::<CONSOLE_READCONSOLE_CONTROL>() as u32,
+            dwCtrlWakeupMask: 1 << CTRL_Z,
+            ..Default::default()
+        };
+        let mut n = 0;
+        let ok = unsafe {
+            ReadConsoleW(
+                input,
+                buf[carry..].as_mut_ptr().cast(),
+                (buf.len() - carry) as u32,
+                &mut n,
+                if line {
+                    &mut control
+                } else {
+                    std::ptr::null_mut()
+                },
+            )
+        };
+        if ok == 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            continue;
+        }
+        let mut end = carry + n as usize;
+        if line && buf[end - 1] == CTRL_Z {
+            end -= 1;
+            if end == 0 {
+                break;
+            }
+        }
+        // A UTF-16 surrogate pair can span two console reads.
+        carry = usize::from((0xd800..=0xdbff).contains(&buf[end - 1]));
+        end -= carry;
+        if end > 0 {
+            let bytes = String::from_utf16_lossy(&buf[..end]).into_bytes();
+            if tx.send(HostEvent::StdinChunk(bytes)).is_err() {
+                return;
+            }
+        }
+        if carry != 0 {
+            buf[0] = buf[end];
+        }
+    }
+    let _ = tx.send(HostEvent::StdinEof);
+}
 
 #[derive(Default)]
 pub(super) struct Console {
     saved_mode: Option<u32>,
+    handler: bool,
+    reader: Option<Reader>,
     watch: Cell<Option<ResizeWatch>>,
 }
 
@@ -33,13 +163,48 @@ pub(super) fn size() -> Option<(u16, u16)> {
 }
 
 impl Console {
-    pub fn set_raw_mode(&mut self, raw: bool) -> bool {
+    pub fn start_reader(&mut self, tx: &Sender<HostEvent>) -> bool {
+        let mut mode = 0;
+        if unsafe { GetConsoleMode(io::stdin().as_raw_handle(), &mut mode) } == 0 {
+            return false;
+        }
+        let tx = tx.clone();
+        let (changes, rx) = mpsc::channel();
+        self.reader = Some(Reader {
+            thread: thread::spawn(move || read_console(tx, rx)),
+            changes,
+        });
+        true
+    }
+
+    pub fn set_raw_mode(&mut self, raw: bool, signals: bool) -> bool {
+        if raw == self.saved_mode.is_some() {
+            return raw;
+        }
         let input = io::stdin().as_raw_handle();
-        if raw && self.saved_mode.is_none() {
+        if raw {
             let mut original = 0;
             // A redirected handle has no console mode.
             if unsafe { GetConsoleMode(input, &mut original) } == 0 {
                 return false;
+            }
+            if signals {
+                if EXIT_MODE
+                    .compare_exchange(
+                        INACTIVE,
+                        original as u64,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+                if unsafe { SetConsoleCtrlHandler(Some(restore_on_control), 1) } == 0 {
+                    EXIT_MODE.store(INACTIVE, Ordering::Release);
+                    return false;
+                }
+                self.handler = true;
             }
             let mode = original & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
             // Older consoles may reject virtual terminal key sequences.
@@ -48,11 +213,19 @@ impl Console {
             {
                 self.saved_mode = Some(original);
             }
-        } else if !raw
-            && let Some(original) = self.saved_mode
+        } else if let Some(original) = self.saved_mode
             && unsafe { SetConsoleMode(input, original) } != 0
         {
             self.saved_mode = None;
+        }
+        if self.saved_mode.is_none() && self.handler {
+            unsafe { SetConsoleCtrlHandler(Some(restore_on_control), 0) };
+            EXIT_MODE.store(INACTIVE, Ordering::Release);
+            self.handler = false;
+        }
+        // An outstanding ReadConsoleW keeps the line discipline it began with.
+        if let Some(reader) = &self.reader {
+            reader.restart();
         }
         self.saved_mode.is_some()
     }
@@ -96,8 +269,14 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            // Thread-local destructors can run after Windows has stopped the reader.
+            // Disconnect and wake it without waiting for an acknowledgement here.
+            drop(reader.changes);
+            unsafe { CancelSynchronousIo(reader.thread.as_raw_handle()) };
+        }
         if self.saved_mode.is_some() {
-            self.set_raw_mode(false);
+            self.set_raw_mode(false, false);
         }
     }
 }

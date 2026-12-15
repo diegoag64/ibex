@@ -257,6 +257,10 @@ impl EventLoop {
         self.stdin_started = true;
         self.stdin_refed = true;
         let tx = self.tx.clone();
+        #[cfg(windows)]
+        if self.console.start_reader(&tx) {
+            return;
+        }
         thread::spawn(move || {
             let mut stdin = io::stdin();
             let mut buf = [0u8; 8192];

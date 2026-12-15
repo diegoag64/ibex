@@ -1104,6 +1104,29 @@ console.log(process.stdin.isRaw, process.stdout.getWindowSize().join("x"));
 #[cfg(windows)]
 #[test]
 fn windows_terminal_console() {
+    check_console("windows_terminal_console");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_terminal_ctrl_break() {
+    check_console("windows_terminal_ctrl_break");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_terminal_ctrl_z() {
+    check_console("windows_terminal_ctrl_z");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_terminal_switch_mode() {
+    check_console("windows_terminal_switch_mode");
+}
+
+#[cfg(windows)]
+fn check_console(case: &str) {
     use std::io::{BufRead, BufReader};
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -1115,7 +1138,7 @@ fn windows_terminal_console() {
     if std::env::var_os(CHILD).is_none() {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "windows_terminal_console", "--nocapture"])
+            .args(["--exact", case, "--nocapture"])
             .creation_flags(CREATE_NO_WINDOW)
             .env(CHILD, "1")
             .output()
@@ -1155,7 +1178,9 @@ fn windows_terminal_console() {
     let mut window = info.srWindow;
     let size = |w: SMALL_RECT| format!("{}x{}", w.Right - w.Left + 1, w.Bottom - w.Top + 1);
     let run = |src: &str| {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
         Command::new(env!("CARGO_BIN_EXE_ibex"))
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .args(["-e", src])
             .stdin(input.try_clone().unwrap())
             .stdout(output.try_clone().unwrap())
@@ -1163,6 +1188,91 @@ fn windows_terminal_console() {
             .spawn()
             .unwrap()
     };
+    let send = |vk: u8, ch: u8| {
+        let key = INPUT_RECORD {
+            EventType: KEY_EVENT as u16,
+            Event: INPUT_RECORD_0 {
+                KeyEvent: KEY_EVENT_RECORD {
+                    bKeyDown: 1,
+                    wRepeatCount: 1,
+                    wVirtualKeyCode: vk as u16,
+                    uChar: KEY_EVENT_RECORD_0 {
+                        UnicodeChar: ch as u16,
+                    },
+                    dwControlKeyState: if ch == 26 { LEFT_CTRL_PRESSED } else { 0 },
+                    ..Default::default()
+                },
+            },
+        };
+        let mut written = 0;
+        assert_ne!(
+            unsafe { WriteConsoleInputW(input.as_raw_handle(), &key, 1, &mut written) },
+            0
+        );
+        assert_eq!(written, 1);
+    };
+    if case == "windows_terminal_ctrl_break" {
+        let mut child = run(r#"
+process.stdin.setRawMode(true);
+setTimeout(() => process.exit(42), 5000);
+process.stderr.write("ready\n");
+"#);
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        assert_ne!(mode(), original);
+        assert_ne!(
+            unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) },
+            0
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(0xc000013au32 as i32));
+        assert_eq!(mode(), original);
+        return;
+    }
+    if case == "windows_terminal_ctrl_z" {
+        let mut child = run(r#"
+process.stdin.setRawMode(true);
+let count = 0;
+process.stdin.on("data", b => {
+  process.stderr.write(b.toString("hex") + "\n");
+  if (++count === 2) process.exit(0);
+});
+process.stdin.on("end", () => process.exit(1));
+setTimeout(() => process.exit(42), 5000);
+process.stderr.write("ready\n");
+"#);
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        send(b'Z', 26);
+        assert_eq!(lines.next().unwrap().unwrap(), "1a");
+        send(b'X', b'x');
+        assert_eq!(lines.next().unwrap().unwrap(), "78");
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    if case == "windows_terminal_switch_mode" {
+        let mut child = run(r#"
+let step = 0;
+process.stdin.on("data", b => {
+  if (++step === 1) process.stdin.setRawMode(true);
+  if (step === 2) process.stdin.setRawMode(false);
+  process.stderr.write(b.toString("hex") + "\n");
+  if (step === 3) process.exit(0);
+});
+setTimeout(() => process.exit(42), 5000);
+process.stderr.write("ready\n");
+"#);
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        send(13, 13);
+        assert_eq!(lines.next().unwrap().unwrap(), "0d0a");
+        send(b'X', b'x');
+        assert_eq!(lines.next().unwrap().unwrap(), "78");
+        send(b'Y', b'y');
+        send(13, 13);
+        assert_eq!(lines.next().unwrap().unwrap(), "790d0a");
+        assert!(child.wait().unwrap().success());
+        return;
+    }
     let mut child = run(r#"
 const report = s => process.stderr.write(s + "\n");
 process.stdin.setRawMode(true).setRawMode(true);
@@ -1189,25 +1299,7 @@ report(process.stdin.isRaw + " " + process.stdout.getWindowSize().join("x"));
         0
     );
     assert_eq!(next(), size(window));
-    let key = INPUT_RECORD {
-        EventType: KEY_EVENT as u16,
-        Event: INPUT_RECORD_0 {
-            KeyEvent: KEY_EVENT_RECORD {
-                bKeyDown: 1,
-                wRepeatCount: 1,
-                wVirtualKeyCode: b'X' as u16,
-                uChar: KEY_EVENT_RECORD_0 {
-                    UnicodeChar: b'x' as u16,
-                },
-                ..Default::default()
-            },
-        },
-    };
-    let mut written = 0;
-    assert_ne!(
-        unsafe { WriteConsoleInputW(input.as_raw_handle(), &key, 1, &mut written) },
-        0
-    );
+    send(b'X', b'x');
     assert_eq!(next(), "x false");
     assert!(child.wait().unwrap().success());
     assert_eq!(mode(), original);
