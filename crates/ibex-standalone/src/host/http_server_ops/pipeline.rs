@@ -16,6 +16,7 @@ type Handler = Pin<Box<dyn Future<Output = Reply> + Send>>;
 
 struct Queued {
     head: hyper::Request<()>,
+    information: response::Information,
     reply: Handler,
     admitted: Option<oneshot::Receiver<()>>,
 }
@@ -208,7 +209,12 @@ impl Pipeline {
         }))
     }
 
-    fn dispatch(&self, req: Request, admitted: Option<oneshot::Sender<()>>) -> Handler {
+    fn dispatch(
+        &self,
+        req: Request,
+        admitted: Option<oneshot::Sender<()>>,
+        information: &response::Information,
+    ) -> Handler {
         Box::pin(handle_hyper_request(
             req,
             self.cfg.clone(),
@@ -216,6 +222,7 @@ impl Pipeline {
             self.tx.clone(),
             self.pending.clone(),
             admitted,
+            Some(information.clone()),
         ))
     }
 
@@ -250,6 +257,7 @@ impl Pipeline {
         state.waiting = state.enabled && !closing(&req);
         let task = if let Some(Queued {
             head,
+            information,
             reply,
             admitted,
         }) = next
@@ -264,6 +272,7 @@ impl Pipeline {
                 });
             }
             state.admitted = admitted;
+            state.writer.begin(information);
             reply
         } else {
             let signal = if state.waiting {
@@ -273,7 +282,10 @@ impl Pipeline {
             } else {
                 None
             };
-            state.dispatch(req, signal)
+            let information = response::Information::default();
+            let handler = state.dispatch(req, signal, &information);
+            state.writer.begin(information);
+            handler
         };
         let shared = shared.clone();
         futures_util::future::Either::Right(async move {
@@ -333,9 +345,11 @@ impl Pipeline {
                 *head.uri_mut() = req.uri().clone();
                 *head.headers_mut() = req.headers().clone();
                 let (sent, accepted) = oneshot::channel();
-                let reply = self.dispatch(req, Some(sent));
+                let information = response::Information::default();
+                let reply = self.dispatch(req, Some(sent), &information);
                 self.queue.push_back(Queued {
                     head,
+                    information,
                     reply,
                     admitted: Some(accepted),
                 });

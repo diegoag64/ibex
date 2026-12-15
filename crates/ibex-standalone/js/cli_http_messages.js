@@ -322,7 +322,7 @@ export function init(host, handle) {
       if (!this.headersSent) this._implicitHeader();
       // An assigned stream observes each explicit flush as a write,
       // even when the header was already sent. Hyper only needs the head.
-      if (this._id === undefined || !this._headerSent && !this._queue.length)
+      if (this._id === undefined || !this._headerQueued)
         this._output(Buffer.alloc(0));
     }
     write(chunk, encoding, callback) {
@@ -336,11 +336,14 @@ export function init(host, handle) {
     }
     // @ref LLP 0019.003#5-http-server — count bytes until the transport
     // accepts them. A full native channel can also stall a small write.
-    _output(bytes, callback) {
-      let size = bytes.length;
-      if (size && this.chunkedEncoding) size += size.toString(16).length + 4;
-      if (!this._headerSent && !this._queue.length) size += this._header?.length || 0;
-      const item = {bytes, callback, size};
+    _output(bytes, callback, information) {
+      let size = information ? information.size : bytes.length;
+      if (!information) {
+        if (size && this.chunkedEncoding) size += size.toString(16).length + 4;
+        if (!this._headerQueued) size += this._header?.length || 0;
+        this._headerQueued = true;
+      }
+      const item = {bytes, callback, size, information};
       this.writableLength += size;
       if (this.writableLength >= this.writableHighWaterMark) this.writableNeedDrain = true;
       // A callback for the pending reservation can enqueue another
@@ -358,9 +361,12 @@ export function init(host, handle) {
     }
     _dispatch(item) {
       if (this._id === undefined) return this._writeAssigned(item);
-      const {bytes} = item;
+      const {bytes, information} = item;
       let ack = true;
-      if (!this._headerSent) ack = this._sendHead(bytes);
+      if (information) {
+        const {status, reason, pairs} = information;
+        ack = host.httpSrvRespHead(this._id, status, reason, pairs, false);
+      } else if (!this._headerSent) ack = this._sendHead(bytes);
       else if (bytes.length) ack = host.httpSrvRespChunk(this._id, bytes);
       // A rejected write can beat the transport's disconnect event.
       // Use the same teardown so an active upload sees the reset once.
@@ -416,6 +422,7 @@ export function init(host, handle) {
     // body bytes with the status line, preserving the body's encoding.
     _writeAssigned(item) {
       const {bytes} = item;
+      if (item.information) return this._writeFrame(item, bytes);
       const head = !this._headerSent && this._header;
       this._headerSent = true;
       const parts = head ? [Buffer.from(head,"latin1")] : [];
@@ -423,6 +430,9 @@ export function init(host, handle) {
         parts.push(Buffer.from(bytes.length.toString(16) + "\r\n"), bytes, Buffer.from("\r\n"));
       else parts.push(bytes);
       const frame = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+      this._writeFrame(item, frame);
+    }
+    _writeFrame(item, frame) {
       if (!this.socket.write(frame, err => this._accepted(item, err))) {
         this._blocked = this.writableNeedDrain = true;
         this.socket.once("drain", () => {
@@ -447,9 +457,9 @@ export function init(host, handle) {
       }
       const bytes = chunk == null ? null : bodyBytes(chunk, encoding);
       if (callback) this._endCallbacks.push(callback);
-      if (!this._headerSent && !this._queue.length) this._endBytes = bytes?.length ?? 0;
+      if (!this._headerQueued) this._endBytes = bytes?.length ?? 0;
       if (bytes) this.write(bytes);
-      else if (!this._headerSent && !this._queue.length) this.flushHeaders();
+      else if (!this._headerQueued) this.flushHeaders();
       if (this.destroyed) return this;
       this.writableEnded = true;
       while (this.writableCorked) this.uncork();
@@ -552,14 +562,62 @@ export function init(host, handle) {
     _implicitHeader() {
       this.writeHead(this.statusCode);
     }
-    writeContinue(callback) {
-      // Hyper sends 100 Continue when its body is first polled. Keep
-      // the body buffered in Readable until the handler attaches.
-      if (!this._expectContinue) {
-        throw error("ERR_NOT_IMPLEMENTED", "Unsolicited 100 Continue is unavailable");
+    // @ref LLP 0019.003#5-http-server — interims use the normal write
+    // queue without committing the final status, fields or body length.
+    writeInformation(status, headers, callback) {
+      this._checkHeaders("write");
+      if (typeof status !== "number") throw ctx.argumentTypeError("statusCode","number",status);
+      if (!Number.isInteger(status) || status < 100 || status > 199)
+        throw error("ERR_OUT_OF_RANGE","The value of statusCode must be an integer from 100 through 199",RangeError);
+      if (status === 101)
+        throw error("ERR_HTTP_INVALID_STATUS_CODE","Invalid status code: 101",RangeError);
+      if (headers != null && typeof headers !== "object")
+        throw ctx.argumentTypeError("headers","object",headers);
+      const fields = Array.isArray(headers) ? headerList(headers) : Object.entries(headers ?? {});
+      const pairs = [];
+      const reason = STATUS_CODES[status] || "unknown";
+      let size = 17 + reason.length;
+      for (const entry of fields) {
+        const name = entry[0], value = entry[1];
+        validateHeaderName(name);
+        if (value === undefined) validateHeaderValue(name,value);
+        const text = String(value);
+        validateHeaderValue(name,text);
+        pairs.push([name,text]);
+        size += name.length + text.length + 4;
       }
-      this.req.read(0);
-      if (callback) proc.nextTick(callback);
+      let bytes;
+      if (this._id === undefined) {
+        const lines = pairs.map(([k,v]) => k + ": " + v + "\r\n").join("");
+        bytes = Buffer.from("HTTP/1.1 " + status + " " + reason + "\r\n" + lines + "\r\n","latin1");
+      }
+      return this._output(bytes, callback, {status,reason,pairs,size});
+    }
+    writeContinue(callback) {
+      this.writeInformation(100, null, callback);
+      this._sent100 = true;
+    }
+    writeProcessing(callback) {
+      this.writeInformation(102, null, callback);
+    }
+    writeEarlyHints(hints, callback) {
+      if (!hints || typeof hints !== "object" || Array.isArray(hints))
+        throw ctx.argumentTypeError("hints","object",hints);
+      const link = hints.link;
+      if (link == null) return;
+      const links = Array.isArray(link) ? link : [link];
+      if (!links.length) return;
+      const values = [];
+      for (const value of links) {
+        if (typeof value !== "string" ||
+            !/^<[^>\r\n]*>(?:\s*;\s*[^;"\s]+(?:="[^;"\s]*")?)*$/.test(value))
+          throw error("ERR_INVALID_ARG_VALUE","Invalid early hint link",TypeError);
+        values.push(value);
+      }
+      const headers = Object.create(null);
+      headers.Link = values.join(", ");
+      for (const key of Object.keys(hints)) if (key !== "link") headers[key] = hints[key];
+      this.writeInformation(103, headers, callback);
     }
     writeHead(status, reason, headers) {
       this._checkHeaders("write");
@@ -597,7 +655,8 @@ export function init(host, handle) {
       if (this._server && !this._removedConnection && !this.hasHeader("connection")) {
         const {keepAliveTimeout:idle, maxRequestsPerSocket:max} = this._server;
         const requested = this.req.headers.connection;
-        const close = this._closeDelimited || this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(requested) ||
+        const close = this._closeDelimited || this._expectContinue && !this._sent100 ||
+          this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(requested) ||
           /(?:^|,)\s*close\s*(?:,|$)/i.test(requested) ||
           (status === 204 || status === 304) && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
         this._lastAllowed = !close && max > 0 && this._requestNumber >= max;
@@ -644,7 +703,7 @@ export function init(host, handle) {
       if (this._lastAllowed) this._transport._exhausted = true;
       return host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
         this._hasBody && first?.length ? first : undefined, this._endBytes !== undefined && !this.chunkedEncoding,
-        this._lastAllowed, this.chunkedEncoding, this._closeDelimited);
+        this._lastAllowed, this.chunkedEncoding, this._closeDelimited, this._expectContinue && !this._sent100);
     }
     _complete() {
       this._finishPending = false;

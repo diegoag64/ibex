@@ -347,13 +347,17 @@ impl AsyncWrite for Tracked {
         // @ref LLP 0019.003#5-http-server — Hyper can suspend reads while
         // the response owns the pipeline. Buffered heads need a wakeup
         // when that response finishes, even if no more socket bytes arrive.
-        if self.blocked_reader.is_some()
-            && !self.pipeline.lock().unwrap().holding()
-            && let Some(reader) = self.blocked_reader.take()
+        let this = &mut *self;
+        let mut pipe = this.pipeline.lock().unwrap();
+        if !pipe.holding()
+            && let Some(reader) = this.blocked_reader.take()
         {
             reader.wake();
         }
-        Pin::new(&mut self.io).poll_flush(cx)
+        // Hyper polls flush even while the service waits for the final head.
+        std::task::ready!(pipe.writer.poll_information(cx, &mut this.io))?;
+        drop(pipe);
+        Pin::new(&mut this.io).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.connection.exhausted.load(Ordering::Acquire) {
@@ -436,7 +440,15 @@ impl Listener {
             .header_read_timeout(cfg.idle_timeout);
         if !cfg.node_http {
             let svc = service_fn(move |req| {
-                handle_hyper_request(req, cfg.clone(), None, tx.clone(), pending.clone(), None)
+                handle_hyper_request(
+                    req,
+                    cfg.clone(),
+                    None,
+                    tx.clone(),
+                    pending.clone(),
+                    None,
+                    None,
+                )
             });
             let mut conn = builder.serve_connection(TokioIo::new(io), svc);
             tokio::select! {

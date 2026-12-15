@@ -842,6 +842,8 @@ mod addresses;
 mod client;
 #[path = "http_server/connections.rs"]
 mod connections;
+#[path = "http_server/response.rs"]
+mod response;
 use client::check_http_client;
 
 // @ref LLP 0019.003#5-http-server — clients send the rest only after JS sees the first bytes.
@@ -1382,32 +1384,6 @@ server.listen({port:0, host:'127.0.0.1', extra:true}, async () => {
     );
 }
 
-// @ref LLP 0019.003#5-http-server — responses created by a framework use an assigned stream.
-#[test]
-fn http_response_supports_legacy_construction_and_assigned_writable() {
-    check_http_client(
-        "assigned.cjs",
-        r#"const http = require('node:http'), {Writable} = require('node:stream');
-const {inherits} = require('node:util');
-function Response(req) { http.ServerResponse.call(this, req); }
-inherits(Response, http.ServerResponse);
-for (const method of ['GET', 'HEAD']) {
-  const chunks = [];
-  const sink = new Writable({ write(data, enc, done) { chunks.push(data); done(); } });
-  const res = new Response({method, httpVersionMajor:1, httpVersionMinor:1});
-  res.assignSocket(sink);
-  res.setHeader('content-length', 3);
-  res.end('abc', () => {
-    const text = Buffer.concat(chunks).toString().split('\r\n\r\n');
-    console.log(method, res instanceof http.OutgoingMessage, res._hasBody,
-      res.statusCode, res.headersSent, text[1].length);
-    res.detachSocket(sink);
-  });
-}"#,
-        "GET true true 200 true 3\nHEAD true false 200 true 0\n",
-    );
-}
-
 // @ref LLP 0019.003#5-http-server — the TLS and HTTP listeners share request semantics.
 #[test]
 fn https_server_validates_before_dispatch_and_streams_a_reply() {
@@ -1460,6 +1436,7 @@ const server = createServer({cert, key, ca:undefined, pfx:undefined, highWaterMa
   const s = req.socket;
   assert.equal(s.setNoDelay(false).setKeepAlive(true, 5000, 2000, 3), s);
   console.log(req.method, req.url, s.encrypted, s instanceof tls.TLSSocket, s.servername);
+  res.writeEarlyHints({link:'</theme.css>; rel=preload; as=style'});
   let text = '';
   req.on('data', part => text += part).on('end', () => {
     res.setHeader('x-test', 'passed');
@@ -1480,14 +1457,21 @@ server.listen(ENDPOINT, () => {
     assert(!response.includes('HTTP/1.'));
     const options = {...address, servername:'localhost', agent:false};
     https.get(options, () => assert.fail('untrusted certificate accepted')).on('error', () => {
-      const req = https.request({...options, ca:cert, method:'POST', path:'/alpha?q=42'}, res => {
+      const seen = [];
+      const req = https.request({...options, ca:cert, method:'POST', path:'/alpha?q=42',
+          headers:{'Expect':'100-continue','Content-Length':'5'}}, res => {
+        assert.deepEqual(seen,[100,103]);
         let data = '';
         res.on('data', part => data += part).on('end', () => {
           console.log(res.statusCode, res.headers['x-test'], data);
           server.close(() => { clearTimeout(guard); console.log('closed', handshakes); });
         });
       });
-      req.end('hello');
+      req.on('continue', () => req.end('hello'));
+      req.on('information', msg => {
+        seen.push(msg.statusCode);
+        if (msg.statusCode === 103) assert.equal(msg.headers.link,'</theme.css>; rel=preload; as=style');
+      });
     });
   });
 });"#;

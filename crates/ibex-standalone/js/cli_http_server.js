@@ -811,10 +811,18 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             request:req, response:res, server:this, socket:req.socket,
           });
           socket?._attach(res, state.upload);
-          if (state.upload && /^100-continue$/i.test(req.headers.expect)) {
-            res._expectContinue = true;
-            if (this.emit("checkContinue", req, res)) return;
-            res.writeContinue();
+          if (minor === 1 && req.headers.expect !== undefined) {
+            if (/(?:^|\W)100-continue(?:$|\W)/i.test(req.headers.expect)) {
+              res._expectContinue = true;
+              if (this.emit("checkContinue", req, res)) return;
+              res.writeContinue();
+            } else {
+              if (!this.emit("checkExpectation", req, res)) {
+                res.writeHead(417);
+                res.end();
+              }
+              return;
+            }
           }
           this.emit("request", req, res);
         };

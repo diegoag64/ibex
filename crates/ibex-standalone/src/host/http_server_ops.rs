@@ -358,6 +358,7 @@ impl hyper::body::Body for HyperRespBody {
 }
 
 struct PendingReqChannels {
+    information: Option<response::Information>,
     trailers: Option<response::Trailers>,
     upload: Option<upload::Reader>,
     upgrade: Option<Arc<HttpConnection>>,
@@ -556,6 +557,7 @@ async fn handle_hyper_request(
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
     admitted: Option<oneshot::Sender<()>>,
+    information: Option<response::Information>,
 ) -> io::Result<hyper::Response<HyperRespBody>> {
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let exchange = connection
@@ -718,6 +720,7 @@ async fn handle_hyper_request(
     pending_map.lock().unwrap().insert(
         req_id,
         PendingReqChannels {
+            information,
             trailers: None,
             upload,
             upgrade,
@@ -1175,6 +1178,9 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 None
             };
             let headers = read_header_pairs(vm, args.get(3).copied().unwrap_or(Value::UNDEFINED))?;
+            if args.len() > 4 && status.is_informational() {
+                return response::inform(vm, req_id, status, headers);
+            }
             let (stream_tx, stream_rx) = tokio_mpsc::channel::<StreamFrame>(OUTBOUND_CHUNK_CHANNEL_CAP);
             // @ref LLP 0019.003#5-http-server — queue the first write
             // before waking Hyper. It occupies one normal channel slot.
@@ -1189,6 +1195,11 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             if let Some(ch) = map.get_mut(&req_id)
                 && let Some(head_tx) = ch.head_tx.take()
             {
+                // A final reply declining 100-continue must finish even
+                // when the peer never starts the advertised upload.
+                if args.get(10).and_then(|v| v.as_bool()) == Some(true) {
+                    ch.upload = None;
+                }
                 let remaining = if args.get(4).and_then(|v| v.as_bool()) == Some(false) {
                     Some(0)
                 } else {

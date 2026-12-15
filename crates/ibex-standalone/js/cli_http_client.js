@@ -340,8 +340,10 @@ export function init(host, handle) {
         throw error("ERR_UNESCAPED_CHARACTERS", "Request path contains unescaped characters", TypeError);
       const hostname = this.host = opts.host = opts.hostname || opts.host || "localhost";
       if (typeof hostname !== "string") throw error("ERR_INVALID_ARG_TYPE", "Invalid hostname", TypeError);
-      const defaultPort = opts.defaultPort || (!multi && this.agent?.defaultPort) || defaults.globalAgent.defaultPort;
-      const port = opts.port = opts.port || defaultPort;
+      // A custom connector without an Agent has no implicit port to
+      // omit from Host. The fallback for the connection itself is 80.
+      const defaultPort = opts.defaultPort || (multi ? defaults.globalAgent.defaultPort : this.agent?.defaultPort);
+      const port = opts.port = opts.port || defaultPort || 80;
       if (opts.timeout !== undefined) validateTimeout(opts.timeout);
       if (opts.maxHeaderSize !== undefined && (!Number.isInteger(opts.maxHeaderSize) || opts.maxHeaderSize < 0))
         throw error("ERR_OUT_OF_RANGE", "Invalid maximum header size", RangeError);
@@ -388,9 +390,18 @@ export function init(host, handle) {
         opts.signal.addEventListener("abort", abort, {once:true});
         this.once("close", () => opts.signal.removeEventListener("abort", abort));
       }
-      if (this.hasHeader("expect") || Array.isArray(opts.headers)) this.flushHeaders();
+      if (this.hasHeader("expect") || Array.isArray(opts.headers)) {
+        // With no Agent this head is serialized before the custom
+        // connector disables pooling. Only a delimited request can
+        // advertise keep-alive during that early flush.
+        if (!this.agent)
+          this.shouldKeepAlive = this._bodyDefault || this.hasHeader("content-length") ||
+            !!this._rawFields?.some(([name]) => name.toLowerCase() === "content-length");
+        this.flushHeaders();
+      }
       if (this.agent) this.agent.addRequest(this, opts);
       else {
+        this.shouldKeepAlive = false;
         let called = false;
         const assign = (err, socket) => {
           if (called) return;
@@ -576,10 +587,14 @@ export function init(host, handle) {
       }
       const data = bodyBytes(chunk, encoding);
       this._sendHead();
-      if (!this._hasBody || !data.length) {
+      if (!data.length) {
         if (callback) proc.nextTick(callback);
         return true;
       }
+      // @ref LLP 0019.003#52-http-client — an explicit write still
+      // reaches the connector when this method has no automatic framing.
+      // Never offer a connection with unframed output back to the pool.
+      if (!this._hasBody) this.shouldKeepAlive = false;
       if (this.chunkedEncoding) {
         this._enqueue(Buffer.concat([Buffer.from(data.length.toString(16) + "\r\n"), data, Buffer.from("\r\n")]), callback);
       } else this._enqueue(data, callback);
@@ -611,8 +626,7 @@ export function init(host, handle) {
     }
     _maybeRelease() {
       if (!this.res?.readableEnded || this.destroyed) return;
-      // An unframed request cannot send a body after the response ends.
-      // Release a producer still waiting for the request to finish.
+      // Release a producer still waiting to finish an unframed request.
       if (!this.writableFinished) {
         if (!this._hasBody && !this.writableEnded) this.destroy();
         return;

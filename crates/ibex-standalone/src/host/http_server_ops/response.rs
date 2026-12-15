@@ -16,23 +16,22 @@ pub(super) struct Fields {
     pub trailers: Option<Trailers>,
 }
 
-// Only validated fields may follow the zero chunk. These cannot change
-// the message framing or the connection handling decided by Hyper.
-pub(super) fn trailers(pairs: Vec<(String, String)>) -> Option<Bytes> {
-    let mut out = Vec::new();
+fn append_fields(out: &mut Vec<u8>, pairs: Vec<(String, String)>, trailer: bool) -> Option<()> {
     for (name, text) in pairs {
         let key = HeaderName::from_bytes(name.as_bytes()).ok()?;
-        if matches!(
-            key.as_str(),
-            "content-length"
-                | "transfer-encoding"
-                | "connection"
-                | "trailer"
-                | "te"
-                | "host"
-                | "upgrade"
-                | "keep-alive"
-        ) {
+        if trailer
+            && matches!(
+                key.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "trailer"
+                    | "te"
+                    | "host"
+                    | "upgrade"
+                    | "keep-alive"
+            )
+        {
             continue;
         }
         let value = text
@@ -46,13 +45,87 @@ pub(super) fn trailers(pairs: Vec<(String, String)>) -> Option<Bytes> {
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
+    Some(())
+}
+
+// Only validated fields may follow the zero chunk. These cannot change
+// the message framing or the connection handling decided by Hyper.
+pub(super) fn trailers(pairs: Vec<(String, String)>) -> Option<Bytes> {
+    let mut out = Vec::new();
+    append_fields(&mut out, pairs, true)?;
     (!out.is_empty()).then(|| Bytes::from(out))
+}
+
+// @ref LLP 0019.003#5-http-server — a handler can wait for the peer to
+// act on a 1xx before producing its final response. Wake the connection
+// independently of the final head and never write from the VM thread.
+#[derive(Clone, Default)]
+pub(super) struct Information(Arc<Mutex<Pending>>);
+
+#[derive(Default)]
+struct Pending {
+    bytes: Vec<u8>,
+    wake: Option<std::task::Waker>,
+}
+
+pub(super) fn inform(
+    vm: &mut Vm,
+    id: u64,
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+) -> Result<Value, Value> {
+    let slot = shared_pending_map()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|request| request.head_tx.is_some())
+        .and_then(|request| request.information.clone());
+    let Some(slot) = slot else {
+        return Ok(Value::FALSE);
+    };
+    let reason = match status.as_u16() {
+        100 => "Continue",
+        101 => {
+            return Err(throw_io(
+                vm,
+                "Cannot upgrade through an informational response",
+            ));
+        }
+        102 => "Processing",
+        103 => "Early Hints",
+        _ => "unknown",
+    };
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", status.as_u16()).into_bytes();
+    append_fields(&mut head, headers, false)
+        .ok_or_else(|| throw_io(vm, "Invalid informational headers"))?;
+    head.extend_from_slice(b"\r\n");
+    let mut pending = slot.0.lock().unwrap();
+    if pending.bytes.len() + head.len() > 65536 {
+        drop(pending);
+        return Err(throw_io(
+            vm,
+            "Too many pending informational response bytes",
+        ));
+    }
+    pending.bytes.extend_from_slice(&head);
+    let wake = pending.wake.take();
+    drop(pending);
+    if let Some(wake) = wake {
+        wake.wake();
+    }
+    Ok(Value::TRUE)
+}
+
+struct Reply {
+    information: Information,
+    head: Option<(bool, Fields)>,
 }
 
 #[derive(Default)]
 pub(super) struct Writer {
-    // Ordered at service completion, not when the JS handlers finish.
-    replies: VecDeque<(bool, Fields)>,
+    // An entry starts when Hyper accepts the request in wire order.
+    replies: VecDeque<Reply>,
+    sending: Bytes,
     chunked: Option<Trailers>,
     remaining: u64,
     disabled: bool,
@@ -62,13 +135,52 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn enqueue(&mut self, reply: &mut hyper::Response<HyperRespBody>, head_only: bool) {
+    pub(super) fn begin(&mut self, information: Information) {
         if !self.disabled {
+            self.replies.push_back(Reply {
+                information,
+                head: None,
+            });
+        }
+    }
+
+    pub(super) fn enqueue(&mut self, reply: &mut hyper::Response<HyperRespBody>, head_only: bool) {
+        if let Some(slot) = self.replies.back_mut() {
             let fields = reply
                 .extensions_mut()
                 .remove::<Fields>()
                 .unwrap_or_default();
-            self.replies.push_back((head_only, fields));
+            slot.head = Some((head_only, fields));
+        }
+    }
+
+    pub(super) fn poll_information(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: &mut Box<dyn HttpIo>,
+    ) -> Poll<io::Result<()>> {
+        if self.original != 0 || self.remaining != 0 || self.chunked.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(slot) = self.replies.front() else {
+            return Poll::Ready(Ok(()));
+        };
+        loop {
+            if self.sending.is_empty() {
+                let mut pending = slot.information.0.lock().unwrap();
+                if pending.bytes.is_empty() {
+                    if slot.head.is_none() {
+                        pending.wake = Some(cx.waker().clone());
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                self.sending = Bytes::from(std::mem::take(&mut pending.bytes));
+            }
+            let n = ready!(Pin::new(&mut *io).poll_write(cx, &self.sending))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.sending = self.sending.slice(n..);
         }
     }
 
@@ -80,6 +192,18 @@ impl Writer {
     ) -> Poll<io::Result<usize>> {
         if self.disabled || buf.is_empty() {
             return Pin::new(io).poll_write(cx, buf);
+        }
+        ready!(self.poll_information(cx, io))?;
+        // Hyper generates its own 100 when an expected body is first
+        // polled. Node's checkContinue handler owns that decision, even
+        // when it consumes the body without sending a 100.
+        const AUTO: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        if self.original == 0
+            && self.remaining == 0
+            && self.chunked.is_none()
+            && buf.starts_with(AUTO)
+        {
+            return Poll::Ready(Ok(AUTO.len()));
         }
         if self.original == 0 && self.remaining == 0 && self.prepare(buf).is_none() {
             // A different encoder layout must not lead to interpreting
@@ -113,14 +237,14 @@ impl Writer {
         if self.chunked.is_some() {
             return self.chunks(buf);
         }
-        if self.replies.is_empty() {
+        let Some((_, fields)) = self.replies.front().and_then(|slot| slot.head.as_ref()) else {
             // Interim response or parser-generated error.
             self.remaining = buf.len() as u64;
             return Some(());
-        }
+        };
         // Size overflow storage from the validated outgoing fields. Hyper
         // can also supply a date, connection policy and body framing.
-        let count = self.replies.front()?.1.names.len() + 3;
+        let count = fields.names.len() + 3;
         let mut inline = [httparse::EMPTY_HEADER; 100];
         let mut overflow;
         let slots: &mut [_] = if count <= inline.len() {
@@ -138,7 +262,7 @@ impl Writer {
         if status < 200 {
             return Some(());
         }
-        let (head_only, fields) = self.replies.pop_front()?;
+        let (head_only, fields) = self.replies.pop_front()?.head?;
         let mut length = None;
         let mut chunked = false;
         for field in head.headers.iter() {
@@ -230,26 +354,65 @@ mod tests {
     use std::future::poll_fn;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn partial_hints_precede_final_head_without_changing_body_bytes() {
+        let mut writer = Writer::default();
+        let hints = Information::default();
+        let interim = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+        hints.0.lock().unwrap().bytes.extend_from_slice(interim);
+        writer.begin(hints);
+        let (tx, mut rx) = tokio::io::duplex(1);
+        let mut io: Box<dyn HttpIo> = Box::new(tx);
+        let body = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let send = async {
+            poll_fn(|cx| writer.poll_information(cx, &mut io))
+                .await
+                .unwrap();
+            writer.replies.front_mut().unwrap().head = Some((false, Fields::default()));
+            for mut input in [head.as_bytes(), body.as_slice()] {
+                while !input.is_empty() {
+                    let n = poll_fn(|cx| writer.poll_write(cx, &mut io, input))
+                        .await
+                        .unwrap();
+                    assert!(n > 0);
+                    input = &input[n..];
+                }
+            }
+            io.shutdown().await.unwrap();
+        };
+        let mut output = Vec::new();
+        let (_, result) = tokio::join!(send, rx.read_to_end(&mut output));
+        result.unwrap();
+        assert_eq!(output, [interim.as_slice(), head.as_bytes(), body].concat());
+    }
+
     // A one-byte pipe forces Pending in the middle of changed names and
     // the final trailer block. A body containing a fake end must be opaque.
     #[tokio::test(flavor = "current_thread")]
     async fn short_writes_preserve_two_responses() {
         let mut writer = Writer::default();
         let slot = Trailers::default();
-        writer.replies.push_back((
-            false,
-            Fields {
-                names: vec!["x-First".into()],
-                trailers: Some(slot.clone()),
-            },
-        ));
-        writer.replies.push_back((
-            false,
-            Fields {
-                names: vec!["X-seCond".into()],
-                ..Fields::default()
-            },
-        ));
+        writer.replies.push_back(Reply {
+            information: Information::default(),
+            head: Some((
+                false,
+                Fields {
+                    names: vec!["x-First".into()],
+                    trailers: Some(slot.clone()),
+                },
+            )),
+        });
+        writer.replies.push_back(Reply {
+            information: Information::default(),
+            head: Some((
+                false,
+                Fields {
+                    names: vec!["X-seCond".into()],
+                    ..Fields::default()
+                },
+            )),
+        });
         let (tx, mut rx) = tokio::io::duplex(1);
         let mut io: Box<dyn HttpIo> = Box::new(tx);
         let send = async {
