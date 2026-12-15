@@ -12,6 +12,7 @@ on:
       - "crates/ibex-standalone/**"
       - "crates/ibex-standalone-aot-rt/**"
       - "scripts/build-standalone-stubs.sh"
+      - "scripts/test-windows-stubs.ps1"
       - ".github/workflows/standalone-stubs.yml"
 
 env:
@@ -110,10 +111,33 @@ jobs:
             dist/ibex-stubs-${{ matrix.target }}.tar.gz
             dist/${{ matrix.target }}/SHA256SUMS.txt
 
+  windows-stubs:
+    name: Build & verify Windows x64 bytecode stubs
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: standalone-stubs-windows-x64
+      - name: Build Windows archive with clang-cl
+        shell: bash
+        run: |
+          export PATH="/c/Program Files/LLVM/bin:$PATH"
+          clang-cl --version
+          bash -o igncr scripts/build-standalone-stubs.sh
+      - name: Verify the packaged CLI and four stubs
+        run: ./scripts/test-windows-stubs.ps1 -Archive dist/ibex-stubs-windows-x64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ibex-stubs-windows-x64
+          path: dist/ibex-stubs-windows-x64.tar.gz
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/standalone-v')
-    needs: build-stubs
+    needs: [build-stubs, windows-stubs]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -133,3 +157,12 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "ibex-standalone ${GITHUB_REF_NAME}" \
             --generate-notes
+
+  verify-windows-release:
+    name: Install published Windows stubs and run an isolated executable
+    needs: publish-release
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull this tag on a fresh runner
+        run: ./scripts/test-windows-stubs.ps1 -Tag $env:GITHUB_REF_NAME
