@@ -99,103 +99,73 @@ export function init(host, handle, listenerAccess, comparisons) {
   };
 
   // --- node:util ---
-  function stripVTControlCharacters(str) {
-    return String(str).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
-  }
-  function styleText(_fmt, str) { return String(str); }
-  const errorProto = Error.prototype;
-  const customInspect = Symbol.for("nodejs.util.inspect.custom");
-  const errorFormatter = Object.getOwnPropertyDescriptor(errorProto,customInspect)?.get;
-  function inspectHook(value) {
-    const hook = host.inspectHook(value,customInspect);
-    if (hook !== undefined || !errorFormatter || !host.isNativeError(value)) return hook;
-    // Only the preinstalled getter may run. A shadowing property, even
-    // one set to undefined, suppresses the inherited formatter.
-    for (let obj = value, i = 0; obj && i < 32; i++, obj = Object.getPrototypeOf(obj)) {
-      if (host.isProxy(obj)) return;
-      if (obj === errorProto) return errorFormatter();
-      if (Object.hasOwn(obj,customInspect)) return;
-    }
-  }
-  function utilInspect(val, opts, depth, colors) {
-    if (opts && typeof opts === "object") {
-      depth = opts.depth;
-      colors = opts.colors;
-    }
-    const items = opts?.maxArrayLength;
-    const length = opts?.maxStringLength;
-    if (host.inspectHook && opts?.customInspect !== false && val != null &&
-        (typeof val === "object" || typeof val === "function")) {
-      const fn = inspectHook(val);
-      if (typeof fn === "function" && fn !== utilInspect) {
-        const result = Reflect.apply(fn,val,[depth === undefined ? 2 : depth,
-          {depth:2,colors:!!colors,stylize:String,...opts},utilInspect]);
-        if (typeof result === "string") return result;
-        val = result;
-      }
-    }
-    const text = host.inspect(val, depth === null ? Infinity : (depth ?? 2) + 1, !!colors,
-      items === null ? Infinity : items, length === null ? Infinity : length);
-    return colors ? text.replace(/\x1b\[(\d+)m([^\x1b]*)\x1b\[0m/g,
-      (_,code,s)=>"\x1b["+code+"m"+s+"\x1b["+(code==="1"?"22":"39")+"m") : text;
-  }
-  utilInspect.custom = customInspect;
-  function utilFormat(...args) {
-    return formatWithOptions({}, ...args);
-  }
-  function formatWithOptions(opts, ...args) {
-    if (opts === null || typeof opts !== "object" || Array.isArray(opts)) {
-      const err = new TypeError('The "inspectOptions" argument must be an object');
-      err.code = "ERR_INVALID_ARG_TYPE";
-      throw err;
-    }
-    if (args.length === 0) return "";
-    let i = 0;
-    const parts = [];
-    if (typeof args[0] === "string") {
-      const first = args[i++];
-      if (args.length === 1) return first;
-      parts.push(first.replace(/%[sdifjoOc%]/g, token => {
-        if (token === "%%") return "%";
-        if (i >= args.length) return token;
-        const v = args[i++];
-        if (token === "%c") return "";
-        if (token === "%j") {
-          try { return String(JSON.stringify(v)); }
-          catch (err) {
-            if (err instanceof TypeError && /circular|cyclic/i.test(err.message)) return "[Circular]";
-            throw err;
-          }
-        }
-        if (token === "%o") return utilInspect(v, { ...opts, depth: 4 });
-        if (token === "%O") return utilInspect(v, opts);
-        if (token === "%s") {
-          if (v !== null && typeof v === "object") {
-            return utilInspect(v, { ...opts, colors: false, depth: 0 });
-          }
-          if (typeof v === "bigint") return String(v) + "n";
-          return Object.is(v, -0) ? "-0" : String(v);
-        }
-        if (typeof v === "symbol") return "NaN";
-        if (typeof v === "bigint" && token !== "%f") return String(v) + "n";
-        const n = token === "%d" ? Number(v) : token === "%i" ? parseInt(v) : parseFloat(v);
-        return Object.is(n, -0) ? "-0" : String(n);
-      }));
-    }
-    for (; i < args.length; i++) {
-      parts.push(typeof args[i] === "string" ? args[i] : utilInspect(args[i], opts));
-    }
-    return parts.join(" ");
+  const {utilInspect, utilFormat, formatWithOptions, stripVTControlCharacters, styleText} = handle._ctx.formatters;
+  handle._ctx.colorDepth = colorDepth;
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — promisifying an
+  // adapter twice must return the same function, including package hooks.
+  const customPromise = Symbol.for("nodejs.util.promisify.custom");
+  function markPromise(fn) {
+    Object.defineProperty(fn,customPromise,{value:fn, configurable:true});
+    return fn;
   }
   function promisify(fn) {
-    if (typeof fn[promisify.custom] === "function") return fn[promisify.custom];
-    return function (...args) {
+    if (typeof fn !== "function") throw argumentTypeError("original","function",fn);
+    const custom = fn[customPromise];
+    if (custom) {
+      if (typeof custom !== "function") throw argumentTypeError("util.promisify.custom","function",custom);
+      return markPromise(custom);
+    }
+    function wrapper(...args) {
       return new Promise((resolve, reject) => {
-        fn.call(this, ...args, (err, val) => (err ? reject(err) : resolve(val)));
+        args.push((err, val) => err ? reject(err) : resolve(val));
+        const result = Reflect.apply(fn,this,args);
+        if (result instanceof Promise && !proc.noDeprecation)
+          proc.emitWarning("Calling promisify on a function that returns a Promise is likely a mistake.",
+            "DeprecationWarning","DEP0174");
       });
-    };
+    }
+    Object.setPrototypeOf(wrapper,Object.getPrototypeOf(fn));
+    // Copy accessors without evaluating them. Functions may carry symbols,
+    // lazy properties, a prototype and a custom length or name.
+    const properties = Object.getOwnPropertyDescriptors(fn);
+    // Ibex can materialize a function's prototype on its first lookup.
+    if (!Object.hasOwn(properties,"prototype")) {
+      const proto = Object.getOwnPropertyDescriptor(fn,"prototype");
+      if (proto) properties.prototype = proto;
+    }
+    delete properties[customPromise];
+    return markPromise(Object.defineProperties(wrapper,properties));
   }
-  promisify.custom = Symbol.for("nodejs.util.promisify.custom");
+  promisify.custom = customPromise;
+
+  const warnings = new Set();
+  function deprecate(fn, message, code) {
+    if (proc.noDeprecation) return fn;
+    if (code !== undefined && typeof code !== "string") throw argumentTypeError("code","string",code);
+    let warned = false;
+    function deprecated(...args) {
+      if (!warned) {
+        warned = true;
+        if (code === undefined || !warnings.has(code)) {
+          if (code !== undefined) warnings.add(code);
+          proc.emitWarning(message,"DeprecationWarning",code);
+        }
+      }
+      if (new.target) return Reflect.construct(fn,args,new.target);
+      return Reflect.apply(fn,this,args);
+    }
+    Object.setPrototypeOf(deprecated,fn);
+    if (fn.prototype) deprecated.prototype = fn.prototype;
+    Object.defineProperty(deprecated,"length",{value:fn.length,configurable:true});
+    return deprecated;
+  }
+  function inherits(ctor, superCtor) {
+    if (ctor == null) throw argumentTypeError("ctor","function",ctor);
+    if (superCtor == null) throw argumentTypeError("superCtor","function",superCtor);
+    if (superCtor.prototype === undefined) throw argumentTypeError("superCtor.prototype","object",undefined);
+    Object.defineProperty(ctor,"super_",{value:superCtor,configurable:true,writable:true});
+    Object.setPrototypeOf(ctor.prototype,superCtor.prototype);
+  }
   function parseArgs(config = {}) {
     const args = Array.isArray(config.args) ? config.args.slice() : proc.argv.slice(2);
     const options = config.options || {};
@@ -451,9 +421,8 @@ export function init(host, handle, listenerAccess, comparisons) {
     callbackify, aborted, parseEnv,
     getSystemErrorName, debuglog, debug:debuglog,
     getCallSites,
-    format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate: (fn) => fn,
-    stripVTControlCharacters, styleText, parseArgs, isDeepStrictEqual,
-    inherits(ctor, superCtor) { Object.setPrototypeOf(ctor.prototype, superCtor.prototype); },
+    format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate,
+    stripVTControlCharacters, styleText, parseArgs, isDeepStrictEqual, inherits,
     TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder,
     types: {
       isNativeError: (value) => host.isNativeError(value),
@@ -938,6 +907,8 @@ export function init(host, handle, listenerAccess, comparisons) {
       ? streams.pop() : undefined;
     return new Promise((resolve, reject) => pipeStreams(streams, (err,value) => err ? reject(err) : resolve(value), opts));
   }
+  Object.defineProperty(pipelinePromise,"name",{value:"pipeline",configurable:true});
+  Object.defineProperty(finishedPromise,"name",{value:"finished",configurable:true});
   Object.defineProperty(pipeline,promisify.custom,{value:pipelinePromise,configurable:true});
   Object.defineProperty(finished,promisify.custom,{value:finishedPromise,configurable:true});
   const streamWeb = {

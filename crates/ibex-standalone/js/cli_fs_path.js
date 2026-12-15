@@ -1017,8 +1017,18 @@ export function init(host, handle) {
     }));
   }
   const transfers = new Set(["read", "write", "readv", "writev"]);
-  for (const name of transfers) fsMod[name][custom] = (fd,...args) => transfer(name, false, fd, args);
-  fsMod.exists[custom] = path => new Promise(resolve => fsMod.exists(path, resolve));
+  for (const name of transfers) {
+    const promise = (fd,...args) => transfer(name, false, fd, args);
+    const length = name.endsWith("v") ? 4 : 6;
+    for (const fn of [fsMod[name],promise]) {
+      Object.defineProperty(fn,"name",{value:name,configurable:true});
+      Object.defineProperty(fn,"length",{value:length,configurable:true});
+    }
+    fsMod[name][custom] = promise;
+  }
+  fsMod.exists[custom] = function exists(path) {
+    return new Promise(resolve => fsMod.exists(path, resolve));
+  };
 
   function iterableData(value) {
     return typeof value !== "string" && !ArrayBuffer.isView(value) &&

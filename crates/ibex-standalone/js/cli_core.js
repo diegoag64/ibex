@@ -968,10 +968,10 @@ export function init(host, standalone, buffers, createEvents) {
     }
   }
 
-  function _setTimeout(fn, delay = 0, ...args) {
+  const _setTimeout = function setTimeout(fn, delay, ...args) {
     if (typeof fn !== "function") throw new TypeError("setTimeout callback must be a function");
     return scheduleTimer(fn, delay, args, false, "Timeout");
-  }
+  };
   function captureTimer(entry, type) {
     const {callback, repeat} = entry;
     entry.fn = handle._ctx.captureCallback?.(callback,type,repeat) || callback;
@@ -987,11 +987,11 @@ export function init(host, standalone, buffers, createEvents) {
     timerCallbacks.set(id, entry);
     return timer;
   }
-  function _setInterval(fn, delay = 0, ...args) {
+  const _setInterval = function setInterval(fn, delay, ...args) {
     if (typeof fn !== "function") throw new TypeError("setInterval callback must be a function");
     const ms = Math.max(1, Number(delay) || 1);
     return scheduleTimer(fn,ms,args,true,"Timeout");
-  }
+  };
   function _clearTimer(handle) {
     const timer = typeof handle === "string" || typeof handle === "number"
       ? timerNumbers.get(Number(handle)) : handle;
@@ -1007,10 +1007,10 @@ export function init(host, standalone, buffers, createEvents) {
   function _clearImmediate(value) {
     if (value instanceof Immediate) _clearTimer(value);
   }
-  function _setImmediate(fn, ...args) {
+  const _setImmediate = function setImmediate(fn, ...args) {
     if (typeof fn !== "function") throw new TypeError("setImmediate callback must be a function");
     return scheduleTimer(fn,0,args,false,"Immediate");
-  }
+  };
 
   const timersPromises = {
     setTimeout(delay = 0, value) {

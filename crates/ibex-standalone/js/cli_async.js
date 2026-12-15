@@ -291,7 +291,9 @@ export function init(host, handle) {
       });
     }
     return {
-      setTimeout(delay = 1, value, options = {}) { return promiseTimer(delay, value, options, false); },
+      setTimeout(delay, value, options = {}) {
+        return promiseTimer(delay === undefined ? 1 : delay, value, options, false);
+      },
       setImmediate(value, options = {}) { return promiseTimer(0, value, options, true); },
       async *setInterval(delay = 1, value, options = {}) {
         const signal = checkOptions(options);

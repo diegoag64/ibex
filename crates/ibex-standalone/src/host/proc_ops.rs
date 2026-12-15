@@ -479,7 +479,12 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 ..Default::default()
             };
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let text = ibex_vm::format_inspect(vm, value, &opts);
+            let layout = ibex_vm::inspect_fmt::InspectLayout {
+                break_length: limit(5, 80, opts.max_bytes),
+                numeric_separator: args.get(6).and_then(|v| v.as_bool()).unwrap_or(false),
+                show_collapsed_array_length: false,
+            };
+            let text = ibex_vm::inspect_fmt::format_inspect_with_layout(vm, value, &opts, layout);
             alloc_str_val(vm, &text)
         }
         OP_IS_TTY => {

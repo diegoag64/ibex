@@ -1162,10 +1162,7 @@ fn install_cli_host_inner(
     #[cfg(unix)]
     if standalone {
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ipc.ibc")))?;
-        install(
-            vm,
-            include_bytes!(concat!(env!("OUT_DIR"), "/cli_cluster.ibc")),
-        )?;
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_cluster.ibc")))?;
     }
     #[cfg(feature = "zlib")]
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_zlib.ibc")))?;
@@ -1222,6 +1219,7 @@ fn install_cli_host_inner(
         bind_cli_global(vm, "structuredClone", clone).inspect_err(|_| vm.pop_roots(r_b))?;
     }
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_readline.ibc")))?;
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_inspect.ibc")))?;
     let comparisons = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_assert.ibc")))?;
     let r_comparisons = vm.push_root(comparisons);
     // Finalize node:module.builtinModules only after optional modules register.

@@ -485,6 +485,7 @@ export function init(host, handle, validators) {
       });
       return result;
     }});
+    Object.defineProperty(fn[custom],"name",{value:fn.name,configurable:true});
   }
 
   modules["node:child_process"] = {ChildProcess, spawnSync, execFileSync, execSync, spawn, execFile, exec, fork};

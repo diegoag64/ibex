@@ -81,6 +81,95 @@ console.log('ok');
 "#);
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — %s can coerce object values, inspect stays inert.
+#[test]
+fn terminal_styles_and_inspection_defaults() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { Writable } from 'node:stream';
+import { styleText, stripVTControlCharacters as strip, inspect, format, formatWithOptions } from 'node:util';
+const force = { validateStream:false };
+const red = styleText('red','here',force);
+assert.equal(styleText('blue',red+' end',force),'\x1b[34m\x1b[31mhere\x1b[34m end\x1b[39m');
+assert.equal(styleText(['bold','#09f'],'ok',force),'\x1b[1m\x1b[38;2;0;153;255mok\x1b[39m\x1b[22m');
+assert.equal(strip('\x1b]8;;https://example.org\x07'+red+'\x1b]8;;\x1b\\'),'here');
+assert.throws(()=>styleText('nope','x',force),{code:'ERR_INVALID_ARG_VALUE'});
+assert.throws(()=>strip(null),{code:'ERR_INVALID_ARG_TYPE'});
+delete process.env.NO_COLOR;
+delete process.env.NODE_DISABLE_COLORS;
+delete process.env.FORCE_COLOR;
+const stream = new Writable();
+assert.equal(styleText('red','here',{stream}),'here');
+process.env.FORCE_COLOR = '1';
+assert.equal(styleText('red','here',{stream}),red);
+delete process.env.FORCE_COLOR;
+assert.equal(inspect.colors.grey,inspect.colors.gray);
+assert.equal(inspect({[inspect.custom](d,opts){return opts.stylize('42','number')}},{colors:true}),'\x1b[33m42\x1b[39m');
+const defaults = inspect.defaultOptions;
+inspect.defaultOptions = {numericSeparator:true,maxArrayLength:2};
+assert.equal(defaults,inspect.defaultOptions);
+assert.equal(format('%s %d %i',12345,12345,12345n),'12_345 12_345 12_345n');
+assert.equal(inspect({a:12345,b:-23456.1234,c:12345n}),'{ a: 12_345, b: -23_456.123_4, c: 12_345n }');
+assert.equal(inspect([1,2,3]),'[ 1, 2, ... 1 more item ]');
+assert.equal(formatWithOptions({breakLength:4},'%O',{a:1,b:2}),'{\n  a: 1,\n  b: 2\n}');
+assert.equal(format('%s %s %s',Buffer.from('hello'),new Uint8Array([3,4]),new URL('https://example.org')),'hello 3,4 https://example.org/');
+class Box { toString() { return 'box' } }
+assert.equal(format('%s %s %s',new Box(),{a:[1]}, {[Symbol.toPrimitive](hint){return hint}}),'box { a: [Array] } string');
+assert.equal(inspect({get toString(){throw Error('getter')}}),'{ toString: [Getter] }');
+assert.equal(inspect(['12345','[Array(1)]']),"[ '12345', '[Array(1)]' ]");
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters preserve method receivers and function metadata.
+#[test]
+fn callback_adapters_and_deprecation_warnings() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { inherits, promisify, deprecate } from 'node:util';
+import { read, writev, exists } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+function Base() {}
+function Child() {}
+Child.prototype.tag = 1;
+inherits(Child,Base);
+assert.equal(Child.super_,Base);
+assert.equal(new Child().tag,1);
+assert.ok(new Child() instanceof Base);
+assert.throws(()=>inherits(Child,null),{code:'ERR_INVALID_ARG_TYPE'});
+function add(a,cb){ cb(null,this.offset+a); }
+Object.defineProperty(add,'tag',{get(){return this.name}});
+const method = promisify(add);
+assert.equal(method.tag,'add');
+assert.equal(method.prototype,add.prototype);
+assert.equal(method.length,2);
+assert.equal(await method.call({offset:4},5),9);
+assert.equal(promisify(method),method);
+await assert.rejects(promisify(cb=>cb(Error('oops')))(),/oops/);
+const custom = async ()=>'custom';
+add[promisify.custom] = custom;
+assert.equal(promisify(add),custom);
+assert.equal(promisify(custom),custom);
+assert.equal(promisify(setTimeout),delay);
+for(const fn of [read,writev,exists,setTimeout,setImmediate]) {
+  const adapter = promisify(fn);
+  assert.equal(adapter.name,fn.name);
+  assert.equal(adapter.length,fn === exists ? 1 : fn.length);
+}
+assert.throws(()=>deprecate(add,'old',1),{code:'ERR_INVALID_ARG_TYPE'});
+process.env.NODE_NO_WARNINGS = '1';
+const warnings = [];
+process.on('warning',w=>warnings.push([w.name,w.message,w.code]));
+const Old = deprecate(Child,'old','DEP_TEST');
+assert.ok(new Old() instanceof Child);
+new Old();
+deprecate(()=>{},'same','DEP_TEST')();
+await new Promise(resolve=>setImmediate(resolve));
+assert.deepEqual(warnings,[['DeprecationWarning','old','DEP_TEST']]);
+console.log('ok');
+"#);
+}
+
 fn check_both(script: &str) {
     let dir = TempDir::new("console_capture");
     let entry = dir.path().join("capture.mjs");

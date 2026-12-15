@@ -119,6 +119,28 @@ pub fn read_data_prop_inert(vm: &Vm, mut cur: Value, atom: u32) -> Option<Value>
 
 /// Format a single JS value with bounded depth, cycle detection, and hard output byte/node caps.
 pub fn format_inspect(vm: &Vm, val: Value, opts: &InspectFormatOptions) -> String {
+    format_inspect_with_layout(vm, val, opts, InspectLayout::default())
+}
+
+/// Presentation choices independent of the caller's inspection budgets.
+#[derive(Clone, Copy)]
+pub struct InspectLayout {
+    pub break_length: usize,
+    pub numeric_separator: bool,
+    pub show_collapsed_array_length: bool,
+}
+
+impl Default for InspectLayout {
+    fn default() -> Self {
+        Self { break_length: 80, numeric_separator: false, show_collapsed_array_length: true }
+    }
+}
+
+/// Apply layout to individual values before quoting and joining them. This
+/// keeps user strings that look like numbers or summary labels intact.
+pub fn format_inspect_with_layout(
+    vm: &Vm, val: Value, opts: &InspectFormatOptions, layout: InspectLayout,
+) -> String {
     if vm.heap.is_corrupt() {
         return "[unavailable: corrupt heap]".to_owned();
     }
@@ -130,6 +152,7 @@ pub fn format_inspect(vm: &Vm, val: Value, opts: &InspectFormatOptions) -> Strin
     let mut f = Inspector {
         vm,
         opts,
+        layout,
         seen: HashSet::new(),
         remaining_nodes: 2_048,
         remaining_bytes: byte_budget,
@@ -328,6 +351,7 @@ fn truncate_utf8_with_marker(s: String, max_bytes: usize) -> String {
 struct Inspector<'a> {
     vm: &'a Vm,
     opts: &'a InspectFormatOptions,
+    layout: InspectLayout,
     seen: HashSet<u32>,
     remaining_nodes: usize,
     remaining_bytes: usize,
@@ -356,11 +380,35 @@ impl Inspector<'_> {
         }
     }
 
+    fn numeric(&self, text: &str) -> String {
+        let digits = text.trim_start_matches('-').trim_end_matches('n');
+        if !self.layout.numeric_separator || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return self.paint(YELLOW, text);
+        }
+        let decimal = digits.find('.').unwrap_or(digits.len());
+        let mut grouped = String::with_capacity(text.len() + digits.len() / 3);
+        if text.starts_with('-') {
+            grouped.push('-');
+        }
+        for (i, ch) in digits.char_indices() {
+            if i > 0 && i < decimal && (decimal - i).is_multiple_of(3)
+                || i > decimal + 1 && (i - decimal - 1).is_multiple_of(3)
+            {
+                grouped.push('_');
+            }
+            grouped.push(ch);
+        }
+        if text.ends_with('n') {
+            grouped.push('n');
+        }
+        self.paint(YELLOW, &grouped)
+    }
+
     fn format_number(&self, n: f64) -> String {
         if n == 0.0 && n.is_sign_negative() {
             self.paint(YELLOW, "-0")
         } else {
-            self.paint(YELLOW, &crate::string::js_f64_to_string(n))
+            self.numeric(&crate::string::js_f64_to_string(n))
         }
     }
 
@@ -399,7 +447,7 @@ impl Inspector<'_> {
         }
         if v.is_bigint() {
             let s = format!("{}n", crate::bigint::bigint_to_string(self.vm, v.as_ptr().unwrap(), 10));
-            return self.paint(YELLOW, &s);
+            return self.numeric(&s);
         }
         if let Some(sym) = v.as_symbol() {
             let s = self.vm.symbols.format_symbol(sym);
@@ -540,6 +588,9 @@ impl Inspector<'_> {
             return "[]".to_owned();
         }
         if depth >= self.opts.max_depth {
+            if !self.layout.show_collapsed_array_length {
+                return self.paint(CYAN, "[Array]");
+            }
             return self.paint(CYAN, &format!("[Array({len})]"));
         }
         if !self.seen.insert(ptr.raw()) {
@@ -559,13 +610,15 @@ impl Inspector<'_> {
             items.push(s);
         }
         if len > show && self.remaining_nodes > 0 && self.remaining_bytes > 0 {
-            items.push(self.paint(DIM, &format!("... {} more items", len - show)));
+            let more = len - show;
+            let noun = if more == 1 { "item" } else { "items" };
+            items.push(self.paint(DIM, &format!("... {more} more {noun}")));
         }
 
         self.seen.remove(&ptr.raw());
         let joined = items.join(", ");
         // Include indentation and the enclosing "[ " and " ]" in the line budget.
-        if depth * 2 + 4 + joined.len() <= 80 && !joined.contains('\n') {
+        if depth * 2 + 4 + joined.len() <= self.layout.break_length && !joined.contains('\n') {
             format!("[ {joined} ]")
         } else {
             let indent = "  ".repeat(depth + 1);
@@ -685,13 +738,13 @@ impl Inspector<'_> {
                     let v = (ta_hooks.resolve_bytes_ro)(self.vm, ta, i * 8, 8)
                         .map(|p| unsafe { core::ptr::read_unaligned(p as *const i64) })
                         .unwrap_or(0);
-                    items.push(self.paint(YELLOW, &format!("{v}n")));
+                    items.push(self.numeric(&format!("{v}n")));
                 }
                 10 => {
                     let v = (ta_hooks.resolve_bytes_ro)(self.vm, ta, i * 8, 8)
                         .map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
                         .unwrap_or(0);
-                    items.push(self.paint(YELLOW, &format!("{v}n")));
+                    items.push(self.numeric(&format!("{v}n")));
                 }
                 _ => {
                     let n = (ta_hooks.get_f64)(self.vm, ptr, i);
@@ -816,7 +869,7 @@ impl Inspector<'_> {
         } else {
             let joined = props.join(", ");
             let prefix = if tag.is_empty() { 0 } else { tag.len() + 1 };
-            if depth * 2 + prefix + 4 + joined.len() <= 80 && !joined.contains('\n') {
+            if depth * 2 + prefix + 4 + joined.len() <= self.layout.break_length && !joined.contains('\n') {
                 if tag.is_empty() {
                     format!("{{ {joined} }}")
                 } else {
