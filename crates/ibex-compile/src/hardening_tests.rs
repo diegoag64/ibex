@@ -371,6 +371,24 @@ fn issue_5_class_private_brand_checks() {
             "function make(){return class{#n=5;read(x){return x.#n;}};}function benchMain(){const A=make(),B=make();const a=new A(),b=new B();try{return a.read(b);}catch(e){return e.name;}}",
             "TypeError",
         ),
+        // Reading an uninitialized field throws even on a branded instance. Nullish
+        // and falsy data fields all remain readable once initialized.
+        (
+            r#"class A {
+                #early = this.read();
+                #later;
+                #zero = 0;
+                #null = null;
+                read() {
+                    var saved = 17;
+                    try { var saved = this.#later; } catch (e) { return e.name + saved; }
+                    return String(saved);
+                }
+                result() { return [this.#early, this.read(), this.#zero, this.#null === null].join(':'); }
+            }
+            function benchMain() { return new A().result(); }"#,
+            "TypeError17:undefined:0:true",
+        ),
         // Private method brand check & receiver preservation
         (
             "class A{#v=3;#m(k){return this.#v+k;}callOn(x){return x.#m(4);}}function benchMain(){const a=new A();let bad;try{bad=a.callOn({});}catch(e){bad=e.name;}return a.callOn(a)+':'+bad;}",

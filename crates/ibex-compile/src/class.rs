@@ -1086,17 +1086,20 @@ impl<'a> Lower<'_, '_, 'a> {
             self.get_instance_private_record(rec, obj, class_id)?;
             match kind {
                 PrivateKind::Field => {
+                    // @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — a non-nullish private data field proves initialization
+                    let value = if self.is_temp(dst) { dst } else { self.alloc()? };
+                    self.get_id(value, rec, &name)?;
+                    let ok = self.ir.label();
+                    self.ir.branch(Opcode::JNotNullish, &[value], ok);
                     let k = self.alloc()?;
                     self.string(k, &name);
-                    let has = self.alloc()?;
-                    self.emit(Opcode::In, &[has, k, rec]);
-                    let ok = self.ir.label();
-                    self.ir.branch(Opcode::JTrue, &[has], ok);
+                    self.emit(Opcode::In, &[k, k, rec]);
+                    self.ir.branch(Opcode::JTrue, &[k], ok);
                     self.throw_internal_type_error(
                         "Cannot read private member before initialization",
                     )?;
                     self.ir.bind(ok);
-                    self.get_id(dst, rec, &name)?;
+                    self.mov(dst, value);
                 }
                 PrivateKind::Method => {
                     self.load_synth(dst, SynthId::ClassPrivate(class_id, getter_slot.unwrap()))?;
