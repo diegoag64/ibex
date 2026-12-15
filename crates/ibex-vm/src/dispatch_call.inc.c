@@ -100,17 +100,9 @@
     OP_LABEL(OP_GET_UPVALS, get_upvals) {
         uint32_t cl_off = (uint32_t)fp->closure;
         const uint8_t *src = cage + cl_off + 24 + (size_t)ip[2] * 4u;
-        uint64_t *dst = regs + ip[1];
-        uint32_t count = ip[3];
-        for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t i = 0; i < ip[3]; i++) {
             uint32_t sv; memcpy(&sv, src + (size_t)i * 4u, 4);
-            uint32_t tag = sv & STAG_MASK;
-            if (tag == STAG_OBJECT || tag == STAG_CELL) {
-                uint64_t ptag = tag == STAG_CELL ? PTAG_CELL : PTAG_OBJECT;
-                dst[i] = ptag | (sv & ~STAG_MASK);
-            } else {
-                dst[i] = unpack_sv(cage, sv);
-            }
+            regs[ip[1] + i] = unpack_sv(cage, sv);
         }
         NEXT_AT(ip + OP_LEN_GET_UPVALS);
     }
