@@ -833,6 +833,7 @@ export function init(host) {
   function refreshRuntime() {
     osInfo = host.osInfo();
     loadEnv();
+    proc.env = envObj;
     proc.argv = host.getArgv();
     proc.argv0 = proc.argv[0] || "ibex";
     proc.execPath = proc.argv[0] || "ibex";
