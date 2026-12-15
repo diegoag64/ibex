@@ -93,6 +93,187 @@ console.log("ok");
     );
 }
 
+// @ref LLP 0019.003#47-node-and-web-streams — verify the same upload
+// behavior in the source host and a packaged executable.
+#[test]
+fn fetch_uploads_follow_transport_demand_and_do_not_replay() {
+    check_http_client(
+        "upload.mjs",
+        r#"
+import http from 'node:http';
+import { once } from 'node:events';
+import { Readable } from 'node:stream';
+import assert from 'node:assert/strict';
+
+const watchdog = setTimeout(() => { throw Error("upload stalled"); }, 12000);
+let acknowledge;
+const first = new Promise(resolve => { acknowledge = resolve; });
+let arrivals = 0;
+const server = http.createServer((req,res) => {
+  arrivals++;
+  req.on("error", () => {});
+  let total = 0;
+  req.on("data", part => {
+    if (req.url === "/split" && !total) acknowledge(part[0]);
+    total += part.length;
+  });
+  req.on("end", () => {
+    if (req.url.startsWith("/redirect")) res.writeHead(+req.url.slice(9),{location:"/target"});
+    res.end([req.method,total,req.headers["content-type"] || "-"].join(" "));
+  });
+});
+server.listen(0,"127.0.0.1");
+await once(server,"listening");
+const base = "http://127.0.0.1:" + server.address().port;
+const post = body => ({method:"POST",duplex:"half",body});
+try {
+  async function* parts() {
+    yield Buffer.from([42]);
+    assert.equal(await first,42);
+    yield new Uint8Array(0);
+    yield "🌍";
+    yield Buffer.alloc(256 * 1024 + 7,3);
+  }
+  const req = new Request(base + "/split", post(Readable.from(parts())));
+  const job = fetch(req);
+  assert.ok(req.bodyUsed && req.body.locked);
+  assert.equal(await (await job).text(),"POST 262156 -");
+  assert.equal(req.body.locked,false);
+  await assert.rejects(fetch(req), TypeError);
+  await assert.rejects(fetch(base,{method:"POST",body:Readable.from([])}), TypeError);
+  const web = new ReadableStream({start(c) {
+    c.enqueue(new Uint16Array([0,1,2]).subarray(1));
+    c.enqueue("42");
+    c.close();
+  }});
+  assert.equal(await (await fetch(base,post(web))).text(),"POST 6 -");
+  const redirect = (code,mode) => fetch(base + "/redirect" + code, {
+    ...post(Readable.from(["hello"])),headers:{"content-type":"text/plain"},redirect:mode
+  });
+  const follow = await redirect(303,"follow");
+  assert.ok(follow.redirected);
+  assert.equal(await follow.text(),"GET 0 -");
+  const manual = await redirect(307,"manual");
+  assert.equal(manual.status,307);
+  assert.equal(await manual.text(),"POST 5 text/plain");
+  for (const status of [301,302,307,308]) await assert.rejects(redirect(status,"follow"),TypeError);
+  assert.equal(arrivals,9);
+  console.log("ok");
+} finally {
+  clearTimeout(watchdog);
+  server.close();
+}
+"#,
+        "ok\n",
+    );
+}
+
+#[test]
+fn fetch_uploads_release_pending_reads_and_preserve_errors() {
+    check_http_client(
+        "upload.mjs",
+        r#"
+import http from 'node:http';
+import { once } from 'node:events';
+import assert from 'node:assert/strict';
+
+const watchdog = setTimeout(() => { throw Error("upload did not settle"); }, 12000);
+let observed;
+const server = http.createServer((req,res) => {
+  req.on("error", () => {});
+  req.once("data", () => {
+    if (req.url === "/wait") observed();
+    if (req.url === "/early") res.end("ready");
+  });
+  req.on("end", () => { if (req.url === "/length") res.end("done"); });
+  req.resume();
+});
+server.listen(0,"127.0.0.1");
+await once(server,"listening");
+const base = "http://127.0.0.1:" + server.address().port;
+const post = body => ({method:"POST",duplex:"half",body});
+try {
+  for (const path of ["/pre","/wait","/early"]) {
+    const ac = new AbortController();
+    if (path === "/pre") ac.abort();
+    const started = new Promise(resolve => { observed = resolve; });
+    let cancelled = 0, notify;
+    const stopped = new Promise(resolve => { notify = resolve; });
+    const stream = new ReadableStream({
+      start(c) { c.enqueue(new Uint8Array([42])); },
+      cancel() { cancelled++; notify(); }
+    });
+    const p = fetch(base + path,{...post(stream),signal:ac.signal});
+    if (path === "/wait") await started;
+    if (path === "/early") assert.equal(await (await p).text(),"ready");
+    ac.abort();
+    if (path !== "/early") await assert.rejects(p,{name:"AbortError"});
+    await stopped;
+    assert.equal(cancelled,1);
+    assert.equal(stream.locked,false);
+  }
+  const error = new Error("source failed");
+  const bad = new ReadableStream({pull(c) { c.error(error); }});
+  await assert.rejects(fetch(base,post(bad)),e => e instanceof TypeError && e.cause === error);
+  const send = value => fetch(base + "/length",{
+    ...post(new ReadableStream({start(c) { c.enqueue(value); c.close(); }})),
+    headers:{"content-length":"2"}
+  });
+  await assert.rejects(send("x"), TypeError);
+  await assert.rejects(send("xxx"), TypeError);
+  assert.equal(await (await send("42")).text(),"done");
+  console.log("ok");
+} finally {
+  clearTimeout(watchdog);
+  server.close();
+}
+"#,
+        "ok\n",
+    );
+}
+
+#[test]
+fn fetch_uploads_forward_a_file_through_an_incoming_request() {
+    check_http_client(
+        "upload.mjs",
+        r#"
+import fs from "node:fs";
+import http from "node:http";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+const content=Buffer.alloc(524311,65);
+content[0]=42;
+content[131072]=0;
+content[524310]=255;
+fs.writeFileSync('stream.input',content);
+const watchdog=setTimeout(()=>{throw Error("proxy stalled")},15000);
+const server=http.createServer(async (req,res)=>{
+  if (req.url==='/forward') {
+    const remote=await fetch(base+'/receive',{method:"PUT",duplex:"half",body:req});
+    res.end(await remote.text());
+    return;
+  }
+  const parts=[];
+  for await (const chunk of req) parts.push(chunk);
+  res.end(Buffer.concat(parts).equals(content) ? "intact" : "bad");
+});
+server.listen(0,"127.0.0.1");
+await once(server,'listening');
+const base="http://127.0.0.1:"+server.address().port;
+try {
+ const r=await fetch(base+"/forward",{method:"POST",duplex:"half",body:fs.createReadStream("stream.input",{highWaterMark:16381})});
+ assert.equal(await r.text(),"intact");
+ console.log("ok")
+} finally {
+ clearTimeout(watchdog);
+ fs.unlinkSync("stream.input");
+ server.close()
+}
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters may replace
 // globals while the host still uses its original constructors and brands.
 #[test]

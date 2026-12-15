@@ -270,6 +270,17 @@ fn rust_fetch_bridge_roundtrip_and_immutable_headers() {
     );
     assert!(sig.is_some());
 
+    // @ref LLP 0019.003#47-node-and-web-streams — no standalone adapter
+    // in this VM. An async iterable still uses Web string conversion.
+    run_mod(&mut vm, r#"
+        const body = { toString() { return "plain"; },
+                       [Symbol.asyncIterator]() { throw Error("unexpected reader"); } };
+        globalThis.webReq = new Request("https://example.com/", {method:"PUT",body});
+    "#).unwrap();
+    let web = vm.get_global("webReq");
+    let (plain, _) = ibex_web_core::extract_fetch_request(&mut vm, &[web]).unwrap();
+    assert_eq!(plain.body.unwrap().as_slice(), b"plain");
+
     // Build a Response from Rust HttpResponse and verify immutable headers + ReadableStream body
     let mut headers = Headers::new();
     headers.append("Content-Type", "application/json").unwrap();

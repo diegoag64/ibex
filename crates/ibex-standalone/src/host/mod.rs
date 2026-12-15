@@ -1080,6 +1080,7 @@ fn install_cli_host_inner(
         }
         ops.extend_from_slice(&[
             ("ipFamily", net_ops::OP_IP_FAMILY),
+            ("fetchUpload", net_ops::OP_FETCH_UPLOAD),
             ("httpSrvListen", http_server_ops::OP_HTTP_SRV_LISTEN),
             ("httpSrvStop", http_server_ops::OP_HTTP_SRV_STOP),
             ("httpSrvSetRef", http_server_ops::OP_HTTP_SRV_SET_REF),
@@ -1284,7 +1285,7 @@ fn dispatch_cli_host(
         #[cfg(feature = "sqlite")]
         70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),
         #[cfg(feature = "net")]
-        80..=81 => net_ops::dispatch_net(vm, args, op),
+        80..=81 | net_ops::OP_FETCH_UPLOAD => net_ops::dispatch_net(vm, args, op),
         #[cfg(all(feature = "net", unix))]
         dns_ops::LOOKUP | dns_ops::QUERY_ID => dns_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]

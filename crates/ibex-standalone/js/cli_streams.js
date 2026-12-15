@@ -9,6 +9,50 @@ export function init(host, handle, web) {
   // IncomingMessage directly to Request. Pull one chunk per Web read.
   if (web) {
     const {ReadableStream} = globalThis;
+    // @ref LLP 0019.003#47-node-and-web-streams — one network pull
+    // permits one frame. The reader and any unconsumed tail stay here.
+    if (host.fetchUpload) web.installFetchUpload((body,headers,signal) => {
+      if (headers.has("transfer-encoding")) throw new TypeError("Invalid transfer-encoding header");
+      const length = headers.get("content-length");
+      if (length !== null && !/^\d+$/.test(length)) throw new TypeError("Invalid content-length");
+      let remaining = length === null ? Infinity : Number(length);
+      const reader = body.getReader();
+      let tail, closed = false;
+      function finish(cancel) {
+        if (closed) return;
+        closed = true;
+        tail = undefined;
+        if (cancel) reader.cancel(signal.reason).catch(() => {});
+        reader.releaseLock();
+      }
+      return async function pull(id) {
+        if (id === undefined) return finish(true);
+        try {
+          while (!tail?.length) {
+            const item = await reader.read();
+            if (closed) return;
+            if (item.done) {
+              finish(false);
+              if (remaining && length !== null) throw new TypeError("Request body length mismatch");
+              return host.fetchUpload(id,null);
+            }
+            const chunk = item.value;
+            if (typeof chunk === "string") tail = Buffer.from(chunk);
+            else if (ArrayBuffer.isView(chunk)) tail = new Uint8Array(chunk.buffer,chunk.byteOffset,chunk.byteLength);
+            else if (chunk instanceof ArrayBuffer) tail = new Uint8Array(chunk);
+            else throw new TypeError("Invalid upload chunk");
+            remaining -= tail.length;
+            if (remaining < 0) throw new TypeError("Request body length mismatch");
+          }
+          const frame = tail.subarray(0,65536);
+          tail = tail.subarray(frame.length);
+          host.fetchUpload(id,frame);
+        } catch (cause) {
+          finish(true);
+          host.fetchUpload(id,undefined,new TypeError("fetch failed",{cause}));
+        }
+      };
+    });
     web.installIterableBody((source,method) => {
       const iterator = method.call(source);
       const next = iterator.next;

@@ -12,7 +12,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   const { Headers, Blob, ReadableStream } = globalThis;
   // @ref LLP 0019.003#47-node-and-web-streams — only the standalone host
   // opts into Node's additional BodyInit conversions.
-  let iterableBody;
+  let iterableBody, takeUpload;
   const UTF8_ENC = new TextEncoder();
   const UTF8_DEC = new TextDecoder("utf-8");
 
@@ -511,13 +511,20 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
 
     static {
       requestIsRequest = (v) => v !== null && v !== undefined && typeof v === "object" && (#method in v);
-      requestExtractSync = (input, init) => {
+      requestExtractSync = (input, init, allowUpload) => {
         const req = (init === undefined && requestIsRequest(input)) ? input : new Request(input, init);
         if (req.bodyUsed) {
           throw new TypeError("Failed to execute 'fetch': Request body has already been used.");
         }
+        let upload = null;
+        if (req.#body !== null && streamsInternal.isReadableStreamLocked(req.#body)) {
+          throw new TypeError("Request body is locked");
+        }
         if (req.#body !== null && req.#bodyBytes === null) {
-          throw new TypeError("Failed to execute 'fetch': Streaming Request bodies are not yet supported on sync transport.");
+          if (!allowUpload || !takeUpload) {
+            throw new TypeError("Failed to execute 'fetch': Streaming Request bodies are not yet supported on sync transport.");
+          }
+          if (!req.#url.startsWith("blob:")) upload = takeUpload(req.#body,req.#headers,req.#signal);
         }
         const body = req.#bodyBytes;
         if (req.#body !== null || req.#bodyBytes !== null) {
@@ -529,6 +536,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           url: req.#url,
           headers: dataInternal.headersGetRawEntries(req.#headers),
           body,
+          upload,
           redirect: req.#redirect,
           signal: req.#signal,
         };
@@ -803,6 +811,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     streamAccess: {
       ...streamsInternal.streamAccess,
       installIterableBody(convert) { iterableBody = convert; },
+      installFetchUpload(take) { takeUpload = take; },
       isBlob: dataInternal.blobIsBlob,
       isFile: dataInternal.fileIsFile,
       isUncloneable: x => requestIsRequest(x) || responseIsResponse(x) ||

@@ -15,15 +15,16 @@
 use super::EVENT_LOOP;
 use super::event_loop::HostEvent;
 mod decoding;
+mod upload;
 use http::Uri;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Either, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use ibex_value::Value;
 use ibex_vm::object::put_own_prop_unchecked;
 use ibex_vm::{HostPromise, HostRoot, Vm, VmError, alloc_external_native_fn};
 use ibex_web_core::{
-    HttpStreamHostActions, extract_fetch_request, http_stream_deliver_chunk_owned,
+    HttpStreamHostActions, extract_streaming_fetch_request, http_stream_deliver_chunk_owned,
     http_stream_deliver_close, http_stream_deliver_error, is_signal_aborted,
     make_streaming_fetch_response, register_abort_hook, set_http_stream_host,
 };
@@ -49,6 +50,7 @@ use tokio_rustls::TlsConnector;
 
 pub const OP_GLOBAL_FETCH: u16 = 80;
 pub const OP_IP_FAMILY: u16 = 81;
+pub const OP_FETCH_UPLOAD: u16 = 153;
 const MAX_REDIRECTS: usize = 20;
 const MAX_COMPRESSED_FETCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECOMPRESSED_FETCH_BYTES: usize = 128 * 1024 * 1024;
@@ -62,6 +64,9 @@ const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 
 /// Events delivered from the dedicated Tokio network thread to the single-threaded VM EventLoop.
 pub enum NetEvent {
+    UploadPull { id: u64, reply: upload::Reply },
+    UploadDone { id: u64 },
+    UploadFailed { id: u64, reason: HostRoot },
     Headers {
         id: u64,
         head: HttpResponse,
@@ -148,6 +153,7 @@ impl StreamPullGate {
 struct NetTaskCmd {
     id: u64,
     req: HttpRequest,
+    upload: Option<upload::Upload>,
     cancel_rx: oneshot::Receiver<()>,
     pull_gate: Arc<StreamPullGate>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
@@ -155,6 +161,7 @@ struct NetTaskCmd {
 
 struct PendingFetch {
     promise: Option<HostPromise>,
+    upload: Option<upload::Reader>,
     signal_root: Option<HostRoot>,
     headers_delivered: bool,
     body_refed: bool,
@@ -332,6 +339,10 @@ fn parse_ip(address: &str) -> Option<std::net::IpAddr> {
 }
 
 pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == OP_FETCH_UPLOAD {
+        upload::deliver(vm, args);
+        return Ok(Value::UNDEFINED);
+    }
     if op == OP_IP_FAMILY {
         let value = args.first().copied().unwrap_or(Value::UNDEFINED);
         let address = ibex_vm::coerce::to_string_val(vm, value)?;
@@ -355,7 +366,23 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
     if op != OP_GLOBAL_FETCH {
         return Ok(Value::UNDEFINED);
     }
-    let (req, signal_opt) = extract_fetch_request(vm, args)?;
+    let (req, signal_opt, reader) = match extract_streaming_fetch_request(vm, args) {
+        Ok(request) => request,
+        Err(reason) => {
+            // Request throws synchronously. fetch consumes that exception
+            // and returns a rejected Promise to the calling frame.
+            use ibex_vm::abi::{DISPATCH_OK, DISPATCH_THROW};
+            if vm.state.status == DISPATCH_THROW {
+                vm.state.status = DISPATCH_OK;
+                vm.roots.pending_exception = Value::UNDEFINED;
+                vm.state.exception = Value::UNDEFINED;
+                vm.clear_diagnostics();
+            } else if vm.state.status != DISPATCH_OK {
+                return Err(reason);
+            }
+            return ibex_vm::promise::builtin_promise_reject(vm, &[reason]);
+        }
+    };
     // @ref LLP 0019.003#31-paths — reuse request validation and return the
     // local response promise before registering any network work.
     if req.url.starts_with("blob:") {
@@ -378,12 +405,18 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
         let callback = scope.get(fetch);
         return scope.vm().call_value(callback, Value::UNDEFINED, &args);
     }
-    let (promise_val, host_promise) = vm
-        .create_host_promise(0)
-        .map_err(|_| vm.make_type_error("OOM creating fetch Promise"))?;
+    // @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — creating the Promise can move both objects.
+    let (promise_val, host_promise, signal_opt, reader) = {
+        let mut scope = vm.root_scope();
+        let signal = signal_opt.map(|v| scope.root(v));
+        let reader = reader.map(|v| scope.root(v));
+        let (value, hp) = scope.vm().create_host_promise(0)
+            .map_err(|_| scope.vm().make_type_error("OOM creating fetch Promise"))?;
+        (value, hp, signal.map(|h| scope.get(h)), reader.map(|h| scope.get(h)))
+    };
     let r_p = vm.push_root(promise_val);
-
     let id = NEXT_FETCH_ID.fetch_add(1, Ordering::Relaxed);
+    let upload = reader.map(|callback| upload::Reader::new(vm, callback, signal_opt, id));
 
     // Pre-aborted AbortSignal rejects on the next quiescent EventLoop turn without touching the network.
     if let Some(sig) = signal_opt
@@ -394,6 +427,7 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
                 id,
                 PendingFetch {
                     promise: Some(host_promise),
+                    upload,
                     signal_root: None,
                     headers_delivered: false,
                     body_refed: false,
@@ -427,11 +461,13 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
         None
     };
 
+    let has_upload = upload.is_some();
     PENDING_FETCHES.with(|m| {
         m.borrow_mut().insert(
             id,
             PendingFetch {
                 promise: Some(host_promise),
+                upload,
                 signal_root,
                 headers_delivered: false,
                 body_refed: false,
@@ -449,6 +485,7 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
     let _ = net_worker_tx().send(NetWorkerMsg::Fetch(NetTaskCmd {
         id,
         req,
+        upload: has_upload.then(|| upload::Upload::new(id, event_tx.clone())),
         cancel_rx,
         pull_gate,
         event_tx,
@@ -462,6 +499,16 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
 /// Apply one `NetEvent` on the VM thread inside `EventLoop::run_until_idle`.
 pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
     match ev {
+        NetEvent::UploadPull { id, reply } => upload::pull(vm, id, reply),
+        NetEvent::UploadDone { id } => upload::done(vm, id),
+        NetEvent::UploadFailed { id, reason } => {
+            let hp = PENDING_FETCHES.with(|m| m.borrow_mut().get_mut(&id)?.promise.take());
+            let error = vm.read_host_root(&reason);
+            vm.unpin_host_root(reason);
+            if let (Some(hp), Some(error)) = (hp, error) {
+                vm.reject_host_promise(&hp, error)?;
+            }
+        }
         NetEvent::Headers { id, head, has_body } => {
             let (hp_opt, sig_root, had_header_ref) = PENDING_FETCHES.with(|m| {
                 let mut map = m.borrow_mut();
@@ -471,7 +518,7 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
                     pf.streaming = has_body;
                     let sig = pf.signal_root.take();
                     let hp = pf.promise.take();
-                    if !has_body {
+                    if !has_body && pf.upload.is_none() {
                         map.remove(&id);
                     }
                     (hp, sig, had_ref)
@@ -504,10 +551,19 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
             let _ = http_stream_deliver_chunk_owned(vm, id, bytes);
         }
         NetEvent::Close { id } => {
-            let pf_opt = PENDING_FETCHES.with(|m| m.borrow_mut().remove(&id));
+            let had_ref = PENDING_FETCHES.with(|m| {
+                let mut map = m.borrow_mut();
+                let Some(pf) = map.get_mut(&id) else { return false };
+                let had_ref = !pf.headers_delivered || pf.body_refed;
+                pf.streaming = false;
+                if pf.upload.is_none() {
+                    map.remove(&id);
+                }
+                had_ref
+            });
             cancel_map().lock().unwrap().remove(&id);
             pull_map().lock().unwrap().remove(&id);
-            if pf_opt.is_some_and(|pf| !pf.headers_delivered || pf.body_refed) {
+            if had_ref {
                 EVENT_LOOP.with(|el| el.borrow_mut().dec_net());
             }
             let _ = http_stream_deliver_close(vm, id);
@@ -523,6 +579,9 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
                 EVENT_LOOP.with(|el| el.borrow_mut().dec_net());
             }
             if let Some(pf) = pf_opt {
+                if let Some(reader) = pf.upload {
+                    reader.finish(vm);
+                }
                 if let Some(hr) = pf.signal_root {
                     vm.unpin_host_root(hr);
                 }
@@ -646,7 +705,8 @@ struct PoolKey {
     proxy: Option<String>,
 }
 
-type Http1Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+type RequestBody = Either<Full<Bytes>, upload::Upload>;
+type Http1Sender = hyper::client::conn::http1::SendRequest<RequestBody>;
 
 struct IdleConn {
     sender: Http1Sender,
@@ -827,8 +887,8 @@ fn build_hyper_request(
     req_target: &str,
     host_header: &str,
     req_headers: &Headers,
-    body_bytes: Option<Bytes>,
-) -> Result<(hyper::Request<Full<Bytes>>, bool), String> {
+    body: RequestBody,
+) -> Result<(hyper::Request<RequestBody>, bool), String> {
     let mut builder = hyper::Request::builder()
         .method(method)
         .uri(req_target)
@@ -858,8 +918,11 @@ fn build_hyper_request(
         builder = builder.header("accept-encoding", encodings);
     }
 
+    if matches!(body, Either::Right(_)) && !req_headers.has("content-length").unwrap_or(false) {
+        builder = builder.header("transfer-encoding", "chunked");
+    }
     let hreq = builder
-        .body(Full::new(body_bytes.unwrap_or_default()))
+        .body(body)
         .map_err(|e| format!("failed to build HTTP request: {e}"))?;
     Ok((hreq, req_closes))
 }
@@ -869,6 +932,7 @@ async fn send_single_hop(
     url: &str,
     req_headers: &Headers,
     body_bytes: Option<Bytes>,
+    mut upload: Option<upload::Upload>,
 ) -> Result<(u16, String, Headers, hyper::body::Incoming, PooledSender), String> {
     let uri: Uri = url
         .parse()
@@ -907,53 +971,29 @@ async fn send_single_hop(
         proxy: proxy.clone(),
     };
 
-    // Try a pooled keep-alive connection first; if the peer closed it while idle,
-    // transparently redial once with a fresh connection.
-    let mut pooled_resp = None;
-    let mut req_closes = false;
-    while let Some(mut sender) = pool_take(&pool_key) {
-        if sender.ready().await.is_err() {
-            continue;
-        }
-        let (hreq, closes) = build_hyper_request(
-            method,
-            scheme == "https",
-            &req_target,
-            &host_header,
-            req_headers,
-            body_bytes.clone(),
-        )?;
-        req_closes = closes;
-        match sender.send_request(hreq).await {
-            Ok(resp) => {
-                pooled_resp = Some((resp, sender));
-                break;
-            }
-            Err(_) => {
-                // Stale keep-alive socket; retry with next pooled conn or fresh dial.
+    // A stale idle socket is harmless until send_request takes the body.
+    // Afterwards only a buffered body can be sent again.
+    let streaming = upload.is_some();
+    let (resp, sender, req_closes) = loop {
+        let (mut sender, pooled) = if let Some(mut saved) = pool_take(&pool_key) {
+            if saved.ready().await.is_err() {
                 continue;
             }
-        }
-    }
-
-    let (resp, sender) = match pooled_resp {
-        Some(v) => v,
-        None => {
-            let mut sender = dial_http1(scheme, &host, port, proxy.as_deref()).await?;
-            let (hreq, closes) = build_hyper_request(
-                method,
-                scheme == "https",
-                &req_target,
-                &host_header,
-                req_headers,
-                body_bytes,
-            )?;
-            req_closes = closes;
-            let resp = sender
-                .send_request(hreq)
-                .await
-                .map_err(|e| format!("HTTP request failed: {e}"))?;
-            (resp, sender)
+            (saved, true)
+        } else {
+            (dial_http1(scheme, &host, port, proxy.as_deref()).await?, false)
+        };
+        let body = match upload.take() {
+            Some(reader) => Either::Right(reader),
+            None => Either::Left(Full::new(body_bytes.clone().unwrap_or_default())),
+        };
+        let (hreq, closes) = build_hyper_request(
+            method, scheme == "https", &req_target, &host_header, req_headers, body,
+        )?;
+        match sender.send_request(hreq).await {
+            Ok(resp) => break (resp, sender, closes),
+            Err(_) if pooled && !streaming => continue,
+            Err(e) => return Err(format!("HTTP request failed: {e}")),
         }
     };
 
@@ -1013,6 +1053,7 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
     let NetTaskCmd {
         id,
         req,
+        mut upload,
         mut cancel_rx,
         pull_gate,
         event_tx,
@@ -1026,7 +1067,8 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
     let mut hops = 0usize;
 
     let res = loop {
-        let hop_fut = send_single_hop(&cur_method, &cur_url, &cur_headers, cur_body.clone());
+        let streaming = upload.is_some();
+        let hop_fut = send_single_hop(&cur_method, &cur_url, &cur_headers, cur_body.clone(), upload.take());
         let hop = tokio::select! {
             _ = &mut cancel_rx => {
                 let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
@@ -1060,6 +1102,14 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                     }
                     RedirectMode::Manual => break (status, status_text, headers, body, pooled),
                     RedirectMode::Follow => {
+                        // @ref LLP 0019.003#47-node-and-web-streams — the
+                        // body has no replay source. Only 303 discards it.
+                        if streaming && status != 303 {
+                            let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
+                                id, message: "fetch failed".into(),
+                            }));
+                            return;
+                        }
                         hops += 1;
                         if hops > MAX_REDIRECTS {
                             let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
@@ -1082,6 +1132,10 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                         if status == 303 || ((status == 301 || status == 302) && cur_method == "POST") {
                             cur_method = HttpMethod::get().as_str().to_string();
                             cur_body = None;
+                            for name in ["content-length", "content-type", "content-encoding",
+                                         "content-language", "content-location", "transfer-encoding"] {
+                                let _ = cur_headers.delete(name);
+                            }
                         }
                         if cross_origin {
                             let _ = cur_headers.delete("authorization");

@@ -35,7 +35,7 @@ pub use dom_exception::make_dom_exception;
 pub use url_api::{is_public_unicast_ip, validate_ssrf_safe_url};
 #[cfg(feature = "web-fetch")]
 pub use fetch_bridge::{
-    HttpStreamHostActions, extract_fetch_request, http_stream_deliver_chunk,
+    HttpStreamHostActions, extract_fetch_request, extract_streaming_fetch_request, http_stream_deliver_chunk,
     http_stream_deliver_chunk_owned,
     http_stream_deliver_close, http_stream_deliver_error, install_web_fetch, make_fetch_response,
     make_immutable_headers, make_server_request, make_streaming_fetch_response, set_http_stream_host,
