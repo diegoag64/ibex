@@ -4,6 +4,7 @@
 
 mod compact;
 mod literal_edges;
+mod loop_constants;
 
 use ibex_bc::{ExceptionHandler, LineEntry, Opcode};
 
@@ -221,6 +222,7 @@ impl Ir {
             self.remove_fallthrough_jumps();
         }
         self.thread_literal_edges();
+        self.reuse_literal_registers(temp_start);
         self.compact_locals(temp_start, num_params);
         *max_regs = self.compute_max_regs(num_params);
         crate::opt::fuse_upval_runs(&mut self);
@@ -320,6 +322,10 @@ impl Ir {
     }
 
     fn forward_moves(&mut self, temp_start: u16) {
+        self.forward_moves_at(temp_start, 0..self.instructions.len());
+    }
+
+    fn forward_moves_at(&mut self, temp_start: u16, sites: impl IntoIterator<Item = usize>) {
         let live = self.liveness();
         let mut labels = vec![0; self.labels];
         for (index, instruction) in self.instructions.iter().enumerate() {
@@ -332,7 +338,7 @@ impl Ir {
             .iter()
             .map(|(s, e, h, exc)| (labels[s.0], labels[e.0], labels[h.0], *exc))
             .collect();
-        for i in 0..self.instructions.len() {
+        for i in sites {
             let (dst, src) = match &self.instructions[i] {
                 Instruction::Bytes(b)
                     if b.first() == Some(&(Opcode::Mov as u8)) && b[1] as u16 >= temp_start =>
