@@ -34,16 +34,9 @@ fn compact_leaf_hint_guards_closure_kind_before_module_id_load() {
         }
         const a = compactProxyCaller(5);
         const l1 = loopLeafCaller(12);
-        globalThis.leafStep = new Proxy(leafStep, {
-            apply(target, _thisArg, args) {
-                return (target(args[0], args[1]) + 1) | 0;
-            },
-        });
-        loopLeaf = new Proxy(loopLeaf, {
-            apply(target, _thisArg, args) {
-                return target(args[0]) + 2;
-            },
-        });
+        // Distinct targets make each call through a Proxy observable in the result.
+        globalThis.leafStep = new Proxy((x, k) => (x + k) | 0, {});
+        loopLeaf = new Proxy(a => a + 2, {});
         const b = compactProxyCaller(5);
         const l2 = loopLeafCaller(12);
         console.log(a, b, l1, l2);
@@ -81,6 +74,7 @@ fn compact_leaf_hint_guards_closure_kind_before_module_id_load() {
     assert!(loop_blocks >= 1, "expected >= 1 counted call-leaf loop block");
 
     let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected, "9893212 3573 144 90");
     let rt = ensure_aot_rt_lib();
     let dir = TempDir::new("compact_proxy_guard");
     let bin = dir.path().join("compact_proxy_guard").with_extension(EXE_EXTENSION);
