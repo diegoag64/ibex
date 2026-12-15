@@ -431,6 +431,36 @@ pub fn verify_function_demands_cached(
     verify_heap_operands(module, func_id, &decoded, Some(cache))
 }
 
+/// Maps byte offsets at verified instruction boundaries to their dense instruction indices.
+#[derive(Default, Clone, Copy)]
+struct BoundaryBlock {
+    starts: u64,
+    first_index: u32,
+}
+
+struct InstructionBoundaries(Vec<BoundaryBlock>);
+
+impl InstructionBoundaries {
+    fn new(byte_len: usize) -> Self {
+        Self(vec![BoundaryBlock::default(); byte_len.div_ceil(64)])
+    }
+
+    fn insert(&mut self, pc: usize, index: u32) {
+        let block = &mut self.0[pc / 64];
+        if block.starts == 0 {
+            block.first_index = index;
+        }
+        block.starts |= 1u64 << (pc % 64);
+    }
+
+    fn index(&self, pc: usize) -> Option<usize> {
+        let block = self.0[pc / 64];
+        let bit = 1u64 << (pc % 64);
+        (block.starts & bit != 0)
+            .then(|| (block.first_index + (block.starts & (bit - 1)).count_ones()) as usize)
+    }
+}
+
 struct DecodedFunction {
     num_regs: usize,
     num_upvalues: u16,
@@ -438,6 +468,7 @@ struct DecodedFunction {
     has_jumps: bool,
     num_leaders: usize,
     inst_pcs: Vec<u32>,
+    pc_to_idx: InstructionBoundaries,
     leader_id: Vec<u32>,
     closure_targets: Vec<u32>,
     handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
@@ -497,6 +528,7 @@ fn verify_function_structure(
     }
 
     // Pass 1: record valid instruction boundaries and verify operands.
+    let mut pc_to_idx = InstructionBoundaries::new(code.len());
     let mut inst_pcs: Vec<u32> = Vec::with_capacity(code.len() / 3 + 1);
     let mut closure_targets = Vec::new();
     let mut jumps: Vec<(usize, isize)> = Vec::new();
@@ -512,6 +544,7 @@ fn verify_function_structure(
     };
 
     while pc < code.len() {
+        pc_to_idx.insert(pc, inst_pcs.len() as u32);
         inst_pcs.push(pc as u32);
         let op = Opcode::from_u8(code[pc]).ok_or_else(|| {
             VerifyError::new(
@@ -817,7 +850,7 @@ fn verify_function_structure(
                 format!("fn {func_id} pc {src}: invalid jump target"),
             ));
         };
-        let Ok(target_idx) = inst_pcs.binary_search(&(tgt as u32)) else {
+        let Some(target_idx) = pc_to_idx.index(tgt) else {
             return Err(VerifyError::new(
                 "inst.jump_target",
                 format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
@@ -843,16 +876,16 @@ fn verify_function_structure(
             ));
         };
         if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
-            || inst_pcs.binary_search(&(s as u32)).is_err()
-            || (e < code.len() && inst_pcs.binary_search(&(e as u32)).is_err())
-            || inst_pcs.binary_search(&(hp as u32)).is_err()
+            || pc_to_idx.index(s).is_none()
+            || (e < code.len() && pc_to_idx.index(e).is_none())
+            || pc_to_idx.index(hp).is_none()
         {
             return Err(VerifyError::new(
                 "func.exc",
                 "invalid exception handler offsets",
             ));
         }
-        let hidx = inst_pcs.binary_search(&(hp as u32)).unwrap();
+        let hidx = pc_to_idx.index(hp).unwrap();
         mark_leader(hidx);
         handlers.push((s, e, hidx, exc_reg));
     }
@@ -864,6 +897,7 @@ fn verify_function_structure(
         has_jumps,
         num_leaders,
         inst_pcs,
+        pc_to_idx,
         leader_id,
         closure_targets,
         handlers,
