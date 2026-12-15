@@ -289,8 +289,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.compile_resumable_driver(outer_id)?;
         } else if self.analysis.resumable.contains_key(&self.id) {
             self.compile_resumable_outer(unit)?;
-        } else if let Some(&executor) = self.analysis.tail_executors.get(&self.id) {
-            self.compile_tail_await(unit, executor)?;
+        } else if let Some(&body) = self.analysis.direct_async.get(&self.id) {
+            self.compile_direct_async(unit, body)?;
         } else if let Unit::DerivedEmptyConstructor(cid) = unit {
             self.compile_derived_empty_ctor(cid)?;
         } else if let Unit::ClassFieldInit(cid) = unit {

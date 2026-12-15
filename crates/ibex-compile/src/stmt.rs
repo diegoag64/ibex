@@ -347,7 +347,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 } else if self.finalizers.is_empty()
                     && !self.analysis.is_derived_ctor(self.id)
                     && !self.is_resumable()
-                    && !self.analysis.tail_executors.contains_key(&self.id)
+                    && !self.analysis.direct_async.contains_key(&self.id)
                     && self.return_epilogue.is_none()
                 {
                     if self.id == 0 && self.analysis.is_cjs {
@@ -646,7 +646,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.emit_derived_return(value.unwrap(), self.id)?;
                     } else if self.is_resumable() {
                         self.emit_resumable_return(value.unwrap())?;
-                    } else if self.analysis.tail_executors.contains_key(&self.id) {
+                    } else if self.analysis.direct_async.contains_key(&self.id) {
                         self.complete_async_return(value.unwrap())?;
                     } else if let Some(epi) = &self.return_epilogue {
                         let (reg, lbl) = (epi.reg, epi.label);

@@ -57,6 +57,37 @@ pub(super) fn check_bytes(bytes: &[u8], expected: &str) {
 }
 
 #[test]
+fn async_without_suspension_keeps_captures_and_rejects_synchronous_throws() {
+    check(
+        r#"async function choose(x) {
+            let n = 1;
+            function read() { return x + ++n; }
+            if (x > 0) return read;
+            if (x < 0) return;
+        }
+        function benchMain() {
+            let log = '';
+            const read = async o => o.value;
+            choose(2).then(f => { log += f() + f(); });
+            choose(0).then(v => { log += v === undefined ? 'u' : 'x'; });
+            choose(-1).then(v => { log += v === undefined ? 'b' : 'x'; });
+            read({ get value() { log += 'g'; throw 7; } }).catch(e => { log += e; });
+            log += 's';
+            return Promise.resolve().then(() => log);
+        }"#,
+        "gs9ub7",
+    );
+    check(
+        r#"async function pick() {
+            const read = () => this.base + arguments[1];
+            return read();
+        }
+        function benchMain() { return {base: 5, pick}.pick(1, 7); }"#,
+        "12",
+    );
+}
+
+#[test]
 fn terminal_await_queues_one_reaction_and_keeps_a_fresh_result() {
     check(
         r#"async function copy(p) { return await p; }

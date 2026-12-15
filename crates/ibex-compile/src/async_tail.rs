@@ -1,50 +1,71 @@
 //! @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step —
-//! The sole suspension is the final return. Only the promise callbacks
-//! survive it, so no user locals need to be moved into a driver closure.
+//! Without a suspension or with only a final return await, no user
+//! locals need to survive in a driver closure.
 use crate::{Result, lower::Lower, scope::Unit};
 use ibex_bc::Opcode;
 use oxc_ast::{AstKind, ast::*};
 
-struct Tail<'a> {
-    prefix: &'a [Statement<'a>],
-    awaited: &'a AwaitExpression<'a>,
+#[derive(Clone, Copy)]
+pub(crate) enum DirectAsync<'a> {
+    Block(&'a [Statement<'a>]),
+    Expression(&'a Expression<'a>),
+    Await {
+        prefix: &'a [Statement<'a>],
+        awaited: &'a AwaitExpression<'a>,
+        executor: u16,
+    },
 }
 
-fn body<'a>(unit: Unit<'a>) -> Option<Tail<'a>> {
-    let block = match unit {
-        Unit::Function(f) if f.return_type.is_none() => f.body.as_deref()?,
-        Unit::Arrow(f) if f.return_type.is_none() => match &f.body {
-            ArrowFunctionBody::FunctionBody(block) => block,
-            _ => return None,
-        },
-        _ => return None,
-    };
+// Selection also runs during the suspension scan. Allocate helpers only
+// after the entire function has passed the driver and spill checks.
+fn terminal<'a>(block: &'a FunctionBody<'a>) -> Option<(&'a [Statement<'a>], &'a AwaitExpression<'a>)> {
     let (Statement::ReturnStatement(ret), prefix) = block.statements.split_last()? else {
         return None;
     };
     let Expression::AwaitExpression(arg) = ret.argument.as_ref()? else {
         return None;
     };
-    Some(Tail { prefix, awaited: arg })
+    Some((prefix, arg))
 }
 
-// Earlier returns complete synchronously. An earlier await still needs a driver.
-// The caller has already attributed each node to its own enclosing function.
+fn block<'a>(unit: Unit<'a>) -> Option<&'a FunctionBody<'a>> {
+    match unit {
+        Unit::Function(f) if f.return_type.is_none() => f.body.as_deref(),
+        Unit::Arrow(f) if f.return_type.is_none() => match &f.body {
+            ArrowFunctionBody::FunctionBody(block) => Some(block),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn needs_driver(unit: Unit<'_>, node: AstKind<'_>) -> bool {
     match node {
         AstKind::TryStatement(_) => true,
-        AstKind::AwaitExpression(a) => body(unit).is_none_or(|t| t.awaited.span != a.span),
+        AstKind::AwaitExpression(a) => block(unit)
+            .and_then(terminal)
+            .is_none_or(|(_, tail)| tail.span != a.span),
         _ => false,
     }
 }
 
-pub(crate) fn has_tail(unit: Unit<'_>) -> bool {
-    body(unit).is_some()
+pub(crate) fn select<'a>(unit: Unit<'a>, executor: impl FnOnce() -> u16) -> Option<DirectAsync<'a>> {
+    if let Some(block) = block(unit) {
+        return Some(match terminal(block) {
+            Some((prefix, awaited)) => DirectAsync::Await { prefix, awaited, executor: executor() },
+            None => DirectAsync::Block(&block.statements),
+        });
+    }
+    if let Unit::Arrow(f) = unit
+        && f.return_type.is_none()
+    {
+        return Some(DirectAsync::Expression(f.body.to_expression()));
+    }
+    None
 }
 
 impl<'a> Lower<'_, '_, 'a> {
-    pub(crate) fn compile_tail_await(&mut self, unit: Unit<'a>, executor: u16) -> Result<()> {
-        let Tail { prefix, awaited } = body(unit).expect("selected terminal await");
+    pub(crate) fn compile_direct_async(&mut self, unit: Unit<'a>, body: DirectAsync<'a>) -> Result<()> {
         let start = self.ir.label();
         let end = self.ir.label();
         let caught = self.ir.label();
@@ -52,22 +73,44 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         self.ir.bind(start);
         self.bind_fn_parameters(unit)?;
-        let saved = self.push_local_type_shadows(prefix);
-        self.statements(prefix)?;
-        self.ir.set_span(Some(awaited.span.start));
-        let input = self.expr(&awaited.argument)?;
-        self.pop_type_shadows(saved);
-        self.ir.bind(end);
-        // Keep construction outside the synchronous rejection handler,
-        // just as in AsyncRun. The awaited value is evaluated exactly once.
-        let base = self.alloc_n(3)?;
-        let [lo, hi] = (self.fn_base + executor).to_le_bytes();
-        self.emit(Opcode::NewClosure1, &[base + 2, lo, hi, input]);
-        self.get_global(base, "Promise")?;
-        self.emit(Opcode::LoadUndef, &[base + 1]);
-        let result = self.alloc()?;
-        self.emit(Opcode::Construct, &[result, base, 1]);
-        self.emit(Opcode::Ret, &[result]);
+        match body {
+            DirectAsync::Block(statements) => {
+                self.statements_with_type_shadows(statements)?;
+                // Explicit returns already complete inside the handler.
+                if !matches!(
+                    statements.last(),
+                    Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
+                ) {
+                    let value = self.alloc()?;
+                    self.emit(Opcode::LoadUndef, &[value]);
+                    self.complete_async_return(value)?;
+                }
+                self.ir.bind(end);
+            }
+            DirectAsync::Expression(expression) => {
+                let value = self.expr(expression)?;
+                self.complete_async_return(value)?;
+                self.ir.bind(end);
+            }
+            DirectAsync::Await { prefix, awaited, executor } => {
+                let saved = self.push_local_type_shadows(prefix);
+                self.statements(prefix)?;
+                self.ir.set_span(Some(awaited.span.start));
+                let input = self.expr(&awaited.argument)?;
+                self.pop_type_shadows(saved);
+                self.ir.bind(end);
+                // Keep construction outside the synchronous rejection handler,
+                // just as in AsyncRun. The awaited value is evaluated exactly once.
+                let base = self.alloc_n(3)?;
+                let [lo, hi] = (self.fn_base + executor).to_le_bytes();
+                self.emit(Opcode::NewClosure1, &[base + 2, lo, hi, input]);
+                self.get_global(base, "Promise")?;
+                self.emit(Opcode::LoadUndef, &[base + 1]);
+                let result = self.alloc()?;
+                self.emit(Opcode::Construct, &[result, base, 1]);
+                self.emit(Opcode::Ret, &[result]);
+            }
+        }
 
         self.ir.bind(caught);
         self.ir.handler(start, end, caught, exc);

@@ -597,6 +597,31 @@ fn immutable_captures_and_specialized_calls_preserve_semantics() {
 }
 
 #[test]
+fn async_without_suspension_needs_no_driver() {
+    let bytes = compile(
+        "async function choose(x) { if (x) return x; }
+         const read = async o => o.value;",
+    );
+    let module = verify_module_header(&bytes).unwrap();
+    assert_eq!(module.header.num_functions, 3);
+    for name in ["choose", "read"] {
+        let body = code(&bytes, name);
+        assert_eq!(count(&body, Opcode::NewCell), 0);
+        assert_eq!(count(&body, Opcode::Construct), 0);
+        assert!(count(&body, Opcode::CallThis1) >= 2);
+    }
+    for source in [
+        "async function f(p = 1) { return p; }",
+        "async function f(p) { try { return p; } catch { return 1; } }",
+        "async function f(p) { for (const x of p) return x; }",
+        "const f = async p => await p;",
+    ] {
+        let bytes = compile(source);
+        assert_eq!(count(&code(&bytes, "<async_run>"), Opcode::Construct), 1, "{source}");
+    }
+}
+
+#[test]
 fn terminal_await_elides_only_an_empty_continuation() {
     let bytes = compile(
         "async function take(o) { const g = () => o.x; return await g(); }",

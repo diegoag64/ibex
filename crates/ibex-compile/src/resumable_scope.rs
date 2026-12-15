@@ -154,16 +154,17 @@ impl<'a> Analysis<'a> {
         let mut has_async = false;
         let mut has_async_gen = false;
         for (outer_id, kind, defer_params) in found {
-            // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — no user code resumes after this await.
+            // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — no user code resumes after completion or a terminal await.
             if kind == ResumableKind::Async
                 && !defer_params
                 && !needs_driver.contains(&outer_id)
                 && !needs_spill_set.contains(&outer_id)
-                && crate::async_tail::has_tail(self.functions[outer_id as usize])
+                && let Some(body) = crate::async_tail::select(self.functions[outer_id as usize], || {
+                    let resolve = self.push_helper_unit(Unit::AsyncTailResolve(outer_id));
+                    self.push_helper_unit(Unit::AsyncTailExecutor(resolve))
+                })
             {
-                let resolve = self.push_helper_unit(Unit::AsyncTailResolve(outer_id));
-                let executor = self.push_helper_unit(Unit::AsyncTailExecutor(resolve));
-                self.tail_executors.insert(outer_id, executor);
+                self.direct_async.insert(outer_id, body);
                 self.add_atoms(["Promise", "reject", "resolve"]);
                 continue;
             }
