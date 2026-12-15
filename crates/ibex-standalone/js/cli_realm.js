@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#63-script-contexts — this side runs in a fresh VM.
 // The parent supplies only serialized data. No CLI modules enter this realm.
-export function init(codec,rpc,connect,strings) {
+export function init(codec,rpc,connect,strings,inspect,isProxy) {
   if (!strings) {
     const Denied = EvalError;
     globalThis.eval = {
@@ -21,7 +21,7 @@ export function init(codec,rpc,connect,strings) {
   const values = connect(globalThis,true,operation => {
     const response = rpc(serialize([values.changes(),operation]));
     return values.receive(deserialize(response));
-  });
+  },inspect,isProxy);
   return function bridge(op,data,thrown) {
     if (op === 1)
       return serialize([thrown,values.encode(data),thrown ? data?.code : undefined,values.changes()]);

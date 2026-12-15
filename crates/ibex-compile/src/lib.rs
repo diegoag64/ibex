@@ -23,6 +23,7 @@ mod inline;
 mod ir;
 mod jsx_auto;
 pub mod limits;
+pub mod repl;
 mod loops;
 mod lower;
 mod modules;

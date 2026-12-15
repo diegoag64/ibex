@@ -447,3 +447,117 @@ console.log('ok');
         );
     }
 }
+
+#[test]
+fn repl_uses_persistent_lexicals_in_a_fresh_context() {
+    check(
+        "commands.mjs",
+        r#"
+import assert from "node:assert/strict";
+import repl, {start, REPLServer, isValidSyntax} from "node:repl";
+import {PassThrough} from "node:stream";
+import {Interface} from "node:readline";
+import {isContext} from "node:vm";
+import {createRequire} from "node:module";
+assert.equal(repl, createRequire(import.meta.url)("repl"));
+assert.equal(repl, process.getBuiltinModule("node:repl"));
+assert.equal(isValidSyntax("const x ="), false);
+assert.equal(isValidSyntax("return 2"), false);
+assert.equal(isValidSyntax("await 3"), true);
+const input = new PassThrough(), output = new PassThrough();
+let text = "";
+output.on("data", d => text += d);
+const r = start({input, output, terminal:false, prompt:"", ignoreUndefined:true});
+assert.ok(r instanceof REPLServer && r instanceof Interface && isContext(r.context));
+const before = r.context;
+r.write("let x = 39\nconst add = () => ++x\nadd()\nx += 2\n({x})\n");
+assert.equal(text, "40\n42\n{ x: 42 }\n");
+assert.equal("x" in r.context, false);
+r.write("add = 3\nlet x = 4\nadd()\n");
+assert.match(text,/TypeError: Assignment to constant variable/);
+assert.match(text,/SyntaxError: Identifier 'x' has already been declared/);
+assert.equal(r.last,43);
+r.write(".clear\n");
+assert.notEqual(r.context,before);
+text = "";
+const exited = new Promise(resolve => r.once("exit",resolve));
+r.write("typeof x\nconst value = await Promise.resolve(41)\n");
+await new Promise(resolve => setImmediate(resolve));
+r.write("value+1\n.exit\n");
+await exited;
+assert.equal(text,"'undefined'\n42\n");
+console.log("ok");
+"#,
+        false,
+    );
+}
+
+#[test]
+fn repl_completion_avoids_calls_getters_and_proxy_traps() {
+    check(
+        "completion.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const {start,Recoverable} = require("node:repl");
+const {PassThrough} = require("node:stream");
+const streams = () => ({input:new PassThrough(), output:new PassThrough(), prompt:"", terminal:false});
+const r = start(streams());
+r.write("globalThis.hits = 0\n");
+r.write("const obj = {key: {answer:42}, get hidden(){ hits++; return {} }}\n");
+r.write("const proxy = new Proxy({}, {ownKeys(){hits++;return []}, getOwnPropertyDescriptor(){hits++}})\n");
+let calls = 0;
+for (const [prefix,matches] of [
+  ["obj.key.a",["obj.key.answer"]],["obj.hidden.",[]],["proxy.",[]],
+  ["proxy.side.",[]],["obj.hidden().",[]],["(hits++).",[]],
+]) r.complete(prefix,(err,result) => {
+  assert.ifError(err);
+  assert.deepEqual(result[0],matches);
+  calls++;
+});
+assert.equal(calls,6);
+assert.equal(r.context.hits,0);
+r.close();
+const opts = streams();
+let text = "";
+opts.output.on("data",chunk => text += chunk);
+const custom = start({...opts, eval(code,context,name,cb) {
+  if (code === "more\n") return cb(new Recoverable(new SyntaxError()));
+  cb(null,code.trim().toUpperCase());
+}});
+custom.write("more\nhere\n");
+assert.equal(text,"| 'MORE\\nHERE'\n");
+custom.close();
+console.log("ok");
+"#,
+        true,
+    );
+}
+
+#[test]
+fn inspection_reuses_only_previously_formatted_diagnostics() {
+    check(
+        "err.cjs",
+        r#"
+const {inspect} = require("node:util");
+const assert = require("node:assert/strict");
+let calls = 0;
+const err = Object.create(Error.prototype);
+Object.defineProperties(err,{name:{value:"Failure"},message:{value:"invalid input"}});
+Error.prepareStackTrace = () => { calls++; return "file.ts:1:7 diagnostic"; };
+Error.captureStackTrace(err);
+const print = v => inspect(v,{customInspect:false});
+assert.match(print(err), /Failure: invalid input/);
+assert.equal(calls,0);
+assert.equal(err.stack,"file.ts:1:7 diagnostic");
+assert.match(print(err), /file.ts:1:7 diagnostic/);
+const trap = () => { throw Error("inspection ran user code"); };
+Object.defineProperty(err,"stack",{get:trap});
+assert.match(print(err), /Failure: invalid input/);
+print(Object.create(Error.prototype, {message:{get:trap}}));
+print(new Proxy(err, {get:trap, getPrototypeOf:trap, getOwnPropertyDescriptor:trap}));
+assert.equal(calls,1);
+console.log("ok");
+"#,
+        false,
+    );
+}

@@ -37,15 +37,23 @@ pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
     let id = register_named_external_native(vm, "ibex-standalone/script", dispatch);
     let host = alloc_external_native_fn(vm, "script", id, 0).map_err(|_| VmError::OutOfMemory)?;
     let root = vm.push_root(Value::from_object(host));
-    let bridge = values(vm);
-    let host = vm.root_at(root);
+    let result = (|| {
+        let bridge = values(vm)?;
+        let bridge = vm.push_root(bridge);
+        let repl = run_shim_init(
+            vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_repl.ibc")),
+            &[],
+        )?;
+        let args = [vm.root_at(root), vm.root_at(bridge), repl];
+        run_shim_init(
+            vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_vm.ibc")),
+            &args,
+        )
+    })();
     vm.pop_roots(root);
-    run_shim_init(
-        vm,
-        include_bytes!(concat!(env!("OUT_DIR"), "/cli_vm.ibc")),
-        &[host, bridge?],
-    )?;
-    Ok(())
+    result.map(|_| ())
 }
 
 #[derive(Default)]
@@ -231,6 +239,16 @@ struct Realm {
     language: HostRoot,
 }
 
+// @ref LLP 0019.003#63-script-contexts — format the original object in
+// its owning realm. Only the bounded, inert formatter is available here.
+fn inspect(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
+    super::proc_ops::dispatch_proc(vm, args, super::proc_ops::OP_INSPECT)
+}
+
+fn is_proxy(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
+    super::proc_ops::dispatch_proc(vm, args, super::proc_ops::OP_IS_PROXY)
+}
+
 impl Realm {
     fn new(strings: bool, wasm: bool) -> Result<Self, VmError> {
         let mut vm = Box::new(Vm::new(VmConfig {
@@ -283,7 +301,23 @@ impl Realm {
         let id = register_named_external_native(&mut vm, "ibex-standalone/context", callback);
         let rpc = alloc_external_native_fn(&mut vm, "contextCall", id, 0)
             .map_err(|_| VmError::OutOfMemory)?;
-        let args = [vm.root_at(root), Value::from_object(rpc), vm.root_at(refs), Value::from_bool(strings)];
+        let rpc = vm.push_root(Value::from_object(rpc));
+        let id =
+            register_named_external_native(&mut vm, "ibex-standalone/context-inspect", inspect);
+        let writer = alloc_external_native_fn(&mut vm, "inspect", id, 0)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let writer = vm.push_root(Value::from_object(writer));
+        let id = register_named_external_native(&mut vm, "ibex-standalone/context-proxy", is_proxy);
+        let check = alloc_external_native_fn(&mut vm, "isProxy", id, 0)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let args = [
+            vm.root_at(root),
+            vm.root_at(rpc),
+            vm.root_at(refs),
+            Value::from_bool(strings),
+            vm.root_at(writer),
+            Value::from_object(check),
+        ];
         let bridge = run_shim_init(
             &mut vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_realm.ibc")),
@@ -436,6 +470,15 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
     let millis = |i: usize| arg(i).as_f64().unwrap_or_default() as u64;
     let op = millis(0);
     match op {
+        // @ref LLP 0019.003#63-script-contexts — parse without executing.
+        // The session chooses its own realm for the resulting program.
+        5 => {
+            let src = to_string_val(vm, arg(1))?;
+            let visible = to_string_val(vm, arg(2))?;
+            let input = ibex_compile::repl::prepare(&src, &visible)
+                .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
+            super::alloc_str_array(vm, &[input.code, input.kind.into()])
+        }
         1 | 4 => {
             let src = to_string_val(vm, arg(1))?;
             let bytes = if op == 1 {

@@ -240,25 +240,7 @@ pub fn compile_direct_eval(
             .nodes()
             .ancestor_kinds(node.id())
             .find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_)));
-        // Reading a binding as a bare callee must not pass the private
-        // environment as the receiver. Preserve shorthand property keys.
-        let replace = match parent {
-            Some(AstKind::CallExpression(c))
-                if c.callee.without_parentheses().span() == id.span =>
-            {
-                format!("(0,{access})")
-            }
-            Some(AstKind::TaggedTemplateExpression(t))
-                if t.tag.without_parentheses().span() == id.span =>
-            {
-                format!("(0,{access})")
-            }
-            Some(AstKind::ObjectProperty(p)) if p.shorthand => format!("{name}:{access}"),
-            Some(AstKind::AssignmentTargetPropertyIdentifier(p)) if p.binding.span == id.span => {
-                format!("{name}:{access}")
-            }
-            _ => access,
-        };
+        let replace = binding_access(id, parent, access);
         expanded += replace.len().saturating_sub(id.span.size() as usize);
         if expanded > limits.max_source_bytes {
             return Err(CompileError::new(
@@ -281,4 +263,29 @@ pub fn compile_direct_eval(
     }
     body.push_str(&source[cursor..]);
     compile_dynamic_function(&env, &body, false, false, Some((file, loader)))
+}
+
+pub(crate) fn binding_access(
+    id: &IdentifierReference<'_>,
+    parent: Option<AstKind<'_>>,
+    access: String,
+) -> String {
+    let name = id.name.as_str();
+    // Reading a binding as a bare callee must not pass the private
+    // environment as the receiver. Preserve shorthand property keys.
+    match parent {
+        Some(AstKind::CallExpression(c)) if c.callee.without_parentheses().span() == id.span => {
+            format!("(0,{access})")
+        }
+        Some(AstKind::TaggedTemplateExpression(t))
+            if t.tag.without_parentheses().span() == id.span =>
+        {
+            format!("(0,{access})")
+        }
+        Some(AstKind::ObjectProperty(p)) if p.shorthand => format!("{name}:{access}"),
+        Some(AstKind::AssignmentTargetPropertyIdentifier(p)) if p.binding.span == id.span => {
+            format!("{name}:{access}")
+        }
+        _ => access,
+    }
 }

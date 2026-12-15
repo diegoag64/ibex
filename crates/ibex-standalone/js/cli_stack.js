@@ -57,7 +57,7 @@ export function init(callSites) {
     const skip = typeof constructorOpt === "function" ? constructorOpt : undefined;
     let frames = typeof limit === "number" ? callSites(limit, skip, true) : null;
     let cached;
-    define(target, "stack", {
+    const descriptor = {
       configurable:true, enumerable:false,
       get() {
         if (!frames) return cached;
@@ -68,11 +68,18 @@ export function init(callSites) {
           const prepare = !wasFormatting && typeof formatter === "function" ? formatter : ErrorPrepareStackTrace;
           cached = apply(prepare, errorCtor, [target, sites]);
           frames = null;
+          if (typeof cached === "string")
+            globalThis.__ibex_cli_handle?._ctx?.formattedStacks?.set(descriptor.get,cached);
           return cached;
         } finally { formatting = wasFormatting; }
       },
-      set(value) { cached = value; frames = null; },
-    });
+      set(value) {
+        cached = value;
+        frames = null;
+        globalThis.__ibex_cli_handle?._ctx?.formattedStacks?.delete(descriptor.get);
+      },
+    };
+    define(target,"stack",descriptor);
   }
   define(errorCtor, "stackTraceLimit", {
     configurable:true, get() { return limit; }, set(n) { limit = n; },

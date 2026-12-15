@@ -382,7 +382,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:http", &["METHODS","STATUS_CODES","Agent","ClientRequest","OutgoingMessage","get","request","globalAgent","maxHeaderSize","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
     ("node:https", &["Agent","request","get","globalAgent","Server","createServer"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin","SourceMap","_nodeModulePaths",
-        "findSourceMap","getSourceMapsSupport","setSourceMapsSupport"]),
+        "findSourceMap","getSourceMapsSupport","setSourceMapsSupport","runMain","_preloadModules"]),
     ("node:net", &["Server","Socket","Stream","SocketAddress","BlockList","createServer","createConnection","connect","isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
     ("node:os", &["constants","EOL","devNull","platform","arch","endianness","availableParallelism","homedir","tmpdir","hostname","type","cpus","machine","release","version","totalmem","freemem","uptime","loadavg","networkInterfaces","userInfo","getPriority","setPriority"]),
     ("node:path", PATH_EXPORTS),
@@ -395,6 +395,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:querystring", &["unescapeBuffer","unescape","escape","stringify","encode","parse","decode"]),
     ("node:readline", &["Interface","createInterface","emitKeypressEvents","cursorTo","moveCursor","clearLine","clearScreenDown","promises"]),
     ("node:readline/promises", &["Interface","createInterface","Readline"]),
+    ("node:repl", &["start","writer","REPLServer","REPL_MODE_SLOPPY","REPL_MODE_STRICT","Recoverable","isValidSyntax"]),
     ("node:sqlite", &["DatabaseSync","StatementSync"]),
     ("node:test", &["test","it","describe","suite","skip","todo","only","expectFailure","before","after","beforeEach","afterEach","getTestContext","assert","mock","run"]),
     ("node:stream", &["promises","finished","pipeline","compose","duplexPair","destroy","Stream","Readable","Writable","Duplex","Transform","PassThrough","getDefaultHighWaterMark","setDefaultHighWaterMark","isDisturbed","isReadable","isWritable","isErrored","isDestroyed","addAbortSignal"]),
@@ -425,6 +426,13 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
 /// @ref LLP 0019.003#3-built-in-identity-and-discovery — require returns the value, never its namespace.
 pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
     let mut src = format!("const __m = globalThis.__ibex_node_modules[{name:?}];\n");
+    // @ref LLP 0019.003#63-script-contexts — inline programs share the file
+    // resolver but have no script compiler. Fail like a computed require.
+    if matches!(name, "node:vm" | "node:repl") {
+        src.push_str(&format!(
+            "if (__m === undefined) throw new Error('ibex: unsupported Node built-in {name}');\n"
+        ));
+    }
     if needs_network(name) || matches!(name, "node:sqlite" | "node:crypto" | "node:zlib") {
         src.push_str(&format!(
             "if (__m === undefined) throw new Error('ibex: {name} is disabled in this host');\n"

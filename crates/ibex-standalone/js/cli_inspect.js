@@ -113,6 +113,29 @@ export function init(host, handle) {
     return prefix + text + suffix;
   }
   const errorProto = Error.prototype;
+  const stacks = ctx.formattedStacks = new WeakMap();
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — packages also
+  // construct errors by inheriting Error.prototype and capturing a stack.
+  // Never force a lazy formatter or call a user getter during inspection.
+  function errorText(value, text) {
+    if (value === null || typeof value !== "object" || host.isProxy(value)) return text;
+    const desc = Object.getOwnPropertyDescriptor(value,"message");
+    if (typeof desc?.value !== "string" || desc.enumerable) return text;
+    let name;
+    for (let obj = value, i = 0; obj && i < 32; obj = Object.getPrototypeOf(obj), i++) {
+      if (host.isProxy(obj)) break;
+      name ??= Object.getOwnPropertyDescriptor(obj,"name");
+      if (obj !== errorProto) continue;
+      const stack = Object.getOwnPropertyDescriptor(value,"stack");
+      const cached = stack?.value ?? stacks.get(stack?.get);
+      const label = typeof name?.value === "string" ? name.value : "Error";
+      const title = typeof cached === "string" ? cached : label + (desc.value ? ": " + desc.value : "");
+      const fields = text.indexOf("{");
+      const suffix = fields < 0 || text.endsWith("{}") ? "" : " " + text.slice(fields);
+      return (title + suffix).slice(0,32768);
+    }
+    return text;
+  }
   const customInspect = Symbol.for("nodejs.util.inspect.custom");
   const errorFormatter = Object.getOwnPropertyDescriptor(errorProto,customInspect)?.get;
   function inspectHook(value) {
@@ -149,9 +172,10 @@ export function init(host, handle) {
         val = result;
       }
     }
-    const text = host.inspect(val, depth === null ? Infinity : (depth ?? 2) + 1, !!colors,
+    let text = host.inspect(val, depth === null ? Infinity : (depth ?? 2) + 1, !!colors,
       items === null ? Infinity : items, length === null ? Infinity : length,
       opts?.breakLength ?? defaults.breakLength, !!(opts?.numericSeparator ?? defaults.numericSeparator));
+    text = errorText(val,text);
     return colors ? text.replace(/\x1b\[(\d+)m([^\x1b]*)\x1b\[0m/g,
       (_,code,s)=>"\x1b["+code+"m"+s+"\x1b["+(code==="1"?"22":"39")+"m") : text;
   }

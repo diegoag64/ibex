@@ -258,10 +258,7 @@ if (process.argv[2] !== "--run") return;
 console.log(join(from,sql));
 "#,
     );
-    assert_eq!(
-        run_node_fixture(&dir, "cli.js", &["--run"]),
-        "root/package\n"
-    );
+    assert_eq!(run_node_fixture(&dir, "cli.js", &["--run"]), "root/package\n");
     assert_eq!(run_node_fixture(&dir, "cli.js", &[]), "");
 
     write(
@@ -277,6 +274,8 @@ console.log(join(from,sql));
     for (source, diagnostic) in [
         ("require('inspector/promises')", "node:inspector/promises"),
         ("require('vm')", "node:vm"),
+        ("require('repl')", "node:repl"),
+        ("import { start } from 'node:repl'; start()", "node:repl"),
         ("import { Script } from 'node:vm'; console.log(Script)", "node:vm"),
         ("require('node:bogus')", "node:bogus"),
         ("require(process.argv[2])", "dynamic require"),

@@ -7,7 +7,29 @@ export function init() {
   for (const key of Object.getOwnPropertyNames(Symbol))
     if (typeof Symbol[key] === "symbol") known.set(Symbol[key],key);
 
-  return function connect(root,inner,request) {
+  // @ref LLP 0019.003#63-script-contexts — complete names in the owning
+  // realm. Only the first property on the private lexical table can use
+  // a getter. Neither a proxy nor user code should run on a tab press.
+  function members(value,parts,lexical,isProxy) {
+    for (const key of parts) {
+      if (value == null || isProxy(value)) return [];
+      const d = Object.getOwnPropertyDescriptor(Object(value),key);
+      value = lexical && d?.get ? d.get() : d?.value;
+      lexical = false;
+    }
+    if (value == null || isProxy(value)) return [];
+    const names = new Set();
+    let obj = Object(value);
+    for (let i = 0; obj && i < 32 && !isProxy(obj); i++) {
+      for (const name of Object.getOwnPropertyNames(obj))
+        if (!/^\d+$/.test(name)) names.add(name);
+      obj = Reflect.getPrototypeOf(obj);
+    }
+    return [...names];
+  }
+  connect.members = members;
+  return connect;
+  function connect(root,inner,request,inspect,isProxy) {
     let direct = false;
     const locals = [root], ids = new Map([[root,0]]);
     const proxies = new Map(), refs = new Map();
@@ -62,6 +84,8 @@ export function init() {
     }
     function dispatch([id,op,key,arg]) {
       const obj = locals[id];
+      if (op === "inspect" && inner) return encode(inspect(obj,...arg));
+      if (op === "members" && inner) return ["keys", members(obj,key,arg,isProxy).map(encode)];
       if (op === "apply") return encode(Reflect.apply(obj,decode(key),arg.map(decode)));
       if (op === "construct") return encode(Reflect.construct(obj,arg.map(decode)));
       if (op === "keys") return ["keys",Reflect.ownKeys(obj).map(encode)];
@@ -212,6 +236,13 @@ export function init() {
       direct = true;
       return decode(["object",0]);
     }
-    return {encode,invoke,receive,changes,update,globalReference};
-  };
+    function preview(value,options) {
+      if (!refs.has(value)) return;
+      return request([refs.get(value),"inspect",undefined,options]);
+    }
+    function complete(value,keys,lexical) {
+      return refs.has(value) ? request([refs.get(value),"members",keys,lexical]) : [];
+    }
+    return {encode,invoke,receive,changes,update,globalReference,preview,complete};
+  }
 }

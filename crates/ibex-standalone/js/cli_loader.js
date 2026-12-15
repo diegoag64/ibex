@@ -240,7 +240,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const mod = new Module(path, parent);
     if (!record && path === entry && !main) {
       main = mod;
-      if (!importedMain) mod.id = ".";
+      if (!importedMain) {
+        mod.id = ".";
+        proc.mainModule = mod;
+      }
     }
     cache[path] = mod;
     try {
@@ -528,16 +531,48 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const parent = new Module("internal/preload");
     parent.paths = searchPaths(dir);
     const require = bindRequire(parent, dir);
+    const previous = isPreloading;
     isPreloading = true;
     try { for (const spec of requires) require(spec); }
-    finally { isPreloading = false; }
+    finally { isPreloading = previous; }
     return require;
   }
+  Module._preloadModules = function _preloadModules(specifiers) {
+    if (Array.isArray(specifiers) && specifiers.length) runRequires(specifiers, proc.cwd());
+  };
+
+  // @ref LLP 0019.003#6-source-loader — launchers register extensions and
+  // replace argv before handing off to the application. Give the extension
+  // the original source, before the native compiler can strip its types.
+  function hasEntryLoader(file) {
+    const ext = modules["node:path"].extname(file);
+    return ext !== ".mjs" && ext !== ".mts" && extensions[ext] !== json && ctx.hasCustomLoader(ext);
+  }
+  function executeUserEntryPoint(filename = proc.argv[1]) {
+    const file = load(proc.cwd(), pathResolve(filename), false);
+    if (!file) throw missing(filename);
+    if (cache[file]) return;
+    entry = file;
+    main = resolvedEntryURL = undefined;
+    importedMain = false;
+    if (hasEntryLoader(file) && !ctx.hookImport) {
+      requireFile(file, null);
+      return;
+    }
+    const result = ctx.hookImport
+      ? ctx.hookImport(undefined,ctx.pathToFileURL(file).href,undefined,true)
+      : load(file,cachedFiles());
+    if (result instanceof Promise) handle.watchEntry(result);
+  }
+  Module.runMain = executeUserEntryPoint;
 
   function start({requires, loaders, imports}, evaluate, isESM, virtual = false) {
     const dir = proc.cwd();
     importedMain = imports.length > 0 || loaders.length > 0;
     const require = runRequires(requires, dir);
+    if (!virtual && !importedMain && !ctx.hookImport &&
+        (Module.runMain !== executeUserEntryPoint || hasEntryLoader(entry)))
+      return Module.runMain(entry);
     if (!importedMain && !isESM) {
       if (ctx.hookRequire && !virtual) return require(entry);
       if (!ctx.hookImport) return evaluate();

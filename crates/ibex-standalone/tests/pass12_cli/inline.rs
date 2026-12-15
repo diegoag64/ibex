@@ -354,3 +354,58 @@ fn input_type_rejects_incompatible_modes() {
         );
     }
 }
+
+#[test]
+fn inline_programs_cannot_load_file_only_script_compilers() {
+    let dir = TempDir::new("inline-context");
+    let source = r#"
+const assert = require("node:assert/strict");
+assert.throws(() => require("repl"), /unsupported Node built-in node:repl/);
+assert.throws(() => require("node:vm"), /unsupported Node built-in node:vm/);
+for (const name of ["vm","repl"]) {
+  assert.equal(process.getBuiltinModule(name),undefined);
+  assert.throws(() => require(name), /unsupported Node built-in/);
+}
+console.log("ok");
+"#;
+    assert_eq!(run(&dir, &["-e", source], None), "ok\n");
+    assert_eq!(run(&dir, &["-"], Some(source)), "ok\n");
+}
+
+#[test]
+fn preload_and_launcher_extensions_receive_the_original_main_source() {
+    let dir = TempDir::new("entry-extensions");
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    write(
+        "setup.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const Module = require("node:module");
+assert.ok(module.isPreloading);
+assert.throws(() => Module._preloadModules(["./nested.cjs"]), /nested/);
+assert.ok(module.isPreloading);
+Module._preloadModules(["./ready.cjs","./ready.cjs"]);
+require.extensions[".ts"] = (mod,file) => {
+  assert.equal(mod.id,".");
+  assert.equal(mod.isPreloading,false);
+  assert.equal(process.mainModule,mod);
+  const source = require("node:fs").readFileSync(file,"utf8");
+  assert.match(source,/export const x: number/);
+  mod._compile("console.log('compiled', require.main === module, globalThis.ready)",file);
+};
+"#,
+    );
+    write("nested.cjs", r#"if (module.isPreloading) throw Error("nested");"#);
+    write("ready.cjs", r#"globalThis.ready = (globalThis.ready || 0) + 1;"#);
+    write(
+        "launcher.cjs",
+        r#"
+process.argv[1] = require.resolve("./entry.ts"); require("node:module").runMain();
+"#,
+    );
+    write("entry.ts", r#"export const x: number = 41; throw Error("untransformed");"#);
+    for file in ["entry.ts", "launcher.cjs"] {
+        let out = run(&dir, &["-r", "./setup.cjs", file], None);
+        assert_eq!(out, "compiled true 1\n");
+    }
+}

@@ -724,8 +724,9 @@ impl StandaloneResolver {
         ) && self.source_loader().is_some();
         if let Some(norm) = normalize_node_specifier(spec) {
             // @ref LLP 0019.003#63-script-contexts — only source execution
-            // installs a compiler. Keep vm out of every closed graph and stub.
-            let source_vm = norm == "node:vm" && self.source_loader().is_some();
+            // installs a compiler. Keep both modules out of closed graphs and stubs.
+            let source_vm = matches!(norm.as_str(), "node:vm" | "node:repl")
+                && self.source_loader().is_some();
             if !source_vm && !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
                 if can_defer && req.import_kind == ImportKind::CjsRequire {
                     return Err(ResolveError::deferred_load(format!(

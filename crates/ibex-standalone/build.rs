@@ -53,6 +53,7 @@ fn main() {
     if env::var_os("CARGO_FEATURE_BUILDER").is_some() {
         compile_shim(&out_dir, "js/cli_loader.js", "cli_loader.ibc");
         compile_shim(&out_dir, "js/cli_vm.js", "cli_vm.ibc");
+        compile_shim(&out_dir, "js/cli_repl.js", "cli_repl.ibc");
         compile_shim(&out_dir, "js/cli_context_values.js", "cli_context_values.ibc");
         compile_shim(&out_dir, "js/cli_realm.js", "cli_realm.ibc");
         compile_shim(&out_dir, "js/cli_hooks.js", "cli_hooks.ibc");

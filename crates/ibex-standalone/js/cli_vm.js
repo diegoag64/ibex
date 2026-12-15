@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#63-script-contexts — native source files alone install
 // this module. Never evaluate a script by passing it to the host's eval.
-export function init(host,connect) {
+export function init(host,connect,createRepl) {
   const {queueMicrotask} = globalThis;
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const {serialize,deserialize} = ctx.modules["node:v8"];
@@ -71,6 +71,8 @@ export function init(host,connect) {
     // @ref LLP 0019.003#63-script-contexts — the private owner anchors
     // the VM. In direct mode only its global reference escapes.
     const context = direct ? values.globalReference() : sandbox;
+    run.preview = values.preview;
+    run.complete = values.complete;
     contexts.set(context,run);
     return context;
   }
@@ -122,6 +124,14 @@ export function init(host,connect) {
   // lazy sys deprecation warning when the process starts.
   const modules = Object.create(Object.getPrototypeOf(ctx.modules),Object.getOwnPropertyDescriptors(ctx.modules));
   modules["node:vm"] = api;
+  let repl;
+  const preview = (context,value,options) => contexts.get(context)?.preview(value,options);
+  const complete = (context,value,keys,lexical) => context === globalThis
+    ? connect.members(value,keys,lexical,modules["node:util"].types.isProxy)
+    : contexts.get(context)?.complete(value,keys,lexical);
+  Object.defineProperty(modules,"node:repl", {
+    enumerable:true, get() { return repl ??= createRepl(ctx,api,(source,names = "") => host(5,source,names),preview,complete); },
+  });
   ctx.modules = globalThis.__ibex_node_modules = Object.freeze(modules);
-  Module.builtinModules = Object.freeze([...Module.builtinModules,"vm"].sort());
+  Module.builtinModules = Object.freeze([...Module.builtinModules,"vm","repl"].sort());
 }
