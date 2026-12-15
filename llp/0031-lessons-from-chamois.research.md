@@ -217,3 +217,31 @@ In a separate comparison on CPU 6, rotate and reverse the three binaries over 12
 | Scaled addition | 21.5 | 21.5 | 20.5 |
 
 Chamois still leads on blur and grayscale. Ibex leads on dot product. The other differences are about one timer tick. This comparison excludes launch, compilation and validation. Ibex checks its own execution budget and accepts ordinary unannotated JavaScript. No global ranking follows from these five kernels.
+
+## Conversion experiments
+
+[Float32 results](0031.013-bounded-float-stores.rfc.md) and [clamped byte results](0031.014-clamped-byte-stores.rfc.md) address the [remaining gap](#remaining-gap-with-chamois). Compare each change alone and the surviving combination against 85364b1, same machine and harness as [the typed-array trials](#typed-array-transform-trials). Test each on 11 alternating pairs on each of CPUs 6 and 10 with identical release runtime, Clang 18 defaults and no target-specific flags. Report median paired time savings on both cores. Keep only if both clear their respective thresholds. Use an A/A run to estimate noise. Compare full output bytes and fuel against interpretation outside the timer. Check every timed digest and fuel count.
+
+Keep the other primary workload, signal transforms, channel copies, integer loops, dot, scaled addition, six application controls and excluded shapes from the last trial. Recheck regressions above 5%, using process CPU including launch as well as elapsed loop time. Reject reproducible regressions above 5% or 32 KiB growth in linked text including read-only data per program. Use existing stepped tests, optimized binaries and UBSan. No new runtime, ABI, flags or bytecode. Do not infer app or mobile performance.
+
+For the primary and companion gates lengthen the 256 and 96 pass timers to 768 and 512 passes respectively. Include a proof-free select control for Float32. Keep the original counts for controls and for the three-binary comparison with Chamois. Only the Linux x86-64 run measures speed. The macOS ARM64 run tests correctness.
+
+### Conversion results
+
+Keep [Float32 arithmetic stores](0031.013-bounded-float-stores.rfc.md#assessment) and [clamped arithmetic stores](0031.014-clamped-byte-stores.rfc.md#assessment). The second uses restrict parameters instead of a loop directive. Two rounds with Astra, Fable and Opus for Neon (OpenRouter key unavailable) changed both designs. A/A median time differences were at most 0.3% for the four longer gate workloads and 2.7% on control process CPU. Simultaneous builds varied absolute time considerably. Use paired comparisons within each series.
+
+| Time saved with both conversions | CPU 6 | CPU 10 | Linked text and read-only data change |
+|---|---:|---:|---:|
+| Blur | 60.0% | 59.8% | −1,776 B |
+| Stereo | 27.4% | 32.0% | +1,072 B |
+| Four-channel mix | 22.7% | 22.0% | +1,296 B |
+| Audio filter | 63.1% | 64.5% | −2,832 B |
+| Grayscale | 81.7% | 75.0% | +1,856 B |
+| Composite | 84.0% | 74.1% | +1,728 B |
+| Saturating difference | 72.9% | 66.7% | +1,728 B |
+
+The saturating difference uses 1.5 times the first byte minus 0.5 times the second, with bytes generated as `(j*131)&255`. The new paths on unannotated JS saved 59.6–59.7% vs the original JS blur and 74.6–83.3% vs JS grayscale. All 14 control binaries matched baseline after excluding pure channel copies. There is no application-level gain here.
+
+All measured Ibex digests and fuel matched. All 18 full-output programs, including integer and channel-copy controls, matched interpreter bytes and fuel after one untimed pass. The [regression test](../crates/ibex-aot/tests/aot_fastpaths.rs) exercises the boundary cases with and without UBSan. Additional 1,025-element inputs covered vector lanes and remainders using unrestricted execution and grants of 1, 7, 17, 31 and 67. Targeting x86-64-v2 also exercised the original byte rounding. Clang reported widths four for blur and sixteen for luminance. A separate scalar differential across 20,971,520 inputs, including values near the Float32 overflow midpoint and subnormals, agreed with both previous conversions.
+
+Reusing the [three-binary comparison](#remaining-gap-with-chamois) on CPU 4 with 12 rounds, blur took 101 ms before, 40 ms after and 29 ms with Chamois. Grayscale took 225.5, 57 and 141 ms respectively. Chamois retains a smaller lead on blur. These results measure Linux x86-64. They say nothing about mobile speed.

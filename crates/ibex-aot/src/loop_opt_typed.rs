@@ -122,6 +122,7 @@ pub(crate) fn emit_typed_numeric_loop(
     written_nums: &[u8],
     all_num_regs: &[u8],
     math_calls: &[HoistedMathCall],
+    helpers: &mut crate::loop_opt::LoopHelpers,
     live_at_loop_top: RegSet,
     nregs: usize,
     frame_backed: bool,
@@ -243,6 +244,7 @@ pub(crate) fn emit_typed_numeric_loop(
             arr_regs,
             &live_in_set,
             written_nums,
+            helpers,
             &math_by_pc,
             live_at_loop_top,
             nregs,
@@ -446,6 +448,7 @@ fn emit_vectorizable_typed_chunk_loop(
     arr_regs: &[(u8, bool)],
     live_in_set: &BTreeSet<u8>,
     written_nums: &[u8],
+    helpers: &mut crate::loop_opt::LoopHelpers,
     math_by_pc: &BTreeMap<usize, (u32, &'static str, u8, u8, u8)>,
     live_at_loop_top: RegSet,
     nregs: usize,
@@ -481,7 +484,7 @@ fn emit_vectorizable_typed_chunk_loop(
     if let Some(reads) = affine {
         reads.emit_guard(out, ra, lim_var);
         emit_chunk_head(out);
-        reads.emit_body(out, view, body, ra);
+        reads.emit_body(out, view, body, ra, helpers, prefix, loop_top, live_in_set, written_nums);
         emit_chunk_tail(out, ra, &carried, loop_top, live_at_loop_top, nregs, frame_backed, prefix);
         out.push_str("                }\n            }\n");
         return;

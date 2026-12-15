@@ -1247,10 +1247,10 @@ fn literal_branches_keep_strict_comparison_and_cold_loads() {
     let c = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(c.contains(r#"\x61\x00\x62"#));
     assert!(c.contains(r#"\x65\x76\x65\x6e\x74\x5f\x31\x30\x30"#));
-    check_stepped_ubsan(&ibc, "literal-branches");
+    check_stepped(&ibc, "literal-branches", true);
 }
 
-fn check_stepped_ubsan(ibc: &[u8], name: &str) {
+fn check_stepped(ibc: &[u8], name: &str, ubsan: bool) {
     let dir = TempDir::new(name);
     let (output, fuel) = run_interpreted(ibc);
     let bin = dir.path().join("program").with_extension(EXE_EXTENSION);
@@ -1259,7 +1259,7 @@ fn check_stepped_ubsan(ibc: &[u8], name: &str) {
         &bin,
         &CompileAotOptions {
             rt_lib_path: Some(ensure_aot_rt_lib()),
-            ubsan: true,
+            ubsan,
             ..Default::default()
         },
     )
@@ -1382,5 +1382,75 @@ fn typed_transforms_preserve_views_registers_and_fuel() {
     // Overwritten indices and carried bits must stay on the ordinary path.
     assert_eq!(c.matches("affine typed reads").count(), 4);
     assert_eq!(c.matches("bitwise typed transform").count(), 2);
-    check_stepped_ubsan(&ibc, "typed-transforms");
+    check_stepped(&ibc, "typed-transforms", true);
+}
+
+#[test]
+fn affine_stores_match_interpreter_bits_across_chunks() {
+    let ibc = compile_js(
+        r#"
+        function average(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = (a[2*i] + a[2*i+1]) * .5;
+        }
+        function shift(a, b, n, x) {
+            for (let i = 0; i < n; i++) b[i] = a[2*i+1] + x;
+        }
+        function scale(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = a[2*i] * 1.0000000000000002;
+        }
+        function dump(x) { print(Array.prototype.join.call(x, ",")); }
+        const n = 67, words = new Uint32Array(2*n);
+        const src = new Float32Array(words.buffer), dst = new Float32Array(n);
+        const bits = new Uint32Array(dst.buffer);
+        // Rotate through vector lanes and the scalar tail. Include NaN payloads,
+        // signed zeros, subnormals, infinities and both signs of FLT_MAX.
+        const cases = [0x7f7fffff,0xff7fffff,0x7f800000,0xff800000,0x7fc12345,
+                       0xff800001,0x80000000,0,1,2,0x80000001];
+        for (let j = 0; j < cases.length; j++) {
+            for (let i = 0; i < n; i++) {
+                words[2*i] = cases[(i+j)%cases.length];
+                words[2*i+1] = cases[(i+j+1)%cases.length];
+            }
+            average(src,dst,n); dump(bits);
+            scale(src,dst,n); dump(bits);
+        }
+        const mid = 2**128 - 2**103, ulp = 2**75;
+        const zeros = new Float32Array(2*n);
+        for (let x of [mid-ulp,mid,mid+ulp,-mid+ulp,-mid,-mid-ulp,NaN,1e300]) {
+            shift(zeros,dst,n,x); dump(bits);
+        }
+
+        const buf = new ArrayBuffer(3*n);
+        const input = new Uint8Array(buf,0,2*n);
+        const out = new Uint8ClampedArray(buf,2*n,n);
+        let step = 2**-53;
+        for (let k = 0; k < 256; k++) {
+            if (k && (k & (k-1)) == 0) step *= 2;
+            for (let x of [k+.5-step, k+.5, k+.5+step]) {
+                shift(input,out,n,x);
+                dump(out);
+            }
+        }
+        for (let i = 0; i < input.length; i++) input[i] = i*29;
+        for (let x of [NaN,Infinity,-Infinity,-16.5,127.5]) {
+            shift(input,out,n,x); dump(out);
+        }
+        shift(input,new Uint8ClampedArray(buf,39,n),n,.5); dump(input);
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c.contains("float _tv = isnan("));
+    assert!(c.contains("const uint8_t *restrict _tdp_"));
+    assert!(c.contains("(_v + 0x1p52) - 0x1p52"));
+    // UBSan uses -O0. Also exercise the real optimized conversions.
+    for sanitizer in [false, true] {
+        check_stepped(&ibc, "affine-stores", sanitizer);
+    }
+    let copy = compile_js(
+        "function alpha(src, dst, n) { for (let i=0; i<n; i++) dst[i] = src[4*i+3]; }",
+    );
+    let c = ibex_aot::emit_c_module(&copy).unwrap();
+    assert!(c.contains("affine typed reads"));
+    assert!(!c.contains("float _tv = isnan("));
+    assert!(!c.contains("const uint8_t *restrict _tdp_"));
 }

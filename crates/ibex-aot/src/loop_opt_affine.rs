@@ -2,8 +2,9 @@
 
 use super::{emit_typed_load, emit_typed_store, emit_unboxed_body};
 use crate::analyze::{DecodedOp, Inst};
+use crate::loop_opt::LoopHelpers;
 use ibex_bc::ModuleView;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 #[derive(Clone, Copy)]
@@ -95,6 +96,21 @@ pub(super) fn analyze(body: &[Inst], counter: u8, arrays: &[(u8, bool)]) -> Opti
     })
 }
 
+// Leave pure channel copies alone, including the layout of their other kind branch.
+fn stores_arithmetic(body: &[Inst]) -> bool {
+    use DecodedOp::*;
+    let [.., value, store] = body else {
+        return false;
+    };
+    let PutByVal { val, .. } = store.op else {
+        return false;
+    };
+    matches!(value.op, Add { dst, .. } | AddN { dst, .. } | Sub { dst, .. } | SubN { dst, .. }
+        | Mul { dst, .. } | MulN { dst, .. } | AddI8N { dst, .. } | Neg { dst, .. } if dst == val)
+}
+
+const GENERIC_X64: &str = "#if defined(__clang__) && defined(__x86_64__) && !defined(__SSE4_1__) && !defined(__FAST_MATH__)\n";
+
 impl Reads {
     pub(super) fn emit_guard(&self, out: &mut String, counter: u8, limit: &str) {
         let (a, b, s) = (self.input, self.output, self.scale);
@@ -141,42 +157,131 @@ impl Reads {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_body(
         &self,
         out: &mut String,
         view: &ModuleView<'_>,
         body: &[Inst],
         counter: u8,
+        helpers: &mut LoopHelpers,
+        prefix: &str,
+        loop_top: usize,
+        inputs: &BTreeSet<u8>,
+        written: &[u8],
     ) {
-        let ind = "                                    ";
-        for (cond, read, write) in [("if (_float_pair)", 7, 7), ("else", 0, 2)] {
-            let _ = writeln!(out, "                            {cond} {{");
-            out.push_str(
-                "                                for (uint32_t _k = _vi; _k < _vend; ++_k) {\n",
+        out.push_str("                            if (_float_pair) {\n");
+        let arithmetic = stores_arithmetic(body);
+        let float = if arithmetic {
+            Store::Float
+        } else {
+            Store::Ordinary(7)
+        };
+        self.emit_loop(out, view, body, counter, float);
+        out.push_str("                            } else {\n");
+
+        // @ref LLP 0031.014#panel-revision — only these two disjoint views are
+        // restrict-qualified. The compiler decides whether to vectorize.
+        if arithmetic {
+            let (a, b) = (self.input, self.output);
+            let name = format!("{prefix}_clamp_{}_{loop_top}", helpers.fn_id);
+            let def = &mut helpers.code;
+            def.push_str(GENERIC_X64);
+            out.push_str(GENERIC_X64);
+            let _ = write!(
+                def,
+                "static inline __attribute__((always_inline)) void {name}(const uint8_t *restrict _tdp_{a}, uint8_t *restrict _tdp_{b}, uint32_t _vi, uint32_t _vend"
             );
-            let _ = writeln!(out, "{ind}int32_t _ic = (int32_t)_k;");
-            for inst in body {
-                match inst.op {
-                    DecodedOp::GetByVal { obj, dst, .. } => {
-                        let index = format!(
-                            "((size_t)((int64_t)_k * {} + ({})))",
-                            self.scale, self.offsets[&inst.pc]
-                        );
-                        emit_typed_load(out, obj, dst, read, &index, ind);
-                    }
-                    DecodedOp::PutByVal { obj, val, .. } => {
-                        emit_typed_store(out, obj, val, write, ind)
-                    }
-                    _ => emit_unboxed_body(
-                        out,
-                        view,
-                        core::slice::from_ref(inst),
-                        Some(counter),
-                        ind,
-                    ),
+            let _ = write!(
+                out,
+                "                                {name}(_tdp_{a}, _tdp_{b}, _vi, _vend"
+            );
+            for &r in inputs {
+                if r != counter {
+                    let _ = write!(def, ", double _d{r}");
+                    let _ = write!(out, ", _d{r}");
                 }
             }
-            out.push_str("                                }\n                            }\n");
+            out.push_str(");\n#else\n");
+            def.push_str(") {\n");
+            // No carried values. The scalar tail computes all observable live-outs.
+            for &r in written {
+                if r != counter {
+                    let _ = writeln!(def, "    double _d{r};");
+                }
+            }
+            self.emit_loop(def, view, body, counter, Store::Rounded);
+            def.push_str("}\n#endif\n");
         }
+        self.emit_loop(out, view, body, counter, Store::Ordinary(2));
+        if arithmetic {
+            out.push_str("#endif\n");
+        }
+        out.push_str("                            }\n");
     }
+
+    fn emit_loop(
+        &self,
+        out: &mut String,
+        view: &ModuleView<'_>,
+        body: &[Inst],
+        counter: u8,
+        store: Store,
+    ) {
+        let ind = "                                    ";
+        let read = if matches!(store, Store::Float | Store::Ordinary(7)) {
+            7
+        } else {
+            0
+        };
+        out.push_str(
+            "                                for (uint32_t _k = _vi; _k < _vend; ++_k) {\n",
+        );
+        let _ = writeln!(out, "{ind}int32_t _ic = (int32_t)_k;");
+        for inst in body {
+            match inst.op {
+                DecodedOp::GetByVal { obj, dst, .. } => {
+                    let index = format!(
+                        "((size_t)((int64_t)_k * {} + ({})))",
+                        self.scale, self.offsets[&inst.pc]
+                    );
+                    emit_typed_load(out, obj, dst, read, &index, ind);
+                }
+                DecodedOp::PutByVal { obj, val, .. } => match store {
+                    Store::Float => {
+                        // @ref LLP 0031.013#toolchain-contract — Clang's IEEE narrowing
+                        // handles overflow and signed zero. Select our canonical NaN.
+                        out.push_str("#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(__FAST_MATH__)\n");
+                        let _ = writeln!(
+                            out,
+                            "{ind}{{ float _tv = isnan(_d{val}) ? NAN : (float)_d{val}; memcpy(_tdp_{obj} + (size_t)_k * 4u, &_tv, 4); }}"
+                        );
+                        out.push_str("#else\n");
+                        emit_typed_store(out, obj, val, 7, ind);
+                        out.push_str("#endif\n");
+                    }
+                    Store::Rounded => {
+                        // @ref LLP 0031.014#store-selection — binary64 spacing is one at 2^52.
+                        let _ = writeln!(
+                            out,
+                            "{ind}{{ double _v = _d{val} > 0.0 ? (_d{val} >= 255.0 ? 255.0 : _d{val}) : 0.0;"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "{ind}  _tdp_{obj}[_k] = (uint8_t)((_v + 0x1p52) - 0x1p52); }}"
+                        );
+                    }
+                    Store::Ordinary(kind) => emit_typed_store(out, obj, val, kind, ind),
+                },
+                _ => emit_unboxed_body(out, view, core::slice::from_ref(inst), Some(counter), ind),
+            }
+        }
+        out.push_str("                                }\n");
+    }
+}
+
+enum Store {
+    Float,
+    Rounded,
+    Ordinary(u16),
 }
