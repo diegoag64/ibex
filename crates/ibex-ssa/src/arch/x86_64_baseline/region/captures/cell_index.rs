@@ -84,6 +84,37 @@ pub(super) fn pack_store(a: &mut X64Asm<'_>, miss: Label) {
     a.buf.set_section(Section::Hot);
 }
 
+// @ref LLP 0032.003#2.3 — SCR0 holds a zero-extended compact word,
+// SCR1 its tag. Paired calls expect an integer, while a field copied
+// into a fresh cell often carries an object as well.
+pub(super) fn expand(a: &mut X64Asm<'_>, objects: bool) {
+    let other = a.buf.new_label();
+    let done = a.buf.new_label();
+    a.cmp32_ri(SCR1, SV_TAG_SMI as i32);
+    a.jcc(Cc::Ne, other);
+    a.sar32_imm(SCR0, 3);
+    a.cvtsi2sd_r32(F_SCR0, SCR0);
+    a.movq_gpr_xmm(SCR0, F_SCR0);
+    a.buf.bind(done);
+    a.buf.set_section(Section::Far);
+    a.buf.bind(other);
+    if objects {
+        const { assert!(SV_TAG_OBJECT == 0) }
+        #[cfg(test)]
+        STORED.set(STORED.get() | 8);
+        let slow = a.buf.new_label();
+        a.test32_rr(SCR1, SCR1);
+        a.jcc(Cc::Ne, slow);
+        a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+        a.or_rr(SCR0, SCR1);
+        a.jmp(done);
+        a.buf.bind(slow);
+    }
+    call_vm_stub(a, JitStubId::UnpackSv, SCR1);
+    a.jmp(done);
+    a.buf.set_section(Section::Hot);
+}
+
 // A published closure's low word already encodes its SmallValue.
 // No miss, call or GC is possible between publication and the store.
 pub(super) fn store_closure(a: &mut X64Asm<'_>, cell: u8, slot: Option<i32>) {
