@@ -767,10 +767,7 @@ impl Heap {
 
         // 1. Evacuate nursery pointers directly referenced by roots.
         {
-            let mut evac = MinorEvac {
-                heap: self,
-                status: &mut status,
-            };
+            let mut evac = MinorEvac::new(self, &mut status);
             roots.visit_roots(&mut evac);
         }
 
@@ -791,13 +788,7 @@ impl Heap {
         // 3. Cheney scan newly evacuated old-gen objects until scan == old_ptr.
         //    Track WeakMap/WeakSet cells encountered so we handle their weak keys cleanly!
         let mut scan = scan_start;
-        while scan < self.old_ptr && status == GC_STATUS_OK {
-            let p = unsafe { self.cage.base_ptr().add(scan as usize) };
-            let hdr = unsafe { *(p as *const CellHeader) };
-            let cell_sz = unsafe { cell_byte_size(p) };
-            self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut status);
-            scan += align8(cell_sz) as u32;
-        }
+        self.scan_cheney::<false>(&mut scan, &mut weak_cells, None, &mut status);
 
         // Ephemeron pass for minor GC on any promoted WeakMap/WeakSet:
         // update forwarded nursery keys & evacuate their values; tombstone dead nursery keys!
@@ -861,10 +852,7 @@ impl Heap {
                             };
                             let before = self.old_ptr;
                             {
-                                let mut evac = MinorEvac {
-                                    heap: self,
-                                    status: &mut status,
-                                };
+                                let mut evac = MinorEvac::new(self, &mut status);
                                 evac.visit_small_value(&mut v);
                             }
                             if status == GC_STATUS_INTEGRITY {
@@ -885,14 +873,8 @@ impl Heap {
                         break;
                     }
                 }
-                while scan < self.old_ptr && status == GC_STATUS_OK {
-                    let p = unsafe { self.cage.base_ptr().add(scan as usize) };
-                    let hdr = unsafe { *(p as *const CellHeader) };
-                    let cell_sz = unsafe { cell_byte_size(p) };
-                    if self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut status) {
-                        changed = true;
-                    }
-                    scan += align8(cell_sz) as u32;
+                if self.scan_cheney::<false>(&mut scan, &mut weak_cells, None, &mut status) {
+                    changed = true;
                 }
                 if changed && status == GC_STATUS_OK {
                     let progressed = self.old_ptr > iter_old_ptr || weak_cells.len() > iter_weak_len;
@@ -985,27 +967,28 @@ impl Heap {
         weak_cells: &mut Vec<u32>,
         status: &mut u8,
     ) -> bool {
+        let base = self.cage.base_ptr();
         if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
             if weak_cells.try_reserve(1).is_err() {
                 *status = GC_STATUS_OOM;
                 return false;
             }
             weak_cells.push(off);
-            let p = unsafe { self.cage.base_ptr().add(off as usize) };
-            let mut evac = MinorEvac { heap: self, status };
+            let p = unsafe { base.add(off as usize) };
+            let mut evac = MinorEvac::new(self, status);
             unsafe {
                 let c = &mut *(p as *mut CollectionCell);
                 evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
                 if !c.entries.is_null() {
-                    let ep = evac.heap.cage_base().add(c.entries.raw() as usize) as *mut CellHeader;
+                    let ep = base.add(c.entries.raw() as usize) as *mut CellHeader;
                     (*ep).meta |= FLAG_WEAK_ENTRIES;
                     evac.visit_ptr(&mut c.entries);
                 }
             }
             true
         } else {
-            let mut evac = MinorEvac { heap: self, status };
-            unsafe { scan_cell_pointers_with(evac.heap.cage_base(), HeapPtr32::new(off), &mut evac) };
+            let mut evac = MinorEvac::new(self, status);
+            unsafe { scan_cell_pointers_with(base, HeapPtr32::new(off), &mut evac) };
             false
         }
     }
@@ -1063,31 +1046,30 @@ impl Heap {
         }
 
         let mut status = GC_STATUS_OK;
+        let base = self.cage.base_ptr();
+        let mut seen_shapes = [0u64; 16];
         roots.begin_major_gc();
         {
-            let mut evac = MajorEvac {
-                heap: self,
-                status: &mut status,
-            };
+            let mut evac = MajorEvac::new(self, &mut status);
             roots.visit_roots(&mut evac);
         }
 
         // Also scan the template region `[8, template_ptr)` since templates can hold pointers to old-gen objects.
         let mut tscan = 8u32;
         while tscan < self.template_ptr && status == GC_STATUS_OK {
-            let p = unsafe { self.cage.base_ptr().add(tscan as usize) };
-            unsafe {
-                (*(p as *mut CellHeader)).meta &= !FLAG_REMEMBERED;
+            let p = unsafe { base.add(tscan as usize) };
+            let mut hdr = unsafe { *(p as *const CellHeader) };
+            if (hdr.meta & FLAG_REMEMBERED) != 0 {
+                hdr.meta &= !FLAG_REMEMBERED;
+                unsafe {
+                    (*(p as *mut CellHeader)).meta = hdr.meta;
+                }
             }
-            let hdr = unsafe { *(p as *const CellHeader) };
             let cell_sz = unsafe { cell_byte_size(p) };
-            let mut evac = MajorEvac {
-                heap: self,
-                status: &mut status,
-            };
-            unsafe { scan_cell_pointers_with(evac.heap.cage_base(), HeapPtr32::new(tscan), &mut evac) };
+            let mut evac = MajorEvac::new(self, &mut status);
+            unsafe { scan_cell_pointers_with(base, HeapPtr32::new(tscan), &mut evac) };
             if hdr.kind() == Some(CellKind::Object) {
-                roots.on_live_object_shape(hdr.extra);
+                record_live_shape(&mut seen_shapes, hdr.extra, roots);
             } else if hdr.kind() == Some(CellKind::NativeFn) {
                 let nf = unsafe { &mut *(p as *mut NativeFnCell) };
                 roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
@@ -1102,23 +1084,16 @@ impl Heap {
         let mut weak_cells: Vec<u32> = Vec::new();
         let mut weak_refs: Vec<u32> = Vec::new();
         let mut scan = to_start;
-        while scan < self.old_ptr && status == GC_STATUS_OK {
-            let p = unsafe { self.cage.base_ptr().add(scan as usize) };
-            unsafe {
-                (*(p as *mut CellHeader)).meta &= !FLAG_REMEMBERED;
-            }
-            let hdr = unsafe { *(p as *const CellHeader) };
-            let cell_sz = unsafe { cell_byte_size(p) };
-            self.scan_major_cell(
-                scan,
-                hdr,
+        self.scan_cheney::<true>(
+            &mut scan,
+            &mut weak_cells,
+            Some(MajorScanCtx {
+                seen_shapes: &mut seen_shapes,
                 roots,
-                &mut weak_cells,
-                if clear_weak_refs { Some(&mut weak_refs) } else { None },
-                &mut status,
-            );
-            scan += align8(cell_sz) as u32;
-        }
+                weak_refs: if clear_weak_refs { Some(&mut weak_refs) } else { None },
+            }),
+            &mut status,
+        );
 
         // True ephemeron fixpoint convergence loop for WeakMap / WeakSet before advising from-space!
         if status == GC_STATUS_OK && !weak_cells.is_empty() {
@@ -1199,10 +1174,7 @@ impl Heap {
                             };
                             let before = self.old_ptr;
                             {
-                                let mut evac = MajorEvac {
-                                    heap: self,
-                                    status: &mut status,
-                                };
+                                let mut evac = MajorEvac::new(self, &mut status);
                                 evac.visit_small_value(&mut v);
                             }
                             if status == GC_STATUS_INTEGRITY {
@@ -1223,24 +1195,17 @@ impl Heap {
                         break;
                     }
                 }
-                while scan < self.old_ptr && status == GC_STATUS_OK {
-                    let p = unsafe { self.cage.base_ptr().add(scan as usize) };
-                    unsafe {
-                        (*(p as *mut CellHeader)).meta &= !FLAG_REMEMBERED;
-                    }
-                    let hdr = unsafe { *(p as *const CellHeader) };
-                    let cell_sz = unsafe { cell_byte_size(p) };
-                    if self.scan_major_cell(
-                        scan,
-                        hdr,
+                if self.scan_cheney::<true>(
+                    &mut scan,
+                    &mut weak_cells,
+                    Some(MajorScanCtx {
+                        seen_shapes: &mut seen_shapes,
                         roots,
-                        &mut weak_cells,
-                        if clear_weak_refs { Some(&mut weak_refs) } else { None },
-                        &mut status,
-                    ) {
-                        changed = true;
-                    }
-                    scan += align8(cell_sz) as u32;
+                        weak_refs: if clear_weak_refs { Some(&mut weak_refs) } else { None },
+                    }),
+                    &mut status,
+                ) {
+                    changed = true;
                 }
                 if changed && status == GC_STATUS_OK {
                     let progressed = self.old_ptr > iter_old_ptr || weak_cells.len() > iter_weak_len;
@@ -1418,55 +1383,8 @@ pub use crate::gc_telemetry::{RootVisitor, SlotVisitor};
 
 #[path = "gc_snapshot.rs"]
 mod gc_snapshot;
+use gc_snapshot::{MajorEvac, MajorScanCtx, MinorEvac, record_live_shape};
 
 pub(super) const GC_STATUS_OK: u8 = 0;
 pub(super) const GC_STATUS_OOM: u8 = 1;
 pub(super) const GC_STATUS_INTEGRITY: u8 = 2;
-
-struct MinorEvac<'a> {
-    heap: &'a mut Heap,
-    status: &'a mut u8,
-}
-impl SlotVisitor for MinorEvac<'_> {
-    fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
-        if *self.status != GC_STATUS_OK || slot.is_null() || !self.heap.is_nursery(*slot) {
-            return;
-        }
-        match self.heap.evacuate_cell(*slot) {
-            Ok(new_ptr) => *slot = new_ptr,
-            Err(OutOfMemory) => {
-                *self.status = if self.heap.corrupt {
-                    GC_STATUS_INTEGRITY
-                } else {
-                    GC_STATUS_OOM
-                };
-            }
-        }
-    }
-}
-
-struct MajorEvac<'a> {
-    heap: &'a mut Heap,
-    status: &'a mut u8,
-}
-impl SlotVisitor for MajorEvac<'_> {
-    fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
-        if *self.status != GC_STATUS_OK || slot.is_null() || slot.raw() < TEMPLATE_END {
-            return;
-        }
-        let to_start = if self.heap.old_in_b { self.heap.old_b_start } else { self.heap.old_a_start };
-        if slot.raw() >= to_start && slot.raw() < to_start + self.heap.old_space_size {
-            return;
-        }
-        match self.heap.evacuate_cell(*slot) {
-            Ok(new_ptr) => *slot = new_ptr,
-            Err(OutOfMemory) => {
-                *self.status = if self.heap.corrupt {
-                    GC_STATUS_INTEGRITY
-                } else {
-                    GC_STATUS_OOM
-                };
-            }
-        }
-    }
-}

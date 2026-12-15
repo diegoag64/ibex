@@ -2,6 +2,12 @@
 
 use super::*;
 
+pub(super) struct MajorScanCtx<'a> {
+    pub(super) seen_shapes: &'a mut [u64; 16],
+    pub(super) roots: &'a mut dyn RootVisitor,
+    pub(super) weak_refs: Option<&'a mut Vec<u32>>,
+}
+
 impl Heap {
     /// Clear and compact dead weak collection entries after minor/major ephemeron fixpoints.
     ///
@@ -40,8 +46,125 @@ impl Heap {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn scan_major_cell(
+    /// Single-dispatch Cheney scan loop for minor (`IS_MAJOR = false`) and major (`IS_MAJOR = true`)
+    /// GC: computes cell size and traces pointers in one `CellKind` match, skips pointer-free leaf
+    /// cells, conditionally clears `FLAG_REMEMBERED`, and deduplicates `on_live_object_shape` calls
+    /// via a stack bitset (`seen_shapes`).
+    ///
+    /// @ref LLP 0028.001#24-single-dispatch-cheney-scan-and-cached-evacuation — unified minor/major Cheney scan
+    pub(super) fn scan_cheney<const IS_MAJOR: bool>(
+        &mut self,
+        scan: &mut u32,
+        weak_cells: &mut Vec<u32>,
+        mut major: Option<MajorScanCtx<'_>>,
+        status: &mut u8,
+    ) -> bool {
+        use crate::cell::{
+            ArrayCell, BoxedDoubleCell, ObjectCell, double_array_size, object_size, sv_array_size,
+        };
+        let mut evac = Evac::<IS_MAJOR>::new(self, status);
+        let base = evac.base;
+        let mut added_weak = false;
+        while *scan < evac.heap.old_ptr && *evac.status == GC_STATUS_OK {
+            let off = *scan;
+            let p = unsafe { base.add(off as usize) };
+            let mut hdr = unsafe { *(p as *const CellHeader) };
+            if IS_MAJOR && (hdr.meta & FLAG_REMEMBERED) != 0 {
+                hdr.meta &= !FLAG_REMEMBERED;
+                unsafe {
+                    (*(p as *mut CellHeader)).meta = hdr.meta;
+                }
+            }
+            match hdr.kind().expect("valid cell kind") {
+                CellKind::Object => {
+                    let cap = hdr.aux() as usize;
+                    let sz = object_size(cap as u16) as u32;
+                    if IS_MAJOR {
+                        let ctx = major.as_mut().expect("major GC ctx");
+                        record_live_shape(ctx.seen_shapes, hdr.extra, ctx.roots);
+                    }
+                    unsafe {
+                        let obj = &mut *(p as *mut ObjectCell);
+                        evac.visit_ptr(&mut obj.overflow);
+                        evac.visit_ptr(&mut obj.proto);
+                        let slots = core::slice::from_raw_parts_mut(
+                            p.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue,
+                            cap,
+                        );
+                        for s in slots {
+                            evac.visit_small_value(s);
+                        }
+                    }
+                    *scan = off + sz;
+                }
+                CellKind::Array => {
+                    let sz = align8(core::mem::size_of::<ArrayCell>()) as u32;
+                    unsafe {
+                        let arr = &mut *(p as *mut ArrayCell);
+                        evac.visit_ptr(&mut arr.proto);
+                        evac.visit_ptr(&mut arr.storage);
+                        evac.visit_ptr(&mut arr.props);
+                    }
+                    *scan = off + sz;
+                }
+                CellKind::SmallValueArray | CellKind::DictStorage => {
+                    let sz = sv_array_size(hdr.extra) as u32;
+                    if (hdr.flags() & FLAG_WEAK_ENTRIES) == 0 {
+                        let len = unsafe { (*(p as *const SmallValueArrayCell)).len as usize };
+                        unsafe {
+                            let elems = core::slice::from_raw_parts_mut(
+                                p.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+                                len,
+                            );
+                            for s in elems {
+                                evac.visit_small_value(s);
+                            }
+                        }
+                    }
+                    *scan = off + sz;
+                }
+                CellKind::StringInline => {
+                    let byte_len = unsafe { (*(p as *const StringInlineCell)).byte_len as usize };
+                    *scan = off + string_inline_size(byte_len) as u32;
+                }
+                CellKind::DoubleArray => {
+                    *scan = off + double_array_size(hdr.extra) as u32;
+                }
+                CellKind::BoxedDouble => {
+                    *scan = off + align8(core::mem::size_of::<BoxedDoubleCell>()) as u32;
+                }
+                CellKind::StringExternal => {
+                    *scan = off + align8(core::mem::size_of::<StringExternalCell>()) as u32;
+                }
+                CellKind::BigInt => {
+                    *scan = off + align8(core::mem::size_of::<BigIntCell>()) as u32;
+                }
+                _ => {
+                    let sz = unsafe { cell_byte_size(p) };
+                    let weak = if IS_MAJOR {
+                        let ctx = major.as_mut().expect("major GC ctx");
+                        evac.heap.scan_major_cell(
+                            off,
+                            hdr,
+                            ctx.roots,
+                            weak_cells,
+                            ctx.weak_refs.as_deref_mut(),
+                            evac.status,
+                        )
+                    } else {
+                        evac.heap.scan_minor_cell(off, hdr, weak_cells, evac.status)
+                    };
+                    if weak {
+                        added_weak = true;
+                    }
+                    *scan = off + align8(sz) as u32;
+                }
+            }
+        }
+        added_weak
+    }
+
+    fn scan_major_cell(
         &mut self,
         off: u32,
         hdr: CellHeader,
@@ -50,19 +173,20 @@ impl Heap {
         weak_refs: Option<&mut Vec<u32>>,
         status: &mut u8,
     ) -> bool {
-        let p = unsafe { self.cage.base_ptr().add(off as usize) };
+        let base = self.cage.base_ptr();
+        let p = unsafe { base.add(off as usize) };
         if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
             if weak_cells.try_reserve(1).is_err() {
                 *status = GC_STATUS_OOM;
                 return false;
             }
             weak_cells.push(off);
-            let mut evac = MajorEvac { heap: self, status };
+            let mut evac = MajorEvac::new(self, status);
             unsafe {
                 let c = &mut *(p as *mut CollectionCell);
                 evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
                 if !c.entries.is_null() {
-                    let ep = evac.heap.cage_base().add(c.entries.offset() as usize) as *mut CellHeader;
+                    let ep = base.add(c.entries.offset() as usize) as *mut CellHeader;
                     (*ep).meta |= FLAG_WEAK_ENTRIES;
                     evac.visit_ptr(&mut c.entries);
                 }
@@ -76,7 +200,7 @@ impl Heap {
                 return false;
             }
             wr_list.push(off);
-            let mut evac = MajorEvac { heap: self, status };
+            let mut evac = MajorEvac::new(self, status);
             unsafe {
                 let wr = &mut *(p as *mut WeakRefCell);
                 evac.visit_ptr(&mut wr.proto);
@@ -84,11 +208,9 @@ impl Heap {
             }
             false
         } else {
-            let mut evac = MajorEvac { heap: self, status };
-            unsafe { scan_cell_pointers_with(evac.heap.cage_base(), HeapPtr32::new(off), &mut evac) };
-            if hdr.kind() == Some(CellKind::Object) {
-                roots.on_live_object_shape(hdr.extra);
-            } else if hdr.kind() == Some(CellKind::NativeFn) {
+            let mut evac = MajorEvac::new(self, status);
+            unsafe { scan_cell_pointers_with(base, HeapPtr32::new(off), &mut evac) };
+            if hdr.kind() == Some(CellKind::NativeFn) {
                 let nf = unsafe { &mut *(p as *mut NativeFnCell) };
                 roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
                 if nf.header.aux() != 0 {
@@ -617,5 +739,80 @@ impl SlotVisitor for RelocateVisitor {
         if raw >= self.src_start && raw < self.src_end {
             *slot = HeapPtr32::new(raw - self.src_start + self.dst_start);
         }
+    }
+}
+
+/// Cached-bounds evacuating slot visitor for minor (`IS_MAJOR = false`) and major
+/// (`IS_MAJOR = true`) GC, with an inline fast path for already-forwarded in-to-space cells
+/// (invalid or chained forwarding pointers fall through to `evacuate_cell`).
+///
+/// @ref LLP 0028.001#24-single-dispatch-cheney-scan-and-cached-evacuation — cached-bounds evacuator
+pub(super) struct Evac<'a, const IS_MAJOR: bool> {
+    heap: &'a mut Heap,
+    base: *mut u8,
+    n_start: u32,
+    n_end: u32,
+    to_start: u32,
+    to_end: u32,
+    status: &'a mut u8,
+}
+pub(super) type MinorEvac<'a> = Evac<'a, false>;
+pub(super) type MajorEvac<'a> = Evac<'a, true>;
+
+impl<'a, const IS_MAJOR: bool> Evac<'a, IS_MAJOR> {
+    #[inline(always)]
+    pub(super) fn new(heap: &'a mut Heap, status: &'a mut u8) -> Self {
+        let base = heap.cage.base_ptr();
+        let (n_start, n_end) = (heap.nursery_start, heap.nursery_end);
+        let (to_start, to_end) = heap.active_old_bounds();
+        Self { heap, base, n_start, n_end, to_start, to_end, status }
+    }
+}
+
+impl<const IS_MAJOR: bool> SlotVisitor for Evac<'_, IS_MAJOR> {
+    #[inline(always)]
+    fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
+        let raw = slot.raw();
+        let skip = if IS_MAJOR {
+            raw < TEMPLATE_END || (raw >= self.to_start && raw < self.to_end)
+        } else {
+            raw < self.n_start || raw >= self.n_end
+        };
+        if *self.status != GC_STATUS_OK || skip {
+            return;
+        }
+        debug_assert!((raw as usize) < self.heap.cage.len());
+        let hdr = unsafe { *(self.base.add(raw as usize) as *const CellHeader) };
+        if hdr.is_forwarded() {
+            let fwd = hdr.extra;
+            if fwd >= self.to_start && fwd < self.to_end && (fwd & 7) == 0 {
+                *slot = unsafe { HeapPtr32::new_unchecked(fwd) };
+                return;
+            }
+        }
+        match self.heap.evacuate_cell(*slot) {
+            Ok(new_ptr) => *slot = new_ptr,
+            Err(OutOfMemory) => {
+                *self.status = if self.heap.corrupt {
+                    GC_STATUS_INTEGRITY
+                } else {
+                    GC_STATUS_OOM
+                };
+            }
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn record_live_shape(seen: &mut [u64; 16], shape_id: u32, roots: &mut dyn RootVisitor) {
+    let w = (shape_id >> 6) as usize;
+    if w < 16 {
+        let bit = 1u64 << (shape_id & 63);
+        if (seen[w] & bit) == 0 {
+            seen[w] |= bit;
+            roots.on_live_object_shape(shape_id);
+        }
+    } else {
+        roots.on_live_object_shape(shape_id);
     }
 }

@@ -45,6 +45,8 @@ pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell
 
 #[cfg(test)]
 mod tests {
+    mod cheney;
+
     use super::*;
     use ibex_value::{HeapPtr32, SmallValue, Value};
 
