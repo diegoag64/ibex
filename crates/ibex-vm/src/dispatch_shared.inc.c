@@ -68,11 +68,11 @@ L_get_global_by_id_body: {
         uint32_t kind = pic->entries[0].kind_epoch & 0xffu;
         if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
             uint32_t sv; memcpy(&sv, gobj + 16 + pic->entries[0].slot * 4u, 4);
-            NEXT_AT(global_result(vm, cage, ics, regs, sh_next, sv, dst));
+            NEXT_AT(global_result(cage, ics, regs, sh_next, sv, dst));
         } else if (kind == PIC_OWN_OVERFLOW) {
             uint32_t ov_off; memcpy(&ov_off, gobj + 8, 4);
             uint32_t sv; memcpy(&sv, cage + ov_off + 16 + pic->entries[0].slot * 4u, 4);
-            NEXT_AT(global_result(vm, cage, ics, regs, sh_next, sv, dst));
+            NEXT_AT(global_result(cage, ics, regs, sh_next, sv, dst));
         }
     }
     int is8 = (*ip == OP_GET_GLOBAL_BY_ID8);

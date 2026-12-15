@@ -8,7 +8,7 @@ IBEX_ALWAYS_INLINE const FuncExecMeta *resolve_parent_call(
     uint32_t props;
     memcpy(&props, cage + owner + OFF_CL_PROPS, 4);
     if (!props) return 0;
-    const uint8_t *link = init_inline_slot(cage + props, ic + 1);
+    const uint8_t *link = own_inline_slot(cage + props, ic + 1);
     if (!link) return 0;
     uint32_t base;
     memcpy(&base, link, 4);
@@ -205,7 +205,7 @@ static __attribute__((noinline)) int write_parent_fields(
     } else {
         uint32_t owner = init_object_slot(cage, vm->global_obj, ic);
         if (!owner) goto miss;
-        const uint8_t *slot = init_inline_slot(cage + owner, ic + 1);
+        const uint8_t *slot = own_inline_slot(cage + owner, ic + 1);
         if (!slot) goto miss;
         memcpy(&value, slot, 4);
         if ((value & STAG_MASK) != STAG_SMI) goto miss;
@@ -466,7 +466,7 @@ IBEX_ALWAYS_INLINE int cached_parent_fields(
         const Pic4 *ic = f->ics + 3 + n;
         uint32_t owner = init_object_slot(cage, vm->global_obj, ic);
         if (!owner || cage + vm->global_obj == obj || cage + owner == obj) return 0;
-        const uint8_t *slot = init_inline_slot(cage + owner, ic + 1);
+        const uint8_t *slot = own_inline_slot(cage + owner, ic + 1);
         if (!slot) return 0;
         memcpy(&value, slot, 4);
         if ((value & STAG_MASK) != STAG_SMI) return 0;
