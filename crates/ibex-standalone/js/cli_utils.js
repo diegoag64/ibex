@@ -1479,6 +1479,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     return nodeModulePaths(pathResolve(dir));
   };
   Object.assign(Module, { Module, createRequire, isBuiltin, syncBuiltinESMExports:handle._ctx.syncBuiltinESMExports });
+  if (handle._ctx.standalone) Module.findPackageJSON = handle._ctx.findPackageJSON;
   modules["node:module"] = Module;
   // Optional shims have already registered. Freeze the name table, keeping exports mutable.
   for (const key of ["process", "Buffer", "Ibex", "__ibex_drain_ticks", "__ibex_node_modules",

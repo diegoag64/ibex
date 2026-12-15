@@ -388,7 +388,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:https", &["Agent","request","get","globalAgent","Server","createServer"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin","syncBuiltinESMExports","SourceMap","_nodeModulePaths",
         "_resolveFilename","_resolveLookupPaths","_findPath","_load","_initPaths","_extensions","_cache","globalPaths",
-        "findSourceMap","getSourceMapsSupport","setSourceMapsSupport","runMain","_preloadModules"]),
+        "findPackageJSON","findSourceMap","getSourceMapsSupport","setSourceMapsSupport","runMain","_preloadModules"]),
     ("node:net", &["Server","Socket","Stream","SocketAddress","BlockList","createServer","createConnection","connect","isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
     ("node:os", &["constants","EOL","devNull","platform","arch","endianness","availableParallelism","homedir","tmpdir","hostname","type","cpus","machine","release","version","totalmem","freemem","uptime","loadavg","networkInterfaces","userInfo","getPriority","setPriority"]),
     ("node:path", PATH_EXPORTS),

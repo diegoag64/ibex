@@ -12,7 +12,10 @@ use ibex_compile::{
     CompileDiagnostic, CompileLimits, CompileOptions, ImportKind, ModuleFormat, ModuleResolver,
     ResolveError, ResolveRequest, ResolvedModule, compile_source, compile_with_resolver,
 };
-use oxc_resolver::{ModuleType, ResolveOptions, Resolver};
+use oxc_resolver::{ModuleType, Resolver};
+mod package;
+use package::is_package_root;
+pub(crate) use package::{build_resolvers, package_type, resolve_node, resolvers_with_conditions};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,91 +55,6 @@ pub struct NativeCompileOutcome {
 pub enum NativeCompileResult {
     Compiled(NativeCompileOutcome),
     NeedsBun(String),
-}
-
-pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
-    resolvers_with_conditions(source, source, None, &[])
-}
-
-pub(crate) fn resolvers_with_conditions(
-    source: bool,
-    module_sync: bool,
-    conditions: Option<Vec<String>>,
-    extra: &[String],
-) -> (Resolver, Resolver) {
-    let extensions: Vec<String> = vec![
-        ".ts".into(),
-        ".tsx".into(),
-        ".mts".into(),
-        ".js".into(),
-        ".mjs".into(),
-        ".cjs".into(),
-        ".jsx".into(),
-        ".json".into(),
-    ];
-    let mut extension_alias: Vec<(String, Vec<String>)> = vec![
-        (".js".into(), vec![".ts".into(), ".tsx".into(), ".js".into()]),
-        (".jsx".into(), vec![".tsx".into(), ".jsx".into()]),
-        (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
-        (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
-    ];
-
-    // @ref LLP 0019.003#6-source-loader — use the same condition for
-    // precompiled edges, inline expressions and discovered graphs.
-    let mut import = vec!["node".into(), "import".into(), "module".into(), "default".into()];
-    let mut require = vec!["node".into(), "require".into(), "default".into()];
-    if source {
-        // @ref LLP 0019.003#6-source-loader — an emitted JS file and the
-        // TypeScript source referenced by its map often live side by side.
-        // Prefer the explicit extension, keeping TS as a fallback.
-        for (_, choices) in &mut extension_alias {
-            choices.rotate_right(1);
-        }
-    }
-    if module_sync {
-        import.push("module-sync".into());
-        require.push("module-sync".into());
-    }
-    if let Some(names) = conditions {
-        import = names.clone();
-        require = names;
-    } else {
-        import.extend_from_slice(extra);
-        require.extend_from_slice(extra);
-    }
-    let esm = Resolver::new(ResolveOptions {
-        // @ref LLP 0019.003#6-source-loader — NODE_PATH is CommonJS-only.
-        node_path: false,
-        condition_names: import,
-        main_fields: vec!["module".into(), "main".into()],
-        extensions: extensions.clone(),
-        extension_alias: extension_alias.clone(),
-        symlinks: true,
-        module_type: true,
-        ..ResolveOptions::default()
-    });
-
-    let mut extensions = extensions;
-    // @ref LLP 0019.003#6-source-loader — .cjs/.mjs are explicit
-    // formats, never implicit alternatives for a missing file or index.
-    if source {
-        extensions.retain(|ext| !matches!(ext.as_str(), ".mjs" | ".cjs" | ".mts"));
-    }
-    extensions.push(".node".into());
-    let cjs = Resolver::new(ResolveOptions {
-        // The live loader supplies the current search roots, even after
-        // Module._initPaths(). Only the builder needs the startup list.
-        node_path: !source,
-        condition_names: require,
-        main_fields: vec!["main".into(), "module".into()],
-        extensions,
-        extension_alias,
-        symlinks: true,
-        module_type: true,
-        ..ResolveOptions::default()
-    });
-
-    (esm, cjs)
 }
 
 /// Structured compilation/resolution error carrying compiler diagnostics when available.
@@ -484,24 +402,6 @@ fn preprocess_source(raw: &str) -> String {
     }
 }
 
-// @ref LLP 0019.003#6-source-loader — a dependency without package.json
-// cannot inherit the enclosing application's "type" across node_modules.
-pub(crate) fn package_type(found: &oxc_resolver::Resolution) -> Option<ModuleType> {
-    let kind = found.module_type()?;
-    if found.path().extension().is_some_and(|ext| ext == "js")
-        && let Some(dir) = found
-            .path()
-            .ancestors()
-            .find(|p| p.ends_with("node_modules"))
-        && found
-            .package_json()
-            .is_none_or(|pkg| !pkg.path().starts_with(dir))
-    {
-        return None;
-    }
-    Some(kind)
-}
-
 fn classify_module_format(path: &Path, module_type: Option<ModuleType>) -> ModuleFormat {
     let ext = path
         .extension()
@@ -601,23 +501,6 @@ impl ModuleResolver for StandaloneResolver {
         req: ResolveRequest<'_>,
     ) -> Result<ResolvedModule, ResolveError> {
         self.resolve_edge(req, true, None)
-    }
-}
-
-// Only package roots, including @scope/name. Missing paths and package
-// subpaths remain build errors even when a catch clause surrounds the call.
-fn is_package_root(spec: &str) -> bool {
-    let component = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('.')
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    match spec.strip_prefix('@') {
-        Some(scoped) => scoped
-            .split_once('/')
-            .is_some_and(|(scope, name)| component(scope) && component(name)),
-        None => component(spec),
     }
 }
 
@@ -859,7 +742,7 @@ impl StandaloneResolver {
             &self.esm_resolver
         };
 
-        let resolution = match resolver.resolve(importer_dir, spec) {
+        let resolution = match resolve_node(resolver, importer_dir, spec) {
             Ok(r) => r,
             // @ref LLP 0019.003#6-source-loader — malformed package
             // metadata is a load error. Keep optional requests catchable.

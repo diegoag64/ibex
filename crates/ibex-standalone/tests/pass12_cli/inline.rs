@@ -474,6 +474,177 @@ console.log("ok");
     assert_eq!(run(&dir, &["--input-type=module", "-e", source], None), "ok\n");
 }
 
+// @ref LLP 0019.003#6-source-loader — a metadata query must not enter
+// the target or a user hook, even for a private package subpath.
+#[test]
+fn package_json_lookup_distinguishes_roots_from_file_scopes() {
+    let dir = TempDir::new("find-package-json");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    for path in [
+        "node_modules/@scope/pkg/dist",
+        "node_modules/empty",
+        "broken",
+    ] {
+        fs::create_dir_all(dir.path().join(path)).unwrap();
+    }
+    write("package.json", r#"{"name":"self","exports":"./main.mjs"}"#);
+    write("broken/package.json", "invalid");
+    write("node_modules/empty/data", "");
+    write(
+        "node_modules/@scope/pkg/package.json",
+        r#"{"exports":"./dist/index.js"}"#,
+    );
+    write(
+        "node_modules/@scope/pkg/dist/package.json",
+        r#"{"type":"module"}"#,
+    );
+    write(
+        "node_modules/@scope/pkg/dist/index.js",
+        "throw Error('executed!')",
+    );
+    write(
+        "main.mjs",
+        r#"
+import assert from "node:assert/strict";
+import Module, {createRequire, findPackageJSON as find} from "node:module";
+import {resolve} from "node:path";
+const base = import.meta.url;
+const require = createRequire(base);
+assert.equal(require("module").findPackageJSON, find);
+assert.throws(() => find(), {code:"ERR_MISSING_ARGS"});
+assert.throws(() => find("pkg", {}), {code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(() => find("missing", base), {code:"ERR_MODULE_NOT_FOUND"});
+assert.throws(() => find("./absent.mjs", base), {code:"ERR_MODULE_NOT_FOUND"});
+assert.throws(() => find("./%2fsecret", base), {code:"ERR_INVALID_MODULE_SPECIFIER"});
+assert.throws(() => find("./broken/", base), {code:"ERR_INVALID_PACKAGE_CONFIG"});
+const root = resolve("node_modules/@scope/pkg/package.json");
+const nested = resolve("node_modules/@scope/pkg/dist/package.json");
+const url = new URL("./node_modules/@scope/pkg/dist/index.js?query#hash", base);
+assert.equal(find("@scope/pkg/private", base), root);
+assert.equal(find("@scope/pkg", import.meta.filename), root);
+assert.equal(find(url), nested);
+assert.equal(find(url.href), nested);
+assert.equal(find(".", url), nested);
+assert.equal(find("self", base), resolve("package.json"));
+assert.equal(find("empty", base), resolve("node_modules/empty/package.json"));
+assert.equal(find("./node_modules/empty/data", base), resolve("node_modules/empty/data"));
+if (Module.registerHooks) {
+  assert.equal(find(import.meta.resolve("@scope/pkg")), nested);
+  assert.throws(() => require.resolve("@scope/pkg/private"), {code:"ERR_PACKAGE_PATH_NOT_EXPORTED"});
+  const hook = Module.registerHooks({resolve() { throw Error("entered user hook"); }});
+  assert.equal(find("@scope/pkg", base), root);
+  assert.equal(find(url), nested);
+  hook.deregister();
+}
+console.log("found");
+"#,
+    );
+    assert_eq!(run(&dir, &["main.mjs"], None), "found\n");
+    let path = dir.path().join("lookup");
+    let out = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .args([
+            "build",
+            "--bundler",
+            "native",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+        ])
+        .args(["main.mjs", "-o"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = Command::new(path).current_dir(dir.path()).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"found\n");
+}
+
+#[test]
+fn package_json_main_and_conditions_match_static_and_runtime_imports() {
+    let dir = TempDir::new("package-main");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    for path in [
+        "node_modules/legacy",
+        "node_modules/forward",
+        "node_modules/conditional",
+    ] {
+        fs::create_dir_all(dir.path().join(path)).unwrap();
+    }
+    write(
+        "node_modules/legacy/package.json",
+        r#"{"main":"./node.cjs","module":"./bundle.mjs"}"#,
+    );
+    write(
+        "node_modules/legacy/node.cjs",
+        "module.exports = {name:'main'}",
+    );
+    write(
+        "node_modules/legacy/bundle.mjs",
+        "throw Error('bundler only')",
+    );
+    let main = dir
+        .path()
+        .join("node_modules/legacy/node.cjs")
+        .canonicalize()
+        .unwrap();
+    write(
+        "node_modules/forward/package.json",
+        &format!(r#"{{"main":{main:?}}}"#),
+    );
+    write("node_modules/forward/index.js", "throw Error('fallback')");
+    write(
+        "node_modules/conditional/package.json",
+        r#"{"exports":{"module":"./bundle.cjs","node-addons":"./node.cjs","default":"./other.cjs"}}"#,
+    );
+    write(
+        "node_modules/conditional/node.cjs",
+        "module.exports = 'addons'",
+    );
+    write(
+        "node_modules/conditional/bundle.cjs",
+        "module.exports = 'module'",
+    );
+    write(
+        "node_modules/conditional/other.cjs",
+        "module.exports = 'default'",
+    );
+    write(
+        "entry.mjs",
+        r#"
+import assert from "node:assert/strict";
+import legacy from "legacy";
+import forwarded from "forward";
+import condition from "conditional";
+import {createRequire,findPackageJSON} from "node:module";
+import {resolve} from "node:path";
+import {pathToFileURL} from "node:url";
+const require = createRequire(import.meta.url);
+for (const [name, value] of [["legacy",legacy],["forward",forwarded],["conditional",condition]]) {
+  assert.equal(value,require(name));
+  assert.equal(value,(await import(name)).default);
+  assert.equal(import.meta.resolve(name),pathToFileURL(require.resolve(name)).href);
+}
+assert.equal(legacy,forwarded);
+assert.equal(legacy.name,"main");
+assert.equal(condition,"addons");
+assert.equal(findPackageJSON("forward",import.meta.url),resolve("node_modules/forward/package.json"));
+assert.equal(findPackageJSON(import.meta.resolve("forward")),resolve("node_modules/legacy/package.json"));
+console.log("shared");
+"#,
+    );
+    assert_eq!(run(&dir, &["entry.mjs"], None), "shared\n");
+    let src = "import value from 'conditional'; console.log(value)";
+    assert_eq!(
+        run(
+            &dir,
+            &["-C", "module", "--input-type=module", "-e", src],
+            None
+        ),
+        "module\n"
+    );
+}
+
 // @ref LLP 0019.003#6-source-loader — test the process environment before
 // compilation, including eager imports and the automatic bundler retry.
 #[test]

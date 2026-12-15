@@ -225,6 +225,108 @@ export function init(host, handle, files) {
     return new URL("file://" + (full.startsWith("/") ? "" : "/") + encodePath(full));
   }
 
+  // @ref LLP 0019.003#6-source-loader — package names select the install
+  // root. A resolved URL selects the closest manifest to the target file.
+  // Neither lookup imports an entry point or re-enters a loader hook.
+  if (ctx.standalone) {
+    const {dirname, basename, join, isAbsolute, toNamespacedPath, sep} = modules["node:path"];
+    const {readFileSync, statSync, realpathSync} = modules["node:fs"];
+    const parse = JSON.parse;
+    function stat(path) { return statSync(path, {throwIfNoEntry:false}); }
+    function scope(dir) {
+      while (basename(dir) !== "node_modules") {
+        const path = join(dir, "package.json");
+        if (stat(path)?.isFile()) {
+          const source = readFileSync(path, "utf8");
+          let config;
+          try { config = parse(source.replace(/^\uFEFF/, "")); }
+          catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+          if (config && typeof config === "object" && !Array.isArray(config)) return {path, config};
+          throw Object.assign(new Error("Invalid package config " + path + "."),
+            {code:"ERR_INVALID_PACKAGE_CONFIG"});
+        }
+        const parent = dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    }
+    function fromPackage(spec, parent) {
+      const scoped = spec.startsWith("@");
+      const slash = spec.indexOf("/");
+      const end = scoped ? spec.indexOf("/", slash + 1) : slash;
+      const name = end < 0 ? spec : spec.slice(0, end);
+      if ((scoped && slash < 0) || name.startsWith(".") || /[%\\]/.test(name))
+        throw Object.assign(new TypeError('Invalid module "' + spec +
+          '" is not a valid package name imported from ' + fileURLToPath(parent)),
+          {code:"ERR_INVALID_MODULE_SPECIFIER"});
+      if (parent.protocol !== "file:")
+        throw invalidURL(parent.pathname.startsWith("/") ? parent.href : "./package.json");
+      const base = fileURLToPath(parent);
+      const owner = scope(base.endsWith(sep) ? base : dirname(base));
+      if (owner?.config?.name === name && owner.config.exports != null)
+        return toNamespacedPath(owner.path);
+      // Retain URL semantics for fragment and query delimiters. Only
+      // the directory must exist, even for a package without a manifest.
+      let dir = new URL(".", parent);
+      const suffix = "/package.json";
+      for (;;) {
+        const candidate = new URL("node_modules/" + name + suffix, dir);
+        const path = fileURLToPath(candidate);
+        const root = path.slice(0, -suffix.length);
+        if (stat(root)?.isDirectory()) {
+          if (name) return toNamespacedPath(path);
+          const index = join(root, "index.js");
+          if (stat(index)?.isFile()) return toNamespacedPath(scope(root)?.path ?? index);
+          throw Object.assign(new Error("Cannot find package '" + index + "' imported from " + base),
+            {code:"ERR_MODULE_NOT_FOUND"});
+        }
+        const up = new URL(scoped ? "../../../../" : "../../../", candidate);
+        if (up.pathname.length >= dir.pathname.length) break;
+        dir = up;
+      }
+      throw Object.assign(new Error("Cannot find package '" + name + "' imported from " + base),
+        {code:"ERR_MODULE_NOT_FOUND"});
+    }
+    ctx.findPackageJSON = function findPackageJSON(specifier, base = "data:") {
+      if (arguments.length === 0)
+        throw Object.assign(new TypeError('The "specifier" argument must be specified'), {code:"ERR_MISSING_ARGS"});
+      let spec;
+      try { spec = `${specifier}`; }
+      catch { throw badType("specifier","string",specifier); }
+      let parent = base;
+      if (!(base instanceof URL)) {
+        if (typeof base !== "string") throw badType("base","string",base);
+        parent = isAbsolute(base) ? pathToFileURL(base) : parseURL(base);
+      }
+      let target;
+      if (/^[a-z][a-z\d+.-]*:/i.test(spec)) target = parseURL(spec);
+      else if ((spec || parent.protocol !== "data:") && !/^(\.{1,2}(\/|$)|\/)/.test(spec))
+        return fromPackage(spec, parent);
+      else {
+        try { if (spec) target = new URL(spec, parent); }
+        catch (e) { if (!(e instanceof TypeError)) throw e; }
+        if (!target) {
+          throw Object.assign(new TypeError('Failed to resolve module specifier "' + spec + '" from "' +
+            parent.href + '": Invalid relative URL or base scheme is not hierarchical.'),
+            {code:"ERR_UNSUPPORTED_RESOLVE_REQUEST"});
+        }
+      }
+      const origin = parent.protocol === "file:" ? fileURLToPath(parent) : parent.href;
+      if (/%(?:2f|5c)/i.test(target.pathname))
+        throw Object.assign(new TypeError('Invalid module "' + target.pathname +
+          '" must not include encoded "/" or "\\" characters imported from ' + origin),
+          {code:"ERR_INVALID_MODULE_SPECIFIER"});
+      let path = fileURLToPath(target);
+      if (path.endsWith(sep)) return toNamespacedPath(scope(path)?.path ?? path);
+      const info = stat(path);
+      if (!info)
+        throw Object.assign(new Error("Cannot find module '" + path + "' imported from " + origin),
+          {code:"ERR_MODULE_NOT_FOUND",url:target.href});
+      if (info.isFile()) path = realpathSync(path);
+      return toNamespacedPath(scope(dirname(path))?.path ?? path);
+    };
+  }
+
   // @ref LLP 0019.003#52-http-client — preserve enumerable options, even
   // when the caller copied a URL and lost its prototype accessors.
   function urlToHttpOptions(url) {

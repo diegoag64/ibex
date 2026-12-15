@@ -425,7 +425,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         } else {
             cjs
         };
-        let found = match resolver.resolve(Path::new(&path), &spec) {
+        let found = match crate::native_resolver::resolve_node(&resolver, Path::new(&path), &spec) {
             Ok(found) => found,
             Err(e @ oxc_resolver::ResolveError::PackagePathNotExported { .. }) => {
                 return Err(module_error(vm, "ERR_PACKAGE_PATH_NOT_EXPORTED", &e.to_string()));
