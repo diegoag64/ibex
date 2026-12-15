@@ -503,8 +503,12 @@ impl CliHostHandle {
         EXPLICIT_EXIT.with(|c| *c.borrow())
     }
 
-    /// Reject `--snapshot` capture if any live EventLoop handles exist.
+    /// Reject `--snapshot` capture if any live host handles exist.
     pub fn check_snapshot_clean() -> Result<(), String> {
+        #[cfg(feature = "sqlite")]
+        if sqlite_ops::has_open_databases() {
+            return Err("cannot capture --snapshot with an open SQLite database".into());
+        }
         EVENT_LOOP.with(|el| el.borrow().check_snapshot_clean())
     }
 }
@@ -1037,14 +1041,7 @@ fn install_cli_host_inner(
 
     #[cfg(feature = "sqlite")]
     if enable_sqlite {
-        ops.extend_from_slice(&[
-            ("sqliteOpen", sqlite_ops::OP_SQLITE_OPEN),
-            ("sqliteClose", sqlite_ops::OP_SQLITE_CLOSE),
-            ("sqliteExec", sqlite_ops::OP_SQLITE_EXEC),
-            ("sqliteRun", sqlite_ops::OP_SQLITE_RUN),
-            ("sqliteGet", sqlite_ops::OP_SQLITE_GET),
-            ("sqliteAll", sqlite_ops::OP_SQLITE_ALL),
-        ]);
+        ops.extend_from_slice(sqlite_ops::OPS);
     }
 
     #[cfg(feature = "net")]

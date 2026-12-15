@@ -167,6 +167,10 @@ mod dgram;
 #[path = "sdk_compat/dns.rs"]
 mod dns;
 
+#[cfg(feature = "sqlite")]
+#[path = "sdk_compat/sqlite.rs"]
+mod sqlite;
+
 // @ref LLP 0019.003#51-duplex-tcp — the system resolver must stay live between VM turns.
 #[cfg(unix)]
 #[test]
