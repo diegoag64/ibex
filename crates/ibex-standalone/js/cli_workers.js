@@ -383,7 +383,9 @@ export function init(host, handle) {
           throw Object.assign(new TypeError("Worker path must be absolute or relative to the current directory." + hint), {code:"ERR_WORKER_PATH"});
         }
       }
-      const {execArgv, defaults} = handle._ctx.workerExecArgv(options.execArgv);
+      const {execArgv, defaults} = internal
+        ? {execArgv:proc.execArgv, defaults:handle._ctx.envDefaults}
+        : handle._ctx.workerExecArgv(options.execArgv);
       const env = Object.fromEntries(Object.entries(options.env ?? proc.env).map(([k,v]) => [k,String(v)]));
       const argv = (options.argv ?? []).map(String);
       const {port1,port2} = new MessageChannel();
@@ -391,7 +393,7 @@ export function init(host, handle) {
       this._port = port1;
       this.threadName = options.name ?? "WorkerThread";
       const initial = {parentPort:port2,io:io?.port2,stdin:!!options.stdin,workerData:options.workerData,environment,execArgv,internal,entry,
-        env,defaults,argv,name:this.threadName};
+        env,defaults,argv,name:this.threadName,loaderFlags:internal ? handle._ctx.loaderFlags : undefined};
       // Subscribe before the new thread can queue a message followed by exit.
       port1.on("message",value => this.emit("message",value));
       port1.on("messageerror",err => this.emit("messageerror",err));
@@ -447,7 +449,7 @@ export function init(host, handle) {
     else workers.get(id)?._exit(code,error);
   });
   // @ref LLP 0019.003#6-source-loader — the loader has its own realm and loop.
-  handle._ctx.loaderWorker = () => new Worker(key,{execArgv:[], name:"Internal Loader Worker"});
+  handle._ctx.loaderWorker = () => new Worker(key,{name:"Internal Loader Worker"});
   handle._ctx.waitForRegistration = port => decode(host(WAIT,owned.get(port)));
   Object.assign(api,{Worker,MessagePort,MessageChannel,receiveMessageOnPort,
     markAsUncloneable(x) { if (object(x)) uncloneable.add(x); },
@@ -467,6 +469,7 @@ export function init(host, handle) {
     if (initial.io) stdio(initial.io,proc,true,initial.stdin);
     if (initial.internal) {
       handle._ctx.loaderPort = initial.parentPort;
+      handle._ctx.loaderFlags = initial.loaderFlags;
       Object.assign(api,{isInternalThread:true,parentPort:null,workerData:null});
     }
     for (const k of Object.keys(proc.env)) delete proc.env[k];

@@ -117,7 +117,14 @@ pub fn install_command_loader(
 }
 
 fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) -> Result<bool, VmError> {
-    let entry = entry.canonicalize().map_err(|e| match e.kind() {
+    let entry = entry.canonicalize().or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound
+            && (!preloads.is_empty() || std::env::var_os("NODE_OPTIONS").is_some())
+        {
+            return std::path::absolute(entry);
+        }
+        Err(error)
+    }).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
             VmError::Thrown(format!("Cannot find module '{}'", entry.display()))
         }
@@ -276,9 +283,12 @@ fn hook_graph(vm: &mut Vm, value: Value) -> Result<HookGraph, Value> {
                 "commonjs" | "commonjs-typescript" => ModuleFormat::Cjs,
                 "module" | "module-typescript" => ModuleFormat::Esm,
                 "json" => ModuleFormat::Json,
-                "detect" => ModuleFormat::Unambiguous,
+                "detect" | "detect-typescript" => ModuleFormat::Unambiguous,
                 _ => return Err(throw_io(vm, "Unknown module loader format")),
             };
+            if graph.modules.is_empty() {
+                graph.typescript_entry = kind.ends_with("-typescript");
+            }
             graph.modules.insert(id, (format, field()?));
         }
     }

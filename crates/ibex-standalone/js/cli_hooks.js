@@ -32,9 +32,16 @@ export function init(load, inspectModule) {
     }
     if (/^[a-z][a-z\d+.-]*:/i.test(spec) && !spec.startsWith("file:")) return {url:spec};
     const parent = parentURL || baseURL();
-    const file = /^(?:\.{0,2}\/|file:)/.test(spec) ? new URL(spec,parent) : undefined;
-    const dir = file ? pathDirname(fileURLToPath(file)) : pathDirname(fileURLToPath(parent));
-    const resolved = load(dir, file ? fileURLToPath(file) : spec, true, conditionsFor(context));
+    const conditions = conditionsFor(context);
+    const require = conditions?.includes("require");
+    // An absolute CommonJS filename is a filesystem path even when the
+    // caller is a virtual module whose URL contains a different root.
+    const file = require && spec.startsWith("/") ? pathToFileURL(spec)
+      : /^(?:\.{0,2}\/|file:)/.test(spec) ? new URL(spec,parent) : undefined;
+    if (file && file.protocol !== "file:") return {url:file.href};
+    const filename = fileURLToPath(file || parent);
+    const dir = filename.endsWith("/") ? filename : pathDirname(filename);
+    const resolved = load(dir, file ? fileURLToPath(file) : spec, !require, conditions);
     if (!resolved) {
       const error = failure("ERR_MODULE_NOT_FOUND", "Cannot find module '" + spec + "' imported from " + parent);
       if (file) error.url = file.href;
@@ -88,54 +95,99 @@ export function init(load, inspectModule) {
   }
 
   const hooks = [];
+  let warnedAssertions = false, warnedGlobalPreload = false;
+  function warnAssertions() {
+    if (warnedAssertions) return;
+    warnedAssertions = true;
+    proc.emitWarning("Use importAttributes instead of importAssertions", "ExperimentalWarning");
+  }
+  function hookContext(state) {
+    const value = {...state};
+    Object.defineProperty(value, "importAssertions", {
+      configurable:true,
+      get() { warnAssertions(); return this.importAttributes; },
+      set(attrs) { warnAssertions(); this.importAttributes = attrs; }
+    });
+    return value;
+  }
   async function dispatch(kind, input, context, index = hooks.length - 1) {
     while (index >= 0 && !hooks[index][kind]) --index;
     if (index < 0) return kind === "resolve" ? resolveDefault(input,context) : loadDefault(input,context);
+    const hook = hooks[index];
+    const resolving = kind === "resolve";
+    const label = () => hook.url + " '" + kind + "' hook's " + (resolving ? "nextResolve()" : "nextLoad()");
+    const state = hookContext(context);
     let delegated = false;
-    function next(value, overrides) {
+    function delegate(value, overrides) {
+      if (typeof value !== "string" || (overrides !== undefined &&
+          (!overrides || typeof overrides !== "object" || Array.isArray(overrides)))) {
+        const field = typeof value === "string" ? "context" : resolving ? "specifier" : "url";
+        throw Object.assign(new TypeError("Invalid " + label() + " " + field), {code:"ERR_INVALID_ARG_TYPE"});
+      }
+      if (!resolving && !URL.canParse(value))
+        throw failure("ERR_INVALID_ARG_VALUE", label() + " url must be absolute");
       delegated = true;
-      return dispatch(kind, value, {...context,...overrides}, index - 1);
+      return dispatch(kind, value, {...state,...overrides}, index - 1);
     }
-    const fn = hooks[index][kind];
-    const result = await fn(input, context, next);
+    const next = resolving
+      ? async function nextResolve(specifier, ctx) { return delegate(specifier,ctx); }
+      : async function nextLoad(url, ctx) { return delegate(url,ctx); };
+    const fn = hook[kind];
+    const result = await fn(input, state, next);
     if (!result || typeof result !== "object")
-      throw failure("ERR_INVALID_RETURN_VALUE","Expected an object from the " + kind + " hook");
+      throw failure("ERR_INVALID_RETURN_VALUE","Expected an object from " + label() + ", got " + String(result));
     if (!delegated && result.shortCircuit !== true)
-      throw failure("ERR_LOADER_CHAIN_INCOMPLETE",kind + " did not call the next hook or short circuit");
-    if (kind === "resolve" && typeof result.url !== "string")
-      throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE","Expected a URL string from the resolve hook");
+      throw failure("ERR_LOADER_CHAIN_INCOMPLETE",hook.url + " '" + kind + "' did not call the next hook or short circuit");
+    if (kind === "resolve" && (typeof result.url !== "string" || !URL.canParse(result.url)))
+      throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE","Expected an absolute URL from the resolve hook in " + hooks[index].url);
+    if (result.format != null && typeof result.format !== "string")
+      throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE","Expected a string format from the " + kind + " hook");
     return result;
   }
 
   if (loaderPort) {
     // While processing requests, the hooks' own timers, I/O and channels
     // determine liveness. An abandoned promise must not strand register().
-    const pending = new Set();
+    const pending = new Map();
     function finishPending(message) {
-      for (const reply of pending) {
+      for (const [reply, synchronous] of pending) {
+        // Only a synchronous caller needs an error to end its wait. An
+        // asynchronous import can still resume if another request wakes us.
+        if (!synchronous && !("exit" in message)) {
+          reply.postMessage({idle:true});
+          continue;
+        }
         reply.postMessage(message);
         reply.close();
+        pending.delete(reply);
       }
-      pending.clear();
       loaderPort.ref();
     }
     proc.on("beforeExit", () => finishPending({
       error:new Error("Async loader request never settled"),code:"ERR_ASYNC_LOADER_REQUEST_NEVER_SETTLED",
     }));
     proc.on("exit", code => finishPending({exit:code}));
-    loaderPort.on("message",async ({reply,kind,input,context}) => {
-      pending.add(reply);
+    loaderPort.on("message",async ({reply,kind,input,context,synchronous}) => {
+      pending.set(reply,synchronous);
       loaderPort.unref();
       try {
         let value;
         if (kind === "register") {
+          const preload = ctx.preloadLoader;
+          delete ctx.preloadLoader;
+          preload?.();
           const {parentURL,data} = context;
           const root = await resolve(input,parentURL);
-          const ns = !hooks.length && root.url.startsWith("file:")
+          const ns = root.url.startsWith("file:") && (!hooks.length || ctx.hasLiveESM(identity(root.url,root.format)))
             ? await link.importFile(parentURL || baseURL(),root.url)
             : await compile(root,root.importAttributes || {});
-          if (ns.initialize) await ns.initialize(data);
-          hooks.push({resolve:ns.resolve, load:ns.load});
+          const {initialize} = ns;
+          if (initialize) await initialize(data);
+          if (!initialize && ns.globalPreload && !warnedGlobalPreload) {
+            warnedGlobalPreload = true;
+            proc.emitWarning("`globalPreload` has been removed; use `initialize` instead", "UnsupportedWarning");
+          }
+          hooks.push({url:root.url, resolve:ns.resolve, load:ns.load});
         } else {
           value = await dispatch(kind,input,context);
         }
@@ -165,21 +217,33 @@ export function init(load, inspectModule) {
     return message.value;
   }
   function request(kind,input,context,transfer = [], wait = false) {
+    // Conditions are part of synchronous load but only asynchronous resolve.
+    // Strip them once at the boundary. Preserve fields supplied by next().
+    if (kind === "load") {
+      context = {...context};
+      delete context.conditions;
+    } else if (kind === "resolve") {
+      // Preserve Node's observable key order and any fields added by a hook.
+      const {conditions, importAttributes, parentURL} = context;
+      context = {conditions, importAttributes, parentURL, ...context};
+    }
     if (loaderPort) return dispatch(kind,input,context);
     const {port1,port2} = new MessageChannel();
+    const synchronous = kind === "register" || wait;
     try {
-      worker.postMessage({kind,input,context,reply:port2},[port2,...transfer]);
+      worker.postMessage({kind,input,context,reply:port2,synchronous},[port2,...transfer]);
     } catch (e) {
       port1.close();
       port2.close();
       throw e;
     }
-    if (kind === "register" || wait) {
+    if (synchronous) {
       try { return unpack(ctx.waitForRegistration(port1)); }
       finally { port1.close(); }
     }
     return new Promise((resolve,reject) => {
-      port1.once("message", message => {
+      port1.on("message", message => {
+        if (message.idle) { port1.unref(); return; }
         try { resolve(unpack(message)); }
         catch (e) { reject(e); }
         finally { port1.close(); }
@@ -271,14 +335,16 @@ export function init(load, inspectModule) {
     const format = result.format || "detect";
     if (format === "builtin") return {format};
     if (!["module","commonjs","module-typescript","commonjs-typescript","json","detect"].includes(format))
-      throw failure("ERR_UNKNOWN_MODULE_FORMAT","Unknown module format " + format + " for " + url);
+      throw failure("ERR_UNKNOWN_MODULE_FORMAT","Unknown module format: " + format + " for " + url);
     let source = result.source;
     const delegated = source == null && format === "commonjs";
     if (delegated) source = ctx.readFileSync(fileURLToPath(url),"utf8");
-    if (source instanceof ArrayBuffer || ArrayBuffer.isView(source))
-      source = Buffer.from(source).toString("utf8");
+    if (source instanceof ArrayBuffer || ArrayBuffer.isView(source) ||
+        (typeof SharedArrayBuffer !== "undefined" && source instanceof SharedArrayBuffer))
+      source = Buffer.from(source.buffer || source, source.byteOffset, source.byteLength).toString("utf8");
     if (typeof source !== "string")
-      throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE","Expected module source from the load hook");
+      throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE",
+        'Expected text or bytes for "source" from the \'load\' hook, got type ' + typeof source);
     return {source,format,delegated};
   }
 
@@ -295,7 +361,7 @@ export function init(load, inspectModule) {
       if (worker && format === "commonjs" && !delegated) asyncRequires.add(id);
       const custom = delegated && ctx.hasCustomLoader(modules["node:path"].extname(id));
       rows.push(format,id,custom ? "" : source);
-      if (format !== "module" && format !== "module-typescript" && format !== "detect") return id;
+      if (!["module","module-typescript","detect","detect-typescript"].includes(format)) return id;
       const resolved = new Map(), children = [];
       const requests = inspectModule(id,source);
       for (let i = 0; i < requests.length;) {
@@ -347,12 +413,17 @@ export function init(load, inspectModule) {
   }
   // @ref LLP 0019.003#45-worker-threads — run the same source graph builder
   // for an in-memory root. The parser selects CommonJS or ESM from syntax.
-  ctx.startWorkerProgram = (filename, source, url) => url
-    ? importWithHooks(undefined, url)
-    : compile({url:pathToFileURL(filename).href}, {}, {source,format:"detect"});
-  async function importWithHooks(base,spec,options) {
+  ctx.startInlineProgram = (filename, source, url, forcedModule) => {
+    if (url) return importWithHooks(undefined, url);
+    const file = pathToFileURL(filename).href;
+    const label = new URL("[eval1]",file).href;
+    originals.set(file, label);
+    return compile({url:label}, {}, {source,format:forcedModule ? "module-typescript" : "detect-typescript"});
+  };
+  async function importWithHooks(base,spec,options,main = false) {
     const attrs = options?.with || {};
     const root = await resolve(spec,ctx.originalModuleURL(base),attrs);
+    if (main) ctx.setResolvedEntry(identity(root.url, root.format), root.url);
     const attributes = root.importAttributes || attrs;
     const key = cacheKey(root.url,attributes);
     if (!imports.has(key) && !root.url.startsWith("node:")) {
@@ -449,20 +520,30 @@ export function init(load, inspectModule) {
   Module.registerHooks = function registerHooks(options) { return new ModuleHooks(options); };
 
   if (loaderPort || !ctx.loaderWorker) return;
-  Module.register = function register(specifier, parentURL, options) {
-    if (parentURL && typeof parentURL === "object" && !(parentURL instanceof URL)) {
-      options = parentURL;
-      parentURL = options.parentURL;
-    }
+  // @ref LLP 0019.003#6-source-loader — CLI loaders and later register()
+  // calls share a worker and one ordered chain of hooks.
+  ctx.registerLoaders = (specs, base) => {
+    proc.emitWarning("`--experimental-loader` may be removed in the future. " +
+      "Use --import with module.registerHooks() for synchronous hooks.", "ExperimentalWarning");
+    for (const spec of specs) registerLoader(spec, base);
+  };
+  function registerLoader(specifier, parentURL, options) {
     if (!worker) {
-      if (!proc.noDeprecation)
-        proc.emitWarning("`module.register()` is deprecated. Use `module.registerHooks()` instead.",
-          "DeprecationWarning","DEP0205");
       worker = ctx.loaderWorker();
       worker.unref();
     }
     request("register",String(specifier),{parentURL:parentURL ? String(parentURL) : undefined,
       data:options?.data},options?.transferList);
     updateHooks();
+  }
+  Module.register = function register(specifier, parentURL, options) {
+    if (parentURL && typeof parentURL === "object" && !(parentURL instanceof URL)) {
+      options = parentURL;
+      parentURL = options.parentURL;
+    }
+    if (!worker && !proc.noDeprecation)
+      proc.emitWarning("`module.register()` is deprecated. Use `module.registerHooks()` instead.",
+        "DeprecationWarning","DEP0205");
+    registerLoader(specifier, parentURL, options);
   };
 }

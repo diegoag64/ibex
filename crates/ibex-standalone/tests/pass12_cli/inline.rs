@@ -25,6 +25,135 @@ fn run(dir: &TempDir, args: &[&str], input: Option<&str>) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+// @ref LLP 0019.003#6-source-loader — the flags install one loader chain before
+// static resolution, including for virtual entry points and command text.
+#[cfg(feature = "workers")]
+#[test]
+fn cli_loaders_transform_virtual_entries_and_static_command_imports() {
+    let dir = TempDir::new("cli-loaders");
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    write("setup.cjs", r#"
+const {isInternalThread} = require("node:worker_threads");
+if (globalThis.setup) throw Error("duplicate preload");
+globalThis.setup = isInternalThread ? "loader" : "app";
+"#);
+    write("a.mjs", r#"
+import assert from "node:assert/strict";
+assert.equal(globalThis.setup, "loader");
+assert.equal(typeof import.meta.resolve, "undefined");
+let ready = false;
+export async function initialize() {
+  assert.equal(this, undefined);
+  await new Promise(r => setImmediate(r));
+  ready = true;
+}
+export function resolve(spec, ctx, next) {
+  assert.ok(ready && ctx.conditions.includes("custom"));
+  assert.deepEqual(Reflect.ownKeys(ctx), ["conditions","importAttributes","parentURL","importAssertions"]);
+  if (spec === "calc") return {shortCircuit:true,url:"virtual:calc"};
+  if (spec.endsWith("/missing")) {
+    assert.equal(ctx.parentURL, undefined);
+    return {shortCircuit:true,url:"file:///virtual/app.mjs",format:"module"};
+  }
+  return next(spec);
+}
+export function load(url, ctx, next) {
+  if (url === "virtual:calc") {
+    assert.equal(ctx.fromSecondLoader, 40);
+    assert.equal(next.name, "nextLoad");
+    return {shortCircuit:true,format:"module",source:"export default " + ctx.fromSecondLoader};
+  }
+  if (url === "file:///virtual/app.mjs") {
+    const source = 'import n from "calc";console.log(n,setup,import.meta.main,import.meta.url)';
+    return {shortCircuit:true,format:"module",source:Buffer.from(source)};
+  }
+  return next(url);
+}
+"#);
+    write("b.mjs", r#"
+export async function load(url, ctx, next) {
+  const result = await next(url, {...ctx, fromSecondLoader: 40});
+  if (url === "virtual:calc") result.source += "+2";
+  return result;
+}
+"#);
+    write("pre.mjs", r#"
+import n from "calc";
+globalThis.setup += n;
+"#);
+    let flags = [
+        "--no-warnings", "--import", "./pre.mjs", "--loader=./a.mjs",
+        "--experimental-loader", "./b.mjs", "-r", "./setup.cjs", "-C", "custom",
+    ];
+    let launch = |args: &[&str], input| run(&dir, &[&flags[..], args].concat(), input);
+    assert_eq!(launch(&["missing"], None), "42 app42 true file:///virtual/app.mjs\n");
+    let text = "import n from 'calc';console.log(n, setup, import.meta.main)";
+    assert_eq!(launch(&["--input-type=module", "-e", text], None), "42 app42 true\n");
+    assert_eq!(launch(&["--input-type=module", "-"], Some(text)), "42 app42 true\n");
+    write("tool.js", "console.log('sibling');");
+    let script = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .env("NODE_OPTIONS", "--no-warnings")
+        .arg("tool")
+        .output()
+        .unwrap();
+    assert!(script.status.success() && script.stderr.is_empty(), "{script:?}");
+    assert_eq!(script.stdout, b"sibling\n");
+    let err = Command::new(ibex_bin()).arg("--loader=").output().unwrap();
+    assert_eq!(err.status.code(), Some(9), "{err:?}");
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn loader_idle_distinguishes_background_imports_from_top_level_await() {
+    let dir = TempDir::new("loader-idle");
+    fs::write(dir.path().join("load.mjs"), r#"
+export function resolve(spec, ctx, next) {
+  if (spec === "pending") return new Promise(() => {});
+  return next(spec);
+}
+"#).unwrap();
+    fs::write(dir.path().join("main.mjs"), r#"
+const task = import("pending");
+console.log("started");
+if (process.argv[2] === "resume") {
+  const idle = new Promise(r => process.once("beforeExit", () => r(42)));
+  console.log(await Promise.race([task, idle]));
+} else if (process.argv[2] === "await") await task;
+"#).unwrap();
+    for (mode, code, stdout) in [
+        ("background", 0, "started\n"),
+        ("await", 13, "started\n"),
+        ("resume", 0, "started\n42\n"),
+    ] {
+        let out = Command::new(ibex_bin())
+            .current_dir(dir.path())
+            .env("NODE_OPTIONS", "--no-warnings --loader ./load.mjs")
+            .args(["main.mjs", mode])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{mode}: {out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, stdout.as_bytes());
+    }
+}
+
+#[test]
+fn require_preload_can_replace_the_commonjs_entry() {
+    let dir = TempDir::new("require-entry");
+    fs::write(dir.path().join("setup.cjs"), r#"
+require("node:module").registerHooks({
+  load(url, context, next) {
+    if (url.endsWith("/main.cjs"))
+      return {shortCircuit:true,format:"commonjs",source:"console.log(require.main === module)"};
+    return next(url);
+  }
+});
+"#).unwrap();
+    fs::write(dir.path().join("main.cjs"), "throw Error('unmodified')").unwrap();
+    assert_eq!(run(&dir, &["-r", "./setup.cjs", "main.cjs"], None), "true\n");
+}
+
 #[test]
 fn command_requires_share_cache_and_preserve_option_order() {
     let dir = TempDir::new("command");

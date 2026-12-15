@@ -241,7 +241,8 @@ export function init(host, handle) {
         else if (name === "--test-timeout") options.timeout = Number(value());
         else if (name === "--test-reporter") format = value();
         else if (arg === "--test-only") options.only = true;
-        else if (name === "--env-file" || name === "--env-file-if-exists") {
+        else if (name === "--env-file" || name === "--env-file-if-exists" ||
+                 name === "--loader" || name === "--experimental-loader") {
           if (eq < 0) execArgv.push(arg,value());
           else execArgv.push(arg);
         } else if (name === "-r" || name === "--require" || name === "--import" ||

@@ -30,6 +30,11 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   let main;
   let request;
   let importedMain = false;
+  let resolvedEntryURL;
+  ctx.setResolvedEntry = (filename, url) => {
+    entry = filename;
+    resolvedEntryURL = url;
+  };
   let isPreloading = false;
   Object.defineProperty(Module.prototype, "isPreloading", {get: () => isPreloading});
 
@@ -103,7 +108,13 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         if (!Array.isArray(paths))
           throw Object.assign(new TypeError("options.paths must be an array"), {code:"ERR_INVALID_ARG_VALUE"});
         for (const base of paths) {
-          path = load(pathResolve(base), spec, false, conditions);
+          let from = pathResolve(base);
+          // A supplied package search root may itself be a node_modules
+          // directory. Match Module._nodeModulePaths when expanding it.
+          if (!/^(?:\.{0,2}\/|#)/.test(spec)) {
+            while (from.endsWith("/node_modules")) from = pathDirname(from);
+          }
+          path = load(from, spec, false, conditions);
           if (path !== undefined) break;
         }
       }
@@ -365,7 +376,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // @ref LLP 0019.003#45-worker-threads — capture the original flags before
   // any user code can change process.execArgv. Workers can override the list.
   function parsePreloads(flags, environment = false, workerOverride = false) {
-    const requires = [], imports = [], conditions = [], files = [];
+    const requires = [], loaders = [], imports = [], conditions = [], files = [];
     let heapMiB = 0;
     let sourceMaps = false, requireModule = true;
     for (let i = 0; i < flags.length; i++) {
@@ -399,7 +410,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         throw Object.assign(new Error("Invalid rejection mode: " + mode),{code:"ERR_WORKER_INVALID_EXEC_ARGV"});
       }
       const condition = name === "--conditions" || name === "-C";
-      const valid = condition || name === "--require" || name === "--import" || (name === "-r" && eq < 0);
+      const loader = name === "--loader" || name === "--experimental-loader";
+      const valid = loader || condition || name === "--require" || name === "--import" || (name === "-r" && eq < 0);
       const spec = eq < 0 ? flags[++i] : flag.slice(eq + 1);
       if (!valid || !spec || (eq < 0 && spec.startsWith("-"))) {
         if (environment) throw new Error(name + " is unsupported in NODE_OPTIONS");
@@ -407,9 +419,12 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         throw Object.assign(new Error("Initiated Worker with invalid execArgv flags: " + detail),
           {code:"ERR_WORKER_INVALID_EXEC_ARGV"});
       }
-      (condition ? conditions : name === "--import" ? imports : requires).push(spec);
+      if (loader) loaders.push(spec);
+      else if (condition) conditions.push(spec);
+      else if (name === "--import") imports.push(spec);
+      else requires.push(spec);
     }
-    return {requires, imports, conditions, sourceMaps, requireModule, files, heapMiB};
+    return {requires, loaders, imports, conditions, sourceMaps, requireModule, files, heapMiB};
   }
 
   // @ref LLP 0019.003#6-source-loader — split NODE_OPTIONS before
@@ -456,7 +471,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     if (options.length) parsePreloads(options,true);
     return options;
   }
-  const inherited = preloads ?? proc.execArgv;
+  const inherited = ctx.loaderFlags ?? preloads ?? proc.execArgv;
   let startup = parsePreloads(inherited);
   let flags = inherited;
   if (ctx.standalone && !ctx.loaderPort) {
@@ -481,7 +496,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const parsed = parsePreloads(result,false,true);
     return {execArgv:result,defaults:parsed.files.length ? ctx.envDefaults : undefined};
   };
-  handle.runtimeFlags(flags, inherited);
+  handle.runtimeFlags(flags, ctx.loaderPort ? proc.execArgv : inherited);
   const heapMiB = startup.heapMiB;
   if (command) {
     proc.execArgv = command.execArgv;
@@ -492,21 +507,37 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   proc.features = Object.freeze({...proc.features,require_module:requireModule});
   if (startup.sourceMaps) proc.setSourceMapsEnabled(true);
   const extra = ctx.extraConditions = Object.freeze(startup.conditions);
-  if (requireModule && !startup.requires.length && !startup.imports.length && !extra.length) startup = undefined;
+  // @ref LLP 0019.003#6-source-loader — the internal worker shares the
+  // effective options, but only replays CommonJS preloads, once, on its
+  // first registration. It must never start another loader or run the app.
+  if (ctx.loaderPort) {
+    const {requires} = startup;
+    ctx.preloadLoader = () => runRequires(requires, proc.cwd());
+    startup = undefined;
+  } else {
+    if (ctx.loaderWorker) ctx.loaderFlags = flags.slice();
+    if (requireModule && !startup.requires.length && !startup.imports.length &&
+        !startup.loaders.length && !extra.length) startup = undefined;
+  }
   function load(path,input,mode,override) {
     return nativeLoad(path,input,mode,override,extra.length ? extra : undefined,requireModule);
   }
 
   // @ref LLP 0019.003#6-source-loader — nested loads must never replay flags.
-  function start({requires, imports}, evaluate, isESM, virtual = false) {
-    const dir = proc.cwd();
+  function runRequires(requires, dir) {
     const parent = new Module("internal/preload");
     parent.paths = searchPaths(dir);
     const require = bindRequire(parent, dir);
-    importedMain = imports.length > 0;
     isPreloading = true;
     try { for (const spec of requires) require(spec); }
     finally { isPreloading = false; }
+    return require;
+  }
+
+  function start({requires, loaders, imports}, evaluate, isESM, virtual = false) {
+    const dir = proc.cwd();
+    importedMain = imports.length > 0 || loaders.length > 0;
+    const require = runRequires(requires, dir);
     if (!importedMain && !isESM) {
       if (ctx.hookRequire && !virtual) return require(entry);
       if (!ctx.hookImport) return evaluate();
@@ -516,10 +547,15 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     // will start asynchronously, finish preload ticks before any promise jobs.
     globalThis.__ibex_drain_ticks();
     async function runImports() {
-      const base = modules["node:url"].pathToFileURL(pathResolve(dir, "index.js")).href;
+      const base = ctx.pathToFileURL(dir + "/").href;
+      if (loaders.length) {
+        if (!ctx.registerLoaders) throw new Error("ES module loaders require worker support");
+        ctx.registerLoaders(loaders, base);
+      }
       if (!imports.length) await nextTurn();
       for (const spec of imports) await link.importFile(base, spec);
-      if (ctx.hookImport && !virtual) return ctx.hookImport(undefined, ctx.pathToFileURL(entry).href);
+      if (ctx.hookImport && !virtual)
+        return ctx.hookImport(undefined, ctx.pathToFileURL(entry).href, undefined, true);
       return evaluate();
     }
     // An asynchronous failure must stop startup even with live handles.
@@ -678,18 +714,18 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   link.start = () => {
     const flags = startup;
     startup = undefined;
-    if (workerEntry) {
-      const {source} = workerEntry;
+    if (workerEntry || command) {
+      const {source, forcedModule} = workerEntry || command;
       workerEntry = undefined;
-      const evaluate = () => ctx.startWorkerProgram(inline, source, dataURL);
+      const evaluate = () => ctx.startInlineProgram(inline, source, dataURL, forcedModule);
       // The startup shim is a script. Keep the program promise attached
       // even though that script discards the value of its last expression.
-      handle.watchEntry(flags ? start(flags, evaluate, !!dataURL, true) : evaluate());
+      handle.watchEntry(flags ? start(flags, evaluate, !!dataURL || forcedModule, true) : evaluate());
       return;
     }
-    if (!flags) return load(entry, cachedFiles());
-    return start(flags, () => load(entry, cachedFiles()),
-      /\.(mjs|mts|ts|tsx)$/.test(entry));
+    const evaluate = () => load(entry, cachedFiles());
+    const result = flags ? start(flags, evaluate, /\.(mjs|mts|ts|tsx)$/.test(entry)) : evaluate();
+    if (result instanceof Promise) handle.watchEntry(result);
   };
   // @ref LLP 0019.003#6-source-loader — only existing files acquire
   // real paths. Missing assets and directory URLs retain their spelling.
@@ -749,11 +785,18 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       }
       return modules["node:url"].pathToFileURL(path).href;
     }
-    if (!url.startsWith("file:")) return Object.assign(Object.create(null), {url,main:url === dataURL,resolve});
-    const filename = fileURLToPath(url);
-    const main = command ? command.forcedModule && filename === inline : filename === entry;
-    if (command && filename === inline) url = new URL("[eval1]", url).href;
-    return Object.assign(Object.create(null), { dirname:pathDirname(filename), filename, main, resolve, url });
+    const meta = Object.create(null);
+    if (url.startsWith("file:")) {
+      const filename = fileURLToPath(url);
+      const main = command ? command.forcedModule && filename === inline : filename === entry;
+      if (command && filename === inline) url = new URL("[eval1]", url).href;
+      Object.assign(meta, {dirname:pathDirname(filename), filename, main});
+    } else meta.main = url === dataURL || url === resolvedEntryURL;
+    // Calling the asynchronous resolve chain synchronously in its own
+    // worker would wait for a message that this thread must process.
+    if (!ctx.loaderPort) meta.resolve = resolve;
+    meta.url = url;
+    return meta;
   };
 
   // @ref LLP 0019.003#6-source-loader — give already scheduled reactions
@@ -777,7 +820,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       return ctx.importURL(base, spec, options);
     base = ctx.originalModuleURL(base);
     const builtin = lookup(spec);
-    const dir = pathDirname(fileURLToPath(base));
+    const filename = fileURLToPath(base);
+    const dir = filename.endsWith("/") ? filename : pathDirname(filename);
     const path = builtin !== undefined ? (spec.startsWith("node:") ? spec : "node:" + spec)
       : load(dir, spec.startsWith("file:") ? fileURLToPath(spec) : spec, true);
     if (!path) {
@@ -828,6 +872,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   }
   ctx.importHookGraph = async (id, rows) => {
     const builtin = id.startsWith("node:") ? lookup(id) : undefined;
+    if (id.startsWith("node:") && builtin === undefined)
+      throw Object.assign(new Error("No such built-in module: " + id), {code:"ERR_UNKNOWN_BUILTIN_MODULE"});
     if (builtin !== undefined || namespaces.has(id) || esm.get(id)?.started || cache[id])
       return importResolved(id, builtin);
     replaceInitializers(rows);

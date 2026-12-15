@@ -63,6 +63,7 @@ Run Options:
   -r, --require <module>     Require before running native source (repeatable)
   -C, --conditions <name>    Add a package export condition (repeatable)
   --import <module>          Import after all requires and before the entry (repeatable)
+  --loader, --experimental-loader <module>  Register an ES module loader (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
   --no-warnings              Silence warning output while retaining warning events
   --pending-deprecation      Include pending deprecation warnings in dependencies
@@ -307,25 +308,13 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 parse_rejection_mode(args, &mut i, &mut preloads)?;
             }
             // @ref LLP 0019.003#6-source-loader — preserve spelling for process.execArgv and fork.
-            "-r" | "--require" | "--import" | "--conditions" | "-C" => {
-                i += 1;
-                let what = if matches!(arg, "-C" | "--conditions") { "condition" } else { "module specifier" };
-                let spec = args.get(i).filter(|s| !s.is_empty() && !s.starts_with('-'))
-                    .ok_or_else(|| format!("{arg} requires a {what}"))?;
-                preloads.push(arg.to_owned());
-                preloads.push(spec.clone());
-            }
-            flag if flag.starts_with("--conditions=") || flag.starts_with("-C=") => {
-                if flag.split_once('=').is_some_and(|(_, name)| name.is_empty()) {
-                    return Err(format!("{flag} requires a condition"));
+            flag if preload_option(flag) => {
+                if let Err(message) = parse_preload(args, &mut i, &mut preloads) {
+                    if loader_option(flag) {
+                        return Ok(CliCommand::InvalidNodeOption(message));
+                    }
+                    return Err(message);
                 }
-                preloads.push(flag.to_owned());
-            }
-            flag if flag.starts_with("--require=") || flag.starts_with("--import=") => {
-                if flag.split_once('=').is_some_and(|(_, spec)| spec.is_empty()) {
-                    return Err(format!("{flag} requires a module specifier"));
-                }
-                preloads.push(flag.to_owned());
             }
             "-p" | "--print" if args.get(i + 1).is_some_and(|v|
                 matches!(v.as_str(), "-e" | "--eval") || v.starts_with("--eval=")) => {
@@ -730,6 +719,12 @@ fn execute_run(opts: RunOpts) -> i32 {
             StubProfile::Cli,
             "--test".to_owned(),
         ),
+        // @ref LLP 0019.003#6-source-loader — a resolve hook may supply
+        // a virtual entry. Keep regular files on the bytecode-sniffing path.
+        RunSource::File(ref path) if virtual_entry(path, &opts) => {
+            source_entry = Some(path);
+            (loader_start(), StubProfile::Cli, entry_label(path))
+        }
         RunSource::File(ref requested) => {
             // @ref LLP 0019.003#6-source-loader — extensionless main scripts
             // also occur in fork(). argv[1] keeps the spelling passed by the caller.
@@ -752,10 +747,7 @@ fn execute_run(opts: RunOpts) -> i32 {
                 eprintln!("ibex: {}: is a directory", path.display());
                 return EXIT_USAGE_OR_IO;
             }
-            let label = std::path::absolute(requested)
-                .unwrap_or_else(|_| requested.clone())
-                .to_string_lossy()
-                .into_owned();
+            let label = entry_label(requested);
             if !meta.is_file() {
                 // Non-regular input (FIFO / process substitution): read once bounded.
                 let mut raw = Vec::new();
@@ -801,7 +793,7 @@ fn execute_run(opts: RunOpts) -> i32 {
                     }
                 } else if opts.bundler != BundlerMode::Bun && needs_loader_start(&opts.preloads) {
                     source_entry = Some(path);
-                    (include_bytes!(concat!(env!("OUT_DIR"), "/cli_start.ibc")).to_vec(), StubProfile::Cli, label)
+                    (loader_start(), StubProfile::Cli, label)
                 } else {
                     match compile_for_run(path, opts.bundler) {
                         Ok(c) => {
@@ -834,8 +826,13 @@ fn execute_run(opts: RunOpts) -> i32 {
                 }
             };
             command = Some((text, print));
-            source_files = out.source_files;
-            (out.ibc_bytes, out.required_profile, "-".to_owned())
+            match out {
+                Some(out) => {
+                    source_files = out.source_files;
+                    (out.ibc_bytes, out.required_profile, "-".to_owned())
+                }
+                None => (loader_start(), StubProfile::Cli, "-".to_owned()),
+            }
         }
     };
 

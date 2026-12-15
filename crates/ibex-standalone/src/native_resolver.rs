@@ -161,6 +161,7 @@ pub(crate) enum GraphMode {
 /// settled, the compiler can follow these edges without entering the VM.
 #[derive(Default)]
 pub(crate) struct HookGraph {
+    pub typescript_entry: bool,
     pub modules: HashMap<String, (ModuleFormat, String)>,
     pub edges: HashMap<String, HashMap<u32, String>>,
 }
@@ -1115,6 +1116,8 @@ pub(crate) fn compile_graph(
     }
     let opts = CompileOptions {
         filename: entry_id,
+        // @ref LLP 0019.003#6-source-loader — a deferred command has no .ts extension.
+        is_typescript: matches!(&resolver.mode, GraphMode::Hooks(g) if g.typescript_entry),
         return_module_namespace,
         limits,
         ..CompileOptions::default()

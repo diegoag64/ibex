@@ -100,19 +100,64 @@ pub(super) fn require_module_enabled(flags: &[String]) -> bool {
         .unwrap_or(true)
 }
 
+pub(super) fn loader_option(flag: &str) -> bool {
+    matches!(flag.split('=').next(), Some("--loader" | "--experimental-loader"))
+}
+
+pub(super) fn preload_option(flag: &str) -> bool {
+    loader_option(flag)
+        || flag == "-r"
+        || matches!(flag.split('=').next(), Some("--require" | "--import" | "--conditions" | "-C"))
+}
+
+pub(super) fn parse_preload(
+    args: &[String],
+    i: &mut usize,
+    preloads: &mut Vec<String>,
+) -> Result<(), String> {
+    let start = *i;
+    let flag = &args[start];
+    let (name, value) = if let Some(pair) = flag.split_once('=') {
+        pair
+    } else {
+        *i += 1;
+        let spec = args.get(*i).map(String::as_str).filter(|s| !s.starts_with('-'));
+        (flag.as_str(), spec.unwrap_or(""))
+    };
+    if value.is_empty() {
+        let what = match name {
+            "-C" | "--conditions" => "a condition",
+            "--loader" | "--experimental-loader" => "an argument",
+            _ => "a module specifier",
+        };
+        return Err(format!("{flag} requires {what}"));
+    }
+    preloads.extend_from_slice(&args[start..=*i]);
+    Ok(())
+}
+
+pub(super) fn virtual_entry(path: &Path, opts: &RunOpts) -> bool {
+    opts.bundler != BundlerMode::Bun
+        && needs_loader_start(&opts.preloads)
+        && matches!(path.try_exists(), Ok(false))
+        && (path.extension().is_some() || !path.with_extension("js").is_file())
+}
+
+pub(super) fn entry_label(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_owned())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(super) fn loader_start() -> Vec<u8> {
+    include_bytes!(concat!(env!("OUT_DIR"), "/cli_start.ibc")).to_vec()
+}
+
 pub(super) fn needs_loader_start(flags: &[String]) -> bool {
     env::var_os("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
         || !require_module_enabled(flags)
-        || flags.iter().any(|flag| {
-            matches!(
-                flag.as_str(),
-                "-r" | "--require" | "--import" | "--conditions" | "-C"
-            ) || flag.starts_with("--env-file")
-                || flag.starts_with("--conditions=")
-                || flag.starts_with("-C=")
-                || flag.starts_with("--require=")
-                || flag.starts_with("--import=")
-        })
+        || flags.iter().any(|flag| preload_option(flag) || flag.starts_with("--env-file"))
 }
 
 pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
@@ -139,9 +184,9 @@ pub(super) fn parse_input_type(value: &str) -> Result<ModuleFormat, String> {
 
 // @ref LLP 0019.003#6-source-loader — the initial graph and live resolution
 // must select the same export branch. Keep the original text for process._eval.
-pub(super) fn compile_command_input(
-    opts: &RunOpts,
-) -> Result<(String, bool, ibex_standalone::native_resolver::NativeCompileOutcome), (i32, String)> {
+type CommandInput = (String, bool, Option<ibex_standalone::native_resolver::NativeCompileOutcome>);
+
+pub(super) fn compile_command_input(opts: &RunOpts) -> Result<CommandInput, (i32, String)> {
     let (text, print) = match &opts.source {
         RunSource::Eval { code, print_result } => (code.clone(), *print_result),
         RunSource::Stdin => {
@@ -161,6 +206,11 @@ pub(super) fn compile_command_input(
     if print && opts.format == ModuleFormat::Esm {
         return Err((EXIT_RUNTIME_ERROR, "ERR_EVAL_ESM_CANNOT_PRINT: --print cannot be used with ESM input".into()));
     }
+    // @ref LLP 0019.003#6-source-loader — let preloads install hooks before
+    // resolving a static import, including imports in --eval and stdin.
+    if !print && opts.format != ModuleFormat::Cjs && needs_loader_start(&opts.preloads) {
+        return Ok((text, false, None));
+    }
     let mut conditions = Vec::new();
     let mut flags = opts.preloads.iter();
     while let Some(flag) = flags.next() {
@@ -179,7 +229,7 @@ pub(super) fn compile_command_input(
     } else {
         compile(&text)
     };
-    Ok((text, print, out.map_err(|e| (EXIT_COMPILE_ERROR, e.message))?))
+    Ok((text, print, Some(out.map_err(|e| (EXIT_COMPILE_ERROR, e.message))?)))
 }
 
 // @ref LLP 0016.000#21-vm-diagnostic--microtask-cleanup-cratesibex-vmsrcdiagnosticsrs-hostrs — retain
@@ -193,6 +243,10 @@ pub(super) fn report_thrown(vm: &Vm) {
             "ERR_REQUIRE_ASYNC_MODULE" | "ERR_REQUIRE_CYCLE_MODULE" | "ERR_REQUIRE_ESM"
                 | "ERR_INVALID_URL" | "ERR_UNSUPPORTED_RESOLVE_REQUEST" | "ERR_INVALID_MODULE_SPECIFIER"
                 | "ERR_MODULE_NOT_FOUND" | "ERR_PACKAGE_PATH_NOT_EXPORTED"
+                | "ERR_UNKNOWN_FILE_EXTENSION" | "ERR_UNKNOWN_MODULE_FORMAT"
+                | "ERR_INVALID_ARG_TYPE" | "ERR_INVALID_ARG_VALUE"
+                | "ERR_INVALID_RETURN_PROPERTY_VALUE" | "ERR_INVALID_RETURN_VALUE"
+                | "ERR_LOADER_CHAIN_INCOMPLETE" | "ERR_ASYNC_LOADER_REQUEST_NEVER_SETTLED"
         )
     {
         if let Some((message, files)) = report.summary.split_once("\nRequire stack:\n") {
