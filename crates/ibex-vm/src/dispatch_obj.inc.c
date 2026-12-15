@@ -135,12 +135,14 @@
                             if ((meta >> 16) == 0u) {
                                 double dv; memcpy(&dv, st + 16 + (size_t)idx * 8u, 8);
                                 regs[dst] = f64_to_u64(dv);
-                                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                                const uint8_t *next=ip+OP_LEN_GET_BY_VAL;
+                            NEXT_AT(read_span(next,regs,cage,ov,st+16,len<st_len?len:st_len,1));
                             } else {
                                 uint32_t sv; memcpy(&sv, st + 16 + (size_t)idx * 4u, 4);
                                 if (__builtin_expect(sv == SV_EMPTY, 0)) goto L_get_by_val_slow;
                                 regs[dst] = unpack_sv(cage, sv);
-                                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                                const uint8_t *next=ip+OP_LEN_GET_BY_VAL;
+                            NEXT_AT(read_span(next,regs,cage,ov,st+16,len<st_len?len:st_len,2));
                             }
                         }
                     }
