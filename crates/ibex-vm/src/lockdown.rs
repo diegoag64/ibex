@@ -651,6 +651,7 @@ fn forward_proofs_expire_before_offsets_or_generations_are_reused() {
     let dead = alloc_object_with_proto(&mut vm, proto, 4).unwrap();
     vm.state.forward_layout_keys_used = 1;
     vm.state.forward_layout_keys.fill(u64::MAX);
+    vm.state.closure_keys.fill(dead.raw());
     let old_number = vm.pack_small_value(Value::from_f64(3.125)).unwrap();
     let before = vm.state.forward_proof_generation;
     vm.state.normalized_fields[0].generation = before;
@@ -666,6 +667,7 @@ fn forward_proofs_expire_before_offsets_or_generations_are_reused() {
     vm.collect_minor().unwrap();
     assert_eq!(vm.state.pair_proof.constructor, 0);
     assert_eq!(vm.state.step_proof.key, 0);
+    assert_eq!(vm.state.closure_keys, [u32::MAX; 64]);
     assert_eq!(vm.state.forward_layout_keys, [0; 32]);
     assert_eq!(vm.state.forward_layout_keys_used, 0);
     let reused = alloc_object_with_proto(&mut vm, proto, 4).unwrap();

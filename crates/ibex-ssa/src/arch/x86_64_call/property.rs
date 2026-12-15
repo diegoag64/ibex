@@ -36,6 +36,28 @@ impl X64Emitter<'_> {
     }
 }
 
+#[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+fn closure_key(a: &mut X64Asm<'_>, id: u32) -> (crate::arch::Label, i32, i32) {
+    use ibex_vm::abi::VmState;
+    // The slot and the low three bits of an aligned offset identify the
+    // whole function ID. Tag seven is reserved for the empty word.
+    let field = std::mem::offset_of!(VmState, closure_keys) as i32 + (id % 64) as i32 * 4;
+    let tag = (id / 64) as i32;
+    let hit = a.buf.new_label();
+    let fill = a.buf.new_label();
+    if tag != 0 {
+        a.lea(SCR2, SCR2, tag);
+    }
+    a.cmp_rm32(SCR2, R_VM, field);
+    a.jcc(Cc::Ne, fill);
+    a.buf.set_section(Section::Far);
+    a.buf.bind(fill);
+    if tag != 0 {
+        a.mov32_rr(SCR2, SCR0);
+    }
+    (hit, field, tag)
+}
+
 // The caller has already checked the object tag of SCR0.
 pub(in crate::arch) fn guard_known_closure(
     a: &mut X64Asm<'_>,
@@ -48,6 +70,11 @@ pub(in crate::arch) fn guard_known_closure(
     if (a.buf.factory_checks && std::env::var_os("IBEX_JIT_NO_SCAN_SHAPE").is_none())
         || (!a.buf.factory_checks && a.buf.direct_function_headers)
     {
+        // @ref LLP 0032.002#2.4 — a returning record call stays in module zero.
+        let cached = a.buf.factory_checks && a.buf.record_module_zero
+            && a.buf.active == Section::Hot && fn_id < 7 * 64
+            && std::env::var_os("IBEX_JIT_NO_CLOSURE_KEYS").is_none();
+        let key = cached.then(|| closure_key(a, fn_id));
         a.cmp8_mi_sib(R_CAGE, SCR2, 0, CELL_CLOSURE);
         a.jcc(Cc::Ne, dlbl);
         a.cmp32_mi_sib(R_CAGE, SCR2, 4, fn_id as i32);
@@ -60,6 +87,20 @@ pub(in crate::arch) fn guard_known_closure(
             a.cmp_rm_sib(false, SCR3, R_CAGE, SCR2, CL_OFF_MOD_ID as i32);
         }
         a.jcc(Cc::Ne, dlbl);
+        if let Some((hit, field, tag)) = key {
+            use ibex_vm::abi::VmState;
+            if tag != 0 {
+                a.lea(SCR2, SCR2, tag);
+            }
+            a.mov_mr32(R_VM, field, SCR2);
+            a.mov_mr32(R_VM, std::mem::offset_of!(VmState, forward_layout_keys_used) as i32, SCR2);
+            a.jmp(hit);
+            a.buf.set_section(Section::Hot);
+            a.buf.bind(hit);
+            if tag != 0 {
+                a.mov32_rr(SCR2, SCR0);
+            }
+        }
         return;
     }
     a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
@@ -73,6 +114,63 @@ pub(in crate::arch) fn guard_known_closure(
     a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // CellHeader.extra == fn_id
     a.cmp32_ri(SCR1, fn_id as i32);
     a.jcc(Cc::Ne, dlbl);
+}
+
+#[cfg(all(test, unix, feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn record_closure_keys_compare_the_live_offset_and_complete_id() {
+    use crate::{arch::CodeBuf, driver_jit::JitEngine};
+    use ibex_vm::{Vm, VmConfig, abi::VmState};
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let mut jit = JitEngine::new(Default::default());
+    let mut cage = [0u32; 32];
+    for (offset, id, module) in [(8, 3, 0), (40, 387, 0), (72, 387, 1), (104, 451, 0)] {
+        let i = offset / 4;
+        cage[i] = u32::from(CELL_CLOSURE);
+        cage[i + 1] = id;
+        cage[i + CL_OFF_MOD_ID / 4] = module;
+    }
+    let mut check = |id, offset| {
+        let mut buf = CodeBuf::new();
+        buf.factory_checks = true;
+        let miss = buf.new_label();
+        let done = buf.new_label();
+        let mut a = X64Asm::new(&mut buf);
+        a.push(R_VM);
+        a.push(R_CAGE);
+        a.mov_rr(R_VM, Gpr::Rdi);
+        a.mov_rr(R_CAGE, Gpr::Rsi);
+        a.guard_record_context(miss);
+        a.mov_ri64(SCR0, VAL_PTAG_OBJECT | u64::from(offset));
+        guard_known_closure(&mut a, id, miss);
+        a.mov32_rr(SCR0, SCR2);
+        a.jmp(done);
+        a.buf.bind(miss);
+        a.xor32_rr(SCR0, SCR0);
+        a.buf.bind(done);
+        a.pop(R_CAGE);
+        a.pop(R_VM);
+        a.ret();
+        let entry = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+        // SAFETY: this live SysV leaf only reads the four cells above and
+        // the module/depth guards, and writes the VM's weak proof fields.
+        let probe: unsafe extern "C" fn(*mut VmState, *const u32) -> u32 =
+            unsafe { core::mem::transmute(entry) };
+        let result = unsafe { probe(&mut *vm.state, cage.as_ptr()) };
+        (result, vm.state.closure_keys[3])
+    };
+    let enabled = std::env::var_os("IBEX_JIT_NO_CLOSURE_KEYS").is_none()
+        && std::env::var_os("IBEX_JIT_NO_SCAN_SHAPE").is_none();
+    let first = if enabled { 8 } else { u32::MAX };
+    let second = if enabled { 40 + 6 } else { u32::MAX };
+    assert_eq!(check(3, 8u32), (8, first));
+    assert_eq!(check(387, 8), (0, first));
+    assert_eq!(check(387, 40), (40, second));
+    assert_eq!(check(387, 40), (40, second));
+    assert_eq!(check(387, 72), (0, second));
+    assert_eq!(check(3, 40), (0, second));
+    assert_eq!(check(451, 104), (104, second));
 }
 
 #[cfg(all(test, unix, feature = "jit", target_arch = "x86_64"))]

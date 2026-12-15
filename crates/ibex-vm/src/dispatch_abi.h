@@ -334,6 +334,7 @@ struct VmState {
     const struct ParentMethods *(*parent_entries[16])(VmState *, CallFrame *, uint32_t);
     uint8_t parent_warm[16];
     void (*train_parent)(VmState *, uint32_t, uint32_t, uint64_t, uint32_t);
+    uint32_t closure_keys[64];
 #endif
 #endif
 };

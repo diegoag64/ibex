@@ -1049,7 +1049,7 @@ pub struct VmState {
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     /// Exact constructor and storage descriptors, cleared before any weak offset can change.
     pub forward_layout_keys: [u64; 32],
-    /// Nonzero after a compact fill. VMs without a live key skip the table clear.
+    /// Nonzero after a compact layout or closure fill. VMs without a live key skip the table clear.
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub forward_layout_keys_used: u32,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -1069,6 +1069,9 @@ pub struct VmState {
     pub parent_warm: [u8; 16],
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub train_parent: Option<unsafe extern "C" fn(*mut VmState, u32, u32, u64, u32)>,
+    /// @ref LLP 0032.002#2.4 — weak closure identities in module zero.
+    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+    pub closure_keys: [u32; 64],
 }
 
 impl VmState {
@@ -1083,6 +1086,7 @@ impl VmState {
         self.pair_proof.constructor = 0;
         self.step_proof.key = 0;
         if self.forward_layout_keys_used != 0 {
+            self.closure_keys.fill(u32::MAX);
             self.forward_layout_keys.fill(0);
             self.forward_layout_keys_used = 0;
         }
