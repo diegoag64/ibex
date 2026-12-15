@@ -799,44 +799,41 @@ static int ibex_try_number_to_fixed_fast(
         d = (int32_t)trunc(dd);
     }
     static const double POW10_D[7] = { 1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6 };
-    static const uint64_t POW10_U[7] = { 1ull, 10ull, 100ull, 1000ull, 10000ull, 100000ull, 1000000ull };
     double scaled = fabs(x) * POW10_D[d];
     if (scaled >= 1e9) return 0;
     double fl = floor(scaled);
     double frac = scaled - fl;
     if (fabs(frac - 0.5) < 1e-6) return 0;
-    uint64_t iv = (uint64_t)(fl + (frac >= 0.5 ? 1.0 : 0.0));
-    if (x < 0.0 && iv == 0ull) return 0;
-    uint8_t buf[32];
-    uint32_t pos = 0u;
-    if (x < 0.0) buf[pos++] = '-';
-    uint64_t int_part = iv / POW10_U[d];
-    uint64_t frac_part = iv % POW10_U[d];
-    uint8_t tmp[20];
-    uint32_t n = 0u;
-    do { tmp[n++] = (uint8_t)('0' + (int_part % 10ull)); int_part /= 10ull; } while (int_part != 0ull);
-    while (n > 0u) buf[pos++] = tmp[--n];
-    if (d > 0) {
-        buf[pos++] = '.';
-        for (int32_t k = d - 1; k >= 0; k--) {
-            buf[pos + (uint32_t)k] = (uint8_t)('0' + (frac_part % 10ull));
-            frac_part /= 10ull;
-        }
-        pos += (uint32_t)d;
-    }
-    if (pos == 1u && vm->ascii_chars[buf[0]] != 0u) {
-        *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[buf[0]];
+    uint32_t iv = (uint32_t)(fl + (frac >= 0.5 ? 1.0 : 0.0));
+    if (x < 0.0 && iv == 0u) return 0;
+    if (d == 0 && x >= 0.0 && iv < 10u && vm->ascii_chars['0' + iv] != 0u) {
+        *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars['0' + iv];
         return 1;
     }
-    uint32_t sz = (16u + pos + 7u) & ~7u;
+    /* At most ten digits, a point and a sign precede end. The zero padding
+     * after end makes the final 8- or 16-byte copy safe and initializes the cell padding. */
+    uint8_t buf[32] = {0};
+    uint8_t *end = buf + 16, *cursor = end;
+    for (int32_t i = 0; i < d; ++i) {
+        *--cursor = (uint8_t)('0' + iv % 10u);
+        iv /= 10u;
+    }
+    if (d != 0) *--cursor = '.';
+    do {
+        *--cursor = (uint8_t)('0' + iv % 10u);
+        iv /= 10u;
+    } while (iv != 0u);
+    if (x < 0.0) *--cursor = '-';
+    uint32_t len = (uint32_t)(end - cursor);
+    uint32_t sz = len <= 8u ? 24u : 32u;
     if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
-    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr += sz;
     uint8_t *dst = cage + off;
-    uint64_t w0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)pos << 32);
-    uint64_t w1 = (uint64_t)pos << 32;
+    uint64_t w0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)len << 32), w1 = (uint64_t)len << 32;
     memcpy(dst, &w0, 8); memcpy(dst + 8, &w1, 8);
-    memset(dst + 16, 0, sz - 16u);
-    memcpy(dst + 16, buf, pos);
+    if (len <= 8u) memcpy(dst + 16, cursor, 8);
+    else memcpy(dst + 16, cursor, 16);
     *out_res = PTAG_STRING | (uint64_t)off;
     return 1;
 }

@@ -116,6 +116,8 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_abstract_eq as *const ()),
     Anchor(slow::ibex_slow_lt as *const ()),
     Anchor(slow::ibex_slow_le as *const ()),
+    Anchor(slow::ibex_slow_gt as *const ()),
+    Anchor(slow::ibex_slow_ge as *const ()),
     Anchor(slow::ibex_slow_typeof as *const ()),
     Anchor(slow::ibex_slow_instanceof as *const ()),
     Anchor(slow::ibex_slow_in as *const ()),

@@ -454,18 +454,16 @@ pub(crate) fn emit_rel_cmp(
     b: u8,
     op: &str,
     slow: &str,
-    swap: bool,
     live_after: RegSet,
 ) {
     if ctx.num_plan.is_num(inst_idx, a) && ctx.num_plan.is_num(inst_idx, b) {
         let _ = writeln!(out, "    r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {op} u64_to_f64(r{b}));");
         return;
     }
-    let (s0, s1) = if swap { (b, a) } else { (a, b) };
     let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
     let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {op} u64_to_f64(r{b}));");
     let _ = write!(out, "    }} else {{ ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = {slow}(vm, r{s0}, r{s1});"), &format!("r{dst} = ETAG_BOOL | _r;"));
+    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = {slow}(vm, r{a}, r{b});"), &format!("r{dst} = ETAG_BOOL | _r;"));
     let _ = writeln!(out, " }}");
 }
 

@@ -96,7 +96,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     /// Compile the shared `AsyncGenerator` helper functions.
     pub(crate) fn compile_async_gen_helper(&mut self, unit: Unit<'a>) -> Result<()> {
         let ag = self.analysis.async_gen_helpers.unwrap();
-        let ah = self.analysis.async_helpers.unwrap();
         match unit {
             Unit::AsyncGenNext | Unit::AsyncGenReturn | Unit::AsyncGenThrow => {
                 // fn(val: r0), upval[0] = driver -> AsyncGenRun(driver, val, mode)
@@ -163,26 +162,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::RetUndef, &[]);
 
                 self.ir.bind(start_now);
-                let step_cell = self.alloc()?;
-                let undef = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undef]);
-                self.emit(Opcode::NewCell, &[step_cell, undef]);
-
-                let fulfilled = self.alloc()?;
-                let [a, b] = (self.fn_base + ah.fulfilled).to_le_bytes();
-                self.emit(Opcode::NewClosure1, &[fulfilled, a, b, step_cell]);
-
-                let rejected = self.alloc()?;
-                let [a, b] = (self.fn_base + ah.rejected).to_le_bytes();
-                self.emit(Opcode::NewClosure1, &[rejected, a, b, step_cell]);
-
                 let step = self.alloc()?;
                 let [a, b] = (self.fn_base + ag.step).to_le_bytes();
                 self.emit(Opcode::NewClosure, &[step, a, b, 3]);
+                let fulfilled = self.alloc()?;
+                let rejected = self.alloc()?;
+                self.init_async_callbacks(step, fulfilled, rejected);
                 self.emit(Opcode::SetClosureUpval, &[step, 0, ag_state]);
                 self.emit(Opcode::SetClosureUpval, &[step, 1, fulfilled]);
                 self.emit(Opcode::SetClosureUpval, &[step, 2, rejected]);
-                self.emit(Opcode::StoreCell, &[step_cell, step]);
 
                 let ign = self.alloc()?;
                 self.emit(Opcode::Call2, &[ign, step, init_mode, init_val]);
@@ -976,6 +964,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0003#3-compiler-lowering-for-full-es2024--typescript-ibex-compile — async callbacks capture the step closure directly
+    fn init_async_callbacks(&mut self, step: u8, fulfilled: u8, rejected: u8) {
+        let helpers = self.analysis.async_helpers.unwrap();
+        let [a, b] = (self.fn_base + helpers.fulfilled).to_le_bytes();
+        self.emit(Opcode::NewClosure1, &[fulfilled, a, b, step]);
+        let [a, b] = (self.fn_base + helpers.rejected).to_le_bytes();
+        self.emit(Opcode::NewClosure1, &[rejected, a, b, step]);
+    }
+
     /// Compile the shared `async` Promise driver helpers (`AsyncRun`, `AsyncExecutor`, `AsyncStep`, `AsyncFulfilled`, `AsyncRejected`).
     pub(crate) fn compile_async_helper(&mut self, unit: Unit<'a>) -> Result<()> {
         let helpers = self.analysis.async_helpers.unwrap();
@@ -993,102 +990,91 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::Construct, &[res, base, 1]);
                 self.emit(Opcode::Ret, &[res]);
             }
-            Unit::AsyncExecutor => {
-                // fn(resolve: r0, reject: r1), upval[0] = driver
+            Unit::AsyncExecutor | Unit::AsyncStep => {
+                // The executor starts the driver synchronously. Only its first suspension
+                // needs a pair of callbacks. Subsequent suspensions reuse that pair.
+                let initial = matches!(unit, Unit::AsyncExecutor);
                 let driver = self.alloc()?;
                 self.emit(Opcode::GetUpval, &[driver, 0]);
-                let step_cell = self.alloc()?;
-                let undef = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undef]);
-                self.emit(Opcode::NewCell, &[step_cell, undef]);
-
-                let fulfilled = self.alloc()?;
-                let [a, b] = (self.fn_base + helpers.fulfilled).to_le_bytes();
-                self.emit(Opcode::NewClosure1, &[fulfilled, a, b, step_cell]);
-
-                let rejected = self.alloc()?;
-                let [a, b] = (self.fn_base + helpers.rejected).to_le_bytes();
-                self.emit(Opcode::NewClosure1, &[rejected, a, b, step_cell]);
-
-                let step = self.alloc()?;
-                let [a, b] = (self.fn_base + helpers.step).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[step, a, b, 5]);
-                self.emit(Opcode::SetClosureUpval, &[step, 0, driver]);
-                self.emit(Opcode::SetClosureUpval, &[step, 1, 0]); // resolve
-                self.emit(Opcode::SetClosureUpval, &[step, 2, 1]); // reject
-                self.emit(Opcode::SetClosureUpval, &[step, 3, fulfilled]);
-                self.emit(Opcode::SetClosureUpval, &[step, 4, rejected]);
-                self.emit(Opcode::StoreCell, &[step_cell, step]);
-
-                let zero = self.alloc()?;
-                self.emit(Opcode::LoadZero, &[zero]);
-                let ign = self.alloc()?;
-                self.emit(Opcode::Call2, &[ign, step, zero, undef]);
-                self.emit(Opcode::RetUndef, &[]);
-            }
-            Unit::AsyncStep => {
-                // fn(mode: r0, val: r1), upvals: 0=driver, 1=resolve, 2=reject, 3=fulfilled, 4=rejected
-                let driver = self.alloc()?;
-                let resolve = self.alloc()?;
-                let reject = self.alloc()?;
-                let fulfilled = self.alloc()?;
-                let rejected = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[driver, 0]);
-                self.emit(Opcode::GetUpval, &[resolve, 1]);
-                self.emit(Opcode::GetUpval, &[reject, 2]);
-                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
-                self.emit(Opcode::GetUpval, &[rejected, 4]);
-
+                let (input, mode) = if initial {
+                    let undef = self.alloc()?;
+                    let zero = self.alloc()?;
+                    self.emit(Opcode::LoadUndef, &[undef]);
+                    self.emit(Opcode::LoadZero, &[zero]);
+                    (undef, zero)
+                } else {
+                    (1, 0)
+                };
                 let try_start = self.ir.label();
                 let try_end = self.ir.label();
                 let caught = self.ir.label();
-                let not_done = self.ir.label();
+                let suspended = self.ir.label();
                 let exc = self.alloc()?;
 
                 self.ir.bind(try_start);
                 let result = self.alloc()?;
-                self.emit(Opcode::Call2, &[result, driver, 1, 0]); // driver(val, mode)
+                self.emit(Opcode::Call2, &[result, driver, input, mode]);
                 let done = self.alloc()?;
                 self.get_id(done, result, "done")?;
                 let val = self.alloc()?;
                 self.get_id(val, result, "value")?;
-                self.ir.branch(Opcode::JFalse, &[done], not_done);
+                self.ir.branch(Opcode::JFalse, &[done], suspended);
+
+                let resolve = if initial {
+                    0
+                } else {
+                    let r = self.alloc()?;
+                    self.emit(Opcode::GetUpval, &[r, 1]);
+                    r
+                };
                 let ign = self.alloc()?;
                 self.emit(Opcode::Call1, &[ign, resolve, val]);
                 self.emit(Opcode::RetUndef, &[]);
 
-                self.ir.bind(not_done);
+                self.ir.bind(suspended);
+                let fulfilled = self.alloc()?;
+                let rejected = self.alloc()?;
+                if initial {
+                    let step = self.alloc()?;
+                    let [a, b] = (self.fn_base + helpers.step).to_le_bytes();
+                    self.emit(Opcode::NewClosure, &[step, a, b, 5]);
+                    self.init_async_callbacks(step, fulfilled, rejected);
+                    self.emit(Opcode::SetClosureUpval, &[step, 0, driver]);
+                    self.emit(Opcode::SetClosureUpval, &[step, 1, 0]); // resolve
+                    self.emit(Opcode::SetClosureUpval, &[step, 2, 1]); // reject
+                    self.emit(Opcode::SetClosureUpval, &[step, 3, fulfilled]);
+                    self.emit(Opcode::SetClosureUpval, &[step, 4, rejected]);
+                } else {
+                    self.emit(Opcode::GetUpval, &[fulfilled, 3]);
+                    self.emit(Opcode::GetUpval, &[rejected, 4]);
+                }
                 self.call_builtin(ign, 572, &[val, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
                 self.ir.bind(try_end);
 
                 self.ir.bind(caught);
                 self.ir.handler(try_start, try_end, caught, exc);
+                let reject = if initial {
+                    1
+                } else {
+                    let r = self.alloc()?;
+                    self.emit(Opcode::GetUpval, &[r, 2]);
+                    r
+                };
                 self.emit(Opcode::Call1, &[ign, reject, exc]);
                 self.emit(Opcode::RetUndef, &[]);
             }
-            Unit::AsyncFulfilled => {
-                // fn(v: r0), upval[0] = step_cell
-                let cell = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[cell, 0]);
+            Unit::AsyncFulfilled | Unit::AsyncRejected => {
                 let step = self.alloc()?;
-                self.emit(Opcode::LoadCell, &[step, cell]);
-                let zero = self.alloc()?;
-                self.emit(Opcode::LoadZero, &[zero]);
+                self.emit(Opcode::GetUpval, &[step, 0]);
+                let mode = self.alloc()?;
+                if matches!(unit, Unit::AsyncFulfilled) {
+                    self.emit(Opcode::LoadZero, &[mode]);
+                } else {
+                    self.number(mode, 1.0)?;
+                }
                 let ign = self.alloc()?;
-                self.emit(Opcode::Call2, &[ign, step, zero, 0]);
-                self.emit(Opcode::RetUndef, &[]);
-            }
-            Unit::AsyncRejected => {
-                // fn(e: r0), upval[0] = step_cell
-                let cell = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[cell, 0]);
-                let step = self.alloc()?;
-                self.emit(Opcode::LoadCell, &[step, cell]);
-                let one = self.alloc()?;
-                self.number(one, 1.0)?;
-                let ign = self.alloc()?;
-                self.emit(Opcode::Call2, &[ign, step, one, 0]);
+                self.emit(Opcode::Call2, &[ign, step, mode, 0]);
                 self.emit(Opcode::RetUndef, &[]);
             }
             _ => unreachable!(),

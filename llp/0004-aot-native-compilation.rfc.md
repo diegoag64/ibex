@@ -68,7 +68,7 @@ Because iOS forbids writable-executable JIT pages and `rules/NOT-DOING.md` expli
 
 ### Fork 4: Hot-Path Lowering & Safe Speculative Specializations
 What should `ibex-aot` lower aggressively in Phase 1?
-1. **Unboxed numeric SSA / loop variables:** For registers known numeric via `.ibc` typed opcodes (`LoadI8`, `LoadConst`, `AddN`, `SubN`, `MulN`, `DivN`, `IncN`, `DecN`, `BitAndI8N`, `IncAndJLessN`, `JLessN`, `JLessEqN`), hoist `double` (or `int32_t` for integer loop counters) directly in C locals and emit native IEEE-754 / integer arithmetic with zero NaN-boxing/unboxing per iteration!
+1. **Unboxed numeric SSA / loop variables:** For registers known numeric via `.ibc` typed opcodes (`LoadI8`, `LoadConst`, `AddN`, `SubN`, `MulN`, `DivN`, `IncN`, `DecN`, `BitAndI8N`, `IncAndJLessN`, `JLessN`, `JLessEqN`), hoist `double` (or `int32_t` for integer loop counters) directly in C locals and emit native IEEE-754 / integer arithmetic with zero NaN-boxing/unboxing per iteration! Generic relational comparisons use the VM helper for the source operator, preserving left-to-right operand conversion when either operand is an object.
 2. **Loop-hoisted TypedArray / `PackedDouble` bounds & pointer guards:** Before a tight loop accessing `ta[i]` (`GetByVal`/`PutByVal` on a loop-invariant receiver), check `(ov & PTAG_MASK) == PTAG_OBJECT && kind == CELL_TYPED_ARRAY && aux == Uint8` once outside the loop (or hoist `data_ptr` + `byte_len` across safe iterations), enabling Clang `-O3` to **auto-vectorize `j7-u8-16m` into AVX2/NEON**!
 3. **Inline 4-entry `Pic4` & direct bump-pointer allocation:** Lower `GetById`, `PutById`, `NewObjectWithBuffer`, `NewArray`, `NewArrayWithBuffer`, `NewClosure`, and `NewCell` as inline C fast paths identical to `dispatch.c`, letting Clang specialize constant `slot`, `ic_idx`, `tmpl_id`, `nuv`, and `cap` at compile time!
 4. **Deterministic fuel & resumability:**
@@ -102,6 +102,10 @@ All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on t
 4. **Deterministic Resumable Fuel & OSR Exit:** On `DISPATCH_BUDGET`, the pausing AOT frame spills all regs to `fp->regs`, sets `vm->fp = fp`, `vm->cur_ip = &fm->code[resume_bc_pc]`, `vm->paused_regs = fp->regs`, `vm->paused_ics = fm->ics`, `vm->fuel_budget_left = 0`, and returns `DISPATCH_BUDGET`. Outer AOT callers preserve `vm->fp`/`cur_ip`/`paused_*` untouched as `DISPATCH_BUDGET` unwinds, and because every caller populated `nxt->saved_ip` (post-call bytecode PC), `saved_regs`, `saved_ics`, and `dst_reg`, `resume_with_fuel()` seamlessly resumes the full stack in `dispatch.c`.
 5. **Sound Specializations (Fork 4):** Never treat opcode names (`AddN`, etc.) as unconditional type proofs—guard `< FIRST_TAG_BITS` or prove via reaching definitions. Always canonicalize NaN via `f64_to_u64`, preserve `-0.0`, avoid signed `int32_t` overflow UB, check `Uint8Array` / `PackedDouble` bounds and aliasing across safepoint-free loop bodies, and chunk counted numeric loops by `min(trip, budget)` so Clang auto-vectorizes while charging exact 1-unit-per-backedge fuel.
 6. **Interpreter Prerequisite Fixes:** Guard `(int32_t)` range in `pack_sv` (`dispatch_abi.h`) and `L_get_by_val`/`L_put_by_val` (`dispatch.c`), and ensure slow `ibex_slow_to_number` paths in `dispatch.c` call `PREP_SLOW()` + `CHECK_SLOW_STATUS()`.
+
+### Budget refill and backing storage
+
+A positive return from `ibex_slow_budget` continues native execution with the same live backing addresses, permissions and lengths. Do not enter guest code, collect, detach or resize a view on that path. Profiler sampling receives a read-only VM reference. A zero return exits the chunk and spills live values for dispatch. Never retain a raw pointer across a pause. See [LLP 0031.011](0031.011-affine-typed-reads.rfc.md#experiment-revision).
 
 ## Implementation Status (2026-12-02)
 
