@@ -3,7 +3,8 @@ use super::event_loop::HostEvent;
 use std::cell::Cell;
 use std::io;
 use std::os::windows::io::AsRawHandle;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,6 +38,7 @@ enum ReadCommand {
 struct Reader {
     thread: JoinHandle<()>,
     commands: Sender<ReadCommand>,
+    reading: Arc<AtomicBool>,
 }
 
 impl Reader {
@@ -49,7 +51,8 @@ impl Reader {
         // The reader may be between checking the channel and entering ReadConsoleW.
         // Retry cancellation only until it has closed the old console handle.
         loop {
-            if unsafe { CancelSynchronousIo(self.thread.as_raw_handle()) } == 0
+            if self.reading.load(Ordering::Acquire)
+                && unsafe { CancelSynchronousIo(self.thread.as_raw_handle()) } == 0
                 && io::Error::last_os_error().raw_os_error() != Some(ERROR_NOT_FOUND as i32)
             {
                 break;
@@ -68,7 +71,7 @@ fn cancelled(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32)
 }
 
-fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>) {
+fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>, reading: &AtomicBool) {
     // Cancelling a read alone can leave a cooked read in the console host that
     // consumes the next line. Closing our private handle retires that read.
     let mut file = None;
@@ -94,8 +97,7 @@ fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>) {
             Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => {}
         }
-        // A second mode change can cancel any synchronous I/O during setup.
-        // Return to the command queue so the reader acknowledges that restart.
+        // Return to the command queue on cancellation, including during setup.
         let handle = match &file {
             Some(handle) => handle,
             None => match std::fs::File::open("CONIN$") {
@@ -118,6 +120,9 @@ fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>) {
             ..Default::default()
         };
         let mut n = 0;
+        // CancelSynchronousIo targets the thread. Keep handle setup and teardown
+        // outside the cancellation window when restarts arrive back to back.
+        reading.store(true, Ordering::Release);
         let ok = unsafe {
             ReadConsoleW(
                 input,
@@ -131,6 +136,7 @@ fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>) {
                 },
             )
         };
+        reading.store(false, Ordering::Release);
         if ok == 0 {
             if cancelled(&io::Error::last_os_error()) {
                 continue;
@@ -198,8 +204,10 @@ impl Console {
         }
         let tx = tx.clone();
         let (commands, rx) = mpsc::channel();
+        let reading = Arc::new(AtomicBool::new(false));
         self.reader = Some(Reader {
-            thread: thread::spawn(move || read_console(tx, rx)),
+            reading: Arc::clone(&reading),
+            thread: thread::spawn(move || read_console(tx, rx, &reading)),
             commands,
         });
         true
