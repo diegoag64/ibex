@@ -34,12 +34,8 @@ impl Method {
             id,
         })
     }
-    pub(super) fn guard(self, a: &mut X64Asm<'_>, miss: Label) {
-        crate::arch::x86_64_method::guard_method_slot(
-            a, miss, self.shape, self.epoch, self.slot, false, false,
-        );
-        object(a, SCR0, miss);
-        guard_known_closure(a, self.id, miss);
+    pub(super) fn guard_offset(self, a: &mut X64Asm<'_>, miss: Label) {
+        guard_method_offset(a, miss, (self.shape, self.epoch, self.slot), self.id);
     }
 }
 
@@ -330,9 +326,9 @@ impl Initial {
         let mut a = X64Asm::new(&mut e.buf);
         a.cmp32_mi(Gpr::Rbp, SCAN_SHAPE, 0);
         a.jcc(Cc::E, miss);
-        e.load_gp(SCR0, inputs[0]);
+        e.load_record_object(inputs[0], miss);
         let mut a = X64Asm::new(&mut e.buf);
-        self.callee.guard(&mut a, miss);
+        self.callee.guard_offset(&mut a, miss);
         guard_record_budget(&mut a, self.frame, self.ticks, 5, miss);
         guard_record_space(&mut a, 128, miss);
         a.guard_record_calls(2, miss);

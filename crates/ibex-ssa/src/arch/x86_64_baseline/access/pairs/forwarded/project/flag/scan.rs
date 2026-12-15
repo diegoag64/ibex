@@ -320,11 +320,12 @@ impl Scan {
         let mut a = X64Asm::new(&mut e.buf);
         a.cmp_rr(SCR0, SCR2);
         a.jcc(Cc::E, miss);
-        let (shape, epoch, slot) = flag.receiver;
+        // The exclusion comparison needed the tag. The array read already checked it.
+        a.mov32_rr(SCR0, SCR0);
         if let Some(shortcut) = self.shortcut {
             // The first holder, slot and closure have just been checked.
             // Reuse them only on the very same immediate prototype.
-            a.mov32_rr(SCR0, SCR0);
+            let (shape, _, _) = flag.receiver;
             a.cmp8_mi_sib(R_CAGE, SCR0, 0, CELL_OBJECT);
             a.jcc(Cc::Ne, miss);
             a.cmp32_mi_sib(R_CAGE, SCR0, 4, shape as i32);
@@ -337,10 +338,7 @@ impl Scan {
             a.jcc(Cc::Ne, miss);
             return;
         }
-        crate::arch::x86_64_method::guard_method_slot(
-            &mut a, miss, shape, epoch, slot, false, false,
-        );
-        flag.check_method(&mut a, miss);
+        guard_method_offset(&mut a, miss, flag.receiver, flag.target);
     }
 
     // Account for the intervening backedge. The final increment and

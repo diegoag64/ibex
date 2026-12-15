@@ -638,6 +638,23 @@ pub(in super::super) fn scan_factory(
     })
 }
 
+// @ref LLP 0032.002#2.4 — SCR0 holds a checked, zero-extended receiver.
+fn guard_method_offset(
+    a: &mut X64Asm<'_>,
+    miss: Label,
+    (shape, epoch, slot): (u32, u32, u16),
+    target: u32,
+) {
+    use crate::arch::x86_64_method::{guard_holder, guard_receiver_offset, guard_slot};
+    guard_receiver_offset(a, miss, shape, epoch);
+    guard_holder(a, miss);
+    guard_slot(a, miss, slot, false);
+    // guard_slot checked the packed object tag. Reject zero before dereferencing.
+    a.test32_rr(SCR0, SCR0);
+    a.jcc(Cc::E, miss);
+    guard_known_closure(a, target, miss);
+}
+
 impl Flag {
     pub(in crate::arch) fn secondary_call(&self) -> Option<ValId> {
         self.initial.as_ref().map(|_| self.first)
@@ -774,8 +791,6 @@ impl Flag {
     }
 
     fn first_method(&self, e: &mut X64Emitter<'_>, obj: ValId, miss: Label, receiver_checked: bool) {
-        use crate::arch::x86_64_method::{guard_holder, guard_method_slot, guard_receiver_offset, guard_slot};
-        let (shape, epoch, slot) = self.receiver;
         if receiver_checked {
             // Both predecessor paths publish the complete tagged element. It remains a GC root.
             if let crate::lir::Loc::RootSlot(index) = e.lir.val_loc[obj.0 as usize] {
@@ -784,23 +799,10 @@ impl Flag {
                 e.load_gp(SCR0, obj);
                 X64Asm::new(&mut e.buf).mov32_rr(SCR0, SCR0);
             }
-            let mut a = X64Asm::new(&mut e.buf);
-            guard_receiver_offset(&mut a, miss, shape, epoch);
-            guard_holder(&mut a, miss);
-            guard_slot(&mut a, miss, slot, false);
         } else {
-            e.load_gp(SCR0, obj);
-            guard_method_slot(&mut X64Asm::new(&mut e.buf), miss, shape, epoch, slot, false, false);
+            e.load_record_object(obj, miss);
         }
-        self.check_method(&mut X64Asm::new(&mut e.buf), miss);
-    }
-
-    fn check_method(&self, a: &mut X64Asm<'_>, miss: Label) {
-        // @ref LLP 0032.002#2.4 — guard_slot already checked the packed
-        // object tag. The zero offset still needs to miss before dereference.
-        a.test32_rr(SCR0, SCR0);
-        a.jcc(Cc::E, miss);
-        guard_known_closure(a, self.target, miss);
+        guard_method_offset(&mut X64Asm::new(&mut e.buf), miss, self.receiver, self.target);
     }
 
     fn evaluate(
@@ -924,10 +926,12 @@ impl Flag {
                     a.mov_rm32(SCR0, R_VM, VM_OFF_GLOBAL_OBJ as i32);
                 }
                 Step::Method(from, method) => {
-                    a.mov_rm32(SCR0, Gpr::Rsp, from);
-                    a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-                    a.or_rr(SCR0, SCR1);
-                    method.guard(&mut a, miss);
+                    // @ref LLP 0032.002#2.4 — a private object operand is already
+                    // a checked cage offset. No guest operation can replace it.
+                    if previous != Some(from) {
+                        a.mov_rm32(SCR0, Gpr::Rsp, from);
+                    }
+                    method.guard_offset(&mut a, miss);
                 }
                 Step::Read(from, field, exact) => {
                     if !share_owners || previous != Some(from) {
@@ -969,7 +973,9 @@ impl Flag {
                     }
                 }
                 Step::Number(from, field) => {
-                    a.mov_rm32(SCR0, Gpr::Rsp, from);
+                    if previous != Some(from) {
+                        a.mov_rm32(SCR0, Gpr::Rsp, from);
+                    }
                     // A receiver slot read already checked this shape and
                     // a capacity covering the requested numeric field.
                     let covered = enabled
@@ -989,8 +995,8 @@ impl Flag {
                     } else if !covered {
                         field.guard(&mut a, miss);
                     }
-                    a.mov32_rr(SCR2, SCR0);
-                    arithmetic::number(&mut a, SCR2, field.slot, reg.unwrap_or(fp0), miss);
+                    // The slot load consumes the owner before overwriting SCR0.
+                    arithmetic::number(&mut a, SCR0, field.slot, reg.unwrap_or(fp0), miss);
                     if reg.is_none() {
                         a.movsd_mr(Gpr::Rsp, dst, fp0);
                     }

@@ -221,7 +221,13 @@ fn secondary_scan_rechecks_inherited_flag_and_live_operands() {
        if(evaluate(p,group,null).value!==19)throw 4;
        p.axis.x=1;
        var count=0,saved=Triple.prototype.inner;
-       Triple.prototype.inner=function(other){++count;throw 5};
+       Triple.prototype.inner=function(other){
+           if(this!==c.normal || other!==p.axis)throw 20;
+           ++count;
+           throw 5;
+       };
+       try{evaluate(p,group,a);throw 21}catch(e){if(e!==5||count!==1)throw 22}
+       count=0;
        try{evaluate(p,group,null);throw 6}catch(e){if(e!==5||count!==1)throw 7}
        Triple.prototype.inner=saved;
        Object.defineProperty(Packet.prototype,'ok',{get(){++count;throw 8}});
