@@ -35,6 +35,7 @@ pub(super) const OPTIONS: u16 = 88;
 #[cfg(unix)]
 pub(super) const ADOPT: u16 = 148;
 pub(super) const TLS_PAIR: u16 = 149;
+pub(super) const TLS_CONTEXT: u16 = 165;
 
 const CHUNK: usize = 64 * 1024;
 const MAX_ACCEPTED: usize = 1024;
@@ -82,6 +83,7 @@ struct Handle {
 pub(super) struct TcpHandles {
     next: u64,
     entries: HashMap<u64, Handle>,
+    contexts: HashMap<u64, Arc<rustls::ClientConfig>>,
     #[cfg(unix)]
     queues: HashMap<u64, mpsc::Sender<socket2::Socket>>,
 }
@@ -90,12 +92,13 @@ impl TcpHandles {
     pub(super) fn clear(&mut self) {
         // Dropping the cancellation senders also interrupts connect, DNS and idle accepts.
         self.entries.clear();
+        self.contexts.clear();
         #[cfg(unix)]
         self.queues.clear();
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.contexts.is_empty()
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -413,7 +416,7 @@ impl AsyncWrite for Transport {
 
 struct TlsOptions {
     name: String,
-    ca: Option<String>,
+    tls: ClientTls,
     protocols: Vec<Vec<u8>>,
 }
 
@@ -476,27 +479,91 @@ impl Negotiated {
     }
 }
 
-// @ref LLP 0019.003#53-http2-client — keep verifier and trust roots identical for both protocols.
-pub(super) fn client_config(ca: Option<String>) -> io::Result<Arc<rustls::ClientConfig>> {
-    use rustls_pki_types::{CertificateDer, pem::PemObject};
-    if let Some(pem) = ca {
-        let mut store = rustls::RootCertStore::empty();
-        for der in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-            store
-                .add(der.map_err(io::Error::other)?)
-                .map_err(io::Error::other)?;
-        }
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        Ok(Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(io::Error::other)?
-                .with_root_certificates(store)
-                .with_no_client_auth(),
-        ))
+type PemIdentity = (
+    Vec<rustls_pki_types::CertificateDer<'static>>,
+    rustls_pki_types::PrivateKeyDer<'static>,
+);
+
+pub(super) fn pem_identity(vm: &mut Vm, cert: Value, key: Value) -> Result<PemIdentity, Value> {
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let chain = CertificateDer::pem_slice_iter(&extract_bytes(vm, cert)?)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| throw_io(vm, "Invalid HTTPS certificate chain"))?;
+    let mut bytes = extract_bytes(vm, key)?;
+    let private = PrivateKeyDer::from_pem_slice(&bytes);
+    bytes.fill(0);
+    Ok((
+        chain,
+        private.map_err(|_| throw_io(vm, "Invalid HTTPS private key"))?,
+    ))
+}
+
+// @ref LLP 0019.003#52-http-client — retain an immutable configuration
+// for the lifetime of a context. A connection takes its own reference
+// before starting DNS or network work, including when wrapping a Duplex.
+fn create_context(
+    vm: &mut Vm,
+    ca: Value,
+    cert: Value,
+    key: Value,
+    version: u8,
+) -> Result<Value, Value> {
+    let ca = ca.is_string().then(|| to_string_val(vm, ca)).transpose()?;
+    let versions: &[&rustls::SupportedProtocolVersion] = match version {
+        12 => &[&rustls::version::TLS12],
+        13 => &[&rustls::version::TLS13],
+        0 => rustls::DEFAULT_VERSIONS,
+        _ => return Err(throw_io(vm, "Invalid TLS protocol versions")),
+    };
+    let builder =
+        super::net_ops::client_builder(ca.as_deref(), versions).map_err(|e| throw_io(vm, &e))?;
+    let config = if cert.is_undefined() && key.is_undefined() {
+        builder.with_no_client_auth()
     } else {
-        super::net_ops::tls_config().map_err(io::Error::other)
+        let (chain, private) = pem_identity(vm, cert, key)?;
+        builder
+            .with_client_auth_cert(chain, private)
+            .map_err(|_| throw_io(vm, "Invalid or mismatched TLS client credentials"))?
+    };
+    Ok(EVENT_LOOP.with_borrow_mut(|el| {
+        let tcp = &mut el.tcp;
+        tcp.next += 1;
+        tcp.contexts.insert(tcp.next, Arc::new(config));
+        Value::from_f64(tcp.next as f64)
+    }))
+}
+
+// @ref LLP 0019.003#53-http2-client — keep ordinary trust bundle parsing
+// on the worker. Never substitute default roots for an expired context.
+pub(super) enum ClientTls {
+    Default,
+    Pem(String),
+    Context(Arc<rustls::ClientConfig>),
+}
+
+impl ClientTls {
+    pub(super) fn read(vm: &mut Vm, value: Value) -> Result<Self, Value> {
+        if value.is_undefined() {
+            Ok(Self::Default)
+        } else if value.is_string() {
+            Ok(Self::Pem(to_string_val(vm, value)?))
+        } else {
+            let id = value.as_f64().unwrap_or_default() as u64;
+            EVENT_LOOP
+                .with_borrow(|el| el.tcp.contexts.get(&id).cloned())
+                .map(Self::Context)
+                .ok_or_else(|| throw_io(vm, "Invalid TLS client context"))
+        }
+    }
+
+    pub(super) fn config(self) -> io::Result<Arc<rustls::ClientConfig>> {
+        match self {
+            Self::Default => super::net_ops::tls_config().map_err(io::Error::other),
+            Self::Context(config) => Ok(config),
+            Self::Pem(ca) => super::net_ops::client_builder(Some(&ca), rustls::DEFAULT_VERSIONS)
+                .map(|builder| Arc::new(builder.with_no_client_auth()))
+                .map_err(io::Error::other),
+        }
     }
 }
 
@@ -506,7 +573,7 @@ impl TlsOptions {
         stream: S,
     ) -> io::Result<tokio_rustls::client::TlsStream<S>> {
         let name = rustls_pki_types::ServerName::try_from(self.name).map_err(io::Error::other)?;
-        let mut config = client_config(self.ca)?;
+        let mut config = self.tls.config()?;
         if !self.protocols.is_empty() {
             Arc::make_mut(&mut config).alpn_protocols = self.protocols;
         }
@@ -959,6 +1026,11 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             }
             addresses(vm, id, addr, None)
         }
+        TLS_CONTEXT if arg(0).is_number() => {
+            EVENT_LOOP.with_borrow_mut(|el| el.tcp.contexts.remove(&id));
+            Ok(Value::UNDEFINED)
+        }
+        TLS_CONTEXT => create_context(vm, arg(0), arg(1), arg(2), number(3) as u8),
         TLS_PAIR if arg(0).is_number() => {
             // Clone the listener's config before the application can close
             // it. Established connections outlive the listening socket.
@@ -969,16 +1041,13 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
         }
         TLS_PAIR => {
             let name = to_string_val(vm, arg(0))?;
-            let ca = arg(1)
-                .is_string()
-                .then(|| to_string_val(vm, arg(1)))
-                .transpose()?;
+            let tls = ClientTls::read(vm, arg(1))?;
             let protocols = protocols(vm, arg(2))?;
             tls_pair(
                 vm,
                 TlsEndpoint::Client(TlsOptions {
                     name,
-                    ca,
+                    tls,
                     protocols,
                 }),
             )
@@ -999,11 +1068,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 Some(TlsOptions {
                     name: to_string_val(vm, arg(5))?,
                     protocols: protocols(vm, arg(8))?,
-                    ca: if arg(6).is_string() {
-                        Some(to_string_val(vm, arg(6))?)
-                    } else {
-                        None
-                    },
+                    tls: ClientTls::read(vm, arg(6))?,
                 })
             } else {
                 None

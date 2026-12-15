@@ -395,7 +395,7 @@ export function init(host, handle) {
         this._path = path;
         if (cb) this.once("connect", cb);
         if (opts.timeout) this.setTimeout(opts.timeout);
-        bindHandle(this, host.tcpConnect("", 0, "", 0, 0, this._tlsName, this._tlsCa, path, this._alpn));
+        bindHandle(this, host.tcpConnect("", 0, "", 0, 0, this._tlsName, this._tlsName && handle._ctx.tlsForSocket(this), path, this._alpn));
         return this;
       }
       if (opts.port === undefined) throw error("ERR_MISSING_ARGS", 'The "options" or "port" or "path" argument must be specified', TypeError);
@@ -525,7 +525,7 @@ export function init(host, handle) {
         if (multiple) this.autoSelectFamilyAttemptedAddresses.push(address + ":" + port);
         const timeout = dial.index < candidates.length ? dial.limit : 0;
         bindHandle(this, host.tcpConnect(address, port, local, localPort, timeout,
-          this._tlsName, this._tlsCa, undefined, this._alpn));
+          this._tlsName, this._tlsName && handle._ctx.tlsForSocket(this), undefined, this._alpn));
         return;
       }
       if (!this.destroyed) {
@@ -1063,7 +1063,7 @@ export function init(host, handle) {
   handle._ctx.startTls = (socket, server) => {
     const wire = new Socket({allowHalfOpen:true}).unref();
     const [appId, wireId] = server ? host.tcpTlsPair(server._id) :
-      host.tcpTlsPair(socket._tlsName, socket._tlsCa, socket._alpn);
+      host.tcpTlsPair(socket._tlsName, handle._ctx.tlsForSocket(socket), socket._alpn);
     bindHandle(socket, appId);
     bindHandle(wire, wireId);
     tlsParents.add(socket._parent);

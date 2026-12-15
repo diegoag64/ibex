@@ -202,8 +202,34 @@ pub(crate) fn tls_config() -> Result<Arc<ClientConfig>, String> {
     if let Some(cfg) = TLS_CONFIG.get() {
         return Ok(cfg.clone());
     }
+    let config = client_builder(None, rustls::DEFAULT_VERSIONS)?.with_no_client_auth();
+    let arc = Arc::new(config);
+    let _ = TLS_CONFIG.set(arc.clone());
+    Ok(arc)
+}
+
+// @ref LLP 0019.003#52-http-client — explicit contexts and ordinary TLS
+// clients share the same trust policy. An explicit CA replaces the defaults.
+pub(super) fn client_builder(
+    ca: Option<&str>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, String> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .map_err(|e| format!("TLS protocol versions error: {e}"))?;
+    if let Some(pem) = ca {
+        let mut store = rustls::RootCertStore::empty();
+        for der in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            let cert = der.map_err(|e| format!("Invalid CA PEM: {e}"))?;
+            store
+                .add(cert)
+                .map_err(|e| format!("Invalid CA certificate: {e}"))?;
+        }
+        return Ok(builder.with_root_certificates(store));
+    }
 
     // Honor SSL_CERT_FILE / NODE_EXTRA_CA_CERTS custom PEM bundles when configured.
     let extra_ca_path = env::var("NODE_EXTRA_CA_CERTS")
@@ -211,8 +237,7 @@ pub(crate) fn tls_config() -> Result<Arc<ClientConfig>, String> {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    let cfg = if let Some(ca_path) = extra_ca_path {
-        use rustls_pki_types::{CertificateDer, pem::PemObject};
+    if let Some(ca_path) = extra_ca_path {
         let f = File::open(&ca_path).map_err(|e| format!("open CA bundle {ca_path}: {e}"))?;
         let mut rd = StdBufReader::new(f);
         let mut store = rustls::RootCertStore::empty();
@@ -220,22 +245,12 @@ pub(crate) fn tls_config() -> Result<Arc<ClientConfig>, String> {
             let der = cert.map_err(|e| format!("parse CA PEM {ca_path}: {e}"))?;
             let _ = store.add(der);
         }
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS protocol versions error: {e}"))?
-            .with_root_certificates(store)
-            .with_no_client_auth()
+        Ok(builder.with_root_certificates(store))
     } else {
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS protocol versions error: {e}"))?
+        builder
             .with_platform_verifier()
-            .map_err(|e| format!("platform TLS verifier init error: {e}"))?
-            .with_no_client_auth()
-    };
-    let arc = Arc::new(cfg);
-    let _ = TLS_CONFIG.set(arc.clone());
-    Ok(arc)
+            .map_err(|e| format!("platform TLS verifier init error: {e}"))
+    }
 }
 
 fn net_worker_tx() -> &'static tokio_mpsc::UnboundedSender<NetWorkerMsg> {

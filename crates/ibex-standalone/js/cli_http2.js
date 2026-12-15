@@ -1,7 +1,7 @@
 // @ref LLP 0019.003#53-http2-client — one JS duplex per independent protocol stream.
 export function init(host, handle) {
   const {URL} = globalThis;
-  const {modules, proc, EventEmitter, Buffer, Writable, bindContext, validateTls, caBundle} = handle._ctx;
+  const {modules, proc, EventEmitter, Buffer, Writable, bindContext, tlsForSession} = handle._ctx;
   const {Duplex} = modules["node:stream"];
   const http = modules["node:http"];
   const sensitiveHeaders = Symbol("nodejs.http2.sensitiveHeaders");
@@ -328,7 +328,7 @@ export function init(host, handle) {
         throw error("ERR_HTTP2_UNSUPPORTED_PROTOCOL", "Unsupported protocol " + url.protocol, TypeError);
       if (options.createConnection || options.lookup || options.socketPath || options.localAddress)
         throw error("ERR_NOT_IMPLEMENTED", "Custom HTTP/2 connection options are unavailable");
-      if (secure) validateTls(options);
+      const config = secure ? tlsForSession(options) : undefined;
       if (options.settings?.enablePush || options.settings?.enableConnectProtocol || options.settings?.customSettings)
         throw error("ERR_NOT_IMPLEMENTED", "Server push, extended CONNECT and custom wire settings are unavailable");
       this._authority = url.host;
@@ -340,7 +340,7 @@ export function init(host, handle) {
       const hostname = url.hostname.replace(/^\[|\]$/g, "");
       const servername = secure ? String(options.servername || hostname) : undefined;
       const settings = getPackedSettings(options.settings);
-      register(this, host.h2Connect(hostname, Number(url.port || (secure ? 443 : 80)), servername, caBundle(options.ca), settings));
+      register(this, host.h2Connect(hostname, Number(url.port || (secure ? 443 : 80)), servername, config, settings));
     }
     _event(kind, value) {
       refresh(this);

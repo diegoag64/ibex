@@ -831,7 +831,6 @@ pub(super) fn server_tls(
     args: &[Value],
     protocols: Vec<Vec<u8>>,
 ) -> Result<tokio_rustls::TlsAcceptor, Value> {
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     // Same provider as the HTTPS and raw TLS clients.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -844,13 +843,7 @@ pub(super) fn server_tls(
     let mut config = if cert.is_undefined() && key.is_undefined() {
         builder.with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()))
     } else {
-        let chain = CertificateDer::pem_slice_iter(&extract_bytes(vm, cert)?)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| throw_io(vm, "Invalid HTTPS certificate chain"))?;
-        let mut bytes = extract_bytes(vm, key)?;
-        let private = PrivateKeyDer::from_pem_slice(&bytes);
-        bytes.fill(0);
-        let private = private.map_err(|_| throw_io(vm, "Invalid HTTPS private key"))?;
+        let (chain, private) = super::tcp_ops::pem_identity(vm, cert, key)?;
         builder.with_single_cert(chain, private)
             .map_err(|_| throw_io(vm, "Invalid or mismatched HTTPS credentials"))?
     };

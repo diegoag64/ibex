@@ -3,7 +3,7 @@
 use super::{
     CliHostHandle, EVENT_LOOP, alloc_str_array, alloc_str_val, alloc_u8_array,
     event_loop::HostEvent, extract_bytes, net_ops::net_runtime_spawn,
-    proc_ops::read_js_string_array, tcp_ops::client_config, throw_io,
+    proc_ops::read_js_string_array, tcp_ops::ClientTls, throw_io,
 };
 use h2::{Reason, SendStream, client};
 use http::{HeaderMap, Request, Version};
@@ -112,7 +112,7 @@ struct Connection {
     host: String,
     port: u16,
     server_name: Option<String>,
-    ca: Option<String>,
+    tls: ClientTls,
     settings: Vec<u8>,
 }
 
@@ -137,7 +137,7 @@ impl Connection {
         let _ = tcp.set_nodelay(true);
         if let Some(name) = self.server_name {
             // Set ALPN on this session's copy, never on the shared HTTP/1 client config.
-            let mut config = client_config(self.ca).map_err(tls_error)?;
+            let mut config = self.tls.config().map_err(tls_error)?;
             std::sync::Arc::make_mut(&mut config).alpn_protocols = vec![b"h2".to_vec()];
             let name = rustls_pki_types::ServerName::try_from(name).map_err(tls_error)?;
             let tls = tokio_rustls::TlsConnector::from(config)
@@ -385,10 +385,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     .is_string()
                     .then(|| to_string_val(vm, arg(2)))
                     .transpose()?,
-                ca: arg(3)
-                    .is_string()
-                    .then(|| to_string_val(vm, arg(3)))
-                    .transpose()?,
+                tls: ClientTls::read(vm, arg(3))?,
                 settings: extract_bytes(vm, arg(4))?,
             };
             let (requests, rx) = mpsc::unbounded_channel();

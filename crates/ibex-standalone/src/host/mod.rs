@@ -57,7 +57,6 @@ pub mod sqlite_ops;
 pub mod ws_ops;
 #[cfg(feature = "zlib")]
 pub mod zlib_ops;
-
 use crate::vfs::EmbeddedVfs;
 use event_loop::{EventLoop, HostEvent, attach_signal_bridge, ignore_sigpipe_once};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ElementsKind, TypedArrayCell, TypedArrayKind};
@@ -1058,6 +1057,7 @@ fn install_cli_host_inner(
                 ("tcpListen", tcp_ops::LISTEN),
                 ("tcpConnect", tcp_ops::CONNECT),
                 ("tcpTlsPair", tcp_ops::TLS_PAIR),
+                ("tlsContext", tcp_ops::TLS_CONTEXT),
                 ("tcpRead", tcp_ops::READ),
                 ("tcpWrite", tcp_ops::WRITE),
                 ("tcpClose", tcp_ops::CLOSE),
@@ -1289,7 +1289,7 @@ fn dispatch_cli_host(
         #[cfg(all(feature = "net", unix))]
         dns_ops::LOOKUP | dns_ops::QUERY_ID => dns_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
-        tcp_ops::LISTEN..=tcp_ops::OPTIONS | tcp_ops::TLS_PAIR => tcp_ops::dispatch(vm, args, op),
+        tcp_ops::LISTEN..=tcp_ops::OPTIONS | tcp_ops::TLS_PAIR | tcp_ops::TLS_CONTEXT => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
         dgram_ops::OP => dgram_ops::dispatch(vm, args),
         #[cfg(all(feature = "net", unix))]

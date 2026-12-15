@@ -31,6 +31,7 @@ export function init(host, handle) {
     return opts;
   }
 
+  const queuedOptions = new WeakMap();
   class Agent extends EventEmitter {
     constructor(options = {}) {
       super();
@@ -73,7 +74,7 @@ export function init(host, handle) {
     createSocket(req, options, cb) {
       // @ref LLP 0019.003#52-http-client — count a socket only once the
       // connector supplies it. A custom agent may track pending work itself.
-      const opts = connectOptions({...options, ...this.options});
+      const opts = connectOptions(options._agentKey === undefined ? {...options, ...this.options} : options);
       opts._agentKey = options._agentKey ?? this.getName(opts);
       if (this.keepAlive) {
         opts.keepAlive = true;
@@ -106,6 +107,13 @@ export function init(host, handle) {
     addRequest(req, options) {
       const opts = connectOptions({...options, ...this.options});
       const key = this.getName(opts);
+      if (this instanceof HttpsAgent) {
+        // Validate even on a pool hit. Queued connections must keep the
+        // credentials that were in force when we selected the pool.
+        const config = clientSettings(opts);
+        if (typeof config === "object") opts.secureContext = config;
+        else opts.ca = config;
+      }
       req._pool = this;
       req._agentKey = opts._agentKey = key;
       const idle = this.freeSockets[key];
@@ -121,6 +129,7 @@ export function init(host, handle) {
       }
       if (!this._capacity(key)) {
         req._agentQueued = true;
+        queuedOptions.set(req,opts);
         (this.requests[key] ||= []).push(req);
         if (this.totalSocketCount >= this.maxTotalSockets) {
           const spare = Object.keys(this.freeSockets)[0];
@@ -183,7 +192,9 @@ export function init(host, handle) {
         const req = list.shift();
         if (!list.length) delete this.requests[key];
         req._agentQueued = false;
-        if (!req.destroyed) return req;
+        const opts = queuedOptions.get(req);
+        queuedOptions.delete(req);
+        if (!req.destroyed) return {req,opts};
         if (req._queuedClose) {
           proc.nextTick(req._queuedClose);
           req._queuedClose = undefined;
@@ -196,11 +207,9 @@ export function init(host, handle) {
       try {
         for (const key of Object.keys(this.requests)) {
           while (this.requests[key] && this._capacity(key)) {
-            const req = this._shift(key);
-            if (!req) break;
-            const opts = connectOptions({...req._options, ...this.options});
-            opts._agentKey = key;
-            this._create(req, opts, true);
+            const next = this._shift(key);
+            if (!next) break;
+            this._create(next.req, next.opts, true);
           }
         }
       } finally { this._dispatching = false; }
@@ -237,7 +246,7 @@ export function init(host, handle) {
       const next = reusable && this.requests[key] && this._shift(key);
       if (next) {
         socket._httpMessage = null;
-        next.onSocket(socket);
+        next.req.onSocket(socket);
         socket.emit("free");
         return;
       }
@@ -886,19 +895,81 @@ export function init(host, handle) {
     set(agent) { agents.globalAgent = agent; }
   });
 
-  // @ref LLP 0019.003#52-http-client — verify the requested server name before handing off application bytes.
-  function caBundle(ca) {
-    if (ca == null) return undefined;
-    return (Array.isArray(ca) ? ca : [ca]).map(item =>
-      typeof item === "string" ? item : Buffer.from(item).toString("utf8")).join("\n");
+  // @ref LLP 0019.003#52-http-client — keep credentials out of socket
+  // properties and agent pool keys. An explicit context owns an immutable
+  // client configuration, independently of the original PEM buffers.
+  const contexts = new WeakMap(), socketConfigs = new WeakMap();
+  const release = new FinalizationRegistry(id => host.tlsContext(id));
+  function pem(value, name) {
+    if (typeof value === "string") return value;
+    if (!ArrayBuffer.isView(value))
+      throw handle._ctx.argumentTypeError("options." + name,"string or a buffer",value);
+    return Buffer.from(value.buffer,value.byteOffset,value.byteLength).toString("utf8");
   }
-  function validateTls(opts, wrapping = false) {
-    if (opts.rejectUnauthorized === false || opts.checkServerIdentity ||
-        opts.cert || opts.key || opts.pfx || opts.secureContext || (opts.socket && !wrapping) || opts.isServer)
+  function bundle(value,name) {
+    if (value == null) return undefined;
+    return (Array.isArray(value) ? value : [value]).map(item=>pem(item,name)).join("\n");
+  }
+  function protocol(value,side) {
+    if (value === "TLSv1.2") return 12;
+    if (value === "TLSv1.3") return 13;
+    throw error("ERR_TLS_INVALID_PROTOCOL_VERSION",'"' + value + '" is not a valid ' + side + ' TLS protocol version', TypeError);
+  }
+  function checkContextOptions(options) {
+    for (const name of ["pfx","passphrase","secureProtocol","ciphers","sigalgs","crl","dhparam",
+      "clientCertEngine","privateKeyEngine","privateKeyIdentifier","ecdhCurve","secureOptions"]) {
+      if (options[name] != null && options[name] !== 0)
+        throw error("ERR_NOT_IMPLEMENTED","Unsupported TLS context option " + name);
+    }
+  }
+  function initialize(context,options) {
+    checkContextOptions(options);
+    const {ca,cert,key,minVersion="TLSv1.2",maxVersion="TLSv1.3"} = options;
+    const min = protocol(minVersion,"minimum"), max = protocol(maxVersion,"maximum");
+    if (min > max) throw error("ERR_TLS_INVALID_PROTOCOL_VERSION","Incompatible TLS version bounds");
+    if ((cert == null) !== (key == null))
+      throw error("ERR_INVALID_ARG_VALUE","TLS client authentication requires both cert and key");
+    const chain = cert == null ? undefined : Buffer.from(bundle(cert,"cert"));
+    let privateKey;
+    if (key != null) {
+      if (typeof key === "string") privateKey = Buffer.from(key);
+      else if (ArrayBuffer.isView(key)) privateKey = Buffer.from(new Uint8Array(key.buffer,key.byteOffset,key.byteLength));
+      else throw handle._ctx.argumentTypeError("options.key","string or a buffer",key);
+    }
+    let id;
+    try { id = host.tlsContext(bundle(ca,"ca"),chain,privateKey,min === max ? min : 0); }
+    finally { privateKey?.fill(0); }
+    contexts.set(context,id);
+    release.register(context,id);
+    return context;
+  }
+  function SecureContext(secureProtocol,secureOptions,minVersion,maxVersion) {
+    const context = new.target ? this : Object.create(SecureContext.prototype);
+    return initialize(context,{secureProtocol,secureOptions,minVersion,maxVersion});
+  }
+  function createSecureContext(options = {}) {
+    return initialize(Object.create(SecureContext.prototype),options);
+  }
+  function contextId(context) {
+    const id = contexts.get(context);
+    if (id === undefined) throw handle._ctx.argumentTypeError("options.secureContext","SecureContext",context);
+    return id;
+  }
+  function clientSettings(opts, wrapping = false) {
+    if (opts.rejectUnauthorized === false || opts.checkServerIdentity || (opts.socket && !wrapping) || opts.isServer)
       throw error("ERR_NOT_IMPLEMENTED", "Only verified TLS client connections are supported");
+    if (opts.secureContext != null) {
+      contextId(opts.secureContext);
+      return opts.secureContext;
+    }
+    if (opts.cert != null || opts.key != null || opts.minVersion != null || opts.maxVersion != null)
+      return createSecureContext(opts);
+    checkContextOptions(opts);
+    return bundle(opts.ca,"ca");
   }
-  handle._ctx.validateTls = validateTls;
-  handle._ctx.caBundle = caBundle;
+  const nativeConfig = config => typeof config === "object" ? contextId(config) : config;
+  handle._ctx.tlsForSocket = socket => nativeConfig(socketConfigs.get(socket));
+  handle._ctx.tlsForSession = options => nativeConfig(clientSettings(options));
   // @ref LLP 0019.003#51-duplex-tcp — keep protocol IDs in their wire
   // format. A caller can reuse or mutate its view after construction.
   function convertALPNProtocols(protocols, out) {
@@ -933,7 +1004,7 @@ export function init(host, handle) {
   class TLSSocket extends net.Socket {
     constructor(socket, opts = {}) {
       const server = opts[acceptedBy];
-      if (!server) validateTls(opts, !!socket);
+      const config = server ? undefined : clientSettings(opts, !!socket);
       if (socket && ["pipe","write","end","destroy","on","once","off"].some(k => typeof socket[k] !== "function"))
         throw handle._ctx.argumentTypeError("options.socket","Duplex",socket);
       super(opts);
@@ -946,7 +1017,7 @@ export function init(host, handle) {
         this.servername = null;
       } else {
         this._tlsName = this.servername = String(opts.servername || opts.host || socket?._host || "localhost");
-        this._tlsCa = caBundle(opts.ca);
+        socketConfigs.set(this,config);
         this._alpn = alpnList(opts.ALPNProtocols);
       }
       if (socket) this._wrap(socket, server);
@@ -1079,7 +1150,8 @@ export function init(host, handle) {
   Object.setPrototypeOf(TlsServer.prototype, net.Server.prototype);
   modules["node:tls"] = {TLSSocket, connect:connectTls, Server:TlsServer,
     createServer(options, listener) { return new TlsServer(options,listener); },
-    convertALPNProtocols};
+    convertALPNProtocols, SecureContext, createSecureContext,
+    DEFAULT_MIN_VERSION:"TLSv1.2", DEFAULT_MAX_VERSION:"TLSv1.3"};
 
   class HttpsAgent extends Agent {
     constructor(opts = {}) {
@@ -1090,11 +1162,9 @@ export function init(host, handle) {
     getName(opts = {}) {
       // Keep pools with different server names, trust roots or protocols separate.
       const alpn = alpnList(opts.ALPNProtocols)?.toString("hex");
-      return super.getName(opts) + ":" + JSON.stringify([opts.servername, caBundle(opts.ca), alpn]);
-    }
-    addRequest(req, opts) {
-      validateTls({...opts, ...this.options});
-      super.addRequest(req, opts);
+      const identity = opts.secureContext != null ? contextId(opts.secureContext) :
+        [bundle(opts.ca,"ca"),bundle(opts.cert,"cert"),opts.minVersion,opts.maxVersion];
+      return super.getName(opts) + ":" + JSON.stringify([opts.servername, identity, alpn]);
     }
     createConnection(opts, cb) { return connectTls(opts); }
   }

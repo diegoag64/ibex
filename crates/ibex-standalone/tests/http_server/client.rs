@@ -34,6 +34,135 @@ pub(super) fn check_http_client(name: &str, script: &str, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#52-http-client — an independent peer requires a
+// client certificate. Check the presented leaf on every connection.
+pub(super) fn verify_client_contexts(dir: &std::path::Path) {
+    use rustls::{
+        RootCertStore, ServerConfig, ServerConnection, StreamOwned, server::WebPkiClientVerifier,
+    };
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::Arc,
+        time::Duration,
+    };
+
+    let cert = CertificateDer::from_pem_file(dir.join("dev.cert")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(dir.join("dev.key")).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .unwrap();
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![cert.clone()], key)
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = std::thread::spawn(move || {
+        let config = Arc::new(config);
+        for _ in 0..4 {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let conn = ServerConnection::new(config.clone()).unwrap();
+            let mut tls = StreamOwned::new(conn, socket);
+            let mut data = [0; 4];
+            tls.read_exact(&mut data).unwrap();
+            assert_eq!(&data, b"ping");
+            assert_eq!(&tls.conn.peer_certificates().unwrap()[0], &cert);
+            tls.write_all(b"pong").unwrap();
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+        }
+    });
+    let script = r#"import tls, {SecureContext, createSecureContext, DEFAULT_MIN_VERSION, DEFAULT_MAX_VERSION} from 'node:tls';
+import {connect} from 'node:net';
+import https from 'node:https';
+import h2 from 'node:http2';
+import {once} from 'node:events';
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+const guard = setTimeout(()=>process.exit(2),10000);
+const cert = readFileSync(DIR+'/dev.cert'), key = readFileSync(DIR+'/dev.key');
+assert.equal(DEFAULT_MIN_VERSION,'TLSv1.2');
+assert.equal(DEFAULT_MAX_VERSION,'TLSv1.3');
+assert(tls.SecureContext() instanceof SecureContext);
+assert(new SecureContext() instanceof SecureContext);
+assert.throws(()=>createSecureContext({cert,key:'bad key'}));
+assert.throws(()=>createSecureContext({cert}),{code:'ERR_INVALID_ARG_VALUE'});
+assert.throws(()=>createSecureContext({ca:[42]}),{code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(()=>createSecureContext({minVersion:'TLSv2'}),{code:'ERR_TLS_INVALID_PROTOCOL_VERSION'});
+assert.throws(()=>tls.connect({port:PORT,secureContext:{}}),{code:'ERR_INVALID_ARG_TYPE'});
+const pem = {cert:Buffer.from(cert),key:Buffer.from(key),ca:Buffer.from(cert)};
+const first = createSecureContext({...pem,ca:[pem.ca],maxVersion:'TLSv1.2'});
+const second = createSecureContext({ca:cert,minVersion:'TLSv1.3'});
+assert(first instanceof SecureContext);
+assert.deepEqual(pem.key,key);
+for (const buf of Object.values(pem)) buf.fill(0);
+const host = '127.0.0.1', servername = 'localhost';
+for (const wrapped of [false,true]) {
+  const opts = wrapped ? {socket:connect(PORT,host),cert,key,ca:cert} :
+    {host,port:PORT,secureContext:first,ca:[]};
+  const client = tls.connect({...opts,servername});
+  const data = [];
+  client.on('data',chunk=>data.push(chunk));
+  await once(client,'secureConnect');
+  assert.equal(client.getProtocol(),wrapped ? 'TLSv1.3' : 'TLSv1.2');
+  const ended = once(client,'end');
+  client.write('ping');
+  await ended;
+  assert.equal(Buffer.concat(data).toString(),'pong');
+}
+const server = h2.createSecureServer({cert,key,allowHTTP1:true},(req,res)=>res.end(req.httpVersion));
+server.listen(0,host);
+await once(server,'listening');
+const port = server.address().port;
+const session = h2.connect('https://'+host+':'+port,{servername,secureContext:first});
+const request = session.request();
+const chunks = [];
+request.on('data',chunk=>chunks.push(chunk));
+request.end();
+await once(request,'end');
+assert.equal(Buffer.concat(chunks).toString(),'2.0');
+await new Promise(resolve=>session.close(resolve));
+const agent = new https.Agent({keepAlive:true,maxSockets:1,maxTotalSockets:1});
+function get(opts) {
+  return new Promise((resolve,reject)=>{
+    const req = https.get({host,port,servername,agent,...opts},res=>{
+      const result = [res.socket.getProtocol(),req.reusedSocket];
+      res.on('end',()=>resolve(result));
+      res.resume();
+    });
+    req.on('error',reject);
+  });
+}
+const pending = [get({secureContext:first}),get({secureContext:second})];
+agent.options.secureContext = first;
+assert.deepEqual(await Promise.all(pending),[['TLSv1.2',false],['TLSv1.3',false]]);
+delete agent.options.secureContext;
+assert.deepEqual(await get({secureContext:second}),['TLSv1.3',true]);
+assert.deepEqual(await get({secureContext:first}),['TLSv1.2',false]);
+await assert.rejects(get({secureContext:createSecureContext({ca:[]}),ca:cert}),{code:'ERR_TLS_HANDSHAKE_FAILED'});
+await assert.rejects(get({secureContext:first,servername:'wrong.invalid'}),{code:'ERR_TLS_HANDSHAKE_FAILED'});
+agent.destroy();
+await new Promise(resolve=>server.close(resolve));
+clearTimeout(guard);
+console.log('verified');"#;
+    let script = script
+        .replace("DIR", &format!("{dir:?}"))
+        .replace("PORT", &port.to_string());
+    check_http_client("contexts.mjs", &script, "verified\n");
+    peer.join().unwrap();
+}
+
 // @ref LLP 0019.003#53-http2-client — clean peer shutdown must not
 // overtake the last body or reset in the client's VM queue.
 #[test]

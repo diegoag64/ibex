@@ -1413,7 +1413,7 @@ for (const method of ['GET', 'HEAD']) {
 fn https_server_validates_before_dispatch_and_streams_a_reply() {
     let dir = TempDir::new("https");
     // A per-test certificate avoids a checked-in key or a fixed validity window.
-    let output = Command::new("openssl")
+    let output = match Command::new("openssl")
         .current_dir(dir.path())
         .args([
             "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -1421,8 +1421,7 @@ fn https_server_validates_before_dispatch_and_streams_a_reply() {
             "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
             "-addext", "basicConstraints=critical,CA:FALSE",
         ])
-        .output();
-    let output = match output {
+        .output() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("OpenSSL unavailable for temporary HTTPS certificate");
             return;
@@ -1430,6 +1429,7 @@ fn https_server_validates_before_dispatch_and_streams_a_reply() {
         result => result.unwrap(),
     };
     assert!(output.status.success(), "{output:?}");
+    client::verify_client_contexts(dir.path());
     connections::verify_raw_tls(dir.path());
     connections::verify_tunnel(dir.path());
     let script = r#"import https, { createServer, Server } from 'node:https';
