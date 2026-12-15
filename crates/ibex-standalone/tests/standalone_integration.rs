@@ -73,6 +73,68 @@ globalThis.__test_out = "ok";
 }
 
 #[test]
+fn standalone_path_modules_follow_the_host_and_explicit_flavor() {
+    let src = concat!(
+        include_str!("../js/cli_fs_path.js"),
+        r#"
+function eq(actual, expected) {
+  if (actual !== expected) throw Error(JSON.stringify([actual, expected]));
+}
+function checkPaths(platform, cwd) {
+  const ctx = { modules: {}, proc: { argv: [], env: { "=E:": "E:\\src" } },
+                getOsInfo: () => ({ platform }) };
+  init({ cwd: () => cwd }, { _ctx: ctx });
+  const path = ctx.modules["node:path"];
+  const win = ctx.modules["node:path/win32"].default;
+  const posix = ctx.modules["node:path/posix"].default;
+  eq(path.default, platform === "win32" ? win : posix);
+  eq(path.win32, win);
+  eq(path.posix, posix);
+  eq(posix.join("a", "b"), "a/b");
+  eq(posix.basename("a\\b"), "a\\b");
+  eq(win.sep, "\\");
+  eq(win.delimiter, ";");
+  eq(win.isAbsolute("C:foo"), false);
+  eq(win.isAbsolute("C:/foo"), true);
+  eq(win.isAbsolute("\\foo"), true);
+  eq(win.normalize("C:/a\\..\\b/"), "C:\\b\\");
+  eq(win.normalize("C:..\\file"), "C:..\\file");
+  eq(win.normalize("a/../C:/file"), ".\\C:\\file");
+  eq(win.resolve("\\\\?\\C:\\a", ".."), "\\\\?\\C:");
+  eq(win.join("//server", "share", "..", "x"), "\\\\server\\share\\x");
+  eq(win.join("/", "a", "b"), "\\a\\b");
+  eq(win.resolve("D:\\a", "\\b", "c"), "D:\\b\\c");
+  eq(win.relative("C:\\a\\B", "c:/A/other"), "..\\other");
+  eq(win.relative("C:\\a", "D:\\b"), "D:\\b");
+  eq(win.dirname("C:\\file"), "C:\\");
+  eq(win.resolve("\\\\server\\share\\a", "\\x"), "\\\\server\\share\\x");
+  eq(win.resolve("C:\\src", "D:foo", "C:file"), "C:\\src\\file");
+  eq(win.parse("C:/work/main.ts").root, "C:/");
+  eq(win.basename("C:\\a/file.ts", ".ts"), "file");
+  eq(win.extname("a.b\\.env"), "");
+  const parsed = win.parse("\\\\host\\share\\dir\\a.b.ts");
+  eq(parsed.root, "\\\\host\\share\\");
+  eq(parsed.name, "a.b");
+  eq(win.format(parsed), "\\\\host\\share\\dir\\a.b.ts");
+  eq(win.format({ dir: "C:\\src", name: "app", ext: "ts" }), "C:\\src\\app.ts");
+  if (platform === "win32") {
+    eq(ctx.pathResolve("E:file"), "E:\\src\\file");
+    eq(ctx.pathDirname("C:\\data\\x"), "C:\\data");
+    eq(path.resolve("..", "x"), "C:\\work\\x");
+    eq(posix.resolve("x"), "/work/app/x");
+  }
+}
+checkPaths("win32", "C:\\work\\app");
+checkPaths("linux", "/work/app");
+globalThis.__test_out = "ok";
+"#
+    );
+    let (out, code) = run_cli_js(src, vec!["ibex".into()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "ok");
+}
+
+#[test]
 fn cli_host_fs_errno_streams_timers_spawn_readline_zlib_crypto() {
     let tmp = std::env::temp_dir().join(format!("ibex-standalone-it-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -531,7 +593,7 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     );
     let (out, code) = run_cli_js(&bundled, vec!["ibex".into(), "/tmp/cli.mjs".into()]);
     assert_eq!(code, 0);
-    assert_eq!(out, "a/function");
+    assert_eq!(out, format!("a{}function", std::path::MAIN_SEPARATOR));
 
     // 2. Fail-closed on unsupported Node built-in even in native zero-bun mode
     let bad = dir.join("bad.mjs");
@@ -570,7 +632,21 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     let multi = dir.join("entry.ts");
     fs::write(
         &multi,
-        "import { basename } from 'node:path';\nimport { add } from './math';\nimport { tag } from './util';\nimport meta from './meta.json';\nimport cjs from './cjs.js';\nglobalThis.__test_out = JSON.stringify({ sum: add({ a: 20, b: cjs.twice(11) }), name: meta.name, base: basename('/x/y/z'), tag: tag('ibex') });\n",
+        r#"
+import { basename, win32 } from "node:path";
+import { join } from "node:path/win32";
+import { sep } from "node:path/posix";
+import { add } from "./math";
+import { tag } from "./util";
+import meta from "./meta.json";
+import cjs from "./cjs.js";
+if (join("C:/src", "a") !== "C:\\src\\a" || win32.sep !== "\\" || sep !== "/") {
+    throw Error("wrong path flavor");
+}
+globalThis.__test_out = JSON.stringify({
+    sum: add({ a: 20, b: cjs.twice(11) }), name: meta.name, base: basename("/x/y/z"), tag: tag("ibex")
+});
+"#,
     )
     .unwrap();
 
@@ -581,7 +657,7 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     assert_eq!(compiled.module_count, 5);
     assert_eq!(
         compiled.used_node,
-        vec!["node:crypto".to_string(), "node:path".to_string()]
+        ["node:crypto", "node:path", "node:path/posix", "node:path/win32"]
     );
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     let handle =
