@@ -39,6 +39,40 @@ fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
 }
 
 #[test]
+fn windows_file_urls_resolve_from_the_drive_or_share_root() {
+    // Load the actual shim in Ibex with a Windows cwd, including on Unix CI.
+    let src = concat!(
+        include_str!("../js/cli_fs_path.js"),
+        r#"
+function check(cwd, entry, expected, path) {
+  const ctx = { modules: {}, proc: { argv: ["ibex", entry], env: { "=E:": "E:\\src" } },
+                getOsInfo: () => ({ platform: "win32" }) };
+  init({ cwd: () => cwd }, { _ctx: ctx });
+  const url = ctx.modules["node:url"];
+  const href = url.pathToFileURL(entry).href;
+  if (href !== expected || globalThis.__ibex_main_url !== expected) {
+    throw Error(entry + " from " + cwd + " resolved to " + href + ", expected " + expected);
+  }
+  if (url.fileURLToPath(href) !== path) throw Error("wrong Windows path for " + href);
+}
+check("C:\\work", "C:module.ts", "file:///C:/work/module.ts", "C:\\work\\module.ts");
+check("C:\\work", "c:..\\file #1.ts", "file:///c:/file%20%231.ts", "c:\\file #1.ts");
+check("C:\\work", "D:module.ts", "file:///D:/module.ts", "D:\\module.ts");
+check("C:\\work", "e:mod.ts", "file:///e:/src/mod.ts", "e:\\src\\mod.ts");
+const share = "\\\\server\\share";
+check(share + "\\app", "\\assets\\index.ts", "file://server/share/assets/index.ts", share + "\\assets\\index.ts");
+check(share + "\\app", "..\\..\\data", "file://server/share/data", share + "\\data");
+check("C:\\work", share, "file://server/share", share);
+check("C:\\work", "\\\\?\\UNC\\server\\share\\dir\\", "file://server/share/dir/", share + "\\dir\\");
+globalThis.__test_out = "ok";
+"#
+    );
+    let (out, code) = run_cli_js(src, vec!["ibex".into(), "test.mjs".into()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "ok");
+}
+
+#[test]
 fn cli_host_fs_errno_streams_timers_spawn_readline_zlib_crypto() {
     let tmp = std::env::temp_dir().join(format!("ibex-standalone-it-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
