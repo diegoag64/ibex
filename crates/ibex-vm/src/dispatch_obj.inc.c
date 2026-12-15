@@ -541,9 +541,7 @@
         uint64_t v = regs[ip[1]];
         if (__builtin_expect(v != ETAG_UNDEFINED && v != ETAG_NULL, 1)) {
             const uint8_t *next = ip + OP_LEN_REQUIRE_OBJECT;
-#ifdef IBEX_JIT
-            next = unpack_fields(vm, cage, ics, regs, next, ip[1]);
-#endif
+            if (*next == OP_GET_BY_ID8 && next[2] == ip[1]) next = read_same_fields(vm, cage, ics, regs, next, ip[1]);
             NEXT_AT(next);
         }
         PREP_SLOW();
