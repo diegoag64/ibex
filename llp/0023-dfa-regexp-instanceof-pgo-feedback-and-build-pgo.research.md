@@ -24,6 +24,7 @@ Soundness invariants enforced by `ibex_rt_instanceof_fast`:
 - Reads live `rhs.prototype` from `props_off + 16 + proto_slot * 4` on every hit (so dynamic `C.prototype = newProto` reassignments stay sound without invalidating the shape entry).
 - Walks up to 8 prototype hops in C and bails to `ibex_slow_instanceof` on deeper chains or any `CELL_PROXY` along the chain.
 - Cleared via `caches_dirty & 2048` in `reset_from_template` and `clear_ephemeral_caches`.
+- Non-OOL AOT `DecodedOp::InstanceOf` sites also read `InstanceOfEntry` inline via `aot_instanceof_direct` (`crates/ibex-vm/src/dispatch_aot_inline.h`, `LLP 0004#inline-direct-instanceof-probe-2026-12-14`) for `CELL_CLOSURE` constructors (primitive `lhs` plus an unroll-disabled 8-hop prototype walk over `CELL_OBJECT` and the offset-8 prototype cell kinds), keeping the exact same shape/epoch/slot guards in lockstep with `ibex_rt_instanceof_fast` and `record_instanceof_cache`.
 
 ---
 

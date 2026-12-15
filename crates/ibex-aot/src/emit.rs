@@ -1064,7 +1064,12 @@ fn emit_inst(
             }
         }
         DecodedOp::InstanceOf { dst, lhs, rhs } => {
-            let _ = write!(out, "    {{ uint32_t _ir = 0u; if (__builtin_expect(ibex_rt_instanceof_fast(vm, cage, r{lhs}, r{rhs}, &_ir), 1)) {{ r{dst} = ETAG_BOOL | _ir; }} else {{ ");
+            // @ref LLP 0004#inline-direct-instanceof-probe-2026-12-14 — inline bounded instanceof probe outside OOL functions
+            let _ = write!(out, "    {{ uint32_t _ir = 0u; if (__builtin_expect(");
+            if !ctx.use_ool_helpers {
+                let _ = write!(out, "aot_instanceof_direct(vm, cage, r{lhs}, r{rhs}, &_ir) || ");
+            }
+            let _ = write!(out, "ibex_rt_instanceof_fast(vm, cage, r{lhs}, r{rhs}, &_ir), 1)) {{ r{dst} = ETAG_BOOL | _ir; }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_instanceof(vm, r{lhs}, r{rhs});"), &format!("r{dst} = ETAG_BOOL | _r;"));
             let _ = writeln!(out, " }} }}");
         }

@@ -477,6 +477,8 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
 
 /// Populate the 16-entry shape-keyed zero-FFI `instanceof` cache when `rhs` uses the
 /// default `Function.prototype[Symbol.hasInstance]` and stores `.prototype` inline.
+/// Both `ibex_rt_instanceof_fast` (`dispatch_fast_w21.c`) and `aot_instanceof_direct`
+/// (`dispatch_aot_inline.h`) read these entries and must stay in lockstep.
 pub(crate) fn record_instanceof_cache(
     vm: &mut Vm,
     rhs: Value,
