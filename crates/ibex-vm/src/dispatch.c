@@ -1329,6 +1329,13 @@ L_call_native_slow: {
                     }
                 }
                 break;
+            case BID_MATH_POW:
+                if (slow_argc >= 2u && slow_args[1] == UINT64_C(0x4000000000000000) && slow_args[0] < FIRST_TAG_BITS) {
+                    double value = u64_to_f64(slow_args[0]);
+                    regs[slow_dst] = f64_to_u64(value * value);
+                    NEXT_AT(slow_ret_ip);
+                }
+                break;
             case BID_MATH_IMUL:
                 if (slow_argc >= 2u && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
                     int32_t ia = js_to_i32(u64_to_f64(slow_args[0])), ib = js_to_i32(u64_to_f64(slow_args[1]));
