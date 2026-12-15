@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "aot_pic_cse_fastpaths/proto_data.rs"]
+mod proto_data;
+
 fn ensure_aot_rt_lib() -> PathBuf {
     static RT_LIB: OnceLock<PathBuf> = OnceLock::new();
     RT_LIB

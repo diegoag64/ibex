@@ -686,3 +686,194 @@ fn plan_selective_aot_precaps_large_cpuprofile_and_respects_budget() {
         "expected hottest function f0 to be compiled"
     );
 }
+
+#[test]
+fn aot_instanceof_direct_edge_cases_and_ool_gating() {
+    let src = r#"
+"use strict";
+const out = [];
+
+// 1. Direct hit + primitive LHS (incl. Symbol, NaN, -0, false) + non-object .prototype swap.
+function Plain() {}
+const p1 = new Plain();
+let directHits = 0;
+for (let i = 0; i < 8; i++) if (p1 instanceof Plain) directHits++;
+const prims = [null, undefined, 0, -0, NaN, 42, "", "a", false, true, Symbol("k"), 1n];
+let primHits = 0;
+for (let i = 0; i < prims.length; i++) if (prims[i] instanceof Plain) primHits++;
+Plain.prototype = 42;
+let primAfterNonObj = 0;
+for (let i = 0; i < prims.length; i++) if (prims[i] instanceof Plain) primAfterNonObj++;
+let nonObjThrew = 0;
+try { void (p1 instanceof Plain); } catch (e) { if (e instanceof TypeError) nonObjThrew = 1; }
+Plain.prototype = {};
+const p2 = new Plain();
+out.push("direct=" + directHits + ":" + primHits + ":" + primAfterNonObj + ":" + nonObjThrew + ":" + (p1 instanceof Plain) + ":" + (p2 instanceof Plain));
+
+// 2. Configurable .prototype redefined from data property to accessor after cache warmup.
+const Acc = () => {};
+const accProto = {};
+Acc.prototype = accProto;
+const accObj = Object.create(accProto);
+let accWarm = 0;
+for (let i = 0; i < 4; i++) if (accObj instanceof Acc) accWarm++;
+let getterCalls = 0;
+Object.defineProperty(Acc, "prototype", {
+  get() { getterCalls++; return accProto; },
+  configurable: true,
+});
+const accPrim = (null instanceof Acc) || (Symbol("p") instanceof Acc);
+const accAfter = (accObj instanceof Acc);
+out.push("acc=" + accWarm + ":" + accPrim + ":" + accAfter + ":" + getterCalls);
+
+// 3. Symbol.hasInstance via constructor prototype swap (cl->proto != function_proto).
+function ProtoSwap() {}
+const psObj = new ProtoSwap();
+let psBefore = 0;
+for (let i = 0; i < 4; i++) if (psObj instanceof ProtoSwap) psBefore++;
+let customProtoCalls = 0;
+const customFnProto = Object.create(Function.prototype);
+Object.defineProperty(customFnProto, Symbol.hasInstance, {
+  value(x) { customProtoCalls++; return x === 7; },
+});
+Object.setPrototypeOf(ProtoSwap, customFnProto);
+const psAfter = (psObj instanceof ProtoSwap ? 1 : 0) + (7 instanceof ProtoSwap ? 2 : 0);
+out.push("pswap=" + psBefore + ":" + psAfter + ":" + customProtoCalls);
+
+// 4. Bound functions: single, double, custom @@hasInstance, and bound function as LHS.
+function BTarget() {}
+const btObj = new BTarget();
+const B1 = BTarget.bind(null);
+const B2 = B1.bind(null);
+let bRes = (btObj instanceof B1 ? 1 : 0) + (btObj instanceof B2 ? 2 : 0) + (B1 instanceof Function ? 4 : 0) + (B1 instanceof BTarget ? 8 : 0);
+Object.defineProperty(B1, Symbol.hasInstance, { value(x) { return x === "ok"; } });
+bRes += ("ok" instanceof B1 ? 16 : 0) + (btObj instanceof B1 ? 32 : 0);
+out.push("bound=" + bRes);
+
+// 5. ES5 multi-level inheritance (hop 0, 1, 2, 7 [8th inline], 8 [9th fallback], 10), null-proto, setPrototypeOf, negative Other.
+function E0() {}
+let cur = E0;
+const ctors = [E0];
+for (let k = 1; k <= 10; k++) {
+  function Sub() {}
+  Sub.prototype = Object.create(cur.prototype);
+  ctors.push(Sub);
+  cur = Sub;
+}
+function Other() {}
+const e0 = new E0();
+const e1 = new ctors[1]();
+const e2 = new ctors[2]();
+const e7 = new ctors[7]();
+const e8 = new ctors[8]();
+const e10 = new ctors[10]();
+const other = new Other();
+const nullProto = Object.create(null);
+let multi = 0;
+for (let i = 0; i < 4; i++) {
+  if (e0 instanceof E0) multi++;
+  if (e1 instanceof E0) multi++;
+  if (e2 instanceof E0) multi++;
+  if (e7 instanceof E0) multi++;
+  if (e8 instanceof E0) multi++;
+  if (e10 instanceof E0) multi++;
+  if (!(other instanceof E0)) multi++;
+  if (!(nullProto instanceof E0)) multi++;
+}
+Object.setPrototypeOf(other, E0.prototype);
+const mutatedHit = other instanceof E0;
+Object.setPrototypeOf(other, null);
+const mutatedMiss = other instanceof E0;
+out.push("multi=" + multi + ":" + mutatedHit + ":" + mutatedMiss);
+
+// 6. All eight non-CELL_OBJECT LHS cell kinds with proto at offset 8 + mutated proto.
+const nonPlain = [[], new Map(), new Set(), new WeakMap(), /x/, () => {}, Math.abs, Promise.resolve(1)];
+let npFalse = 0;
+for (let i = 0; i < nonPlain.length; i++) if (!(nonPlain[i] instanceof E0)) npFalse++;
+const reparentedArr = [];
+Object.setPrototypeOf(reparentedArr, E0.prototype);
+out.push("nonplain=" + npFalse + ":" + (reparentedArr instanceof E0));
+
+// 7. Proxy as LHS, Proxy at zero-based hop 1 in chain (must bail inline walk once), and Proxy wrapping a cached constructor as RHS.
+let lhsTraps = 0;
+const pxLhs = new Proxy({}, { getPrototypeOf() { lhsTraps++; return E0.prototype; } });
+let deepPxTraps = 0;
+const pxMid = new Proxy({}, { getPrototypeOf() { deepPxTraps++; return E0.prototype; } });
+const deepPxChild = Object.create(Object.create(pxMid));
+let rhsTraps = 0;
+const pxRhs = new Proxy(E0, {
+  get(t, k, r) { if (k === Symbol.hasInstance) rhsTraps++; return Reflect.get(t, k, r); },
+});
+const pxOk = (pxLhs instanceof E0) + ":" + (deepPxChild instanceof E0) + ":" + (e0 instanceof pxRhs) + ":" + lhsTraps + ":" + deepPxTraps + ":" + rhsTraps;
+out.push("proxy=" + pxOk);
+
+console.log(out.join("|"));
+"#;
+
+    let ibc = compile_js(src);
+    let no_hdr = EmitOptions {
+        embed_abi_header: false,
+        ..Default::default()
+    };
+    let emitted = ibex_aot::emit_c_module_with_options(&ibc, &no_hdr).expect("emit C");
+    assert!(
+        emitted.contains("aot_instanceof_direct(vm, cage, r"),
+        "normal hot module must emit a direct aot_instanceof_direct call site"
+    );
+
+    // Large module (>96 functions, >128B bytecode function) sets use_ool_helpers=true and must
+    // omit inline aot_instanceof_direct to keep __TEXT compact.
+    let mut big_src = String::from("\"use strict\";\nfunction C() {}\n");
+    for i in 0..100 {
+        big_src.push_str(&format!("function pad{i}(x) {{ return x + {i}; }}\n"));
+    }
+    big_src.push_str("function bigCheck(x) {\n  let s = 0;\n");
+    for i in 0..25 {
+        big_src.push_str(&format!("  if (x === {i}) s += {i};\n"));
+    }
+    big_src.push_str("  return (x instanceof C) ? s + 1 : s;\n}\nconsole.log(bigCheck(new C()));\n");
+    let big_ibc = compile_js(&big_src);
+    let big_emitted = ibex_aot::emit_c_module_with_options(&big_ibc, &no_hdr).expect("emit big C");
+    assert!(
+        big_emitted.contains("#define inline_truthy"),
+        "bigCheck must exercise use_ool_helpers=true"
+    );
+    assert!(
+        big_emitted.contains("ibex_rt_instanceof_fast(vm, cage, r"),
+        "bigCheck must still emit ibex_rt_instanceof_fast"
+    );
+    assert!(
+        !big_emitted.contains("aot_instanceof_direct(vm, cage, r"),
+        "use_ool_helpers module must not emit any aot_instanceof_direct call site"
+    );
+
+    let (interp_out, _) = run_interpreted_cfg(&ibc, true, false);
+    let (interp_nolock, _) = run_interpreted_cfg(&ibc, false, false);
+    let (interp_gc, _) = run_interpreted_cfg(&ibc, true, true);
+    assert_eq!(interp_out, interp_nolock);
+    assert_eq!(interp_out, interp_gc);
+    assert!(interp_out.contains("direct=8:0:0:1:false:true"), "got: {interp_out}");
+    assert!(interp_out.contains("acc=4:false:true:1"), "got: {interp_out}");
+    assert!(interp_out.contains("pswap=4:2:2"), "got: {interp_out}");
+    assert!(interp_out.contains("bound=23"), "got: {interp_out}");
+    assert!(interp_out.contains("multi=32:true:false"), "got: {interp_out}");
+    assert!(interp_out.contains("nonplain=8:true"), "got: {interp_out}");
+    assert!(interp_out.contains("proxy=true:true:true:1:1:1"), "got: {interp_out}");
+
+    let td = TempDir::new("instof_direct");
+    let bin = td.path().join("bin_ubsan").with_extension(EXE_EXTENSION);
+    compile_aot_binary_with_emit(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+        &EmitOptions::default(),
+    )
+    .expect("AOT UBSan compile failed");
+    assert_eq!(run_aot_bin(&bin, false, false), interp_out);
+    assert_eq!(run_aot_bin(&bin, true, false), interp_out);
+    assert_eq!(run_aot_bin(&bin, false, true), interp_out);
+}

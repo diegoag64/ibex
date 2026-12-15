@@ -719,6 +719,17 @@ int ibex_try_add_str_fast(
     return 0;
 }
 
+/* Keep in sync with record_regexp_ctor_cache. GC may clear individual ways.
+ * @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — 4-way set-associative regexp_ctor_cache */
+static inline const RegExpCtorEntry *regexp_ctor_lookup(const VmState *vm, uint32_t pat, uint32_t flg) {
+    uint32_t hash = ((pat >> 3) * 2654435761u) ^ ((flg >> 3) * 2246822519u);
+    const RegExpCtorEntry *group = vm->regexp_ctor_cache + ((hash >> 24) & 252u);
+    for (unsigned i = 0; i < 4; ++i) {
+        if (group[i].pat_str == pat && group[i].flags_str == flg) return &group[i];
+    }
+    return NULL;
+}
+
 /* Shared C fast path for RegExpLitTest (410) using regexp_ctor_cache + RegExpFastEntry. */
 int ibex_try_regexp_lit_test_fast(
     const VmState *vm,
@@ -737,8 +748,8 @@ int ibex_try_regexp_lit_test_fast(
     }
     uint32_t pat = (uint32_t)pat_v;
     uint32_t flg = (flg_v == ETAG_UNDEFINED) ? 0u : (uint32_t)flg_v;
-    const RegExpCtorEntry *re_e = &vm->regexp_ctor_cache[(((pat >> 3) * 2654435761u) ^ ((flg >> 3) * 40503u)) & 255u];
-    if (re_e->pat_str != pat || re_e->flags_str != flg || re_e->src_str == 0u) return 0;
+    const RegExpCtorEntry *re_e = regexp_ctor_lookup(vm, pat, flg);
+    if (!re_e || re_e->src_str == 0u) return 0;
     if ((re_e->flags & (1u | 32u)) != 0u || re_e->compiled_id >= vm->num_regexp_fast) return 0;
     const RegExpFastEntry *fe = &vm->regexp_fast[re_e->compiled_id];
     if (fe->kind == 0u) return 0;
@@ -974,8 +985,8 @@ int ibex_try_call_builtin_extra(
         && ((args[1] & PTAG_MASK) == PTAG_STRING || args[1] == ETAG_UNDEFINED)) {
         uint32_t pat = (uint32_t)args[0];
         uint32_t flg = (args[1] == ETAG_UNDEFINED) ? 0u : (uint32_t)args[1];
-        const RegExpCtorEntry *re_e = &vm->regexp_ctor_cache[(((pat >> 3) * 2654435761u) ^ ((flg >> 3) * 40503u)) & 255u];
-        if (re_e->pat_str == pat && re_e->flags_str == flg && re_e->src_str != 0u
+        const RegExpCtorEntry *re_e = regexp_ctor_lookup(vm, pat, flg);
+        if (re_e && re_e->src_str != 0u
             && vm->nursery_ptr + 32u <= vm->nursery_end) {
             uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 32u;
             uint8_t *rp = cage + off;

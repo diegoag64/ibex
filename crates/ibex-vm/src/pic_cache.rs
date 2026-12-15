@@ -847,6 +847,7 @@ pub(crate) fn record_mega_put_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
     }
 }
 
+// @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — 4-way set-associative regexp_ctor_cache
 #[inline]
 pub(crate) fn record_regexp_ctor_cache(
     vm: &mut Vm,
@@ -856,11 +857,23 @@ pub(crate) fn record_regexp_ctor_cache(
     compiled_id: u32,
     flags: u32,
 ) {
-    let h = ((pat_ptr.raw() >> 3).wrapping_mul(2654435761)
-        ^ (flags_ptr.raw() >> 3).wrapping_mul(40503))
-        & 255;
+    // 64 sets x 4 ways (fixed 256 entries). High bits of full 32-bit products
+    // reduce collisions on average for regularly spaced literals and disperse
+    // low-offset flag strings. Keep in sync with regexp_ctor_lookup in dispatch_coll.c.
+    // shortcut: deterministic victim way `(hash >> 24) & 3` has no aging metadata
+    // (ping-pongs if two hot overflow keys share bits 24..25); upgrade only if a
+    // real workload saturates >4 hot patterns per 4-way set.
+    let hash = (pat_ptr.raw() >> 3).wrapping_mul(2654435761)
+        ^ (flags_ptr.raw() >> 3).wrapping_mul(2246822519);
+    let base = (hash >> 24) as usize & 252;
+    let group = &mut vm.caches.regexp_ctor_cache[base..base + 4];
+    let way = group
+        .iter()
+        .position(|e| e.pat_str == pat_ptr.raw() && e.flags_str == flags_ptr.raw())
+        .or_else(|| group.iter().position(|e| e.pat_str == 0))
+        .unwrap_or((hash >> 24) as usize & 3);
     vm.caches_dirty |= 32;
-    vm.caches.regexp_ctor_cache[h as usize] = crate::abi::RegExpCtorEntry {
+    group[way] = crate::abi::RegExpCtorEntry {
         pat_str: pat_ptr.raw(),
         flags_str: flags_ptr.raw(),
         src_str: src_ptr.raw(),
@@ -1192,3 +1205,113 @@ pub(crate) use byval::{
     has_own_shape_property, record_by_val_get, record_by_val_get_from_pic, record_by_val_get_raw, record_by_val_put,
     record_by_val_put_from_pic, try_reflect_get_fast_and_cache,
 };
+
+#[cfg(test)]
+mod regexp_ctor_cache_tests {
+    use super::record_regexp_ctor_cache;
+    use crate::{Vm, VmConfig};
+    use ibex_value::HeapPtr32;
+
+    fn set_base(pat: u32, flg: u32) -> usize {
+        let h = (pat >> 3).wrapping_mul(2654435761) ^ (flg >> 3).wrapping_mul(2246822519);
+        (h >> 24) as usize & 252
+    }
+
+    #[test]
+    fn regexp_ctor_cache_four_way_residency_gc_hole_and_flag_dispersion() {
+        let mut vm = Vm::new(VmConfig::default()).expect("vm");
+        let ns = vm.heap.nursery_start;
+        let ne = vm.heap.nursery_end;
+        let target_base = set_base(0x1000, 0);
+
+        // Find 1 nursery-range key and 5 tenured-range keys hashing to the same 4-way set.
+        let mut nursery_key = None;
+        let mut np = ns;
+        while np < ne {
+            if set_base(np, 0) == target_base {
+                nursery_key = Some(np);
+                break;
+            }
+            np += 8;
+        }
+        let nursery_key = nursery_key.expect("nursery key in target set");
+
+        let mut tenured = Vec::new();
+        let mut tp = 0x1000u32;
+        while tenured.len() < 5 && tp < ns {
+            if set_base(tp, 0) == target_base {
+                tenured.push(tp);
+            }
+            tp += 8;
+        }
+        assert_eq!(tenured.len(), 5);
+        let mk = HeapPtr32::new;
+
+        // 4 keys hashing to the same set (1 nursery in way 0 + 3 tenured in ways 1..3) coexist.
+        record_regexp_ctor_cache(&mut vm, mk(nursery_key), HeapPtr32::NULL, mk(nursery_key), 1, 0);
+        for (i, &raw) in tenured[..3].iter().enumerate() {
+            record_regexp_ctor_cache(&mut vm, mk(raw), HeapPtr32::NULL, mk(raw), i as u32 + 2, 0);
+        }
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        assert_eq!(group[0].pat_str, nursery_key);
+        for (i, &raw) in tenured[..3].iter().enumerate() {
+            assert_eq!(group[i + 1].pat_str, raw);
+        }
+
+        // Real minor-GC sweep clears only the nursery entry in way 0; tenured ways 1..3 survive.
+        crate::fast_paths_w18::sweep_nursery_caches_after_minor_gc(&mut vm);
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        assert_eq!(group[0].pat_str, 0);
+        assert_eq!(group[1].pat_str, tenured[0]);
+        assert_eq!(group[2].pat_str, tenured[1]);
+        assert_eq!(group[3].pat_str, tenured[2]);
+
+        // Updating way 2 must update in place (no duplicate written into the way 0 hole).
+        record_regexp_ctor_cache(&mut vm, mk(tenured[1]), HeapPtr32::NULL, mk(tenured[1]), 99, 1);
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        assert_eq!(group[0].pat_str, 0);
+        assert_eq!(group[2].pat_str, tenured[1]);
+        assert_eq!(group[2].compiled_id, 99);
+        assert_eq!(group.iter().filter(|e| e.pat_str == tenured[1]).count(), 1);
+
+        // Inserting a new key reuses the GC-cleared way 0 hole without evicting ways 1..3.
+        record_regexp_ctor_cache(&mut vm, mk(tenured[3]), HeapPtr32::NULL, mk(tenured[3]), 5, 0);
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        assert_eq!(group[0].pat_str, tenured[3]);
+        assert_eq!(group[1].pat_str, tenured[0]);
+        assert_eq!(group[2].pat_str, tenured[1]);
+        assert_eq!(group[3].pat_str, tenured[2]);
+
+        // Inserting another key into the full set replaces only its victim way, leaving 3 intact.
+        let before: [u32; 4] = [tenured[3], tenured[0], tenured[1], tenured[2]];
+        let h4 = (tenured[4] >> 3).wrapping_mul(2654435761);
+        let victim = (h4 >> 24) as usize & 3;
+        record_regexp_ctor_cache(&mut vm, mk(tenured[4]), HeapPtr32::NULL, mk(tenured[4]), 6, 0);
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        for way in 0..4 {
+            let expected = if way == victim { tenured[4] } else { before[way] };
+            assert_eq!(group[way].pat_str, expected);
+        }
+
+        // Record distinct low-offset flag pointers for the same pattern through production code
+        // and verify they actually occupy >= 4 distinct 4-way sets in vm.caches.regexp_ctor_cache.
+        vm.caches.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
+        let pat = mk(0x2000);
+        for (i, f) in [0u32, 0x1000, 0x1018, 0x1030, 0x1048, 0x1060].into_iter().enumerate() {
+            let f_ptr = if f == 0 { HeapPtr32::NULL } else { mk(f) };
+            record_regexp_ctor_cache(&mut vm, pat, f_ptr, pat, i as u32 + 10, i as u32);
+        }
+        let occupied_sets: std::collections::HashSet<usize> = vm
+            .caches
+            .regexp_ctor_cache
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.pat_str == 0x2000)
+            .map(|(idx, _)| idx / 4)
+            .collect();
+        assert!(
+            occupied_sets.len() >= 4,
+            "flag pointers collapsed into too few sets: {occupied_sets:?}"
+        );
+    }
+}

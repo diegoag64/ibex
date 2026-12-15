@@ -689,6 +689,11 @@ impl<'a> ModuleView<'a> {
         crate::pack::decode_arr_tmpl(self.bytes, &self.header, id)
     }
 
+    /// Decode an array literal template only if its expanded element count is at most `max_len`.
+    pub fn arr_template_bounded(&self, id: u16, max_len: usize) -> Option<Vec<LiteralConst>> {
+        crate::pack::decode_arr_tmpl_bounded(self.bytes, &self.header, id, max_len)
+    }
+
     /// Decode all exception handlers attached to function `func_id`.
     pub fn function_handlers(&self, func_id: u32) -> Option<Vec<ExceptionHandler>> {
         crate::pack_meta::decode_func_handlers(self.bytes, &self.header, func_id)

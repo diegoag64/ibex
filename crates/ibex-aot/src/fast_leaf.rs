@@ -2,12 +2,13 @@
 //!
 //! Generates `static __attribute__((always_inline)) inline int {prefix}_fast_leaf_{fn_id}(...)`
 //! for small, loop-free, exception-free leaf functions (including arithmetic, bitwise ops,
-//! upvalue/cell reads, forward branches, comparisons, read-only `GetById` PIC hits, and
-//! bump-allocated nursery objects/closures initialized solely via `PutOwnBySlot` on fresh
-//! allocations). On any non-fast operand, PIC miss, or nursery/GC-stress fallback, `FL_BAIL()`
-//! rolls back `vm->nursery_ptr` to its entry watermark and returns `0` with ZERO observable
-//! side effects (never mutating pre-existing heap cells, `budget`, or `vm` state), allowing
-//! the caller to fall through seamlessly to the exact standard `CallFrame` path.
+//! upvalue/cell reads, forward branches, comparisons, read-only `GetById`/`GetGlobalById` PIC
+//! hits, and rollback-safe unpublished-nursery allocations: `NewObjectWithBuffer`, all-numeric
+//! `NewArrayWithBuffer`, and guarded zero-argument built-in `Array()`).
+//! On any non-fast operand, PIC miss, or nursery/GC-stress fallback, `FL_BAIL()` rolls back
+//! `vm->nursery_ptr` to its entry watermark and returns `0` with ZERO observable side effects
+//! (never mutating pre-existing heap cells, `budget`, or `vm` state), allowing the caller to
+//! fall through seamlessly to the exact standard `CallFrame` path.
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — sound speculative AOT leaf inlining
 
@@ -16,6 +17,7 @@ use crate::loop_opt::canonical_f64_bits;
 use ibex_bc::ModuleView;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+#[cfg(test)] #[path = "fast_leaf_tests.rs"] mod extra_tests;
 
 /// Maximum bytecode byte length for a speculative fast-leaf function.
 pub const MAX_FAST_LEAF_CODE_LEN: u32 = 220;
@@ -99,6 +101,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Le { .. }
         | DecodedOp::Gt { .. }
         | DecodedOp::Ge { .. }
+        | DecodedOp::GetGlobalById { .. }
         | DecodedOp::GetById { .. }
         | DecodedOp::PutById { .. }
         | DecodedOp::GetByVal { .. }
@@ -128,6 +131,77 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
     }
 }
 
+// Mirrors ibex-vm/src/modules_rt.rs::ensure_arr_template (len <= 16, all F64).
+fn is_fast_numeric_array_template(view: &ModuleView<'_>, tid: u16) -> bool {
+    view.arr_template_bounded(tid, 16)
+        .is_some_and(|e| e.iter().all(|c| matches!(c, ibex_bc::LiteralConst::F64(_))))
+}
+
+fn is_global_array_zero_arg_alloc(view: &ModuleView<'_>, fa: &FuncAnalysis, idx: usize) -> bool {
+    let mut reg = match fa.insts[idx].op {
+        DecodedOp::Construct { base, argc: 0, .. } => base,
+        DecodedOp::Call0 { callee, .. } => callee,
+        _ => return false,
+    };
+    let mut i = idx;
+    while i > 0 {
+        if fa.label_pcs.contains(&fa.insts[i].pc) { return false; }
+        i -= 1;
+        let op = fa.insts[i].op;
+        if op.jump_target().is_some() { return false; }
+        match op {
+            DecodedOp::GetGlobalById { dst: gdst, atom, .. } if gdst == reg => {
+                return view.string_entry(u32::from(atom)).is_some_and(|se| !se.is_two_byte && se.raw == b"Array");
+            }
+            DecodedOp::Mov { dst: mdst, src } if mdst == reg => reg = src,
+            _ if op_use_def(op, fa.meta.num_regs).1.contains(reg) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when the entry basic block unavoidably feeds `LoadStr` into numeric-only `Add`.
+fn has_guaranteed_string_add_bail(fa: &FuncAnalysis) -> bool {
+    let mut str_mask: u32 = 0;
+    for inst in &fa.insts {
+        if fa.label_pcs.contains(&inst.pc) || inst.op.jump_target().is_some() { return false; }
+        match inst.op {
+            DecodedOp::LoadStr { dst, .. } if dst < 24 => str_mask |= 1u32 << dst,
+            DecodedOp::Mov { dst, src } if dst < 24 && src < 24 => {
+                if (str_mask & (1u32 << src)) != 0 { str_mask |= 1u32 << dst; } else { str_mask &= !(1u32 << dst); }
+            }
+            DecodedOp::Add { a, b, .. } if a < 24 && b < 24 && (str_mask & ((1u32 << a) | (1u32 << b))) != 0 => return true,
+            op => for r in op_use_def(op, fa.meta.num_regs).1.iter() { if r < 24 { str_mask &= !(1u32 << r); } },
+        }
+    }
+    false
+}
+
+fn is_fast_leaf_op_in_func(view: Option<&ModuleView<'_>>, fa: &FuncAnalysis, idx: usize) -> bool {
+    let inst = &fa.insts[idx];
+    if is_fast_leaf_op(&inst.op, inst.pc) {
+        return true;
+    }
+    let Some(view) = view else { return false; };
+    match inst.op {
+        DecodedOp::NewArrayWithBuffer { tid, .. } => is_fast_numeric_array_template(view, tid),
+        _ => is_global_array_zero_arg_alloc(view, fa, idx),
+    }
+}
+
+fn op_allocates_in_fast_leaf(op: &DecodedOp) -> bool {
+    matches!(
+        op,
+        DecodedOp::NewObjectWithBuffer { .. }
+            | DecodedOp::NewArrayWithBuffer { .. }
+            | DecodedOp::PutById { .. }
+            | DecodedOp::PutOwnBySlot { .. }
+            | DecodedOp::Construct { .. }
+            | DecodedOp::Call0 { .. }
+    )
+}
+
 /// Ops that can NEVER execute `FL_BAIL()`, safe to run after a committed `PutById`.
 fn is_infallible_post_mutation_op(op: &DecodedOp) -> bool {
     matches!(
@@ -151,13 +225,14 @@ fn is_infallible_post_mutation_op(op: &DecodedOp) -> bool {
 
 /// Returns `true` when `fa` is eligible for speculative zero-frame fast-leaf emission.
 ///
-/// Exactness invariant: every eligible function is loop-free, call-free, and handler-free,
-/// so its exact deterministic fuel cost is strictly `1` (the call entry itself).
+/// Exactness invariant: every eligible function is loop-free, handler-free, and has no nested JS
+/// calls (a guarded zero-argument built-in `Array()` allocation and literal nursery allocations
+/// charge 0 extra fuel), so its exact deterministic fuel cost is strictly `1` (the call entry).
 /// Pre-existing heap mutation (`PutById`) is permitted at most once per execution path and
 /// ONLY as a tail-commit point after which every reachable op is strictly infallible (no
 /// `FL_BAIL()` is reachable after any heap write commits). `PutOwnBySlot` is only permitted
 /// on nursery objects freshly allocated in the same straight-line block and rolled back on bailout.
-pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
+pub fn is_fast_leaf_candidate(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
     if fa.has_loops
         || !fa.handlers.is_empty()
         || (fa.meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NEEDS_ARGC)) != 0
@@ -165,6 +240,7 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
         || fa.insts.len() > MAX_FAST_LEAF_INSTS
         || fa.meta.num_regs > MAX_FAST_LEAF_REGS
         || fa.meta.num_params > 3
+        || has_guaranteed_string_add_bail(fa)
     {
         return false;
     }
@@ -178,7 +254,7 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
         if fa.label_pcs.contains(&inst.pc) {
             fresh_mask = 0;
         }
-        if !is_fast_leaf_op(&inst.op, inst.pc) {
+        if !is_fast_leaf_op_in_func(Some(view), fa, idx) {
             return false;
         }
         let cur_mut = mutated_before[idx];
@@ -255,19 +331,30 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
 /// Returns `true` when `fa` is eligible for zero-frame speculative constructor emission (`fast_ctor`).
 ///
 /// Exactness invariant:
-/// - Loop-free, call-free, handler-free, non-derived constructible function (`<= 4` params, `<= 24` regs)
-///   whose deterministic fuel cost is strictly `1` (the `Construct` entry itself).
+/// - Loop-free, handler-free, non-derived constructible function (`<= 4` params, `<= 24` regs)
+///   without nested JS calls. Rollback-safe unpublished-nursery allocations (`NewObjectWithBuffer`,
+///   numeric `NewArrayWithBuffer`, and guarded zero-argument built-in `Array()`) preserve the exact
+///   deterministic fuel cost of `1` (the outer `Construct` entry).
 /// - Requires either `FUNC_FLAG_CLASS_CTOR` or a `LoadThis` + `PutById` pattern so plain non-ctor
 ///   helper functions never inflate the per-module ctor table.
 /// - Rejects constructors with more than 12 `PutById`s onto fresh objects (the nursery `ObjectCell`
 ///   has 12 inline slots; a 13th field would unconditionally bail and waste allocation + rollback).
 /// - `PutById` onto a register proven by forward-CFG intersection to hold freshly bump-allocated
-///   nursery `this` or `NewObjectWithBuffer` is rollback-safe via `vm->nursery_ptr = _np0` on
-///   `FL_BAIL()` (inline-slot `PIC_OWN_INLINE` / `PIC_ADD_INLINE` only; zero card-table writes).
+///   nursery `this` or `NewObjectWithBuffer` is rollback-safe via `vm->nursery_ptr = _fl_np0`
+///   (and caller `_np0`) on `FL_BAIL()` (inline-slot `PIC_OWN_INLINE` / `PIC_ADD_INLINE` only;
+///   zero card-table writes).
 /// - Any `PutById` onto a non-fresh object is still restricted to a tail-commit point.
 ///
 /// @ref LLP 0004#settled-decisions-post-blind-panel — sound speculative zero-frame fast_ctor inlining
 pub fn is_fast_ctor_candidate(fa: &FuncAnalysis) -> bool {
+    is_fast_ctor_candidate_inner(None, fa)
+}
+
+pub fn is_fast_ctor_candidate_in(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
+    is_fast_ctor_candidate_inner(Some(view), fa)
+}
+
+fn is_fast_ctor_candidate_inner(view: Option<&ModuleView<'_>>, fa: &FuncAnalysis) -> bool {
     if fa.has_loops
         || !fa.handlers.is_empty()
         || (fa.meta.flags & FAST_CTOR_DISQUALIFY_FLAGS) != 0
@@ -275,6 +362,7 @@ pub fn is_fast_ctor_candidate(fa: &FuncAnalysis) -> bool {
         || fa.insts.len() > MAX_FAST_LEAF_INSTS
         || fa.meta.num_regs > MAX_FAST_LEAF_REGS
         || fa.meta.num_params > 4
+        || has_guaranteed_string_add_bail(fa)
     {
         return false;
     }
@@ -312,7 +400,7 @@ pub fn is_fast_ctor_candidate(fa: &FuncAnalysis) -> bool {
         }
     };
     for (idx, inst) in fa.insts.iter().enumerate() {
-        if !is_fast_leaf_op(&inst.op, inst.pc) {
+        if !is_fast_leaf_op_in_func(view, fa, idx) {
             return false;
         }
         if !reachable[idx] {
@@ -431,12 +519,10 @@ fn emit_fast_truthy(out: &mut String, reg: u8, out_var: &str) {
 /// True iff `fa` is emitted with `IBEX_AOT_FL_INLINE` (`static always_inline`), making it safe
 /// to define in a shared multi-shard header without duplicate strong symbols.
 pub fn is_always_inline_leaf(fa: &FuncAnalysis) -> bool {
-    let has_new_obj = fa
-        .insts
-        .iter()
-        .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
-    let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
-    fa.meta.code_len <= 24 && !has_new_obj && !has_put
+    fa.meta.code_len <= 24
+        && !fa.insts.iter().any(|i| {
+            op_allocates_in_fast_leaf(&i.op) || matches!(i.op, DecodedOp::GetGlobalById { .. })
+        })
 }
 
 /// through to the standard `CallFrame` path.
@@ -468,12 +554,7 @@ fn emit_fast_leaf_inner(
 ) {
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
-    let has_new_obj = fa
-        .insts
-        .iter()
-        .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
-    let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
-    let has_alloc = has_new_obj || has_put;
+    let has_alloc = fa.insts.iter().any(|i| op_allocates_in_fast_leaf(&i.op));
     let always_inline = !is_ctor && is_always_inline_leaf(fa);
     let fn_attr = if always_inline {
         "IBEX_AOT_FL_INLINE"
@@ -524,11 +605,14 @@ fn emit_fast_leaf_inner(
     let mut cached_objs: BTreeMap<u8, usize> = BTreeMap::new();
     let mut next_cse_id: usize = 0;
 
-    for inst in &fa.insts {
+    for (i, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         if fa.label_pcs.contains(&pc) {
             cached_objs.clear();
             let _ = writeln!(out, "L_fl_pc_{pc}: ;");
+        }
+        if crate::literal::emit_branch(out, view, fa, i, true) {
+            continue;
         }
         match inst.op {
             DecodedOp::Ret(reg) => {
@@ -813,6 +897,10 @@ fn emit_fast_leaf_inner(
                 let _ = writeln!(out, "    }} else FL_BAIL();");
             }
 
+            DecodedOp::NewArrayWithBuffer { dst, tid } => {
+                let _ = writeln!(out, "    if (__builtin_expect(!inline_new_array_buf_fast(vm, cage, {tid}u, &r{dst}), 0)) FL_BAIL();");
+            }
+
             DecodedOp::NewObjectWithBuffer { dst, tid } => {
                 let _ = writeln!(out, "    {{ ObjTmplEntry *_te = &vm->obj_tmpls[{tid}u];");
                 let _ = writeln!(out, "      if (__builtin_expect(vm->gc_stress || !_te->ready || (uint64_t)vm->nursery_ptr + (uint64_t)_te->alloc_bytes > (uint64_t)vm->nursery_end, 0)) FL_BAIL();");
@@ -855,6 +943,21 @@ fn emit_fast_leaf_inner(
                 let _ = writeln!(out, "      uint32_t _sl; memcpy(&_sl, cage + _st + 8, 4); if (__builtin_expect({idx}u >= _sl, 0)) FL_BAIL();");
                 let _ = writeln!(out, "      if ((_vm >> 16) == 0u) {{ double _dv; memcpy(&_dv, cage + _st + 16 + (size_t){idx}u * 8u, 8); r{dst} = f64_to_u64(_dv); }}");
                 let _ = writeln!(out, "      else {{ uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t){idx}u * 4u, 4); if (__builtin_expect(_sv == SV_EMPTY, 0)) FL_BAIL(); r{dst} = unpack_sv(cage, _sv); }} }}");
+            }
+
+            // @ref LLP 0007.005#1-inline-getglobalbyid-cap_fast_f64_val_14-and-top-level-math-unary-fast-path — own data only (monomorphic PIC + dict mega_get), bail on getters and missing globals
+            DecodedOp::GetGlobalById { dst, atom, ic } => {
+                let _ = writeln!(out, "    {{ const uint8_t *_g = cage + vm->global_obj; uint64_t _h; memcpy(&_h, _g, 8);");
+                let _ = writeln!(out, "      const PicEntry *_e = ics[{ic}u].entries; uint32_t _cap = (uint32_t)_h >> 16, _gsh = (uint32_t)(_h >> 32), _k, _slot, _aux;");
+                let _ = writeln!(out, "      if (__builtin_expect(_e[0].shape_id && _e[0].shape_id == _gsh, 1)) {{ _k = _e[0].kind_epoch & 0xffu; _slot = _e[0].slot; _aux = _e[0].aux_u32; }}");
+                let _ = writeln!(out, "      else if (__builtin_expect(_e[3].shape_id != 0u, 0)) {{ uint32_t _mk = (vm->cur_module_id << 16) | (uint32_t){atom}u;");
+                let _ = writeln!(out, "          const MegaGetEntry *_me = &vm->mega_get[((_gsh * 2654435761u) ^ (_mk * 40503u)) & 4094u];");
+                let _ = writeln!(out, "          if (_me->shape_id != _gsh || _me->mod_key != _mk) _me++;");
+                let _ = writeln!(out, "          if (__builtin_expect(_me->shape_id != _gsh || _me->mod_key != _mk, 0)) FL_BAIL();");
+                let _ = writeln!(out, "          _k = _me->kind_epoch & 0xffu; _slot = _me->slot; _aux = _me->aux_u32; }} else FL_BAIL();");
+                let _ = writeln!(out, "      if (_k == PIC_OWN_OVERFLOW && _aux == _cap && _slot <= UINT32_MAX - _cap) _slot += _cap;");
+                let _ = writeln!(out, "      else if (_k != PIC_OWN_INLINE || _slot >= _cap) FL_BAIL();");
+                let _ = writeln!(out, "      if (!inline_read_own_slot(cage, _g, _cap, _slot, &r{dst})) FL_BAIL(); }}");
             }
 
             DecodedOp::GetById { dst, obj, ic, .. } => {
@@ -935,6 +1038,12 @@ fn emit_fast_leaf_inner(
                 }
                 let _ = writeln!(out, "      if (__builtin_expect(!_pdone, 0)) FL_BAIL(); }}");
                 cached_objs.clear();
+            }
+
+            DecodedOp::Construct { dst, base, argc: 0 }
+            | DecodedOp::Call0 { dst, callee: base } => {
+                // @ref LLP 0004#settled-decisions-post-blind-panel — rollback-safe zero-arg built-in Array() nursery alloc
+                let _ = writeln!(out, "    if (__builtin_expect(r{base} != (PTAG_OBJECT | (uint64_t)vm->array_ctor) || !inline_try_array_ctor_fast(vm, cage, NULL, 0u, &r{dst}), 0)) FL_BAIL();");
             }
 
             DecodedOp::CallBuiltin { dst, bid: 550, base, argc: 2 } => {

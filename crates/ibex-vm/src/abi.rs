@@ -203,7 +203,7 @@ impl Default for RegExpFastEntry {
 unsafe impl Send for RegExpFastEntry {}
 unsafe impl Sync for RegExpFastEntry {}
 
-/// 24-byte direct-mapped cache entry for C fast-path `RegExp(patStr, flagsStr)` literal allocation.
+/// 24-byte 4-way set-associative (64 sets x 4 ways) cache entry for C fast-path `RegExp(patStr, flagsStr)` literal allocation.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct RegExpCtorEntry {
@@ -649,7 +649,8 @@ pub struct VmState {
     pub cage_size: u32,
     /// 1024-entry direct-mapped megamorphic `PutById` cache (cleared on GC / proto_epoch bump).
     pub mega_put: *mut MegaGetEntry,
-    /// 64-entry direct-mapped C `RegExp(pat, flags)` literal allocation cache (cleared on GC).
+    /// 256-entry 4-way set-associative (64 sets x 4 ways) C `RegExp(pat, flags)` literal allocation cache
+    /// (minor GC clears nursery entries per way unless `proto_epoch` bumps; cleared on major GC / reset).
     pub regexp_ctor_cache: *mut RegExpCtorEntry,
     /// Cached `proto_epoch` where `RegExp.prototype` (`Symbol.replace`/`exec`/`global`/`unicode`) is unmodified.
     pub regexp_replace_valid_epoch: u32,

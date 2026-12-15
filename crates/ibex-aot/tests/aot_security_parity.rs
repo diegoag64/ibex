@@ -336,3 +336,142 @@ console.log(counter + ":" + acc + ":" + lastObj.v + ":" + lastStr + ":" + Math.r
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+#[test]
+fn aot_typed_loop_canonicalizes_noncanonical_nan_stores_in_f64_and_packed_double() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("typed_nan_canon");
+    // Exercise non-canonical NaN payloads above FIRST_TAG_BITS (0xfff90000_00000000):
+    // 0xfff98000_00000001 (ETAG_UNDEFINED) and 0xfffe0000_00000000 (PTAG_OBJECT),
+    // plus Float32Array quiet-NaN payloads (0xffffffff / 0xffc00001) widened to f64
+    // across all three 64-bit store emitters:
+    // 1. uniform chunked loop (`Float64Array -> Float64Array` / `PackedDouble`),
+    // 2. mixed-pair chunked loop (`Float32Array -> Float64Array` / `PackedDouble`),
+    // 3. per-iteration fallback (3-array loop `copyThree`).
+    let src = r#"
+function copyPair(dst, src, n) {
+  for (let i = 0; i < n; i++) dst[i] = src[i];
+}
+function copyThree(dst, src, idx, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    dst[i] = src[i];
+    s += idx[i];
+  }
+  return s;
+}
+function hexF64(arr, count) {
+  const u32 = new Uint32Array(arr.buffer);
+  let out = "";
+  for (let i = 0; i < count; i++) {
+    out += u32[i * 2 + 1].toString(16) + ":" + u32[i * 2].toString(16) + ",";
+  }
+  return out;
+}
+
+const src = new Float64Array(8);
+const srcU32 = new Uint32Array(src.buffer);
+srcU32[0] = 0x00000001; srcU32[1] = 0xfff98000; // ETAG_UNDEFINED payload
+srcU32[2] = 0x00000000; srcU32[3] = 0xfffe0000; // PTAG_OBJECT payload
+srcU32[4] = 0x00000005; srcU32[5] = 0xfff98000;
+srcU32[6] = 0x00000007; srcU32[7] = 0xfffe0000;
+src[4] = 1.5; src[5] = -0.0; src[6] = 2.25; src[7] = -3.5;
+
+// 1. Uniform chunked path: Float64Array -> Float64Array & Float64Array -> PackedDouble
+const dstF64 = new Float64Array(8);
+copyPair(dstF64, src, 8);
+const packed = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
+copyPair(packed, src, 8);
+let pTypes = "";
+for (let i = 0; i < 8; i++) {
+  const v = packed[i];
+  pTypes += (typeof v) + ":" + (Number.isNaN(v) ? "NaN" : (Object.is(v, -0) ? "-0" : v)) + ",";
+}
+// Exercise raw-bit PackedDouble consumer (`Array.prototype.sort` `read_sort_elem`):
+// without canonicalization, 0xfff98000.../0xfffe0000... would surface as non-number tags.
+let nonNumInSort = 0;
+packed.sort((a, b) => {
+  if (typeof a !== "number" || typeof b !== "number") nonNumInSort++;
+  return 0;
+});
+
+// 2. Mixed-pair chunked path (arr_regs.len() == 2): Float32Array -> Float64Array & PackedDouble
+const f32 = new Float32Array(8);
+const f32U32 = new Uint32Array(f32.buffer);
+f32U32[0] = 0xffffffff; f32U32[1] = 0xffc00001;
+f32U32[2] = 0xfff80001; f32U32[3] = 0xffc00007;
+f32[4] = 1.5; f32[5] = -0.0; f32[6] = 2.25; f32[7] = -3.5;
+const dstMixPair = new Float64Array(8);
+copyPair(dstMixPair, f32, 8);
+const packedF32 = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
+copyPair(packedF32, f32, 8);
+let pF32 = "";
+for (let i = 0; i < 6; i++) {
+  const v = packedF32[i];
+  pF32 += (typeof v) + ":" + (Number.isNaN(v) ? "NaN" : (Object.is(v, -0) ? "-0" : v)) + ",";
+}
+packedF32.sort((a, b) => {
+  if (typeof a !== "number" || typeof b !== "number") nonNumInSort++;
+  return 0;
+});
+
+// 3. Per-iteration fallback path (arr_regs.len() == 3)
+const dstThree = new Float64Array(8);
+const idx = new Int32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+const sum = copyThree(dstThree, src, idx, 8);
+
+console.log([
+  hexF64(dstF64, 8),
+  pTypes,
+  hexF64(dstMixPair, 6),
+  pF32,
+  hexF64(dstThree, 6),
+  sum,
+  nonNumInSort,
+].join("|"));
+"#;
+    let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+    // Pin emitter selection so future loop-detector changes cannot silently bypass these 3 paths.
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(
+        c_src.contains("switch (_utk)")
+            && c_src.contains("switch (_mpair)")
+            && c_src.contains("uint64_t _dv = f64_to_u64(_d")
+            && c_src.contains("uint64_t _tv = f64_to_u64(_d"),
+        "expected uniform, mixed-pair, and per-iteration typed-loop canonicalized 64-bit stores in emitted C"
+    );
+    let interp_out = run_interpreted(&ibc);
+    // Verify interpreter canonicalized all four leading NaNs to 7ff80000:0, preserved -0.0,
+    // and observed zero non-number values inside Array.prototype.sort.
+    assert!(
+        interp_out.starts_with("7ff80000:0,7ff80000:0,7ff80000:0,7ff80000:0,"),
+        "unexpected interpreter output: {interp_out}"
+    );
+    assert!(
+        interp_out.contains("number:-0,") && interp_out.ends_with("|0"),
+        "expected -0.0 preservation and 0 non-number sort elements: {interp_out}"
+    );
+    for ubsan in [false, true] {
+        let bin = dir
+            .path()
+            .join(if ubsan { "typed_nan_canon_ubsan" } else { "typed_nan_canon_o2" })
+            .with_extension(EXE_EXTENSION);
+        ibex_aot::compile_aot_binary(
+            &ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(rt.clone()),
+                ubsan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = Command::new(&bin).output().unwrap();
+        assert!(
+            out.status.success(),
+            "AOT (ubsan={ubsan}) binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

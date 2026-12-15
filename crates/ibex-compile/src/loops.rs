@@ -610,6 +610,13 @@ impl<'a> Lower<'_, '_, 'a> {
                 }),
                 "<=" if numeric => Some(Opcode::JLeN),
                 ">" if numeric => Some(Opcode::JLessN),
+                // Inputs are evaluated left to right below. Swapping their registers can
+                // only reorder observable ToPrimitive calls if both values are objects.
+                ">" if crate::facts::is_primitive_expr(&test.left, self.analysis)
+                    || crate::facts::is_primitive_expr(&test.right, self.analysis) =>
+                {
+                    Some(Opcode::JLess)
+                }
                 ">=" if numeric => Some(Opcode::JLeN),
                 "===" => Some(if when_true {
                     Opcode::JStrictEq

@@ -215,15 +215,13 @@ pub(crate) fn emit_typed_numeric_loop(
         }
     }
 
-    // Fast fuel-chunked, bounds-hoisted, kind-specialized auto-vectorizable path:
-    // Applies to `for (let i = 0; i < n; i++)` where all array accesses index strictly by `ra`,
-    // `ra` is not mutated inside the body, and no non-carried temporary is live at `loop_top`.
-    let simple_vec_eligible = !captured
+    // Direct stores only. The chunk emitter separately proves any non-counter reads.
+    let chunk_eligible = !captured
         && inc_at_backedge
         && !is_le
         && !arr_regs.is_empty()
         && body.iter().all(|inst| match inst.op {
-            DecodedOp::GetByVal { key, dst, .. } => key == ra && dst != ra,
+            DecodedOp::GetByVal { dst, .. } => dst != ra,
             DecodedOp::PutByVal { key, .. } => key == ra,
             _ => {
                 let (_, defs) = crate::analyze::op_use_def(inst.op, 256);
@@ -234,7 +232,7 @@ pub(crate) fn emit_typed_numeric_loop(
             .iter()
             .all(|&r| r == ra || r == rb || live_in_set.contains(&r) || !live_at_loop_top.contains(r));
 
-    if simple_vec_eligible {
+    if chunk_eligible {
         emit_vectorizable_typed_chunk_loop(
             out,
             view,
@@ -330,7 +328,7 @@ pub(crate) fn emit_typed_numeric_loop(
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 6u) {{ uint32_t _uv = (uint32_t)js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 4u, &_uv, 4); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 0u) {{ _tdp_{obj}[_ix] = (uint8_t)js_to_i32(_d{val}); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 2u) {{ double _cv = _d{val}; _tdp_{obj}[_ix] = (_cv <= 0.0 || _cv != _cv) ? 0u : ((_cv >= 255.0) ? 255u : (uint8_t)rint(_cv)); }}");
-                let _ = writeln!(out, "                  else if (_ttk_{obj} == 8u || _ttk_{obj} == 255u) {{ double _dv = _d{val}; memcpy(_tdp_{obj} + (size_t)_ix * 8u, &_dv, 8); }}");
+                let _ = writeln!(out, "                  else if (_ttk_{obj} == 8u || _ttk_{obj} == 255u) {{ uint64_t _dv = f64_to_u64(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 8u, &_dv, 8); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 5u) {{ int32_t _iv = js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 4u, &_iv, 4); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 1u) {{ _tdp_{obj}[_ix] = (uint8_t)(int8_t)js_to_i32(_d{val}); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 3u) {{ int16_t _iv = (int16_t)js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 2u, &_iv, 2); }}");
@@ -461,10 +459,33 @@ fn emit_vectorizable_typed_chunk_loop(
         .filter(|&r| r != ra && live_in_set.contains(&r))
         .collect();
 
+    let indirect = body.iter().any(|inst| matches!(
+        inst.op, DecodedOp::GetByVal { key, .. } if key != ra
+    ));
+    let affine = if indirect {
+        if !carried.is_empty() {
+            return;
+        }
+        let Some(reads) = loop_opt_affine::analyze(body, ra, arr_regs) else {
+            return;
+        };
+        Some(reads)
+    } else {
+        None
+    };
+
     // Check integer bounds [0, lim), budget > 0, uniform TypedArrayKind, all bounds <= _tlen,
     // and no partial overlap between written arrays and any other array.
     let _ = writeln!(out, "            if (__builtin_expect(_d{ra} >= 0.0 && _d{ra} <= 2147483646.0 && {lim_var} >= 0.0 && {lim_var} <= 2147483647.0 && budget > 0u, 1)) {{");
     let _ = writeln!(out, "                uint32_t _vi = (uint32_t)_d{ra}, _vlim = (uint32_t){lim_var};");
+    if let Some(reads) = affine {
+        reads.emit_guard(out, ra, lim_var);
+        emit_chunk_head(out);
+        reads.emit_body(out, view, body, ra);
+        emit_chunk_tail(out, ra, &carried, loop_top, live_at_loop_top, nregs, frame_backed, prefix);
+        out.push_str("                }\n            }\n");
+        return;
+    }
     let mut bounds_cond = format!(
         "(double)_vi == _d{ra} && (double)_vlim == {lim_var} && _vi + 1u < _vlim && _vlim <= _tlen_{first_arr}"
     );
@@ -547,11 +568,12 @@ fn emit_vectorizable_typed_chunk_loop(
         out,
         "                    if (__builtin_expect((_utk == 7u || _utk == 8u || _utk == 5u || _utk == 6u || _utk == 0u || _utk == 2u) && ({no_overlap}), 1)) {{"
     );
-    let _ = writeln!(out, "                        while (_vi + 1u < _vlim) {{");
-    let _ = writeln!(out, "                            uint32_t _rem = (_vlim - 1u) - _vi;");
-    let _ = writeln!(out, "                            uint32_t _chunk = _rem < budget ? _rem : budget;");
-    let _ = writeln!(out, "                            uint32_t _vend = _vi + _chunk;");
+    emit_chunk_head(out);
     let _ = writeln!(out, "                            switch (_utk) {{");
+    let bits = loop_opt_bits::bitwise_cases(body, ra, live_in_set);
+    if let Some(code) = &bits {
+        out.push_str(code);
+    }
     for &(kind_id, c_ty, is_float) in &[
         (7u16, "float", true),
         (8u16, "double", true),
@@ -560,6 +582,9 @@ fn emit_vectorizable_typed_chunk_loop(
         (0u16, "uint8_t", false),
         (2u16, "uint8_t", false),
     ] {
+        if bits.is_some() && matches!(kind_id, 5 | 6) {
+            continue;
+        }
         let _ = writeln!(out, "                            case {kind_id}u: {{");
         let _ = writeln!(out, "#if defined(__clang__)");
         let _ = writeln!(out, "#pragma clang loop vectorize(enable) interleave(enable)");
@@ -590,15 +615,17 @@ fn emit_vectorizable_typed_chunk_loop(
                         _ => 4,
                     };
                     if is_float {
-                        let conv = if kind_id == 7 {
-                            format!("f64_to_f32_safe(_d{val})")
+                        if kind_id == 7 {
+                            let _ = writeln!(
+                                out,
+                                "                                    {{ float _tv = f64_to_f32_safe(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 4u, &_tv, 4); }}"
+                            );
                         } else {
-                            format!("({c_ty})_d{val}")
-                        };
-                        let _ = writeln!(
-                            out,
-                            "                                    {{ {c_ty} _tv = {conv}; memcpy(_tdp_{obj} + (size_t)_k * {elem_sz}u, &_tv, {elem_sz}); }}"
-                        );
+                            let _ = writeln!(
+                                out,
+                                "                                    {{ uint64_t _tv = f64_to_u64(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 8u, &_tv, 8); }}"
+                            );
+                        }
                     } else if kind_id == 2 {
                         let _ = writeln!(
                             out,
@@ -638,33 +665,7 @@ fn emit_vectorizable_typed_chunk_loop(
     }
     let _ = writeln!(out, "                            default: break;");
     let _ = writeln!(out, "                            }}");
-    let _ = writeln!(out, "                            _vi = _vend;");
-    let _ = writeln!(out, "                            budget -= _chunk;");
-    let _ = writeln!(out, "                            if (__builtin_expect(budget == 0u, 0)) {{");
-    let _ = writeln!(out, "                                vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
-    let _ = writeln!(out, "                                budget = ibex_slow_budget(vm);");
-    let _ = writeln!(out, "                                if (__builtin_expect(budget == 0u, 0)) {{");
-    let _ = writeln!(out, "                                    r{ra} = f64_to_u64((double)_vi);");
-    for &r in &carried {
-        let _ = writeln!(out, "                                    r{r} = f64_to_u64(_d{r});");
-    }
-    emit_live_spill_line(
-        out,
-        "                                    ",
-        live_at_loop_top,
-        loop_top,
-        nregs,
-        frame_backed,
-        prefix,
-    );
-    let _ = writeln!(out, "                                    vm->paused_regs = fp->regs;");
-    let _ = writeln!(out, "                                    vm->paused_ics = fm->ics;");
-    let _ = writeln!(out, "                                    vm->fuel_budget_left = 0u;");
-    let _ = writeln!(out, "                                    return DISPATCH_BUDGET;");
-    let _ = writeln!(out, "                                }}");
-    let _ = writeln!(out, "                            }}");
-    let _ = writeln!(out, "                        }}");
-    let _ = writeln!(out, "                        _d{ra} = (double)_vi;");
+    emit_chunk_tail(out, ra, &carried, loop_top, live_at_loop_top, nregs, frame_backed, prefix);
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                    }}");
     if arr_regs.len() == 2 {
@@ -685,6 +686,55 @@ fn emit_vectorizable_typed_chunk_loop(
     }
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }}");
+}
+
+fn emit_chunk_head(out: &mut String) {
+    let _ = writeln!(out, "                        while (_vi + 1u < _vlim) {{");
+    let _ = writeln!(out, "                            uint32_t _rem = (_vlim - 1u) - _vi;");
+    let _ = writeln!(out, "                            uint32_t _chunk = _rem < budget ? _rem : budget;");
+    let _ = writeln!(out, "                            uint32_t _vend = _vi + _chunk;");
+}
+
+// @ref LLP 0004#settled-decisions-post-blind-panel — keep the last iteration scalar.
+// The counter at a pause names the next iteration, including for a one-unit grant.
+#[allow(clippy::too_many_arguments)]
+fn emit_chunk_tail(
+    out: &mut String,
+    ra: u8,
+    carried: &[u8],
+    loop_top: usize,
+    live_at_loop_top: RegSet,
+    nregs: usize,
+    frame_backed: bool,
+    prefix: &str,
+) {
+    let _ = writeln!(out, "                            _vi = _vend;");
+    let _ = writeln!(out, "                            budget -= _chunk;");
+    let _ = writeln!(out, "                            if (__builtin_expect(budget == 0u, 0)) {{");
+    let _ = writeln!(out, "                                vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
+    let _ = writeln!(out, "                                budget = ibex_slow_budget(vm);");
+    let _ = writeln!(out, "                                if (__builtin_expect(budget == 0u, 0)) {{");
+    let _ = writeln!(out, "                                    r{ra} = f64_to_u64((double)_vi);");
+    for &r in carried {
+        let _ = writeln!(out, "                                    r{r} = f64_to_u64(_d{r});");
+    }
+    emit_live_spill_line(
+        out,
+        "                                    ",
+        live_at_loop_top,
+        loop_top,
+        nregs,
+        frame_backed,
+        prefix,
+    );
+    let _ = writeln!(out, "                                    vm->paused_regs = fp->regs;");
+    let _ = writeln!(out, "                                    vm->paused_ics = fm->ics;");
+    let _ = writeln!(out, "                                    vm->fuel_budget_left = 0u;");
+    let _ = writeln!(out, "                                    return DISPATCH_BUDGET;");
+    let _ = writeln!(out, "                                }}");
+    let _ = writeln!(out, "                            }}");
+    let _ = writeln!(out, "                        }}");
+    let _ = writeln!(out, "                        _d{ra} = (double)_vi;");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -750,7 +800,7 @@ fn emit_mixed_pair_typed_chunk_loop(
             match inst.op {
                 DecodedOp::GetByVal { dst, obj, .. } => {
                     let k = if obj == a0 { k0 } else { k1 };
-                    emit_typed_load(out, obj, dst, k, "                                        ");
+                    emit_typed_load(out, obj, dst, k, "_k", "                                        ");
                 }
                 DecodedOp::PutByVal { obj, val, .. } => {
                     let k = if obj == a0 { k0 } else { k1 };
@@ -809,19 +859,19 @@ fn emit_mixed_pair_typed_chunk_loop(
     let _ = writeln!(out, "                    }}");
 }
 
-fn emit_typed_load(out: &mut String, obj: u8, dst: u8, kind_id: u16, indent: &str) {
+fn emit_typed_load(out: &mut String, obj: u8, dst: u8, kind_id: u16, index: &str, indent: &str) {
     match kind_id {
         0 | 2 => {
-            let _ = writeln!(out, "{indent}_d{dst} = (double)_tdp_{obj}[_k];");
+            let _ = writeln!(out, "{indent}_d{dst} = (double)_tdp_{obj}[{index}];");
         }
         5 => {
-            let _ = writeln!(out, "{indent}{{ int32_t _tv; memcpy(&_tv, _tdp_{obj} + (size_t)_k * 4u, 4); _d{dst} = (double)_tv; }}");
+            let _ = writeln!(out, "{indent}{{ int32_t _tv; memcpy(&_tv, _tdp_{obj} + (size_t){index} * 4u, 4); _d{dst} = (double)_tv; }}");
         }
         7 => {
-            let _ = writeln!(out, "{indent}{{ float _tv; memcpy(&_tv, _tdp_{obj} + (size_t)_k * 4u, 4); _d{dst} = (double)_tv; }}");
+            let _ = writeln!(out, "{indent}{{ float _tv; memcpy(&_tv, _tdp_{obj} + (size_t){index} * 4u, 4); _d{dst} = (double)_tv; }}");
         }
         _ => {
-            let _ = writeln!(out, "{indent}{{ double _tv; memcpy(&_tv, _tdp_{obj} + (size_t)_k * 8u, 8); _d{dst} = _tv; }}");
+            let _ = writeln!(out, "{indent}{{ double _tv; memcpy(&_tv, _tdp_{obj} + (size_t){index} * 8u, 8); _d{dst} = _tv; }}");
         }
     }
 }
@@ -841,13 +891,19 @@ fn emit_typed_store(out: &mut String, obj: u8, val: u8, kind_id: u16, indent: &s
             let _ = writeln!(out, "{indent}{{ float _tv = f64_to_f32_safe(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 4u, &_tv, 4); }}");
         }
         _ => {
-            let _ = writeln!(out, "{indent}{{ double _tv = _d{val}; memcpy(_tdp_{obj} + (size_t)_k * 8u, &_tv, 8); }}");
+            let _ = writeln!(out, "{indent}{{ uint64_t _tv = f64_to_u64(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 8u, &_tv, 8); }}");
         }
     }
 }
 
 
+#[path = "loop_opt_affine.rs"]
+mod loop_opt_affine;
+
 #[path = "loop_opt_typed_vec.rs"]
 mod loop_opt_typed_vec;
 pub(crate) use loop_opt_typed_vec::emit_typed_sum_loop;
 use loop_opt_typed_vec::*;
+
+#[path = "loop_opt_bits.rs"]
+mod loop_opt_bits;

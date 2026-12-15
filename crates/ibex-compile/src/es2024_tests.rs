@@ -72,6 +72,23 @@ fn async_values_arrows_and_rejected_awaits() {
             "7",
         ),
         (
+            r#"async function benchMain() {
+                const log = [];
+                async function run(i) {
+                    log.push(i);
+                    if (i === 0) return;
+                    try {
+                        await i;
+                        if (i === 2) await Promise.reject(i);
+                        log.push(i + 10);
+                    } catch (e) { log.push(e + 20); }
+                }
+                await Promise.all([run(0), run(1), run(2)]);
+                return log.join(",");
+            }"#,
+            "0,1,2,11,22",
+        ),
+        (
             "let x=0;async function f(){try{return await Promise.resolve(4);}finally{x=3;}}async function benchMain(){return (await f())+x;}",
             "7",
         ),
@@ -339,6 +356,28 @@ fn iterator_close_handles_returns_throws_and_custom_array_iterators() {
         (
             "function benchMain(){let n=0;outer:for(const x of [1,2]){for(const y of [3,4]){n++;continue outer;}}return n;}",
             "2",
+        ),
+        (
+            r#"function benchMain() {
+                const log = [];
+                function* source() { try { yield 1; yield 2; } finally { log.push("close"); } }
+                function* drain(mode) {
+                    for (const x of source()) {
+                        yield x;
+                        if (mode === 1) break;
+                        if (mode === 2) return 9;
+                        if (mode === 3) throw 7;
+                    }
+                    return 0;
+                }
+                for (const mode of [0, 1, 2, 3]) {
+                    const g = drain(mode);
+                    try { let r; do { r = g.next(); } while (!r.done); log.push(r.value); }
+                    catch (e) { log.push(e); }
+                }
+                return log.join(",");
+            }"#,
+            "close,0,close,0,close,9,close,7",
         ),
     ] {
         check(source, expected);

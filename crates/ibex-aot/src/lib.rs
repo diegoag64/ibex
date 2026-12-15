@@ -14,6 +14,7 @@ pub mod emit_ic;
 pub mod fast_leaf;
 pub mod leaf_cache;
 mod leaf_link;
+mod literal;
 pub mod loop_opt;
 pub mod loop_opt_call;
 pub mod loop_opt_int;
@@ -163,7 +164,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
                 }
-                if fast_leaf::is_fast_ctor_candidate(&fa) {
+                if fast_leaf::is_fast_ctor_candidate_in(&view, &fa) {
                     fast_ctors.push(id);
                 }
                 if loop_opt_call::is_pure_numeric_leaf(&fa) {

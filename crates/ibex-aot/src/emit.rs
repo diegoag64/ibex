@@ -405,6 +405,9 @@ pub fn emit_function(
         if let Some(cl) = counted && !captured {
             emit_loop(out, cl);
         }
+        if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
+            continue;
+        }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
     }
 
@@ -636,10 +639,10 @@ fn emit_inst(
         DecodedOp::Neq { dst, a, b } => emit_abs_eq(out, ctx, inst_idx, pc, dst, a, b, true, live_after),
         DecodedOp::StrictEq { dst, a, b } => emit_strict_eq(out, ctx, inst_idx, pc, dst, a, b, false, live_after),
         DecodedOp::StrictNeq { dst, a, b } => emit_strict_eq(out, ctx, inst_idx, pc, dst, a, b, true, live_after),
-        DecodedOp::Lt { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, "<", "ibex_slow_lt", false, live_after),
-        DecodedOp::Le { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, "<=", "ibex_slow_le", false, live_after),
-        DecodedOp::Gt { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, ">", "ibex_slow_lt", true, live_after),
-        DecodedOp::Ge { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, ">=", "ibex_slow_le", true, live_after),
+        DecodedOp::Lt { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, "<", "ibex_slow_lt", live_after),
+        DecodedOp::Le { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, "<=", "ibex_slow_le", live_after),
+        DecodedOp::Gt { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, ">", "ibex_slow_gt", live_after),
+        DecodedOp::Ge { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, ">=", "ibex_slow_ge", live_after),
 
         DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => {
             if target <= pc {
@@ -1061,7 +1064,12 @@ fn emit_inst(
             }
         }
         DecodedOp::InstanceOf { dst, lhs, rhs } => {
-            let _ = write!(out, "    {{ uint32_t _ir = 0u; if (__builtin_expect(ibex_rt_instanceof_fast(vm, cage, r{lhs}, r{rhs}, &_ir), 1)) {{ r{dst} = ETAG_BOOL | _ir; }} else {{ ");
+            // @ref LLP 0004#inline-direct-instanceof-probe-2026-12-14 — inline bounded instanceof probe outside OOL functions
+            let _ = write!(out, "    {{ uint32_t _ir = 0u; if (__builtin_expect(");
+            if !ctx.use_ool_helpers {
+                let _ = write!(out, "aot_instanceof_direct(vm, cage, r{lhs}, r{rhs}, &_ir) || ");
+            }
+            let _ = write!(out, "ibex_rt_instanceof_fast(vm, cage, r{lhs}, r{rhs}, &_ir), 1)) {{ r{dst} = ETAG_BOOL | _ir; }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_instanceof(vm, r{lhs}, r{rhs});"), &format!("r{dst} = ETAG_BOOL | _r;"));
             let _ = writeln!(out, " }} }}");
         }

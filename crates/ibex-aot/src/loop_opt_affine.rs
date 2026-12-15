@@ -1,0 +1,182 @@
+//! Hoisted bounds for a disjoint typed-array transform. No TypeScript hints.
+
+use super::{emit_typed_load, emit_typed_store, emit_unboxed_body};
+use crate::analyze::{DecodedOp, Inst};
+use ibex_bc::ModuleView;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+#[derive(Clone, Copy)]
+struct Index {
+    scale: i32,
+    offset: i32,
+}
+
+impl Index {
+    // Bound intermediate expressions too. Even at INT32_MAX every accepted
+    // multiply and add is exact in JS and in the signed 64-bit range check.
+    fn new(scale: i32, offset: i32) -> Option<Self> {
+        ((0..=8).contains(&scale) && (-16..=16).contains(&offset)).then_some(Self { scale, offset })
+    }
+
+    fn multiply(self, other: Self) -> Option<Self> {
+        if self.scale != 0 && other.scale != 0 {
+            return None;
+        }
+        Self::new(
+            self.scale * other.offset + other.scale * self.offset,
+            self.offset * other.offset,
+        )
+    }
+}
+
+pub(super) struct Reads {
+    input: u8,
+    output: u8,
+    scale: i32,
+    offsets: BTreeMap<usize, i32>,
+}
+
+/// @ref LLP 0031.011#recognition-and-exits — only reaching definitions prove indices.
+/// The caller has already ruled out control flow, counter writes and carried state.
+pub(super) fn analyze(body: &[Inst], counter: u8, arrays: &[(u8, bool)]) -> Option<Reads> {
+    use DecodedOp::*;
+    let (input, output) = match *arrays {
+        [(a, false), (b, true)] | [(b, true), (a, false)] => (a, b),
+        _ => return None,
+    };
+    let (store, ops) = body.split_last()?;
+    if !matches!(store.op,PutByVal{obj,key,val} if obj==output && key==counter && val!=counter) {
+        return None;
+    }
+    let mut facts = [None; 256];
+    facts[counter as usize] = Index::new(1, 0);
+    let mut offsets = BTreeMap::new();
+    let mut scale = None;
+    for inst in ops {
+        let (dst, fact) = match inst.op {
+            LoadI8 { dst, imm } => (dst, Index::new(0, imm.into())),
+            LoadI32 { dst, imm } => (dst, Index::new(0, imm)),
+            Mov { dst, src } => (dst, facts[src as usize]),
+            AddI8N { dst, src, imm } => (
+                dst,
+                facts[src as usize].and_then(|x| Index::new(x.scale, x.offset + i32::from(imm))),
+            ),
+            Mul { dst, a, b } | MulN { dst, a, b } => (
+                dst,
+                facts[a as usize]
+                    .zip(facts[b as usize])
+                    .and_then(|(x, y)| x.multiply(y)),
+            ),
+            GetByVal { dst, obj, key } if obj == input => {
+                let index = facts[key as usize]?;
+                if index.scale == 0 || *scale.get_or_insert(index.scale) != index.scale {
+                    return None;
+                }
+                offsets.insert(inst.pc, index.offset);
+                (dst, None)
+            }
+            LoadZero(dst)
+            | LoadConstF64 { dst, .. }
+            | Add { dst, .. }
+            | AddN { dst, .. }
+            | Sub { dst, .. }
+            | SubN { dst, .. }
+            | Neg { dst, .. } => (dst, None),
+            _ => return None,
+        };
+        facts[dst as usize] = fact;
+    }
+    Some(Reads {
+        input,
+        output,
+        scale: scale?,
+        offsets,
+    })
+}
+
+impl Reads {
+    pub(super) fn emit_guard(&self, out: &mut String, counter: u8, limit: &str) {
+        let (a, b, s) = (self.input, self.output, self.scale);
+        let min = self.offsets.values().min().unwrap();
+        let max = self.offsets.values().max().unwrap();
+        // Compare the gap between base addresses to the earlier view's length.
+        // Adding a byte count to an address could wrap on a 32-bit host.
+        let _ = writeln!(out, "                /* affine typed reads */");
+        let _ = writeln!(
+            out,
+            "                const uintptr_t _src = (uintptr_t)_tdp_{a}, _dst = (uintptr_t)_tdp_{b};"
+        );
+        let _ = writeln!(
+            out,
+            "                const int _float_pair = _ttk_{a} == 7u && _ttk_{b} == 7u;"
+        );
+        let _ = writeln!(
+            out,
+            "                const uint64_t _width = _float_pair ? 4u : 1u;"
+        );
+        let _ = writeln!(
+            out,
+            "                if ((_float_pair || (_ttk_{a} == 0u && _ttk_{b} == 2u))"
+        );
+        let _ = writeln!(
+            out,
+            "                    && !signbit(_d{counter}) && (double)_vi == _d{counter} && (double)_vlim == {limit}"
+        );
+        let _ = writeln!(
+            out,
+            "                    && _vi + 1u < _vlim && _vlim <= _tlen_{b}"
+        );
+        let _ = writeln!(
+            out,
+            "                    && (int64_t)_vi * {s} + ({min}) >= 0"
+        );
+        let _ = writeln!(
+            out,
+            "                    && ((int64_t)_vlim - 1) * {s} + ({max}) < (int64_t)_tlen_{a}"
+        );
+        let _ = writeln!(
+            out,
+            "                    && (_src < _dst ? _dst - _src >= _width * _tlen_{a} : _src - _dst >= _width * _tlen_{b})) {{"
+        );
+    }
+
+    pub(super) fn emit_body(
+        &self,
+        out: &mut String,
+        view: &ModuleView<'_>,
+        body: &[Inst],
+        counter: u8,
+    ) {
+        let ind = "                                    ";
+        for (cond, read, write) in [("if (_float_pair)", 7, 7), ("else", 0, 2)] {
+            let _ = writeln!(out, "                            {cond} {{");
+            out.push_str(
+                "                                for (uint32_t _k = _vi; _k < _vend; ++_k) {\n",
+            );
+            let _ = writeln!(out, "{ind}int32_t _ic = (int32_t)_k;");
+            for inst in body {
+                match inst.op {
+                    DecodedOp::GetByVal { obj, dst, .. } => {
+                        let index = format!(
+                            "((size_t)((int64_t)_k * {} + ({})))",
+                            self.scale, self.offsets[&inst.pc]
+                        );
+                        emit_typed_load(out, obj, dst, read, &index, ind);
+                    }
+                    DecodedOp::PutByVal { obj, val, .. } => {
+                        emit_typed_store(out, obj, val, write, ind)
+                    }
+                    _ => emit_unboxed_body(
+                        out,
+                        view,
+                        core::slice::from_ref(inst),
+                        Some(counter),
+                        ind,
+                    ),
+                }
+            }
+            out.push_str("                                }\n                            }\n");
+        }
+    }
+}
