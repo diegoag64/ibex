@@ -103,6 +103,10 @@ All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on t
 5. **Sound Specializations (Fork 4):** Never treat opcode names (`AddN`, etc.) as unconditional type proofs—guard `< FIRST_TAG_BITS` or prove via reaching definitions. Always canonicalize NaN via `f64_to_u64`, preserve `-0.0`, avoid signed `int32_t` overflow UB, check `Uint8Array` / `PackedDouble` bounds and aliasing across safepoint-free loop bodies, and chunk counted numeric loops by `min(trip, budget)` so Clang auto-vectorizes while charging exact 1-unit-per-backedge fuel.
 6. **Interpreter Prerequisite Fixes:** Guard `(int32_t)` range in `pack_sv` (`dispatch_abi.h`) and `L_get_by_val`/`L_put_by_val` (`dispatch.c`), and ensure slow `ibex_slow_to_number` paths in `dispatch.c` call `PREP_SLOW()` + `CHECK_SLOW_STATUS()`.
 
+### Budget refill and backing storage
+
+A positive return from `ibex_slow_budget` continues native execution with the same live backing addresses, permissions and lengths. Do not enter guest code, collect, detach or resize a view on that path. Profiler sampling receives a read-only VM reference. A zero return exits the chunk and spills live values for dispatch. Never retain a raw pointer across a pause. See [LLP 0031.011](0031.011-affine-typed-reads.rfc.md#experiment-revision).
+
 ## Implementation Status (2026-12-02)
 
 Implemented in `crates/ibex-aot`, `crates/ibex-aot-rt`, `crates/ibex-vm/src/aot_rt.rs`, and `ibex3c --aot` / `--emit-c` / `--ubsan`:

@@ -1197,7 +1197,6 @@ fn aot_array_fill_retains_the_unused_grant_on_resume() {
 
 #[test]
 fn literal_branches_keep_strict_comparison_and_cold_loads() {
-    let dir = TempDir::new("literal-branches");
     let ibc = compile_js(
         r#"
         function tag(x) {
@@ -1248,10 +1247,15 @@ fn literal_branches_keep_strict_comparison_and_cold_loads() {
     let c = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(c.contains(r#"\x61\x00\x62"#));
     assert!(c.contains(r#"\x65\x76\x65\x6e\x74\x5f\x31\x30\x30"#));
-    let (output, fuel) = run_interpreted(&ibc);
-    let bin = dir.path().join("literal").with_extension(EXE_EXTENSION);
+    check_stepped_ubsan(&ibc, "literal-branches");
+}
+
+fn check_stepped_ubsan(ibc: &[u8], name: &str) {
+    let dir = TempDir::new(name);
+    let (output, fuel) = run_interpreted(ibc);
+    let bin = dir.path().join("program").with_extension(EXE_EXTENSION);
     compile_aot_binary(
-        &ibc,
+        ibc,
         &bin,
         &CompileAotOptions {
             rt_lib_path: Some(ensure_aot_rt_lib()),
@@ -1277,4 +1281,106 @@ fn literal_branches_keep_strict_comparison_and_cold_loads() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn typed_transforms_preserve_views_registers_and_fuel() {
+    let ibc = compile_js(
+        r#"
+        function blur(a, b, n) {
+            for (let i = 1; i < n; i++) b[i] = .25*a[i-1] + .5*a[i] + .25*a[i+1];
+        }
+        function green(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = a[3*i+1] * .5 + a[3*i+2];
+        }
+        function extremes(a, b, n) {
+            for (let i = 2; i < n; i++) b[i] = a[8*i-16] + a[8*i+16];
+        }
+        function underflow(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = a[i-1];
+        }
+        function overwritten(a, b, n) {
+            for (let i = 0; i < n; i++) {
+                let j = i+1;
+                j = a[j];
+                b[i] = a[j];
+            }
+        }
+        function bits(dst, x, y, mask) {
+            for (let i = 0; i < dst.length; i++) dst[i] = (x[i]^y[i]) & mask;
+        }
+        function flags(a, b, keep, tag) {
+            const n = b.length;
+            for (let i = 0; i < n; i++) b[i] = (a[i] & keep) | tag;
+        }
+        function carry(a, b) {
+            let last = 3;
+            for (let i = 0; i < a.length; i++) {
+                last = last ^ a[i];
+                b[i] = last & 255;
+            }
+            return last;
+        }
+        const out = [];
+        function dump(a) { out.push(Array.prototype.join.call(a, ",")); }
+        for (let n of [0, 1, 2, 7, 8, 13, 32, 63]) {
+            let src = new Float32Array(n+3), dst = new Float32Array(n+2);
+            for (let i = 0; i < src.length; i++) src[i] = i*i-9;
+            blur(src, dst, n+1); dump(dst);
+            // Ties, saturation, and output overlapping a later input.
+            let bytes = new Uint8Array(3*n+1);
+            for (let i = 0; i < bytes.length; i++) bytes[i] = i*3+2;
+            let c = new Uint8ClampedArray(n);
+            green(bytes, c, n); dump(c);
+            green(bytes, new Uint8ClampedArray(bytes.buffer, n, n), n); dump(bytes);
+            let a = new Int32Array(n+1);
+            for (let i = 0; i < a.length; i++) a[i] = 0x7fffffff + i*7;
+            let f = a.subarray(0,n), g = a.subarray(1);
+            bits(g, f, g, 0xffffffff); dump(a);
+            let u = new Uint32Array(a.buffer);
+            flags(u, u, 0xf0ff00ff, 0x80000000); dump(u);
+            out.push(carry(a,a)); dump(a);
+        }
+        const f = new Float32Array([0,1,2,3,4,Infinity,NaN,-0,8,9]);
+        const small = new Float32Array(6);
+        blur(f, small, 6); dump(small);
+        blur(f, f, 9); dump(f);
+        blur(f, f.subarray(1), 8); dump(f);
+        blur(f, small, 8); dump(small);
+        blur(f, small, 5.5); dump(small);
+        const edge = new Float32Array([1,2,3,4,5,6]);
+        blur(edge, small, 6); dump(small);
+        blur(edge.subarray(0,3), small, 6); dump(small);
+        blur(new Float32Array([-0,-0,-0,-0]), small, 3);
+        out.push(Object.is(small[1], -0));
+        const wide = new Float32Array(57);
+        wide[0] = 3; wide[56] = 9;
+        extremes(wide, small, 6); dump(small);
+        extremes(wide.subarray(0, 48), small, 6); dump(small);
+        underflow(f, small, 6); dump(small);
+        overwritten(new Float32Array([0,3,1,2,4,0,1]), small, 6); dump(small);
+        const words = new Int32Array([-1,0,-2147483648,2147483647,1234,2048]);
+        for (let mask of [0xffffffff,NaN,Infinity,-3.75,1e25,0x80000000]) {
+            const w = new Int32Array(6);
+            bits(w, words, words.subarray(1), mask); dump(w);
+            bits(w, words, w, mask); dump(w);
+            flags(words, w, mask, 0x80000000); dump(w);
+        }
+        bits(small, words, f, -1); dump(small);
+        const narrow = new Uint8Array([0,1,2,3,254,255]);
+        bits(narrow, narrow, new Uint8Array(6), 0x81); dump(narrow);
+        const ab = new ArrayBuffer(64, {maxByteLength:128});
+        const fv = new Float32Array(ab);
+        fv[2] = 12;
+        blur(fv, small, 5); dump(small);
+        ab.resize(8); blur(fv, small, 5); dump(small);
+        ab.transfer(); blur(fv, small, 5); dump(small);
+        print(out.join("|"));
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    // Overwritten indices and carried bits must stay on the ordinary path.
+    assert_eq!(c.matches("affine typed reads").count(), 4);
+    assert_eq!(c.matches("bitwise typed transform").count(), 2);
+    check_stepped_ubsan(&ibc, "typed-transforms");
 }
