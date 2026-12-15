@@ -503,13 +503,14 @@ impl Listener {
             return;
         }
         let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        let (input, replay, ready) = if h2.is_none() && tls.is_none() {
+        let (mut input, replay) = if h2.is_none() && tls.is_none() {
             let budget = cfg.socket.adopted.then(|| cfg.body_budget.clone());
-            let (input, replay, ready) = input::Input::new(id, tx.clone(), budget);
-            (Some(input), replay, Some(ready))
+            let (input, replay) = input::Input::new(id, tx.clone(), budget);
+            (Some(input), replay)
         } else {
-            (None, None, None)
+            (None, None)
         };
+        let (ready, accepted) = oneshot::channel();
         let c = Arc::new(HttpConnection {
             bytes_read: AtomicU64::new(0),
             h2: h2.is_some(),
@@ -542,7 +543,7 @@ impl Listener {
                 server_id: cfg.server_id,
                 connection: c.clone(),
                 _permit: dispatch,
-                ready,
+                ready: h2.is_none().then_some(ready),
             }))
             .is_err()
         {
@@ -575,13 +576,28 @@ impl Listener {
             }));
             return;
         }
+        // @ref LLP 0019.003#5-http-server — snapshot the parser limits
+        // before accepting any HTTP/1 bytes, including an adopted prefix.
+        let settings = tokio::select! {
+            result = accepted => result.ok(),
+            _ = &mut stopped => None,
+            _ = c.close.notified() => None,
+        };
+        let Some((observe, limits)) = settings else {
+            let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::ConnectionClosed { id: c.id }));
+            return;
+        };
+        if let Some(input) = &mut input {
+            input.observe = observe;
+        }
         // Node allows sendDate to vary on every response.
         builder
+            .max_headers(limits.count)
             .title_case_headers(true)
             .auto_date_header(false)
             .writev(false);
         let pipeline =
-            pipeline::Pipeline::new(cfg.clone(), c.clone(), tx.clone(), pending, buffered);
+            pipeline::Pipeline::new(cfg.clone(), c.clone(), tx.clone(), pending, buffered, limits);
         let mut io = Tracked {
             io,
             connection: c.clone(),
@@ -693,12 +709,12 @@ pub(super) fn closed(vm: &mut Vm, root: Option<usize>, id: u64) {
 // @ref LLP 0019.003#5-http-server — on a parser error the listener may
 // write a custom reply. Transfer the existing transport and permit just
 // as for CONNECT. Never feed rejected input back to an HTTP handler.
-pub(super) fn invalid_method(
+pub(super) fn parse_error(
     vm: &mut Vm,
     root: Option<usize>,
     id: u64,
     request: u64,
-    error: pipeline::InvalidMethod,
+    error: pipeline::ParseError,
 ) -> Result<(), VmError> {
     let Some(c) = HTTP_CONNECTIONS.with_borrow(|m| m.get(&id).cloned()) else {
         return Ok(());
@@ -711,7 +727,8 @@ pub(super) fn invalid_method(
     let packet =
         super::super::alloc_u8_array(scope.vm(), error.packet).map_err(|_| VmError::OutOfMemory)?;
     let packet = scope.root(packet);
-    let key = scope.vm().roots.atoms.intern("onHttpInvalidMethod");
+    let reason = scope.vm().alloc_str(error.reason).map_err(|_| VmError::OutOfMemory)?;
+    let key = scope.vm().roots.atoms.intern("onHttpParseError");
     let obj = scope.vm_ref().root_at(root);
     let callback = get_prop_by_atom(scope.vm(), obj, key);
     let (tcp, sender) = tcp_ops::upgrade();
@@ -720,7 +737,7 @@ pub(super) fn invalid_method(
         Value::from_f64(tcp as f64),
         scope.get(packet),
         Value::from_f64(error.parsed as f64),
-        Value::from_bool(error.expected_space),
+        Value::from_string(reason),
         Value::from_f64(request as f64),
     ];
     if scope
@@ -743,7 +760,7 @@ pub(super) fn deliver(
     root: Option<usize>,
     server_id: u64,
     c: Arc<HttpConnection>,
-    ready: Option<oneshot::Sender<bool>>,
+    ready: Option<oneshot::Sender<(bool, pipeline::HeaderLimits)>>,
 ) -> Result<(), VmError> {
     let Some(root) = root else {
         c.close.notify_one();
@@ -815,7 +832,22 @@ pub(super) fn deliver(
             .call_value(callback, Value::UNDEFINED, &args)
             .map_err(|err| VmError::Thrown(scope.vm().format_value(err)))?;
         if let Some(ready) = ready && !result.is_null() {
-            let _ = ready.send(result.as_bool() == Some(true));
+            let mut limits = pipeline::HeaderLimits::default();
+            let observe = if result.is_object() {
+                let object = scope.root(result);
+                let mut field = |name: &str| {
+                    let key = scope.vm().roots.atoms.intern(name);
+                    let value = scope.get(object);
+                    get_prop_by_atom(scope.vm(), value, key)
+                };
+                let count = field("count").as_f64().unwrap_or(1000.0) as usize;
+                let size = field("size").as_f64().unwrap_or(16384.0) as usize;
+                limits = pipeline::HeaderLimits::new(count, size);
+                field("observe")
+            } else {
+                result
+            };
+            let _ = ready.send((observe.as_bool() == Some(true), limits));
         }
     }
     Ok(())

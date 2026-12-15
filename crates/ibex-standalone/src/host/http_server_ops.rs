@@ -99,7 +99,7 @@ pub struct HttpConnection {
 pub enum HttpServerEvent {
     SocketData { id: u64, bytes: Bytes, ack: oneshot::Sender<bool> },
     Connected {
-        ready: Option<oneshot::Sender<bool>>,
+        ready: Option<oneshot::Sender<(bool, pipeline::HeaderLimits)>>,
         server_id: u64,
         connection: Arc<HttpConnection>,
         _permit: OwnedSemaphorePermit,
@@ -107,7 +107,7 @@ pub enum HttpServerEvent {
     Request {
         server_id: u64,
         connection: Option<Arc<HttpConnection>>,
-        following: Option<pipeline::InvalidMethod>,
+        following: Option<pipeline::ParseError>,
         req_id: u64,
         minor: u8,
         method: String,
@@ -118,9 +118,9 @@ pub enum HttpServerEvent {
         _body_permits: Vec<OwnedSemaphorePermit>,
         _dispatch_permit: OwnedSemaphorePermit,
     },
-    InvalidMethod {
+    ParseError {
         id: u64,
-        error: pipeline::InvalidMethod,
+        error: pipeline::ParseError,
     },
     Upload {
         id: u64,
@@ -650,7 +650,7 @@ async fn handle_hyper_request(
     }
 
     let method = req.method().as_str().to_string();
-    let following = req.extensions_mut().remove::<pipeline::InvalidMethod>();
+    let following = req.extensions_mut().remove::<pipeline::ParseError>();
     let minor = u8::from(req.version() == http::Version::HTTP_11);
     let upgrade = connection.as_ref().filter(|_| {
         tunnel.is_some() || req.version() == http::Version::HTTP_11
@@ -1361,8 +1361,8 @@ pub fn handle_http_server_event(
         HttpServerEvent::Connected { server_id, connection, ready, .. } => {
             connection::deliver(vm, server_handle_root, server_id, connection, ready)?
         }
-        HttpServerEvent::InvalidMethod { id, error } => {
-            connection::invalid_method(vm, server_handle_root, id, 0, error)?
+        HttpServerEvent::ParseError { id, error } => {
+            connection::parse_error(vm, server_handle_root, id, 0, error)?
         }
         HttpServerEvent::Request {
             server_id,
@@ -1436,7 +1436,7 @@ pub fn handle_http_server_event(
                 let _ = scope.vm().call_value(fn_val, Value::UNDEFINED, &args);
             }
             if let Some(error) = following {
-                connection::invalid_method(scope.vm(), server_handle_root,
+                connection::parse_error(scope.vm(), server_handle_root,
                     connection_id, req_id, error)?;
             }
         }

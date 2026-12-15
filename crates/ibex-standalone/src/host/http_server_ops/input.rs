@@ -76,7 +76,7 @@ pub(super) struct Input {
     id: u64,
     events: std::sync::mpsc::Sender<HostEvent>,
     ready: Option<oneshot::Receiver<bool>>,
-    observe: bool,
+    pub(super) observe: bool,
     detached: bool,
     replay: Option<tokio_mpsc::Receiver<Chunk>>,
     release: Option<oneshot::Receiver<()>>,
@@ -90,8 +90,7 @@ impl Input {
         id: u64,
         events: std::sync::mpsc::Sender<HostEvent>,
         budget: Option<Arc<Semaphore>>,
-    ) -> (Box<Self>, Option<Replay>, oneshot::Sender<bool>) {
-        let (send, ready) = oneshot::channel();
+    ) -> (Box<Self>, Option<Replay>) {
         let mut replay = None;
         let mut release = None;
         let handle = budget.map(|budget| {
@@ -108,7 +107,7 @@ impl Input {
         let input = Self {
             id,
             events,
-            ready: Some(ready),
+            ready: None,
             observe: false,
             detached: false,
             replay,
@@ -117,7 +116,7 @@ impl Input {
             bytes: Bytes::new(),
             permit: None,
         };
-        (Box::new(input), handle, send)
+        (Box::new(input), handle)
     }
 
     pub(super) fn append_head(&mut self, head: &mut Vec<u8>) {

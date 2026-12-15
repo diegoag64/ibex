@@ -5,6 +5,107 @@ use ibex_value::Value;
 use ibex_vm::Vm;
 
 pub(super) const PARSE_HEAD: u16 = 89;
+const MAX_FIELDS: usize = 4096;
+
+#[derive(Clone, Copy)]
+pub struct HeaderLimits {
+    pub(super) count: usize,
+    pub(super) size: usize,
+}
+
+impl Default for HeaderLimits {
+    fn default() -> Self {
+        Self::new(1000, 16384)
+    }
+}
+
+impl HeaderLimits {
+    pub(super) fn new(count: usize, size: usize) -> Self {
+        // A zero application limit still leaves a bound on parser storage.
+        Self {
+            count: if count == 0 {
+                MAX_FIELDS
+            } else {
+                count.min(MAX_FIELDS)
+            },
+            size,
+        }
+    }
+}
+
+#[derive(Default)]
+enum Part {
+    #[default]
+    Method,
+    Target,
+    Protocol,
+    Status,
+    LineEnd,
+    Name,
+    Leading,
+    Value,
+    End,
+}
+
+// @ref LLP 0019.003#5-http-server — Node charges the target or reason,
+// names and values at token boundaries, including a partial token at
+// the end of a read. The transport parser still owns framing.
+#[derive(Default)]
+pub(super) struct HeadBudget {
+    part: Part,
+    fields: usize,
+    size: usize,
+}
+
+impl HeadBudget {
+    pub(super) fn complete(&self) -> bool {
+        matches!(self.part, Part::End)
+    }
+
+    pub(super) fn charge(&mut self, bytes: &[u8], limits: HeaderLimits) -> Option<usize> {
+        use Part::*;
+        for (i, &b) in bytes.iter().enumerate() {
+            match self.part {
+                Method if b == b' ' => self.part = Target,
+                Target if b == b' ' => {
+                    if self.size >= limits.size {
+                        return Some(i);
+                    }
+                    if self.size != 0 {
+                        self.part = LineEnd;
+                    }
+                }
+                Protocol if b == b' ' => self.part = Status,
+                Status if b == b' ' => self.part = Value,
+                Status if b == b'\r' => self.part = LineEnd,
+                LineEnd if b == b'\n' => self.part = Name,
+                Name if b == b':' => {
+                    self.fields += 1;
+                    if self.fields > limits.count || self.size >= limits.size {
+                        return Some(i + 1);
+                    }
+                    self.part = Leading;
+                }
+                Name if matches!(b, b'\r' | b'\n') => self.part = End,
+                Leading if matches!(b, b' ' | b'\t') => {}
+                Leading | Value if matches!(b, b'\r' | b'\n') => {
+                    if self.size >= limits.size {
+                        return Some(i + 1);
+                    }
+                    self.part = if b == b'\r' { LineEnd } else { Name };
+                }
+                Leading | Value => {
+                    self.part = Value;
+                    self.size += 1;
+                }
+                Target | Name => self.size += 1,
+                End => break,
+                Method | Protocol | Status | LineEnd => {}
+            }
+        }
+        (self.size >= limits.size).then_some(bytes.len())
+    }
+}
 
 fn parse_error(err: Error) -> &'static str {
     match err {
@@ -48,7 +149,7 @@ fn parse(
     } else {
         bytes
     };
-    let mut slots = vec![httparse::EMPTY_HEADER; (bytes.len() / 4 + 1).min(4096)];
+    let mut slots = vec![httparse::EMPTY_HEADER; (bytes.len() / 4 + 1).min(MAX_FIELDS)];
     let (size, minor, code, reason, headers): (_, _, _, _, &[Header]) = if trailers {
         match httparse::parse_headers(bytes, &mut slots).map_err(parse_error)? {
             Status::Partial => return partial(),
@@ -130,12 +231,51 @@ pub(super) fn parse_head(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         .unwrap_or(16384.0)
         .clamp(1., 1048576.) as usize;
     let request = args.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
-    match parse(&bytes, trailers, limit, request) {
+    // @ref LLP 0019.003#52-http-client — delimiters consume buffer space
+    // but never count against the application's limit. Bound both.
+    let wire_limit = (limit + 32 * 1024).min(1048576);
+    let count = args.get(4).and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+    let mut budget = HeadBudget {
+        part: if trailers {
+            Part::Name
+        } else if request {
+            Part::Method
+        } else {
+            Part::Protocol
+        },
+        ..Default::default()
+    };
+    let overflow = if bytes.len() >= limit || count != 0 {
+        budget.charge(
+            &bytes[..bytes.len().min(wire_limit)],
+            HeaderLimits::new(count, limit),
+        )
+    } else {
+        None
+    };
+    let result = if overflow.is_some() {
+        Err("HPE_HEADER_OVERFLOW")
+    } else {
+        parse(&bytes, trailers, wire_limit, request)
+    };
+    match result {
         Ok(Some(fields)) => alloc_str_array(vm, &fields),
         Ok(None) => Ok(Value::NULL),
         Err(code) => {
-            let err = throw_io(vm, &format!("Parse Error: {code}"));
+            let reason = if code == "HPE_HEADER_OVERFLOW" {
+                "Header overflow"
+            } else {
+                code
+            };
+            let err = throw_io(vm, &format!("Parse Error: {reason}"));
             let root = vm.push_root(err);
+            if reason != code {
+                let parsed = overflow.unwrap_or(bytes.len().min(wire_limit));
+                let _ = set_prop(vm, root, "bytesParsed", Value::from_f64(parsed as f64));
+                if let Ok(s) = alloc_str_val(vm, reason) {
+                    let _ = set_prop(vm, root, "reason", s);
+                }
+            }
             if let Ok(s) = alloc_str_val(vm, code) {
                 let _ = set_prop(vm, root, "code", s);
             }

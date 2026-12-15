@@ -3,6 +3,8 @@
 //! for one response at a time, so retain the original bytes for its writer
 //! and only dispatch complete, independently parsed bodyless requests.
 use super::*;
+use crate::host::http_client_ops::HeadBudget;
+pub(super) use crate::host::http_client_ops::HeaderLimits;
 use std::collections::VecDeque;
 use std::future::pending;
 use std::task::ready;
@@ -25,10 +27,33 @@ struct Queued {
 // prefix cannot form a Node request. Hyper accepts extension methods
 // and otherwise waits for the rest of a head that may never arrive.
 #[derive(Clone)]
-pub struct InvalidMethod {
+pub struct ParseError {
     pub(super) packet: Vec<u8>,
     pub(super) parsed: usize,
-    pub(super) expected_space: bool,
+    pub(super) reason: &'static str,
+}
+
+impl ParseError {
+    fn overflow(packet: &[u8], parsed: usize) -> Self {
+        Self {
+            packet: packet[..packet.len().min(MAX_BYTES)].to_vec(),
+            parsed,
+            reason: "Header overflow",
+        }
+    }
+}
+
+impl HeaderLimits {
+    fn exceeded(self, req: &Request) -> bool {
+        req.headers().len() > self.count
+            || req.uri().to_string().len()
+                + req
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| k.as_str().len() + v.len())
+                    .sum::<usize>()
+                >= self.size
+    }
 }
 
 pub(super) struct Methods(Vec<Vec<u8>>);
@@ -56,7 +81,7 @@ impl Methods {
         ))
     }
 
-    fn invalid(&self, prefix: &mut Prefix, packet: &[u8], start: usize) -> Option<InvalidMethod> {
+    fn invalid(&self, prefix: &mut Prefix, packet: &[u8], start: usize) -> Option<ParseError> {
         if prefix.done || self.0.is_empty() {
             return None;
         }
@@ -110,10 +135,14 @@ impl Methods {
                 .iter()
                 .any(|s| s.as_bytes().starts_with(word))
             {
-                return Some(InvalidMethod {
+                return Some(ParseError {
                     parsed: start + i,
                     packet: packet[..packet.len().min(MAX_BYTES)].to_vec(),
-                    expected_space: prefix.known,
+                    reason: if prefix.known {
+                        "Expected space after method"
+                    } else {
+                        "Invalid method encountered"
+                    },
                 });
             }
             prefix.known = exact;
@@ -157,6 +186,8 @@ pub(super) struct Pipeline {
     enabled: bool,
     rejected: bool,
     prefix: Prefix,
+    limits: HeaderLimits,
+    head: HeadBudget,
     pub(super) buffered: Vec<u8>,
     last_head_bytes: usize,
     parsed: usize,
@@ -173,11 +204,17 @@ pub(super) struct Pipeline {
 pub(super) struct WireFields(pub Vec<(String, String)>);
 
 fn remember_fields(req: &mut Request, bytes: &[u8]) {
-    if bytes.is_empty() || req.headers().len() > 100 {
+    if bytes.is_empty() {
         return;
     }
     let mut slots = [httparse::EMPTY_HEADER; 100];
-    let mut head = httparse::Request::new(&mut slots);
+    let mut extra;
+    let mut head = if req.headers().len() <= slots.len() {
+        httparse::Request::new(&mut slots)
+    } else {
+        extra = vec![httparse::EMPTY_HEADER; req.headers().len()];
+        httparse::Request::new(&mut extra)
+    };
     if !matches!(head.parse(bytes), Ok(httparse::Status::Complete(n)) if n == bytes.len())
         || head.headers.len() != req.headers().len()
     {
@@ -198,12 +235,13 @@ fn matched(raw: &[httparse::Header<'_>], headers: &http::HeaderMap) -> Option<Wi
     let mut fields = Vec::with_capacity(raw.len());
     for field in raw {
         let name = HeaderName::from_bytes(field.name.as_bytes()).ok()?;
-        let index = seen.entry(name.clone()).or_insert(0);
-        let value = headers.get_all(name).iter().nth(*index)?;
+        let value = seen
+            .entry(name.clone())
+            .or_insert_with(|| headers.get_all(name).into_iter())
+            .next()?;
         if value.as_bytes() != field.value {
             return None;
         }
-        *index += 1;
         fields.push((
             field.name.to_owned(),
             field.value.iter().copied().map(char::from).collect(),
@@ -299,6 +337,7 @@ impl Pipeline {
         tx: std::sync::mpsc::Sender<HostEvent>,
         pending: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
         buffered: Vec<u8>,
+        limits: HeaderLimits,
     ) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             writer: response::Writer::default(),
@@ -313,6 +352,8 @@ impl Pipeline {
             enabled: true,
             rejected: false,
             prefix: Prefix::default(),
+            limits,
+            head: HeadBudget::default(),
             buffered,
             last_head_bytes: 0,
             parsed: 0,
@@ -347,6 +388,9 @@ impl Pipeline {
         let mut state = shared.lock().unwrap();
         let head_only = req.method() == http::Method::HEAD;
         let next = state.queue.pop_front();
+        // Hyper may already own bytes after a chunked upload. Check its
+        // actual message before dispatch when we could not observe a head.
+        let overflow = next.is_none() && !state.head.complete() && state.limits.exceeded(&req);
         if next.is_none() {
             remember_fields(&mut req, &state.observed);
         }
@@ -371,14 +415,19 @@ impl Pipeline {
         // Only Hyper can establish that the suffix starts another head.
         // Deliver the failure in the same VM turn as the valid request,
         // before a pipe's EOF can incorrectly finish a successful reply.
-        if state.waiting
+        if !overflow
+            && state.waiting
             && next.is_none()
             && !state.buffered.is_empty()
-            && let Some(mut error) =
-                state
-                    .cfg
-                    .methods
-                    .invalid(&mut Prefix::default(), &state.buffered, 0)
+            && let Some(mut error) = state
+                .cfg
+                .methods
+                .invalid(&mut Prefix::default(), &state.buffered, 0)
+                .or_else(|| {
+                    HeadBudget::default()
+                        .charge(&state.buffered, state.limits)
+                        .map(|offset| ParseError::overflow(&state.buffered, offset))
+                })
         {
             let n = state.last_head_bytes.min(state.observed.len());
             if n + error.packet.len() <= MAX_BYTES {
@@ -395,7 +444,11 @@ impl Pipeline {
         state.observed.clear();
         state.last_head_bytes = 0;
         state.prefix = Prefix::default();
-        let task = if let Some(Queued {
+        state.head = HeadBudget::default();
+        let task: Handler = if overflow {
+            state.reject(ParseError::overflow(&[], 0));
+            Box::pin(pending())
+        } else if let Some(Queued {
             head,
             information,
             reply,
@@ -449,9 +502,9 @@ impl Pipeline {
         })
     }
 
-    fn reject(&mut self, error: InvalidMethod) {
+    fn reject(&mut self, error: ParseError) {
         self.rejected = true;
-        let event = HttpServerEvent::InvalidMethod {
+        let event = HttpServerEvent::ParseError {
             id: self.connection.id,
             error,
         };
@@ -496,11 +549,16 @@ impl Pipeline {
             }
             if let Some(n) = boundary(&bytes[self.searched..limit], &[]) {
                 let end = self.searched + n;
-                let Some(mut req) = parse(&bytes[self.parsed..end]).filter(eligible) else {
+                let raw = &bytes[self.parsed..end];
+                if let Some(offset) = HeadBudget::default().charge(raw, self.limits) {
+                    self.reject(ParseError::overflow(bytes, self.parsed + offset));
+                    return Poll::Pending;
+                }
+                let Some(mut req) = parse(raw, self.limits).filter(eligible) else {
                     self.enabled = false;
                     return Poll::Pending;
                 };
-                remember_fields(&mut req, &bytes[self.parsed..end]);
+                remember_fields(&mut req, raw);
                 let mut head = hyper::Request::new(());
                 *head.method_mut() = req.method().clone();
                 *head.uri_mut() = req.uri().clone();
@@ -569,6 +627,10 @@ impl Pipeline {
                     self.reject(error);
                     return 0;
                 }
+                if let Some(parsed) = self.head.charge(&buf[..n], self.limits) {
+                    self.reject(ParseError::overflow(buf, parsed));
+                    return 0;
+                }
                 if self.observed.len() + n <= MAX_BYTES {
                     self.observed.extend_from_slice(&buf[..n]);
                     self.last_head_bytes = n;
@@ -609,16 +671,19 @@ fn boundary(bytes: &[u8], tail: &[u8]) -> Option<usize> {
     None
 }
 
-fn parse(bytes: &[u8]) -> Option<Request> {
+fn parse(bytes: &[u8], limits: HeaderLimits) -> Option<Request> {
     let parsed = Mutex::new(None);
     let service = service_fn(|req| {
         *parsed.lock().unwrap() = Some(req);
         pending::<Reply>()
     });
-    let mut conn = http1::Builder::new().half_close(true).serve_connection(
-        TokioIo::new(tokio::io::join(bytes, tokio::io::sink())),
-        service,
-    );
+    let mut conn = http1::Builder::new()
+        .max_headers(limits.count)
+        .half_close(true)
+        .serve_connection(
+            TokioIo::new(tokio::io::join(bytes, tokio::io::sink())),
+            service,
+        );
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let _ = Pin::new(&mut conn).poll_without_shutdown(&mut cx);
     let parts = conn.into_parts();

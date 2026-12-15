@@ -2,6 +2,120 @@
 use super::check_http_client;
 
 #[test]
+fn node_server_counts_request_fields_and_header_bytes_before_dispatch() {
+    check_http_client(
+        "server-limits.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+setTimeout(() => { throw Error('timeout'); },10000).unref();
+assert.throws(() => http.createServer({maxHeaderSize:'1'}),{code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(() => http.createServer({maxHeaderSize:-1}),{code:'ERR_OUT_OF_RANGE'});
+let seen = 0;
+const server = http.createServer((req,res) => {
+  seen++;
+  if (req.headers['x-key']) {
+    assert.equal(req.rawHeaders.length,2002);
+    assert.deepEqual(req.rawHeaders.slice(-6),['X-Key','a','x-KEY','b','Connection','close']);
+    assert.equal(req.headersDistinct['x-key'].length,999);
+  }
+  res.end('accepted');
+});
+assert.equal(server.maxHeadersCount,null);
+assert.equal(server.maxHeaderSize,undefined);
+const prefix = 'GET / HTTP/1.1\r\nHost: localhost\r\n';
+const last = 'Connection: close\r\n\r\n';
+async function send(text) {
+  const socket = net.connect(server.address().port,'127.0.0.1',() => socket.write(text));
+  let response = '';
+  for await (const chunk of socket) response += chunk;
+  return response;
+}
+server.listen(0,'127.0.0.1',async () => {
+  const large = prefix + 'X-Key: a\r\n'.repeat(998) + 'x-KEY: b\r\n' + last;
+  assert.match(await send(large),/^HTTP\/1.1 431 /);
+  server.maxHeadersCount = 0;
+  assert.match(await send(large),/accepted$/);
+  const packet = prefix + 'X-Key: a\r\nx-KEY: b\r\n' + last;
+  server.maxHeadersCount = 2;
+  server.once('connection', () => { server.maxHeadersCount = 0; });
+  server.once('clientError',(err,socket) => {
+    assert.equal(err.code,'HPE_HEADER_OVERFLOW');
+    assert.equal(err.reason,'Header overflow');
+    assert.equal(err.bytesParsed,packet.indexOf('x-KEY:')+6);
+    assert.equal(err.rawPacket.toString(),packet);
+    socket.end('HTTP/1.1 431 Custom\r\nConnection: close\r\n\r\n');
+  });
+  assert.match(await send(packet),/^HTTP\/1.1 431 Custom/);
+  // Target, Host and Connection contribute 1 + 13 + 15 bytes.
+  server.maxHeaderSize = 29;
+  assert.match(await send(prefix + last),/^HTTP\/1.1 431 /);
+  server.maxHeaderSize = 30;
+  assert.match(await send(prefix + last),/accepted$/);
+  assert.equal(seen,2);
+  server.close(() => console.log('request limits'));
+});
+"#,
+        "request limits\n",
+    );
+}
+
+#[test]
+fn node_client_caps_visible_headers_separately_from_response_framing() {
+    check_http_client(
+        "client-limits.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+setTimeout(() => { throw Error('timeout'); },10000).unref();
+let head;
+const server = net.createServer(socket => {
+  socket.once('data',() => socket.end(head));
+});
+function get(n, count, size) {
+  return new Promise((resolve,reject) => {
+    head = 'HTTP/1.1 200 OK\r\nX-A: a\r\n' + 'X-B: b\r\n'.repeat(n-2) + 'Content-Length: 3\r\n\r\nabc';
+    const req = http.get({host:'127.0.0.1',port:server.address().port,agent:false,maxHeaderSize:size},res => {
+      let body = '';
+      res.on('data',chunk => body += chunk).on('end',() => {
+        assert.equal(body,'abc');
+        resolve(res);
+      });
+    });
+    req.on('error',reject);
+    req.maxHeadersCount = count;
+  });
+}
+server.listen(0,'127.0.0.1',async () => {
+  for (const n of [31,32,102]) {
+    const res = await get(n,2);
+    assert.equal(res.rawHeaders.length, n === 31 ? 62 : 4);
+    assert.deepEqual(res.headers,{'x-a':'a','x-b':'b'});
+    assert.deepEqual(res.headersDistinct['x-b'],['b']);
+  }
+  const large = await get(32,0);
+  assert.equal(large.rawHeaders.length,64);
+  assert.equal(large.headersDistinct['x-b'].length,30);
+  // Reason, X-A and Content-Length contribute 2 + 4 + 15 bytes.
+  await assert.rejects(get(2,1,21),err => {
+    assert.equal(err.code,'HPE_HEADER_OVERFLOW');
+    assert.equal(err.reason,'Header overflow');
+    assert.equal(err.bytesParsed,head.indexOf('3\r\n') + 2);
+    assert.equal(err.rawPacket.toString(),head);
+    return true;
+  });
+  const limited = await get(2,1,22);
+  assert.equal(limited.headers['content-length'],undefined);
+  assert.equal(limited.rawHeaders[2],'Content-Length');
+  assert.equal(limited.complete,true);
+  server.close(() => console.log('response limits'));
+});
+"#,
+        "response limits\n",
+    );
+}
+
+#[test]
 fn strict_content_length_and_correctable_writes() {
     check_http_client(
         "strict.cjs",

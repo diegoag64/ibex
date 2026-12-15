@@ -359,8 +359,8 @@ export function init(host, handle) {
     onHttpRequest: handle._ctx.turn(onHttpRequest),
     onHttpUpload: handle._ctx.turn(onHttpUpload),
     onHttpClientClosed,
-    onHttpInvalidMethod: handle._ctx.turn((id,tcp,packet,parsed,space,reqId) =>
-      handle._ctx.invalidHttpMethod(id,tcp,packet,parsed,space,reqId && !activeReqs.has(reqId))),
+    onHttpParseError: handle._ctx.turn((id,tcp,packet,parsed,reason,reqId) =>
+      handle._ctx.httpParseError(id,tcp,packet,parsed,reason,reqId && !activeReqs.has(reqId))),
     onHttpConnectionClosed,
     onHttpServerStopped(serverId) {
       const server = servers.get(serverId);
@@ -376,7 +376,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const {EventEmitter, Buffer, modules, proc} = ctx;
   const {METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
     IncomingMessage, ServerResponse, OutgoingMessage} = ctx.httpMessages;
-  const {uniqueHeaders} = ctx.httpHeaders;
+  const {uniqueHeaders,headerCount} = ctx.httpHeaders;
   const {channel, tracingChannel} = modules["node:diagnostics_channel"];
   const serverListen = tracingChannel("net.server.listen");
   const serverSocket = channel("net.server.socket");
@@ -567,7 +567,11 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
 
   // @ref LLP 0019.003#5-http-server — a parser error ends HTTP ownership.
   // A clientError listener can still write a reply on the original socket.
-  ctx.invalidHttpMethod = (id, tcp, packet, parsed, space, sent) => {
+  function errorResponse(overflow) {
+    const status = overflow ? "431 Request Header Fields Too Large" : "400 Bad Request";
+    return "HTTP/1.1 " + status + "\r\nConnection: close\r\n\r\n";
+  }
+  ctx.httpParseError = (id, tcp, packet, parsed, reason, sent) => {
     const socket = connections.get(id);
     if (!socket || socket.destroyed) return false;
     const server = socket.server;
@@ -575,16 +579,17 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     // A handler can write its own reply and immediately destroy(err).
     socket.once("error",() => {});
     let failure;
-    function report(raw, offset, expectedSpace) {
-      const reason = expectedSpace ? "Expected space after method" : "Invalid method encountered";
-      const err = Object.assign(error("HPE_INVALID_METHOD","Parse Error: " + reason), {
+    const overflow = reason === "Header overflow";
+    function report(raw, offset) {
+      const code = overflow ? "HPE_HEADER_OVERFLOW" : "HPE_INVALID_METHOD";
+      const err = Object.assign(error(code,"Parse Error: " + reason), {
         bytesParsed:offset, reason, rawPacket:Buffer.from(raw),
       });
       failure = err;
       return server.emit("clientError",err,socket);
     }
     if (sent || socket._response?._headerSent) {
-      const handled = report(packet,parsed,space);
+      const handled = report(packet,parsed);
       if (sent) socket.end();
       else socket.destroy(handled ? undefined : failure);
       return false;
@@ -605,17 +610,17 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       for (const length of socket._httpPrefixLengths || []) {
         if (start >= packet.length) break;
         const end = start + length;
-        if (end > parsed) handled = report(packet.subarray(start,end), Math.max(0,parsed-start), space);
+        if (end > parsed) handled = report(packet.subarray(start,end), Math.max(0,parsed-start));
         start = end;
       }
-      if (start < packet.length) handled = report(packet.subarray(start),Math.max(0,parsed-start),space);
+      if (start < packet.length) handled = report(packet.subarray(start),Math.max(0,parsed-start));
       socket._httpPrefixLengths = undefined;
       if (!handled) {
-        if (!socket.destroyed) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",() => socket.destroy(failure));
+        if (!socket.destroyed) socket.end(errorResponse(overflow),() => socket.destroy(failure));
       } else if (!socket.destroyed) {
         // A listener can leave the failed parser open for more data.
         socket.on("data",chunk => {
-          if (!socket.writableEnded && !report(chunk,0,false)) socket.destroy(failure);
+          if (!socket.writableEnded && !report(chunk,0)) socket.destroy(failure);
         });
       }
     });
@@ -672,7 +677,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       throw error("ERR_OUT_OF_RANGE", `The value of "${key}" must be a non-negative safe integer`, RangeError);
     return value;
   }
-  const serverOptions = ["IncomingMessage", "ServerResponse", "highWaterMark", "optimizeEmptyRequests",
+  const serverOptions = ["IncomingMessage", "ServerResponse", "highWaterMark", "maxHeaderSize", "optimizeEmptyRequests",
     "rejectNonStandardBodyWrites","requireHostHeader","joinDuplicateHeaders","uniqueHeaders","shouldUpgradeCallback", "keepAliveTimeout", "keepAliveTimeoutBuffer",
     "headersTimeout", "requestTimeout", "connectionsCheckingInterval", "noDelay", "keepAlive", "keepAliveInitialDelay"];
   // Hosts without tcpListen install just the node:net address utilities.
@@ -710,6 +715,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         super();
         this.server = server;
         this.socket = socket;
+        this.headerCount = headerCount(server);
+        this.headerSize = server.maxHeaderSize || modules["node:http"].maxHeaderSize;
         this.state = "head";
         this.pending = [];
         this.requests = 0;
@@ -756,7 +763,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         socket.pause();
         if (this.server.emit("clientError",err,socket)) return;
         if (this.pending.length || socket.writableEnded) socket.destroy();
-        else socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n", () => socket.destroy());
+        else socket.end(errorResponse(err.code === "HPE_HEADER_OVERFLOW"), () => socket.destroy());
       }
       // Hold at most sixteen outstanding responses. Never pause in the
       // middle of an upload just because its response took the last slot.
@@ -788,7 +795,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         if (!req._dumped) req.push(null);
       }
       head(trailers) {
-        const fields = this.fields(trailers,modules["node:http"].maxHeaderSize,true);
+        const fields = this.fields(trailers,this.headerSize,true);
         if (!fields) return false;
         if (trailers) {
           this.incoming._addHeaderLines(fields.slice(4),true);
@@ -918,6 +925,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       this.listening = false;
       this.timeout = 0;
       this.maxRequestsPerSocket = 0;
+      this.maxHeadersCount = null;
+      this.maxHeaderSize = timeoutOption(options,"maxHeaderSize",undefined);
       this.noDelay = options?.noDelay !== false;
       this.keepAlive = !!options?.keepAlive;
       this.keepAliveInitialDelay = timeoutOption(options,"keepAliveInitialDelay",0);
@@ -986,6 +995,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         const tls = secure.get(this);
         let replay;
         const accept = (cid, endpoints) => {
+          const count = headerCount(this), size = this.maxHeaderSize || 16384;
           const Socket = tls ? tls.Socket : HttpSocket;
           if (incoming?.destroyed) { host.httpSrvCloseConnection(cid); return; }
           const socket = incoming || new Socket(this, cid, ...endpoints);
@@ -1001,7 +1011,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           if (h2 && tls) socket.alpnProtocol = "h2";
           if (tls && !socket.destroyed) this.emit("secureConnection", socket);
           if (h2 && !socket.destroyed) ctx.h2Session(socket);
-          return socket.destroyed ? null : !incoming && !!socket.listenerCount("data");
+          if (socket.destroyed) return null;
+          const observe = !incoming && !!socket.listenerCount("data");
+          return count === 1000 && size === 16384 ? observe : {count,size,observe};
         };
         const request = (id, method, url, pairs, body, state, done, cid, minor) => {
           const socket = connections.get(cid);

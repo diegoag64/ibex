@@ -84,13 +84,14 @@ export function init(host, handle) {
       }
       return this._ac.signal;
     }
-    _addHeaderLines(lines, trailers = false) {
+    _addHeaderLines(lines, trailers = false, count = 0) {
       const headers = trailers ? this.trailers : this.headers;
       const distinct = trailers ? this.trailersDistinct : this.headersDistinct;
       const raw = trailers ? this.rawTrailers : this.rawHeaders;
       for (let i = 0; i < lines.length; i += 2) {
         const name = lines[i], value = lines[i+1], key = name.toLowerCase();
         raw.push(name, value);
+        if (count > 0 && i >= 2 * count) continue;
         (distinct[key] ||= []).push(value);
         if (key === "set-cookie") (headers[key] ||= []).push(value);
         else if (!Object.hasOwn(headers, key)) {
@@ -197,7 +198,13 @@ export function init(host, handle) {
   function uniqueHeaders(names) {
     if (Array.isArray(names)) return new Set(names.map(headerKey));
   }
-  ctx.httpHeaders = {headerList,headerPairs,uniqueHeaders,methods,token,invalid};
+  // @ref LLP 0019.003#52-http-client — the parser stores the limit in
+  // name/value slots. A nonpositive pair count disables the field limit.
+  function headerCount(message) {
+    const value = message.maxHeadersCount;
+    return typeof value === "number" ? Math.max(0, (value << 1) >> 1) : 1000;
+  }
+  ctx.httpHeaders = {headerList,headerPairs,uniqueHeaders,headerCount,methods,token,invalid};
 
   function bodyBytes(chunk, encoding) {
     if (typeof chunk === "string") return Buffer.from(chunk,encoding);

@@ -765,8 +765,13 @@ export function init(host, handle) {
   class WireParser {
     fields(trailers, limit, request) {
       let fields;
-      try { fields = host.httpParseHead(this.buffer, trailers, limit, request); }
-      catch (err) { this.fail(err); return; }
+      try { fields = host.httpParseHead(this.buffer, trailers, limit, request, request ? this.headerCount : 0); }
+      catch (err) {
+        if (err.code === "HPE_HEADER_OVERFLOW")
+          err.rawPacket = Buffer.from(this.buffer.subarray(0,32768));
+        this.fail(err);
+        return;
+      }
       if (!fields) return;
       this.buffer = this.buffer.subarray(+fields[0]);
       return fields;
@@ -861,6 +866,7 @@ export function init(host, handle) {
     constructor(req) {
       super();
       this.req = req;
+      this.headerCount = handle._ctx.httpHeaders.headerCount(req);
       this.state = "head";
       this.buffer = null;
     }
@@ -897,7 +903,11 @@ export function init(host, handle) {
       const req = this.req;
       const fields = this.fields(trailers,req.maxHeaderSize,false);
       if (!fields) return false;
-      const raw = fields.slice(4, req.maxHeadersCount > 0 ? 4 + 2 * req.maxHeadersCount : undefined);
+      // @ref LLP 0019.003#52-http-client — Node passes up to 31 fields
+      // directly. Larger heads and trailers go through a capped accumulator.
+      const count = this.headerCount;
+      const accumulate = trailers || fields.length >= 4 + 2 * 32;
+      const raw = fields.slice(4, accumulate && count ? 4 + 2 * count : undefined);
       if (trailers) {
         req.res._addHeaderLines(raw, true);
         this.complete();
@@ -910,7 +920,7 @@ export function init(host, handle) {
       res.statusCode = +fields[2];
       res.statusMessage = fields[3];
       res.joinDuplicateHeaders = !!req._options.joinDuplicateHeaders;
-      res._addHeaderLines(raw);
+      res._addHeaderLines(raw, false, count);
       const status = res.statusCode;
       if (status < 200 && status !== 101) {
         if (status === 100) req.emit("continue");
