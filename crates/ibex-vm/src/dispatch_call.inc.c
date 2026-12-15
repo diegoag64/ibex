@@ -104,7 +104,13 @@
         uint32_t count = ip[3];
         for (uint32_t i = 0; i < count; i++) {
             uint32_t sv; memcpy(&sv, src + (size_t)i * 4u, 4);
-            dst[i] = unpack_sv(cage, sv);
+            uint32_t tag = sv & STAG_MASK;
+            if (tag == STAG_OBJECT || tag == STAG_CELL) {
+                uint64_t ptag = tag == STAG_CELL ? PTAG_CELL : PTAG_OBJECT;
+                dst[i] = ptag | (sv & ~STAG_MASK);
+            } else {
+                dst[i] = unpack_sv(cage, sv);
+            }
         }
         NEXT_AT(ip + OP_LEN_GET_UPVALS);
     }
