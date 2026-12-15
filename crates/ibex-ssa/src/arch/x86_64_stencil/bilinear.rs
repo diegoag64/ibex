@@ -652,6 +652,9 @@ fn bilinear_rows_match_scalar_samples_and_fuel_pauses() {
             assert!(select(&other, bi).is_none());
             true
         });
-        assert!(EMITTED.get());
+        assert_eq!(
+            EMITTED.get(),
+            std::env::var_os("IBEX_JIT_NO_BILINEAR").is_none()
+        );
     }
 }
