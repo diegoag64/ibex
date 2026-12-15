@@ -300,6 +300,14 @@ impl Realm {
         let root = vm.push_root(codec);
         let refs = values(&mut vm)?;
         let refs = vm.push_root(refs);
+        // @ref LLP 0019.003#63-script-contexts — reuse the message
+        // codec in this heap. Port ownership stays on the event loop.
+        let clone = run_shim_init(
+            &mut vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_clone.ibc")),
+            &[],
+        )?;
+        let clone = vm.push_root(clone);
         let id = register_named_external_native(&mut vm, "ibex-standalone/context", callback);
         let rpc = alloc_external_native_fn(&mut vm, "contextCall", id, 0)
             .map_err(|_| VmError::OutOfMemory)?;
@@ -323,6 +331,7 @@ impl Realm {
             Value::from_bool(strings),
             vm.root_at(writer),
             Value::from_object(check),
+            vm.root_at(clone),
         ];
         let bridge = run_shim_init(
             &mut vm,

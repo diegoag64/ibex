@@ -14,6 +14,110 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#45-worker-threads — the same inbox survives both
+// moves. Decode in the final realm and preserve aliases on the reply.
+#[test]
+fn moved_ports_keep_the_queue_and_clone_in_the_destination() {
+    check("ports.mjs", r#"
+import assert from "node:assert/strict";
+import {createContext,runInContext} from "node:vm";
+import {MessageChannel,MessagePort,moveMessagePortToContext as move,receiveMessageOnPort as read} from "node:worker_threads";
+const {port1,port2} = new MessageChannel();
+const first = createContext(), ctx = createContext({assert,MessagePort},{codeGeneration:{strings:false}});
+assert.throws(() => move(port1,{}),{code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(() => move({},first),{code:"ERR_INVALID_ARG_TYPE"});
+port2.postMessage({n:1});
+port2.postMessage({n:2});
+const temp = move(port1,first);
+assert.equal(read(temp).message.n,1);
+const p = ctx.port = move(temp,ctx);
+temp.close();
+port1.close();
+assert.equal(p.hasRef(),true);
+p.unref();
+assert.equal(p.hasRef(),false);
+p.ref();
+ctx.sync = read(p).message;
+assert.equal(read(p),undefined);
+const other = new MessageChannel();
+const bytes = Uint8Array.of(1,2,3,4);
+const data = {view:bytes.subarray(1,3),buf:bytes.buffer,other:other.port1};
+data.map = new Map([[data,data.view]]);
+port2.postMessage(data,[other.port1,bytes.buffer]);
+assert.equal(bytes.byteLength,0);
+runInContext(`
+  assert.equal(sync.n,2);
+  assert.ok(sync instanceof Object);
+  assert.equal(typeof port.on, "undefined");
+  assert.equal(port.onmessage,undefined);
+  assert.equal(port instanceof MessagePort,false);
+  assert.ok(port.postMessage instanceof Function);
+  try { port.postMessage(globalThis); assert.fail(); }
+  catch (e) { assert.ok(e instanceof Error && e.constructor.name === "DOMException" && e.code === 25); }
+  port.onmessage = function(event) {
+    const {data,ports} = event;
+    assert.ok(this === port && event.target === port && event.type === "message");
+    assert.ok(data instanceof Object && data.map instanceof Map && ports instanceof Array);
+    assert.ok(data.other === ports[0] && data.other.constructor === port.constructor);
+    assert.ok(data.map.get(data) === data.view && data.view.buffer === data.buf);
+    assert.equal(data.view.byteOffset,1);
+    try { port.postMessage(data,[data.buf,data.buf]); assert.fail(); }
+    catch (e) { assert.equal(e.name,"DataCloneError"); }
+    assert.equal(data.view.length,2);
+    port.postMessage(data,{transfer:[data.other,data.buf]});
+    assert.equal(data.buf.byteLength,0);
+  };
+  port.start();
+`,ctx);
+port2.once("message",copy => {
+  assert.equal(copy.map.get(copy),copy.view);
+  assert.equal(copy.view.buffer,copy.buf);
+  assert.equal(copy.view.byteOffset,1);
+  assert.deepEqual([...copy.view],[2,3]);
+  assert.ok(copy.other instanceof MessagePort);
+  copy.other.postMessage(42);
+  assert.equal(read(other.port2).message,42);
+  copy.other.close();
+  other.port2.close();
+  port2.close();
+  p.close();
+  console.log("ok");
+});
+"#, true);
+}
+
+#[test]
+fn context_rejects_host_files_without_losing_the_next_message() {
+    check("file.cjs", r#"
+const assert = require("node:assert/strict");
+const {MessageChannel,moveMessagePortToContext:move} = require("worker_threads");
+const {createContext} = require("vm");
+const {port1,port2} = new MessageChannel();
+const p = move(port2,createContext());
+let rejected = false;
+p.onmessageerror = event => {
+  assert.equal(event.type,"messageerror");
+  assert.equal(event.data.code,"ERR_MESSAGE_TARGET_CONTEXT_UNAVAILABLE");
+  assert.equal(event.ports.length,0);
+  rejected = true;
+};
+p.onmessage = event => {
+  assert.equal(rejected,true);
+  assert.equal(event.data,"next");
+  port1.close();
+  assert.throws(() => move(port1,{}),{code:"ERR_CLOSED_MESSAGE_PORT"});
+  p.close();
+  console.log("ok");
+};
+p.start();
+require("node:fs/promises").open(__filename).then(file => {
+  port1.postMessage(file,[file]);
+  assert.equal(file.fd,-1);
+  port1.postMessage("next");
+});
+"#, false);
+}
+
 // @ref LLP 0019.003#63-script-contexts — live references and native
 // copies have different lifetimes when a graph leaves its owning context.
 #[test]

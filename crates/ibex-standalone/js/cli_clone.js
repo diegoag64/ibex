@@ -1,21 +1,38 @@
 // @ref LLP 0019.003#45-worker-threads — one graph format for standalone
 // structuredClone, worker startup and messages. Only the latter two cross VMs.
 export function init(host, handle, web) {
-  const {proc, viewType, fileHandles} = handle._ctx;
-  const env = proc.env;
+  const {QuotaExceededError, DOMException, Array, ArrayBuffer, BigInt, Map, Set, Object, RegExp, Error,
+    Promise, WeakRef, WeakSet, WeakMap, Number, Boolean, Symbol, String, Uint8Array, TypeError} = globalThis;
+  const ctx = handle?._ctx || {
+    fileHandles:new WeakSet(), untransferable:new WeakSet(),
+    viewType:Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,
+  };
+  const {proc, viewType, fileHandles, untransferable} = ctx;
+  const env = proc?.env;
   const {structuredClone:copyBuffer, SharedArrayBuffer, Blob, File, ReadableStream, WritableStream, TransformStream, Date, URL, URLSearchParams} = globalThis;
-  const {QuotaExceededError} = globalThis;
-  const quota = Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "quota").get;
-  const requested = Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "requested").get;
+  const quota = handle && Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "quota").get;
+  const requested = handle && Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "requested").get;
   const detach = ArrayBuffer.prototype.transfer;
   const detached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"detached").get;
   const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"resizable").get;
   const maximum = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"maxByteLength").get;
   let ports;
-  const uncloneable = new WeakSet(), {untransferable} = handle._ctx;
+  const uncloneable = new WeakSet();
   function cloneError(message) { return new DOMException(message, "DataCloneError"); }
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
+  function transferList(value) {
+    if (value == null) return;
+    const options = typeof value === "object" && value[Symbol.iterator] === undefined;
+    const list = options ? value.transfer : value;
+    if (list === undefined || Array.isArray(list)) return list;
+    if (list && typeof list === "object" && typeof list[Symbol.iterator] === "function") {
+      const iterator = list[Symbol.iterator]();
+      if (typeof iterator?.next === "function") return {[Symbol.iterator]() { return iterator; }};
+    }
+    const arg = options ? "options.transfer" : "transferList";
+    throw Object.assign(new TypeError("Optional " + arg + " argument must be an iterable"),{code:"ERR_INVALID_ARG_TYPE"});
+  }
 
   function checkBuffer(item) {
     try { if (!detached.call(item)) return; } catch {}
@@ -183,7 +200,8 @@ export function init(host, handle, web) {
     const fields = [], ids = [], buffers = [], movedPorts = [], fileMoves = [];
     const files = new Map();
     const seen = new Map(), moved = new Set(), streams = new Map(), ends = new Set();
-    for (const item of transfer || []) {
+    for (const entry of transfer || []) {
+      const item = ports.unwrap(entry);
       if (local && !object(item)) throw invalid("transfer in Options[" + moved.size + "] is not an object.");
       if (host.isProxy(item)) throw cloneError("Found invalid object in transferList");
       const port = ports && item instanceof ports.MessagePort;
@@ -224,8 +242,12 @@ export function init(host, handle, web) {
       if (typeof x === "symbol") throw cloneError(String(x) + " could not be cloned.");
       // @ref LLP 0019.003#63-script-contexts — reject actual user proxies,
       // but use the owner's type for a reference returned by node:vm.
-      const proxy = host.isProxy(x) && x !== env;
-      const ref = proxy ? handle._ctx.contextReference?.(x) : undefined;
+      let proxy = host.isProxy(x) && x !== env;
+      if (proxy) {
+        const port = ports.unwrap(x);
+        if (port !== x) { x = port; proxy = false; }
+      }
+      const ref = proxy ? ctx.contextReference?.(x) : undefined;
       if (typeof x !== "object" || (proxy ? !ref?.cloneable :
           x instanceof Promise || x instanceof WeakMap || x instanceof WeakSet || x instanceof WeakRef))
         throw cloneError("Value could not be cloned");
@@ -236,6 +258,7 @@ export function init(host, handle, web) {
         files.set(x, fields.length + 1);
         fields.push(HANDLE, 0);
       } else if (x instanceof ArrayBuffer || (SharedArrayBuffer && x instanceof SharedArrayBuffer)) {
+        if (!handle && !(x instanceof ArrayBuffer)) throw cloneError("Shared memory requires a worker");
         if (x instanceof ArrayBuffer) checkBuffer(x);
         if (local && moved.has(x)) slots.set(x, fields.length + 1);
         fields.push(BINARY, local && !moved.has(x) ? copyLocal(x) : x);
@@ -244,15 +267,15 @@ export function init(host, handle, web) {
         const name = viewType.call(x) ?? "DataView";
         fields.push(VIEW, name, x.byteOffset, name === "DataView" ? x.byteLength : x.length);
         encode(x.buffer);
-      } else if (handle._ctx.wasmClone?.modules.has(x)) {
+      } else if (ctx.wasmClone?.modules.has(x)) {
         fields.push(WASM,x);
-      } else if (handle._ctx.wasmClone?.forbidden(x)) {
+      } else if (ctx.wasmClone?.forbidden(x)) {
         throw cloneError("WebAssembly object could not be cloned");
-      } else if (handle._ctx.netClone?.addresses.has(x)) {
-        const data = handle._ctx.netClone.addresses.get(x);
+      } else if (ctx.netClone?.addresses.has(x)) {
+        const data = ctx.netClone.addresses.get(x);
         fields.push(ADDRESS, data.address, data.family, data.port, data.flowlabel);
-      } else if (handle._ctx.netClone?.lists.has(x)) {
-        fields.push(BLOCK_LIST, handle._ctx.netClone.exportList(x, local));
+      } else if (ctx.netClone?.lists.has(x)) {
+        fields.push(BLOCK_LIST, ctx.netClone.exportList(x, local));
       } else if (ref ? ref.collection === 1 : x instanceof Map) {
         // Snapshot entries before a nested getter can change the collection.
         const entries = Array.from(Map.prototype.entries.call(ref ? ref.snapshot() : x));
@@ -287,7 +310,7 @@ export function init(host, handle, web) {
         const file = web.isFile(x);
         fields.push(file ? FILE : BLOB, web.copyBlob(x,local), x.type);
         if (file) fields.push(x.name,x.lastModified);
-      } else if (x instanceof QuotaExceededError && host.isNativeError(x)) {
+      } else if (QuotaExceededError && x instanceof QuotaExceededError && host.isNativeError(x)) {
         fields.push(QUOTA, String(x.message), String(x.stack || ""));
         // Numeric fields in a worker packet cannot represent null directly.
         encode(quota.call(x));
@@ -310,7 +333,7 @@ export function init(host, handle, web) {
         }
       }
     }
-    if (handle._ctx.walkContextGraph) handle._ctx.walkContextGraph(encode,value);
+    if (ctx.walkContextGraph) ctx.walkContextGraph(encode,value);
     else encode(value);
     if (includePorts) for (const port of movedPorts) encode(port);
     // Enumeration can run getters, which may themselves transfer an item.
@@ -354,7 +377,7 @@ export function init(host, handle, web) {
     Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array,
     BigInt64Array:globalThis.BigInt64Array, BigUint64Array:globalThis.BigUint64Array};
   const errors = {Error, TypeError, RangeError, ReferenceError, SyntaxError, URIError, EvalError};
-  function decode(fields, transfers) {
+  function decode(fields, transfers, endpoints) {
     let i = 0;
     const refs = [], streamPorts = [];
     function endpoint(readable) {
@@ -375,19 +398,26 @@ export function init(host, handle, web) {
       const index = refs.length;
       refs.push(null);
       let out;
+      if (endpoints && tag === PORT) {
+        const port = endpoints.get(fields[i++]);
+        if (!port) throw cloneError("Unknown transferred port");
+        return refs[index] = port;
+      }
+      if (endpoints && tag > EXCEPTION && tag !== BOX)
+        throw cloneError("Message needs a host object");
       if (tag === BINARY || tag === STREAM) out = fields[i++];
       else if (tag === HANDLE) out = fileHandles.receive(fields[i++]);
       else if (tag === READABLE || tag === WRITABLE) out = endpoint(tag === READABLE);
       else if (tag === TRANSFORM) out = web.joinTransform(endpoint(true),endpoint(false));
       else if (tag === WASM) {
-        const wasm = handle._ctx.wasmClone, token = fields[i++];
+        const wasm = ctx.wasmClone, token = fields[i++];
         out = wasm.modules.has(token) ? wasm.copy(token) : wasm.receive(token);
       }
       else if (tag === ADDRESS) {
-        const {SocketAddress} = handle._ctx.modules["node:net"];
+        const {SocketAddress} = ctx.modules["node:net"];
         out = new SocketAddress({address:fields[i++],family:fields[i++],port:fields[i++],flowlabel:fields[i++]});
       }
-      else if (tag === BLOCK_LIST) out = handle._ctx.netClone.importList(fields[i++]);
+      else if (tag === BLOCK_LIST) out = ctx.netClone.importList(fields[i++]);
       else if (tag === BOX) out = Object(read());
       else if (tag === PORT) out = ports.create(fields[i++]);
       else if (tag === QUOTA) {
@@ -453,9 +483,17 @@ export function init(host, handle, web) {
     return decode(pack(value,transfer,true).fields);
   }
 
-  handle._ctx.attachPorts = hooks => {
+  // @ref LLP 0019.003#63-script-contexts — send ordinary graphs in
+  // one crossing. A context only assigns local indices to its wrappers.
+  if (!handle) return (kindOf,MessagePort,owned) => {
+    ports = {MessagePort, owned, unwrap:x => x};
+    host = {isProxy:x => kindOf(x) === -1, isNativeError:x => x instanceof Error};
+    uncloneable.add(globalThis);
+    return {decode,pack,transferList};
+  };
+  ctx.attachPorts = hooks => {
     ports = hooks;
-    return {pack, decode, untransferable, uncloneable, errors};
+    return {pack, decode, transferList, untransferable, uncloneable, errors};
   };
   return structuredClone;
 }

@@ -7,6 +7,11 @@ export function init(host,connect,createRepl) {
   ctx.walkContextGraph = connect.walk;
   const {serialize,deserialize} = ctx.modules["node:v8"];
   const contexts = new WeakMap();
+  const movePort = ctx.movePort;
+  delete ctx.movePort;
+  ctx.modules["node:worker_threads"].moveMessagePortToContext = function moveMessagePortToContext(port,context) {
+    return movePort(port,contexts.get(context)?.ports);
+  };
   const constants = Object.freeze(Object.assign(Object.create(null), {
     DONT_CONTEXTIFY:Symbol("vm_context_no_contextify"),
   }));
@@ -102,6 +107,7 @@ export function init(host,connect,createRepl) {
     const context = direct ? values.globalReference() : sandbox;
     run.preview = values.preview;
     run.complete = values.complete;
+    run.ports = values;
     contexts.set(context,run);
     return context;
   }

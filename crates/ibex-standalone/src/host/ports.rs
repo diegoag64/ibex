@@ -538,6 +538,20 @@ impl Packet {
         self.ports.iter().any(|p| p.id == (source ^ 1))
     }
 
+    // @ref LLP 0019.003#45-worker-threads — the context transport accepts
+    // only scalars and owned bytes. Drop the entire packet before publishing
+    // any descriptor or endpoint if it needs another host capability.
+    fn for_context(&mut self) -> bool {
+        if self.fields.iter().any(|v| !matches!(v, Field::Number(_) | Field::Text(_) | Field::Bytes(_))) {
+            return false;
+        }
+        // The parent creates wrappers only for endpoints owned by this
+        // packet. Never accept an endpoint number from script code.
+        self.fields.extend(self.ports.iter().map(|p| Field::Number(p.id as f64)));
+        self.fields.push(Field::Number(self.ports.len() as f64));
+        true
+    }
+
     pub(super) fn decode(self, vm: &mut Vm, state: &mut EventLoop) -> Result<Value, Value> {
         let mut scope = vm.root_scope();
         let vm = scope.vm();
@@ -634,7 +648,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             RECEIVE => {
                 if let Some(port) = state.ports.get(&id) {
                     return match port.receive(enable) {
-                        Ok(packet) => packet.decode(vm, state),
+                        Ok(mut packet) => {
+                            if args.get(3) == Some(&Value::TRUE) && !packet.for_context() {
+                                return Ok(Value::FALSE);
+                            }
+                            packet.decode(vm, state)
+                        }
                         Err(empty) => Ok(empty),
                     };
                 }

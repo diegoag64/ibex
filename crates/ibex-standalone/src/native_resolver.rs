@@ -790,18 +790,19 @@ impl StandaloneResolver {
                 id: format!("__ibex_node/{key}.{ext}"),
                 source: {
                     let src = node_bridge(&norm, commonjs);
-                    let src = if !commonjs && norm == "node:module" && !matches!(self.mode, GraphMode::Closed) {
+                    if !commonjs && norm == "node:module" && !matches!(self.mode, GraphMode::Closed) {
                         if cfg!(feature = "workers") {
                             src + "export const {register,registerHooks}=__m;\n"
                         } else {
                             src + "export const {registerHooks}=__m;\n"
                         }
-                    } else { src };
-                    #[cfg(feature = "workers")]
-                    let src = if !commonjs && norm == "node:worker_threads" && !matches!(self.mode, GraphMode::Closed) {
-                        src + "export const {Worker}=__m;\n"
-                    } else { src };
-                    src
+                    } else if !commonjs && norm == "node:worker_threads" && !matches!(self.mode, GraphMode::Closed) {
+                        if cfg!(feature = "workers") {
+                            src + "export const {Worker,moveMessagePortToContext}=__m;\n"
+                        } else {
+                            src + "export const {moveMessagePortToContext}=__m;\n"
+                        }
+                    } else { src }
                 },
                 format,
                 package_id: "node".into(),

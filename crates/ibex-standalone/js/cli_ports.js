@@ -7,6 +7,8 @@ export function init(ops, handle, listenerAccess) {
   const PAIR = 1, POST = 2, RECEIVE = 3, REF = 4, LISTEN = 5, CLOSE = 6;
   const SUBSCRIBE = 7, BROADCAST = 8;
   const ports = new Map(), owned = new WeakMap();
+  const moved = new WeakMap(), destinations = new WeakMap();
+  const unwrap = value => moved.get(value) || value;
   const channels = new Map(), channelState = new WeakMap();
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
@@ -68,15 +70,26 @@ export function init(ops, handle, listenerAccess) {
   }
   function receive(port, force) {
     if (!owned.has(port)) return;
-    const fields = host(RECEIVE, owned.get(port), force);
+    const dest = destinations.get(port);
+    const fields = host(RECEIVE, owned.get(port), force, !!dest);
     if (fields === null) port.close();
     else if (fields !== undefined) {
+      if (dest) {
+        const endpoints = [];
+        if (fields !== false) {
+          const count = fields.pop();
+          for (const id of fields.splice(fields.length-count,count))
+            endpoints.push([id,adopt(id,dest.context)]);
+        }
+        return {fields,endpoints};
+      }
       if (force) return {message:decode(fields)};
       const ports = [];
       return {message:decode(fields,ports),ports};
     }
   }
   function receiveMessageOnPort(port) {
+    port = unwrap(port);
     const state = channelState.get(port);
     if (state?.open) {
       const fields = host(RECEIVE,state.id,true);
@@ -85,8 +98,52 @@ export function init(ops, handle, listenerAccess) {
     }
     if (!(port instanceof MessagePort))
       throw Object.assign(new TypeError('The "port" argument must be a MessagePort instance'), {code:"ERR_INVALID_ARG_TYPE"});
-    return receive(port,true);
+    const result = receive(port,true);
+    if (!result || !destinations.has(port)) return result;
+    return {message:deliver(port,result,true)};
   }
+
+  // @ref LLP 0019.003#45-worker-threads — the loop still owns the inbox.
+  // A script gets only a realm-local wrapper and its bound operations.
+  function adopt(id,context,previous) {
+    // Creating the context can throw. Keep the sender intact until the
+    // new wrapper exists, then hand it the original inbox.
+    let port;
+    const wrapper = context.createPort((op,value,list) => {
+      switch (op) {
+        case "post": return port.postMessage(value,list);
+        case "packet": {
+          const data = decode(value,undefined,list);
+          return port.postMessage(data,[...list.values()]);
+        }
+        case "start": return port.start();
+        case "close": return port.close(value);
+        case "ref": return port.ref();
+        case "unref": return port.unref();
+        case "hasRef": return port.hasRef();
+      }
+    });
+    if (previous) move(previous,true);
+    port = new Port(id);
+    moved.set(wrapper,port);
+    destinations.set(port,{wrapper,context});
+    port.ref();
+    return wrapper;
+  }
+  function deliver(port,result,force) {
+    const {context,wrapper} = destinations.get(port);
+    return context.packet(wrapper,result.fields,result.endpoints,force);
+  }
+  handle._ctx.movePort = (value,context) => {
+    const port = unwrap(value);
+    if (!(port instanceof MessagePort))
+      throw Object.assign(new TypeError('The "port" argument must be a MessagePort instance'),{code:"ERR_INVALID_ARG_TYPE"});
+    if (!owned.has(port) || port._closing)
+      throw Object.assign(new Error("Cannot send data on closed MessagePort"),{code:"ERR_CLOSED_MESSAGE_PORT"});
+    if (!context)
+      throw Object.assign(new TypeError("Invalid context argument"),{code:"ERR_INVALID_ARG_TYPE"});
+    return adopt(owned.get(port),context,port);
+  };
 
   // EventEmitter listeners receive the value. Web listeners receive the
   // corresponding event, with the ordered list of transferred endpoints.
@@ -149,19 +206,6 @@ export function init(ops, handle, listenerAccess) {
   for (const [alias,name] of [["addListener","on"],["removeListener","off"]])
     Object.defineProperty(PortEvents.prototype,alias,Object.getOwnPropertyDescriptor(PortEvents.prototype,name));
 
-  function transferList(value) {
-    if (value == null) return;
-    const options = typeof value === "object" && value[Symbol.iterator] === undefined;
-    const list = options ? value.transfer : value;
-    if (list === undefined || Array.isArray(list)) return list;
-    if (list && typeof list === "object" && typeof list[Symbol.iterator] === "function") {
-      const iterator = list[Symbol.iterator]();
-      if (typeof iterator?.next === "function") return {[Symbol.iterator]() { return iterator; }};
-    }
-    const arg = options ? "options.transfer" : "transferList";
-    throw Object.assign(new TypeError("Optional " + arg + " argument must be an iterable"),{code:"ERR_INVALID_ARG_TYPE"});
-  }
-
   // The public constructor always rejects calls. Only the host can supply
   // a port ID, including when reconstructing a transferred endpoint.
   function MessagePort() {
@@ -178,7 +222,10 @@ export function init(ops, handle, listenerAccess) {
         catch (err) { this.emit("messageerror",err); return; }
         if (!result) return;
         this._delivering = result;
-        try { this.emit("message",result.message); }
+        try {
+          if (destinations.has(this)) deliver(this,result,false);
+          else this.emit("message",result.message);
+        }
         finally { this._delivering = undefined; }
       },"MESSAGEPORT",true,this);
       remember(this,id);
@@ -253,18 +300,18 @@ export function init(ops, handle, listenerAccess) {
     }
     return copy;
   };
-  const {pack, decode, untransferable, uncloneable, errors} = handle._ctx.attachPorts({
-    MessagePort, owned, create: id => new Port(id), channel: () => new MessageChannel(),
-    // Local clones retain the same inbox without sending a packet to it.
-    move(port, used) {
-      const id = owned.get(port);
-      if (!used) host(CLOSE,id);
-      else {
-        host(LISTEN,id,false);
-        host(REF,id,false);
-      }
-      release(port);
+  // Local clones retain the same inbox without sending a packet to it.
+  function move(port,used) {
+    const id = owned.get(port);
+    if (!used) host(CLOSE,id);
+    else {
+      host(LISTEN,id,false);
+      host(REF,id,false);
     }
+    release(port);
+  }
+  const {pack, decode, transferList, untransferable, uncloneable, errors} = handle._ctx.attachPorts({
+    MessagePort, owned, move, unwrap, create: id => new Port(id), channel: () => new MessageChannel(),
   });
   delete handle._ctx.attachPorts;
   function MessageChannel() {

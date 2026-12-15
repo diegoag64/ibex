@@ -40,7 +40,7 @@ export function init() {
   };
   connect.members = members;
   return connect;
-  function connect(root,inner,request,inspect,kindOf) {
+  function connect(root,inner,request,inspect,kindOf,ports) {
     const isProxy = value => kindOf(value) === -1;
     let direct = false;
     const locals = [root], ids = new Map([[root,0]]);
@@ -71,7 +71,10 @@ export function init() {
       }
       // Keep a native error copy, but recover the original when the
       // caller tests it against a constructor belonging to this realm.
-      if (tag === 0 && value instanceof Error) return ["error",ids.get(value),[value,value.name]];
+      if (tag === 0 && value instanceof Error) {
+        const code = Object.getOwnPropertyDescriptor(value,"code")?.value;
+        return ["error",ids.get(value),[value,value.name,typeof code === "string" ? code : undefined]];
+      }
       if (type === "symbol") return ["symbol",ids.get(value),value.description];
       if (tag === -4) return ["box",ids.get(value),encode(kindOf(value,true))];
       // IsArray looks through proxies without calling traps, but throws
@@ -108,6 +111,7 @@ export function init() {
           makeProxy(kind,value,description);
         if (kind === "error" && description[1] !== proxy.name)
           Object.defineProperty(proxy,"name",{value:description[1],configurable:true,writable:true});
+        if (kind === "error" && description[2] !== undefined) proxy.code = description[2];
         proxies.set(value,proxy);
         refs.set(proxy,value);
       }
@@ -122,6 +126,13 @@ export function init() {
     }
     function dispatch([id,op,key,arg]) {
       const obj = locals[id];
+      if (op === "port" && inner) return encode(ports.create(decode(key)));
+      if ((op === "packet" && inner) || (op === "post" && !inner)) {
+        const endpoints = new Map();
+        for (const [number,ref] of key) endpoints.set(number,decode(ref));
+        if (!inner) return encode(obj("packet",arg,endpoints));
+        return encode(ports.receive(obj,endpoints,...arg));
+      }
       if (op === "inspect" && inner) return encode(inspect(obj,...arg));
       if (op === "members" && inner) return ["keys", members(obj,key,arg,isProxy).map(encode)];
       // @ref LLP 0019.003#63-script-contexts — snapshot only this level.
@@ -307,6 +318,19 @@ export function init() {
     function complete(value,keys,lexical) {
       return refs.has(value) ? request([refs.get(value),"members",keys,lexical]) : [];
     }
-    return {encode,invoke,receive,changes,update,globalReference,preview,complete};
+    // @ref LLP 0019.003#45-worker-threads — send one flat packet to the
+    // owner. Only the port wrappers need to cross back by reference.
+    function createPort(control) {
+      return request([0,"port",encode(control)]);
+    }
+    function packet(port,fields,ports,force) {
+      return request([refs.get(port),"packet",ports.map(([n,p]) => [n,encode(p)]),[fields,force]]);
+    }
+    function post(control,{fields,ids,movedPorts}) {
+      const ports = movedPorts.map((port,i) => [ids[i],encode(port)]);
+      return request([refs.get(control),"post",ports,fields]);
+    }
+    return {encode,invoke,receive,changes,update,globalReference,preview,complete,createPort,packet,post,
+      remote:value => refs.has(value)};
   }
 }
