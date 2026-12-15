@@ -1,5 +1,6 @@
 // @ref LLP 0019.003#52-http-client — stream HTTP/1 over the standalone net.Socket transport.
 export function init(host, handle) {
+  const {URL} = globalThis;
   const { modules, proc, Buffer, EventEmitter, SocketImpl, idleSockets } = handle._ctx;
   const net = modules["node:net"];
   const http = modules["node:http"];

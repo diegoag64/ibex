@@ -5,6 +5,9 @@ export function init(host,connect) {
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const {serialize,deserialize} = ctx.modules["node:v8"];
   const contexts = new WeakMap();
+  const constants = Object.freeze(Object.assign(Object.create(null), {
+    DONT_CONTEXTIFY:Symbol("vm_context_no_contextify"),
+  }));
   function fail(code,message,C = TypeError) { throw Object.assign(new C(message),{code}); }
   function options(value) {
     if (typeof value === "string") return {filename:value};
@@ -30,6 +33,8 @@ export function init(host,connect) {
     return contexts.has(value);
   }
   function createContext(sandbox = {},opts = {}) {
+    const direct = sandbox === constants.DONT_CONTEXTIFY;
+    if (direct) sandbox = {};
     if (isContext(sandbox)) return sandbox;
     const {codeGeneration,microtaskMode} = options(opts);
     if (codeGeneration !== undefined) {
@@ -41,7 +46,7 @@ export function init(host,connect) {
     }
     if (microtaskMode !== undefined && microtaskMode !== "afterEvaluate")
       fail("ERR_INVALID_ARG_VALUE","Invalid microtaskMode");
-    const strings = codeGeneration?.strings !== false;
+    const strings = codeGeneration?.strings !== false, wasm = codeGeneration?.wasm !== false;
     const afterEvaluate = microtaskMode === "afterEvaluate";
     let queued = false;
     const values = connect(sandbox,false,operation => run(undefined,0,operation));
@@ -52,7 +57,7 @@ export function init(host,connect) {
     }
     function run(bytes,ms,operation) {
       const input = serialize([values.changes(),operation]);
-      const output = host(3,sandbox,bytes,input,ms,strings,dispatch,afterEvaluate);
+      const output = host(3,sandbox,bytes,input,ms,strings,dispatch,afterEvaluate,wasm);
       // A thenable can enqueue work long after its script returned, for
       // example when a timer calls a resolver from the other context.
       if (!afterEvaluate && !queued && output[output.length-1]) {
@@ -63,8 +68,11 @@ export function init(host,connect) {
       }
       return values.receive(deserialize(output.subarray(0,output.length-1)));
     }
-    contexts.set(sandbox,run);
-    return sandbox;
+    // @ref LLP 0019.003#63-script-contexts — the private owner anchors
+    // the VM. In direct mode only its global reference escapes.
+    const context = direct ? values.globalReference() : sandbox;
+    contexts.set(context,run);
+    return context;
   }
 
   function transfer(sandbox,bytes,ms) {
@@ -90,7 +98,10 @@ export function init(host,connect) {
     }
     runInNewContext(sandbox,opts) {
       if (typeof this?.runInContext !== "function") throw new TypeError("this.runInContext is not a function");
-      return this.runInContext(createContext(sandbox,options(opts)),opts);
+      const config = options(opts);
+      return this.runInContext(createContext(sandbox, {
+        codeGeneration:config.contextCodeGeneration, microtaskMode:config.microtaskMode,
+      }),opts);
     }
   }
   function createScript(code,opts) { return new Script(code,opts); }
@@ -105,7 +116,7 @@ export function init(host,connect) {
     const bytes = host(4,params.join(","),code,name(o));
     return o.parsingContext === undefined ? host(2,bytes,0) : transfer(o.parsingContext,bytes,0);
   }
-  const api = {Script,createScript,createContext,isContext,runInContext,runInNewContext,runInThisContext,compileFunction};
+  const api = {Script,createScript,createContext,isContext,runInContext,runInNewContext,runInThisContext,compileFunction,constants};
   const Module = ctx.modules["node:module"];
   // Copy descriptors without opening optional modules or issuing the
   // lazy sys deprecation warning when the process starts.

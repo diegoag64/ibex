@@ -14,6 +14,75 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#63-script-contexts — the window object used by
+// script-enabled DOM libraries is the global of the script realm.
+#[cfg(all(feature = "workers", feature = "wasm"))]
+#[test]
+fn direct_global_and_context_compilation_policy() {
+    check("direct.cjs", r#"
+const vm = require("node:vm"), assert = require("node:assert/strict");
+const direct = vm.constants.DONT_CONTEXTIFY;
+const ctx = vm.createContext(direct);
+assert.equal(vm.runInContext("this", ctx), ctx);
+assert.deepEqual(Object.keys(ctx), []);
+assert.notEqual(ctx.Array, Array);
+ctx.record = {value:42};
+ctx.read = () => ctx.record.value + 1;
+assert.equal(vm.runInContext("record.value + read()", ctx), 85);
+assert.equal(ctx.eval("record.value"), 42);
+assert.equal(ctx.eval("typeof process + ',' + typeof require"), "undefined,undefined");
+assert.equal(ctx.eval("typeof FinalizationRegistry + ',' + typeof SuppressedError + ',' + unescape('%41')"), "function,function,A");
+assert.equal(ctx.eval("Atomics.add(new Int32Array(new SharedArrayBuffer(4)),0,1)"), 0);
+const proto = {id:3};
+Object.setPrototypeOf(ctx, proto);
+assert.equal(Object.getPrototypeOf(ctx), proto);
+assert.equal(vm.runInContext("globalThis.id", ctx), 3);
+const key = Symbol("key");
+ctx[key] = 42;
+assert.equal(ctx[key], 42);
+const policy = {strings:false, wasm:false};
+const locked = vm.createContext(direct, {codeGeneration:policy});
+assert.throws(() => locked.eval("2+2"), locked.EvalError);
+assert.throws(() => locked.eval(7), locked.EvalError);
+assert.throws(() => locked.Function("return true"));
+const moduleSource = "new WebAssembly.Module(Uint8Array.of(0,97,115,109,1,0,0,0))";
+vm.runInContext(moduleSource, ctx);
+assert.throws(() => vm.runInContext(moduleSource, locked), locked.WebAssembly.CompileError);
+assert.throws(() => vm.runInNewContext("eval('1')", {}, {contextCodeGeneration:policy}), {name:"EvalError"});
+console.log("ok");
+"#, true);
+}
+
+// @ref LLP 0019.003#63-script-contexts — an adapter can replace
+// host bindings while the private serializer still uses the originals.
+#[test]
+fn file_host_can_install_window_bindings() {
+    check("window.cjs", r#"
+const vm = require("node:vm"), assert = require("node:assert/strict");
+const win = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+const {serialize,deserialize} = require("node:v8");
+const saved = Object.getOwnPropertyDescriptors(globalThis);
+const keys = ["Event","EventTarget","URL","URLSearchParams","AbortSignal","DOMException","ArrayBuffer","Uint8Array","Float32Array"];
+for (const k of keys) {
+  assert.ok(saved[k].configurable && Object.isFrozen(saved[k].value), k);
+  Object.defineProperty(globalThis,k,{get() {return win[k]},configurable:true});
+}
+assert.equal(deserialize(serialize(Buffer.from([1,2,3])))[0],1);
+const url = require("node:url").pathToFileURL(__filename);
+assert.equal(Object.getPrototypeOf(url),saved.URL.value.prototype);
+assert.equal(Object.getPrototypeOf(url.searchParams),saved.URLSearchParams.value.prototype);
+assert.equal(require("node:fs").existsSync(url),true);
+const error = new saved.DOMException.value("reason","AbortError");
+assert.equal(error.code,20);
+assert.equal(Object.getPrototypeOf(error),saved.DOMException.value.prototype);
+assert.equal(win.eval("new Uint8Array([42])[0]"),42);
+assert.equal(new Uint8Array([42])[0],42);
+for (const k of keys) Object.defineProperty(globalThis,k,saved[k]);
+assert.equal(Buffer.from([1,2,3]).toString("hex"),"010203");
+console.log("ok");
+"#, false);
+}
+
 // @ref LLP 0019.003#63-script-contexts — framework loaders freeze the
 // manifest returned by a script before caching it in the parent realm.
 #[test]

@@ -16,7 +16,7 @@ use ibex_vm::collections::{
 };
 use ibex_vm::descriptor::{order_own_prop_keys, read_own_prop_value};
 use ibex_vm::object::{
-    alloc_object_with_proto, get_prop_by_atom, get_prop_result, mark_as_prototype_chain,
+    alloc_object_with_proto, get_prop_result, mark_as_prototype_chain,
     put_own_prop_unchecked, read_own_slot,
 };
 use ibex_vm::shape::PROP_ENUMERABLE;
@@ -281,16 +281,7 @@ fn sync_url_to_params(vm: &mut Vm, r_url: usize, parsed: &ParsedUrl) -> Result<(
 
 fn alloc_usp_obj(vm: &mut Vm, serialized: &str, owner: Value) -> Result<Value, Value> {
     let saved = vm.push_root(owner);
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_usp = vm.roots.atoms.intern("URLSearchParams");
-    let ctor = get_prop_by_atom(vm, g, a_usp);
-    let proto = if ctor.is_object() {
-        get_prop_by_atom(vm, ctor, vm.wk.prototype)
-            .as_ptr()
-            .unwrap_or(vm.roots.intrinsics.object_proto)
-    } else {
-        vm.roots.intrinsics.object_proto
-    };
+    let proto = crate::core_prototype(vm, "URLSearchParams", vm.roots.intrinsics.object_proto);
     let obj = alloc_object_with_proto(vm, proto, 4).map_err(|_| {
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
@@ -311,16 +302,7 @@ fn alloc_usp_obj(vm: &mut Vm, serialized: &str, owner: Value) -> Result<Value, V
 }
 
 fn alloc_url_obj(vm: &mut Vm, parsed: &ParsedUrl) -> Result<Value, Value> {
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_url = vm.roots.atoms.intern("URL");
-    let ctor = get_prop_by_atom(vm, g, a_url);
-    let proto = if ctor.is_object() {
-        get_prop_by_atom(vm, ctor, vm.wk.prototype)
-            .as_ptr()
-            .unwrap_or(vm.roots.intrinsics.object_proto)
-    } else {
-        vm.roots.intrinsics.object_proto
-    };
+    let proto = crate::core_prototype(vm, "URL", vm.roots.intrinsics.object_proto);
     let obj = alloc_object_with_proto(vm, proto, 4)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     let r_obj = vm.push_root(Value::from_object(obj));

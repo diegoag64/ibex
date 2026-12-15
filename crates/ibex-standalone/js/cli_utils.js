@@ -2,46 +2,10 @@
 // stream/web, stream/promises, string_decoder, tty, console, module (`LLP 0019`).
 
 export function init(host, handle, listenerAccess, comparisons) {
-  const {Date, queueMicrotask} = globalThis;
+  const {Date, queueMicrotask, URL} = globalThis;
   const { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance } = comparisons;
   const { viewType } = handle._ctx;
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
-
-  // Annex B codecs operate on individual UTF-16 units. ESLint loads both
-  // globals while building its table of known pure functions.
-  const legacyCodecs = {
-    escape(value) {
-      const s = `${value}`;
-      let out = "";
-      for (let i = 0; i < s.length; i++) {
-        const c = s.charCodeAt(i);
-        if (c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 ||
-            "@*_+-./".includes(s[i])) out += s[i];
-        else out += (c < 256 ? "%" : "%u") + c.toString(16).toUpperCase().padStart(c < 256 ? 2 : 4, "0");
-      }
-      return out;
-    },
-    unescape(value) {
-      const s = `${value}`;
-      let out = "";
-      for (let i = 0; i < s.length; i++) {
-        if (s[i] === "%") {
-          const wide = s[i + 1] === "u", start = i + (wide ? 2 : 1), width = wide ? 4 : 2;
-          const hex = s.slice(start, start + width);
-          if (hex.length === width && /^[0-9a-fA-F]+$/.test(hex)) {
-            out += String.fromCharCode(parseInt(hex, 16));
-            i = start + width - 1;
-            continue;
-          }
-        }
-        out += s[i];
-      }
-      return out;
-    },
-  };
-  for (const name of ["escape", "unescape"]) {
-    Object.defineProperty(globalThis, name, { value: legacyCodecs[name], configurable: true, writable: true });
-  }
 
   const eventTypeError = what => Object.assign(new TypeError("Invalid " + what), {code:"ERR_INVALID_ARG_TYPE"});
   if (listenerAccess) {

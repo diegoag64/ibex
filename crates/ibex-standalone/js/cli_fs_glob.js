@@ -1,6 +1,7 @@
 // @ref LLP 0019.003#31-paths — share component matching between both path
 // dialects, filesystem expansion and watcher exclusions.
 export function init(host, handle, files) {
+  const {URL} = globalThis;
   const {modules, proc, fileURLToPath} = handle._ctx;
   const fs = modules["node:fs"], path = modules["node:path"];
   const insensitive = proc.platform === "darwin" || proc.platform === "win32";

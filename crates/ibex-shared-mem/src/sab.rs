@@ -2,7 +2,10 @@
 //!
 //! @ref LLP 0012#3-architecture--crate-boundary — SharedArrayBuffer builtins
 
-use crate::{OP_SAB_BYTE_LENGTH, OP_SAB_CTOR, OP_SAB_SLICE, OP_SAB_SPECIES, SharedMemHostState};
+use crate::{
+    OP_SAB_BYTE_LENGTH, OP_SAB_CTOR, OP_SAB_GROWABLE, OP_SAB_MAX_BYTE_LENGTH, OP_SAB_SLICE,
+    OP_SAB_SPECIES, SharedMemHostState,
+};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_AB_SHARED, SharedBacking};
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::collections::{SYM_SPECIES, SYM_TO_STRING_TAG};
@@ -90,31 +93,24 @@ pub(crate) fn install_shared_array_buffer(
     )
     .map_err(|_| VmError::OutOfMemory)?;
 
-    // SharedArrayBuffer.prototype.byteLength getter
-    let bl_fn = alloc_external_native_method(
-        scope.vm(),
-        "get byteLength",
-        mod_id,
-        OP_SAB_BYTE_LENGTH,
-    )
-    .map_err(|_| VmError::OutOfMemory)?;
-    let h_bl = scope.root(Value::from_object(bl_fn));
-    let bl_live = scope.get_ptr(h_bl);
-    put_own_prop_with_attrs(scope.vm(), bl_live, a_len, Value::from_f64(0.0), PROP_CONFIGURABLE)
-        .map_err(|_| VmError::OutOfMemory)?;
-    let bl_val = scope.get(h_bl);
-    let bl_pair = alloc_accessor_pair(scope.vm(), bl_val, Value::UNDEFINED)
-        .map_err(|_| VmError::OutOfMemory)?;
-    let a_bl = scope.vm().roots.atoms.intern("byteLength");
-    let proto_live = scope.get_ptr(h_proto);
-    put_own_prop_with_attrs(
-        scope.vm(),
-        proto_live,
-        a_bl,
-        bl_pair,
-        PROP_ACCESSOR | PROP_CONFIGURABLE,
-    )
-    .map_err(|_| VmError::OutOfMemory)?;
+    for (key, op) in [
+        ("byteLength", OP_SAB_BYTE_LENGTH),
+        ("maxByteLength", OP_SAB_MAX_BYTE_LENGTH),
+        ("growable", OP_SAB_GROWABLE),
+    ] {
+        let getter = alloc_external_native_method(scope.vm(), &format!("get {key}"), mod_id, op)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let root = scope.root(Value::from_object(getter));
+        put_own_prop_with_attrs(scope.vm(), getter, a_len, Value::from_f64(0.0), PROP_CONFIGURABLE)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let getter = scope.get(root);
+        let pair = alloc_accessor_pair(scope.vm(), getter, Value::UNDEFINED)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let atom = scope.vm().roots.atoms.intern(key);
+        let proto = scope.get_ptr(h_proto);
+        put_own_prop_with_attrs(scope.vm(), proto, atom, pair, PROP_ACCESSOR | PROP_CONFIGURABLE)
+            .map_err(|_| VmError::OutOfMemory)?;
+    }
 
     // SharedArrayBuffer.prototype.slice (length = 2)
     let slice_fn = alloc_external_native_method(scope.vm(), "slice", mod_id, OP_SAB_SLICE)
@@ -260,9 +256,13 @@ fn require_sab(vm: &mut Vm, this_val: Value, method: &str) -> Result<HeapPtr32, 
     Ok(ptr)
 }
 
-/// `get SharedArrayBuffer.prototype.byteLength` per ES2024 §25.2.5.1.
-pub(crate) fn builtin_sab_byte_length(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    let ptr = require_sab(vm, this_val, "byteLength")?;
+// @ref LLP 0012#2-non-goals — this profile has fixed-size shared backing.
+// Web IDL also uses these accessors to reject non-shared receivers.
+pub(crate) fn builtin_sab_size(vm: &mut Vm, this_val: Value, key: &str) -> Result<Value, Value> {
+    let ptr = require_sab(vm, this_val, key)?;
+    if key == "growable" {
+        return Ok(Value::FALSE);
+    }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
     Ok(Value::from_f64(ab.header.extra as f64))
 }

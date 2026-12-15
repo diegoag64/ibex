@@ -591,6 +591,11 @@ export function init(bridge) {
   globalThis.performance = performanceInstance;
 
   return {
+    // @ref LLP 0019.003#63-script-contexts — keep native instances
+    // independent of a DOM adapter's replacement global bindings.
+    URL: URL.prototype,
+    URLSearchParams: URLSearchParams.prototype,
+    DOMException: DOMException.prototype,
     createAbortSignal,
     abortSignalRun,
     signalCheckBrand,

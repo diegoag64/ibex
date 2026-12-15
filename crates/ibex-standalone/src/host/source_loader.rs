@@ -212,14 +212,7 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) 
     super::script_context::install(vm)?;
     #[cfg(feature = "wasm")]
     super::wasm::install(vm)?;
-    // @ref LLP 0019.003#6-source-loader — indirect eval runs in this
-    // realm's global scope. Direct calls receive their bindings separately.
-    vm.allow_eval = true;
-    vm.eval_compiler = Some(|vm, source| {
-        let bytes = ibex_compile::compile_vm_script(source, "<eval>")
-            .map_err(|e| vm.make_syntax_error(&e.message))?;
-        run_generated(vm, bytes)
-    });
+    enable_eval(vm);
     vm.function_compiler = Some(|vm, src| {
         let mut stack = Vec::new();
         vm.capture_raw_stack(&mut stack);
@@ -236,6 +229,17 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) 
         .map_err(|e| e.to_string())
     });
     Ok(startup)
+}
+
+pub(super) fn enable_eval(vm: &mut Vm) {
+    // @ref LLP 0019.003#6-source-loader — indirect eval runs in this
+    // realm's global scope. Direct calls receive their bindings separately.
+    vm.allow_eval = true;
+    vm.eval_compiler = Some(|vm, source| {
+        let bytes = ibex_compile::compile_vm_script(source, "<eval>")
+            .map_err(|e| vm.make_syntax_error(&e.message))?;
+        run_generated(vm, bytes)
+    });
 }
 
 fn run_generated(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value> {

@@ -19,8 +19,6 @@ export function init(host, handle) {
       if (timer._refed) active.push(type);
     return active;
   };
-  installSuppressedError();
-  installFinalizers(handle);
   installRejections(handle);
   const hooks = new Set();
   let nextId = 1;
@@ -346,27 +344,6 @@ export function init(host, handle) {
   timers.setImmediate[custom] = timers.promises.setImmediate;
 }
 
-// @ref LLP 0019.003#43-async-context — cleanup errors retain the original
-// abrupt completion, including errors from earlier cleanup calls.
-function installSuppressedError() {
-  function SuppressedError(error, suppressed, message) {
-    const result = Reflect.construct(Error, [message], new.target || SuppressedError);
-    Object.defineProperties(result, {
-      error:{value:error, writable:true, configurable:true},
-      suppressed:{value:suppressed, writable:true, configurable:true},
-    });
-    return result;
-  }
-  Object.setPrototypeOf(SuppressedError, Error);
-  Object.setPrototypeOf(SuppressedError.prototype, Error.prototype);
-  Object.defineProperties(SuppressedError.prototype, {
-    name:{value:"SuppressedError", writable:true, configurable:true},
-    message:{value:"", writable:true, configurable:true},
-  });
-  Object.defineProperty(globalThis,"SuppressedError",
-    {value:SuppressedError, writable:true, configurable:true});
-}
-
 // @ref LLP 0019.003#4-scheduling — only promises still unobserved at
 // the end of a turn reach this hook. Do not retain a reported promise.
 function installRejections(handle) {
@@ -438,69 +415,4 @@ function installRejections(handle) {
       else if (flag.startsWith("--unhandled-rejections=")) mode = flag.slice(flag.indexOf("=")+1);
     }
   };
-}
-
-// @ref LLP 0019.003#48-standalone-finalizers — hold the registration
-// strongly only as long as its registry lives. Targets and tokens can die
-// independently. No JS callback runs inside the collector.
-function installFinalizers(handle) {
-  const active = new Set();
-  const states = new WeakMap();
-  const Ref = WeakRef;
-  function stateOf(value) {
-    const state = states.get(value);
-    if (!state) throw new TypeError("Incompatible FinalizationRegistry receiver");
-    return state;
-  }
-  function disarm(state) {
-    if (!state.cells.size) active.delete(state.owner);
-    if (!active.size) handle.onFinalize = undefined;
-  }
-  function sweep() {
-    for (const owner of active) {
-      const registry = owner.deref();
-      if (!registry) { active.delete(owner); continue; }
-      const state = stateOf(registry);
-      for (const cell of state.cells) {
-        if (cell.target.deref() !== undefined) continue;
-        handle._ctx.proc.nextTick(() => {
-          // An earlier cleanup may have unregistered this same token.
-          if (!state.cells.delete(cell)) return;
-          disarm(state);
-          Reflect.apply(state.cleanup,undefined,[cell.value]);
-        });
-      }
-    }
-    if (!active.size) handle.onFinalize = undefined;
-  }
-  class FinalizationRegistry {
-    constructor(cleanup) {
-      if (typeof cleanup !== "function") throw new TypeError("Expected a cleanup callback");
-      states.set(this,{owner:new Ref(this),cleanup,cells:new Set()});
-    }
-    register(target,value,token = undefined) {
-      const state = stateOf(this);
-      if (target === value) throw new TypeError("Target and holdings must differ");
-      state.cells.add({target:new Ref(target),value,token:token === undefined ? undefined : new Ref(token)});
-      active.add(state.owner);
-      handle.onFinalize = sweep;
-    }
-    unregister(token) {
-      const state = stateOf(this);
-      new Ref(token); // Same validity rules as a registration token.
-      let removed = false;
-      for (const cell of state.cells) {
-        if (cell.token?.deref() === token) {
-          state.cells.delete(cell);
-          removed = true;
-        }
-      }
-      disarm(state);
-      return removed;
-    }
-  }
-  Object.defineProperty(FinalizationRegistry.prototype, Symbol.toStringTag,
-    {value:"FinalizationRegistry",configurable:true});
-  Object.defineProperty(globalThis,"FinalizationRegistry",
-    {value:FinalizationRegistry,writable:true,configurable:true});
 }

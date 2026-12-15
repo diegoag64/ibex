@@ -8,6 +8,7 @@ export function init() {
     if (typeof Symbol[key] === "symbol") known.set(Symbol[key],key);
 
   return function connect(root,inner,request) {
+    let direct = false;
     const locals = [root], ids = new Map([[root,0]]);
     const proxies = new Map(), refs = new Map();
     function encode(value) {
@@ -19,7 +20,7 @@ export function init() {
         const key = Symbol.keyFor(value);
         if (key !== undefined) return ["registry",key];
       } else if (value === null || (type !== "object" && type !== "function") ||
-                 value instanceof Date || value instanceof RegExp || value instanceof Error ||
+                 value instanceof Date || value instanceof RegExp ||
                  value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
         return ["copy",value];
       }
@@ -27,6 +28,9 @@ export function init() {
         ids.set(value,locals.length);
         locals.push(value);
       }
+      // Keep a native error copy, but recover the original when the
+      // caller tests it against a constructor belonging to this realm.
+      if (value instanceof Error) return ["error",ids.get(value),[value,value.name]];
       if (type === "symbol") return ["symbol",ids.get(value),value.description];
       return [Array.isArray(value) ? "array" : type,ids.get(value)];
     }
@@ -40,7 +44,10 @@ export function init() {
         case "descriptor": return descriptor(value,decode);
       }
       if (!proxies.has(value)) {
-        const proxy = kind === "symbol" ? Symbol(description) : makeProxy(kind,value);
+        const proxy = kind === "symbol" ? Symbol(description) :
+          kind === "error" ? description[0] : makeProxy(kind,value);
+        if (kind === "error" && description[1] !== proxy.name)
+          Object.defineProperty(proxy,"name",{value:description[1],configurable:true,writable:true});
         proxies.set(value,proxy);
         refs.set(proxy,value);
       }
@@ -60,6 +67,8 @@ export function init() {
       if (op === "keys") return ["keys",Reflect.ownKeys(obj).map(encode)];
       if (op === "extensible") return encode(Reflect.isExtensible(obj));
       if (op === "prevent") return encode(Reflect.preventExtensions(obj));
+      if (op === "prototype") return encode(Reflect.getPrototypeOf(obj));
+      if (op === "setPrototype") return encode(Reflect.setPrototypeOf(obj,decode(key)));
       const k = decode(key);
       switch (op) {
         case "get": return encode(Reflect.get(obj,k,decode(arg)));
@@ -96,10 +105,17 @@ export function init() {
       function lock() {
         if (Reflect.isExtensible(target)) {
           ownKeys(true);
+          if (direct && id === 0) Reflect.setPrototypeOf(target,ask("prototype"));
           Reflect.preventExtensions(target);
         }
       }
       return new Proxy(target,{
+        getPrototypeOf(t) {
+          return direct && id === 0 ? ask("prototype") : Reflect.getPrototypeOf(t);
+        },
+        setPrototypeOf(t,p) {
+          return direct && id === 0 ? ask("setPrototype",p) : Reflect.setPrototypeOf(t,p);
+        },
         // A subclass can inherit from a proxy. Keep its static writes and
         // accessor calls on the receiver, even across a nested callback.
         get(t,k,receiver) { return ask("get",k,encode(receiver)); },
@@ -143,6 +159,7 @@ export function init() {
     }
     if (inner) for (const k of keys()) saved.set(k,Reflect.getOwnPropertyDescriptor(root,k));
     function changes() {
+      if (direct) return null;
       const diff = [];
       const before = new Map(saved);
       for (const k of keys()) {
@@ -161,6 +178,7 @@ export function init() {
       return diff;
     }
     function update(diff) {
+      if (diff === null) { direct = true; return; }
       for (const [key,entry] of diff) {
         const k = decode(key);
         if (entry === undefined) {
@@ -188,6 +206,12 @@ export function init() {
       }
       return value;
     }
-    return {encode,invoke,receive,changes,update};
+    // @ref LLP 0019.003#63-script-contexts — reference 0 is the inner
+    // global. A direct context needs no descriptor diff in either VM.
+    function globalReference() {
+      direct = true;
+      return decode(["object",0]);
+    }
+    return {encode,invoke,receive,changes,update,globalReference};
   };
 }

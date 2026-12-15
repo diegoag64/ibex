@@ -83,6 +83,29 @@ pub fn stream_access(vm: &mut Vm) -> Value {
     get_prop_by_atom(vm, fetch, key)
 }
 
+// @ref LLP 0019.003#63-script-contexts — retain Web Core's own prototypes
+// in its private, traced slot even when a file host installs a window.
+fn core_prototype(vm: &mut Vm, name: &str, fallback: HeapPtr32) -> HeapPtr32 {
+    let core = vm.web_slot(WEB_SLOT_CORE);
+    let key = vm.roots.atoms.intern(name);
+    if core.is_object() {
+        let proto = get_prop_by_atom(vm, core, key);
+        if proto.is_object() {
+            return proto.as_ptr().unwrap();
+        }
+    }
+    // Before installation or when restoring a snapshot with older shims.
+    let global = Value::from_object(vm.roots.intrinsics.global_obj);
+    let ctor = get_prop_by_atom(vm, global, key);
+    if ctor.is_object() {
+        let proto = get_prop_by_atom(vm, ctor, vm.wk.prototype);
+        if proto.is_object() {
+            return proto.as_ptr().unwrap();
+        }
+    }
+    fallback
+}
+
 /// Read the per-VM EventTarget listener helpers without exposing the other
 /// private Web host operations to an installer. Root before any allocation.
 pub fn event_listener_access(vm: &mut Vm) -> Value {

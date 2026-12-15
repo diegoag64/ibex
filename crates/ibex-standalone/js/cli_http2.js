@@ -1,5 +1,6 @@
 // @ref LLP 0019.003#53-http2-client — one JS duplex per independent protocol stream.
 export function init(host, handle) {
+  const {URL} = globalThis;
   const {modules, proc, EventEmitter, Buffer, Writable, bindContext, validateTls, caBundle} = handle._ctx;
   const {Duplex} = modules["node:stream"];
   const http = modules["node:http"];

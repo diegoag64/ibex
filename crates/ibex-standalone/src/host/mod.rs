@@ -991,7 +991,6 @@ fn install_cli_host_inner(
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
-
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
@@ -1137,6 +1136,7 @@ fn install_cli_host_inner(
         let args = [vm.root_at(r_b), vm.root_at(r_h)];
         run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
     };
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_language.ibc")))?;
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_pipe.ibc")))?;
     if standalone {
         vm.enable_rejection_events();

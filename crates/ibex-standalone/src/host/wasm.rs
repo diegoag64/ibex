@@ -28,6 +28,10 @@ fn call_fuel(memory_bytes: usize) -> u64 {
 }
 
 pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
+    install_with_policy(vm, true)
+}
+
+pub(super) fn install_with_policy(vm: &mut Vm, compile: bool) -> Result<(), VmError> {
     // Worker startup needs the constructors before decoding workerData.
     if vm.get_global("WebAssembly").is_object() {
         return Ok(());
@@ -37,7 +41,7 @@ pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
     run_shim_init(
         vm,
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_wasm.ibc")),
-        &[Value::from_object(host)],
+        &[Value::from_object(host), Value::from_bool(compile)],
     )?;
     Ok(())
 }

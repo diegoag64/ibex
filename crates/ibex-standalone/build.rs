@@ -76,6 +76,7 @@ fn main() {
     compile_shim(&out_dir, "js/cli_stack.js", "cli_stack.ibc");
     compile_shim(&out_dir, "js/cli_source_maps.js", "cli_source_maps.ibc");
     compile_shim(&out_dir, "js/cli_diagnostics.js", "cli_diagnostics.ibc");
+    compile_shim(&out_dir, "js/cli_language.js", "cli_language.ibc");
     compile_shim(&out_dir, "js/cli_async.js", "cli_async.ibc");
     compile_shim(&out_dir, "js/cli_test.js", "cli_test.ibc");
     compile_shim(&out_dir, "js/cli_test_files.js", "cli_test_files.ibc");

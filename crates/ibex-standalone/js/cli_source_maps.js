@@ -1,6 +1,7 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — source map state belongs
 // to this standalone realm. Only the trusted file loader registers source text.
 export function init(host, handle) {
+  const {URL} = globalThis;
   const ctx = handle._ctx;
   const {modules, proc, Buffer, pathResolve, fileURLToPath, pathToFileURL, readFileSync, argumentTypeError} = ctx;
   const Module = modules["node:module"];

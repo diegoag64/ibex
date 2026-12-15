@@ -76,7 +76,7 @@ ibex-vm    (feature = "shared-memory", OFF by default; implies ibex-heap/shared-
 
 crates/ibex-shared-mem  (opt-in crate; depends on ibex-vm with feature = "shared-memory")
   └── Process-global futex-style `WaiterTable` keyed by `(backing.id(), byte_offset)` (100% outside `ibex-heap`)
-  └── `SharedArrayBuffer` constructor + `SharedArrayBuffer.prototype.{byteLength, slice, [Symbol.toStringTag]}` + `[Symbol.species]`
+  └── `SharedArrayBuffer` constructor + `SharedArrayBuffer.prototype.{byteLength, maxByteLength, growable, slice, [Symbol.toStringTag]}` + `[Symbol.species]`
   └── `Atomics.{add, and, compareExchange, exchange, isLockFree, load, notify, or, store, sub, wait, waitAsync, xor, [Symbol.toStringTag]}`
   └── Lock-atomic `WaiterRegistration::complete_timeout`, `Condvar` sync waits with interrupt polling, turn-driven `drain_wait_async`
   └── Host Rust API: `SharedMemPolicy`, `SharedMemWakeup`, `WaiterRegistration`, `install`, `alloc_shared_backing`, `import_shared_buffer`, `export_shared_buffer`, `drain_wait_async`
@@ -102,7 +102,7 @@ crates/ibex-shared-mem  (opt-in crate; depends on ibex-vm with feature = "shared
 - **Explicit `ExternalBacking` accounting (no `Deref<Target=[u8]>`):**
   - `ExternalBacking` drops `impl Deref<Target = [u8]>` in favor of explicit `byte_len(&self) -> usize` and `as_slice(&self) -> Option<&[u8]>` (returning `None` for `SharedAtomic`).
   - Major GC sweep (`gc.rs`), `release_external`, `rebind_external_ptrs`, and `Heap::charged_bytes()` all use `byte_len()` and track `shared_atomic_bytes` explicitly so live SABs never drop to 0 charged bytes after GC.
-- **Brand separation:** `ArrayBuffer.prototype.{byteLength, slice, detached, resizable, maxByteLength, resize, transfer, transferToFixedLength}` and `Vm::detach_array_buffer` all reject `FLAG_AB_SHARED` with `TypeError`. `SharedArrayBuffer.prototype.{byteLength, slice}` reject non-`FLAG_AB_SHARED` `ArrayBufferCell`s with `TypeError`.
+- **Brand separation:** `ArrayBuffer.prototype.{byteLength, slice, detached, resizable, maxByteLength, resize, transfer, transferToFixedLength}` and `Vm::detach_array_buffer` all reject `FLAG_AB_SHARED` with `TypeError`. `SharedArrayBuffer.prototype.{byteLength, maxByteLength, growable, slice}` reject non-`FLAG_AB_SHARED` `ArrayBufferCell`s with `TypeError`. Fixed-length buffers report their current length for `maxByteLength` and `false` for `growable`.
 
 ### 4.2 Untyped Raw `SharedBacking` & Audited ISA-Level Primitive Layer
 

@@ -1,11 +1,19 @@
 // @ref LLP 0019.003#63-script-contexts — this side runs in a fresh VM.
 // The parent supplies only serialized data. No CLI modules enter this realm.
-export function init(codec,rpc,connect) {
+export function init(codec,rpc,connect,strings) {
+  if (!strings) {
+    const Denied = EvalError;
+    globalThis.eval = {
+      eval(_value) {
+        throw new Denied("Code generation from strings disallowed for this context");
+      }
+    }.eval;
+  }
   const {serialize,deserialize} = codec;
   // The private serializer already holds its codecs. A fresh node:vm
   // global exposes language intrinsics and console, without host APIs.
   for (const k of ["queueMicrotask","structuredClone","print","__ibex_now_ms","DOMException","TextEncoder","TextDecoder",
-                   "atob","btoa","URLSearchParams","URL","Event","CustomEvent","EventTarget",
+                   "atob","btoa","Headers","URLSearchParams","URL","Event","CustomEvent","EventTarget",
                    "AbortSignal","AbortController","Performance","performance"])
     Reflect.deleteProperty(globalThis,k);
   for (const k of ["console","Intl"])

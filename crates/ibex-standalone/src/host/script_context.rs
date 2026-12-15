@@ -20,6 +20,20 @@ fn values(vm: &mut Vm) -> Result<Value, VmError> {
 }
 
 pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
+    // @ref LLP 0019.003#63-script-contexts — DOM adapters install the
+    // window's constructors on the trusted file global. Rebind only
+    // the names, after the host and its codecs captured the originals.
+    for name in [
+        "AbortController", "AbortSignal", "Crypto", "CustomEvent", "DOMException",
+        "Event", "EventTarget", "Performance", "URL", "URLSearchParams", "print",
+        "ArrayBuffer", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array",
+        "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array",
+    ] {
+        let value = vm.get_global(name);
+        if value.is_object() {
+            super::bind_cli_global(vm, name, value)?;
+        }
+    }
     let id = register_named_external_native(vm, "ibex-standalone/script", dispatch);
     let host = alloc_external_native_fn(vm, "script", id, 0).map_err(|_| VmError::OutOfMemory)?;
     let root = vm.push_root(Value::from_object(host));
@@ -38,6 +52,7 @@ pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
 pub(super) struct Contexts {
     entries: Vec<(HostRoot, Rc<Context>)>,
     allocations: usize,
+    link: Option<Box<Link>>,
 }
 
 impl Contexts {
@@ -84,6 +99,8 @@ enum Response {
 
 struct Link {
     bridge: HostRoot,
+    language: HostRoot,
+    last_major: Cell<u64>,
     after_evaluate: bool,
     send: Sender<Response>,
     receive: Receiver<Request>,
@@ -106,22 +123,23 @@ impl Drop for Context {
 
 impl Link {
     fn get(vm: &Vm) -> &Self {
-        vm.host_native_state
-            .as_deref()
-            .unwrap()
-            .downcast_ref()
-            .unwrap()
+        NativeState::get(vm).unwrap().contexts.link.as_deref().unwrap()
     }
 
     // While the parent is running a callback it can invoke a function
     // created here. Service the nested request on this very same stack.
-    fn serve(vm: &mut Vm) -> Option<Vec<u8>> {
+    fn serve(vm: &mut Vm, outer: bool) -> Option<Vec<u8>> {
         loop {
             match Self::get(vm).receive.recv().ok()? {
                 Request::Stop => return None,
                 Request::Return(bytes) => return bytes,
                 Request::Run(code, input, ms) => {
-                    let result = run_timed(vm, ms, |vm| Self::evaluate(vm, code, input));
+                    let result = run_timed(vm, ms, |vm| {
+                        if outer {
+                            Self::checkpoint(vm)?;
+                        }
+                        Self::evaluate(vm, code, input)
+                    });
                     let response = result.map_or(Response::Timeout, Response::Result);
                     Self::get(vm).send.send(response).ok()?;
                 }
@@ -132,7 +150,7 @@ impl Link {
 fn callback(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
     let input = extract_bytes(vm, args[0])?;
     if Link::get(vm).send.send(Response::Callback(input)).is_ok()
-        && let Some(output) = Link::serve(vm)
+        && let Some(output) = Link::serve(vm, false)
     {
         return alloc_u8_array(vm, output);
     }
@@ -140,27 +158,31 @@ fn callback(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
 }
 
 impl Context {
-    fn spawn(strings: bool, after_evaluate: bool) -> Result<Self, std::io::Error> {
+    fn spawn(strings: bool, after_evaluate: bool, wasm: bool) -> Result<Self, std::io::Error> {
         let (send, requests) = mpsc::channel();
         let (responses, receive) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("ibex-context".into())
             .stack_size(16 << 20)
             .spawn(move || {
-                let mut realm = match Realm::new(strings) {
+                let mut realm = match Realm::new(strings, wasm) {
                     Ok(realm) => realm,
                     Err(e) => {
                         let _ = responses.send(Response::Result(Err(e)));
                         return;
                     }
                 };
-                realm.vm.host_native_state = Some(Box::new(Link {
+                let mut state = Box::<NativeState>::default();
+                state.contexts.link = Some(Box::new(Link {
                     send: responses,
                     receive: requests,
                     bridge: realm.bridge,
+                    language: realm.language,
+                    last_major: Cell::new(0),
                     after_evaluate,
                 }));
-                Link::serve(&mut realm.vm);
+                realm.vm.host_native_state = Some(state);
+                Link::serve(&mut realm.vm, true);
             })?;
         Ok(Self {
             send,
@@ -206,10 +228,11 @@ impl Context {
 struct Realm {
     vm: Box<Vm>,
     bridge: HostRoot,
+    language: HostRoot,
 }
 
 impl Realm {
-    fn new(strings: bool) -> Result<Self, VmError> {
+    fn new(strings: bool, wasm: bool) -> Result<Self, VmError> {
         let mut vm = Box::new(Vm::new(VmConfig {
             lockdown: false,
             ..VmConfig::default()
@@ -217,7 +240,22 @@ impl Realm {
         // Only install the Web Core codecs used by the private serializer.
         // No file loader, cli host, process, timers or networking.
         ibex_web_core::install(&mut vm)?;
+        // @ref LLP 0019.003#63-script-contexts — install only the selected
+        // language globals. The caller may be waiting on a script deadline.
+        #[cfg(feature = "workers")]
+        ibex_shared_mem::install(&mut vm, ibex_shared_mem::SharedMemPolicy::default())?;
+        #[cfg(feature = "wasm")]
+        super::wasm::install_with_policy(&mut vm, wasm)?;
+        #[cfg(not(feature = "wasm"))]
+        let _ = wasm;
+        let language = run_shim_init(
+            &mut vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_language.ibc")),
+            &[],
+        )?;
+        let language = vm.pin_host_root(language, 0);
         if strings {
+            super::source_loader::enable_eval(&mut vm);
             vm.function_compiler = Some(|_, src| {
                 ibex_compile::compile_dynamic_function(
                     src.params,
@@ -245,7 +283,7 @@ impl Realm {
         let id = register_named_external_native(&mut vm, "ibex-standalone/context", callback);
         let rpc = alloc_external_native_fn(&mut vm, "contextCall", id, 0)
             .map_err(|_| VmError::OutOfMemory)?;
-        let args = [vm.root_at(root), Value::from_object(rpc), vm.root_at(refs)];
+        let args = [vm.root_at(root), Value::from_object(rpc), vm.root_at(refs), Value::from_bool(strings)];
         let bridge = run_shim_init(
             &mut vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_realm.ibc")),
@@ -253,12 +291,12 @@ impl Realm {
         )?;
         vm.pop_roots(root);
         let bridge = vm.pin_host_root(bridge, 0);
-        Ok(Self { vm, bridge })
+        Ok(Self { vm, bridge, language })
     }
 }
 
 impl Context {
-    fn get(vm: &mut Vm, owner: Value, strings: bool, after_evaluate: bool) -> Result<Rc<Self>, Value> {
+    fn get(vm: &mut Vm, owner: Value, strings: bool, after_evaluate: bool, wasm: bool) -> Result<Rc<Self>, Value> {
         let index = NativeState::get(vm).and_then(|state| {
             state
                 .contexts
@@ -274,7 +312,7 @@ impl Context {
         if NativeState::ensure(vm)?.contexts.entries.len() >= 128 {
             return Err(vm.make_range_error("Too many live script contexts"));
         }
-        let realm = Rc::new(Self::spawn(strings, after_evaluate).map_err(|e| throw_io(vm, &e.to_string()))?);
+        let realm = Rc::new(Self::spawn(strings, after_evaluate, wasm).map_err(|e| throw_io(vm, &e.to_string()))?);
         let weak = vm.alloc_weak_ref(owner)?;
         let root = vm.pin_host_root(weak, 0);
         let state = &mut NativeState::get_mut(vm).unwrap().contexts;
@@ -285,6 +323,29 @@ impl Context {
 }
 
 impl Link {
+    // Never clear weak references in a re-entrant callback. Queue the
+    // actual cleanup for the context's next microtask checkpoint.
+    fn checkpoint(vm: &mut Vm) -> Result<(), VmError> {
+        let swept = NativeState::sweep(vm, false)?;
+        let epoch = vm.reclaim_telemetry().3;
+        if !swept && Self::get(vm).last_major.replace(epoch) == epoch {
+            return Ok(());
+        }
+        let handle = vm.read_host_root(&Self::get(vm).language).unwrap();
+        let key = vm.roots.atoms.intern("onFinalize");
+        if ibex_vm::object::get_prop_by_atom(vm, handle, key).is_object() {
+            if !swept {
+                vm.clear_weak_refs()?;
+            }
+            let handle = vm.read_host_root(&Self::get(vm).language).unwrap();
+            let hook = ibex_vm::object::get_prop_by_atom(vm, handle, key);
+            vm.call_value(hook, handle, &[]).map_err(|e| VmError::Thrown(vm.format_value(e)))?;
+        }
+        let epoch = vm.reclaim_telemetry().3;
+        Self::get(vm).last_major.set(epoch);
+        Ok(())
+    }
+
     fn call(vm: &mut Vm, op: f64, value: Value, thrown: bool) -> Result<Value, VmError> {
         let bridge = vm
             .read_host_root(&Self::get(vm).bridge)
@@ -413,7 +474,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             let callback = vm.push_root(arg(6));
             let result = (|| {
                 let context = Context::get(vm, arg(1), arg(5).as_bool() == Some(true),
-                                           arg(7).as_bool() == Some(true))?;
+                                           arg(7).as_bool() == Some(true), arg(8).as_bool() == Some(true))?;
                 let depth = context.depth.get();
                 if depth >= 32 {
                     return Err(vm.make_range_error("Maximum script context depth exceeded"));

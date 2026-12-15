@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#62-webassembly — linked only into the optional source host.
-export function init(host) {
+export function init(host, compile) {
   class CompileError extends Error {}
   class LinkError extends Error {}
   class RuntimeError extends Error {}
@@ -20,6 +20,7 @@ export function init(host) {
   class Module {
     constructor(value) {
       const src = bytes(value);
+      if (!compile) throw new CompileError("Wasm code generation disallowed by embedder");
       let fields;
       try { fields = host(1, this, src); }
       catch (e) { throw new CompileError(e.message); }
@@ -184,7 +185,7 @@ export function init(host) {
 
   // @ref LLP 0019.003#62-webassembly — a received token has a native
   // binding already. A local clone needs its own binding to the same code.
-  globalThis.__ibex_cli_handle._ctx.wasmClone = {
+  if (globalThis.__ibex_cli_handle) globalThis.__ibex_cli_handle._ctx.wasmClone = {
     modules,
     forbidden: v => instances.has(v) || memory.has(v) || tables.has(v) || globals.has(v),
     copy(source) {

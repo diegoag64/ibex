@@ -2,6 +2,47 @@
 use super::{TempDir, ibex_bin, run_node_fixture};
 use std::process::Command;
 
+// @ref LLP 0019.003#32-binary-data — decode byte streams and expose
+// the host identity used by DOM clients in source and packaged programs.
+#[cfg(feature = "web-fetch")]
+#[test]
+fn node_text_decoder_streams_and_navigator() {
+    run_in_file_hosts(
+        "codec",
+        r#"import assert from "node:assert/strict";
+import {availableParallelism} from "node:os";
+assert.ok(navigator instanceof Navigator);
+assert.equal(navigator.languages[0],navigator.language);
+assert.ok(Object.isFrozen(navigator.languages));
+assert.equal(navigator.hardwareConcurrency,availableParallelism());
+assert.equal(navigator.userAgent,"Node.js/"+process.versions.node.split(".")[0]);
+assert.ok(navigator.platform.length > 0);
+assert.throws(() => new Navigator(),{code:"ERR_ILLEGAL_CONSTRUCTOR"});
+
+const latin = new TextDecoder(" LaTin1 ");
+assert.equal(latin.encoding,"windows-1252");
+assert.equal(latin.decode(Uint8Array.of(128)),"€");
+const utf = new TextDecoder("utf-16",{fatal:true});
+assert.equal(utf.decode(Uint8Array.of(255),{stream:true}),"");
+assert.equal(utf.decode(Uint8Array.of(254,61,216,0),{stream:true}),"");
+assert.equal(utf.decode(Uint8Array.of(222,255,254)),"😀\uFEFF");
+assert.throws(() => utf.decode(Uint8Array.of(1)),{code:"ERR_ENCODING_INVALID_ENCODED_DATA"});
+assert.equal(utf.decode(Uint8Array.of(255,254,65,0)),"A");
+assert.throws(() => latin.decode("text"),{code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(() => new TextDecoder("bogus"),{code:"ERR_ENCODING_NOT_SUPPORTED"});
+const encoded = new ReadableStream({start(c) {
+  for (const byte of [27,36,66,36,34,36,36,27,40,66,33]) c.enqueue(Uint8Array.of(byte));
+  c.close();
+}});
+let result = "";
+for await (const text of encoded.pipeThrough(new TextDecoderStream("iso-2022-jp")))
+  result += text;
+assert.equal(result,"あい!");
+console.log("ok");
+"#,
+    );
+}
+
 #[cfg(feature = "web-fetch")]
 #[test]
 fn node_file_handle_web_streams_and_disposable_directories() {

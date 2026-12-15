@@ -1,7 +1,7 @@
 // @ref LLP 0019.003#45-worker-threads — only the native source host installs this module.
 export function init(host, handle) {
   const {modules, proc, EventEmitter, captureCallback} = handle._ctx;
-  const {MessageEvent} = globalThis;
+  const {MessageEvent, URL} = globalThis;
   const api = modules["node:worker_threads"];
   const THREAD = 0, PAIR = 1, POST = 2, RECEIVE = 3, REF = 4, LISTEN = 5, CLOSE = 6;
   const SPAWN = 7, INITIAL = 8, KEEP = 9, STOP = 10, ARGV = 11, WAIT = 12, RULES = 13;

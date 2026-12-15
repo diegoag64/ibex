@@ -1,5 +1,6 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
 export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval) {
+  const {URL} = globalThis;
   const handle = globalThis.__ibex_cli_handle;
   const ctx = handle._ctx;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;

@@ -2,6 +2,7 @@
 // socket addresses and connections. Store mapped IPv4 and IPv6 in the
 // same unsigned 128-bit domain for exact range and prefix comparisons.
 export function init(host, handle) {
+  const {URL} = globalThis;
   const ctx = handle._ctx;
   const net = ctx.modules["node:net"];
   const addresses = new WeakMap(), lists = new WeakMap();

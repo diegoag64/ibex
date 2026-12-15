@@ -1,7 +1,7 @@
 // Tier 1 FS, Path, OS and URL shims (`LLP 0019`).
 
 export function init(host, handle) {
-  const {Date, ReadableStream} = globalThis;
+  const {Date, ReadableStream, URL} = globalThis;
   const { Buffer, EventEmitter, normEnc, modules, getOsInfo } = handle._ctx;
 
   // @ref LLP 0019.003#31-paths — both dialects are lexical on every host.
@@ -242,6 +242,53 @@ export function init(host, handle) {
       return p === "darwin" ? "Darwin" : p === "win32" ? "Windows_NT" : "Linux";
     },
   };
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — use the same
+  // host data as node:os. A packaged program can start on another host.
+  if (handle._ctx.standalone && !Object.hasOwn(globalThis,"navigator")) {
+    const token = Symbol("Navigator");
+    const agent = "Node.js/" + handle._ctx.proc.versions.node.split(".")[0];
+    function languages() {
+      const env = handle._ctx.proc.env;
+      const locale = (env.LC_ALL || env.LC_MESSAGES || env.LANG || "").split(/[.@]/)[0].replaceAll("_","-");
+      try {
+        if (locale && globalThis.Intl?.getCanonicalLocales)
+          return Object.freeze(Intl.getCanonicalLocales(locale));
+      } catch {}
+      return Object.freeze(["en-US"]);
+    }
+    class Navigator {
+      #languages;
+      constructor(key) {
+        if (key !== token)
+          throw Object.assign(new TypeError("Illegal constructor"),{code:"ERR_ILLEGAL_CONSTRUCTOR"});
+      }
+      get language() { return (this.#languages ??= languages())[0]; }
+      get languages() { return this.#languages ??= languages(); }
+      get hardwareConcurrency() { void this.#languages; return getOsInfo().parallelism; }
+      get userAgent() { void this.#languages; return agent; }
+      get platform() {
+        void this.#languages;
+        const {platform, arch} = getOsInfo();
+        if (platform === "darwin") return "MacIntel";
+        if (platform === "win32") return "Win32";
+        if (platform === "linux")
+          return "Linux " + (arch === "x64" ? "x86_64" : arch === "ia32" ? "i686" : arch);
+        if (platform === "freebsd" || platform === "openbsd")
+          return (platform === "freebsd" ? "FreeBSD " : "OpenBSD ") +
+            (arch === "x64" ? "amd64" : arch === "ia32" ? "i386" : arch);
+        if (platform === "aix") return "AIX";
+        if (platform === "sunos") return "SunOS " + (arch === "ia32" ? "i86pc" : arch);
+        return platform[0].toUpperCase() + platform.slice(1) + " " + arch;
+      }
+    }
+    for (const name of ["language","languages","hardwareConcurrency","userAgent","platform"])
+      Object.defineProperty(Navigator.prototype,name,{enumerable:true});
+    let instance;
+    Object.defineProperty(globalThis,"Navigator",{value:Navigator,writable:true,configurable:true});
+    Object.defineProperty(globalThis,"navigator",{
+      get() { return instance ??= new Navigator(token); }, configurable:true, enumerable:true,
+    });
+  }
   if (host.osQuery) {
     // @ref LLP 0019.003#3-built-in-identity-and-discovery — read live system
     // state only when requested, including after restoring a packaged VM.

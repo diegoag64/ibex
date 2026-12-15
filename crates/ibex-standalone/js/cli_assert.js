@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#33-assertions — one comparator for node:assert, util and test.
 export function init(host, handle) {
-  const {Date} = globalThis;
+  const {Date, URL} = globalThis;
   const { modules, viewType } = handle._ctx;
   const inspect = value => modules["node:util"].inspect(value, { customInspect: false });
   const _abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;

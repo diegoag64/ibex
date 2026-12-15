@@ -1,5 +1,6 @@
 // @ref LLP 0019.003#44-child-processes — one launch path for direct and shell commands.
 export function init(host, handle, validators) {
+  const {URL} = globalThis;
   const {Buffer, EventEmitter, Readable, Writable, activeChildren, modules, proc, fileURLToPath} = handle._ctx;
   const {received, invalidType, fsError, checkInt, toPathStr, parseEncodingOpt, abortError} = validators;
   const custom = Symbol.for("nodejs.util.promisify.custom");

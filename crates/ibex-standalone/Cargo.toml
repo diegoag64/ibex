@@ -77,7 +77,7 @@ ibex-shared-mem = { path = "../ibex-shared-mem", optional = true }
 ibex-ts = { path = "../ibex-ts", optional = true }
 ibex-value = { path = "../ibex-value" }
 ibex-vm = { path = "../ibex-vm", features = ["host-error-stack", "host-async-context", "host-clone-record"] }
-ibex-web-core = { path = "../ibex-web-core", features = ["compressed-shims"] }
+ibex-web-core = { path = "../ibex-web-core", features = ["compressed-shims", "text-encodings"] }
 ibex-web-data = { path = "../ibex-web-data", optional = true }
 libc = "0.2"
 notify = "9.0"

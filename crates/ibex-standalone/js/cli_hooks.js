@@ -1,6 +1,7 @@
 // @ref LLP 0019.003#6-source-loader — trusted file runs only. Synchronous
 // hooks run in the caller's realm. Asynchronous hooks live in a private worker.
 export function init(load, inspectModule) {
+  const {URL} = globalThis;
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const {modules, proc, Buffer, pathResolve, pathDirname, pathToFileURL, fileURLToPath} = ctx;
   const {MessageChannel} = modules["node:worker_threads"];
