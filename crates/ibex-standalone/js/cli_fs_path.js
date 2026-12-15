@@ -334,6 +334,13 @@ export function init(host, handle, windowsPaths) {
   function toPathStr(p) {
     return handle._ctx.expandDrivePath(String(p instanceof URL ? fileURLToPath(p) : p));
   }
+  // VFS lookup needs the original spelling. Only the disk fallback may
+  // expand a drive-relative name into an absolute path.
+  function readPath(op, p, ...args) {
+    const raw = String(p instanceof URL ? fileURLToPath(p) : p);
+    const disk = handle._ctx.expandDrivePath(raw);
+    return disk === raw ? op(raw, ...args) : op(raw, ...args, disk);
+  }
   function makeStatObj(raw) {
     return {
       size: raw.size,
@@ -372,9 +379,9 @@ export function init(host, handle, windowsPaths) {
   function readFileSync(pathOrFd, opts) {
     const enc = parseEncodingOpt(opts);
     if (pathOrFd !== 0 && enc && normEnc(enc) === "utf8") {
-      return host.fsReadFileUtf8(toPathStr(pathOrFd));
+      return readPath(host.fsReadFileUtf8, pathOrFd);
     }
-    const raw = pathOrFd === 0 ? host.readStdinAll() : host.fsReadFile(toPathStr(pathOrFd));
+    const raw = pathOrFd === 0 ? host.readStdinAll() : readPath(host.fsReadFile, pathOrFd);
     const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
     return enc ? buf.toString(enc) : buf;
   }
@@ -396,15 +403,13 @@ export function init(host, handle, windowsPaths) {
     const bytes = typeof data === "string" ? Buffer.from(data, enc || "utf8") : Buffer.from(data);
     host.fsAppendFile(toPathStr(path), bytes);
   }
-  function existsSync(path) { return host.fsExists(toPathStr(path)); }
-  function statSync(path) { return makeStatObj(host.fsStat(toPathStr(path), false)); }
-  function lstatSync(path) { return makeStatObj(host.fsStat(toPathStr(path), true)); }
+  function existsSync(path) { return readPath(host.fsExists, path); }
+  function statSync(path) { return makeStatObj(readPath(host.fsStat, path, false)); }
+  function lstatSync(path) { return makeStatObj(readPath(host.fsStat, path, true)); }
   function readdirSync(path, opts) {
     const withTypes = !!(opts && typeof opts === "object" && opts.withFileTypes);
     const recursive = !!(opts && typeof opts === "object" && opts.recursive);
-    return withTypes
-      ? host.fsReaddir(toPathStr(path), true, recursive, Dirent.prototype)
-      : host.fsReaddir(toPathStr(path), false, recursive);
+    return readPath(host.fsReaddir, path, withTypes, recursive, Dirent.prototype);
   }
   function mkdirSync(path, opts) {
     host.fsMkdir(toPathStr(path), !!(opts && typeof opts === "object" && opts.recursive));
@@ -414,10 +419,10 @@ export function init(host, handle, windowsPaths) {
     host.fsRm(toPathStr(path), !!(opts && opts.recursive), !!(opts && opts.force));
   }
   function unlinkSync(path) { rmSync(path, { recursive: false, force: false }); }
-  function realpathSync(path) { return host.fsRealpath(toPathStr(path)); }
+  function realpathSync(path) { return readPath(host.fsRealpath, path); }
   function renameSync(oldPath, newPath) { host.fsRename(toPathStr(oldPath), toPathStr(newPath)); }
   function copyFileSync(src, dest) { host.fsCopyFile(toPathStr(src), toPathStr(dest)); }
-  function accessSync(path) { host.fsAccess(toPathStr(path)); }
+  function accessSync(path) { readPath(host.fsAccess, path); }
   function chmodSync(path, mode) { host.fsChmod(toPathStr(path), Number(mode) | 0); }
   function symlinkSync(target, path) { host.fsSymlink(toPathStr(target), toPathStr(path)); }
   function readlinkSync(path) { return host.fsReadlink(toPathStr(path)); }
@@ -451,7 +456,7 @@ export function init(host, handle, windowsPaths) {
     const chunkSize = (opts && opts.highWaterMark) || 65536;
     Promise.resolve().then(() => {
       try {
-        const raw = host.fsReadFile(toPathStr(path));
+        const raw = readPath(host.fsReadFile, path);
         const full = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
         for (let off = 0; off < full.length; off += chunkSize) {
           const slice = full.slice(off, Math.min(off + chunkSize, full.length));

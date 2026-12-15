@@ -129,6 +129,38 @@ export function main() {
 }
 
 #[test]
+#[cfg(windows)]
+fn drive_relative_reads_stay_on_disk_after_chdir() {
+    let dir = std::env::temp_dir().join(format!("ibex-drive-read-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("disk.txt"), "disk").unwrap();
+    fs::write(dir.join("embedded.txt"), "embedded").unwrap();
+    fs::write(
+        dir.join("check.mjs"),
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+const name = process.cwd().slice(0, 2) + "disk.txt";
+process.chdir(".");
+console.log(fs.readFileSync(name, "utf8"), fs.statSync(name).size,
+            fs.readFileSync(path.resolve(name), "utf8"));
+"#,
+    )
+    .unwrap();
+    let mount = dir.join("disk.txt").to_string_lossy().replace('\\', "/");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&dir)
+        .args(["run", "--embed"])
+        .arg(format!("embedded.txt={}", &mount[2..]))
+        .arg("check.mjs")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "disk 4 embedded");
+}
+
+#[test]
 fn windows_chdir_remembers_each_drive_until_snapshot_restore() {
     // Simulate two drives without changing the test process's working directory.
     let mut src = include_str!("../js/cli_core.js").replacen("function init(", "function core(", 1);
@@ -139,7 +171,7 @@ let cwd = "C:\\work";
 const host = {
   osInfo: () => ({ platform: "win32" }), getEnvPairs: () => [],
   getArgv: () => ["ibex"], pid: () => 1, isTty: () => false, ttySize: () => [80, 24],
-  cwd: () => cwd, fsReadFileUtf8: p => p,
+  cwd: () => cwd, fsReadFileUtf8: (p, disk) => disk || p,
   chdir(dir) {
     if (dir === "F:\\missing") throw Error("missing");
     cwd = dir === "sub" ? cwd + "\\sub" : dir;

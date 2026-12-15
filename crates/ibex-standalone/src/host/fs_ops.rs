@@ -84,6 +84,14 @@ fn collect_readdir(
     Ok(())
 }
 
+// readPath appends the expanded disk name only for drive-relative inputs.
+fn disk_path(vm: &mut Vm, args: &[Value], index: usize, original: String) -> Result<String, Value> {
+    match args.get(index) {
+        Some(&path) => to_string_val(vm, path),
+        None => Ok(original),
+    }
+}
+
 pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_FS_READ_FILE => {
@@ -101,6 +109,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     Some(&path),
                 ));
             }
+            let path = disk_path(vm, args, 1, path)?;
             let bytes = fs::read(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
             alloc_u8_array(vm, bytes)
         }
@@ -131,6 +140,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     Some(&path),
                 ));
             }
+            let path = disk_path(vm, args, 1, path)?;
             let bytes = fs::read(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
             if bytes.is_ascii() {
                 return vm
@@ -169,6 +179,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             if EMBEDDED_VFS.with(|v| v.borrow().exists(&path)) {
                 return Ok(Value::TRUE);
             }
+            let path = disk_path(vm, args, 1, path)?;
             Ok(Value::from_bool(Path::new(&path).exists()))
         }
         OP_FS_STAT => {
@@ -200,6 +211,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 set_res?;
                 return Ok(out);
             }
+            let path = disk_path(vm, args, 2, path)?;
             let meta = if lstat {
                 fs::symlink_metadata(&path)
             } else {
@@ -263,6 +275,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     Some(&path),
                 ));
             } else {
+                let path = disk_path(vm, args, 4, path)?;
                 let root = Path::new(&path);
                 collect_readdir(root, root, recursive, &mut entries)
                     .map_err(|e| throw_errno(vm, &e, "scandir", Some(&path)))?;
@@ -412,6 +425,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             {
                 return alloc_str_val(vm, &norm);
             }
+            let path = disk_path(vm, args, 1, path)?;
             let canon = fs::canonicalize(&path)
                 .map_err(|e| throw_errno(vm, &e, "realpath", Some(&path)))?;
             alloc_str_val(vm, &canon.to_string_lossy())
@@ -433,6 +447,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             if EMBEDDED_VFS.with(|v| v.borrow().exists(&path)) {
                 return Ok(Value::UNDEFINED);
             }
+            let path = disk_path(vm, args, 1, path)?;
             fs::metadata(&path).map_err(|e| throw_errno(vm, &e, "access", Some(&path)))?;
             Ok(Value::UNDEFINED)
         }
