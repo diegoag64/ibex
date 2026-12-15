@@ -143,7 +143,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const override = conditions == null ? undefined : Array.from(conditions);
     function search(dir,roots) {
       const path = nativeLoad(dir,spec,false,override,extra.length ? extra : undefined,
-        requireModule,roots,exts.length ? exts : undefined);
+        requireModule,roots,exts.length ? exts : undefined,typescript);
       if (path === null) {
         const name = spec.startsWith("node:") ? spec : "node:" + spec;
         throw Object.assign(new Error("ibex: unsupported Node built-in " + name),{code:"ERR_NOT_IMPLEMENTED"});
@@ -326,7 +326,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const init = pending[path];
     const ext = modules["node:path"].extname(path);
     const loader = extensions[loaderExtension(path)];
-    const script = !ext || ext === ".js" || ext === ".cjs" || ext === ".mjs";
+    const script = !ext || ext === ".js" || ext === ".cjs" || ext === ".mjs" ||
+      (loader === javascript && ctx.isTypeScriptFile(path));
     const direct = ext === ".json" || (ext === ".node" ? loadAddon : !script && loader !== javascript);
     if (!record && !init && !direct) {
       if (!script) {
@@ -481,7 +482,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function parsePreloads(flags, environment = false, workerOverride = false) {
     const requires = [], loaders = [], imports = [], conditions = [], files = [];
     let heapMiB = 0;
-    let sourceMaps = false, requireModule = true, updateSnapshots = false;
+    let sourceMaps = false, requireModule = true, typescript = true, updateSnapshots = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
       if (flag.startsWith("--report-") || flag.startsWith("--no-report-")) {
@@ -492,6 +493,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
           flag === "--pending-deprecation") continue;
       if (flag === "--test-update-snapshots" && !environment) {
         updateSnapshots = true;
+        continue;
+      }
+      if (/^--(no-)?(experimental-)?strip-types$/.test(flag)) {
+        typescript = !flag.startsWith("--no-");
         continue;
       }
       const sync = ctx.requireModuleFlag(flag);
@@ -535,7 +540,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       else if (name === "--import") imports.push(spec);
       else requires.push(spec);
     }
-    return {requires, loaders, imports, conditions, sourceMaps, requireModule, files, heapMiB, updateSnapshots};
+    return {requires, loaders, imports, conditions, sourceMaps, requireModule, typescript, files, heapMiB, updateSnapshots};
   }
 
   // @ref LLP 0019.003#6-source-loader — split NODE_OPTIONS before
@@ -616,8 +621,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     if (command) proc._eval = command.source;
     ctx.forkExecArgv = () => proc.execArgv === explicit ? inherited : proc.execArgv;
   }
-  const requireModule = startup.requireModule;
-  proc.features = Object.freeze({...proc.features,require_module:requireModule});
+  const {requireModule, typescript} = startup;
+  proc.features = Object.freeze({...proc.features,require_module:requireModule,typescript:typescript && "transform"});
   if (startup.sourceMaps) proc.setSourceMapsEnabled(true);
   const extra = ctx.extraConditions = Object.freeze(startup.conditions);
   // @ref LLP 0019.003#6-source-loader — the internal worker shares the
@@ -633,7 +638,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         !startup.loaders.length && !extra.length) startup = undefined;
   }
   function load(path,input,mode,override) {
-    return nativeLoad(path,input,mode,override,extra.length ? extra : undefined,requireModule);
+    return nativeLoad(path,input,mode,override,extra.length ? extra : undefined,
+      requireModule,undefined,undefined,typescript);
   }
 
   // @ref LLP 0019.003#6-source-loader — nested loads must never replay flags.
@@ -901,7 +907,11 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       handle.watchEntry(flags ? start(flags, evaluate, !!dataURL || forcedModule, true) : evaluate());
       return;
     }
-    const evaluate = () => load(entry, cachedFiles());
+    const evaluate = () => {
+      if (!typescript && ctx.isTypeScriptFile(entry) && ctx.inModulePackage(entry))
+        throw ctx.unknownExtension(entry);
+      return load(entry, cachedFiles());
+    };
     const result = flags ? start(flags, evaluate, /\.(mjs|mts|ts|tsx)$/.test(entry)) : evaluate();
     if (result instanceof Promise) handle.watchEntry(result);
   };
@@ -1017,6 +1027,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         : spec.startsWith("node:") ? "ERR_UNKNOWN_BUILTIN_MODULE" : "ERR_MODULE_NOT_FOUND";
       throw err;
     }
+    if (!typescript && ctx.isTypeScriptFile(path)) throw ctx.unknownExtension(path);
     ctx.validateImportAttributes(path.endsWith(".json"), options?.with);
     if (imports.has(path)) return imports.get(path);
     const result = importResolved(path, builtin);
@@ -1040,11 +1051,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     if (Module._cache[path] || pending[path] || path.endsWith(".json")) {
       return namespace(path, requireFile(path, undefined));
     }
-    if (!/\.(mjs|js|cjs|ts|mts|cts)$/.test(path)) {
-      const err = new TypeError("Unsupported import extension: " + path);
-      err.code = "ERR_UNKNOWN_FILE_EXTENSION";
-      throw err;
-    }
+    if (!/\.(mjs|js|cjs|ts|mts|cts)$/.test(path)) throw ctx.unknownExtension(path);
     return load(path, cachedFiles());
   }
 

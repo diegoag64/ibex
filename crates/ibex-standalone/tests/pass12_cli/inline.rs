@@ -25,6 +25,73 @@ fn run(dir: &TempDir, args: &[&str], input: Option<&str>) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+#[test]
+fn strip_types_controls_command_text_and_file_resolution_separately() {
+    let dir = TempDir::new("strip-types");
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    write("plain.ts", "module.exports = 42");
+    write("typed.ts", "const value: number = 7; module.exports = value");
+    write("parent.mjs", "import './plain.ts'");
+    let check = r#"
+const assert = require("node:assert/strict");
+assert.equal(process.features.typescript, false);
+assert.equal(require("./plain.ts"), 42);
+assert.throws(() => require("./typed.ts"), SyntaxError);
+assert.throws(() => require.resolve("./plain"), {code:"MODULE_NOT_FOUND"});
+assert.throws(() => require.resolve("./plain.js"), {code:"MODULE_NOT_FOUND"});
+Promise.all(["./plain.ts","./plain.ts?q","./parent.mjs"].map(async spec => {
+  await assert.rejects(import(spec), {name:"TypeError",code:"ERR_UNKNOWN_FILE_EXTENSION"});
+})).then(() => console.log("ok"));
+"#;
+    write("check.cjs", check);
+    let off = "--no-experimental-strip-types";
+    assert_eq!(run(&dir, &["--strip-types", off, "check.cjs"], None), "ok\n");
+    assert_eq!(run(&dir, &[off, "--input-type=commonjs", "-e", check], None), "ok\n");
+    let expr = "(()=>{try{return require('./typed.ts')}catch(e){return e.name}})()";
+    assert_eq!(run(&dir, &["--no-strip-types", "-p", expr], None), "SyntaxError\n");
+    let text = "const x: number = 42; console.log(x)";
+    assert_eq!(run(&dir, &[off, "--experimental-strip-types", "--input-type=module-typescript", "-"], Some(text)), "42\n");
+    for args in [
+        vec![off, "-e", text],
+        vec!["--input-type=commonjs", "-e", text],
+        vec!["--input-type=module", "-e", text],
+        vec![off, "--input-type=module-typescript", "-e", text],
+    ] {
+        let out = Command::new(ibex_bin()).current_dir(dir.path()).args(&args).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{args:?} {out:?}");
+    }
+}
+
+#[test]
+fn loader_format_selects_syntax_per_module_even_with_stripping_disabled() {
+    let dir = TempDir::new("loader-syntax");
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    write("package.json", r#"{"type":"module"}"#);
+    write("raw.ts", "export const n: number = 41");
+    write("typed.js", "export const n: number = 42");
+    write("loader.cjs", r#"
+require("node:module").registerHooks({
+  load(url, context, next) {
+    if (url.endsWith("/raw.ts")) return next(url, {...context, format:"module"});
+    if (url.endsWith("/typed.js")) return next(url, {...context, format:"module-typescript"});
+    return next(url, context);
+  }
+});
+"#);
+    write("main.mjs", r#"
+import assert from "node:assert/strict";
+import { n } from "./typed.js";
+await assert.rejects(import("./raw.ts"), SyntaxError);
+console.log(n);
+"#);
+    for flag in ["--strip-types", "--no-strip-types"] {
+        assert_eq!(run(&dir, &[flag, "-r", "./loader.cjs", "main.mjs"], None), "42\n");
+    }
+    let out = Command::new(ibex_bin()).current_dir(dir.path())
+        .env("NODE_OPTIONS", "--no-strip-types").arg("raw.ts").output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ERR_UNKNOWN_FILE_EXTENSION"), "{out:?}");
+}
+
 // @ref LLP 0019.003#6-source-loader — the flags install one loader chain before
 // static resolution, including for virtual entry points and command text.
 #[cfg(feature = "workers")]

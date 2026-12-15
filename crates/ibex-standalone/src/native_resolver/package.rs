@@ -4,7 +4,7 @@ use oxc_resolver::{ModuleType, Resolution, ResolveError, ResolveOptions, Resolve
 use std::{fs, path::Path};
 
 pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
-    resolvers_with_conditions(source, source, None, &[])
+    resolvers_with_conditions(source, source, None, &[], true)
 }
 
 pub(crate) fn resolvers_with_conditions(
@@ -12,8 +12,9 @@ pub(crate) fn resolvers_with_conditions(
     module_sync: bool,
     conditions: Option<Vec<String>>,
     extra: &[String],
+    typescript: bool,
 ) -> (Resolver, Resolver) {
-    let extensions: Vec<String> = vec![
+    let mut extensions: Vec<String> = vec![
         ".ts".into(),
         ".tsx".into(),
         ".mts".into(),
@@ -32,6 +33,11 @@ pub(crate) fn resolvers_with_conditions(
         (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
         (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
     ];
+
+    if !typescript {
+        extensions.retain(|ext| !matches!(ext.as_str(), ".ts" | ".tsx" | ".mts"));
+        extension_alias.clear();
+    }
 
     // @ref LLP 0019.003#6-source-loader — use the same condition for
     // precompiled edges, inline expressions and discovered graphs.
@@ -78,7 +84,6 @@ pub(crate) fn resolvers_with_conditions(
         ..ResolveOptions::default()
     });
 
-    let mut extensions = extensions;
     // @ref LLP 0019.003#6-source-loader — .cjs/.mjs are explicit
     // formats, never implicit alternatives for a missing file or index.
     if source {

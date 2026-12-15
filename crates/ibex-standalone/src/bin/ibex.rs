@@ -20,7 +20,7 @@ use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, proc_ops::restore_tty_on_exit, set_embedded_vfs,
 };
 use ibex_standalone::native_resolver::{
-    CompiledIbxLeaf, IbxLinkMode, compile_command, compile_inline_source,
+    CommandOptions, CompiledIbxLeaf, IbxLinkMode, compile_command, compile_inline_source,
 };
 use ibex_standalone::stubs_fetch::{host_target_name, run_stubs_command};
 use ibex_standalone::trailer::{
@@ -30,13 +30,11 @@ use ibex_standalone::trailer::{
 use ibex_standalone::vfs::EmbeddedVfs;
 use ibex_vm::object::{get_prop_by_atom, put_own_prop_unchecked};
 use ibex_vm::{Vm, VmConfig, VmError, save_snapshot};
-use std::env;
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process;
 use std::time::Instant;
+use std::{env, fs, process};
 
 const MAX_STDIN_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -82,6 +80,7 @@ Run Options:
   --experimental-import-meta-resolve
                              Accept a parent URL in import.meta.resolve
   --[no-]require-module      Allow synchronous require of ES modules (default on)
+  --[no-]strip-types         Enable built-in TypeScript support (default on)
   -e, --eval <code>          Evaluate TypeScript/JS code directly
   --input-type <type>        commonjs or module for command text and piped stdin
   -p, --print <expr>         Evaluate expression and print formatted result (also -pe, -ep)
@@ -143,7 +142,7 @@ struct RunOpts {
     preloads: Vec<String>,
     exec_argv: Vec<String>,
     test_opts: Vec<String>,
-    format: ModuleFormat,
+    input: InputType,
     implicit_stdin: bool,
     profile: StubProfile,
     bundler: BundlerMode,
@@ -242,7 +241,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
     let mut preloads = Vec::new();
     let mut exec_argv = Vec::new();
     let mut print = false;
-    let mut format = ModuleFormat::Unambiguous;
+    let mut input = InputType { format: ModuleFormat::Unambiguous, typescript: true };
     let mut profile = StubProfile::Auto;
     let mut bundler = BundlerMode::Auto;
     let mut embeds = Vec::new();
@@ -290,7 +289,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             }
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve"
             | "--no-warnings" | "--pending-deprecation" => preloads.push(arg.to_owned()),
-            flag if require_module_flag(flag).is_some() => preloads.push(arg.to_owned()),
+            flag if require_module_flag(flag).is_some() || strip_types_flag(flag).is_some() =>
+                preloads.push(arg.to_owned()),
             flag if heap_flag(flag) => {
                 if !valid_heap_size(flag) {
                     return Ok(CliCommand::InvalidNodeOption(format!("bad option: {flag}")));
@@ -331,7 +331,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                     (flag, args.get(i).ok_or_else(|| format!("{flag} requires an argument"))?.as_str())
                 };
                 if flag == "--input-type" {
-                    format = parse_input_type(value)?;
+                    input = parse_input_type(value)?;
                 } else if matches!(source, Some(RunSource::Tests)) {
                     return Err("--test cannot be combined with --eval".into());
                 } else {
@@ -401,7 +401,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         source = Some(RunSource::Stdin);
     }
     let source = source.ok_or_else(|| "missing script file, `-`, `-e <code>`, or `-p <expr>`".to_string())?;
-    if format != ModuleFormat::Unambiguous && matches!(source, RunSource::File(_) | RunSource::Tests) {
+    if input.format != ModuleFormat::Unambiguous && matches!(source, RunSource::File(_) | RunSource::Tests) {
         return Err("ERR_INPUT_TYPE_NOT_ALLOWED: --input-type requires --eval, --print or stdin".into());
     }
     Ok(CliCommand::Run(Box::new(RunOpts {
@@ -410,7 +410,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         preloads,
         exec_argv,
         test_opts,
-        format,
+        input,
         implicit_stdin,
         profile,
         bundler,
@@ -921,7 +921,7 @@ fn execute_run(opts: RunOpts) -> i32 {
     if let Some((text, print)) = command
         && let Err(e) = ibex_standalone::cli_host::install_command_loader(
             &mut vm, &opts.preloads, &opts.exec_argv, &text, inline, print,
-            opts.format == ModuleFormat::Esm,
+            (opts.input.format == ModuleFormat::Esm).then_some(opts.input.typescript),
         )
     {
         eprintln!("ibex: failed to install command loader: {e}");

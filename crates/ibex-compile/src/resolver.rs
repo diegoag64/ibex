@@ -126,6 +126,12 @@ pub trait ModuleResolver {
         None
     }
 
+    /// @ref LLP 0019.003#6-source-loader — a loader can return JavaScript for
+    /// a .ts URL or TypeScript for a .js URL. None keeps filename inference.
+    fn typescript_syntax(&self, _id: &str) -> Option<bool> {
+        None
+    }
+
     /// Optional hook for relocatable closed graphs. It takes an entry-relative
     /// path (empty for the entry) and either fills a CommonJS record supplied
     /// as a second argument or returns an import.meta object. No loader access.
@@ -614,6 +620,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             base
         };
 
+        let ty = match resolver.typescript_syntax(&resolved.id) {
+            Some(true) => ty.with_typescript(true),
+            Some(false) => ty.with_javascript(true),
+            None => ty,
+        };
         let is_entry = importer.is_none();
         let entry_line_offset = if is_entry { self.opts.line_offset } else { 0 };
         let entry_raw_source = if is_entry {

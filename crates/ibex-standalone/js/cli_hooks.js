@@ -11,13 +11,20 @@ export function init(load, inspectModule) {
   const baseURL = () => pathToFileURL(pathResolve(proc.cwd(), "index.js")).href;
   const failure = (code, message) => Object.assign(new Error(message), {code});
 
+  ctx.inModulePackage = file => inspectModule(file) === "module";
+  ctx.isTypeScriptFile = file => /\.(?:[cm]?ts|tsx)$/.test(file);
+  ctx.unknownExtension = file => Object.assign(
+    new TypeError('Unknown file extension "' + modules["node:path"].extname(file) + '" for ' + file),
+    {code:"ERR_UNKNOWN_FILE_EXTENSION"});
   function formatFor(file) {
     if (/\.mjs$/.test(file)) return "module";
     if (/\.cjs$/.test(file)) return "commonjs";
     if (/\.json$/.test(file)) return "json";
-    if (/\.mts$/.test(file)) return "module-typescript";
-    if (/\.cts$/.test(file)) return "commonjs-typescript";
-    if (/\.ts$/.test(file)) return (inspectModule(file) || "commonjs") + "-typescript";
+    if (proc.features.typescript) {
+      if (/\.mts$/.test(file)) return "module-typescript";
+      if (/\.cts$/.test(file)) return "commonjs-typescript";
+      if (/\.ts$/.test(file)) return (inspectModule(file) || "commonjs") + "-typescript";
+    }
     if (/\.js$/.test(file)) return inspectModule(file);
   }
   function conditionsFor({conditions}) {
@@ -88,8 +95,7 @@ export function init(load, inspectModule) {
     const file = fileURLToPath(url);
     format ||= formatFor(file);
     validateImportAttributes(format === "json", importAttributes);
-    if (!format && !/\.js$/.test(file))
-      throw failure("ERR_UNKNOWN_FILE_EXTENSION","Unknown file extension for " + file);
+    if (!format && !/\.js$/.test(file)) throw ctx.unknownExtension(file);
     const source = format === "commonjs" && !sync ? null : ctx.readFileSync(file);
     return {responseURL:url,format:format || "detect",source};
   }
@@ -418,7 +424,9 @@ export function init(load, inspectModule) {
     const file = pathToFileURL(filename).href;
     const label = new URL("[eval1]",file).href;
     originals.set(file, label);
-    return compile({url:label}, {}, {source,format:forcedModule ? "module-typescript" : "detect-typescript"});
+    const mode = forcedModule ? "module" : "detect";
+    const format = proc.features.typescript && forcedModule !== "module" ? mode + "-typescript" : mode;
+    return compile({url:label}, {}, {source,format});
   };
   async function importWithHooks(base,spec,options,main = false) {
     const attrs = options?.with || {};

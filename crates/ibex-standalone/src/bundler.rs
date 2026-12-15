@@ -132,7 +132,7 @@ pub fn compile_for_run(entry: &Path, mode: BundlerMode) -> Result<CompiledEntry,
         false,
         IbxLinkMode::Js,
         false,
-        GraphMode::Source,
+        GraphMode::Source { typescript: true },
     )
 }
 

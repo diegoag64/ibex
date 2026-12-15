@@ -1,6 +1,7 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — only -e/-p install
 // named built-in globals, and only after the last preload has completed.
-export function init(source, execArgv, inline, print, forcedModule) {
+export function init(source, execArgv, inline, print, moduleTypescript) {
+  const forcedModule = moduleTypescript === undefined ? false : moduleTypescript ? "module-typescript" : "module";
   globalThis.__ibex_cli_handle._ctx.command = {
     source, execArgv, id:inline ? "[eval]" : "[stdin]", print, forcedModule,
     prepare() { if (inline) installGlobals(); }

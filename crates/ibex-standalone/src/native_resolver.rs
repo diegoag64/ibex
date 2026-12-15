@@ -75,8 +75,13 @@ impl From<String> for NativeCompileError {
 
 pub(crate) enum GraphMode {
     Closed,
-    Source,
-    Runtime(std::collections::HashSet<String>, Vec<String>, bool),
+    Source { typescript: bool },
+    Runtime {
+        cached: std::collections::HashSet<String>,
+        extra: Vec<String>,
+        module_sync: bool,
+        typescript: bool,
+    },
     Hooks(HookGraph),
 }
 
@@ -84,8 +89,7 @@ pub(crate) enum GraphMode {
 /// settled, the compiler can follow these edges without entering the VM.
 #[derive(Default)]
 pub(crate) struct HookGraph {
-    pub typescript_entry: bool,
-    pub modules: HashMap<String, (ModuleFormat, String)>,
+    pub modules: HashMap<String, (ModuleFormat, String, bool)>,
     pub edges: HashMap<String, HashMap<u32, String>>,
 }
 
@@ -120,8 +124,8 @@ struct StandaloneResolver {
 impl StandaloneResolver {
     fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode, no_cache: bool, mode: GraphMode) -> Self {
         let (esm_resolver, cjs_resolver) = match &mode {
-            GraphMode::Runtime(_, extra, sync) => {
-                resolvers_with_conditions(true, *sync, None, extra)
+            GraphMode::Runtime { extra, module_sync, typescript, .. } => {
+                resolvers_with_conditions(true, *module_sync, None, extra, *typescript)
             }
             _ => build_resolvers(!matches!(mode, GraphMode::Closed)),
         };
@@ -424,6 +428,15 @@ fn classify_module_format(path: &Path, module_type: Option<ModuleType>) -> Modul
 pub(crate) const SOURCE_LOADER: &str = "__ibex_link_source";
 
 impl ModuleResolver for StandaloneResolver {
+    fn typescript_syntax(&self, id: &str) -> Option<bool> {
+        match &self.mode {
+            GraphMode::Hooks(graph) => graph.modules.get(id).map(|row| row.2),
+            GraphMode::Runtime { typescript: false, .. }
+            | GraphMode::Source { typescript: false } => Some(false),
+            _ => None,
+        }
+    }
+
     // @ref LLP 0019.003#6-source-loader — opt in only from trusted source execution.
     fn source_loader(&self) -> Option<&'static str> {
         (!matches!(self.mode, GraphMode::Closed)).then_some(SOURCE_LOADER)
@@ -453,7 +466,7 @@ impl ModuleResolver for StandaloneResolver {
     }
 
     fn check_node_attributes(&self) -> bool {
-        matches!(self.mode, GraphMode::Source | GraphMode::Runtime(..))
+        matches!(self.mode, GraphMode::Source { .. } | GraphMode::Runtime { .. })
     }
 
     fn record_function_sources(
@@ -481,7 +494,7 @@ impl ModuleResolver for StandaloneResolver {
 
     // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
     fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
-        matches!(self.mode, GraphMode::Source | GraphMode::Closed).then_some("__ibex_drain_ticks")
+        matches!(self.mode, GraphMode::Source { .. } | GraphMode::Closed).then_some("__ibex_drain_ticks")
     }
 
     fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
@@ -505,6 +518,11 @@ impl ModuleResolver for StandaloneResolver {
 }
 
 impl StandaloneResolver {
+    fn typescript_disabled_for(&self, path: &Path) -> bool {
+        matches!(self.mode, GraphMode::Source { typescript: false } | GraphMode::Runtime { typescript: false, .. })
+            && matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "cts" | "mts" | "tsx"))
+    }
+
     fn resolve_edge(
         &mut self,
         req: ResolveRequest<'_>,
@@ -522,7 +540,7 @@ impl StandaloneResolver {
                 spec = graph.edges.get(parent).and_then(|edges| edges.get(&offset?))
                     .ok_or_else(|| ResolveError::new(format!("Missing loader resolution of {spec} from {parent}")))?;
             }
-            if let Some((format, source)) = graph.modules.get(spec) {
+            if let Some((format, source, _)) = graph.modules.get(spec) {
                 self.total_source_bytes += source.len();
                 self.local_modules += 1;
                 return Ok(ResolvedModule {
@@ -586,7 +604,11 @@ impl StandaloneResolver {
             } else {
                 None
             };
-            let fmt = classify_module_format(&self.entry_canon, module_type);
+            let fmt = if self.typescript_disabled_for(&self.entry_canon) {
+                ModuleFormat::Unambiguous
+            } else {
+                classify_module_format(&self.entry_canon, module_type)
+            };
             let src = preprocess_source(&raw);
             self.total_source_bytes += src.len();
             self.local_modules += 1;
@@ -840,6 +862,23 @@ throw err;"#
         } else {
             resolved_path.to_string_lossy().into_owned()
         };
+        // @ref LLP 0019.003#6-source-loader — CommonJS may still dispatch
+        // an explicit .ts path to a registered extension or the JS parser.
+        if self.typescript_disabled_for(&resolved_path) {
+            if can_defer {
+                return Err(ResolveError::deferred_load(resolved_id));
+            }
+            let ext = resolved_path.extension().unwrap().to_string_lossy();
+            let message = format!("Unknown file extension \".{ext}\" for {}", resolved_path.display());
+            self.fatal_error = Some(NativeCompileError {
+                message: message.clone(),
+                diagnostics: vec![CompileDiagnostic {
+                    file: resolved_id, line: 1, col: 1, end_line: None, end_col: None,
+                    code: "ERR_UNKNOWN_FILE_EXTENSION".into(), message: message.clone(), source_line: None,
+                }],
+            });
+            return Err(ResolveError::new(message));
+        }
         // @ref LLP 0019.003#6-source-loader — a hook or require extension
         // may supply JavaScript for a non-source file after startup.
         if can_defer && let Some(ext) = resolved_path.extension().and_then(|s| s.to_str())
@@ -862,7 +901,7 @@ throw err;"#
 
         // A nested graph can import an executing parent or a precompiled sibling.
         // Keep only a filename slot. The source host supplies the actual module.
-        if let GraphMode::Runtime(cached, ..) = &self.mode
+        if let GraphMode::Runtime { cached, .. } = &self.mode
             && cached.contains(&resolved_id)
         {
             // A JSON slot still needs a valid initializer for the bytecode
@@ -1008,8 +1047,6 @@ pub(crate) fn compile_graph(
     }
     let opts = CompileOptions {
         filename: entry_id,
-        // @ref LLP 0019.003#6-source-loader — a deferred command has no .ts extension.
-        is_typescript: matches!(&resolver.mode, GraphMode::Hooks(g) if g.typescript_entry),
         return_module_namespace,
         limits,
         ..CompileOptions::default()
@@ -1104,25 +1141,33 @@ pub fn compile_inline_source(
     compile_inline_entry(source, virtual_name, is_script, None)
 }
 
+/// @ref LLP 0019.003#6-source-loader — --input-type selects the language
+/// of command text alone. --no-strip-types also affects its dependencies.
+pub struct CommandOptions<'a> {
+    pub module_sync: bool,
+    pub conditions: &'a [String],
+    pub format: ModuleFormat,
+    pub input_typescript: bool,
+    pub strip_types: bool,
+}
+
 /// @ref LLP 0019.003#6-source-loader — a command has no on-disk entry.
 /// Its imports are relative to the launch directory, as in an eval worker.
 pub fn compile_command(
     source: &str,
-    sync: bool,
-    conditions: &[String],
-    format: ModuleFormat,
+    options: CommandOptions<'_>,
 ) -> Result<NativeCompileOutcome, NativeCompileError> {
     let name = std::env::current_dir()
         .map_err(|e| NativeCompileError::from(e.to_string()))?
         .join("[eval1]");
-    compile_inline_entry(source, &name.to_string_lossy(), false, Some((sync, conditions, format)))
+    compile_inline_entry(source, &name.to_string_lossy(), false, Some(options))
 }
 
 fn compile_inline_entry(
     source: &str,
     virtual_name: &str,
     is_script: bool,
-    command: Option<(bool, &[String], ModuleFormat)>,
+    command: Option<CommandOptions<'_>>,
 ) -> Result<NativeCompileOutcome, NativeCompileError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let anchor = cwd.join(virtual_name);
@@ -1150,16 +1195,18 @@ fn compile_inline_entry(
         });
     }
 
-    let mode = if command.is_some() { GraphMode::Source } else { GraphMode::Closed };
+    let mode = command.as_ref().map_or(GraphMode::Closed, |options| {
+        GraphMode::Source { typescript: options.strip_types }
+    });
     let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, mode);
     resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
-    if let Some((sync, conditions, format)) = command {
-        resolver.inline_format = Some(format);
+    if let Some(ref options) = command {
+        resolver.inline_format = Some(options.format);
         (resolver.esm_resolver, resolver.cjs_resolver) =
-            resolvers_with_conditions(true, sync, None, conditions);
+            resolvers_with_conditions(true, options.module_sync, None, options.conditions, options.strip_types);
     }
     let opts = CompileOptions {
-        is_typescript: true,
+        is_typescript: command.is_none_or(|options| options.input_typescript && options.strip_types),
         is_script: false,
         filename: virtual_name.to_owned(),
         ..CompileOptions::default()

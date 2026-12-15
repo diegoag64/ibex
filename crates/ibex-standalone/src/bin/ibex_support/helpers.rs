@@ -117,6 +117,22 @@ pub(super) fn require_module_enabled(flags: &[String]) -> bool {
         .unwrap_or(true)
 }
 
+// @ref LLP 0019.003#6-source-loader — evaluate files through the live
+// loader when the CLI disables the compiler's normal extension inference.
+pub(super) fn strip_types_flag(flag: &str) -> Option<bool> {
+    match flag {
+        "--strip-types" | "--experimental-strip-types" => Some(true),
+        "--no-strip-types" | "--no-experimental-strip-types" => Some(false),
+        _ => None,
+    }
+}
+
+fn strip_types_enabled(flags: &[String]) -> bool {
+    flags.iter().rev().find_map(|flag| strip_types_flag(flag))
+        .or_else(|| env::var("NODE_OPTIONS").ok()?.split_whitespace().rev().find_map(strip_types_flag))
+        .unwrap_or(true)
+}
+
 pub(super) fn loader_option(flag: &str) -> bool {
     matches!(flag.split('=').next(), Some("--loader" | "--experimental-loader"))
 }
@@ -174,6 +190,7 @@ pub(super) fn loader_start() -> Vec<u8> {
 pub(super) fn needs_loader_start(flags: &[String]) -> bool {
     env::var_os("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
         || !require_module_enabled(flags)
+        || !strip_types_enabled(flags)
         || flags.iter().any(|flag| preload_option(flag) || flag.starts_with("--env-file"))
 }
 
@@ -192,12 +209,19 @@ pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
     true
 }
 
-pub(super) fn parse_input_type(value: &str) -> Result<ModuleFormat, String> {
-    match value {
-        "commonjs" | "commonjs-typescript" => Ok(ModuleFormat::Cjs),
-        "module" | "module-typescript" => Ok(ModuleFormat::Esm),
-        _ => Err(format!("Invalid --input-type: {value}")),
-    }
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct InputType {
+    pub format: ModuleFormat,
+    pub typescript: bool,
+}
+
+pub(super) fn parse_input_type(value: &str) -> Result<InputType, String> {
+    let format = match value {
+        "commonjs" | "commonjs-typescript" => ModuleFormat::Cjs,
+        "module" | "module-typescript" => ModuleFormat::Esm,
+        _ => return Err(format!("Invalid --input-type: {value}")),
+    };
+    Ok(InputType { format, typescript: value.ends_with("-typescript") })
 }
 
 // @ref LLP 0019.003#6-source-loader — the initial graph and live resolution
@@ -221,12 +245,12 @@ pub(super) fn compile_command_input(opts: &RunOpts) -> Result<CommandInput, (i32
         }
         _ => unreachable!(),
     };
-    if print && opts.format == ModuleFormat::Esm {
+    if print && opts.input.format == ModuleFormat::Esm {
         return Err((EXIT_RUNTIME_ERROR, "ERR_EVAL_ESM_CANNOT_PRINT: --print cannot be used with ESM input".into()));
     }
     // @ref LLP 0019.003#6-source-loader — let preloads install hooks before
     // resolving a static import, including imports in --eval and stdin.
-    if !print && opts.format != ModuleFormat::Cjs && needs_loader_start(&opts.preloads) {
+    if !print && opts.input.format != ModuleFormat::Cjs && needs_loader_start(&opts.preloads) {
         return Ok((text, false, None));
     }
     let mut conditions = Vec::new();
@@ -238,8 +262,13 @@ pub(super) fn compile_command_input(opts: &RunOpts) -> Result<CommandInput, (i32
             conditions.push(value.to_owned());
         }
     }
-    let sync = require_module_enabled(&opts.preloads);
-    let compile = |src: &str| compile_command(src, sync, &conditions, opts.format);
+    let compile = |src: &str| compile_command(src, CommandOptions {
+        module_sync: require_module_enabled(&opts.preloads),
+        conditions: &conditions,
+        format: opts.input.format,
+        input_typescript: opts.input.typescript,
+        strip_types: strip_types_enabled(&opts.preloads),
+    });
     let out = if print {
         let expr = text.trim_end().trim_end_matches(';');
         let wrapped = format!("globalThis.__ibex_print_result = (\n{expr}\n);");

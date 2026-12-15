@@ -54,7 +54,7 @@ pub fn install_command_loader(
     source: &str,
     inline: bool,
     print: bool,
-    forced_module: bool,
+    module_typescript: Option<bool>,
 ) -> Result<(), VmError> {
     let source = alloc_str_val(vm, source).map_err(|_| VmError::OutOfMemory)?;
     let root = vm.push_root(source);
@@ -63,7 +63,7 @@ pub fn install_command_loader(
         .and_then(|flags| {
             let args = [
                 vm.root_at(root), flags, Value::from_bool(inline),
-                Value::from_bool(print), Value::from_bool(forced_module),
+                Value::from_bool(print), module_typescript.map_or(Value::UNDEFINED, Value::from_bool),
             ];
             run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_eval.ibc")), &args)
         });
@@ -262,17 +262,14 @@ fn hook_graph(vm: &mut Vm, value: Value) -> Result<HookGraph, Value> {
                 "detect" | "detect-typescript" => ModuleFormat::Unambiguous,
                 _ => return Err(throw_io(vm, "Unknown module loader format")),
             };
-            if graph.modules.is_empty() {
-                graph.typescript_entry = kind.ends_with("-typescript");
-            }
-            graph.modules.insert(id, (format, field()?));
+            graph.modules.insert(id, (format, field()?, kind.ends_with("-typescript")));
         }
     }
     Ok(graph)
 }
 
 fn module_error(vm: &mut Vm, code: &str, message: &str) -> Value {
-    let err = if code.starts_with("ERR_IMPORT_ATTRIBUTE_") {
+    let err = if code.starts_with("ERR_IMPORT_ATTRIBUTE_") || code == "ERR_UNKNOWN_FILE_EXTENSION" {
         vm.make_type_error(message)
     } else {
         throw_io(vm, message)
@@ -316,10 +313,17 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             return super::alloc_str_array(vm, &ibex_compile::static_module_requests(&path, &source));
         }
         let (esm, _) = build_resolvers(true);
-        let kind = esm
-            .resolve_file(Path::new(&path), &path)
-            .ok()
-            .and_then(|r| crate::native_resolver::package_type(&r));
+        let found = esm.resolve_file(Path::new(&path), &path).ok();
+        // @ref LLP 0019.003#6-source-loader — when stripping is off, even
+        // .mts and .cts entries follow the package's type, not the suffix.
+        if !path.ends_with(".js") {
+            return match found.and_then(|r| r.package_json()?.r#type()) {
+                Some(oxc_resolver::PackageType::Module) => alloc_str_val(vm, "module"),
+                Some(oxc_resolver::PackageType::CommonJs) => alloc_str_val(vm, "commonjs"),
+                None => Ok(Value::UNDEFINED),
+            };
+        }
+        let kind = found.as_ref().and_then(crate::native_resolver::package_type);
         return match kind {
             Some(oxc_resolver::ModuleType::Module) => alloc_str_val(vm, "module"),
             Some(oxc_resolver::ModuleType::CommonJs) => alloc_str_val(vm, "commonjs"),
@@ -359,6 +363,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
     }
     let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     let module_sync = args.get(5).and_then(|v| v.as_bool()).unwrap_or(true);
+    let typescript = args.get(8).and_then(|v| v.as_bool()).unwrap_or(true);
     let extra = args.get(4).filter(|v| v.is_object())
         .map(|&v| super::proc_ops::read_js_string_array(vm, v)).transpose()?.unwrap_or_default();
     if let Some(&spec) = args.get(1).filter(|arg| arg.is_string()) {
@@ -403,6 +408,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             module_sync,
             conditions,
             &extra,
+            typescript,
         );
         let resolver = if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
             esm
@@ -447,7 +453,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         let names = super::proc_ops::read_js_string_array(
             vm, args.get(1).copied().unwrap_or(Value::UNDEFINED),
         )?;
-        GraphMode::Runtime(names.into_iter().collect(), extra, module_sync)
+        GraphMode::Runtime { cached: names.into_iter().collect(), extra, module_sync, typescript }
     };
     let graph =
         compile_graph(Path::new(&path), true, IbxLinkMode::Js, false, mode).map_err(|e| {
