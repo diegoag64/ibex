@@ -125,6 +125,25 @@ globalThis.__test_out = result.trim();
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_child_preserves_explicit_systemroot_spelling() {
+    let root = std::env::var("SystemRoot").unwrap();
+    let src = r#"
+const cp = globalThis.__ibex_node_modules["node:child_process"];
+const env = { SYSTEMROOT: process.argv[2] };
+const args = ["-e", "console.log(process.env.SYSTEMROOT)"];
+globalThis.__test_out = cp.execFileSync(process.argv[1], args, { env, encoding: "utf8" }).trim();
+"#;
+    let argv = vec![
+        "ibex".into(),
+        env!("CARGO_BIN_EXE_ibex").into(),
+        root.clone(),
+    ];
+    let (out, _) = run_cli_js(src, argv);
+    assert_eq!(out, root);
+}
+
 #[test]
 fn cli_host_fs_errno_streams_timers_spawn_readline_zlib_crypto() {
     let tmp = std::env::temp_dir().join(format!("ibex-standalone-it-{}", std::process::id()));

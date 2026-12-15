@@ -107,7 +107,12 @@ fn child_command(cmd: &str, args: &[String], cwd: &str, env_pairs: Option<Vec<St
     if let Some(pairs) = env_pairs {
         command.env_clear();
         #[cfg(windows)]
-        if let Some(root) = env::var_os("SystemRoot") {
+        // Windows keeps the first spelling inserted. Preserve the key seen by JS children.
+        if !pairs
+            .chunks_exact(2)
+            .any(|pair| pair[0].eq_ignore_ascii_case("SystemRoot"))
+            && let Some(root) = env::var_os("SystemRoot")
+        {
             command.env("SystemRoot", root);
         }
         for pair in pairs.chunks_exact(2) {
