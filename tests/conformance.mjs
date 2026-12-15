@@ -66,6 +66,19 @@ const values = [1879617340194654.25, -1566965896481983.25, -0, 5e-324, 1e-7, 1e-
 const object = {1879617340194654.25: 1};
 console.log(values.map(String).join(','), JSON.stringify(values), Object.keys(object)[0], object[values[0]]);
 ` },
+  { name: 'in-operator-cache-mutation-and-effects', src: `
+    function has(key, obj) { return key in obj; }
+    const obj = {a: undefined}, calls = [];
+    console.log(has("a", obj), has("a", obj), obj["a"]);
+    delete obj.a;
+    console.log(has("a", obj));
+    Object.defineProperty(obj, "a", {get() { calls.push("get"); return 3; }, configurable: true});
+    console.log(has("a", obj), calls.length, obj["a"]);
+    const child = Object.create(obj);
+    console.log(has("a", child), calls.length, has({toString() { calls.push("key"); return "a"; }}, obj));
+    const proxy = new Proxy(obj, {has() { calls.push("has"); return false; }});
+    console.log(has("a", proxy), calls.join(","));
+  ` },
   { name: 'dense-concat-values-and-doubles', src: `
     const refs = Array.from({length: 520}, (_, i) => ({i}));
     const nums = Array.from({length: 504}, (_, i) => i + 0.25);

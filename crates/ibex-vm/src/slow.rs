@@ -442,6 +442,16 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
     };
     let obj_live = vm.root_at(saved);
     vm.pop_roots(saved);
+    if key.is_string() {
+        // Primitive string key conversion above interns bytes without entering JavaScript or GC.
+        let ptr = obj_live.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Object)
+            && crate::pic_cache::has_own_shape_property(vm, hdr.extra, key, atom)
+        {
+            return 1;
+        }
+    }
     match crate::object_es2024::has_prop_result(vm, obj_live, atom) {
         Ok(b) => b as u32,
         Err(exc) => {

@@ -469,6 +469,19 @@
             regs[ip[1]] = ETAG_TRUE;
             NEXT_AT(ip + OP_LEN_IN);
         }
+        /* @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — own data slot proves presence for string-key in */
+        if ((kv & PTAG_MASK) == PTAG_STRING && (ov & PTAG_MASK) == PTAG_OBJECT) {
+            const uint8_t *obj = cage + (uint32_t)ov;
+            uint64_t hdr; memcpy(&hdr, obj, 8);
+            if ((uint8_t)hdr == CELL_OBJECT) {
+                const ByValEntry *entry = inline_by_val_lookup_2way(
+                    vm, cage, vm->by_val_get, (uint32_t)(hdr >> 32), (uint32_t)kv);
+                if (entry != NULL && (entry->slot_kind >> 24) == PIC_OWN_INLINE) {
+                    regs[ip[1]] = ETAG_TRUE;
+                    NEXT_AT(ip + OP_LEN_IN);
+                }
+            }
+        }
         PREP_SLOW();
         uint32_t r = ibex_slow_in(vm, kv, ov);
         CHECK_SLOW_STATUS();

@@ -1189,6 +1189,6 @@ impl OwnPropKey {
 mod byval;
 pub use byval::collect_own_property_names_impl;
 pub(crate) use byval::{
-    record_by_val_get, record_by_val_get_from_pic, record_by_val_get_raw, record_by_val_put,
+    has_own_shape_property, record_by_val_get, record_by_val_get_from_pic, record_by_val_get_raw, record_by_val_put,
     record_by_val_put_from_pic, try_reflect_get_fast_and_cache,
 };

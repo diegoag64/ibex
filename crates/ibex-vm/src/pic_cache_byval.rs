@@ -178,6 +178,20 @@ fn insert_by_val_2way(
     }
 }
 
+/// Test property presence without invoking a getter. A stable own data slot also serves
+/// subsequent string-key reads and membership tests through the shared by-value cache.
+pub(crate) fn has_own_shape_property(vm: &mut Vm, sh: u32, key: Value, atom: u32) -> bool {
+    let Some(desc) = vm.shapes.lookup(sh, atom) else { return false };
+    if key.is_string() && atom != vm.wk.proto_key && !vm.shapes.is_dict(sh)
+        && (desc.attrs & PROP_ACCESSOR) == 0 && desc.slot <= 0x00ff_ffff
+        && !vm.roots.atoms.is_oom()
+    {
+        let kind_slot = (crate::abi::PIC_OWN_INLINE << 24) | desc.slot;
+        record_by_val_get(vm, sh, key.as_ptr().unwrap(), kind_slot, 0);
+    }
+    true
+}
+
 /// Insert into 512x2-way `vm.by_val_get` for a string key (`LLP 0007.016` §2.5).
 ///
 /// @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — 2-way by_val_get insert

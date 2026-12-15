@@ -121,21 +121,7 @@ pub fn call_builtin(
                 if hdr.kind() == Some(CellKind::Object) {
                     let sh = hdr.extra;
                     let atom = crate::es2024_wave2::to_property_key_atom(vm, raw_key)?;
-                    if let Some(desc) = vm.shapes.lookup(sh, atom) {
-                        if raw_key.is_string()
-                            && !vm.shapes.is_dict(sh)
-                            && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
-                            && desc.slot <= 0x00ff_ffff
-                        {
-                            let key_ptr = raw_key.as_ptr().unwrap();
-                            crate::pic_cache::record_by_val_get(
-                                vm,
-                                sh,
-                                key_ptr,
-                                (crate::abi::PIC_OWN_INLINE << 24) | desc.slot,
-                                0,
-                            );
-                        }
+                    if crate::pic_cache::has_own_shape_property(vm, sh, raw_key, atom) {
                         return Ok(Value::TRUE);
                     }
                     let is_boxed_idx = !vm.roots.atoms.is_hidden_atom(atom)
