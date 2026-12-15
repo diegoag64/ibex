@@ -21,10 +21,10 @@ fn ordered_predicate_preserves_defaulted_nan_and_signed_zero() {
         p.start.y=Infinity;
         if(evaluate(q,p)!==5) throw 3;
         q.center.y=0; p.start.y=-0; q.width=0;
-        if(evaluate(q,p)!==5) throw 4;
+        if(evaluate(q,p)!==zeroResult) throw 4;
         let ordinary=ops, ownerReads=0;
         ops=function(){}; ops.diff=ordinary.diff;
-        if(evaluate(q,p)!==5) throw 8;
+        if(evaluate(q,p)!==zeroResult) throw 8;
         Object.defineProperty(ops,'diff',{get(){++ownerReads;throw 9}});
         try{evaluate(q,p);throw 10}catch(e){if(e!==9 || ownerReads!==1)throw 11}
         ops=ordinary;
@@ -35,15 +35,27 @@ fn ordered_predicate_preserves_defaulted_nan_and_signed_zero() {
     "#].concat();
     #[cfg(target_arch = "x86_64")]
     use crate::arch::x86_64_baseline::access::pairs::chains::EMITTED_ORDERED_PROJECT;
-    #[cfg(target_arch = "x86_64")]
-    EMITTED_ORDERED_PROJECT.set(false);
-    check_stepped(&source, true, 2.0, 15.0, Some("evaluate"), |_| {});
-    #[cfg(target_arch = "x86_64")]
-    if std::env::var_os("IBEX_GC_STRESS").is_none()
-        && ["DEAD_FLAG", "FLAG_REG", "PAIR_CONSTRUCT", "FORWARD_CHILD", "FORWARD_NUMBERS", "PROJECT", "ARITH_CALL", "ORDERED_PROJECT"]
-            .iter().all(|flag| std::env::var_os(format!("IBEX_JIT_NO_{flag}")).is_none())
-    {
-        assert!(EMITTED_ORDERED_PROJECT.get());
+    // At width zero the two signed zeros compare equal. The inclusive
+    // variants must take the true arm, even after replacing the owner.
+    for (condition, zero) in [
+        ("score>0", "5"),
+        ("0<score", "5"),
+        ("score>=0", "8"),
+        ("0<=score", "8"),
+    ] {
+        let script = source
+            .replace("score>0", condition)
+            .replace("zeroResult", zero);
+        #[cfg(target_arch = "x86_64")]
+        EMITTED_ORDERED_PROJECT.set(false);
+        check_stepped(&script, true, 2.0, 15.0, Some("evaluate"), |_| {});
+        #[cfg(target_arch = "x86_64")]
+        if std::env::var_os("IBEX_GC_STRESS").is_none()
+            && ["DEAD_FLAG", "FLAG_REG", "PAIR_CONSTRUCT", "FORWARD_CHILD", "FORWARD_NUMBERS", "PROJECT", "ARITH_CALL", "ORDERED_PROJECT"]
+                .iter().all(|flag| std::env::var_os(format!("IBEX_JIT_NO_{flag}")).is_none())
+        {
+            assert!(EMITTED_ORDERED_PROJECT.get(), "{condition}");
+        }
     }
 }
 

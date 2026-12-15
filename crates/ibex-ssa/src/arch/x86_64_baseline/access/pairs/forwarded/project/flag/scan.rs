@@ -340,8 +340,7 @@ impl Scan {
         crate::arch::x86_64_method::guard_method_slot(
             &mut a, miss, shape, epoch, slot, false, false,
         );
-        object(&mut a, SCR0, miss);
-        guard_known_closure(&mut a, flag.target, miss);
+        flag.check_method(&mut a, miss);
     }
 
     // Account for the intervening backedge. The final increment and

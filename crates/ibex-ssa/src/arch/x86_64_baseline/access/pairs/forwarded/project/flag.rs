@@ -792,9 +792,15 @@ impl Flag {
             e.load_gp(SCR0, obj);
             guard_method_slot(&mut X64Asm::new(&mut e.buf), miss, shape, epoch, slot, false, false);
         }
-        let mut a = X64Asm::new(&mut e.buf);
-        object(&mut a, SCR0, miss);
-        guard_known_closure(&mut a, self.target, miss);
+        self.check_method(&mut X64Asm::new(&mut e.buf), miss);
+    }
+
+    fn check_method(&self, a: &mut X64Asm<'_>, miss: Label) {
+        // @ref LLP 0032.002#2.4 — guard_slot already checked the packed
+        // object tag. The zero offset still needs to miss before dereference.
+        a.test32_rr(SCR0, SCR0);
+        a.jcc(Cc::E, miss);
+        guard_known_closure(a, self.target, miss);
     }
 
     fn evaluate(
@@ -1075,8 +1081,9 @@ impl Flag {
                     };
                     let left = scalars.read(&mut a, left, fp0);
                     let right = scalars.read(&mut a, right, fp1);
-                    a.ucomisd(left, right);
+                    let strict = matches!(op, CmpOp::Gt | CmpOp::Lt);
                     if unchanged {
+                        a.ucomisd(left, right);
                         a.jcc(
                             match op {
                                 CmpOp::Eq => Cc::E,
@@ -1085,19 +1092,17 @@ impl Flag {
                             },
                             miss,
                         );
-                        continue;
-                    }
-                    // Both ordered conditions are false on unordered input.
-                    let ordered = if matches!(op, CmpOp::Gt | CmpOp::Lt) {
-                        Cc::A
-                    } else {
-                        Cc::Ae
-                    };
-                    a.jcc(ordered, miss);
-                    if scalars.ordered {
+                    } else if scalars.ordered {
+                        // @ref LLP 0032.002#2.4 — reversed UCOMISD sets carry
+                        // for both a greater left operand and unordered inputs.
                         #[cfg(test)]
                         super::super::chains::EMITTED_ORDERED_PROJECT.set(true);
-                        a.jcc(Cc::P, miss);
+                        a.ucomisd(right, left);
+                        a.jcc(if strict { Cc::B } else { Cc::Be }, miss);
+                    } else {
+                        // Without a projection, unordered compares false.
+                        a.ucomisd(left, right);
+                        a.jcc(if strict { Cc::A } else { Cc::Ae }, miss);
                     }
                 }
             }
