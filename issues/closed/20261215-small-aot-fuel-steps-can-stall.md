@@ -1,6 +1,7 @@
 # Small AOT fuel steps can stall on Array.fill
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** LLP 0031.007 retains unused grants before a restartable fill, charges once and bounds non-restartable calls in both tiers.
 **Systems:** AOT, VM
 **Author:** Codex
 **Date:** 2026-12-15

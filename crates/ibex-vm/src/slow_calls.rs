@@ -220,7 +220,11 @@ pub unsafe extern "C" fn ibex_slow_call_native(
                 };
                 let bid = BuiltinId::from_u32(extra);
                 scope.vm().slow_stats.record_native_call(extra);
-                if bid.requires_new() {
+                if bid == BuiltinId::ArrayFill
+                    && crate::fast_paths::defer_array_fill(scope.vm(), live_this, live_args)
+                {
+                    Err(Value::UNDEFINED)
+                } else if bid.requires_new() {
                     Err(scope
                         .vm()
                         .make_type_error("Class constructor cannot be invoked without 'new'"))

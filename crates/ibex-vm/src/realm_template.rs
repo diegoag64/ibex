@@ -527,6 +527,27 @@ impl Vm {
         root_value: Value,
         prelude_caps: &[CapSlot],
     ) -> Result<RealmTemplate, VmError> {
+        self.capture_template(root_value, prelude_caps, true)
+    }
+
+    /// Capture for rollback or fork at the same heap limit. Restoring into a different
+    /// layout is supported but may require relocating the entire live heap.
+    ///
+    /// @ref LLP 0031.005#placement — avoid a major collection solely to normalize a checkpoint.
+    pub fn capture_checkpoint_with_prelude_caps(
+        &mut self,
+        root_value: Value,
+        prelude_caps: &[CapSlot],
+    ) -> Result<RealmTemplate, VmError> {
+        self.capture_template(root_value, prelude_caps, false)
+    }
+
+    fn capture_template(
+        &mut self,
+        root_value: Value,
+        prelude_caps: &[CapSlot],
+        normalize_to_a: bool,
+    ) -> Result<RealmTemplate, VmError> {
         if self.heap.is_poisoned() || self.roots.atoms.oom {
             return Err(VmError::OutOfMemory);
         }
@@ -575,9 +596,9 @@ impl Vm {
                 .collect_major(&mut self.roots)
                 .map_err(|_| VmError::OutOfMemory)?;
         }
-        // Always place the compacted snapshot in old semi-space A so every VM with matching
-        // nursery geometry (>= 32 MiB) takes the zero-relocation memcpy fast path!
-        if self.heap.old_space_snapshot().1 {
+        // Pooled templates amortize this collection over resets at different heap limits.
+        // A only depends on nursery size, whereas B also moves with the old-space size.
+        if normalize_to_a && self.heap.old_space_snapshot().1 {
             self.heap
                 .collect_major(&mut self.roots)
                 .map_err(|_| VmError::OutOfMemory)?;
@@ -590,8 +611,7 @@ impl Vm {
         verify_host_caps(self, relocated_root, prelude_caps)?;
 
         let template_bytes: Arc<[u8]> = Arc::from(self.heap.template_snapshot());
-        let (old_start, old_in_b, old_slice) = self.heap.old_space_snapshot();
-        debug_assert!(!old_in_b);
+        let (old_start, _, old_slice) = self.heap.old_space_snapshot();
         let old_bytes = old_slice.to_vec();
         let mut ext_bytes = 0usize;
         let mut externals: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(self.heap.externals_ref().len());

@@ -181,18 +181,49 @@ impl Vm {
         self.charge_runtime_fuel_inner(units, false)
     }
 
+    /// Retain the ordinary balance across retries. The unwind sentinel isn't spendable fuel.
+    pub(crate) fn defer_unpaid_charge(&mut self, units: u64) -> bool {
+        let left = if self.overdraw_slice_active {
+            0
+        } else {
+            self.state
+                .fuel_budget_left
+                .min(self.state.fuel_slice_granted)
+        };
+        if units
+            <= self
+                .state
+                .fuel_remaining_u64
+                .saturating_add(u64::from(left))
+        {
+            return false;
+        }
+        self.settle_fuel_slice();
+        // A refusal bypasses dispatch_native, which normally polls at the call boundary.
+        self.check_deadline();
+        self.check_interrupt_abort();
+        self.mark_budget_exceeded();
+        true
+    }
+
+    /// @ref LLP 0031.007#charge — an enclosing native call may already have run guest code.
+    #[inline]
+    pub(crate) fn charge_synchronous_fuel(&mut self, units: u64) -> Result<(), VmError> {
+        self.charge_runtime_fuel_inner(units, true)
+    }
+
     /// @ref LLP 0031.002#resumption — a synchronous array traversal cannot replay earlier callbacks.
     #[inline]
     pub(crate) fn charge_array_callback_step(&mut self, step: u64) -> Result<(), Value> {
         if (step & 1023) == 1023 {
-            self.charge_runtime_fuel_inner(1024, true)
+            self.charge_synchronous_fuel(1024)
                 .map_err(|_| Value::UNDEFINED)?;
         }
         Ok(())
     }
 
     #[inline]
-    fn charge_runtime_fuel_inner(&mut self, units: u64, in_callback_loop: bool) -> Result<(), VmError> {
+    fn charge_runtime_fuel_inner(&mut self, units: u64, synchronous: bool) -> Result<(), VmError> {
         if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();
             return Err(VmError::BudgetExceeded);
@@ -207,7 +238,7 @@ impl Vm {
         }
         // Borrow only for the charge itself. Return to the outer slice with the
         // usual one-unit sentinel so dispatch can commit the result before pausing.
-        let committed = in_callback_loop && in_slice && self.allow_pause_active;
+        let committed = synchronous && in_slice && self.allow_pause_active;
         let res = self.charge_fuel_inner(units, committed);
         if in_slice && res.is_ok() && self.take_fuel_slice() == 0 {
             if self.nested_rust_depth > 0 {
