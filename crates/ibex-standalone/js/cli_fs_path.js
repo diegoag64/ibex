@@ -332,7 +332,7 @@ export function init(host, handle, windowsPaths) {
     return null;
   }
   function toPathStr(p) {
-    return String(p instanceof URL ? fileURLToPath(p) : p);
+    return handle._ctx.expandDrivePath(String(p instanceof URL ? fileURLToPath(p) : p));
   }
   function makeStatObj(raw) {
     return {
@@ -409,7 +409,7 @@ export function init(host, handle, windowsPaths) {
   function mkdirSync(path, opts) {
     host.fsMkdir(toPathStr(path), !!(opts && typeof opts === "object" && opts.recursive));
   }
-  function mkdtempSync(prefix) { return host.fsMkdtemp(String(prefix)); }
+  function mkdtempSync(prefix) { return host.fsMkdtemp(toPathStr(prefix)); }
   function rmSync(path, opts) {
     host.fsRm(toPathStr(path), !!(opts && opts.recursive), !!(opts && opts.force));
   }

@@ -139,7 +139,7 @@ let cwd = "C:\\work";
 const host = {
   osInfo: () => ({ platform: "win32" }), getEnvPairs: () => [],
   getArgv: () => ["ibex"], pid: () => 1, isTty: () => false, ttySize: () => [80, 24],
-  cwd: () => cwd,
+  cwd: () => cwd, fsReadFileUtf8: p => p,
   chdir(dir) {
     if (dir === "F:\\missing") throw Error("missing");
     cwd = dir === "sub" ? cwd + "\\sub" : dir;
@@ -156,6 +156,11 @@ proc.chdir("C:\\work");
 try { proc.chdir("F:\\missing"); } catch {}
 if (path.resolve("F:file") !== "F:\\src\\sub\\file") throw Error(path.resolve("F:file"));
 if (url.pathToFileURL("f:file").href !== "file:///f:/src/sub/file") throw Error("file URL");
+const fs = modules["node:fs"];
+if (fs.readFileSync("f:file", "utf8") !== "F:\\src\\sub\\file") throw Error("drive-relative read");
+for (const p of ["file", "F:\\file", "\\\\server\\share\\file"]) {
+  if (fs.readFileSync(p, "utf8") !== p) throw Error("changed " + p);
+}
 if (Object.keys(proc.env).includes("=F:")) throw Error("enumerable drive");
 proc.chdir("f:next");
 if (cwd !== "F:\\src\\sub\\next") throw Error("drive-relative chdir");

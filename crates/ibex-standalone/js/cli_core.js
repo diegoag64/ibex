@@ -684,14 +684,16 @@ export function init(host) {
   proc.stdout = stdoutStream;
   proc.stderr = stderrStream;
   proc.cwd = () => host.cwd();
+  function expandDrivePath(path) {
+    if (osInfo.platform !== "win32" || !/^[a-z]:(?![\\/])/i.test(path)) return path;
+    const base = envObj["=" + path.slice(0, 2).toUpperCase()];
+    if (!base) return path;
+    const tail = path.slice(2);
+    return !tail ? base : base + (base.endsWith("\\") ? "" : "\\") + tail;
+  }
   proc.chdir = (dir) => {
-    let path = String(dir);
-    if (osInfo.platform !== "win32") return host.chdir(path);
-    if (/^[a-z]:(?![\\/])/i.test(path)) {
-      const base = envObj["=" + path.slice(0, 2).toUpperCase()];
-      if (base) path = base + "\\" + path.slice(2);
-    }
-    host.chdir(path);
+    host.chdir(expandDrivePath(String(dir)));
+    if (osInfo.platform !== "win32") return;
     const cwd = host.cwd();
     if (/^[a-z]:/i.test(cwd)) setDriveDirectory("=" + cwd.slice(0, 2).toUpperCase(), cwd);
   };
@@ -822,7 +824,7 @@ export function init(host) {
   const handle = {
     onTimer, onStdinChunk, onStdinEof, onChildEvent, onSignal, onBeforeExit, onExit,
     refreshRuntime, getExitCode,
-    _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, getOsInfo: () => osInfo, activeChildren, modules },
+    _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, getOsInfo: () => osInfo, expandDrivePath, activeChildren, modules },
   };
   globalThis.__ibex_cli_handle = handle;
   return handle;
