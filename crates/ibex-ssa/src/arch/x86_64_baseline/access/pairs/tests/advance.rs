@@ -837,14 +837,41 @@ fn projection_keeps_the_previous_head_until_the_rule_is_read() {
     "#;
     let mut switches = SWITCHES.to_vec();
     switches.extend(PROJECTED);
-    check(
-        &format!("{source}{PROJECTION}{cases}"),
-        9,
-        &switches,
-        |_| {
-            assert!(EMITTED_SCAN_ENTRY.get());
+    let src = format!("{source}{PROJECTION}{cases}");
+    check(&src, 9, &switches, |_| assert!(EMITTED_SCAN_ENTRY.get()));
+    check_reserved_word(&src);
+}
+
+// Exercise both backedges and late reads when the reserved word could
+// pass a receiver guard. The scan must still run the original body.
+fn check_reserved_word(source: &str) {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{RunOutcome, Vm, VmConfig};
+
+    let bc = compile_source(
+        source,
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
         },
-    );
+    )
+    .unwrap();
+    let run = |word: u32| {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        // SAFETY: this fresh VM owns the aligned, writable template
+        // region. Offset zero is reserved and never holds a live cell.
+        unsafe { vm.heap.cage_base().cast::<u32>().write(word) };
+        crate::driver_jit::install_runtime_jit(&mut vm, Default::default(), 4);
+        let result = vm.run_module_stepped(bc.clone()).unwrap();
+        assert!(matches!(result, RunOutcome::Completed(_)));
+        assert!(vm.modules[0].jit_fns[9].is_some());
+        vm.fuel_spent()
+    };
+    assert_eq!(run(0), run((4 << 16) | u32::from(crate::abi::CELL_OBJECT)));
 }
 
 mod complete;

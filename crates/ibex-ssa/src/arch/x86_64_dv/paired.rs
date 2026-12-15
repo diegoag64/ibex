@@ -446,6 +446,8 @@ fn nonnull(h: &HirFunction, block: &HirBlock, cursor: ValId, null: ValId) -> Opt
 // each chain. A primitive exit is valid only on the final child load.
 #[derive(Clone, Copy)]
 struct CallerProbe {
+    // The projected scan checked the reserved word at offset zero.
+    zero_checked: bool,
     // The projected wrapper has already checked the first link.
     published: Option<Label>,
     temp: Gpr,
@@ -640,8 +642,10 @@ impl Child {
                 miss
             };
             a.jcc(Cc::Ne, other);
-            a.test32_rr(reg, reg);
-            a.jcc(Cc::E, miss);
+            if !caller.is_some_and(|p| p.zero_checked) {
+                a.test32_rr(reg, reg);
+                a.jcc(Cc::E, miss);
+            }
             if let Some(probe) = caller.filter(|_| {
                 cap <= 4 && std::env::var_os("IBEX_JIT_NO_SHARED_KEYS").is_none()
             }) {
@@ -955,6 +959,7 @@ impl X64Emitter<'_> {
             .zip(edge)
             .map(|(plan, done)| (plan, done, a.buf.new_label()));
         let right_probe = plan.primitive_false.then_some(CallerProbe {
+            zero_checked: false,
             published: None,
             temp: SCR1,
             primitive: binding.map_or(retry, |(_, _, l)| l),
@@ -964,6 +969,7 @@ impl X64Emitter<'_> {
         a.mov32_rr(SCR1, SCR0);
         let primitive = plan.primitive_false.then(|| a.buf.new_label());
         let left_probe = primitive.map(|label| CallerProbe {
+            zero_checked: false,
             published: None,
             temp: SCR0,
             primitive: label,

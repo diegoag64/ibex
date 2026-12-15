@@ -155,6 +155,7 @@ impl Plan {
         cursor(a, c, 1, SCR3, restore);
         let probe = |primitive| {
             Some(CallerProbe {
+                zero_checked: false,
                 published: None,
                 temp: SCR1,
                 primitive,
@@ -350,6 +351,7 @@ impl Plan {
             SCR3,
             miss,
             Some(CallerProbe {
+                zero_checked: false,
                 published: None,
                 temp: SCR1,
                 primitive,
