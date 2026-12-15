@@ -67,6 +67,7 @@ pub const OP_HTTP_SRV_READ: u16 = 136;
 pub const OP_HTTP_SRV_CONNECTIONS: u16 = 137;
 pub const OP_HTTP_SRV_SOCKET_OPTIONS: u16 = 150;
 pub const OP_HTTP_SRV_REPLAY: u16 = 173;
+pub const OP_HTTP_SRV_BYTES_READ: u16 = 174;
 
 pub(super) const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -81,6 +82,7 @@ static NEXT_PROMISE_ID: AtomicU64 = AtomicU64::new(1);
 
 // @ref LLP 0019.003#5-http-server — ownership ends on close or a single HTTP upgrade.
 pub struct HttpConnection {
+    bytes_read: AtomicU64,
     replay: Option<input::Replay>,
     h2: bool,
     id: u64,
@@ -495,17 +497,19 @@ fn build_hyper_response(out: OutboundResponse, node_http: bool) -> hyper::Respon
         b = b.extension(reason);
     }
     for (k, v) in out.headers {
+        // @ref LLP 0019.003#5-http-server — Hyper expects a bare decimal length.
+        let v = if node_http && k.eq_ignore_ascii_case("content-length") {
+            v.trim_matches([' ', '\t'])
+        } else { v.as_str() };
         // Node strings carry one Latin-1 code point per wire byte.
         let value = if node_http && !v.is_ascii() {
             let bytes: Result<Vec<u8>, _> = v.chars().map(u8::try_from).collect();
             bytes.ok().and_then(|b| HeaderValue::from_bytes(&b).ok())
         } else {
-            HeaderValue::from_str(&v).ok()
+            HeaderValue::from_str(v).ok()
         };
         if let (Ok(hn), Some(hv)) = (HeaderName::from_bytes(k.as_bytes()), value) {
-            if node_http {
-                names.push(k);
-            }
+            if node_http { names.push(k); }
             b = b.header(hn, hv);
         }
     }
@@ -969,12 +973,8 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
         OP_HTTPS_CHECK => tls_acceptor(vm, args).map(|_| Value::UNDEFINED),
         OP_HTTP_SRV_REPLAY => input::replay(vm, args),
         OP_HTTP_SRV_SOCKET_OPTIONS => connection::options(args),
-        OP_HTTP_SRV_CONNECTIONS => {
-            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            let count = EVENT_LOOP.with(|el| el.borrow().http_servers.get(&id)
-                .map_or(0, |ctrl| ctrl.capacity - ctrl.slots.available_permits()));
-            Ok(Value::from_f64(count as f64))
-        }
+        OP_HTTP_SRV_CONNECTIONS => connection::count(args),
+        OP_HTTP_SRV_BYTES_READ => connection::bytes_read(args),
         OP_HTTP_SRV_READ => {
             let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             let pending = shared_pending_map();

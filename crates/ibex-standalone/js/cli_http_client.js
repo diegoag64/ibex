@@ -564,6 +564,7 @@ export function init(host, handle) {
         }
       }
       this.chunkedEncoding = /\bchunked\b/i.test(transfer);
+      if (sized) this._contentLength = Number(fields["content-length"] ?? length);
       // Bytes after a CONNECT head belong to the tunnel, even without a length.
       this._hasBody = this.method === "CONNECT" || this.chunkedEncoding || sized;
       if (transfer !== undefined && sized)
@@ -621,7 +622,11 @@ export function init(host, handle) {
         return false;
       }
       const data = bodyBytes(chunk, encoding);
+      if (this.strictContentLength) this._countBody(data.length, false);
       this._sendHead(undefined, data.length > 0);
+      return this._writeBody(data, callback);
+    }
+    _writeBody(data, callback) {
       if (!data.length) {
         if (callback) proc.nextTick(callback);
         return true;
@@ -645,9 +650,11 @@ export function init(host, handle) {
       }
       if (this.destroyed || this.writableEnded) return this;
       const data = chunk == null ? null : bodyBytes(chunk, encoding);
+      if (this.strictContentLength && data) this._countBody(data.length, true);
       if (callback) this._endCallbacks.push(callback);
       this._sendHead(data?.length || 0, !!data?.length);
-      if (data) this.write(data);
+      if (data) this._writeBody(data);
+      if (this.strictContentLength) this._countBody(0, true);
       if (this.chunkedEncoding) this._enqueue(Buffer.from("0\r\n" + this._trailerBlock() + "\r\n", "latin1"));
       this.writableEnded = true;
       this.writableCorked = 0;

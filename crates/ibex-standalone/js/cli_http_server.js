@@ -387,6 +387,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
 
   // Hyper owns the descriptor. Never pass these connection IDs to the TCP operations.
   const connections = new Map();
+  const upgrading = new Map();
+  function finishReading(socket, count) {
+    const id = socket._connectionId;
+    if (!id) return;
+    upgrading.delete(id);
+    socket._httpReadBase += count ?? host.httpSrvBytesRead(id);
+    socket._connectionId = 0;
+  }
   // @ref LLP 0019.003#5-http-server — an IPC router can pass on the
   // descriptor while handling data. Let the parser proceed only if we
   // still own it when the listener returns.
@@ -441,6 +449,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const secure = new WeakMap();
   ctx.h2Servers = new WeakMap();
   const httpSocket = Base => class HttpSocket extends Base {
+    // @ref LLP 0019.003#5-http-server — a TCP socket can enter the HTTP
+    // driver with a prefix and return to TCP with read-ahead after upgrade.
+    get bytesRead() {
+      return this._httpReadBase + (this._connectionId ? host.httpSrvBytesRead(this._connectionId) : 0);
+    }
+    set bytesRead(value) { this._httpReadBase = value; }
     constructor(server, id, local, port, peer, peerPort) {
       super();
       // The listener applied its defaults at accept. Adopted sockets
@@ -451,6 +465,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       this._initHttp(server, id, local, port, peer, peerPort);
     }
     _initHttp(server, id, local, port, peer, peerPort) {
+      if (Object.hasOwn(this,"bytesRead")) {
+        this._httpReadBase = this.bytesRead;
+        delete this.bytesRead;
+      }
       this.server = server;
       this._connectionId = id;
       // Node's TLS wrapper keeps its own stream thresholds.
@@ -493,6 +511,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       while (this._following?.length && !this.destroyed) {
         const next = this._response = this._following.shift();
         next.socket = this;
+        this.bytesWritten += next._waitingBytes || 0;
         next.emit("socket",this);
         if (!next._finishPending) return;
         next._complete();
@@ -576,7 +595,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     stopReplay(socket);
     connections.delete(id);
     socket.off("timeout",socket._httpTimeout);
-    socket._connectionId = 0;
+    finishReading(socket);
     socket.parser = null;
     ctx.bindUpgradedSocket(socket,tcp,() => {
       if (socket.destroyed) return;
@@ -916,7 +935,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       if (callback) this.on("timeout", callback);
       return this;
     }
-    _disconnected(socket) { connections.delete(socket._connectionId); }
+    _disconnected(socket) {
+      connections.delete(socket._connectionId);
+      finishReading(socket);
+    }
     // @ref LLP 0019.003#5-http-server — a partially parsed request is
     // busy even before the VM sees a request event. Ask the transport.
     closeIdleConnections() {
@@ -1061,19 +1083,20 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
               socket.allowHalfOpen = true;
               socket.parser = null;
               req.upgrade = true;
+              upgrading.set(cid, socket);
               if (state.upload) {
                 // Hyper still owns the socket through the final body frame.
                 // The TCP transport delivers read-ahead as ordinary raw bytes.
                 ctx.bindUpgradedSocket(socket, tcpId, head => {
-                  socket._connectionId = 0;
+                  finishReading(socket);
                   if (head.length) socket.unshift(head);
                 });
                 if (!this.emit(event, req, socket, Buffer.alloc(0))) socket.destroy();
                 else if (req.readableFlowing === null && !req.listenerCount("readable")) req.resume();
               } else {
                 done();
-                socket._connectionId = 0;
                 ctx.bindUpgradedSocket(socket, tcpId, head => {
+                  finishReading(socket);
                   if (!this.emit(event, req, socket, Buffer.from(head))) socket.destroy();
                 });
               }
@@ -1218,12 +1241,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
     createServer, Server, IncomingMessage, ServerResponse, OutgoingMessage,
   };
-  return id => {
+  return (id,bytesRead) => {
+    const pending = upgrading.get(id);
+    if (pending) finishReading(pending,bytesRead);
     const socket = connections.get(id);
     if (socket) {
       stopReplay(socket);
       connections.delete(id);
-      socket._connectionId = 0;
+      finishReading(socket,bytesRead);
       // @ref LLP 0019.003#5-http-server — a disconnect can strand the
       // upload reader waiting for demand after the response has ended.
       // Release the host channel even when no more reads are coming.

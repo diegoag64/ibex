@@ -133,6 +133,7 @@ impl Input {
 pub(super) struct Reader<'a> {
     pub io: &'a mut Box<dyn HttpIo>,
     pub input: &'a mut Option<Box<Input>>,
+    pub bytes_read: &'a AtomicU64,
 }
 
 impl AsyncRead for Reader<'_> {
@@ -141,9 +142,18 @@ impl AsyncRead for Reader<'_> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Self { io, input } = &mut *self;
+        let Self { io, input, bytes_read } = &mut *self;
+        // @ref LLP 0019.003#5-http-server — count the plaintext once, before
+        // a data listener, HTTP read-ahead or an upgrade can reuse the bytes.
+        let mut read_socket = |cx: &mut Context<'_>, buf: &mut ReadBuf<'_>| {
+            let start = buf.filled().len();
+            let result = Pin::new(&mut **io).poll_read(cx, buf);
+            let n = buf.filled().len() - start;
+            if n > 0 { bytes_read.fetch_add(n as u64, Ordering::Relaxed); }
+            result
+        };
         let Some(state) = input.as_mut() else {
-            return Pin::new(io).poll_read(cx, buf);
+            return read_socket(cx, buf);
         };
         if state.detached {
             return Poll::Pending;
@@ -195,10 +205,10 @@ impl AsyncRead for Reader<'_> {
                     // ordinary connections go directly to the transport.
                     **input = None;
                 }
-                return Pin::new(io).poll_read(cx, buf);
+                return read_socket(cx, buf);
             }
             let mut read = buf.take(64 * 1024);
-            ready!(Pin::new(&mut **io).poll_read(cx, &mut read))?;
+            ready!(read_socket(cx, &mut read))?;
             if read.filled().is_empty() {
                 return Poll::Ready(Ok(()));
             }

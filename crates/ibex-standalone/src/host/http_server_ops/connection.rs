@@ -36,6 +36,21 @@ impl Http2 {
     }
 }
 
+pub(super) fn count(args: &[Value]) -> Result<Value, Value> {
+    let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+    let count = EVENT_LOOP.with(|el| el.borrow().http_servers.get(&id)
+        .map_or(0, |ctrl| ctrl.capacity - ctrl.slots.available_permits()));
+    Ok(Value::from_f64(count as f64))
+}
+
+pub(super) fn bytes_read(args: &[Value]) -> Result<Value, Value> {
+    let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+    let n = HTTP_CONNECTIONS.with_borrow(|m| {
+        m.get(&id).map_or(0, |c| c.bytes_read.load(Ordering::Relaxed))
+    });
+    Ok(Value::from_f64(n as f64))
+}
+
 pub(super) fn options(args: &[Value]) -> Result<Value, Value> {
     let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
     let stream = HTTP_CONNECTIONS.with_borrow(|m| m.get(&id)?.tcp.upgrade());
@@ -309,7 +324,9 @@ impl AsyncRead for Tracked {
         if pipe.stopped() {
             return Poll::Pending;
         }
-        let mut reader = input::Reader { io: &mut this.io, input: &mut this.input };
+        let mut reader = input::Reader {
+            io: &mut this.io, input: &mut this.input, bytes_read: &this.connection.bytes_read,
+        };
         if pipe.holding() {
             let mut bytes = std::mem::take(&mut pipe.buffered);
             let result = pipe.read(cx, &mut reader, &mut bytes, buf);
@@ -494,6 +511,7 @@ impl Listener {
             (None, None, None)
         };
         let c = Arc::new(HttpConnection {
+            bytes_read: AtomicU64::new(0),
             h2: h2.is_some(),
             id,
             replay,
@@ -607,6 +625,9 @@ impl Listener {
                 if let Some(input) = &mut tracked.input {
                     input.append_head(&mut head);
                 }
+                // @ref LLP 0019.003#5-http-server — retire the HTTP reader
+                // with its final count before TCP can deliver an upgrade.
+                let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::ConnectionClosed { id: c.id }));
                 let _ = sender.send(Upgrade {
                     io: tracked.io,
                     stream: raw,
@@ -656,13 +677,15 @@ impl Listener {
 }
 
 pub(super) fn closed(vm: &mut Vm, root: Option<usize>, id: u64) {
-    HTTP_CONNECTIONS.with(|m| m.borrow_mut().remove(&id));
+    let bytes = HTTP_CONNECTIONS.with_borrow_mut(|m| m.remove(&id))
+        .map_or(0, |c| c.bytes_read.load(Ordering::Relaxed));
     if let Some(root) = root {
         let obj = vm.root_at(root);
         let key = vm.roots.atoms.intern("onHttpConnectionClosed");
         let callback = get_prop_by_atom(vm, obj, key);
         if callback.is_object() {
-            let _ = vm.call_value(callback, Value::UNDEFINED, &[Value::from_f64(id as f64)]);
+            let args = [Value::from_f64(id as f64), Value::from_f64(bytes as f64)];
+            let _ = vm.call_value(callback, Value::UNDEFINED, &args);
         }
     }
 }

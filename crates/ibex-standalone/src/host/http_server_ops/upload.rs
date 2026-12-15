@@ -209,7 +209,6 @@ impl PendingReqChannels {
             guard.client_closed_sent.store(true, Ordering::Release);
         }
         *conn.upgrade.lock().unwrap() = Some(sender);
-        HTTP_CONNECTIONS.with(|m| m.borrow_mut().remove(&conn.id));
         conn.close.notify_one();
     }
 }

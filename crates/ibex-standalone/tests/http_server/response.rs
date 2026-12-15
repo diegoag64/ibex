@@ -1,6 +1,188 @@
 //! @ref LLP 0019.003#5-http-server — status lines and headers over HTTP/1.
 use super::check_http_client;
 
+#[test]
+fn strict_content_length_and_correctable_writes() {
+    check_http_client(
+        "strict.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const mismatch = {code:'ERR_HTTP_CONTENT_LENGTH_MISMATCH'};
+async function text(stream) {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return Buffer.concat(chunks).toString();
+}
+const server = http.createServer(async (req, res) => {
+  assert.equal(res.strictContentLength,false);
+  res.strictContentLength = true;
+  if (req.url === '/empty') {
+    res.writeHead(200, {'Content-Length':'0 '});
+    return res.end();
+  }
+  if (req.url === '/prefix') {
+    res.setHeader('content-length', 5);
+    assert.throws(() => res.end('ab'), mismatch);
+    return res.end('cde');
+  }
+  if (req.url === '/status') {
+    res.writeHead(304, {'Content-Length':22});
+    return res.end();
+  }
+  if (req.url === '/stream') {
+    res.write('one');
+    return res.end('two');
+  }
+  assert.equal(await text(req),'éabc');
+  res.writeHead(200, {'Content-Length':'5'});
+  res.write('é');
+  assert.throws(() => res.write('1234'), { ...mismatch,
+    message:"Response body's content-length of 6 byte(s) does not match the content-length of 5 byte(s) set in header" });
+  assert.throws(() => res.end('12'),mismatch);
+  assert.equal(res.writableEnded,false);
+  res.end('616263','hex');
+});
+server.listen(0,async () => {
+  const port = server.address().port;
+  const response = await new Promise((resolve,reject) => {
+    const req = http.request({port,method:'POST',headers:{'content-length':5}},resolve);
+    req.on('error',reject);
+    assert.equal(req.strictContentLength,false);
+    req.strictContentLength = true;
+    req.write('é');
+    assert.throws(() => req.end(),mismatch);
+    assert.throws(() => req.end('xy'),mismatch);
+    assert.throws(() => req.write('four'),mismatch);
+    req.end(new Uint8Array([97,98,99]));
+  });
+  assert.equal(await text(response),'éabc');
+  for (const [path,want] of [['/prefix','abcde'],['/empty',''],['/status',''],['/stream','onetwo']]) {
+    const res = await new Promise((ok,fail) => http.get({port,path},ok).on('error',fail));
+    assert.equal(await text(res),want);
+  }
+  server.close(() => console.log('strict lengths'));
+});
+setTimeout(()=>{ throw Error('stalled') },8000).unref();
+"#,
+        "strict lengths\n",
+    );
+}
+
+#[test]
+fn socket_counts_http_framing_once_before_and_after_close() {
+    check_http_client(
+        "counters.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const request = 'GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n';
+let observed,closed,finished;
+const server = http.createServer((req,res) => {
+  const s = req.socket;
+  assert.equal(s.bytesRead,request.length);
+  assert.equal(s.bytesWritten,0);
+  res.sendDate = false;
+  res.writeProcessing();
+  const interim = s.bytesWritten;
+  assert.equal(interim,'HTTP/1.1 102 Processing\r\n\r\n'.length);
+  res.cork();
+  res.writeHead(200, { 'X-Result':'ok' });
+  res.write('é');
+  assert.equal(s.bytesWritten,interim + res._header.length + 7);
+  res.uncork();
+  res.addTrailers({Memo:'hi'});
+  res.end('ok',()=>{finished=s.bytesWritten});
+  s.on('close',()=>{closed=[s.bytesRead,s.bytesWritten]});
+});
+server.on('connection',socket=>{
+  socket.on('data',()=>{observed=socket.bytesRead});
+});
+server.listen(0, () => {
+  let bytes=0;
+  const socket=net.connect(server.address().port,()=>socket.write(request));
+  socket.on('data',part=>{bytes+=part.length});
+  socket.on('end',()=>server.close(()=>{
+    assert.equal(finished,bytes);
+    assert.equal(observed,request.length);
+    assert.deepEqual(closed,[request.length,bytes]);
+    console.log('counted',bytes);
+  }));
+});
+setTimeout(()=>{ throw Error('stalled') },8000).unref();
+"#,
+        "counted 136\n",
+    );
+}
+
+#[test]
+fn upgraded_socket_counts_the_handshake_and_read_ahead_once() {
+    check_http_client(
+        "upgrade-count.cjs",
+        r#"const http = require('node:http');
+const net = require('node:net');
+const assert = require('node:assert/strict');
+const request = 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n';
+const server = http.createServer();
+server.on('upgrade',(req,socket,head)=>{
+  assert.equal(socket.bytesRead,request.length + head.length);
+  let received = head.toString();
+  socket.on('data',chunk=>{
+    received += chunk.toString();
+    assert.equal(socket.bytesRead,request.length + received.length);
+    if (received === 'helloecho') socket.end();
+  });
+  socket.write('ready');
+});
+server.listen(0,()=>{
+  const socket=net.connect(server.address().port,()=>socket.write(request+'hello'));
+  socket.once('data',()=>socket.write('echo'));
+  socket.on('end',()=>server.close(()=>console.log('counted upgrade')));
+});
+setTimeout(()=>{throw Error('stalled')},8000).unref();
+"#,
+        "counted upgrade\n",
+    );
+}
+
+#[test]
+fn backlogged_writes_preserve_bytes_and_callback_order() {
+    check_http_client(
+        "burst.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const chunks = 3072, size = 832;
+const expected = Buffer.alloc(chunks * size);
+for (let i=0; i<chunks; i++) expected.fill(i%251, i*size, (i+1)*size);
+const callbacks = [];
+let blocked = false;
+const server=http.createServer((req,res)=>{
+  const socket = req.socket;
+  for (let i=0; i<chunks; i++) {
+    const bytes = expected.subarray(i*size,(i+1)*size);
+    const cb = i%512 === 0 ? () => callbacks.push(i) : undefined;
+    if (!res.write(bytes,cb)) blocked = true;
+  }
+  assert(socket.bytesWritten > expected.length);
+  res.end(()=>callbacks.push('end'));
+});
+server.listen(0,()=>{
+  http.get({port:server.address().port},res=>{
+    const data = [];
+    res.on('data',part=>data.push(part));
+    res.on('end',()=>{
+      assert(Buffer.concat(data).equals(expected));
+      assert(blocked);
+      assert.deepEqual(callbacks,[0,512,1024,1536,2048,2560,'end']);
+      server.close(()=>console.log('burst ok'));
+    });
+  });
+});
+setTimeout(()=>{ throw Error('stalled') },10000).unref();
+"#,
+        "burst ok\n",
+    );
+}
+
 // @ref LLP 0019.003#4-scheduling — live endpoints include unreferenced listeners.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]

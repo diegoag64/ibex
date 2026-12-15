@@ -217,6 +217,7 @@ export function init(host, handle) {
     return false;
   }
 
+  const bodyLength = Symbol("bodyLength");
   function initOutgoing(msg) {
     Object.defineProperty(msg,"writable",{value:true, writable:true, configurable:true, enumerable:true});
     msg.headersSent = msg.writableEnded = msg.writableFinished = false;
@@ -228,6 +229,9 @@ export function init(host, handle) {
     msg._nextWrite = 0;
     msg.outputSize = 0;
     msg._hasBody = true;
+    msg.strictContentLength = false;
+    msg._contentLength = null;
+    msg[bodyLength] = 0;
     msg._endCallbacks = [];
   }
   class OutgoingImpl extends Writable {
@@ -236,6 +240,17 @@ export function init(host, handle) {
       initOutgoing(this);
     }
     get finished() { return this.writableEnded; }
+    // @ref LLP 0019.003#5-http-server — compare encoded bytes. Reject
+    // a failed write before charging it so the caller can finish correctly.
+    _countBody(length, final) {
+      const actual = this[bodyLength] + length;
+      const expected = this._contentLength;
+      if (expected != null && this._hasBody && !this.chunkedEncoding &&
+          !this.hasHeader("transfer-encoding") && (final ? actual !== expected : actual > expected))
+        throw error("ERR_HTTP_CONTENT_LENGTH_MISMATCH", "Response body's content-length of " + actual +
+          " byte(s) does not match the content-length of " + expected + " byte(s) set in header");
+      this[bodyLength] = actual;
+    }
     // @ref LLP 0019.003#5-http-server — snapshot values when addTrailers is
     // called. A later call replaces the pending fields, even after writeHead.
     addTrailers(headers) {
@@ -329,6 +344,10 @@ export function init(host, handle) {
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
       const bytes = bodyBytes(chunk, encoding);
       if (this.writableEnded || this.destroyed) return writeError(this, callback);
+      if (this.strictContentLength) this._countBody(bytes.length, false);
+      return this._writeBody(bytes, callback);
+    }
+    _writeBody(bytes, callback) {
       if (!this.headersSent) this._implicitHeader();
       if (!this._hasBody && this._rejectBody)
         throw error("ERR_HTTP_BODY_NOT_ALLOWED","Adding content for this request method or response status is not allowed.");
@@ -336,6 +355,11 @@ export function init(host, handle) {
     }
     // @ref LLP 0019.003#5-http-server — count bytes until the transport
     // accepts them. A full native channel can also stall a small write.
+    _chargeSocket(size) {
+      if (!this._transport) return;
+      if (this._transport._response === this) this._transport.bytesWritten += size;
+      else this._waitingBytes = (this._waitingBytes || 0) + size;
+    }
     _output(bytes, callback, information) {
       let size = information ? information.size : bytes.length;
       if (!information) {
@@ -362,18 +386,33 @@ export function init(host, handle) {
         });
       }
       if (queued || this.writableCorked || this._blocked || (this._id === undefined && !this.socket)) {
-        if (this.outputSize + size > 4194304 || queued >= (this._blocked ? 1024 : 65536)) {
+        // @ref LLP 0019.003#5-http-server — a burst can fill the channel
+        // before the first acknowledgement. Bound each batch by bytes and
+        // entries, preserving callback and informational response boundaries.
+        const tail = this._queue[this._queue.length - 1];
+        const batch = this._blocked && queued && this._id !== undefined && this._headerSent &&
+          !callback && !information && bytes.length && !tail.callback && !tail.information &&
+          tail.bytes.length && tail.size + size <= 65536 && (tail.parts?.length ?? 1) < 64;
+        if (this.outputSize + size > 4194304 || (!batch && queued >= (this._blocked ? 1024 : 65536))) {
           this.destroy();
           throw error("ERR_STREAM_BUFFER_FULL", "Wait for drain before writing more data");
         }
-        this._queue.push(item);
+        if (batch) {
+          (tail.parts ??= [tail.bytes]).push(bytes);
+          tail.size += size;
+        } else this._queue.push(item);
         this.outputSize += size;
-      } else this._dispatch(item);
+        this._chargeSocket(size);
+      } else {
+        this._chargeSocket(size);
+        this._dispatch(item);
+      }
       return !this.writableNeedDrain && !this.destroyed;
     }
     _dispatch(item) {
       if (this._id === undefined) return this._writeAssigned(item);
-      const {bytes, information} = item;
+      const {information} = item;
+      const bytes = item.parts ? Buffer.concat(item.parts) : item.bytes;
       let ack = true;
       if (information) {
         const {status, reason, pairs} = information;
@@ -468,10 +507,12 @@ export function init(host, handle) {
         return this;
       }
       const bytes = chunk == null ? null : bodyBytes(chunk, encoding);
+      if (this.strictContentLength && bytes) this._countBody(bytes.length, true);
       if (callback) this._endCallbacks.push(callback);
       if (!this._headerQueued) this._endBytes = bytes?.length ?? 0;
-      if (bytes) this.write(bytes);
+      if (bytes) this._writeBody(bytes);
       else if (!this._headerQueued) this.flushHeaders();
+      if (this.strictContentLength) this._countBody(0, true);
       if (this.destroyed) return this;
       this.writableEnded = true;
       while (this.writableCorked) this.uncork();
@@ -480,6 +521,7 @@ export function init(host, handle) {
     }
     _finish() {
       if (this._id !== undefined) {
+        if (this.chunkedEncoding) this._chargeSocket(5 + this._trailerBlock().length);
         host.httpSrvRespEnd(this._id, this.chunkedEncoding ? this._trailerPairs : undefined);
         if (this._transport && this._transport._response !== this) {
           this._finishPending = true;
@@ -686,6 +728,8 @@ export function init(host, handle) {
         throw error("ERR_HTTP_TRAILER_INVALID", "Trailers are invalid with this transfer encoding");
       }
       if (knownLength) pairs.push(["Content-Length", String(this._endBytes)]);
+      if (this.hasHeader("content-length")) this._contentLength = Number(this.getHeader("content-length"));
+      else if (knownLength) this._contentLength = this._endBytes;
       this.chunkedEncoding = this._hasBody && this.req.httpVersionMinor !== 0 &&
         !this._closeDelimited && !knownLength && !this.hasHeader("content-length") &&
         (!this.hasHeader("transfer-encoding") || /\bchunked\b/i.test(this.getHeader("transfer-encoding")));
@@ -720,8 +764,12 @@ export function init(host, handle) {
       if (!this.req.complete && this.req.readableFlowing) this.req.read(0);
       this.socket?._touch();
       if (this._lastAllowed) this._transport._exhausted = true;
+      // The first end() can commit a short prefix before the implicit
+      // head reveals its declared length. A second end() may complete it.
+      const complete = this._endBytes !== undefined && !this.chunkedEncoding &&
+        !(this.strictContentLength && this._hasBody && this._endBytes < this._contentLength);
       return host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
-        this._hasBody && first?.length ? first : undefined, this._endBytes !== undefined && !this.chunkedEncoding,
+        this._hasBody && first?.length ? first : undefined, complete,
         this._lastAllowed, this.chunkedEncoding, this._closeDelimited, this._expectContinue && !this._sent100);
     }
     _complete() {
