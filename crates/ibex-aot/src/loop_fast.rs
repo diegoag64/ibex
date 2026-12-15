@@ -1,4 +1,4 @@
-//! Short, effect-bounded loop prefixes. Always fall through to the original header.
+//! Short, effect-bounded loop chunks. Misses fall through to the original header.
 //! @ref LLP 0031.018#guarded-chunk — charge only complete iterations before a refill.
 use crate::PreparedModule;
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
@@ -39,7 +39,9 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
             let top = *fa.pc_to_idx.get(&pc)?;
             let (kind, code) = match fa.insts.get(top)?.op {
                 GetGlobalById { .. } => ("numeric_call_chain", emit_chain(&ctx, top)?),
-                GetLength { .. } => ("numeric_record_loop", emit_rows(&ctx, top)?),
+                GetLength { .. } | GetByVal { .. } => {
+                    ("numeric_record_loop", emit_rows(&ctx, top)?)
+                }
                 _ => return None,
             };
             Some(Chunk { pc, kind, code })
@@ -424,132 +426,213 @@ fn emit_chain(ctx: &Context<'_>, top: usize) -> Option<String> {
     Some(out)
 }
 
+// @ref LLP 0031.024#two-receivers — the second input never receives stores.
+#[derive(Clone, Copy)]
+enum Source {
+    Fixed(u8),
+    Indexed { array: u8, element: u8 },
+}
+
+struct Field {
+    atom: u16,
+    ic: u8,
+    secondary: bool,
+}
+
 // @ref LLP 0031.019#commit-one-row — guard every site before publishing a row.
 #[derive(Default)]
 struct Row {
     // One slot and one current value per property, even across a put followed by a get.
-    fields: Vec<(u16, u8)>,
+    fields: Vec<Field>,
+    source: Option<Source>,
     sites: Vec<(usize, u8)>,
     stores: Vec<usize>,
     inputs: RegSet,
     defs: RegSet,
     body: String,
-    math: Option<(u8, u8, u32)>, // global site, method site, builtin id
-    arm_end: Option<usize>,      // insertion point in body for a conditional commit
+    math: Vec<(u8, u8, u32)>, // global site, method site, builtin id
+    arm_end: Option<usize>,   // insertion point in body for a conditional commit
 }
 
 impl Row {
-    fn field(&mut self, atom: u16, ic: u8) -> Option<usize> {
+    fn field(&mut self, atom: u16, ic: u8, secondary: bool) -> Option<usize> {
         let index = self
             .fields
             .iter()
-            .position(|&(a, _)| a == atom)
+            .position(|f| f.atom == atom && f.secondary == secondary)
             .unwrap_or(self.fields.len());
         if index >= 6 {
             return None;
         }
         if index == self.fields.len() {
-            self.fields.push((atom, ic));
+            self.fields.push(Field {
+                atom,
+                ic,
+                secondary,
+            });
         }
         self.sites.push((index, ic));
         Some(index)
     }
 
-    fn plan(ctx: &Context<'_>, obj: u8, code: &[Inst], reserved: RegSet) -> Option<Self> {
+    fn plan(
+        ctx: &Context<'_>,
+        obj: u8,
+        index: u8,
+        code: &[Inst],
+        mut reserved: RegSet,
+    ) -> Option<Self> {
         let mut row = Self::default();
-        if matches!(code.first()?.op, GetGlobalById { .. }) {
-            row.math_call(ctx, obj, code, reserved)?;
-        } else if let Some(pos) = code.iter().position(|i| matches!(i.op, JLess { .. })) {
+        if let Some(pos) = code.iter().position(|i| matches!(i.op, JLess { .. })) {
             row.conditional_update(ctx, obj, code, pos)?;
         } else {
-            row.linear(ctx, obj, code)?;
+            let mut code = code;
+            // Discover the input before matching calls. Neither a pointer
+            // temporary nor an arithmetic destination may clobber it.
+            let mut sources = RegSet::EMPTY;
+            if let Some((first, rest)) = code.split_first()
+                && let GetByVal {
+                    dst: element,
+                    obj: array,
+                    key,
+                } = first.op
+            {
+                if key != index || element == array {
+                    return None;
+                }
+                row.source = Some(Source::Indexed { array, element });
+                sources.insert(array);
+                sources.insert(element);
+                code = rest;
+            } else {
+                for (i, inst) in code.iter().enumerate() {
+                    if let GetById { obj: r, .. } = inst.op
+                        && r != obj
+                        && !(i > 0 && matches!(code[i-1].op,GetGlobalById{dst,..} if dst==r))
+                    {
+                        row.source = Some(Source::Fixed(r));
+                        sources.insert(r);
+                        break;
+                    }
+                }
+            }
+            if !reserved.intersect(sources).is_empty() {
+                return None;
+            }
+            reserved.union_with(sources);
+            row.segments(ctx, obj, code, reserved)?;
+            if !sources.intersect(row.inputs.union(row.defs)).is_empty() {
+                return None;
+            }
         }
-        (!row.fields.is_empty() && !row.defs.contains(obj)).then_some(row)
+        (row.fields.iter().any(|f| !f.secondary)
+            && (row.source.is_none() || row.fields.iter().any(|f| f.secondary))
+            && !row.defs.contains(obj))
+        .then_some(row)
     }
 
-    // @ref LLP 0031.021#guard-one-call — object temporaries must be
-    // unobservable outside the guarded lookup and its one matching call.
-    fn math_call(
+    // @ref LLP 0031.023#numeric-segments — only the interval between this
+    // lookup and its call holds pointers. Other segments may reuse the registers.
+    fn segments(
         &mut self,
         ctx: &Context<'_>,
         obj: u8,
-        code: &[Inst],
+        mut code: &[Inst],
         reserved: RegSet,
     ) -> Option<()> {
-        let [first, second, rest @ ..] = code else {
-            return None;
-        };
-        let GetGlobalById {
-            dst: receiver,
-            atom,
-            ic: gi,
-        } = first.op
-        else {
-            return None;
-        };
-        let name = ctx.view.string_entry(atom.into())?;
-        let GetById {
-            obj: base,
-            dst: method,
-            atom,
-            ic: mi,
-        } = second.op
-        else {
-            return None;
-        };
-        if name.is_two_byte
-            || name.raw != b"Math"
-            || base != receiver
-            || method == receiver
-            || reserved.contains(receiver)
-            || reserved.contains(method)
+        while let Some(pos) = code
+            .iter()
+            .position(|i| matches!(i.op, GetGlobalById { .. }))
         {
-            return None;
+            self.linear(ctx, obj, &code[..pos])?;
+            let GetGlobalById {
+                dst: receiver,
+                atom,
+                ic: gi,
+            } = code[pos].op
+            else {
+                return None;
+            };
+            let name = ctx.view.string_entry(atom.into())?;
+            if self.math.len() == 2
+                || name.is_two_byte
+                || name.raw != b"Math"
+                || reserved.contains(receiver)
+            {
+                return None;
+            }
+            code = &code[pos + 1..];
+            let end = code
+                .iter()
+                .position(|i| matches!(i.op, CallThis1 { .. } | CallProp1 { .. }))?;
+            let call = &code[end];
+            let mut pointers = RegSet::EMPTY;
+            pointers.insert(receiver);
+            let (dst, a0, atom, mi, args) = match call.op {
+                CallThis1 {
+                    dst,
+                    callee,
+                    this_r,
+                    a0,
+                } => {
+                    let (load, args) = code[..end].split_first()?;
+                    let GetById {
+                        obj: base,
+                        dst: method,
+                        atom,
+                        ic,
+                    } = load.op
+                    else {
+                        return None;
+                    };
+                    if base != receiver
+                        || this_r != receiver
+                        || method != callee
+                        || method == receiver
+                        || reserved.contains(method)
+                    {
+                        return None;
+                    }
+                    pointers.insert(method);
+                    (dst, a0, atom, ic, args)
+                }
+                CallProp1 {
+                    dst,
+                    obj: base,
+                    atom,
+                    ic,
+                    a0,
+                } if base == receiver => (dst, a0, atom, ic, &code[..end]),
+                _ => return None,
+            };
+            let (bid, op) = resolve_math_intrinsic(ctx.view, atom, 1)?;
+            if !matches!(
+                op,
+                "sqrt" | "fabs" | "floor" | "ceil" | "trunc" | "js_round"
+            ) {
+                return None;
+            }
+            let mut live = ctx.fa.live_in_at_pc(call.pc + call.len);
+            live.remove(dst);
+            if pointers.contains(a0)
+                || !live.intersect(pointers).is_empty()
+                || args.iter().any(|i| {
+                    let (uses, defs) = op_use_def(i.op, ctx.fa.meta.num_regs);
+                    !uses.union(defs).intersect(pointers).is_empty()
+                })
+            {
+                return None;
+            }
+            self.linear(ctx, obj, args)?;
+            if !self.defs.contains(a0) {
+                self.inputs.insert(a0);
+            }
+            self.defs.insert(dst);
+            self.math.push((gi, mi, bid));
+            emit_unary_math(&mut self.body, dst, a0, op, "            ");
+            code = &code[end + 1..];
         }
-        let (bid, op) = resolve_math_intrinsic(ctx.view, atom, 1)?;
-        if !matches!(
-            op,
-            "sqrt" | "fabs" | "floor" | "ceil" | "trunc" | "js_round"
-        ) {
-            return None;
-        }
-        let pos = rest.iter().position(|i| matches!(i.op, CallThis1 { .. }))?;
-        let call = &rest[pos];
-        let CallThis1 {
-            dst,
-            callee,
-            this_r,
-            a0,
-        } = call.op
-        else {
-            return None;
-        };
-        let mut pointers = RegSet::EMPTY;
-        pointers.insert(receiver);
-        pointers.insert(method);
-        // Only the matching call can use either pointer. Both registers
-        // may be defined again as numbers after the call.
-        let mut live = ctx.fa.live_in_at_pc(call.pc + call.len);
-        live.remove(dst);
-        if callee != method
-            || this_r != receiver
-            || pointers.contains(a0)
-            || !live.intersect(pointers).is_empty()
-        {
-            return None;
-        }
-        self.linear(ctx, obj, &rest[..pos])?;
-        if !self.stores.is_empty() || !self.inputs.union(self.defs).intersect(pointers).is_empty() {
-            return None;
-        }
-        if !self.defs.contains(a0) {
-            self.inputs.insert(a0);
-        }
-        self.defs.insert(dst);
-        self.math = Some((gi, mi, bid));
-        emit_unary_math(&mut self.body, dst, a0, op, "            ");
-        self.linear(ctx, obj, &rest[pos + 1..])?;
-        Some(())
+        self.linear(ctx, obj, code)
     }
 
     // @ref LLP 0031.022#conditional-commit — the taken path can change one
@@ -603,8 +686,13 @@ impl Row {
                     atom,
                     ic,
                     dst,
-                } if obj == r => {
-                    let field = self.field(atom, ic)?;
+                } => {
+                    if r != obj
+                        && !matches!(self.source, Some(Source::Fixed(other) | Source::Indexed{element:other,..}) if r==other)
+                    {
+                        return None;
+                    }
+                    let field = self.field(atom, ic, r != obj)?;
                     let _ = writeln!(self.body, "            _d{dst} = _field{field};");
                     self.defs.insert(dst);
                 }
@@ -614,7 +702,7 @@ impl Row {
                     ic,
                     val,
                 } if obj == r => {
-                    let field = self.field(atom, ic)?;
+                    let field = self.field(atom, ic, false)?;
                     if !self.defs.contains(val)
                         || self.stores.contains(&field)
                         || self.stores.len() == 2
@@ -643,34 +731,76 @@ impl Row {
     }
 
     fn guards(&self, out: &mut String) {
-        if let Some((gi, mi, bid)) = self.math {
+        for &(gi, mi, bid) in &self.math {
+            out.push_str("        {\n");
             out.push_str("        Pic4 *_sites = ics;\n");
             math_guard(out, gi, mi, bid);
+            out.push_str("        }\n");
         }
-        let _ = writeln!(
-            out,
-            "        uint32_t _shape = ics[{}].entries[0].shape_id;
-        if (!_shape) break;
-        uint32_t _last = 0;",
-            self.fields[0].1
-        );
-        for (k, &(_, ic)) in self.fields.iter().enumerate() {
-            let _ = writeln!(
-                out,
-                "        uint32_t _slot{k} = ics[{ic}].entries[0].slot;
-        if (_slot{k} > _last) _last = _slot{k};"
-            );
-            for j in 0..k {
-                let _ = writeln!(out, "        if (_slot{k} == _slot{j}) break;");
+        if let Some(source) = self.source {
+            match source {
+                Source::Fixed(r) => {
+                    let _ = writeln!(
+                        out,
+                        "        if ((r{r} & PTAG_MASK) != PTAG_OBJECT) break;
+        uint32_t _other = (uint32_t)r{r};"
+                    );
+                }
+                Source::Indexed { array, .. } => {
+                    let _=writeln!(out,"        if ((r{array} & PTAG_MASK) != PTAG_OBJECT) break;
+        const uint8_t *_second = cage + (uint32_t)r{array};
+        uint32_t _sm = rd_u32(_second);
+        if ((_sm & (255u | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+            ((_sm >> 16) != 1u && (_sm >> 16) != 2u)) break;
+        uint32_t _length2 = rd_u32(_second + OFF_HDR_EXTRA), _storage2 = rd_u32(_second + OFF_ARR_STORAGE);
+        if (!_storage2 || _length2 > rd_u32(cage + _storage2 + OFF_SVA_LEN)) break;
+        if (_length2 < _limit) _limit = _length2;");
+                    if !self.stores.is_empty() {
+                        out.push_str("        if (_array == _second) break;\n");
+                    }
+                }
             }
         }
-        for &(k, ic) in &self.sites {
+        for secondary in [false, true] {
+            let Some(first) = self.fields.iter().find(|f| f.secondary == secondary) else {
+                continue;
+            };
+            let suffix = if secondary { "2" } else { "" };
             let _ = writeln!(
                 out,
-                "        if (ics[{ic}].entries[0].shape_id != _shape ||
+                "        uint32_t _shape{suffix} = ics[{}].entries[0].shape_id;
+        if (!_shape{suffix}) break;
+        uint32_t _last{suffix} = 0;",
+                first.ic
+            );
+            for (k, f) in self
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.secondary == secondary)
+            {
+                let ic = f.ic;
+                let _ = writeln!(
+                    out,
+                    "        uint32_t _slot{k} = ics[{ic}].entries[0].slot;
+        if (_slot{k} > _last{suffix}) _last{suffix} = _slot{k};"
+                );
+                for j in 0..k {
+                    if self.fields[j].secondary == secondary {
+                        let _ = writeln!(out, "        if (_slot{k} == _slot{j}) break;");
+                    }
+                }
+            }
+            for &(k, ic) in &self.sites {
+                if self.fields[k].secondary == secondary {
+                    let _ = writeln!(
+                        out,
+                        "        if (ics[{ic}].entries[0].shape_id != _shape{suffix} ||
             (ics[{ic}].entries[0].kind_epoch & 255u) != PIC_OWN_INLINE ||
             ics[{ic}].entries[0].slot != _slot{k}) break;"
-            );
+                    );
+                }
+            }
         }
     }
 
@@ -685,6 +815,15 @@ impl Row {
                 rd_u32(_record + OFF_HDR_EXTRA) != _shape || (_meta >> 16) <= _last) break;
 ",
         );
+        if let Some(source) = self.source {
+            if matches!(source, Source::Indexed { .. }) {
+                out.push_str("            uint32_t _other = rd_u32(cage + _storage2 + OFF_SVA_SLOTS + (size_t)_i * 4u);
+            if (!_other || (_other & STAG_MASK) != STAG_OBJECT) break;\n");
+            }
+            if !self.stores.is_empty() {
+                out.push_str("            if (_row == _other) break;\n");
+            }
+        }
         self.update(out, reuse);
         for r in carried.iter() {
             let _ = writeln!(out, "            r{r} = f64_to_u64(_d{r});");
@@ -692,11 +831,27 @@ impl Row {
         out.push_str("            --budget;\n        }\n");
     }
 
-    fn update(&self, out: &mut String, reuse: bool) {
-        for k in 0..self.fields.len() {
+    // @ref LLP 0031.024#assessment — a fixed input is read once per
+    // chunk. No guest code can run and writing rows exclude this receiver.
+    fn load_fields(&self, out: &mut String, before_loop: bool) {
+        let fixed = matches!(self.source, Some(Source::Fixed(_)));
+        if self.source.is_some() && fixed == before_loop {
+            out.push_str(
+                "            uint8_t *_record2 = cage + _other;
+            uint32_t _meta2 = rd_u32(_record2);
+            if ((_meta2 & (255u | FLAG_IMMUTABLE_PROTO)) != CELL_OBJECT ||
+                rd_u32(_record2 + OFF_HDR_EXTRA) != _shape2 || (_meta2 >> 16) <= _last2) break;\n",
+            );
+        }
+        for (k, field) in self.fields.iter().enumerate() {
+            if (fixed && field.secondary) != before_loop {
+                continue;
+            }
+
+            let suffix = if field.secondary { "2" } else { "" };
             let _ = writeln!(
                 out,
-                "            uint8_t *_ptr{k} = _record + OFF_OBJ_SLOTS + 4u * _slot{k};
+                "            uint8_t *_ptr{k} = _record{suffix} + OFF_OBJ_SLOTS + 4u * _slot{k};
             uint32_t _sv{k} = rd_u32(_ptr{k});
             double _field{k};
             if ((_sv{k} & STAG_MASK) == STAG_SMI) _field{k} = (double)((int32_t)_sv{k} >> 3);
@@ -705,6 +860,10 @@ impl Row {
             else break;"
             );
         }
+    }
+
+    fn update(&self, out: &mut String, reuse: bool) {
+        self.load_fields(out, false);
         let (before, after) = self.body.split_at(self.arm_end.unwrap_or(self.body.len()));
         out.push_str(before);
         if !self.stores.is_empty() {
@@ -777,10 +936,54 @@ impl Row {
     }
 }
 
-// @ref LLP 0031.019#exit — at a miss the header sees only committed rows.
-fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
-    let fa = ctx.fa;
+struct RecordLoop<'a> {
+    array: u8,
+    obj: u8,
+    index: u8,
+    len: u8,
+    code: &'a [Inst],
+    end: usize,
+    counted_exit: Option<usize>,
+}
+
+fn record_loop(fa: &FuncAnalysis, top: usize) -> Option<RecordLoop<'_>> {
     let tail = &fa.insts[top..];
+    // @ref LLP 0031.025#leave-the-last-row — the original entry test chooses
+    // this numeric copy. It has a single conditional backedge and a forward exit.
+    if let GetByVal {
+        dst: obj,
+        obj: array,
+        key: index,
+    } = tail[0].op
+    {
+        let latch = tail
+            .iter()
+            .take(32)
+            .position(|i| matches!(i.op, IncAndJLessN { .. }))?;
+        let IncAndJLessN {
+            ra,
+            rb: len,
+            target,
+        } = tail[latch].op
+        else {
+            return None;
+        };
+        let Jmp { target: exit } = tail.get(latch + 1)?.op else {
+            return None;
+        };
+        if ra != index || target != tail[0].pc || exit <= tail[latch + 1].pc {
+            return None;
+        }
+        return Some(RecordLoop {
+            array,
+            obj,
+            index,
+            len,
+            code: &tail[1..latch],
+            end: latch + 1,
+            counted_exit: Some(exit),
+        });
+    }
     let GetLength {
         dst: len,
         obj: array,
@@ -815,9 +1018,37 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
         || !(8..=32).contains(&end)
         || !matches!(tail[end-1].op,Jmp { target } if target == tail[0].pc)
         || !matches!(tail[end-2].op,AddI8N { dst, src, imm: 1 } if dst == index && src == index)
-        || tail[1..end]
-            .iter()
-            .any(|i| fa.counted_loops.contains_key(&i.pc))
+    {
+        return None;
+    }
+    Some(RecordLoop {
+        array,
+        obj,
+        index,
+        len,
+        code: &tail[4..end - 2],
+        end,
+        counted_exit: None,
+    })
+}
+
+// @ref LLP 0031.019#exit — at a miss the header sees only committed rows.
+fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
+    let fa = ctx.fa;
+    let tail = &fa.insts[top..];
+    let RecordLoop {
+        array,
+        obj,
+        index,
+        len,
+        code,
+        end,
+        counted_exit,
+    } = record_loop(fa, top)?;
+    let exit = tail.get(end)?.pc;
+    if tail[1..end]
+        .iter()
+        .any(|i| fa.counted_loops.contains_key(&i.pc))
     {
         return None;
     }
@@ -828,7 +1059,7 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
         }
         reserved.insert(r);
     }
-    let row = Row::plan(ctx, obj, &tail[4..end - 2], reserved)?;
+    let row = Row::plan(ctx, obj, index, code, reserved)?;
     // The planner accounted for every internal edge. No outside branch can
     // enter the body, including at the start of a conditional arm or its join.
     if fa.insts.iter().any(|i| {
@@ -839,16 +1070,26 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
     }) {
         return None;
     }
-    // The length scratch may be reused, but only after a fresh numeric definition.
+    // The length scratch may be overwritten, but a cached bound must
+    // survive. A direct exit also needs the final values used after the loop.
+    let mut live = fa.live_in[top];
+    if let Some(pc) = counted_exit {
+        if row.defs.contains(len) {
+            return None;
+        }
+        live.union_with(fa.live_in_at_pc(pc));
+    } else if live.contains(len) {
+        return None;
+    }
     if !row.inputs.intersect(reserved).is_empty()
         || row.defs.contains(array)
         || row.defs.contains(index)
-        || fa.live_in[top].contains(obj)
-        || fa.live_in[top].contains(len)
+        || live.contains(obj)
+        || matches!(row.source, Some(Source::Indexed { element,.. }) if live.contains(element))
     {
         return None;
     }
-    let carried = row.defs.intersect(fa.live_in[top]);
+    let carried = row.defs.intersect(live);
     let mut out = String::new();
     let _=writeln!(out,"    do {{ /* numeric record loop */
         if (budget <= 1u || vm->gc_stress || (r{array} & PTAG_MASK) != PTAG_OBJECT ||
@@ -861,13 +1102,23 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
         double _index = u64_to_f64(r{index});
         if (!_storage || !(_index >= 0 && _index < _limit) || _index != (uint32_t)_index) break;
         uint32_t _i = (uint32_t)_index;
-        if (_limit > rd_u32(cage + _storage + OFF_SVA_LEN)) break;
-        if (_limit - _i >= budget) _limit = _i + budget - 1u;");
+        if (_limit > rd_u32(cage + _storage + OFF_SVA_LEN)) break;");
+    if counted_exit.is_some() {
+        let _ = writeln!(
+            out,
+            "        if (r{len} >= FIRST_TAG_BITS) break;
+        double _bound = u64_to_f64(r{len});
+        if (!(_index < _bound && _bound <= _limit) || _bound != (uint32_t)_bound) break;
+        _limit = (uint32_t)_bound;"
+        );
+    }
+    out.push_str("        if (_limit - _i >= budget) _limit = _i + budget - 1u;\n");
     for r in row.inputs.iter() {
         let _ = writeln!(out, "        if (r{r} >= FIRST_TAG_BITS) break;");
     }
     row.guards(&mut out);
     declare(&mut out, row.defs.union(row.inputs), row.inputs);
+    row.load_fields(&mut out, true);
     if row.stores.is_empty() {
         row.emit_loop(&mut out, carried, false);
     } else {
@@ -894,11 +1145,16 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
         vm->record_box_end = vm->nursery_ptr;\n",
         );
     }
-    let _ = writeln!(
-        out,
-        "        r{index} = f64_to_u64((double)_i);
-    }} while (0);"
-    );
+    let _ = writeln!(out, "        r{index} = f64_to_u64((double)_i);");
+    if let Some(pc) = counted_exit {
+        // @ref LLP 0031.025#review-and-revision — only a completed final
+        // iteration can reach the bound. Its backedge was not taken.
+        let _ = writeln!(
+            out,
+            "        if (_i == (uint32_t)_bound) {{ ++budget; goto L_pc_{pc}; }}"
+        );
+    }
+    out.push_str("    } while (0);\n");
     Some(out)
 }
 
@@ -1056,6 +1312,56 @@ mod tests {
             .unwrap();
         for target in [arm, fa.insts[join].pc] {
             fa.insts[0].op = Jmp { target };
+            assert!(plan(&module, &fa, "test").is_empty());
+        }
+    }
+
+    #[test]
+    fn counted_record_loops_require_stable_inputs_and_dead_element_references() {
+        let ibc = ibex_compile::compile_source(
+            r#"
+            function step(a,b,n) {
+                let sum=0;
+                for(let i=0;i<n;i++) {
+                    const p=a[i], q=b[i];
+                    p.x+=q.x;
+                    sum+=p.x;
+                }
+                return sum;
+            }
+            "#,
+            &Default::default(),
+        )
+        .unwrap();
+        let module = crate::prepare_module(&ibc, &Default::default()).unwrap();
+        let mut fa = crate::analyze::analyze_function(&module.view, 1).unwrap();
+        let chunks = plan(&module, &fa, "test");
+        assert_eq!(chunks.len(), 1);
+        let top = fa.pc_to_idx[&chunks[0].pc];
+        let GetByVal { dst: primary, .. } = fa.insts[top].op else {
+            panic!()
+        };
+        let GetByVal {
+            dst: second,
+            obj: other,
+            ..
+        } = fa.insts[top + 1].op
+        else {
+            panic!()
+        };
+        let part = record_loop(&fa, top).unwrap();
+        let exit = fa.pc_to_idx[&part.counted_exit.unwrap()];
+        let bound = part.len;
+        for r in [primary, second] {
+            fa.live_in[exit].insert(r);
+            assert!(plan(&module, &fa, "test").is_empty());
+            fa.live_in[exit].remove(r);
+        }
+        for r in [bound, other, second] {
+            let GetById { dst, .. } = &mut fa.insts[top + 2].op else {
+                panic!()
+            };
+            *dst = r;
             assert!(plan(&module, &fa, "test").is_empty());
         }
     }
