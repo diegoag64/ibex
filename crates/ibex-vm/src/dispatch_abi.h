@@ -665,11 +665,12 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
 #endif
         return 0;
     }
-    uint64_t ptag = v & PTAG_MASK;
-    if (ptag == PTAG_OBJECT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_OBJECT; return 1; }
-    if (ptag == PTAG_STRING) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_STRING; return 1; }
-    if (ptag == PTAG_BIGINT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_BIGINT; return 1; }
-    if (ptag == PTAG_CELL)   { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_CELL;   return 1; }
+    if (v >= PTAG_STRING) {
+        static const uint8_t tags[4] = { STAG_STRING, STAG_BIGINT, STAG_OBJECT, STAG_CELL };
+        if (__builtin_expect((v & 7u) != 0u, 0)) return 0;
+        *out_sv = (uint32_t)v | tags[(v >> 48) & 3u];
+        return 1;
+    }
     if (v == ETAG_UNDEFINED) { *out_sv = SV_UNDEFINED; return 1; }
     if (v == ETAG_NULL)      { *out_sv = SV_NULL;      return 1; }
     if (v == ETAG_FALSE)     { *out_sv = SV_FALSE;     return 1; }
