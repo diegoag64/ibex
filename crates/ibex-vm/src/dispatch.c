@@ -990,6 +990,12 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #  define NEXT_AT(next_ip) do { ip = (next_ip); goto dispatch_top; } while (0)
 #endif
 
+#define NEXT_LINEAR() do { \
+    uint8_t next_opcode = ((uint8_t)word == OP_CALL_PROP2) ? ip[8] : (uint8_t)(word >> 56); \
+    ip += 8; memcpy(&word, ip, sizeof word); \
+    goto *jt[next_opcode]; \
+} while (0)
+
 #define PREP_SLOW() do { vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; } while (0)
 
 #define HANDLE_THROW(exc_val) \
@@ -1090,7 +1096,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[((uint8_t)(word >> 8))] = _r; \
             } \
         } \
-        NEXT_AT(ip + 8); \
+        NEXT_LINEAR(); \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
@@ -1111,7 +1117,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[((uint8_t)(word >> 8))] = _r; \
             } \
         } \
-        NEXT_AT(ip + 8); \
+        NEXT_LINEAR(); \
     } while (0)
 #else
 #define NUM_BINOP(op_id_, expr_) \
@@ -1131,7 +1137,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[((uint8_t)(word >> 8))] = _r; \
             } \
         } \
-        NEXT_AT(ip + 8); \
+        NEXT_LINEAR(); \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
@@ -1151,7 +1157,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[((uint8_t)(word >> 8))] = _r; \
             } \
         } \
-        NEXT_AT(ip + 8); \
+        NEXT_LINEAR(); \
     } while (0)
 #endif
 

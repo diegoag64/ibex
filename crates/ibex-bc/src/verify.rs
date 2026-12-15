@@ -524,6 +524,10 @@ fn verify_function_structure(
             ));
         }
         let ins = &code[pc..pc + len];
+        if op != Opcode::CallProp2 && pc + 8 < code.len() && ins[7] != code[pc + 8] {
+            return Err(VerifyError::new("inst.lookahead", format!("fn {func_id} pc {pc}: wrong successor")));
+        }
+
         // @ref LLP 0005.002#step-1--const-rust-isa-descriptor-table--unified-decodeencode-in-cratesibex-bc — spec-driven Pass 1 bounds checks
         for operand in spec.operands {
             let off = operand.byte_offset as usize;

@@ -9,7 +9,7 @@ use crate::manifest::{
 use crate::opcode::Opcode;
 
 pub const IBC_MAGIC: [u8; 4] = *b"IBC0";
-pub const IBC_VERSION: u16 = 0xf008;
+pub const IBC_VERSION: u16 = 0xf108;
 /// Header flag indicating an optional trailing debug source/line section after the function table.
 pub const IBC_FLAG_HAS_DEBUG: u16 = 1 << 0;
 /// Header flag indicating per-function source file attribution in the debug section.
