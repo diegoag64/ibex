@@ -682,6 +682,46 @@ fn proxy_over_an_expensive_native_pauses_like_a_direct_call() {
     assert_eq!(spent[1], spent[0]);
 }
 
+#[test]
+fn proxy_trap_is_not_entered_after_its_lookup_failed() {
+    // Reading `apply` through the inner Proxy checks the target's descriptor, whose getter runs BODY.
+    let run = |body: &str, step| {
+        let code = ibex_compile::compile_source(
+            &r#"
+            const trap = () => { ++globalThis.hits; };
+            // Warm the caches, so an entered trap counts itself before any slow path can stop it.
+            for (let i = 0; i < 5; ++i) { globalThis.hits = 0; trap(); }
+            globalThis.hits = 0;
+            const target = new Proxy(Object.defineProperty({}, "apply", { value: trap }), {
+                getOwnPropertyDescriptor() {
+                    return { value: trap, writable: false, enumerable: false, get configurable() { BODY } };
+                }
+            });
+            const proxy = new Proxy(x => x, new Proxy(target, { get: () => trap }));
+            try { proxy(1); } catch (e) { globalThis.answer = e; }
+            "#
+            .replace("BODY", body),
+            &ibex_compile::CompileOptions::default(),
+        )
+        .unwrap();
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: step,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let mut result = vm.run_module_stepped(code);
+        while matches!(result, Ok(RunOutcome::OutOfFuel)) {
+            result = vm.resume_with_fuel(step);
+        }
+        assert_eq!(vm.get_global("hits").as_f64(), Some(0.0), "{body} step={step}");
+        (result, vm.get_global("answer").as_f64())
+    };
+    for step in [1, 3, u64::MAX] {
+        assert_eq!(run("throw 7;", step).1, Some(7.0), "step={step}");
+    }
+    assert!(matches!(run("for (;;);", 50).0, Err(VmError::BudgetExceeded)));
+}
+
 /// Build bytecode for:
 /// `globalThis.done = 0; queueMicrotask(() => { globalThis.done = 1 }); queueMicrotask(() => { globalThis.done = 2 });`
 fn build_two_microtasks_module() -> Vec<u8> {

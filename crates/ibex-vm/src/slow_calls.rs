@@ -410,6 +410,8 @@ pub unsafe extern "C" fn ibex_slow_begin_proxy_apply(
     };
     let proxy = Value(proxy_raw).as_ptr().unwrap();
     let res = match crate::proxy::begin_proxy_apply(vm, proxy, Value(this_raw), args) {
+        // The lookup can swallow a refused or throwing guest call. Do not enter the trap then.
+        Ok(ProxyApply::Trap(_)) if vm.end_turn_if_spent() || vm.state.status != DISPATCH_OK => Ok(Value::UNDEFINED),
         Ok(ProxyApply::Trap(call)) => {
             let mut scope = vm.root_scope();
             let roots = call.map(|v| scope.root(v));
@@ -434,9 +436,15 @@ fn trap_frame_fits(vm: &mut Vm, trap: Value) -> bool {
     let Some(ptr) = trap.as_ptr().filter(|_| trap.is_object()) else {
         return false;
     };
-    let cl = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell) };
-    let (kind, fn_id, mod_id) = (cl.header.kind(), cl.header.extra, cl.module_id);
-    if kind != Some(CellKind::Closure) || mod_id != vm.state.cur_module_id || vm.ensure_verified_in(mod_id, fn_id).is_err() {
+    let cell = vm.heap.ptr_to_raw(ptr);
+    if unsafe { (*(cell as *const CellHeader)).kind() } != Some(CellKind::Closure) {
+        return false;
+    }
+    let (fn_id, mod_id) = unsafe {
+        let cl = &*(cell as *const ClosureCell);
+        (cl.header.extra, cl.module_id)
+    };
+    if mod_id != vm.state.cur_module_id || vm.ensure_verified_in(mod_id, fn_id).is_err() {
         return false;
     }
     let fm = &vm.modules[mod_id as usize].funcs[fn_id as usize];

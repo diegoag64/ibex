@@ -118,12 +118,12 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
             const uint8_t *code = NULL;
             vm->fp = fp;
             vm->cur_ip = fm->code + pc;
+            if (ibex_begin_proxy_call(vm, fp, fp->regs, fm->ics, fm->code + post_pc, dst, cv, tv,
+                                      reg_args ? ab : args, argc, &nxt, &code, out_ret) == 2) return vm->status;
             if (__builtin_expect(vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {
                 (void)ibex_slow_stack_overflow(vm);
                 return DISPATCH_THROW;
             }
-            if (ibex_begin_proxy_call(vm, fp, fp->regs, fm->ics, fm->code + post_pc, dst, cv, tv,
-                                      reg_args ? ab : args, argc, &nxt, &code, out_ret) == 2) return vm->status;
             return aot_enter_compact_frame(vm, fp, fm, pc, nxt, &vm->funcs[nxt->fn_id], out_ret);
         }
     }
