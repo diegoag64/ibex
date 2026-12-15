@@ -119,11 +119,14 @@ mod tests {
 
     #[test]
     fn halfway_decimal_prefers_even_only_when_it_round_trips() {
+        // The inputs must be exact. Miri can perturb powi by one ULP,
+        // which at 2^50 is the entire distance to the first test value.
+        let two_to_50 = (1_u64 << 50) as f64;
         for (n, expected) in [
-            (2_f64.powi(50) + 0.25, "1125899906842624.2"),
-            (2_f64.powi(50) + 0.75, "1125899906842624.8"),
-            (2_f64.powi(-24), "5.960464477539063e-8"),
-            (2_f64.powi(-25), "2.9802322387695312e-8"),
+            (two_to_50 + 0.25, "1125899906842624.2"),
+            (two_to_50 + 0.75, "1125899906842624.8"),
+            (1.0 / (1_u64 << 24) as f64, "5.960464477539063e-8"),
+            (1.0 / (1_u64 << 25) as f64, "2.9802322387695312e-8"),
         ] {
             assert_eq!(js_f64_to_string(n), expected);
             assert_eq!(js_f64_to_string(-n), format!("-{expected}"));
