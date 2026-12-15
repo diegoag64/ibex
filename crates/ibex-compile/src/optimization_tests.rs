@@ -293,6 +293,26 @@ fn fused_conditions_preserve_nan_and_short_circuit_order() {
 }
 
 #[test]
+fn discarded_logical_expressions_use_conditional_branches() {
+    let bytes =
+        compile("function f(a,b){typeof a !== 'symbol' && typeof b !== 'function' && b();}");
+    let f = code(&bytes, "f");
+    assert_eq!(count(&f, Opcode::JTypeOf), 2);
+    assert_eq!(count(&f, Opcode::TypeOf), 0);
+    for (body, expected) in [
+        ("let n=0; (n++ || n++) && n++; n || (n=9); return n;", 3.0),
+        ("let n=0; n && (n=9); (n=1) && (n+=4); return n;", 5.0),
+        (
+            "function fail(){throw 2;}let n=0;try{n++ || fail();}catch(e){n+=e;}return n;",
+            3.0,
+        ),
+        ("let n=0; (n++ || 1) && (n+=3); return n && 2;", 2.0),
+    ] {
+        assert_number(body, expected);
+    }
+}
+
+#[test]
 fn length_hoisting_requires_a_stable_unescaped_array() {
     let read = compile(
         "function f(){const a=[1,2,3];let s=0;for(let i=0;i<a.length;i++)s+=a[i];return s;}",
@@ -444,6 +464,32 @@ fn dead_initialization_and_moves_fold_into_the_destination() {
         "let x=0;const a={length:'x'};return +(x+a.length==='0x');",
         1.0,
     );
+}
+
+#[test]
+fn nested_functions_share_only_proven_numeric_initializers() {
+    let bytes = compile(r#"
+        function factory() {
+            var x = 7, y = 31;
+            function inner() { return () => x + y; }
+            return inner();
+        }
+        function benchMain() { return factory()(); }
+    "#);
+    for op in [Opcode::NewCell, Opcode::GetUpval, Opcode::GetUpvals] {
+        assert!(!opcodes(&bytes).contains(&op));
+    }
+    assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 38.0);
+    for (body, expected) in [
+        ("var x=7; const read=()=>x; x++; return read();", 8.0),
+        ("var x=7; const read=()=>x; var x=11; return read();", 11.0),
+        ("var x=7; const read=()=>x; return (()=>{var x=10; return x+read()})();", 17.0),
+        ("var seen=read(), x=7; function read(){return x;} return seen===undefined ? read() : 0;", 7.0),
+        ("let n=0; for(let i=0;i<2;i++){var x=7; n+=(()=>x)();} return n;", 14.0),
+        ("var x=7; const read=()=>x; function inc(){x+=3;} inc(); return read();", 10.0),
+    ] {
+        assert_number(body, expected);
+    }
 }
 
 #[test]
@@ -600,15 +646,46 @@ function* pipeline(n) {
     let driver = module.function_code(&driver_meta).unwrap();
     // Merged state cell + by-value immutable param `n` => 5 upvals (n, acc, i, step, state), not 6.
     assert_eq!(driver_meta.num_upvalues, 5);
+    // Only n, acc, i and the state need loading. Each resume assigns step
+    // before reading it, including on the loop backedge.
+    let loaded: usize = instructions(driver)
+        .into_iter()
+        .map(|(pc, op)| match op {
+            Opcode::GetUpval => 1,
+            Opcode::GetUpvals => driver[pc + 3] as usize,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(loaded, 4);
     assert!(driver_meta.num_regs <= 14, "tight driver regs: {}", driver_meta.num_regs);
     // Resume block fast-skips mode === 1 / mode === 2 via JFalse.
     assert!(count(driver, Opcode::JFalse) >= 1);
-    // Cell forwarding + LoadCell CSE eliminate redundant loads of `step` and `i`.
+    // Repeated reads of i can share one LoadCell.
     assert!(
         count(driver, Opcode::LoadCell) <= 6,
         "expected <= 6 LoadCell ops in pipeline driver, got {}",
         count(driver, Opcode::LoadCell)
     );
+}
+
+#[test]
+fn resumed_cells_preserve_handler_reads_and_shared_bindings() {
+    let bytes = compile(r#"
+        function* values() {
+            let fromCatch = 40, shared = 1;
+            try {
+                yield () => ++shared;
+                fromCatch = 7;
+            } catch (e) {
+                return fromCatch + e;
+            }
+        }
+        function benchMain() {
+            const g = values(), inc = g.next().value;
+            return g.throw(inc()).value;
+        }
+    "#);
+    crate::es2024_tests::check_bytes(&bytes, "42");
 }
 
 #[test]
@@ -662,4 +739,204 @@ fn bottom_up_leaf_inlining_and_dead_literal_scalar_replacement() {
         "function benchMain(){let last=null,s=0;for(let i=0;i<10;i++){const o={a:i&1,b:1};if(o!==last)s+=o.a;last=o;}return s;}",
     );
     assert_eq!(count(&code(&esc, "benchMain"), Opcode::NewObjectWithBuffer), 1);
+}
+
+#[test]
+fn wave25_raw_arguments_and_lean_generator_outer_factory() {
+    let has_tag_args = |fn_code: &[u8]| -> bool {
+        let mut pc = 0;
+        while pc < fn_code.len() {
+            let op = Opcode::from_u8(fn_code[pc]).unwrap();
+            if op == Opcode::CallBuiltin
+                && u16::from_le_bytes([fn_code[pc + 2], fn_code[pc + 3]]) == 502
+            {
+                return true;
+            }
+            pc += op.byte_len();
+        }
+        false
+    };
+
+    // 1. Read-only numeric arguments[i] / arguments[i + 2] / arguments.length omits TagArgumentsObj(502).
+    let raw_src = "\
+function sumRest(a, b) {
+  let n = arguments.length - 2;
+  let s = 0;
+  for (let i = 0; i < n; i++) s += arguments[i + 2];
+  for (let j = 0; j < arguments.length; j++) s += arguments[j];
+  return s + arguments[0];
+}
+function escapedArgs() { return arguments; }
+function mutatedArgs() { arguments[0] = 9; return arguments[0]; }
+function dynamicKeyArgs(k) { return arguments[k]; }
+function stringConcatKey(k) { return arguments[k + 1]; }
+function methodCallArgs() { return arguments[0](); }
+";
+    let raw_bytes = compile(raw_src);
+    assert!(!has_tag_args(&code(&raw_bytes, "sumRest")), "read-only numeric arguments must skip TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "escapedArgs")), "escaped arguments must keep TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "mutatedArgs")), "mutated arguments must keep TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "dynamicKeyArgs")), "non-numeric key must keep TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "stringConcatKey")), "unproven-numeric `+ 1` key must keep TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "methodCallArgs")), "arguments[0]() receiver call must keep TagArgumentsObj(502)");
+    assert_number(
+        "function f(a, b) { let n = arguments.length - 2, s = 0; for (let i = 0; i < n; i++) s += arguments[i + 2]; return s + arguments[0]; } return f(10, 20, 3, 4, 5);",
+        22.0,
+    );
+    // Soundness check: `k + 1` where `k` is a string (`"0"` -> `"01"`) must not hit Array.prototype methods via raw array.
+    assert_number(
+        "function g(k) { return typeof arguments[k]; } return g('map') === 'undefined' ? 1 : 0;",
+        1.0,
+    );
+
+    // 2. Generator outer factory: `cond || (yield x)` / conditional / sequence wrappers need no spill array,
+    //    and `%GeneratorPrototype%` inherits `[Symbol.iterator]` so outer emits no PutByVal.
+    let gen_src = "\
+function* leanGen(cond, a, b) {
+  cond || (yield a);
+  cond ? (yield b) : (yield a + b);
+  return 7;
+}
+";
+    let gen_bytes = compile(gen_src);
+    let gen_outer = code(&gen_bytes, "leanGen");
+    assert_eq!(count(&gen_outer, Opcode::NewArray), 0, "lean generator outer must not allocate dead spill array");
+    assert_eq!(count(&gen_outer, Opcode::PutByVal), 0, "lean generator outer inherits Symbol.iterator from %GeneratorPrototype%");
+    assert_number(
+        "function* g(c, a, b) { c || (yield a); c ? (yield b) : (yield a + b); } let s = 0; for (const v of g(false, 3, 4)) s += v; return s;",
+        10.0,
+    );
+}
+
+#[test]
+fn resumable_states_wider_than_i8_keep_their_full_number() {
+    let source = format!(
+        "async function benchMain(){{let n=0;{}return n;}}",
+        "n+=await 1;".repeat(129),
+    );
+    let bytes = compile(&source);
+    let ops = opcodes(&bytes);
+    assert!(ops.contains(&Opcode::JStrictEqI8));
+    assert!(ops.contains(&Opcode::JStrictEq));
+    crate::es2024_tests::check_bytes(&bytes, "129");
+}
+
+#[test]
+fn async_generator_uses_fixed_indices_for_the_request_queue() {
+    let bytes = compile("async function* values(){yield 1;}");
+    let step = code(&bytes, "<async_gen_step>");
+    assert!(count(&step, Opcode::GetByIdx) > 0);
+    assert!(count(&step, Opcode::PutByIdx) > 0);
+    assert_eq!(count(&step, Opcode::GetByVal), 0);
+    assert_eq!(count(&step, Opcode::PutByVal), 0);
+}
+
+#[test]
+fn await_operands_stay_adjacent_across_queued_requests_and_rejections() {
+    let bytes = compile(r#"
+        async function* values() {
+            try { yield await Promise.resolve(3); }
+            catch (e) { yield await Promise.resolve(e + 1); }
+            return 9;
+        }
+        async function benchMain() {
+            const g = values();
+            const p = g.next(), q = g.throw(4), r = g.next();
+            let total = (await p).value + (await q).value + (await r).value;
+            try { await g.return(Promise.reject(7)); }
+            catch (e) { total += e; }
+            return total + (await values().return(Promise.resolve(2))).value;
+        }
+    "#);
+    for name in ["<async_step>", "<async_gen_step>"] {
+        let ops = instructions(&code(&bytes, name));
+        assert!(ops.iter().any(|&(_, op)| op == Opcode::CallBuiltin));
+        assert!(!ops.windows(2).any(|w| {
+            w[0].1 == Opcode::Mov && w[1].1 == Opcode::CallBuiltin
+        }));
+    }
+    crate::es2024_tests::check_bytes(&bytes, "26");
+}
+
+#[test]
+fn bare_optional_calls_use_register_arguments_after_the_guard() {
+    let bytes = compile(
+        "function invoke(f,a,b,c) { f?.(); f?.(a); f?.(a,b); return f?.(a,b,c); }",
+    );
+    let body = code(&bytes, "invoke");
+    for op in [Opcode::Call0, Opcode::Call1, Opcode::Call2, Opcode::Call3] {
+        assert_eq!(count(&body, op), 1);
+    }
+    assert_eq!(count(&body, Opcode::Call), 0);
+}
+
+#[test]
+fn initialized_private_data_reads_skip_presence_check_and_forward_returns() {
+    let bytes = compile(
+        "class C { #x; read(){ return this.#x; } lazy(){ this.#x ??= 7; return this.#x; } }",
+    );
+    let read = code(&bytes, "read");
+    let ops: Vec<_> = instructions(&read)
+        .into_iter()
+        .map(|(_, op)| canonical_op(op))
+        .collect();
+    let position = |op| ops.iter().position(|&x| x == op).unwrap();
+    assert!(position(Opcode::GetById) < position(Opcode::JNotNullish));
+    assert!(position(Opcode::JNotNullish) < position(Opcode::In));
+    let lazy = code(&bytes, "lazy");
+    assert_eq!(count(&lazy, Opcode::GetById), 1);
+    assert_eq!(count(&lazy, Opcode::PutById), 1);
+}
+
+#[test]
+fn argument_copies_survive_source_writes_and_end_at_joins() {
+    use crate::ir::{Instruction, Ir};
+
+    let mut ir = Ir::default();
+    let join = ir.label();
+    ir.emit(Opcode::Mov, &[6, 0]);
+    ir.emit(Opcode::Mov, &[8, 6]);
+    ir.emit(Opcode::LoadUndef, &[7]);
+    ir.emit(Opcode::Call, &[3, 6, 1]);
+    ir.branch(Opcode::JFalse, &[3], join);
+    ir.emit(Opcode::Mov, &[6, 0]);
+    ir.emit(Opcode::LoadUndef, &[7]);
+    ir.emit(Opcode::Mov, &[8, 0]);
+    ir.emit(Opcode::LoadNull, &[0]);
+    ir.emit(Opcode::Mov, &[8, 0]);
+    ir.emit(Opcode::Call, &[6, 6, 1]);
+    ir.emit(Opcode::Mov, &[6, 0]);
+    ir.bind(join);
+    ir.emit(Opcode::Mov, &[6, 0]);
+    crate::opt::dedupe_register_writes(&mut ir);
+    let removed: Vec<_> = ir.instructions.iter().enumerate().filter_map(|(i, inst)| {
+        matches!(inst, Instruction::Bytes(b) if b.is_empty()).then_some(i)
+    }).collect();
+    assert_eq!(removed, [5, 6, 7]);
+
+    assert_number(
+        "function add(x,y){return x*10+y}
+         function f(a,b){let r=add(a,b);if(r)r+=add(a,b);a++;return r+add(a,b)}
+         return f(1,2)+f(0,0)",
+        56.0,
+    );
+}
+
+#[test]
+fn branches_and_capture_ranges_invalidate_register_values() {
+    use crate::ir::{Instruction, Ir};
+
+    let mut ir = Ir::default();
+    let done = ir.label();
+    ir.emit(Opcode::LoadI8, &[3, 255]);
+    ir.emit(Opcode::LoadI8, &[3, 254]);
+    ir.branch_iter_next(3, 1, 2, done);
+    ir.emit(Opcode::LoadI8, &[3, 254]);
+    ir.branch(Opcode::IncAndJLessN, &[3, 4], done);
+    ir.emit(Opcode::LoadI8, &[3, 254]);
+    ir.emit(Opcode::GetUpvals, &[2, 0, 3]);
+    ir.emit(Opcode::LoadI8, &[3, 254]);
+    ir.bind(done);
+    crate::opt::dedupe_register_writes(&mut ir);
+    assert!(!ir.instructions.iter().any(|inst| matches!(inst, Instruction::Bytes(b) if b.is_empty())));
 }

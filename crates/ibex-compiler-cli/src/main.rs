@@ -43,6 +43,8 @@ struct Arguments {
     max_ast_depth: Option<usize>,
     aot: bool,
     aot_size: bool,
+    ssa_aot: bool,
+    emit_obj: Option<PathBuf>,
     target_cpu: Option<String>,
     aot_select: Option<PathBuf>,
     aot_feedback: Option<PathBuf>,
@@ -74,6 +76,8 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut max_ast_depth = None;
     let mut aot = false;
     let mut aot_size = false;
+    let mut ssa_aot = false;
+    let mut emit_obj = None;
     let mut target_cpu = None;
     let mut aot_select = None;
     let mut aot_feedback = None;
@@ -105,6 +109,8 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     max_ast_depth: None,
                     aot: false,
                     aot_size: false,
+                    ssa_aot: false,
+                    emit_obj: None,
                     target_cpu: None,
                     aot_select: None,
                     aot_feedback: None,
@@ -190,6 +196,15 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 ));
             }
             Some("--aot" | "--aot=speed") => aot = true,
+            Some("--aot=ssa") => {
+                aot = true;
+                ssa_aot = true;
+            }
+            Some("--emit-obj") => {
+                emit_obj = Some(PathBuf::from(
+                    args.next().ok_or("--emit-obj requires an output .o path")?,
+                ));
+            }
             Some("--aot-size" | "--aot=size") => {
                 aot = true;
                 aot_size = true;
@@ -307,6 +322,8 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         max_ast_depth,
         aot,
         aot_size,
+        ssa_aot,
+        emit_obj,
         target_cpu,
         aot_select,
         aot_feedback,
@@ -570,6 +587,78 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         ..ibex_aot::EmitOptions::default()
     };
 
+    if args.ssa_aot || args.emit_obj.is_some() {
+        let nf = module.header.num_functions as usize;
+        let target_arch = if args.target_cpu.as_deref() == Some("aarch64") {
+            ibex_ssa::arch::TargetArch::Aarch64
+        } else {
+            ibex_ssa::arch::TargetArch::HOST
+        };
+        let obj_fmt = match target_arch {
+            ibex_ssa::arch::TargetArch::X86_64 => ibex_ssa::driver_obj::ObjFormat::Elf64X86_64,
+            ibex_ssa::arch::TargetArch::Aarch64 => {
+                if cfg!(target_os = "macos") {
+                    ibex_ssa::driver_obj::ObjFormat::MachOAarch64
+                } else {
+                    ibex_ssa::driver_obj::ObjFormat::Elf64Aarch64
+                }
+            }
+        };
+        let mut compiled = Vec::new();
+        for fid in 0..nf as u32 {
+            let snap = match base_emit.pgo_feedback.as_deref() {
+                Some(pgo) => ibex_ssa::snapshot::FeedbackSnapshot::from_pgo(fid, pgo),
+                None => ibex_ssa::snapshot::FeedbackSnapshot::default(),
+            };
+            let cfg = ibex_ssa::CompileConfig {
+                target: target_arch,
+                ..ibex_ssa::CompileConfig::default()
+            };
+            if let Ok(cc) = ibex_ssa::compile_function(&module, fid, &snap, cfg) {
+                compiled.push(cc);
+            }
+        }
+        let obj_bytes = ibex_ssa::driver_obj::emit_standalone_object(obj_fmt, &bytes, nf, &compiled)
+            .map_err(|e| format!("ssa-obj emit: {e}"))?;
+        if let Some(ref obj_path) = args.emit_obj {
+            std::fs::write(obj_path, &obj_bytes)
+                .map_err(|e| format!("{}: {e}", obj_path.display()))?;
+        }
+        if args.ssa_aot {
+            let out_bin = args
+                .output
+                .as_ref()
+                .ok_or_else(|| "--aot=ssa requires -o <output_bin>".to_owned())?;
+            let tmp_obj = std::env::temp_dir().join(format!(
+                "ibex_ssa_{}_{}.o",
+                std::process::id(),
+                ibex_vm::aot_rt::fnv1a64(&bytes)
+            ));
+            std::fs::write(&tmp_obj, &obj_bytes)
+                .map_err(|e| format!("write tmp .o: {e}"))?;
+            let rt_lib = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("libibex_aot_rt.a")))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from("target/release/libibex_aot_rt.a"));
+            let cc = std::env::var("CC").unwrap_or_else(|_| "clang".to_owned());
+            let mut cmd = std::process::Command::new(&cc);
+            cmd.arg(&tmp_obj).arg(&rt_lib).arg("-o").arg(out_bin);
+            #[cfg(target_os = "linux")]
+            cmd.args(["-lm", "-lpthread", "-ldl"]);
+            #[cfg(target_os = "macos")]
+            cmd.args(["-Wl,-dead_strip"]);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to invoke linker {cc}: {e}"))?;
+            let _ = std::fs::remove_file(&tmp_obj);
+            if !status.success() {
+                return Err(format!("linker {cc} exited with {status}").into());
+            }
+        }
+        return Ok(());
+    }
+
     if args.aot {
         let out_bin = args
             .output
@@ -771,6 +860,8 @@ mod tests {
             max_ast_depth: None,
             aot: false,
             aot_size: false,
+            ssa_aot: false,
+            emit_obj: None,
             target_cpu: None,
             aot_select: None,
             aot_feedback: None,

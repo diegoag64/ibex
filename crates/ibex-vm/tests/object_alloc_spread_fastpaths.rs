@@ -579,6 +579,65 @@ fn array_callbacks_preserve_positions_mutation_and_fuel() {
 }
 
 #[test]
+fn reverse_array_search_charges_by_steps_taken() {
+    // At length 2050 the third visited index is 2047. The bulk charge belongs
+    // to the 1024th visit even when the callback stops the search early.
+    let ibc = compile_js(r#"
+        const input = [];
+        for (let i = 0; i < 2050; i++) input.push(i);
+        let visits = 0, stop = 0;
+        function matchAt(value) { return ++visits === stop; }
+        matchAt(0);
+        for (stop = 1023; stop <= 1024; stop++) {
+            visits = 0;
+            print(input.findLast(matchAt) + " " + visits);
+        }
+    "#);
+    let unlimited = run_vm(&ibc, false, false);
+    assert_eq!(unlimited.0, "1027 1023\n1026 1024");
+    assert_eq!(unlimited, run_vm_stepped(&ibc, 1_000_000, false));
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn array_callback_frame_is_published_during_jit_compilation() {
+    let ibc = compile_js(r#"
+        const items = [], element = {}, receiver = {};
+        for (let i = 0; i < 32; i++) items.push(element);
+        function check(x, i, a) {
+            if (x !== element || a !== items || this !== receiver) throw Error("callback arguments");
+            return false;
+        }
+        check.call(receiver, element, -1, items);
+        items.findLast(check, receiver);
+    "#);
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    // This trampoline admits the ordinary nursery. Trigger a moving collection
+    // inside its compile hook instead of routing the whole call through Rust.
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    vm.jit_hotness_threshold = 3;
+    vm.slow_stats.detail = true;
+    let collected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = collected.clone();
+    vm.jit_compile_hook = Some(Box::new(move |vm, module, function| {
+        let code = vm.modules[module as usize].funcs[function as usize].code;
+        if vm.state.fp == vm.state.entry_fp && vm.state.cur_ip == code {
+            let before = vm.heap.minor_gcs;
+            while vm.heap.minor_gcs == before {
+                vm.alloc_ascii(&[b'a'; 4096]).ok()?;
+            }
+            observed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    }));
+    vm.run_module(ibc).unwrap();
+    assert!(collected.load(std::sync::atomic::Ordering::Relaxed));
+    let builtin = ibex_vm::builtin_ids::BuiltinId::ArrayFindLast as u32;
+    assert!(!vm.slow_stats.native_bids.contains_key(&builtin));
+}
+
+#[test]
 fn array_callbacks_reload_roots_across_growth_and_collection() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     vm.slow_stats.detail = true;
@@ -716,33 +775,39 @@ fn array_callbacks_abort_when_the_loop_charge_exceeds_the_overdraw_cap() {
 
 #[test]
 fn array_fill_accumulates_grants_before_the_first_write() {
-    let mut vm = Vm::new(VmConfig {
-        fuel_budget: 1000,
-        nested_overdraw_cap: 0,
-        ..VmConfig::default()
-    })
-    .unwrap();
-    let ibc = compile_js(
-        r#"
-        globalThis.done = 0;
-        const a = new Array(300000).fill(7);
-        globalThis.done = a[299999];
-        "#,
-    );
-    assert!(matches!(
-        vm.run_module_stepped(ibc),
-        Ok(RunOutcome::OutOfFuel)
-    ));
-    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1000, 0));
-    assert_eq!(vm.get_global("done").as_f64(), Some(0.0));
-    assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
-    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1001, 0));
-    assert!(matches!(
-        vm.resume_with_fuel(74_000),
-        Ok(RunOutcome::Completed(_))
-    ));
-    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1, 75_000));
-    assert_eq!(vm.get_global("done").as_f64(), Some(7.0));
+    // Fused one/two-argument lookup, a previously evaluated computed method, and a
+    // contiguous register call all accumulate without borrowing.
+    for call in [
+        "a.fill(7)",
+        "a.fill(7, 0)",
+        "let k = 'fill'; a[k](7)",
+        "a.fill(7, 0, 300000)",
+    ] {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 1000,
+            nested_overdraw_cap: 0,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let src = format!(
+            "globalThis.done = 0; const a = new Array(300000); {call}; globalThis.done = a[299999];"
+        );
+        let ibc = compile_js(&src);
+        assert!(matches!(
+            vm.run_module_stepped(ibc),
+            Ok(RunOutcome::OutOfFuel)
+        ));
+        assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1000, 0));
+        assert_eq!(vm.get_global("done").as_f64(), Some(0.0));
+        assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
+        assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1001, 0));
+        assert!(matches!(
+            vm.resume_with_fuel(74_000),
+            Ok(RunOutcome::Completed(_))
+        ));
+        assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1, 75_000));
+        assert_eq!(vm.get_global("done").as_f64(), Some(7.0));
+    }
 }
 
 #[test]
@@ -772,6 +837,16 @@ fn array_fill_preserves_total_fuel_and_side_effects() {
         "#,
             "1,42",
         ),
+        (
+            r#"
+            let calls = 0;
+            const args = { [Symbol.iterator]() { ++calls; return [42][Symbol.iterator](); } };
+            const a = new Array(8192);
+            const r = a.fill(...args);
+            print(calls, r === a, a[8191]);
+            "#,
+            "1 true 42",
+        ),
     ] {
         let ibc = compile_js(src);
         let answer = run_vm(&ibc, false, true);
@@ -779,6 +854,71 @@ fn array_fill_preserves_total_fuel_and_side_effects() {
         for step in [1, 1000, 2048, 4019, 4096, 8192] {
             assert_eq!(run_vm_stepped(&ibc, step, true), answer, "step {step}");
         }
+    }
+}
+
+#[test]
+fn array_fill_rechecks_the_fused_property_in_a_locked_realm() {
+    // At native entry the receiver already has the clean intrinsic prototype. The original
+    // instruction still names "once", whose getter removed itself from this receiver's chain.
+    let source = r#"
+        const a = new Array(8192);
+        const ap = Array.prototype;
+        const holder = Object.create(ap);
+        let reads = 0;
+        Object.defineProperty(holder, "once", { get() {
+            ++reads;
+            Object.setPrototypeOf(a, ap);
+            return ap.fill;
+        } });
+        Object.setPrototypeOf(a, holder);
+        const r = a.once(71);
+        print(r === a, reads, a[0], a[8191]);
+    "#;
+    for method in ["once", "fill"] {
+        let ibc = compile_js(&source.replace("once", method));
+        let expected = run_vm(&ibc, false, true);
+        assert_eq!(expected, ("true 1 71 71".into(), 2048));
+        assert_eq!(run_vm_stepped(&ibc, 53, true), expected);
+    }
+}
+
+#[test]
+fn array_fill_host_edit_observes_the_suspended_instruction_boundary() {
+    // With an inherited getter, the lookup and invocation have already committed at pause.
+    // With a plain array, pause precedes lookup, so the host can select a new method.
+    let src = r#"
+        globalThis.a = new Array(8192);
+        globalThis.alt = Object.create(Array.prototype);
+        globalThis.reads = 0;
+        globalThis.later = 0;
+        Object.defineProperty(alt, "fill", { value() { ++later; return this; } });
+        const holder = Object.create(Array.prototype);
+        Object.defineProperty(holder, "fill", { get() {
+            ++reads;
+            Object.setPrototypeOf(a, Array.prototype);
+            return Array.prototype.fill;
+        } });
+        INSTALL
+        const result = a.fill(71);
+        globalThis.same = result === a;
+        globalThis.last = a[8191];
+    "#;
+    for getter in [true, false] {
+        let install = if getter { "Object.setPrototypeOf(a, holder);" } else { "" };
+        let mut vm = Vm::new(VmConfig { fuel_budget: 1000, ..VmConfig::default() }).unwrap();
+        let run = vm.run_module_stepped(compile_js(&src.replace("INSTALL", install))).unwrap();
+        assert!(matches!(run, RunOutcome::OutOfFuel));
+        assert_eq!(vm.get_global("reads").as_f64(), Some(if getter { 1.0 } else { 0.0 }));
+        assert_eq!(vm.fuel_spent(), if getter { 2048 } else { 0 });
+        let a = vm.get_global("a").as_ptr().unwrap();
+        let alt = vm.get_global("alt").as_ptr().unwrap();
+        ibex_vm::object::set_prototype_of(&mut vm, a, alt).unwrap();
+        assert!(matches!(vm.resume_with_fuel(4096), Ok(RunOutcome::Completed(_))));
+        assert_eq!(vm.get_global("same"), ibex_value::Value::TRUE);
+        assert_eq!(vm.get_global("later").as_f64(), Some(if getter { 0.0 } else { 1.0 }));
+        assert_eq!(vm.get_global("last").as_f64(), if getter { Some(71.0) } else { None });
+        assert_eq!(vm.fuel_spent(), if getter { 2048 } else { 1 });
     }
 }
 

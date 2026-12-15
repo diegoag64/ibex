@@ -402,18 +402,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::NewClosure1, &[thr_fn, a, b, driver]);
                 self.emit(Opcode::PutOwnBySlot, &[iter, 2, thr_fn]);
 
-                // iter[Symbol.iterator] = iter_self
-                let sym = self.alloc()?;
-                self.get_global(sym, "Symbol")?;
-                let sym_iter = self.alloc()?;
-                self.get_id(sym_iter, sym, "iterator")?;
-                let iter_self = self.alloc()?;
-                let [a, b] =
-                    (self.fn_base + self.analysis.gen_helpers.unwrap().iter_self).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[iter_self, a, b, 0]);
-                self.emit(Opcode::PutByVal, &[iter, sym_iter, iter_self]);
-
-                // Set generator instance prototype from `callee.prototype` (fallback %GeneratorPrototype%)
+                // Set generator instance prototype from `callee.prototype` (fallback %GeneratorPrototype%,
+                // which inherits `[Symbol.iterator]() { return this; }` from %IteratorPrototype% per ES2024 §27.5.1).
                 let tmp_gp = self.alloc()?;
                 self.call_builtin(tmp_gp, 503, &[iter])?;
 
@@ -540,13 +530,16 @@ impl<'a> Lower<'_, '_, 'a> {
         // Check resume points first (hot path in loops like j5-gen!)
         let resume_points = self.resumable.as_ref().unwrap().resume_points.clone();
         for (state_num, label) in resume_points {
-            self.number(tag, state_num as f64)?;
-            self.ir.branch(Opcode::JStrictEq, &[st, tag], label);
+            if let Ok(imm) = i8::try_from(state_num) {
+                self.ir.branch(Opcode::JStrictEqI8, &[st, imm as u8], label);
+            } else {
+                self.number(tag, state_num as f64)?;
+                self.ir.branch(Opcode::JStrictEq, &[st, tag], label);
+            }
         }
 
         // Check state == 0 (initial entry, not yet started)
-        self.emit(Opcode::LoadZero, &[tag]);
-        self.ir.branch(Opcode::JStrictEq, &[st, tag], entry_0);
+        self.ir.branch(Opcode::JStrictEqI8, &[st, 0], entry_0);
 
         let is_gen_like = matches!(
             info.kind,
@@ -564,13 +557,11 @@ impl<'a> Lower<'_, '_, 'a> {
             let not_throw = self.ir.label();
             let not_ret = self.ir.label();
             self.ir.branch(Opcode::JFalse, &[mode], not_ret);
-            self.number(tag, 1.0)?;
-            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], not_throw);
+            self.ir.branch(Opcode::JStrictNeqI8, &[mode, 1], not_throw);
             self.emit(Opcode::Throw, &[input]);
 
             self.ir.bind(not_throw);
-            self.number(tag, 2.0)?;
-            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], not_ret);
+            self.ir.branch(Opcode::JStrictNeqI8, &[mode, 2], not_ret);
             let res = self.alloc()?;
             if info.kind == ResumableKind::AsyncGenerator {
                 self.emit_iter_result_const(res, input, LiteralConst::F64(3.0))?;
@@ -600,16 +591,14 @@ impl<'a> Lower<'_, '_, 'a> {
             let start_run = self.ir.label();
             let tag = self.alloc()?;
             self.ir.branch(Opcode::JFalse, &[mode], start_run);
-            self.number(tag, 1.0)?;
-            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], not_throw);
+            self.ir.branch(Opcode::JStrictNeqI8, &[mode, 1], not_throw);
             // throw() before first next() finishes generator and rethrows without entering try/catch
             self.number(tag, -1.0)?;
             self.store_synth(SynthId::ResumableState(outer_id), tag)?;
             self.emit(Opcode::Throw, &[input]);
 
             self.ir.bind(not_throw);
-            self.number(tag, 2.0)?;
-            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], start_run);
+            self.ir.branch(Opcode::JStrictNeqI8, &[mode, 2], start_run);
             // return() before first next() finishes generator without entering finally
             if info.kind == ResumableKind::AsyncGenerator {
                 self.number(tag, -1.0)?;
@@ -743,15 +732,13 @@ impl<'a> Lower<'_, '_, 'a> {
             ResumableKind::Generator | ResumableKind::AsyncGenerator
         );
         let check_ret = if is_gen_like { self.ir.label() } else { normal };
-        self.number(tag, 1.0)?;
-        self.ir.branch(Opcode::JStrictNeq, &[mode, tag], check_ret);
+        self.ir.branch(Opcode::JStrictNeqI8, &[mode, 1], check_ret);
         self.emit(Opcode::LoadZero, &[mode]);
         self.emit(Opcode::Throw, &[input]);
 
         if is_gen_like {
             self.ir.bind(check_ret);
-            self.number(tag, 2.0)?;
-            self.ir.branch(Opcode::JStrictNeq, &[mode, tag], normal);
+            self.ir.branch(Opcode::JStrictNeqI8, &[mode, 2], normal);
             self.emit(Opcode::LoadZero, &[mode]);
             if kind == ResumableKind::AsyncGenerator && !is_await {
                 let awaited = self.alloc()?;

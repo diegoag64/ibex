@@ -38,6 +38,9 @@
 
     OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
     OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
+        /* @ref LLP 0030.002#2 — x86-64 JIT builds share the four-way
+         * probe so a getter, overflow or miss never repeats the lookup. */
+#if !defined(IBEX_JIT) || !defined(__x86_64__)
         uint8_t dst = ip[1], obj_r = ip[2];
         uint64_t ov = regs[obj_r];
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -65,6 +68,7 @@
                 }
             }
         }
+#endif
         sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body;
     }
 
@@ -146,7 +150,7 @@
                         regs[dst] = tv;
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
-                } else if (kind == CELL_OBJECT && (meta & FLAG_OBJ_NON_CONFIG) != 0u && idx < 8u) {
+                } else if (kind == CELL_OBJECT && (meta & FLAG_OBJ_NON_CONFIG) != 0u && idx < 16u) {
                     uint64_t av;
                     if (ibex_try_get_args_idx(vm, cage, obj, meta, len, idx, &av)) {
                         regs[dst] = av;
@@ -164,7 +168,7 @@
                 }
             }
             if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7fff0000u) {
-                const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx);
+                const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, len, 0x80000000u | idx);
                 if (be != NULL) {
                     uint64_t val;
                     if (inline_by_val_get_read(cage, obj, meta >> 16, be, &val)) {
@@ -246,6 +250,13 @@
             }
         }
     L_get_by_val_slow:
+        if ((ov == ETAG_TRUE || ov == ETAG_FALSE) && (kv & PTAG_MASK) == PTAG_STRING) {
+            uint64_t bv;
+            if (__builtin_expect(ibex_try_get_by_val_bool_str(vm, cage, kv, &bv), 1)) {
+                regs[dst] = bv;
+                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+            }
+        }
         if (((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS)) {
             uint64_t iv;
             if (__builtin_expect(ibex_try_get_by_val_int_fast(vm, cage, ov, kv, &iv), 1)) {
@@ -471,8 +482,14 @@
             NEXT_AT(ip + OP_LEN_GET_LENGTH);
         }
         PREP_SLOW();
-        uint64_t r = ibex_slow_get_length(vm, ov);
+        /* @ref LLP 0032.003#2.1 — the first read must enter the same getter frame as a cache hit. */
+        uint64_t getter = 0;
+        uint64_t r = ibex_slow_get_length_dispatch(vm, ov, &getter);
         CHECK_SLOW_STATUS();
+        if (__builtin_expect(getter != 0, 0)) {
+            slow_callee = getter; slow_this = r; slow_dst = ip[1]; slow_ret_ip = ip + OP_LEN_GET_LENGTH;
+            goto L_call_getter_slow;
+        }
         regs[ip[1]] = r;
         NEXT_AT(ip + OP_LEN_GET_LENGTH);
     }
@@ -523,7 +540,11 @@
     OP_LABEL(OP_REQUIRE_OBJECT, require_object) {
         uint64_t v = regs[ip[1]];
         if (__builtin_expect(v != ETAG_UNDEFINED && v != ETAG_NULL, 1)) {
-            NEXT_AT(ip + OP_LEN_REQUIRE_OBJECT);
+            const uint8_t *next = ip + OP_LEN_REQUIRE_OBJECT;
+#ifdef IBEX_JIT
+            next = unpack_fields(vm, cage, ics, regs, next, ip[1]);
+#endif
+            NEXT_AT(next);
         }
         PREP_SLOW();
         ibex_slow_require_object(vm);

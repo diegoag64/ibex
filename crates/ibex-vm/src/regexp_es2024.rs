@@ -120,22 +120,8 @@ pub(crate) fn refresh_regexp_proto_clean_epoch(vm: &mut Vm) -> bool {
     if !crate::object_fast::is_regexp_proto_clean(vm) {
         return false;
     }
-    let proto = vm.roots.intrinsics.regexp_proto;
-    let a_test = vm.roots.atoms.intern("test");
-    let sh = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const CellHeader)).extra };
-    let Some(desc) = vm.shapes.lookup(sh, a_test) else { return false };
-    if desc.attrs & crate::shape::PROP_ACCESSOR != 0 { return false; }
-    let v = crate::object::read_own_slot(vm, proto, desc.slot);
-    let test_ok = v.is_object() && unsafe {
-        let h = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
-        h.kind() == Some(CellKind::NativeFn) && h.extra == BuiltinId::RegExpTest as u32
-    };
-    if test_ok {
-        vm.state.regexp_replace_valid_epoch = vm.shapes.proto_epoch;
-        true
-    } else {
-        false
-    }
+    vm.state.regexp_replace_valid_epoch = vm.shapes.proto_epoch;
+    true
 }
 
 #[inline]
@@ -557,7 +543,7 @@ pub fn builtin_regexp_symbol_replace(
 
 /// True when `rx` is a plain RegExp whose constructor & `RegExp[Symbol.species]` are unmodified,
 /// permitting 1-pass Latin-1 splitting without constructing a temporary sticky splitter clone.
-fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
+pub(crate) fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
     if !is_plain_fast_regexp_replace(vm, rx) {
         return None;
     }
@@ -577,40 +563,16 @@ fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
     {
         return None;
     }
-    if !regexp_species_is_intrinsic(vm) {
+    // The constructor itself need not be marked as a prototype. Recheck its own descriptor
+    // even when the cached RegExp.prototype check still holds.
+    if !crate::object_fast::has_default_regexp_species(vm) {
         return None;
     }
-    // @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — immutable split species proof
+    // @ref LLP 0007.020#2.6 — only a locked realm can reuse the species proof.
     if vm.locked_down {
         vm.state.regexp_split_valid_epoch = vm.shapes.proto_epoch;
     }
     Some(re_ptr)
-}
-
-// A constructor's own properties can change independently of its prototype's epoch.
-pub(crate) fn regexp_species_is_intrinsic(vm: &Vm) -> bool {
-    let rctor = vm.roots.intrinsics.regexp_ctor;
-    if rctor.is_null() { return false; }
-    let (ctor_proto, ctor_props) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(rctor) as *const ibex_heap::NativeFnCell);
-        (c.proto, c.props)
-    };
-    if ctor_proto != vm.roots.intrinsics.function_proto || ctor_props.is_null() {
-        return false;
-    }
-    let Some(&a_spec) = vm.roots.atoms.by_symbol.get(&SYM_SPECIES) else { return false };
-    let cpsh = unsafe { (*(vm.heap.ptr_to_raw(ctor_props) as *const ibex_heap::ObjectCell)).header.extra };
-    let Some(sd) = vm.shapes.lookup(cpsh, a_spec) else { return false };
-    if (sd.attrs & crate::shape::PROP_ACCESSOR) == 0 {
-        return false;
-    }
-    let sv = crate::object::read_own_slot(vm, ctor_props, sd.slot);
-    let (getter, _) = crate::descriptor::read_accessor_pair(vm, sv);
-    if !getter.is_object() {
-        return false;
-    }
-    let gh = unsafe { *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const CellHeader) };
-    gh.kind() == Some(CellKind::NativeFn) && gh.extra == BuiltinId::ReturnThisSpecies as u32
 }
 
 /// ES2024 §22.2.6.13 `RegExp.prototype[Symbol.split](string, limit)`.
@@ -1125,43 +1087,6 @@ pub fn builtin_string_search(vm: &mut Vm, this_val: Value, arg: Value) -> Result
     scope.vm().call_value(s_fn, rx_live, &[s_live])
 }
 
-/// @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — one-byte separator and payload
-fn split_latin1_byte(vm: &mut Vm, subject: Value, separator: Value) -> Option<Result<Value, Value>> {
-    let delimiter = {
-        let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, separator.as_ptr()?) };
-        if wide || raw.len() != 1 {
-            return None;
-        }
-        raw[0]
-    };
-    let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, subject.as_ptr()?) };
-    if wide {
-        return None;
-    }
-    // Allocating the result and its substrings may move either input.
-    let bytes = raw.to_owned();
-    Some((|| {
-        let mut scope = vm.root_scope();
-        let arr = alloc_array(scope.vm(), 4, ElementsKind::PackedValues)
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        let result = scope.root(Value::from_object(arr));
-        let mut rest = bytes.as_slice();
-        loop {
-            let end = crate::simd::find_byte_simd(rest, delimiter);
-            let piece = &rest[..end.unwrap_or(rest.len())];
-            let ptr = scope.vm()
-                .alloc_ascii_fast(piece)
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            let arr = scope.get_ptr(result);
-            array_push(scope.vm(), arr, Value::from_string(ptr))
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            let Some(end) = end else { break };
-            rest = &rest[end + 1..];
-        }
-        Ok(scope.get(result))
-    })())
-}
-
 fn string_proto_has_no_split(vm: &mut Vm) -> bool {
     let epoch = vm.shapes.proto_epoch;
     if epoch != 0 && vm.state.string_split_clean_epoch == epoch {
@@ -1185,10 +1110,11 @@ pub fn builtin_string_split(
     require_coercible_str(vm, this_val, "split")?;
     let string_split_clean = sep_arg.is_string() && string_proto_has_no_split(vm);
     if this_val.is_string() && string_split_clean && lim_arg.is_undefined()
-        && let Some(result) = split_latin1_byte(vm, this_val, sep_arg)
+        && let Some(result) = crate::string_es2024::split_latin1_byte(vm, this_val, sep_arg)
     {
         return result;
     }
+    // @ref LLP 0023#2.2 — both split entry points must prove the default splitter and species.
     if this_val.is_string()
         && (lim_arg.is_undefined() || lim_arg.is_number())
         && let Some(re_ptr) = is_plain_fast_regexp_for_split(vm, sep_arg)
@@ -1345,6 +1271,100 @@ pub fn builtin_regexp_ctor_slow(
         to_string_val(scope.vm(), fv)?
     };
     crate::regexp_js::alloc_regexp(scope.vm(), &source, &flags_str)
+}
+
+// Keep an unsuccessful trial small, including when a pathological match
+// must raise a RangeError on the rooted path.
+pub(crate) const TRIAL_STEPS: usize = 4096;
+
+// @ref LLP 0003#2 — no safepoints or visible writes until the result fits.
+pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) -> Option<Value> {
+    use crate::regexp::{FLAG_D, FLAG_G, FLAG_Y, RegExpInput};
+    use ibex_value::SmallValue;
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_LEAF_EXEC").is_some())
+        || !input.is_string()
+        || !crate::regexp_js::is_regexp(vm, this)
+        || vm.available_fuel() != u64::MAX
+        || !vm.can_nursery_bump()
+        || vm.deadline.is_some()
+        || vm.interrupt_handle().is_some()
+    {
+        return None;
+    }
+    let re_ptr = this.as_ptr()?;
+    let re = unsafe { &*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell) };
+    let update = re.flags & (FLAG_G | FLAG_Y) != 0;
+    if !re.props.is_null() || re.flags & FLAG_D != 0 || update && re.header.is_frozen_cell() {
+        return None;
+    }
+    let last = re.last_index.as_smi()?;
+    let start = if update { last.max(0) as usize } else { 0 };
+    #[cfg(feature = "jit")]
+    // @ref LLP 0003#2 — an exact-start hit proves the immutable input
+    // and program passed the leaf checks. The program ID includes the flags.
+    if discard
+        && vm.state.fuel_remaining_u64 == u64::MAX
+        && let Some((id, trial)) = crate::regexp_exec::Trial::exec(re.header.extra, start)
+        && let Some(scratch) = vm.regexp_scratch.as_ref()
+        && let Some(entry) = scratch.cached_cost(&vm.heap, id, input.as_ptr()?, trial)
+    {
+        let (end, cost) = crate::regexp_exec::ExecScratch::unpack_indexed(entry);
+        vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(cost as u64);
+        if update {
+            // SAFETY: the receiver is writable and no safepoint intervened.
+            unsafe {
+                (*(vm.heap.ptr_to_raw(re_ptr) as *mut RegExpCell)).last_index =
+                    SmallValue::from_smi(end as i32).unwrap();
+            }
+        }
+        return Some(Value::UNDEFINED);
+    }
+    let compiled = vm.regexps.get(re.header.extra)?;
+    if !compiled.named_groups.is_empty() {
+        return None;
+    }
+    let ptr = input.as_ptr()?;
+    let (bytes, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+    if wide || bytes.len() > TRIAL_STEPS {
+        return None;
+    }
+    let input = RegExpInput::Latin1(bytes);
+    let scratch = vm.regexp_scratch.get_or_insert_default();
+    #[cfg(feature = "jit")]
+    let unread = if discard {
+        if !update {
+            let cost = scratch.discarded_exec_cost(&vm.heap, re.header.extra, compiled, ptr, input)?;
+            let _ = vm.charge_runtime_fuel(cost as u64);
+            return Some(Value::UNDEFINED);
+        }
+        Some(scratch.discarded_indexed_exec(&vm.heap, re.header.extra, compiled, ptr, input, start)?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "jit"))]
+    let unread = { let _ = discard; None };
+    let (value, end, cost) = if let Some((end, cost)) = unread {
+        (Value::UNDEFINED, end, cost)
+    } else {
+        let (res, cost) = compiled.exec_at_budgeted_with_scratch(input, start, TRIAL_STEPS, scratch);
+        match res.ok()? {
+            Some(m) => (try_build_match_array_nursery(vm, ptr, &m)?, m.end, cost),
+            None => (Value::NULL, 0, cost),
+        }
+    };
+    // The match end is bounded by the 4096-byte trial input.
+    let end = SmallValue::from_smi(i32::try_from(end).ok()?)?;
+    if vm.charge_runtime_fuel(cost as u64).is_err() {
+        return Some(Value::UNDEFINED);
+    }
+    if update {
+        // A small integer cannot introduce a heap edge.
+        unsafe {
+            (*(vm.heap.ptr_to_raw(re_ptr) as *mut RegExpCell)).last_index = end;
+        }
+    }
+    Some(value)
 }
 
 /// Single-bump nursery fast path for Latin-1 non-`d`, non-named-group RegExp match arrays.

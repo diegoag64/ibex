@@ -1,0 +1,721 @@
+//! @ref LLP 0032.002#2.4 — short-circuit chains of captured field predicates.
+//! @ref LLP 0032.003#2.3 — resume after a completed instanceof or predicate.
+use super::*;
+use ibex_value::{SmallValue, Value};
+
+const FIELD: i32 = 0;
+const KEY: i32 = 8;
+const CHILD: i32 = 16;
+const SCRATCH: i32 = 32;
+
+#[derive(Clone, Copy)]
+struct Captures {
+    first: u8,
+    count: u8,
+    start: u8,
+}
+
+impl Captures {
+    fn parse(op: Op) -> Option<Self> {
+        if let Op::GetUpvals { dst, start, count } = op
+            && count > 0
+            && count <= 12
+            && dst > 0
+        {
+            return Some(Self {
+                first: dst,
+                count,
+                start,
+            });
+        }
+        None
+    }
+    fn index(self, r: u8) -> Option<u8> {
+        let i = r.checked_sub(self.first)?;
+        (i < self.count).then_some(())?;
+        self.start.checked_add(i)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Read {
+    Direct,
+    Cell,
+    Element(u16),
+}
+
+#[derive(Clone, Copy)]
+struct Capture {
+    slot: u8,
+    read: Read,
+}
+
+impl Capture {
+    fn sample(self, vm: &Vm, module: u32, closure: Value) -> Option<Value> {
+        let v = vm.unpack_small_value(forward::sample_upval(vm, module, closure, self.slot)?);
+        match self.read {
+            Read::Direct => Some(v),
+            Read::Cell => forward::sample_cell(vm, v),
+            Read::Element(_) => None,
+        }
+    }
+}
+
+struct Access {
+    capture: Capture,
+    initialized: bool,
+}
+
+struct Test {
+    reads: Vec<Access>,
+    function: usize,
+    key: usize,
+    target: u32,
+    regs: u16,
+    atom: u16,
+    ic: u8,
+    cc: Cc,
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Unknown,
+    Arg,
+    Read(usize),
+}
+
+// All reads in the wrapper must be pure, even those feeding arguments
+// the eventual predicate ignores. Only the successful TDZ check can skip
+// a throw. The leaf is verified independently of the sampled call target.
+fn test(
+    vm: &Vm,
+    module: u32,
+    closure: Value,
+    captures: Captures,
+    code: &[DecodedInst],
+) -> Option<Test> {
+    use Op::*;
+    let [prefix @ .., call, ret] = code else {
+        return None;
+    };
+    let Call3 {
+        dst,
+        callee,
+        a0,
+        a1,
+        a2,
+    } = call.op
+    else {
+        return None;
+    };
+    if ret.op != Ret(dst) {
+        return None;
+    }
+    let mut regs = [Input::Unknown; 256];
+    regs[0] = Input::Arg;
+    let mut reads: Vec<Access> = Vec::new();
+    let mut i = 0;
+    while let Some(d) = prefix.get(i) {
+        i += 1;
+        let (dst, input) = match d.op {
+            Mov { dst, src } if captures.index(src).is_none() => (dst, regs[src as usize]),
+            JTrue { cond, target }
+                if matches!(prefix.get(i)?.op, ThrowError { .. })
+                    && code.get(i + 1)?.pc == target =>
+            {
+                let Input::Read(k) = regs[cond as usize] else {
+                    return None;
+                };
+                reads[k].initialized = true;
+                i += 1;
+                continue;
+            }
+            op => {
+                let (dst, src, read) = match op {
+                    Mov { dst, src } => (dst, src, Read::Direct),
+                    LoadCell { dst, cell } => (dst, cell, Read::Cell),
+                    GetByIdx { dst, obj, idx } => (dst, obj, Read::Element(idx)),
+                    _ => return None,
+                };
+                reads.push(Access {
+                    capture: Capture {
+                        slot: captures.index(src)?,
+                        read,
+                    },
+                    initialized: false,
+                });
+                (dst, Input::Read(reads.len() - 1))
+            }
+        };
+        if captures.index(dst).is_some() {
+            return None;
+        }
+        regs[dst as usize] = input;
+    }
+    let Input::Read(function) = regs[callee as usize] else {
+        return None;
+    };
+    let child = reads[function].capture.sample(vm, module, closure)?;
+    let target = forward::closure(vm, module, child)?.header.extra;
+    let (regs_count, body) = verified_leaf(vm, module, target)?;
+    let (receiver, expected, atom, ic, cc) = leaf::identity_read(&body)?;
+    let args = [a0, a1, a2];
+    let Input::Arg = regs[*args.get(receiver as usize)? as usize] else {
+        return None;
+    };
+    let Input::Read(key) = regs[*args.get(expected as usize)? as usize] else {
+        return None;
+    };
+    Some(Test {
+        reads,
+        function,
+        key,
+        target,
+        regs: regs_count.max(3),
+        atom,
+        ic,
+        cc,
+    })
+}
+
+// @ref LLP 0001#3.5 — immutable functions can be called from the capture
+// register itself. Only a cell load needs a separate writable temporary.
+struct Unary {
+    capture: Capture,
+    src: u8,
+    callee: u8,
+    result: u8,
+    arg: u8,
+    call: usize,
+}
+
+fn unary(code: &[DecodedInst], pos: usize, captures: Captures, params: u16) -> Option<Unary> {
+    let temp = |r: u8| u16::from(r) >= params && captures.index(r).is_none();
+    let load = code.get(pos)?.op;
+    let call = pos + usize::from(matches!(load, Op::LoadCell { .. }));
+    let Op::Call1 {
+        dst: result,
+        callee,
+        a0: arg,
+    } = code.get(call)?.op
+    else {
+        return None;
+    };
+    let (src, read) = match load {
+        Op::LoadCell { dst, cell } if dst == callee && temp(dst) => (cell, Read::Cell),
+        Op::Call1 { .. } => (callee, Read::Direct),
+        _ => return None,
+    };
+    if !temp(result) || u16::from(arg) >= params {
+        return None;
+    }
+    Some(Unary {
+        capture: Capture {
+            slot: captures.index(src)?,
+            read,
+        },
+        src,
+        callee,
+        result,
+        arg,
+        call,
+    })
+}
+
+struct Predicate {
+    id: u32,
+    regs: u16,
+    body: Body,
+}
+enum Body {
+    Field(Test),
+    Any(Vec<(Capture, Predicate)>),
+}
+
+// Every true arm must keep the actual predicate result through any
+// additional short-circuit jumps and return it without running other code.
+fn truth_return(code: &[DecodedInst], mut pc: usize, reg: u8) -> Option<()> {
+    for _ in 0..8 {
+        match code[code.binary_search_by_key(&pc, |d| d.pc).ok()?].op {
+            Op::Ret(r) if r == reg => return Some(()),
+            Op::JTrue { cond, target } if cond == reg && target > pc => pc = target,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn predicate(vm: &Vm, module: u32, closure: Value, nested: bool) -> Option<Predicate> {
+    use Op::*;
+    let id = forward::closure(vm, module, closure)?.header.extra;
+    let (regs, code) = verified_leaf(vm, module, id)?;
+    let view = vm.modules.get(module as usize)?.view();
+    if view.function_meta(id)?.num_params != 1 {
+        return None;
+    }
+    let (get, rest) = code.split_first()?;
+    let captures = Captures::parse(get.op)?;
+    let body = if unary(rest, 0, captures, 1).is_some() {
+        if nested {
+            return None;
+        }
+        let mut children = Vec::new();
+        let mut pos = 0;
+        while pos < rest.len() {
+            if children.len() == 6 {
+                return None;
+            }
+            let Unary {
+                capture,
+                call,
+                result,
+                ..
+            } = unary(rest, pos, captures, 1)?;
+            let branch = rest.get(call + 1)?;
+            pos = call + 2;
+            match branch.op {
+                JTrue { cond, target } if cond == result && target > branch.pc => {
+                    truth_return(rest, target, result)?
+                }
+                Ret(r) if r == result && pos == rest.len() => {}
+                _ => return None,
+            }
+            let child = capture.sample(vm, module, closure)?;
+            children.push((capture, predicate(vm, module, child, true)?));
+        }
+        Body::Any(children)
+    } else {
+        Body::Field(test(vm, module, closure, captures, rest)?)
+    };
+    Some(Predicate { id, regs, body })
+}
+
+impl Predicate {
+    fn slots(&self) -> i32 {
+        i32::from(self.regs)
+            + match &self.body {
+                Body::Field(t) => i32::from(t.regs),
+                Body::Any(items) => items
+                    .iter()
+                    .map(|(_, x)| x.slots())
+                    .max()
+                    .unwrap_or_default(),
+            }
+    }
+
+    // SCR0 returns 0 or 1. SCR2 carries the number of skipped calls.
+    // The Any arm contains only field wrappers. Each rejected choice
+    // consumed both the wrapper call and its leaf call.
+    fn emit(&self, out: &mut Output<'_>, fun: (Gpr, i32), ticks: i32) -> Option<()> {
+        match &self.body {
+            Body::Field(t) => out.field(t, fun, ticks + 1)?,
+            Body::Any(items) => {
+                let done = out.a.buf.new_label();
+                for (i, (capture, child)) in items.iter().enumerate() {
+                    out.capture(fun, *capture);
+                    out.closure(child.id);
+                    out.a.mov_mr32(Gpr::Rsp, CHILD, SCR0);
+                    child.emit(out, (Gpr::Rsp, CHILD), ticks + 1 + 2 * i as i32)?;
+                    if i + 1 != items.len() {
+                        out.a.test32_rr(SCR0, SCR0);
+                        out.a.jcc(Cc::Ne, done);
+                    }
+                }
+                out.a.buf.bind(done);
+            }
+        }
+        Some(())
+    }
+}
+
+struct Output<'a> {
+    a: X64Asm<'a>,
+    arg: u8,
+    atom: Option<u16>,
+    miss: Label,
+}
+
+impl Output<'_> {
+    fn capture(&mut self, closure: (Gpr, i32), capture: Capture) {
+        let a = &mut self.a;
+        let miss = self.miss;
+        load_small_upval(
+            a,
+            capture.slot,
+            Some(Inline {
+                miss,
+                closure,
+                numeric: false,
+            }),
+        );
+        match capture.read {
+            Read::Direct => {}
+            Read::Element(k) => {
+                a.test32_ri(SCR0, SV_TAG_MASK);
+                a.jcc(Cc::Ne, miss);
+                a.test32_rr(SCR0, SCR0);
+                a.jcc(Cc::E, miss);
+                region::constant_small_value(a, k, miss);
+            }
+            Read::Cell => {
+                a.mov32_rr(SCR1, SCR0);
+                a.and32_ri(SCR1, SV_TAG_MASK);
+                a.cmp32_ri(SCR1, SV_TAG_CELL as i32);
+                a.jcc(Cc::Ne, miss);
+                a.and32_ri(SCR0, !SV_TAG_MASK);
+                forward::cell_value(a, miss);
+            }
+        }
+    }
+
+    fn closure(&mut self, id: u32) {
+        let a = &mut self.a;
+        a.test32_ri(SCR0, SV_TAG_MASK);
+        a.jcc(Cc::Ne, self.miss);
+        a.test32_rr(SCR0, SCR0);
+        a.jcc(Cc::E, self.miss);
+        crate::arch::x86_64_call::guard_known_closure(a, id, self.miss);
+    }
+
+    fn field(&mut self, t: &Test, fun: (Gpr, i32), ticks: i32) -> Option<()> {
+        for (i, r) in t.reads.iter().enumerate() {
+            self.capture(fun, r.capture);
+            if r.initialized {
+                self.a.cmp32_ri(SCR0, SmallValue::TRUE.0 as i32);
+                self.a.jcc(Cc::Ne, self.miss);
+            }
+            if i == t.function {
+                self.closure(t.target);
+            }
+            if i == t.key {
+                self.a.mov_mr32(Gpr::Rsp, KEY, SCR0);
+            }
+        }
+        let a = &mut self.a;
+        // The earlier field probe dominates this one. Only checked data
+        // reads have run since, with the original argument still live.
+        if let Some(atom) = self.atom {
+            if atom != t.atom {
+                return None;
+            }
+        } else {
+            a.mov_rm64(SCR0, REGS, offset(self.arg));
+            forward::untag_object(a, self.miss);
+            a.mov_rm64(Gpr::Rdx, REGS, offset(self.arg));
+            data_property(a, t.target, t.atom, t.ic, false, self.miss)?;
+            a.mov_mr64(Gpr::Rsp, FIELD, SCR0);
+            self.atom = Some(t.atom);
+        }
+        a.mov_rm32(SCR0, Gpr::Rsp, KEY);
+        // A captured symbol needs neither a heap lookup nor general
+        // equality. The fourth low bit distinguishes host capabilities.
+        let done = a.buf.new_label();
+        let direct = std::env::var_os("IBEX_JIT_NO_SYMBOL_TAGS").is_none();
+        if direct {
+            let other = a.buf.new_label();
+            a.mov32_rr(SCR1, SCR0);
+            a.and32_ri(SCR1, 15);
+            a.cmp32_ri(SCR1, SV_TAG_SYM_OR_CAP as i32);
+            a.jcc(Cc::Ne, other);
+            a.shr32_imm(SCR0, 4);
+            a.mov_ri64(SCR1, VAL_ETAG_SYMBOL);
+            a.or_rr(SCR0, SCR1);
+            a.mov_rm64(SCR1, Gpr::Rsp, FIELD);
+            a.cmp_rr(SCR0, SCR1);
+            a.setcc(t.cc, SCR0);
+            a.buf.set_section(Section::Far);
+            a.buf.bind(other);
+        }
+        call_vm_stub(a, JitStubId::UnpackSv, SCR1);
+        a.mov_rm64(SCR1, Gpr::Rsp, FIELD);
+        call_vm_stub(a, JitStubId::StrictEq, Gpr::Rdi);
+        if t.cc == Cc::Ne {
+            a.test32_rr(SCR0, SCR0);
+            a.setcc_raw(Cc::E, SCR0);
+        }
+        if direct {
+            a.jmp(done);
+            a.buf.set_section(Section::Hot);
+        }
+        a.buf.bind(done);
+        a.mov_ri32(SCR2, ticks);
+        Some(())
+    }
+
+    // No effect or charge is visible until the complete predicate
+    // succeeds. The VM handles a refill at the original call.
+    fn charge(&mut self, slow: Label) {
+        let a = &mut self.a;
+        a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+        a.cmp32_rr(SCR1, SCR2);
+        a.jcc(Cc::Be, slow);
+        a.sub32_rr(SCR1, SCR2);
+        a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR1);
+        a.mov_ri64(SCR1, VAL_ETAG_FALSE);
+        a.or_rr(SCR0, SCR1);
+    }
+}
+
+fn either(mut b: Baseline<'_>, id: u32, sampled: Value) -> Option<CompiledCode> {
+    let p = predicate(b.vm, b.module, sampled, false)?;
+    let Body::Any(items) = &p.body else {
+        return None;
+    };
+    if items.len() < 2 {
+        return None;
+    }
+    b.prologue(false, false);
+    let miss = Baseline::emit_exit(&mut b.buf, 0, b.deopt);
+    let slow = Baseline::exit_with_reason(&mut b.buf, 0, b.deopt, JIT_EXIT_REASON_FUEL);
+    b.exits += 2;
+    let mut out = Output {
+        a: X64Asm::new(&mut b.buf),
+        arg: 0,
+        atom: None,
+        miss,
+    };
+    out.a.sub_ri32(Gpr::Rsp, SCRATCH);
+    guard_stack_space(&mut out.a, miss, 2, p.slots() - i32::from(p.regs));
+    p.emit(&mut out, (R_FP, FP_OFF_CLOSURE as i32), 0)?;
+    out.charge(slow);
+    b.finish(id)
+}
+
+pub(super) fn compile(
+    vm: &Vm,
+    module: u32,
+    id: u32,
+    meta: &FunctionMeta,
+    code: &[DecodedInst],
+) -> Option<CompiledCode> {
+    if !eligible(meta) {
+        return None;
+    }
+    let captures = Captures::parse(code.first()?.op)?;
+    unary(code, 1, captures, meta.num_params)?;
+    let closure = crate::snapshot::compiling_frame(vm, module, id)?.closure;
+    if forward::closure(vm, module, closure)?.header.extra != id
+        || std::env::var_os("IBEX_JIT_NO_PREDICATE_CHAIN").is_some()
+    {
+        return None;
+    }
+    let b = Baseline::new(vm, module, vm.modules.get(module as usize)?.view());
+    either(b, id, closure)
+}
+
+// @ref LLP 0032.003#2.3 — the caller has already loaded its captures.
+// For a disjunction, follow false fallthroughs and return to dispatch at
+// the actual true target. The instanceof path follows explicit false edges.
+pub(super) fn region(
+    vm: &Vm,
+    module: u32,
+    id: u32,
+    meta: &FunctionMeta,
+    code: &[DecodedInst],
+) -> Option<(u32, CompiledCode)> {
+    use Op::*;
+    if !ordinary_frame(meta) || code.len() > 128 {
+        return None;
+    }
+    let (header, mut pos, captures, instance) = match code {
+        [first, start, ..]
+            if first.pc == 0
+                && let Some(captures) = Captures::parse(first.op)
+                && let Some(test) = unary(code, 1, captures, meta.num_params)
+                && matches!(code.get(test.call + 1)?.op, JTrue { .. })
+                && std::env::var_os("IBEX_JIT_NO_PREDICATE_PREFIX").is_none() =>
+        {
+            (start.pc, 1, captures, None)
+        }
+        _ => {
+            let at = code
+                .iter()
+                .take(6)
+                .position(|d| matches!(d.op, InstanceOf { .. }))?;
+            let InstanceOf { dst, .. } = code[at].op else {
+                return None;
+            };
+            let check = code.get(at + 1)?;
+            let JFalse { cond, target } = check.op else {
+                return None;
+            };
+            if cond != dst || target <= check.pc {
+                return None;
+            }
+            let captures = code[..at]
+                .iter()
+                .find(|d| matches!(d.op, GetUpvals { .. }))?;
+            let start = code.binary_search_by_key(&target, |x| x.pc).ok()?;
+            (check.pc, start, Captures::parse(captures.op)?, Some(cond))
+        }
+    };
+    let closure = crate::snapshot::compiling_frame(vm, module, id)?.closure;
+    if forward::closure(vm, module, closure)?.header.extra != id
+        || std::env::var_os("IBEX_JIT_NO_PREDICATE_CHAIN").is_some()
+    {
+        return None;
+    }
+    let mut b = Baseline::new(vm, module, vm.modules.get(module as usize)?.view());
+    b.prologue(false, false);
+    let mut a = X64Asm::new(&mut b.buf);
+    let miss = region::resume_at(&mut a, b.done, header);
+    if let Some(cond) = instance {
+        a.mov_rm64(SCR0, REGS, offset(cond));
+        a.mov_ri64(SCR1, VAL_ETAG_FALSE);
+        a.cmp_rr(SCR0, SCR1);
+        a.jcc(Cc::Ne, miss);
+    }
+    a.sub_ri32(Gpr::Rsp, SCRATCH);
+    let mut out = Output {
+        a,
+        arg: 0,
+        atom: None,
+        miss,
+    };
+    let prefix = instance.is_none();
+    let mut count = 0;
+    while let Some(d) = code.get(pos) {
+        let jump = |target| {
+            if target > d.pc {
+                code.binary_search_by_key(&target, |x| x.pc).ok()
+            } else {
+                None
+            }
+        };
+        if !prefix && let JNotNullish { cond, target } = d.op {
+            let slow = region::resume_at(&mut out.a, b.done, code.get(pos + 1)?.pc);
+            out.a.mov_rm64(SCR0, REGS, offset(cond));
+            for tag in [VAL_ETAG_NULL, VAL_ETAG_UNDEFINED] {
+                out.a.mov_ri64(SCR1, tag);
+                out.a.cmp_rr(SCR0, SCR1);
+                out.a.jcc(Cc::E, slow);
+            }
+            pos = jump(target)?;
+            continue;
+        }
+        let Some(Unary {
+            capture,
+            src,
+            callee,
+            result,
+            arg,
+            call,
+        }) = unary(code, pos, captures, meta.num_params)
+        else {
+            break;
+        };
+        let branch = code.get(call + 1)?;
+        let (cond, target) = match branch.op {
+            JFalse { cond, target } if !prefix => (cond, target),
+            JTrue { cond, target } if prefix => (cond, target),
+            _ => break,
+        };
+        if count >= 8 || result != cond || (count > 0 && arg != out.arg) || target <= branch.pc {
+            return None;
+        }
+        let sampled = capture.sample(vm, module, closure)?;
+        let pred = predicate(vm, module, sampled, false)?;
+        // A miss retries the current call or its pure cell load.
+        let guard = if d.pc == header {
+            miss
+        } else {
+            region::resume_at(&mut out.a, b.done, d.pc)
+        };
+        let slow = region::resume_at(&mut out.a, b.done, code[call].pc);
+        let taken = region::resume_at(
+            &mut out.a,
+            b.done,
+            if prefix {
+                target
+            } else {
+                code.get(call + 2)?.pc
+            },
+        );
+        out.arg = arg;
+        out.miss = guard;
+        guard_stack_space(
+            &mut out.a,
+            guard,
+            if matches!(pred.body, Body::Any(_)) {
+                3
+            } else {
+                2
+            },
+            pred.slots(),
+        );
+        out.a.mov_rm64(SCR0, REGS, offset(src));
+        if matches!(capture.read, Read::Cell) {
+            forward::load_small_cell(&mut out.a, guard);
+            out.closure(pred.id);
+            out.a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            out.a.or_rr(SCR0, SCR1);
+            out.a.mov_mr64(REGS, offset(callee), SCR0);
+        } else {
+            forward::untag_object(&mut out.a, guard);
+            out.closure(pred.id);
+        }
+        pred.emit(&mut out, (REGS, offset(callee)), 1)?;
+        out.charge(slow);
+        out.a.mov_mr64(REGS, offset(result), SCR0);
+        const _: () = assert!(VAL_ETAG_FALSE as u32 == 0 && VAL_ETAG_TRUE == VAL_ETAG_FALSE + 1);
+        out.a.test32_rr(SCR0, SCR0);
+        out.a.jcc(Cc::Ne, taken);
+        pos = if prefix { call + 2 } else { jump(target)? };
+        count += 1;
+    }
+    if count < 2 {
+        return None;
+    }
+    out.a.mov_ri32(SCR0, code.get(pos)?.pc as i32);
+    let compiled = b.finish(id)?;
+    #[cfg(test)]
+    if prefix {
+        PREFIX.set(true);
+    }
+    Some((header as u32, compiled))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREFIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn captured_disjunction_commits_only_completed_predicates() {
+    let source = r#"
+        let check=(value,k,extra)=>value?.kind===k;
+        function make(tags) {
+            function isA(x){return check(x,tags[0],Token);}
+            function isB(x){return check(x,tags[1],Token);}
+            function isC(x){return check(x,tags[2],Token);}
+            class Token {}
+            function walk(x){return isA(x)||isB(x)||isC(x)||x.other;}
+            return [walk,f=>{isB=f;}];
+        }
+        let tags=[Symbol("a"),Symbol("b"),Symbol("c")];
+        let [walk,replace]=make(tags);
+        for(let i=0;i<20;i++)print(walk({kind:tags[i%4],other:17}));
+        let reads=0;
+        let row={get kind(){if(++reads===2)throw 33;return 0;}};
+        try{walk(row);} catch(e){print(e,reads);}
+        replace(x=>{print("changed");return x.other;});
+        print(walk({kind:tags[0]}),walk({other:21}));
+        Object.defineProperty(tags,"0",{get(){reads++;throw 54;}});
+        try{walk({kind:0});} catch(e){print(e,reads);}
+    "#;
+    // Also cover an all-cell chain and a by-value leaf in the mixed chain.
+    let cells = source.replace("isB=f;", "isA=isB=isC=f;");
+    let local = source.replace(
+        "function make(tags) {",
+        "function make(tags) { function check(v,k,extra){return v?.kind===k;}",
+    );
+    for src in [source, &cells, &local] {
+        PREFIX.set(false);
+        region::tests::compare_refill(src, None, 4, 0);
+        if std::env::var_os("IBEX_JIT_NO_PREDICATE_PREFIX").is_none()
+            && std::env::var_os("IBEX_JIT_NO_PREDICATE_CHAIN").is_none()
+        {
+            assert!(PREFIX.get());
+        }
+    }
+}

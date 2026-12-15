@@ -484,3 +484,24 @@ pub fn decode_all(code: &[u8]) -> Result<Vec<DecodedInst>, DecodeError> {
     }
     Ok(out)
 }
+
+/// Whether each property cache is private to one instruction in this
+/// decoded function. Verification only checks the index bounds.
+/// @ref LLP 0007.019#2.2 — fresh record writes
+/// @ref LLP 0032.002#2.3 — named reads and writes with two inline layouts
+#[inline]
+pub fn distinct_inline_caches(code: &[u8], insts: &[DecodedInst]) -> bool {
+    let mut seen = [false; 256];
+    for inst in insts {
+        for operand in crate::spec::spec_for_op(inst.opcode).operands {
+            if operand.kind == crate::OperandKind::IcU8 {
+                let offset = inst.pc.saturating_add(usize::from(operand.byte_offset));
+                let Some(&ic) = code.get(offset) else { return false };
+                if std::mem::replace(&mut seen[usize::from(ic)], true) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}

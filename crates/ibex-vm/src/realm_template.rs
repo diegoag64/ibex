@@ -607,6 +607,16 @@ impl Vm {
         self.pop_roots(saved_root);
         self.reclaim_dead_dict_shapes_after_major();
         self.shapes.bump_proto_epoch();
+        self.bump_obj_hash_epoch();
+        self.heap.for_each_live_cell(|_ptr, hdr, p| {
+            if matches!(hdr.kind(), Some(ibex_heap::CellKind::Map | ibex_heap::CellKind::Set | ibex_heap::CellKind::WeakMap | ibex_heap::CellKind::WeakSet)) {
+                let cc = unsafe { &mut *(p as *mut ibex_heap::CollectionCell) };
+                if cc.pad != 0 {
+                    cc.hash_table = HeapPtr32::NULL;
+                    cc.pad = 0;
+                }
+            }
+        });
         self.sync_state_from_heap();
         verify_host_caps(self, relocated_root, prelude_caps)?;
 

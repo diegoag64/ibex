@@ -213,13 +213,27 @@ pub fn builtin_symbol_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
 }
 
 pub fn builtin_symbol_for(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let key = crate::coerce::to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let saved = vm.push_root(arg0);
+    let key = match crate::coerce::to_string_val(vm, arg0) {
+        Ok(k) => k,
+        Err(e) => {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
+    };
     vm.sync_heap_from_state();
     let Ok(id) = vm.symbols.try_symbol_for(&mut vm.heap, &key) else {
         vm.state.status = crate::abi::DISPATCH_OOM;
+        vm.pop_roots(saved);
         return Err(Value::UNDEFINED);
     };
     vm.sync_state_from_heap();
+    let live_arg0 = vm.root_at(saved);
+    vm.pop_roots(saved);
+    if live_arg0.is_string() {
+        crate::pic_cache::record_by_val_get(vm, 0xFFFF_FFF9, live_arg0.as_ptr().unwrap(), id.0, 0);
+    }
     Ok(Value::from_symbol(id))
 }
 

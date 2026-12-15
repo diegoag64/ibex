@@ -192,10 +192,10 @@ fn print_help() {
     );
 }
 
-type ParsedArgs = (BTreeMap<String, Vec<String>>, Vec<String>);
+type Flags = BTreeMap<String, Vec<String>>;
 
-fn parse_args(args: &[String], bool_flags: &[&str]) -> Result<ParsedArgs, String> {
-    let mut flags: BTreeMap<String, Vec<String>> = BTreeMap::new();
+fn parse_args(args: &[String], bool_flags: &[&str]) -> Result<(Flags, Vec<String>), String> {
+    let mut flags = Flags::new();
     let mut pos = Vec::new();
     let mut i = 0;
     let mut after_sep = false;
@@ -223,7 +223,7 @@ fn parse_args(args: &[String], bool_flags: &[&str]) -> Result<ParsedArgs, String
     Ok((flags, pos))
 }
 
-fn first_flag(flags: &BTreeMap<String, Vec<String>>, k: &str) -> Option<String> {
+fn first_flag(flags: &Flags, k: &str) -> Option<String> {
     flags.get(k).and_then(|v| v.first()).cloned()
 }
 

@@ -27,6 +27,24 @@ fn eval_str(src: &str) -> String {
     unsafe { heap_string_to_rust(&vm.heap, v.as_ptr().unwrap()) }
 }
 
+#[test]
+fn truthiness_of_immediates_and_neighboring_tags() {
+    let result = eval_str(
+        r#"
+        const values = [undefined, null, false, true, Symbol(), 0, -0, NaN,
+                        -Infinity, Infinity, -1, 5e-324, "", "0", 0n, -1n, {}];
+        let branches = "", negations = "";
+        for (const value of values) {
+            if (value) branches += "1";
+            else branches += "0";
+            negations += +!value;
+        }
+        return branches + "/" + negations;
+        "#,
+    );
+    assert_eq!(result, "00011000111101011/11100111000010100");
+}
+
 struct MemResolver(HashMap<String, String>);
 
 impl ModuleResolver for MemResolver {

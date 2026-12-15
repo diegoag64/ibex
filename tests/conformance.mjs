@@ -56,6 +56,9 @@ const CASES = [
     console.log("ab?x?y".replace(/\?.*$/, "é"), "ab?x\ny".replace(/\?.*$/, "!"));
     console.log("u:é".replace(/:[^x]+$/, "done"), "u:λ".replace(/:[^x]+$/, "done"));
     console.log(("a".repeat(128) + "?x").replace(/\?.*$/, "ok").length);
+    for (const text of ["ab", "a/", "a123", "x111", "nothing", "1"]) {
+      console.log(/.[/"]/.test(text), /1\d{2,}$/.test(text), text.replace(/.[/"]/, "?"));
+    }
     rx.lastIndex = 12;
     console.log("x111".replace(rx, "done"), rx.lastIndex);
     const g = /1\d+$/g; g.lastIndex = 4;

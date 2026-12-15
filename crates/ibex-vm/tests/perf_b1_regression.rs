@@ -52,6 +52,97 @@ fn assert_all_modes(src: &str, expected: &str) {
 }
 
 #[test]
+fn string_switch_handles_cached_literals_and_dynamic_equal_values() {
+    // Enough cases for the compiler to emit long JStrictEq branches.
+    let mut src = String::from("function classify(v) { switch (v) {");
+    for i in 0..40 {
+        src.push_str(&format!("case 'key{i:02}': return {i};"));
+    }
+    src.push_str(
+        r#"
+          case "雪": return 40;
+          case "": return 41;
+          default: return -1;
+        }}
+        const keys = ["key00", ["key", "23"].join(""), "key39", "key40",
+                      String.fromCharCode(0x96ea), "", 23, 23n, Symbol("key23"),
+                      { toString() { throw new Error("unexpected conversion"); } }];
+        let sum = 0;
+        for (let i = 0; i < 10; ++i) {
+            for (const k of keys) sum += classify(k);
+        }
+        globalThis.__out = sum;
+        "#,
+    );
+    assert_all_modes(&src, "1380");
+}
+
+#[test]
+fn consecutive_closure_captures_preserve_pointers_and_resume_at_boxed_values() {
+    let src = r#"
+"use strict";
+function collect(label, large, first, n, last) {
+  let counter = 0;
+  return () => [label, String(large), first.x, ++counter, Object.is(n, -0), last.y].join(",");
+}
+const before = { x: 4 }, after = { y: 7 };
+const read = collect("text", 12345678901234567890n, before, -0, after);
+const left = read();
+before.x = 5;
+after.y = 8;
+function pair(a, b) {
+  let index = 0;
+  return () => a + b + ++index;
+}
+const next = pair("a", "b");
+globalThis.__out = left + "/" + read() + "/" + next() + next();
+"#;
+    assert_all_modes(
+        src,
+        "text,12345678901234567890,4,1,true,7/text,12345678901234567890,5,2,true,8/ab1ab2",
+    );
+}
+
+#[test]
+fn mixed_small_values_round_trip_through_slots_arrays_and_captures() {
+    let src = r#"
+"use strict";
+const obj = {};
+const values = [obj];
+let captured;
+function read() { return captured; }
+let passed = 0;
+function check(value) {
+  obj.x = value;
+  values[0] = value;
+  captured = value;
+  if (Object.is(obj.x, value) && Object.is(values[0], value) &&
+      Object.is(read(), value)) passed++;
+}
+check(obj);
+check("hello");
+check(12345678901234567890n);
+check(Symbol("s"));
+check(-268435456);
+check(268435455);
+check(-268435457);
+check(268435456);
+check(0);
+check(-0);
+check(NaN);
+check(Infinity);
+check(-1.25);
+check(true);
+check(false);
+check(null);
+check(undefined);
+delete values[0];
+globalThis.__out = passed + "/" + (0 in values) + "/" + (values[0] === undefined);
+"#;
+    assert_all_modes(src, "17/false/true");
+}
+
+#[test]
 fn bitand_and_sub_imm8_preserve_full_js_semantics() {
     let src = r#"
 "use strict";
@@ -390,4 +481,24 @@ globalThis.__write = () => { globalThis.__view[0] = 123; return String(globalThi
             .expect("write")
     };
     assert_eq!(vm.format_value(wrote), "undefined");
+}
+
+#[test]
+fn cached_accessors_throw_into_the_handler_at_the_first_instruction() {
+    // At the start of a try block, even a one-byte error in the saved
+    // instruction length would unwind past the handler.
+    let src = r#"
+        const obj = {
+            get value() { throw 1; },
+            set value(x) { throw x; },
+            get length() { throw 4; }
+        };
+        function read(o) { try { return o.value; } catch (e) { return e; } }
+        function write(o,x) { try { o.value=x; } catch (e) { return e; } }
+        function len(o) { try { return o.length; } catch (e) { return e; } }
+        let sum = 0;
+        for (let i=0; i<8; i++) sum += read(obj) + write(obj,2) + len(obj);
+        globalThis.__out = sum;
+    "#;
+    assert_all_modes(src, "56");
 }

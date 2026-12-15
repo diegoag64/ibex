@@ -1,0 +1,408 @@
+//! Split AArch64 (ARM64) instruction encoder (`arch/aarch64_enc.rs`), keeping `arch/aarch64.rs`
+//! cleanly under the 1,500-line structural cap (`rules/RULES.md`).
+
+use super::{CodeBuf, FixupKind, Label};
+
+pub(super) const X_VM: u32 = 19;
+pub(super) const X_FP: u32 = 20;
+pub(super) const X_CAGE: u32 = 21;
+pub(super) const X_ROOTS: u32 = 22;
+pub(super) const X_OUT: u32 = 23;
+pub(super) const X_FP_REGS: u32 = 14;
+pub(super) const X_SCR0: u32 = 9;
+pub(super) const X_SCR1: u32 = 10;
+pub(super) const X_SCR2: u32 = 11;
+pub(super) const X_SCR3: u32 = 12;
+pub(super) const X_TMP: u32 = 13;
+pub(super) const X_ZR: u32 = 31;
+pub(super) const X_SP: u32 = 31;
+pub(super) const X_FP_REG: u32 = 29;
+pub(super) const X_LR: u32 = 30;
+
+pub(super) const ALLOC_GP: [u32; 5] = [24, 25, 26, 27, 28];
+pub(super) const ALLOC_FP: [u32; 6] = [8, 9, 10, 11, 12, 13];
+pub(super) const D_SCR0: u32 = 0;
+pub(super) const D_SCR1: u32 = 1;
+
+#[derive(Copy, Clone, Debug)]
+#[repr(u32)]
+pub enum ArmCond {
+    Eq = 0x0,
+    Ne = 0x1,
+    Cs = 0x2, // unsigned >=
+    Cc = 0x3, // unsigned <
+    Vs = 0x6, // unordered NaN
+    Vc = 0x7, // ordered
+    Hi = 0x8, // unsigned >
+    Ls = 0x9, // unsigned <=
+    Ge = 0xA, // signed >=
+    Lt = 0xB, // signed <
+    Gt = 0xC, // signed >
+    Le = 0xD, // signed <=
+}
+
+pub struct Arm64Asm<'a> {
+    pub buf: &'a mut CodeBuf,
+}
+
+impl<'a> Arm64Asm<'a> {
+    pub fn new(buf: &'a mut CodeBuf) -> Self {
+        Self { buf }
+    }
+
+    #[inline]
+    fn ins(&mut self, word: u32) {
+        self.buf.emit_u32(word);
+    }
+
+    pub fn ret(&mut self) {
+        self.ins(0xD65F_03C0);
+    }
+
+    pub fn mov_x(&mut self, rd: u32, rm: u32) {
+        if rd == rm {
+            return;
+        }
+        // ORR Xd, XZR, Xm
+        self.ins(0xAA00_03E0 | (rm << 16) | rd);
+    }
+
+    pub fn mov_w(&mut self, rd: u32, rm: u32) {
+        // ORR Wd, WZR, Wm (zero-extends to 64-bit!)
+        self.ins(0x2A00_03E0 | (rm << 16) | rd);
+    }
+
+    pub fn movz_x(&mut self, rd: u32, imm16: u16, shift: u32) {
+        let hw = (shift / 16) & 3;
+        self.ins(0xD280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd);
+    }
+
+    pub fn movk_x(&mut self, rd: u32, imm16: u16, shift: u32) {
+        let hw = (shift / 16) & 3;
+        self.ins(0xF280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd);
+    }
+
+    pub fn mov_imm64(&mut self, rd: u32, val: u64) {
+        self.movz_x(rd, (val & 0xFFFF) as u16, 0);
+        let h1 = ((val >> 16) & 0xFFFF) as u16;
+        let h2 = ((val >> 32) & 0xFFFF) as u16;
+        let h3 = ((val >> 48) & 0xFFFF) as u16;
+        if h1 != 0 {
+            self.movk_x(rd, h1, 16);
+        }
+        if h2 != 0 {
+            self.movk_x(rd, h2, 32);
+        }
+        if h3 != 0 {
+            self.movk_x(rd, h3, 48);
+        }
+    }
+
+    pub fn add_x_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.ins(0x9100_0000 | (imm12 << 10) | (rn << 5) | rd);
+    }
+
+    pub fn sub_x_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.ins(0xD100_0000 | (imm12 << 10) | (rn << 5) | rd);
+    }
+
+    pub fn add_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x8B00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn add_x_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        debug_assert!(shift < 64);
+        self.ins(0x8B00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd);
+    }
+
+    pub fn add_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x0B00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn sub_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x4B00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn sub_w_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.ins(0x5100_0000 | (imm12 << 10) | (rn << 5) | rd);
+    }
+
+    pub fn mul_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        // MADD Wd, Wn, Wm, WZR
+        self.ins(0x1B00_7C00 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn and_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x8A00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn orr_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0xAA00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn eor_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0xCA00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn and_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x0A00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn orr_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x2A00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn eor_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x4A00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn mvn_w(&mut self, rd: u32, rm: u32) {
+        // ORN Wd, WZR, Wm
+        self.ins(0x2A20_03E0 | (rm << 16) | rd);
+    }
+
+    pub fn lslv_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x1AC0_2000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn asrv_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x1AC0_2800 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn lsrv_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x1AC0_2400 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn lsr_w_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!(shift < 32);
+        // UBFM Wd, Wn, #shift, #31
+        self.ins(0x5300_7C00 | (shift << 16) | (rn << 5) | rd);
+    }
+
+    pub fn asr_w_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!(shift < 32);
+        // SBFM Wd, Wn, #shift, #31
+        self.ins(0x1300_7C00 | (shift << 16) | (rn << 5) | rd);
+    }
+
+    pub fn lsl_w_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!(shift > 0 && shift < 32);
+        let immr = (32 - shift) & 31;
+        let imms = 31 - shift;
+        self.ins(0x5300_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd);
+    }
+
+    pub fn cmp_x(&mut self, rn: u32, rm: u32) {
+        // SUBS XZR, Xn, Xm
+        self.ins(0xEB00_001F | (rm << 16) | (rn << 5));
+    }
+
+    pub fn cmp_w(&mut self, rn: u32, rm: u32) {
+        // SUBS WZR, Wn, Wm
+        self.ins(0x6B00_001F | (rm << 16) | (rn << 5));
+    }
+
+    pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.ins(0x7100_001F | (imm12 << 10) | (rn << 5));
+    }
+
+    pub fn cset_w(&mut self, rd: u32, cond: ArmCond) {
+        // CSINC Wd, WZR, WZR, invert(cond)
+        let inv = (cond as u32) ^ 1;
+        self.ins(0x1A9F_07E0 | (inv << 12) | rd);
+    }
+
+    /// Unsigned offset loads/stores (`off` must be a multiple of access width and `< 4096 * width`).
+    pub fn ldr_x(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        if byte_off < 32768 && (byte_off & 7) == 0 {
+            self.ins(0xF940_0000 | ((byte_off >> 3) << 10) | (rn << 5) | rt);
+        } else {
+            self.mov_imm64(X_TMP, byte_off as u64);
+            self.add_x(X_TMP, rn, X_TMP);
+            self.ins(0xF940_0000 | (X_TMP << 5) | rt);
+        }
+    }
+
+    pub fn str_x(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        if byte_off < 32768 && (byte_off & 7) == 0 {
+            self.ins(0xF900_0000 | ((byte_off >> 3) << 10) | (rn << 5) | rt);
+        } else {
+            self.mov_imm64(X_TMP, byte_off as u64);
+            self.add_x(X_TMP, rn, X_TMP);
+            self.ins(0xF900_0000 | (X_TMP << 5) | rt);
+        }
+    }
+
+    pub fn ldr_w(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        if byte_off < 16384 && (byte_off & 3) == 0 {
+            self.ins(0xB940_0000 | ((byte_off >> 2) << 10) | (rn << 5) | rt);
+        } else {
+            self.mov_imm64(X_TMP, byte_off as u64);
+            self.add_x(X_TMP, rn, X_TMP);
+            self.ins(0xB940_0000 | (X_TMP << 5) | rt);
+        }
+    }
+
+    pub fn str_w(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        if byte_off < 16384 && (byte_off & 3) == 0 {
+            self.ins(0xB900_0000 | ((byte_off >> 2) << 10) | (rn << 5) | rt);
+        } else {
+            self.mov_imm64(X_TMP, byte_off as u64);
+            self.add_x(X_TMP, rn, X_TMP);
+            self.ins(0xB900_0000 | (X_TMP << 5) | rt);
+        }
+    }
+
+    pub fn ldrb_w(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off < 4096);
+        self.ins(0x3940_0000 | (byte_off << 10) | (rn << 5) | rt);
+    }
+
+    pub fn strb_w(&mut self, rt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off < 4096);
+        self.ins(0x3900_0000 | (byte_off << 10) | (rn << 5) | rt);
+    }
+
+    pub fn ldr_d(&mut self, dt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off < 32768 && (byte_off & 7) == 0);
+        self.ins(0xFD40_0000 | ((byte_off >> 3) << 10) | (rn << 5) | dt);
+    }
+
+    pub fn str_d(&mut self, dt: u32, rn: u32, byte_off: u32) {
+        debug_assert!(byte_off < 32768 && (byte_off & 7) == 0);
+        self.ins(0xFD00_0000 | ((byte_off >> 3) << 10) | (rn << 5) | dt);
+    }
+
+    pub fn stp_x_pre(&mut self, rt1: u32, rt2: u32, rn: u32, imm7_bytes: i32) {
+        let imm7 = ((imm7_bytes >> 3) as u32) & 0x7F;
+        self.ins(0xA980_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
+    }
+
+    pub fn ldp_x_post(&mut self, rt1: u32, rt2: u32, rn: u32, imm7_bytes: i32) {
+        let imm7 = ((imm7_bytes >> 3) as u32) & 0x7F;
+        self.ins(0xA8C0_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
+    }
+
+    pub fn stp_d_pre(&mut self, dt1: u32, dt2: u32, rn: u32, imm7_bytes: i32) {
+        let imm7 = ((imm7_bytes >> 3) as u32) & 0x7F;
+        self.ins(0x6D80_0000 | (imm7 << 15) | (dt2 << 10) | (rn << 5) | dt1);
+    }
+
+    pub fn ldp_d_post(&mut self, dt1: u32, dt2: u32, rn: u32, imm7_bytes: i32) {
+        let imm7 = ((imm7_bytes >> 3) as u32) & 0x7F;
+        self.ins(0x6CC0_0000 | (imm7 << 15) | (dt2 << 10) | (rn << 5) | dt1);
+    }
+
+    pub fn b(&mut self, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0x1400_0000);
+        self.buf.record_fixup(off, target, FixupKind::Arm64Branch26);
+    }
+
+    pub fn b_cond(&mut self, cond: ArmCond, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0x5400_0000 | (cond as u32));
+        self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
+    }
+
+    pub fn cbz_w(&mut self, rt: u32, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0x3400_0000 | rt);
+        self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
+    }
+
+    pub fn cbnz_w(&mut self, rt: u32, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0x3500_0000 | rt);
+        self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
+    }
+
+    pub fn blr(&mut self, rn: u32) {
+        self.ins(0xD63F_0000 | (rn << 5));
+    }
+
+    // --- ARMv8 Scalar Double FP Instructions (including `FJCVTZS` for ARMv8.3 Apple Silicon!) ---
+    pub fn fmov_d_x(&mut self, dd: u32, xn: u32) {
+        self.ins(0x9E67_0000 | (xn << 5) | dd);
+    }
+
+    pub fn fmov_x_d(&mut self, xd: u32, dn: u32) {
+        self.ins(0x9E66_0000 | (dn << 5) | xd);
+    }
+
+    pub fn fmov_d(&mut self, dd: u32, dn: u32) {
+        if dd == dn {
+            return;
+        }
+        self.ins(0x1E60_4000 | (dn << 5) | dd);
+    }
+
+    pub fn fadd_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.ins(0x1E60_2800 | (dm << 16) | (dn << 5) | dd);
+    }
+
+    pub fn fsub_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.ins(0x1E60_3800 | (dm << 16) | (dn << 5) | dd);
+    }
+
+    pub fn fmul_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.ins(0x1E60_0800 | (dm << 16) | (dn << 5) | dd);
+    }
+
+    pub fn fdiv_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.ins(0x1E60_1800 | (dm << 16) | (dn << 5) | dd);
+    }
+
+    pub fn fneg_d(&mut self, dd: u32, dn: u32) {
+        self.ins(0x1E61_4000 | (dn << 5) | dd);
+    }
+
+    pub fn fabs_d(&mut self, dd: u32, dn: u32) {
+        self.ins(0x1E60_C000 | (dn << 5) | dd);
+    }
+
+    pub fn fsqrt_d(&mut self, dd: u32, dn: u32) {
+        self.ins(0x1E61_C000 | (dn << 5) | dd);
+    }
+
+    pub fn frintm_d(&mut self, dd: u32, dn: u32) {
+        // Exact IEEE-754 floor(d) in one instruction!
+        self.ins(0x1E65_4000 | (dn << 5) | dd);
+    }
+
+    pub fn fmin_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        // IEEE-754 FMIN (propagates NaN, -0.0 < +0.0 — matches JS Math.min!)
+        self.ins(0x1E60_5800 | (dm << 16) | (dn << 5) | dd);
+    }
+
+    pub fn fmax_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        // IEEE-754 FMAX (propagates NaN, +0.0 > -0.0 — matches JS Math.max!)
+        self.ins(0x1E60_4800 | (dm << 16) | (dn << 5) | dd);
+    }
+
+    pub fn fcmp_d(&mut self, dn: u32, dm: u32) {
+        self.ins(0x1E60_2000 | (dm << 16) | (dn << 5));
+    }
+
+    pub fn scvtf_d_w(&mut self, dd: u32, wn: u32) {
+        self.ins(0x1E62_0000 | (wn << 5) | dd);
+    }
+
+    pub fn ucvtf_d_w(&mut self, dd: u32, wn: u32) {
+        self.ins(0x1E63_0000 | (wn << 5) | dd);
+    }
+
+    /// ARMv8.3 `FJCVTZS Wd, Dn` (exact ECMAScript `ToInt32` in a single cycle on Apple Silicon!).
+    pub fn fjcvtzs_w_d(&mut self, wd: u32, dn: u32) {
+        self.ins(0x1E7E_0000 | (dn << 5) | wd);
+    }
+
+    /// Baseline ARMv8.0 `FCVTZS Xd, Dn` (portable across all ARM64 CPUs including Linux Neoverse/Cortex).
+    pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
+        self.ins(0x9E78_0000 | (dn << 5) | xd);
+    }
+}

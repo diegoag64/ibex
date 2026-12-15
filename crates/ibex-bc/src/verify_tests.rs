@@ -599,7 +599,116 @@ fn verify_cache_matches_stateless_on_nested_closures_and_rejects_bad_capture() {
             );
             if id == out_id as u32 {
                 assert_eq!(r_cached.is_ok(), valid);
+                if valid {
+                    assert!(cache.verified_child(u32::from(in_id)));
+                    assert!(cache.verified_child(u32::from(mid_id)));
+                    assert!(!cache.verified_child(id));
+                }
             }
+        }
+    }
+}
+
+#[test]
+fn child_proofs_require_complete_dependencies_in_the_same_walk() {
+    // The dependency may be cyclic, or only its demands may be cached.
+    // In both cases the outer summary must not certify the child.
+    for cycle in [false, true] {
+        let mut mb = ModuleBuilder::new();
+        let name_str = mb.intern_string("dependent");
+        let build = |code, num_upvalues| FuncBuild {
+            name_str,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues,
+            flags: 0,
+            code,
+            handlers: vec![],
+        };
+        for id in 0..=1 {
+            let mut body = Emitter::new();
+            body.emit_u8_u8(Opcode::GetUpval, 0, 0);
+            if id == 0 || cycle {
+                body.emit_u8_u16_u8(Opcode::NewClosure1, 1, 1 - id, 0);
+                body.emit_u8(Opcode::Ret, 1);
+            } else {
+                body.emit_u8(Opcode::Ret, 0);
+            }
+            assert_eq!(mb.add_function(build(body.finish(), 1)), id);
+        }
+        let mut entry = Emitter::new();
+        entry.emit_u8(Opcode::LoadZero, 0);
+        entry.emit_u8_u16_u8(Opcode::NewClosure1, 1, 0, 0);
+        entry.emit_u8(Opcode::Ret, 1);
+        let root = u32::from(mb.add_function(build(entry.finish(), 0)));
+        mb.set_entry(root);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        let mut cache = VerifyCache::new(3);
+        if !cycle {
+            verify_function_cached(&view, 1, &mut cache).unwrap();
+        }
+        verify_function_cached(&view, root, &mut cache).unwrap();
+        for id in [0, 1] {
+            assert!(!cache.verified_child(id));
+            verify_function(&view, id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn child_proofs_exclude_deferred_closure_checks_and_failed_analyses() {
+    // The full check of the middle function must still catch the uninitialized
+    // closure even though the outer function only required its demand summary.
+    for bad_leaf in [false, true] {
+        let mut mb = ModuleBuilder::new();
+        let name_str = mb.intern_string("capture");
+        let function = |code, num_upvalues| FuncBuild {
+            name_str,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues,
+            flags: 0,
+            code,
+            handlers: vec![],
+        };
+        let mut leaf = Emitter::new();
+        leaf.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        if bad_leaf {
+            leaf.emit_u8(Opcode::LoadZero, 0);
+        }
+        leaf.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        leaf.emit_u8(Opcode::Ret, 1);
+        let id = mb.add_function(function(leaf.finish(), 1));
+
+        let mut middle = Emitter::new();
+        middle.emit_u8_u16_u8(Opcode::NewClosure, 0, id, 1);
+        middle.emit_u8(Opcode::Ret, 0);
+        let mid = mb.add_function(function(middle.finish(), 1));
+
+        let mut outer = Emitter::new();
+        outer.emit_u8_u16_u8(Opcode::NewClosure, 0, mid, 1);
+        outer.emit_u8(Opcode::Ret, 0);
+        let root = u32::from(mb.add_function(function(outer.finish(), 0)));
+        mb.set_entry(root);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        let mut cache = VerifyCache::new(3);
+        assert!(!cache.verified_child(u32::from(id)));
+        let result = verify_function_cached(&view, root, &mut cache);
+        assert!(!cache.verified_child(u32::from(mid)));
+        assert!(!cache.verified_child(root));
+        if bad_leaf {
+            assert_eq!(result.unwrap_err().kind, "inst.cell_type");
+            assert!(!cache.verified_child(u32::from(id)));
+        } else {
+            result.unwrap();
+            assert!(cache.verified_child(u32::from(id)));
+            verify_function(&view, u32::from(id)).unwrap();
+            let err = verify_function_cached(&view, u32::from(mid), &mut cache).unwrap_err();
+            assert_eq!(err.kind, "inst.closure_uninit");
         }
     }
 }
@@ -1034,258 +1143,166 @@ fn pass10_pc0_backedge_loop_and_recursive_closure_upval_fixpoint() {
 }
 
 #[test]
-fn upval_cell_access_contract_and_demands_adversarial() {
-    // 1. `verify_function_demands_cached` reports exact transitive cell vs value demands.
-    {
+fn nested_functions_reuse_leader_storage_but_not_register_types() {
+    for r in [1u8, 63, 64, 127, 128, 191, 192, 255] {
         let mut mb = ModuleBuilder::new();
-        let s_entry = mb.intern_string("entry");
-        let s_inner = mb.intern_string("inner");
-        let s_mid = mb.intern_string("mid");
-
-        let mut e0 = Emitter::new();
-        e0.emit0(Opcode::RetUndef);
-        let entry_id = mb.add_function(FuncBuild {
-            name_str: s_entry,
-            num_regs: 1,
+        let name_str = mb.intern_string("branch");
+        let function = |code, num_upvalues| FuncBuild {
+            name_str,
+            num_regs: u16::from(r) + 1,
             num_params: 0,
             num_ics: 0,
-            num_upvalues: 0,
+            num_upvalues,
             flags: 0,
-            code: e0.finish(),
+            code,
             handlers: vec![],
-        });
+        };
 
-        // inner: upval 0 -> StoreCell + LoadCell (cell), upval 1 -> Ret (value)
-        let mut ein = Emitter::new();
-        ein.emit_u8_u8(Opcode::GetUpval, 0, 0);
-        ein.emit_u8_u8(Opcode::GetUpval, 1, 1);
-        ein.emit_u8_u8(Opcode::StoreCell, 0, 1);
-        ein.emit_u8_u8(Opcode::LoadCell, 2, 0);
-        ein.emit_u8(Opcode::Ret, 2);
-        let inner_id = mb.add_function(FuncBuild {
-            name_str: s_inner,
-            num_regs: 3,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 2,
-            flags: 0,
-            code: ein.finish(),
-            handlers: vec![],
-        });
+        // Child analysis leaves a Cell in the first jump target's snapshot.
+        let mut child = Emitter::new();
+        child.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        child.emit_u8_u8(Opcode::NewCell, r, 0);
+        let j = child.emit_jcond1(Opcode::JTrue, 0);
+        child.emit_u8(Opcode::LoadZero, 0);
+        child.patch_i16(j.0, j.1, child.pos());
+        child.emit_u8(Opcode::Ret, 0);
+        let child_id = mb.add_function(function(child.finish(), 1));
 
-        // mid: forwards upval 0 -> inner[0] (cell) and upval 1 -> inner[1] (value)
-        let mut emid = Emitter::new();
-        emid.emit_u8_u8(Opcode::GetUpval, 0, 0);
-        emid.emit_u8_u8(Opcode::GetUpval, 1, 1);
-        emid.emit_u8_u16_u8(Opcode::NewClosure, 2, inner_id, 2);
-        emid.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 0);
-        emid.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 1, 1);
-        emid.emit_u8(Opcode::Ret, 2);
-        let mid_id = mb.add_function(FuncBuild {
-            name_str: s_mid,
-            num_regs: 3,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 2,
-            flags: 0,
-            code: emid.finish(),
-            handlers: vec![],
-        });
-
-        mb.set_entry(entry_id as u32);
+        // At the same offset the parent merges Any and an initialized
+        // closure. Both paths give a valid JS value.
+        let mut parent = Emitter::new();
+        parent.emit_u8(Opcode::LoadZero, 0);
+        let j = parent.emit_jcond1(Opcode::JTrue, 0);
+        parent.emit_u8_u16_u8(Opcode::NewClosure1, r, child_id, 0);
+        parent.patch_i16(j.0, j.1, parent.pos());
+        parent.emit_u8(Opcode::Ret, r);
+        let id = u32::from(mb.add_function(function(parent.finish(), 0)));
+        mb.set_entry(id);
         let bytes = mb.finish();
-        let view = verify_module_header(&bytes).unwrap();
-        let mut cache = VerifyCache::new(3);
-        let d_mid = verify_function_demands_cached(&view, mid_id as u32, &mut cache).unwrap();
-        assert!(d_mid.cell.contains(0) && !d_mid.cell.contains(1));
-        assert!(d_mid.value.contains(1) && !d_mid.value.contains(0));
+        let module = verify_module_header(&bytes).unwrap();
+        verify_function(&module, id).unwrap();
+        verify_function_cached(&module, id, &mut VerifyCache::new(2)).unwrap();
     }
+}
 
-    // 2. Overwriting a cell-demanded closure upvalue slot with a non-cell MUST be rejected.
-    {
-        let mut mb = ModuleBuilder::new();
-        let s_c = mb.intern_string("child");
-        let s_p = mb.intern_string("parent");
-
-        let mut ec = Emitter::new();
-        ec.emit_u8_u8(Opcode::GetUpval, 0, 0);
-        ec.emit_u8_u8(Opcode::LoadCell, 1, 0);
-        ec.emit_u8(Opcode::Ret, 1);
-        let cid = mb.add_function(FuncBuild {
-            name_str: s_c,
-            num_regs: 2,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 1,
-            flags: 0,
-            code: ec.finish(),
-            handlers: vec![],
-        });
-
-        let mut ep = Emitter::new();
-        ep.emit_u8_i8(Opcode::LoadI8, 0, 7);
-        ep.emit_u8_u8(Opcode::NewCell, 1, 0);
-        ep.emit_u8_u16_u8(Opcode::NewClosure, 2, cid, 1);
-        ep.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 1); // valid Cell
-        ep.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 0); // overwrite with int -> REJECT
-        ep.emit_u8(Opcode::Ret, 2);
-        let pid = mb.add_function(FuncBuild {
-            name_str: s_p,
-            num_regs: 3,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 0,
-            flags: 0,
-            code: ep.finish(),
-            handlers: vec![],
-        });
-        mb.set_entry(pid as u32);
-        let bytes = mb.finish();
-        let view = verify_module_header(&bytes).unwrap();
-        assert_eq!(verify_function(&view, pid as u32).unwrap_err().kind, "inst.cell_type");
-    }
-
-    // 3. Catch handler reading a register that only becomes `Cell` AFTER a throwing op MUST be rejected.
-    {
-        let mut mb = ModuleBuilder::new();
-        let s_e = mb.intern_string("try_cell");
-        let mut e = Emitter::new();
-        let try_start = e.pos() as u32;
-        e.emit_u8_i8(Opcode::LoadI8, 0, 1);
-        e.emit_u8(Opcode::Throw, 0); // may jump to catch while r1 is still Any
-        e.emit_u8_u8(Opcode::NewCell, 1, 0);
-        let try_end = e.pos() as u32;
-        let handler_pc = e.pos() as u32;
-        e.emit_u8_u8(Opcode::LoadCell, 2, 1); // r1 is Any/Conflict on catch edge -> REJECT
-        e.emit_u8(Opcode::Ret, 2);
-        let fid = mb.add_function(FuncBuild {
-            name_str: s_e,
-            num_regs: 3,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 0,
-            flags: 0,
-            code: e.finish(),
-            handlers: vec![crate::ExceptionHandler {
-                try_start,
-                try_end,
-                handler_pc,
-                exc_reg: 0,
-                pad: 0,
-            }],
-        });
-        mb.set_entry(fid as u32);
-        let bytes = mb.finish();
-        let view = verify_module_header(&bytes).unwrap();
-        assert_eq!(verify_function(&view, fid as u32).unwrap_err().kind, "inst.cell_type");
-    }
-
-    // 4. Merged `MaybeUpvals` (Upval(0) joined with Upval(1)) MUST be rejected by `LoadCell`/`StoreCell`.
-    for use_store in [false, true] {
-        let mut mb = ModuleBuilder::new();
-        let s_entry = mb.intern_string("entry");
-        let s_f = mb.intern_string("merge_uv");
-        let mut e0 = Emitter::new();
-        e0.emit0(Opcode::RetUndef);
-        let entry_id = mb.add_function(FuncBuild {
-            name_str: s_entry,
-            num_regs: 1,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 0,
-            flags: 0,
-            code: e0.finish(),
-            handlers: vec![],
-        });
-        let mut e = Emitter::new();
-        e.emit_u8_u8(Opcode::GetUpval, 1, 0);
-        let j = e.emit_jcond1(Opcode::JTrue, 0);
-        e.emit_u8_u8(Opcode::GetUpval, 1, 1);
-        let tgt = e.pos();
-        e.patch_i16(j.0, j.1, tgt);
-        if use_store {
-            e.emit_u8_u8(Opcode::StoreCell, 1, 0);
-            e.emit0(Opcode::RetUndef);
-        } else {
-            e.emit_u8_u8(Opcode::LoadCell, 2, 1);
-            e.emit_u8(Opcode::Ret, 2);
-        }
-        let fid = mb.add_function(FuncBuild {
-            name_str: s_f,
-            num_regs: 3,
-            num_params: 1,
-            num_ics: 0,
-            num_upvalues: 2,
-            flags: 0,
-            code: e.finish(),
-            handlers: vec![],
-        });
-        mb.set_entry(entry_id as u32);
-        let bytes = mb.finish();
-        let view = verify_module_header(&bytes).unwrap();
-        assert_eq!(verify_function(&view, fid as u32).unwrap_err().kind, "inst.cell_type");
-    }
-
-    // 5. Caching converged SCC demands (`A <-> B`) MUST still reject `B` when `B` leaks an
-    //    uninitialized closure (enforce_complete = true) after `verify_function_cached(A)` succeeds.
-    {
-        let mut mb = ModuleBuilder::new();
-        let s_entry = mb.intern_string("entry");
-        let s_a = mb.intern_string("scc_a");
-        let s_b = mb.intern_string("scc_b");
-        let mut e0 = Emitter::new();
-        e0.emit0(Opcode::RetUndef);
-        let entry_id = mb.add_function(FuncBuild {
-            name_str: s_entry,
-            num_regs: 1,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 0,
-            flags: 0,
-            code: e0.finish(),
-            handlers: vec![],
-        });
-        // fn 1 (A): valid — reads cell upval 0, forwards it properly to B via NewClosure1
-        let mut ea = Emitter::new();
-        ea.emit_u8_u8(Opcode::GetUpval, 0, 0);
-        ea.emit_u8_u8(Opcode::LoadCell, 1, 0);
-        ea.emit_u8_u16_u8(Opcode::NewClosure1, 2, 2, 0);
-        ea.emit_u8(Opcode::Ret, 2);
-        let a_id = mb.add_function(FuncBuild {
-            name_str: s_a,
-            num_regs: 3,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 1,
-            flags: 0,
-            code: ea.finish(),
-            handlers: vec![],
-        });
-        // fn 2 (B): INVALID — creates NewClosure(A, nuv=1) WITHOUT SetClosureUpval and returns it!
-        let mut eb = Emitter::new();
-        eb.emit_u8_u16_u8(Opcode::NewClosure, 0, a_id, 1);
-        eb.emit_u8(Opcode::Ret, 0);
-        let b_id = mb.add_function(FuncBuild {
-            name_str: s_b,
-            num_regs: 1,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 1,
-            flags: 0,
-            code: eb.finish(),
-            handlers: vec![],
-        });
-        mb.set_entry(entry_id as u32);
-        let bytes = mb.finish();
-        let view = verify_module_header(&bytes).unwrap();
-        let mut cache = VerifyCache::new(3);
-        let d_a = verify_function_demands_cached(&view, a_id as u32, &mut cache).unwrap();
-        assert!(d_a.cell.contains(0));
+#[test]
+fn joins_preserve_cell_conflicts_in_the_last_mask_word() {
+    for num_regs in 1..=256u16 {
+        let last = (num_regs - 1) as u8;
+        let mut code = Emitter::new();
+        code.emit_u8(Opcode::LoadZero, 0);
+        let branch = code.emit_jcond1(Opcode::JTrue, 0);
+        code.emit_u8_u8(Opcode::NewCell, last, 0);
+        code.patch_i16(branch.0, branch.1, code.pos());
+        code.emit_u8(Opcode::Ret, last);
+        let bytes = build_single_fn(num_regs, 0, code.finish());
+        let module = verify_module_header(&bytes).unwrap();
         assert_eq!(
-            verify_function_cached(&view, b_id as u32, &mut cache)
-                .unwrap_err()
-                .kind,
-            "inst.closure_uninit"
+            verify_function(&module, 0).unwrap_err().kind,
+            "inst.cell_escape",
+            "conflict in r{last}"
         );
     }
 }
+
+#[test]
+fn remembered_registers_keep_the_exact_capture_index() {
+    for r in [1u8, 63, 64, 127, 128, 191, 192, 255] {
+        for second in [0, 1, 254] {
+            let mut mb = ModuleBuilder::new();
+            let name_str = mb.intern_string("capture");
+            let function = |code, num_upvalues| FuncBuild {
+                name_str,
+                num_regs: u16::from(r) + 1,
+                num_params: 0,
+                num_ics: 0,
+                num_upvalues,
+                flags: 0,
+                code,
+                handlers: vec![],
+            };
+            let mut entry = Emitter::new();
+            entry.emit0(Opcode::RetUndef);
+            let main = mb.add_function(function(entry.finish(), 0));
+            mb.set_entry(u32::from(main));
+
+            // One edge keeps slot 0. Another overwrites the same register.
+            let mut e = Emitter::new();
+            e.emit_u8_u8(Opcode::GetUpval, r, 0);
+            let j = e.emit_jcond1(Opcode::JTrue, 0);
+            e.emit_u8_u8(Opcode::GetUpval, r, second);
+            e.patch_i16(j.0, j.1, e.pos());
+            e.emit_u8(Opcode::Ret, r);
+            let f = u32::from(mb.add_function(function(e.finish(), 255)));
+            let bytes = mb.finish();
+            let view = verify_module_header(&bytes).unwrap();
+            let mut cache = VerifyCache::new(2);
+            verify_function_cached(&view, f, &mut cache).unwrap();
+            let mut expected = UpvalDemands::default();
+            expected.value.set(0);
+            expected.value.set(second);
+            assert_eq!(cache.get(f), Some(expected), "r{r}, capture {second}");
+        }
+    }
+}
+
+#[test]
+fn remembered_cell_survives_overwrite_on_another_path() {
+    let mut e = Emitter::new();
+    e.emit_u8_u8(Opcode::NewCell, 255, 0);
+    let branch = e.emit_jcond1(Opcode::JTrue, 0);
+    e.emit_u8(Opcode::LoadZero, 255);
+    e.emit_u8(Opcode::Ret, 255);
+    e.patch_i16(branch.0, branch.1, e.pos());
+    e.emit_u8(Opcode::Ret, 255);
+    let bytes = build_single_fn(256, 0, e.finish());
+    let view = verify_module_header(&bytes).unwrap();
+    assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cell_escape");
+}
+
+#[test]
+fn joins_restore_swapped_capture_indices_across_all_mask_words() {
+    for r in [1u8, 63, 64, 127, 128, 191, 192, 254, 255] {
+        let mut mb = ModuleBuilder::new();
+        let name_str = mb.intern_string("many_captures");
+        let function = |code, num_upvalues| FuncBuild {
+            name_str,
+            num_regs: 256,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues,
+            flags: 0,
+            code,
+            handlers: vec![],
+        };
+        let mut entry = Emitter::new();
+        entry.emit0(Opcode::RetUndef);
+        let main = mb.add_function(function(entry.finish(), 0));
+        mb.set_entry(u32::from(main));
+
+        // First path needs no flat slots. The other path rotates every
+        // upvalue. Each merged mask must survive a second block boundary.
+        let mut e = Emitter::new();
+        e.emit_u8_u8_u8(Opcode::GetUpvals, 1, 0, 255);
+        let first = e.emit_jcond1(Opcode::JTrue, 0);
+        e.emit_u8_u8_u8(Opcode::GetUpvals, 1, 1, 254);
+        e.emit_u8_u8(Opcode::GetUpval, 255, 0);
+        e.patch_i16(first.0, first.1, e.pos());
+        let next = e.emit_jcond1(Opcode::JTrue, 0);
+        e.emit_u8(Opcode::LoadZero, 0);
+        e.patch_i16(next.0, next.1, e.pos());
+        e.emit_u8(Opcode::Ret, r);
+        let f = u32::from(mb.add_function(function(e.finish(), 255)));
+        let bytes = mb.finish();
+        let module = verify_module_header(&bytes).unwrap();
+        let mut cache = VerifyCache::new(2);
+        verify_function_cached(&module, f, &mut cache).unwrap();
+        let mut expected = UpvalDemands::default();
+        expected.value.set(r - 1);
+        expected.value.set(r % 255);
+        assert_eq!(cache.get(f), Some(expected), "r{r}");
+    }
+}
+
+#[path = "verify_upval_tests.rs"]
+mod upval_tests;

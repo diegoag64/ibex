@@ -5,12 +5,35 @@
 
 use crate::cell::{
     ArrayBufferCell, ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell, FLAG_MARKED,
-    FLAG_WEAK_ENTRIES,
+    FLAG_NF_BOUND_PTR, FLAG_WEAK_ENTRIES,
     NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell,
     StringSliceCell, TypedArrayCell, UpvalCell, WeakRefCell,
 };
 use crate::gc::TEMPLATE_END;
 use ibex_value::{HeapPtr32, SmallValue, Value};
+
+impl crate::gc::Heap {
+    /// Bytes of nursery VA touched since the last major-GC page release (`LLP 0026.001` §2.3).
+    pub fn nursery_dirty_bytes(&self) -> usize {
+        let hwm = self.nursery_hwm.max(self.nursery_ptr).min(self.nursery_end);
+        hwm.saturating_sub(self.nursery_start) as usize
+    }
+
+    /// Current live owned external buffer bytes (`LLP 0026.001` §2.3).
+    pub fn external_bytes(&self) -> usize {
+        self.external_bytes
+    }
+
+    /// Monotonic cumulative owned external payload bytes allocated (`LLP 0026.001` §2.3).
+    pub fn cumulative_external_alloc_bytes(&self) -> u64 {
+        self.cumulative_external_alloc_bytes
+    }
+
+    /// Current adaptive external-allocation major-GC trigger threshold in bytes.
+    pub fn external_gc_bytes(&self) -> usize {
+        self.external_gc_bytes
+    }
+}
 
 pub trait SlotVisitor {
     fn visit_ptr(&mut self, slot: &mut HeapPtr32);
@@ -142,7 +165,7 @@ pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dy
         }
     }
     let mut wrap = DynRef(v);
-    unsafe { scan_cell_pointers_with(cage_base, cell, &mut wrap) };
+    let _ = unsafe { scan_cell_slots::<false, false, _>(cage_base, cell, &mut wrap) };
 }
 
 /// Monomorphized zero-vtable cell pointer scanner used by `collect_minor` and `collect_major_inner`
@@ -155,33 +178,30 @@ pub(crate) unsafe fn scan_cell_pointers_with<V: SlotVisitor>(
     cage_base: *mut u8,
     cell: HeapPtr32,
     v: &mut V,
-) {
-    unsafe { scan_cell_slots::<false, V>(cage_base, cell, v) }
+) -> usize {
+    // @ref LLP 0028.001#2.2 — advancing the Cheney cursor needs the
+    // reserved size, including unused backing capacity. Other visitors
+    // ignore this result, so the inlined size calculation drops out.
+    unsafe { scan_cell_slots::<true, false, _>(cage_base, cell, v) }.unwrap_or_else(|| unsafe {
+        crate::cell::cell_byte_size(cage_base.add(cell.offset() as usize))
+    })
 }
 
-/// GC defers weak entries until the ephemeron pass. Relocation must rewrite every
-/// surviving slot because the image has already been collected.
+/// Evacuation may skip integer groups. Only snapshot relocation includes surviving
+/// weak entries, which ordinary collection defers to the ephemeron pass.
 ///
 /// # Safety
 /// `cell` must point to a valid live cell inside `cage_base`.
 #[inline(always)]
-pub(crate) unsafe fn scan_cell_slots<const INCLUDE_WEAK_ENTRIES: bool, V: SlotVisitor>(
+pub(crate) unsafe fn scan_cell_slots<const EVAC: bool, const INCLUDE_WEAK_ENTRIES: bool, V: SlotVisitor>(
     cage_base: *mut u8,
     cell: HeapPtr32,
     v: &mut V,
-) {
+) -> Option<usize> {
     let p = unsafe { cage_base.add(cell.offset() as usize) };
     let hdr = unsafe { *(p as *const CellHeader) };
     let _ = FLAG_MARKED;
     match hdr.kind().expect("valid cell kind") {
-        CellKind::BoxedDouble
-        | CellKind::StringInline
-        | CellKind::StringExternal
-        | CellKind::DoubleArray => {}
-        CellKind::StringSlice => {
-            let s = unsafe { &mut *(p as *mut StringSliceCell) };
-            v.visit_ptr(&mut s.parent);
-        }
         CellKind::Object => {
             let obj = unsafe { &mut *(p as *mut ObjectCell) };
             v.visit_ptr(&mut obj.overflow);
@@ -196,10 +216,12 @@ pub(crate) unsafe fn scan_cell_slots<const INCLUDE_WEAK_ENTRIES: bool, V: SlotVi
             for s in slots {
                 v.visit_small_value(s);
             }
+            return Some(crate::cell::object_size(hdr.aux()));
         }
         CellKind::SmallValueArray | CellKind::DictStorage => {
+            let size = crate::cell::sv_array_size(hdr.extra);
             if !INCLUDE_WEAK_ENTRIES && (hdr.flags() & FLAG_WEAK_ENTRIES) != 0 {
-                return;
+                return Some(size);
             }
             let arr = unsafe { &*(p as *const SmallValueArrayCell) };
             let len = arr.len as usize;
@@ -209,15 +231,60 @@ pub(crate) unsafe fn scan_cell_slots<const INCLUDE_WEAK_ENTRIES: bool, V: SlotVi
                     len,
                 )
             };
-            for s in elems {
-                v.visit_small_value(s);
+            // A custom visitor can observe integers as well as references.
+            if !EVAC {
+                for value in elems {
+                    v.visit_small_value(value);
+                }
+                return Some(size);
             }
+            // @ref LLP 0028.001#2.2 — no references in an all-integer group.
+            let (groups, tail) = elems.as_chunks_mut::<8>();
+            for group in groups {
+                let mut tags = 0;
+                for value in group.iter() {
+                    tags |= value.0 ^ ibex_value::STAG_SMI;
+                }
+                if tags & ibex_value::STAG_MASK != 0 {
+                    for value in group {
+                        v.visit_small_value(value);
+                    }
+                }
+            }
+            for value in tail {
+                v.visit_small_value(value);
+            }
+            return Some(size);
         }
         CellKind::Array => {
             let arr = unsafe { &mut *(p as *mut ArrayCell) };
             v.visit_ptr(&mut arr.proto);
             v.visit_ptr(&mut arr.storage);
             v.visit_ptr(&mut arr.props);
+            return Some(core::mem::size_of::<ArrayCell>());
+        }
+        CellKind::BoxedDouble
+        | CellKind::StringInline
+        | CellKind::StringExternal
+        | CellKind::DoubleArray => {}
+        _ => unsafe { scan_other(p, hdr, v) },
+    }
+    None
+}
+
+// Keep the remaining layouts out of the three container scan loops.
+#[inline(never)]
+unsafe fn scan_other<V: SlotVisitor>(p: *mut u8, hdr: CellHeader, v: &mut V) {
+    match hdr.kind().expect("valid cell kind") {
+        CellKind::Object | CellKind::Array | CellKind::SmallValueArray | CellKind::DictStorage => {
+            unreachable!("container handled by scan_slots")
+        }
+        CellKind::BoxedDouble | CellKind::StringInline | CellKind::StringExternal | CellKind::DoubleArray => {
+            unreachable!("pointer-free layout handled by scan_slots")
+        }
+        CellKind::StringSlice => {
+            let s = unsafe { &mut *(p as *mut StringSliceCell) };
+            v.visit_ptr(&mut s.parent);
         }
         CellKind::Closure => {
             let cl = unsafe { &mut *(p as *mut ClosureCell) };
@@ -241,6 +308,11 @@ pub(crate) unsafe fn scan_cell_slots<const INCLUDE_WEAK_ENTRIES: bool, V: SlotVi
         CellKind::NativeFn => {
             let nf = unsafe { &mut *(p as *mut NativeFnCell) };
             v.visit_ptr(&mut nf.proto);
+            if (hdr.flags() & FLAG_NF_BOUND_PTR) != 0 {
+                let mut bp = HeapPtr32::new(nf.bound_cap);
+                v.visit_ptr(&mut bp);
+                nf.bound_cap = bp.raw();
+            }
             v.visit_ptr(&mut nf.props);
             v.visit_ptr(&mut nf.name_str);
         }
@@ -426,6 +498,9 @@ unsafe fn visit_cell_ptrs_readonly<F: Fn(u32)>(cage_base: *mut u8, cell: HeapPtr
         CellKind::NativeFn => {
             let nf = unsafe { &*(p as *const NativeFnCell) };
             chk_ptr(nf.proto);
+            if (hdr.flags() & FLAG_NF_BOUND_PTR) != 0 {
+                chk_ptr(HeapPtr32::new(nf.bound_cap));
+            }
             chk_ptr(nf.props);
             chk_ptr(nf.name_str);
         }

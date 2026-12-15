@@ -487,6 +487,8 @@ pub enum BuiltinId {
     CopyDataProperties = 574,
     IterRest = 575,
     ObjectProtoLegacyAccessorOp = 576,
+    PromiseResolveDirect = 577,
+    PromiseRejectDirect = 578,
 }
 
 impl BuiltinId {
@@ -953,6 +955,8 @@ impl BuiltinId {
             574 => Self::CopyDataProperties,
             575 => Self::IterRest,
             576 => Self::ObjectProtoLegacyAccessorOp,
+            577 => Self::PromiseResolveDirect,
+            578 => Self::PromiseRejectDirect,
             _ => Self::Noop,
         }
     }
@@ -979,6 +983,8 @@ impl BuiltinId {
             | Self::ObjectProtoHasOwn
             | Self::ObjectProtoPropertyIsEnumerable
             | Self::ObjectProtoIsPrototypeOf
+            | Self::PromiseResolveDirect
+            | Self::PromiseRejectDirect
             | Self::FunctionCall
             | Self::FunctionBind
             | Self::ArrayCtor

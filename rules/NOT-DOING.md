@@ -10,10 +10,10 @@ without JSON serialization. Everything not required by that does not exist.
 
 ## Not building
 
-- **A JIT compiler (for now).** iOS forbids writable-executable memory, mobile apps care more about
-  startup and binary size than JIT warmup, and hot compute belongs in AOT compilation or Rust.
-  Keep the VM's frame, IC, and slow-path seams clean so a future JIT isn't foreclosed, but do
-  not build one or spend runtime/size budget on it.
+- **A default or iOS JIT, and replacing the C11 AOT backend before 1.0.**
+  Scope trade (2026-12-12, LLP 0029 §7.3) — opt-in runtime compilation unlocks
+  specialization on live types and call targets for competition with JSC and V8.
+  We defer replacing C11 with the SSA object emitter and retain both build-time options.
 - **Exact2 or legacy Ibex compatibility.** Clean break for Exact3 (`expo/exact3`) only; no
   Hermes/JSI shims or legacy Ibex runtime APIs.
 - **A full Node or Bun server runtime, package manager, or N-API host.** ibex3 is an embeddable

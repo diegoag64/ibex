@@ -644,77 +644,56 @@ pub(crate) fn fuse(ir: &mut Ir) {
     }
 }
 
-/// Drop a constant load (`LoadUndef`, `LoadNull`, `LoadTrue`, `LoadFalse`, `LoadZero`, `LoadOne`,
-/// `LoadI8`) whose register already holds that constant from an earlier load in the same
-/// straight-line run.
-pub(crate) fn dedupe_constant_loads(ir: &mut Ir) {
-    use ibex_bc::spec::OperandKind;
-    let mut known: [Option<[u8; 2]>; 256] = [None; 256];
-    for instruction in &mut ir.instructions {
-        let Instruction::Bytes(b) = instruction else {
-            known = [None; 256];
-            continue;
+/// @ref LLP 0007.014#2.4 — a call window must stay contiguous. Even when a
+/// copy cannot be forwarded, the destination may already hold the same value.
+pub(crate) fn dedupe_register_writes(ir: &mut Ir) {
+    // Disjoint value numbers for unknown (0), single-byte opcode constants,
+    // LoadI8 payloads and snapshots of previously unknown sources.
+    const IMM: usize = 1 + 256;
+    const COPY: usize = IMM + 256;
+    let mut known = [0usize; 256];
+    for (i, inst) in ir.instructions.iter_mut().enumerate() {
+        let b = match inst {
+            Instruction::Label(_) | Instruction::Branch { op: Opcode::Jmp, .. } => {
+                known.fill(0);
+                continue;
+            }
+            Instruction::Branch { op, regs, .. } => {
+                // Only fallthrough can inherit these facts. On that edge both
+                // the iterator and the increment branch write their first operand.
+                if let Some(offset) = ibex_bc::spec::reg_offsets(*op).1 {
+                    known[regs[offset - 1] as usize] = 0;
+                }
+                continue;
+            }
+            Instruction::Bytes(b) => b,
         };
         let Some(op) = b.first().and_then(|&o| Opcode::from_u8(o)) else {
             continue;
         };
-        let constant = match op {
-            Opcode::LoadUndef
-            | Opcode::LoadNull
-            | Opcode::LoadTrue
-            | Opcode::LoadFalse
-            | Opcode::LoadZero
-            | Opcode::LoadOne => Some([op as u8, 0]),
-            Opcode::LoadI8 => Some([op as u8, b[2]]),
-            _ => None,
+        if op == Opcode::GetUpvals {
+            known.fill(0);
+            continue;
+        }
+        let Some(write) = ibex_bc::spec::reg_offsets(op).1 else { continue };
+        let dst = b[write] as usize;
+        let number = match op {
+            Opcode::LoadUndef | Opcode::LoadNull | Opcode::LoadTrue | Opcode::LoadFalse
+            | Opcode::LoadZero | Opcode::LoadOne | Opcode::LoadThis => 1 + op as usize,
+            Opcode::LoadI8 => IMM + b[2] as usize,
+            Opcode::Mov => {
+                let src = b[2] as usize;
+                if known[src] == 0 {
+                    known[src] = COPY + i;
+                }
+                known[src]
+            }
+            _ => 0,
         };
-        if let Some(c) = constant {
-            let dst = b[1] as usize;
-            if known[dst] == Some(c) {
-                b.clear();
-            } else {
-                known[dst] = Some(c);
-            }
-            continue;
-        }
-        let writes_declared_only = matches!(
-            op,
-            Opcode::NewCell
-                | Opcode::StoreCell
-                | Opcode::LoadCell
-                | Opcode::GetUpval
-                | Opcode::SetClosureUpval
-                | Opcode::NewClosure
-                | Opcode::NewClosure0
-                | Opcode::NewClosure1
-                | Opcode::Mov
-                | Opcode::LoadStr
-                | Opcode::LoadStr8
-                | Opcode::LoadStr16
-                | Opcode::LoadI16
-                | Opcode::LoadI32
-                | Opcode::NewObject
-                | Opcode::NewObjectWithBuffer
-                | Opcode::NewArray
-                | Opcode::NewArrayWithBuffer
-                | Opcode::ArrayPush
-                | Opcode::PutById
-                | Opcode::PutByIdx
-                | Opcode::PutByIdx16
-                | Opcode::PutOwnBySlot
-                | Opcode::GetById
-                | Opcode::GetByIdx
-                | Opcode::GetByIdx16
-                | Opcode::DefineOwn
-        );
-        if !writes_declared_only {
-            known = [None; 256];
-            continue;
-        }
-        for opnd in op.spec().operands {
-            if matches!(opnd.kind, OperandKind::RegDst | OperandKind::RegInOut) {
-                known[b[opnd.byte_offset as usize] as usize] = None;
-            }
+        if number != 0 && known[dst] == number {
+            b.clear();
+        } else {
+            known[dst] = number;
         }
     }
 }

@@ -11,10 +11,12 @@ fn is_closure_initialized(
     req.is_subset_of(cell_init)
 }
 
-fn join_reg_type(a: RegType, b: RegType, child_demands: &HashMap<u32, UpvalDemands>) -> RegType {
-    if a == b {
-        return a;
-    }
+fn join_distinct_reg_types(
+    a: RegType,
+    b: RegType,
+    child_demands: &HashMap<u32, UpvalDemands>,
+) -> RegType {
+    debug_assert_ne!(a, b);
     let a_init = match a {
         RegType::Closure {
             fn_id, cell_init, ..
@@ -90,17 +92,17 @@ pub(super) fn verify_heap_operands(
         if decoded.num_upvalues > 0
             && let Some(c) = cache.as_deref_mut()
         {
-            c.set(func_id, UpvalDemands::default());
+            c.set(func_id, UpvalDemands::default(), false);
         }
         return Ok(UpvalDemands::default());
     }
     let mut child_demands: HashMap<u32, UpvalDemands> = HashMap::new();
-    let mut newly_converged: Vec<(u32, UpvalDemands)> = Vec::new();
+    let mut newly_converged: Vec<(u32, UpvalDemands, bool)> = Vec::new();
     let mut scratch = AnalyzeScratch::default();
     if !decoded.closure_targets.is_empty() {
         // Discover reachable uncached closure targets that declare upvalues and compute their
         // upvalue-kind demands to a monotone fixpoint using a bottom-up dependency worklist.
-        let mut target_decoded: HashMap<u32, DecodedFunction> = HashMap::new();
+        let mut target_decoded: HashMap<u32, (DecodedFunction, bool)> = HashMap::new();
         let mut dependents: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut reaches_root = false;
         let mut queue: VecDeque<u32> = VecDeque::new();
@@ -148,7 +150,7 @@ pub(super) fn verify_heap_operands(
                     }
                 }
             }
-            target_decoded.insert(tid, td);
+            target_decoded.insert(tid, (td, false));
         }
 
         // Worklist fixpoint seeded in reverse fn_id order (inner closures first -> 1 pass on DAGs).
@@ -166,8 +168,27 @@ pub(super) fn verify_heap_operands(
             }
             while let Some(id) = wl.pop_front() {
                 in_wl.insert(id, false);
-                let d = if id == func_id { decoded } else { &target_decoded[&id] };
-                let cur = analyze_fn_types(module, id, d, &child_demands, false, &mut scratch)?;
+                let d = if id == func_id { decoded } else { &target_decoded[&id].0 };
+                // @ref LLP 0007.012#2.3 — only certify a subtree bottom-up.
+                // A cycle or unfinished dependency keeps the ordinary demand pass.
+                let ready = !reaches_root
+                    && cache.is_some()
+                    && d.closure_targets.iter().all(|target| {
+                        target_decoded.get(target).is_some_and(|(_, complete)| *complete)
+                    });
+                let cur = match analyze_fn_types(module, id, d, &child_demands, ready, &mut scratch) {
+                    Ok(demands) => {
+                        if ready && let Some((_, complete)) = target_decoded.get_mut(&id) {
+                            *complete = true;
+                        }
+                        demands
+                    }
+                    // Delay incomplete-closure diagnostics until first entry, as before.
+                    Err(error) if ready && error.kind == "inst.closure_uninit" => {
+                        analyze_fn_types(module, id, d, &child_demands, false, &mut scratch)?
+                    }
+                    Err(error) => return Err(error),
+                };
                 let prev = child_demands.get(&id).copied().unwrap_or_default();
                 let next = prev.union(cur);
                 if !next.cell.bitand(next.value).is_empty() {
@@ -190,8 +211,8 @@ pub(super) fn verify_heap_operands(
             }
             if cache.is_some() {
                 newly_converged.reserve(target_decoded.len());
-                for &tid in target_decoded.keys() {
-                    newly_converged.push((tid, child_demands.get(&tid).copied().unwrap_or_default()));
+                for (&tid, (_, complete)) in &target_decoded {
+                    newly_converged.push((tid, child_demands.get(&tid).copied().unwrap_or_default(), *complete));
                 }
             }
         }
@@ -199,11 +220,11 @@ pub(super) fn verify_heap_operands(
 
     let my_demands = analyze_fn_types(module, func_id, decoded, &child_demands, true, &mut scratch)?;
     if let Some(c) = cache {
-        for (tid, d) in newly_converged {
-            c.set(tid, d);
+        for (tid, d, complete) in newly_converged {
+            c.set(tid, d, complete);
         }
         if decoded.num_upvalues > 0 {
-            c.set(func_id, my_demands);
+            c.set(func_id, my_demands, false);
         }
     }
     Ok(my_demands)
@@ -211,42 +232,137 @@ pub(super) fn verify_heap_operands(
 
 #[derive(Default)]
 struct AnalyzeScratch {
-    leader_states: Vec<RegType>,
-    leader_non_any: Vec<[u64; 4]>,
+    leader_states: RegColumns,
+    leader_masks: Vec<RegMasks>,
     leader_visited: Vec<bool>,
     in_worklist: Vec<bool>,
     worklist: VecDeque<usize>,
     state_regs: Vec<RegType>,
 }
 
+// @ref LLP 0007.012#2.3 — allocate a block-entry column only when a
+// register first needs a type that cannot be represented by the masks.
+// A mask marks valid entries, so no reset of the flat buffer is needed.
+#[derive(Default)]
+struct RegColumns {
+    slots: Vec<RegType>,
+    offsets: Vec<usize>,
+    next: usize,
+    leaders: usize,
+}
+
+impl RegColumns {
+    fn reset(&mut self, regs: usize, leaders: usize) {
+        self.offsets.clear();
+        self.offsets.resize(regs, usize::MAX);
+        self.next = 0;
+        self.leaders = leaders;
+    }
+
+    #[inline]
+    fn get(&self, reg: usize, leader: usize) -> &RegType {
+        debug_assert_ne!(self.offsets[reg], usize::MAX);
+        &self.slots[self.offsets[reg] + leader]
+    }
+
+    #[inline]
+    fn set(&mut self, reg: usize, leader: usize, ty: RegType) {
+        let offset = &mut self.offsets[reg];
+        if *offset == usize::MAX {
+            *offset = self.next;
+            self.next += self.leaders;
+            if self.slots.len() < self.next {
+                self.slots.resize(self.next, RegType::Any);
+            }
+        }
+        self.slots[*offset + leader] = ty;
+    }
+}
+
+// @ref LLP 0007.012#2.3 — the first simple type seen for each register
+// is stable for one analysis. A remembered bit encodes that exact type,
+// including the upvalue index. All other non-Any types use the flat buffer.
+#[derive(Clone, Copy, Default)]
+struct RegMasks {
+    non_any: [u64; 4],
+    remembered: [u64; 4],
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum InitialType {
+    Cell,
+    Object,
+    Upval(u8),
+}
+
+impl InitialType {
+    fn ty(self) -> RegType {
+        match self {
+            Self::Cell => RegType::Cell,
+            Self::Object => RegType::Object,
+            Self::Upval(u) => RegType::Upval(u),
+        }
+    }
+}
+
 struct RegState<'a> {
     regs: &'a mut [RegType],
-    non_any: [u64; 4],
+    masks: RegMasks,
+    initial: [Option<InitialType>; 256],
 }
 
 impl<'a> RegState<'a> {
     fn reset(buf: &'a mut Vec<RegType>, nr: usize) -> Self {
         buf.clear();
         buf.resize(nr, RegType::Any);
-        Self { regs: buf.as_mut_slice(), non_any: [0; 4] }
+        Self { regs: buf.as_mut_slice(), masks: RegMasks::default(), initial: [None; 256] }
     }
     #[inline(always)]
-    fn get(&self, r: usize) -> RegType { self.regs[r] }
+    fn get(&self, r: usize) -> &RegType { &self.regs[r] }
     #[inline(always)]
     fn set(&mut self, r: usize, ty: RegType) {
         self.regs[r] = ty;
         let bit = 1u64 << (r & 63);
-        if matches!(ty, RegType::Any) { self.non_any[r >> 6] &= !bit; } else { self.non_any[r >> 6] |= bit; }
+        let word = r >> 6;
+        self.masks.remembered[word] &= !bit;
+        if matches!(ty, RegType::Any) {
+            self.masks.non_any[word] &= !bit;
+            return;
+        }
+        self.masks.non_any[word] |= bit;
+        let tag = match ty {
+            RegType::Cell => InitialType::Cell,
+            RegType::Object => InitialType::Object,
+            RegType::Upval(u) => InitialType::Upval(u),
+            _ => return,
+        };
+        if *self.initial[r].get_or_insert(tag) == tag {
+            self.masks.remembered[word] |= bit;
+        }
     }
     #[inline(always)]
-    fn load_from(&mut self, src: &[RegType], src_mask: [u64; 4]) {
-        for (w, &sm) in src_mask.iter().enumerate() {
-            let mut clear = self.non_any[w] & !sm;
-            while clear != 0 { self.regs[(w << 6) | (clear.trailing_zeros() as usize)] = RegType::Any; clear &= clear - 1; }
-            let mut copy = sm;
-            while copy != 0 { let r = (w << 6) | (copy.trailing_zeros() as usize); self.regs[r] = src[r]; copy &= copy - 1; }
-            self.non_any[w] = sm;
+    fn load_from(&mut self, src: &RegColumns, lid: usize, masks: RegMasks) {
+        let RegMasks { non_any: src_mask, remembered: known } = masks;
+        for (w, &sm) in src_mask[..self.regs.len().div_ceil(64)].iter().enumerate() {
+            let mut clear = self.masks.non_any[w] & !sm;
+            while clear != 0 {
+                self.regs[(w << 6) | (clear.trailing_zeros() as usize)] = RegType::Any;
+                clear &= clear - 1;
+            }
+            let mut restore = known[w] & !self.masks.remembered[w];
+            while restore != 0 {
+                let r = (w << 6) | (restore.trailing_zeros() as usize);
+                self.regs[r] = self.initial[r].expect("remembered register").ty();
+                restore &= restore - 1;
+            }
+            let mut copy = sm & !known[w];
+            while copy != 0 {
+                let r = (w << 6) | (copy.trailing_zeros() as usize);
+                self.regs[r] = *src.get(r, lid);
+                copy &= copy - 1;
+            }
         }
+        self.masks = masks;
     }
 }
 
@@ -273,16 +389,16 @@ fn analyze_fn_types(
     let nl = decoded.num_leaders;
     let single_block = !decoded.has_jumps && decoded.handlers.is_empty();
     let leader_states = &mut scratch.leader_states;
-    let leader_non_any = &mut scratch.leader_non_any;
+    let leader_masks = &mut scratch.leader_masks;
     let leader_visited = &mut scratch.leader_visited;
     let in_worklist = &mut scratch.in_worklist;
     let worklist = &mut scratch.worklist;
     worklist.clear();
     if !single_block {
-        leader_states.clear();
-        leader_states.resize(nl * nr, RegType::Any);
-        leader_non_any.clear();
-        leader_non_any.resize(nl, [0; 4]);
+        // @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — only masked registers are live in reused snapshots
+        leader_states.reset(nr, nl);
+        leader_masks.clear();
+        leader_masks.resize(nl, RegMasks::default());
         leader_visited.clear();
         leader_visited.resize(nl, false);
         in_worklist.clear();
@@ -296,45 +412,65 @@ fn analyze_fn_types(
 
     let join_into = |target_idx: usize,
                      incoming: &RegState,
-                     leader_states: &mut [RegType],
-                     leader_non_any: &mut [[u64; 4]],
+                     leader_states: &mut RegColumns,
+                     leader_masks: &mut [RegMasks],
                      leader_visited: &mut [bool],
                      in_worklist: &mut [bool],
                      worklist: &mut VecDeque<usize>| {
         debug_assert!(!single_block, "join_into called on single_block function");
         let lid = decoded.leader_id[target_idx] as usize;
-        let base = lid * nr;
-        let dst = &mut leader_states[base..base + nr];
         if !leader_visited[lid] {
             leader_visited[lid] = true;
-            leader_non_any[lid] = incoming.non_any;
-            for w in 0..4 {
-                let mut m = incoming.non_any[w];
-                while m != 0 { let r = (w << 6) | (m.trailing_zeros() as usize); dst[r] = incoming.regs[r]; m &= m - 1; }
+            leader_masks[lid] = incoming.masks;
+            for w in 0..nr.div_ceil(64) {
+                let mut m = incoming.masks.non_any[w] & !incoming.masks.remembered[w];
+                while m != 0 {
+                    let r = (w << 6) | (m.trailing_zeros() as usize);
+                    leader_states.set(r, lid, incoming.regs[r]);
+                    m &= m - 1;
+                }
             }
             if !in_worklist[lid] {
                 in_worklist[lid] = true;
                 worklist.push_back(target_idx);
             }
         } else {
-            let dst_mask = &mut leader_non_any[lid];
+            let RegMasks { non_any: dst_mask, remembered: known } = &mut leader_masks[lid];
             let mut changed = false;
-            for (w, dm) in dst_mask.iter_mut().enumerate() {
-                let mut active = *dm | incoming.non_any[w];
+            for (w, dm) in dst_mask[..nr.div_ceil(64)].iter_mut().enumerate() {
+                // Two remembered bits imply identical values. A one-sided
+                // bit still needs the ordinary join, including against Any.
+                let identical = known[w] & incoming.masks.remembered[w];
+                let mut active = (*dm | incoming.masks.non_any[w]) & !identical;
                 while active != 0 {
                     let b = active.trailing_zeros() as usize;
                     let r = (w << 6) | b;
-                    let joined = join_reg_type(dst[r], incoming.regs[r], child_demands);
-                    if joined != dst[r] {
-                        dst[r] = joined;
+                    active &= active - 1;
+                    // The flat slot is valid only for a non-Any type
+                    // without a remembered bit in this snapshot.
+                    let bit = 1u64 << b;
+                    let old = if known[w] & bit != 0 {
+                        &incoming.initial[r].expect("remembered register").ty()
+                    } else if *dm & bit != 0 {
+                        leader_states.get(r, lid)
+                    } else {
+                        &RegType::Any
+                    };
+                    let new = &incoming.regs[r];
+                    if old == new {
+                        continue;
+                    }
+                    let joined = join_distinct_reg_types(*old, *new, child_demands);
+                    if joined != *old {
+                        known[w] &= !bit;
                         if matches!(joined, RegType::Any) {
-                            *dm &= !(1u64 << b);
+                            *dm &= !bit;
                         } else {
-                            *dm |= 1u64 << b;
+                            leader_states.set(r, lid, joined);
+                            *dm |= bit;
                         }
                         changed = true;
                     }
-                    active &= active - 1;
                 }
             }
             if changed && !in_worklist[lid] {
@@ -348,13 +484,13 @@ fn analyze_fn_types(
         if !single_block {
             let lid = decoded.leader_id[idx] as usize;
             in_worklist[lid] = false;
-            let base = lid * nr;
-            state.load_from(&leader_states[base..base + nr], leader_non_any[lid]);
+            state.load_from(leader_states, lid, leader_masks[lid]);
         }
         loop {
             let pc = decoded.inst_pcs[idx] as usize;
-            let op = Opcode::from_u8(code[pc]).unwrap();
-            let len = op.byte_len();
+            let spec = crate::spec::spec_for_byte(code[pc]).unwrap();
+            let op = spec.op;
+            let len = spec.byte_len as usize;
             let ins = &code[pc..pc + len];
 
             // Propagate exception edges from pre-instruction state for instructions that can
@@ -363,13 +499,13 @@ fn analyze_fn_types(
             if !decoded.handlers.is_empty() && op_can_throw_catchable(op) {
                 for &(ts, te, hidx, exc_reg) in &decoded.handlers {
                     if pc >= ts && pc < te {
-                        let prev = state.get(exc_reg as usize);
+                        let prev = *state.get(exc_reg as usize);
                         state.set(exc_reg as usize, RegType::Any);
                         join_into(
                             hidx,
                             &state,
                             leader_states,
-                            leader_non_any,
+                            leader_masks,
                             leader_visited,
                             in_worklist,
                             worklist,
@@ -379,10 +515,10 @@ fn analyze_fn_types(
                 }
             }
 
-            let check_js_val = |ty: RegType,
+            let check_js_val_slow = |ty: &RegType,
                                 demands: &mut UpvalDemands|
              -> Result<(), VerifyError> {
-                let closure_init = match ty {
+                let closure_init = match *ty {
                     RegType::Closure {
                         fn_id: cfn,
                         cell_init,
@@ -390,7 +526,7 @@ fn analyze_fn_types(
                     } => is_closure_initialized(cfn, cell_init, child_demands),
                     _ => true,
                 };
-                match check_js_val_operand_kind(ty, demands.cell, enforce_complete, closure_init) {
+                match check_js_val_operand_kind(*ty, demands.cell, enforce_complete, closure_init) {
                     JsValCheckResult::Ok => Ok(()),
                     JsValCheckResult::DemandUpvalValue(u) => {
                         demands.value.set(u);
@@ -423,6 +559,20 @@ fn analyze_fn_types(
                 }
             };
 
+            let check_js_val = |ty: &RegType, demands: &mut UpvalDemands| {
+                // Ordinary JS operands need no closure metadata. Keep the
+                // core verifier as the authority for their result.
+                if matches!(ty, RegType::Any | RegType::ConstStr(_) | RegType::Object)
+                    && matches!(
+                        check_js_val_operand_kind(*ty, demands.cell, enforce_complete, true),
+                        JsValCheckResult::Ok
+                    )
+                {
+                    Ok(())
+                } else {
+                    check_js_val_slow(ty, demands)
+                }
+            };
             let check_cell = |ty: RegType, demands: &mut UpvalDemands| -> Result<(), VerifyError> {
                 match check_cell_operand_kind(ty, demands.value) {
                     CellCheckResult::OkCell => Ok(()),
@@ -516,7 +666,7 @@ fn analyze_fn_types(
                     // `argc` can exceed `num_params` and reach any frame register >= `start`.
                     // Prove no `UpvalCell` or uninitialized closure can leak into the rest array.
                     let start = (ins[2] as usize).min(decoded.num_regs);
-                    for &ty in &state.regs[start..decoded.num_regs] {
+                    for ty in &state.regs[start..decoded.num_regs] {
                         check_js_val(ty, &mut my_demands)?;
                     }
                     state.set(ins[1] as usize, RegType::Any);
@@ -531,7 +681,7 @@ fn analyze_fn_types(
                     state.set(ins[1] as usize, RegType::Object);
                 }
                 Opcode::Mov => {
-                    let src_ty = state.get(ins[2] as usize);
+                    let src_ty = *state.get(ins[2] as usize);
                     state.set(ins[1] as usize, src_ty);
                 }
                 Opcode::IncDec => {
@@ -578,7 +728,7 @@ fn analyze_fn_types(
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                 }
                 Opcode::PutOwnBySlot => {
-                    let obj_ty = state.get(ins[1] as usize);
+                    let obj_ty = *state.get(ins[1] as usize);
                     if !is_valid_put_own_by_slot_obj(obj_ty) {
                         return Err(VerifyError::new(
                             "inst.object_type",
@@ -709,7 +859,7 @@ fn analyze_fn_types(
                         decoded.pc_to_idx[tgt] as usize,
                         &state,
                         leader_states,
-                        leader_non_any,
+                        leader_masks,
                         leader_visited,
                         in_worklist,
                         worklist,
@@ -721,11 +871,11 @@ fn analyze_fn_types(
                     state.set(ins[1] as usize, RegType::Cell);
                 }
                 Opcode::LoadCell => {
-                    check_cell(state.get(ins[2] as usize), &mut my_demands)?;
+                    check_cell(*state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::StoreCell => {
-                    check_cell(state.get(ins[1] as usize), &mut my_demands)?;
+                    check_cell(*state.get(ins[1] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                 }
                 Opcode::GetUpval => {
@@ -764,14 +914,14 @@ fn analyze_fn_types(
                     } else {
                         (ins[2] as u32, ins[3] as usize)
                     };
-                    let uv_ty = state.get(uv_reg);
+                    let uv_ty = *state.get(uv_reg);
                     let req = child_demands.get(&target_fn).copied().unwrap_or_default();
                     let mut cell_init = UpvalMask::default();
                     if req.cell.contains(0) {
                         check_cell(uv_ty, &mut my_demands)?;
                         cell_init.set(0);
                     } else if req.value.contains(0) {
-                        check_js_val(uv_ty, &mut my_demands)?;
+                        check_js_val(&uv_ty, &mut my_demands)?;
                     } else {
                         check_not_uninit(uv_ty)?;
                         if matches!(uv_ty, RegType::Cell) {
@@ -790,8 +940,8 @@ fn analyze_fn_types(
                 Opcode::SetClosureUpval => {
                     let cl_r = ins[1] as usize;
                     let uv_idx = ins[2];
-                    let val_ty = state.get(ins[3] as usize);
-                    match state.get(cl_r) {
+                    let val_ty = *state.get(ins[3] as usize);
+                    match *state.get(cl_r) {
                         RegType::Closure {
                             fn_id: target_fn,
                             nuv,
@@ -810,7 +960,7 @@ fn analyze_fn_types(
                                 check_cell(val_ty, &mut my_demands)?;
                                 cell_init.set(uv_idx);
                             } else if req.value.contains(uv_idx) {
-                                check_js_val(val_ty, &mut my_demands)?;
+                                check_js_val(&val_ty, &mut my_demands)?;
                             } else {
                                 check_not_uninit(val_ty)?;
                                 if matches!(val_ty, RegType::Cell) {
@@ -839,7 +989,7 @@ fn analyze_fn_types(
                 Opcode::Call | Opcode::Construct => {
                     let base = ins[2] as usize;
                     let argc = ins[3] as usize;
-                    for &ty in &state.regs[base..base + 2 + argc] {
+                    for ty in &state.regs[base..base + 2 + argc] {
                         check_js_val(ty, &mut my_demands)?;
                     }
                     state.set(ins[1] as usize, RegType::Any);
@@ -881,7 +1031,7 @@ fn analyze_fn_types(
                         // HostCapResolve(pkg_id, cap_spec): operands MUST be static string constants
                         // matching `meta.package_str` (when attributed) and declared in `CapManifest`.
                         let (RegType::ConstStr(pkg_sid), RegType::ConstStr(cap_sid)) =
-                            (state.get(base), state.get(base + 1))
+                            (*state.get(base), *state.get(base + 1))
                         else {
                             return Err(VerifyError::new(
                                 "inst.cap_operand",
@@ -920,11 +1070,11 @@ fn analyze_fn_types(
                     if bid == 415 {
                         // CallSuperForward reads `fp->regs[0..fp->argc]`; prove every frame register
                         // holds a valid JS value (no UpvalCell or uninitialized closure).
-                        for &ty in &state.regs[0..decoded.num_regs] {
+                        for ty in &state.regs[0..decoded.num_regs] {
                             check_js_val(ty, &mut my_demands)?;
                         }
                     }
-                    for &ty in &state.regs[base..base + argc] {
+                    for ty in &state.regs[base..base + argc] {
                         check_js_val(ty, &mut my_demands)?;
                     }
                     state.set(ins[1] as usize, RegType::Any);
@@ -936,7 +1086,7 @@ fn analyze_fn_types(
                     tidx,
                     &state,
                     leader_states,
-                    leader_non_any,
+                    leader_masks,
                     leader_visited,
                     in_worklist,
                     worklist,
@@ -949,7 +1099,7 @@ fn analyze_fn_types(
                         next_idx,
                         &state,
                         leader_states,
-                        leader_non_any,
+                        leader_masks,
                         leader_visited,
                         in_worklist,
                         worklist,

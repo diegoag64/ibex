@@ -394,6 +394,16 @@ impl Vm {
             }
         }
         self.clear_dirty_caches();
+        // @ref LLP 0007.019#2.2 — expire dormant plans on epoch rollover too.
+        #[cfg(feature = "jit")]
+        {
+            self.state.forward_cache.valid = 0;
+            #[cfg(all(unix, target_arch = "x86_64"))]
+            self.state.invalidate_forward_proofs();
+            self.state.mixed_recipe.shape = 0;
+            self.state.append_path.callee = 0;
+            self.state.method_hints = [[0; 4]; 4];
+        }
         self.state.ctor_proto_shapes = [0; 4];
         self.state.ctor_proto_slots = [0; 4];
         self.state.proxy_get_shapes = [0; 4];
@@ -565,4 +575,146 @@ impl Vm {
         self.locked_down = true;
         self.sync_state_from_heap();
     }
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn forwarding_plans_expire_on_epoch_rollover_and_template_reset() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    let template = vm.capture_realm_template().unwrap();
+    for previous in [0x00ff_ffff, u32::MAX] {
+        vm.shapes.proto_epoch = previous;
+        vm.state.proto_epoch = previous;
+        #[cfg(all(unix, target_arch = "x86_64"))]
+        let generation = vm.state.forward_proof_generation;
+        vm.state.forward_cache.valid = 1;
+        vm.state.mixed_recipe.shape = 123;
+        vm.state.append_path.callee = 456;
+        vm.state.method_hints[0] = [1; 4];
+        vm.shapes.bump_proto_epoch();
+        vm.sync_epoch_and_caches();
+        assert_eq!(vm.state.forward_cache.valid, 0);
+        #[cfg(all(unix, target_arch = "x86_64"))]
+        assert_ne!(vm.state.forward_proof_generation, generation);
+        assert_eq!(vm.state.mixed_recipe.shape, 0);
+        assert_eq!(vm.state.append_path.callee, 0);
+        assert_eq!(vm.state.method_hints[0], [0; 4]);
+    }
+    for _ in 0..2 {
+        #[cfg(all(unix, target_arch = "x86_64"))]
+        let generation = vm.state.forward_proof_generation;
+        vm.state.forward_cache.valid = 1;
+        vm.state.mixed_recipe.shape = 123;
+        vm.state.append_path.callee = 456;
+        vm.state.method_hints[0] = [1; 4];
+        vm.reset_from_template(&template).unwrap();
+        assert_eq!(vm.state.forward_cache.valid, 0);
+        #[cfg(all(unix, target_arch = "x86_64"))]
+        assert_ne!(vm.state.forward_proof_generation, generation);
+        assert_eq!(vm.state.mixed_recipe.shape, 0);
+        assert_eq!(vm.state.append_path.callee, 0);
+        assert_eq!(vm.state.method_hints[0], [0; 4]);
+    }
+}
+
+#[cfg(all(test, unix, target_arch = "x86_64", feature = "jit"))]
+#[test]
+fn resetting_the_same_template_forgets_removed_module_prefixes() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    let template = vm.capture_realm_template().unwrap();
+    vm.reset_from_template(&template).unwrap();
+    let snippet = |s| ibex_compile::compile_source(s, &Default::default()).unwrap();
+    let first = vm.load_module_id(snippet("1")).unwrap();
+    // The marker is only inspected by reset. No guest code runs.
+    vm.state.parent_entries[0] = core::ptr::dangling();
+    vm.state.parent_warm[0] = 192;
+    vm.reset_from_template(&template).unwrap();
+    assert!(vm.state.parent_entries[0].is_null());
+    assert_eq!(vm.state.parent_warm[0], 0);
+    assert_eq!(vm.load_module_id(snippet("2")).unwrap(), first);
+}
+
+#[cfg(all(test, unix, target_arch = "x86_64", feature = "jit"))]
+#[test]
+fn forward_proofs_expire_before_offsets_or_generations_are_reused() {
+    use crate::abi::ForwardProof;
+    use crate::object::alloc_object_with_proto;
+    let mut vm = Vm::new(crate::VmConfig {
+        lockdown: false,
+        ..Default::default()
+    })
+    .unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    vm.collect_minor().unwrap();
+    let proto = vm.roots.intrinsics.object_proto;
+    let dead = alloc_object_with_proto(&mut vm, proto, 4).unwrap();
+    vm.state.forward_layout_keys_used = 1;
+    vm.state.forward_layout_keys.fill(u64::MAX);
+    let old_number = vm.pack_small_value(Value::from_f64(3.125)).unwrap();
+    let before = vm.state.forward_proof_generation;
+    vm.state.normalized_fields[0].generation = before;
+    vm.state.normalized_fields[0].inputs[0][0] = old_number.0;
+    vm.state.pair_proof.constructor = dead.raw();
+    vm.state.step_proof.key = 1;
+    vm.state.step_proof.holder = dead.raw();
+    vm.state.forward_proofs[0] = ForwardProof {
+        generation: before,
+        constructor: dead.raw(),
+        ..Default::default()
+    };
+    vm.collect_minor().unwrap();
+    assert_eq!(vm.state.pair_proof.constructor, 0);
+    assert_eq!(vm.state.step_proof.key, 0);
+    assert_eq!(vm.state.forward_layout_keys, [0; 32]);
+    assert_eq!(vm.state.forward_layout_keys_used, 0);
+    let reused = alloc_object_with_proto(&mut vm, proto, 4).unwrap();
+    let new_number = vm.pack_small_value(Value::from_f64(-7.75)).unwrap();
+    assert_eq!(reused, dead);
+    assert_eq!(new_number, old_number);
+    assert_eq!(vm.unpack_small_value(new_number), Value::from_f64(-7.75));
+    assert_ne!(
+        vm.state.normalized_fields[0].generation,
+        vm.state.forward_proof_generation
+    );
+    assert_ne!(
+        vm.state.forward_proofs[0].generation,
+        vm.state.forward_proof_generation
+    );
+
+    // Poll the real clearing path for a cached arguments value in the nursery.
+    vm.state.args_cache_epoch = vm.state.proto_epoch;
+    vm.state.args_iter_sv = reused.raw();
+    let before = vm.state.forward_proof_generation;
+    crate::fast_paths_w18::sweep_nursery_caches_after_minor_gc(&mut vm);
+    assert_eq!(vm.state.args_cache_epoch, 0);
+    assert_ne!(vm.state.forward_proof_generation, before);
+    let before = vm.state.forward_proof_generation;
+    vm.collect_major().unwrap();
+    assert_ne!(vm.state.forward_proof_generation, before);
+
+    vm.state.forward_layout_keys[31] = 1;
+    vm.state.forward_layout_keys_used = 1;
+    vm.state.pair_proof.constructor = reused.raw();
+    vm.state.step_proof.key = 1;
+    vm.state.forward_proof_generation = u32::MAX;
+    vm.state.normalized_fields[0].generation = 1;
+    vm.state.forward_proofs[0].generation = 1;
+    vm.state.parent_links[5].generation = 1;
+    vm.state.parent_links[5].parent_slot = 8;
+    vm.state.parent_methods[7].generation = 1;
+    vm.state.parent_methods[7].second_slot = 12;
+    vm.state.invalidate_forward_proofs();
+    assert_eq!(vm.state.forward_layout_keys[31], 0);
+    assert_eq!(vm.state.pair_proof.constructor, 0);
+    assert_eq!(vm.state.step_proof.key, 0);
+    assert_eq!(vm.state.forward_proof_generation, 1);
+    assert_eq!(vm.state.normalized_fields[0].generation, 0);
+    assert_eq!(vm.state.normalized_fields[0].inputs[0], [0; 3]);
+    assert_eq!(vm.state.forward_proofs[0].generation, 0);
+    assert_eq!(vm.state.forward_proofs[0].constructor, 0);
+    assert_eq!(vm.state.parent_links[5].generation, 0);
+    assert_eq!(vm.state.parent_links[5].parent_slot, 0);
+    assert_eq!(vm.state.parent_methods[7].generation, 0);
+    assert_eq!(vm.state.parent_methods[7].second_slot, 0);
 }

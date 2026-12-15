@@ -193,15 +193,53 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — private data fields cannot intercept a read or write.
+    // After a successful assignment to this.#x its result is the field value,
+    // including the short-circuit path of a logical assignment.
+    fn returns_assigned_field(&self, expr: &Expression<'a>, ret: &ReturnStatement<'a>) -> bool {
+        let Expression::AssignmentExpression(assign) = expr.without_parentheses() else {
+            return false;
+        };
+        let AssignmentTarget::PrivateFieldExpression(target) = &assign.left else {
+            return false;
+        };
+        let Some(Expression::PrivateFieldExpression(read)) = &ret.argument else {
+            return false;
+        };
+        if !matches!(target.object, Expression::ThisExpression(_))
+            || !matches!(read.object, Expression::ThisExpression(_))
+        {
+            return false;
+        }
+        let refs = &self.analysis.private_refs;
+        let (class, index) = refs[&target.span.start];
+        let field = &self.analysis.classes[class as usize].privates[index as usize];
+        refs[&read.span.start] == (class, index)
+            && !field.is_static
+            && field.kind == crate::scope::PrivateKind::Field
+    }
+
     pub fn statements_non_hoisted(&mut self, statements: &[Statement<'a>]) -> Result<()> {
         let mark = self.mark();
-        for statement in statements {
+        let mut rest = statements.iter();
+        while let Some(statement) = rest.next() {
             let is_deferred_fn = matches!(statement, Statement::FunctionDeclaration(f) if f.body.is_some()
                 && f.scope_id
                     .get()
                     .and_then(|s| self.analysis.function_ids.get(&s))
                     .is_some_and(|fid| self.analysis.deferred_fn_decls.contains(fid)));
-            if hoisted_function(statement).is_none() || is_deferred_fn {
+            if let Statement::ExpressionStatement(expr) = statement
+                && let Some(Statement::ReturnStatement(ret)) = rest.as_slice().first()
+                && self.id != 0
+                && !self.is_resumable()
+                && self.returns_assigned_field(&expr.expression, ret)
+            {
+                let value = self.expr(&expr.expression)?;
+                let prev = self.ir.set_span(Some(ret.span.start));
+                self.abrupt(Abrupt::Return, Some(value))?;
+                self.ir.set_span(prev);
+                rest.next();
+            } else if hoisted_function(statement).is_none() || is_deferred_fn {
                 self.stmt(statement)?;
             }
             self.release(mark);

@@ -5,6 +5,78 @@
  * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — call/closure/exception slice
  */
 
+/* @ref LLP 0032.002#2.2 — do not publish the pending frame until the
+ * unused part of its register window has been filled with undefined. */
+#define ENTER_CLOSURE_FRAME(meta_, id_, next_, code_, regs_) do { \
+    if (__builtin_expect((meta_)->aot_fn != NULL, 0)) { \
+        slow_aot_fn = (meta_)->aot_fn; slow_aot_nxt = (next_); slow_aot_code = (code_); \
+        goto L_call_aot_slow; \
+    } \
+    IBEX_JIT_MAYBE_CALL(id_, next_, code_) \
+    fp = (next_); regs = (regs_); ics = (meta_)->ics; \
+    if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(code_); } \
+    NEXT_AT(code_); \
+} while (0)
+
+#if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+#define ROUTE_CLOSURE_FRAME(meta_, id_, code_, regs_, argc_, size_) do { \
+    if (__builtin_expect(vm->shared_frames, 1)) { \
+        frame_size = (size_); frame_argc = (argc_); \
+        frame_meta = (meta_); frame_id = (id_); frame_code = (code_); frame_regs = (regs_); \
+        goto L_enter_closure; \
+    } \
+} while (0)
+#else
+#define ROUTE_CLOSURE_FRAME(meta_, id_, code_, regs_, argc_, size_) ((void)0)
+#endif
+
+#define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, call_len_, argc_, allow_retry_, init_args_) \
+    do { \
+        if (__builtin_expect(((callee_v_) & PTAG_MASK) == PTAG_OBJECT, 1)) { \
+            uint64_t _cl_hdr; memcpy(&_cl_hdr, cage + (uint32_t)(callee_v_), 8); \
+            if (__builtin_expect((uint8_t)_cl_hdr == CELL_CLOSURE, 1)) { \
+                uint32_t _cl_mod; memcpy(&_cl_mod, cage + (uint32_t)(callee_v_) + 20, 4); \
+                if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) { \
+                    uint32_t _fn_id = (uint32_t)(_cl_hdr >> 32); \
+                    if (__builtin_expect(_fn_id >= vm->num_funcs, 0)) { \
+                        vm->status = DISPATCH_VERIFY_ERR; vm->fp = fp; return DISPATCH_VERIFY_ERR; \
+                    } \
+                    FuncExecMeta *_fm = &vm->funcs[_fn_id]; \
+                    if (__builtin_expect((_fm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) { \
+                        const uint8_t *_code = _fm->code; \
+                        if (__builtin_expect(_code == NULL, 0)) { \
+                            if (allow_retry_) { slow_fn_id = _fn_id; goto L_verify_and_retry; } \
+                            PREP_SLOW(); _code = ibex_slow_verify_fn(vm, _fn_id); \
+                            if (!_code) return vm->status; \
+                            cage = vm->cage_base; \
+                        } \
+                        CallFrame *_nxt = fp + 1; \
+                        uint64_t *new_regs = regs + fp->num_regs; \
+                        uint16_t nregs = _fm->num_regs; \
+                        uint32_t _argc = (uint32_t)(argc_); \
+                        uint16_t _fregs = _argc > (uint32_t)nregs ? (uint16_t)_argc : nregs; \
+                        if (__builtin_expect((_nxt < vm->frames_end) & ((size_t)(vm->reg_stack_end - new_regs) >= (size_t)_fregs), 1)) { \
+                            init_args_; \
+                            _nxt->saved_ip = (ret_ip_); \
+                            _nxt->saved_regs = regs; \
+                            _nxt->saved_ics = ics; \
+                            _nxt->regs = new_regs; \
+                            _nxt->closure = (callee_v_); \
+                            _nxt->this_val = (this_v_); \
+                            uint64_t _fmeta = (uint64_t)_fn_id | ((uint64_t)_fregs << 32) | ((uint64_t)(dst_) << 48) | ((uint64_t)(call_len_) << 56); \
+                            memcpy(&_nxt->fn_id, &_fmeta, 8); \
+                            _nxt->argc = _argc; \
+                            _nxt->mod_id = _cl_mod; \
+                            ROUTE_CLOSURE_FRAME(_fm, _fn_id, _code, new_regs, _argc, _fregs); \
+                            if (_argc < nregs) fill_undef_regs(new_regs, _argc, nregs); \
+                            ENTER_CLOSURE_FRAME(_fm, _fn_id, _nxt, _code, new_regs); \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
+
     OP_LABEL(OP_RET, ret) {
         uint64_t ret_v = regs[ip[1]];
         if (__builtin_expect((int32_t)fp->mod_id < 0 && (ret_v & PTAG_MASK) != PTAG_OBJECT, 0)) {
@@ -73,6 +145,19 @@
         fp--;
         regs = pregs;
         ics = pics;
+#if defined(IBEX_JIT) && defined(__x86_64__)
+        /* @ref LLP 0032.002#2.4 — reload every operand after the preceding
+         * call. The continuation must still pass its original receiver. */
+        const FuncExecMeta *caller = vm->funcs + fp->fn_id;
+        if (__builtin_expect(caller->init_kind == RETURN_APPEND, 0) && budget > 2u &&
+            nip == caller->code + (caller->init_data >> 24) && regs[nip[2]] == fp->this_val) {
+            uint32_t hits = append_calls(vm, fp, caller, budget);
+            if (hits) {
+                budget -= hits * 2u;
+                nip = append_resume(caller->code, caller->init_data, hits);
+            }
+        }
+#endif
         NEXT_AT(nip);
     }
 
@@ -98,12 +183,116 @@
         NEXT_AT(ip + OP_LEN_GET_UPVAL);
     }
     OP_LABEL(OP_GET_UPVALS, get_upvals) {
+        /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — closure captures mix cells and ordinary pointers */
+        static const uint64_t capture_tags[STAG_MASK + 1u] = {
+            [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
+            [STAG_BIGINT] = PTAG_BIGINT, [STAG_CELL] = PTAG_CELL,
+        };
         uint32_t cl_off = (uint32_t)fp->closure;
         const uint8_t *src = cage + cl_off + 24 + (size_t)ip[2] * 4u;
-        for (uint32_t i = 0; i < ip[3]; i++) {
-            uint32_t sv; memcpy(&sv, src + (size_t)i * 4u, 4);
-            regs[ip[1] + i] = unpack_sv(cage, sv);
+        uint64_t *dst = regs + ip[1];
+        uint32_t count = ip[3];
+        uint32_t i = 0;
+#if defined(IBEX_JIT) && defined(__SSE2__)
+        /* Hot lexical environments often contain just object and cell pointers.
+         * Their register tags differ by one bit of the compact tag. Reject
+         * a group with unsupported tags before storing any lane so the pair loop can resume. */
+        _Static_assert(STAG_OBJECT == 0u && (PTAG_OBJECT | ((uint64_t)STAG_CELL << 48)) == PTAG_CELL,
+                       "object and cell capture tags");
+        uint32_t end = vm->jit_stubs && count >= 4 ? count : 0;
+        /* @ref LLP 0001#3.1 — mask tags before narrowing. Check all
+         * sixteen tags before publishing any value. A miss can still use
+         * the four-lane decoder, including its integer path. */
+        if (end >= 16u && vm->wide_captures) {
+            for (; i + 16u <= end; i += 16u) {
+                __m128i values[4], tags[4];
+                memcpy(values, src + (size_t)i * 4u, sizeof(values));
+                for (unsigned j = 0; j < 4; ++j) {
+                    tags[j] = _mm_and_si128(values[j], _mm_set1_epi32(STAG_MASK));
+                }
+                __m128i first = _mm_packs_epi32(tags[0], tags[1]);
+                __m128i last = _mm_packs_epi32(tags[2], tags[3]);
+                __m128i all = _mm_packs_epi16(first, last);
+                __m128i objects = _mm_cmpeq_epi8(all, _mm_setzero_si128());
+                __m128i cells = _mm_cmpeq_epi8(all, _mm_set1_epi8(STAG_CELL));
+                if (_mm_movemask_epi8(_mm_or_si128(objects, cells)) != 0xffff) break;
+                for (unsigned j = 0; j < 4; ++j) {
+                    __m128i hi = _mm_or_si128(_mm_slli_epi32(tags[j], 16), _mm_set1_epi32((int)(PTAG_OBJECT >> 32)));
+                    __m128i lo = _mm_xor_si128(tags[j], values[j]);
+                    __m128i left = _mm_unpacklo_epi32(lo, hi);
+                    __m128i right = _mm_unpackhi_epi32(lo, hi);
+                    memcpy(dst + i + 4u * j, &left, sizeof(left));
+                    memcpy(dst + i + 4u * j + 2u, &right, sizeof(right));
+                }
+            }
         }
+        for (; i < end; i += 4u) {
+            /* @ref LLP 0001#3.1 — overlap the final partial group. The closure
+             * source is disjoint from the register file. A mixed group falls
+             * back at its first lane, including any repeated lanes. */
+            if (i + 4u > end) i = end - 4u;
+            __m128i values;
+            memcpy(&values, src + (size_t)i * 4u, sizeof(values));
+            __m128i tags = _mm_and_si128(values, _mm_set1_epi32(STAG_MASK));
+            __m128i objects = _mm_cmpeq_epi32(tags, _mm_setzero_si128());
+            __m128i cells = _mm_cmpeq_epi32(tags, _mm_set1_epi32(STAG_CELL));
+            __m128i pointers = _mm_or_si128(objects, cells);
+            if (__builtin_expect(_mm_movemask_epi8(pointers) != 0xffff, 0)) {
+                __m128i numeric = _mm_cmpeq_epi32(tags, _mm_set1_epi32(STAG_SMI));
+                if (_mm_movemask_epi8(_mm_or_si128(pointers, numeric)) != 0xffff) break;
+                __m128i high = _mm_or_si128(_mm_slli_epi32(tags, 16), _mm_set1_epi32((int)(PTAG_OBJECT >> 32)));
+                __m128i low = _mm_xor_si128(tags, values);
+                /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — sign-extend each 29-bit integer before exact double conversion.
+                 * Duplicate each pointer mask across its two 32-bit halves. */
+                __m128i ints = _mm_srai_epi32(values, 3);
+                __m128i left = _mm_unpacklo_epi32(low, high);
+                __m128i right = _mm_unpackhi_epi32(low, high);
+                __m128i lo_numbers = _mm_castpd_si128(_mm_cvtepi32_pd(ints));
+                __m128i hi_numbers = _mm_castpd_si128(_mm_cvtepi32_pd(_mm_srli_si128(ints, 8)));
+                __m128i lo_select = _mm_unpacklo_epi32(pointers, pointers);
+                __m128i hi_select = _mm_unpackhi_epi32(pointers, pointers);
+                left = _mm_or_si128(_mm_and_si128(left, lo_select), _mm_andnot_si128(lo_select, lo_numbers));
+                right = _mm_or_si128(_mm_and_si128(right, hi_select), _mm_andnot_si128(hi_select, hi_numbers));
+                memcpy(dst + i, &left, sizeof(left));
+                memcpy(dst + i + 2, &right, sizeof(right));
+                continue;
+            }
+            __m128i hi = _mm_or_si128(_mm_slli_epi32(tags, 16), _mm_set1_epi32((int)(PTAG_OBJECT >> 32)));
+            __m128i lo = _mm_xor_si128(tags, values);
+            __m128i pair = _mm_unpacklo_epi32(lo, hi);
+            memcpy(dst + i, &pair, sizeof(pair));
+            pair = _mm_unpackhi_epi32(lo, hi);
+            memcpy(dst + i + 2, &pair, sizeof(pair));
+        }
+#endif
+        for (; i + 1u < count; i += 2u) {
+            uint32_t x, y;
+            memcpy(&x, src + (size_t)i * 4u, 4);
+            memcpy(&y, src + (size_t)i * 4u + 4u, 4);
+            uint64_t xt = capture_tags[x & STAG_MASK], yt = capture_tags[y & STAG_MASK];
+            /* Pointer tags share the high bit. Other entries are zero. */
+            if (__builtin_expect((xt & yt) == 0u, 0)) break;
+            dst[i] = xt | (uint64_t)(x & ~STAG_MASK);
+            dst[i + 1u] = yt | (uint64_t)(y & ~STAG_MASK);
+        }
+        for (; i < count; i++) {
+            uint32_t sv; memcpy(&sv, src + (size_t)i * 4u, 4);
+            /* Keep mixed numeric captures off the decoder's indirect branch. */
+            if (__builtin_expect((sv & STAG_MASK) == STAG_SMI, 1)) {
+                dst[i] = f64_to_u64((double)((int32_t)sv >> 3));
+            } else {
+                dst[i] = unpack_sv(cage, sv);
+            }
+        }
+#ifdef IBEX_JIT
+        /* @ref LLP 0032.003#2.3 — the capture prefix has committed, with no backedge tick. */
+        if (__builtin_expect(vm->jit_loops != NULL && fp->fn_id < vm->num_funcs
+                && vm->jit_loops[fp->fn_id].entry, 0)) {
+            ip += OP_LEN_GET_UPVALS;
+            sh_u32 = fp->fn_id;
+            goto L_try_jit_region;
+        }
+#endif
         NEXT_AT(ip + OP_LEN_GET_UPVALS);
     }
 
@@ -160,10 +349,13 @@
                 if (argc >= 1u) new_regs[0] = regs[base + 2];
                 if (argc >= 2u) new_regs[1] = regs[base + 3];
                 if (argc >= 3u) new_regs[2] = regs[base + 4];
+            } else if (__builtin_expect(argc <= 8u, 1)) {
+                /* @ref LLP 0032.002#2.2 — disjoint frames, identical values in overlapping copies. */
+                memcpy(new_regs, regs + base + 2, 4 * sizeof(uint64_t));
+                memcpy(new_regs + argc - 4, regs + base + 2 + argc - 4, 4 * sizeof(uint64_t));
             } else {
-                for (uint32_t _i = 0; _i < argc; _i++) new_regs[_i] = regs[base + 2 + _i];
+                memcpy(new_regs, regs + base + 2, argc * sizeof(uint64_t));
             }
-            if ((uint32_t)argc < nregs) fill_undef_regs(new_regs, argc, nregs);
         });
         slow_callee = callee_v; slow_this = regs[base + 1];
         slow_args = &regs[base + 2]; slow_argc = argc;
@@ -175,7 +367,9 @@
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
         CallFrame *cnxt = NULL;
         const uint8_t *ccode = NULL;
-        if (__builtin_expect(ibex_try_construct_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CONSTRUCT, dst, base, argc, &cnxt, &ccode), 1)) {
+        int ck = ibex_try_construct_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CONSTRUCT,
+                                        dst, base, argc | ((uint64_t)budget << 8), &cnxt, &ccode);
+        if (__builtin_expect(ck == 1, 1)) {
             FuncExecMeta *cfm = &vm->funcs[cnxt->fn_id];
             if (__builtin_expect(cfm->aot_fn != NULL, 0)) {
                 slow_aot_fn = cfm->aot_fn; slow_aot_nxt = cnxt; slow_aot_code = ccode;
@@ -183,6 +377,11 @@
             }
             fp = cnxt; regs = cnxt->regs; ics = cfm->ics;
             if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ccode); }
+            NEXT_AT(ccode);
+        }
+        if (ck >= 2) {
+            /* @ref LLP 0007.019#2.2 — charge the exact number of guest entries. */
+            budget -= (uint32_t)ck - 1u;
             NEXT_AT(ccode);
         }
         if ((regs[base] & PTAG_MASK) == PTAG_OBJECT) {
@@ -203,6 +402,16 @@
                     && ibex_try_new_set_from_array_fast(vm, cage, regs[base + 2], &ar)) {
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                } else if (argc >= 1u && nbid == BID_PROMISE_CTOR) {
+                    uint32_t _tb = budget; int pk = ibex_try_construct_promise_fast(vm, cage, fp, ip + OP_LEN_CONSTRUCT, regs[base + 2], &_tb, &ar); budget = _tb;
+                    cage = vm->cage_base;
+                    if (pk == 1) {
+                        regs[dst] = ar;
+                        NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                    } else if (pk == 2) {
+                        if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+                        return vm->status;
+                    }
                 }
             }
         }
@@ -267,14 +476,14 @@
                 if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
                 NEXT_AT(scode);
             }
-            if (bid == BID_CALL_SUPER) {
+            if (bid == BID_CALL_SUPER || bid == BID_CALL_SUPER_SPREAD) {
                 uint64_t br;
                 if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
                     regs[dst] = br;
                     NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
                 }
             }
-        } else if (bid == BID_OBJECT_REST && argc >= 2u && argc <= 4u) {
+        } else if (bid == BID_OBJECT_REST && argc >= 2u && argc <= 7u) {
             uint64_t rr;
             if (__builtin_expect(ibex_try_object_rest_fast(vm, cage, &regs[base], argc, &rr), 1)) {
                 regs[dst] = rr;
@@ -292,11 +501,23 @@
                 regs[dst] = awr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == BID_FOR_IN_KEYS || bid == BID_TAG_ARGUMENTS_OBJ || bid == BID_REGEXP_LIT_TEST || bid == BID_REGEXP_CTOR || bid == BID_CREATE_DATA_PROPERTY || bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_REFLECT_GET || bid == BID_COPY_DATA_PROPERTIES) {
+        } else if (bid == BID_FOR_IN_KEYS || bid == BID_TAG_ARGUMENTS_OBJ || bid == BID_REGEXP_LIT_TEST || bid == BID_REGEXP_CTOR || bid == BID_CREATE_DATA_PROPERTY || bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_REFLECT_GET || bid == BID_COPY_DATA_PROPERTIES || bid == BID_OBJECT_ASSIGN || bid == BID_ITER_REST) {
             uint64_t br;
             if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
                 regs[dst] = br;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+            if (bid == BID_ARRAY_APPEND_ITERABLE && argc == 2u) {
+                uint32_t _tb = budget; int ak = ibex_try_array_append_iterable_w24(vm, cage, fp, ip + OP_LEN_CALL_BUILTIN, regs[base], regs[base + 1], &_tb); budget = _tb;
+                cage = vm->cage_base;
+                if (ak == 1) {
+                    regs[dst] = ETAG_UNDEFINED;
+                    NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+                }
+                if (ak == 2) {
+                    if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+                    return vm->status;
+                }
             }
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
@@ -311,23 +532,33 @@
     OP_LABEL(OP_CALL0, call0) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
-        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL0, dst, OP_LEN_CALL0, 0u, 1, {
-            if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
-            else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
-            else { fill_undef_regs(new_regs, 0, nregs); }
-        });
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL0, dst, OP_LEN_CALL0, 0u, 1, {});
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_args = NULL; slow_argc = 0u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL0;
         goto L_call_native_slow;
     }
 
+/* @ref LLP 0007.019#2.2 — probe only after the closure and both
+ * stack bounds have been checked. Leave the last tick to normal entry. */
+#ifdef IBEX_JIT
+#define TRY_UNARY_PREDICATE(ret_) do { \
+    if (__builtin_expect(_fm->init_kind == UNARY_PREDICATE, 0) && budget > 1u && !_fm->aot_fn && \
+        vm->jit_fns && !vm->jit_fns[_fn_id] && vm->jit_hotness[_fn_id] == 0xffffu && \
+        try_unary_predicate(vm, cage, _fm, regs[ip[3]], regs + dst)) { \
+        --budget; \
+        NEXT_AT(ret_); \
+    } \
+} while (0)
+#else
+#define TRY_UNARY_PREDICATE(ret_) ((void)0)
+#endif
     OP_LABEL(OP_CALL1, call1) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL1, dst, OP_LEN_CALL1, 1u, 1, {
+            TRY_UNARY_PREDICATE(ip + OP_LEN_CALL1);
             new_regs[0] = regs[ip[3]];
-            if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_abuf[0] = regs[ip[3]]; slow_args = slow_abuf; slow_argc = 1u;
@@ -335,13 +566,32 @@
         goto L_call_native_slow;
     }
 
+#undef TRY_UNARY_PREDICATE
+
+/* @ref LLP 0007.019#2.2 — TRY_CALL_CLOSURE verified the same-module
+ * closure and stack space. Only the two input registers are initialized.
+ * A miss builds the frame normally. A hit charges the factory, constructor
+ * and forwarded initializer together before continuing in the caller. */
+#ifdef IBEX_JIT
+#define TRY_RECORD_FACTORY(ret_) do { \
+    if (_fm->init_kind == INIT_RECORD_UPDATES && budget > 3u && \
+        !_fm->aot_fn && vm->jit_fns && !vm->jit_fns[_fn_id] && vm->jit_hotness[_fn_id] == 0xffffu && \
+        ibex_init_factory(vm, cage, _fm, _nxt, new_regs, regs + dst)) { \
+        budget -= 3u; \
+        NEXT_AT(ret_); \
+    } \
+} while (0)
+#else
+#define TRY_RECORD_FACTORY(ret_) ((void)0)
+#endif
+
     OP_LABEL(OP_CALL2, call2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
             new_regs[0] = regs[ip[3]];
             new_regs[1] = regs[ip[4]];
-            if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
+            TRY_RECORD_FACTORY(ip + OP_LEN_CALL2);
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]];
@@ -355,7 +605,6 @@
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL3, dst, OP_LEN_CALL3, 3u, 1, {
             new_regs[0] = regs[ip[3]]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
-            if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]]; slow_abuf[2] = regs[ip[5]];
@@ -367,11 +616,7 @@
     OP_LABEL(OP_CALL_THIS0, call_this0) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
-        TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS0, dst, OP_LEN_CALL_THIS0, 0u, 1, {
-            if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
-            else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
-            else { fill_undef_regs(new_regs, 0, nregs); }
-        });
+        TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS0, dst, OP_LEN_CALL_THIS0, 0u, 1, {});
         slow_callee = callee_v; slow_this = this_v;
         slow_args = NULL; slow_argc = 0u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS0;
@@ -381,12 +626,42 @@
     OP_LABEL(OP_CALL_THIS1, call_this1) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+        uint64_t a0 = regs[ip[4]];
+#ifdef IBEX_JIT
+        /* @ref LLP 0003#2 — use the fixed arity and the live native ID.
+         * Keep all slow operands ready if the matcher declines. */
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
+            uint64_t header;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
+                    && (uint32_t)(header >> 32) == BID_REGEXP_EXEC, 0) && !vm->no_regexp_route) {
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+                uint64_t result = ETAG_UNDEFINED;
+                if (ibex_direct_exec(vm, cage, this_v, slow_args, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+                goto L_dispatch_regexp_miss;
+            }
+        }
+#endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
-            new_regs[0] = regs[ip[4]];
-            if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
+            new_regs[0] = a0;
         });
+        if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
+            uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
+            if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_ARRAY_IS_ARRAY, 0)) {
+                uint64_t ar_res;
+                if (inline_try_array_is_array(vm, cage, a0, &ar_res)) {
+                    regs[dst] = ar_res;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+            }
+        }
         slow_callee = callee_v; slow_this = this_v;
-        slow_abuf[0] = regs[ip[4]]; slow_args = slow_abuf; slow_argc = 1u;
+        slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
         goto L_call_native_slow;
     }
@@ -394,10 +669,30 @@
     OP_LABEL(OP_CALL_THIS2, call_this2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+#ifdef IBEX_JIT
+        /* @ref LLP 0003#2 — same contract for two-argument replace. */
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
+            uint64_t header;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
+                    && (uint32_t)(header >> 32) == BID_STRING_REPLACE, 0) && !vm->no_regexp_route) {
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = regs[ip[4]]; slow_abuf[1] = regs[ip[5]];
+                slow_args = slow_abuf; slow_argc = 2u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS2;
+                uint64_t result = ETAG_UNDEFINED;
+                if (ibex_direct_replace(vm, cage, this_v, slow_args, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS2);
+                }
+                goto L_dispatch_regexp_miss;
+            }
+        }
+#endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS2, dst, OP_LEN_CALL_THIS2, 2u, 1, {
             new_regs[0] = regs[ip[4]];
             new_regs[1] = regs[ip[5]];
-            if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
+            TRY_RECORD_FACTORY(ip + OP_LEN_CALL_THIS2);
         });
         slow_callee = callee_v; slow_this = this_v;
         slow_abuf[0] = regs[ip[4]]; slow_abuf[1] = regs[ip[5]];
@@ -413,6 +708,23 @@
     OP_LABEL(OP_CALL_PROP2, call_prop2) { sh_u8 = ip[7]; goto L_call_prop2_body; }
     OP_LABEL(OP_CALL_PROP2_8, call_prop2_8) { sh_u8 = ip[6]; goto L_call_prop2_body; }
     OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
+#ifdef IBEX_JIT
+        if (vm->funcs[fp->fn_id].init_kind == INIT_ARGUMENT_FOLD) {
+            const FuncExecMeta *fold = &vm->funcs[fp->fn_id];
+            uint64_t list;
+            if (init_argument_fold(vm, cage, fp, budget, &list)) {
+                const uint8_t *ret = fold->code + fold->init_data;
+                budget -= 2u * fp->argc;
+                regs[ret[1]] = list;
+                NEXT_AT(ret);
+            }
+        }
+        if ((int32_t)fp->mod_id < 0 && vm->funcs[fp->fn_id].init_kind == INIT_FORWARD && budget > 1u) {
+            sh_next = ip + OP_LEN_NEW_REST_ARRAY;
+            goto L_forward_init_body;
+        }
+L_materialize_rest: ;
+#endif
         uint64_t r;
         if (__builtin_expect(ibex_try_new_rest_array_fast(vm, cage, fp, ip[2], &r), 1)) {
             regs[ip[1]] = r;
@@ -446,6 +758,15 @@
         if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, regs[ip[1]]), 1)) {
             NEXT_AT(ip + OP_LEN_ITER_CLOSE);
         }
+        uint32_t _tb = budget; int ck = ibex_try_iter_close_closure_fast(vm, cage, fp, ip + OP_LEN_ITER_CLOSE, regs[ip[1]], ip[2], &_tb); budget = _tb;
+        cage = vm->cage_base;
+        if (__builtin_expect(ck == 1, 1)) {
+            NEXT_AT(ip + OP_LEN_ITER_CLOSE);
+        }
+        if (__builtin_expect(ck == 2, 0)) {
+            if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+            return vm->status;
+        }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         ibex_slow_iter_close(vm, regs[ip[1]], ip[2]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
@@ -455,6 +776,15 @@
         uint32_t r = 0u;
         if (__builtin_expect(ibex_rt_instanceof_fast(vm, cage, regs[ip[2]], regs[ip[3]], &r), 1)) {
             regs[ip[1]] = ETAG_BOOL | r;
+#ifdef IBEX_JIT
+            /* @ref LLP 0032.003#2.3 — enter a chain only after the actual test. */
+            if (__builtin_expect(!r && vm->jit_loops != NULL &&
+                    fp->fn_id < vm->num_funcs && vm->jit_loops[fp->fn_id].entry, 0)) {
+                ip += OP_LEN_INSTANCE_OF;
+                sh_u32 = fp->fn_id;
+                goto L_try_jit_region;
+            }
+#endif
             NEXT_AT(ip + OP_LEN_INSTANCE_OF);
         }
         PREP_SLOW();
@@ -465,7 +795,12 @@
     }
     OP_LABEL(OP_IN, in_op) {
         uint64_t kv = regs[ip[2]], ov = regs[ip[3]];
-        if (__builtin_expect(inline_in_dense_array(vm, cage, kv, ov), 1)) {
+        uint64_t in_r;
+        if (__builtin_expect(ibex_try_in_obj_str_fast(vm, cage, kv, ov, &in_r), 1)) {
+            regs[ip[1]] = in_r;
+            NEXT_AT(ip + OP_LEN_IN);
+        }
+        if (__builtin_expect(inline_in_dense_array(vm, cage, kv, ov), 0)) {
             regs[ip[1]] = ETAG_TRUE;
             NEXT_AT(ip + OP_LEN_IN);
         }

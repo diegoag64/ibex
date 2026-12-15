@@ -83,6 +83,9 @@ impl Vm {
             ));
         }
         let was_oom = self.heap.is_oom_latched();
+        // Restore can replace cage contents before a later budget check fails.
+        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        self.state.invalidate_forward_proofs();
         let dst_old_start = self
             .heap
             .restore_template_regions(
@@ -147,6 +150,7 @@ impl Vm {
         self.iter_obj_shape = tmpl.iter_obj_shape;
         self.iter_result_shape = tmpl.iter_result_shape;
         self.match_props_shape = 0;
+        self.state.match_props_shape = 0;
         self.fast_array_iter_epoch = 0;
         self.construct_targets.clear();
         self.join.clear();
@@ -179,6 +183,14 @@ impl Vm {
                 .iter()
                 .zip(tmpl.modules.iter())
                 .all(|(cur, tm)| Arc::ptr_eq(&cur.bytes, &tm.bytes));
+
+        // @ref LLP 0032.002#2.1 — a snippet can reuse a module number with
+        // different argument moves even if the template kept every shape.
+        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        if !can_reuse_modules || self.modules.len() != tmpl.modules.len() {
+            self.state.parent_entries.fill(core::ptr::null());
+            self.state.parent_warm.fill(0);
+        }
 
         if can_reuse_modules {
             if self.modules.len() > tmpl.modules.len() {
@@ -245,6 +257,32 @@ impl Vm {
                         m.funcs[fi].aot_fn = aot_fn;
                     }
                 }
+                #[cfg(feature = "jit")]
+                {
+                    m.batch_sample = Default::default();
+                    // @ref LLP 0032.003#2.3 — the first per-function array holds switches. Only literal regions depend on cached strings.
+                    if let Some(table) = m.jit_loops.as_mut()
+                        && tm.mod_strings.iter().any(|s| s.is_null())
+                    {
+                        use ibex_bc::Opcode;
+                        let view = ibex_bc::ModuleView { bytes: &tm.bytes, header: tm.header };
+                        for (region, meta) in table.iter_mut().zip(tm.func_metas.iter()) {
+                            if region.entry.is_none() {
+                                continue;
+                            }
+                            let header = view.function_code(meta)
+                                .and_then(|bytes| bytes.get(region.header as usize))
+                                .and_then(|&op| Opcode::from_u8(op));
+                            if matches!(header, None | Some(Opcode::LoadStr | Opcode::LoadStr8 | Opcode::LoadStr16)) {
+                                region.entry = None;
+                            }
+                        }
+                    }
+                    if !shapes_unchanged {
+                        m.jit_fns.fill(None);
+                        m.jit_hotness.fill(16u16);
+                    }
+                }
                 m.mod_str_atoms.copy_from_slice(&tm.mod_str_atoms);
                 self.roots.mod_strings[mid].copy_from_slice(&tm.mod_strings);
                 for (oid, slots) in tm.obj_tmpl_slots.iter().enumerate() {
@@ -300,6 +338,7 @@ impl Vm {
                         num_upvalues: meta.num_upvalues,
                         num_ics: meta.num_ics,
                         flags: meta.flags,
+                        pad0: 0,
                         ctor_inline_cap: 0,
                         pad1: 0,
                     });
@@ -369,6 +408,24 @@ impl Vm {
                     preverified: tm.preverified,
                     entry_func: tm.entry_func,
                     declared_caps: tm.declared_caps.clone(),
+                    #[cfg(feature = "jit")]
+                    jit_fns: vec![None; nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_hotness: vec![16u16; nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_evictions: vec![0u8; nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_despec_pcs: vec![Vec::new(); nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_osr_fns: Vec::new(),
+                    #[cfg(feature = "jit")]
+                    jit_reads: None,
+                    #[cfg(feature = "jit")]
+                    batch_sample: Default::default(),
+                    #[cfg(feature = "jit")]
+                    jit_loops: None,
                 });
             }
         }
@@ -491,6 +548,7 @@ impl Vm {
                 regexp_lit_cache,
                 regexp_lit_cache_gc,
                 last_template_id,
+                regexp_trial: _regexp_trial_preserved,
                 regexp_scratch,
                 external_natives: _ext_natives_restored,
                 join: _join_cleared,
@@ -511,6 +569,16 @@ impl Vm {
                 ephemeral_pic_dirty,
                 subsystems: _subsystems_preserved,
                 host_seam_registry,
+                #[cfg(feature = "jit")]
+                jit_compile_hook: _jit_compile_preserved,
+                #[cfg(feature = "jit")]
+                jit_osr_hook: _jit_osr_preserved,
+                #[cfg(feature = "jit")]
+                jit_lifecycle_hook: _jit_lifecycle_preserved,
+                #[cfg(feature = "jit")]
+                jit_engine_state: _jit_engine_preserved,
+                #[cfg(feature = "jit")]
+                jit_hotness_threshold: _jit_hotness_preserved,
             } = self;
             *host_seam_registry = None;
 
@@ -550,9 +618,15 @@ impl Vm {
                 template_cache_bytes: _template_cache_bytes_cleared,
                 live_object_shapes,
                 live_object_shapes_committed,
+                jit_root_stack,
+                jit_root_active_len,
+                jit_handles,
             } = roots;
 
             *active_frames = 0;
+            *jit_root_active_len = 0;
+            jit_root_stack.fill(Value::UNDEFINED);
+            jit_handles.clear();
             handles.clear();
             if handles.capacity() > 256 {
                 handles.shrink_to(64);
@@ -626,6 +700,9 @@ impl Vm {
                 if (dirty & 1024) != 0 { caches.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
                 if (dirty & 2048) != 0 { caches.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
                 if (dirty & 4096) != 0 { caches.json_pred.fill(crate::abi::JsonKeyPredEntry::default()); }
+                if dirty & (1 | 2 | 4 | 16) != 0 {
+                    caches.lookup_blocks.fill(0);
+                }
                 *caches_dirty = 0;
             }
             has_nursery_pic_holders.set(false);
@@ -695,7 +772,7 @@ impl Vm {
         self.state.string_split_clean_epoch = 0;
         self.state.regexp_split_valid_epoch = 0;
         self.state.args_cache_epoch = 0;
-        self.state.args_shapes = [0; 9];
+        self.state.args_shapes = [0; 17];
         self.state.str_append_ext_id = u32::MAX;
         self.state.str_append_base = core::ptr::null_mut();
         self.state.obj_len_slots = [0; 4];
@@ -720,7 +797,17 @@ impl Vm {
         self.state.pad0 = TURN_IDLE;
         self.state.pad1 = 0;
         self.state.nursery_epoch_refs = 0;
+        self.bump_obj_hash_epoch();
         self.state.aot_depth = 0;
+        if !self.roots.jit_root_stack.is_empty() {
+            self.state.jit_root_sp = self.roots.jit_root_stack.as_mut_ptr() as *mut u64;
+        }
+        #[cfg(feature = "jit")]
+        {
+            self.state.jit_depth = 0;
+            self.state.map_key_slot = 0;
+        }
+        self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;
         self.state.fuel_spent = 0;
         self.state.fuel_slice_granted = 0;
         self.state.fuel_budget_left = 0;
@@ -740,9 +827,40 @@ impl Vm {
             self.state.num_obj_tmpls = 0;
             self.state.arr_tmpls = core::ptr::null_mut();
             self.state.num_arr_tmpls = 0;
+            #[cfg(feature = "jit")]
+            {
+                self.state.jit_fns = core::ptr::null_mut();
+                self.state.jit_hotness = core::ptr::null_mut();
+                self.state.jit_loops = core::ptr::null_mut();
+            }
         }
         self.sync_state_from_heap();
+        #[cfg(feature = "jit")]
+        if let Some(mut hook) = self.jit_lifecycle_hook.take() {
+            hook(self, !shapes_unchanged);
+            self.jit_lifecycle_hook = Some(hook);
+        }
         Ok(root_value)
+    }
+
+    /// Refresh prototype-dependent caches without changing the active nursery cursor.
+    #[inline(always)]
+    pub fn sync_epoch_and_caches(&mut self) {
+        if self.state.proto_epoch != self.shapes.proto_epoch {
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            self.state.invalidate_forward_proofs();
+            self.clear_dirty_caches();
+            if (self.state.proto_epoch >> 24) != (self.shapes.proto_epoch >> 24) {
+                self.invalidate_all_pics();
+            }
+            self.state.iter_protos = [
+                self.roots.intrinsics.array_iter_proto,
+                self.roots.intrinsics.map_iter_proto,
+                self.roots.intrinsics.set_iter_proto,
+            ];
+            self.state.proto_epoch = self.shapes.proto_epoch;
+        }
+        self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;
     }
 
     /// Clear only the dynamic caches dirtied since the last clear (`LLP 0007.003` §2.3).
@@ -782,6 +900,9 @@ impl Vm {
             if (dirty & 1024) != 0 { self.caches.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
             if (dirty & 2048) != 0 { self.caches.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
             if (dirty & 4096) != 0 { self.caches.json_pred.fill(crate::abi::JsonKeyPredEntry::default()); }
+            if dirty & (1 | 2 | 4 | 16) != 0 {
+                self.caches.lookup_blocks.fill(0);
+            }
             self.caches_dirty = 0;
         }
         self.has_nursery_pic_holders.set(false);

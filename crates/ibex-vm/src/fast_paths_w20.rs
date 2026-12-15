@@ -29,6 +29,67 @@ mod tests {
     }
 
     #[test]
+    fn promise_resolution_rechecks_class_prototypes_and_observes_then_accessors() {
+        let src = r#"
+            class Box { constructor(x) { this.x = x; } }
+            function pass(v) { return new Promise(resolve => resolve(v)); }
+            async function run() {
+                const b = new Box(3);
+                let reads = 0;
+                for (let i = 0; i < 4; i++) {
+                    if ((await pass(b)) !== b || (await Promise.resolve(b)) !== b || (await b) !== b) throw 1;
+                }
+                const parent = { get then() { reads++; return resolve => resolve(7); } };
+                Object.setPrototypeOf(Box.prototype, parent);
+                const inherited = await pass(b);
+                Object.setPrototypeOf(Box.prototype, Object.prototype);
+                const again = (await b) === b;
+                Object.defineProperty(Box.prototype, 'then', {
+                    configurable: true, get() { reads++; throw 42; }
+                });
+                let caught;
+                try { await Promise.resolve(b); } catch (e) { caught = e; }
+                delete Box.prototype.then;
+                const warm = (await pass(b)) === b;
+                Object.setPrototypeOf(b, new Proxy({}, {
+                    get(t, k) { if (k === 'then') { reads++; return resolve => resolve(9); } }
+                }));
+                const proxied = await b;
+                globalThis.__out = JSON.stringify([inherited, again, caught, warm, proxied, reads]);
+            }
+            run();
+        "#;
+        for stress in [false, true] {
+            let (mut vm, val) = run_vm(src, stress);
+            assert_eq!(
+                vm.format_value(val),
+                "[7,true,42,true,9,3]",
+                "gc_stress={stress}"
+            );
+        }
+    }
+
+    #[test]
+    fn promise_resolution_keeps_null_and_object_prototype_proofs_separate() {
+        let src = r#"
+            let reads = 0;
+            Object.defineProperty(Object.prototype, 'then', {
+                configurable: true, get() { reads++; return undefined; }
+            });
+            for (let i = 0; i < 4; i++) {
+                Promise.resolve(Object.create(null));
+                Promise.resolve({});
+            }
+            delete Object.prototype.then;
+            globalThis.__out = reads;
+        "#;
+        for stress in [false, true] {
+            let (_, val) = run_vm(src, stress);
+            assert_eq!(val.as_f64(), Some(4.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn wave20_promise_resolve_dict_absent_object_rest_reduce_and_numbinop() {
         let src = r#"
             // 1. Extensible-dict PIC_ABSENT + O(1) bucket invalidation (PUT_BY_VAL, PUT_BY_ID, defineProperty)
@@ -405,6 +466,36 @@ mod tests {
     }
 
     #[test]
+    fn object_assign_invalidates_prototype_on_every_overwrite() {
+        let src = r#"
+            const proto = { x: 0 };
+            const child = Object.create(proto);
+            const source = { x: 0 };
+            globalThis.__out = function (x) {
+                source.x = x;
+                Object.assign(proto, source);
+                return child.x;
+            };
+        "#;
+        for stress in [false, true] {
+            let (mut vm, write) = run_vm(src, stress);
+            let saved = vm.push_root(write);
+            for x in [1.0, 2.0, 3.0] {
+                let before = vm.state.proto_mutation_epoch;
+                let result = vm
+                    .call_value(vm.root_at(saved), Value::UNDEFINED, &[Value::from_f64(x)])
+                    .unwrap();
+                assert_eq!(result.as_f64(), Some(x));
+                assert_ne!(
+                    vm.state.proto_mutation_epoch, before,
+                    "write {x}, gc_stress={stress}"
+                );
+            }
+            vm.pop_roots(saved);
+        }
+    }
+
+    #[test]
     fn wave24_copy_data_props_assign_overflow_synth_pics_and_fp_index() {
         let src = r#"
             // 1. CopyDataProperties(574) + Object.assign overflow caching & non-writable guard
@@ -487,6 +578,319 @@ mod tests {
         for gc_stress in [false, true] {
             let (mut vm, val) = run_vm(src, gc_stress);
             assert_eq!(vm.format_value(val), expected, "w24 gc_stress={gc_stress}");
+        }
+    }
+
+    #[test]
+    fn wave25d_call_apply_rest_string_at_map_keys_and_jit_len_getter() {
+        let src = r#"
+            // 1. Prettier Q("at") / Z2 / nr3 pattern: 1-elem rest array + e.call(n) + fn.apply(n, o)
+            function Ku(t) { return this[t < 0 ? this.length + t : t]; }
+            const Q = (name, pred) => (flag, recv, ...rest) =>
+                (flag | 1) && recv == null ? undefined : (pred.call(recv) ?? recv[name]).apply(recv, rest);
+            const qAt = Q("at", function() {
+                if (Array.isArray(this) || typeof this === "string") return Ku;
+            });
+            const arrPacked = [10, 20, 30, 40];
+            const arrMixed = ["a", { v: 2 }, 3];
+            const arrHoley = new Array(3);
+            arrHoley[0] = 7;
+            arrHoley[2] = 9;
+            let qSum = 0;
+            for (let i = 0; i < 40; i++) {
+                qSum += qAt(0, arrPacked, -1);
+                qSum += qAt(0, arrPacked, 0);
+                qSum += qAt(0, arrMixed, 1).v;
+                if (qAt(0, "hello", -1) === "o") qSum += 1;
+                if (qAt(0, null, -1) === undefined) qSum += 1;
+            }
+            // Also exercise multi-elem / 0-elem rest arrays, PackedDouble apply, HoleyValues apply,
+            // arguments-object apply, and chained Function.prototype.call.apply!
+            function sumArgs(a, b, c) { return (a || 0) + (b || 0) + (c || 0) + this.base; }
+            const ctx = { base: 100 };
+            const restMulti = (...xs) => sumArgs.apply(ctx, xs);
+            const applyEdge = [
+                restMulti(),
+                restMulti(5),
+                restMulti(5, 6),
+                restMulti(5, 6, 7),
+                sumArgs.apply(ctx, [1.5, 2.5]),
+                sumArgs.apply(ctx, arrHoley),
+                sumArgs.call(ctx, 11),
+                sumArgs.call(ctx),
+                (function() { return sumArgs.apply(ctx, arguments); })(3, 4, 5),
+                Function.prototype.call.apply(sumArgs, [ctx, 8, 9]),
+            ];
+
+            // 2. String.prototype.at & Array.prototype.at (ASCII, Latin-1, UTF-16, neg, OOB, undef, NaN, via .apply)
+            const sAscii = "abcdef";
+            const sLat1 = "caf\u00e9";
+            const sU16 = "a\u2603z";
+            const atChecks = [
+                sAscii.at(0), sAscii.at(-1), sAscii.at(6), sAscii.at(-7),
+                sAscii.at(), sAscii.at(undefined), sAscii.at(NaN), sAscii.at(1.9),
+                sLat1.at(-1), sU16.at(1),
+                String.prototype.at.apply(sAscii, [-2]),
+                Array.prototype.at.apply(arrPacked, [-2]),
+                Array.prototype.at.apply(arrMixed, [-3]),
+            ].map((v) => String(v)).join(",");
+
+            // 3. Array.isArray via CallThis1 (non-prop) & CallProp1 + Proxy target
+            const isArrRef = Array.isArray;
+            const proxyArr = new Proxy([1, 2], {});
+            let isArrCnt = 0;
+            for (let i = 0; i < 20; i++) {
+                if (Array.isArray(arrPacked)) isArrCnt += 1;
+                if (!Array.isArray("str")) isArrCnt += 1;
+                if (isArrRef.call(Array, arrMixed)) isArrCnt += 1;
+                if (Array.isArray(proxyArr)) isArrCnt += 1;
+            }
+
+            // 4. Map.keys() / values() / entries() + Set.values() + Array.values() + epoch reset on clear/delete
+            const m = new Map([["a", 1], ["b", 2], ["c", 3], ["d", 4]]);
+            const mNum = new Map([[10, 100], [20, 200], [NaN, 300]]);
+            const st = new Set(["x", "y", "z"]);
+            let collSum = 0;
+            for (let r = 0; r < 15; r++) {
+                for (const k of m.keys()) collSum += m.get(k);
+                for (const v of m.values()) collSum += v;
+                for (const [k, v] of m.entries()) collSum += k.length + v;
+                for (const s of st.values()) collSum += st.has(s) ? 1 : 0;
+                for (const x of arrPacked.values()) collSum += x;
+                collSum += mNum.get(10) + mNum.get(NaN) + (mNum.has(99) ? 1 : 0);
+            }
+            // Live clear() mid-iteration must observe epoch bump and terminate cleanly
+            const mClear = new Map([["k1", 1], ["k2", 2], ["k3", 3]]);
+            const seenClear = [];
+            for (const k of mClear.keys()) {
+                seenClear.push(k);
+                if (k === "k1") mClear.clear();
+            }
+            // Delete next key mid-iteration must skip SV_EMPTY hole cleanly
+            const mDel = new Map([["p", 1], ["q", 2], ["r", 3]]);
+            const seenDel = [];
+            for (const k of mDel.keys()) {
+                seenDel.push(k);
+                if (k === "p") mDel.delete("q");
+            }
+
+            // 5. Object with prototype getter `.length` (StackPool pattern for JIT/INT GetLength)
+            class StackLike {
+                constructor() { this.head = -1; }
+                get length() { return this.head + 1; }
+            }
+            const sk = new StackLike();
+            let lenGetterSum = 0;
+            for (let i = 0; i < 30; i++) {
+                sk.head = i & 7;
+                lenGetterSum += sk.length;
+            }
+
+            globalThis.__out = JSON.stringify({
+                qSum, applyEdge, atChecks, isArrCnt, collSum, seenClear, seenDel, lenGetterSum,
+            });
+        "#;
+        let expected = r#"{"qSum":2160,"applyEdge":[100,105,111,118,104,116,111,100,112,117],"atChecks":"a,f,undefined,undefined,a,a,a,b,é,☃,e,30,a","isArrCnt":80,"collSum":8055,"seenClear":["k1"],"seenDel":["p","r"],"lenGetterSum":129}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "w25d gc_stress={gc_stress}");
+        }
+    }
+
+    #[test]
+    fn dictionary_invalidation_visits_all_ways_and_preserves_colliding_shapes() {
+        use crate::abi::{PIC_OWN_INLINE, PicEntry};
+        use crate::fast_paths::{record_by_val_put_raw, record_mega_put_key};
+        use crate::pic_cache::{record_by_val_get_raw, record_mega_get_key_impl};
+
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.clear_dirty_caches();
+        for shape_id in [23, 151] {
+            let entry = PicEntry { shape_id, kind_epoch: PIC_OWN_INLINE, ..PicEntry::default() };
+            for key in [0, 1, 0x300, 0x1007, 0xffff_fffe] {
+                record_mega_get_key_impl(&mut vm, key, entry);
+                record_mega_put_key(&mut vm, key, entry);
+                record_by_val_put_raw(&mut vm, shape_id, key, PIC_OWN_INLINE << 24, 0);
+                // High bits make four distinct raw keys with the same bucket.
+                for way in 0..4 {
+                    let raw = key ^ (way << 20);
+                    record_by_val_get_raw(&mut vm, shape_id, raw, PIC_OWN_INLINE << 24, 0);
+                }
+            }
+        }
+        let counts = |vm: &Vm, shape| {
+            [
+                vm.caches.by_val_get[..4096].iter().filter(|e| e.shape_id == shape).count(),
+                vm.caches.by_val_get[4096..].iter().filter(|e| e.shape_id == shape).count(),
+                vm.caches.by_val_put.iter().filter(|e| e.shape_id == shape).count(),
+                vm.caches.mega_get.iter().filter(|e| e.shape_id == shape).count(),
+                vm.caches.mega_put.iter().filter(|e| e.shape_id == shape).count(),
+            ]
+        };
+        let other = counts(&vm, 151);
+        assert!(counts(&vm, 23).into_iter().chain(other).all(|n| n > 0));
+        vm.invalidate_dict_caches_for_shape(23);
+        assert_eq!(counts(&vm, 23), [0; 5]);
+        assert_eq!(counts(&vm, 151), other);
+        vm.invalidate_dict_caches_for_shape(151);
+        assert_eq!(counts(&vm, 151), [0; 5]);
+        vm.clear_dirty_caches();
+        assert_eq!(vm.caches.lookup_blocks, [0; 128]);
+    }
+
+    #[test]
+    fn dictionary_invalidation_covers_every_pair_and_odd_singletons() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        for pos in 0..64 {
+            vm.clear_dirty_caches();
+            let shape = 41;
+            let other = shape + 128;
+            // Direct-mapped puts can occupy the odd slot of a pair.
+            let idx = 960 + pos;
+            vm.note_lookup_write(16, shape, idx);
+            vm.caches.mega_put[idx].shape_id = shape;
+            vm.note_lookup_write(16, other, idx ^ 1);
+            vm.caches.mega_put[idx ^ 1].shape_id = other;
+
+            let base = 4032 + (pos & !1);
+            vm.note_lookup_write(1, shape, base);
+            vm.caches.by_val_get[4096 + base + 1].shape_id = shape;
+            vm.invalidate_dict_caches_for_shape(shape);
+            assert_eq!(vm.caches.mega_put[idx].shape_id, 0);
+            assert_eq!(vm.caches.by_val_get[4096 + base + 1].shape_id, 0);
+            assert_eq!(vm.caches.mega_put[idx ^ 1].shape_id, other);
+            vm.invalidate_dict_caches_for_shape(other);
+            assert_eq!(vm.caches.mega_put[idx ^ 1].shape_id, 0);
+        }
+    }
+
+    #[test]
+    fn collection_lookup_checks_the_key_and_live_method() {
+        let src = r#"
+            const m = new Map(), s = new Set();
+            for (let i = 0; i < 80; i++) { m.set(i, i + 10); s.add(i); }
+            function probe(i) { return [m.get(i), m.has(i), s.has(i)].join('/'); }
+            const a = [probe(-0), probe(79), probe(80), probe(1.5)];
+            m.delete(1); s.delete(1);
+            a.push(probe(1));
+            m.set(1, 'new'); s.add(1);
+            a.push(probe(1));
+            m.clear(); s.clear();
+            for (let i = 9; i >= 0; i--) { m.set(i, i); s.add(i); }
+            m.set(NaN, 'nan'); s.add(NaN);
+            a.push(probe(0), probe(8), probe(NaN), probe(536870912));
+            m.get = x => 'override' + x;
+            Set.prototype.has = () => false;
+            a.push(probe(3));
+            globalThis.__out = a.join('|');
+        "#;
+        let expected = "10/true/true|89/true/true|/false/false|/false/false|/false/false|new/true/true|0/true/true|8/true/true|nan/true/true|/false/false|override3/true/false";
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "gc_stress={gc_stress}");
+        }
+    }
+
+    #[test]
+    fn wave25e_tail_native_router_starts_ends_with2_push_props_and_spread_throw() {
+        let src = r#"
+            // 1. 2-arg String.prototype.startsWith / endsWith edge cases (including NaN, neg, OOB, undef)
+            const s = "abcdef";
+            const sw = [
+                s.startsWith("abc"),
+                s.startsWith("cd", 2),
+                s.startsWith("cd", 3),
+                s.startsWith("ab", -5),
+                s.startsWith("ab", NaN),
+                s.startsWith("ab", undefined),
+                s.startsWith("", 99),
+                s.endsWith("ef"),
+                s.endsWith("cd", 4),
+                s.endsWith("cd", 3),
+                s.endsWith("", 0),
+                s.endsWith("ab", 2),
+                s.endsWith("a", -1),
+                s.endsWith("a", NaN),
+                s.endsWith("ef", undefined),
+                s.endsWith("ef", 99),
+            ].map((b) => (b ? 1 : 0)).join("");
+
+            // 2. Object.prototype.hasOwnProperty / Object.hasOwn on ordinary, empty, array, proto
+            const proto = { inherited: 1 };
+            const obj = Object.create(proto);
+            obj.own = 42;
+            const empty = {};
+            const arr = [10, , 30];
+            const ho = [
+                Object.prototype.hasOwnProperty.call(obj, "own"),
+                Object.prototype.hasOwnProperty.call(obj, "inherited"),
+                Object.prototype.hasOwnProperty.call(obj, "missing"),
+                Object.hasOwn(obj, "own"),
+                Object.hasOwn(empty, "x"),
+                Object.hasOwn(arr, "0"),
+                Object.hasOwn(arr, "1"),
+                Object.hasOwn(arr, "2"),
+                Object.hasOwn(arr, "length"),
+            ].map((b) => (b ? 1 : 0)).join("");
+
+            // 3. Array.prototype.push on non-extensible / array with own props MUST NOT bypass check
+            const aNE = [1, 2];
+            aNE.extra = 9;
+            Object.preventExtensions(aNE);
+            let neThrew = 0;
+            try { aNE.push(3); } catch (_) { neThrew++; }
+            try { aNE.push(3, 4); } catch (_) { neThrew++; }
+
+            // 4. Map.get/has + Set.has (string & numeric & NaN & object keys) through 6-arg tail router
+            const mStr = new Map([["a", 1], ["b", 2], ["c", 3], ["d", 4], ["e", 5]]);
+            const mNum = new Map([[1, 10], [2, 20], [NaN, 30], [0, 40]]);
+            const ok = { k: 1 };
+            const mObj = new Map([[ok, 77]]);
+            const st = new Set(["x", "y", "z", "w", "v"]);
+            let coll = 0;
+            for (let i = 0; i < 20; i++) {
+                coll += mStr.get("d") + (mStr.has("z") ? 100 : 0);
+                coll += mNum.get(2) + mNum.get(NaN) + mNum.get(-0);
+                coll += mObj.get(ok);
+                coll += st.has("w") ? 1 : 0;
+                coll += st.has("nope") ? 100 : 0;
+            }
+
+            // 5. Throwing / exhausted spread `[...gen]` and `[...map]` (no double-execution on throw!)
+            let sideEffects = 0;
+            function* throwingGen() {
+                sideEffects++;
+                yield 1;
+                throw new Error("boom");
+            }
+            let caught = 0;
+            function runSpread(it) {
+                try {
+                    return [...it];
+                } catch (e) {
+                    caught++;
+                    return e.message;
+                }
+            }
+            let lastMsg = "";
+            for (let i = 0; i < 10; i++) {
+                lastMsg = runSpread(throwingGen());
+            }
+            // Also verify `[...map]` on a hot function with normal completion
+            function spreadMap(mp) { return [...mp]; }
+            let mapSpreadLen = 0;
+            for (let i = 0; i < 10; i++) {
+                mapSpreadLen += spreadMap(mStr).length;
+            }
+
+            globalThis.__out = JSON.stringify({
+                sw, ho, neThrew, neLen: aNE.length, coll, sideEffects, caught, lastMsg, mapSpreadLen,
+            });
+        "#;
+        let expected = r#"{"sw":"1101111110110011","ho":"100101011","neThrew":2,"neLen":2,"coll":3440,"sideEffects":10,"caught":10,"lastMsg":"boom","mapSpreadLen":50}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "w25e gc_stress={gc_stress}");
         }
     }
 }

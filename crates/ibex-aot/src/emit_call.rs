@@ -331,6 +331,9 @@ pub(super) fn emit_call(
             "_na"
         };
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        if argc == 2 {
+            let _ = writeln!(out, "              else if (_nbid == BID_MATH_IMUL && (_na[0] < FIRST_TAG_BITS) & (_na[1] < FIRST_TAG_BITS)) {{ double _im = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_na[0])) * (uint32_t)js_to_i32(u64_to_f64(_na[1]))); uint64_t _iu; memcpy(&_iu, &_im, 8); r{dst} = _iu; _called = 1; }}");
+        }
         let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc <= 3 {
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
@@ -492,6 +495,9 @@ pub(super) fn emit_direct_call(
             "_na"
         };
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        if argc == 2 {
+            let _ = writeln!(out, "              else if (_nbid == BID_MATH_IMUL && (_na[0] < FIRST_TAG_BITS) & (_na[1] < FIRST_TAG_BITS)) {{ double _im = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_na[0])) * (uint32_t)js_to_i32(u64_to_f64(_na[1]))); uint64_t _iu; memcpy(&_iu, &_im, 8); r{dst} = _iu; _called = 1; }}");
+        }
         let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc <= 3 {
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
@@ -605,6 +611,14 @@ pub(super) fn emit_call_prop(
         .string_entry(u32::from(atom))
         .filter(|se| !se.is_two_byte)
         .map(|se| se.raw);
+    if ctx.view.string_entry(atom.into()).is_some_and(|s| {
+        if s.is_two_byte { s.raw == b"f\0i\0l\0l\0" } else { s.raw == b"fill" }
+    }) {
+        let arg = |i| args.get(i).map_or_else(|| "ETAG_UNDEFINED".to_owned(), |reg| format!("r{reg}"));
+        let _ = write!(out, "    if (__builtin_expect(ibex_may_defer_fill_lookup(vm, r{obj}), 0)) {{ ");
+        ctx.spill(out, live_in, pc);
+        let _ = writeln!(out, " if (ibex_defer_fill_lookup(vm, r{obj}, {}, {}, {argc}u)) return vm->status; }}", arg(0), arg(1));
+    }
     let hint = resolve_pgo_call_hint(ctx, pc, len).or_else(|| {
         atom_raw.and_then(|raw| ctx.hints.unique_fn_by_name.get(raw).copied())
     });

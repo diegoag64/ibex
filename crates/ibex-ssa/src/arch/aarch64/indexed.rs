@@ -1,0 +1,148 @@
+//! @ref LLP 0032.001#2.3 — checked indexed access without a helper call.
+use super::*;
+
+pub(super) fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_INDEXED").is_none())
+}
+
+impl Arm64Emitter<'_> {
+    // Leave the backing in SCR2, the exact index in SCR1 and the kind in
+    // SCR3. Recheck them at each access, including after a getter or call.
+    fn indexed_storage(&mut self, obj: ValId, key: ValId, write: bool, miss: Label) {
+        self.load_gp(X_SCR0, obj);
+        self.load_gp(X_SCR1, key);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR2, VAL_PTAG_MASK);
+        a.and_x(X_SCR2, X_SCR0, X_SCR2);
+        a.mov_imm64(X_SCR3, VAL_PTAG_OBJECT);
+        a.cmp_x(X_SCR2, X_SCR3);
+        a.b_cond(ArmCond::Ne, miss);
+
+        // Unsigned comparison of the double bits excludes tagged keys,
+        // negatives, infinities and NaNs before the conversion.
+        a.mov_imm64(X_SCR2, (2147483648.0_f64).to_bits());
+        a.cmp_x(X_SCR1, X_SCR2);
+        a.b_cond(ArmCond::Cs, miss);
+        a.fmov_d_x(D_SCR0, X_SCR1);
+        a.fcvtzs_x_d(X_SCR1, D_SCR0);
+        a.scvtf_d_w(D_SCR1, X_SCR1);
+        a.fcmp_d(D_SCR0, D_SCR1);
+        a.b_cond(ArmCond::Ne, miss);
+
+        a.mov_w(X_SCR0, X_SCR0);
+        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.ldr_w(X_SCR3, X_SCR0, 0);
+        let flags = C_FLAG_ARRAY_HAS_INDEX_PROPS | if write { C_FLAG_FROZEN } else { 0 };
+        a.mov_imm64(X_SCR2, u64::from(flags | 0xff));
+        a.and_w(X_SCR2, X_SCR3, X_SCR2);
+        a.cmp_w_imm(X_SCR2, u32::from(CELL_ARRAY));
+        a.b_cond(ArmCond::Ne, miss);
+        a.lsr_w_imm(X_SCR3, X_SCR3, 16);
+        const { assert!(ibex_heap::ElementsKind::PackedDouble as u32 == 0) }
+        a.cmp_w_imm(X_SCR3, ibex_heap::ElementsKind::HoleyValues as u32);
+        a.b_cond(ArmCond::Hi, miss);
+        a.ldr_w(X_SCR2, X_SCR0, 4);
+        a.cmp_w(X_SCR1, X_SCR2);
+        a.b_cond(ArmCond::Cs, miss);
+        a.ldr_w(X_SCR2, X_SCR0, ARR_OFF_STORAGE as u32);
+        a.cbz_w(X_SCR2, miss);
+        a.add_x(X_SCR2, X_CAGE, X_SCR2);
+        const { assert!(DA_OFF_LEN == SVA_OFF_LEN) }
+        a.ldr_w(X_SCR0, X_SCR2, SVA_OFF_LEN as u32);
+        a.cmp_w(X_SCR1, X_SCR0);
+        a.b_cond(ArmCond::Cs, miss);
+    }
+
+    pub(super) fn indexed_load(&mut self, dst: ValId, obj: ValId, key: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.indexed_storage(obj, key, false, miss);
+        let values = self.buf.new_label();
+        let done = self.buf.new_label();
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cbnz_w(X_SCR3, values);
+        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 3);
+        a.ldr_x(X_SCR0, X_SCR2, DA_OFF_DATA as u32);
+        a.b(done);
+
+        a.buf.bind(values);
+        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 2);
+        a.ldr_w(X_SCR0, X_SCR2, SVA_OFF_DATA as u32);
+        self.unpack_present(miss);
+        self.buf.bind(done);
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 1);
+    }
+
+    pub(super) fn unpack_present(&mut self, miss: Label) {
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cmp_w_imm(X_SCR0, SV_EMPTY_BITS);
+        a.b_cond(ArmCond::Eq, miss);
+        // The field unpacker has no separate BigInt or symbol cases.
+        a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
+        a.and_w(X_SCR1, X_SCR0, X_SCR1);
+        a.cmp_w_imm(X_SCR1, ibex_value::value_core::STAG_BIGINT);
+        a.b_cond(ArmCond::Eq, miss);
+        a.cmp_w_imm(X_SCR1, SV_TAG_SYM_OR_CAP);
+        a.b_cond(ArmCond::Eq, miss);
+        self.emit_unpack_sv_scr0();
+    }
+
+    pub(super) fn indexed_store(&mut self, obj: ValId, key: ValId, val: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.indexed_storage(obj, key, true, miss);
+        self.load_gp(X_SCR0, val);
+        let values = self.buf.new_label();
+        let done = self.buf.new_label();
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_TMP, VAL_FIRST_TAG_BITS);
+        a.cmp_x(X_SCR0, X_TMP);
+        a.b_cond(ArmCond::Cs, miss);
+        a.cbnz_w(X_SCR3, values);
+        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 3);
+        let ordered = a.buf.new_label();
+        a.fmov_d_x(D_SCR0, X_SCR0);
+        a.fcmp_d(D_SCR0, D_SCR0);
+        a.b_cond(ArmCond::Vc, ordered);
+        a.mov_imm64(X_SCR0, VAL_CANONICAL_NAN);
+        a.buf.bind(ordered);
+        a.str_x(X_SCR0, X_SCR2, DA_OFF_DATA as u32);
+        a.b(done);
+
+        a.buf.bind(values);
+        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 2);
+        self.overwrite_integer(SVA_OFF_DATA as u32, miss);
+        self.buf.bind(done);
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 2);
+    }
+
+    // Exclude holes, then require a bit-exact round trip through a
+    // signed 29-bit value. This also rejects negative zero and NaN.
+    // SCR0 is the tagged input. SCR2 is the uncompressed base address.
+    fn overwrite_integer(&mut self, offset: u32, miss: Label) {
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.ldr_w(X_SCR3, X_SCR2, offset);
+        a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
+        a.and_w(X_SCR3, X_SCR3, X_SCR1);
+        a.cmp_w_imm(X_SCR3, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, miss);
+        a.fmov_d_x(D_SCR0, X_SCR0);
+        a.fcvtzs_x_d(X_SCR1, D_SCR0);
+        a.lsl_w_imm(X_SCR1, X_SCR1, 3);
+        a.asr_w_imm(X_SCR3, X_SCR1, 3);
+        a.scvtf_d_w(D_SCR1, X_SCR3);
+        a.fmov_x_d(X_SCR3, D_SCR1);
+        a.cmp_x(X_SCR0, X_SCR3);
+        a.b_cond(ArmCond::Ne, miss);
+        a.mov_imm64(X_SCR3, u64::from(SV_TAG_SMI));
+        a.orr_w(X_SCR1, X_SCR1, X_SCR3);
+        a.str_w(X_SCR1, X_SCR2, offset);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}

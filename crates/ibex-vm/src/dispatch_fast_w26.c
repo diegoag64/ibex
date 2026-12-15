@@ -1,0 +1,886 @@
+/*
+ * Wave 25d C fast-path helpers (`dispatch_fast_w26.c`):
+ *   1. `ibex_try_coll_iter_create_fast`: leaf 5-arg zero-spill Map/Set/Array iterator creation
+ *      (`BID_MAP_KEYS/VALUES/ENTRIES`, `BID_SET_VALUES`, `BID_ARRAY_VALUES`), bypassing
+ *      `ibex_try_call_coll_fast`'s `0xf8`-byte stack frame (MiniSearch `createPath`/`fuzzySearch`).
+ *   2. `ibex_try_string_at_fast`: pure-C `String.prototype.at(i)` (`BID_STRING_AT = 295`)
+ *      with single-byte ASCII cache + 1-char UTF-16/Latin-1 nursery alloc.
+ *   3. `ibex_try_fn_call_fast`: zero-copy `Function.prototype.call` / `apply` / `Reflect.apply`
+ *      for both `CELL_CLOSURE` (unpacking apply arrays straight into `new_regs`, zero 128B stack
+ *      buffer!) and `CELL_NATIVE_FN` (including chained `.call`/`.apply`, `Array.prototype.at`,
+ *      `String.prototype.at`, `String.fromCharCode`).
+ *   4. `ibex_try_coll_lookup_fast`: lean leaf-like helper for `Map.get/has` and `Set.has`
+ *      (split out of `ibex_try_call_coll_fast`'s `0xf8`-byte frame).
+ */
+
+#include "dispatch_abi.h"
+#include "dispatch_fast_inline.h"
+#include <string.h>
+
+extern int ibex_try_apply_from_char_code_fast(VmState *vm, uint8_t *cage, uint64_t target, uint64_t arr_v, uint64_t *out_res);
+extern int ibex_try_call_coll_obj_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+__attribute__((noinline)) int ibex_try_fn_call_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, uint64_t target,
+    const uint64_t *call_args, uint32_t call_argc, int is_apply,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
+);
+
+int ibex_try_coll_iter_create_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t bid,
+    uint64_t slow_this,
+    uint64_t *out_res
+) {
+    if (__builtin_expect(vm->gc_stress != 0u
+        || vm->iter_obj_shape == 0u
+        || (slow_this & PTAG_MASK) != PTAG_OBJECT
+        || vm->nursery_end < vm->nursery_ptr
+        || (vm->nursery_end - vm->nursery_ptr) < 32u, 0)) {
+        return 0;
+    }
+    const uint8_t *tgt = cage + (uint32_t)slow_this;
+    uint32_t tmeta; memcpy(&tmeta, tgt, 4);
+    uint32_t tk = tmeta & 0xffu;
+    uint32_t ikind = 255u, ep = 0u, iproto = 0u;
+    if (bid == BID_MAP_KEYS && tk == CELL_MAP) {
+        ikind = 4u; iproto = vm->iter_protos[1];
+        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
+    } else if (bid == BID_MAP_VALUES && tk == CELL_MAP) {
+        ikind = 5u; iproto = vm->iter_protos[1];
+        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
+    } else if (bid == BID_MAP_ENTRIES && tk == CELL_MAP) {
+        ikind = 6u; iproto = vm->iter_protos[1];
+        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
+    } else if (bid == BID_SET_VALUES && tk == CELL_SET) {
+        ikind = 7u; iproto = vm->iter_protos[2];
+        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
+    } else if (bid == BID_ARRAY_VALUES && tk == CELL_ARRAY) {
+        ikind = 0u; iproto = vm->iter_protos[0];
+    }
+    if (__builtin_expect(ikind == 255u || iproto == 0u, 0)) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + 32u;
+    uint8_t *io = cage + off;
+    uint64_t w0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)vm->iter_obj_shape << 32);
+    uint64_t w1 = ((uint64_t)iproto) << 32;
+    uint32_t s0 = (uint32_t)slow_this, s1 = STAG_SMI;
+    uint32_t s2 = (ikind << 3) | STAG_SMI, s3 = (ep << 3) | STAG_SMI;
+    uint64_t w2 = (uint64_t)s0 | ((uint64_t)s1 << 32);
+    uint64_t w3 = (uint64_t)s2 | ((uint64_t)s3 << 32);
+    memcpy(io, &w0, 8);
+    memcpy(io + 8, &w1, 8);
+    memcpy(io + 16, &w2, 8);
+    memcpy(io + 24, &w3, 8);
+    *out_res = PTAG_OBJECT | (uint64_t)off;
+    return 1;
+}
+
+int ibex_try_string_at_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+) {
+    if (__builtin_expect((slow_this & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    int64_t rel = 0;
+    if (slow_argc >= 1u && slow_args[0] != ETAG_UNDEFINED) {
+        if (__builtin_expect(slow_args[0] >= FIRST_TAG_BITS, 0)) return 0;
+        double d = u64_to_f64(slow_args[0]);
+        if (d != d || d == 0.0) {
+            rel = 0;
+        } else if (d >= -2147483648.0 && d <= 2147483647.0) {
+            rel = (int64_t)(int32_t)d;
+        } else {
+            return 0;
+        }
+    }
+    const uint8_t *sc = cage + (uint32_t)slow_this;
+    uint32_t smeta; memcpy(&smeta, sc, 4);
+    const uint8_t *sdata;
+    uint32_t slen, sbytes;
+    if (__builtin_expect(!str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes), 0)) return 0;
+    int64_t k = (rel >= 0) ? rel : ((int64_t)slen + rel);
+    if (k < 0 || k >= (int64_t)slen) {
+        *out_res = ETAG_UNDEFINED;
+        return 1;
+    }
+    uint32_t idx = (uint32_t)k;
+    uint16_t cu = (smeta & FLAG_TWO_BYTE)
+        ? (uint16_t)(sdata[(size_t)idx * 2u] | ((uint16_t)sdata[(size_t)idx * 2u + 1u] << 8))
+        : (uint16_t)sdata[idx];
+    if (__builtin_expect(cu < 128u && vm->ascii_chars[cu] != 0u, 1)) {
+        *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[cu];
+        return 1;
+    }
+    if (vm->gc_stress != 0u || vm->nursery_end < vm->nursery_ptr
+        || (vm->nursery_end - vm->nursery_ptr) < 24u) {
+        return 0;
+    }
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + 24u;
+    uint8_t *ns = cage + off;
+    if (cu <= 0xffu) {
+        uint64_t w0 = (uint64_t)CELL_STRING_INLINE | (1ull << 32);
+        uint64_t w1 = 1ull << 32, w2 = (uint64_t)(uint8_t)cu;
+        memcpy(ns, &w0, 8); memcpy(ns + 8, &w1, 8); memcpy(ns + 16, &w2, 8);
+    } else {
+        uint64_t w0 = (uint64_t)(CELL_STRING_INLINE | FLAG_TWO_BYTE) | (1ull << 32);
+        uint64_t w1 = 2ull << 32, w2 = (uint64_t)cu;
+        memcpy(ns, &w0, 8); memcpy(ns + 8, &w1, 8); memcpy(ns + 16, &w2, 8);
+    }
+    *out_res = PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
+/* Cold helper for `CELL_NATIVE_FN` targets of `.call`/`.apply`/`Reflect.apply` so the hot
+ * `CELL_CLOSURE` path in `ibex_try_fn_call_fast` has zero 128-byte `apply_buf[16]` stack frame! */
+static __attribute__((noinline)) int ibex_fn_call_native_target(
+    VmState *vm,
+    uint8_t *cage,
+    CallFrame *fp,
+    uint64_t *regs,
+    Pic4 *ics,
+    const uint8_t *ret_ip,
+    uint8_t dst,
+    uint64_t target,
+    uint32_t tbid,
+    uint64_t new_this,
+    const uint64_t *call_args,
+    uint32_t call_argc,
+    int is_apply,
+    CallFrame **out_nxt,
+    const uint8_t **out_code,
+    uint64_t *out_native_res
+) {
+    uint64_t apply_buf[16];
+    const uint64_t *new_args = NULL;
+    uint32_t new_argc = 0u;
+    if (!is_apply) {
+        new_args = call_argc >= 1u ? (call_args + 1) : NULL;
+        new_argc = call_argc >= 1u ? (call_argc - 1u) : 0u;
+    } else if (call_argc >= 2u && call_args[1] != ETAG_UNDEFINED && call_args[1] != ETAG_NULL) {
+        if ((call_args[1] & PTAG_MASK) != PTAG_OBJECT) return 0;
+        const uint8_t *arr = cage + (uint32_t)call_args[1];
+        uint64_t ahdr; memcpy(&ahdr, arr, 8);
+        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
+        if ((ameta & 0xffu) == CELL_ARRAY) {
+            uint32_t aproto, st_off, aprops;
+            memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
+            if (aprops != 0u || (ameta & FLAG_ARRAY_HAS_INDEX_PROPS) != 0u || aproto != vm->array_proto) return 0;
+            if (alen > 16u) {
+                if (!can_charge_native_apply(vm, alen) ||
+                    !ibex_try_apply_from_char_code_fast(vm, cage, target, call_args[1], out_native_res)) return 0;
+                charge_native_apply(vm, alen);
+                return 2;
+            }
+            if (alen > 0u) {
+                if (st_off == 0u) return 0;
+                const uint8_t *st = cage + st_off;
+                uint32_t slen; memcpy(&slen, st + 8, 4);
+                uint16_t ek = (uint16_t)(ameta >> 16);
+                if (ek == 0u) {
+                    if (alen > slen) return 0;
+                    const double *dp = (const double *)(st + 16);
+                    for (uint32_t _i = 0u; _i < alen; _i++) apply_buf[_i] = f64_to_u64(dp[_i]);
+                } else if (ek == 1u || ek == 2u) {
+                    const uint32_t *sp = (const uint32_t *)(st + 16);
+                    for (uint32_t _i = 0u; _i < alen; _i++) {
+                        uint32_t sv = (_i < slen) ? sp[_i] : SV_EMPTY;
+                        if (sv == SV_EMPTY) {
+                            if (ek == 1u || vm->array_push_clean_epoch != vm->proto_epoch) return 0;
+                            apply_buf[_i] = ETAG_UNDEFINED;
+                        } else {
+                            apply_buf[_i] = unpack_sv(cage, sv);
+                        }
+                    }
+                } else return 0;
+                new_args = apply_buf;
+                new_argc = alen;
+            }
+        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
+            uint32_t aicap = ameta >> 16;
+            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
+            uint32_t ak_found = aicap - 4u;
+            const uint32_t *sp = (const uint32_t *)(arr + 16);
+            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
+            for (uint32_t _i = 0u; _i < ak_found; _i++) apply_buf[_i] = unpack_sv(cage, sp[_i]);
+            new_args = apply_buf;
+            new_argc = ak_found;
+        } else return 0;
+    }
+    // Let Rust own both charges for an apply that itself forwards a call.
+    if (is_apply && (tbid == BID_FUNCTION_CALL || tbid == BID_FUNCTION_APPLY ||
+                     tbid == BID_REFLECT_APPLY || !can_charge_native_apply(vm, new_argc))) return 0;
+    if ((tbid == BID_FUNCTION_CALL || tbid == BID_FUNCTION_APPLY) && (new_this & PTAG_MASK) == PTAG_OBJECT) {
+        return ibex_try_fn_call_fast(vm, cage, fp, regs, ics, ret_ip, dst, new_this, new_args, new_argc, tbid == BID_FUNCTION_APPLY, out_nxt, out_code, out_native_res);
+    }
+    if (ibex_try_call_native_fast(vm, cage, tbid, new_this, new_args, new_argc, out_native_res)) {
+        if (is_apply) charge_native_apply(vm, new_argc);
+        return 2;
+    }
+    return 0;
+}
+
+/* Exposed for `dispatch.c` and `ibex_aot_call_native_or_hof` so interpreter & AOT share
+ * zero-copy `Function.prototype.call` / `apply` / `Reflect.apply` forwarding. */
+__attribute__((noinline)) int ibex_try_fn_call_fast(
+    VmState *vm,
+    uint8_t *cage,
+    CallFrame *fp,
+    uint64_t *regs,
+    Pic4 *ics,
+    const uint8_t *ret_ip,
+    uint8_t dst,
+    uint64_t target,
+    const uint64_t *call_args,
+    uint32_t call_argc,
+    int is_apply,
+    CallFrame **out_nxt,
+    const uint8_t **out_code,
+    uint64_t *out_native_res
+) {
+    uint64_t new_this = call_argc >= 1u ? call_args[0] : ETAG_UNDEFINED;
+    const uint8_t *tc = cage + (uint32_t)target;
+    uint64_t thdr; memcpy(&thdr, tc, 8);
+    uint8_t tk = (uint8_t)thdr;
+    if (__builtin_expect(tk != CELL_CLOSURE, 0)) {
+        if (tk == CELL_NATIVE_FN) {
+            return ibex_fn_call_native_target(
+                vm, cage, fp, regs, ics, ret_ip, dst, target, (uint32_t)(thdr >> 32),
+                new_this, call_args, call_argc, is_apply, out_nxt, out_code, out_native_res
+            );
+        }
+        return 0;
+    }
+    uint32_t tmod; memcpy(&tmod, tc + 20, 4);
+    if (__builtin_expect(tmod != vm->cur_module_id, 0)) return 0;
+    uint32_t fn_id = (uint32_t)(thdr >> 32);
+    if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
+    FuncExecMeta *fm = &vm->funcs[fn_id];
+    if (__builtin_expect((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || fm->code == NULL, 0)) return 0;
+    CallFrame *nxt = fp + 1;
+    uint64_t *new_regs = regs + fp->num_regs;
+    uint16_t nregs = fm->num_regs;
+    uint32_t new_argc = 0u;
+    uint16_t fregs = nregs;
+    if (!is_apply) {
+        new_argc = (call_argc >= 1u) ? (call_argc - 1u) : 0u;
+        if (new_argc > (uint32_t)nregs) fregs = (uint16_t)new_argc;
+        if (__builtin_expect(nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs, 0)) return 0;
+        for (uint32_t _i = 0u; _i < new_argc; _i++) new_regs[_i] = call_args[1u + _i];
+    } else if (call_argc >= 2u && call_args[1] != ETAG_UNDEFINED && call_args[1] != ETAG_NULL) {
+        if (__builtin_expect((call_args[1] & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+        const uint8_t *arr = cage + (uint32_t)call_args[1];
+        uint64_t ahdr; memcpy(&ahdr, arr, 8);
+        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
+        if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY, 1)) {
+            uint32_t aproto, st_off, aprops;
+            memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
+            if (__builtin_expect(aprops != 0u || (ameta & FLAG_ARRAY_HAS_INDEX_PROPS) != 0u
+                || aproto != vm->array_proto || alen > 16u, 0)) return 0;
+            if (alen > (uint32_t)nregs) fregs = (uint16_t)alen;
+            if (__builtin_expect(nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs, 0)) return 0;
+            if (alen > 0u) {
+                if (__builtin_expect(st_off == 0u, 0)) return 0;
+                const uint8_t *st = cage + st_off;
+                uint32_t slen; memcpy(&slen, st + 8, 4);
+                uint16_t ek = (uint16_t)(ameta >> 16);
+                if (__builtin_expect(ek == 1u && alen <= slen, 1)) {
+                    const uint32_t *sp = (const uint32_t *)(st + 16);
+                    for (uint32_t _i = 0u; _i < alen; _i++) {
+                        uint32_t sv = sp[_i];
+                        if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
+                        new_regs[_i] = unpack_sv(cage, sv);
+                    }
+                } else if (ek == 0u && alen <= slen) {
+                    const double *dp = (const double *)(st + 16);
+                    for (uint32_t _i = 0u; _i < alen; _i++) new_regs[_i] = f64_to_u64(dp[_i]);
+                } else if (ek == 2u) {
+                    const uint32_t *sp = (const uint32_t *)(st + 16);
+                    for (uint32_t _i = 0u; _i < alen; _i++) {
+                        uint32_t sv = (_i < slen) ? sp[_i] : SV_EMPTY;
+                        if (sv == SV_EMPTY) {
+                            if (vm->array_push_clean_epoch != vm->proto_epoch) return 0;
+                            new_regs[_i] = ETAG_UNDEFINED;
+                        } else {
+                            new_regs[_i] = unpack_sv(cage, sv);
+                        }
+                    }
+                } else {
+                    return 0;
+                }
+            }
+            new_argc = alen;
+        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
+            uint32_t aicap = ameta >> 16;
+            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
+            uint32_t ak_found = aicap - 4u;
+            const uint32_t *sp = (const uint32_t *)(arr + 16);
+            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
+            if (ak_found > (uint32_t)nregs) fregs = (uint16_t)ak_found;
+            if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
+            for (uint32_t _i = 0u; _i < ak_found; _i++) new_regs[_i] = unpack_sv(cage, sp[_i]);
+            new_argc = ak_found;
+        } else {
+            return 0;
+        }
+    } else {
+        if (__builtin_expect(nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)nregs, 0)) return 0;
+    }
+    if (new_argc < nregs) fill_undef_regs(new_regs, new_argc, nregs);
+    nxt->saved_ip = ret_ip; nxt->saved_regs = regs; nxt->saved_ics = ics;
+    nxt->regs = new_regs; nxt->closure = target; nxt->this_val = new_this;
+    uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+    memcpy(&nxt->fn_id, &fmeta, 8); nxt->argc = new_argc; nxt->mod_id = tmod;
+    *out_nxt = nxt; *out_code = fm->code;
+    return 1;
+}
+
+/* Lean 6-arg fast-path lookup for `Map.get(211)` / `Map.has(213)` / `Set.has(222)`.
+ * Passing `(bid << 16) | slow_argc` packs 7 logical args into 6 register args so
+ * `ibex_try_call_native_fast` emits a zero-frame tail-call `jmp` (zero stack arg)! */
+int ibex_try_coll_lookup_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t bid_argc,
+    uint64_t *out_res
+) {
+    uint32_t bid = bid_argc >> 16;
+    uint32_t slow_argc = bid_argc & 0xffffu;
+    if (__builtin_expect(slow_argc == 0u || (slow_this & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    uint64_t kv = slow_args[0];
+    if (__builtin_expect((kv & PTAG_MASK) == PTAG_OBJECT, 0)) {
+        return ibex_try_call_coll_obj_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+    }
+    const uint8_t *col = cage + (uint32_t)slow_this;
+    uint64_t chdr; memcpy(&chdr, col, 8);
+    uint32_t cmeta = (uint32_t)chdr;
+    uint32_t expected_kind = (bid == BID_SET_HAS) ? CELL_SET : CELL_MAP;
+    if (__builtin_expect((cmeta & 0xffu) != expected_kind || (cmeta >> 16) != 0u, 0)) return 0;
+    uint32_t clive = (uint32_t)(chdr >> 32);
+    if (clive == 0u) {
+        *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
+        return 1;
+    }
+    uint32_t ent_off, ht_off, cpad;
+    memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4);
+    memcpy(&ht_off, col + OFF_COLL_HT, 4);
+    memcpy(&cpad, col + OFF_COLL_PAD, 4);
+    if (__builtin_expect((cpad != 0u && cpad != vm->obj_hash_epoch) || ent_off == 0u, 0)) return 0;
+    const uint8_t *ent = cage + ent_off;
+    uint32_t ecap, elen; memcpy(&ecap, ent + OFF_HDR_EXTRA, 4); memcpy(&elen, ent + OFF_SVA_LEN, 4);
+    if (__builtin_expect(elen > ecap, 0)) return 0;
+    const uint32_t *eslots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
+    uint32_t stride = (bid == BID_SET_HAS) ? 1u : 2u;
+    if (__builtin_expect((kv & PTAG_MASK) == PTAG_STRING, 1)) {
+        uint32_t koff = (uint32_t)kv;
+        uint8_t *ks = cage + koff;
+        uint32_t kmeta; memcpy(&kmeta, ks, 4);
+        const uint8_t *kd; uint32_t klen, kb;
+        if (__builtin_expect((kmeta & FLAG_TWO_BYTE) != 0u || !str_raw_view(vm, cage, ks, kmeta, &kd, &klen, &kb) || klen > 1024u, 0)) return 0;
+        if (ht_off != 0u) {
+            uint32_t khash; memcpy(&khash, ks + OFF_STR_INLINE_HASH, 4);
+            if (__builtin_expect(khash == 0u, 0)) {
+                uint32_t h = 0x811c9dc5u;
+                for (uint32_t _i = 0u; _i < klen; _i++) { h ^= (uint32_t)kd[_i]; h *= 0x01000193u; }
+                khash = h;
+                if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u && koff >= vm->nursery_start) {
+                    memcpy(ks + OFF_STR_INLINE_HASH, &khash, 4);
+                }
+            }
+            const uint8_t *ht = cage + ht_off;
+            uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + OFF_HDR_EXTRA, 4); memcpy(&hcap, ht + OFF_SVA_LEN, 4);
+            if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
+                const uint32_t *buckets = (const uint32_t *)(ht + OFF_SVA_SLOTS);
+                uint32_t mask = hcap - 1u, pos = khash & mask;
+                int fallback = 0;
+                for (uint32_t _p = 0u; _p < hcap; _p++) {
+                    uint32_t b = buckets[pos];
+                    if (b == SV_EMPTY) {
+                        *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
+                        return 1;
+                    }
+                    if (b != 0xfffffffcu) {
+                        uint32_t eidx = (uint32_t)((int32_t)b >> 3);
+                        uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
+                        if (e_ok) {
+                            int eq = str_key_eq_1b(vm, cage, eslots[eidx], koff, kd, klen, &fallback);
+                            if (fallback) break;
+                            if (eq) {
+                                *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
+                                return 1;
+                            }
+                        }
+                    }
+                    pos = (pos + 1u) & mask;
+                }
+                if (!fallback) {
+                    *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
+                    return 1;
+                }
+            }
+        } else if (elen <= 16u) {
+            int fallback = 0;
+            for (uint32_t _i = 0u; _i + stride <= elen; _i += stride) {
+                int eq = str_key_eq_1b(vm, cage, eslots[_i], koff, kd, klen, &fallback);
+                if (fallback) break;
+                if (eq) {
+                    *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
+                    return 1;
+                }
+            }
+            if (!fallback) {
+                *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (kv < FIRST_TAG_BITS) {
+        double kd = u64_to_f64(kv);
+        int k_nan = (kd != kd);
+        /* @ref LLP 0032.004#2.2 — dense integer IDs often match insertion order. Verify the actual key
+         * before trusting the index, including after deletion and reinsertion. */
+        if (kd >= 0.0 && kd < 268435456.0) {
+            uint32_t id = (uint32_t)kd;
+            uint32_t pos = id * stride;
+            if ((double)id == kd && pos + stride <= elen &&
+                eslots[pos] == ((id << 3) | STAG_SMI)) {
+                *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[pos + 1u]) : ETAG_TRUE;
+                return 1;
+            }
+        }
+        if (ht_off != 0u) {
+            uint64_t bits = (kd == 0.0) ? 0ull : (k_nan ? CANONICAL_NAN_BITS : kv);
+            uint32_t kh = (uint32_t)(bits ^ (bits >> 32));
+            kh ^= kh >> 16; kh *= 0x7feb352du; kh ^= kh >> 15; kh *= 0x846ca68bu; kh ^= kh >> 16;
+            const uint8_t *ht = cage + ht_off;
+            uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + OFF_HDR_EXTRA, 4); memcpy(&hcap, ht + OFF_SVA_LEN, 4);
+            if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
+                const uint32_t *buckets = (const uint32_t *)(ht + OFF_SVA_SLOTS);
+                uint32_t mask = hcap - 1u, pos = kh & mask;
+                for (uint32_t _p = 0u; _p < hcap; _p++) {
+                    uint32_t b = buckets[pos];
+                    if (b == SV_EMPTY) {
+                        *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
+                        return 1;
+                    }
+                    if (b != 0xfffffffcu) {
+                        uint32_t eidx = (uint32_t)((int32_t)b >> 3);
+                        uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
+                        if (e_ok) {
+                            uint32_t sv_k = eslots[eidx];
+                            if (sv_k != SV_EMPTY) {
+                                uint64_t ev = unpack_sv(cage, sv_k);
+                                if (ev < FIRST_TAG_BITS) {
+                                    double ed = u64_to_f64(ev);
+                                    if (k_nan ? (ed != ed) : (ed == kd)) {
+                                        *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos = (pos + 1u) & mask;
+                }
+                *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
+                return 1;
+            }
+        } else if (elen <= 16u) {
+            for (uint32_t _i = 0u; _i + stride <= elen; _i += stride) {
+                uint32_t sv_k = eslots[_i];
+                if (sv_k != SV_EMPTY) {
+                    uint64_t ev = unpack_sv(cage, sv_k);
+                    if (ev < FIRST_TAG_BITS) {
+                        double ed = u64_to_f64(ev);
+                        if (k_nan ? (ed != ed) : (ed == kd)) {
+                            *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
+                            return 1;
+                        }
+                    }
+                }
+            }
+            *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#ifdef IBEX_JIT
+/* @ref LLP 0032.003#2.3 — try the common single-argument Map calls in a
+ * small leaf. A miss tail-calls the complete lookup with its original args.
+ * The hinted slot can be from any map, before a clear, rehash or collection.
+ * Re-read the current entries, require a complete pair and compare the key. */
+int ibex_jit_coll_lookup(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t bid_argc,
+    uint64_t *out_res
+) {
+    if (bid_argc != ((BID_MAP_GET << 16) | 1u) &&
+        bid_argc != ((BID_MAP_HAS << 16) | 1u)) goto slow;
+    if ((slow_this & PTAG_MASK) != PTAG_OBJECT) goto slow;
+    const uint8_t *map = cage + (uint32_t)slow_this;
+    uint32_t meta, epoch, entries, cap, len;
+    memcpy(&meta, map, 4);
+    if ((meta & 0xffff00ffu) != CELL_MAP) goto slow;
+    memcpy(&entries, map + OFF_COLL_ENTRIES, 4);
+    memcpy(&epoch, map + OFF_COLL_PAD, 4);
+    if ((epoch && epoch != vm->obj_hash_epoch) || !entries) goto slow;
+    memcpy(&cap, cage + entries + OFF_HDR_EXTRA, 4);
+    memcpy(&len, cage + entries + OFF_SVA_LEN, 4);
+    if (len > cap) goto slow;
+    const uint32_t *sl = (const uint32_t *)(cage + entries + OFF_SVA_SLOTS);
+    uint32_t pos = vm->map_key_slot & ~1u;
+    uint64_t key = slow_args[0];
+    /* Unsigned bit order admits only nonnegative numbers below 2^28.
+     * Negative zero goes through SameValueZero in the general path. */
+    if (key < f64_to_u64(268435456.0)) {
+        double d = u64_to_f64(key);
+        uint32_t id = (uint32_t)d;
+        if ((double)id != d) goto slow;
+        uint32_t sv = (id << 3) | STAG_SMI;
+        if (id * 2u + 1u < len && sl[id * 2u] == sv) pos = id * 2u;
+        else if (pos + 1u >= len || sl[pos] != sv) goto slow;
+    } else if ((key & PTAG_MASK) != PTAG_STRING || pos + 1u >= len ||
+               sl[pos] != ((uint32_t)key | STAG_STRING)) goto slow;
+    *out_res = (bid_argc >> 16) == BID_MAP_GET ? unpack_sv(cage, sl[pos + 1u]) : ETAG_TRUE;
+    return 1;
+slow:
+    return ibex_try_coll_lookup_fast(vm, cage, slow_this, slow_args, bid_argc, out_res);
+}
+#endif
+
+/* Lean 6-arg tail-callable fast path for `Object.prototype.hasOwnProperty(20)` / `Object.hasOwn(19)`. */
+int ibex_try_has_own_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t bid_argc,
+    uint64_t *out_res
+) {
+    uint32_t bid = bid_argc >> 16;
+    uint32_t slow_argc = bid_argc & 0xffffu;
+    uint64_t ov, kv;
+    if (bid == BID_OBJECT_PROTO_HAS_OWN) {
+        if (__builtin_expect(slow_argc == 0u, 0)) return 0;
+        ov = slow_this; kv = slow_args[0];
+    } else {
+        if (__builtin_expect(slow_argc < 2u, 0)) return 0;
+        ov = slow_args[0]; kv = slow_args[1];
+    }
+    if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT || (kv & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    const uint8_t *o = cage + (uint32_t)ov;
+    uint64_t ohdr; memcpy(&ohdr, o, 8);
+    uint32_t okind = (uint32_t)ohdr & 0xffu;
+    if (__builtin_expect(okind == CELL_OBJECT, 1)) {
+        uint32_t sh = (uint32_t)(ohdr >> 32), kp = (uint32_t)kv;
+        if (sh == vm->empty_shape_id) { *out_res = ETAG_FALSE; return 1; }
+        const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kp);
+        if (__builtin_expect(be != NULL, 1)) {
+            uint32_t bk = be->slot_kind >> 24;
+            if (bk == PIC_OWN_INLINE || bk == PIC_OWN_GETTER) {
+                *out_res = ETAG_TRUE;
+                return 1;
+            }
+            if ((bk == PIC_ABSENT && be->new_shape_id == 0u)
+                || bk == PIC_PROTO_INLINE || bk == PIC_PROTO_OVERFLOW || bk == PIC_PROTO_GETTER) {
+                *out_res = ETAG_FALSE;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (okind == CELL_ARRAY && (((uint32_t)ohdr) & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u) {
+        uint32_t idx;
+        if (parse_ascii_arr_idx(vm, cage, kv, &idx)) {
+            uint32_t alen = (uint32_t)(ohdr >> 32);
+            if (idx >= alen) { *out_res = ETAG_FALSE; return 1; }
+            uint32_t st_off; memcpy(&st_off, o + 12, 4);
+            if (st_off == 0u) { *out_res = ETAG_FALSE; return 1; }
+            uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
+            if (idx >= st_len) { *out_res = ETAG_FALSE; return 1; }
+            if ((((uint32_t)ohdr) >> 16) == 0u) { *out_res = ETAG_TRUE; return 1; }
+            uint32_t sv; memcpy(&sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
+            *out_res = (sv != SV_EMPTY) ? ETAG_TRUE : ETAG_FALSE;
+            return 1;
+        }
+        const uint8_t *sc = cage + (uint32_t)kv; uint32_t sm; memcpy(&sm, sc, 4);
+        const uint8_t *sd; uint32_t sl, sb;
+        if ((sm & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, sm, &sd, &sl, &sb) && sl == 6u && memcmp(sd, "length", 6) == 0) {
+            *out_res = ETAG_TRUE; return 1;
+        }
+    }
+    return 0;
+}
+
+/* Lean 6-arg tail-callable fast path for `String.prototype.startsWith(66)` / `endsWith(67)`
+ * supporting both 1-arg and 2-arg `pos`/`endPos` (eliminates Prettier's 64 `startsWith(t, e)` slow calls!). */
+int ibex_try_str_starts_ends_with_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t bid_argc,
+    uint64_t *out_res
+) {
+    uint32_t bid = bid_argc >> 16;
+    uint32_t slow_argc = bid_argc & 0xffffu;
+    if (__builtin_expect((slow_argc != 1u && slow_argc != 2u)
+        || (slow_this & PTAG_MASK) != PTAG_STRING
+        || (slow_args[0] & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    const uint8_t *sa = cage + (uint32_t)slow_this;
+    const uint8_t *sb = cage + (uint32_t)slow_args[0];
+    uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);
+    const uint8_t *da, *db; uint32_t la, lb, ba, bb;
+    if (__builtin_expect(((ma | mb) & FLAG_TWO_BYTE) != 0u
+        || !str_raw_view(vm, cage, sa, ma, &da, &la, &ba)
+        || !str_raw_view(vm, cage, sb, mb, &db, &lb, &bb)
+        || lb > 4096u, 0)) return 0;
+    if (bid == BID_STRING_STARTS_WITH) {
+        uint32_t pos = 0u;
+        if (slow_argc == 2u && slow_args[1] != ETAG_UNDEFINED) {
+            if (__builtin_expect(slow_args[1] >= FIRST_TAG_BITS, 0)) return 0;
+            double d = u64_to_f64(slow_args[1]);
+            if (d != d || d <= 0.0) pos = 0u;
+            else if (d >= (double)la) pos = la;
+            else if (d <= 2147483647.0) pos = (uint32_t)(int32_t)d;
+            else return 0;
+        }
+        uint32_t ok = (lb <= la - pos) && (lb == 0u || memcmp(da + pos, db, lb) == 0);
+        *out_res = ETAG_BOOL | (uint64_t)ok;
+        return 1;
+    }
+    uint32_t end = la;
+    if (slow_argc == 2u && slow_args[1] != ETAG_UNDEFINED) {
+        if (__builtin_expect(slow_args[1] >= FIRST_TAG_BITS, 0)) return 0;
+        double d = u64_to_f64(slow_args[1]);
+        if (d != d || d <= 0.0) end = 0u;
+        else if (d >= (double)la) end = la;
+        else if (d <= 2147483647.0) end = (uint32_t)(int32_t)d;
+        else return 0;
+    }
+    uint32_t ok = (lb <= end) && (lb == 0u || memcmp(da + (end - lb), db, lb) == 0);
+    *out_res = ETAG_BOOL | (uint64_t)ok;
+    return 1;
+}
+
+#ifdef IBEX_JIT
+/* @ref LLP 0032.003#2.3 — batch the string rejects of a Map.keys() filter.
+ * Entry and fallback are at IterNext with the done flag set. A hit advances
+ * to the matching arm, all other exits stop before advancing the next key. */
+IBEX_ALWAYS_INLINE int jit_cached_byte(const VmState *vm, const uint8_t *cage,
+                                       uint32_t off, uint32_t index, uint64_t *out) {
+    const uint8_t *s = cage + off;
+    uint64_t header;
+    memcpy(&header, s, 8);
+    if ((header & (0xff | FLAG_TWO_BYTE)) != CELL_STRING_INLINE || index >= (header >> 32)) return 0;
+    uint32_t code = s[OFF_STR_INLINE_DATA + index];
+    if (code >= 128u || !vm->ascii_chars[code]) return 0;
+    *out = PTAG_STRING | vm->ascii_chars[code];
+    return 1;
+}
+
+int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
+    /* Each byte identifies a verified register. The top two input bytes
+     * encode the fixed index, output byte five enables the empty-key test. */
+    const uint8_t ri = inputs, rn = inputs >> 8, rs = inputs >> 16, rx = inputs >> 24;
+    const uint8_t exclude = inputs >> 32, cond = inputs >> 40;
+    const uint8_t done = outputs, dst = outputs >> 8, copy = outputs >> 16;
+    const uint8_t left = outputs >> 24, right = outputs >> 32, has_skip = outputs >> 40;
+    uint8_t *cage = vm->cage_base;
+    const uint64_t iv = regs[ri], nv = regs[rn], str = regs[rs], key = regs[rx];
+    if (vm->gc_stress || !vm->iter_obj_shape || !vm->proto_epoch ||
+        vm->iter_proto_clean_epoch != vm->proto_epoch || vm->fuel_budget_left <= 1u ||
+        regs[cond] != ETAG_FALSE || regs[done] != ETAG_TRUE ||
+        (iv & PTAG_MASK) != PTAG_OBJECT || (nv & PTAG_MASK) != PTAG_OBJECT ||
+        (str & PTAG_MASK) != PTAG_STRING) return 0;
+    uint32_t len;
+    if (has_skip) {
+        uint64_t skip = regs[exclude];
+        if ((skip & PTAG_MASK) != PTAG_STRING) return 0;
+        memcpy(&len, cage + (uint32_t)skip + OFF_HDR_EXTRA, 4);
+        if (len) return 0;
+    }
+    double d = u64_to_f64(key);
+    uint64_t wanted;
+    if (!(d >= 0.0 && d <= 2147483647.0) || (double)(uint32_t)d != d ||
+        !jit_cached_byte(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
+    uint64_t nhdr, ihdr;
+    uint8_t *it = cage + (uint32_t)iv;
+    memcpy(&nhdr, cage + (uint32_t)nv, 8);
+    memcpy(&ihdr, it, 8);
+    if ((uint8_t)nhdr != CELL_NATIVE_FN || (nhdr >> 32) != BID_ITERATOR_NEXT ||
+        (uint8_t)ihdr != CELL_OBJECT || (ihdr >> 32) != vm->iter_obj_shape) return 0;
+    /* @ref LLP 0032.004#2.2 — hand clear, exhaustion and long tombstone
+     * runs to ibex_try_iter_next_raw with the original cursor intact. */
+    uint32_t *sl = (uint32_t *)(it + OFF_OBJ_SLOTS);
+    if ((sl[0] & STAG_MASK) != STAG_OBJECT || (sl[1] & STAG_MASK) != STAG_SMI ||
+        sl[2] != ((4u << 3) | STAG_SMI)) return 0;
+    const uint8_t *map = cage + sl[0];
+    if (*map != CELL_MAP) return 0;
+    uint32_t entries, epoch;
+    memcpy(&entries, map + OFF_COLL_ENTRIES, 4);
+    memcpy(&epoch, map + OFF_COLL_CLEAR_EPOCH, 4);
+    if (!entries || sl[3] != (((epoch & 0x0fffffffu) << 3) | STAG_SMI)) return 0;
+    const uint8_t *ent = cage + entries;
+    uint32_t cap;
+    memcpy(&cap, ent + OFF_HDR_EXTRA, 4);
+    memcpy(&len, ent + OFF_SVA_LEN, 4);
+    if (len > cap) return 0;
+    const uint32_t *slots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
+    uint32_t cursor = sl[1] >> 3;
+    uint32_t budget = vm->fuel_budget_left;
+    uint32_t last = 0;
+    uint64_t value = 0;
+    /* The body has no calls or safepoints and cannot read its own outputs.
+     * Publish the last completed step once. Leave the next key, including
+     * any preceding tombstones, to the raw iterator if it needs dispatch. */
+    while (cursor < (len >> 1) && budget > 1u) {
+        uint32_t i = cursor;
+        while (slots[i * 2u] == SV_EMPTY) {
+            if (++i - cursor > 64u || i >= (len >> 1)) goto finish;
+        }
+        uint32_t sv = slots[i * 2u];
+        uint64_t candidate;
+        if (i >= 0x0fffffffu || (sv & STAG_MASK) != STAG_STRING ||
+            !jit_cached_byte(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
+        cursor = i + 1u;
+        last = sv;
+        value = candidate;
+        if (candidate == wanted) break;
+        --budget;
+    }
+finish:
+    if (!last) return 0;
+    sl[1] = (cursor << 3) | STAG_SMI;
+    vm->fuel_budget_left = budget;
+    regs[dst] = PTAG_STRING | (last & ~STAG_MASK);
+    regs[copy] = regs[dst];
+    regs[left] = wanted;
+    regs[right] = value;
+    if (value != wanted) return 0;
+    regs[done] = ETAG_FALSE;
+    vm->map_key_slot = (cursor - 1u) * 2u;
+    return 1;
+}
+
+/* @ref LLP 0032.003#2.3 — compare contiguous indexed characters until
+ * mismatch or exhaustion. Defer the whole loop on fuel or guard failure. */
+int ibex_jit_compare_prefix(VmState *vm, uint64_t *regs, uint64_t args) {
+    const uint8_t src = args, key = args >> 8, offset = args >> 16;
+    const uint8_t index = args >> 24, limit = args >> 32;
+    const uint8_t sum = args >> 40, left = args >> 48, right = args >> 56;
+    /* Reject negative zero as well as tags, NaNs, fractions and negative
+     * numbers. On a first-character mismatch the original index stays live. */
+    const uint64_t bound = f64_to_u64(2147483647.0);
+    if (regs[index] >= regs[limit] || regs[limit] > bound || regs[offset] > bound ||
+        (regs[src] & PTAG_MASK) != PTAG_STRING || (regs[key] & PTAG_MASK) != PTAG_STRING) return 0;
+    double d = u64_to_f64(regs[offset]), i = u64_to_f64(regs[index]), n = u64_to_f64(regs[limit]);
+    if ((double)(uint32_t)d != d || (double)(uint32_t)i != i || (double)(uint32_t)n != n) return 0;
+    uint32_t base = (uint32_t)d, start = (uint32_t)i, end = (uint32_t)n;
+    if (end - start >= vm->fuel_budget_left) return 0;
+    uint8_t *cage = vm->cage_base;
+    const uint8_t *a = cage + (uint32_t)regs[src], *b = cage + (uint32_t)regs[key];
+    uint64_t ah, bh;
+    memcpy(&ah, a, 8);
+    memcpy(&bh, b, 8);
+    if ((ah & (255u | FLAG_TWO_BYTE)) != CELL_STRING_INLINE ||
+        (bh & (255u | FLAG_TWO_BYTE)) != CELL_STRING_INLINE ||
+        base + end > (ah >> 32) || end > (bh >> 32)) return 0;
+    a += OFF_STR_INLINE_DATA;
+    b += OFF_STR_INLINE_DATA;
+    uint32_t x, y, pos = start, idx;
+    do {
+        idx = base + pos;
+        x = a[idx];
+        y = b[pos];
+        if ((x | y) >= 128u || !vm->ascii_chars[x] || !vm->ascii_chars[y]) return 0;
+        if (x != y) break;
+    } while (++pos < end);
+    /* Only equality takes the backedge. Preserve the final pair and
+     * subscript even when a mismatch ends the comparison early. */
+    vm->fuel_budget_left -= pos - start;
+    regs[sum] = f64_to_u64((double)idx);
+    regs[left] = PTAG_STRING | vm->ascii_chars[x];
+    regs[right] = PTAG_STRING | vm->ascii_chars[y];
+    regs[index] = f64_to_u64((double)pos);
+    return 1;
+}
+
+/* @ref LLP 0032.003#2.3 — the caller guards the array, the closure and the
+ * first argument. Only append inline strings, which cannot alias the tip.
+ * No VM call, collector or fuel stop can observe the intermediate values. */
+uint32_t ibex_jit_append_strings(VmState *vm, uint8_t *cage, uint64_t acc,
+                                 const uint32_t *slots, uint64_t *out, uint32_t count) {
+    const uint8_t *a = cage + (uint32_t)acc;
+    uint32_t am, ext, handle, used, units, bytes;
+    const uint8_t *base;
+    uint32_t fuel = vm->fuel_budget_left;
+    memcpy(&am, a, 4);
+    if ((am & (0xffu | FLAG_EXTERNAL | FLAG_HOST_ARENA | FLAG_COW)) !=
+        (CELL_STRING_EXT | FLAG_EXTERNAL) || vm->gc_stress || !vm->str_append_base ||
+        vm->nursery_ptr > vm->nursery_end || vm->nursery_end - vm->nursery_ptr < 32u ||
+        count < 2u || fuel < 5u || !str_raw_view(vm, cage, a, am, &base, &units, &bytes)) goto scalar;
+    memcpy(&ext, a + OFF_STR_EXT_EXT_ID, 4);
+    memcpy(&handle, a + OFF_STR_EXT_EPT, 4);
+    memcpy(&used, a + OFF_STR_EXT_BYTE_LEN, 4);
+    if (ext != vm->str_append_ext_id || handle != vm->str_append_ept_handle ||
+        base != vm->str_append_base || used != bytes || used != vm->str_append_used ||
+        used > vm->str_append_cap || units > 0x3fffffffu || !units) goto scalar;
+
+    uint32_t wide = am & FLAG_TWO_BYTE;
+    uint32_t limit = (fuel - 1u) / 2u;
+    if (count > limit) count = limit;
+    uint32_t n = 0;
+    for (; n < count; n++) {
+        uint32_t sv = slots[n];
+        if ((sv & STAG_MASK) != STAG_STRING) break;
+        const uint8_t *s = cage + (sv & ~STAG_MASK);
+        uint32_t meta, len, size;
+        const uint8_t *data;
+        memcpy(&meta, s, 4);
+        if ((meta & 0xffu) != CELL_STRING_INLINE || ((meta & FLAG_TWO_BYTE) && !wide) ||
+            !str_raw_view(vm, cage, s, meta, &data, &len, &size) || len > 0x3fffffffu - units) break;
+        uint32_t extra = wide ? len * 2u : len;
+        if (extra > vm->str_append_cap - used) break;
+        uint8_t *dst = vm->str_append_base + used;
+        if (size == extra) memcpy(dst, data, size);
+        else for (uint32_t i = 0; i < len; ++i) {
+            uint16_t x = data[i];
+            memcpy(dst + 2u * i, &x, 2);
+        }
+        units += len;
+        used += extra;
+    }
+    if (n == 0u) goto scalar;
+    *out = acc;
+    if (used != bytes) {
+        uint32_t off = vm->nursery_ptr;
+        vm->nursery_ptr = off + 32u;
+        uint64_t cell[4] = {
+            (uint64_t)(CELL_STRING_EXT | FLAG_EXTERNAL | wide) | ((uint64_t)units << 32),
+            (uint64_t)ext << 32, handle, used
+        };
+        memcpy(cage + off, cell, sizeof(cell));
+        vm->str_append_used = used;
+        *out = PTAG_STRING | off;
+    }
+    /* Leave the last call and backedge to the shared commit sequence. */
+    vm->fuel_budget_left = fuel - 2u * (n - 1u);
+    return n;
+scalar:
+    return ibex_try_add_str_fast(vm, cage, acc, unpack_sv(cage, slots[0]), out);
+}
+#endif

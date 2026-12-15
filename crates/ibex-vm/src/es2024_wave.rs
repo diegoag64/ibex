@@ -297,7 +297,7 @@ fn builtin_number_to_exponential(vm: &mut Vm, this: Value, arg0: Value) -> Resul
             }
             format_exponential_fixed(x, f as usize)
         }
-        None => format_exponential_auto(x),
+        None => ibex_value::js_f64_to_exponential(x),
     };
     let p = vm.alloc_str(&out).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(p))
@@ -358,22 +358,6 @@ fn format_exponential_fixed(x: f64, digits: usize) -> String {
         out.push_str(&format!("e{exp}"));
     }
     out
-}
-
-fn format_exponential_auto(x: f64) -> String {
-    if x == 0.0 {
-        return "0e+0".to_string();
-    }
-    let sign = if x < 0.0 { "-" } else { "" };
-    let ax = x.abs();
-    let raw = format!("{ax:e}");
-    let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
-    let exp: i32 = exp_str.parse().unwrap_or(0);
-    if exp >= 0 {
-        format!("{sign}{mant}e+{exp}")
-    } else {
-        format!("{sign}{mant}e{exp}")
-    }
 }
 
 /// ES2024 §21.1.3.5 `Number.prototype.toPrecision(precision)`

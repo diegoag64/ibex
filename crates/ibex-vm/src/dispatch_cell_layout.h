@@ -17,6 +17,44 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */
+#define PIC_EMPTY           0u
+#define PIC_OWN_INLINE      1u
+#define PIC_OWN_OVERFLOW    2u
+#define PIC_PROTO_INLINE    3u
+#define PIC_ABSENT          4u
+#define PIC_ADD_INLINE      5u
+#define PIC_PROTO_OVERFLOW  6u
+#define PIC_REGEXP_LAST_INDEX 7u
+#define PIC_COLL_SIZE       8u
+#define PIC_DATAVIEW_BYTE_LEN 9u
+#define PIC_OWN_GETTER      10u
+#define PIC_PROTO_GETTER    11u
+#define PIC_TA_BYTE_LEN     12u
+#define PIC_TA_BYTE_OFFSET  13u
+#define PIC_TA_BUFFER       14u
+#define PIC_AB_BYTE_LEN     15u
+#define PIC_ARRAY_LEN_PUT   16u
+#define PIC_ADD_OVERFLOW    17u
+#define PIC_OWN_SETTER      18u
+#define PIC_PROTO_SETTER    19u
+#define PIC_ARRAY_ADD_PROP  20u
+
+/* Synthetic shapes used by the same property caches. */
+#define SYNTH_SHAPE_STRING  0xffffff01u
+#define SYNTH_SHAPE_ARRAY   0xffffff02u
+#define SYNTH_SHAPE_MAP     0xffffff03u
+#define SYNTH_SHAPE_SET     0xffffff04u
+#define SYNTH_SHAPE_REGEXP  0xffffff05u
+#define SYNTH_SHAPE_FUNCTION 0xffffff06u
+#define SYNTH_SHAPE_PROMISE 0xffffff07u
+#define SYNTH_SHAPE_TYPED_ARRAY 0xffffff08u
+#define SYNTH_SHAPE_ARRAY_BUFFER 0xffffff09u
+#define SYNTH_SHAPE_WEAKMAP 0xffffff0au
+#define SYNTH_SHAPE_NUMBER  0xffffff0bu
+#define SYNTH_SHAPE_BOOLEAN 0xffffff0cu
+#define SYNTH_SHAPE_SYMBOL  0xffffff0du
+
 /*
  * Kernel-only invariant assertion macro:
  * - Active under CBMC (`__CPROVER__`) and debug / `IBEX_C_ASSERTS=1` builds (`IBEX_DEBUG_ASSERTS`).
@@ -69,6 +107,7 @@
 #define FLAG_EXTERNAL       (1u << 11)
 #define FLAG_HOST_ARENA     (1u << 12)
 #define FLAG_DATAVIEW       (1u << 12)
+#define FLAG_NF_BOUND_PTR   (1u << 12)
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
@@ -224,6 +263,7 @@
 #define BID_OBJECT_PROTO_TO_STRING  21u
 #define BID_ARRAY_CTOR              30u
 #define BID_ARRAY_IS_ARRAY          31u
+#define BID_ARRAY_FROM              32u
 #define BID_ARRAY_PUSH              33u
 #define BID_ARRAY_POP               34u
 #define BID_ARRAY_SLICE             35u
@@ -262,6 +302,7 @@
 #define BID_NUMBER_IS_INTEGER       83u
 #define BID_NUMBER_TO_FIXED         84u
 #define BID_NUMBER_TO_STRING        85u
+#define BID_BOOLEAN_CTOR            86u
 #define BID_MATH_ABS                90u
 #define BID_MATH_FLOOR              91u
 #define BID_MATH_CEIL               92u
@@ -293,12 +334,15 @@
 #define BID_REGEXP_TEST             172u
 #define BID_STRING_MATCH            174u
 #define BID_STRING_SEARCH           176u
+#define BID_PROMISE_CTOR            190u
 #define BID_PROMISE_RESOLVE         191u
 #define BID_MAP_CTOR                210u
 #define BID_MAP_GET                 211u
 #define BID_MAP_SET                 212u
 #define BID_MAP_HAS                 213u
 #define BID_MAP_DELETE              214u
+#define BID_MAP_CLEAR               215u
+#define BID_MAP_FOR_EACH            216u
 #define BID_MAP_KEYS                217u
 #define BID_MAP_VALUES              218u
 #define BID_MAP_ENTRIES             219u
@@ -306,19 +350,29 @@
 #define BID_SET_ADD                 221u
 #define BID_SET_HAS                 222u
 #define BID_SET_DELETE              223u
+#define BID_SET_CLEAR               224u
+#define BID_SET_FOR_EACH            225u
 #define BID_SET_VALUES              226u
 #define BID_WEAKMAP_CTOR            230u
 #define BID_WEAKMAP_GET             231u
 #define BID_WEAKMAP_SET             232u
 #define BID_WEAKMAP_HAS             233u
+#define BID_SYMBOL_FOR              241u
 #define BID_REFLECT_GET             250u
 #define BID_REFLECT_APPLY           254u
 #define BID_OBJECT_IS               260u
+#define BID_ARRAY_UNSHIFT           272u
+#define BID_ARRAY_SPLICE            273u
+#define BID_ARRAY_FLAT              274u
+#define BID_ARRAY_FLAT_MAP          275u
 #define BID_ARRAY_FIND_INDEX        276u
+#define BID_ARRAY_FIND_LAST         277u
 #define BID_ARRAY_AT                279u
 #define BID_ARRAY_VALUES            283u
 #define BID_STRING_LAST_INDEX_OF    290u
 #define BID_STRING_TRIM_START       293u
+#define BID_STRING_TRIM_END         294u
+#define BID_STRING_AT               295u
 #define BID_DECODE_URI_COMPONENT    323u
 #define BID_ARRAY_BUFFER_IS_VIEW    331u
 #define BID_STRING_LOCALE_COMPARE   382u
@@ -359,6 +413,9 @@
 #define BID_CREATE_DATA_PROPERTY    571u
 #define BID_AWAIT_PROMISE_THEN      572u
 #define BID_COPY_DATA_PROPERTIES    574u
+#define BID_ITER_REST               575u
+#define BID_PROMISE_RESOLVE_DIRECT  577u
+#define BID_PROMISE_REJECT_DIRECT   578u
 
 /* @ref LLP 0031.004#search — findIndex is outside the original contiguous range. */
 static inline int ibex_is_array_hof(uint32_t bid) {

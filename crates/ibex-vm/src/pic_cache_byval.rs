@@ -187,7 +187,8 @@ pub(crate) fn has_own_shape_property(vm: &mut Vm, sh: u32, key: Value, atom: u32
         && !vm.roots.atoms.is_oom()
     {
         let kind_slot = (crate::abi::PIC_OWN_INLINE << 24) | desc.slot;
-        record_by_val_get(vm, sh, key.as_ptr().unwrap(), kind_slot, 0);
+        let key_ptr = tenured_by_val_key(vm, key.as_ptr().unwrap(), atom);
+        record_by_val_get(vm, sh, key_ptr, kind_slot, 0);
     }
     true
 }
@@ -195,6 +196,43 @@ pub(crate) fn has_own_shape_property(vm: &mut Vm, sh: u32, key: Value, atom: u32
 /// Insert into 512x2-way `vm.by_val_get` for a string key (`LLP 0007.016` §2.5).
 ///
 /// @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — 2-way by_val_get insert
+/// Prefer the already-tenured atom string cell for `by_val_get`/`by_val_put` cache keys so
+/// entries survive minor GCs (`sweep_nursery_caches_after_minor_gc`) without losing content hash parity.
+#[inline]
+pub(crate) fn tenured_by_val_key(vm: &Vm, key_ptr: HeapPtr32, atom: u32) -> HeapPtr32 {
+    if vm.heap.is_nursery(key_ptr)
+        && let Some(&cell) = vm.roots.atoms.cells.get(atom as usize)
+        && !cell.is_null()
+        && !vm.heap.is_nursery(cell)
+    {
+        return cell;
+    }
+    key_ptr
+}
+
+/// Split-bank 4-way LRU-ish insert into `vm.caches.by_val_get` (`[base..base+2]` + `[4096+base..4096+base+2]`).
+/// Keeping ways 0..1 at `[0..4096)` preserves 100% ABI compatibility with 2-way JIT probes.
+#[inline]
+fn insert_by_val_get_4way(
+    table: &mut [crate::abi::ByValEntry; 8192],
+    base: usize,
+    entry: crate::abi::ByValEntry,
+) {
+    let idx = [base, base + 1, 4096 + base, 4096 + base + 1];
+    for &i in &idx {
+        let e = table[i];
+        if e.shape_id == 0 || (e.shape_id == entry.shape_id && e.key_str == entry.key_str) {
+            table[i] = entry;
+            return;
+        }
+    }
+    // Shift MRU down: way0 -> way1 -> way2 -> way3 (evicting way3), new entry into way0 (JIT-visible!).
+    table[idx[3]] = table[idx[2]];
+    table[idx[2]] = table[idx[1]];
+    table[idx[1]] = table[idx[0]];
+    table[idx[0]] = entry;
+}
+
 #[inline]
 pub(crate) fn record_by_val_get(
     vm: &mut Vm,
@@ -204,15 +242,15 @@ pub(crate) fn record_by_val_get(
     new_shape_id: u32,
 ) {
     let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
-    vm.caches_dirty |= 1;
-    insert_by_val_2way(
+    vm.note_lookup_write(1, sh, base);
+    insert_by_val_get_4way(
         &mut vm.caches.by_val_get,
         base,
         crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind, new_shape_id },
     );
 }
 
-/// Insert into 512x2-way `vm.by_val_get` for a sentinel raw key (e.g. `0xffff_fffe` for `toStringTag`).
+/// Insert into split-bank 4-way `vm.by_val_get` for a sentinel raw key (e.g. `0xffff_fffe` for `toStringTag`).
 #[inline]
 pub(crate) fn record_by_val_get_raw(
     vm: &mut Vm,
@@ -224,8 +262,8 @@ pub(crate) fn record_by_val_get_raw(
     let base = ((sh.wrapping_mul(2654435761)
         ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503)))
         & 4094) as usize;
-    vm.caches_dirty |= 1;
-    insert_by_val_2way(
+    vm.note_lookup_write(1, sh, base);
+    insert_by_val_get_4way(
         &mut vm.caches.by_val_get,
         base,
         crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id },
@@ -242,7 +280,7 @@ pub(crate) fn record_by_val_put(
     new_shape_id: u32,
 ) {
     let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
-    vm.caches_dirty |= 2;
+    vm.note_lookup_write(2, sh, base);
     insert_by_val_2way(
         &mut vm.caches.by_val_put,
         base,
@@ -261,6 +299,7 @@ pub(crate) fn record_by_val_get_from_pic(
     atom: u32,
     e: crate::abi::PicEntry,
 ) {
+    let key_ptr = tenured_by_val_key(vm, key_ptr, atom);
     if vm.shapes.is_dict(sh) {
         if atom != vm.wk.proto_key {
             if let Some(desc) = vm.shapes.lookup(sh, atom) {
@@ -315,6 +354,7 @@ pub(crate) fn record_by_val_put_from_pic(
     _inline_cap: u32,
     e: crate::abi::PicEntry,
 ) {
+    let key_ptr = tenured_by_val_key(vm, key_ptr, atom);
     if vm.shapes.is_dict(sh) {
         if atom != vm.wk.proto_key
             && !vm.shapes.is_frozen(sh)
