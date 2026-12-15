@@ -15,6 +15,17 @@
 #include <emmintrin.h>
 #endif
 #include "dispatch_abi.h"
+#include <stdio.h>
+#include <inttypes.h>
+#define PROFILE_FUNCTIONS 65536u
+static uint64_t steps[PROFILE_FUNCTIONS], calls[PROFILE_FUNCTIONS], zeros[PROFILE_FUNCTIONS], indexes[PROFILE_FUNCTIONS];
+static unsigned overflow;
+__attribute__((destructor)) static void show_functions(void) {
+    for (unsigned f=0; f<PROFILE_FUNCTIONS; ++f) if (steps[f] || calls[f])
+        fprintf(stderr,"%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",f,steps[f],calls[f],zeros[f],indexes[f]);
+    if (overflow) fprintf(stderr,"overflow %u\n",overflow);
+}
+
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
 #include "dispatch_ctor_inline.h"
@@ -836,7 +847,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 #if defined(IBEX_USE_CGOTO) && (defined(__clang__) || defined(__GNUC__))
 #  define OP_LABEL(code, name) L_##name:
-#  define NEXT_AT(next_ip) do { ip = (next_ip); goto *jt[*ip]; } while (0)
+#  define NEXT_AT(next_ip) do { ip = (next_ip); if (fp->fn_id < PROFILE_FUNCTIONS) ++steps[fp->fn_id]; else ++overflow; goto *jt[*ip]; } while (0)
 #else
 #  define IBEX_PORTABLE_SWITCH 1
 #  define OP_LABEL(code, name) case code:

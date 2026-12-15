@@ -56,6 +56,7 @@
                         uint32_t _argc = (uint32_t)(argc_); \
                         uint16_t _fregs = _argc > (uint32_t)nregs ? (uint16_t)_argc : nregs; \
                         if (__builtin_expect((_nxt < vm->frames_end) & ((size_t)(vm->reg_stack_end - new_regs) >= (size_t)_fregs), 1)) { \
+                            if (_fn_id < PROFILE_FUNCTIONS) { ++calls[_fn_id]; zeros[_fn_id] += _fregs-_argc; indexes[_fn_id] += _argc; } else ++overflow; \
                             init_args_; \
                             _nxt->saved_ip = (ret_ip_); \
                             _nxt->saved_regs = regs; \
