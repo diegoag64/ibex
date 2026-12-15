@@ -11,3 +11,6 @@ shared-memory = []
 [dependencies]
 ibex-value = { path = "../ibex-value" }
 libc = "0.2"
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Memory"] }

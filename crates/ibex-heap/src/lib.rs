@@ -59,6 +59,44 @@ mod tests {
         }
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn compaction_reuses_retired_pages() {
+        for hardened in [false, true] {
+            let mut heap = Heap::new_with_hardened_va(16 << 20, hardened).unwrap();
+            let mut roots = VecRoots(Vec::new());
+            // Each round exceeds the 256 KiB nursery discard threshold.
+            for round in 0..8 {
+                for i in 0..20_000 {
+                    let ptr = heap
+                        .alloc_gc(size_of::<BoxedDoubleCell>(), &mut roots)
+                        .unwrap();
+                    // SAFETY: Initialize each fresh cell before publishing its root.
+                    unsafe {
+                        heap.ptr_to_raw(ptr)
+                            .cast::<BoxedDoubleCell>()
+                            .write(BoxedDoubleCell {
+                                header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0),
+                                value: (round * 20_000 + i) as f64,
+                            });
+                    }
+                    roots.0.push(Value::from_cell(ptr));
+                }
+                heap.collect_major(&mut roots).unwrap();
+                for (i, value) in roots.0.iter().enumerate() {
+                    // SAFETY: All roots hold live boxed doubles after evacuation.
+                    let cell = unsafe {
+                        &*heap
+                            .ptr_to_raw(value.as_ptr().unwrap())
+                            .cast::<BoxedDoubleCell>()
+                    };
+                    assert_eq!(cell.value, (round * 20_000 + i) as f64);
+                }
+                roots.0.clear();
+            }
+        }
+    }
+
     #[test]
     fn nursery_alloc_minor_and_major_gc_preserve_live_graph() {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
