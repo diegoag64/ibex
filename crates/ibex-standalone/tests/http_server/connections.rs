@@ -86,6 +86,38 @@ assert(net.Socket() instanceof net.Socket);"#,
 }
 
 #[test]
+fn socket_options_survive_http_connection_reuse() {
+    check(
+        "reuse.mjs",
+        r#"import {get, Agent} from 'node:http';
+let peer;
+const server = createServer({noDelay:false, keepAlive:true}, (req, res) => {
+  assert.equal(req.socket, peer);
+  assert.equal(res.socket, peer);
+  assert.equal(peer.setNoDelay(req.url === '/1'), peer);
+  assert.equal(peer.setKeepAlive({enable:true, initialDelay:5000, interval:2000, count:3}), peer);
+  res.end(req.url);
+});
+server.on('connection', socket => {
+  assert.equal(peer, undefined);
+  peer = socket;
+  assert.equal(peer.setKeepAlive(false), peer);
+});
+await listen(server);
+const agent = new Agent({keepAlive:true, maxSockets:1});
+for (const path of ['/1','/2']) {
+  const req = get({host:'127.0.0.1', port:server.address().port, path, agent});
+  const [res] = await once(req,'response');
+  assert.equal(res.statusCode, 200);
+  res.resume();
+  await once(res,'end');
+}
+agent.destroy();
+await new Promise(resolve => server.close(resolve));"#,
+    );
+}
+
+#[test]
 fn connect_detaches_both_sockets_with_binary_read_ahead() {
     check(
         "connect.mjs",

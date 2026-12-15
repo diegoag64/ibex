@@ -64,6 +64,7 @@ pub const OP_HTTPS_CHECK: u16 = 132;
 pub const OP_HTTP_SRV_UPGRADE: u16 = 134;
 pub const OP_HTTP_SRV_READ: u16 = 136;
 pub const OP_HTTP_SRV_CONNECTIONS: u16 = 137;
+pub const OP_HTTP_SRV_SOCKET_OPTIONS: u16 = 150;
 
 const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -79,6 +80,7 @@ static NEXT_PROMISE_ID: AtomicU64 = AtomicU64::new(1);
 // @ref LLP 0019.003#5-http-server — ownership ends on close or a single HTTP upgrade.
 pub struct HttpConnection {
     id: u64,
+    tcp: std::sync::Weak<tokio::net::TcpStream>,
     endpoints: Option<(SocketAddr, SocketAddr)>,
     tls: Option<TlsInfo>,
     state: tokio::sync::watch::Sender<connection::State>,
@@ -942,6 +944,14 @@ async fn run_server_loop(
 pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_HTTPS_CHECK => tls_acceptor(vm, args).map(|_| Value::UNDEFINED),
+        OP_HTTP_SRV_SOCKET_OPTIONS => {
+            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let stream = HTTP_CONNECTIONS.with_borrow(|m| m.get(&id)?.tcp.upgrade());
+            if let Some(stream) = stream {
+                let _ = tcp_ops::socket_options(&stream, args);
+            }
+            Ok(Value::UNDEFINED)
+        }
         OP_HTTP_SRV_CONNECTIONS => {
             let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             let count = EVENT_LOOP.with(|el| el.borrow().http_servers.get(&id)

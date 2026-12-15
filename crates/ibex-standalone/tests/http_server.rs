@@ -1453,6 +1453,7 @@ const server = createServer({cert, key, highWaterMark:256,
   assert.equal(res.mark,req.socket.writableHighWaterMark);
   assert.equal(res.writableHighWaterMark,res.mark);
   const s = req.socket;
+  assert.equal(s.setNoDelay(false).setKeepAlive(true, 5000, 2000, 3), s);
   console.log(req.method, req.url, s.encrypted, s instanceof tls.TLSSocket, s.servername);
   let text = '';
   req.on('data', part => text += part).on('end', () => {

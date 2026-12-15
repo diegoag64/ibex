@@ -23,12 +23,7 @@ impl SocketOptions {
     pub(super) fn apply(&self, socket: &tokio::net::TcpStream) {
         let _ = socket.set_nodelay(self.no_delay);
         if self.keep_alive {
-            let sock = socket2::SockRef::from(socket);
-            let _ = sock.set_keepalive(true);
-            if self.initial_delay > 0 {
-                let delay = Duration::from_secs(self.initial_delay.min(i32::MAX as u64));
-                let _ = sock.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(delay));
-            }
+            let _ = tcp_ops::keep_alive(socket, self.initial_delay, 1, 10);
         }
     }
 }
@@ -397,6 +392,13 @@ impl Listener {
         }
         let c = Arc::new(HttpConnection {
             id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            // @ref LLP 0019.003#5-http-server — pending VM events must
+            // never keep the underlying HTTP or TLS connection open.
+            tcp: match &raw {
+                tcp_ops::Transport::Tcp(s) => Arc::downgrade(s),
+                #[cfg(unix)]
+                tcp_ops::Transport::Unix(_) => std::sync::Weak::new(),
+            },
             endpoints,
             tls,
             exhausted: AtomicBool::new(false),

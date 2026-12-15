@@ -372,6 +372,11 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const httpSocket = Base => class HttpSocket extends Base {
     constructor(server, id, local, port, peer, peerPort) {
       super();
+      // The listener applied its defaults at accept. Adopted sockets
+      // enter _initHttp directly and keep their own settings.
+      this._noDelay = server.noDelay;
+      this._keepAlive = server.keepAlive;
+      this._keepAliveDelay = Math.floor(server.keepAliveInitialDelay / 1000);
       this._initHttp(server, id, local, port, peer, peerPort);
     }
     _initHttp(server, id, local, port, peer, peerPort) {
@@ -454,9 +459,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
     _pull() { if (this._id && !this._connectionId) super._pull(); }
     _flush() { if (this._id) super._flush(); }
-    _options(...args) {
-      if (this._id) return super._options(...args);
-      throw error("ERR_NOT_IMPLEMENTED", "HTTP socket options are unsupported");
+    _options(delay, keepAlive) {
+      if (this._connectionId) {
+        host.httpSrvSocketOptions(this._connectionId, delay ? this._noDelay : undefined,
+          keepAlive ? this._keepAlive : undefined, this._keepAliveDelay,
+          this._keepAliveInterval, this._keepAliveCount);
+      } else if (this._id) {
+        super._options(delay, keepAlive);
+      }
     }
     destroy(err) {
       if (!this.destroyed && this._connectionId) host.httpSrvCloseConnection(this._connectionId);

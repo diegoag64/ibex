@@ -765,6 +765,48 @@ pub(super) fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value 
     result
 }
 
+// @ref LLP 0019.003#51-duplex-tcp — TCP and HTTP look up the transport in
+// separate tables. Only the option arguments after the ID are shared.
+pub(super) fn socket_options(stream: &TcpStream, args: &[Value]) -> io::Result<()> {
+    let flag = |i: usize| args.get(i).and_then(|v| v.as_bool());
+    if let Some(no_delay) = flag(1) {
+        stream.set_nodelay(no_delay)?;
+    }
+    match flag(2) {
+        None => Ok(()),
+        Some(false) => SockRef::from(stream).set_keepalive(false),
+        Some(true) => {
+            let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            keep_alive(stream, number(3) as u64, number(4) as i32, number(5) as u32)
+        }
+    }
+}
+
+pub(super) fn keep_alive(
+    stream: &TcpStream,
+    delay: u64,
+    interval: i32,
+    count: u32,
+) -> io::Result<()> {
+    let mut params = TcpKeepalive::new();
+    if delay > 0 {
+        params = params.with_time(Duration::from_secs(delay.min(i32::MAX as u64)));
+    }
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "windows"
+    ))]
+    {
+        params = params
+            .with_interval(Duration::from_secs(interval.max(1) as u64))
+            .with_retries(if count == 0 { 10 } else { count });
+    }
+    SockRef::from(stream).set_tcp_keepalive(&params)
+}
+
 pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
     let number = |i| arg(i).as_f64().unwrap_or(0.0);
@@ -899,36 +941,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                         SockRef::from(&*stream).set_linger(Some(Duration::ZERO))?;
                     }
                 } else if let Some(stream) = handle.stream.as_ref().and_then(Transport::tcp) {
-                    if !arg(1).is_undefined() {
-                        stream.set_nodelay(boolean(1))?;
-                    }
-                    if arg(2).is_undefined() {
-                        return Ok(());
-                    }
-                    let socket = SockRef::from(stream);
-                    if !boolean(2) {
-                        return socket.set_keepalive(false);
-                    }
-                    let mut params = TcpKeepalive::new();
-                    if number(3) >= 1.0 {
-                        let secs = number(3).min(i32::MAX as f64) as u64;
-                        params = params.with_time(Duration::from_secs(secs));
-                    }
-                    #[cfg(any(
-                        target_vendor = "apple",
-                        target_os = "linux",
-                        target_os = "android",
-                        target_os = "freebsd",
-                        target_os = "windows"
-                    ))]
-                    {
-                        let interval = (number(4) as i32).max(1) as u64;
-                        let count = number(5) as u32;
-                        params = params
-                            .with_interval(Duration::from_secs(interval))
-                            .with_retries(if count == 0 { 10 } else { count });
-                    }
-                    socket.set_tcp_keepalive(&params)?;
+                    return socket_options(stream, args);
                 }
                 Ok(())
             });
@@ -1060,4 +1073,28 @@ fn emit(
     let name = alloc_str_val(scope.vm(), kind).map_err(|_| VmError::OutOfMemory)?;
     let args = [Value::from_f64(id as f64), name, scope.get(data)];
     host.call_hook(scope.vm(), "onTcp", &args)
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[tokio::test(flavor = "current_thread")]
+async fn socket_options_reach_the_kernel() -> io::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let _client = TcpStream::connect(listener.local_addr()?).await?;
+    let (stream, _) = listener.accept().await?;
+    let sock = SockRef::from(&stream);
+    let yes = Value::from_bool(true);
+    let no = Value::from_bool(false);
+    let num = Value::from_f64;
+    socket_options(&stream, &[num(1.), yes, yes, num(5.), num(2.), num(3.)])?;
+    assert!(stream.nodelay()? && sock.keepalive()?);
+    assert_eq!(sock.tcp_keepalive_time()?, Duration::from_secs(5));
+    assert_eq!(sock.tcp_keepalive_interval()?, Duration::from_secs(2));
+    assert_eq!(sock.tcp_keepalive_retries()?, 3);
+    socket_options(&stream, &[num(1.), no, yes])?;
+    assert!(!stream.nodelay()? && sock.keepalive()?);
+    assert_eq!(sock.tcp_keepalive_interval()?, Duration::from_secs(1));
+    assert_eq!(sock.tcp_keepalive_retries()?, 10);
+    socket_options(&stream, &[num(1.), Value::UNDEFINED, no])?;
+    assert!(!sock.keepalive()?);
+    Ok(())
 }

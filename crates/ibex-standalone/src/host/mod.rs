@@ -1077,6 +1077,7 @@ fn install_cli_host_inner(
                 ("h2Close", http2_ops::CLOSE),
                 ("h2Ref", http2_ops::SET_REF),
                 ("httpSrvCloseConnection", http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION),
+                ("httpSrvSocketOptions", http_server_ops::OP_HTTP_SRV_SOCKET_OPTIONS),
                 ("httpSrvRead", http_server_ops::OP_HTTP_SRV_READ),
                 ("httpSrvConnections", http_server_ops::OP_HTTP_SRV_CONNECTIONS),
                 ("httpSrvUpgrade", http_server_ops::OP_HTTP_SRV_UPGRADE),
@@ -1301,6 +1302,7 @@ fn dispatch_cli_host(
         90..=99 | http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION | http_server_ops::OP_HTTPS_CHECK
         | http_server_ops::OP_HTTP_SRV_READ
         | http_server_ops::OP_HTTP_SRV_CONNECTIONS
+        | http_server_ops::OP_HTTP_SRV_SOCKET_OPTIONS
         | http_server_ops::OP_HTTP_SRV_UPGRADE => {
             http_server_ops::dispatch_http_server(vm, args, op)
         }
