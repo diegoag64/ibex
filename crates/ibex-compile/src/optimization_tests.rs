@@ -940,6 +940,32 @@ fn async_generator_uses_fixed_indices_for_the_request_queue() {
 }
 
 #[test]
+fn async_generator_reloads_the_driver_on_await_failure_and_queue_promotion() {
+    let bytes = compile(
+        r#"
+        async function* values(p) {
+            try { await p; } catch (e) { yield await (e + 1); }
+            yield* [Promise.resolve(9)];
+        }
+        async function benchMain() {
+            const p = Promise.resolve(0), it = values(p);
+            let queued;
+            Object.defineProperty(p, "constructor", {
+                get() { queued = it.next(); throw 7; }
+            });
+            const first = await it.next();
+            const second = await queued;
+            return [first.value, second.value, (await it.next()).done].join(',');
+        }
+    "#,
+    );
+    let step = code(&bytes, "<async_gen_step>");
+    assert_eq!(count(&step, Opcode::GetUpvals), 1);
+    assert_eq!(count(&step, Opcode::GetUpval), 0);
+    crate::es2024_tests::check_bytes(&bytes, "8,9,true");
+}
+
+#[test]
 fn await_operands_stay_adjacent_across_queued_requests_and_rejections() {
     let bytes = compile(r#"
         async function* values() {

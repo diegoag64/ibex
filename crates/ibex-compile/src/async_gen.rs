@@ -53,8 +53,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let state_cell = self.synth_reg(SynthId::ResumableState(self.id))?;
         self.emit(Opcode::NewClosure, &[step, sa, sb, 5]);
         self.emit(Opcode::SetClosureUpval, &[step, 0, ag_state]);
-        self.emit(Opcode::SetClosureUpval, &[step, 1, driver]);
-        self.emit(Opcode::SetClosureUpval, &[step, 2, state_cell]);
+        self.emit(Opcode::SetClosureUpval, &[step, 1, state_cell]);
+        self.emit(Opcode::SetClosureUpval, &[step, 2, driver]);
         let rejected = self.alloc()?;
         let [ra, rb] = (self.fn_base + ah.rejected).to_le_bytes();
         self.emit(Opcode::NewClosure1, &[rejected, ra, rb, step]);
@@ -165,23 +165,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::RetUndef, &[]);
             }
             Unit::AsyncGenStep => {
-                // fn(val: r0, mode?: r1), captures [ag_state, driver, state_cell, self, rejected]
-                // Invoked directly as onFulfilled(val) (r1=undefined -> mode=0), or step(val, 1/2)
-                // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — keep the await operands adjacent and the state live on throws
+                // The driver accepts both an omitted fulfillment mode (undefined)
+                // and an explicit next (0). Only 1 and 2 mean throw and return.
+                // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — the result replaces the driver just before the two callbacks.
                 let ag_state = self.alloc()?;
-                let driver = self.alloc()?;
                 let state_cell = self.alloc()?;
-                let awaited = self.alloc()?;
+                let driver = self.alloc()?;
+                let awaited = driver;
                 let fulfilled = self.alloc()?;
                 let rejected = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[ag_state, 0]);
-                self.emit(Opcode::GetUpval, &[driver, 1]);
-                self.emit(Opcode::GetUpval, &[state_cell, 2]);
-                self.emit(Opcode::LoadUndef, &[awaited]);
-                let mode_ok = self.ir.label();
-                self.ir.branch(Opcode::JStrictNeq, &[1, awaited], mode_ok);
-                self.emit(Opcode::LoadZero, &[1]);
-                self.ir.bind(mode_ok);
 
                 let loop_top = self.ir.label();
                 let try_start = self.ir.label();
@@ -202,7 +194,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 // Every branch below ends with a return or a jump. Only the
                 // request state and handler registers survive across arms.
                 let arm = self.mark();
+
+                // Reload the driver on both backedges. A synchronous await
+                // failure or a queued request can follow a completed call.
                 self.ir.bind(loop_top);
+                self.emit(Opcode::GetUpval, &[ag_state, 0]);
+                self.emit(Opcode::GetUpval, &[state_cell, 1]);
+                self.emit(Opcode::GetUpval, &[driver, 2]);
+                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
+                self.emit(Opcode::GetUpval, &[rejected, 4]);
+
                 // AsyncGeneratorAwaitReturn completes without reentering the driver.
                 let state = self.alloc()?;
                 self.emit(Opcode::LoadCell, &[state, state_cell]);
@@ -247,8 +248,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 // the body, so a synchronous throw must reject directly.
                 self.release(arm);
                 self.ir.bind(do_await_ret);
-                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
-                self.emit(Opcode::GetUpval, &[rejected, 4]);
                 self.call_builtin(ign, 572, &[awaited, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
 
@@ -258,8 +257,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.release(arm);
                 self.ir.bind(do_await);
                 self.ir.bind(await_try_start);
-                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
-                self.emit(Opcode::GetUpval, &[rejected, 4]);
                 self.call_builtin(ign, 572, &[awaited, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
                 self.ir.bind(await_try_end);
