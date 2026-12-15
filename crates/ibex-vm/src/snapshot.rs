@@ -278,10 +278,11 @@ fn iter_kind_from_u8(b: u8) -> Result<IterKind, VmError> {
 /// Exhaustive layout walk over every persisted value-bearing slot of a live cell.
 /// Rejects snapshots if any cell holds a `HostCap` (including objects, arrays/collections,
 /// closures, upvalue cells, promises, regexps, and host-cap native functions), and collects
-/// live `RegExpCell` offsets in the same pass.
+/// live regexp and weak collection offsets in the same pass.
 fn scan_live_cells_for_snapshot(
     vm: &Vm,
     allowed_prelude_caps: &[CapSlot],
+    weak_collections: &mut Vec<HeapPtr32>,
 ) -> Result<Vec<HeapPtr32>, VmError> {
     if !allowed_prelude_caps.is_empty() {
         let mut seen_slots = HashSet::with_capacity(allowed_prelude_caps.len());
@@ -403,9 +404,8 @@ fn scan_live_cells_for_snapshot(
             | CellKind::BigInt
             | CellKind::Map
             | CellKind::Set
-            | CellKind::WeakMap
-            | CellKind::WeakSet
             | CellKind::Proxy => {}
+            CellKind::WeakMap | CellKind::WeakSet => weak_collections.push(ptr),
             CellKind::WeakRef => {
                 let wr = unsafe { &*(p as *const WeakRefCell) };
                 check_sv(wr.target);
@@ -515,7 +515,8 @@ pub fn save_snapshot_with_prelude_caps(
     vm.reclaim_dead_dict_shapes_after_major();
     vm.shapes.bump_proto_epoch();
     vm.sync_state_from_heap();
-    let regexp_ptrs = scan_live_cells_for_snapshot(vm, prelude_caps)?;
+    let mut weak_collections = Vec::new();
+    let regexp_ptrs = scan_live_cells_for_snapshot(vm, prelude_caps, &mut weak_collections)?;
 
     let mut w = Writer::new();
     w.0.extend_from_slice(SNAPSHOT_MAGIC);
@@ -622,9 +623,25 @@ pub fn save_snapshot_with_prelude_caps(
         "IBS0 serialize-side region invariants violated"
     );
     w.bytes(tpl_snap);
+    let template_base = w.0.len() - tpl_snap.len();
     w.u32(old_start);
     w.u8(if old_in_b { 1 } else { 0 });
     w.bytes(old_bytes);
+    let old_base = w.0.len() - old_bytes.len();
+
+    // @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — IBS0 stores weak entries without a process-local hash index.
+    // A major collection can leave the index attached if all keys survived.
+    // Clear its pointer and epoch in the copy only, before checksumming.
+    for ptr in weak_collections {
+        let cell = if ptr.raw() < TEMPLATE_END {
+            template_base + ptr.raw() as usize
+        } else {
+            old_base + (ptr.raw() - old_start) as usize
+        };
+        let index = cell + core::mem::offset_of!(CollectionCell, hash_table);
+        let epoch = cell + core::mem::offset_of!(CollectionCell, pad);
+        w.0[index..epoch + size_of::<u32>()].fill(0);
+    }
 
     let exts = vm.heap.externals_ref();
     w.u32(exts.len() as u32);

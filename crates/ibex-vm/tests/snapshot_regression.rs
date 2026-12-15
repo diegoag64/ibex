@@ -21,6 +21,44 @@ use ibex_vm::{
 
 const HEADER_LEN: usize = 16;
 
+// @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — keep every key live so compaction alone cannot discard the index.
+#[test]
+fn snapshot_rebuilds_weak_indexes_with_all_keys_live() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let proto = vm.roots.intrinsics.weakmap_proto;
+    let map = collections::alloc_collection(&mut vm, CellKind::WeakMap, proto).unwrap();
+    vm.set_global("wm", Value::from_object(map)).unwrap();
+    let proto = vm.roots.intrinsics.weakset_proto;
+    let set = collections::alloc_collection(&mut vm, CellKind::WeakSet, proto).unwrap();
+    vm.set_global("ws", Value::from_object(set)).unwrap();
+    for i in 0..24 {
+        let name = format!("key{i}");
+        let proto = vm.roots.intrinsics.object_proto;
+        let key = object::alloc_object_with_proto(&mut vm, proto, 0).unwrap();
+        vm.set_global(&name, Value::from_object(key)).unwrap();
+        let map = vm.get_global("wm").as_ptr().unwrap();
+        let key = vm.get_global(&name);
+        collections::map_set(&mut vm, map, key, Value::from_i32(i), true).unwrap();
+        let set = vm.get_global("ws").as_ptr().unwrap();
+        let key = vm.get_global(&name);
+        collections::set_add(&mut vm, set, key, true).unwrap();
+    }
+    for _ in 0..2 {
+        let bytes = save_snapshot(&mut vm).unwrap();
+        vm = Vm::from_snapshot(&bytes, DEFAULT_MAX_HEAP_BYTES).unwrap();
+        for i in 0..24 {
+            let name = format!("key{i}");
+            let map = vm.get_global("wm").as_ptr().unwrap();
+            let key = vm.get_global(&name);
+            let value = ibex_vm::collection_hash::map_get_refresh(&mut vm, map, key);
+            assert_eq!(value.unwrap().as_f64(), Some(i as f64));
+            let set = vm.get_global("ws").as_ptr().unwrap();
+            let key = vm.get_global(&name);
+            assert!(ibex_vm::collection_hash::set_has_refresh(&mut vm, set, key));
+        }
+    }
+}
+
 #[test]
 fn from_snapshot_preserves_lockdown_module_closures_shapes_regexps_and_externals() {
     let mut mb = ModuleBuilder::new();
