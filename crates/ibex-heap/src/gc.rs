@@ -1447,8 +1447,7 @@ impl Heap {
             self.nursery_hwm = self.nursery_start;
         } else {
             if prev_old_ptr > from_start {
-                self.cage
-                    .advise_dontneed(from_start as usize, (prev_old_ptr - from_start) as usize);
+                self.cage.release_old(from_start, prev_old_ptr);
             }
             let nursery_len = self
                 .nursery_hwm

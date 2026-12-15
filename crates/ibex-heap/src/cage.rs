@@ -7,6 +7,8 @@
 
 use std::ptr::NonNull;
 
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+mod populate;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
 
@@ -23,6 +25,8 @@ pub struct Cage {
     skip_hints: std::cell::Cell<u8>,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     populated_end: std::cell::Cell<u32>,
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    worker: std::cell::RefCell<populate::Worker>,
 }
 
 impl Cage {
@@ -78,6 +82,8 @@ impl Cage {
                     skip_hints: Default::default(),
                     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
                     populated_end: Default::default(),
+                    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+                    worker: Default::default(),
                 });
             }
             // SAFETY: Anonymous private mapping; OS lazily commits physical pages on touch.
@@ -103,6 +109,8 @@ impl Cage {
                 skip_hints: Default::default(),
                 #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
                 populated_end: Default::default(),
+                #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+                worker: Default::default(),
             })
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -149,6 +157,16 @@ impl Cage {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    pub(super) fn release_old(&self, start: u32, end: u32) {
+        // Include any pages requested beyond the retired allocation cursor.
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        let end = match self.worker.borrow_mut().finish() {
+            Some((origin, until)) if origin == start => end.max(until),
+            _ => end,
+        };
+        self.advise_dontneed(start as usize, (end - start) as usize);
     }
 
     /// Advise the OS that whole retired pages can be discarded after compaction.
@@ -200,6 +218,13 @@ impl Cage {
         }
         #[cfg(feature = "jit")]
         if self.batch_covered(start) {
+            return;
+        }
+        #[cfg(feature = "jit")]
+        if self.skip_hints.get() == u8::MAX
+            && start.saturating_sub(old_start) >= 32 * 1024 * 1024
+            && self.request_pages(old_start, start, limit, left)
+        {
             return;
         }
         static DELAY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -364,6 +389,8 @@ fn promotion_retries_and_only_skips_whole_interior_batches() {
 
 impl Drop for Cage {
     fn drop(&mut self) {
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        self.worker.get_mut().finish();
         #[cfg(all(windows, target_arch = "x86_64"))]
         windows::release(self);
         #[cfg(unix)]
