@@ -22,9 +22,11 @@ try {
     tar.exe -xzf $Archive -C inputs
     $package = "$work\inputs\windows-x64"
     $cli = "$package\ibex.exe"
+    $manifest = Get-Content "$package\SHA256SUMS.txt"
     foreach ($name in 'ibex', 'ibex-stub-cli', 'ibex-stub-crypto', 'ibex-stub-net', 'ibex-stub-sqlite') {
         $sum = (Get-FileHash "$package\$name.exe" -Algorithm SHA256).Hash
-        if ("$sum  $name.exe" -notin (Get-Content "$package\SHA256SUMS.txt")) {
+        # GNU sha256sum marks binary entries with an asterisk on Windows.
+        if ("$sum *$name.exe" -notin $manifest -and "$sum  $name.exe" -notin $manifest) {
             throw "Missing or incorrect SHA-256 for $name.exe"
         }
     }
