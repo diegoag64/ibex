@@ -24,13 +24,13 @@ IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
     return ibex_aot_ool_unpack_sv(cage, sv);
 }
 
-/* ibex_aot_store_slot with objects, small integers, null, undefined and false inline. */
+/* ibex_aot_store_slot with objects, small integers, boxed doubles, null, undefined and false inline.
+ * @ref LLP 0024.003#51-design — nursery BoxedDouble allocation and remembered-container barrier elision */
 IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, uint32_t slot_off, uint64_t v) {
     uint32_t sv;
     if ((v & (PTAG_MASK | 7u)) == PTAG_OBJECT) {
         sv = (uint32_t)v | STAG_OBJECT;
         memcpy(cage + off + slot_off, &sv, 4);
-        /* @ref LLP 0024.003#51-design — skip barrier call when old container is already remembered */
         if (__builtin_expect(sv - vm->nursery_start < vm->nursery_size && off - vm->nursery_start >= vm->nursery_size
                 && !(rd_u32(cage + off) & FLAG_REMEMBERED), 0)) {
             ibex_slow_write_barrier(vm, off);
@@ -42,7 +42,24 @@ IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, 
         if (v > ETAG_FALSE) return ibex_aot_store_slot(vm, cage, off, slot_off, v);
         sv = ((uint32_t)((v - FIRST_TAG_BITS) >> 47) << 3) | STAG_IMMEDIATE;
     } else if (!pack_sv_noalloc(v, &sv)) {
-        return ibex_aot_store_slot(vm, cage, off, slot_off, v);
+        IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
+        if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr <= vm->nursery_end
+                && vm->nursery_end - vm->nursery_ptr >= SIZE_BOXED_DOUBLE_CELL, 1)) {
+            uint32_t bo = vm->nursery_ptr;
+            vm->nursery_ptr = bo + SIZE_BOXED_DOUBLE_CELL;
+            uint64_t hdr64 = (uint64_t)CELL_BOXED_DOUBLE;
+            memcpy(cage + bo, &hdr64, 8);
+            memcpy(cage + bo + OFF_BD_VALUE, &v, 8);
+            sv = bo | STAG_BOXED_DOUBLE;
+            memcpy(cage + off + slot_off, &sv, 4);
+            /* `bo` was just allocated in the nursery, so only an unremembered non-nursery container needs the barrier. */
+            if (__builtin_expect(off - vm->nursery_start >= vm->nursery_size
+                    && !(rd_u32(cage + off) & FLAG_REMEMBERED), 0)) {
+                ibex_slow_write_barrier(vm, off);
+            }
+            return 1;
+        }
+        return 0;
     }
     memcpy(cage + off + slot_off, &sv, 4);
     return 1;
