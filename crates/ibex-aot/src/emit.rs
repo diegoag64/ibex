@@ -233,6 +233,8 @@ pub fn emit_function(
     feedback: Option<&crate::pgo_feedback::PgoFeedback>,
 ) {
     let fn_id = fa.fn_id;
+    let start = out.len();
+    let mut helpers = crate::loop_opt::LoopHelpers { fn_id, code: String::new() };
     let nregs = fa.meta.num_regs as usize;
     let has_handlers = !fa.handlers.is_empty();
     let is_cold = fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len > 512;
@@ -389,8 +391,8 @@ pub fn emit_function(
         let captured = matches!(counted, Some(CountedLoop::TypedNumericLoop {
             top_test: Some(TopTest::Cell { .. }), ..
         }));
-        let emit_loop = |out: &mut String, cl| {
-            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves);
+        let mut emit_loop = |out: &mut String, cl| {
+            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, &mut helpers);
         };
         if let Some(cl) = counted && captured {
             emit_loop(out, cl);
@@ -465,6 +467,9 @@ pub fn emit_function(
         }
     }
     let _ = writeln!(out, "}}\n");
+    if !helpers.code.is_empty() {
+        out.insert_str(start, &helpers.code);
+    }
 }
 
 fn emit_inst(

@@ -5,7 +5,7 @@ use super::*;
 /// Emit the guarded specialized fast loop right after `L_pc_{loop_top}:`.
 /// If the runtime guard fails, execution falls through seamlessly to the generic bytecode C body!
 #[allow(clippy::too_many_arguments)]
-pub fn emit_counted_loop(
+pub(crate) fn emit_counted_loop(
     out: &mut String,
     view: &ModuleView<'_>,
     insts: &[Inst],
@@ -15,6 +15,7 @@ pub fn emit_counted_loop(
     frame_backed: bool,
     prefix: &str,
     num_leaves: &[(u32, u16, Option<u64>)],
+    helpers: &mut LoopHelpers,
 ) {
     match *cl {
         CountedLoop::Uint8Sum {
@@ -142,6 +143,7 @@ pub fn emit_counted_loop(
                 written_nums,
                 all_num_regs,
                 math_calls,
+                helpers,
                 live_at_loop_top,
                 nregs,
                 frame_backed,
