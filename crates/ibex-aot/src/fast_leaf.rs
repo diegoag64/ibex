@@ -987,7 +987,7 @@ fn emit_fast_leaf_inner(
                     }
                     id
                 };
-                emit_fl_pic_load(out, dst, ic, cse_id);
+                emit_fl_pic_load(out, dst, ic, cse_id, first_field_use(fa, pc, dst));
             }
 
             DecodedOp::PutById { obj, val, ic, .. } => {
@@ -1237,34 +1237,149 @@ fn emit_fl_jstrict(out: &mut String, a: u8, b: u8, target: usize, negate: bool) 
     let _ = writeln!(out, "      if ({cond}) goto L_fl_pc_{target}; }}");
 }
 
-fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, cse_id: usize) {
-    let _ = writeln!(out, "    {{ const Pic4 *_pic = &ics[{ic}u];");
-    let _ = writeln!(out, "      if (__builtin_expect(_pic->entries[0].shape_id == _fsh_{cse_id} && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _fic_{cse_id}, 1)) {{");
-    let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{cse_id} + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
-    let _ = writeln!(out, "      }} else if (_pic->entries[1].shape_id == _fsh_{cse_id} && (_pic->entries[1].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[1].slot < _fic_{cse_id}) {{");
-    let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{cse_id} + 16 + (size_t)_pic->entries[1].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
-    let _ = writeln!(out, "      }} else if (_pic->entries[2].shape_id == _fsh_{cse_id} && (_pic->entries[2].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[2].slot < _fic_{cse_id}) {{");
-    let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{cse_id} + 16 + (size_t)_pic->entries[2].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
-    let _ = writeln!(out, "      }} else if (_pic->entries[3].shape_id == _fsh_{cse_id} && (_pic->entries[3].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[3].slot < _fic_{cse_id}) {{");
-    let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{cse_id} + 16 + (size_t)_pic->entries[3].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
-    let _ = writeln!(out, "      }} else {{");
-    let _ = writeln!(out, "          int _hit = 0;");
-    let _ = writeln!(out, "          for (int _k = 0; _k < 4; _k++) {{");
-    let _ = writeln!(out, "              if (_pic->entries[_k].shape_id == _fsh_{cse_id}) {{");
-    let _ = writeln!(out, "                  uint32_t _ke = _pic->entries[_k].kind_epoch, _kd = _ke & 0xffu;");
-    let _ = writeln!(out, "                  if (_kd == PIC_OWN_INLINE || _kd == PIC_OWN_OVERFLOW) {{");
-    let _ = writeln!(out, "                      uint32_t _rsl = (_kd == PIC_OWN_INLINE) ? _pic->entries[_k].slot : (_pic->entries[_k].aux_u32 + _pic->entries[_k].slot);");
-    let _ = writeln!(out, "                      uint64_t _ov_val; if (inline_read_own_slot(cage, _fo_{cse_id}, _fic_{cse_id}, _rsl, &_ov_val)) {{ r{dst} = _ov_val; _hit = 1; }}");
-    let _ = writeln!(out, "                  }} else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                      uint32_t _sv; memcpy(&_sv, cage + _pic->entries[_k].aux_u32 + 16 + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
-    let _ = writeln!(out, "                  }} else if (_kd == PIC_ABSENT && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                      r{dst} = ETAG_UNDEFINED; _hit = 1;");
-    let _ = writeln!(out, "                  }}");
-    let _ = writeln!(out, "                  break;");
-    let _ = writeln!(out, "              }}");
-    let _ = writeln!(out, "          }}");
-    let _ = writeln!(out, "          if (!_hit) FL_BAIL();");
-    let _ = writeln!(out, "      }} }}");
+// A leaf already bails on non-numeric arithmetic or a non-object receiver.
+// Use that same guard at unpack time without crossing a label, unrelated branch, return, or overwrite.
+fn first_field_use(fa: &FuncAnalysis, pc: usize, dst: u8) -> Option<DecodedOp> {
+    let start = fa.pc_to_idx[&pc] + 1;
+    for inst in &fa.insts[start..] {
+        if fa.label_pcs.contains(&inst.pc) {
+            break;
+        }
+        let (uses, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        if uses.contains(dst) {
+            return Some(inst.op);
+        }
+        if defs.contains(dst)
+            || inst.op.jump_target().is_some()
+            || matches!(inst.op, DecodedOp::Ret(_) | DecodedOp::RetUndef)
+        {
+            break;
+        }
+    }
+    None
+}
+
+// @ref LLP 0004#implementation-status-2026-12-02 — speculative PIC load specialized by first straight-line use
+fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, c: usize, consumer: Option<DecodedOp>) {
+    use DecodedOp::*;
+
+    // Keep `is_obj` and `is_num` strictly in lockstep with fast-leaf emitters that unconditionally
+    // `FL_BAIL()` on non-object receivers or non-numeric (`>= FIRST_TAG_BITS`) operands; adding a
+    // broader fast path (e.g. string receivers or non-numeric arithmetic) to any listed op requires
+    // removing it here to avoid spurious bailouts.
+    let is_obj = matches!(
+        consumer,
+        Some(
+            GetById { obj, .. }
+                | GetByVal { obj, .. }
+                | GetByIdx { obj, .. }
+                | PutById { obj, .. }
+        ) if obj == dst
+    );
+    let is_num = !is_obj
+        && matches!(
+            consumer,
+            Some(
+                Eq { .. }
+                    | Neq { .. }
+                    | Lt { .. }
+                    | Le { .. }
+                    | Gt { .. }
+                    | Ge { .. }
+                    | JLess { .. }
+                    | JLessN { .. }
+                    | JLeN { .. }
+                    | Add { .. }
+                    | AddN { .. }
+                    | Sub { .. }
+                    | SubN { .. }
+                    | Mul { .. }
+                    | MulN { .. }
+                    | Div { .. }
+                    | DivN { .. }
+                    | Neg { .. }
+                    | Mod { .. }
+                    | AddI8N { .. }
+                    | IncDec { .. }
+                    | BitAnd { .. }
+                    | BitOr { .. }
+                    | BitXor { .. }
+                    | BitNot { .. }
+                    | Shl { .. }
+                    | Shr { .. }
+                    | UShr { .. }
+                    | BitAndI8N { .. }
+                    | BitAndU16N { .. }
+                    | ShlI8 { .. }
+                    | ShrI8 { .. }
+                    | UShrI8 { .. }
+                    | CallBuiltin { bid: 550, argc: 2, .. }
+            )
+        )
+        || (!is_obj && matches!(consumer, Some(GetByVal { key, .. }) if key == dst));
+
+    if is_obj || is_num {
+        // `aot_fl_pic_probe_sv` returns `SV_EMPTY` (`STAG_IMMEDIATE`) on miss, which the tag
+        // guard below rejects into `FL_BAIL()` without a separate sentinel branch.
+        let _ = writeln!(
+            out,
+            "    {{ const PicEntry *_fe = ics[{ic}u].entries;\n\
+      uint32_t _sv;\n\
+      if (__builtin_expect(_fe->shape_id == _fsh_{c} && (_fe->kind_epoch & 0xffu) == PIC_OWN_INLINE && _fe->slot < _fic_{c}, 1)) {{\n\
+          memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_fe->slot * 4u, 4);\n\
+      }} else {{ _sv = aot_fl_pic_probe_sv(vm, cage, _fe, _fo_{c}, _fsh_{c}, _fic_{c}); }}"
+        );
+        if is_obj {
+            let _ = writeln!(
+                out,
+                "      if (__builtin_expect((_sv & STAG_MASK) != STAG_OBJECT, 0)) FL_BAIL();"
+            );
+            let _ = writeln!(out, "      r{dst} = PTAG_OBJECT | (uint64_t)_sv;");
+        } else {
+            let _ = writeln!(
+                out,
+                "      if (__builtin_expect((_sv & STAG_MASK) == STAG_SMI, 1)) r{dst} = f64_to_u64((double)((int32_t)_sv >> 3));"
+            );
+            let _ = writeln!(
+                out,
+                "      else if ((_sv & STAG_MASK) == STAG_BOXED_DOUBLE) {{ double _d; memcpy(&_d, cage + (_sv & ~STAG_MASK) + OFF_BD_VALUE, 8); r{dst} = f64_to_u64(_d); }}"
+            );
+            let _ = writeln!(out, "      else FL_BAIL();");
+        }
+        out.push_str("    }\n");
+    } else {
+        // Generic consumers use 4 direct inline `PIC_OWN_INLINE` arms with `unpack_sv` plus an
+        // inline fallback loop (never outlining secondary probes to a `noinline` helper or merging
+        // into an unrolled probe, which causes extra callee-saved spills on monomorphic generic
+        // leaves or call overhead on polymorphic ones).
+        let _ = writeln!(out, "    {{ const Pic4 *_pic = &ics[{ic}u];");
+        let _ = writeln!(out, "      if (__builtin_expect(_pic->entries[0].shape_id == _fsh_{c} && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _fic_{c}, 1)) {{");
+        let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
+        let _ = writeln!(out, "      }} else if (_pic->entries[1].shape_id == _fsh_{c} && (_pic->entries[1].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[1].slot < _fic_{c}) {{");
+        let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_pic->entries[1].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
+        let _ = writeln!(out, "      }} else if (_pic->entries[2].shape_id == _fsh_{c} && (_pic->entries[2].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[2].slot < _fic_{c}) {{");
+        let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_pic->entries[2].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
+        let _ = writeln!(out, "      }} else if (_pic->entries[3].shape_id == _fsh_{c} && (_pic->entries[3].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[3].slot < _fic_{c}) {{");
+        let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_pic->entries[3].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
+        let _ = writeln!(out, "      }} else {{");
+        let _ = writeln!(out, "          int _hit = 0;");
+        let _ = writeln!(out, "          for (int _k = 0; _k < 4; _k++) {{");
+        let _ = writeln!(out, "              if (_pic->entries[_k].shape_id == _fsh_{c}) {{");
+        let _ = writeln!(out, "                  uint32_t _ke = _pic->entries[_k].kind_epoch, _kd = _ke & 0xffu;");
+        let _ = writeln!(out, "                  if (_kd == PIC_OWN_INLINE || _kd == PIC_OWN_OVERFLOW) {{");
+        let _ = writeln!(out, "                      uint32_t _rsl = (_kd == PIC_OWN_INLINE) ? _pic->entries[_k].slot : (_pic->entries[_k].aux_u32 + _pic->entries[_k].slot);");
+        let _ = writeln!(out, "                      uint64_t _ov_val; if (inline_read_own_slot(cage, _fo_{c}, _fic_{c}, _rsl, &_ov_val)) {{ r{dst} = _ov_val; _hit = 1; }}");
+        let _ = writeln!(out, "                  }} else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
+        let _ = writeln!(out, "                      uint32_t _sv; memcpy(&_sv, cage + _pic->entries[_k].aux_u32 + OFF_OBJ_SLOTS + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+        let _ = writeln!(out, "                  }} else if (_kd == PIC_ABSENT && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
+        let _ = writeln!(out, "                      r{dst} = ETAG_UNDEFINED; _hit = 1;");
+        let _ = writeln!(out, "                  }}");
+        let _ = writeln!(out, "                  break;");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "          if (!_hit) FL_BAIL();");
+        let _ = writeln!(out, "      }} }}");
+    }
 }
 
 #[cfg(test)]

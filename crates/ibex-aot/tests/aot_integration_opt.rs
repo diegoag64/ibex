@@ -5,6 +5,9 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — AOT verification gates
 
+#[path = "aot_integration_opt/fast_leaf_fields.rs"]
+mod fast_leaf_fields;
+
 use ibex_aot::{
     CompileAotOptions, EmitOptions, IBEX_AOT_ABI_VERSION, compile_aot_binary,
     compile_aot_binary_with_emit, fnv1a64,
