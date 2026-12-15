@@ -146,9 +146,13 @@
                     }
                 } else if (kind == CELL_TYPED_ARRAY) {
                     uint64_t tv;
-                    if (__builtin_expect(inline_ta_get(vm, cage, obj, meta, idx, &tv), 1)) {
-                        regs[dst] = tv;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                    const uint8_t *span=NULL;
+                    uint32_t capacity=0;
+                    if (__builtin_expect(inline_ta_get_span(vm,cage,obj,meta,idx,&tv,&span,&capacity),1)) {
+                        regs[dst]=tv;
+                        const uint8_t *next=ip+OP_LEN_GET_BY_VAL;
+                        if (span) next=read_span(next,regs,cage,ov,span,len<capacity?len:capacity,(meta>>16)==8u);
+                        NEXT_AT(next);
                     }
                 } else if (kind == CELL_OBJECT && (meta & FLAG_OBJ_NON_CONFIG) != 0u && idx < 16u) {
                     uint64_t av;

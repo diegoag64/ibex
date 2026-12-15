@@ -26,6 +26,64 @@
 #include "dispatch_mega.h"
 #include "dispatch_cached_fields.h"
 
+/* No allocations, control transfers in guest code, or writes to heap storage occur in a span. */
+static __attribute__((noinline)) const uint8_t *read_span(
+    const uint8_t *pc, uint64_t *regs, const uint8_t *cage, uint64_t receiver,
+    const uint8_t *data, uint32_t bound, unsigned kind
+) {
+    for (;;) {
+        unsigned op = *pc;
+        switch (op) {
+        case OP_MOV: regs[pc[1]]=regs[pc[2]]; pc+=OP_LEN_MOV; break;
+        case OP_LOAD_ONE: regs[pc[1]]=UINT64_C(0x3ff0000000000000); pc+=OP_LEN_LOAD_ONE; break;
+        case OP_LOAD_ZERO: regs[pc[1]]=0; pc+=OP_LEN_LOAD_ZERO; break;
+        case OP_LOAD_I8: regs[pc[1]]=f64_to_u64((double)(int8_t)pc[2]); pc+=OP_LEN_LOAD_I8; break;
+        case OP_ADD_I8_N:
+        case OP_INC_DEC: {
+            uint64_t a=regs[pc[2]];
+            if (a>=FIRST_TAG_BITS) return pc;
+            int delta=(int8_t)pc[3];
+            regs[pc[1]]=op==OP_INC_DEC && !delta ? a : f64_to_u64(u64_to_f64(a)+(double)delta);
+            pc+=4;
+            break;
+        }
+        case OP_ADD: case OP_ADD_N:
+        case OP_SUB: case OP_SUB_N:
+        case OP_MUL: case OP_MUL_N: {
+            uint64_t a=regs[pc[2]], b=regs[pc[3]];
+            if (a>=FIRST_TAG_BITS || b>=FIRST_TAG_BITS) return pc;
+            double x=u64_to_f64(a), y=u64_to_f64(b);
+            regs[pc[1]]=f64_to_u64(op<=OP_ADD_N ? x+y : op<=OP_SUB_N ? x-y : x*y);
+            pc+=4;
+            break;
+        }
+        case OP_GET_BY_IDX: case OP_GET_BY_VAL: {
+            if (regs[pc[2]]!=receiver) return pc;
+            uint32_t i=pc[3];
+            if (op==OP_GET_BY_VAL) {
+                uint64_t key=regs[i];
+                if (key>=UINT64_C(0x41e0000000000000) || !decode_nonnegative_index(u64_to_f64(key), &i)) return pc;
+            }
+            if (i>=bound) return pc;
+            uint64_t value;
+            if (kind==0) value=f64_to_u64((double)data[i]);
+            else if (kind==1) {
+                double d; memcpy(&d,data+(size_t)i*8,8);value=f64_to_u64(d);
+            } else {
+                uint32_t sv;memcpy(&sv,data+(size_t)i*4,4);
+                if (sv==SV_EMPTY) return pc;
+                value=unpack_sv(cage,sv);
+            }
+            regs[pc[1]]=value;
+            pc+=4;
+            break;
+        }
+        default:return pc;
+        }
+    }
+}
+
+
 static __attribute__((noinline)) int ibex_try_getter_entry(
     const VmState *vm,
     const uint8_t *cage,
