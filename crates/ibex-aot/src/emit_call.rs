@@ -107,7 +107,6 @@ pub(crate) fn infer_upval_fn_hints(
 
     let classify_op = |op: DecodedOp,
                        num_upvalues: u16,
-                       prev_zero: &mut Option<u8>,
                        has_capture: &mut bool,
                        has_uv_write: &mut bool| {
         *has_capture |= matches!(op, DecodedOp::NewClosure1 { .. } | DecodedOp::SetClosureUpval { .. });
@@ -117,12 +116,9 @@ pub(crate) fn infer_upval_fn_hints(
                 DecodedOp::StoreCell { .. }
                     | DecodedOp::PutByIdx { idx: 0, .. }
                     | DecodedOp::ArrayPush { .. }
-            ) || matches!(op, DecodedOp::PutByVal { key, .. } if *prev_zero == Some(key));
+                    | DecodedOp::PutByVal { .. }
+            );
         }
-        *prev_zero = match op {
-            DecodedOp::LoadZero(d) => Some(d),
-            _ => None,
-        };
     };
 
     // Scan skipped functions cheaply (no liveness/loop analysis) and retain only functions
@@ -130,9 +126,9 @@ pub(crate) fn infer_upval_fn_hints(
     let mut hint_fns: Vec<HintFn<'_>> = Vec::new();
     for id in 0..nf {
         if let Some(fa) = &analyses[id as usize] {
-            let (mut has_capture, mut has_uv_write, mut prev_zero) = (false, false, None);
+            let (mut has_capture, mut has_uv_write) = (false, false);
             for inst in &fa.insts {
-                classify_op(inst.op, fa.meta.num_upvalues, &mut prev_zero, &mut has_capture, &mut has_uv_write);
+                classify_op(inst.op, fa.meta.num_upvalues, &mut has_capture, &mut has_uv_write);
             }
             if has_capture || has_uv_write {
                 hint_fns.push(HintFn {
@@ -146,12 +142,12 @@ pub(crate) fn infer_upval_fn_hints(
             && let Some(code) = view.function_code(&meta)
         {
             let mut ops = Vec::new();
-            let (mut pc, mut has_capture, mut has_uv_write, mut prev_zero) = (0usize, false, false, None);
+            let (mut pc, mut has_capture, mut has_uv_write) = (0usize, false, false);
             while pc < code.len() {
                 let Ok(dec) = ibex_bc::decode_inst(code, pc) else {
                     break;
                 };
-                classify_op(dec.op, meta.num_upvalues, &mut prev_zero, &mut has_capture, &mut has_uv_write);
+                classify_op(dec.op, meta.num_upvalues, &mut has_capture, &mut has_uv_write);
                 ops.push((dec.pc, dec.op));
                 pc += dec.len;
             }
@@ -205,7 +201,6 @@ pub(crate) fn infer_upval_fn_hints(
         let mut reg_node: [Option<usize>; 256] = [None; 256];
         let mut label_node: BTreeMap<usize, Vec<(bool, Option<usize>)>> = BTreeMap::new();
         let mut after_term = false;
-        let mut prev_zero: Option<u8> = None;
 
         hf.ops.for_each(|pc, op| {
             if let Some(in_buf) = label_node.remove(&pc) {
@@ -220,10 +215,8 @@ pub(crate) fn infer_upval_fn_hints(
                         reg_node[r] = merge_node(reg_node[r], nid, &mut adj);
                     }
                 }
-                prev_zero = None;
             } else if after_term {
                 after_term = false;
-                prev_zero = None;
             }
             if let Some(target) = op.jump_target()
                 && target > pc
@@ -248,11 +241,6 @@ pub(crate) fn infer_upval_fn_hints(
                 }
             };
             match op {
-                DecodedOp::LoadZero(d) => {
-                    (reg_uv[d as usize], reg_cl[d as usize], reg_node[d as usize]) = (false, None, None);
-                    prev_zero = Some(d);
-                    return;
-                }
                 DecodedOp::NewCell { dst, .. }
                 | DecodedOp::NewArray { dst, .. }
                 | DecodedOp::NewArrayWithBuffer { dst, .. } => {
@@ -294,9 +282,7 @@ pub(crate) fn infer_upval_fn_hints(
                 DecodedOp::StoreCell { cell, .. }
                 | DecodedOp::PutByIdx { obj: cell, idx: 0, .. }
                 | DecodedOp::ArrayPush { arr: cell, .. }
-                | DecodedOp::PutByVal { obj: cell, .. }
-                    if !matches!(op, DecodedOp::PutByVal { key, .. } if prev_zero != Some(key)) =>
-                {
+                | DecodedOp::PutByVal { obj: cell, .. } => {
                     if reg_uv[cell as usize]
                         && let Some(nid) = reg_node[cell as usize]
                         && !mutated_nodes[nid]
@@ -319,7 +305,6 @@ pub(crate) fn infer_upval_fn_hints(
                     }
                 }
             }
-            prev_zero = None;
         });
     }
     while let Some(u) = worklist.pop() {
@@ -389,11 +374,10 @@ pub(crate) fn infer_upval_fn_hints(
                 }
             };
             let store_box = |cell: u8,
-                             val: u8,
+                             value: Slot,
                              reg_cl: &mut [Slot; 256],
                              reg_cell: &[u32; 256],
                              cell_val: &mut [Slot]| {
-                let v = reg_cl[val as usize];
                 reg_cl[cell as usize] = Slot::Unset;
                 let cid = reg_cell[cell as usize];
                 if cid == CONFLICT_CELL {
@@ -402,7 +386,7 @@ pub(crate) fn infer_upval_fn_hints(
                         *slot = Slot::Conflict;
                     }
                 } else if cid >= 2 {
-                    match v {
+                    match value {
                         Slot::Unset => cell_val[cid as usize] = Slot::Conflict,
                         v => cell_val[cid as usize].merge(v),
                     }
@@ -495,10 +479,16 @@ pub(crate) fn infer_upval_fn_hints(
                     DecodedOp::StoreCell { cell, val }
                     | DecodedOp::PutByIdx { obj: cell, val, idx: 0 }
                     | DecodedOp::ArrayPush { arr: cell, val } => {
-                        store_box(cell, val, &mut reg_cl, &reg_cell, &mut cell_val);
+                        store_box(cell, reg_cl[val as usize], &mut reg_cl, &reg_cell, &mut cell_val);
                     }
-                    DecodedOp::PutByVal { obj, key, val } if prev_zero == Some(key) => {
-                        store_box(obj, val, &mut reg_cl, &reg_cell, &mut cell_val);
+                    DecodedOp::PutByVal { obj, key, val } => {
+                        // An unknown key may replace slot zero or leave its current target intact.
+                        let value = if prev_zero == Some(key) {
+                            reg_cl[val as usize]
+                        } else {
+                            Slot::Conflict
+                        };
+                        store_box(obj, value, &mut reg_cl, &reg_cell, &mut cell_val);
                     }
                     DecodedOp::LoadCell { dst, cell }
                     | DecodedOp::GetByIdx { dst, obj: cell, idx: 0 } => {

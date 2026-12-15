@@ -1001,6 +1001,29 @@ export function makeAliasedBox() {
     alias[0] = stepA;
     return runAliased;
 }
+function makeLocalKeyBox(key) {
+    const box = [];
+    box[0] = plainSlow;
+    function runLocalKey(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) acc = (acc + box[0](acc, i)) | 0;
+        return acc;
+    }
+    box[key] = stepA;
+    return runLocalKey;
+}
+function makeNestedKeyBox(key) {
+    const box = [];
+    box[0] = plainSlow;
+    function runNestedKey(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) acc = (acc + box[0](acc, i)) | 0;
+        return acc;
+    }
+    function writeKey(k) { box[k] = stepA; }
+    writeKey(key);
+    return runNestedKey;
+}
 export function makeCondAlias1(flag) {
     const box = [];
     box[0] = plainSlow;
@@ -1130,6 +1153,8 @@ export function runEdgeCases() {
     const condRes = makeConditional(true)(8) + makeConditional(false)(8);
     const aliasRes = (
         makeAliasedBox()(8)
+        + makeLocalKeyBox(0)(8) + makeLocalKeyBox(1)(8)
+        + makeNestedKeyBox(0)(8) + makeNestedKeyBox(1)(8)
         + makeCondAlias1(true)(8) + makeCondAlias1(false)(8)
         + makeCondAlias2(true)(8) + makeCondAlias2(false)(8)
         + makeCondAliasNested1(true)(8) + makeCondAliasNested1(false)(8)
@@ -1199,6 +1224,8 @@ console.log(
         "makeCondAliasNested2",
         "paramBeforeOverwrite",
         "runAliased",
+        "runLocalKey",
+        "runNestedKey",
         "runCondAlias1",
         "runCondAlias2",
         "runCondAliasNested1",
@@ -1273,6 +1300,8 @@ console.log(
         ("runCatchRebound", plain_slow),
         ("runConditional", plain_slow),
         ("runAliased", plain_slow),
+        ("runLocalKey", plain_slow),
+        ("runNestedKey", plain_slow),
         ("runCondAlias1", plain_slow),
         ("runCondAlias2", plain_slow),
         ("runCondAliasNested1", plain_slow),
