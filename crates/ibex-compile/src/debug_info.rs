@@ -18,6 +18,14 @@ pub(crate) fn source_call_offset(analysis: &Analysis<'_>, call: &CallExpression<
     if analysis.source_loader.is_none() {
         return call.span.start;
     }
+    let source = match analysis.functions.first() {
+        Some(Unit::Script(program)) => program.source_text,
+        _ => "",
+    };
+    source_call_position(source, call)
+}
+
+pub(crate) fn source_call_position(source: &str, call: &CallExpression<'_>) -> u32 {
     if !call.optional {
         match &call.callee {
             Expression::Identifier(id) => return id.span.start,
@@ -26,8 +34,7 @@ pub(crate) fn source_call_offset(analysis: &Analysis<'_>, call: &CallExpression<
         }
     }
     let start = call.callee.span().end;
-    let Some(Unit::Script(program)) = analysis.functions.first() else { return start };
-    let Some(rest) = program.source_text.get(start as usize..call.span.end as usize) else {
+    let Some(rest) = source.get(start as usize..call.span.end as usize) else {
         return start;
     };
     let tail = rest.trim_start();
@@ -171,6 +178,9 @@ pub(crate) fn function_ranges(analysis: &Analysis<'_>, source: &str) -> Vec<std:
             span
         } else {
             match unit {
+                // @ref LLP 0019.003#33-assertions — retain the initializer
+                // too, even in strict files with no nested functions.
+                Unit::Script(p) if source.len() <= crate::limits::CALL_SOURCE_BYTES => p.span,
                 Unit::Function(f) => f.span,
                 Unit::Arrow(f) => f.span,
                 Unit::EmptyConstructor(c) => c.span,

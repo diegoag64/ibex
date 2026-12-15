@@ -195,6 +195,7 @@ fn call_sites(
     count: usize,
     skip: Option<Value>,
     structured: bool,
+    #[cfg(feature = "builder")] mut expression: bool,
 ) -> Result<Value, Value> {
     use ibex_heap::ElementsKind;
     use ibex_value::HeapPtr32;
@@ -226,6 +227,19 @@ fn call_sites(
             let obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 6)
                 .map_err(|_| throw_io(vm, "Cannot allocate call site"))?;
             let site = vm.push_root(Value::from_object(obj));
+            // @ref LLP 0019.003#33-assertions — only a failed assertion
+            // requests the first application call, skipping internal wrappers.
+            #[cfg(feature = "builder")]
+            if expression && !source.is_empty() {
+                expression = false;
+                if let Some(text) = vm.frame_source(raw).and_then(|text| {
+                    ibex_compile::limits::call_expression_at(text, &source, frame.line, frame.col)
+                        .map(str::to_owned)
+                }) {
+                    let value = alloc_str_val(vm, &text)?;
+                    set_prop(vm, site, "expression", value)?;
+                }
+            }
             if structured {
                 let index = vm.roots.active_frames - depth - 1;
                 let frame = &vm.roots.frames[index];
@@ -366,6 +380,8 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 .clamp(0., 200.) as usize,
             args.get(1).copied().filter(|v| v.is_object()),
             args.get(2).and_then(|v| v.as_bool()).unwrap_or(false),
+            #[cfg(feature = "builder")]
+            args.get(3).and_then(|v| v.as_bool()).unwrap_or(false),
         ),
         OP_GET_ARGV => {
             let argv = CLI_ARGV.with(|c| c.borrow().clone());

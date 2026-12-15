@@ -60,6 +60,53 @@ pub(crate) fn extract_source_line(source: &str, line_1based: u32) -> Option<Stri
     }
 }
 
+pub(crate) const CALL_SOURCE_BYTES: usize = 256 * 1024;
+
+/// @ref LLP 0019.003#33-assertions — use the loader's exact call position
+/// to recover a failed expression. Never guess at delimiters in JS text.
+pub fn call_expression_at<'a>(
+    source: &'a str,
+    filename: &str,
+    line: u32,
+    column: u32,
+) -> Option<&'a str> {
+    use oxc_ast::AstKind;
+    use oxc_parser::{ParseOptions, Parser};
+    use oxc_span::SourceType;
+
+    // Diagnostics are optional. Avoid reparsing large dependency bundles.
+    if line == 0 || column == 0 || source.len() > CALL_SOURCE_BYTES {
+        return None;
+    }
+    let limits = CompileLimits::default();
+    check_source_limits(source, filename, &limits).ok()?;
+    let arena = oxc_allocator::Allocator::default();
+    let ty = SourceType::from_path(filename).unwrap_or_default();
+    let parsed = Parser::new(&arena, source, ty.with_unambiguous(true))
+        .with_options(ParseOptions {
+            allow_return_outside_function: true,
+            ..ParseOptions::default()
+        })
+        .parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let built = oxc_semantic::SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&parsed.program);
+    check_semantic_ast_depth(source, filename, &built.semantic, &limits).ok()?;
+    let index = LineIndex::new(source);
+    for node in built.semantic.nodes().iter() {
+        let AstKind::CallExpression(call) = node.kind() else { continue };
+        let offset = crate::debug_info::source_call_position(source, call);
+        if index.raw_line_col(offset) == (line, column) {
+            let text = source.get(call.span.start as usize..call.span.end as usize)?;
+            return text.lines().next();
+        }
+    }
+    None
+}
+
 /// Pre-parse source length and O(n) delimiter-depth check so adversarial nesting never
 /// reaches Oxc's recursive descent parser.
 pub fn check_source_limits(source: &str, filename: &str, limits: &CompileLimits) -> Result<()> {

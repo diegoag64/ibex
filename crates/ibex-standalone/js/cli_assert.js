@@ -431,7 +431,15 @@ export function init(host, handle) {
   function ok(value, message, ...args) {
     if (value) return;
     if (!arguments.length) failure(undefined,true,"==","No value argument passed to `assert.ok()`",this,true);
-    failure(value,true,"==",messageFor(value,true,message,args),this);
+    if (message == null && !args.length) {
+      // @ref LLP 0019.003#33-assertions — look through assert(), strict()
+      // and the test runner's plan-counting wrapper on the failure path.
+      const call = host.callSites(3,ok,false,true).find(site => site.expression);
+      if (call) failure(value,true,"==","The expression evaluated to a falsy value:\n\n  " +
+        call.expression + "\n",this,true);
+    }
+    const text = messageFor(value,true,message,args);
+    failure(value,true,"==",text,this,text == null);
   }
   function fail(message) {
     failure(undefined,undefined,"fail",message === undefined ? "Failed" : message,this,!message);

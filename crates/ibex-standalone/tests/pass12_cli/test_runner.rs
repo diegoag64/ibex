@@ -26,6 +26,125 @@ fn contains(output: &str, expected: &[&str]) {
 }
 
 #[test]
+fn snapshots_interoperate_across_direct_process_and_shared_runs() {
+    let dir = TempDir::new("test_snapshots");
+    fs::write(
+        dir.path().join("first.mjs"),
+        r#"
+import {test, suite, snapshot} from 'node:test';
+import {basename} from 'node:path';
+import {existsSync} from 'node:fs';
+snapshot.setResolveSnapshotPath(file => 'saved/' + basename(file) + '.snap');
+snapshot.setDefaultSnapshotSerializers([value => value.answer, String]);
+suite('group', () => {
+  test('case', t => {
+    t.plan(3);
+    t.assert.snapshot({answer:42});
+    t.assert.fileSnapshot({answer:7}, 'saved/raw/value.txt');
+    t.assert.ok(existsSync('saved/raw/value.txt'));
+  });
+  test('case', t => t.assert.snapshot({answer:99}));
+});
+test('`${x}\\\n', t => {
+  t.assert.snapshot('raw', {serializers:[x => x + '`${y}\\', x => x.toUpperCase()]});
+});
+test(String.fromCharCode(55296), t => t.assert.snapshot({answer:1}));
+test(String.fromCharCode(57343), t => t.assert.snapshot({answer:2}));
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("second.cjs"),
+        r#"
+const { test, snapshot } = require('node:test');
+snapshot.setResolveSnapshotPath(file => 'saved/' + require('node:path').basename(file) + '.snap');
+test('one', t => t.assert.snapshot({x:1}, {serializers:[x => JSON.stringify(x,null,2)]}));
+"#,
+    )
+    .unwrap();
+    let first = dir.path().join("saved/first.mjs.snap");
+    let raw = dir.path().join("saved/raw/value.txt");
+    let second = dir.path().join("saved/second.cjs.snap");
+    let missing = run(&dir, &["first.mjs"], 1);
+    contains(&missing, &["Missing snapshots can be generated", "--test-update-snapshots"]);
+    assert!(!first.exists() && !raw.exists());
+    let update = run(&dir, &["--test", "--test-update-snapshots", "first.mjs", "second.cjs"], 0);
+    contains(&update, &["pass 6", "fail 0"]);
+    assert_eq!(fs::read_to_string(&raw).unwrap(), "7");
+    let expected = r#"exports[`\`\${x}\\\n 1`] = `
+RAW\`\${Y}\\
+`;
+
+exports[`\ud800 1`] = `
+1
+`;
+
+exports[`\udfff 1`] = `
+2
+`;
+
+exports[`group > case 1`] = `
+42
+`;
+
+exports[`group > case 2`] = `
+99
+`;
+"#;
+    assert_eq!(fs::read_to_string(&first).unwrap(), expected);
+    assert_eq!(fs::read_to_string(&second).unwrap(), "exports[`one 1`] = `\n{\n  \"x\": 1\n}\n`;\n");
+    fs::write(&first, expected.replace('\n', "\r\n")).unwrap();
+    run(&dir, &["first.mjs"], 0);
+    run(&dir, &["--test", "--test-isolation=none", "first.mjs", "second.cjs"], 0);
+    fs::write(&raw, "7\r\n").unwrap();
+    let mismatch = run(&dir, &["first.mjs"], 1);
+    contains(&mismatch, &["strictly equal", "fail 1"]);
+    assert_eq!(fs::read_to_string(&raw).unwrap(), "7\r\n");
+    fs::write(&first, "throw new Error('unexpected execution')").unwrap();
+    contains(&run(&dir, &["first.mjs"], 1), &["Cannot read snapshot file"]);
+    run(&dir, &["--test-update-snapshots", "first.mjs"], 0);
+    assert_eq!(fs::read_to_string(&first).unwrap(), expected);
+    run(&dir, &["--test", "first.mjs", "second.cjs"], 0);
+}
+
+#[test]
+fn snapshot_errors_and_failing_expressions_keep_the_original_input() {
+    let dir = TempDir::new("test_snapshot_errors");
+    fs::write(
+        dir.path().join("test.cjs"),
+        r#"
+'use strict';
+const {test, snapshot} = require('node:test');
+const ässört = require('node:assert');
+require('node:fs').writeFileSync(__filename, '// changed on disk');
+test('errors', t => {
+  const invalid = {code:'ERR_INVALID_ARG_TYPE'};
+  t.assert.throws(() => snapshot.setResolveSnapshotPath(2), invalid);
+  t.assert.throws(() => snapshot.setDefaultSnapshotSerializers([1]), invalid);
+  t.assert.throws(() => t.assert.fileSnapshot(1, 3), invalid);
+  t.assert.throws(() => t.assert.snapshot(1, null), invalid);
+  t.assert.throws(() => t.assert.snapshot(1, {serializers:[true]}), invalid);
+  const cause = new Error('oops');
+  t.assert.throws(() => t.assert.snapshot(1, {serializers:[() => {throw cause}]}),
+    e => e.input === 1 && e.cause === cause && e.code === 'ERR_INVALID_STATE');
+  t.assert.throws(() => t.assert.snapshot(1), e =>
+    e.filename === __filename + '.snapshot' && e.cause.code === 'ENOENT');
+  t.assert.throws(() => ässört.ok('😀'.length === 1), {
+    generatedMessage:true, message:"The expression evaluated to a falsy value:\n\n  ässört.ok('😀'.length === 1)\n"
+  });
+  t.assert.throws(() => t.assert.ok(1 === 2), /t\.assert\.ok\(1 === 2\)/);
+  t.assert.throws(() => ässört(false, ''), {generatedMessage:false, message:''});
+});
+"#,
+    )
+    .unwrap();
+    run(&dir, &["test.cjs"], 0);
+    fs::write(dir.path().join("only.cjs"),
+        "'use strict'; const ässört = require('assert'); ässört(true); ässört.ok('');").unwrap();
+    contains(&run(&dir, &["only.cjs"], 1), &["ässört.ok('')"]);
+}
+
+#[test]
 fn direct_registration_hooks_context_and_scoped_mocks() {
     let dir = TempDir::new("test_scope");
     let pkg = dir.path().join("node_modules/test");

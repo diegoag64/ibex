@@ -381,11 +381,15 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function parsePreloads(flags, environment = false, workerOverride = false) {
     const requires = [], loaders = [], imports = [], conditions = [], files = [];
     let heapMiB = 0;
-    let sourceMaps = false, requireModule = true;
+    let sourceMaps = false, requireModule = true, updateSnapshots = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
       if (flag === "--experimental-import-meta-resolve" || flag === "--no-warnings" ||
           flag === "--pending-deprecation") continue;
+      if (flag === "--test-update-snapshots" && !environment) {
+        updateSnapshots = true;
+        continue;
+      }
       const sync = ctx.requireModuleFlag(flag);
       if (sync !== undefined) { requireModule = sync; continue; }
       if (flag === "--enable-source-maps" || flag === "--no-enable-source-maps") {
@@ -427,7 +431,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       else if (name === "--import") imports.push(spec);
       else requires.push(spec);
     }
-    return {requires, loaders, imports, conditions, sourceMaps, requireModule, files, heapMiB};
+    return {requires, loaders, imports, conditions, sourceMaps, requireModule, files, heapMiB, updateSnapshots};
   }
 
   // @ref LLP 0019.003#6-source-loader — split NODE_OPTIONS before
@@ -500,6 +504,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     return {execArgv:result,defaults:parsed.files.length ? ctx.envDefaults : undefined};
   };
   handle.runtimeFlags(flags, ctx.loaderPort ? proc.execArgv : inherited);
+  ctx.updateSnapshots = startup.updateSnapshots;
   const heapMiB = startup.heapMiB;
   if (command || testArgv) {
     const explicit = testArgv ?? command.execArgv;

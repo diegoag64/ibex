@@ -360,6 +360,17 @@ impl Vm {
         Ok(())
     }
 
+    /// @ref LLP 0019.003#33-assertions — borrow the original input, if
+    /// retained by the file host. Debug filenames alone are insufficient.
+    #[cfg(feature = "host-source-text")]
+    pub fn frame_source(&self, raw: RawFrame) -> Option<&str> {
+        let files = &self.modules.get(raw.mod_id as usize)?.source_files;
+        let end = files.partition_point(|f| u32::from(f.base) <= raw.fn_id);
+        let file = files.get(end.checked_sub(1)?)?;
+        file.ranges.get((raw.fn_id - u32::from(file.base)) as usize)?;
+        Some(&file.text)
+    }
+
     /// Resolve a [`RawFrame`] into its human-readable function name and `file:line:col` location.
     pub fn resolve_frame(&self, raw: RawFrame) -> ResolvedFrame {
         let Some(module) = self.modules.get(raw.mod_id as usize) else {

@@ -57,6 +57,7 @@ Usage:
 
 Run Options:
   --test [files...]          Run tests in isolated Ibex processes (default: discover)
+  --test-update-snapshots    Write snapshots instead of comparing them
   --test-name-pattern <re>   Select tests by name with --test
   --test-reporter <format>   Print spec or tap results with --test
   --test-concurrency <n>     Limit concurrent test files with --test
@@ -270,6 +271,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 source = Some(RunSource::Tests);
                 exec_argv.push(arg.to_owned());
             }
+            "--test-update-snapshots" => preloads.push(arg.to_owned()),
             flag if flag.starts_with("--test-") => {
                 test_opts.push(flag.to_owned());
                 if !flag.contains('=') && flag != "--test-only" {
