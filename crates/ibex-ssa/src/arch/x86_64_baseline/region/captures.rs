@@ -196,6 +196,7 @@ pub(super) fn compile(
     let calls = vm.profiler.is_none() && std::env::var_os("IBEX_JIT_NO_CAPTURE_CALL").is_none();
     let labels: Vec<_> = (0..body.len()).map(|_| a.buf.new_label()).collect();
     let fuse = std::env::var_os("IBEX_JIT_NO_CELL_INDEX").is_none();
+    let compare = fuse && std::env::var_os("IBEX_JIT_NO_CELL_COMPARE").is_none();
     let mut next = 0;
     let mut prepared = None;
     for (i, d) in body.iter().enumerate() {
@@ -258,7 +259,15 @@ pub(super) fn compile(
                     continue;
                 }
                 if fresh.contains(cell) {
-                    a.mov_rm64(SCR0, Gpr::Rsp, scratch(cell)?);
+                    let slot = scratch(cell)?;
+                    if compare
+                        && let Some(end) =
+                            cell_index::compare_fresh(&mut a, body, &labels, i, slot, miss)
+                    {
+                        next = end;
+                        continue;
+                    }
+                    a.mov_rm64(SCR0, Gpr::Rsp, slot);
                 } else {
                     read_cell(&mut a, REGS, cell, miss);
                 }
