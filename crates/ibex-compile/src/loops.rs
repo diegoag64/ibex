@@ -480,12 +480,11 @@ impl<'a> Lower<'_, '_, 'a> {
         let body = self.ir.label();
         let step = self.ir.label();
         self.push_loop(end, step, labels);
-        self.ir.bind(test);
-        if let Some(condition) = &statement.test {
-            self.condition(condition, body, end)?;
-            self.release(mark);
-        } else {
-            self.ir.jump(body);
+        let truthy = statement.test.as_ref().map_or(Some(true), |condition| {
+            opt::static_truthiness(condition, self.boundary.is_some())
+        });
+        if truthy != Some(true) {
+            self.ir.jump(test);
         }
         self.ir.bind(body);
         self.stmt(&statement.body)?;
@@ -495,18 +494,16 @@ impl<'a> Lower<'_, '_, 'a> {
             self.discard_expression(update)?;
             self.release(mark);
         }
-        self.ir.jump(test);
-        self.controls.pop();
-        Ok(())
-    }
-
-    fn condition(&mut self, condition: &Expression<'a>, yes: Label, no: Label) -> Result<()> {
-        if let Some(truthy) = opt::static_truthiness(condition, self.boundary.is_some()) {
-            self.ir.jump(if truthy { yes } else { no });
-            return Ok(());
+        self.ir.bind(test);
+        match (&statement.test, truthy) {
+            (_, Some(true)) => self.ir.jump(body),
+            (Some(condition), None) => {
+                self.branch_condition(condition, body, true)?;
+                self.release(mark);
+            }
+            _ => {}
         }
-        self.branch_condition(condition, yes, true)?;
-        self.ir.jump(no);
+        self.controls.pop();
         Ok(())
     }
 
