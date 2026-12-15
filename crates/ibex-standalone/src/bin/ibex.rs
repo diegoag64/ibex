@@ -66,6 +66,8 @@ Run Options:
   --enable-source-maps       Use source maps for stack traces in native source files
   --no-warnings              Silence warning output while retaining warning events
   --pending-deprecation      Include pending deprecation warnings in dependencies
+  --env-file=FILE            Load environment defaults before preloads (repeatable)
+  --env-file-if-exists=FILE  Continue if the environment file is missing
   --unhandled-rejections=MODE  throw (default), strict, warn, warn-with-error-code or none
   --experimental-import-meta-resolve
                              Accept a parent URL in import.meta.resolve
@@ -176,6 +178,7 @@ enum CliCommand {
     Help,
     Version,
     NodeVersion,
+    InvalidNodeOption(String),
     Run(Box<RunOpts>),
     Build(Box<BuildOpts>),
     Stubs(Vec<String>),
@@ -286,6 +289,11 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve"
             | "--no-warnings" | "--pending-deprecation" => preloads.push(arg.to_owned()),
             flag if require_module_flag(flag).is_some() => preloads.push(arg.to_owned()),
+            flag if flag.starts_with("--env-file") => {
+                if let Err(message) = parse_env_file(args, &mut i, &mut preloads) {
+                    return Ok(CliCommand::InvalidNodeOption(message));
+                }
+            }
             flag if flag == "--unhandled-rejections"
                 || flag.starts_with("--unhandled-rejections=") =>
             {
@@ -695,25 +703,6 @@ fn check_in_process_features(profile: StubProfile) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
-}
-
-fn build_vfs(embeds: &[(PathBuf, Option<String>)]) -> Result<EmbeddedVfs, String> {
-    let mut vfs = EmbeddedVfs::new();
-    for (src_path, mount_opt) in embeds {
-        let mount = match mount_opt {
-            Some(m) if m.starts_with('/') => m.clone(),
-            Some(m) => format!("/$ibex/{m}"),
-            None => {
-                let base = src_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "assets".to_string());
-                format!("/$ibex/{base}")
-            }
-        };
-        vfs.add_host_path(src_path, &mount)?;
-    }
-    Ok(vfs)
 }
 
 fn report_vm_error(vm: &Vm, err: &VmError) {
@@ -1367,6 +1356,10 @@ fn main() {
             }
         }
         Ok(CliCommand::Run(opts)) => process::exit(execute_run(*opts)),
+        Ok(CliCommand::InvalidNodeOption(message)) => {
+            eprintln!("ibex: {message}");
+            process::exit(9);
+        }
         Ok(CliCommand::Build(opts)) => process::exit(execute_build(*opts)),
         Err(e) => {
             if wants_json {

@@ -407,11 +407,12 @@ function installRejections(handle) {
     if (flag === "--require-module" || flag === "--experimental-require-module") return true;
     if (flag === "--no-require-module" || flag === "--no-experimental-require-module") return false;
   };
-  handle.runtimeFlags = flags => {
-    proc.execArgv = flags.slice();
+  handle.runtimeFlags = (flags, explicit = flags) => {
+    proc.execArgv = explicit.slice();
     ctx.silenceWarnings = flags.includes("--no-warnings");
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
+      if (flag === "--env-file" || flag === "--env-file-if-exists") { i++; continue; }
       if (flag === "--unhandled-rejections") mode = flags[++i];
       else if (flag.startsWith("--unhandled-rejections=")) mode = flag.slice(flag.indexOf("=")+1);
     }

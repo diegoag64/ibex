@@ -287,10 +287,14 @@ export function init(host, handle, listenerAccess, comparisons) {
     return Object.keys(errno).find(key => errno[key] === -err) ?? "Unknown system error " + err;
   }
 
-  const debugSections = (proc.env.NODE_DEBUG || "").split(",").filter(Boolean).map(part => {
-    const escaped = part.replace(/[|\\{}()[\]^$+?.]/g, "\\$&").replace(/\*/g, ".*");
-    return new RegExp("^" + escaped + "$", "i");
-  });
+  let debugSections;
+  function configureDebug() {
+    debugSections = (proc.env.NODE_DEBUG || "").split(",").filter(Boolean).map(part => {
+      const escaped = part.replace(/[|\\{}()[\]^$+?.]/g, "\\$&").replace(/\*/g, ".*");
+      return new RegExp("^" + escaped + "$", "i");
+    });
+  }
+  configureDebug();
   function debuglog(section, callback) {
     const name = section.toUpperCase();
     const enabled = debugSections.some(re => re.test(name));
@@ -360,8 +364,77 @@ export function init(host, handle, listenerAccess, comparisons) {
   // established from a user-controlled Symbol.toStringTag.
   const moduleNamespaces = handle._ctx.moduleNamespaces = new WeakSet();
   const processEnv = handle._ctx.proc.env;
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — the API and
+  // startup flags share Node's quoting rules. An unterminated quote
+  // consumes just its first line, so subsequent assignments still work.
+  function parseEnv(content) {
+    if (typeof content !== "string") throw argumentTypeError("content","string",content);
+    const text = content.replace(/\r/g,"");
+    const entries = new Map();
+    const trim = s => s.replace(/^[ \t]+|[ \t]+$/g,"");
+    function lineEnd(start) {
+      const end = text.indexOf("\n",start);
+      return end < 0 ? text.length : end;
+    }
+    let next = 0;
+    while (next < text.length) {
+      const start = next;
+      const end = lineEnd(start);
+      next = end + 1;
+      const line = text.slice(start,end);
+      const equal = line.indexOf("=");
+      if (equal < 0) continue;
+      let key = trim(line.slice(0,equal));
+      if (!key || key[0] === "#") continue;
+      let offset = start + equal + 1;
+      // An immediate newline gives an empty value. Once horizontal
+      // whitespace starts, Node skips blank lines before the value.
+      if (offset < end)
+        while (text[offset] === " " || text[offset] === "\t" || text[offset] === "\n") offset++;
+      const quote = text[offset];
+      const limit = offset > end ? lineEnd(offset) : end;
+      // Node consumes the export prefix when it starts parsing a value.
+      // An empty assignment has no value token, even at end of file.
+      if (offset < limit && key.startsWith("export ")) key = trim(key.slice(7));
+      next = limit + 1;
+      let value = text.slice(offset,limit);
+      if (quote === "'" || quote === '"' || quote === "\x60") {
+        const body = offset + 1;
+        const close = text.indexOf(quote,body);
+        if (close >= 0) {
+          value = text.slice(body,close);
+          if (quote === '"') value = value.replace(/\\n/g,"\n");
+          next = lineEnd(close+1) + 1;
+        }
+      } else {
+        const comment = value.indexOf("#");
+        value = trim(comment < 0 ? value : value.slice(0,comment));
+      }
+      entries.set(key,value);
+    }
+    const result = Object.create(null);
+    for (const key of Array.from(entries.keys()).sort()) result[key] = entries.get(key);
+    return result;
+  }
+  function readEnvFile(path) {
+    if (typeof path === "number")
+      throw argumentTypeError("path","string or an instance of Buffer or URL",path);
+    return parseEnv(readFileSync(path,"utf8"));
+  }
+  function applyEnv(entries) {
+    for (const key of Object.keys(entries)) {
+      if (!Object.hasOwn(processEnv,key)) processEnv[key] = entries[key];
+    }
+  }
+  if (handle._ctx.standalone) {
+    proc.loadEnvFile = function loadEnvFile(path = ".env") {
+      applyEnv(readEnvFile(path ?? ".env"));
+    };
+    handle._ctx.readEnvFile = readEnvFile;
+    handle._ctx.applyStartupEnv = entries => { applyEnv(entries); configureDebug(); };
+  }
   const utilMod = {
-    callbackify, aborted,
+    callbackify, aborted, parseEnv,
     getSystemErrorName, debuglog, debug:debuglog,
     getCallSites,
     format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate: (fn) => fn,

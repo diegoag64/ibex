@@ -357,8 +357,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
 
   // @ref LLP 0019.003#45-worker-threads — capture the original flags before
   // any user code can change process.execArgv. Workers can override the list.
-  function parsePreloads(flags) {
-    const requires = [], imports = [], conditions = [];
+  function parsePreloads(flags, environment = false) {
+    const requires = [], imports = [], conditions = [], files = [];
     let sourceMaps = false, requireModule = true;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
@@ -372,6 +372,13 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       }
       const eq = flag.indexOf("=");
       const name = eq < 0 ? flag : flag.slice(0, eq);
+      if (!environment && (name === "--env-file" || name === "--env-file-if-exists")) {
+        const path = eq < 0 ? flags[++i] : flag.slice(eq+1);
+        if (path === undefined) throw Object.assign(new Error(name + " requires an argument"),
+          {code:"ERR_WORKER_INVALID_EXEC_ARGV"});
+        files.push({path,optional:name === "--env-file-if-exists"});
+        continue;
+      }
       if (name === "--unhandled-rejections") {
         const mode = eq < 0 ? flags[++i] : flag.slice(eq + 1);
         if (["throw","strict","warn","warn-with-error-code","none"].includes(mode)) continue;
@@ -381,36 +388,96 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       const valid = condition || name === "--require" || name === "--import" || (name === "-r" && eq < 0);
       const spec = eq < 0 ? flags[++i] : flag.slice(eq + 1);
       if (!valid || !spec || (eq < 0 && spec.startsWith("-"))) {
+        if (environment) throw new Error(name + " is unsupported in NODE_OPTIONS");
         const detail = valid ? flag + " requires an argument" : flag;
         throw Object.assign(new Error("Initiated Worker with invalid execArgv flags: " + detail),
           {code:"ERR_WORKER_INVALID_EXEC_ARGV"});
       }
       (condition ? conditions : name === "--import" ? imports : requires).push(spec);
     }
-    return {requires, imports, conditions, sourceMaps, requireModule};
+    return {requires, imports, conditions, sourceMaps, requireModule, files};
+  }
+
+  // @ref LLP 0019.003#6-source-loader — split NODE_OPTIONS before
+  // combining it with explicit CLI options. There is no shell expansion.
+  function optionWords(text) {
+    const words = [];
+    let quoted = false, word = "";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"') quoted = !quoted;
+      else if (ch === "\\" && quoted) {
+        if (++i === text.length) throw new Error("invalid escape in NODE_OPTIONS");
+        word += text[i];
+      } else if (ch === " " && !quoted) {
+        if (word) words.push(word);
+        word = "";
+      } else word += ch;
+    }
+    if (quoted) throw new Error("unterminated string in NODE_OPTIONS");
+    if (word) words.push(word);
+    return words;
+  }
+  function readDefaults(files) {
+    const entries = Object.create(null);
+    for (const {path,optional} of files) {
+      try { Object.assign(entries,ctx.readEnvFile(path)); }
+      catch (err) {
+        if (err.code !== "ENOENT") throw err;
+        if (!optional) throw new Error(path + ": not found");
+        proc.stderr.write(path + " not found. Continuing without it.\n");
+      }
+    }
+    return entries;
+  }
+  const worker = modules["node:worker_threads"]?.isMainThread === false;
+  function environmentOptions(files) {
+    // @ref LLP 0019.003#45-worker-threads — a worker parses options
+    // from its own environment and inherits the original file contents.
+    const before = proc.env.NODE_OPTIONS;
+    if (files.length && !worker) ctx.envDefaults = readDefaults(files);
+    if (ctx.envDefaults) ctx.applyStartupEnv(ctx.envDefaults);
+    const options = optionWords((worker ? before : proc.env.NODE_OPTIONS) ?? "");
+    // Validate separately so a missing argument cannot consume a CLI flag.
+    if (options.length) parsePreloads(options,true);
+    return options;
   }
   const inherited = preloads ?? proc.execArgv;
-  const allowResolveParent = inherited.includes("--experimental-import-meta-resolve");
+  let startup = parsePreloads(inherited);
+  let flags = inherited;
+  if (ctx.standalone && !ctx.loaderPort) {
+    try {
+      const options = environmentOptions(startup.files);
+      if (options.length) {
+        flags = options.concat(inherited);
+        startup = parsePreloads(flags);
+      }
+    } catch (err) {
+      if (worker) throw err;
+      proc.stderr.write("ibex: " + err.message + "\n");
+      proc.exit(9);
+    }
+  }
+  const allowResolveParent = flags.includes("--experimental-import-meta-resolve");
   ctx.workerExecArgv = flags => {
-    if (flags == null) return inherited.slice();
+    if (flags == null) return {execArgv:inherited.slice(),defaults:ctx.envDefaults};
     if (!Array.isArray(flags))
       throw Object.assign(new TypeError("Worker execArgv must be an array"), {code:"ERR_INVALID_ARG_TYPE"});
     const result = flags.map(String);
-    parsePreloads(result);
-    return result;
+    const parsed = parsePreloads(result);
+    return {execArgv:result,defaults:parsed.files.length ? ctx.envDefaults : undefined};
   };
-  handle.runtimeFlags(inherited);
+  handle.runtimeFlags(flags, inherited);
   if (command) {
     proc.execArgv = command.execArgv;
     proc._eval = command.source;
     ctx.forkExecArgv = () => proc.execArgv === command.execArgv ? inherited : proc.execArgv;
   }
-  let startup = inherited.length ? parsePreloads(inherited) : undefined;
-  const requireModule = startup?.requireModule ?? true;
+  const requireModule = startup.requireModule;
   proc.features = Object.freeze({...proc.features,require_module:requireModule});
-  if (startup?.sourceMaps) proc.setSourceMapsEnabled(true);
-  const extra = ctx.extraConditions = Object.freeze(startup?.conditions ?? []);
-  if (startup && requireModule && !startup.requires.length && !startup.imports.length && !extra.length) startup = undefined;
+  if (startup.sourceMaps) proc.setSourceMapsEnabled(true);
+  const extra = ctx.extraConditions = Object.freeze(startup.conditions);
+  if (requireModule && !startup.requires.length && !startup.imports.length && !extra.length) startup = undefined;
   function load(path,input,mode,override) {
     return nativeLoad(path,input,mode,override,extra.length ? extra : undefined,requireModule);
   }
@@ -592,6 +659,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       handle.watchEntry(flags ? start(flags, evaluate, !!dataURL, true) : evaluate());
       return;
     }
+    if (!flags) return load(entry, cachedFiles());
     return start(flags, () => load(entry, cachedFiles()),
       /\.(mjs|mts|ts|tsx)$/.test(entry));
   };

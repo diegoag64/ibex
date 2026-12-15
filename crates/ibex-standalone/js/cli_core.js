@@ -1478,7 +1478,7 @@ export function init(host, standalone, buffers, createEvents) {
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
-      getOsInfo: () => osInfo, activeChildren, modules, closeStream,
+      getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone,
       untransferable: buffers.attach(host, proc, modules),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,

@@ -2,6 +2,29 @@
 
 use super::*;
 
+// @ref LLP 0019.003#6-source-loader — keep the original flag spelling
+// and its value together for execArgv, workers and the test runner.
+pub(super) fn parse_env_file(
+    args: &[String],
+    index: &mut usize,
+    flags: &mut Vec<String>,
+) -> Result<(), String> {
+    let start = *index;
+    let flag = &args[start];
+    let (name, value) = flag.split_once('=').map_or((flag.as_str(), None), |(k, v)| (k, Some(v)));
+    if !matches!(name, "--env-file" | "--env-file-if-exists") {
+        return Err(format!("bad option: {flag}"));
+    }
+    if value.is_none() {
+        *index += 1;
+        if *index == args.len() {
+            return Err(format!("{flag} requires an argument"));
+        }
+    }
+    flags.extend_from_slice(&args[start..=*index]);
+    Ok(())
+}
+
 pub(super) fn parse_rejection_mode(
     args: &[String],
     index: &mut usize,
@@ -43,12 +66,14 @@ pub(super) fn require_module_enabled(flags: &[String]) -> bool {
 }
 
 pub(super) fn needs_loader_start(flags: &[String]) -> bool {
-    !require_module_enabled(flags)
+    env::var_os("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
+        || !require_module_enabled(flags)
         || flags.iter().any(|flag| {
             matches!(
                 flag.as_str(),
                 "-r" | "--require" | "--import" | "--conditions" | "-C"
-            ) || flag.starts_with("--conditions=")
+            ) || flag.starts_with("--env-file")
+                || flag.starts_with("--conditions=")
                 || flag.starts_with("-C=")
                 || flag.starts_with("--require=")
                 || flag.starts_with("--import=")
@@ -415,6 +440,25 @@ pub(super) fn build_aot_cli_binary(
         aot_opts,
     )?;
     Ok(fs::metadata(output_path).map(|m| m.len()).unwrap_or(0))
+}
+
+pub(super) fn build_vfs(embeds: &[(PathBuf, Option<String>)]) -> Result<EmbeddedVfs, String> {
+    let mut vfs = EmbeddedVfs::new();
+    for (src_path, mount_opt) in embeds {
+        let mount = match mount_opt {
+            Some(m) if m.starts_with('/') => m.clone(),
+            Some(m) => format!("/$ibex/{m}"),
+            None => {
+                let base = src_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "assets".to_string());
+                format!("/$ibex/{base}")
+            }
+        };
+        vfs.add_host_path(src_path, &mount)?;
+    }
+    Ok(vfs)
 }
 
 pub(super) fn locate_stub(

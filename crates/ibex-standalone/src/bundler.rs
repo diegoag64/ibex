@@ -381,7 +381,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:path/posix", PATH_EXPORTS),
     ("node:path/win32", PATH_EXPORTS),
     ("node:perf_hooks", &["performance","Performance","createHistogram","PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver","PerformanceObserverEntryList","PerformanceResourceTiming"]),
-    ("node:process", &["getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","ppid","platform","arch","version","versions","release","title","exitCode","stdin","stdout","stderr","openStdin","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
+    ("node:process", &["loadEnvFile","getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","ppid","platform","arch","version","versions","release","title","exitCode","stdin","stdout","stderr","openStdin","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
     ("node:punycode", &["ucs2","encode","decode","toASCII","toUnicode"]),
     ("node:querystring", &["parse","stringify","escape","unescape","decode","encode"]),
     ("node:readline", &["Interface","createInterface","emitKeypressEvents","cursorTo","moveCursor","clearLine","clearScreenDown","promises"]),
@@ -399,7 +399,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:tty", &["isatty","ReadStream","WriteStream"]),
     ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions",
         "domainToASCII","domainToUnicode","fileURLToPath","fileURLToPathBuffer","pathToFileURL"]),
-    ("node:util", &["getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
+    ("node:util", &["parseEnv","getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &[
         "isModuleNamespaceObject","isNativeError","isProxy","isDate","isRegExp","isPromise","isArrayBuffer","isSharedArrayBuffer",
         "isAnyArrayBuffer","isArrayBufferView","isDataView","isTypedArray","isKeyObject",

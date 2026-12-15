@@ -229,6 +229,54 @@ console.log("ok");
 "#);
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — runtime loads
+// only supply missing values, including when the earlier value is empty.
+#[test]
+fn environment_files_in_source_and_packaged_hosts() {
+    run_in_file_hosts("env_files", r#"
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import proc, { loadEnvFile } from 'node:process';
+import util, { parseEnv } from 'node:util';
+assert.equal(proc.loadEnvFile,loadEnvFile);
+assert.equal(util.parseEnv,parseEnv);
+const input = [
+  '# NAME=ignored', 'export NAME = first', 'bad row', 'NAME=final # note',
+  'EMPTY=', 'A="first\\nsecond"', "B='literal\\n'", 'C=\x60a\n#b\x60',
+  '__proto__=data', 'WRAPPED="missing', 'LAST=one=two',
+].join('\r\n');
+const values = parseEnv(input);
+assert.equal(Object.getPrototypeOf(values), null);
+assert.equal(values.__proto__, 'data');
+assert.equal(values.NAME, 'final');
+assert.equal(values.EMPTY, '');
+assert.equal(values.A, 'first\nsecond');
+assert.equal(values.B, 'literal\\n');
+assert.equal(values.C, 'a\n#b');
+assert.equal(values.WRAPPED, '"missing');
+assert.equal(values.LAST, 'one=two');
+assert.equal(parseEnv("export A=''").A, '');
+assert.equal(parseEnv("export A=\nNEXT=1")['export A'], '');
+assert.throws(() => parseEnv(null), {code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(() => loadEnvFile(1), {code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(() => loadEnvFile('absent'), {code:'ENOENT',syscall:'open',path:'absent'});
+writeFileSync('.env', 'IBEX_TEST_UNSET=abc\nIBEX_TEST_EMPTY=replaced');
+process.env.IBEX_TEST_EMPTY = '';
+delete process.env.IBEX_TEST_UNSET;
+assert.equal(loadEnvFile(), undefined);
+assert.equal(process.env.IBEX_TEST_UNSET,'abc');
+assert.equal(process.env.IBEX_TEST_EMPTY,'');
+writeFileSync('other.env','IBEX_TEST_UNSET=changed');
+loadEnvFile(Buffer.from('other.env'));
+assert.equal(process.env.IBEX_TEST_UNSET,'abc');
+delete process.env.IBEX_TEST_UNSET;
+loadEnvFile(pathToFileURL('other.env'));
+assert.equal(process.env.IBEX_TEST_UNSET,'changed');
+console.log('ok');
+"#);
+}
+
 fn run_in_file_hosts(name: &str, script: &str) {
     let dir = TempDir::new(name);
     let entry = dir.path().join(format!("{name}.mjs"));

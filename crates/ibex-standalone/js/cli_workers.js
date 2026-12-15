@@ -358,7 +358,7 @@ export function init(host, handle) {
           throw Object.assign(new TypeError("Worker path must be absolute or relative to the current directory." + hint), {code:"ERR_WORKER_PATH"});
         }
       }
-      const execArgv = handle._ctx.workerExecArgv(options.execArgv);
+      const {execArgv, defaults} = handle._ctx.workerExecArgv(options.execArgv);
       const env = Object.fromEntries(Object.entries(options.env ?? proc.env).map(([k,v]) => [k,String(v)]));
       const argv = (options.argv ?? []).map(String);
       const {port1,port2} = new MessageChannel();
@@ -366,7 +366,7 @@ export function init(host, handle) {
       this._port = port1;
       this.threadName = options.name ?? "WorkerThread";
       const initial = {parentPort:port2,io:io?.port2,stdin:!!options.stdin,workerData:options.workerData,environment,execArgv,internal,entry,
-        env,argv,name:this.threadName};
+        env,defaults,argv,name:this.threadName};
       // Subscribe before the new thread can queue a message followed by exit.
       port1.on("message",value => this.emit("message",value));
       port1.on("messageerror",err => this.emit("messageerror",err));
@@ -446,6 +446,7 @@ export function init(host, handle) {
     }
     for (const k of Object.keys(proc.env)) delete proc.env[k];
     Object.assign(proc.env,initial.env);
+    handle._ctx.envDefaults = initial.defaults;
     proc.execArgv = initial.execArgv;
     if (initial.entry) {
       handle._ctx.workerEntry = initial.entry;

@@ -21,6 +21,70 @@ fn node_large_bundled_dependency_loads_statically_and_at_runtime() {
     assert_eq!(run_node_fixture(&dir, "main.cjs", &["./b.cjs"]), "42\n");
 }
 
+// @ref LLP 0019.003#6-source-loader — defaults precede all preloads.
+#[test]
+fn environment_flags_preserve_precedence_and_explicit_arguments() {
+    let dir = TempDir::new("env_flags");
+    let root = dir.path();
+    fs::write(root.join("base.env"),
+        "IBEX_LAYER=base\nIBEX_SHELL=base\nNODE_OPTIONS=--require=\"./set up.cjs\" --enable-source-maps").unwrap();
+    fs::write(root.join("last.env"),"IBEX_LAYER=last\nIBEX_SHELL=last").unwrap();
+    fs::write(root.join("set up.cjs"),"globalThis.order = [process.env.IBEX_LAYER]").unwrap();
+    fs::write(root.join("pre.mjs"),"order.push(process.env.IBEX_SHELL)").unwrap();
+    fs::write(root.join("main.mjs"),r#"
+import assert from 'node:assert/strict';
+assert.deepEqual(order,['last','shell']);
+assert.equal(process.sourceMapsEnabled,false);
+assert.deepEqual(process.execArgv,['--import','./pre.mjs','--env-file','base.env',
+  '--env-file=last.env','--no-enable-source-maps']);
+assert.equal(process.argv[2],'--env-file=ignored');
+console.log('ok');
+"#).unwrap();
+    let output = Command::new(ibex_bin())
+        .current_dir(root)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("IBEX_LAYER")
+        .env("IBEX_SHELL", "shell")
+        .args(["--import", "./pre.mjs", "--env-file", "base.env", "--env-file=last.env",
+            "--no-enable-source-maps", "main.mjs", "--env-file=ignored"])
+        .output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"ok\n");
+    assert!(run(&dir, &["--env-file=absent", "-p", "42"], 9).contains("absent"));
+    let optional = Command::new(ibex_bin())
+        .current_dir(root)
+        .args(["--env-file-if-exists=absent", "-p", "42"])
+        .output().unwrap();
+    assert_eq!(optional.status.code(), Some(0));
+    assert_eq!(optional.stdout, b"42\n");
+    assert!(String::from_utf8_lossy(&optional.stderr).contains("absent"));
+    let bad = Command::new(ibex_bin())
+        .current_dir(root)
+        .env("NODE_OPTIONS", "--env-file=last.env")
+        .args(["-p", "42"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(9));
+    assert!(bad.stdout.is_empty());
+}
+
+// @ref LLP 0019.003#45-worker-threads — the startup file can change
+// or disappear before the worker starts.
+#[cfg(feature = "workers")]
+#[test]
+fn workers_inherit_environment_file_values_without_reopening() {
+    let dir = TempDir::new("worker_env_files");
+    fs::write(dir.path().join("settings.env"), "IBEX_FILE_VALUE=original").unwrap();
+    fs::write(dir.path().join("parent.cjs"),r#"
+const {Worker} = require('node:worker_threads');
+require('node:fs').unlinkSync('settings.env');
+const code = "require('node:worker_threads').parentPort.postMessage(process.env.IBEX_FILE_VALUE || 'empty')";
+const value = opts => new Promise((resolve,reject) =>
+  new Worker(code,{eval:true,env:{},...opts}).once('message',resolve).once('error',reject));
+Promise.all([value({}),value({execArgv:[]}),value({env:{IBEX_FILE_VALUE:'explicit'}})])
+  .then(values=>console.log(values.join(' ')));
+"#).unwrap();
+    assert_eq!(run(&dir, &["--env-file=settings.env", "parent.cjs"], 0), "original empty explicit\n");
+}
+
 // @ref LLP 0019.003#6-source-loader — startup modules use the app's live records.
 fn run(dir: &TempDir, args: &[&str], code: i32) -> String {
     let out = Command::new(ibex_bin())
