@@ -1454,3 +1454,6 @@ fn affine_stores_match_interpreter_bits_across_chunks() {
     assert!(!c.contains("float _tv = isnan("));
     assert!(!c.contains("const uint8_t *restrict _tdp_"));
 }
+
+#[path = "aot_fastpaths/iter_next.rs"]
+mod iter_next;

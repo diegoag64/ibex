@@ -24,6 +24,11 @@ impl KnownNumPlan {
 fn transfer_known_num(op: DecodedOp, in_set: RegSet, num_regs: u16) -> RegSet {
     let (_, defs) = op_use_def(op, num_regs);
     let mut out = in_set.difference(defs);
+    // `op_use_def` leaves `IterNext.dst` out of `defs` to keep liveness across the exhausted
+    // (`done`) edge, but the fallthrough edge writes an arbitrary yielded JS value.
+    if let DecodedOp::IterNext { dst, .. } = op {
+        out.remove(dst);
+    }
     match op {
         DecodedOp::LoadZero(dst)
         | DecodedOp::LoadI8 { dst, .. }
