@@ -58,8 +58,7 @@ impl EmbeddedVfs {
         if !self.snapshot_windows_paths.unwrap_or(cfg!(windows)) {
             return Self::normalize_lookup_path(raw);
         }
-        // join returns a rooted path. resolve qualifies it with the working
-        // drive, so only that drive can name an explicit virtual mount.
+
         let (drive, path) = match raw.as_bytes() {
             [d, b':', ..] if d.is_ascii_alphabetic() => (Some(*d), &raw[2..]),
             _ => (None, raw),
@@ -72,6 +71,11 @@ impl EmbeddedVfs {
         if let Some(drive) = drive {
             if !self.files.contains_key(&key) && !self.dirs.contains(&key) {
                 return None;
+            }
+            // A snapshot can retain the build drive in a resolved asset path.
+            // Only the reserved mount follows the executable across drives.
+            if key == "/$ibex" || key.starts_with("/$ibex/") {
+                return Some(key);
             }
             let cwd = std::env::current_dir().ok()?;
             let current = cwd.as_os_str().as_encoded_bytes();

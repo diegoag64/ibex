@@ -86,8 +86,16 @@ fn snapshot_binds_path_imports_for_the_target() {
 import path, { join, sep, delimiter } from "node:path";
 import { readFileSync } from "node:fs";
 const captured = path.join("a", "b");
+const resolved = path.resolve("/$ibex", "test.txt");
+// Exercise another drive even when the builder and test runner share one.
+const other = path.win32.resolve(resolved.startsWith("C:") ? "D:\\" : "C:\\", "/$ibex", "test.txt");
 if (readFileSync(join("/$ibex", "test.txt"), "utf8") !== "asset") throw Error("missing asset");
 export function main() {
+  if (process.platform === "win32" && sep === "\\") {
+    for (const file of [resolved, other]) {
+      if (readFileSync(file, "utf8") !== "asset") throw Error("missing snapshot asset " + file);
+    }
+  }
   console.log([captured, join("a", "b"), sep, delimiter, path.posix.sep, path.win32.sep].join("|"));
 }
 "#,
@@ -325,6 +333,7 @@ fn trailer_append_and_read_compiled_ibc() {
     let mut vfs = EmbeddedVfs::new();
     vfs.insert_file("/$ibex/assets/hello.txt", b"embedded-vfs-ok".to_vec());
     vfs.insert_file("/custom/hello.txt", b"custom".to_vec());
+    vfs.insert_file("/$ibex-other/hello.txt", b"other".to_vec());
     vfs.insert_file("/$ibex/assets/sub/info.json", b"{\"v\":1}".to_vec());
 
     let stats =
@@ -346,6 +355,8 @@ fn trailer_append_and_read_compiled_ibc() {
         let cwd = std::env::current_dir().unwrap();
         let other = if cwd.starts_with(r"C:\") { "D:" } else { "C:" };
         assert!(!embedded.vfs.exists(&format!(r"{other}\custom\hello.txt")));
+        assert!(!embedded.vfs.exists(&format!(r"{other}\$ibex-other\hello.txt")));
+        assert!(embedded.vfs.exists(&format!(r"{other}\$ibex")));
         for host_path in [
             r"assets\hello.txt",
             r"custom\hello.txt",
