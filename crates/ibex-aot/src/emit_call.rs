@@ -813,7 +813,12 @@ pub(super) fn emit_construct(
     let _ = write!(out, "      ");
     spill_call_regs(out, ctx, inst_idx, if argc <= 8 { live_after } else { live_in });
     let site = call_site(pc, len, dst, argc as usize);
-    let _ = write!(out, " int32_t _cst = {prefix}_compact_construct_fast(vm, fp, _cv, {args}, {site}, &_cret); ");
+    let ctor_helper = if inline_fast_ctor {
+        "ibex_aot_compact_construct".to_owned()
+    } else {
+        format!("{prefix}_compact_construct_fast")
+    };
+    let _ = write!(out, " int32_t _cst = {ctor_helper}(vm, fp, _cv, {args}, {site}, &_cret); ");
     ctx.check_call(out, inst_idx, pc, live_after);
     if emit_fast {
         let _ = writeln!(out, "\n      }}");

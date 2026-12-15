@@ -952,11 +952,11 @@ pub(crate) fn validate_arr_tmpl(
     )
 }
 
-pub(crate) fn decode_arr_tmpl(
-    bytes: &[u8],
+fn arr_tmpl_blob_cursor<'a>(
+    bytes: &'a [u8],
     hdr: &IbcHeader,
     id: u16,
-) -> Option<Vec<LiteralConst>> {
+) -> Option<(&'a [u8], usize, usize)> {
     if (id as u32) >= hdr.num_arr_tmpls {
         return None;
     }
@@ -980,5 +980,27 @@ pub(crate) fn decode_arr_tmpl(
     let blob = &bytes[blob_off..blob_end];
     let mut pos = rel;
     let count = decode_uleb(blob, &mut pos)? as usize;
+    Some((blob, pos, count))
+}
+
+pub(crate) fn decode_arr_tmpl(
+    bytes: &[u8],
+    hdr: &IbcHeader,
+    id: u16,
+) -> Option<Vec<LiteralConst>> {
+    let (blob, mut pos, count) = arr_tmpl_blob_cursor(bytes, hdr, id)?;
+    decode_lit_slice(blob, &mut pos, count)
+}
+
+pub(crate) fn decode_arr_tmpl_bounded(
+    bytes: &[u8],
+    hdr: &IbcHeader,
+    id: u16,
+    max_len: usize,
+) -> Option<Vec<LiteralConst>> {
+    let (blob, mut pos, count) = arr_tmpl_blob_cursor(bytes, hdr, id)?;
+    if count > max_len {
+        return None;
+    }
     decode_lit_slice(blob, &mut pos, count)
 }
