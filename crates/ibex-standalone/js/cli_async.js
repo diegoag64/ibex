@@ -22,6 +22,19 @@ export function init(host, handle) {
     return active;
   };
   installRejections(handle);
+  Object.defineProperty(ctx.proc,"allowedNodeEnvironmentFlags",{
+    enumerable:true, configurable:true,
+    get() {
+      const flags = environmentFlags();
+      this.allowedNodeEnvironmentFlags = flags;
+      return flags;
+    },
+    set(value) {
+      Object.defineProperty(this,"allowedNodeEnvironmentFlags",{
+        value, writable:true, enumerable:true, configurable:true,
+      });
+    },
+  });
   const hooks = new Set();
   let nextId = 1;
   const root = {id:1, trigger:0, resource:{}, stores:new Map()};
@@ -418,10 +431,11 @@ function installRejections(handle) {
   };
   handle.runtimeFlags = (flags, explicit = flags) => {
     proc.execArgv = explicit.slice();
-    ctx.silenceWarnings = false;
+    ctx.resetWarnings();
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
-      if (flag === "--no-warnings") ctx.silenceWarnings = true;
+      const warning = ctx.warningOption(flags,i,true);
+      if (warning >= i) i = warning;
       else if (flag.startsWith("--report-") || flag.startsWith("--no-report-")) {
         const end = ctx.reportOption?.(flags,i,true);
         if (end >= i) i = end;
@@ -431,5 +445,50 @@ function installRejections(handle) {
       else if (flag === "--unhandled-rejections") mode = flags[++i];
       else if (flag.startsWith("--unhandled-rejections=")) mode = flag.slice(flag.indexOf("=")+1);
     }
+    ctx.configureWarnings();
   };
+}
+
+// @ref LLP 0019.003#6-source-loader — launchers query the options accepted
+// by the source runner. Keep membership separate from mutable Set slots.
+function environmentFlags() {
+  const names = new Set([
+    "-r","--require","--import","--loader","--experimental-loader","-C","--conditions",
+    "--experimental-import-meta-resolve","--experimental-strip-types","--max-old-space-size",
+    "--unhandled-rejections","--disable-warning","--redirect-warnings","--trace-require-module",
+    "--report-dir","--report-directory","--report-filename",
+  ]);
+  for (const name of [
+    "enable-source-maps","strip-types","require-module","experimental-require-module",
+    "warnings","trace-warnings","deprecation","trace-deprecation","throw-deprecation",
+    "pending-deprecation","report-compact","report-exclude-env","report-exclude-network",
+    "report-uncaught-exception",
+  ]) {
+    names.add("--" + name);
+    names.add("--no-" + name);
+  }
+  class NodeEnvironmentFlagsSet extends Set {
+    get size() { return names.size; }
+    has(flag) {
+      if (typeof flag !== "string") return false;
+      flag = flag.replaceAll("_","-");
+      if (!flag.startsWith("-")) return names.has((flag.length === 1 ? "-" : "--") + flag);
+      const eq = flag.indexOf("=");
+      return names.has(eq < 0 ? flag : flag.slice(0,eq));
+    }
+    add() { return this; }
+    delete() { return false; }
+    clear() {}
+    values() { return names.values(); }
+    entries() { return names.entries(); }
+    forEach(callback, receiver) {
+      for (const key of names) Reflect.apply(callback,receiver,[key,key,this]);
+    }
+  }
+  const proto = NodeEnvironmentFlagsSet.prototype;
+  for (const key of ["keys",Symbol.iterator])
+    Object.defineProperty(proto,key,{value:proto.values});
+  Object.freeze(proto);
+  Object.freeze(NodeEnvironmentFlagsSet);
+  return Object.freeze(new NodeEnvironmentFlagsSet());
 }

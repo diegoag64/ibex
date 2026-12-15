@@ -146,10 +146,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   // @ref LLP 0019.003#32-binary-data — a public Buffer can be called
   // without new. Internal construction and typed array species must not
   // run its argument dispatch or emit an application warning.
-  let host, proc, modules, warned = false;
+  let host, proc, modules, pendingDeprecation, warned = false;
   function Buffer(value, encodingOrOffset, length) {
     if (standalone && !warned && proc && !proc.noDeprecation &&
-        (proc.env.NODE_PENDING_DEPRECATION === "1" || proc.execArgv.includes("--pending-deprecation") ||
+        (pendingDeprecation() ||
          !host.callSites(6).some(site => /(?:^|[\\/])node_modules[\\/]/.test(site.scriptName)))) {
       warned = true;
       proc.emitWarning("Buffer() is deprecated due to security and usability issues. Please use the " +
@@ -177,8 +177,9 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       }[name]});
     }
   }
-  function attach(bridge, process, builtins) {
+  function attach(bridge, process, builtins, pending) {
     host = bridge;
+    pendingDeprecation = pending;
     proc = process;
     modules = builtins;
     return Object.freeze({add: value => { marked.add(value); }, has: value => marked.has(value)});

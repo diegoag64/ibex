@@ -931,9 +931,17 @@ export function init(host, standalone, buffers, createEvents) {
 
   // --- process (with live streaming stdin, real TTY size, refreshed osInfo) ---
   const envObj = {};
+  let warnedEnv = false;
   let osInfo = host.osInfo();
   // @ref LLP 0019.003#45-worker-threads — keep one proxy even after sharing.
   function putEnv(target, key, value) {
+    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean" &&
+        !warnedEnv && handle._ctx.pendingDeprecation) {
+      warnedEnv = true;
+      proc.emitWarning("Assigning any value other than a string, number, or boolean to a " +
+        "process.env property is deprecated. Please make sure to convert the value " +
+        "to a string before setting process.env with it.", "DeprecationWarning","DEP0104");
+    }
     if (typeof key === "symbol" || typeof value === "symbol")
       throw new TypeError("Cannot convert a Symbol value to a string");
     const name = String(key).split("\0", 1)[0];
@@ -1198,21 +1206,6 @@ export function init(host, standalone, buffers, createEvents) {
     return true;
   }
   globalThis.__ibex_drain_ticks = drainTicks;
-  proc.emitWarning = (msg, options, code) => {
-    const warning = msg instanceof Error ? msg : new Error(String(msg));
-    if (warning !== msg) {
-      warning.name = typeof options === "string" ? options : options?.type || "Warning";
-      if (options?.code || code) warning.code = options?.code || code;
-      if (options?.detail) warning.detail = options.detail;
-    }
-    proc.nextTick(() => {
-      if (!handle._ctx.silenceWarnings && proc.env.NODE_NO_WARNINGS !== "1") {
-        const prefix = warning.code ? "[" + warning.code + "] " : "";
-        stderrStream.write(prefix + warning.name + ": " + warning.message + "\n");
-      }
-      proc.emit("warning", warning);
-    });
-  };
   proc.hrtime = function hrtime(prev) {
     const ns = BigInt(Math.floor(host.hrTimeNs()));
     const sec = Number(ns / 1000000000n);
@@ -1271,6 +1264,8 @@ export function init(host, standalone, buffers, createEvents) {
       ? handle._ctx.pathToFileURL(proc.argv[1]).href
       : "file://" + (proc.argv[1] || "");
     loadEnv();
+    handle._ctx.resetWarnings?.();
+    handle._ctx.configureWarnings?.();
     handle._ctx.restoreIpc?.();
     const sz = host.ttySize();
     stdinStream.isTTY = host.isTty(0);
@@ -1385,7 +1380,7 @@ export function init(host, standalone, buffers, createEvents) {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
       getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler,
       bindBuiltin, syncBuiltinESMExports,
-      untransferable: buffers.attach(host, proc, modules),
+      untransferable: buffers.attach(host, proc, modules, () => handle._ctx.pendingDeprecation),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,
     },

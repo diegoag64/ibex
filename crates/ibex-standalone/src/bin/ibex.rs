@@ -66,6 +66,11 @@ Run Options:
   --loader, --experimental-loader <module>  Register an ES module loader (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
   --no-warnings              Silence warning output while retaining warning events
+  --disable-warning=NAME     Hide a warning type or code (repeatable)
+  --redirect-warnings=FILE   Append warnings to a file
+  --trace-warnings           Include stacks for warnings (--trace-deprecation for deprecations)
+  --trace-require-module=MODE  Warn on require(esm) for all or no-node-modules
+  --no-deprecation           Suppress deprecations (--throw-deprecation to raise them)
   --report-uncaught-exception  Write a diagnostic report on an uncaught exception
   --report-directory=DIR     Place reports in this directory (alias --report-dir)
   --report-filename=FILE     Override the generated report name
@@ -287,25 +292,20 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 }
                 exec_argv.extend_from_slice(&args[start..=i]);
             }
-            "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve"
-            | "--no-warnings" | "--pending-deprecation" => preloads.push(arg.to_owned()),
-            flag if require_module_flag(flag).is_some() || strip_types_flag(flag).is_some() =>
-                preloads.push(arg.to_owned()),
+            "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" => preloads.push(arg.to_owned()),
+            flag if source_switch(flag) => preloads.push(arg.to_owned()),
             flag if heap_flag(flag) => {
                 if !valid_heap_size(flag) {
                     return Ok(CliCommand::InvalidNodeOption(format!("bad option: {flag}")));
                 }
                 preloads.push(flag.to_owned());
             }
-            flag if report_switch(flag) => preloads.push(arg.to_owned()),
-            flag if flag.starts_with("--env-file") || report_path(flag) => {
-                if let Err(message) = parse_path_option(args, &mut i, &mut preloads) {
+            flag if flag.starts_with("--env-file") || runtime_argument(flag) => {
+                if let Err(message) = parse_runtime_argument(args, &mut i, &mut preloads) {
                     return Ok(CliCommand::InvalidNodeOption(message));
                 }
             }
-            flag if flag == "--unhandled-rejections"
-                || flag.starts_with("--unhandled-rejections=") =>
-            {
+            flag if flag.split('=').next() == Some("--unhandled-rejections") => {
                 parse_rejection_mode(args, &mut i, &mut preloads)?;
             }
             // @ref LLP 0019.003#6-source-loader — preserve spelling for process.execArgv and fork.

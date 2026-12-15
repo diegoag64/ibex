@@ -50,13 +50,25 @@ pub(super) fn report_switch(flag: &str) -> bool {
     matches!(key, Some("compact" | "exclude-env" | "exclude-network" | "uncaught-exception"))
 }
 
-pub(super) fn report_path(flag: &str) -> bool {
-    matches!(flag.split('=').next(), Some("--report-directory" | "--report-dir" | "--report-filename"))
+fn warning_switch(flag: &str) -> bool {
+    let key = flag.strip_prefix("--no-").or_else(|| flag.strip_prefix("--"));
+    matches!(key, Some("warnings" | "trace-warnings" | "deprecation" | "pending-deprecation"
+        | "throw-deprecation" | "trace-deprecation"))
+}
+
+pub(super) fn source_switch(flag: &str) -> bool {
+    warning_switch(flag) || report_switch(flag)
+        || require_module_flag(flag).is_some() || strip_types_flag(flag).is_some()
+}
+
+pub(super) fn runtime_argument(flag: &str) -> bool {
+    matches!(flag.split('=').next(), Some("--report-directory" | "--report-dir" | "--report-filename"
+        | "--redirect-warnings" | "--disable-warning" | "--trace-require-module"))
 }
 
 // @ref LLP 0019.003#6-source-loader — keep the original flag spelling
 // and its value together for execArgv, workers and the test runner.
-pub(super) fn parse_path_option(
+pub(super) fn parse_runtime_argument(
     args: &[String],
     index: &mut usize,
     flags: &mut Vec<String>,
@@ -64,13 +76,22 @@ pub(super) fn parse_path_option(
     let start = *index;
     let flag = &args[start];
     let (name, value) = flag.split_once('=').map_or((flag.as_str(), None), |(k, v)| (k, Some(v)));
-    if !matches!(name, "--env-file" | "--env-file-if-exists") && !report_path(name) {
+    if !matches!(name, "--env-file" | "--env-file-if-exists") && !runtime_argument(name) {
         return Err(format!("bad option: {flag}"));
     }
     if value.is_none() {
         *index += 1;
         if *index == args.len() {
             return Err(format!("{flag} requires an argument"));
+        }
+    }
+    if matches!(name, "--disable-warning" | "--redirect-warnings" | "--trace-require-module") {
+        let argument = value.unwrap_or(&args[*index]);
+        if argument.is_empty() || (value.is_none() && argument.starts_with('-')) {
+            return Err(format!("{flag} requires an argument"));
+        }
+        if name == "--trace-require-module" && !matches!(argument, "all" | "no-node-modules") {
+            return Err(format!("invalid value for {name}"));
         }
     }
     flags.extend_from_slice(&args[start..=*index]);
@@ -197,10 +218,9 @@ pub(super) fn needs_loader_start(flags: &[String]) -> bool {
 pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
-        if flag == "--unhandled-rejections" || (report_path(flag) && !flag.contains('=')) {
+        if flag == "--unhandled-rejections" || (runtime_argument(flag) && !flag.contains('=')) {
             flags.next();
-        } else if !matches!(flag.as_str(), "--no-warnings" | "--pending-deprecation")
-            && !report_switch(flag) && !report_path(flag)
+        } else if !warning_switch(flag) && !report_switch(flag) && !runtime_argument(flag)
             && !flag.starts_with("--unhandled-rejections=")
         {
             return false;
@@ -285,7 +305,7 @@ pub(super) fn report_thrown(vm: &Vm) {
     let mut report = vm.inspect_pending_exception();
     let mut chain = Vec::new();
     if let Some(code) = report.code.as_deref()
-        && matches!(
+        && ((report.summary.starts_with("DeprecationWarning: ") && !code.chars().any(char::is_control)) || matches!(
             code,
             "ERR_REQUIRE_ASYNC_MODULE" | "ERR_REQUIRE_CYCLE_MODULE" | "ERR_REQUIRE_ESM"
                 | "ERR_INVALID_URL" | "ERR_UNSUPPORTED_RESOLVE_REQUEST" | "ERR_INVALID_MODULE_SPECIFIER"
@@ -294,7 +314,7 @@ pub(super) fn report_thrown(vm: &Vm) {
                 | "ERR_INVALID_ARG_TYPE" | "ERR_INVALID_ARG_VALUE"
                 | "ERR_INVALID_RETURN_PROPERTY_VALUE" | "ERR_INVALID_RETURN_VALUE"
                 | "ERR_LOADER_CHAIN_INCOMPLETE" | "ERR_ASYNC_LOADER_REQUEST_NEVER_SETTLED"
-        )
+        ))
     {
         if let Some((message, files)) = report.summary.split_once("\nRequire stack:\n") {
             chain = files

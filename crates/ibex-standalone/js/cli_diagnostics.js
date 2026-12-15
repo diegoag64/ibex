@@ -1,7 +1,129 @@
+// @ref LLP 0019.003#4-scheduling — queue the warning or throw on the
+// next tick. Filtering output belongs to the default event listener.
+function installWarnings(ctx) {
+  const {proc,modules} = ctx;
+  const disabled = new Set();
+  let redirect, hinted = false;
+  function onWarning(warning) {
+    if (!(warning instanceof Error)) return;
+    const {name,code,detail} = warning;
+    const deprecated = name === "DeprecationWarning";
+    if ((deprecated && proc.noDeprecation) || disabled.has(name) || disabled.has(code)) return;
+    const trace = proc.traceProcessWarnings || (deprecated && proc.traceDeprecation);
+    let message;
+    try {
+      if (trace) message = warning.stack;
+      if (typeof message !== "string") message = String(warning);
+    } catch {
+      message = Error.prototype.toString.call(warning);
+    }
+    let text = "(node:" + proc.pid + ") " + (code ? "[" + code + "] " : "") + message;
+    if (typeof detail === "string" && detail) text += "\n" + detail;
+    if (!trace && !hinted) {
+      hinted = true;
+      const flag = deprecated ? "--trace-deprecation" : "--trace-warnings";
+      text += "\n(Use `node " + flag + " ...` to show where the warning was created)";
+    }
+    if (redirect) {
+      try { modules["node:fs"].appendFileSync(redirect,text + "\n"); return; }
+      catch { redirect = undefined; }
+    }
+    proc.stderr.write(text + "\n");
+  }
+  ctx.resetWarnings = () => {
+    disabled.clear();
+    redirect = ctx.standalone ? proc.env.NODE_REDIRECT_WARNINGS : undefined;
+    ctx.pendingDeprecation = proc.env.NODE_PENDING_DEPRECATION === "1";
+  };
+  ctx.configureWarnings = () => {
+    proc.off("warning",onWarning);
+    if (!proc.noProcessWarnings && proc.env.NODE_NO_WARNINGS !== "1") proc.on("warning",onWarning);
+  };
+  // @ref LLP 0019.003#6-source-loader — validate environment and explicit
+  // options separately, then apply them in effective startup order.
+  ctx.warningOption = (flags,i,apply) => {
+    const flag = flags[i];
+    const enabled = !flag.startsWith("--no-");
+    let field, value = enabled;
+    switch (enabled ? flag : "--" + flag.slice(5)) {
+      case "--warnings": field = "noProcessWarnings"; value = !enabled; break;
+      case "--deprecation": field = "noDeprecation"; value = !enabled; break;
+      case "--trace-warnings": field = "traceProcessWarnings"; break;
+      case "--trace-deprecation": field = "traceDeprecation"; break;
+      case "--throw-deprecation": field = "throwDeprecation"; break;
+      case "--pending-deprecation":
+        if (apply) ctx.pendingDeprecation = enabled;
+        return i;
+      default: {
+        const eq = flag.indexOf("=");
+        const name = eq < 0 ? flag : flag.slice(0,eq);
+        if (name !== "--disable-warning" && name !== "--redirect-warnings" && name !== "--trace-require-module")
+          return -1;
+        const arg = eq < 0 ? flags[++i] : flag.slice(eq+1);
+        if (!arg || (eq < 0 && arg.startsWith("-")))
+          throw Object.assign(new Error(flag + " requires an argument"),{code:"ERR_WORKER_INVALID_EXEC_ARGV"});
+        if (name === "--trace-require-module") {
+          if (arg !== "all" && arg !== "no-node-modules")
+            throw Object.assign(new Error("invalid value for " + name),{code:"ERR_WORKER_INVALID_EXEC_ARGV"});
+          if (apply) ctx.traceRequireModule = arg;
+        } else if (apply) {
+          if (name === "--disable-warning") disabled.add(arg);
+          else redirect = arg;
+        }
+        return i;
+      }
+    }
+    if (apply) {
+      if (value) proc[field] = true;
+      else delete proc[field];
+    }
+    return i;
+  };
+  ctx.resetWarnings();
+  ctx.configureWarnings();
+  proc.emitWarning = function emitWarning(warning,type,code,ctor) {
+    let detail;
+    if (type && typeof type === "object" && !Array.isArray(type)) {
+      const options = type;
+      type = options.type ?? "Warning";
+      code = options.code;
+      ctor = options.ctor;
+      detail = options.detail;
+    } else if (typeof type === "function") {
+      ctor = type;
+      type = code = undefined;
+    }
+    if (typeof code === "function") {
+      ctor = code;
+      code = undefined;
+    }
+    if (type !== undefined && typeof type !== "string") throw ctx.argumentTypeError("type","string",type);
+    if (code !== undefined && typeof code !== "string") throw ctx.argumentTypeError("code","string",code);
+    if (typeof warning === "string") {
+      warning = new Error(warning);
+      warning.name = type || "Warning";
+      if (code !== undefined) warning.code = code;
+      if (typeof detail === "string") warning.detail = detail;
+      Error.captureStackTrace?.(warning,typeof ctor === "function" ? ctor : emitWarning);
+    } else if (!(warning instanceof Error)) {
+      throw ctx.argumentTypeError("warning","string or an instance of Error",warning);
+    }
+    if (warning.name === "DeprecationWarning") {
+      if (proc.noDeprecation) return;
+      if (proc.throwDeprecation) {
+        proc.nextTick(() => { throw warning; });
+        return;
+      }
+    }
+    proc.nextTick(() => proc.emit("warning",warning));
+  };
+}
+
 // @ref LLP 0019.003#42-diagnostics-channels — keep subscriptions in the VM
 // that owns the publisher. An inactive channel can disappear after collection.
 export function init(host, handle) {
   const {modules,proc} = handle._ctx;
+  installWarnings(handle._ctx);
   if (host.osQuery) {
     const {Date} = globalThis;
     let report;

@@ -105,7 +105,16 @@ export function init(load, inspectModule) {
   function warnAssertions() {
     if (warnedAssertions) return;
     warnedAssertions = true;
-    proc.emitWarning("Use importAttributes instead of importAssertions", "ExperimentalWarning");
+    proc.emitWarning("Use `importAttributes` instead of `importAssertions`", "ExperimentalWarning");
+  }
+  // @ref LLP 0019.003#6-source-loader — hooks can also return the old
+  // spelling or supply it in a new context to the next hook.
+  function normalizeAttributes(value) {
+    if (!value || !Object.prototype.propertyIsEnumerable.call(value,"importAssertions")) return value;
+    warnAssertions();
+    const {importAssertions,...rest} = value;
+    rest.importAttributes ??= importAssertions;
+    return rest;
   }
   function hookContext(state) {
     const value = {...state};
@@ -133,7 +142,7 @@ export function init(load, inspectModule) {
       if (!resolving && !URL.canParse(value))
         throw failure("ERR_INVALID_ARG_VALUE", label() + " url must be absolute");
       delegated = true;
-      return dispatch(kind, value, {...state,...overrides}, index - 1);
+      return dispatch(kind, value, {...state,...normalizeAttributes(overrides)}, index - 1);
     }
     const next = resolving
       ? async function nextResolve(specifier, ctx) { return delegate(specifier,ctx); }
@@ -148,7 +157,7 @@ export function init(load, inspectModule) {
       throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE","Expected an absolute URL from the resolve hook in " + hooks[index].url);
     if (result.format != null && typeof result.format !== "string")
       throw failure("ERR_INVALID_RETURN_PROPERTY_VALUE","Expected a string format from the " + kind + " hook");
-    return result;
+    return resolving ? normalizeAttributes(result) : result;
   }
 
   if (loaderPort) {

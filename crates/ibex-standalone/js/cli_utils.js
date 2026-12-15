@@ -120,7 +120,7 @@ export function init(host, handle, listenerAccess, comparisons) {
         warned = true;
         if (code === undefined || !warnings.has(code)) {
           if (code !== undefined) warnings.add(code);
-          proc.emitWarning(message,"DeprecationWarning",code);
+          proc.emitWarning(message,"DeprecationWarning",code,deprecated);
         }
       }
       if (new.target) return Reflect.construct(fn,args,new.target);
@@ -1362,11 +1362,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   }
 
   function getBuiltinModule(id) {
-    if (typeof id !== "string") {
-      const err = new TypeError('The "id" argument must be of type string');
-      err.code = "ERR_INVALID_ARG_TYPE";
-      throw err;
-    }
+    if (typeof id !== "string") throw argumentTypeError("id","string",id);
     if (!isBuiltin(id)) return undefined;
     return handle._ctx.modules[id.startsWith("node:") ? id : "node:" + id];
   }
@@ -1402,6 +1398,10 @@ export function init(host, handle, listenerAccess, comparisons) {
     }
     return req;
   }
+  // @ref LLP 0019.003#6-source-loader — internal lookups never warn.
+  const parents = handle._ctx.moduleParents = new WeakMap();
+  const warnParent = deprecate(() => {}, "module.parent is deprecated due to accuracy issues. " +
+    "Please use require.main to find program entry point instead.", "DEP0144");
   function Module(id = "", parent) {
     this.id = id;
     this.path = pathDirname(id);
@@ -1409,9 +1409,13 @@ export function init(host, handle, listenerAccess, comparisons) {
     this.filename = null;
     this.loaded = false;
     this.children = [];
-    Object.defineProperty(this, "parent", { value: parent, writable: true, configurable: true });
+    parents.set(this,parent);
     if (parent && parent.children) parent.children.push(this);
   }
+  Object.defineProperty(Module.prototype,"parent",{
+    get() { if (handle._ctx.pendingDeprecation) warnParent(); return parents.get(this); },
+    set(value) { if (handle._ctx.pendingDeprecation) warnParent(); parents.set(this,value); },
+  });
   Module.prototype.require = function(spec) {
     return Module.createRequire(this.filename || pathResolve(this.id))(spec);
   };

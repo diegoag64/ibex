@@ -86,7 +86,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function requireStack(parent) {
     const stack = [];
     const seen = new Set();
-    for (let mod = parent; mod && !seen.has(mod); mod = mod.parent) {
+    for (let mod = parent; mod && !seen.has(mod); mod = ctx.moduleParents.get(mod)) {
       seen.add(mod);
       stack.push(mod.filename || mod.id);
     }
@@ -310,13 +310,43 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     }
   }
 
+  // @ref LLP 0019.003#6-source-loader — retain the identity of partial
+  // exports. Only missing lookups reach this temporary prototype.
+  const isProxy = modules["node:util/types"].isProxy;
+  const partial = new WeakSet();
+  let circularPrototype;
+  function missingExport(target,key) {
+    if (key !== "__esModule" && !(key in target))
+      proc.emitWarning("Accessing non-existent property '" + String(key) +
+        "' of module exports inside circular dependency");
+  }
+  function partialExports(value) {
+    if (value && typeof value === "object" && !isProxy(value) &&
+        Object.getPrototypeOf(value) === Object.prototype && Object.isExtensible(value) &&
+        !value.__esModule) {
+      circularPrototype ??= new Proxy({}, {
+        get(target,key,receiver) {
+          missingExport(target,key);
+          return Reflect.get(target,key,receiver);
+        },
+        getOwnPropertyDescriptor(target,key) {
+          missingExport(target,key);
+          return Reflect.getOwnPropertyDescriptor(target,key);
+        },
+      });
+      Object.setPrototypeOf(value,circularPrototype);
+      partial.add(value);
+    }
+    return value;
+  }
+
   function requireFile(path, parent, linkedESM = false) {
     let record = esm.get(path);
     if (record?.evaluating) throw requireCycle(record, parent);
     const cached = Module._cache[path];
     if (cached) {
       if (parent && !parent.children.includes(cached)) parent.children.push(cached);
-      return cached.exports;
+      return cached.loaded === false && !record ? partialExports(cached.exports) : cached.exports;
     }
     // @ref LLP 0019.003#6-source-loader — a hook can give a CommonJS file
     // ES module syntax. After eviction, determine its format again without
@@ -362,7 +392,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         finally { if (init) delegated.delete(mod); }
       }
       mod.loaded = true;
-      return mod.exports;
+      const exports = mod.exports;
+      if (circularPrototype && partial.delete(exports) && Object.getPrototypeOf(exports) === circularPrototype)
+        Object.setPrototypeOf(exports,Object.prototype);
+      return exports;
     } catch (err) {
       delete Module._cache[path];
       if (parent) {
@@ -398,11 +431,20 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     ctx.moduleNamespaces.add(facade);
     return Object.preventExtensions(facade);
   }
+  let tracedRequire = false;
   function checkRequire(path, async, parent) {
     if (!requireModule) {
       const from = parent?.filename ? " from " + parent.filename : "";
       throw Object.assign(new Error("require() of ES Module " + path + from +
         " not supported. Use import() instead."), {code:"ERR_REQUIRE_ESM"});
+    }
+    if (ctx.traceRequireModule && !tracedRequire && parent &&
+        (ctx.traceRequireModule === "all" || !/(?:^|[\\/])node_modules[\\/]/.test(parent.filename))) {
+      tracedRequire = true;
+      const caller = parent.id === "internal/preload" ? "--require" : "CommonJS module " + parent.filename;
+      proc.emitWarning(caller + " is loading ES Module " + path + " using require().\n" +
+        "Support for loading ES Module in require() is an experimental feature and might change at any time",
+        "ExperimentalWarning",checkRequire);
     }
     if (!async) return;
     const stack = requireStack(parent);
@@ -489,8 +531,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         const end = ctx.reportOption?.(flags,i,false);
         if (end >= i) { i = end; continue; }
       }
-      if (flag === "--experimental-import-meta-resolve" || flag === "--no-warnings" ||
-          flag === "--pending-deprecation") continue;
+      if (flag === "--experimental-import-meta-resolve") continue;
+      const warning = ctx.warningOption(flags,i,false);
+      if (warning >= i) { i = warning; continue; }
       if (flag === "--test-update-snapshots" && !environment) {
         updateSnapshots = true;
         continue;
@@ -771,7 +814,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
             }
             const previous = evaluating;
             record.group = required || previous?.group;
-            record.caller = required?.parent?.filename;
+            record.caller = ctx.moduleParents.get(required)?.filename;
             record.evaluating = true;
             evaluating = record;
             try { return original(id); }

@@ -1,6 +1,160 @@
 use super::{Command, TempDir, ibex_bin, run_node_fixture};
 use std::fs;
 
+// @ref LLP 0019.003#6-source-loader — launchers pass bare option names.
+#[test]
+fn environment_flags_have_read_only_membership() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import {allowedNodeEnvironmentFlags as flags} from 'node:process';
+assert.equal(flags,process.allowedNodeEnvironmentFlags);
+assert.equal(flags instanceof Set,true);
+assert.equal(Object.isFrozen(flags),true);
+for (const name of ['-C','C','r','-r','throw-deprecation','--trace_warnings',
+                    '--require=x','--disable-warning=DEP1','enable_source_maps'])
+  assert.equal(flags.has(name),true,name);
+for (const name of ['--r','-require','require=x','--eval','--env-file',
+                    'unknown','---require',123,new String('-r')])
+  assert.equal(flags.has(name),false,String(name));
+const names = [...flags], size = flags.size;
+assert.equal(flags.add('unknown'),flags);
+assert.equal(flags.delete('-r'),false);
+flags.clear();
+Set.prototype.clear.call(flags);
+Set.prototype.add.call(flags,'unknown');
+assert.equal(flags.size,size);
+assert.equal(flags.has('-r'),true);
+assert.equal(flags.has('unknown'),false);
+assert.deepEqual([...flags.keys()],names);
+assert.deepEqual([...flags.values()],names);
+assert.deepEqual([...flags.entries()],names.map(k=>[k,k]));
+const seen = [];
+flags.forEach(function(k,v,set){
+  assert.equal(set,flags);
+  assert.equal(k,v);
+  this.push(k);
+},seen);
+assert.deepEqual([...new Set(seen)],names);
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#4-scheduling — a removable output listener and next-tick delivery.
+#[test]
+fn process_warning_arguments_and_error_identity() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+process.removeAllListeners('warning');
+assert.throws(()=>process.emitWarning({}),{code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(()=>process.emitWarning('bad',false),{code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(()=>process.emitWarning('bad',{code:4}),{code:'ERR_INVALID_ARG_TYPE'});
+const values = [];
+const error = Object.assign(new Error('keep'), {code:'CODE'});
+process.on('warning',w=>values.push(w));
+process.noDeprecation = true;
+process.emitWarning('hidden','DeprecationWarning');
+process.noDeprecation = false;
+function wrapper() {
+  process.emitWarning('first',{type:'CustomWarning',code:'W1',detail:'more',ctor:wrapper});
+}
+wrapper();
+process.emitWarning(error);
+process.emitWarning('second',{detail:[]});
+assert.equal(values.length,0);
+await new Promise(resolve=>process.nextTick(resolve));
+assert.equal(values.length,3);
+assert.equal(values[0].code,'W1');
+assert.equal(values[0].detail,'more');
+assert.equal(values[0].name,'CustomWarning');
+assert.doesNotMatch(values[0].stack,/at wrapper/);
+assert.equal(values[1],error);
+assert.equal(values[2].name,'Warning');
+assert.equal(values[2].detail,undefined);
+console.log('ok');
+"#);
+}
+
+#[test]
+fn warning_filters_keep_events_and_throw_on_the_next_tick() {
+    let dir = TempDir::new("warning_options");
+    fs::write(dir.path().join("flags.cjs"), r#"const assert = require('node:assert/strict');
+assert.equal(process.traceProcessWarnings,true);
+assert.equal(process.noDeprecation,undefined);
+assert.equal(process.execArgv.includes('--disable-warning=A'),false);
+const values = [];
+process.on('warning',w=>values.push(w.code));
+process.emitWarning('filtered by code',{code:'A'});
+process.emitWarning('filtered by type',{type:'PluginWarning',code:'B'});
+process.emitWarning('visible',{type:'TestWarning',code:'C',detail:'plugin detail'});
+process.once('uncaughtException',err=>{
+  assert.equal(err.name,'DeprecationWarning');
+  assert.equal(err.code,'D');
+  assert.deepEqual(values,['A','B','C']);
+  console.log('caught');
+});
+process.emitWarning('old','DeprecationWarning','D');
+process.throwDeprecation = false;
+"#).unwrap();
+    let output = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .env("NODE_OPTIONS","--disable-warning=A --no-deprecation --trace-warnings")
+        .args(["--deprecation", "--disable-warning", "PluginWarning", "--throw-deprecation",
+            "--redirect-warnings=trace.log", "flags.cjs"])
+        .output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout,b"caught\n");
+    let trace = fs::read_to_string(dir.path().join("trace.log")).unwrap();
+    assert_eq!(trace.matches("(node:").count(), 1);
+    assert!(trace.contains("[C] TestWarning: visible\n    at "), "{trace}");
+    assert!(trace.contains("flags.cjs:") && trace.ends_with("plugin detail\n"), "{trace}");
+    let invalid = Command::new(ibex_bin())
+        .args(["--trace-require-module=invalid","-p","1"])
+        .output().unwrap();
+    assert_eq!(invalid.status.code(),Some(9));
+    assert!(invalid.stdout.is_empty());
+}
+
+// @ref LLP 0019.003#6-source-loader — preserve partial exports and expose only application parent accesses.
+#[test]
+fn module_warnings_respect_cycles_and_dependency_boundaries() {
+    let dir = TempDir::new("module_warnings");
+    let write = |path: &str, body: &str| fs::write(dir.path().join(path), body).unwrap();
+    fs::create_dir_all(dir.path().join("node_modules/p")).unwrap();
+    write("node_modules/p/index.js","module.exports=require('../../two.mjs').y;");
+    write("one.mjs","export const x=1;");
+    write("two.mjs","export const y=2;");
+    write("cycle.cjs","const value=require('./entry.cjs'); void value.missing; module.exports=value;");
+    write("entry.cjs",r#"const assert = require('node:assert/strict');
+const warnings = [];
+process.on('warning',w=>warnings.push(w));
+const child = require('./cycle.cjs');
+exports.ok = true;
+assert.equal(child,module.exports);
+assert.equal(child.ok,true);
+assert.equal(module.parent,null);
+module.parent = undefined;
+assert.equal(module.parent,undefined);
+assert.equal(require('p'),2);
+assert.equal(require('./one.mjs').x,1);
+assert.equal(require('./one.mjs').x,1);
+setImmediate(()=>{
+  assert.equal(Object.getPrototypeOf(child),Object.prototype);
+  assert.equal(warnings.length,3);
+  assert.match(warnings[0].message,/missing.*circular dependency/);
+  assert.equal(warnings[1].code,'DEP0144');
+  assert.equal(warnings[2].name,'ExperimentalWarning');
+  assert.match(warnings[2].message,/entry\.cjs is loading ES Module .*one\.mjs/);
+  console.log('ok');
+});
+"#);
+    let output = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .args(["--pending-deprecation","--trace-require-module=no-node-modules","--no-warnings","entry.cjs"])
+        .output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout,b"ok\n");
+}
+
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — snapshots of the current runtime.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
@@ -220,7 +374,7 @@ for(const fn of [read,writev,exists,setTimeout,setImmediate]) {
   assert.equal(adapter.length,fn === exists ? 1 : fn.length);
 }
 assert.throws(()=>deprecate(add,'old',1),{code:'ERR_INVALID_ARG_TYPE'});
-process.env.NODE_NO_WARNINGS = '1';
+process.removeAllListeners('warning');
 const warnings = [];
 process.on('warning',w=>warnings.push([w.name,w.message,w.code]));
 const Old = deprecate(Child,'old','DEP_TEST');

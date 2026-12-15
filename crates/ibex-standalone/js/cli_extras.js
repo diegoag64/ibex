@@ -1074,7 +1074,7 @@ export function init(host, handle) {
         configurable:true,
         get() {
           const {proc} = handle._ctx;
-          if (!proc.execArgv.includes("--pending-deprecation") && proc.env.NODE_PENDING_DEPRECATION !== "1")
+          if (!handle._ctx.pendingDeprecation)
             return randomBytes;
           return fn ??= function(size, cb) {
             if (!proc.noDeprecation) warn("DEP0115", "crypto." + name + " is deprecated.");

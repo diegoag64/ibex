@@ -1135,8 +1135,10 @@ Promise.resolve().then(async () => {
     .unwrap();
     let output = node_fixture_output(&dir, "deps.cjs", &[]);
     let warnings = String::from_utf8(output.stderr).unwrap();
-    assert!(warnings.starts_with("[DEP0169] DeprecationWarning: `url.parse()`"));
-    assert_eq!(warnings.lines().count(), 1);
+    assert!(warnings.starts_with("(node:"));
+    assert!(warnings.contains(") [DEP0169] DeprecationWarning: `url.parse()`"));
+    assert_eq!(warnings.matches("DEP0169").count(), 1);
+    assert!(warnings.contains("--trace-deprecation"));
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         "xn--maana-pta.xn--uh8h mañana.🌱\nlocalhost 123 u:p /abc?test=42 http://u:p@localhost:123/other\nready\nbody\n"
