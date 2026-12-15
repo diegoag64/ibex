@@ -105,8 +105,8 @@ export function init(host, handle) {
       this.destroyed = true;
       if (!this.complete || !this.readableEnded) {
         this.aborted = true;
-        this._ac?.abort();
         this.emit("aborted");
+        this._ac?.abort();
       }
       this.readableBuffer.length = this.readableLength = 0;
       this._cancelBody?.();
@@ -118,11 +118,15 @@ export function init(host, handle) {
         });
         return this;
       }
-      if (err) {
-        this.errored = err;
-        proc.nextTick(() => { if (this.listenerCount("error")) this.emit("error",err); });
-      }
-      this._close();
+      if (err) this.errored = err;
+      const close = () => {
+        if (err) proc.nextTick(() => { if (this.listenerCount("error")) this.emit("error",err); });
+        this._close();
+      };
+      // @ref LLP 0019.003#5-http-server — let the response close before
+      // reporting an interrupted upload to its consumer.
+      if (internal) proc.nextTick(close);
+      else close();
       return this;
     }
   }
@@ -353,10 +357,9 @@ export function init(host, handle) {
       let ack = true;
       if (!this._headerSent) ack = this._sendHead(bytes);
       else if (bytes.length) ack = host.httpSrvRespChunk(this._id, bytes);
-      if (ack === false) {
-        this.destroy();
-        return;
-      }
+      // A rejected write can beat the transport's disconnect event.
+      // Use the same teardown so an active upload sees the reset once.
+      if (ack === false) return ctx.httpClientClosed(this._id);
       this.socket?._touch();
       if (ack === true) {
         proc.nextTick(() => this._accepted(item));
@@ -364,7 +367,8 @@ export function init(host, handle) {
       }
       this._blocked = this.writableNeedDrain = true;
       ack.then(ok => {
-        if (!ok || this.destroyed) { this.destroy(); return; }
+        if (this.destroyed) return;
+        if (!ok) return ctx.httpClientClosed(this._id);
         this.socket?._touch();
         this._blocked = false;
         this._accepted(item);
@@ -481,7 +485,10 @@ export function init(host, handle) {
       if (this._id !== undefined) {
         if (!this._finishing) {
           this._transport?._detach(this);
-          this.req.destroy();
+          // An aborted response already closes the transport through
+          // httpSrvRespAbort. Preserve requests dispatched ahead of it.
+          if (this.req.complete) this.req._cancelBody = undefined;
+          if (!this.req.destroyed) this.req.destroy();
           host.httpSrvRespAbort(this._id);
           this._done();
         }

@@ -776,6 +776,44 @@ await new Promise(resolve => server.close(resolve));
     );
 }
 
+// @ref LLP 0019.003#5-http-server — fill the 16-request read-ahead
+// window. Only the first reply frees a slot for the last request.
+#[test]
+fn pipelined_reads_resume_after_one_reply_without_more_input() {
+    check(
+        "pipeline-resume.mjs",
+        r#"const seen = [], batch = [];
+const server = createServer((req,res) => {
+  seen.push(req.url);
+  if (seen.length <= 17) {
+    batch.push(res);
+    if (batch.length === 17) {
+      const first = batch.shift();
+      setTimeout(() => first.end('first'), 10);
+    }
+  } else {
+    for (const next of batch) next.end('held');
+    res.end('last');
+  }
+});
+await listen(server);
+const peer = open(server);
+let data = '';
+peer.on('data', part => data += part);
+const paths = Array.from({length:18}, (_,i) => '/'+i);
+peer.write(paths.map((path,i) => 'GET '+path+' HTTP/1.1\r\nHost: localhost\r\n'+
+  (i === paths.length-1 ? 'Connection: close\r\n' : '')+'\r\n').join(''));
+await once(peer,'close');
+assert.deepEqual(seen,paths);
+const replies = data.split('HTTP/1.1 ').slice(1);
+assert.equal(replies.length,18);
+assert.ok(replies[0].endsWith('first'));
+assert.ok(replies[17].endsWith('last'));
+await new Promise(resolve => server.close(resolve));
+"#,
+    );
+}
+
 #[test]
 fn pipelined_responses_keep_their_own_request_number() {
     check(
@@ -936,6 +974,128 @@ for (const path of ['/sized','/chunked']) {
   assert.equal(await r.text(),String(size));
 }
 assert.deepEqual(seen,[['/sized',true,size],['/chunked',true,size]]);
+await new Promise(resolve => server.close(resolve));
+"#,
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — a peer reset can reach the host
+// through either half of a streaming echo.
+#[test]
+fn interrupted_upload_reports_one_reset_to_the_reader_and_pipeline() {
+    check(
+        "interrupted-upload.mjs",
+        r#"import {pipeline} from 'node:stream';
+for (const chunked of [false,true]) {
+  for (const mode of ['read','echo','reply']) {
+    const events = [];
+    let client, finish;
+    const done = new Promise(resolve => { finish = resolve; });
+    const server = createServer((req,res) => {
+      const signal = req.signal;
+      req.on('aborted', () => events.push(['aborted',req.aborted,signal.aborted]));
+      signal.addEventListener('abort', () => events.push('signal'));
+      res.on('close', () => events.push(['response',res.writableFinished]));
+      req.on('error', err => events.push(['error',err.code,err.message]));
+      req.on('close', () => {
+        events.push(['close',req.complete,req.errored?.code]);
+        if (mode === 'read') finish();
+      });
+      if (mode !== 'reply') req.once('data', () => client.destroy());
+      if (mode === 'read') req.resume();
+      else pipeline(req,res,err => {
+        events.push(['pipeline',err?.code]);
+        finish();
+      });
+    });
+    await listen(server);
+    client = open(server);
+    if (mode === 'reply') client.once('data', () => client.destroy());
+    const body = chunked ? 'Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n'
+                         : 'Content-Length: 12\r\n\r\nhello';
+    client.write('POST / HTTP/1.1\r\nHost: localhost\r\n' + body);
+    await done;
+    await new Promise(resolve => server.close(resolve));
+    const expected = [['aborted',true,false],'signal',['response',false],
+      ['error','ECONNRESET','aborted'],['close',false,'ECONNRESET']];
+    if (mode !== 'read') expected.push(['pipeline','ECONNRESET']);
+    assert.deepEqual(events,expected);
+  }
+}
+"#,
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — complete on the wire need not mean
+// the application has consumed the request or sent its response.
+#[test]
+fn bodyless_requests_keep_their_socket_until_the_response_finishes() {
+    check(
+        "abort-get.mjs",
+        r#"import {get} from 'node:http';
+let report;
+const failure = new Promise(resolve => { report = resolve; });
+const server = createServer((req,res) => {
+  if (req.url === '/stop') {
+    req.destroy(new Error('stop'));
+    return;
+  }
+  req.on('error', err => report([req.complete,req.aborted,err.code,err.message]));
+  res.write('started');
+});
+await listen(server);
+const options = {hostname:'127.0.0.1',port:server.address().port,agent:false};
+const [err] = await once(get({...options,path:'/stop'}),'error');
+assert.equal(err.code,'ECONNRESET');
+const req = get({...options,path:'/pending'});
+const [res] = await once(req,'response');
+const closed = new Promise(resolve => res.once('close',resolve));
+req.abort();
+await closed;
+const error = await failure;
+await new Promise(resolve => server.close(resolve));
+assert.deepEqual(error,[true,true,'ECONNRESET','aborted']);
+"#,
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — an aborted waiter keeps its place
+// until the socket is released but never writes to it.
+#[test]
+fn cancelled_agent_waiter_yields_the_socket_to_the_next_request() {
+    check(
+        "abort-queued.mjs",
+        r#"import {Agent,get} from 'node:http';
+const agent = new Agent({maxSockets:1,keepAlive:true});
+const observed = [];
+let release;
+const server = createServer((req,res) => {
+  observed.push(req.url);
+  res.write('a');
+  if (req.url === '/first') release = () => res.end('b');
+  else res.end('b');
+});
+await listen(server);
+const request = path => get({host:'127.0.0.1',port:server.address().port,agent,path});
+const [first] = await once(request('/first'),'response');
+const socket = first.socket;
+const cancelled = request('/cancelled');
+const closed = once(cancelled,'close');
+cancelled.abort();
+const next = request('/next');
+await once(cancelled,'abort');
+assert.equal(cancelled.destroyed,true);
+assert.equal(cancelled.closed,false);
+assert.deepEqual(Object.values(agent.requests),[[cancelled,next]]);
+release();
+first.resume();
+const [last] = await once(next,'response');
+assert.equal(last.socket,socket);
+last.resume();
+await Promise.all([closed,once(last,'end')]);
+assert.equal(Object.keys(agent.requests).length,0);
+assert.deepEqual(observed,['/first','/next']);
+agent.destroy();
 await new Promise(resolve => server.close(resolve));
 "#,
     );

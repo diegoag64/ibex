@@ -26,6 +26,7 @@ export function init(host, handle) {
   function finishReq(reqId, state) {
     if (state.finished) return;
     state.finished = true;
+    if (!state.upload && state.response?.req) state.response.req._cancelBody = undefined;
     // Finishing the response does not abort an unread upload. Keep
     // dispatching until EOF so the connection can be reused safely.
     if (state.upload && !state.upload.complete && (!state.upload.destroyed || state.discarding) && !state.closed) {
@@ -208,12 +209,17 @@ export function init(host, handle) {
     const state = activeReqs.get(reqId);
     if (!state || state.closed) return;
     state.closed = true;
-    // The host may still be writing a rejection (e.g. a chunked 413).
-    if (state.upload) {
-      state.upload._cancelBody = undefined;
+    // @ref LLP 0019.003#5-http-server — the transport is already closing.
+    // Preserve the reset for readers before response.destroy() tears down
+    // the request, without cancelling a pending HTTP error response.
+    const req = state.upload || state.response?.req;
+    if (req) {
+      req._cancelBody = undefined;
+      if (!req.destroyed && (!req.complete || !req.readableEnded)) {
+        req.destroy(Object.assign(new Error("aborted"), {code:"ECONNRESET"}), true);
+      }
       if (state.finished) {
         activeReqs.delete(reqId);
-        state.upload.destroy();
         return;
       }
     }
@@ -221,11 +227,7 @@ export function init(host, handle) {
       state.response.destroy();
       return;
     }
-    if (state.upload) {
-      state.upload.destroy();
-      finishReq(reqId, state);
-      return;
-    }
+    if (state.upload) return finishReq(reqId, state);
     try { state.ac.abort(new DOMException("Client disconnected", "AbortError")); } catch (_) {}
     if (state.reader) {
       try { state.reader.cancel("client disconnected"); } catch (_) {}
@@ -339,6 +341,7 @@ export function init(host, handle) {
       if (server.refed && !server.stopped) active.push(server.pipe ? "PipeWrap" : "TCPServerWrap");
     handle._ctx.httpConnections(active);
   };
+  handle._ctx.httpClientClosed = onHttpClientClosed;
   const onHttpConnectionClosed = installNodeHttp(host, handle._ctx, listen, onHttpClientClosed);
   function serve(options) { return listen(options, null); }
   const ibexNs = Object.freeze({ serve });
@@ -487,6 +490,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   };
   const HttpSocket = httpSocket(ctx.SocketImpl || EventEmitter);
 
+  function cancelRequest() { this.socket?.destroy(); }
+  function detachRequest() {
+    this.socket = null;
+    this._cancelBody = undefined;
+  }
+
   // @ref LLP 0019.003#5-http-server — each _read permits one more Hyper
   // frame. Pausing or reaching the high water mark stops the next pull.
   function startUpload(req, state, id) {
@@ -510,15 +519,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     // the next frame from inside middleware must not rebind the socket.
     state.receive = ctx.bindContext(receive);
     req._read = () => host.httpSrvRead(id);
-    req._cancelBody = () => req.socket?.destroy();
+    req._cancelBody = cancelRequest;
     // @ref LLP 0019.003#5-http-server — stream.destroy(req) detaches
     // the input while leaving the socket available for the response.
     req._detachUpload = () => {
       if (req.complete || state.closed) return;
       state.discarding = true;
       if (req.socket?._upload === req) req.socket._upload = null;
-      req.socket = null;
-      req._cancelBody = undefined;
+      detachRequest.call(req);
       if (!req._reading) host.httpSrvRead(id);
     };
   }
@@ -836,6 +844,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       return this;
     }
     _responseFor(req, id, done) {
+      // A bodyless request is complete on the wire, but its reader
+      // can still be destroyed before the response is sent.
+      if (req.complete) {
+        req._cancelBody = cancelRequest;
+        req._detachUpload = detachRequest;
+      }
       const mark = req.socket?.writableHighWaterMark ?? this.highWaterMark;
       const res = new this._ServerResponse(req, {
         highWaterMark:mark,

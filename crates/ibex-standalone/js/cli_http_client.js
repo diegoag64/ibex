@@ -119,6 +119,7 @@ export function init(host, handle) {
         return;
       }
       if (!this._capacity(key)) {
+        req._agentQueued = true;
         (this.requests[key] ||= []).push(req);
         if (this.totalSocketCount >= this.maxTotalSockets) {
           const spare = Object.keys(this.freeSockets)[0];
@@ -174,9 +175,19 @@ export function init(host, handle) {
     }
     _shift(key) {
       const list = this.requests[key];
-      const req = list.shift();
-      if (!list.length) delete this.requests[key];
-      return req;
+      // @ref LLP 0019.003#52-http-client — cancellation remains visible
+      // in agent.requests until a socket is available. Skip those entries
+      // without assigning them the socket or sending any of their bytes.
+      while (list.length) {
+        const req = list.shift();
+        if (!list.length) delete this.requests[key];
+        req._agentQueued = false;
+        if (!req.destroyed) return req;
+        if (req._queuedClose) {
+          proc.nextTick(req._queuedClose);
+          req._queuedClose = undefined;
+        }
+      }
     }
     _dispatch() {
       if (this._dispatching) return;
@@ -185,7 +196,7 @@ export function init(host, handle) {
         for (const key of Object.keys(this.requests)) {
           while (this.requests[key] && this._capacity(key)) {
             const req = this._shift(key);
-            if (req.destroyed) continue;
+            if (!req) break;
             const opts = connectOptions({...req._options, ...this.options});
             opts._agentKey = key;
             this._create(req, opts, true);
@@ -222,9 +233,10 @@ export function init(host, handle) {
         socket.writable && !socket.writableLength && req.shouldKeepAlive;
       // Hand an active connection straight to the next waiter. Only a
       // socket retrieved from the idle pool counts as reused in Node.
-      if (reusable && this.requests[key]) {
+      const next = reusable && this.requests[key] && this._shift(key);
+      if (next) {
         socket._httpMessage = null;
-        this._shift(key).onSocket(socket);
+        next.onSocket(socket);
         socket.emit("free");
         return;
       }
@@ -658,6 +670,10 @@ export function init(host, handle) {
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
+      if (this._agentQueued) {
+        this._queuedClose = handle._ctx.bindContext(() => this._notifyDestroyed(err));
+        return this;
+      }
       // Nothing has been sent until the socket event. Let onSocket return
       // an untouched connection to its pool even if it is still connecting.
       if (this._assigned && !this.socket) {
@@ -666,7 +682,6 @@ export function init(host, handle) {
         return this;
       }
       this._detach();
-      if (this._pool) remove(this._pool.requests, this._agentKey, this);
       this._assigned?.destroy();
       proc.nextTick(() => this._notifyDestroyed(err));
       // @ref LLP 0019.003#52-http-client — the request owns the caller's

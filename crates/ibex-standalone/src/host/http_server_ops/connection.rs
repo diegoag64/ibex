@@ -244,6 +244,7 @@ impl Drop for Exchange {
 // towards the next header deadline. Hyper remains the sole HTTP parser.
 struct Tracked {
     buffered: Vec<u8>,
+    blocked_reader: Option<std::task::Waker>,
     pipeline: Arc<Mutex<pipeline::Pipeline>>,
     tail: [u8; 4],
     io: Box<dyn HttpIo>,
@@ -258,8 +259,13 @@ impl AsyncRead for Tracked {
         let this = &mut *self;
         let mut pipe = this.pipeline.lock().unwrap();
         if pipe.holding() {
-            return pipe.read(cx, &mut this.io, &mut this.buffered, buf);
+            let result = pipe.read(cx, &mut this.io, &mut this.buffered, buf);
+            if result.is_pending() && !this.buffered.is_empty() {
+                this.blocked_reader = Some(cx.waker().clone());
+            }
+            return result;
         }
+        this.blocked_reader = None;
         let n = buf.filled().len();
         let result = if this.buffered.is_empty() {
             let result = Pin::new(&mut this.io).poll_read(cx, buf);
@@ -307,6 +313,15 @@ impl AsyncWrite for Tracked {
             .poll_write(cx, &mut this.io, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // @ref LLP 0019.003#5-http-server — Hyper can suspend reads while
+        // the response owns the pipeline. Buffered heads need a wakeup
+        // when that response finishes, even if no more socket bytes arrive.
+        if self.blocked_reader.is_some()
+            && !self.pipeline.lock().unwrap().holding()
+            && let Some(reader) = self.blocked_reader.take()
+        {
+            reader.wake();
+        }
         Pin::new(&mut self.io).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -436,6 +451,7 @@ impl Listener {
             connection: c.clone(),
             pipeline: pipeline.clone(),
             buffered,
+            blocked_reader: None,
             tail: [0; 4],
         };
         loop {
