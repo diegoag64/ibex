@@ -55,7 +55,6 @@ pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize,
 pub(crate) mod loop_fast;
 
 pub struct ModuleCallHints<'a> {
-    pub(super) module: &'a crate::PreparedModule<'a>,
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,
@@ -238,6 +237,24 @@ pub fn emit_function(
     hints: &ModuleCallHints<'_>,
     feedback: Option<&crate::pgo_feedback::PgoFeedback>,
 ) {
+    emit_function_inner(
+        out, view, fa, prefix, fast_leaves, has_dispatch_leaves, hints, feedback, None,
+    );
+}
+
+// Module emission can additionally specialize calls to other compiled functions.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_function_inner(
+    out: &mut String,
+    view: &ModuleView<'_>,
+    fa: &FuncAnalysis,
+    prefix: &str,
+    fast_leaves: &[u32],
+    has_dispatch_leaves: bool,
+    hints: &ModuleCallHints<'_>,
+    feedback: Option<&crate::pgo_feedback::PgoFeedback>,
+    module: Option<&crate::PreparedModule<'_>>,
+) {
     let fn_id = fa.fn_id;
     let start = out.len();
     let mut helpers = crate::loop_opt::LoopHelpers { fn_id, code: String::new() };
@@ -402,7 +419,7 @@ pub fn emit_function(
     let chunks = if frame_backed || use_ool_helpers {
         Vec::new()
     } else {
-        loop_fast::plan(hints.module, fa, prefix)
+        module.map_or_else(Vec::new, |module| loop_fast::plan(module, fa, prefix))
     };
     // A cold IC needs one scalar iteration. After two consecutive misses,
     // stop probing this loop for the rest of the activation.

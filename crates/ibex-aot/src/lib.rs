@@ -630,7 +630,6 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
-        module: prep,
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         dispatch_ctor_set: &prep.dispatch_ctor_set,
@@ -646,7 +645,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         .as_deref()
         .filter(|fb| fb.matches_hash(prep.hash));
     for fa in prep.analyses.iter().flatten() {
-        emit::emit_function(
+        emit::emit_function_inner(
             &mut out,
             &prep.view,
             fa,
@@ -655,6 +654,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
             has_dispatch_leaves,
             &call_hints,
             active_fb,
+            Some(prep),
         );
     }
     emit_module_footer(&mut out, ibc_bytes, prep, opts);
@@ -1072,7 +1072,6 @@ fn compile_aot_sharded(
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
-        module: prep,
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         dispatch_ctor_set: &prep.dispatch_ctor_set,
@@ -1100,7 +1099,7 @@ fn compile_aot_sharded(
             }
         }
         for fa in fns {
-            emit::emit_function(
+            emit::emit_function_inner(
                 &mut sc,
                 &prep.view,
                 fa,
@@ -1109,6 +1108,7 @@ fn compile_aot_sharded(
                 has_dispatch_leaves,
                 &call_hints,
                 active_fb,
+                Some(prep),
             );
         }
         let cp = dir.join(format!("shard_{si}.c"));
