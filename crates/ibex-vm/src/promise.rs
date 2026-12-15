@@ -534,6 +534,7 @@ fn drain_verified_jobs(
     handoff: bool,
     renew: bool,
     forward: bool,
+    reuse: bool,
 ) -> Result<Option<DrainStepOutcome>, VmError> {
     loop {
         if vm.state.c_microtasks_len != 0 {
@@ -566,38 +567,54 @@ fn drain_verified_jobs(
         let status = loop {
             let vm = scope.vm();
             let VerifiedJob { fn_id, nregs, code, ics, jit, .. } = next;
-            vm.roots.reg_stack[0] = job.arg;
-            vm.roots.reg_stack[1..nregs as usize].fill(Value::UNDEFINED);
-            let regs = vm.roots.reg_stack.as_mut_ptr().cast();
-            vm.roots.frames[0] = crate::abi::CallFrame {
-                saved_ip: core::ptr::null(),
-                saved_regs: core::ptr::null_mut(),
-                saved_ics: core::ptr::null_mut(),
-                regs,
-                closure: job.callback,
-                this_val: Value::UNDEFINED,
-                fn_id,
-                num_regs: nregs,
-                dst_reg: 0,
-                call_len: 0,
-                argc: 1,
-                mod_id,
+            // @ref LLP 0032.002#2.4 — a direct resolver with no allocation
+            // or barrier can leave the preceding frame installed. Both
+            // callback and argument are rooted for this job.
+            let mut resolver = if forward && nregs == 5 && jit.is_none() {
+                forward::target(vm, fn_id, job.callback)
+            } else {
+                None
             };
-            vm.roots.active_frames = 1;
-            vm.state.fp = vm.roots.frames.as_mut_ptr();
-            vm.state.entry_fp = vm.state.fp;
-            vm.state.cur_ip = code;
-            vm.state.status = DISPATCH_OK;
-            vm.allow_pause_active = true;
-            let cage = vm.state.cage_base;
-            // Same-module verified code and ICs. The frame and both live values
-            // are rooted before the single active C entry (LLP 0015 §4.2).
-            let status = if let Some(entry) = jit {
-                unsafe { vm.run_jit_frame(entry) }
-            } else if forward && nregs == 5 && forward::resolve(vm, fn_id, &job) {
+            let resolved = reuse
+                && vm.roots.active_frames == 1
+                && forward::try_reuse(vm, &mut resolver, job.arg);
+            let status = if resolved {
                 DISPATCH_OK
             } else {
-                unsafe { vm.enter_c_dispatch(code, regs, cage, ics, budget) }
+                vm.roots.reg_stack[0] = job.arg;
+                vm.roots.reg_stack[1..nregs as usize].fill(Value::UNDEFINED);
+                let regs = vm.roots.reg_stack.as_mut_ptr().cast();
+                vm.roots.frames[0] = crate::abi::CallFrame {
+                    saved_ip: core::ptr::null(),
+                    saved_regs: core::ptr::null_mut(),
+                    saved_ics: core::ptr::null_mut(),
+                    regs,
+                    closure: job.callback,
+                    this_val: Value::UNDEFINED,
+                    fn_id,
+                    num_regs: nregs,
+                    dst_reg: 0,
+                    call_len: 0,
+                    argc: 1,
+                    mod_id,
+                };
+                vm.roots.active_frames = 1;
+                vm.state.fp = vm.roots.frames.as_mut_ptr();
+                vm.state.entry_fp = vm.state.fp;
+                vm.state.cur_ip = code;
+                vm.state.status = DISPATCH_OK;
+                vm.allow_pause_active = true;
+                let cage = vm.state.cage_base;
+                // Same-module verified code and ICs. The frame and both live values
+                // are rooted before the single active C entry (LLP 0015 §4.2).
+                if let Some(entry) = jit {
+                    unsafe { vm.run_jit_frame(entry) }
+                } else if resolver.is_some_and(|p| forward::resolve(vm, p, job.arg)) {
+                    vm.state.cur_ip = code.wrapping_add(forward::RETURN_PC);
+                    DISPATCH_OK
+                } else {
+                    unsafe { vm.enter_c_dispatch(code, regs, cage, ics, budget) }
+                }
             };
             left -= 1;
             // Keep the frame active only on an ordinary return. A change to
@@ -615,11 +632,18 @@ fn drain_verified_jobs(
             {
                 break status;
             }
-            vm.sync_heap_from_state();
-            // The dispatch heap limit must still fit after any host allocations.
-            let room = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
-            if vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize > room {
-                break status;
+            // The previous handoff already synchronized the cursor. A
+            // reused frame can only stage jobs in the fixed-size queue.
+            if !resolved {
+                vm.sync_heap_from_state();
+                // The dispatch heap limit must still fit after any host allocations.
+                let room = vm
+                    .heap
+                    .max_heap_bytes
+                    .saturating_sub(vm.heap.charged_bytes());
+                if vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize > room {
+                    break status;
+                }
             }
             if vm.state.c_microtasks_len != 0 && flush_reserved_jobs(vm).is_err() {
                 break DISPATCH_OOM;
@@ -686,11 +710,11 @@ pub(crate) fn drain_microtasks_stepped(
     let renew = handoff && std::env::var_os("IBEX_JIT_NO_JOB_SLICE").is_none();
     #[cfg(feature = "jit")]
     let forward = staged && std::env::var_os("IBEX_JIT_NO_JOB_RESOLVE").is_none();
+    #[cfg(feature = "jit")]
+    let reuse = forward && handoff && std::env::var_os("IBEX_JIT_NO_JOB_REUSE").is_none();
     loop {
         #[cfg(feature = "jit")]
-        if staged
-            && let Some(stop) = drain_verified_jobs(vm, handoff, renew, forward)?
-        {
+        if staged && let Some(stop) = drain_verified_jobs(vm, handoff, renew, forward, reuse)? {
             return Ok(stop);
         }
         if !allow_pause
