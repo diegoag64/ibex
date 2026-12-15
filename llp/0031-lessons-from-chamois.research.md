@@ -278,11 +278,81 @@ Keep [join](0031.016-stepped-array-join.rfc.md#assessment) and the [related trav
 
 The combined build on 560f03b, including the traversal fix, added 1,424–1,440 bytes of runtime text to the six controls. All six generated C files still matched exactly. On CPU 8, 13 paired trials against 0f8a96a saved 15.8% on TS shading, 18.9% on JS shading and 16.1% on distance.
 
+## Two guarded loop experiments
+
+On 2026-12-15 we reopened the two largest remaining numeric gaps for a branch trial. **Keep [numeric chains](0031.018-numeric-call-chains.rfc.md#assessment) and [record updates](0031.019-mutable-record-loops.rfc.md#assessment) for these kernels.** The first removes repeated JS frames, binding checks and boxing within a budget slice. The second checks field caches once, then reloads and validates each record before writing anything. Both preserve ordinary scalar code at the same loop header.
+
+### Measurement
+
+We set the gates against ea13edd. During testing, c15f7f3 changed fast-leaf field loads. We rebased the branch and built both sides again. The core benchmark executables matched their earlier builds byte for byte. The table compares c15f7f3 with the branch using the same release runtime archive, Ibex speed AOT and Clang 18.1.3 with strict floating point on Linux x86-64 (Ryzen 5 PRO 6650H). We paired fresh processes on each logical CPU and reversed order on alternate pairs. All printed results apart from elapsed time matched, including total fuel. Times are medians in ms within the program. Text is the change in bytes from GNU size.
+
+The first run overlapped repository checks. A second run followed after those checks finished. Each used 11 pairs per CPU. Times below come from the second run. The reduction range includes the median paired change from each of the four sets.
+
+| Program | CPU 6, main → branch | CPU 10, main → branch | Time saved | Text Δ |
+|---|---:|---:|---:|---:|
+| Shade TS | 177 → 28 | 180 → 28 | 84.2–85.3% | +4,256 |
+| Shade JS | 179 → 28 | 180 → 28 | 84.2–84.4% | +4,256 |
+| Distance JS | 129 → 13 | 131 → 13 | 89.9–91.0% | +3,152 |
+| Mixed points | 49 → 17 | 50 → 18 | 64.0–66.0% | +3,360 |
+| Accounts | 46 → 16 | 47 → 16 | 63.0–65.2% | +1,808 |
+| Signals | 38 → 12 | 38 → 12 | 68.4–69.2% | +2,016 |
+| Integer points | 35 → 13 | 35 → 13 | 62.9–63.9% | +3,360 |
+| Fractional points | 47 → 19 | 48 → 19 | 60.4–62.0% | +3,360 |
+| Alternating point shapes | 53 → 47 | 53 → 48 | 9.4–9.6% | +3,360 |
+
+Reproduce shading with the [original harness](#arithmetic-across-calls-and-progress-inside-calls) and its annotation-free equivalent. Distance uses the same schedule, summing Euclidean distances from (i, 20, 7) to (8, −9, 11) via a six-argument global function. For points, use the following script with `ibex3c --script --aot` and run with `--print-fuel`.
+
+```js
+"use strict";
+const rows = [];
+for (let j = 0; j < 2048; ++j) {
+    rows.push({x: j*0.5, y: j*0.25, dx: 0.25, dy: 0.5});
+}
+function move(a) {
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) {
+        const p = a[i];
+        p.x += p.dx;
+        p.y += p.dy;
+        sum += p.x + p.y;
+    }
+    return sum;
+}
+function timed(n) {
+    let acc = 0;
+    const start = Date.now();
+    for (let t = 0; t < n; t++) acc = (acc + move(rows)) | 0;
+    print((Date.now() - start) + "," + acc);
+}
+timed(1);
+timed(850);
+```
+
+For the integer variant start both coordinates at j and use increments 1 and 2. For the fractional variant start at j + 0.25 and j + 0.75 with the same integer increments. Accounts use 4,096 records with `balance = j + 500` and `delta = j % 11 - 6`. Add delta unconditionally, then sum balance. Signals use 2,048 rows with `v = j + 0.25`, `decay = 0.997` and `input = 0.35`. Store and sum `v * decay + input`. Keep the same timing harness. The alternating shape control swaps the declaration order of x and y on every second point. All record workloads use ordinary JS objects and arrays.
+
+### What changed
+
+We rotated execution order in a separate 12-round comparison on CPU 8 using the same Linux Chamois 0.3.0 AOT executables as before. All checksums matched. Absolute times vary with host load across sessions.
+
+| Median elapsed time | Ibex main | Branch | Chamois |
+|---|---:|---:|---:|
+| Shade TS | 180.5 ms | 29 ms | 29 ms |
+| Shade JS | 180.5 ms | 29 ms | 278.5 ms |
+| Mixed points | 50 ms | 18 ms | 11 ms |
+
+The TypeScript tie is within the resolution of this timer. The branch achieved the same performance without TypeScript annotations. Chamois retained a 7 ms lead on point updates. Ibex still allocates a fresh cell for each non-integer result that cannot use a small integer slot. This comparison does not isolate the cost of those allocations.
+
+No application in the set emitted either path. Feed, shop, vehicle, logs, pipeline, dashboard and the conditional account update produced identical generated C and identical executables. The strongest case is repeated numeric work on stable inputs. Replaced functions and boolean deltas incur a small cost. Branching updates, dynamic methods and uncommon shapes still need their ordinary machinery. The direct comparison measures elapsed time for these inputs on one Linux x86-64 CPU. It says nothing about mobile power, host boundary costs or overall application speed.
+
+### Correctness evidence
+
+The [regressions](../crates/ibex-aot/tests/aot_direct_call.rs) compare sanitized AOT against the interpreter, including tiny grants. A separate temporary runtime logged the active call chain, PCs, raw registers and fuel at each out-of-fuel stop. Compared with scalar AOT, every log and every printed line matched for 31 grant sizes per program (1–20, 23, 29, 31, 37, 41, 63–65, 99, 120 and 200). The two short workloads were a 20-iteration shade loop with replaced bindings and a 14-record loop with a duplicate receiver, late observable conversion and read-only second write. Printed heap observations, exception order and checksums supplement the pause traces. These trials did not compare full heap images.
+
 ## What remains worth borrowing
 
-A final recheck against main at 98e4bf4 includes the independently landed [numeric store work](0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md#51-design). The [mixed point update](0031.010-numeric-field-updates.rfc.md#assessment) took 59 ms on 0f8a96a, 53 ms with this combined revision and 12 ms on Chamois. Medians cover 12 rotating rounds on CPU 8 with identical checksums. There is no new arithmetic guard in this loop. These results do not isolate the effect of the store work.
+An earlier recheck against main at 98e4bf4 includes the independently landed [numeric store work](0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md#51-design). The [mixed point update](0031.010-numeric-field-updates.rfc.md#assessment) took 59 ms on 0f8a96a, 53 ms with this combined revision and 12 ms on Chamois. Medians cover 12 rotating rounds on CPU 8 with identical checksums. There is no new arithmetic guard in this loop. These results do not isolate the effect of the store work.
 
-The source comparison and timings support stopping here for this revision. These are the conditions for reopening the remaining candidates.
+The two guarded loops above address the numeric gaps from that recheck. Further work needs an application profile or another specific workload.
 
 | Area | Evidence or decision |
 |---|---|
@@ -290,5 +360,5 @@ The source comparison and timings support stopping here for this revision. These
 | Arrays, JSON and startup | Keep [the original JSON and reduction work](0008-chamois-inspired-fast-paths.rfc.md), [numeric storage and loop guards](#release-results) and [callback changes](#array-callback-results). Reopen cold cache deferral or a larger key predictor only on a measurable boot or collision cost. |
 | Checkpoints and branches | [The agent trials](#checkpoints-and-array-follow-ups) favor reusing a semi-space and restoring once. A different memory mapping needs a real fork workload that amortizes it. [Literal comparison and record trials](#dispatch-and-record-updates) separate wins from proposals that missed their gates. |
 | AOT loops | [Typed transforms](#typed-array-transform-trials) and [store conversion](#conversion-experiments) pay on arithmetic kernels. More index shapes require an actual hot loop. Chamois [rolls back private allocations in speculative loops](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/AllocLoopOpt.swift#L5-L24). Extending Ibex's existing leaf rollback to whole iterations needs an allocation-heavy application and proof that no published mutation or pause can be lost. |
-| Numeric call chains | [Local guards](#numeric-run-results) help both languages. Chamois's annotated result and the [point-update gap](0031.010-numeric-field-updates.rfc.md#assessment) remain useful targets if real application profiles implicate either. |
+| Numeric calls and records | The [branch experiments](#two-guarded-loop-experiments) build on [local guards](#numeric-run-results). Profile the remaining cost of fresh number boxes before changing how objects store doubles. |
 | Platform integration | A separate JSI compatibility layer falls outside [the project scope](../rules/NOT-DOING.md). No mobile performance conclusion follows from the Linux data. |
