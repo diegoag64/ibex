@@ -12,7 +12,6 @@
  */
 
 #include "dispatch_abi.h"
-#include "dispatch_sites.inc.c"
 #include "dispatch_fast_inline.h"
 #include "ibex_isa_gen.h"
 #ifdef IBEX_LASER_ARITH_DISPATCH
@@ -984,7 +983,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 #if defined(IBEX_USE_CGOTO) && (defined(__clang__) || defined(__GNUC__))
 #  define OP_LABEL(code, name) L_##name:
-#  define NEXT_AT(next_ip) do { ip = (next_ip); count_site(vm, fp, ip); goto *jt[*ip]; } while (0)
+#  define NEXT_AT(next_ip) do { ip = (next_ip); goto *jt[*ip]; } while (0)
 #else
 #  define IBEX_PORTABLE_SWITCH 1
 #  define OP_LABEL(code, name) case code:
