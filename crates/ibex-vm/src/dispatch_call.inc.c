@@ -557,15 +557,15 @@
 #else
 #define TRY_UNARY_PREDICATE(ret_) ((void)0)
 #endif
-    OP_LABEL(OP_CALL1, call1) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]];
+    OP_LABEL(OP_CALL1, call1) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 16))];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL1, dst, OP_LEN_CALL1, 1u, 1, {
             TRY_UNARY_PREDICATE(ip + OP_LEN_CALL1);
-            new_regs[0] = regs[ip[3]];
+            new_regs[0] = regs[((uint8_t)(operands >> 24))];
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_args = slow_abuf; slow_argc = 1u;
+        slow_abuf[0] = regs[((uint8_t)(operands >> 24))]; slow_args = slow_abuf; slow_argc = 1u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL1;
         goto L_call_native_slow;
     }
@@ -589,16 +589,16 @@
 #define TRY_RECORD_FACTORY(ret_) ((void)0)
 #endif
 
-    OP_LABEL(OP_CALL2, call2) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]];
+    OP_LABEL(OP_CALL2, call2) { uint32_t operands = rd_u32(ip + 1);
+        uint8_t dst = ((uint8_t)(operands >> 0));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 8))];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
-            new_regs[0] = regs[ip[3]];
-            new_regs[1] = regs[ip[4]];
+            new_regs[0] = regs[((uint8_t)(operands >> 16))];
+            new_regs[1] = regs[((uint8_t)(operands >> 24))];
             TRY_RECORD_FACTORY(ip + OP_LEN_CALL2);
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]];
+        slow_abuf[0] = regs[((uint8_t)(operands >> 16))]; slow_abuf[1] = regs[((uint8_t)(operands >> 24))];
         slow_args = slow_abuf; slow_argc = 2u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL2;
         goto L_call_native_slow;
@@ -627,10 +627,10 @@
         goto L_call_native_slow;
     }
 
-    OP_LABEL(OP_CALL_THIS1, call_this1) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
-        uint64_t a0 = regs[ip[4]];
+    OP_LABEL(OP_CALL_THIS1, call_this1) { uint32_t operands = rd_u32(ip + 1);
+        uint8_t dst = ((uint8_t)(operands >> 0));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 8))], this_v = regs[((uint8_t)(operands >> 16))];
+        uint64_t a0 = regs[((uint8_t)(operands >> 24))];
 #ifdef IBEX_JIT
         /* @ref LLP 0003#2 — use the fixed arity and the live native ID.
          * Keep all slow operands ready if the matcher declines. */
@@ -670,9 +670,9 @@
         goto L_call_native_slow;
     }
 
-    OP_LABEL(OP_CALL_THIS2, call_this2) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+    OP_LABEL(OP_CALL_THIS2, call_this2) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 16))], this_v = regs[((uint8_t)(operands >> 24))];
 #ifdef IBEX_JIT
         /* @ref LLP 0003#2 — same contract for two-argument replace. */
         if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {

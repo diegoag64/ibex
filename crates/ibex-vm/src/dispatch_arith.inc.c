@@ -5,17 +5,17 @@
  * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — arithmetic/control slice
  */
 
-    OP_LABEL(OP_MOV, mov) { regs[ip[1]] = regs[ip[2]]; NEXT_AT(ip + OP_LEN_MOV); }
+    OP_LABEL(OP_MOV, mov) { uint16_t operands = rd_u16(ip + 1); regs[((uint8_t)(operands >> 0))] = regs[((uint8_t)(operands >> 8))]; NEXT_AT(ip + OP_LEN_MOV); }
     OP_LABEL(OP_LOAD_UNDEF, load_undef) { regs[ip[1]] = ETAG_UNDEFINED; NEXT_AT(ip + OP_LEN_LOAD_UNDEF); }
     OP_LABEL(OP_LOAD_NULL, load_null) { regs[ip[1]] = ETAG_NULL; NEXT_AT(ip + OP_LEN_LOAD_NULL); }
     OP_LABEL(OP_LOAD_TRUE, load_true) { regs[ip[1]] = ETAG_TRUE; NEXT_AT(ip + OP_LEN_LOAD_TRUE); }
     OP_LABEL(OP_LOAD_FALSE, load_false) { regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }
     OP_LABEL(OP_LOAD_ZERO, load_zero) { regs[ip[1]] = 0; NEXT_AT(ip + OP_LEN_LOAD_ZERO); }
     OP_LABEL(OP_LOAD_ONE, load_one) { regs[ip[1]] = UINT64_C(0x3ff0000000000000); NEXT_AT(ip + OP_LEN_LOAD_ONE); }
-    OP_LABEL(OP_LOAD_I8, load_i8) {
-        double d = (double)(int8_t)ip[2];
+    OP_LABEL(OP_LOAD_I8, load_i8) { uint16_t operands = rd_u16(ip + 1);
+        double d = (double)(int8_t)((uint8_t)(operands >> 8));
         uint64_t u; memcpy(&u, &d, 8);
-        regs[ip[1]] = u;
+        regs[((uint8_t)(operands >> 0))] = u;
         NEXT_AT(ip + OP_LEN_LOAD_I8);
     }
     OP_LABEL(OP_LOAD_I16, load_i16) {
@@ -73,28 +73,28 @@
     OP_LABEL(OP_PUT_GLOBAL_BY_ID, put_global_by_id) { sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_GLOBAL_BY_ID; goto L_put_global_by_id_body; }
     OP_LABEL(OP_PUT_GLOBAL_BY_ID8, put_global_by_id8) { sh_u8 = ip[3]; sh_next = ip + OP_LEN_PUT_GLOBAL_BY_ID8; goto L_put_global_by_id_body; }
 
-    OP_LABEL(OP_ADD, add) {
-        uint64_t a = regs[ip[2]], b = regs[ip[3]];
+    OP_LABEL(OP_ADD, add) { uint32_t operands = rd_u32(ip);
+        uint64_t a = regs[((uint8_t)(operands >> 16))], b = regs[((uint8_t)(operands >> 24))];
         if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
-            regs[ip[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+            regs[((uint8_t)(operands >> 8))] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
             NEXT_AT(ip + OP_LEN_ADD);
         }
         uint64_t cat;
         if (inline_short_ascii_concat(vm, cage, a, b, &cat)
             || ibex_try_add_str_i32_fast(vm, cage, a, b, &cat)
             || ibex_try_add_str_prim_fast(vm, cage, a, b, &cat)) {
-            regs[ip[1]] = cat;
+            regs[((uint8_t)(operands >> 8))] = cat;
             NEXT_AT(ip + OP_LEN_ADD);
         }
         double da, db;
         if (inline_prim_to_f64(a, &da) && inline_prim_to_f64(b, &db)) {
-            regs[ip[1]] = f64_to_u64(da + db);
+            regs[((uint8_t)(operands >> 8))] = f64_to_u64(da + db);
             NEXT_AT(ip + OP_LEN_ADD);
         }
         PREP_SLOW();
         uint64_t r = ibex_slow_add(vm, a, b);
         CHECK_SLOW_STATUS();
-        regs[ip[1]] = r;
+        regs[((uint8_t)(operands >> 8))] = r;
         NEXT_AT(ip + OP_LEN_ADD);
     }
 
@@ -144,15 +144,15 @@
         regs[ip[1]] = inline_typeof_val(vm, cage, regs[ip[2]]);
         NEXT_AT(ip + OP_LEN_TYPEOF);
     }
-    OP_LABEL(OP_ADD_I8_N, add_i8_n) {
+    OP_LABEL(OP_ADD_I8_N, add_i8_n) { uint32_t operands = rd_u32(ip);
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
-        (void)laser_arith_imm_fast(0u, regs[ip[2]], (int32_t)(int8_t)ip[3], &_lr);
-        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[ip[1]] = _lr.value; NEXT_AT(ip + OP_LEN_ADD_I8_N); }
+        (void)laser_arith_imm_fast(0u, regs[((uint8_t)(operands >> 16))], (int32_t)(int8_t)((uint8_t)(operands >> 24)), &_lr);
+        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[((uint8_t)(operands >> 8))] = _lr.value; NEXT_AT(ip + OP_LEN_ADD_I8_N); }
 #endif
         double da;
-        TO_NUM(da, regs[ip[2]]);
-        regs[ip[1]] = f64_to_u64(da + (double)(int8_t)ip[3]);
+        TO_NUM(da, regs[((uint8_t)(operands >> 16))]);
+        regs[((uint8_t)(operands >> 8))] = f64_to_u64(da + (double)(int8_t)((uint8_t)(operands >> 24)));
         NEXT_AT(ip + OP_LEN_ADD_I8_N);
     }
     OP_LABEL(OP_INC_DEC, inc_dec) {
@@ -298,71 +298,71 @@
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_STRICT_NEQ);
     }
-    OP_LABEL(OP_LT, lt) {
-        uint64_t a = regs[ip[2]], b = regs[ip[3]];
+    OP_LABEL(OP_LT, lt) { uint32_t operands = rd_u32(ip);
+        uint64_t a = regs[((uint8_t)(operands >> 16))], b = regs[((uint8_t)(operands >> 24))];
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
         (void)laser_cmp_fast(0u, a, b, &_lr);
-        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[ip[1]] = _lr.value; NEXT_AT(ip + OP_LEN_LT); }
+        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[((uint8_t)(operands >> 8))] = _lr.value; NEXT_AT(ip + OP_LEN_LT); }
         PREP_SLOW(); uint32_t r = ibex_slow_lt(vm, a, b); CHECK_SLOW_STATUS();
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_LT);
 #else
         uint32_t r;
         if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) r = (uint32_t)(u64_to_f64(a) < u64_to_f64(b));
         else { PREP_SLOW(); r = ibex_slow_lt(vm, a, b); CHECK_SLOW_STATUS(); }
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_LT);
 #endif
     }
-    OP_LABEL(OP_LE, le) {
-        uint64_t a = regs[ip[2]], b = regs[ip[3]];
+    OP_LABEL(OP_LE, le) { uint32_t operands = rd_u32(ip);
+        uint64_t a = regs[((uint8_t)(operands >> 16))], b = regs[((uint8_t)(operands >> 24))];
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
         (void)laser_cmp_fast(1u, a, b, &_lr);
-        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[ip[1]] = _lr.value; NEXT_AT(ip + OP_LEN_LE); }
+        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[((uint8_t)(operands >> 8))] = _lr.value; NEXT_AT(ip + OP_LEN_LE); }
         PREP_SLOW(); uint32_t r = ibex_slow_le(vm, a, b); CHECK_SLOW_STATUS();
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_LE);
 #else
         uint32_t r;
         if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) r = (uint32_t)(u64_to_f64(a) <= u64_to_f64(b));
         else { PREP_SLOW(); r = ibex_slow_le(vm, a, b); CHECK_SLOW_STATUS(); }
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_LE);
 #endif
     }
-    OP_LABEL(OP_GT, gt) {
-        uint64_t a = regs[ip[2]], b = regs[ip[3]];
+    OP_LABEL(OP_GT, gt) { uint32_t operands = rd_u32(ip);
+        uint64_t a = regs[((uint8_t)(operands >> 16))], b = regs[((uint8_t)(operands >> 24))];
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
         (void)laser_cmp_fast(2u, a, b, &_lr);
-        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[ip[1]] = _lr.value; NEXT_AT(ip + OP_LEN_GT); }
+        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[((uint8_t)(operands >> 8))] = _lr.value; NEXT_AT(ip + OP_LEN_GT); }
         PREP_SLOW(); uint32_t r = ibex_slow_gt(vm, a, b); CHECK_SLOW_STATUS();
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_GT);
 #else
         uint32_t r;
         if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) r = (uint32_t)(u64_to_f64(a) > u64_to_f64(b));
         else { PREP_SLOW(); r = ibex_slow_gt(vm, a, b); CHECK_SLOW_STATUS(); }
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_GT);
 #endif
     }
-    OP_LABEL(OP_GE, ge) {
-        uint64_t a = regs[ip[2]], b = regs[ip[3]];
+    OP_LABEL(OP_GE, ge) { uint32_t operands = rd_u32(ip);
+        uint64_t a = regs[((uint8_t)(operands >> 16))], b = regs[((uint8_t)(operands >> 24))];
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
         (void)laser_cmp_fast(3u, a, b, &_lr);
-        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[ip[1]] = _lr.value; NEXT_AT(ip + OP_LEN_GE); }
+        if (__builtin_expect(_lr.handled == 1u, 1)) { regs[((uint8_t)(operands >> 8))] = _lr.value; NEXT_AT(ip + OP_LEN_GE); }
         PREP_SLOW(); uint32_t r = ibex_slow_ge(vm, a, b); CHECK_SLOW_STATUS();
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_GE);
 #else
         uint32_t r;
         if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) r = (uint32_t)(u64_to_f64(a) >= u64_to_f64(b));
         else { PREP_SLOW(); r = ibex_slow_ge(vm, a, b); CHECK_SLOW_STATUS(); }
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_GE);
 #endif
     }
@@ -416,25 +416,25 @@
 #ifdef IBEX_PORTABLE_SWITCH
     case OP_JLESS_N8:
 #endif
-    OP_LABEL(OP_JLESS8, jless8) {
+    OP_LABEL(OP_JLESS8, jless8) { uint32_t operands = rd_u32(ip);
 #ifdef IBEX_JIT
         /* @ref LLP 0032.003#2.3 — the shared handler owns region entry and the backedge charge. */
         if (vm->jit_loops) {
-            sh_rel = (int8_t)ip[3];
+            sh_rel = (int8_t)((uint8_t)(operands >> 24));
             sh_next = ip + OP_LEN_JLESS8;
             goto L_jless_body;
         }
 #endif
-        uint64_t a = regs[ip[1]], b = regs[ip[2]];
+        uint64_t a = regs[((uint8_t)(operands >> 8))], b = regs[((uint8_t)(operands >> 16))];
         if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
             if (u64_to_f64(a) < u64_to_f64(b)) {
-                int32_t rel = (int8_t)ip[3];
+                int32_t rel = (int8_t)((uint8_t)(operands >> 24));
                 if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
                 NEXT_AT(ip + rel);
             }
             NEXT_AT(ip + OP_LEN_JLESS8);
         }
-        sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JLESS8; goto L_jless_body;
+        sh_rel = (int8_t)((uint8_t)(operands >> 24)); sh_next = ip + OP_LEN_JLESS8; goto L_jless_body;
     }
     OP_LABEL(OP_JLE_N, jle_n) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JLE_N; goto L_jle_n_body; }
     OP_LABEL(OP_JLE_N8, jle_n8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JLE_N8; goto L_jle_n_body; }
