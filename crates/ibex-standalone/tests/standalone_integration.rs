@@ -39,6 +39,81 @@ fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
 }
 
 #[test]
+fn process_env_follows_runtime_platform_and_refreshes_in_place() {
+    let src = concat!(
+        include_str!("../js/cli_core.js"),
+        r#"
+let platform = "linux";
+let pairs = ["Ibex_Key", "one", "IBEX_KEY", "two"];
+const handle = init({
+  osInfo: () => ({ platform }), getEnvPairs: () => pairs,
+  getArgv: () => ["ibex"], pid: () => 1, isTty: () => false, ttySize: () => ({}),
+});
+const env = handle._ctx.proc.env;
+function check(ok, label) { if (!ok) throw Error(label); }
+check(env.Ibex_Key === "one" && env.IBEX_KEY === "two" && !("ibex_key" in env), "Unix");
+platform = "win32";
+pairs = ["Ibex_Key", "runtime", "=C:", "drive"];
+handle.refreshRuntime();
+check(env === handle._ctx.proc.env && env.ibex_key === "runtime", "refresh");
+check(env["=c:"] === "drive", "hidden drive");
+check("IBEX_KEY" in env && Object.hasOwn(env, "ibex_key"), "presence");
+env.IBEX_KEY = 42;
+check(env.ibex_key === "42" && Object.keys(env).join() === "Ibex_Key", "update");
+check(Object.getOwnPropertyDescriptor(env, "IBEX_KEY").value === "42", "descriptor");
+Object.defineProperty(env, "IBEX_KEY", {
+  value: 7, writable: true, enumerable: true, configurable: true,
+});
+check(env.ibex_key === "7" && Object.keys(env).join() === "Ibex_Key", "define");
+delete env.ibex_KEY;
+check(!("Ibex_Key" in env) && env.IBEX_KEY === undefined, "delete");
+env.ibex_key = "new";
+check(Object.keys(env).join() === "ibex_key", "recreate");
+platform = "linux";
+pairs = ["IBEX_KEY", "restored"];
+handle.refreshRuntime();
+check(env.IBEX_KEY === "restored" && env.ibex_key === undefined && !("=C:" in env), "restore");
+globalThis.__test_out = "ok";
+"#
+    );
+    assert_eq!(run_cli_js(src, vec!["ibex".into()]), ("ok".into(), 0));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_children_inherit_process_env_edits() {
+    let src = r#"
+import { execFileSync, spawn } from "node:child_process";
+const env = process.env;
+env.Ibex_Child_Key = "one";
+env.IBEX_CHILD_KEY = "two";
+const args = ["/d", "/c", "echo %IBEX_CHILD_KEY%"];
+console.log(execFileSync("cmd.exe", args, { encoding: "utf8" }).trim());
+const custom = { SystemRoot: env.systemroot, Ibex_Child_Key: "custom" };
+console.log(execFileSync("cmd.exe", args, { encoding: "utf8", env: custom }).trim());
+delete env.ibex_child_key;
+const child = spawn("cmd.exe", args);
+child.stdout.on("data", chunk => console.log(chunk.toString().trim()));
+"#;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .args(["-e", src])
+        .env("Ibex_Child_Key", "original")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["two", "custom", "%IBEX_CHILD_KEY%"]
+    );
+}
+
+#[test]
 fn windows_file_urls_resolve_from_the_drive_or_share_root() {
     // Load the actual shim in Ibex with a Windows cwd, including on Unix CI.
     let src = concat!(

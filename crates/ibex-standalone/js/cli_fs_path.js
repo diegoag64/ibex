@@ -480,7 +480,7 @@ export function init(host, handle) {
     const input = opts && opts.input !== undefined
       ? (typeof opts.input === "string" ? Buffer.from(opts.input, "utf8") : Buffer.from(opts.input))
       : null;
-    const envPairs = opts && opts.env ? packEnvPairs(opts.env) : null;
+    const envPairs = packEnvPairs((opts && opts.env) || handle._ctx.changedEnv());
     const res = host.spawnSync(String(cmd), argv, cwd, inherit, input, envPairs);
     const enc = parseEncodingOpt(opts);
     const outBuf = new Buffer(res.stdout.buffer, res.stdout.byteOffset, res.stdout.byteLength);
@@ -511,7 +511,7 @@ export function init(host, handle) {
     const argv = Array.isArray(args) ? args.map(String) : [];
     const cwd = opts && opts.cwd ? String(opts.cwd) : "";
     const inherit = opts && opts.stdio === "inherit";
-    const envPairs = opts && opts.env ? packEnvPairs(opts.env) : null;
+    const envPairs = packEnvPairs((opts && opts.env) || handle._ctx.changedEnv());
     const started = host.spawnAsync(String(cmd), argv, cwd, inherit, envPairs);
     const ch = new EventEmitter();
     ch.pid = started.pid;
