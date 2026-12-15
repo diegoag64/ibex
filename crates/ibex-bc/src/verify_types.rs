@@ -627,54 +627,54 @@ fn analyze_fn_types(
                 }
                 Opcode::Jmp => {
                     let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + rel * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                     falls_through = false;
                 }
                 Opcode::Jmp8 => {
                     let rel = (ins[1] as i8) as isize;
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + rel * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                     falls_through = false;
                 }
                 Opcode::Jmp32 => {
                     let rel = i32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]) as isize;
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + rel * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                     falls_through = false;
                 }
                 Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
                     let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + rel * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::JTrue8 | Opcode::JFalse8 | Opcode::JNullish8 | Opcode::JNotNullish8 => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
                     let rel = (ins[2] as i8) as isize;
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + rel * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::JLess | Opcode::JLessN | Opcode::JLeN | Opcode::JStrictEq | Opcode::JStrictNeq => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
+                    let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::JLess8 | Opcode::JLessN8 | Opcode::JLeN8 | Opcode::JStrictEq8 | Opcode::JStrictNeq8 => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
+                    let tgt = ((pc as isize) + (ins[3] as i8) as isize * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::JStrictEqI8 | Opcode::JStrictNeqI8 | Opcode::JTypeOf => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
+                    let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::JStrictEqI8_8 | Opcode::JStrictNeqI8_8 | Opcode::JTypeOf8 => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
+                    let tgt = ((pc as isize) + (ins[3] as i8) as isize * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::IncAndJLessN => {
@@ -682,7 +682,7 @@ fn analyze_fn_types(
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                     let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + rel * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::IncAndJLessN8 => {
@@ -690,7 +690,7 @@ fn analyze_fn_types(
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                     let rel = (ins[3] as i8) as isize;
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + rel * 8) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::IterNext | Opcode::IterNext8 => {
@@ -701,7 +701,7 @@ fn analyze_fn_types(
                     } else {
                         (ins[4] as i8) as isize
                     };
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + rel * 8) as usize;
                     // On the taken (`done`) edge, C dispatch & AOT jump WITHOUT writing `dst`.
                     // Join the pre-write `state` into `tidx` so internal cells/uninit closures
                     // in `dst` cannot be silently coerced to `RegType::Any` along the taken edge.

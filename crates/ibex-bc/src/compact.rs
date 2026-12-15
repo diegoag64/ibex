@@ -1007,3 +1007,55 @@ fn narrow_non_branch(
         _ => (op, ins.to_vec()),
     }
 }
+
+// In this standalone experiment a relative operand counts eight-byte instruction words.
+pub(crate) fn widen_instruction_words(module: &mut ModuleBuilder) {
+    for (id, function) in module.funcs.iter_mut().enumerate() {
+        let compact = &function.code;
+        let mut offsets = Vec::new();
+        let mut pc = 0;
+        while pc < compact.len() {
+            offsets.push(pc);
+            pc += Opcode::from_u8(compact[pc]).unwrap().byte_len();
+        }
+        assert_eq!(pc, compact.len());
+        offsets.push(pc);
+        let mut words = Vec::with_capacity((offsets.len() - 1) * 8);
+        let slot_at = |pc: usize| offsets.binary_search(&pc).unwrap();
+        for (slot, bounds) in offsets.windows(2).enumerate() {
+            let start = bounds[0];
+            let bytes = &compact[start..bounds[1]];
+            assert!(bytes.len() <= 8);
+            let mut word = [0u8; 8];
+            word[..bytes.len()].copy_from_slice(bytes);
+            for operand in Opcode::from_u8(bytes[0]).unwrap().spec().operands {
+                let off = operand.byte_offset as usize;
+                let delta = match operand.kind {
+                    OperandKind::Rel8 => bytes[off] as i8 as isize,
+                    OperandKind::Rel16 => i16::from_le_bytes(bytes[off..off+2].try_into().unwrap()) as isize,
+                    OperandKind::Rel32 => i32::from_le_bytes(bytes[off..off+4].try_into().unwrap()) as isize,
+                    _ => continue,
+                };
+                let target = slot_at(start.checked_add_signed(delta).unwrap());
+                let rel = (target as isize) - (slot as isize);
+                match operand.kind {
+                    OperandKind::Rel8 => word[off] = i8::try_from(rel).unwrap() as u8,
+                    OperandKind::Rel16 => word[off..off+2].copy_from_slice(&i16::try_from(rel).unwrap().to_le_bytes()),
+                    OperandKind::Rel32 => word[off..off+4].copy_from_slice(&i32::try_from(rel).unwrap().to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            words.extend_from_slice(&word);
+        }
+        let map = |pc: u32| u32::try_from(slot_at(pc as usize) * 8).unwrap();
+        for h in &mut function.handlers {
+            h.try_start = map(h.try_start);
+            h.try_end = map(h.try_end);
+            h.handler_pc = map(h.handler_pc);
+        }
+        if let Some(lines) = module.func_lines.get_mut(id) {
+            for ent in lines { ent.pc = map(ent.pc); }
+        }
+        function.code = words;
+    }
+}

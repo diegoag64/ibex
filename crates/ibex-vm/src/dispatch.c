@@ -1090,7 +1090,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 4); \
+        NEXT_AT(ip + 8); \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
@@ -1111,7 +1111,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 3); \
+        NEXT_AT(ip + 8); \
     } while (0)
 #else
 #define NUM_BINOP(op_id_, expr_) \
@@ -1131,7 +1131,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 4); \
+        NEXT_AT(ip + 8); \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
@@ -1151,7 +1151,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 3); \
+        NEXT_AT(ip + 8); \
     } while (0)
 #endif
 

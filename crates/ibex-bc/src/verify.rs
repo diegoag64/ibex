@@ -57,14 +57,7 @@ impl std::error::Error for VerifyError {}
 /// precedence on rejection). Under `--no-default-features` or Miri, runs the pure-Rust oracle
 /// [`verify_module_header_rust`].
 pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError> {
-    #[cfg(all(feature = "laser-bc-stage1", not(miri)))]
-    {
-        verify_module_header_laser(bytes)
-    }
-    #[cfg(not(all(feature = "laser-bc-stage1", not(miri))))]
-    {
-        verify_module_header_rust(bytes)
-    }
+    verify_module_header_rust(bytes)
 }
 
 /// Returns `true` when `len` fits in Laser's `u32` slice length (`len <= u32::MAX`).
@@ -523,7 +516,7 @@ fn verify_function_structure(
             )
         })?;
         let spec = op.spec();
-        let len = spec.byte_len as usize;
+        let len = 8usize;
         if pc + len > code.len() {
             return Err(VerifyError::new(
                 "inst.truncated",
@@ -680,17 +673,17 @@ fn verify_function_structure(
                 }
                 OperandKind::Rel8 => {
                     let rel = (ins[off] as i8) as isize;
-                    jumps.push((pc, rel));
+                    jumps.push((pc, rel * 8));
                 }
                 OperandKind::Rel16 => {
                     let rel = i16::from_le_bytes([ins[off], ins[off + 1]]) as isize;
-                    jumps.push((pc, rel));
+                    jumps.push((pc, rel * 8));
                 }
                 OperandKind::Rel32 => {
                     let rel =
                         i32::from_le_bytes([ins[off], ins[off + 1], ins[off + 2], ins[off + 3]])
                             as isize;
-                    jumps.push((pc, rel));
+                    jumps.push((pc, rel * 8));
                 }
                 OperandKind::U8
                 | OperandKind::I8

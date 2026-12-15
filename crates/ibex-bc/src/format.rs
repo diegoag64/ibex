@@ -9,7 +9,7 @@ use crate::manifest::{
 use crate::opcode::Opcode;
 
 pub const IBC_MAGIC: [u8; 4] = *b"IBC0";
-pub const IBC_VERSION: u16 = 2;
+pub const IBC_VERSION: u16 = 0xf008;
 /// Header flag indicating an optional trailing debug source/line section after the function table.
 pub const IBC_FLAG_HAS_DEBUG: u16 = 1 << 0;
 /// Header flag indicating per-function source file attribution in the debug section.
@@ -373,6 +373,7 @@ impl ModuleBuilder {
     /// Optimize string/template ordering and narrow instructions/branches to compact IBC v2 forms.
     pub fn optimize_layout(&mut self) {
         crate::compact::optimize_module_layout(self);
+        crate::compact::widen_instruction_words(self);
     }
 
     pub fn finish(&self) -> Vec<u8> {
@@ -404,6 +405,7 @@ impl ModuleBuilder {
         let exc_off = out.len() as u32;
         let total_exc = crate::pack_meta::encode_exc(&self.funcs, &mut out);
 
+        pad8(&mut out);
         // 6. Code section with exact bytecode body deduplication
         let code_off = out.len() as u32;
         let mut code_offs = Vec::with_capacity(self.funcs.len());
