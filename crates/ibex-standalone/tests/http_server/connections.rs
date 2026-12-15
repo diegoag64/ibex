@@ -203,13 +203,16 @@ const origin = https.createServer({cert,key}, (req,res)=>{
   });
 });
 await listen(origin);
-for (const nested of [false,true]) {
+for (const [nested,halfOpen] of [[false,false],[true,false],[true,true]]) {
   const proxy = nested ? https.createServer({cert,key}) : createServer();
   await listen(proxy);
   const target = 'localhost:'+origin.address().port;
   proxy.on('connect',(req,client,head)=>{
     assert.equal(req.url,target);
     const local = open(origin);
+    // A relay must still forward the client's last TLS record when
+    // the origin finishes sending first.
+    local.allowHalfOpen = true;
     local.on('connect',()=>{
       client.write('HTTP/1.1 200 OK\r\n\r\n');
       if (head.length) local.write(head);
@@ -222,6 +225,7 @@ for (const nested of [false,true]) {
   const [,socket,head] = await once(req,'connect');
   if (head.length) socket.unshift(head);
   const secure = tls.connect({socket,servername:'localhost',ca:cert});
+  if (halfOpen) secure.allowHalfOpen = true;
   assert(secure.encrypted && !secure.authorized);
   const response = [];
   secure.on('data',chunk=>response.push(chunk));
@@ -232,6 +236,13 @@ for (const nested of [false,true]) {
   assert(secure.authorized);
   assert.equal(secure.remotePort,proxy.address().port);
   await once(secure,'end');
+  if (halfOpen) {
+    // @ref LLP 0019.003#52-http-client — the inner TLS writer still
+    // needs the outer session after the response reaches EOF.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(socket.writableEnded,false);
+    secure.end();
+  }
   const bytes = Buffer.concat(response);
   const split = bytes.indexOf('\r\n\r\n');
   assert(split > 0);
@@ -247,7 +258,7 @@ for (const options of [{servername:'wrong.example',ca:cert},{servername:'localho
   await closed;
   assert(!bad.authorized);
 }
-assert.equal(hits,2);
+assert.equal(hits,3);
 origin.close();"#;
     check("tunnel.mjs", &script.replace("DIR", &format!("{dir:?}")));
 }

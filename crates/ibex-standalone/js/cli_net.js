@@ -3,6 +3,7 @@ export function init(host, handle) {
   const { modules, proc, Buffer, EventEmitter, normEnc } = handle._ctx;
   const { Duplex } = modules["node:stream"];
   const idleSockets = handle._ctx.idleSockets = new WeakMap();
+  const tlsParents = new WeakSet();
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — share defaults across import spellings.
   let autoFamily = true;
   let attemptTimeout = 500;
@@ -281,7 +282,9 @@ export function init(host, handle) {
   function onReadableStreamEnd() {
     if (idleSockets.has(this)) return this.destroy();
     if (!this.allowHalfOpen && !this.writableEnded) proc.nextTick(() => {
-      if (!this.destroyed && !this.writableEnded) this.end();
+      // @ref LLP 0019.003#52-http-client — the TLS writer still owes
+      // the peer its final record. Its pipe will end the parent.
+      if (!this.destroyed && !this.writableEnded && !tlsParents.has(this)) this.end();
     });
   }
   class SocketImpl extends Duplex {
@@ -818,6 +821,7 @@ export function init(host, handle) {
     _closed() {
       if (this.closed) return;
       this.closed = true;
+      tlsParents.delete(this);
       this._id = 0;
       this._handle = null;
       this.emit("close", this._hadError);
@@ -1045,6 +1049,7 @@ export function init(host, handle) {
     const [appId, wireId] = host.tcpTlsPair(socket._tlsName, socket._tlsCa);
     bindHandle(socket, appId);
     bindHandle(wire, wireId);
+    tlsParents.add(socket._parent);
     return wire;
   };
   handle._ctx.childPipe = id => {
