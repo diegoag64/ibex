@@ -405,6 +405,9 @@ pub fn emit_function(
         if let Some(cl) = counted && !captured {
             emit_loop(out, cl);
         }
+        if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
+            continue;
+        }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
     }
 

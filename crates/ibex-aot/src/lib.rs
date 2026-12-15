@@ -14,6 +14,7 @@ pub mod emit_ic;
 pub mod fast_leaf;
 pub mod leaf_cache;
 mod leaf_link;
+mod literal;
 pub mod loop_opt;
 pub mod loop_opt_call;
 pub mod loop_opt_int;

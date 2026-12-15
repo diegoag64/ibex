@@ -524,11 +524,14 @@ fn emit_fast_leaf_inner(
     let mut cached_objs: BTreeMap<u8, usize> = BTreeMap::new();
     let mut next_cse_id: usize = 0;
 
-    for inst in &fa.insts {
+    for (i, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         if fa.label_pcs.contains(&pc) {
             cached_objs.clear();
             let _ = writeln!(out, "L_fl_pc_{pc}: ;");
+        }
+        if crate::literal::emit_branch(out, view, fa, i, true) {
+            continue;
         }
         match inst.op {
             DecodedOp::Ret(reg) => {
