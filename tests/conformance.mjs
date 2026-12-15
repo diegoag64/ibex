@@ -98,6 +98,14 @@ console.log(values.map(String).join(','), JSON.stringify(values), Object.keys(ob
     row.first = {toJSON() { delete row.second; row.extra = 5; return boxed; }};
     const changing = {a: 1, toJSON() { delete this.a; this.b = 6; return this; }};
     console.log(JSON.stringify([{first: 0, second: 0}, row, changing, Object(Symbol("x"))]));
+    const keys = {};
+    for (const len of [10, 11, 12, 13, 14, 15, 16, 17]) keys["q".repeat(len)] = len;
+    console.log(JSON.stringify([{skip: undefined, ...keys}, {"é": [null, true, false]}]));
+    let reads = 0;
+    const partial = {first: "é", get last() { return ++reads; }};
+    console.log(JSON.stringify([{nested: [partial, partial]}]), reads);
+    const cycle = [{get inner() { cycle[0] = 77; return [cycle]; }}];
+    try { JSON.stringify(cycle); } catch (err) { console.log(err.name); }
   ` },
   { name: 'latin1-split-replace-boundaries', src: `
     const fields = ("xé".repeat(40) + "|").repeat(16).split("|");

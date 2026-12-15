@@ -53,6 +53,25 @@ struct CachedProp {
     atom: u32,
 }
 
+impl CachedProp {
+    // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — comma-prefixed, padded JSON field names
+    #[inline]
+    fn write_prefix(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool) {
+        let skip = usize::from(first);
+        let start = self.prefix_off + skip;
+        let len = self.prefix_len - skip;
+        if self.prefix_len <= 16 {
+            // build_shape_entry pads a short prefix to 17 bytes so either starting
+            // offset can copy 16 bytes. Keep only the encoded prefix in the output.
+            let end = out.len() + len;
+            out.extend_from_slice(&key_bytes[start..start + 16]);
+            out.truncate(end);
+        } else {
+            out.extend_from_slice(&key_bytes[start..start + len]);
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 enum CachedShape {
     Unknown,
@@ -259,9 +278,13 @@ impl FastStringifyCtx {
                 continue;
             }
             let prefix_off = self.key_bytes.len();
+            self.key_bytes.push(b',');
             write_escaped_atom(vm, atom, &mut self.key_bytes, &mut all_ascii_keys);
             self.key_bytes.push(b':');
             let prefix_len = self.key_bytes.len() - prefix_off;
+            if prefix_len <= 16 {
+                self.key_bytes.resize(prefix_off + 17, 0);
+            }
             self.entries.push(CachedProp {
                 prefix_off,
                 prefix_len,
@@ -675,6 +698,27 @@ pub(super) fn read_data_slot_direct(vm: &Vm, obj_ptr: HeapPtr32, slot: u32) -> V
     }
 }
 
+#[inline]
+fn write_json_primitive(vm: &Vm, val: Value, out: &mut Vec<u8>, all_ascii: &mut bool) -> bool {
+    if let Some(n) = val.as_f64() {
+        write_number_fast(out, n);
+        return true;
+    }
+    if val.is_string() {
+        write_string_fast(vm, val.as_ptr().unwrap(), out, all_ascii);
+        return true;
+    }
+    if let Some(b) = val.as_bool() {
+        out.extend_from_slice(if b { b"true" } else { b"false" });
+        return true;
+    }
+    if val.is_null() {
+        out.extend_from_slice(b"null");
+        return true;
+    }
+    false
+}
+
 pub(super) fn stringify_val_fast(
     vm: &mut Vm,
     val: Value,
@@ -682,21 +726,7 @@ pub(super) fn stringify_val_fast(
     out: &mut Vec<u8>,
     ctx: &mut FastStringifyCtx,
 ) -> Result<bool, Value> {
-    // Primitive fast paths first (zero object header reads, zero toJSON checks)
-    if let Some(n) = val.as_f64() {
-        write_number_fast(out, n);
-        return Ok(true);
-    }
-    if val.is_string() {
-        write_string_fast(vm, val.as_ptr().unwrap(), out, &mut ctx.all_ascii);
-        return Ok(true);
-    }
-    if let Some(b) = val.as_bool() {
-        out.extend_from_slice(if b { b"true" } else { b"false" });
-        return Ok(true);
-    }
-    if val.is_null() {
-        out.extend_from_slice(b"null");
+    if write_json_primitive(vm, val, out, &mut ctx.all_ascii) {
         return Ok(true);
     }
     if val.is_undefined() || val.is_symbol() || val.is_host_cap() {
@@ -708,23 +738,7 @@ pub(super) fn stringify_val_fast(
             return Err(vm.make_type_error("Do not know how to serialize a BigInt"));
         }
         if !converted.is_object() {
-            if let Some(n) = converted.as_f64() {
-                write_number_fast(out, n);
-                return Ok(true);
-            }
-            if converted.is_string() {
-                write_string_fast(vm, converted.as_ptr().unwrap(), out, &mut ctx.all_ascii);
-                return Ok(true);
-            }
-            if let Some(b) = converted.as_bool() {
-                out.extend_from_slice(if b { b"true" } else { b"false" });
-                return Ok(true);
-            }
-            if converted.is_null() {
-                out.extend_from_slice(b"null");
-                return Ok(true);
-            }
-            return Ok(false);
+            return Ok(write_json_primitive(vm, converted, out, &mut ctx.all_ascii));
         }
         // Serialize returned object WITHOUT re-invoking toJSON on it!
         return stringify_object_fast(vm, converted, out, ctx, CachedShape::Unknown);
@@ -775,26 +789,10 @@ pub(super) fn stringify_val_fast(
         let converted = apply_to_json(vm, val, key, ctx.a_to_json)?;
         // Re-handle primitives if `toJSON` returned a non-object value
         if !converted.is_object() {
-            if let Some(n) = converted.as_f64() {
-                write_number_fast(out, n);
-                return Ok(true);
-            }
-            if converted.is_string() {
-                write_string_fast(vm, converted.as_ptr().unwrap(), out, &mut ctx.all_ascii);
-                return Ok(true);
-            }
-            if let Some(b) = converted.as_bool() {
-                out.extend_from_slice(if b { b"true" } else { b"false" });
-                return Ok(true);
-            }
-            if converted.is_null() {
-                out.extend_from_slice(b"null");
-                return Ok(true);
-            }
             if converted.is_bigint() {
                 return Err(vm.make_type_error("Do not know how to serialize a BigInt"));
             }
-            return Ok(false);
+            return Ok(write_json_primitive(vm, converted, out, &mut ctx.all_ascii));
         }
         cached = CachedShape::Unknown; // A callback may replace the object or change its shape.
         converted

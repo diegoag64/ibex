@@ -145,26 +145,10 @@ pub(super) fn stringify_object_fast(
                             cur_has_props,
                             i,
                         )?;
-                        // Inline primitive elements without recursion
-                        if let Some(n) = elem.as_f64() {
-                            write_number_fast(out, n);
+                        if write_json_primitive(scope.vm_ref(), elem, out, &mut ctx.all_ascii) {
                             continue;
                         }
-                        if elem.is_string() {
-                            write_string_fast(
-                                scope.vm_ref(),
-                                elem.as_ptr().unwrap(),
-                                out,
-                                &mut ctx.all_ascii,
-                            );
-                            continue;
-                        }
-                        if let Some(b) = elem.as_bool() {
-                            out.extend_from_slice(if b { b"true" } else { b"false" });
-                            continue;
-                        }
-                        if elem.is_null()
-                            || elem.is_undefined()
+                        if elem.is_undefined()
                             || elem.is_symbol()
                             || elem.is_host_cap()
                         {
@@ -225,61 +209,10 @@ pub(super) fn stringify_object_fast(
                             if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
                                 continue;
                             }
-                            // Inline primitive fast path (zero recursion, zero key slice clone)
-                            if let Some(n) = v.as_f64() {
-                                if !first {
-                                    out.push(b',');
-                                }
-                                let ps = prop.prefix_off;
-                                out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
-                                write_number_fast(out, n);
-                                first = false;
-                                continue;
-                            }
-                            if v.is_string() {
-                                if !first {
-                                    out.push(b',');
-                                }
-                                let ps = prop.prefix_off;
-                                out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
-                                write_string_fast(
-                                    scope.vm_ref(),
-                                    v.as_ptr().unwrap(),
-                                    out,
-                                    &mut ctx.all_ascii,
-                                );
-                                first = false;
-                                continue;
-                            }
-                            if let Some(b) = v.as_bool() {
-                                if !first {
-                                    out.push(b',');
-                                }
-                                let ps = prop.prefix_off;
-                                out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
-                                out.extend_from_slice(if b { b"true" } else { b"false" });
-                                first = false;
-                                continue;
-                            }
-                            if v.is_null() {
-                                if !first {
-                                    out.push(b',');
-                                }
-                                let ps = prop.prefix_off;
-                                out.extend_from_slice(&ctx.key_bytes[ps..ps + prop.prefix_len]);
-                                out.extend_from_slice(b"null");
-                                first = false;
-                                continue;
-                            }
-                            // Write borrowed prefix directly into `out` before recursing (callables may have custom `toJSON`)!
                             let prefix_len = out.len();
-                            if !first {
-                                out.push(b',');
-                            }
-                            let ps = prop.prefix_off;
-                            let pl = prop.prefix_len;
-                            out.extend_from_slice(&ctx.key_bytes[ps..ps + pl]);
-                            let wrote = stringify_val_fast(scope.vm(), v, KeyArg::Atom(prop.atom), out, ctx)?;
+                            prop.write_prefix(&ctx.key_bytes, out, first);
+                            let wrote = write_json_primitive(scope.vm_ref(), v, out, &mut ctx.all_ascii)
+                                || stringify_val_fast(scope.vm(), v, KeyArg::Atom(prop.atom), out, ctx)?;
                             if wrote {
                                 first = false;
                             } else {
