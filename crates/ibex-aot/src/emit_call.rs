@@ -125,13 +125,15 @@ fn emit_compact_call_site(
     }
     if let Some(lid) = hint_leaf {
         let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT), 1)) {{");
-        let _ = writeln!(out, "          const uint8_t *_fcl = cage + (uint32_t)_cv; uint64_t _fcw; memcpy(&_fcw, _fcl, 8); uint32_t _fcm; memcpy(&_fcm, _fcl + 20, 4);");
-        let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && (uint32_t)(_fcw >> 32) == {lid}u && _fcm == vm->cur_module_id && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid}, 1)) {{");
-        let _ = write!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {}, {}, {}, &_cret), 1)) {{ --budget; _fl_hit = 1;", arg(0), arg(1), arg(2));
+        let _ = writeln!(out, "          const uint8_t *_fcl = cage + (uint32_t)_cv; uint64_t _fcw; memcpy(&_fcw, _fcl, 8);");
+        let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && (uint32_t)(_fcw >> 32) == {lid}u, 1)) {{");
+        let _ = writeln!(out, "              uint32_t _fcm; memcpy(&_fcm, _fcl + 20, 4);");
+        let _ = writeln!(out, "              if (__builtin_expect(_fcm == vm->cur_module_id && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid}, 1)) {{");
+        let _ = write!(out, "                  if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {}, {}, {}, &_cret), 1)) {{ --budget; _fl_hit = 1;", arg(0), arg(1), arg(2));
         emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
         emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
         emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
-        let _ = writeln!(out, " }}\n          }}\n      }}");
+        let _ = writeln!(out, " }}\n              }}\n          }}\n      }}");
     }
     if !ctx.frame_backed {
         let _ = write!(out, "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ ");
