@@ -868,7 +868,7 @@ pub fn builtin_array_iter(
     let skip_holes = matches!(op, IterOp::Map | IterOp::Filter | IterOp::ForEach | IterOp::Some | IterOp::Every);
     let reverse = matches!(op, IterOp::FindLast | IterOp::FindLastIndex);
     for step in 0..len {
-        charge_loop_fuel(scope.vm(), step)?;
+        scope.vm().charge_array_callback_step(step)?;
         let i = if reverse { len - 1 - step } else { step };
         let mut iter = scope.sub_scope();
         let arr_live = iter.get(h_arr);
@@ -958,7 +958,7 @@ pub fn builtin_array_reduce(
     } else {
         let mut found = None;
         while (right && k > 0) || (!right && k < len) {
-            charge_loop_fuel(scope.vm(), step)?;
+            scope.vm().charge_array_callback_step(step)?;
             step += 1;
             let idx = if right { k -= 1; k } else { let cur = k; k += 1; cur };
             let arr_live = scope.get(h_arr);
@@ -981,7 +981,7 @@ pub fn builtin_array_reduce(
     };
     let h_acc = scope.root(init_acc);
     while (right && k > 0) || (!right && k < len) {
-        charge_loop_fuel(scope.vm(), step)?;
+        scope.vm().charge_array_callback_step(step)?;
         step += 1;
         let idx = if right { k -= 1; k } else { let cur = k; k += 1; cur };
         let arr_live = scope.get(h_arr);

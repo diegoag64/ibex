@@ -1,6 +1,6 @@
 //! ES2024 semantic, GC-stress, and fuel-determinism tests for pre-sized constructors,
 //! `PIC_ADD_INLINE` initialization chains, `CopyDataProperties` (`{ ...src }`),
-//! `Object.assign`, and `ObjectRest` (`{ a, ...rest }`).
+//! `Object.assign`, `ObjectRest` (`{ a, ...rest }`), and array callbacks.
 
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{RunOutcome, Vm, VmConfig};
@@ -47,7 +47,10 @@ fn run_vm_stepped(ibc: &[u8], slice: u64, lockdown: bool) -> (String, u64) {
     }));
     vm.load_module(ibc.to_vec()).expect("load_module failed");
     let mut out = vm.run_loaded_module_stepped().expect("step failed");
+    let mut pauses = 0;
     while matches!(out, RunOutcome::OutOfFuel) {
+        pauses += 1;
+        assert!(pauses < 10_000, "stepped execution failed to make progress");
         out = vm.resume_with_fuel(slice).expect("resume failed");
     }
     (buf.lock().unwrap().trim().to_owned(), vm.fuel_spent())
@@ -523,4 +526,188 @@ const mixedOk =
 print([sum, keysOk, mixedOk].join(","));
 "#;
     assert_parity_gc_and_fuel(src, "2300,true,true", true, true, true);
+}
+
+#[test]
+fn array_callbacks_preserve_positions_mutation_and_fuel() {
+    // Named callbacks exercise the runtime loop, including a formerly packed receiver.
+    let ibc = compile_js(
+        r#"
+        function input(n) { const a = []; for (let i = 0; i < n; ++i) a.push(i); return a; }
+        let additions = 0;
+        function add(sum, x) { ++additions; return sum + x; }
+        function keep(x, i, a) {
+            if (i === 8) a[i] = 91;
+            return i % 2 === 0;
+        }
+        function map(x, i, a) {
+            if (i === 1) { delete a[5]; a[6] = 8; a.push(300); }
+            return x + this.delta;
+        }
+        let calls = 0;
+        function search(x, i, a) {
+            ++calls;
+            if (i === 0) a.length = 1;
+            return x === undefined && i === this.index;
+        }
+        function fail(x, i) { if (i === 256) throw x; return false; }
+        function missing(x) { return x === undefined; }
+        // Make the closures eligible before the first traversal.
+        map.call({delta: 0}, 0, 0, []); keep(0, 0, []); add(0, 0); additions = 0;
+        fail(0, 0); missing(0); search.call({}, 0, 0, []); calls = 0;
+        const m = input(257).map(map, {delta: 0.5});
+        const kept = input(257).filter(keep);
+        const a = input(1024);
+        const sum = a.reduce(add);
+        if (additions !== 1023) throw new Error("replayed callback");
+        const hit = a.findIndex(search, {index: 300});
+        const b = input(257);
+        delete b[15];
+        print([m.length, 5 in m, m[6], kept.length, kept[4], kept[128], sum,
+               hit, calls, b.findIndex(missing), [].findIndex(missing),
+               input(257).findIndex(missing)].join(","));
+        try { input(257).findIndex(fail); } catch (e) { print(e); }
+        try { [].findIndex(null); } catch (e) { print(e.name); }
+        "#,
+    );
+    let normal = run_vm(&ibc, false, false);
+    assert_eq!(
+        normal.0,
+        "257,false,8.5,129,8,256,523776,300,301,15,-1,-1\n256\nTypeError"
+    );
+    assert_eq!(run_vm_stepped(&ibc, 53, false), normal);
+}
+
+#[test]
+fn array_callbacks_reload_roots_across_growth_and_collection() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.slow_stats.detail = true;
+    vm.run_module(compile_js(
+        r#"
+        const rows = [];
+        for (let i = 0; i < 4096; i++) rows.push({i});
+        function select(x, i, a) {
+            if (i === 8) a[i] = {i: -1};
+            // Collect during the callback, even with the default 4 MiB nursery.
+            const tmp = [];
+            for (let j = 0; j < 64; ++j) tmp.push({x, j});
+            return tmp[63].x === x;
+        }
+        function reject(x) { return x.i < -1; }
+        function copy(x) { return {value: x.i + 0.5}; }
+        function last(x) { return x.i === 4095; }
+        select(rows[0], 0, rows); reject(rows[0]); copy(rows[0]); last(rows[0]);
+        const kept = rows.filter(select);
+        const mapped = kept.map(copy);
+        globalThis.empty = rows.filter(reject);
+        globalThis.result = [kept[8].i, kept.findIndex(last), mapped[4095].value].join(",");
+        "#,
+    ))
+    .unwrap();
+    assert!(vm.heap.minor_gcs > 0);
+    vm.collect_major().unwrap();
+    let result = vm.get_global("result");
+    assert_eq!(vm.format_value(result), "8,4095,4095.5");
+    let empty = vm.get_global("empty").as_ptr().unwrap();
+    let capacity = unsafe {
+        let array = &*(vm.heap.ptr_to_raw(empty) as *const ibex_heap::ArrayCell);
+        (*(vm.heap.ptr_to_raw(array.storage) as *const ibex_heap::SmallValueArrayCell))
+            .header
+            .extra
+    };
+    assert_eq!(capacity, 8);
+    use ibex_vm::builtin_ids::BuiltinId;
+    for id in [
+        BuiltinId::ArrayMap,
+        BuiltinId::ArrayFilter,
+        BuiltinId::ArrayFindIndex,
+    ] {
+        assert!(
+            !vm.slow_stats.native_bids.contains_key(&(id as u32)),
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+fn array_callbacks_use_get_for_holes_and_own_stores_for_filter() {
+    let ibc = compile_js(
+        r#"
+        function install(index) {
+            Object.defineProperty(Array.prototype, index, {
+                configurable: true,
+                get() { return 42; },
+                set() { throw new Error("inherited setter"); }
+            });
+        }
+        function select(x, i) {
+            if (i === 0) {
+                found = other.findIndex(search);
+                delete Array.prototype[12];
+                install(8);
+            }
+            return true;
+        }
+        function search(x, i, a) {
+            if (i === 0) { delete a[12]; install(12); }
+            return x === 42;
+        }
+        let found;
+        const a = [], other = [];
+        for (let i = 0; i < 257; ++i) { a.push(1); other.push(1); }
+        select(0, 1); search(0, 1, a);
+        const out = a.filter(select);
+        delete Array.prototype[8];
+        print(out[8] + "," + found);
+    "#,
+    );
+    assert_eq!(run_vm(&ibc, false, false).0, "1,12");
+}
+
+#[test]
+fn array_callbacks_keep_host_preemption_boundaries() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.slow_stats.detail = true;
+    vm.set_preempt_check(Some(Box::new(|| false)));
+    vm.run_module(compile_js(
+        r#"
+        function skip(x) { return x < 0; }
+        const a = [];
+        for (let i = 0; i < 257; ++i) a.push(1);
+        skip(1);
+        a.findIndex(skip);
+        a.filter(skip);
+    "#,
+    ))
+    .unwrap();
+    use ibex_vm::builtin_ids::BuiltinId;
+    for id in [BuiltinId::ArrayFindIndex, BuiltinId::ArrayFilter] {
+        assert_eq!(vm.slow_stats.native_bids.get(&(id as u32)), Some(&1));
+    }
+}
+
+#[test]
+fn array_callbacks_abort_when_the_loop_charge_exceeds_the_overdraw_cap() {
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 53,
+        nested_overdraw_cap: 128,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ibc = compile_js(
+        r#"
+        function add(sum, x) { return sum + x; }
+        const a = [];
+        for (let i = 0; i < 1024; ++i) a.push(i);
+        try { a.reduce(add, 0); } catch (e) { throw new Error("caught budget"); }
+        "#,
+    );
+    let mut result = vm.run_module_stepped(ibc);
+    for _ in 0..32 {
+        if !matches!(result, Ok(RunOutcome::OutOfFuel)) {
+            break;
+        }
+        result = vm.resume_with_fuel(53);
+    }
+    assert!(matches!(result, Err(ibex_vm::VmError::BudgetExceeded)));
 }

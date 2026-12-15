@@ -625,6 +625,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_ARRAY_SOME", BuiltinId::ArraySome as u32),
         ("BID_ARRAY_EVERY", BuiltinId::ArrayEvery as u32),
         ("BID_ARRAY_FIND", BuiltinId::ArrayFind as u32),
+        ("BID_ARRAY_FIND_INDEX", BuiltinId::ArrayFindIndex as u32),
         ("BID_ARRAY_CONCAT", BuiltinId::ArrayConcat as u32),
         ("BID_ARRAY_FILL", BuiltinId::ArrayFill as u32),
         ("BID_ARRAY_SHIFT", BuiltinId::ArrayShift as u32),

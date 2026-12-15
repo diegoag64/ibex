@@ -798,7 +798,7 @@ uint64_t ibex_aot_call_native_or_hof(
                     return fres;
                 }
             }
-            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
+            if (ibex_is_array_hof(nbid) || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
                 int k = (nbid == BID_ARRAY_SORT)

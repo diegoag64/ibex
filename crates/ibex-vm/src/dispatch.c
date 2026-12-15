@@ -1414,7 +1414,7 @@ L_call_native_slow: {
                     regs[slow_dst] = bres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else if (__builtin_expect(nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND, 0)) {
+            } else if (__builtin_expect(ibex_is_array_hof(nbid), 0)) {
                 uint64_t hres = ETAG_UNDEFINED;
                 uint32_t _tb = budget;
                 int hk = ibex_try_array_hof_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &_tb, &hres);
