@@ -793,14 +793,7 @@ fn guard_record_space(a: &mut X64Asm<'_>, reserve: i32, miss: Label) {
 fn guard_box(a: &mut X64Asm<'_>, miss: Label) {
     a.test32_ri(SCR0, 0x00ff_ffff);
     a.jcc(Cc::E, miss);
-    guard_finite(a, miss);
-}
-
-fn guard_finite(a: &mut X64Asm<'_>, miss: Label) {
-    a.shl_imm(SCR0, 1);
-    a.mov_ri64(SCR1, f64::INFINITY.to_bits() << 1);
-    a.cmp_rr(SCR0, SCR1);
-    a.jcc(Cc::Ae, miss);
+    a.guard_finite(SCR0, miss);
 }
 
 // Exact positive zero has all bits clear. In particular -0 must replay.
@@ -1014,7 +1007,7 @@ impl X64Emitter<'_> {
             self.load_number_arg(args, i, staged);
             let mut a = X64Asm::new(&mut self.buf);
             if defaults & (1 << i) != 0 {
-                guard_finite(&mut a, miss);
+                a.guard_finite(SCR0, miss);
             } else {
                 guard_number(&mut a, zeros, miss);
             }

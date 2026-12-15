@@ -381,10 +381,7 @@ impl X64Emitter<'_> {
                 let mut a = X64Asm::new(&mut self.buf);
                 a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
                 a.movq_xmm_gpr(F_SCR0, SCR0);
-                a.shl_imm(SCR0, 1);
-                a.mov_ri64(SCR1, f64::INFINITY.to_bits() << 1);
-                a.cmp_rr(SCR0, SCR1);
-                a.jcc(Cc::Ae, miss);
+                a.guard_finite(SCR0, miss);
                 // Leave small integers to the compact helper. A low-bit test
                 // would miss fractions with short binary expansions.
                 a.cvttsd2si_r64(SCR0, F_SCR0);

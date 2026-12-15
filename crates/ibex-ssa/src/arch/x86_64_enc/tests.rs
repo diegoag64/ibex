@@ -339,3 +339,39 @@ fn scalar_register_copies_and_conversions_overwrite_both_lanes() {
         ]
     );
 }
+
+#[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn finite_guard_checks_every_exponent_without_the_sign_or_fraction() {
+    use super::{CodeBuf, Gpr, X64Asm};
+    use crate::{
+        arch::x86_64::{SCR0, SCR3},
+        driver_jit::JitEngine,
+    };
+
+    let mut jit = JitEngine::new(Default::default());
+    for scratch in [SCR0, SCR3] {
+        let mut buf = CodeBuf::new();
+        let miss = buf.new_label();
+        let mut a = X64Asm::new(&mut buf);
+        a.mov_rr(scratch, Gpr::Rdi);
+        a.guard_finite(scratch, miss);
+        a.mov_ri32(SCR0, 1);
+        a.ret();
+        a.buf.bind(miss);
+        a.xor32_rr(SCR0, SCR0);
+        a.ret();
+        let entry = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+        // SAFETY: this SysV leaf takes the raw bits in RDI and returns
+        // a predicate in EAX. The engine owns its code throughout the test.
+        let check: unsafe extern "C" fn(u64) -> u32 = unsafe { core::mem::transmute(entry) };
+        for high in 0..4096u64 {
+            for fraction in [0, 1, 1 << 30, 1 << 31, 1 << 51, (1 << 52) - 1] {
+                let bits = high << 52 | fraction;
+                let expected = u32::from(f64::from_bits(bits).is_finite());
+                // SAFETY: the leaf accepts all bit patterns, including tagged values.
+                assert_eq!(unsafe { check(bits) }, expected, "{scratch:?} {bits:#x}");
+            }
+        }
+    }
+}
