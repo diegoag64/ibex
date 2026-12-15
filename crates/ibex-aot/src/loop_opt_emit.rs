@@ -3,9 +3,9 @@
 use super::*;
 
 /// Emit the guarded specialized fast loop right after `L_pc_{loop_top}:`.
-/// If the runtime guard fails, execution falls through seamlessly to the generic bytecode C body!
+/// The fragment is self-contained. If a runtime guard fails, execution falls through to the generic bytecode body.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_counted_loop(
+pub fn emit_counted_loop(
     out: &mut String,
     view: &ModuleView<'_>,
     insts: &[Inst],
@@ -15,7 +15,24 @@ pub(crate) fn emit_counted_loop(
     frame_backed: bool,
     prefix: &str,
     num_leaves: &[(u32, u16, Option<u64>)],
-    helpers: &mut LoopHelpers,
+) {
+    emit_counted_loop_with_helpers(
+        out, view, insts, cl, live_at_loop_top, nregs, frame_backed, prefix, num_leaves, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_counted_loop_with_helpers(
+    out: &mut String,
+    view: &ModuleView<'_>,
+    insts: &[Inst],
+    cl: &CountedLoop,
+    live_at_loop_top: RegSet,
+    nregs: usize,
+    frame_backed: bool,
+    prefix: &str,
+    num_leaves: &[(u32, u16, Option<u64>)],
+    helpers: Option<&mut LoopHelpers>,
 ) {
     match *cl {
         CountedLoop::Uint8Sum {

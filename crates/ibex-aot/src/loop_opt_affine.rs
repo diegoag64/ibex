@@ -164,7 +164,7 @@ impl Reads {
         view: &ModuleView<'_>,
         body: &[Inst],
         counter: u8,
-        helpers: &mut LoopHelpers,
+        helpers: Option<&mut LoopHelpers>,
         prefix: &str,
         loop_top: usize,
         inputs: &BTreeSet<u8>,
@@ -182,7 +182,9 @@ impl Reads {
 
         // @ref LLP 0031.014#panel-revision — only these two disjoint views are
         // restrict-qualified. The compiler decides whether to vectorize.
-        if arithmetic {
+        let helpers = helpers.filter(|_| arithmetic);
+        let emit_helper = helpers.is_some();
+        if let Some(helpers) = helpers {
             let (a, b) = (self.input, self.output);
             let name = format!("{prefix}_clamp_{}_{loop_top}", helpers.fn_id);
             let def = &mut helpers.code;
@@ -214,7 +216,7 @@ impl Reads {
             def.push_str("}\n#endif\n");
         }
         self.emit_loop(out, view, body, counter, Store::Ordinary(2));
-        if arithmetic {
+        if emit_helper {
             out.push_str("#endif\n");
         }
         out.push_str("                            }\n");

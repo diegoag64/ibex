@@ -1442,6 +1442,22 @@ fn affine_stores_match_interpreter_bits_across_chunks() {
     assert!(c.contains("float _tv = isnan("));
     assert!(c.contains("const uint8_t *restrict _tdp_"));
     assert!(c.contains("(_v + 0x1p52) - 0x1p52"));
+    // Standalone loop fragments have no enclosing module to emit private C helpers.
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let mut fragment = String::new();
+    for id in 0..view.header.num_functions {
+        let fa = ibex_aot::analyze::analyze_function(&view, id).unwrap();
+        for (i, inst) in fa.insts.iter().enumerate() {
+            if let Some(cl) = fa.counted_loops.get(&inst.pc) {
+                ibex_aot::loop_opt::emit_counted_loop(
+                    &mut fragment, &view, &fa.insts, cl, fa.live_in[i],
+                    usize::from(fa.meta.num_regs), false, "standalone", &[],
+                );
+            }
+        }
+    }
+    assert!(fragment.contains("affine typed reads"));
+    assert!(!fragment.contains("standalone_clamp_"));
     // UBSan uses -O0. Also exercise the real optimized conversions.
     for sanitizer in [false, true] {
         check_stepped(&ibc, "affine-stores", sanitizer);
