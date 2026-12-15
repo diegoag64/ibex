@@ -36,6 +36,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:dgram",
     "node:diagnostics_channel",
     #[cfg(unix)]
     "node:dns",

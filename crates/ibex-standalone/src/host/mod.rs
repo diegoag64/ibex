@@ -23,6 +23,8 @@ pub(crate) mod constants;
 pub mod crypto_ops;
 #[cfg(all(feature = "net", unix))]
 mod dns_ops;
+#[cfg(feature = "net")]
+mod dgram_ops;
 pub mod event_loop;
 mod fs_io;
 pub mod fs_ops;
@@ -116,16 +118,6 @@ static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_util
 static CLI_EXTRAS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_extras.ibc"));
 #[cfg(feature = "sqlite")]
 static CLI_SQLITE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_sqlite.ibc"));
-#[cfg(feature = "net")]
-static CLI_NET_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_net.ibc"));
-#[cfg(feature = "net")]
-static CLI_HTTP_CLIENT_IBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_client.ibc"));
-#[cfg(feature = "net")]
-static CLI_HTTP2_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_http2.ibc"));
-#[cfg(feature = "net")]
-static CLI_HTTP_SERVER_IBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc"));
 
 thread_local! {
     pub(crate) static CLI_ARGV: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -375,6 +367,8 @@ impl CliHostHandle {
             }
             #[cfg(feature = "net")]
             HostEvent::Tcp(ev) => tcp_ops::deliver(self, vm, ev),
+            #[cfg(feature = "net")]
+            HostEvent::Datagram(ev) => dgram_ops::deliver(self, vm, ev),
             #[cfg(feature = "net")]
             HostEvent::Http2(ev) => http2_ops::deliver(self, vm, ev),
             #[cfg(all(feature = "net", unix))]
@@ -1061,6 +1055,7 @@ fn install_cli_host_inner(
                 ops.push(("tcpAdopt", tcp_ops::ADOPT));
             }
             ops.extend_from_slice(&[
+                ("dgram", dgram_ops::OP),
                 ("tcpListen", tcp_ops::LISTEN),
                 ("tcpConnect", tcp_ops::CONNECT),
                 ("tcpTlsPair", tcp_ops::TLS_PAIR),
@@ -1183,17 +1178,18 @@ fn install_cli_host_inner(
     #[cfg(feature = "net")]
     let http_server_root = if enable_web_fetch && enable_net {
         for shim in [
-            CLI_NET_IBC,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_net.ibc")) as &[u8],
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_address.ibc")),
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_messages.ibc")),
         ] {
             install(vm, shim)?;
         }
-        let server = install(vm, CLI_HTTP_SERVER_IBC)?;
+        let server = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc")))?;
         let root = vm.push_root(server);
         if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
-            install(vm, CLI_HTTP_CLIENT_IBC)?;
-            install(vm, CLI_HTTP2_IBC)?;
+            install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_dgram.ibc")))?;
+            install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_client.ibc")))?;
+            install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http2.ibc")))?;
         }
         let atom = vm.roots.atoms.intern("__ibex_http_server_handle");
         let global = vm.roots.intrinsics.global_obj;
@@ -1292,6 +1288,8 @@ fn dispatch_cli_host(
         dns_ops::LOOKUP => dns_ops::dispatch(vm, args),
         #[cfg(feature = "net")]
         tcp_ops::LISTEN..=tcp_ops::OPTIONS | tcp_ops::TLS_PAIR => tcp_ops::dispatch(vm, args, op),
+        #[cfg(feature = "net")]
+        dgram_ops::OP => dgram_ops::dispatch(vm, args),
         #[cfg(all(feature = "net", unix))]
         tcp_ops::ADOPT => tcp_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]

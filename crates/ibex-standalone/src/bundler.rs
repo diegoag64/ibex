@@ -316,6 +316,7 @@ pub(crate) fn needs_network(name: &str) -> bool {
     matches!(
         name,
         "node:_http_agent"
+            | "node:dgram"
             | "node:http"
             | "node:http2"
             | "node:https"
@@ -366,6 +367,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:async_hooks", &["AsyncLocalStorage","AsyncResource","createHook","executionAsyncId","triggerAsyncId","executionAsyncResource"]),
     ("node:diagnostics_channel", &["Channel","channel","subscribe","unsubscribe","hasSubscribers","BoundedChannel","boundedChannel","tracingChannel"]),
     ("node:dns/promises", &["lookup","lookupService","getDefaultResultOrder","setDefaultResultOrder","NODATA","FORMERR","SERVFAIL","NOTFOUND","NOTIMP","REFUSED","BADQUERY","BADNAME","BADFAMILY","BADRESP","CONNREFUSED","TIMEOUT","EOF","FILE","NOMEM","DESTRUCTION","BADSTR","BADFLAGS","NONAME","BADHINTS","NOTINITIALIZED","LOADIPHLPAPI","ADDRGETNETWORKPARAMS","CANCELLED"]),
+    ("node:dgram", &["Socket","createSocket"]),
     ("node:events", &["EventEmitter","once","on","EventEmitterAsyncResource","listenerCount","getEventListeners","addAbortListener","getMaxListeners","setMaxListeners","defaultMaxListeners","captureRejections","captureRejectionSymbol","errorMonitor"]),
     ("node:fs", &["constants","watch","watchFile","unwatchFile","Stats","Dir","Dirent","ReadStream","WriteStream","readFile","writeFile","appendFile","exists","stat","statfs","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","cp","glob","access","chmod","chown","lchown","utimes","lutimes","link","symlink","readlink","truncate","open","read","write","readv","writev","close","fstat","fsync","fdatasync","fchmod","fchown","futimes","ftruncate","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","statfsSync","lstatSync","readdirSync","opendirSync","mkdirSync","mkdtempSync","rmSync","rmdirSync","unlinkSync","realpathSync","renameSync","copyFileSync","cpSync","globSync","accessSync","chmodSync","chownSync","lchownSync","utimesSync","lutimesSync","linkSync","symlinkSync","readlinkSync","truncateSync","openSync","readSync","writeSync","readvSync","writevSync","closeSync","fstatSync","fsyncSync","fdatasyncSync","fchmodSync","fchownSync","futimesSync","ftruncateSync","createReadStream","createWriteStream","promises"]),
     ("node:fs/promises", &["constants","watch","readFile","writeFile","appendFile","stat","statfs","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","cp","glob","access","chmod","chown","lchown","utimes","lutimes","link","symlink","readlink","truncate","open"]),

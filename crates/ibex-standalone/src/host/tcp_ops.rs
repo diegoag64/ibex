@@ -773,7 +773,7 @@ pub(super) fn upgrade() -> (u64, oneshot::Sender<Upgrade>) {
     (id, send)
 }
 
-fn addresses(
+pub(super) fn addresses(
     vm: &mut Vm,
     id: u64,
     local: Option<SocketAddr>,
@@ -813,6 +813,12 @@ pub(super) fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value 
         io::ErrorKind::NotFound => "ENOTFOUND",
         #[cfg(unix)]
         _ if err.raw_os_error() == Some(libc::ENOTSOCK) => "ENOTSOCK",
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EMSGSIZE) => "EMSGSIZE",
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::EAFNOSUPPORT) => "EAFNOSUPPORT",
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(libc::ENOBUFS) => "ENOBUFS",
         io::ErrorKind::Unsupported => "ENOTSUP",
         io::ErrorKind::PermissionDenied => "EACCES",
         io::ErrorKind::AddrInUse => "EADDRINUSE",

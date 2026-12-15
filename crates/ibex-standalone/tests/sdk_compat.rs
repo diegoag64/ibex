@@ -149,6 +149,9 @@ callbackify(async () => pipe.read().toString())((err,v) => console.log(err,v));"
 #[path = "sdk_compat/crypto.rs"]
 mod crypto;
 
+#[path = "sdk_compat/dgram.rs"]
+mod dgram;
+
 // @ref LLP 0019.003#51-duplex-tcp — the system resolver must stay live between VM turns.
 #[cfg(unix)]
 #[test]
