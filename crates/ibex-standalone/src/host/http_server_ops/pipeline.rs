@@ -21,6 +21,111 @@ struct Queued {
     admitted: Option<oneshot::Receiver<()>>,
 }
 
+// @ref LLP 0019.003#5-http-server — reject a method as soon as its
+// prefix cannot form a Node request. Hyper accepts extension methods
+// and otherwise waits for the rest of a head that may never arrive.
+#[derive(Clone)]
+pub struct InvalidMethod {
+    pub(super) packet: Vec<u8>,
+    pub(super) parsed: usize,
+    pub(super) expected_space: bool,
+}
+
+pub(super) struct Methods(Vec<Vec<u8>>);
+
+// Keep method state independent of raw-header presentation. A token
+// may span multiple reads, but never retain a header or body here.
+#[derive(Default)]
+struct Prefix {
+    bytes: [u8; 16],
+    len: usize,
+    known: bool,
+    done: bool,
+}
+
+impl Methods {
+    pub(super) fn new(vm: &mut Vm, args: &[Value]) -> Result<Self, Value> {
+        let Some(raw) = args.get(27).filter(|value| value.is_string()) else {
+            return Ok(Self(Vec::new()));
+        };
+        let list = to_string_val(vm, *raw)?;
+        Ok(Self(
+            list.split_ascii_whitespace()
+                .map(|s| s.as_bytes().to_vec())
+                .collect(),
+        ))
+    }
+
+    fn invalid(&self, prefix: &mut Prefix, packet: &[u8], start: usize) -> Option<InvalidMethod> {
+        if prefix.done || self.0.is_empty() {
+            return None;
+        }
+        let first = &packet[start..];
+        if prefix.len == 0
+            && (first.starts_with(b"GET ")
+                || first.starts_with(b"POST ")
+                || first.starts_with(b"HEAD "))
+        {
+            prefix.done = true;
+            return None;
+        }
+        // A method split across reads reports the offset in the failing
+        // packet. Leading empty lines may precede the first token.
+        for (i, &b) in first.iter().enumerate() {
+            if prefix.len == 0 && matches!(b, b'\r' | b'\n') {
+                continue;
+            }
+            if b == b' ' && prefix.known {
+                prefix.done = true;
+                return None;
+            }
+            prefix.bytes[prefix.len] = b;
+            prefix.len += 1;
+            let word = &prefix.bytes[..prefix.len];
+            let mut matched = false;
+            let mut exact = false;
+            for method in &self.0 {
+                if method.starts_with(word) {
+                    matched = true;
+                    exact |= method.len() == prefix.len;
+                }
+            }
+            // The parser also recognizes prefixes of the HTTP/2 preface
+            // and RTSP verbs before it knows the request protocol.
+            if !matched
+                && ![
+                    "PRI",
+                    "DESCRIBE",
+                    "ANNOUNCE",
+                    "SETUP",
+                    "PLAY",
+                    "PAUSE",
+                    "TEARDOWN",
+                    "GET_PARAMETER",
+                    "SET_PARAMETER",
+                    "REDIRECT",
+                    "RECORD",
+                    "FLUSH",
+                ]
+                .iter()
+                .any(|s| s.as_bytes().starts_with(word))
+            {
+                return Some(InvalidMethod {
+                    parsed: start + i,
+                    packet: packet[..packet.len().min(MAX_BYTES)].to_vec(),
+                    expected_space: prefix.known,
+                });
+            }
+            prefix.known = exact;
+            if prefix.len == prefix.bytes.len() {
+                prefix.done = true;
+                return None;
+            }
+        }
+        None
+    }
+}
+
 impl Queued {
     // Poll only up to event delivery. If the listener's dispatch queue
     // fills, the semaphore registers the connection task for a retry.
@@ -50,6 +155,10 @@ pub(super) struct Pipeline {
     waiting: bool,
     streaming: std::sync::Weak<InFlight>,
     enabled: bool,
+    rejected: bool,
+    prefix: Prefix,
+    pub(super) buffered: Vec<u8>,
+    last_head_bytes: usize,
     parsed: usize,
     searched: usize,
     observed: Vec<u8>,
@@ -189,6 +298,7 @@ impl Pipeline {
         connection: Arc<HttpConnection>,
         tx: std::sync::mpsc::Sender<HostEvent>,
         pending: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
+        buffered: Vec<u8>,
     ) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             writer: response::Writer::default(),
@@ -201,6 +311,10 @@ impl Pipeline {
             waiting: false,
             streaming: std::sync::Weak::new(),
             enabled: true,
+            rejected: false,
+            prefix: Prefix::default(),
+            buffered,
+            last_head_bytes: 0,
             parsed: 0,
             searched: 0,
             observed: Vec::new(),
@@ -236,7 +350,6 @@ impl Pipeline {
         if next.is_none() {
             remember_fields(&mut req, &state.observed);
         }
-        state.observed.clear();
         // A fixed length gives the exact offset of the next head. Leave
         // chunk decoding entirely to Hyper.
         state.body_left = if hyper::body::Body::is_end_stream(req.body()) {
@@ -255,6 +368,33 @@ impl Pipeline {
         });
         state.enabled &= eligible(&req);
         state.waiting = state.enabled && !closing(&req);
+        // Only Hyper can establish that the suffix starts another head.
+        // Deliver the failure in the same VM turn as the valid request,
+        // before a pipe's EOF can incorrectly finish a successful reply.
+        if state.waiting
+            && next.is_none()
+            && !state.buffered.is_empty()
+            && let Some(mut error) =
+                state
+                    .cfg
+                    .methods
+                    .invalid(&mut Prefix::default(), &state.buffered, 0)
+        {
+            let n = state.last_head_bytes.min(state.observed.len());
+            if n + error.packet.len() <= MAX_BYTES {
+                error.packet.splice(
+                    ..0,
+                    state.observed[state.observed.len() - n..].iter().copied(),
+                );
+                error.parsed += n;
+            }
+            req.extensions_mut().insert(error);
+            state.rejected = true;
+            state.waiting = false;
+        }
+        state.observed.clear();
+        state.last_head_bytes = 0;
+        state.prefix = Prefix::default();
         let task = if let Some(Queued {
             head,
             information,
@@ -309,6 +449,19 @@ impl Pipeline {
         })
     }
 
+    fn reject(&mut self, error: InvalidMethod) {
+        self.rejected = true;
+        let event = HttpServerEvent::InvalidMethod {
+            id: self.connection.id,
+            error,
+        };
+        let _ = self.tx.send(HostEvent::HttpServer(event));
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.rejected
+    }
+
     pub(super) fn read(
         &mut self,
         cx: &mut Context<'_>,
@@ -333,6 +486,14 @@ impl Pipeline {
                 return Poll::Pending;
             }
             let limit = bytes.len().min(MAX_BYTES);
+            if let Some(error) =
+                self.cfg
+                    .methods
+                    .invalid(&mut Prefix::default(), &bytes[..limit], self.parsed)
+            {
+                self.reject(error);
+                return Poll::Pending;
+            }
             if let Some(n) = boundary(&bytes[self.searched..limit], &[]) {
                 let end = self.searched + n;
                 let Some(mut req) = parse(&bytes[self.parsed..end]).filter(eligible) else {
@@ -402,8 +563,15 @@ impl Pipeline {
             }
             let n = boundary(buf, tail).unwrap_or(buf.len());
             if self.queue.is_empty() {
+                if self.enabled
+                    && let Some(error) = self.cfg.methods.invalid(&mut self.prefix, buf, 0)
+                {
+                    self.reject(error);
+                    return 0;
+                }
                 if self.observed.len() + n <= MAX_BYTES {
                     self.observed.extend_from_slice(&buf[..n]);
+                    self.last_head_bytes = n;
                 } else {
                     self.observed.clear();
                     self.body_left = None;

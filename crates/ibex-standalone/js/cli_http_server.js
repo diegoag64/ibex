@@ -294,6 +294,7 @@ export function init(host, handle) {
       onConnection && options.h2?.settings,
       onConnection && options.h2?.allowHTTP1,
       onConnection && options.h2?.maxSessionMemory,
+      onConnection && handle._ctx.httpHeaders.methods.join(" "),
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
@@ -355,6 +356,8 @@ export function init(host, handle) {
     onHttpRequest: handle._ctx.turn(onHttpRequest),
     onHttpUpload: handle._ctx.turn(onHttpUpload),
     onHttpClientClosed,
+    onHttpInvalidMethod: handle._ctx.turn((id,tcp,packet,parsed,space,reqId) =>
+      handle._ctx.invalidHttpMethod(id,tcp,packet,parsed,space,reqId && !activeReqs.has(reqId))),
     onHttpConnectionClosed,
     onHttpServerStopped(serverId) {
       const server = servers.get(serverId);
@@ -493,6 +496,62 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
   };
   const HttpSocket = httpSocket(ctx.SocketImpl || EventEmitter);
+
+  // @ref LLP 0019.003#5-http-server — a parser error ends HTTP ownership.
+  // A clientError listener can still write a reply on the original socket.
+  ctx.invalidHttpMethod = (id, tcp, packet, parsed, space, sent) => {
+    const socket = connections.get(id);
+    if (!socket || socket.destroyed) return false;
+    const server = socket.server;
+    // The HTTP server still owns socket errors while clientError runs.
+    // A handler can write its own reply and immediately destroy(err).
+    socket.once("error",() => {});
+    let failure;
+    function report(raw, offset, expectedSpace) {
+      const reason = expectedSpace ? "Expected space after method" : "Invalid method encountered";
+      const err = Object.assign(error("HPE_INVALID_METHOD","Parse Error: " + reason), {
+        bytesParsed:offset, reason, rawPacket:Buffer.from(raw),
+      });
+      failure = err;
+      return server.emit("clientError",err,socket);
+    }
+    if (sent || socket._response?._headerSent) {
+      const handled = report(packet,parsed,space);
+      if (sent) socket.end();
+      else socket.destroy(handled ? undefined : failure);
+      return false;
+    }
+    // Stop a pending pipe from committing a normal response on EOF.
+    // The existing transport close notification tears down the response.
+    if (socket._response) socket._response._blocked = true;
+    connections.delete(id);
+    socket.off("timeout",socket._httpTimeout);
+    socket._connectionId = 0;
+    socket.parser = null;
+    ctx.bindUpgradedSocket(socket,tcp,() => {
+      if (socket.destroyed) return;
+      // An adopted socket may have several separately unshifted chunks.
+      // Node feeds each to the parser, even after the first error.
+      let handled = false, start = 0;
+      for (const length of socket._httpPrefixLengths || []) {
+        if (start >= packet.length) break;
+        const end = start + length;
+        if (end > parsed) handled = report(packet.subarray(start,end), Math.max(0,parsed-start), space);
+        start = end;
+      }
+      if (start < packet.length) handled = report(packet.subarray(start),Math.max(0,parsed-start),space);
+      socket._httpPrefixLengths = undefined;
+      if (!handled) {
+        if (!socket.destroyed) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",() => socket.destroy(failure));
+      } else if (!socket.destroyed) {
+        // A listener can leave the failed parser open for more data.
+        socket.on("data",chunk => {
+          if (!socket.writableEnded && !report(chunk,0,false)) socket.destroy(failure);
+        });
+      }
+    });
+    return true;
+  };
 
   function cancelRequest() { this.socket?.destroy(); }
   function detachRequest() {
@@ -925,6 +984,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             if (socket._requests && !socket._response) socket.setTimeout(this.timeout);
             else socket._touch();
             socket._requests = (socket._requests || 0) + 1;
+            socket._httpPrefixLengths = undefined;
           }
           const req = new this._IncomingMessage(socket || null);
           req.httpVersionMajor = 1;
@@ -1026,6 +1086,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe,
           ctx.bindContext ? ctx.bindContext(accept) : accept);
         if (incoming) {
+          if (incoming.readableBuffer.length > 1)
+            incoming._httpPrefixLengths = incoming.readableBuffer.map(chunk => chunk.length);
           incoming.server = null;
           ctx.netTransfer.detach(incoming);
           incoming.server = this;

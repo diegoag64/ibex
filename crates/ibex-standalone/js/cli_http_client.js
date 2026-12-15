@@ -535,7 +535,7 @@ export function init(host, handle) {
       return this;
     }
     _implicitHeader() { this._sendHead(); }
-    _sendHead(length) {
+    _sendHead(length, more = false) {
       if (this.headersSent) return;
       // @ref LLP 0019.003#52-http-client — automatic wire fields do
       // not change the public collection returned by getHeaders().
@@ -565,16 +565,18 @@ export function init(host, handle) {
       let wire = this.method + " " + this.path + " HTTP/1.1\r\n";
       for (const [name,value] of pairs) wire += name + ": " + value + "\r\n";
       this.headersSent = true;
-      this._enqueue(Buffer.from(wire + "\r\n", "latin1"));
+      // @ref LLP 0019.003#52-http-client — the first write and its
+      // implicit head share a flush, including on an assigned socket.
+      this._enqueue(Buffer.from(wire + "\r\n", "latin1"), undefined, more);
     }
     flushHeaders() { if (!this.destroyed) this._sendHead(); }
     cork() { this.writableCorked++; }
     uncork() { if (this.writableCorked) this.writableCorked--; this._flush(); }
-    _enqueue(data, cb) {
+    _enqueue(data, cb, more = false) {
       this.writableLength += data.length;
       this._pending++;
       this._queue.push({data, cb});
-      this._flush();
+      if (!more) this._flush();
     }
     _flush() {
       if (!this.socket || this.writableCorked || this.destroyed) return;
@@ -613,7 +615,7 @@ export function init(host, handle) {
         return false;
       }
       const data = bodyBytes(chunk, encoding);
-      this._sendHead();
+      this._sendHead(undefined, data.length > 0);
       if (!data.length) {
         if (callback) proc.nextTick(callback);
         return true;
@@ -638,7 +640,7 @@ export function init(host, handle) {
       if (this.destroyed || this.writableEnded) return this;
       const data = chunk == null ? null : bodyBytes(chunk, encoding);
       if (callback) this._endCallbacks.push(callback);
-      this._sendHead(data?.length || 0);
+      this._sendHead(data?.length || 0, !!data?.length);
       if (data) this.write(data);
       if (this.chunkedEncoding) this._enqueue(Buffer.from("0\r\n" + this._trailerBlock() + "\r\n", "latin1"));
       this.writableEnded = true;

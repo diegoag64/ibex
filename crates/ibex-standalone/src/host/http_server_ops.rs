@@ -100,6 +100,7 @@ pub enum HttpServerEvent {
     Request {
         server_id: u64,
         connection: Option<Arc<HttpConnection>>,
+        following: Option<pipeline::InvalidMethod>,
         req_id: u64,
         minor: u8,
         method: String,
@@ -109,6 +110,10 @@ pub enum HttpServerEvent {
         body: Option<Vec<u8>>,
         _body_permits: Vec<OwnedSemaphorePermit>,
         _dispatch_permit: OwnedSemaphorePermit,
+    },
+    InvalidMethod {
+        id: u64,
+        error: pipeline::InvalidMethod,
     },
     Upload {
         id: u64,
@@ -154,6 +159,7 @@ impl HttpServerControl {
 }
 
 struct ServerConfig {
+    methods: pipeline::Methods,
     h2: Option<connection::Http2>,
     limits: connection::Limits,
     socket: connection::SocketOptions,
@@ -635,6 +641,7 @@ async fn handle_hyper_request(
     }
 
     let method = req.method().as_str().to_string();
+    let following = req.extensions_mut().remove::<pipeline::InvalidMethod>();
     let minor = u8::from(req.version() == http::Version::HTTP_11);
     let upgrade = connection.as_ref().filter(|_| {
         tunnel.is_some() || req.version() == http::Version::HTTP_11
@@ -733,6 +740,7 @@ async fn handle_hyper_request(
     if event_tx
         .send(HostEvent::HttpServer(HttpServerEvent::Request {
             server_id: cfg.server_id,
+            following,
             connection: connection.clone(),
             streaming,
             req_id,
@@ -1012,6 +1020,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             Ok(Value::UNDEFINED)
         }
         OP_HTTP_SRV_LISTEN => {
+            let methods = pipeline::Methods::new(vm, args)?;
             let h2 = connection::Http2::options(vm, args)?;
             let tls = if args.get(8).and_then(|v| v.as_bool()) == Some(true) {
                 Some(match &h2 {
@@ -1064,6 +1073,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 None
             };
             let cfg = Arc::new(ServerConfig {
+                methods,
                 h2,
                 limits: connection::Limits::new(args),
                 socket: connection::SocketOptions::new(args, node_http),
@@ -1352,16 +1362,14 @@ pub fn handle_http_server_event(
             server_id,
             connection,
             _permit,
-        } => {
-            if let Some(root) = server_handle_root {
-                connection::deliver(vm, root, server_id, connection)?;
-            } else {
-                connection.close.notify_one();
-            }
+        } => connection::deliver(vm, server_handle_root, server_id, connection)?,
+        HttpServerEvent::InvalidMethod { id, error } => {
+            connection::invalid_method(vm, server_handle_root, id, 0, error)?
         }
         HttpServerEvent::Request {
             server_id,
             connection,
+            following,
             req_id,
             minor,
             method,
@@ -1429,6 +1437,10 @@ pub fn handle_http_server_event(
                 ];
                 let _ = scope.vm().call_value(fn_val, Value::UNDEFINED, &args);
             }
+            if let Some(error) = following {
+                connection::invalid_method(scope.vm(), server_handle_root,
+                    connection_id, req_id, error)?;
+            }
         }
         HttpServerEvent::Upload { id, part } => {
             if let Some(root) = server_handle_root {
@@ -1453,18 +1465,7 @@ pub fn handle_http_server_event(
                 }
             }
         }
-        HttpServerEvent::ConnectionClosed { id } => {
-            HTTP_CONNECTIONS.with(|m| m.borrow_mut().remove(&id));
-            if let Some(root_idx) = server_handle_root {
-                let srv_obj = vm.root_at(root_idx);
-                let key = vm.roots.atoms.intern("onHttpConnectionClosed");
-                let callback = get_prop_by_atom(vm, srv_obj, key);
-                if callback.is_object() {
-                    let _ =
-                        vm.call_value(callback, Value::UNDEFINED, &[Value::from_f64(id as f64)]);
-                }
-            }
-        }
+        HttpServerEvent::ConnectionClosed { id } => connection::closed(vm, server_handle_root, id),
         HttpServerEvent::ResponseFlushed {
             server_id: _,
             req_id: _,

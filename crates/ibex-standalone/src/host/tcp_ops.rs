@@ -173,10 +173,19 @@ impl Task {
     {
         let Self { id, tx, cancel } = self;
         net_runtime_spawn(async move {
+            tokio::pin!(work);
             let result = tokio::select! {
                 biased;
-                _ = cancel => Ok(()),
-                result = work => result,
+                stop = cancel => {
+                    // @ref LLP 0019.003#51-duplex-tcp — give a submitted
+                    // write one nonblocking poll on explicit destroy().
+                    if stop.is_ok() {
+                        use futures_util::FutureExt;
+                        let _ = work.as_mut().now_or_never();
+                    }
+                    Ok(())
+                },
+                result = &mut work => result,
             };
             if let Err(e) = result {
                 let _ = tx.send(HostEvent::Tcp(TcpEvent(id, Notice::Error(syscall, e))));
@@ -1155,7 +1164,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 if op == SET_REF {
                     handle.refed = boolean(1);
                 } else if op == CLOSE {
-                    let _cancel = handle.cancel.take();
+                    if let Some(cancel) = handle.cancel.take()
+                        && handle.writing
+                        && !boolean(1)
+                    {
+                        let _ = cancel.send(());
+                    }
                     #[cfg(unix)]
                     handle.shared.take();
                     handle.path.take();

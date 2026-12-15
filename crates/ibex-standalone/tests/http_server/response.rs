@@ -1,6 +1,188 @@
 //! @ref LLP 0019.003#5-http-server — status lines and headers over HTTP/1.
 use super::check_http_client;
 
+// @ref LLP 0019.003#5-http-server — An unframed GET write starts the next method.
+#[test]
+fn unfinished_get_pipeline_closes_both_ends() {
+    check_http_client(
+        "unfinished_get_pipeline_closes_both_ends.cjs",
+        r#"const http = require("node:http");
+const assert = require("node:assert/strict");
+const {Readable,pipeline} = require("node:stream");
+const guard = setTimeout(()=>{ throw Error("pipeline stalled") },5000);
+let finished = 0;
+function check() {
+  if (++finished === 3) server.close(()=>{clearTimeout(guard);console.log("ok")});
+}
+const server = http.createServer((req,res) => {
+  assert.equal(req.method,"GET");
+  assert.equal(req.headers["content-length"],undefined);
+  assert.equal(req.headers["transfer-encoding"],undefined);
+  res.on("finish",()=>{throw Error("unfinished reply emitted finish")});
+  pipeline(req,res,err=>{
+    assert.equal(err?.code,"ERR_STREAM_PREMATURE_CLOSE");
+    assert.equal(res.writableFinished,false);
+    check();
+  });
+});
+server.listen(0,"127.0.0.1",()=>{
+  const req = http.request({host:"127.0.0.1",port:server.address().port});
+  let sent = false;
+  const src = new Readable({read(){
+    if (!sent) { sent = true; this.push("hello"); }
+  }});
+  req.on("response",res=>{
+    assert.equal(res.statusCode,400);
+    res.resume();
+    res.on("end",check);
+  });
+  pipeline(src,req,err=>{
+    assert.equal(err?.code,"ERR_STREAM_PREMATURE_CLOSE");
+    assert(src.destroyed);
+    check();
+  });
+});
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — Keep the original socket available for a clientError reply.
+#[test]
+fn client_error_returns_the_socket_to_the_listener() {
+    check_http_client(
+        "client_error_returns_the_socket_to_the_listener.cjs",
+        r#"const http = require("node:http");
+const net = require("node:net");
+const assert = require("node:assert/strict");
+const guard = setTimeout(()=>{ throw Error("server stalled") },5000);
+let socket, errors = 0;
+const server = http.createServer(()=>{throw Error("invalid dispatch")});
+server.on("connection",s=>{
+  socket=s;
+  s.on("error",()=>{ throw Error("unexpected error after clientError") });
+});
+server.on("clientError",(err,s)=>{
+  assert.equal(s,socket);
+  assert.equal(err.code,"HPE_INVALID_METHOD");
+  assert.equal(err.bytesParsed,2);
+  assert.equal(err.message,"Parse Error: Invalid method encountered");
+  assert.equal(err.rawPacket.toString(),"GEX /\r\n");
+  errors++;
+  s.end("HTTP/1.1 400 Custom\r\nConnection: close\r\n\r\n");
+});
+server.listen(0,"127.0.0.1",()=>{
+  const client = net.connect(server.address().port,"127.0.0.1",()=>client.end("GEX /\r\n"));
+  let received = "";
+  client.on("data",chunk=>{ received += chunk });
+  client.on("end",()=>{
+    assert.equal(errors,1);
+    assert.equal(received,"HTTP/1.1 400 Custom\r\nConnection: close\r\n\r\n");
+    server.close(()=>{clearTimeout(guard);console.log("ok")});
+  });
+});
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — Deliver a framework's reply before closing the socket.
+#[test]
+fn client_error_write_then_destroy_delivers_one_response() {
+    check_http_client(
+        "client_error_write_destroy.cjs",
+        r#"const http = require("node:http");
+const net = require("node:net");
+const assert = require("node:assert/strict");
+const guard = setTimeout(()=>{ throw Error("reply stalled") },5000);
+const reply = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+let visits = 0, errors = 0, observed = 0;
+const server = http.createServer((req,res)=>{ visits++; res.end("ready") });
+server.on("connection",socket=>{
+  if (errors % 2) socket.on("error",e=>{
+    assert.equal(e.code,"HPE_INVALID_METHOD");
+    observed++;
+  });
+});
+server.on("clientError",(err,socket)=>{
+  assert.equal(err.code,"HPE_INVALID_METHOD");
+  errors++;
+  socket.write(reply);
+  socket.destroy(err);
+});
+function send(i) {
+  const reused = i >= 4;
+  let data = "", waiting = reused;
+  const client = net.connect(server.address().port,"127.0.0.1",()=>{
+    client.write(reused ? "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" : "GEX /\r\n");
+  });
+  client.on("data",chunk=>{
+    data += chunk;
+    if (waiting && data.endsWith("ready")) {
+      waiting = false;
+      data = "";
+      client.write("GEX /\r\n");
+    }
+  });
+  client.on("end",()=>{
+    assert.equal(data,reply);
+    if (i < 7) return send(i+1);
+    server.close(()=>{
+      assert.deepEqual([visits,errors,observed],[4,8,4]);
+      clearTimeout(guard);
+      console.log("ok");
+    });
+  });
+}
+server.listen(0,"127.0.0.1",()=>send(0));
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — An upload can contain blank lines and arbitrary bytes.
+#[test]
+fn pipeline_preserves_fixed_and_chunked_uploads() {
+    check_http_client(
+        "pipeline_preserves_fixed_and_chunked_uploads.cjs",
+        r#"const http = require("node:http");
+const net = require("node:net");
+const assert = require("node:assert/strict");
+const guard = setTimeout(()=>{ throw Error("incomplete exchange") },5000);
+const data = "hello\r\n\r\npayload";
+const seen = [];
+const server = http.createServer((req,res)=>{
+  let body = "";
+  req.on("data",part=>{body+=part});
+  req.on("end",()=>{
+    assert.equal(body,req.method==="POST"?data:"");
+    seen.push(req.url);
+    res.end("ok");
+  });
+});
+server.on("clientError",e=>{throw e});
+server.listen(0,"127.0.0.1",()=>{
+  const header = " HTTP/1.1\r\nHost: localhost\r\n";
+  const a = "POST /a"+header+"Content-Length: "+data.length+"\r\n\r\n"+data;
+  const b = "POST /b"+header+"Transfer-Encoding: chunked\r\n\r\n"+
+    data.length.toString(16)+"\r\n"+data+"\r\n0\r\n\r\n";
+  const c = "PROPFIND /c"+header+"Connection: close\r\n\r\n";
+  const sock = net.connect(server.address().port,"127.0.0.1",()=>{
+    sock.write(a+b+c);
+  });
+  let wire = "";
+  sock.on("data",part=>{wire+=part});
+  sock.on("end",()=>{
+    assert.equal(wire.split("200 OK").length,4);
+    assert.deepEqual(seen.sort(),["/a","/b","/c"]);
+    server.close(()=>{clearTimeout(guard);console.log("ok")});
+  });
+});
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#41-file-io — Revalidate even on the next hop of a redirect.
 #[test]
 fn file_blob_redirects_reopen_the_original_ranges() {

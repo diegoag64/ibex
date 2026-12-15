@@ -274,7 +274,6 @@ impl Drop for Exchange {
 // Only observe an actual read. Idle keep-alive time does not count
 // towards the next header deadline. Hyper remains the sole HTTP parser.
 struct Tracked {
-    buffered: Vec<u8>,
     blocked_reader: Option<std::task::Waker>,
     pipeline: Arc<Mutex<pipeline::Pipeline>>,
     tail: [u8; 4],
@@ -289,32 +288,43 @@ impl AsyncRead for Tracked {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         let mut pipe = this.pipeline.lock().unwrap();
+        if pipe.stopped() {
+            return Poll::Pending;
+        }
         if pipe.holding() {
-            let result = pipe.read(cx, &mut this.io, &mut this.buffered, buf);
-            if result.is_pending() && !this.buffered.is_empty() {
+            let mut bytes = std::mem::take(&mut pipe.buffered);
+            let result = pipe.read(cx, &mut this.io, &mut bytes, buf);
+            pipe.buffered = bytes;
+            if result.is_pending() && !pipe.buffered.is_empty() {
                 this.blocked_reader = Some(cx.waker().clone());
             }
             return result;
         }
         this.blocked_reader = None;
         let n = buf.filled().len();
-        let result = if this.buffered.is_empty() {
+        let result = if pipe.buffered.is_empty() {
             let result = Pin::new(&mut this.io).poll_read(cx, buf);
             let bytes = &buf.filled()[n..];
             let len = pipe.split(bytes, &this.tail);
             if len < bytes.len() {
-                this.buffered.extend_from_slice(&bytes[len..]);
+                pipe.buffered.extend_from_slice(&bytes[len..]);
                 buf.set_filled(n + len);
             }
             result
         } else {
-            let max = buf.remaining().min(this.buffered.len());
-            let len = pipe.split(&this.buffered[..max], &this.tail);
-            buf.put_slice(&this.buffered[..len]);
-            this.buffered.drain(..len);
+            let mut bytes = std::mem::take(&mut pipe.buffered);
+            let max = buf.remaining().min(bytes.len());
+            let len = pipe.split(&bytes[..max], &this.tail);
+            buf.put_slice(&bytes[..len]);
+            bytes.drain(..len);
+            pipe.buffered = bytes;
             pipe.consumed(len);
             Poll::Ready(Ok(()))
         };
+        if pipe.stopped() {
+            return Poll::Pending;
+        }
+        let ahead = !pipe.buffered.is_empty();
         drop(pipe);
         let bytes = &buf.filled()[n..];
         if !bytes.is_empty() {
@@ -323,8 +333,7 @@ impl AsyncRead for Tracked {
             let take = bytes.len().min(4);
             self.tail.rotate_left(take);
             self.tail[4 - take..].copy_from_slice(&bytes[bytes.len() - take..]);
-            let partial = !self.buffered.is_empty()
-                || (self.tail != *b"\r\n\r\n" && !self.tail.ends_with(b"\n\n"));
+            let partial = ahead || (self.tail != *b"\r\n\r\n" && !self.tail.ends_with(b"\n\n"));
             self.connection.read(partial);
         }
         result
@@ -524,12 +533,12 @@ impl Listener {
             .title_case_headers(true)
             .auto_date_header(false)
             .writev(false);
-        let pipeline = pipeline::Pipeline::new(cfg.clone(), c.clone(), tx.clone(), pending);
+        let pipeline =
+            pipeline::Pipeline::new(cfg.clone(), c.clone(), tx.clone(), pending, buffered);
         let mut io = Tracked {
             io,
             connection: c.clone(),
             pipeline: pipeline.clone(),
-            buffered,
             blocked_reader: None,
             tail: [0; 4],
         };
@@ -560,7 +569,11 @@ impl Listener {
                 let parts = conn.into_parts();
                 let tracked = parts.io.into_inner();
                 let mut head = parts.read_buf.to_vec();
-                head.extend_from_slice(&tracked.buffered);
+                let state = pipeline.lock().unwrap();
+                if !state.stopped() {
+                    head.extend_from_slice(&state.buffered);
+                }
+                drop(state);
                 let _ = sender.send(Upgrade {
                     io: tracked.io,
                     stream: raw,
@@ -577,12 +590,12 @@ impl Listener {
                     // path for dropRequest, preserving the connection slot.
                     let parts = conn.into_parts();
                     io = parts.io.into_inner();
-                    if !io.buffered.is_empty() {
-                        let mut bytes = parts.read_buf.to_vec();
-                        bytes.extend_from_slice(&io.buffered);
-                        io.buffered = bytes;
-                    } else {
-                        io.buffered = parts.read_buf.to_vec();
+                    if !parts.read_buf.is_empty() {
+                        pipeline
+                            .lock()
+                            .unwrap()
+                            .buffered
+                            .splice(..0, parts.read_buf.iter().copied());
                     }
                     continue;
                 }
@@ -609,12 +622,76 @@ impl Listener {
     }
 }
 
+pub(super) fn closed(vm: &mut Vm, root: Option<usize>, id: u64) {
+    HTTP_CONNECTIONS.with(|m| m.borrow_mut().remove(&id));
+    if let Some(root) = root {
+        let obj = vm.root_at(root);
+        let key = vm.roots.atoms.intern("onHttpConnectionClosed");
+        let callback = get_prop_by_atom(vm, obj, key);
+        if callback.is_object() {
+            let _ = vm.call_value(callback, Value::UNDEFINED, &[Value::from_f64(id as f64)]);
+        }
+    }
+}
+
+// @ref LLP 0019.003#5-http-server — on a parser error the listener may
+// write a custom reply. Transfer the existing transport and permit just
+// as for CONNECT. Never feed rejected input back to an HTTP handler.
+pub(super) fn invalid_method(
+    vm: &mut Vm,
+    root: Option<usize>,
+    id: u64,
+    request: u64,
+    error: pipeline::InvalidMethod,
+) -> Result<(), VmError> {
+    let Some(c) = HTTP_CONNECTIONS.with_borrow(|m| m.get(&id).cloned()) else {
+        return Ok(());
+    };
+    let Some(root) = root else {
+        c.close.notify_one();
+        return Ok(());
+    };
+    let mut scope = vm.root_scope();
+    let packet =
+        super::super::alloc_u8_array(scope.vm(), error.packet).map_err(|_| VmError::OutOfMemory)?;
+    let packet = scope.root(packet);
+    let key = scope.vm().roots.atoms.intern("onHttpInvalidMethod");
+    let obj = scope.vm_ref().root_at(root);
+    let callback = get_prop_by_atom(scope.vm(), obj, key);
+    let (tcp, sender) = tcp_ops::upgrade();
+    let args = [
+        Value::from_f64(id as f64),
+        Value::from_f64(tcp as f64),
+        scope.get(packet),
+        Value::from_f64(error.parsed as f64),
+        Value::from_bool(error.expected_space),
+        Value::from_f64(request as f64),
+    ];
+    if scope
+        .vm()
+        .call_value(callback, Value::UNDEFINED, &args)
+        .ok()
+        == Some(Value::TRUE)
+    {
+        *c.upgrade.lock().unwrap() = Some(sender);
+        HTTP_CONNECTIONS.with_borrow_mut(|m| m.remove(&id));
+        c.close.notify_one();
+    } else {
+        c.drain();
+    }
+    Ok(())
+}
+
 pub(super) fn deliver(
     vm: &mut Vm,
-    root: usize,
+    root: Option<usize>,
     server_id: u64,
     c: Arc<HttpConnection>,
 ) -> Result<(), VmError> {
+    let Some(root) = root else {
+        c.close.notify_one();
+        return Ok(());
+    };
     HTTP_CONNECTIONS.with(|m| m.borrow_mut().insert(c.id, c.clone()));
     let mut scope = vm.root_scope();
     let addresses = if let Some((local, peer)) = c.endpoints {
