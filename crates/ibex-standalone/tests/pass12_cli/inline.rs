@@ -372,6 +372,86 @@ console.log("ok");
     assert_eq!(run(&dir, &["-"], Some(source)), "ok\n");
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — a patch changes
+// the default immediately. Existing named imports wait for an explicit sync.
+#[test]
+fn sync_builtin_exports_updates_named_imports_without_changing_the_keys() {
+    let dir = TempDir::new("sync-builtin");
+    let source = r#"
+import assert from "node:assert/strict";
+import {createRequire, syncBuiltinESMExports as sync} from "node:module";
+import {readFileSync as read} from "node:fs";
+import * as ns from "fs";
+const require = createRequire(import.meta.url);
+const fs = require("fs");
+const original = read;
+assert.equal(require("module").syncBuiltinESMExports, sync);
+assert.equal(ns.default, fs);
+const replacement = () => "patched";
+fs.readFileSync = replacement;
+fs.extra = 1;
+assert.equal(read, original);
+assert.equal(sync(), undefined);
+assert.equal(read(), "patched");
+assert.equal(ns.readFileSync, replacement);
+assert.ok(!("extra" in ns));
+delete fs.readFileSync;
+assert.equal(read, replacement);
+sync();
+assert.ok("readFileSync" in ns);
+assert.equal(read, undefined);
+let count = 0;
+Object.defineProperty(fs, "readFileSync", {configurable:true, get() { return ++count; }});
+sync();
+assert.equal(read, 1);
+assert.equal(ns.readFileSync, 1);
+sync();
+assert.equal(read, 2);
+Object.defineProperty(fs, "readFileSync", {value:original});
+sync();
+assert.equal(read, original);
+console.log("ok");
+"#;
+    assert_eq!(run(&dir, &["--input-type=module", "-e", source], None), "ok\n");
+}
+
+#[test]
+fn computed_builtin_import_shares_bindings_with_a_later_graph() {
+    let dir = TempDir::new("sync-later");
+    fs::write(
+        dir.path().join("later.mjs"),
+        r#"export * as fs from "node:fs"; export { readFile as read } from "node:fs";"#,
+    )
+    .unwrap();
+    let source = r#"
+const assert = require("node:assert/strict");
+const {syncBuiltinESMExports:sync} = require("module");
+const fs = require("fs");
+const original = fs.readFile;
+let reads = 0;
+Object.defineProperty(fs, "readFile", {configurable:true, get() { reads++; return original; }});
+sync();
+assert.equal(reads, 0);
+(async () => {
+  const id = "fs";
+  const ns = await import(id);
+  const name = "./later.mjs";
+  const later = await import(name);
+  assert.equal(later.fs, ns);
+  assert.equal(later.read, original);
+  assert.equal(reads, 1);
+  const patch = () => 42;
+  Object.defineProperty(fs, "readFile", {value:patch});
+  assert.equal(later.read, original);
+  sync();
+  assert.equal(ns.readFile, patch);
+  assert.equal(later.read(), 42);
+  console.log("ok");
+})();
+"#;
+    assert_eq!(run(&dir, &["-e", source], None), "ok\n");
+}
+
 // @ref LLP 0019.003#6-source-loader — test the process environment before
 // compilation, including eager imports and the automatic bundler retry.
 #[test]

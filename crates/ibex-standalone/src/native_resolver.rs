@@ -657,7 +657,9 @@ impl StandaloneResolver {
         }
 
         // 1. Entry module
-        if req.importer_id.is_none() {
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — a builtin
+        // entry in a loader graph uses the same bridge as a dependency.
+        if req.importer_id.is_none() && !matches!(self.mode, GraphMode::Hooks(_)) {
             if self.inline_entry.is_none() && is_ibx_ts_path(&self.entry_canon) {
                 let msg = format!(
                     "ibex: cannot execute `{}` directly (`.ibx.ts` kernels are pure ESM libraries with no top-level side effects); import it from a `.ts` entrypoint or run `ibex3c --ibx --test {}`",
@@ -788,22 +790,7 @@ impl StandaloneResolver {
             let key = if commonjs && can_defer { spec } else { &norm };
             return Ok(ResolvedModule {
                 id: format!("__ibex_node/{key}.{ext}"),
-                source: {
-                    let src = node_bridge(&norm, commonjs);
-                    if !commonjs && norm == "node:module" && !matches!(self.mode, GraphMode::Closed) {
-                        if cfg!(feature = "workers") {
-                            src + "export const {register,registerHooks}=__m;\n"
-                        } else {
-                            src + "export const {registerHooks}=__m;\n"
-                        }
-                    } else if !commonjs && norm == "node:worker_threads" && !matches!(self.mode, GraphMode::Closed) {
-                        if cfg!(feature = "workers") {
-                            src + "export const {Worker,moveMessagePortToContext}=__m;\n"
-                        } else {
-                            src + "export const {moveMessagePortToContext}=__m;\n"
-                        }
-                    } else { src }
-                },
+                source: node_bridge(&norm, commonjs, !matches!(self.mode, GraphMode::Closed)),
                 format,
                 package_id: "node".into(),
                 side_effects: false,

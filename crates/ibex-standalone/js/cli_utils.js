@@ -1478,7 +1478,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     if (typeof dir !== "string") throw argumentTypeError("paths[0]", "string", dir);
     return nodeModulePaths(pathResolve(dir));
   };
-  Object.assign(Module, { Module, createRequire, isBuiltin });
+  Object.assign(Module, { Module, createRequire, isBuiltin, syncBuiltinESMExports:handle._ctx.syncBuiltinESMExports });
   modules["node:module"] = Module;
   // Optional shims have already registered. Freeze the name table, keeping exports mutable.
   for (const key of ["process", "Buffer", "Ibex", "__ibex_drain_ticks", "__ibex_node_modules",

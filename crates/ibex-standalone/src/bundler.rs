@@ -361,7 +361,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:assert/strict", &["Assert","partialDeepStrictEqual","strict","ifError","match","doesNotMatch","equal","notEqual","deepEqual","notDeepEqual","ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","rejects","doesNotThrow","doesNotReject","AssertionError","fail"]),
     ("node:buffer", &["Buffer","atob","btoa","isUtf8","isAscii","transcode","kMaxLength","kStringMaxLength","INSPECT_MAX_BYTES","constants","Blob","File","resolveObjectURL"]),
     ("node:child_process", &["ChildProcess","spawnSync","execFileSync","execSync","spawn","execFile","exec","fork"]),
-    ("node:cluster", &["Worker","isPrimary","isMaster","isWorker","worker","workers","settings","schedulingPolicy","SCHED_RR","SCHED_NONE","setupPrimary","setupMaster","fork","disconnect"]),
+    ("node:cluster", &["Worker","isPrimary","isMaster","isWorker","worker","workers","settings","schedulingPolicy","SCHED_RR","SCHED_NONE","setupPrimary","setupMaster","fork","disconnect","_events","_eventsCount","_maxListeners"]),
     ("node:console", &["Console","log","info","warn","error","debug","dir","dirxml","trace","assert","time","timeEnd","timeLog","count","countReset","clear","group","groupCollapsed","groupEnd","table"]),
     ("node:crypto", &["hash","getRandomValues","randomBytes","randomFill","randomFillSync","randomUUID","randomUUIDv7","randomInt","timingSafeEqual",
         "generateKey","generateKeySync","constants","publicEncrypt","privateDecrypt","diffieHellman",
@@ -376,7 +376,8 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
         "resolveTxt","resolveSrv","resolvePtr","resolveNaptr","resolveSoa","getDefaultResultOrder","setDefaultResultOrder","NODATA","FORMERR","SERVFAIL","NOTFOUND","NOTIMP","REFUSED","BADQUERY","BADNAME","BADFAMILY","BADRESP","CONNREFUSED","TIMEOUT","EOF","FILE","NOMEM","DESTRUCTION","BADSTR","BADFLAGS","NONAME","BADHINTS","NOTINITIALIZED","LOADIPHLPAPI","ADDRGETNETWORKPARAMS","CANCELLED"]),
     ("node:dgram", &["Socket","createSocket"]),
     ("node:events", &["EventEmitter","once","on","EventEmitterAsyncResource","listenerCount","getEventListeners","addAbortListener","getMaxListeners","setMaxListeners","defaultMaxListeners","captureRejections","captureRejectionSymbol","errorMonitor"]),
-    ("node:fs", &["constants","watch","watchFile","unwatchFile","Stats","Dir","Dirent","ReadStream","WriteStream","readFile","writeFile","appendFile","exists","stat","statfs","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","cp","glob","access","chmod","chown","lchown","utimes","lutimes","link","symlink","readlink","truncate","open","openAsBlob","read","write","readv","writev","close","fstat","fsync","fdatasync","fchmod","fchown","futimes","ftruncate","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","statfsSync","lstatSync","readdirSync","opendirSync","mkdirSync","mkdtempSync","mkdtempDisposableSync","rmSync","rmdirSync","unlinkSync","realpathSync","renameSync","copyFileSync","cpSync","globSync","accessSync","chmodSync","chownSync","lchownSync","utimesSync","lutimesSync","linkSync","symlinkSync","readlinkSync","truncateSync","openSync","readSync","writeSync","readvSync","writevSync","closeSync","fstatSync","fsyncSync","fdatasyncSync","fchmodSync","fchownSync","futimesSync","ftruncateSync","createReadStream","createWriteStream","promises"]),
+    ("node:fs", &["FileReadStream","FileWriteStream","_toUnixTimestamp",
+        "constants","watch","watchFile","unwatchFile","Stats","Dir","Dirent","ReadStream","WriteStream","readFile","writeFile","appendFile","exists","stat","statfs","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","cp","glob","access","chmod","chown","lchown","utimes","lutimes","link","symlink","readlink","truncate","open","openAsBlob","read","write","readv","writev","close","fstat","fsync","fdatasync","fchmod","fchown","futimes","ftruncate","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","statfsSync","lstatSync","readdirSync","opendirSync","mkdirSync","mkdtempSync","mkdtempDisposableSync","rmSync","rmdirSync","unlinkSync","realpathSync","renameSync","copyFileSync","cpSync","globSync","accessSync","chmodSync","chownSync","lchownSync","utimesSync","lutimesSync","linkSync","symlinkSync","readlinkSync","truncateSync","openSync","readSync","writeSync","readvSync","writevSync","closeSync","fstatSync","fsyncSync","fdatasyncSync","fchmodSync","fchownSync","futimesSync","ftruncateSync","createReadStream","createWriteStream","promises"]),
     ("node:fs/promises", &["constants","watch","mkdtempDisposable","readFile","writeFile","appendFile","stat","statfs","lstat","readdir","opendir","mkdir","mkdtemp","rm","rmdir","unlink","realpath","rename","copyFile","cp","glob","access","chmod","chown","lchown","utimes","lutimes","link","symlink","readlink","truncate","open"]),
     ("node:http2", &["connect","createServer","createSecureServer","constants","sensitiveHeaders","Http2ServerRequest",
         "Http2ServerResponse","getDefaultSettings","getPackedSettings","getUnpackedSettings"]),
@@ -385,7 +386,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:http", &["METHODS","STATUS_CODES","Agent","ClientRequest","OutgoingMessage","get","request","globalAgent","maxHeaderSize","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse",
         "WebSocket","CloseEvent","MessageEvent"]),
     ("node:https", &["Agent","request","get","globalAgent","Server","createServer"]),
-    ("node:module", &["Module","createRequire","builtinModules","isBuiltin","SourceMap","_nodeModulePaths",
+    ("node:module", &["Module","createRequire","builtinModules","isBuiltin","syncBuiltinESMExports","SourceMap","_nodeModulePaths",
         "_resolveFilename","_resolveLookupPaths","_findPath","_load","_initPaths","_extensions","_cache","globalPaths",
         "findSourceMap","getSourceMapsSupport","setSourceMapsSupport","runMain","_preloadModules"]),
     ("node:net", &["Server","Socket","Stream","SocketAddress","BlockList","createServer","createConnection","connect","isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
@@ -395,6 +396,8 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:path/win32", PATH_EXPORTS),
     ("node:perf_hooks", &["performance","Performance","createHistogram","monitorEventLoopDelay","PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver","PerformanceObserverEntryList","PerformanceResourceTiming"]),
     ("node:process", &["report","cpuUsage","threadCpuUsage","resourceUsage","constrainedMemory","availableMemory","kill","ref","unref",
+        "setSourceMapsEnabled","sourceMapsEnabled","_kill","_events","_eventsCount","_maxListeners",
+        "addListener","prependListener","removeAllListeners","removeListener",
         "getActiveResourcesInfo","loadEnvFile","getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","ppid","platform","arch","version","versions","release","title","exitCode","stdin","stdout","stderr","openStdin","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
     ("node:punycode", &["ucs2","encode","decode","toASCII","toUnicode"]),
     ("node:querystring", &["unescapeBuffer","unescape","escape","stringify","encode","parse","decode"]),
@@ -432,7 +435,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
 ];
 
 /// @ref LLP 0019.003#3-built-in-identity-and-discovery — require returns the value, never its namespace.
-pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
+pub(crate) fn node_bridge(name: &str, commonjs: bool, source_loader: bool) -> String {
     let mut src = format!("const __m = globalThis.__ibex_node_modules[{name:?}];\n");
     // @ref LLP 0019.003#63-script-contexts — inline programs share the file
     // resolver but have no script compiler. Fail like a computed require.
@@ -451,29 +454,55 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
         return src;
     }
     src.push_str("export default __m;\n");
+    let mut exports = Vec::new();
     if name == "node:constants" {
-        for key in crate::host::constants::exports() {
-            src.push_str(&format!("export const {key} = __m.{key};\n"));
-        }
-        return src;
-    }
-    let name = match name {
-        "node:sys" => "node:util",
-        "node:dns" => {
-            for key in ["promises", "ADDRCONFIG", "ALL", "V4MAPPED"] {
-                src.push_str(&format!("export const {key} = __m.{key};\n"));
+        exports.extend(crate::host::constants::exports());
+    } else {
+        let key = match name {
+            "node:sys" => "node:util",
+            "node:dns" => {
+                exports.extend(["promises", "ADDRCONFIG", "ALL", "V4MAPPED"]);
+                "node:dns/promises"
             }
-            "node:dns/promises"
-        }
-        _ => name,
-    };
-    let (_, exports) = NODE_NAMED_EXPORTS
-        .iter()
-        .find(|(key, _)| *key == name)
-        .expect("supported Node built-in needs export metadata");
-    for export in *exports {
-        src.push_str(&format!("export const {export} = __m.{export};\n"));
+            _ => name,
+        };
+        let (_, names) = NODE_NAMED_EXPORTS
+            .iter()
+            .find(|(id, _)| *id == key)
+            .expect("supported Node built-in needs export metadata");
+        exports.extend_from_slice(names);
     }
+    if source_loader {
+        match name {
+            "node:process" => {
+                exports.extend(["moduleLoadList", "mainModule"]);
+                if cfg!(feature = "node-api") {
+                    exports.push("dlopen");
+                }
+            }
+            "node:module" => {
+                exports.push("registerHooks");
+                if cfg!(feature = "workers") {
+                    exports.push("register");
+                }
+            }
+            "node:worker_threads" => {
+                exports.push("moveMessagePortToContext");
+                if cfg!(feature = "workers") {
+                    exports.push("Worker");
+                }
+            }
+            _ => {}
+        }
+    }
+    // Keep the exported names fixed while allowing an explicit refresh to
+    // update their values, including bindings already re-exported elsewhere.
+    src.push_str(&format!("export let {};\n", exports.join(",")));
+    src.push_str("globalThis.__ibex_cli_handle._ctx.bindBuiltin(__m, __read => {\n");
+    for key in exports {
+        src.push_str(&format!("{key} = __read({key:?});\n"));
+    }
+    src.push_str("});\n");
     src
 }
 
@@ -526,8 +555,8 @@ fn bundle_with_bun_mode(
     let bridges = SUPPORTED_NODE_BUILTINS
         .iter()
         .map(|name| {
-            let esm = node_bridge(name, false);
-            let cjs = node_bridge(name, true);
+            let esm = node_bridge(name, false, false);
+            let cjs = node_bridge(name, true, false);
             format!("[{name:?}, {{esm: {esm:?}, cjs: {cjs:?}}}]")
         })
         .collect::<Vec<_>>()

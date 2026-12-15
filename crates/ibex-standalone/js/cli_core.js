@@ -1325,6 +1325,22 @@ export function init(host, standalone, buffers, createEvents) {
   globalThis.__ibex_main_url = "file://" + (proc.argv[1] || "");
   globalThis.__ibex_node_modules = modules;
 
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — each evaluated
+  // bridge owns its named bindings. A require alone installs no readers.
+  const builtinRefresh = [];
+  const hasOwn = Object.hasOwn;
+  function bindBuiltin(value, assign) {
+    // The standalone process bridge also exposes these two inherited
+    // EventEmitter methods. A deleted own export must not read a prototype.
+    const read = key => hasOwn(value, key) || (value === proc && (key === "once" || key === "emit"))
+      ? value[key] : undefined;
+    assign(read);
+    builtinRefresh.push(() => assign(read));
+  }
+  function syncBuiltinESMExports() {
+    for (let i = 0; i < builtinRefresh.length; i++) builtinRefresh[i]();
+  }
+
   // @ref LLP 0019.003#4-scheduling — let the next event run after a handled
   // exception. Keep the original throw when no uncaughtException handler exists.
   function reportUncaught(err, origin) {
@@ -1368,6 +1384,7 @@ export function init(host, standalone, buffers, createEvents) {
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
       getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler,
+      bindBuiltin, syncBuiltinESMExports,
       untransferable: buffers.attach(host, proc, modules),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,

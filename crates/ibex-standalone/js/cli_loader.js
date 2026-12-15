@@ -1023,8 +1023,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     }
     if (namespaces.has(path)) return namespaces.get(path);
     if (builtin !== undefined) {
-      noteBuiltin(path);
-      return namespace(path, builtin);
+      // @ref LLP 0019.003#3-built-in-identity-and-discovery — a computed
+      // import can be the first user of this bridge. Link it as the entry
+      // of an empty loader graph so later static imports reuse its bindings.
+      return load(path, [], []);
     }
     if (Module._cache[path] || pending[path] || path.endsWith(".json")) {
       return namespace(path, requireFile(path, undefined));
