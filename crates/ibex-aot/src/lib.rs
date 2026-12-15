@@ -630,6 +630,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
+        module: prep,
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         dispatch_ctor_set: &prep.dispatch_ctor_set,
@@ -1071,6 +1072,7 @@ fn compile_aot_sharded(
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
+        module: prep,
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         dispatch_ctor_set: &prep.dispatch_ctor_set,
