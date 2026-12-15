@@ -166,23 +166,23 @@
     OP_LABEL(OP_NEW_CLOSURE0_8, new_closure0_8) { sh_u32 = ip[2]; sh_u8 = 0u; sh_next = ip + OP_LEN_NEW_CLOSURE0_8; goto L_new_closure_body; }
     OP_LABEL(OP_NEW_CLOSURE8, new_closure8) { sh_u32 = ip[2]; sh_u8 = ip[3]; sh_next = ip + OP_LEN_NEW_CLOSURE8; goto L_new_closure_body; }
 
-    OP_LABEL(OP_SET_CLOSURE_UPVAL, set_closure_upval) {
+    OP_LABEL(OP_SET_CLOSURE_UPVAL, set_closure_upval) { uint8_t successor = ip[OP_LEN_SET_CLOSURE_UPVAL];
         uint8_t cl_r = ip[1], idx = ip[2], val_r = ip[3];
         uint32_t sv = pack_sv(vm, fp, &cage, regs[val_r]);
         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
         uint32_t cl_off = (uint32_t)regs[cl_r];
         memcpy(cage + cl_off + 24 + (size_t)idx * 4u, &sv, 4);
         check_write_barrier(vm, cage, cl_off, sv);
-        NEXT_AT(ip + OP_LEN_SET_CLOSURE_UPVAL);
+        do { ip += OP_LEN_SET_CLOSURE_UPVAL; goto *jt[successor]; } while (0);
     }
 
-    OP_LABEL(OP_GET_UPVAL, get_upval) {
+    OP_LABEL(OP_GET_UPVAL, get_upval) { uint8_t successor = ip[OP_LEN_GET_UPVAL];
         uint32_t cl_off = (uint32_t)fp->closure;
         uint32_t sv; memcpy(&sv, cage + cl_off + 24 + (size_t)ip[2] * 4u, 4);
         regs[ip[1]] = unpack_sv(cage, sv);
-        NEXT_AT(ip + OP_LEN_GET_UPVAL);
+        do { ip += OP_LEN_GET_UPVAL; goto *jt[successor]; } while (0);
     }
-    OP_LABEL(OP_GET_UPVALS, get_upvals) {
+    OP_LABEL(OP_GET_UPVALS, get_upvals) { uint8_t successor = ip[OP_LEN_GET_UPVALS];
         /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — closure captures mix cells and ordinary pointers */
         static const uint64_t capture_tags[STAG_MASK + 1u] = {
             [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
@@ -297,10 +297,10 @@
             goto L_try_jit_region;
         }
 #endif
-        NEXT_AT(ip + OP_LEN_GET_UPVALS);
+        do { ip += OP_LEN_GET_UPVALS; goto *jt[successor]; } while (0);
     }
 
-    OP_LABEL(OP_NEW_CELL, new_cell) {
+    OP_LABEL(OP_NEW_CELL, new_cell) { uint8_t successor = ip[OP_LEN_NEW_CELL];
         uint8_t dst = ip[1], src = ip[2];
         if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
             uint32_t sv = pack_sv(vm, fp, &cage, regs[src]);
@@ -314,33 +314,33 @@
                 memcpy(p, &w0, 8);
                 memcpy(p + 8, &w1, 8);
                 regs[dst] = PTAG_CELL | (uint64_t)off;
-                NEXT_AT(ip + OP_LEN_NEW_CELL);
+                do { ip += OP_LEN_NEW_CELL; goto *jt[successor]; } while (0);
             }
         }
         PREP_SLOW();
         uint64_t r = ibex_slow_new_cell(vm, regs[src]);
         CHECK_SLOW_STATUS();
         regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_NEW_CELL);
+        do { ip += OP_LEN_NEW_CELL; goto *jt[successor]; } while (0);
     }
 
     /* Pass-4 verifier (`verify_types.rs` / Verus-verified `verify_core.rs`) and IBS0
      * snapshot closure upvalue-demand validation guarantee that `LoadCell`/`StoreCell`
      * cell operands always hold a non-null `PTAG_CELL` pointing to a live `CELL_UPVAL_CELL`. */
-    OP_LABEL(OP_LOAD_CELL, load_cell) {
+    OP_LABEL(OP_LOAD_CELL, load_cell) { uint8_t successor = ip[OP_LEN_LOAD_CELL];
         uint32_t cell_off = (uint32_t)regs[ip[2]];
         uint32_t sv; memcpy(&sv, cage + cell_off + OFF_UPVAL_VALUE, 4);
         regs[ip[1]] = unpack_sv(cage, sv);
-        NEXT_AT(ip + OP_LEN_LOAD_CELL);
+        do { ip += OP_LEN_LOAD_CELL; goto *jt[successor]; } while (0);
     }
 
-    OP_LABEL(OP_STORE_CELL, store_cell) {
+    OP_LABEL(OP_STORE_CELL, store_cell) { uint8_t successor = ip[OP_LEN_STORE_CELL];
         uint32_t sv;
         if (__builtin_expect(pack_sv_noalloc(regs[ip[2]], &sv), 1)) {
             uint32_t cell_off = (uint32_t)regs[ip[1]];
             memcpy(cage + cell_off + OFF_UPVAL_VALUE, &sv, 4);
             check_write_barrier(vm, cage, cell_off, sv);
-            NEXT_AT(ip + OP_LEN_STORE_CELL);
+            do { ip += OP_LEN_STORE_CELL; goto *jt[successor]; } while (0);
         }
         goto L_store_cell_slow;
     }
@@ -367,7 +367,7 @@
         goto L_call_native_slow;
     }
 
-    OP_LABEL(OP_CONSTRUCT, construct) {
+    OP_LABEL(OP_CONSTRUCT, construct) { uint8_t successor = ip[OP_LEN_CONSTRUCT];
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
         CallFrame *cnxt = NULL;
         const uint8_t *ccode = NULL;
@@ -396,22 +396,22 @@
                 if (argc <= 1u && nbid == BID_ARRAY_CTOR
                     && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], argc, &ar)) {
                     regs[dst] = ar;
-                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                    do { ip += OP_LEN_CONSTRUCT; goto *jt[successor]; } while (0);
                 } else if ((nbid == BID_WEAKMAP_CTOR || nbid == BID_MAP_CTOR || nbid == BID_SET_CTOR) && argc <= 1u
                     && ibex_try_construct_coll_fast(vm, cage, nbid, &regs[base + 2], argc, &ar)) {
                     regs[dst] = ar;
-                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                    do { ip += OP_LEN_CONSTRUCT; goto *jt[successor]; } while (0);
                 }
                 if (argc == 1u && nbid == BID_SET_CTOR
                     && ibex_try_new_set_from_array_fast(vm, cage, regs[base + 2], &ar)) {
                     regs[dst] = ar;
-                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                    do { ip += OP_LEN_CONSTRUCT; goto *jt[successor]; } while (0);
                 } else if (argc >= 1u && nbid == BID_PROMISE_CTOR) {
                     uint32_t _tb = budget; int pk = ibex_try_construct_promise_fast(vm, cage, fp, ip + OP_LEN_CONSTRUCT, regs[base + 2], &_tb, &ar); budget = _tb;
                     cage = vm->cage_base;
                     if (pk == 1) {
                         regs[dst] = ar;
-                        NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                        do { ip += OP_LEN_CONSTRUCT; goto *jt[successor]; } while (0);
                     } else if (pk == 2) {
                         if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
                         return vm->status;
@@ -422,7 +422,7 @@
         PREP_SLOW(); vm->fuel_budget_left = budget;
         uint64_t r = ibex_slow_construct(vm, regs[base], &regs[base + 2], argc);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
-        regs[dst] = r; NEXT_AT(ip + OP_LEN_CONSTRUCT);
+        regs[dst] = r; do { ip += OP_LEN_CONSTRUCT; goto *jt[successor]; } while (0);
     }
 
     OP_LABEL(OP_CALL_BUILTIN, call_builtin) {
@@ -711,7 +711,7 @@
     OP_LABEL(OP_CALL_PROP1_8, call_prop1_8) { sh_u8 = ip[5]; goto L_call_prop1_body; }
     OP_LABEL(OP_CALL_PROP2, call_prop2) { sh_u8 = ip[7]; goto L_call_prop2_body; }
     OP_LABEL(OP_CALL_PROP2_8, call_prop2_8) { sh_u8 = ip[6]; goto L_call_prop2_body; }
-    OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
+    OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) { uint8_t successor = ip[OP_LEN_NEW_REST_ARRAY];
 #ifdef IBEX_JIT
         if (vm->funcs[fp->fn_id].init_kind == INIT_ARGUMENT_FOLD) {
             const FuncExecMeta *fold = &vm->funcs[fp->fn_id];
@@ -732,40 +732,40 @@ L_materialize_rest: ;
         uint64_t r;
         if (__builtin_expect(ibex_try_new_rest_array_fast(vm, cage, fp, ip[2], &r), 1)) {
             regs[ip[1]] = r;
-            NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);
+            do { ip += OP_LEN_NEW_REST_ARRAY; goto *jt[successor]; } while (0);
         }
         PREP_SLOW();
         r = ibex_slow_new_rest_array(vm, ip[2]);
         CHECK_SLOW_STATUS();
         regs[ip[1]] = r;
-        NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);
+        do { ip += OP_LEN_NEW_REST_ARRAY; goto *jt[successor]; } while (0);
     }
 
     OP_LABEL(OP_THROW, throw_op) { HANDLE_THROW(regs[ip[1]]); }
     OP_LABEL(OP_THROW_ERROR, throw_error) { sh_u32 = rd_u16(ip + 2); goto L_throw_error_body; }
     OP_LABEL(OP_THROW_ERROR8, throw_error8) { sh_u32 = ip[2]; goto L_throw_error_body; }
-    OP_LABEL(OP_ITER_OPEN, iter_open) {
+    OP_LABEL(OP_ITER_OPEN, iter_open) { uint8_t successor = ip[OP_LEN_ITER_OPEN];
         uint64_t r;
         if (__builtin_expect(ibex_try_iter_open_fast(vm, cage, regs[ip[2]], &r), 1)) {
             regs[ip[1]] = r;
-            NEXT_AT(ip + OP_LEN_ITER_OPEN);
+            do { ip += OP_LEN_ITER_OPEN; goto *jt[successor]; } while (0);
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         r = ibex_slow_iter_open(vm, regs[ip[2]]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
         regs[ip[1]] = r;
-        NEXT_AT(ip + OP_LEN_ITER_OPEN);
+        do { ip += OP_LEN_ITER_OPEN; goto *jt[successor]; } while (0);
     }
     OP_LABEL(OP_ITER_NEXT, iter_next) { sh_rel = rd_i16(ip + 4); sh_next = ip + OP_LEN_ITER_NEXT; goto L_iter_next_body; }
     OP_LABEL(OP_ITER_NEXT8, iter_next8) { sh_rel = (int8_t)ip[4]; sh_next = ip + OP_LEN_ITER_NEXT8; goto L_iter_next_body; }
-    OP_LABEL(OP_ITER_CLOSE, iter_close) {
+    OP_LABEL(OP_ITER_CLOSE, iter_close) { uint8_t successor = ip[OP_LEN_ITER_CLOSE];
         if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, regs[ip[1]]), 1)) {
-            NEXT_AT(ip + OP_LEN_ITER_CLOSE);
+            do { ip += OP_LEN_ITER_CLOSE; goto *jt[successor]; } while (0);
         }
         uint32_t _tb = budget; int ck = ibex_try_iter_close_closure_fast(vm, cage, fp, ip + OP_LEN_ITER_CLOSE, regs[ip[1]], ip[2], &_tb); budget = _tb;
         cage = vm->cage_base;
         if (__builtin_expect(ck == 1, 1)) {
-            NEXT_AT(ip + OP_LEN_ITER_CLOSE);
+            do { ip += OP_LEN_ITER_CLOSE; goto *jt[successor]; } while (0);
         }
         if (__builtin_expect(ck == 2, 0)) {
             if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
@@ -774,9 +774,9 @@ L_materialize_rest: ;
         PREP_SLOW(); vm->fuel_budget_left = budget;
         ibex_slow_iter_close(vm, regs[ip[1]], ip[2]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
-        NEXT_AT(ip + OP_LEN_ITER_CLOSE);
+        do { ip += OP_LEN_ITER_CLOSE; goto *jt[successor]; } while (0);
     }
-    OP_LABEL(OP_INSTANCE_OF, instanceof_op) {
+    OP_LABEL(OP_INSTANCE_OF, instanceof_op) { uint8_t successor = ip[OP_LEN_INSTANCE_OF];
         uint32_t r = 0u;
         if (__builtin_expect(ibex_rt_instanceof_fast(vm, cage, regs[ip[2]], regs[ip[3]], &r), 1)) {
             regs[ip[1]] = ETAG_BOOL | r;
@@ -789,24 +789,24 @@ L_materialize_rest: ;
                 goto L_try_jit_region;
             }
 #endif
-            NEXT_AT(ip + OP_LEN_INSTANCE_OF);
+            do { ip += OP_LEN_INSTANCE_OF; goto *jt[successor]; } while (0);
         }
         PREP_SLOW();
         r = ibex_slow_instanceof(vm, regs[ip[2]], regs[ip[3]]);
         CHECK_SLOW_STATUS();
         regs[ip[1]] = ETAG_BOOL | r;
-        NEXT_AT(ip + OP_LEN_INSTANCE_OF);
+        do { ip += OP_LEN_INSTANCE_OF; goto *jt[successor]; } while (0);
     }
-    OP_LABEL(OP_IN, in_op) {
+    OP_LABEL(OP_IN, in_op) { uint8_t successor = ip[OP_LEN_IN];
         uint64_t kv = regs[ip[2]], ov = regs[ip[3]];
         uint64_t in_r;
         if (__builtin_expect(ibex_try_in_obj_str_fast(vm, cage, kv, ov, &in_r), 1)) {
             regs[ip[1]] = in_r;
-            NEXT_AT(ip + OP_LEN_IN);
+            do { ip += OP_LEN_IN; goto *jt[successor]; } while (0);
         }
         if (__builtin_expect(inline_in_dense_array(vm, cage, kv, ov), 0)) {
             regs[ip[1]] = ETAG_TRUE;
-            NEXT_AT(ip + OP_LEN_IN);
+            do { ip += OP_LEN_IN; goto *jt[successor]; } while (0);
         }
         /* @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — own data slot proves presence for string-key in */
         if ((kv & PTAG_MASK) == PTAG_STRING && (ov & PTAG_MASK) == PTAG_OBJECT) {
@@ -817,7 +817,7 @@ L_materialize_rest: ;
                     vm, cage, vm->by_val_get, (uint32_t)(hdr >> 32), (uint32_t)kv);
                 if (entry != NULL && (entry->slot_kind >> 24) == PIC_OWN_INLINE) {
                     regs[ip[1]] = ETAG_TRUE;
-                    NEXT_AT(ip + OP_LEN_IN);
+                    do { ip += OP_LEN_IN; goto *jt[successor]; } while (0);
                 }
             }
         }
@@ -825,5 +825,5 @@ L_materialize_rest: ;
         uint32_t r = ibex_slow_in(vm, kv, ov);
         CHECK_SLOW_STATUS();
         regs[ip[1]] = ETAG_BOOL | r;
-        NEXT_AT(ip + OP_LEN_IN);
+        do { ip += OP_LEN_IN; goto *jt[successor]; } while (0);
     }

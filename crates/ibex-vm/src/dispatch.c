@@ -936,7 +936,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #else
 #define NUM_BINOP(op_id_, expr_) \
     do { \
-        uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
+        uint8_t successor=ip[4]; uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
         if (__builtin_expect((_a < FIRST_TAG_BITS) & (_b < FIRST_TAG_BITS), 1)) { \
             double da = u64_to_f64(_a), db = u64_to_f64(_b); \
             regs[ip[1]] = f64_to_u64(expr_); \
@@ -951,7 +951,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 4); \
+        ip += 4; goto *jt[successor]; \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
