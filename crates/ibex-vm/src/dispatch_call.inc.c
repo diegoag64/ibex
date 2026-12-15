@@ -239,9 +239,27 @@
             __m128i pointers = _mm_or_si128(objects, cells);
             if (__builtin_expect(_mm_movemask_epi8(pointers) != 0xffff, 0)) {
                 __m128i numeric = _mm_cmpeq_epi32(tags, _mm_set1_epi32(STAG_SMI));
-                if (_mm_movemask_epi8(_mm_or_si128(pointers, numeric)) != 0xffff) break;
                 __m128i high = _mm_or_si128(_mm_slli_epi32(tags, 16), _mm_set1_epi32((int)(PTAG_OBJECT >> 32)));
                 __m128i low = _mm_xor_si128(tags, values);
+                if (_mm_movemask_epi8(_mm_or_si128(pointers, numeric)) != 0xffff) {
+                    /* @ref LLP 0001#3.1 — symbols and host capabilities share
+                     * a compact tag. Bit 3 becomes bit 47, above the 28-bit ID.
+                     * Reject the entire group before either store on any other tag. */
+                    _Static_assert((ETAG_SYMBOL | (UINT64_C(1) << 47)) == ETAG_HOST_CAP,
+                                   "symbol and capability register tags");
+                    __m128i ids = _mm_cmpeq_epi32(tags, _mm_set1_epi32(STAG_SYM_OR_CAP));
+                    if (_mm_movemask_epi8(_mm_or_si128(pointers, ids)) != 0xffff) break;
+                    __m128i cap = _mm_slli_epi32(_mm_and_si128(values, _mm_set1_epi32(8)), 12);
+                    __m128i tag = _mm_or_si128(_mm_set1_epi32((int)(ETAG_SYMBOL >> 32)), cap);
+                    high = _mm_or_si128(_mm_and_si128(ids, tag), _mm_and_si128(pointers, high));
+                    low = _mm_or_si128(_mm_and_si128(ids, _mm_srli_epi32(values, 4)),
+                                       _mm_and_si128(pointers, low));
+                    __m128i left = _mm_unpacklo_epi32(low, high);
+                    __m128i right = _mm_unpackhi_epi32(low, high);
+                    memcpy(dst + i, &left, sizeof(left));
+                    memcpy(dst + i + 2, &right, sizeof(right));
+                    continue;
+                }
                 /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — sign-extend each 29-bit integer before exact double conversion.
                  * Duplicate each pointer mask across its two 32-bit halves. */
                 __m128i ints = _mm_srai_epi32(values, 3);

@@ -153,6 +153,67 @@ fn wide_captures_preserve_live_cells_and_overlapping_tail_on_resume() {
     }
 }
 
+#[cfg(all(feature = "jit", target_feature = "sse2"))]
+#[test]
+fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
+    use ibex_value::{HostCap, MAX_SMALL_ID, SymbolId};
+    let code = ibex_compile::compile_source(
+        r#"
+        function read(a,b,c,d,e,f,g) {
+            return function () {
+                globalThis.a = a;
+                globalThis.b = b;
+                globalThis.c = c;
+                globalThis.d = d;
+                globalThis.e = e;
+                globalThis.f = f;
+                globalThis.g = g;
+            };
+        }
+        const obj = {};
+        read(s, cap, obj, s, cap, obj, s)();
+        if (a !== s || b !== cap || c !== obj || d !== s ||
+            e !== cap || f !== obj || g !== s) throw 1;
+        // A small integer and boxed number force fallback in the overlapping group.
+        read(cap, s, s, cap, s, -7, 0.125)();
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let run = |vector| {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 1,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let stubs = [core::ptr::null(); crate::jit_rt::JIT_STUB_COUNT];
+        if vector {
+            vm.state.jit_stubs = stubs.as_ptr();
+        }
+        let cap = HostCap(MAX_SMALL_ID);
+        let sym = SymbolId(MAX_SMALL_ID);
+        vm.set_global("cap", Value::from_host_cap(cap)).unwrap();
+        vm.set_global("s", Value::from_symbol(sym)).unwrap();
+        let mut result = vm.run_module_stepped(code.clone()).unwrap();
+        let mut stops = Vec::new();
+        while matches!(result, RunOutcome::OutOfFuel) {
+            stops.push(vm.fuel_spent());
+            result = vm.resume_with_fuel(1).unwrap();
+        }
+        assert!(matches!(result, RunOutcome::Completed(_)));
+        for key in ["a", "d"] {
+            assert_eq!(vm.get_global(key).as_host_cap(), Some(cap));
+        }
+        for key in ["b", "c", "e"] {
+            assert_eq!(vm.get_global(key).as_symbol(), Some(sym));
+        }
+        assert_eq!(vm.get_global("f").as_f64(), Some(-7.0));
+        assert_eq!(vm.get_global("g").as_f64(), Some(0.125));
+        (stops, vm.fuel_spent())
+    };
+    assert_eq!(run(true), run(false));
+}
+
 #[test]
 fn applied_array_methods_charge_once_on_success_throw_and_fallback() {
     fn check(src: &str, steps: &[u64], answer: f64, ticks: u64) {
