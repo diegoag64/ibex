@@ -473,21 +473,28 @@ pub(crate) fn mark_as_prototype_chain_impl(vm: &mut Vm, mut cur: HeapPtr32) {
     }
 }
 
-/// Dense-storage Rust fast path for `Array.prototype.fill(val, start, end)` (handles `len > 64`
-/// and empty-storage `new Array(n).fill(x)` while warming `array_push_clean_epoch`).
-///
-/// @ref LLP 0007.017#24-spread-push-arrayappenditerable411--functionapply--arraypush-multi-arg-arraypush33--dense-arrayfill48-dispatch_fast_extrac-dispatch_callincc-dispatch_nativec-arrayrs-iter_opsrs-fast_pathsrs — dense Array.prototype.fill
-pub(crate) fn try_fast_array_fill(
-    vm: &mut Vm,
-    this_val: Value,
-    args: &[Value],
-) -> Result<Option<Value>, Value> {
+struct FillRange {
+    len: usize,
+    start: usize,
+    end: usize,
+    storage: HeapPtr32,
+    ek: u16,
+}
+
+impl FillRange {
+    fn fuel(&self) -> u64 {
+        let count = self.end.saturating_sub(self.start);
+        if count >= 1024 { count as u64 / 4 } else { 0 }
+    }
+}
+
+fn dense_fill_range(vm: &mut Vm, this_val: Value, args: &[Value]) -> Option<FillRange> {
     crate::pic_cache::refresh_array_push_clean_epoch(vm);
     if !this_val.is_object()
         || args.len() > 3
         || vm.state.array_push_clean_epoch != vm.shapes.proto_epoch
     {
-        return Ok(None);
+        return None;
     }
     let ptr = this_val.as_ptr().unwrap();
     let raw = vm.heap.ptr_to_raw(ptr);
@@ -495,14 +502,14 @@ pub(crate) fn try_fast_array_fill(
     if hdr.kind() != Some(CellKind::Array)
         || (hdr.meta & (ibex_heap::FLAG_FROZEN | ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS)) != 0
     {
-        return Ok(None);
+        return None;
     }
     let (proto, storage, props) = unsafe {
         let a = &*(raw as *const ibex_heap::ArrayCell);
         (a.proto, a.storage, a.props)
     };
     if !props.is_null() || proto != vm.roots.intrinsics.array_proto {
-        return Ok(None);
+        return None;
     }
     let len = hdr.extra as usize;
     let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -526,28 +533,68 @@ pub(crate) fn try_fast_array_fill(
     };
     let start = if a1.is_undefined() {
         0
-    } else if let Some(n) = a1.as_f64() {
-        clamp(n, len)
     } else {
-        return Ok(None);
+        clamp(a1.as_f64()?, len)
     };
     let end = if a2.is_undefined() {
         len
-    } else if let Some(n) = a2.as_f64() {
-        clamp(n, len)
     } else {
+        clamp(a2.as_f64()?, len)
+    };
+    Some(FillRange {
+        len,
+        start,
+        end,
+        storage,
+        ek: hdr.aux(),
+    })
+}
+
+/// @ref LLP 0031.007#charge — only a direct call with already evaluated operands may retry.
+pub(crate) fn defer_array_fill(vm: &mut Vm, this_val: Value, args: &[Value]) -> bool {
+    // In a mutable realm a fused property lookup can run a getter that replaces itself.
+    if vm.state.fuel_remaining_u64 == u64::MAX
+        || !vm.allow_pause_active
+        || vm.nested_rust_depth != 0
+        || vm.state.fuel_slice_granted == 0
+        || !vm.locked_down
+    {
+        return false;
+    }
+    let Some(range) = dense_fill_range(vm, this_val, args) else {
+        return false;
+    };
+    vm.defer_unpaid_charge(range.fuel())
+}
+
+/// Dense-storage Rust fast path for `Array.prototype.fill(val, start, end)` (handles `len > 64`
+/// and empty-storage `new Array(n).fill(x)` while warming `array_push_clean_epoch`).
+///
+/// @ref LLP 0007.017#24-spread-push-arrayappenditerable411--functionapply--arraypush-multi-arg-arraypush33--dense-arrayfill48-dispatch_fast_extrac-dispatch_callincc-dispatch_nativec-arrayrs-iter_opsrs-fast_pathsrs — dense Array.prototype.fill
+pub(crate) fn try_fast_array_fill(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Option<Value>, Value> {
+    let Some(range) = dense_fill_range(vm, this_val, args) else {
         return Ok(None);
     };
+    let FillRange {
+        len,
+        start,
+        end,
+        storage,
+        ek,
+    } = range;
     if start >= end {
         return Ok(Some(this_val));
     }
-    let count = end - start;
-    if count >= 1024 {
-        vm.charge_runtime_fuel((count as u64) / 4)
+    let fuel = range.fuel();
+    if fuel > 0 {
+        vm.charge_synchronous_fuel(fuel)
             .map_err(|_| Value::UNDEFINED)?;
     }
     let fill_val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let ek = hdr.aux();
     if ek == ibex_heap::ElementsKind::PackedDouble as u16
         && let Some(dv) = fill_val.as_f64()
         && !storage.is_null()

@@ -689,7 +689,7 @@ impl Checkpoint {
         let mut vm = restore_snapshot_with_caps(ibs0, cfg, dummy_bindings)
             .map_err(|e| AgentError::Snapshot(format!("IBS0 restore failed: {e}")))?;
         // Verify authentic artifact brand sentinel NOW before accepting the imported envelope!
-        let _ = recover_artifact_brand(&mut vm).map_err(AgentError::Snapshot)?;
+        let _ = recover_artifact_brand(&vm).map_err(AgentError::Snapshot)?;
         let all_slots: Vec<CapSlot> = tool_slots
             .iter()
             .chain(artifact_slots.iter())
@@ -881,7 +881,7 @@ impl AgentSession {
             self.tool_slots == tool_slots && self.artifact_slots == artifact_slots;
         let can_reuse_inplace = allow_inplace && same_slot_layout && !self.vm.heap.is_corrupt();
         if can_reuse_inplace && self.vm.reset_from_template_with_caps(tmpl, bindings).is_ok() {
-            return recover_artifact_brand(&mut self.vm).map_err(AgentError::Snapshot);
+            return recover_artifact_brand(&self.vm).map_err(AgentError::Snapshot);
         }
         // Build a fresh VM shell first so any failure leaves `self.vm` completely untouched!
         let fresh_bindings = self.build_cap_bindings_for(tool_slots, artifact_slots)?;
@@ -900,8 +900,8 @@ impl AgentSession {
             external_natives: agent_external_natives(&self.config.web_core),
             ..VmConfig::default()
         };
-        let (mut fresh_vm, _) = Vm::from_template_with_caps(tmpl, cfg, fresh_bindings)?;
-        let brand = recover_artifact_brand(&mut fresh_vm).map_err(AgentError::Snapshot)?;
+        let (fresh_vm, _) = Vm::from_template_with_caps(tmpl, cfg, fresh_bindings)?;
+        let brand = recover_artifact_brand(&fresh_vm).map_err(AgentError::Snapshot)?;
         self.vm = fresh_vm;
         Ok(brand)
     }
@@ -917,7 +917,7 @@ impl AgentSession {
             .map_err(AgentError::Snapshot)?;
         bindings.extend(rebind_artifact_callbacks(
             artifact_slots,
-            self.artifact_brand,
+            Some(self.artifact_brand),
             Arc::clone(&self.artifact_store),
             Arc::clone(&self.tool_state),
         ));
@@ -959,7 +959,7 @@ impl AgentSession {
             .collect();
         let template = Arc::new(
             self.vm
-                .capture_realm_template_with_prelude_caps(Value::UNDEFINED, &all_slots)
+                .capture_checkpoint_with_prelude_caps(Value::UNDEFINED, &all_slots)
                 .map_err(|e| AgentError::Snapshot(format!("checkpoint capture failed: {e}")))?,
         );
         let (now_ms, initial_ms, next_tid) = self.driver.state_snapshot();

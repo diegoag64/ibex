@@ -416,15 +416,26 @@ pub fn get_session_scope_object(vm: &mut Vm) -> Option<Value> {
 
 /// Recover the authentic [`OpaqueHandleBrand`] from the host-rooted sentinel in
 /// `vm.web_slot(AGENT_REALM_SLOT)` after `RealmTemplate` or `IBS0` restore.
-pub fn recover_artifact_brand(vm: &mut Vm) -> Result<OpaqueHandleBrand, String> {
+pub fn recover_artifact_brand(vm: &Vm) -> Result<OpaqueHandleBrand, String> {
     let cont = vm.web_slot(AGENT_REALM_SLOT);
-    if !cont.is_object() {
-        return Err("missing agent realm slot container".into());
+    // @ref LLP 0031.006#a-second-copy — recovery must neither allocate in the VM nor invoke JS.
+    let ptr = cont
+        .as_ptr()
+        .filter(|_| cont.is_object())
+        .ok_or_else(|| "missing agent realm slot container".to_owned())?;
+    // SAFETY: the private web slot is a traced root and no allocation can move it here.
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Object) {
+        return Err("invalid agent realm slot container".into());
     }
-    let atom = vm
-        .try_intern_atom(BRAND_SENTINEL_KEY)
-        .map_err(|_| "out of memory interning brand sentinel key".to_owned())?;
-    let sentinel = get_prop_by_atom(vm, cont, atom);
+    let desc = vm
+        .roots
+        .atoms
+        .lookup(BRAND_SENTINEL_KEY)
+        .and_then(|atom| vm.shapes.lookup(hdr.extra, atom))
+        .filter(|desc| desc.attrs & ibex_vm::shape::PROP_ACCESSOR == 0)
+        .ok_or_else(|| "missing artifact brand sentinel".to_owned())?;
+    let sentinel = ibex_vm::object::read_own_slot(vm, ptr, desc.slot);
     OpaqueHandleBrand::recover_from_sentinel(vm, sentinel)
         .map_err(|e| format!("failed to recover authentic artifact brand sentinel: {e}"))
 }
@@ -477,7 +488,7 @@ pub fn install_artifacts_namespace(
     for &(prop_name, cap_name) in methods {
         let cb = make_artifact_callback(
             cap_name,
-            brand,
+            Some(brand),
             Arc::clone(&store),
             Arc::clone(&tool_state),
         );
@@ -509,7 +520,7 @@ pub fn install_artifacts_namespace(
 /// Build fresh `(CapSlot, CapCallback)` bindings for `globalThis.artifacts.*` on template/snapshot restore.
 pub fn rebind_artifact_callbacks(
     slots: &[(String, CapSlot)],
-    brand: OpaqueHandleBrand,
+    fallback: Option<OpaqueHandleBrand>,
     store: Arc<Mutex<ArtifactStore>>,
     tool_state: Arc<Mutex<ToolRuntimeState>>,
 ) -> Vec<(CapSlot, CapCallback)> {
@@ -518,7 +529,7 @@ pub fn rebind_artifact_callbacks(
         .map(|(name, slot)| {
             (
                 *slot,
-                make_artifact_callback(name, brand, Arc::clone(&store), Arc::clone(&tool_state)),
+                make_artifact_callback(name, fallback, Arc::clone(&store), Arc::clone(&tool_state)),
             )
         })
         .collect()
@@ -526,13 +537,15 @@ pub fn rebind_artifact_callbacks(
 
 fn make_artifact_callback(
     cap_name: &str,
-    brand: OpaqueHandleBrand,
+    fallback: Option<OpaqueHandleBrand>,
     store: Arc<Mutex<ArtifactStore>>,
     tool_state: Arc<Mutex<ToolRuntimeState>>,
 ) -> CapCallback {
     let op = cap_name.to_owned();
     Box::new(move |vm: &mut Vm, _slot: CapSlot, args: &[Value]| {
-        let brand = tool_state.lock().unwrap().artifact_brand.unwrap_or(brand);
+        let Some(brand) = tool_state.lock().unwrap().artifact_brand.or(fallback) else {
+            return Err(vm.make_type_error("Artifact brand has not been restored"));
+        };
         let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
         match op.as_str() {
             "__artifacts_isArtifact" => {
@@ -1148,3 +1161,31 @@ declare const artifacts: {
   fromText(text: string, mediaType?: string, label?: string): ArtifactRef;
 };
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_bindings_require_an_authentic_restored_brand() {
+        let mut vm = Vm::new(Default::default()).unwrap();
+        let state = Arc::new(Mutex::new(ToolRuntimeState::new(Arc::new(
+            crate::tools::TaskBudget::default(),
+        ))));
+        let mut callback = make_artifact_callback(
+            "__artifacts_isArtifact",
+            None,
+            Arc::new(Mutex::new(ArtifactStore::default())),
+            Arc::clone(&state),
+        );
+        let (_, slot) = vm.mint_prelude_cap("test").unwrap();
+        assert!(callback(&mut vm, slot, &[]).is_err());
+        assert!(recover_artifact_brand(&vm).is_err());
+        let brand = init_agent_realm_slot(&mut vm).unwrap();
+        vm.collect_major().unwrap();
+        let recovered = recover_artifact_brand(&vm).unwrap();
+        assert_eq!(brand, recovered);
+        state.lock().unwrap().artifact_brand = Some(recovered);
+        assert_eq!(callback(&mut vm, slot, &[]).unwrap().as_bool(), Some(false));
+    }
+}

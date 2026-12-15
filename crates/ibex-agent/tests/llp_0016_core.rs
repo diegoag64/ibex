@@ -984,6 +984,31 @@ fn llp_0016_004_opaque_artifacts_taint_redaction_and_zero_copy_seam() {
     assert_eq!(j1.get("sealedHasLen").and_then(JsonValue::as_bool), Some(false));
     assert_eq!(j1.get("sealedReadThrew").and_then(JsonValue::as_bool), Some(true));
 
+    // A fresh child must bind both tools and artifact methods to its own restored store.
+    let count = sess.artifact_store().lock().unwrap().live_count();
+    let digest = sess.compute_base_state_digest();
+    let cp = sess.checkpoint().unwrap();
+    let mut child = sess.fork().unwrap();
+    assert_eq!(cp.base_state_digest(), digest);
+    assert_eq!(sess.compute_base_state_digest(), digest);
+    let check = r#"
+        artifacts.isArtifact(logRef) && artifacts.isArtifact(tools.getLog({})) &&
+            !artifacts.isArtifact({}) && artifacts.isArtifact(artifacts.fromText("child"))
+    "#;
+    for _ in 0..2 {
+        assert_eq!(
+            child.eval(check, "child.ts").result_json,
+            Some(JsonValue::Bool(true))
+        );
+        assert_eq!(
+            child.artifact_store().lock().unwrap().live_count(),
+            count + 1
+        );
+        assert_eq!(sess.artifact_store().lock().unwrap().live_count(), count);
+        child.rollback(&cp).unwrap();
+        assert_eq!(child.artifact_store().lock().unwrap().live_count(), count);
+    }
+
     // Passing sealedRef (taint 0x2) out-of-band to non-declassifying `upload` delivers its full
     // bytes AND propagates taint 0x2 (anti-laundering!) without tainting 0x1!
     let up_res = sess.eval("tools.upload({ file: sealedRef })", "art_up.ts");

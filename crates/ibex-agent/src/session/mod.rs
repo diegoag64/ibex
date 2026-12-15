@@ -306,17 +306,17 @@ impl AgentSession {
         st.secret_redactor = config.secret_redactor.clone();
         let tool_state = Arc::new(Mutex::new(st));
 
-        // First boot ONE Vm with placeholder artifact callbacks, recover the authentic brand
-        // sentinel from `vm.web_slot(3)`, then immediately rebind with the real brand!
-        let mut init_bindings = registry
+        // @ref LLP 0031.006#a-second-copy — both sets of callbacks consult the fresh
+        // tool state at invocation. Until recovery succeeds there is no artifact authority.
+        let mut bindings = registry
             .rebind_callbacks(&ckpt.tool_slots, Arc::clone(&tool_state))
             .map_err(AgentError::Snapshot)?;
-        for (_, slot) in &ckpt.artifact_slots {
-            init_bindings.push((
-                *slot,
-                Box::new(|_vm: &mut Vm, _slot: CapSlot, _args: &[Value]| Ok(Value::UNDEFINED)),
-            ));
-        }
+        bindings.extend(rebind_artifact_callbacks(
+            &ckpt.artifact_slots,
+            None,
+            Arc::clone(&artifact_store),
+            Arc::clone(&tool_state),
+        ));
 
         let vm_cfg = VmConfig {
             max_heap_bytes: ckpt.max_heap_bytes,
@@ -333,21 +333,9 @@ impl AgentSession {
             external_natives: agent_external_natives(&ckpt.web_core),
             ..VmConfig::default()
         };
-        let (mut vm, _) = Vm::from_template_with_caps(&ckpt.template, vm_cfg, init_bindings)?;
-        let artifact_brand = recover_artifact_brand(&mut vm).map_err(AgentError::Snapshot)?;
+        let (vm, _) = Vm::from_template_with_caps(&ckpt.template, vm_cfg, bindings)?;
+        let artifact_brand = recover_artifact_brand(&vm).map_err(AgentError::Snapshot)?;
         tool_state.lock().unwrap().artifact_brand = Some(artifact_brand);
-
-        // Rebind real artifact + tool callbacks cleanly via in-place reset (0 extra mmap!).
-        let mut real_bindings = registry
-            .rebind_callbacks(&ckpt.tool_slots, Arc::clone(&tool_state))
-            .map_err(AgentError::Snapshot)?;
-        real_bindings.extend(rebind_artifact_callbacks(
-            &ckpt.artifact_slots,
-            artifact_brand,
-            Arc::clone(&artifact_store),
-            Arc::clone(&tool_state),
-        ));
-        vm.reset_from_template_with_caps(&ckpt.template, real_bindings)?;
         let live_preludes = introspect_live_preludes(&vm);
         let global_env_names = Arc::new(enumerate_global_chain(&vm));
 

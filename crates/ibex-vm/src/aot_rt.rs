@@ -145,6 +145,11 @@ impl Vm {
                 self.state.pad0 = crate::fuel::TURN_PAUSED_MODULE;
                 Ok(RunOutcome::OutOfFuel)
             }
+            // @ref LLP 0031.007#charge — yield for actual debt from a synchronous
+            // call even when the module returns before the next dispatch refill.
+            RunOutcome::Completed(res) if self.pause_pending && self.nested_overdraw_used > 0 => {
+                self.begin_drain_phase(res)
+            }
             RunOutcome::Completed(res) => {
                 let saved = self.push_root(res);
                 self.drain_microtasks()?;
