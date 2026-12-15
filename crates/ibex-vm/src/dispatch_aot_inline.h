@@ -8,6 +8,64 @@
 #ifndef IBEX_DISPATCH_AOT_INLINE_H
 #define IBEX_DISPATCH_AOT_INLINE_H
 
+/* @ref LLP 0004#inline-direct-instanceof-probe-2026-12-14 — bounded prototype
+ * walk (up to 8 hops) and primitive LHS inline; the shared cache certifies
+ * default @@hasInstance without caching the slot value. */
+_Static_assert(CELL_REGEXP < 32u &&
+               OFF_ARR_PROTO == 8u && OFF_CL_PROTO == 8u && OFF_NF_PROTO == 8u &&
+               OFF_PR_PROTO == 8u && OFF_COLL_PROTO == 8u && OFF_RE_PROTO == 8u,
+               "aot_instanceof_direct expects CELL_REGEXP < 32 and proto at offset 8 for non-Object cells");
+IBEX_ALWAYS_INLINE int aot_instanceof_direct(
+    const VmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs, uint32_t *out
+) {
+    if ((rhs & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *cl = cage + (uint32_t)rhs;
+    if (*cl != CELL_CLOSURE || rd_u32(cl + OFF_CL_PROTO) != vm->function_proto) return 0;
+    uint32_t props = rd_u32(cl + OFF_CL_PROPS);
+    if (!props) return 0;
+    const uint8_t *p = cage + props;
+    uint32_t shape = rd_u32(p + OFF_HDR_EXTRA);
+    const InstanceOfEntry *e = &vm->instanceof_cache[(shape * 2654435761u) & 15u];
+    if (*p != CELL_OBJECT || !shape || e->rhs_props_shape != shape ||
+        e->proto_epoch != vm->proto_epoch || e->proto_slot >= (rd_u32(p) >> 16)) return 0;
+    if ((lhs & PTAG_MASK) != PTAG_OBJECT) {
+        *out = 0;
+        return 1;
+    }
+    const uint8_t *o = cage + (uint32_t)lhs;
+    uint32_t proto = rd_u32(p + OFF_OBJ_SLOTS + 4u * e->proto_slot);
+    if (!proto || (proto & STAG_MASK) != STAG_OBJECT) return 0;
+    uint32_t lk = *o, cur;
+    if (__builtin_expect(lk == CELL_OBJECT, 1)) {
+        cur = rd_u32(o + OFF_OBJ_PROTO);
+    } else if (lk <= CELL_REGEXP &&
+               (((1u << CELL_ARRAY) | (1u << CELL_CLOSURE) | (1u << CELL_NATIVE_FN) |
+                 (1u << CELL_PROMISE) | (1u << CELL_MAP) | (1u << CELL_SET) |
+                 (1u << CELL_WEAKMAP) | (1u << CELL_REGEXP)) & (1u << lk))) {
+        cur = rd_u32(o + OFF_ARR_PROTO);
+    } else {
+        return 0;
+    }
+    uint32_t target = proto & ~STAG_MASK;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (int hop = 0; hop < 8; hop++) {
+        if (__builtin_expect(cur == target, 1)) {
+            *out = 1;
+            return 1;
+        }
+        if (!cur) {
+            *out = 0;
+            return 1;
+        }
+        const uint8_t *co = cage + cur;
+        if (*co != CELL_OBJECT) return 0;
+        cur = rd_u32(co + OFF_OBJ_PROTO);
+    }
+    return 0;
+}
+
 /* unpack_sv with small integers and GC pointers inline. Branches, unlike selecting the tag with
  * arithmetic, let the CPU speculate through chains of property loads. */
 IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
