@@ -622,8 +622,8 @@ fn proxy_call_cost_is_independent_of_trap_cache() {
         &ibex_compile::CompileOptions::default(),
     )
     .unwrap();
-    // 31 Proxy calls, 20 calls made by traps, one match and 9 loop backedges.
-    const TICKS: u64 = 61;
+    // 20 traps, 20 calls made by them, one match and 9 loop backedges.
+    const TICKS: u64 = 50;
     for stress in [false, true] {
         for step in [1, 2, 7, u64::MAX] {
             let mut vm = Vm::new(VmConfig {
@@ -679,7 +679,7 @@ fn proxy_over_an_expensive_native_pauses_like_a_direct_call() {
         assert_eq!(vm.get_global("answer").as_f64(), Some(404_550.0));
         vm.fuel_spent()
     });
-    assert_eq!(spent[1], spent[0] + 1);
+    assert_eq!(spent[1], spent[0]);
 }
 
 /// Build bytecode for:

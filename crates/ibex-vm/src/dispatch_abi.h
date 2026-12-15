@@ -482,6 +482,7 @@ extern uint64_t ibex_slow_call_native_dispatch(VmState *vm, uint64_t callee, uin
 #endif
 extern uint64_t ibex_slow_call_native(VmState *vm, uint64_t callee, uint64_t this_val, const uint64_t *args, uint32_t argc) IBEX_COLD;
 extern uint64_t ibex_aot_call_native_or_hof(VmState *vm, uint64_t callee, uint64_t this_val, const uint64_t *args, uint32_t argc) IBEX_COLD;
+extern int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, const uint64_t *args, uint64_t site, uint64_t *out_ret) IBEX_COLD;
 extern int ibex_try_call_extra_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
 extern int ibex_try_regexp_w22_fast(const VmState *vm, const RegExpFastEntry *fe, uint32_t bid, const uint8_t *sdata, uint32_t slen, uint64_t *out_res);

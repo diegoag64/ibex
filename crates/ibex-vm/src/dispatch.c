@@ -989,7 +989,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 extern int ibex_try_array_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t arr_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);
 extern int ibex_try_iter_next_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint64_t next_v, uint32_t *io_budget, uint64_t *out_val);
-extern int ibex_try_push_proxy_apply_frame(VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code);
+extern int ibex_begin_proxy_call(VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_res);
 extern int ibex_try_coll_foreach_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t col_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);
 
 /* @ref LLP 0001#3.4 — stabilize handler placement as JIT helpers change size. */
@@ -1384,18 +1384,20 @@ L_call_native_slow: {
             }
             }
         } else if (((uint32_t)nhdr & 0xffu) == CELL_PROXY) {
-            CallFrame *pnxt = NULL; const uint8_t *pcode = NULL;
-            if (ibex_try_push_proxy_apply_frame(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, slow_callee, slow_this, slow_args, slow_argc, &pnxt, &pcode)) {
-                FuncExecMeta *pfm = &vm->funcs[pnxt->fn_id];
-                if (__builtin_expect(pfm->aot_fn != NULL, 0)) {
-                    slow_aot_fn = pfm->aot_fn; slow_aot_nxt = pnxt; slow_aot_code = pcode;
-                    goto L_call_aot_slow;
-                }
-                IBEX_JIT_MAYBE_CALL(pnxt->fn_id, pnxt, pcode)
-                fp = pnxt; regs = pnxt->regs; ics = pfm->ics;
-                if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(pcode); }
-                NEXT_AT(pcode);
+            CallFrame *pnxt = NULL; const uint8_t *pcode = NULL; uint64_t pres = ETAG_UNDEFINED;
+            PREP_SLOW();
+            int pk = ibex_begin_proxy_call(vm, fp, regs, ics, slow_ret_ip, slow_dst, slow_callee, slow_this, slow_args, slow_argc, &pnxt, &pcode, &pres);
+            if (pk == 2) { CHECK_SLOW_STATUS(); regs[slow_dst] = pres; NEXT_AT(slow_ret_ip); }
+            cage = vm->cage_base; budget = vm->fuel_budget_left;
+            FuncExecMeta *pfm = &vm->funcs[pnxt->fn_id];
+            if (__builtin_expect(pfm->aot_fn != NULL, 0)) {
+                slow_aot_fn = pfm->aot_fn; slow_aot_nxt = pnxt; slow_aot_code = pcode;
+                goto L_call_aot_slow;
             }
+            IBEX_JIT_MAYBE_CALL(pnxt->fn_id, pnxt, pcode)
+            fp = pnxt; regs = pnxt->regs; ics = pfm->ics;
+            if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(pcode); }
+            NEXT_AT(pcode);
         }
     }
 #ifdef IBEX_JIT
