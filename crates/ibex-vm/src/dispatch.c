@@ -26,6 +26,24 @@
 #include "dispatch_mega.h"
 #include "dispatch_cached_fields.h"
 
+static __attribute__((noinline)) const uint8_t *array_step(
+    const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t length,
+    uint64_t *regs, const uint8_t *instruction, const uint8_t *branch
+) {
+    uint8_t array = instruction[2], length_dst = instruction[1], index = branch[2];
+    if (branch[1] != length_dst || array == length_dst) return branch;
+    uint64_t key = regs[index];
+    if (key >= UINT64_C(0x41e0000000000000)) return branch;
+    double number = u64_to_f64(key);
+    int32_t offset = *branch == OP_JLE_N ? rd_i16(branch+3) : (int8_t)branch[3];
+    if (offset <= 0) return branch;
+    if ((double)length <= number) return branch + offset;
+    const uint8_t *get = branch + (*branch == OP_JLE_N ? OP_LEN_JLE_N : OP_LEN_JLE_N8);
+    
+    return get;
+}
+
+
 static __attribute__((noinline)) int ibex_try_getter_entry(
     const VmState *vm,
     const uint8_t *cage,

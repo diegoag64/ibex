@@ -445,7 +445,10 @@
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                 regs[ip[1]] = u;
-                NEXT_AT(ip + OP_LEN_GET_LENGTH);
+                const uint8_t *next = ip + OP_LEN_GET_LENGTH;
+                if (*next == OP_JLE_N || *next == OP_JLE_N8)
+                    next = array_step(cage, obj, meta, len, regs, ip, next);
+                NEXT_AT(next);
             }
             if (kind == CELL_OBJECT) {
                 uint64_t lv;
