@@ -66,9 +66,9 @@ fn engine(vm: &mut Vm) -> &mut JitEngine {
         .unwrap()
 }
 fn training_entry(vm: &mut Vm) -> IbexAotFn {
-    let e = engine(vm);
+    let e = vm.jit_engine_state.as_deref_mut().unwrap().downcast_mut().unwrap();
     let (code, layout) = code();
-    let f = publish(e, 0, code, layout).unwrap();
+    let f = publish(e, &mut vm.heap, 0, code, layout).unwrap();
     let t = e.training.live.last().unwrap();
     t.remaining.set(4);
     t.recipe.borrow_mut().as_mut().unwrap().identity = false;

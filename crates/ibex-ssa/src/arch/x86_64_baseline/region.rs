@@ -957,13 +957,13 @@ pub(super) mod tests {
     fn template_reset_invalidates_cases_using_lazy_strings() {
         let mut src = String::from("function select(k) { switch(k) {");
         // Template capture prewarms strings of up to 4096 bytes.
-        // Leave one lazy case inside the compiled run.
+        // Keep the short keys at a single length so the long lazy key stays in the same comparison chain.
         let long = "x".repeat(4097);
         for i in 0..48 {
             if i == 7 {
                 src.push_str(&format!("case '{long}': return 99;"));
             }
-            src.push_str(&format!("case 'lazy{i}': return {i};"));
+            src.push_str(&format!("case 'lazy{i:02}': return {i};"));
         }
         src.push_str(
             r#"

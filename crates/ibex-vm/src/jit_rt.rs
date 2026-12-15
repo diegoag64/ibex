@@ -1348,6 +1348,24 @@ pub unsafe fn visit_profiled_entry(
     expected: usize,
     choose: impl FnOnce(&mut dyn core::any::Any) -> Option<(IbexAotFn, bool)>,
 ) -> Option<IbexAotFn> {
+    // SAFETY: this wrapper passes the caller's validated frame and callback unchanged.
+    unsafe { visit_profiled_entry_with_heap(state, module, function, generation, expected, |engine, _| choose(engine)) }
+}
+
+/// Visit a profiled entry with access to the owning heap's code allocation budget.
+///
+/// # Safety
+/// The caller must meet the safety contract of [`visit_profiled_entry`]. The
+/// callback may reserve auxiliary memory but must not trigger collection.
+#[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+pub unsafe fn visit_profiled_entry_with_heap(
+    state: *mut VmState,
+    module: u32,
+    function: u32,
+    generation: u64,
+    expected: usize,
+    choose: impl FnOnce(&mut dyn core::any::Any, &mut ibex_heap::Heap) -> Option<(IbexAotFn, bool)>,
+) -> Option<IbexAotFn> {
     let mut guard = unsafe { crate::slow::vm_from_state(state) };
     let vm: &mut Vm = &mut guard;
     if vm.active_module != module
@@ -1364,7 +1382,7 @@ pub unsafe fn visit_profiled_entry(
     if slot.map(|f| f as usize) != Some(expected) {
         return None;
     }
-    let (entry, replace) = choose(vm.jit_engine_state.as_deref_mut()?)?;
+    let (entry, replace) = choose(vm.jit_engine_state.as_deref_mut()?, &mut vm.heap)?;
     if replace {
         m.jit_fns[function as usize] = Some(entry);
         vm.state.jit_fns = m.jit_fns.as_mut_ptr();

@@ -24,6 +24,26 @@ use crate::live_cell_index::LiveCellIndex;
 use core::cell::RefCell;
 use ibex_value::{HeapPtr32, SmallValue};
 use std::time::Instant;
+#[cfg(feature = "jit")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Auxiliary memory that stays mapped across realm template resets. A slab owns
+/// this charge until its mapping is dropped, even if the VM or engine moves.
+#[cfg(feature = "jit")]
+pub struct JitCodeCharge {
+    total: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+#[cfg(feature = "jit")]
+impl Drop for JitCodeCharge {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
 
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const TEMPLATE_END: u32 = 64 * 1024;
@@ -105,6 +125,8 @@ pub struct Heap {
     pub ept: ExternalPointerTable,
     /// Auxiliary realm memory charged to the unified cap (register stack, shape/IC tables, etc.).
     aux_bytes: usize,
+    #[cfg(feature = "jit")]
+    jit_code_bytes: Option<Arc<AtomicUsize>>,
     /// Turn-scoped HostArena bytes currently active.
     host_arena: Option<HostArena>,
     /// Sticky consistent-heap OOM latch (blocks further turn allocations, safe to inspect/reset).
@@ -229,6 +251,8 @@ impl Heap {
             shared_atomic_bytes: 0,
             ept: ExternalPointerTable::new(),
             aux_bytes: 0,
+            #[cfg(feature = "jit")]
+            jit_code_bytes: None,
             host_arena: None,
             oom_latched: false,
             corrupt: false,
@@ -516,6 +540,11 @@ impl Heap {
             .host_arena
             .as_ref()
             .map_or(0, |a| a.allocated_bytes().max(a.total_bytes));
+        #[cfg(feature = "jit")]
+        let aux = self.aux_bytes
+            + self.jit_code_bytes.as_ref().map_or(0, |n| n.load(Ordering::Relaxed));
+        #[cfg(not(feature = "jit"))]
+        let aux = self.aux_bytes;
         (self.template_ptr as usize)
             + nursery_used
             + old_used
@@ -523,13 +552,27 @@ impl Heap {
             + self.shared_external_bytes
             + self.shared_atomic_bytes()
             + arena_bytes
-            + self.aux_bytes
+            + aux
+    }
+
+    // @ref LLP 0029#3.3 — reserve mapped code until unmap, including across template resets.
+    #[cfg(feature = "jit")]
+    pub fn charge_jit_code(&mut self, bytes: usize) -> Result<JitCodeCharge, OutOfMemory> {
+        self.check_aux_budget(bytes)?;
+        let total = self.jit_code_bytes.get_or_insert_with(Default::default);
+        total.fetch_add(bytes, Ordering::Relaxed);
+        Ok(JitCodeCharge { total: Arc::clone(total), bytes })
+    }
+
+    fn check_aux_budget(&self, delta: usize) -> Result<(), OutOfMemory> {
+        if self.is_poisoned() || self.charged_bytes().checked_add(delta).is_none_or(|n| n > self.max_heap_bytes) {
+            return Err(OutOfMemory);
+        }
+        Ok(())
     }
 
     pub fn charge_aux(&mut self, delta: usize) -> Result<(), OutOfMemory> {
-        if self.is_poisoned() || self.charged_bytes().saturating_add(delta) > self.max_heap_bytes {
-            return Err(OutOfMemory);
-        }
+        self.check_aux_budget(delta)?;
         self.aux_bytes += delta;
         Ok(())
     }

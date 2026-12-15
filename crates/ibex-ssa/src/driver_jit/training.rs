@@ -84,13 +84,13 @@ unsafe extern "C" fn select(
     }
     let body: IbexAotFn = unsafe { core::mem::transmute(t.body.get()) };
     unsafe {
-        ibex_vm::jit_rt::visit_profiled_entry(
+        ibex_vm::jit_rt::visit_profiled_entry_with_heap(
             state,
             t.module,
             t.function,
             t.generation,
             t.current.get(),
-            |any| {
+            |any, heap| {
                 let e = any.downcast_mut::<JitEngine>()?;
                 if e.shape_generation != t.generation || t.recipe.borrow().is_none() {
                     return None;
@@ -106,7 +106,7 @@ unsafe extern "C" fn select(
                     .then(|| r.layout.place(&r.bytes, &counts))
                     .flatten();
                 let f = e
-                    .publish_code(image.as_deref().unwrap_or(&r.bytes))
+                    .publish_with_heap(heap, image.as_deref().unwrap_or(&r.bytes))
                     .unwrap_or(body);
                 Some((f, true))
             },
@@ -137,6 +137,7 @@ fn prefix(t: &Ticket) -> Vec<u8> {
 
 pub(super) fn publish(
     e: &mut JitEngine,
+    heap: &mut ibex_heap::Heap,
     module: u32,
     c: CompiledCode,
     plan: Plan,
@@ -159,7 +160,7 @@ pub(super) fn publish(
         || retained > e.code_budget / 2
         || e.training.live.len() + e.training.retired.len() >= MAX_PROFILES
     {
-        return e.publish_code(&c.bytes);
+        return e.publish_with_heap(heap, &c.bytes);
     }
     let t = Box::pin(Ticket {
         _pin: PhantomPinned,
@@ -173,13 +174,13 @@ pub(super) fn publish(
         recipe: RefCell::new(None),
     });
     let Some(body) = plan.mark_original(&c.bytes, |_| 21, |i, out| mark(&t.counts[i], out)) else {
-        return e.publish_code(&c.bytes);
+        return e.publish_with_heap(heap, &c.bytes);
     };
     let mut bytes = prefix(&t);
     let offset = bytes.len();
     bytes.extend_from_slice(&body);
-    let Some(entry) = e.publish_code(&bytes) else {
-        return e.publish_code(&c.bytes);
+    let Some(entry) = e.publish_with_heap(heap, &bytes) else {
+        return e.publish_with_heap(heap, &c.bytes);
     };
     t.current.set(entry as usize);
     t.body.set(entry as usize + offset);

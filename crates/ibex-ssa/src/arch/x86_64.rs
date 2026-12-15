@@ -1080,8 +1080,8 @@ impl<'a> X64Emitter<'a> {
             HirOp::LoadTaElemFast { data_ptr, idx, kind } => {
                 self.emit_load_ta_elem_fast(dst, *data_ptr, *idx, *kind);
             }
-            HirOp::SumU8RangeFast { data_ptr, len, deopt } => {
-                self.emit_sum_u8_range_fast(dst, *data_ptr, *len, *deopt);
+            HirOp::SumU8RangeFast { data_ptr, len, final_backedge, deopt } => {
+                self.emit_sum_u8_range_fast(dst, *data_ptr, *len, *final_backedge, *deopt);
             }
             HirOp::StoreTaElemFast { data_ptr, idx, val, kind, deopt } => {
                 self.emit_store_ta_elem_fast(*data_ptr, *idx, *val, *kind, *deopt);

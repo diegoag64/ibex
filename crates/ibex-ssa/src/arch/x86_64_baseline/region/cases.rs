@@ -537,7 +537,8 @@ mod tests {
                 case 'β': return 56;
                 case '🙂': return 57;
                 case 'x': case 'y': return 58;
-                default: return -1;
+                // Keep mixed-type case tests in source order so the cached literal chain is exercised.
+                case null: default: return -1;
             }}
             let result = select('missing');
             const keys = ['key0', 'key17', 'key43', 'key' + 23, 'key77', 'β', '🙂',

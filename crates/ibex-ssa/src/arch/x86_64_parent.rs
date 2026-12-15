@@ -67,7 +67,7 @@ pub(crate) unsafe extern "C" fn train(
     else {
         return;
     };
-    if let Some(entry) = engine.publish_code(&bytes) {
+    if let Some(entry) = engine.publish_with_heap(&mut vm.heap, &bytes) {
         vm.state.parent_entries[index(caller)] = entry as *const core::ffi::c_void;
     }
 }

@@ -273,27 +273,35 @@ impl<'a> X64Emitter<'a> {
         self.buf.bind(lbl_wb_done);
     }
 
-    /// Vectorized SSE2 `psadbw` horizontal sum `sum(data_ptr[0..len])` for `Uint8Array` (`kind == 0`),
-    /// gated on `vm->fuel_remaining_u64 == u64::MAX` (deopts cleanly to scalar interpreter when fuel-limited!).
-    /// Processes 16 bytes/iter (~45 GB/s on EPYC 9454 -> 0.35 ms for 16 MiB!).
+    /// @ref LLP 0032.003#23-selective-same-frame-loop-header-osr-cratesibex-ssasrcosrrs-dispatch_fast_w26c-dispatchc — whole sums must finish before the next dispatch poll
     pub(super) fn emit_sum_u8_range_fast(
         &mut self,
         dst: ValId,
         data_ptr: ValId,
         len: ValId,
+        final_backedge: bool,
         deopt: u32,
     ) {
         let dlbl = self.alloc_deopt_stub(deopt);
-        self.load_gp(SCR2, data_ptr); // rdx = data_ptr
-        self.load_gp(Gpr::Rdi, len);  // rdi = len (u32)
+        self.load_gp(SCR2, data_ptr);
+        self.load_gp(Gpr::Rdi, len);
         {
             let mut a = X64Asm::new(&mut self.buf);
-            // Only vectorize when fuel is unlimited (`fuel_remaining_u64 == u64::MAX`), preserving exact `--step-fuel`!
-            a.mov_rm64(SCR0, R_VM, VM_OFF_FUEL_REMAINING_U64 as i32);
-            a.mov_ri64(SCR1, u64::MAX);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.mov32_rr(Gpr::Rdi, Gpr::Rdi); // zero-extend len
+            // The original loop compares signed i32 indices. An empty bottom-tested
+            // loop must replay its first access, too.
+            a.test32_rr(Gpr::Rdi, Gpr::Rdi);
+            a.jcc(if final_backedge { Cc::L } else { Cc::Le }, dlbl);
+            a.mov32_rr(SCR1, Gpr::Rdi);
+            if !final_backedge {
+                a.sub_ri32(SCR1, 1);
+            }
+            // Even unlimited total fuel uses finite slices to poll the host.
+            // If the last tick would trigger a refill, replay before any charge.
+            a.mov_rm32(SCR0, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+            a.cmp32_rr(SCR0, SCR1);
+            a.jcc(Cc::Be, dlbl);
+            a.sub32_rr(SCR0, SCR1);
+            a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);
             Self::emit_byte_sum(&mut a);
         }
         self.store_fp(dst, F_SCR0);
