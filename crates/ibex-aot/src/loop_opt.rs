@@ -733,6 +733,8 @@ fn analyze_typed_numeric_loop(
 }
 
 
+#[path = "loop_opt_cursors.rs"]
+pub(crate) mod affine;
 #[path = "loop_opt_emit.rs"]
 mod loop_opt_emit;
 /// Local C definitions emitted immediately before their owning function.

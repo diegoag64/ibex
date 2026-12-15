@@ -57,7 +57,7 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
         let is_fast_leaf = aot_compiled && fa.is_fast_leaf;
         let is_pure_numeric_leaf = aot_compiled && loop_opt_call::is_pure_numeric_leaf(&fa);
         let is_numeric_twin = aot_compiled && direct_call::analyze_numeric_twin(&fa).is_some();
-        let counted_loops: Vec<AotLoopEntry> = fa
+        let mut counted_loops: Vec<AotLoopEntry> = fa
             .counted_loops
             .iter()
             .map(|(&pc, cl)| {
@@ -72,6 +72,16 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
                 AotLoopEntry { pc, kind }
             })
             .collect();
+        let affine = crate::loop_opt::affine::plan_affine_loops(&fa);
+        if !affine.is_empty() {
+            for top in affine.into_keys() {
+                counted_loops.push(AotLoopEntry {
+                    pc: fa.insts[top].pc,
+                    kind: "affine_array",
+                });
+            }
+            counted_loops.sort_by_key(|lp| (lp.pc, lp.kind));
+        }
 
         let mut missed_reasons = Vec::new();
         if !aot_compiled {
