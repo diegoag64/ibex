@@ -233,10 +233,14 @@ export function init(host, handle) {
   const invalid = name => Object.assign(new TypeError("Invalid " + name), {code:"ERR_INVALID_ARG_TYPE"});
   const abortError = signal => Object.assign(new Error("The operation was aborted"),
     {name:"AbortError", code:"ABORT_ERR", cause:signal.reason});
-  function checkOptions(options) {
-    if (!options || typeof options !== "object" || Array.isArray(options)) throw invalid("options");
+  function checkOptions(options, timer = false) {
+    if (!options || typeof options !== "object" || Array.isArray(options))
+      throw ctx.argumentTypeError("options", "object", options);
     const {signal} = options;
-    if (signal !== undefined && !(signal instanceof AbortSignal)) throw invalid("options.signal");
+    if (signal !== undefined && (!(signal instanceof EventTarget) || typeof signal.aborted !== "boolean"))
+      throw ctx.argumentTypeError("options.signal", "an instance of AbortSignal", signal);
+    if (timer && options.ref !== undefined && typeof options.ref !== "boolean")
+      throw ctx.argumentTypeError("options.ref", "boolean", options.ref);
     if (signal?.aborted) throw abortError(signal);
     return signal;
   }
@@ -276,10 +280,15 @@ export function init(host, handle) {
   // The native promises and scheduler retain their clock. A mock can target
   // each public timer separately without changing a previously imported method.
   function timerPromises(timers) {
+    // @ref LLP 0019.003#4-scheduling — promise timers reject a nonnumeric
+    // delay before allocating a handle or subscribing to an abort signal.
+    function validateDelay(delay) {
+      if (typeof delay !== "number") throw ctx.argumentTypeError("delay", "number", delay);
+    }
     function promiseTimer(delay, value, options, immediate) {
       return new Promise((resolve, reject) => {
-        const signal = checkOptions(options);
-        if (options.ref !== undefined && typeof options.ref !== "boolean") throw invalid("options.ref");
+        validateDelay(delay);
+        const signal = checkOptions(options, true);
         let abort;
         function complete() { abort?.[Symbol.dispose](); resolve(value); }
         const timer = immediate ? timers.setImmediate(complete) : timers.setTimeout(complete, delay);
@@ -297,8 +306,8 @@ export function init(host, handle) {
       },
       setImmediate(value, options = {}) { return promiseTimer(0, value, options, true); },
       async *setInterval(delay = 1, value, options = {}) {
-        const signal = checkOptions(options);
-        if (options.ref !== undefined && typeof options.ref !== "boolean") throw invalid("options.ref");
+        validateDelay(delay);
+        const signal = checkOptions(options, true);
         let count = 0, wake;
         const interval = timers.setInterval(() => { count++; wake?.(); }, delay);
         if (options.ref === false) interval.unref();

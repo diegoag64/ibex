@@ -126,6 +126,17 @@ import {aborted,callbackify} from "node:util";
 const e = new EventEmitter(), ac = new AbortController(), {signal} = ac;
 setMaxListeners(20,e,signal);
 assert.equal(getMaxListeners(signal),20);
+const invalid = {code:"ERR_INVALID_ARG_TYPE"};
+await assert.rejects(setTimeout("1"),invalid);
+await assert.rejects(setInterval(null).next(),invalid);
+await assert.rejects(scheduler.wait(false),invalid);
+const timeout = globalThis.setTimeout(()=>assert.fail(),"2000");
+assert.equal(timeout._idleTimeout,2000);
+globalThis.clearInterval(+timeout);
+const once = await new Promise(resolve=>{
+  globalThis.setInterval(function() { this._idleTimeout = -1; resolve(this); },1);
+});
+assert.equal(once._destroyed,true);
 const p = on(e,"line",{signal}).next().catch(err=>err.code);
 const sleep = setTimeout(10000,1,{signal}).catch(err=>err.code);
 const stopped = aborted(signal,e);

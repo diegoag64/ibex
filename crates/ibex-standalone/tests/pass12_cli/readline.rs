@@ -231,6 +231,85 @@ console.log("ok");
     );
 }
 
+// @ref LLP 0019.003#4-scheduling — warning counts cross the callback and
+// promise APIs. A refresh within the callback keeps one async resource.
+#[test]
+fn timer_delays_and_callback_context() {
+    check(
+        r#"
+import assert from "node:assert/strict";
+import {setTimeout as sleep, setInterval as every} from "node:timers/promises";
+import {AsyncLocalStorage, createHook, executionAsyncResource} from "node:async_hooks";
+import {getEventListeners} from "node:events";
+
+const guard = setTimeout(() => process.exit(2), 8000);
+const warnings = [];
+process.on("warning", w => warnings.push([w.name, w.message.split("\n")[0]]));
+for (const f of [setTimeout,setInterval,setImmediate])
+  assert.throws(() => f(null), {code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(() => setTimeout(() => {}, 1n), TypeError);
+let reads = 0;
+const fraction = setTimeout(() => assert.fail(), {valueOf() { reads++; return "12.5"; }});
+assert.equal(fraction._idleTimeout, 12.5);
+assert.equal(reads, 1);
+clearInterval(String(+fraction));
+assert.equal(fraction._onTimeout, undefined);
+assert.equal(fraction._idleTimeout, -1);
+const max = setTimeout(() => assert.fail(), 2147483647);
+assert.equal(max._idleTimeout, 2147483647);
+clearTimeout(max);
+for (const ms of [0, undefined, NaN, -2, -3]) clearTimeout(setTimeout(() => {}, ms));
+assert.deepEqual(warnings, []);
+await sleep(NaN);
+await sleep(2 ** 31);
+for await (const result of every(Infinity, "value")) { assert.equal(result, "value"); break; }
+assert.deepEqual(warnings, [
+  ["TimeoutNaNWarning","NaN is not a number."],
+  ["TimeoutNegativeWarning","-2 is a negative number."],
+  ["TimeoutOverflowWarning","2147483648 does not fit into a 32-bit signed integer."],
+  ["TimeoutOverflowWarning","Infinity does not fit into a 32-bit signed integer."],
+]);
+
+const store = new AsyncLocalStorage();
+const resources = new Map(), gone = [];
+const hook = createHook({
+  init(id,type,trigger,resource) { if (type === "Timeout") resources.set(id,resource); },
+  destroy(id) { if (resources.has(id)) gone.push(resources.get(id)); }
+}).enable();
+let timer, calls = 0;
+await new Promise(resolve => {
+  timer = store.run("owner", () => setTimeout(function(value) {
+    assert.equal(store.getStore(), "owner");
+    assert.equal(executionAsyncResource(), this);
+    assert.equal(this, timer);
+    assert.equal(value, 42);
+    if (++calls === 1) this.refresh();
+    else resolve();
+  }, 1, 42));
+});
+await new Promise(resolve => setImmediate(resolve));
+hook.disable();
+assert.equal(calls, 2);
+assert.equal(resources.size, 1);
+assert.equal(gone.length, 1);
+assert.equal(gone[0], timer);
+await assert.rejects(sleep(1, null, false), /ERR_INVALID_ARG_TYPE/);
+await assert.rejects(every(1, null, {signal:{}}).next(), /ERR_INVALID_ARG_TYPE/);
+await assert.rejects(sleep(1, null, {signal:AbortSignal.abort(), ref:0}), /ERR_INVALID_ARG_TYPE/);
+const signal = Object.assign(new EventTarget(), {aborted:false});
+const it = every(1, "ok", {signal});
+assert.equal((await it.next()).value, "ok");
+assert.equal(getEventListeners(signal,"abort").length, 1);
+await it.return();
+assert.equal(getEventListeners(signal,"abort").length, 0);
+clearTimeout(guard);
+console.log("ok");
+"#,
+        &["--no-warnings"],
+        true,
+    );
+}
+
 // @ref LLP 0019.003#4-scheduling — npm refreshes an unreferenced interval while rendering.
 #[test]
 fn refresh_reschedules_without_reviving_cancelled_timers() {

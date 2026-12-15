@@ -1133,6 +1133,7 @@ fn install_cli_host_inner(
         run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
     };
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_language.ibc")))?;
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_timers.ibc")))?;
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_pipe.ibc")))?;
     if standalone {
         vm.enable_rejection_events();

@@ -1,4 +1,4 @@
-// Core Tier 1 CLI shim: streams, process, timers and runtime event dispatcher.
+// Core Tier 1 CLI shim: streams, process and runtime event dispatcher.
 export function init(host, standalone, buffers, createEvents) {
   const { bufferMod, normEnc, toUtf8Bytes } = buffers;
   const { Buffer } = bufferMod;
@@ -929,98 +929,6 @@ export function init(host, standalone, buffers, createEvents) {
     _transform: {value(chunk, enc, done) { done(null, chunk); }, configurable:true, writable:true},
   });
 
-  // --- Real timers backed by Rust EventLoop min-heap ---
-  const timerCallbacks = new Map(), timerNumbers = new Map();
-  const timerState = Symbol("timerState");
-  class TimerHandle {
-    constructor(id) {
-      this._id = id;
-      this._number = id;
-      this._refed = true;
-      this._destroyed = false;
-    }
-    [Symbol.dispose]() { _clearTimer(this); }
-    ref() { if (!this._refed) { this._refed = true; host.timerSetRef(this._id, true); } return this; }
-    unref() { if (this._refed) { this._refed = false; host.timerSetRef(this._id, false); } return this; }
-    hasRef() { return this._refed; }
-  }
-  class Immediate extends TimerHandle {}
-  // @ref LLP 0019.003#4-scheduling — a new host id makes a notification
-  // already in the current batch stale. Keep the active public number.
-  class Timeout extends TimerHandle {
-    close() { _clearTimer(this); return this; }
-    [Symbol.toPrimitive]() {
-      if (!this._destroyed) timerNumbers.set(this._number, this);
-      return this._number;
-    }
-    refresh() {
-      const entry = this[timerState];
-      if (!entry) return this;
-      timerCallbacks.delete(this._id);
-      host.timerCancel(this._id);
-      this._id = host.timerSchedule(entry.ms, entry.repeat);
-      if (!this._refed) host.timerSetRef(this._id, false);
-      if (this._destroyed) this._number = this._id;
-      if (!entry.fn) captureTimer(entry, "Timeout");
-      this._destroyed = false;
-      timerCallbacks.set(this._id, entry);
-      return this;
-    }
-  }
-
-  const _setTimeout = function setTimeout(fn, delay, ...args) {
-    if (typeof fn !== "function") throw new TypeError("setTimeout callback must be a function");
-    return scheduleTimer(fn, delay, args, false, "Timeout");
-  };
-  function captureTimer(entry, type) {
-    const {callback, repeat} = entry;
-    entry.fn = handle._ctx.captureCallback?.(callback,type,repeat) || callback;
-  }
-  function scheduleTimer(fn, delay, args, repeat, type) {
-    const ms = Math.max(0, Number(delay) || 0);
-    const entry = {callback:turn(fn), args, ms, repeat, type};
-    captureTimer(entry, type);
-    const id = host.timerSchedule(ms, repeat);
-    const timer = type === "Timeout" ? new Timeout(id) : new Immediate(id);
-    entry.timer = timer;
-    timer[timerState] = entry;
-    timerCallbacks.set(id, entry);
-    return timer;
-  }
-  const _setInterval = function setInterval(fn, delay, ...args) {
-    if (typeof fn !== "function") throw new TypeError("setInterval callback must be a function");
-    const ms = Math.max(1, Number(delay) || 1);
-    return scheduleTimer(fn,ms,args,true,"Timeout");
-  };
-  function _clearTimer(handle) {
-    const timer = typeof handle === "string" || typeof handle === "number"
-      ? timerNumbers.get(Number(handle)) : handle;
-    const entry = timer?.[timerState];
-    if (!entry) return;
-    timer[timerState] = undefined;
-    timerNumbers.delete(timer._number);
-    timerCallbacks.delete(timer._id);
-    timer._destroyed = true;
-    host.timerCancel(timer._id);
-    if (entry.fn !== entry.callback) entry.fn?.destroy?.();
-  }
-  function _clearImmediate(value) {
-    if (value instanceof Immediate) _clearTimer(value);
-  }
-  const _setImmediate = function setImmediate(fn, ...args) {
-    if (typeof fn !== "function") throw new TypeError("setImmediate callback must be a function");
-    return scheduleTimer(fn,0,args,false,"Immediate");
-  };
-
-  const timersPromises = {
-    setTimeout(delay = 0, value) {
-      return new Promise((resolve) => _setTimeout(() => resolve(value), delay));
-    },
-    setImmediate(value) {
-      return new Promise((resolve) => _setTimeout(() => resolve(value), 0));
-    },
-  };
-
   // --- process (with live streaming stdin, real TTY size, refreshed osInfo) ---
   const envObj = {};
   let osInfo = host.osInfo();
@@ -1321,24 +1229,6 @@ export function init(host, standalone, buffers, createEvents) {
   const activeChildren = new Map();
 
   // EventLoop callback dispatch hooks invoked from Rust
-  function onTimer(id) {
-    const entry = timerCallbacks.get(id);
-    if (!entry) return;
-    const {timer, fn, args, repeat} = entry;
-    if (!repeat) {
-      if (timer instanceof Immediate) timerCallbacks.delete(id);
-      entry.fn = undefined;
-    }
-    try { fn.apply(timer,args); }
-    finally {
-      if (!repeat && timer._id === id) {
-        timerCallbacks.delete(id);
-        timerNumbers.delete(timer._number);
-        timer._destroyed = true;
-        if (timer instanceof Immediate) timer[timerState] = undefined;
-      }
-    }
-  }
   function onStdinChunk(raw) {
     stdinStream.push(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength));
     syncStdinRef();
@@ -1401,12 +1291,6 @@ export function init(host, standalone, buffers, createEvents) {
     "node:events": Object.assign(EventEmitter, { EventEmitter }),
     "node:process": proc,
     "node:stream": Object.assign(Stream, { Readable, Writable, Duplex, Transform, PassThrough, getDefaultHighWaterMark, setDefaultHighWaterMark }),
-    "node:timers": {
-      setTimeout: _setTimeout, clearTimeout: _clearTimer,
-      setInterval: _setInterval, clearInterval: _clearTimer,
-      setImmediate: _setImmediate, clearImmediate: _clearImmediate, promises: timersPromises,
-    },
-    "node:timers/promises": timersPromises,
   };
 
   // @ref LLP 0019.003#45-worker-threads — source execution extends this baseline in cli_workers.js.
@@ -1437,12 +1321,6 @@ export function init(host, standalone, buffers, createEvents) {
   if (typeof globalThis.Buffer === "undefined") installGlobal("Buffer", Buffer);
   if (typeof globalThis.process === "undefined") installGlobal("process", proc);
   if (standalone) installGlobal("performance", globalThis.performance, true);
-  globalThis.setTimeout = _setTimeout;
-  globalThis.clearTimeout = _clearTimer;
-  globalThis.setInterval = _setInterval;
-  globalThis.clearInterval = _clearTimer;
-  globalThis.setImmediate = _setImmediate;
-  globalThis.clearImmediate = _clearImmediate;
   if (typeof globalThis.queueMicrotask === "undefined") globalThis.queueMicrotask = (fn) => Promise.resolve().then(fn);
   globalThis.__ibex_main_url = "file://" + (proc.argv[1] || "");
   globalThis.__ibex_node_modules = modules;
@@ -1483,12 +1361,12 @@ export function init(host, standalone, buffers, createEvents) {
     };
   }
   const handle = {
-    onTimer, onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
+    onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
     onChildEvent:turn(onChildEvent), onSignal:turn(onSignal), onBeforeExit, onExit,
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
-      getOsInfo: () => osInfo, activeChildren, timerCallbacks, modules, closeStream, standalone, envHandler,
+      getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler,
       untransferable: buffers.attach(host, proc, modules),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,
