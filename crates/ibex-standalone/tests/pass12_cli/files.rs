@@ -626,6 +626,62 @@ console.log('ok');
     assert_eq!(run_node_fixture(&dir, "main.mjs", &[]), "ok\n");
 }
 
+// @ref LLP 0019.003#41-file-io — initialize legacy receivers, including
+// streams that signal open and failure from their own callbacks.
+#[test]
+fn legacy_file_stream_subclasses_resume_queued_io() {
+    run_in_file_hosts(
+        "legacy_file_streams",
+        r#"
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+function legacy(Base) {
+  function Wrapper(path, options) { Base.apply(this, arguments); }
+  Wrapper.prototype = Object.create(Base.prototype);
+  Wrapper.prototype.open = function() {
+    fs.open(this.path, this.flags, this.mode, (err,fd) => {
+      if (err) { this.destroy(); this.emit('error',err); return; }
+      this.fd = fd;
+      this.emit('open',fd);
+    });
+  };
+  return Wrapper;
+}
+const Writer = legacy(fs.WriteStream), Reader = legacy(fs.ReadStream);
+assert.equal(fs.FileWriteStream,fs.WriteStream);
+assert.equal(fs.FileReadStream,fs.ReadStream);
+assert.notEqual(fs.createWriteStream,fs.WriteStream);
+assert.notEqual(fs.createReadStream,fs.ReadStream);
+const out = new Writer("pack");
+const closed = once(out,"close");
+out.write("ab");
+out.end("cd");
+await closed;
+assert.equal(out.bytesWritten,4);
+assert.equal(out.fd,null);
+const input = new Reader("pack",{encoding:"utf8",highWaterMark:2});
+let text = "";
+input.on("data", data => { text += data; });
+await once(input,"close");
+assert.equal(text,"abcd");
+assert.equal(input.bytesRead,4);
+const missing = new Reader("absent");
+const err = once(missing,"error");
+const done = new Promise(resolve=>missing.once("close",resolve));
+assert.equal((await err)[0].code,"ENOENT");
+await done;
+class Derived extends fs.WriteStream {}
+const derived = new Derived("pack");
+assert(derived instanceof Derived && derived instanceof fs.WriteStream);
+derived.end("ok");
+await once(derived,"close");
+assert.equal(fs.readFileSync("pack","utf8"),"ok");
+console.log("ok");
+"#,
+    );
+}
+
 #[test]
 fn node_file_streams_retry_partial_vectors_and_close_after_flush() {
     let dir = TempDir::new("fs_stream");

@@ -59,7 +59,10 @@ export function init(host, handle, files) {
       s.path = toPathStr(path);
       fileFlags(s.flags);
       fileMode(s.mode);
-      proc.nextTick(() => s.open());
+      proc.nextTick(() => {
+        if (s.open === (writing ? writeOpen : readOpen)) s.open();
+        else customOpen(s, writing);
+      });
     }
     if (file) {
       const destroy = () => s.destroy();
@@ -75,6 +78,39 @@ export function init(host, handle, files) {
       }
     }
   }
+  // @ref LLP 0019.003#41-file-io — older subclasses complete open by
+  // emitting an event. Intercept only the handoff so a public error still
+  // follows EventEmitter's ordinary unhandled-error rules.
+  function customOpen(s, writing) {
+    const emit = s.emit;
+    const own = Object.hasOwn(s,"emit");
+    function restore() {
+      if (own) s.emit = emit;
+      else delete s.emit;
+    }
+    s.emit = function(name, ...args) {
+      if (name !== "open" && name !== "error") return emit.call(this,name,...args);
+      restore();
+      const pending = s._opening;
+      s._opening = false;
+      if (pending && s._afterOpen) s._afterOpen();
+      const delivered = emit.call(this,name,...args);
+      if (pending && name === "open" && !s.destroyed) resumeIO(s,writing);
+      return delivered;
+    };
+    try { s.open(); }
+    catch (err) {
+      if (!s._opening) throw err;
+      restore();
+      s._opening = false;
+      if (s._afterOpen) s._afterOpen(err);
+      else s.destroy(err);
+    }
+  }
+  function resumeIO(s,writing) {
+    if (writing) s._pumpWrites();
+    else if (s._reading && !s._inFlight) s._read(s.readableHighWaterMark);
+  }
   function open(s, writing) {
     s._fs.open(s.path, s.flags, s.mode, (err, fd) => {
       s._opening = false;
@@ -86,8 +122,7 @@ export function init(host, handle, files) {
       if (err) return s.destroy(err);
       s.emit("open", fd);
       s.emit("ready");
-      if (writing) s._pumpWrites();
-      else if (s._reading) s._read(s.readableHighWaterMark);
+      resumeIO(s,writing);
     });
   }
   function closeStream(s, err, done) {
@@ -114,17 +149,20 @@ export function init(host, handle, files) {
       else s.once("close", () => cb(s.errored));
     }
   }
-  class ReadStream extends Readable {
-    constructor(path, opts) {
-      opts = options(opts);
-      super({highWaterMark:checkInt(opts.highWaterMark ?? 65536,"highWaterMark")});
-      this.bytesRead = 0;
-      this.end = opts.end == null || opts.end === Infinity ? Infinity : checkInt(opts.end,"end",Number.MAX_SAFE_INTEGER);
-      if (opts.start > this.end)
-        throw fsError("ERR_OUT_OF_RANGE", 'The value of "start" is out of range. It must be <= "end" (here: ' + this.end + '). Received ' + opts.start, RangeError);
-      if (checkedEncoding(opts)) this.setEncoding(opts.encoding);
-      openStream(this, path, opts, false);
-    }
+  // @ref LLP 0019.003#41-file-io — graceful-fs calls the base constructor
+  // with an existing receiver and discards the return value.
+  function ReadStream(path, opts) {
+    if (!(this instanceof ReadStream)) return new ReadStream(path,opts);
+    opts = options(opts);
+    Readable.call(this,{highWaterMark:checkInt(opts.highWaterMark ?? 65536,"highWaterMark")});
+    this.bytesRead = 0;
+    this.end = opts.end == null || opts.end === Infinity ? Infinity : checkInt(opts.end,"end",Number.MAX_SAFE_INTEGER);
+    if (opts.start > this.end)
+      throw fsError("ERR_OUT_OF_RANGE", 'The value of "start" is out of range. It must be <= "end" (here: ' + this.end + '). Received ' + opts.start, RangeError);
+    if (checkedEncoding(opts)) this.setEncoding(opts.encoding);
+    openStream(this, path, opts, false);
+  }
+  class ReadStreamImpl extends Readable {
     open() { open(this, false); }
     get pending() { return this.fd == null; }
     get autoClose() { return this._readAutoDestroy; }
@@ -197,15 +235,16 @@ export function init(host, handle, files) {
     }
     submit();
   }
-  class WriteStream extends Writable {
-    constructor(path, opts) {
-      opts = options(opts);
-      super({highWaterMark:checkInt(opts.highWaterMark ?? 65536,"highWaterMark"),defaultEncoding:checkedEncoding(opts)});
-      this.bytesWritten = 0;
-      this._waitForWrite = true;
-      this._flushFile = checkFlush(opts.flush);
-      openStream(this, path, opts, true);
-    }
+  function WriteStream(path, opts) {
+    if (!(this instanceof WriteStream)) return new WriteStream(path,opts);
+    opts = options(opts);
+    Writable.call(this,{highWaterMark:checkInt(opts.highWaterMark ?? 65536,"highWaterMark"),defaultEncoding:checkedEncoding(opts)});
+    this.bytesWritten = 0;
+    this._waitForWrite = true;
+    this._flushFile = checkFlush(opts.flush);
+    openStream(this, path, opts, true);
+  }
+  class WriteStreamImpl extends Writable {
     open() { open(this, true); }
     get autoClose() {
       if (!(this instanceof WriteStream))
@@ -226,9 +265,15 @@ export function init(host, handle, files) {
   }
   function createReadStream(path, opts) { return new ReadStream(path, opts); }
   function createWriteStream(path, opts) { return new WriteStream(path, opts); }
-  createReadStream.prototype = ReadStream.prototype;
-  createWriteStream.prototype = WriteStream.prototype;
-  fsMod.ReadStream = fsMod.createReadStream = createReadStream;
-  fsMod.WriteStream = fsMod.createWriteStream = createWriteStream;
+  for (const [ctor,base,impl] of [[ReadStream,Readable,ReadStreamImpl],[WriteStream,Writable,WriteStreamImpl]]) {
+    Object.setPrototypeOf(ctor,base);
+    ctor.prototype = impl.prototype;
+    Object.defineProperty(ctor.prototype,"constructor",{value:ctor});
+  }
+  const readOpen = ReadStream.prototype.open, writeOpen = WriteStream.prototype.open;
+  fsMod.ReadStream = fsMod.FileReadStream = ReadStream;
+  fsMod.WriteStream = fsMod.FileWriteStream = WriteStream;
+  fsMod.createReadStream = createReadStream;
+  fsMod.createWriteStream = createWriteStream;
   return files.validators;
 }
