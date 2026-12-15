@@ -57,6 +57,8 @@ export function init(host, standalone, buffers, createEvents) {
       get finished() { return s.writableFinished; },
       get needDrain() { return s.writableNeedDrain; },
       get errorEmitted() { return !!s._writeErrorEmitted; },
+      // @ref LLP 0019.003#47-node-and-web-streams — split2 clears this flag in _destroy.
+      set errorEmitted(value) { s._writeErrorEmitted = !!value; },
     };
   }
   // @ref LLP 0019.003#47-node-and-web-streams — use the bytes of a view, including its offset.
@@ -333,6 +335,13 @@ export function init(host, standalone, buffers, createEvents) {
     push(chunk, enc) {
       this._reading = false;
       this._queuedStream = true;
+      if (chunk === null && this.destroyed) {
+        // An asynchronous EOF in _destroy can still end a flowing reader before close.
+        this._eof = true;
+        if (!this.closed && !this._syncRead && this.readableFlowing && !this.errored)
+          this._scheduleEnd();
+        return false;
+      }
       if (this.destroyed || this.errored) return false;
       if (this._eof) {
         if (chunk !== null)

@@ -470,6 +470,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], on_throw);
 
         self.async_iterator_close(close_iter, close_done, false, statement.span.start)?;
+        // @ref LLP 0019.003#47-node-and-web-streams — awaiting return()
+        // can resume in a fresh frame. Recover the pending jump or return.
+        if !context.actions.is_empty() {
+            self.load_spill(kind_val, kind_slot)?;
+        }
         let action_labels = context
             .actions
             .iter()

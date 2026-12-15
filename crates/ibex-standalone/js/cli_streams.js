@@ -11,7 +11,7 @@ export function init(host, handle, web) {
   const locked = () => Object.assign(new TypeError("Invalid state: stream is locked"),{code:"ERR_INVALID_STATE"});
   const premature = () => Object.assign(new Error("Premature close"),{code:"ERR_STREAM_PREMATURE_CLOSE"});
   const aborted = signal => Object.assign(new Error("The operation was aborted"),
-    {name:"AbortError", code:"ABORT_ERR", cause:signal.reason});
+    {name:"AbortError", code:"ABORT_ERR", cause:signal?.reason});
   const isBufferSource = value => value instanceof ArrayBuffer ||
     (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer);
   const isNode = s => s instanceof Readable || s instanceof Writable;
@@ -84,7 +84,7 @@ export function init(host, handle, web) {
   };
   // @ref LLP 0019.003#47-node-and-web-streams — preserve each half's
   // queue and propagate a failure across both halves of a joined stream.
-  function joinStreams(input, output, job, controller) {
+  function joinStreams(input, output, job, onDestroy) {
     const target = new Duplex({
       readable:!!input, writable:!!output,
       readableObjectMode:!!input?.readableObjectMode,
@@ -98,11 +98,14 @@ export function init(host, handle, web) {
         });
       },
       destroy(err,done) {
-        controller?.abort(err);
         if (input) input.removeListener("readable",pull).removeListener("end",end);
-        if (input && !input.destroyed && !input.readableEnded) input.destroy(err);
-        if (output && !output.destroyed && !output.writableFinished) output.destroy(err);
-        done(err);
+        function close(error) {
+          if (input && !input.destroyed && !input.readableEnded) input.destroy(error);
+          if (output && !output.destroyed && !output.writableFinished) output.destroy(error);
+          done(error);
+        }
+        if (onDestroy) onDestroy(err,close);
+        else close(err);
       },
     });
     function pull() {
@@ -131,16 +134,28 @@ export function init(host, handle, web) {
     if (typeof body === "function") {
       const controller = new AbortController();
       const input = new stream.PassThrough({objectMode:true,highWaterMark:1});
-      const result = body(input,{signal:controller.signal});
+      // The function has to consume EOF before the writer can finish.
+      // If it throws, let its own error win over iterator cancellation.
+      const drained = Promise.withResolvers();
+      async function* source() {
+        for await (const chunk of input.iterator({destroyOnReturn:false})) yield chunk;
+        drained.resolve();
+      }
+      const cancel = (err,close) => {
+        controller.abort(err);
+        drained.resolve();
+        close(err);
+      };
+      const result = body(source(),{signal:controller.signal});
       if (result?.[Symbol.asyncIterator] || result?.[Symbol.iterator])
-        return joinStreams(Readable.from(result),input,null,controller);
+        return joinStreams(Readable.from(result),input,drained.promise,cancel);
       if (typeof result?.then !== "function")
         throw Object.assign(new TypeError("Expected an iterable or promise"),{code:"ERR_INVALID_RETURN_VALUE"});
       const job = Promise.resolve(result).then(value => {
         if (value != null)
           throw Object.assign(new TypeError("Expected a void result"),{code:"ERR_INVALID_RETURN_VALUE"});
       });
-      return joinStreams(null,input,job,controller);
+      return joinStreams(null,input,Promise.all([job,drained.promise]),cancel);
     }
     if (body instanceof Readable) return joinStreams(body,null);
     if (body instanceof Writable) return joinStreams(null,body);
@@ -164,6 +179,90 @@ export function init(host, handle, web) {
       return joinStreams(readable,writable);
     }
     throw invalid("body");
+  };
+
+  // @ref LLP 0019.003#47-node-and-web-streams — a write occupies its
+  // slot until the other side requests more. EOF waits for consumption.
+  stream.duplexPair = function duplexPair(opts) {
+    function side(peer) {
+      let ready;
+      const socket = new Duplex({
+        ...opts,
+        read() {
+          const done = ready;
+          ready = undefined;
+          if (done) done();
+        },
+        write(chunk, enc, done) {
+          if (chunk.length === 0) return proc.nextTick(done);
+          peer().send(chunk,done);
+        },
+        final(done) {
+          const other = peer().socket;
+          other.once("end",done);
+          other.push(null);
+        },
+        destroy(err,done) {
+          proc.nextTick(() => {
+            const other = peer().socket;
+            if (other.destroyed) return;
+            if (err) other.destroy();
+            else other.push(null);
+          });
+          done(err);
+        },
+      });
+      return {socket,send(chunk,done) {
+        ready = done;
+        socket.push(chunk);
+      }};
+    }
+    const left = side(() => right);
+    const right = side(() => left);
+    return [left.socket,right.socket];
+  };
+
+  // @ref LLP 0019.003#47-node-and-web-streams — expose only the ends
+  // left open by the pipeline. A closed pair of ends still has a job.
+  stream.compose = function compose(...stages) {
+    if (!stages.length)
+      throw Object.assign(new TypeError('The "streams" argument must be specified'),{code:"ERR_MISSING_ARGS"});
+    if (stages.length === 1) return Duplex.from(stages[0]);
+    const last = stages.length - 1;
+    for (let i = 0; i <= last; i++) {
+      let s = stages[i];
+      if (web?.isReadableStream(s?.readable) && web.isWritableStream(s.writable))
+        s = Duplex.fromWeb(s,{objectMode:true});
+      else if (web?.isReadableStream(s)) s = Readable.fromWeb(s,{objectMode:true});
+      else if (web?.isWritableStream(s)) s = Writable.fromWeb(s,{objectMode:true});
+      else if (!isNode(s)) s = Duplex.from(s);
+      if ((i && !s.writable) || (i < last && !s.readable))
+        throw Object.assign(new TypeError("Invalid stream at index " + i),{code:"ERR_INVALID_ARG_VALUE"});
+      stages[i] = s;
+    }
+    const head = stages[0], tail = stages[last];
+    const input = tail.readable ? tail : null;
+    const output = head.writable ? head : null;
+    const job = Promise.withResolvers();
+    let settled = false;
+    const result = joinStreams(input,output,job.promise,(err,close) => {
+      if (settled) return close(err);
+      if (!err && (!head.readableEnded || !tail.writableFinished)) err = aborted();
+      for (const stage of stages) stage.destroy(err);
+      // The source can have asynchronous cleanup. Report its failure
+      // before notifying the caller waiting on the outer stream.
+      job.promise.then(() => close(err),cause => close(err || cause));
+    });
+    if (!input && !output) result._waitForClose = true;
+    stream.pipeline(...stages,err => {
+      settled = true;
+      if (err) job.reject(err);
+      else {
+        job.resolve();
+        if (!input && !output) result.destroy();
+      }
+    });
+    return result;
   };
 
   // @ref LLP 0019.003#47-node-and-web-streams — limit work in flight
@@ -271,6 +370,11 @@ export function init(host, handle, web) {
   function operator(name,fn) {
     Object.defineProperty(Readable.prototype,name,{value:fn,writable:true,configurable:true});
   }
+  operator("compose",function compose(stage,opts) {
+    if (opts != null) options(opts);
+    const result = stream.compose(this,stage);
+    return opts?.signal ? stream.addAbortSignal(opts.signal,result) : result;
+  });
   for (const mode of ["map","filter","flatMap"]) operator(mode,function(fn,opts) {
     return Readable.from(results(ordered(this,fn,opts),mode));
   });

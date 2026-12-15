@@ -277,6 +277,87 @@ console.log('ok');
 "#);
 }
 
+// @ref LLP 0019.003#47-node-and-web-streams — apply backpressure in
+// both directions and wait for a closed pipeline's final file work.
+#[test]
+fn compose_file_streams_and_pair_duplex_queues() {
+    run_in_file_hosts(
+        "compose",
+        r#"
+import assert from "node:assert/strict";
+import {createReadStream, writeFileSync} from "node:fs";
+import {once} from "node:events";
+import {compose, duplexPair, Readable, Transform, Writable} from "node:stream";
+import {finished, pipeline} from "node:stream/promises";
+import {setImmediate as tick} from "node:timers/promises";
+import {createGunzip, gzipSync} from "node:zlib";
+
+const [client, server] = duplexPair({highWaterMark:1, objectMode:true});
+let available = false;
+assert.equal(client.write(1, () => { available = true; }), false);
+await tick();
+assert.equal(available, false);
+assert.equal(server.readableLength, 1);
+const reply = pipeline(server, async function*(rows) {
+  for await (const row of rows) yield 2 * row;
+}, server);
+const answers = client.toArray();
+for (let i = 2; i <= 4; i++) {
+  if (!client.write(i)) await once(client, "drain");
+}
+client.end();
+assert.deepEqual(await answers, [2,4,6,8]);
+await reply;
+assert(available);
+
+const records = [1,2,3,4,5];
+writeFileSync("input.gz",gzipSync(JSON.stringify(records)));
+const seen = [];
+const parser = new Transform({
+  readableObjectMode:true,
+  transform(data, enc, done) { done(null, data.toString()); },
+  destroy(err, done) { this._writableState.errorEmitted = false; done(err); },
+});
+const input = compose(createReadStream("input.gz"), createGunzip(), parser,
+  async function*(rows) {
+    let json = "";
+    for await (const chunk of rows) json += chunk;
+    yield* JSON.parse(json);
+  },
+  new Writable({objectMode:true, highWaterMark:1, write(n, enc, done) {
+    seen.push(n);
+    setImmediate(done);
+  }}));
+assert.equal(input.readable, false);
+assert.equal(input.writable, false);
+await finished(input);
+assert.deepEqual(seen, records);
+assert.equal(await Readable.from(records).find(n => n > 2), 3);
+const failure = new Error("stopped in the middle");
+const bad = Readable.from(records).compose(async function*(values) {
+  for await (const n of values) {
+    if (n === 3) throw failure;
+    yield n;
+  }
+});
+await assert.rejects(bad.toArray(), err => err === failure);
+
+const source = Readable.from(Array.from({length:48}, (_, i) => i));
+let aborted;
+source.on("error", err => { aborted = err.code; });
+const first = source.compose(async function*(values) {
+  for await (const n of values) {
+    yield n;
+    break;
+  }
+});
+await assert.rejects(first.toArray(), {code:"ABORT_ERR"});
+assert.equal(aborted, "ABORT_ERR");
+console.log("ok");
+"#,
+    );
+}
+
 fn run_in_file_hosts(name: &str, script: &str) {
     let dir = TempDir::new(name);
     let entry = dir.path().join(format!("{name}.mjs"));

@@ -137,6 +137,35 @@ fn for_of_protocol_close_and_iteration_bindings() {
 }
 
 #[test]
+fn for_await_resumes_the_pending_completion_after_closing() {
+    check(
+        r#"
+        async function benchMain() {
+          const log = [];
+          async function* values() {
+            try { yield 1; yield 2; }
+            finally { await 0; log.push('close'); }
+          }
+          async function first() {
+            for await (const n of values()) return n;
+            return 'miss';
+          }
+          log.push(await first());
+          outer: for (let i = 0; i < 2; i++) {
+            for await (const n of values()) {
+              if (i === 0) continue outer;
+              break outer;
+            }
+            log.push('fallthrough');
+          }
+          return log.join(',');
+        }
+        "#,
+        "close,1,close,close",
+    );
+}
+
+#[test]
 fn classes_inherit_initialize_and_keep_receivers() {
     for (source, expected) in [
         (
