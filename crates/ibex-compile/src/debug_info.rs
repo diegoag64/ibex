@@ -104,7 +104,7 @@ impl<'a> LineIndex<'a> {
     }
 }
 
-fn unit_span_start(unit: Unit<'_>, analysis: &Analysis<'_>) -> Option<u32> {
+pub(crate) fn unit_span_start(unit: Unit<'_>, analysis: &Analysis<'_>) -> Option<u32> {
     match unit {
         Unit::Script(p) => p
             .body
@@ -142,11 +142,14 @@ fn unit_span_start(unit: Unit<'_>, analysis: &Analysis<'_>) -> Option<u32> {
                 _ => None,
             })
             .nth(idx as usize),
-        Unit::ResumableDriver(outer_id) => match analysis.functions[outer_id as usize] {
-            Unit::Function(f) => Some(f.span.start),
-            Unit::Arrow(f) => Some(f.span.start),
-            _ => None,
-        },
+        // Pending-promise inspection locates the user declaration at callback PC 0.
+        Unit::ResumableDriver(outer_id) | Unit::AsyncTailResolve(outer_id) => {
+            match analysis.functions[outer_id as usize] {
+                Unit::Function(f) => Some(f.span.start),
+                Unit::Arrow(f) => Some(f.span.start),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

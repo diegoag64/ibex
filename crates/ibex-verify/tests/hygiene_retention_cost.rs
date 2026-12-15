@@ -7,6 +7,26 @@ use ibex_verify::*;
 use std::collections::BTreeMap;
 
 #[test]
+fn pending_terminal_await_reports_user_declaration() {
+    let src = "\nexport async function waiting() { return await new Promise(() => {}); }";
+    let world = TestWorld::new(
+        CodeSpec::module(src, "waiting.ts", "waiting", vec![]),
+        Box::new(StatelessHostModel),
+        HostConfig::default(),
+    )
+    .unwrap();
+    let record = world.run_trial().unwrap();
+    let findings = check_quiescence(&record, &HygieneConfig::default());
+    let hung = findings.iter().find(|f| f.code == "HYGIENE_HUNG_PROMISE").unwrap();
+    assert!(
+        hung.stack.iter().any(|frame| {
+            frame.fn_name == "waiting" && frame.source_file.ends_with("waiting.ts") && frame.line == 2
+        }),
+        "{hung:?}"
+    );
+}
+
+#[test]
 fn quiescence_catches_hung_promise_timer_unhandled_rejection_handle_and_globals() {
     // 1. Hung top-level async function promise -> HYGIENE_HUNG_PROMISE naming user async function!
     let hung_src = r#"

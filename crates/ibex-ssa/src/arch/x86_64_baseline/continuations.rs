@@ -466,12 +466,29 @@ fn complete(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Option<Compi
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Op, tests::run_mode};
+    use super::super::{Op, tests::run_probing};
+
+    // The early return retains the driver whose completion the JIT inlines.
+    // The other form goes straight to the queued reaction. Each bytecode
+    // stream must agree with its own interpreter on every pause and debit.
+    fn check_forwarders(src: &str, step: u64, stress: bool, check: fn(Op) -> bool) -> String {
+        let run = |forward: &str, probe| {
+            let program = format!("{forward}\n{src}");
+            let expected = run_probing(&program, step, false, false, None);
+            assert_eq!(run_probing(&program, step, true, stress, probe), expected);
+            expected.0
+        };
+        let output = run(
+            "async function forward(v) { if (v === undefined) return; return await v; }",
+            Some(check),
+        );
+        assert_eq!(run("async function forward(v) { return await v; }", None), output);
+        output
+    }
 
     #[test]
     fn long_await_chain_keeps_fifo_and_fuel_across_batch_boundaries() {
         let src = r#"
-            async function forward(v) { return await v; }
             async function run() {
                 let count = 0, order = '';
                 for (let i = 0; i < 270; ++i) {
@@ -489,9 +506,8 @@ mod tests {
         "#;
         for (step, stress) in [(113, false), (u64::MAX, false), (u64::MAX, true)] {
             let check = |op| matches!(op, Op::JStrictEqI8 { .. });
-            let expected = run_mode(src, step, false, false, check);
-            assert_eq!(expected.0, "36315 qpqpqpqp");
-            assert_eq!(run_mode(src, step, true, stress, check), expected);
+            let output = check_forwarders(src, step, stress, check);
+            assert_eq!(output, "36315 qpqpqpqp");
         }
     }
 
@@ -499,7 +515,6 @@ mod tests {
     fn staged_handoff_alternates_queue_growth_and_single_awaits() {
         let src = r#"
             let order = '', count = 0;
-            async function forward(value) { return await value; }
             async function relay(value) { return forward(value); }
             async function run() {
                 for (let i = 0; i < 48; ++i) {
@@ -517,16 +532,14 @@ mod tests {
         "#;
         for (step, stress) in [(31, false), (u64::MAX, false), (u64::MAX, true)] {
             let check = |op| matches!(op, Op::JStrictEqI8 { .. });
-            let expected = run_mode(src, step, false, false, check);
-            assert_eq!(expected.0, format!("1233 q{}g{}x", "t".repeat(17), "t".repeat(31)));
-            assert_eq!(run_mode(src, step, true, stress, check), expected);
+            let output = check_forwarders(src, step, stress, check);
+            assert_eq!(output, format!("1233 q{}g{}x", "t".repeat(17), "t".repeat(31)));
         }
     }
 
     #[test]
     fn queued_await_steps_preserve_job_order_fuel_and_parent_frames() {
         let src = r#"
-            async function forward(v) { return await v; }
             async function run() {
                 let seq = '';
                 for (let i=0; i<24; ++i) {
@@ -549,9 +562,8 @@ mod tests {
         "#;
         for (step, stress) in [(13, false), (u64::MAX, false), (u64::MAX, true)] {
             let check = |op| matches!(op, Op::JStrictEqI8 { .. });
-            let expected = run_mode(src, step, false, false, check);
-            assert_eq!(expected.0, "xxxxxxqtxxxxxxxxxxxrxxxxxxxok");
-            assert_eq!(run_mode(src, step, true, stress, check), expected);
+            let output = check_forwarders(src, step, stress, check);
+            assert_eq!(output, "xxxxxxqtxxxxxxxxxxxrxxxxxxxok");
         }
     }
 
@@ -559,7 +571,6 @@ mod tests {
     fn generator_jobs_handoff_keeps_fifo_roots_throw_and_fuel() {
         let src = r#"
             let log = '';
-            async function forward(v) { return await v; }
             async function* source(i) {
                 try {
                     const p = await forward({ i });
@@ -583,17 +594,15 @@ mod tests {
         "#;
         for (step, stress) in [(97, false), (u64::MAX, false), (u64::MAX, true)] {
             let check = |op| matches!(op, Op::JStrictEqI8 { .. });
-            let expected = run_mode(src, step, false, false, check);
-            assert!(expected.0.contains("cx") && expected.0.contains('t'));
-            assert_eq!(expected.0.matches('q').count(), 23);
-            assert_eq!(run_mode(src, step, true, stress, check), expected);
+            let output = check_forwarders(src, step, stress, check);
+            assert!(output.contains("cx") && output.contains('t'));
+            assert_eq!(output.matches('q').count(), 23);
         }
     }
 
     #[test]
     fn await_pairs_preserve_order_errors_and_fuel_pauses() {
         let src = r#"
-            async function forward(v) { return await v; }
             async function again(v) { let a = await v; return await (a + 1); }
             async function run() {
                 let seq = '';
@@ -626,21 +635,11 @@ mod tests {
         "#;
         for (step, stress) in [(7, false), (31, false), (u64::MAX, false), (u64::MAX, true)] {
             let check = |op| matches!(op, Op::NewClosure1 { .. });
-            let expected = run_mode(src, step, false, false, check);
-            assert!(expected.0.ends_with("secondok"), "{expected:?}");
-            assert_eq!(
-                run_mode(src, step, true, stress, check),
-                expected,
-                "{step} {stress}"
-            );
+            let output = check_forwarders(src, step, stress, check);
+            assert!(output.ends_with("secondok"), "{output:?}");
             if step == u64::MAX && !stress {
-                assert_eq!(
-                    run_mode(src, step, true, false, |op| matches!(
-                        op,
-                        Op::JStrictEqI8 { .. }
-                    )),
-                    expected
-                );
+                let completion = |op| matches!(op, Op::JStrictEqI8 { .. });
+                assert_eq!(check_forwarders(src, step, stress, completion), output);
             }
         }
     }

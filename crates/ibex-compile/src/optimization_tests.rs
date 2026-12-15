@@ -564,6 +564,26 @@ fn immutable_captures_and_specialized_calls_preserve_semantics() {
 }
 
 #[test]
+fn terminal_await_elides_only_an_empty_continuation() {
+    let bytes = compile(
+        "async function take(o) { const g = () => o.x; return await g(); }",
+    );
+    assert_eq!(count(&code(&bytes, "take"), Opcode::Construct), 1);
+    assert_eq!(count(&code(&bytes, "<async_tail_executor>"), Opcode::CallBuiltin), 1);
+    for function in [
+        "async function f(p) { await 1; return await p; }",
+        "async function f(p) { return await (await p); }",
+        "async function f(p) { if (!p) return 1; return await p; }",
+        "async function f(p) { try { return await p; } finally { p.close(); } }",
+        "async function f(p = 1) { return await p; }",
+        "async function f(p) { for await (const x of p) {} return await p; }",
+    ] {
+        let bytes = compile(function);
+        assert_eq!(count(&code(&bytes, "<async_run>"), Opcode::Construct), 1, "{function}");
+    }
+}
+
+#[test]
 fn async_await_state_machine_stays_compact() {
     // Mirrors j5-gen's loop-with-suspension structure for async/await so regressions in the
     // unified AST-direct resumable lowerer are caught immediately.

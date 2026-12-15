@@ -53,6 +53,7 @@ impl<'a> Analysis<'a> {
 
         let mut uses_this_set = HashSet::<u16>::new();
         let mut needs_spill_set = HashSet::<u16>::new();
+        let mut needs_driver = HashSet::new();
         if self.is_async_module && self.module_static_deps.iter().any(|&(_, is_async)| is_async) {
             needs_spill_set.insert(0);
         }
@@ -77,6 +78,9 @@ impl<'a> Analysis<'a> {
             }
             if !resumable_ids.contains(&owner) {
                 continue;
+            }
+            if crate::async_tail::needs_driver(self.functions[owner as usize], node.kind()) {
+                needs_driver.insert(owner);
             }
             match node.kind() {
                 AstKind::TryStatement(t) if t.finalizer.is_some() => {
@@ -150,6 +154,19 @@ impl<'a> Analysis<'a> {
         let mut has_async = false;
         let mut has_async_gen = false;
         for (outer_id, kind, defer_params) in found {
+            // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — no user code resumes after this await.
+            if kind == ResumableKind::Async
+                && !defer_params
+                && !needs_driver.contains(&outer_id)
+                && !needs_spill_set.contains(&outer_id)
+                && crate::async_tail::has_tail(self.functions[outer_id as usize])
+            {
+                let resolve = self.push_helper_unit(Unit::AsyncTailResolve(outer_id));
+                let executor = self.push_helper_unit(Unit::AsyncTailExecutor(resolve));
+                self.tail_executors.insert(outer_id, executor);
+                self.add_atoms(["Promise", "reject"]);
+                continue;
+            }
             match kind {
                 ResumableKind::Generator => has_gen = true,
                 ResumableKind::Async => has_async = true,

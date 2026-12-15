@@ -57,6 +57,43 @@ pub(super) fn check_bytes(bytes: &[u8], expected: &str) {
 }
 
 #[test]
+fn terminal_await_queues_one_reaction_and_keeps_a_fresh_result() {
+    check(
+        r#"async function copy(p) { return await p; }
+        function benchMain() {
+            const p = Promise.resolve(7), q = copy(p);
+            let log = String(p === q);
+            q.then(x => { log += x; });
+            return Promise.resolve().then(() => { log += 'a'; })
+                .then(() => log + 'b');
+        }"#,
+        "falsea7b",
+    );
+    check(
+        r#"const apply = async f => { let n = 3; return await f(() => ++n); };
+        async function benchMain() {
+            let settle;
+            const p = apply(next => new Promise(resolve => { settle = () => resolve(next()); }));
+            const q = apply(() => { throw 5; }).catch(x => x);
+            const r = apply(() => Promise.reject(6)).catch(x => x);
+            settle();
+            return (await p) * 100 + (await q) * 10 + await r;
+        }"#,
+        "456",
+    );
+    check(
+        r#"async function copy(p) { return await p; }
+        function benchMain() {
+            const value = {};
+            const q = copy(Promise.resolve(value));
+            Object.defineProperty(value, 'then', { get() { throw 23; } });
+            return q.catch(x => x);
+        }"#,
+        "23",
+    );
+}
+
+#[test]
 fn async_values_arrows_and_rejected_awaits() {
     for (body, expected) in [
         (

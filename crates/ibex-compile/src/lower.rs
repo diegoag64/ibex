@@ -204,12 +204,19 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         unit: Unit<'a>,
         line_index: &LineIndex<'_>,
     ) -> Result<(FuncBuild, Vec<LineEntry>)> {
+        let unit_start = match unit {
+            Unit::Script(p) => Some(p.span.start),
+            _ => crate::debug_info::unit_span_start(unit, self.analysis),
+        };
+        self.ir.set_unit_start(unit_start);
+        self.ir.set_span(unit_start);
         if let Some((_, fixed_upvals)) = unit.fixed_signature() {
-            self.ir.set_span(None);
             match unit {
                 Unit::IterSelf | Unit::GenReturn | Unit::GenThrow => {
                     self.compile_gen_helper(unit)?
                 }
+                Unit::AsyncTailExecutor(resolve) => self.tail_executor(resolve)?,
+                Unit::AsyncTailResolve(_) => self.tail_resolve()?,
                 Unit::AsyncRun
                 | Unit::AsyncExecutor
                 | Unit::AsyncStep
@@ -244,44 +251,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 lines,
             ));
         }
-        let unit_start = match unit {
-            Unit::Script(p) => Some(p.span.start),
-            Unit::Function(f) => Some(f.span.start),
-            Unit::Arrow(f) => Some(f.span.start),
-            Unit::EmptyConstructor(c) => Some(c.span.start),
-            Unit::DerivedEmptyConstructor(cid) => {
-                Some(self.analysis.classes[cid as usize].class.span.start)
-            }
-            Unit::ClassFieldInit(cid) => {
-                Some(self.analysis.classes[cid as usize].class.span.start)
-            }
-            Unit::ClassStaticField(cid, idx) => {
-                use oxc_span::GetSpan;
-                Some(
-                    self.analysis.classes[cid as usize].class.body.body[idx as usize]
-                        .span()
-                        .start,
-                )
-            }
-            Unit::ClassStaticBlock(cid, idx) => self.analysis.classes[cid as usize]
-                .class
-                .body
-                .body
-                .iter()
-                .filter_map(|e| match e {
-                    ClassElement::StaticBlock(b) => Some(b.span.start),
-                    _ => None,
-                })
-                .nth(idx as usize),
-            Unit::ResumableDriver(outer_id) => match self.analysis.functions[outer_id as usize] {
-                Unit::Function(f) => Some(f.span.start),
-                Unit::Arrow(f) => Some(f.span.start),
-                _ => None,
-            },
-            _ => None,
-        };
-        self.ir.set_unit_start(unit_start);
-        self.ir.set_span(unit_start);
         self.init_boundary_unit(unit)?;
         let mark = self.mark();
         let mut owned_synths: Vec<(SynthId, u8)> =
@@ -321,6 +290,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.compile_resumable_driver(outer_id)?;
         } else if self.analysis.resumable.contains_key(&self.id) {
             self.compile_resumable_outer(unit)?;
+        } else if let Some(&executor) = self.analysis.tail_executors.get(&self.id) {
+            self.compile_tail_await(unit, executor)?;
         } else if let Unit::DerivedEmptyConstructor(cid) = unit {
             self.compile_derived_empty_ctor(cid)?;
         } else if let Unit::ClassFieldInit(cid) = unit {
@@ -332,24 +303,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         } else if let Unit::ModuleExportGetter(idx) = unit {
             self.compile_module_export_getter(idx)?;
         } else {
-            self.init_fn_arguments(unit)?;
-            if let Some(params) = unit.params() {
-                for (index, param) in params.items.iter().enumerate() {
-                    let input = index as u8;
-                    if let Some(default) = &param.initializer {
-                        self.default_value(input, default)?;
-                    }
-                    self.check_param_boundary(unit, index, param, input)?;
-                    self.bind_pattern(&param.pattern, input)?;
-                    self.release(mark);
-                }
-                if let Some(rest) = &params.rest {
-                    let array = self.rest_reg.expect("rest_reg allocated in Lower::new");
-                    self.check_rest_param_boundary(unit, rest, array)?;
-                    self.bind_pattern(&rest.rest.argument, array)?;
-                    self.release(mark);
-                }
-            }
+            self.bind_fn_parameters(unit)?;
             self.emit_base_ctor_prologue(unit)?;
             let mut fell_through = true;
             match unit {

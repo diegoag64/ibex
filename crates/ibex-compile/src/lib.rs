@@ -7,6 +7,7 @@ mod aggregate;
 mod arguments;
 mod array_hof_inline;
 mod async_gen;
+mod async_tail;
 pub mod boundary_check;
 mod boundary_types;
 pub mod cap_manifest;

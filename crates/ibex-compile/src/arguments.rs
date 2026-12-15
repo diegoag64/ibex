@@ -188,6 +188,29 @@ impl<'a> Analysis<'a> {
 }
 
 impl<'a> Lower<'_, '_, 'a> {
+    pub(crate) fn bind_fn_parameters(&mut self, unit: Unit<'a>) -> Result<()> {
+        let mark = self.mark();
+        self.init_fn_arguments(unit)?;
+        if let Some(params) = unit.params() {
+            for (index, param) in params.items.iter().enumerate() {
+                let input = index as u8;
+                if let Some(default) = &param.initializer {
+                    self.default_value(input, default)?;
+                }
+                self.check_param_boundary(unit, index, param, input)?;
+                self.bind_pattern(&param.pattern, input)?;
+                self.release(mark);
+            }
+            if let Some(rest) = &params.rest {
+                let array = self.rest_reg.expect("rest_reg allocated in Lower::new");
+                self.check_rest_param_boundary(unit, rest, array)?;
+                self.bind_pattern(&rest.rest.argument, array)?;
+                self.release(mark);
+            }
+        }
+        Ok(())
+    }
+
     /// Populate `SynthId::FnArguments(self.id)` at function entry before default initializers run.
     pub(crate) fn init_fn_arguments(&mut self, _unit: Unit<'a>) -> Result<()> {
         if !self.analysis.fns_using_arguments.contains(&self.id) {
