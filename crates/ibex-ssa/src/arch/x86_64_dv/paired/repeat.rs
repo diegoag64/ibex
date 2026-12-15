@@ -7,6 +7,7 @@ pub(super) struct Scan {
     global: (u32, u16),
     walk_binding: bool,
     projected: bool,
+    zero_checked: bool,
     forward: bool,
     cursor: i32,
     pub(super) left: i32,
@@ -166,6 +167,7 @@ pub(super) fn select(e: &X64Emitter<'_>, result: ValId, left: ValId, right: ValI
         global: (shape_id, min_inline_cap),
         walk_binding: false,
         projected: false,
+        zero_checked: false,
         forward: false,
         cursor: i32::from(cursor_home) * 8,
         left: i32::from(left_home) * 8,
@@ -317,6 +319,7 @@ impl X64Emitter<'_> {
                 SCR1,
                 miss,
                 Some(CallerProbe {
+                    zero_checked: false,
                     published,
                     temp: SCR0,
                     primitive,
@@ -373,6 +376,16 @@ impl X64Emitter<'_> {
             a.buf.bind(done);
             a.mov_rm32(SCR0, R_ROOTS, 28);
             a.mov_mr32(Gpr::Rbp, BACKING, SCR0);
+        }
+        // @ref LLP 0032.002#2.4 — no call or write to the reserved word
+        // intervenes on either backedge. Each intermediate object still
+        // needs a header check before reading its fields.
+        scan.zero_checked =
+            scan.path.len() >= 2 && std::env::var_os("IBEX_JIT_NO_SCAN_NULLS").is_none();
+        if scan.zero_checked {
+            const { assert!(SV_TAG_OBJECT == 0 && CELL_OBJECT != 0) }
+            a.cmp32_mi(R_CAGE, 0, 0);
+            a.jcc(Cc::Ne, miss);
         }
         a.cmp32_mi(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, 2);
         a.jcc(Cc::Be, miss);
@@ -439,8 +452,10 @@ fn project(a: &mut X64Asm<'_>, e: &Scan, plan: &Predicate) {
         a.mov_rm32_sib(SCR3, R_CAGE, SCR3, 1, off(f.slot));
         a.test32_ri(SCR3, SV_TAG_MASK);
         a.jcc(Cc::Ne, miss);
-        a.test32_rr(SCR3, SCR3);
-        a.jcc(Cc::E, miss);
+        if !e.zero_checked {
+            a.test32_rr(SCR3, SCR3);
+            a.jcc(Cc::E, miss);
+        }
     }
     guard(a, shape);
 }
@@ -560,6 +575,7 @@ pub(super) fn emit(
         SCR3,
         miss,
         Some(CallerProbe {
+            zero_checked: e.zero_checked,
             published: None,
             temp: SCR0,
             primitive: literal.map_or(miss, |(_, label)| label),
@@ -677,6 +693,7 @@ fn after_binding(
         SCR3,
         miss,
         Some(CallerProbe {
+            zero_checked: e.zero_checked,
             published: None,
             temp: SCR0,
             primitive: bind,
@@ -697,6 +714,7 @@ fn after_binding(
             SCR1,
             miss,
             Some(CallerProbe {
+                zero_checked: false,
                 published: None,
                 temp: SCR0,
                 primitive,

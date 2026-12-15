@@ -218,7 +218,7 @@ impl HostConsole {
 /// cryptographic secrets.
 #[derive(Clone, Debug, Default)]
 pub enum HostCryptoRng {
-    /// OS CSPRNG (`arc4random_buf` on Apple/BSD, `/dev/urandom` on other Unix; fails closed elsewhere).
+    /// OS CSPRNG on Unix and on Windows with `windows-crypto`. Fails closed elsewhere.
     #[default]
     OsCsprng,
     /// Host-supplied CSPRNG (e.g., Exact3 `SessionCrypto` or an explicit replay harness).
@@ -267,7 +267,11 @@ fn os_csprng_fill(dest: &mut [u8]) -> Result<(), String> {
             .map_err(|e| format!("failed to read OS CSPRNG (/dev/urandom): {e}"))?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(all(windows, feature = "windows-crypto"))]
+    {
+        getrandom::fill(dest).map_err(|e| format!("Windows OS CSPRNG failed: {e}"))
+    }
+    #[cfg(not(any(unix, all(windows, feature = "windows-crypto"))))]
     {
         let _ = dest;
         Err("OS CSPRNG unavailable on this platform; configure HostEnv::crypto_rng".to_owned())
@@ -291,7 +295,7 @@ pub struct HostEnv {
     pub tz_offset_minutes: i32,
     /// Optional pluggable RNG backing `Math.random()` and `Vm::host_random_bytes`.
     pub rng: Option<HostRng>,
-    /// Dedicated cryptographic RNG backing Web Crypto (`Vm::host_crypto_random_bytes`).
+    /// Dedicated cryptographic RNG backing Web Crypto and `node:crypto` (`Vm::host_crypto_random_bytes`).
     /// Never shares state with `Math.random()` or `Vm::rng_state`, and never falls back to xorshift64.
     pub crypto_rng: HostCryptoRng,
     /// Optional structured console callback capturing `console.{log,info,warn,error,debug}`.

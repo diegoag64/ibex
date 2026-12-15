@@ -55,27 +55,6 @@ int ibex_try_construct_promise_fast(
     if (__builtin_expect(fp + 2 >= vm->frames_end
         || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 4u + (size_t)enregs, 0)) return 0;
 
-    /* Root executor on a synthetic holder frame across allocation & executor call. */
-    uint64_t *hregs = fp->regs + fp->num_regs;
-    hregs[0] = exec_v;
-    hregs[1] = ETAG_UNDEFINED;
-    hregs[2] = ETAG_UNDEFINED;
-    hregs[3] = ETAG_UNDEFINED;
-
-    CallFrame *hfp = fp + 1;
-    hfp->saved_ip = ret_ip;
-    hfp->saved_regs = fp->regs;
-    hfp->saved_ics = NULL;
-    hfp->regs = hregs;
-    hfp->closure = fp->closure;
-    hfp->this_val = fp->this_val;
-    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)4u << 32);
-    memcpy(&hfp->fn_id, &hfmeta, 8);
-    hfp->argc = 0u;
-    hfp->mod_id = fp->mod_id;
-
-    CallFrame *prev_entry_fp = vm->entry_fp;
-    const uint8_t *prev_cur_ip = vm->cur_ip;
     uint32_t budget = *io_budget;
 
     uint64_t p_v = ETAG_UNDEFINED, r1_v = ETAG_UNDEFINED, r2_v = ETAG_UNDEFINED;
@@ -117,7 +96,60 @@ int ibex_try_construct_promise_fast(
         p_v = PTAG_OBJECT | (uint64_t)p_off;
         r1_v = PTAG_OBJECT | (uint64_t)r1_off;
         r2_v = PTAG_OBJECT | (uint64_t)r2_off;
-    } else {
+#ifdef IBEX_JIT
+        /* @ref LLP 0032.002#2.4 — no guest entry or collection until the
+         * verified executor finishes or we return to ordinary dispatch. */
+        enum { AWAIT_EXECUTOR = 16 }; /* modules_rt/await_executor.rs */
+        if (efm->init_kind == AWAIT_EXECUTOR && !efm->aot_fn &&
+            vm->jit_fns && !vm->jit_fns[efid] && vm->jit_hotness &&
+            vm->jit_hotness[efid] == UINT16_MAX && (uint16_t)(cw0 >> 16) == 1u &&
+            vm->nursery_end - vm->nursery_ptr >= 32u) {
+            uint32_t input;
+            memcpy(&input, cl + 24, 4);
+            uint32_t off = vm->nursery_ptr;
+            uint32_t callback[8] = {
+                CELL_CLOSURE | (2u << 16), efm->init_data, vm->function_proto, 0,
+                0, cl_mod, r1_off, r2_off
+            };
+            _Static_assert(STAG_OBJECT == 0u, "compressed resolver offsets");
+            memcpy(cage + off, callback, sizeof(callback));
+            vm->nursery_ptr = off + sizeof(callback);
+            uint64_t args[] = { unpack_sv(cage, input), PTAG_OBJECT | (uint64_t)off, r2_v };
+            uint64_t result;
+            if (ibex_try_await_promise_pending_fast(vm, cage, args, 3, &result)) {
+                vm->return_val = ETAG_UNDEFINED;
+                vm->fuel_budget_left = budget;
+                *out_res = p_v;
+                return 1;
+            }
+            /* A miss neither allocates nor publishes the callback. */
+            vm->nursery_ptr = off;
+        }
+#endif
+    }
+
+    /* Root executor on a synthetic holder frame across allocation & executor call. */
+    uint64_t *hregs = fp->regs + fp->num_regs;
+    hregs[0] = exec_v;
+    hregs[1] = ETAG_UNDEFINED;
+    hregs[2] = ETAG_UNDEFINED;
+    hregs[3] = ETAG_UNDEFINED;
+
+    CallFrame *hfp = fp + 1;
+    hfp->saved_ip = ret_ip;
+    hfp->saved_regs = fp->regs;
+    hfp->saved_ics = NULL;
+    hfp->regs = hregs;
+    hfp->closure = fp->closure;
+    hfp->this_val = fp->this_val;
+    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)4u << 32);
+    memcpy(&hfp->fn_id, &hfmeta, 8);
+    hfp->argc = 0u;
+    hfp->mod_id = fp->mod_id;
+
+    CallFrame *prev_entry_fp = vm->entry_fp;
+    const uint8_t *prev_cur_ip = vm->cur_ip;
+    if (p_v == ETAG_UNDEFINED) {
         vm->fp = hfp;
         vm->cur_ip = ret_ip;
         vm->fuel_budget_left = budget;

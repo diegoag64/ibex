@@ -12,6 +12,7 @@ shared-memory = ["ibex-heap/shared-memory"]
 jit = ["ibex-heap/jit"]
 laser-arith-dispatch = []
 laser-vm-simd = []
+windows-crypto = ["dep:getrandom"]
 
 [dependencies]
 zmij_ecma = "1"
@@ -19,6 +20,9 @@ ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }
 ibex-intl = { path = "../ibex-intl", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+getrandom = { version = "0.3", optional = true }
 
 [build-dependencies]
 cc = "1"

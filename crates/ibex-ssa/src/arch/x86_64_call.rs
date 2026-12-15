@@ -15,6 +15,25 @@ use crate::arch::x86_64_enc::{Cc, Gpr, X64Asm};
 use crate::hir::{HirOp, ValId};
 use ibex_vm::jit_rt::JitHelperId;
 
+#[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+impl X64Asm<'_> {
+    // @ref LLP 0032.002#2.4 — exact finite-number guard. Consumes the
+    // scratch copy, leaving the original signed payload in its home.
+    pub(super) fn guard_finite(&mut self, bits: Gpr, miss: super::Label) {
+        if std::env::var_os("IBEX_JIT_NO_FINITE_ROTATE").is_none() {
+            // Bits 31..62 become the low word. Its top eleven bits are
+            // the entire exponent. The sign and low fraction are outside.
+            self.ror_imm(bits, 31);
+            self.cmp32_ri(bits, (f64::INFINITY.to_bits() >> 31) as i32);
+        } else {
+            self.shl_imm(bits, 1);
+            self.mov_ri64(SCR1, f64::INFINITY.to_bits() << 1);
+            self.cmp_rr(bits, SCR1);
+        }
+        self.jcc(Cc::Ae, miss);
+    }
+}
+
 // @ref LLP 0032.002#2.4 — compare all 16 tag bits, preserving the payload in SCR0.
 // Callers consume only ZF. Use check_signed_tag when a later instruction needs SCR1.
 pub(super) fn check_tag(a: &mut X64Asm<'_>, tag: u64) {
@@ -68,6 +87,8 @@ pub(super) fn guard_closure(a: &mut X64Asm<'_>, fn_id: u32, dlbl: super::Label) 
 }
 
 pub(super) use property::guard_known_closure;
+#[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+pub(super) use property::guard_method_closure;
 
 impl<'a> X64Emitter<'a> {
     // @ref LLP 0032.003#23-selective-same-frame-loop-header-osr-cratesibex-ssasrcosrrs-dispatch_fast_w26c-dispatchc — poll and account for an inline call at the slice boundary

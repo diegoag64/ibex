@@ -91,10 +91,7 @@ impl X64Emitter<'_> {
 
         let mut a = X64Asm::new(&mut self.buf);
         a.mov_rr(SCR3, SCR2);
-        a.shl_imm(SCR3, 1);
-        a.mov_ri64(SCR1, f64::INFINITY.to_bits() << 1);
-        a.cmp_rr(SCR3, SCR1);
-        a.jcc(Cc::Ae, miss);
+        a.guard_finite(SCR3, miss);
 
         let (gp, fp) = self.lir.caller_mask(dst);
         self.emit_save_caller_regs(gp, fp);

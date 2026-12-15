@@ -63,7 +63,8 @@ fn ordered_predicate_preserves_defaulted_nan_and_signed_zero() {
 #[test]
 fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
     use crate::arch::x86_64_baseline::access::pairs::chains::{
-        EMITTED_PREPARED_STORE, EMITTED_SCAN_FACTORY, EMITTED_SCAN_RESUME, EMITTED_SCAN_STORE,
+        EMITTED_PREPARED_STORE, EMITTED_SCAN_FACTORY, EMITTED_SCAN_PAIR, EMITTED_SCAN_RESUME,
+        EMITTED_SCAN_STORE,
     };
     let types = FLAG_TYPES
         .replace("new Triple(", "new ops.Triple(")
@@ -92,6 +93,13 @@ fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
         for(let i=0;i<7;++i) a.check(p);
         for(let i=0;i<6;++i) if(evaluate(p,group,i%2?c:null).value!==19)throw 1;
         var calls=0, saved=group.items, seen=0;
+        let skipped={check(){throw 11}}, winner=new Query();
+        winner.width=10;
+        group.items=[a,b,a,skipped];
+        if(evaluate(p,group,skipped).value!==19)throw 12;
+        group.items=[a,skipped,a,b,winner];
+        let found=evaluate(p,group,skipped);
+        if(found.owner!==winner || found.n!==1)throw 13;
         // A private pair, two excluded elements, then an ordinary call.
         // Replace the entire backing and grow it before returning.
         var last={check:function(){seen++;return this}};
@@ -123,6 +131,7 @@ fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
     check_record_limits(&source);
     EMITTED_SCAN_FACTORY.set(false);
     EMITTED_SCAN_RESUME.set(false);
+    EMITTED_SCAN_PAIR.set(false);
     EMITTED_SCAN_STORE.set(false);
     EMITTED_PREPARED_STORE.set(false);
     check_stepped(&source, true, 2.0, 19.0, Some("evaluate"), |_| {});
@@ -144,6 +153,10 @@ fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
         );
         if std::env::var_os("IBEX_JIT_NO_RECORD_GUARDS").is_none() {
             assert!(EMITTED_SCAN_RESUME.get());
+            assert_eq!(
+                EMITTED_SCAN_PAIR.get(),
+                std::env::var_os("IBEX_JIT_NO_SCAN_PAIR").is_none()
+            );
         }
     }
 }

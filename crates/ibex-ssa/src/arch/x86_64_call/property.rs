@@ -37,7 +37,12 @@ impl X64Emitter<'_> {
 }
 
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-fn closure_key(a: &mut X64Asm<'_>, id: u32) -> (crate::arch::Label, i32, i32) {
+fn closure_key(
+    a: &mut X64Asm<'_>,
+    id: u32,
+    miss: crate::arch::Label,
+    method: bool,
+) -> (crate::arch::Label, i32, i32) {
     use ibex_vm::abi::VmState;
     // The slot and the low three bits of an aligned offset identify the
     // whole function ID. Tag seven is reserved for the empty word.
@@ -46,15 +51,18 @@ fn closure_key(a: &mut X64Asm<'_>, id: u32) -> (crate::arch::Label, i32, i32) {
     let hit = a.buf.new_label();
     let fill = a.buf.new_label();
     if tag != 0 {
-        a.lea(SCR2, SCR2, tag);
+        a.lea(SCR2, SCR0, tag);
     }
-    a.cmp_rm32(SCR2, R_VM, field);
+    a.cmp_rm32(if method && tag == 0 { SCR0 } else { SCR2 }, R_VM, field);
     a.jcc(Cc::Ne, fill);
     a.buf.set_section(Section::Far);
     a.buf.bind(fill);
-    if tag != 0 {
+    if method || tag != 0 {
         a.mov32_rr(SCR2, SCR0);
     }
+    // @ref LLP 0032.002#2.4 — no published key can name offset zero.
+    a.test32_rr(SCR2, SCR2);
+    a.jcc(Cc::E, miss);
     (hit, field, tag)
 }
 
@@ -64,7 +72,17 @@ pub(in crate::arch) fn guard_known_closure(
     fn_id: u32,
     dlbl: crate::arch::Label,
 ) {
-    a.mov32_rr(SCR2, SCR0);
+    check_closure(a, fn_id, dlbl, false);
+}
+
+// The slot already passed its object tag check. Only method guards
+// discard the untagged offset after validating the closure.
+#[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+pub(in crate::arch) fn guard_method_closure(a: &mut X64Asm<'_>, id: u32, miss: crate::arch::Label) {
+    check_closure(a, id, miss, true);
+}
+
+fn check_closure(a: &mut X64Asm<'_>, fn_id: u32, dlbl: crate::arch::Label, method: bool) {
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     // @ref LLP 0032.002#2.4 — check kind and function ID before reading the module.
     if (a.buf.factory_checks && std::env::var_os("IBEX_JIT_NO_SCAN_SHAPE").is_none())
@@ -74,7 +92,15 @@ pub(in crate::arch) fn guard_known_closure(
         let cached = a.buf.factory_checks && a.buf.record_module_zero
             && a.buf.active == Section::Hot && fn_id < 7 * 64
             && std::env::var_os("IBEX_JIT_NO_CLOSURE_KEYS").is_none();
-        let key = cached.then(|| closure_key(a, fn_id));
+        let discard = method && cached && std::env::var_os("IBEX_JIT_NO_METHOD_KEY").is_none();
+        if !discard {
+            if method {
+                a.test32_rr(SCR0, SCR0);
+                a.jcc(Cc::E, dlbl);
+            }
+            a.mov32_rr(SCR2, SCR0);
+        }
+        let key = cached.then(|| closure_key(a, fn_id, dlbl, discard));
         a.cmp8_mi_sib(R_CAGE, SCR2, 0, CELL_CLOSURE);
         a.jcc(Cc::Ne, dlbl);
         a.cmp32_mi_sib(R_CAGE, SCR2, 4, fn_id as i32);
@@ -97,12 +123,17 @@ pub(in crate::arch) fn guard_known_closure(
             a.jmp(hit);
             a.buf.set_section(Section::Hot);
             a.buf.bind(hit);
-            if tag != 0 {
+            if !discard && tag != 0 {
                 a.mov32_rr(SCR2, SCR0);
             }
         }
         return;
     }
+    if method {
+        a.test32_rr(SCR0, SCR0);
+        a.jcc(Cc::E, dlbl);
+    }
+    a.mov32_rr(SCR2, SCR0);
     a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
     a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
     a.jcc(Cc::Ne, dlbl);
@@ -131,7 +162,11 @@ fn record_closure_keys_compare_the_live_offset_and_complete_id() {
         cage[i + 1] = id;
         cage[i + CL_OFF_MOD_ID / 4] = module;
     }
-    let mut check = |id, offset| {
+    // Even a matching kind, function and module in the reserved word
+    // must not allow the zero offset into the key table.
+    cage[0] = u32::from(CELL_CLOSURE);
+    cage[1] = 3;
+    let mut check = |id, offset, method| {
         let mut buf = CodeBuf::new();
         buf.factory_checks = true;
         let miss = buf.new_label();
@@ -142,9 +177,15 @@ fn record_closure_keys_compare_the_live_offset_and_complete_id() {
         a.mov_rr(R_VM, Gpr::Rdi);
         a.mov_rr(R_CAGE, Gpr::Rsi);
         a.guard_record_context(miss);
-        a.mov_ri64(SCR0, VAL_PTAG_OBJECT | u64::from(offset));
-        guard_known_closure(&mut a, id, miss);
-        a.mov32_rr(SCR0, SCR2);
+        if method {
+            a.mov_ri32(SCR0, offset as i32);
+            guard_method_closure(&mut a, id, miss);
+            a.mov_ri32(SCR0, 1);
+        } else {
+            a.mov_ri64(SCR0, VAL_PTAG_OBJECT | u64::from(offset));
+            guard_known_closure(&mut a, id, miss);
+            a.mov32_rr(SCR0, SCR2);
+        }
         a.jmp(done);
         a.buf.bind(miss);
         a.xor32_rr(SCR0, SCR0);
@@ -164,13 +205,21 @@ fn record_closure_keys_compare_the_live_offset_and_complete_id() {
         && std::env::var_os("IBEX_JIT_NO_SCAN_SHAPE").is_none();
     let first = if enabled { 8 } else { u32::MAX };
     let second = if enabled { 40 + 6 } else { u32::MAX };
-    assert_eq!(check(3, 8u32), (8, first));
-    assert_eq!(check(387, 8), (0, first));
-    assert_eq!(check(387, 40), (40, second));
-    assert_eq!(check(387, 40), (40, second));
-    assert_eq!(check(387, 72), (0, second));
-    assert_eq!(check(3, 40), (0, second));
-    assert_eq!(check(451, 104), (104, second));
+    assert_eq!(check(3, 0, true), (0, u32::MAX));
+    assert_eq!(check(3, 8u32, false), (8, first));
+    assert_eq!(check(3, 8, true), (1, first));
+    assert_eq!(check(3, 0, true), (0, first));
+    assert_eq!(check(387, 8, true), (0, first));
+    assert_eq!(check(387, 8, false), (0, first));
+    assert_eq!(check(387, 40, false), (40, second));
+    assert_eq!(check(387, 40, false), (40, second));
+    assert_eq!(check(387, 72, false), (0, second));
+    assert_eq!(check(3, 40, false), (0, second));
+    assert_eq!(check(451, 104, false), (104, second));
+    assert_eq!(check(387, 40, true), (1, second));
+    assert_eq!(check(387, 72, true), (0, second));
+    assert_eq!(check(451, 104, true), (1, second));
+    assert_eq!(check(3, 8, true), (1, first));
 }
 
 #[cfg(all(test, unix, feature = "jit", target_arch = "x86_64"))]

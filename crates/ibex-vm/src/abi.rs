@@ -311,8 +311,9 @@ pub struct FuncExecMeta {
     /// arithmetic updates to a fresh record (7), mixed construction (8),
     /// superclass initializer prefix (9), append wrapper (10),
     /// one or two calls forwarding an object to a method (11),
-    /// a parent call (12), return append (13), a unary test (14), or a JIT
-    /// writer specialized for a primitive first argument (15).
+    /// a parent call (12), return append (13), a unary test (14), a JIT
+    /// writer specialized for a primitive first argument (15), or a verified
+    /// tail await executor (16).
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,
@@ -324,6 +325,7 @@ pub struct FuncExecMeta {
     /// keeps object references packed during constructor lookup.
     /// Append calls encode the first call PC and optional second call PC in consecutive bytes.
     /// Unary tests use zero for instanceof or the typeof literal index plus one.
+    /// Tail await executors store the fulfillment callback function index.
     /// Mixed constructors encode one nibble per field.
     /// Direct constructors use bit 31 for four-slot allocation of pairs.
     pub pad1: u32,

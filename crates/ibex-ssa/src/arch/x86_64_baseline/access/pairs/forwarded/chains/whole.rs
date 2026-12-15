@@ -278,7 +278,7 @@ impl Whole {
             }
         }
         a.movq_gpr_xmm(SCR0, self.scalar);
-        guard_finite(&mut a, miss);
+        a.guard_finite(SCR0, miss);
         a.movsd_mr(Gpr::Rbp, OFF_TMP_OUT - 48, self.scalar);
         self.chain.calculate(e, self.plan, miss, Some(&self.fields));
         let mut a = X64Asm::new(&mut e.buf);
@@ -299,8 +299,9 @@ impl Whole {
         self.holder.guard_at(&mut a, R_CAGE, Rdi, SCR1, miss);
         for (id, slot) in self.methods {
             a.mov_rm32_sib(SCR0, R_CAGE, Rdi, 1, offset_of(slot));
-            object(&mut a, SCR0, miss);
-            crate::arch::x86_64_call::guard_known_closure(&mut a, id, miss);
+            a.test32_ri(SCR0, SV_TAG_MASK);
+            a.jcc(Cc::Ne, miss);
+            crate::arch::x86_64_call::guard_method_closure(&mut a, id, miss);
         }
         a.mov_rm64(SCR2, R_VM, VM_OFF_JIT_FNS as i32);
         a.test_rr(SCR2, SCR2);

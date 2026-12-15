@@ -6,6 +6,8 @@
 //! overwrites or aliases existing closures' function or constant tables.
 
 #[cfg(feature = "jit")]
+mod await_executor;
+#[cfg(feature = "jit")]
 mod initializer;
 #[cfg(feature = "jit")]
 mod unread;
@@ -531,7 +533,11 @@ impl Vm {
         }
         #[cfg(feature = "jit")]
         if self.jit_compile_hook.is_some() && m.func_metas[idx].exc_count == 0 {
-            initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
+            if m.funcs[idx].num_ics == 0 {
+                await_executor::classify(&mut m.funcs[idx], code);
+            } else {
+                initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
+            }
         }
         m.funcs[idx].code = ptr;
         m.verified[idx] = true;
