@@ -742,11 +742,17 @@ impl Flag {
         );
         if let Some(scan) = &scan {
             let single = e.buf.new_label();
-            scan.next(e, self, ticks, single);
+            let pair = scan.pair(e);
+            let excluded = pair.as_ref().map_or(single, |p| p.excluded);
+            scan.next(e, self, ticks, single, excluded);
             self.evaluate(e, inputs, &scalars, single, Pass::Next(scan), share_owners);
             #[cfg(test)]
             super::super::chains::EMITTED_SCAN.set(true);
-            scan.commit(e, ticks);
+            if let Some(pair) = pair {
+                scan.finish_pair(e, pair, charge, size);
+            } else {
+                scan.commit(e, ticks);
+            }
             e.buf.bind(single);
         }
         let mut a = X64Asm::new(&mut e.buf);

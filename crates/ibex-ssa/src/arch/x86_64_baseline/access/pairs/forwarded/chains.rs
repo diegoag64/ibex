@@ -614,6 +614,7 @@ thread_local! {
     pub(in crate::arch) static EMITTED_LOCAL_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(in crate::arch) static EMITTED_SCAN_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(in crate::arch) static EMITTED_SCAN_RESUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(in crate::arch) static EMITTED_SCAN_PAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(in crate::arch) static EMITTED_SCAN_FACTORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(in crate::arch) static SELECTED_SCAN_METHOD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(in crate::arch) static EMITTED_SCAN_DISPATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
