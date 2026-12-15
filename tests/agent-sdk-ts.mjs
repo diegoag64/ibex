@@ -312,8 +312,6 @@ async function testZeroDiagnosticOracle() {
         // TS(1235) forbids `namespace` inside async-IIFE snippet bodies (compiler rule, not preflight).
         continue;
       }
-      // This case reads a global it creates at run time, which preflight rightly reports.
-      if (c.name === 'cached-field-order-and-receiver-changes') continue;
       checkedCount++;
       const filename = c.ts ? `${c.name}.ts` : `${c.name}.js`;
       const res = await client.check(c.src, filename);
@@ -330,6 +328,15 @@ async function testZeroDiagnosticOracle() {
         if (!isIntentional) {
           unexpectedWarnings.push({ suite: c.suite, name: c.name, w });
         }
+      }
+      if (c.name === 'cached-field-order-and-receiver-changes') {
+        // It uses a global created at run time. Preflight and compilation must both report just these two uses.
+        const unbound = ['13:26', '17:1'].map(
+          (at) => `E_UNBOUND_IDENT ${at} unbound identifier 'fieldRoot' is not defined in this session`,
+        );
+        const seen = (diags) => diags.map((d) => `${d.code} ${d.line}:${d.col} ${d.message}`);
+        assert.deepEqual([res.ok, seen(preDiags), seen(compDiags)], [false, unbound, unbound]);
+        continue;
       }
       if (!res.ok || errors.length > 0) {
         failures.push({ suite: c.suite, name: c.name, filename, res });
