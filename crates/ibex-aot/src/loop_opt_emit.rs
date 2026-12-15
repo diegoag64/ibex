@@ -113,7 +113,7 @@ pub fn emit_counted_loop(
             rb,
             inc_at_backedge,
             is_le,
-            top_tested_len_obj,
+            top_test,
             ref arr_regs,
             ref live_in_nums,
             ref written_nums,
@@ -121,8 +121,8 @@ pub fn emit_counted_loop(
             ref math_calls,
         } => {
             let top_idx = insts.iter().position(|i| i.pc == loop_top).unwrap();
-            let body = if top_tested_len_obj.is_some() {
-                &insts[(top_idx + 3)..(back_idx - 1)]
+            let body = if let Some(test) = top_test {
+                &insts[(top_idx + test.header_len())..(back_idx - 1)]
             } else {
                 &insts[top_idx..back_idx]
             };
@@ -136,7 +136,7 @@ pub fn emit_counted_loop(
                 rb,
                 inc_at_backedge,
                 is_le,
-                top_tested_len_obj,
+                top_test,
                 arr_regs,
                 live_in_nums,
                 written_nums,
@@ -698,7 +698,8 @@ pub(crate) fn emit_unboxed_body(
                 let s = d_ref(src, int_ra);
                 let _ = writeln!(out, "{ind}_d{dst} = -{s};");
             }
-            DecodedOp::AddI8N { dst, src, imm } => {
+            DecodedOp::AddI8N { dst, src, imm }
+            | DecodedOp::IncDec { dst, old: src, delta: imm } => {
                 if Some(dst) == int_ra && Some(src) == int_ra && imm == 1 {
                     let _ = writeln!(out, "{ind}_ic += 1;");
                 } else {

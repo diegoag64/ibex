@@ -7,6 +7,9 @@
  * @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT runtime helpers
  */
 #include "dispatch_abi.h"
+/* Avoid a second call on compact AOT stores. Leave interpreter layout to Clang.
+ * @ref LLP 0031.000#assessment — per-tier inlining costs */
+#define IBEX_ARRAY_STORE_INLINE IBEX_ALWAYS_INLINE
 #include "dispatch_fast_inline.h"
 #include <string.h>
 

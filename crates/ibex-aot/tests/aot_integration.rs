@@ -992,3 +992,79 @@ fn aot_array_index_destructuring_does_not_poison_synth_pic() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "undefined:42|undefined:99|proto:42|g0:42:1");
 }
 
+// @ref LLP 0031.001#recognition-and-exits — aliased writes, changed bounds and mid-body exits.
+#[test]
+fn captured_limit_loops_preserve_results_and_fuel() {
+    let ibc = compile_js(r#"
+        let bound = 5;
+        function sweep(a, b, start) {
+            let j = start;
+            for (var i = 0; i <= bound; ++i) a[j] = a[j] + b[++j];
+            return i + "/" + j;
+        }
+        function scale(a) {
+            for (var i = 0; i < bound; ++i) a[i] = a[i] * 2;
+            return i;
+        }
+        function change(a) {
+            for (var i = 0; i < bound; ++i) { a[i] = -a[i]; bound = 0; }
+        }
+        const a = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
+        print(sweep(a, a, 0), a.join());
+        bound = 1.5;
+        print(scale(a), sweep(a, a, 1), a.join());
+        bound = -1;
+        print(sweep(a, a, 0));
+        bound = NaN;
+        print(sweep(a, a, 0));
+        // The last read b[++j] falls off the packed storage after two writes.
+        // The getter changes the limit for the next iteration.
+        const proto = Object.create(Array.prototype);
+        Object.defineProperty(proto, '7', { get() { bound = 0; return 10; } });
+        Object.setPrototypeOf(a, proto);
+        bound = 6;
+        print(sweep(a, a, 4), a.join(), bound);
+        bound = { valueOf() { bound = 1; return 2; } };
+        print(scale(a), a.join(), bound);
+        change(a);
+        print(a.join(), bound);
+        const b = new Array(128);
+        for (let i = 0; i < 128; ++i) b[i] = i;
+        for (let i = 0; i < 128; ++i) b[i] = i + 0.25;
+        bound = 128;
+        print(scale(b), b[0], b[127]);
+    "#);
+    let report = ibex_aot::analyze_module_report(&ibc).unwrap();
+    for (name, expected) in [("sweep", true), ("scale", true), ("change", false)] {
+        let f = report.functions.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(f.counted_loops.iter().any(|l| l.kind == "typed_numeric"), expected, "{name}");
+    }
+
+    let (output, fuel) = run_interpreted(&ibc);
+    let dir = TempDir::new("captured");
+    let bin = dir.path().join("sweep").with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (step, stress) in [(None, false), (Some("7"), false), (Some("1"), true)] {
+        let mut cmd = Command::new(&bin);
+        if let Some(n) = step {
+            cmd.args(["--step-fuel", n]);
+        }
+        if stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let result = cmd.arg("--print-fuel").output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), output);
+        assert_eq!(parse_fuel_from_stderr(&stderr).0, fuel);
+    }
+}

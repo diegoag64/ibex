@@ -152,6 +152,27 @@ pub struct Inst {
     pub op: DecodedOp,
 }
 
+/// The instructions that produce the numeric limit at a top-tested loop header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopTest {
+    Length(u8),
+    Cell { source: u8, predicate: Option<u8> },
+}
+
+impl TopTest {
+    pub(crate) fn predicate(self) -> Option<u8> {
+        match self {
+            Self::Cell { predicate, .. } => predicate,
+            Self::Length(_) => None,
+        }
+    }
+
+    pub(crate) fn header_len(self) -> usize {
+        // A materialized comparison takes an extra instruction before the branch.
+        3 + usize::from(self.predicate().is_some())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CountedLoop {
     /// `for (; i < lim; i++) acc += ta[i]` on a `TypedArray` or `PackedDouble` array
@@ -205,8 +226,7 @@ pub enum CountedLoop {
         rb: u8,
         inc_at_backedge: bool,
         is_le: bool,
-        /// `Some(len_obj)` for top-tested `GetLength rb, len_obj; JLess ra, rb; Jmp exit; ...; AddI8N ra, ra, 1; Jmp top`.
-        top_tested_len_obj: Option<u8>,
+        top_test: Option<TopTest>,
         /// `(arr_reg, is_written)` pairs for all invariant array/TypedArray operands.
         arr_regs: Vec<(u8, bool)>,
         live_in_nums: Vec<u8>,

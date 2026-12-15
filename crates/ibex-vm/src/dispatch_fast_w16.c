@@ -15,6 +15,66 @@
 #include <math.h>
 #include <string.h>
 
+/* @ref LLP 0031.000#transition — at most one numeric proof per hot values backing.
+ * The store and its barrier have completed. No allocation slow path or GC here. */
+static void maybe_pack_doubles(VmState *vm, uint8_t *cage, uint8_t *obj, uint8_t *sva, uint32_t len) {
+    if (len < 64u || len > 32768u) return;
+    uint32_t logical, props, count;
+    memcpy(&logical, obj + 4, 4);
+    memcpy(&props, obj + 16, 4);
+    memcpy(&count, sva + 12, 4);
+    if (logical != len || props || count == UINT32_MAX) return;
+
+    /* A hint only, including after snapshot restore. Never infer density from it. */
+    if (++count < (len + 31u) / 32u) {
+        memcpy(sva + 12, &count, 4);
+        return;
+    }
+    uint32_t off = vm->nursery_ptr, size = 16u + 8u * len;
+    if (off > vm->nursery_end || vm->nursery_end - off < 4u * size) {
+        count = 0;
+        memcpy(sva + 12, &count, 4);
+        return;
+    }
+    count = UINT32_MAX;
+    memcpy(sva + 12, &count, 4);
+
+    /* Leave the bump cursor and owner untouched until all slots have passed. */
+    uint8_t *dst = cage + off;
+    for (uint32_t i = len; i-- > 0;) {
+        uint32_t sv;
+        memcpy(&sv, sva + 16 + 4u * i, 4);
+        if ((sv & STAG_MASK) != STAG_SMI && (sv & STAG_MASK) != STAG_BOXED_DOUBLE) return;
+        uint64_t bits = unpack_sv(cage, sv);
+        memcpy(dst + 16 + 8u * i, &bits, 8);
+    }
+    uint64_t header = CELL_DOUBLE_ARRAY | ((uint64_t)len << 32), length = len;
+    memcpy(dst, &header, 8);
+    memcpy(dst + 8, &length, 8);
+    vm->nursery_ptr = off + size;
+    uint32_t meta;
+    memcpy(&meta, obj, 4);
+    meta &= 0xffffu; /* PackedDouble, preserving kind and flags. */
+    memcpy(obj, &meta, 4);
+    memcpy(obj + 12, &off, 4);
+    check_write_barrier(vm, cage, (uint32_t)(obj - cage), off | STAG_CELL);
+}
+
+/* Keep the owner live across the barrier only in this sampled path. */
+int ibex_sample_array_store(VmState *vm, uint8_t *cage, uint8_t *obj, uint32_t st, uint32_t idx, uint64_t vv) {
+    uint32_t sv;
+    if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
+    uint8_t *sva = cage + st;
+    memcpy(sva + 16 + (size_t)idx * 4u, &sv, 4);
+    check_write_barrier(vm, cage, st, sv);
+    if ((sv & STAG_MASK) == STAG_BOXED_DOUBLE) {
+        uint32_t len;
+        memcpy(&len, sva + 8, 4);
+        maybe_pack_doubles(vm, cage, obj, sva, len);
+    }
+    return 1;
+}
+
 extern int ibex_try_array_append_dense_array(
     VmState *vm,
     uint8_t *cage,

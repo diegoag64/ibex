@@ -376,7 +376,8 @@ fn array_transition_double_to_values(
         let dst = dst_raw as *mut SmallValueArrayCell;
         (*dst).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, cap);
         (*dst).len = old_len as u32;
-        (*dst).pad = 0;
+        // @ref LLP 0031.000#transition — do not repeatedly promote a demoted backing.
+        (*dst).pad = u32::MAX;
         let dst_elems = core::slice::from_raw_parts_mut(
             dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
             cap as usize,

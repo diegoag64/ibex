@@ -731,3 +731,28 @@ fn object_proto_method_spread_copy_data_props_and_tagged_templates() {
     vm.drain_microtasks().unwrap();
     vm.call_global("__verifyAll", &[]).unwrap();
 }
+
+#[test]
+fn boxed_overwrites_preserve_missing_and_non_numeric_elements() {
+    run_ok(r#"
+        for (let mode = 0; mode < 5; ++mode) {
+            const a = new Array(128);
+            for (let i = 0; i < a.length; ++i) a[i] = i;
+            if (mode === 0) delete a[0];
+            if (mode === 1) delete a[127];
+            if (mode === 2) a[127] = undefined;
+            if (mode === 3) a[127] = "late";
+            if (mode === 4) Object.defineProperty(a, "127", { get() { return 42; } });
+            const proto = Object.create(Array.prototype);
+            proto[0] = 12;
+            proto[127] = 13;
+            Object.setPrototypeOf(a, proto);
+            for (let k = 0; k < 400; ++k) a[1 + k % 126] = k + 0.5;
+            if (mode === 0 && (a[0] !== 12 || Object.hasOwn(a, 0))) throw "first hole";
+            if (mode === 1 && (a[127] !== 13 || Object.hasOwn(a, 127))) throw "last hole";
+            if (mode === 2 && (a[127] !== undefined || !Object.hasOwn(a, 127))) throw "undefined";
+            if (mode === 3 && a[127] !== "late") throw "string";
+            if (mode === 4 && a[127] !== 42) throw "getter";
+        }
+    "#, false);
+}

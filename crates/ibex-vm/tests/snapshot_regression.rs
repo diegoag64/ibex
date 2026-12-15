@@ -686,3 +686,56 @@ fn llp0028_003_snapshot_pre_validation_geometry_and_near_full_roundtrip() {
         "expected upfront wire-remaining rejection, got {err2:?}"
     );
 }
+
+// @ref LLP 0031.000#transition — restore the advisory count, then replace an old owner's storage.
+#[test]
+fn boxed_array_overwrites_across_snapshot_and_gc() {
+    use ibex_compile::{CompileOptions, compile_source};
+    let code = |src| compile_source(src, &CompileOptions::default()).unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    vm.run_module(code(r#"
+        const a = globalThis.buf = new Array(128);
+        for (let i = 0; i < 128; ++i) a[i] = i;
+        for (let i = 0; i < 127; ++i) a[i] = i + 0.25;
+        a[0] = -0;
+        globalThis.alias = a;
+    "#)).unwrap();
+    let image = save_snapshot(&mut vm).unwrap();
+    let mut restored = Vm::from_snapshot(&image, DEFAULT_MAX_HEAP_BYTES).unwrap();
+    let finish = code(r#"
+        const a = globalThis.buf, b = globalThis.alias;
+        b[127] = 127.25;
+        if (1 / a[0] !== -Infinity || a[127] !== 127.25) throw "stale backing";
+        for (let j = 2; j < 127; ++j) if (b[j] !== j + 0.25) throw "lost entry";
+        a[1] = NaN;
+        if (b[1] === b[1] || b[126] !== 126.25) throw "lost number";
+    "#);
+    let mut fuels = vec![];
+    for vm in [&mut vm, &mut restored] {
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        vm.collect_major().unwrap();
+        let before = vm.fuel_spent();
+        vm.run_module(finish.clone()).unwrap();
+        fuels.push(vm.fuel_spent() - before);
+        vm.collect_minor().unwrap();
+        vm.collect_major().unwrap();
+        let ptr = vm.get_global("buf").as_ptr().unwrap();
+        // SAFETY: the global roots the array and no allocation occurs during this read.
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        assert_eq!(hdr.kind(), Some(CellKind::Array));
+        assert_eq!(hdr.aux(), ElementsKind::PackedDouble as u16);
+        assert_eq!(ibex_vm::array::array_get(vm, ptr, 126).as_f64(), Some(126.25));
+        vm.run_module(code(r#"
+            const a = globalThis.alias;
+            delete a[3];
+            a[4] = "text";
+            a.length = 126;
+            a.length = 128;
+            if (3 in a || 126 in a || a[4] !== "text" || 1/a[0] !== -Infinity) throw "demotion";
+        "#)).unwrap();
+    }
+    assert_eq!(fuels[0], fuels[1]);
+}

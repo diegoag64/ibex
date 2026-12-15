@@ -4,7 +4,7 @@
 //! emitting fuel-chunked, hoisted-bounds, kind-specialized loops that Clang auto-vectorizes
 //! into NEON / AVX2 with 100% exact IEEE-754 and `--step-fuel` interpreter parity.
 
-use crate::analyze::{DecodedOp, HoistedMathCall, Inst, RegSet};
+use crate::analyze::{DecodedOp, HoistedMathCall, Inst, RegSet, TopTest};
 use crate::loop_opt::{emit_live_spill_line, emit_unboxed_body};
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,7 +116,7 @@ pub(crate) fn emit_typed_numeric_loop(
     rb: u8,
     inc_at_backedge: bool,
     is_le: bool,
-    top_tested_len_obj: Option<u8>,
+    top_test: Option<TopTest>,
     arr_regs: &[(u8, bool)],
     live_in_nums: &[u8],
     written_nums: &[u8],
@@ -134,6 +134,7 @@ pub(crate) fn emit_typed_numeric_loop(
         };
         math_by_pc.insert(mc.call_pc, (bid, c_fn, mc.base, mc.dst, mc.argc));
     }
+    let captured = matches!(top_test, Some(TopTest::Cell { .. }));
     let live_in_set: BTreeSet<u8> = live_in_nums.iter().copied().collect();
     let mut all_checks: Vec<String> = live_in_nums
         .iter()
@@ -157,14 +158,19 @@ pub(crate) fn emit_typed_numeric_loop(
         let _ = writeln!(out, "        {{ uint8_t *_ao = cage + (uint32_t)r{a}; uint32_t _am, _al; memcpy(&_am, _ao, 4); memcpy(&_al, _ao + 4, 4); uint32_t _ak = _am & 0xffu;");
         let frozen_chk = if is_wr { " && (_am & FLAG_FROZEN) == 0u" } else { "" };
         let tk_ok = "(_tk <= 8u)";
-        let exact_len = top_tested_len_obj == Some(a);
+        let exact_len = top_test == Some(TopTest::Length(a));
         let ta_len_ok = if exact_len { " && _al <= _maxe" } else { "" };
         let arr_len_ok = if exact_len { " && _al <= _dl" } else { "" };
         let ta_props_ok = if exact_len { " && _tap == 0u" } else { "" };
-        let _ = writeln!(out, "          if (_ak == CELL_TYPED_ARRAY && (_am & FLAG_TA_AUTO_LEN) == 0u{frozen_chk}) {{");
-        let _ = writeln!(out, "              uint32_t _abo, _tap, _av; {ptr_ty}_dp; memcpy(&_abo, _ao + 8, 4); memcpy(&_tap, _ao + 32, 4); uint16_t _tk = (uint16_t)(_am >> 16);");
-        let _ = writeln!(out, "              if (_abo != 0u{ta_props_ok} && {tk_ok} && {resolve_fn}(vm, _ao, &_dp, &_av)) {{ const uint8_t *_ab = cage + _abo; uint32_t _abm; memcpy(&_abm, _ab, 4); if ((_abm & 0xffu) == CELL_ARRAY_BUFFER && (_abm & FLAG_AB_RESIZABLE) == 0u) {{ uint32_t _es = (_tk <= 2u) ? 1u : ((_tk <= 4u) ? 2u : ((_tk == 8u) ? 8u : 4u)); uint32_t _maxe = _av / _es; if (1{ta_len_ok}) {{ _tdp_{a} = _dp; _tlen_{a} = _al < _maxe ? _al : _maxe; _ttk_{a} = _tk; }} else _tnl_ok = 0; }} else _tnl_ok = 0; }} else _tnl_ok = 0;");
-        let _ = writeln!(out, "          }} else if (_ak == CELL_ARRAY && (_am >> 16) == 0u{frozen_chk}) {{");
+        // Limit the new header to ordinary packed doubles. This also lets C
+        // eliminate the per-access element-kind switch in the scalar body.
+        if !captured {
+            let _ = writeln!(out, "          if (_ak == CELL_TYPED_ARRAY && (_am & FLAG_TA_AUTO_LEN) == 0u{frozen_chk}) {{");
+            let _ = writeln!(out, "              uint32_t _abo, _tap, _av; {ptr_ty}_dp; memcpy(&_abo, _ao + 8, 4); memcpy(&_tap, _ao + 32, 4); uint16_t _tk = (uint16_t)(_am >> 16);");
+            let _ = writeln!(out, "              if (_abo != 0u{ta_props_ok} && {tk_ok} && {resolve_fn}(vm, _ao, &_dp, &_av)) {{ const uint8_t *_ab = cage + _abo; uint32_t _abm; memcpy(&_abm, _ab, 4); if ((_abm & 0xffu) == CELL_ARRAY_BUFFER && (_abm & FLAG_AB_RESIZABLE) == 0u) {{ uint32_t _es = (_tk <= 2u) ? 1u : ((_tk <= 4u) ? 2u : ((_tk == 8u) ? 8u : 4u)); uint32_t _maxe = _av / _es; if (1{ta_len_ok}) {{ _tdp_{a} = _dp; _tlen_{a} = _al < _maxe ? _al : _maxe; _ttk_{a} = _tk; }} else _tnl_ok = 0; }} else _tnl_ok = 0; }} else _tnl_ok = 0;");
+            let _ = writeln!(out, "          }} else");
+        }
+        let _ = writeln!(out, "          if (_ak == CELL_ARRAY && (_am >> 16) == 0u{frozen_chk}) {{");
         let _ = writeln!(out, "              uint32_t _po, _st; memcpy(&_po, _ao + 16, 4); memcpy(&_st, _ao + 12, 4);");
         let _ = writeln!(out, "              if (_po == 0u && _st != 0u) {{ uint32_t _dl; memcpy(&_dl, cage + _st + 8, 4); if (1{arr_len_ok}) {{ _tdp_{a} = cage + _st + 16; _tlen_{a} = _dl < _al ? _dl : _al; _ttk_{a} = 255u; }} else _tnl_ok = 0; }} else _tnl_ok = 0;");
         let _ = writeln!(out, "          }} else _tnl_ok = 0; }}");
@@ -181,12 +187,21 @@ pub(crate) fn emit_typed_numeric_loop(
             mc.ic_g, mc.ic_p
         );
     }
-    let lim_var = if let Some(len_obj) = top_tested_len_obj {
+    let cmp = if is_le { "<=" } else { "<" };
+    let predicate = top_test.and_then(TopTest::predicate);
+    let lim_var = if let Some(TopTest::Length(len_obj)) = top_test {
         let _ = writeln!(
             out,
             "        if (__builtin_expect(_tnl_ok && u64_to_f64(r{ra}) < (double)_tlen_{len_obj}, 1)) {{"
         );
         let _ = writeln!(out, "            double _d_tlim = (double)_tlen_{len_obj};");
+        "_d_tlim".to_string()
+    } else if let Some(TopTest::Cell { source, .. }) = top_test {
+        // @ref LLP 0031.001#recognition-and-exits — verified LoadCell, reloaded at every entry.
+        let _ = writeln!(out, "        uint32_t _bound_sv; memcpy(&_bound_sv, cage + (uint32_t)r{source} + OFF_UPVAL_VALUE, 4);");
+        let _ = writeln!(out, "        uint64_t _bound = unpack_sv(cage, _bound_sv);");
+        let _ = writeln!(out, "        if (_tnl_ok && _bound < FIRST_TAG_BITS && u64_to_f64(r{ra}) {cmp} u64_to_f64(_bound)) {{");
+        let _ = writeln!(out, "            double _d_tlim = u64_to_f64(_bound);");
         "_d_tlim".to_string()
     } else {
         let _ = writeln!(out, "        if (__builtin_expect(_tnl_ok, 1)) {{");
@@ -203,7 +218,8 @@ pub(crate) fn emit_typed_numeric_loop(
     // Fast fuel-chunked, bounds-hoisted, kind-specialized auto-vectorizable path:
     // Applies to `for (let i = 0; i < n; i++)` where all array accesses index strictly by `ra`,
     // `ra` is not mutated inside the body, and no non-carried temporary is live at `loop_top`.
-    let simple_vec_eligible = inc_at_backedge
+    let simple_vec_eligible = !captured
+        && inc_at_backedge
         && !is_le
         && !arr_regs.is_empty()
         && body.iter().all(|inst| match inst.op {
@@ -258,8 +274,11 @@ pub(crate) fn emit_typed_numeric_loop(
                 for (&mbase, &mi) in &active_math {
                     let _ = writeln!(out, "                      r{} = _tnl_mo_{mi}; r{mbase} = _tnl_mf_{mi};", mbase.wrapping_add(1));
                 }
-                if top_tested_len_obj.is_some() && !written_so_far.contains(&rb) {
+                if top_test.is_some() && !written_so_far.contains(&rb) {
                     let _ = writeln!(out, "                      r{rb} = f64_to_u64({lim_var});");
+                }
+                if let Some(p) = predicate && !written_so_far.contains(&p) {
+                    let _ = writeln!(out, "                      r{p} = ETAG_TRUE;");
                 }
                 if pc == loop_top {
                     has_top_bail = true;
@@ -293,8 +312,11 @@ pub(crate) fn emit_typed_numeric_loop(
                 for (&mbase, &mi) in &active_math {
                     let _ = writeln!(out, "                      r{} = _tnl_mo_{mi}; r{mbase} = _tnl_mf_{mi};", mbase.wrapping_add(1));
                 }
-                if top_tested_len_obj.is_some() && !written_so_far.contains(&rb) {
+                if top_test.is_some() && !written_so_far.contains(&rb) {
                     let _ = writeln!(out, "                      r{rb} = f64_to_u64({lim_var});");
+                }
+                if let Some(p) = predicate && !written_so_far.contains(&p) {
+                    let _ = writeln!(out, "                      r{p} = ETAG_TRUE;");
                 }
                 if pc == loop_top {
                     has_top_bail = true;
@@ -342,8 +364,7 @@ pub(crate) fn emit_typed_numeric_loop(
     if inc_at_backedge {
         let _ = writeln!(out, "                _d{ra} += 1.0;");
     }
-    let cmp = if is_le { "<=" } else { "<" };
-    if top_tested_len_obj.is_some() {
+    if top_test.is_some() {
         let _ = writeln!(out, "                _it_done = 1u;");
         let _ = writeln!(out, "                if (__builtin_expect(--budget == 0u, 0)) {{");
         let _ = writeln!(out, "                    vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
@@ -402,8 +423,11 @@ pub(crate) fn emit_typed_numeric_loop(
     for &r in written_nums {
         let _ = writeln!(out, "            r{r} = f64_to_u64(_d{r});");
     }
-    if top_tested_len_obj.is_some() {
+    if top_test.is_some() {
         let _ = writeln!(out, "            r{rb} = f64_to_u64({lim_var});");
+        if let Some(p) = predicate {
+            let _ = writeln!(out, "            r{p} = ETAG_FALSE;");
+        }
     }
     let _ = writeln!(out, "            goto L_pc_{after_pc};");
     let _ = writeln!(out, "        }}");
