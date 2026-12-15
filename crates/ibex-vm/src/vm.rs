@@ -257,6 +257,7 @@ pub struct Vm {
     pub(crate) interrupt_handle: Option<crate::interrupt::InterruptHandle>,
     pub(crate) interrupted_abort: bool,
     pub(crate) allow_pause_active: bool,
+    pub(crate) runtime_charge: crate::fuel::RuntimeCharge,
     pub(crate) last_pause_reason: Option<crate::interrupt::PauseReason>,
     pub(crate) last_throw_frames: Vec<crate::inspect_hooks::RawFrame>,
     pub(crate) last_stop_context: Option<crate::diagnostics::StopContext>,
@@ -544,6 +545,7 @@ impl Vm {
             interrupt_handle: None,
             interrupted_abort: false,
             allow_pause_active: false,
+            runtime_charge: crate::fuel::RuntimeCharge::Ordinary,
             last_pause_reason: None,
             last_throw_frames: Vec::new(),
             last_stop_context: None,
@@ -1378,19 +1380,25 @@ impl Vm {
 
     /// Load and execute an `.ibc` module's entry function, returning its result `Value`.
     pub fn run_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
-        let outcome = self.run_module_stepped(ibc_bytes)?;
-        self.finish_run_module_outcome(outcome)
+        self.run_module_once(|vm| vm.run_module_stepped(ibc_bytes))
     }
 
     /// Load and execute a pre-verified [`crate::VerifiedModule`]'s entry function,
     /// skipping redundant bytecode verification while enforcing all per-VM admission gates.
     pub fn run_verified_module(&mut self, module: &crate::VerifiedModule) -> Result<Value, VmError> {
-        let outcome = self.run_verified_module_stepped(module)?;
-        self.finish_run_module_outcome(outcome)
+        self.run_module_once(|vm| vm.run_verified_module_stepped(module))
     }
 
-    fn finish_run_module_outcome(&mut self, outcome: RunOutcome) -> Result<Value, VmError> {
-        match outcome {
+    // @ref LLP 0031.017#review-and-revision — keep interrupt diagnostics, reject traversal debt
+    // and discard the continuation when the caller has no way to resume.
+    pub(crate) fn run_module_once(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<RunOutcome, VmError>,
+    ) -> Result<Value, VmError> {
+        let previous = core::mem::replace(&mut self.runtime_charge, crate::fuel::RuntimeCharge::OneShot);
+        let outcome = run(self);
+        self.runtime_charge = previous;
+        match outcome? {
             RunOutcome::Completed(v) => Ok(v),
             RunOutcome::OutOfFuel => {
                 if self.last_stop_context.is_none() {

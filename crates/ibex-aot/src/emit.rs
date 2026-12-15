@@ -380,6 +380,17 @@ pub fn emit_function(
         crate::direct_call::emit_numeric_twin_entry(out, twin, prefix);
     }
 
+    // A straight-line scalar function has no labels, handlers or loop preheaders
+    // that could enter or depend on the middle of the fallback block.
+    let mut runs_left = if !frame_backed && !compact_calls && !use_ool_helpers
+        && call_count > 0 && fa.label_pcs.is_empty() && !fa.has_loops
+        && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
+    {
+        2
+    } else {
+        0
+    };
+    let mut run_end = 0;
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
@@ -410,7 +421,16 @@ pub fn emit_function(
         if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
             continue;
         }
+        if runs_left > 0 && inst_idx >= run_end
+            && let Some(end) = crate::num_opt::emit_numeric_run(out, &ctx, inst_idx)
+        {
+            run_end = end;
+            runs_left -= 1;
+        }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
+        if inst_idx + 1 == run_end {
+            out.push_str("    }\n");
+        }
     }
 
     // Shared local exception handler dispatcher (only emitted when function has handlers).

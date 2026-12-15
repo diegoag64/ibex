@@ -10,6 +10,15 @@ use crate::vm::{DEFAULT_FUEL_SLICE, RunOutcome, Vm, VmError};
 use ibex_heap::{CellHeader, CellKind, ClosureCell};
 use ibex_value::{HeapPtr32, Value};
 
+/// @ref LLP 0031.017#review-and-revision — resumable traversals cannot replay prior observations.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum RuntimeCharge {
+    #[default]
+    Ordinary,
+    OneShot,
+    ArrayTraversal,
+}
+
 pub(crate) const TURN_IDLE: u32 = 0;
 pub(crate) const TURN_PAUSED_MODULE: u32 = 1;
 pub(crate) const TURN_PAUSED_DRAIN_QUEUE: u32 = 2;
@@ -238,7 +247,8 @@ impl Vm {
         }
         // Borrow only for the charge itself. Return to the outer slice with the
         // usual one-unit sentinel so dispatch can commit the result before pausing.
-        let committed = synchronous && in_slice && self.allow_pause_active;
+        let committed = in_slice && self.allow_pause_active
+            && (synchronous || self.runtime_charge == RuntimeCharge::ArrayTraversal);
         let res = self.charge_fuel_inner(units, committed);
         if in_slice && res.is_ok() && self.take_fuel_slice() == 0 {
             if self.nested_rust_depth > 0 {

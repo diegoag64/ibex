@@ -171,10 +171,7 @@ impl Vm {
         self.load_module(ibc_bytes)?;
         self.register_aot_functions(expected_hash, abi_version, fns)
             .map_err(VmError::Verify)?;
-        match self.run_loaded_module_stepped()? {
-            RunOutcome::Completed(v) => Ok(v),
-            RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
-        }
+        self.run_module_once(Self::run_loaded_module_stepped)
     }
 }
 
@@ -386,10 +383,7 @@ unsafe fn aot_main_impl(
             // their matching `expected_hash`, `abi_version`, and generated AOT function table.
             unsafe { vm.register_aot_functions_preverified(expected_hash, abi_version, fns) }
                 .map_err(VmError::Verify)?;
-            match vm.run_loaded_module_stepped()? {
-                RunOutcome::Completed(v) => Ok(v),
-                RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
-            }
+            vm.run_module_once(Vm::run_loaded_module_stepped)
         })()
     };
 

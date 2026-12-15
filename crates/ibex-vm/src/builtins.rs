@@ -29,6 +29,42 @@ pub fn call_builtin(
     args: &[Value],
     bound_cap: u32,
 ) -> Result<Value, Value> {
+    // @ref LLP 0031.016#one-shot-correction — include dense attempts and property lookups.
+    // @ref LLP 0031.017#review-and-revision — scope borrowing to a synchronous traversal.
+    use crate::fuel::RuntimeCharge;
+    if vm.state.fuel_remaining_u64 != u64::MAX
+        && vm.allow_pause_active
+        && vm.runtime_charge == RuntimeCharge::Ordinary
+        && matches!(
+            id,
+            BuiltinId::ArrayJoin
+                | BuiltinId::ArrayToLocaleString
+                | BuiltinId::ArrayShift
+                | BuiltinId::ArrayUnshift
+                | BuiltinId::ArraySlice
+                | BuiltinId::ArraySplice
+                | BuiltinId::ArrayIndexOf
+                | BuiltinId::ArrayLastIndexOf
+                | BuiltinId::ArrayIncludes
+                | BuiltinId::ArrayReverse
+                | BuiltinId::ArrayToReversed
+        )
+    {
+        vm.runtime_charge = RuntimeCharge::ArrayTraversal;
+        let result = call_builtin_inner(vm, id, this_val, args, bound_cap);
+        vm.runtime_charge = RuntimeCharge::Ordinary;
+        return result;
+    }
+    call_builtin_inner(vm, id, this_val, args, bound_cap)
+}
+
+fn call_builtin_inner(
+    vm: &mut Vm,
+    id: BuiltinId,
+    this_val: Value,
+    args: &[Value],
+    bound_cap: u32,
+) -> Result<Value, Value> {
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
 

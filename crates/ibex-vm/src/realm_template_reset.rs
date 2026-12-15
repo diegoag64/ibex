@@ -497,6 +497,7 @@ impl Vm {
                 interrupt_handle: _host_preserved_interrupt,
                 interrupted_abort,
                 allow_pause_active,
+                runtime_charge,
                 last_pause_reason,
                 last_throw_frames,
                 last_stop_context,
@@ -568,6 +569,7 @@ impl Vm {
             console_state.clear();
             *interrupted_abort = false;
             *allow_pause_active = false;
+            *runtime_charge = crate::fuel::RuntimeCharge::Ordinary;
             *ephemeral_pic_dirty = false;
             *last_pause_reason = None;
             last_throw_frames.clear();
