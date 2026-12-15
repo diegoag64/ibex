@@ -1,5 +1,122 @@
 use super::{TempDir, check_node_entry, ibex_bin};
 
+// @ref LLP 0019.003#32-binary-data — check external signatures as well as round trips.
+#[test]
+fn verify_package_metadata_and_round_trip_key_objects() {
+    let dir = TempDir::new("key-objects");
+    let entry = dir.path().join("metadata.mjs");
+    std::fs::write(
+        &entry,
+        r#"import assert from "node:assert/strict";
+import {KeyObject, Sign, Verify, createSign, createVerify, sign, verify, generateKeyPairSync,
+        createPublicKey, createPrivateKey, createSecretKey} from "node:crypto";
+import {isKeyObject} from "node:util/types";
+import {Writable} from "node:stream";
+const data = Buffer.from("!sample@1.0.0:fixture?").subarray(1,-1);
+// Public SPKI and signatures generated independently by Node v26.7.0.
+for (const [der,b64] of [
+ ["MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEEkhfrBd3SVygAO0L4Xba/LW/Q/IUg0RJONbFhUbkWpn+S0Z/vqi4yktZoLgpAQjLFG1VSBQN9xYvaS2L+yOcaA==",
+  "MEUCIEdGUGQUePPH1bL4pDJTG4ZWr92UKmG7+hbfjh73h6G0AiEAr5vTjKIfEe1FWV3+GtoH3vuhnYeoOpd2I5Fijmuy7Iw="],
+ ["MCowBQYDK2VwAyEAXWz2w6BxqP8TetcBnnPxvx3QN4i02YXzHQBHeeT0rTs=",
+  "geEFZrAX92VoJ9FbKYGuKIw7zy16hTJV+ef+uJYY/hMLe+P1fYnYi7p3k/0J2VeXBm6dfOE+c6Kq+fU5q6XgCg=="]
+]) {
+  const raw = Buffer.from(der,"base64"), sig = Buffer.from(b64,"base64");
+  const pk = createPublicKey({key:raw,format:"der",type:"spki"});
+  raw.fill(0);
+  pk.export({type:"spki",format:"der"}).fill(0);
+  assert.ok(verify(undefined,data,{key:pk},sig));
+  assert.equal(verify(null,data.subarray(1),pk,sig),false);
+  assert.equal(verify(null,data,pk,sig.subarray(1)),false);
+  if (pk.asymmetricKeyType === "ec") {
+    const stream = createVerify("SHA256");
+    assert.ok(stream instanceof Verify && stream instanceof Writable);
+    stream.write(data);
+    stream.end();
+    assert.ok(stream.verify(pk.export({type:"spki",format:"pem"}),b64,"base64"));
+  } else {
+    assert.throws(()=>verify("sha256",data,pk,sig),{code:"ERR_OSSL_INVALID_DIGEST"});
+  }
+}
+for (const [type,namedCurve] of [["ec","prime256v1"],["ec","secp384r1"],["ed25519"]]) {
+  const {publicKey:pk,privateKey:sk} = generateKeyPairSync(type,{namedCurve});
+  assert.ok(isKeyObject(pk) && sk instanceof KeyObject);
+  assert.equal(sk.type,"private");
+  assert.equal(pk.type,"public");
+  assert.equal(pk.asymmetricKeyType,type);
+  assert.equal(pk.asymmetricKeyDetails.namedCurve,namedCurve);
+  assert.equal(sk.equals(pk),false);
+  assert.equal(createSecretKey(data).equals(sk),false);
+  assert.ok(createPublicKey(sk).equals(pk));
+  assert.throws(()=>createPublicKey(pk),{code:"ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE"});
+  const jwk = pk.export({format:"jwk"});
+  assert.equal(jwk.d,undefined);
+  assert.ok(createPublicKey({format:"jwk",key:jwk}).equals(pk));
+  assert.ok(createPrivateKey({format:"jwk",key:sk.export({format:"jwk"})}).equals(sk));
+  const opts = {format:"der",type:"pkcs8"};
+  assert.ok(createPrivateKey({...opts,key:sk.export(opts)}).equals(sk));
+  assert.throws(()=>sk.export({...opts,cipher:"unsupported",passphrase:"fixture"}));
+  assert.ok(verify(null,data,pk,sign(null,data,sk)));
+  if (namedCurve) {
+    const writer = createSign("sha384");
+    assert.ok(writer instanceof Sign && writer instanceof Writable);
+    writer.update(data.subarray(0,3)).end(data.subarray(3));
+    const dsaEncoding = "ieee-p1363";
+    const sig = writer.sign({key:sk.export({format:"pem",type:"sec1"}),dsaEncoding});
+    assert.equal(sig.length,namedCurve === "prime256v1" ? 64 : 96);
+    assert.ok(verify("sha384",data,{key:pk,dsaEncoding},sig));
+    assert.equal(verify("sha384",data,pk,sig),false);
+  }
+}
+console.log("verified");"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "verified\n");
+}
+
+#[test]
+fn asynchronous_signatures_capture_bytes_and_context() {
+    let dir = TempDir::new("async-signatures");
+    let entry = dir.path().join("callbacks.cjs");
+    std::fs::write(
+        &entry,
+        r#"const assert = require("node:assert/strict");
+const {generateKeyPair,sign,verify} = require("node:crypto");
+const {AsyncLocalStorage} = require("node:async_hooks");
+const context = new AsyncLocalStorage();
+let sync = true;
+context.run("request",()=>generateKeyPair("ed25519",(err,pub,priv)=>{
+  assert.ifError(err);
+  assert.equal(sync,false);
+  assert.equal(context.getStore(),"request");
+  const data = Buffer.from("!message?").subarray(1,-1);
+  sign(null,data,priv,(err,sig)=>{
+    assert.ifError(err);
+    assert.equal(context.getStore(),"request");
+    verify(null,Buffer.from("message"),pub,sig,(err,valid)=>{
+      assert.ifError(err);
+      assert.equal(context.getStore(),"request");
+      assert.equal(valid,true);
+      const {promisify} = require("node:util");
+      const opts = {namedCurve:"prime256v1",
+        publicKeyEncoding:{format:"pem",type:"spki"},privateKeyEncoding:{format:"jwk"}};
+      const pair = promisify(generateKeyPair)("ec",opts);
+      opts.publicKeyEncoding.format = "der";
+      pair.then(({publicKey,privateKey})=>{
+        assert.match(publicKey,/BEGIN PUBLIC KEY/);
+        assert.equal(privateKey.crv,"P-256");
+        console.log("signed");
+      });
+    });
+    sig.fill(0);
+  });
+  data.fill(0);
+}));
+sync = false;"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "signed\n");
+}
+
 #[test]
 fn node_random_fill_respects_view_bounds() {
     let dir = TempDir::new("random");

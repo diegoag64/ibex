@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 
 mod certificate;
 mod cipher;
+mod keys;
 
 pub const OP_CRYPTO_RANDOM_BYTES: u16 = 60;
 pub const OP_CRYPTO_RANDOM_UUID: u16 = 61;
@@ -35,6 +36,10 @@ pub(super) const CIPHER_OPEN: u16 = 157;
 const CIPHER_UPDATE: u16 = 158;
 const CIPHER_AAD: u16 = 159;
 pub(super) const CIPHER_FINISH: u16 = 160;
+const IMPORT_KEY: u16 = 161;
+const GENERATE_KEY: u16 = 162;
+const SIGN: u16 = 163;
+pub(super) const VERIFY: u16 = 164;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoRandomBytes", OP_CRYPTO_RANDOM_BYTES),
@@ -52,6 +57,10 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoCipherUpdate", CIPHER_UPDATE),
     ("cryptoCipherAAD", CIPHER_AAD),
     ("cryptoCipherFinish", CIPHER_FINISH),
+    ("cryptoImportKey", IMPORT_KEY),
+    ("cryptoGenerateKey", GENERATE_KEY),
+    ("cryptoSign", SIGN),
+    ("cryptoVerify", VERIFY),
 ];
 
 // @ref LLP 0019.003#32-binary-data — retain the compression state, never
@@ -194,15 +203,25 @@ fn derive(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
         kind,
         length: length as usize,
     };
-    if let Some(id) = callback.first() {
-        let id = id.as_f64().unwrap_or_default() as u64;
-        super::event_loop::submit(move || {
-            super::event_loop::HostEvent::Crypto(id, (algorithm.derive)(request))
-        })
-        .map_err(|e| throw_io(vm, &e.to_string()))?;
+    run_or_submit(vm, callback.first().copied(), move || {
+        (algorithm.derive)(request)
+    })
+}
+
+// @ref LLP 0019.003#32-binary-data — work items must own their bytes
+// before crossing the thread boundary. Only the VM thread allocates JS values.
+fn run_or_submit(
+    vm: &mut Vm,
+    callback: Option<Value>,
+    task: impl FnOnce() -> Result<Vec<u8>, &'static str> + Send + 'static,
+) -> Result<Value, Value> {
+    if let Some(id) = callback.and_then(|value| value.as_f64()) {
+        let id = id as u64;
+        super::event_loop::submit(move || super::event_loop::HostEvent::Crypto(id, task()))
+            .map_err(|e| throw_io(vm, &e.to_string()))?;
         Ok(Value::UNDEFINED)
     } else {
-        let bytes = (algorithm.derive)(request).map_err(|e| throw_io(vm, e))?;
+        let bytes = task().map_err(|e| throw_io(vm, e))?;
         alloc_u8_array(vm, bytes)
     }
 }
@@ -280,6 +299,7 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
 
 pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        IMPORT_KEY..=VERIFY => keys::dispatch(vm, args, op),
         CIPHER_OPEN..=CIPHER_FINISH => cipher::dispatch(vm, args, op),
         CERTIFICATE => certificate::parse(vm, args.first().copied().unwrap_or(Value::UNDEFINED)),
         OP_CRYPTO_RANDOM_BYTES => {

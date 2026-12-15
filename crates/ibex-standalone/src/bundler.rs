@@ -365,6 +365,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:crypto", &["hash","getRandomValues","randomBytes","randomFill","randomFillSync","randomUUID","randomInt","timingSafeEqual",
         "createHash","createHmac","Hash","Hmac","KeyObject","createSecretKey","pbkdf2Sync","pbkdf2","hkdfSync","hkdf",
         "createCipheriv","createDecipheriv","Cipheriv","Decipheriv","getCiphers","getCipherInfo",
+        "createPublicKey","createPrivateKey","generateKeyPair","generateKeyPairSync","sign","verify","createSign","createVerify","Sign","Verify",
         "webcrypto","subtle","X509Certificate","getHashes","getFips"]),
     ("node:async_hooks", &["AsyncLocalStorage","AsyncResource","createHook","executionAsyncId","triggerAsyncId","executionAsyncResource"]),
     ("node:diagnostics_channel", &["Channel","channel","subscribe","unsubscribe","hasSubscribers","BoundedChannel","boundedChannel","tracingChannel"]),
