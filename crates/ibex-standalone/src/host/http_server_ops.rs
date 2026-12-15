@@ -66,7 +66,7 @@ pub const OP_HTTP_SRV_READ: u16 = 136;
 pub const OP_HTTP_SRV_CONNECTIONS: u16 = 137;
 pub const OP_HTTP_SRV_SOCKET_OPTIONS: u16 = 150;
 
-const BODY_BUDGET_UNIT: usize = 4096;
+pub(super) const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_GLOBAL_BODY_PERMITS: usize = MAX_GLOBAL_INFLIGHT_BODY_BYTES / BODY_BUDGET_UNIT;
 const MAX_PENDING_DISPATCH: usize = 64;
@@ -79,6 +79,7 @@ static NEXT_PROMISE_ID: AtomicU64 = AtomicU64::new(1);
 
 // @ref LLP 0019.003#5-http-server — ownership ends on close or a single HTTP upgrade.
 pub struct HttpConnection {
+    h2: bool,
     id: u64,
     tcp: std::sync::Weak<tokio::net::TcpStream>,
     endpoints: Option<(SocketAddr, SocketAddr)>,
@@ -153,6 +154,7 @@ impl HttpServerControl {
 }
 
 struct ServerConfig {
+    h2: Option<connection::Http2>,
     limits: connection::Limits,
     socket: connection::SocketOptions,
     node_http: bool,
@@ -443,7 +445,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 
 /// Extract validated RFC 9112 `Host` hostname (lowercased, brackets kept for IPv6) and full
 /// authority string. Rejects empty, whitespace, userinfo (`@`), or malformed authorities.
-fn validate_host_header(raw: &str) -> Result<(String, String), ()> {
+pub(super) fn validate_host_header(raw: &str) -> Result<(String, String), ()> {
     if raw.is_empty() || raw.contains('@') || raw.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return Err(());
     }
@@ -458,7 +460,7 @@ fn validate_host_header(raw: &str) -> Result<(String, String), ()> {
     Ok((host, auth.as_str().to_string()))
 }
 
-fn is_allowed_loopback_host(host: &str) -> bool {
+pub(super) fn is_allowed_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 
@@ -1014,8 +1016,12 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             Ok(Value::UNDEFINED)
         }
         OP_HTTP_SRV_LISTEN => {
+            let h2 = connection::Http2::options(vm, args)?;
             let tls = if args.get(8).and_then(|v| v.as_bool()) == Some(true) {
-                Some(tls_acceptor(vm, &args[9..])?)
+                Some(match &h2 {
+                    Some(protocol) => server_tls(vm, &args[9..], protocol.alpn())?,
+                    None => tls_acceptor(vm, &args[9..])?,
+                })
             } else {
                 None
             };
@@ -1062,6 +1068,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 None
             };
             let cfg = Arc::new(ServerConfig {
+                h2,
                 limits: connection::Limits::new(args),
                 socket: connection::SocketOptions::new(args, node_http),
                 node_http,

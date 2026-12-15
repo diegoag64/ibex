@@ -17,22 +17,27 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
+pub(super) mod listener;
+
 pub(super) const CONNECT: u16 = 121;
 pub(super) const REQUEST: u16 = 122;
 pub(super) const WRITE: u16 = 123;
 pub(super) const READ: u16 = 124;
 pub(super) const CLOSE: u16 = 125;
 pub(super) const SET_REF: u16 = 126;
+pub(super) const RESPOND: u16 = 155;
 
 pub struct Event(u64, Notice);
 
 enum Notice {
+    Incoming(Box<listener::Offer>),
     Connect,
     Ready(u32),
-    Response(Vec<String>),
+    Response(Vec<String>, bool),
     Trailers(Vec<String>),
     Data(Bytes),
     Written,
+    Aborted(u32),
     End,
     Error(Failure),
     Closed,
@@ -62,6 +67,7 @@ struct Session {
 }
 
 struct Stream {
+    head: Option<oneshot::Sender<listener::Head>>,
     write: mpsc::Sender<Option<Bytes>>,
     read: mpsc::Sender<()>,
     reset: oneshot::Sender<u32>,
@@ -200,7 +206,12 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                             biased;
                             reason = open.reset => send.send_reset(Reason::from(reason.unwrap_or(8))),
                             result = io => if let Err(e) = result {
-                                post(&tx, id, Notice::Error(e.into()));
+                                let event = match e.reason() {
+                                    Some(Reason::NO_ERROR) if open.end => Notice::End,
+                                    Some(Reason::NO_ERROR) => Notice::Aborted(0),
+                                    _ => Notice::Error(e.into()),
+                                };
+                                post(&tx, id, event);
                             }
                         }
                     });
@@ -227,7 +238,12 @@ async fn upload(
     if end {
         return Ok(());
     }
-    while let Some(data) = writes.recv().await {
+    // A handler can leave a response open indefinitely between writes.
+    // Observe a peer reset even after the receive half reached EOF.
+    while let Some(data) = tokio::select! {
+        result = poll_fn(|cx| send.poll_reset(cx)) => return Err(result?.into()),
+        data = writes.recv() => data,
+    } {
         let Some(mut bytes) = data else {
             send.send_data(Bytes::new(), true)?;
             post(tx, id, Notice::Written);
@@ -261,18 +277,42 @@ async fn download(
     tx: &Sender<HostEvent>,
     id: u64,
     response: client::ResponseFuture,
-    mut reads: mpsc::Receiver<()>,
+    reads: mpsc::Receiver<()>,
 ) -> Result<(), h2::Error> {
-    let (head, mut body) = response.await?.into_parts();
+    let (head, body) = response.await?.into_parts();
     let mut fields = headers(&head.headers);
     fields.extend([":status".into(), head.status.as_str().into()]);
-    post(tx, id, Notice::Response(fields));
+    post(tx, id, Notice::Response(fields, body.is_end_stream()));
+    receive_body(tx, id, body, reads, None).await
+}
+
+// @ref LLP 0019.003#54-http2-server — server streams share the listener
+// budget. Both directions return transport credit only after JS demand.
+async fn receive_body(
+    tx: &Sender<HostEvent>,
+    id: u64,
+    mut body: h2::RecvStream,
+    mut reads: mpsc::Receiver<()>,
+    budget: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+) -> Result<(), h2::Error> {
     while let Some(data) = body.data().await {
         let bytes = data?;
         let len = bytes.len();
         if len == 0 {
             continue;
         }
+        let _credit = if let Some(budget) = &budget {
+            let units = len.div_ceil(super::http_server_ops::BODY_BUDGET_UNIT);
+            Some(
+                budget
+                    .clone()
+                    .acquire_many_owned(units as u32)
+                    .await
+                    .map_err(|_| Reason::CANCEL)?,
+            )
+        } else {
+            None
+        };
         post(tx, id, Notice::Data(bytes));
         // One outstanding frame. A paused JS reader withholds WINDOW_UPDATE.
         if reads.recv().await.is_none() {
@@ -398,11 +438,38 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                             reset: reset_rx,
                         })
                         .ok()?;
-                    h.streams.insert(id, Stream { write, read, reset });
+                    h.streams.insert(
+                        id,
+                        Stream {
+                            write,
+                            read,
+                            reset,
+                            head: None,
+                        },
+                    );
                     Some(id)
                 })
                 .ok_or_else(|| throw_io(vm, "HTTP/2 session closed"))?;
             return Ok(Value::from_f64(stream as f64));
+        }
+        RESPOND => {
+            let fields = read_js_string_array(vm, arg(2))?;
+            if !fields.len().is_multiple_of(2) {
+                return Err(throw_io(vm, "Invalid HTTP/2 header pairs"));
+            }
+            let head = listener::response(number(1) as u16, &fields)
+                .map_err(|e| throw_io(vm, &e.to_string()))?;
+            let end = arg(3).as_bool().unwrap_or(false);
+            // A peer reset can already be queued behind the incoming
+            // request. The VM observes closure at that event, never in
+            // the middle of the handler that was handed a live stream.
+            EVENT_LOOP.with_borrow_mut(|el| {
+                let Some(tx) = el.http2.streams.get_mut(&id).and_then(|s| s.head.take()) else {
+                    return false;
+                };
+                let _ = tx.send((head, end));
+                true
+            })
         }
         WRITE => {
             let data = if arg(1).is_null() {
@@ -411,11 +478,14 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 Some(Bytes::from(extract_bytes(vm, arg(1))?))
             };
             EVENT_LOOP.with(|el| {
-                el.borrow()
-                    .http2
-                    .streams
-                    .get(&id)
-                    .is_some_and(|s| s.write.try_send(data).is_ok())
+                el.borrow().http2.streams.get(&id).is_some_and(|s| {
+                    // As with the head, a queued reset or connection
+                    // close settles the in-flight callback in JS.
+                    !matches!(
+                        s.write.try_send(data),
+                        Err(mpsc::error::TrySendError::Full(_))
+                    )
+                })
             })
         }
         READ => EVENT_LOOP.with(|el| {
@@ -455,25 +525,45 @@ pub(super) fn deliver(
     vm: &mut Vm,
     Event(id, notice): Event,
 ) -> Result<(), VmError> {
-    let live = EVENT_LOOP.with(|el| {
-        let el = el.borrow();
-        el.http2.sessions.contains_key(&id) || el.http2.streams.contains_key(&id)
-    });
-    if !live {
+    if !matches!(notice, Notice::Incoming(_))
+        && !EVENT_LOOP.with_borrow(|el| {
+            el.http2.sessions.contains_key(&id) || el.http2.streams.contains_key(&id)
+        })
+    {
         return Ok(());
     }
     let fields = |vm: &mut Vm, pairs: &[String]| {
         alloc_str_array(vm, pairs).map_err(|_| VmError::OutOfMemory)
     };
+    let mut id = id;
     let (kind, value) = match notice {
+        Notice::Incoming(offer) => {
+            let offer = *offer;
+            let data = fields(vm, &offer.fields)?;
+            id = EVENT_LOOP.with_borrow_mut(|el| {
+                el.http2.next += 1;
+                let id = el.http2.next;
+                el.http2.streams.insert(id, offer.stream);
+                id
+            });
+            if offer.assigned.send(id).is_err() {
+                EVENT_LOOP.with_borrow_mut(|el| el.http2.streams.remove(&id));
+                return Ok(());
+            }
+            ("incoming", data)
+        }
         Notice::Connect => ("connect", Value::UNDEFINED),
         Notice::Ready(n) => ("ready", Value::from_f64(n as f64)),
-        Notice::Response(items) => ("response", fields(vm, &items)?),
+        Notice::Response(items, end) => (
+            if end { "responseEnd" } else { "response" },
+            fields(vm, &items)?,
+        ),
         Notice::Trailers(items) => ("trailers", fields(vm, &items)?),
         Notice::Data(bytes) => (
             "data",
             alloc_u8_array(vm, bytes.to_vec()).map_err(|_| VmError::OutOfMemory)?,
         ),
+        Notice::Aborted(n) => ("aborted", Value::from_f64(n as f64)),
         Notice::Written => ("written", Value::UNDEFINED),
         Notice::End => ("end", Value::UNDEFINED),
         Notice::Closed => ("close", Value::UNDEFINED),

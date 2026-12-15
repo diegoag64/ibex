@@ -1067,6 +1067,7 @@ fn install_cli_host_inner(
                 ("h2Connect", http2_ops::CONNECT),
                 ("h2Request", http2_ops::REQUEST),
                 ("h2Write", http2_ops::WRITE),
+                ("h2Respond", http2_ops::RESPOND),
                 ("h2Read", http2_ops::READ),
                 ("h2Close", http2_ops::CLOSE),
                 ("h2Ref", http2_ops::SET_REF),
@@ -1295,7 +1296,7 @@ fn dispatch_cli_host(
         #[cfg(feature = "net")]
         http_client_ops::PARSE_HEAD => http_client_ops::parse_head(vm, args),
         #[cfg(feature = "net")]
-        http2_ops::CONNECT..=http2_ops::SET_REF => http2_ops::dispatch(vm, args, op),
+        http2_ops::CONNECT..=http2_ops::SET_REF | http2_ops::RESPOND => http2_ops::dispatch(vm, args, op),
         #[cfg(feature = "net")]
         90..=99 | http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION | http_server_ops::OP_HTTPS_CHECK
         | http_server_ops::OP_HTTP_SRV_READ

@@ -291,6 +291,9 @@ export function init(host, handle) {
       onConnection && options.clusterToken,
       onConnection && options.incoming?._id,
       onConnection && options.head,
+      onConnection && options.h2?.settings,
+      onConnection && options.h2?.allowHTTP1,
+      onConnection && options.h2?.maxSessionMemory,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
@@ -384,6 +387,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         active.push(socket.server?._socketPath ? "PipeWrap" : "TCPSocketWrap");
   };
   const secure = new WeakMap();
+  ctx.h2Servers = new WeakMap();
   const httpSocket = Base => class HttpSocket extends Base {
     constructor(server, id, local, port, peer, peerPort) {
       super();
@@ -703,7 +707,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           connections.set(cid, socket);
           if (!incoming) this.emit("connection", socket);
           if (serverSocket.hasSubscribers) serverSocket.publish({socket});
+          const h2 = endpoints[7];
+          if (h2 && tls) socket.alpnProtocol = "h2";
           if (tls && !socket.destroyed) this.emit("secureConnection", socket);
+          if (h2 && !socket.destroyed) ctx.h2Session(socket);
         };
         const request = (id, method, url, pairs, body, state, done, cid, minor) => {
           const socket = connections.get(cid);
@@ -814,7 +821,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         const {headersTimeout,requestTimeout,connectionsCheckingInterval,noDelay,keepAlive,keepAliveInitialDelay} = this;
         const head = incoming?.readableLength ?
           Buffer.concat(incoming.readableBuffer.map(chunk => Buffer.from(chunk))) : undefined;
-        const active = listen({port, hostname, clusterToken, incoming, head,
+        const active = listen({port, hostname, clusterToken, incoming, head, h2:ctx.h2Servers.get(this),
           headersTimeout, requestTimeout, connectionsCheckingInterval,
           noDelay,keepAlive,keepAliveInitialDelay,requireHostHeader:this.requireHostHeader},
           ctx.bindContext ? ctx.bindContext(request) : request, tls, pipe,

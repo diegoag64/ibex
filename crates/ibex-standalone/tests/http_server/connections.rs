@@ -188,6 +188,7 @@ server.close();"#,
 pub(super) fn verify_raw_tls(dir: &std::path::Path) {
     #[cfg(feature = "crypto")]
     verify_certificate(dir);
+    verify_http2(dir);
     let script = r#"import tls, {Server, TLSSocket, convertALPNProtocols} from 'node:tls';
 import net from 'node:net';
 import {readFileSync} from 'node:fs';
@@ -259,6 +260,189 @@ for (const silent of [false,true]) {
 }
 await new Promise(resolve=>server.close(resolve));"#;
     check("tls-echo.mjs", &script.replace("DIR", &format!("{dir:?}")));
+}
+
+// @ref LLP 0019.003#54-http2-server — cross several stream windows
+// per upload, then reuse the TLS listener with an HTTP/1.1 client.
+fn verify_http2(dir: &std::path::Path) {
+    let script = r#"import {createServer as plain,createSecureServer,connect as dial,
+  Http2ServerRequest,Http2ServerResponse} from 'node:http2';
+import {get} from 'node:https';
+import {readFileSync} from 'node:fs';
+const cert = readFileSync(DIR+'/dev.cert'), key = readFileSync(DIR+'/dev.key');
+for (const secure of [false,true]) {
+  const count = 8, tls = {ca:cert,servername:'localhost'};
+  const server = secure ? createSecureServer({cert,key,allowHTTP1:true}) : plain();
+  let sessions = 0, requests = 0;
+  const streams = new Set();
+  server.on('session',session=>{
+    sessions++;
+    assert.equal(session.encrypted,secure);
+    assert.equal(session.alpnProtocol,secure ? 'h2' : 'h2c');
+  });
+  server.on('stream',(stream,headers)=>{
+    assert.equal(headers[':method'],'POST');
+    streams.add(stream);
+  });
+  server.on('request',(req,res)=>{
+    requests++;
+    if (req.httpVersion === '1.1') {
+      assert.ok(secure);
+      res.end('fallback');
+      return;
+    }
+    assert.ok(req instanceof Http2ServerRequest && res instanceof Http2ServerResponse);
+    assert.ok(streams.has(req.stream));
+    assert.equal(req.stream,res.stream);
+    assert.equal(req.httpVersion,'2.0');
+    assert.equal(req.scheme,secure ? 'https' : 'http');
+    assert.equal(req.socket.remotePort,req.stream.session.socket.remotePort);
+    const parts = [];
+    req.on('data',part=>parts.push(part));
+    req.on('end',()=>{
+      assert.throws(()=>{ res.statusCode = 100; },{code:'ERR_HTTP2_INFO_STATUS_NOT_ALLOWED'});
+      res.setHeader('X-Endpoint',req.url);
+      res.writeHead(201,[['x-method',req.method],['set-cookie','a=1'],['set-cookie','b=2']]);
+      assert.throws(()=>res.writeHead(200),{code:'ERR_HTTP2_HEADERS_SENT'});
+      res.write('reply:');
+      res.end(Buffer.concat(parts));
+    });
+  });
+  await listen(server);
+  const port = server.address().port;
+  const client = dial((secure ? 'https' : 'http')+'://127.0.0.1:'+port,secure ? tls : {});
+  await Promise.all(Array.from({length:count},async(_,i)=>{
+    const body = Buffer.alloc(196631+i,97+i), parts = [];
+    const stream = client.request({':path':'/'+i,':method':'POST'});
+    stream.on('data',c=>parts.push(c));
+    const head = once(stream,'response'), end = once(stream,'end');
+    stream.end(body);
+    const [headers] = await head;
+    assert.equal(headers[':status'],201);
+    assert.equal(headers['x-endpoint'],'/'+i);
+    assert.equal(headers['x-method'],'POST');
+    assert.deepEqual(headers['set-cookie'],['a=1','b=2']);
+    await end;
+    assert.deepEqual(Buffer.concat(parts),Buffer.concat([Buffer.from('reply:'),body]));
+  }));
+  await new Promise(done=>client.close(done));
+  if (secure) await new Promise((resolve,reject)=>{
+    get({...tls,agent:false,port,host:'127.0.0.1'},res=>{
+      const chunks = [];
+      res.on('data',b=>chunks.push(b));
+      res.on('end',()=>{ assert.equal(Buffer.concat(chunks).toString(),'fallback'); resolve(); });
+    }).on('error',reject);
+  });
+  await new Promise(done=>server.close(done));
+  assert.equal(streams.size,count);
+  assert.equal(requests,count+Number(secure));
+  assert.equal(sessions,1);
+}"#;
+    check("http2-serve.mjs", &script.replace("DIR", &format!("{dir:?}")));
+}
+
+// @ref LLP 0019.003#54-http2-server — a peer can reset before a
+// response or between writes without ending the shared session.
+#[test]
+fn http2_peer_resets_leave_siblings_and_listener_alive() {
+    check(
+        "http2-reset.mjs",
+        r#"import * as h2 from 'node:http2';
+import {AsyncLocalStorage} from 'node:async_hooks';
+const context = new AsyncLocalStorage();
+const server = h2.createServer();
+let aborted = 0, closed = 0, offered = 0;
+server.on('stream',(stream,headers)=>{
+  offered++;
+  assert.equal(context.getStore(),'listener');
+  stream.on('aborted',()=>{ aborted++; });
+  stream.on('close',()=>{ closed++; });
+  if (headers[':path'] === '/early') return;
+  stream.respond({':status':201});
+  if (headers[':path'] === '/late') stream.write('starting');
+  else stream.end('ok');
+});
+await context.run('listener',()=>listen(server));
+const client = h2.connect('http://127.0.0.1:'+server.address().port);
+for (const path of ['/early','/late']) {
+  const incoming = once(server,'stream');
+  const req = client.request({':path':path});
+  const response = path === '/late' ? once(req,'response') : null;
+  const [stream] = await incoming;
+  const done = once(stream,'close');
+  if (response) await response;
+  req.close(h2.constants.NGHTTP2_CANCEL);
+  await done;
+  assert.equal(stream.rstCode,h2.constants.NGHTTP2_CANCEL);
+}
+const forbidden = client.request({':authority':'example.invalid'});
+const denied = once(forbidden,'response');
+forbidden.resume();
+assert.equal((await denied)[0][':status'],403);
+const sibling = client.request({':path':'/sibling'});
+const end = once(sibling,'end'), response = once(sibling,'response');
+let text = '';
+sibling.on('data',chunk=>{ text += chunk; });
+assert.equal((await response)[0][':status'],201);
+await end;
+assert.equal(text,'ok');
+await new Promise(done=>client.close(done));
+await new Promise(done=>server.close(done));
+assert.equal(offered,3);
+assert.equal(aborted,2);
+assert.equal(closed,3);"#,
+    );
+}
+
+// @ref LLP 0019.003#54-http2-server — refuse extra streams when
+// metadata would exceed the session budget. Return credit on reset.
+#[test]
+fn http2_admission_recovers_and_destroy_finishes_once() {
+    check(
+        "http2-admission.mjs",
+        r#"import {createServer as plain,connect as dial,constants} from 'node:http2';
+const server = plain({maxSessionMemory:1,settings:{maxConcurrentStreams:30}});
+const accepted = [];
+let refused = 0, finishes = 0;
+server.on('request',(req,res)=>{
+  if (req.url === '/discard') {
+    res.on('finish',()=>{
+      finishes++;
+      assert.equal(res.headersSent,false);
+      res.destroy();
+    });
+    res.destroy();
+    return;
+  }
+  accepted.push(once(res,'close'));
+  res.flushHeaders();
+});
+await listen(server);
+const client = dial('http://127.0.0.1:'+server.address().port);
+const headers = {'x-large':'a'.repeat(49152)};
+const streams = Array.from({length:24},()=>client.request(headers));
+await Promise.all(streams.map(req=>once(req,'response').catch(err=>{
+  assert.equal(err.code,'ERR_HTTP2_STREAM_ERROR');
+  assert.equal(req.rstCode,constants.NGHTTP2_REFUSED_STREAM);
+  refused++;
+})));
+assert.ok(accepted.length > 0 && refused > 0);
+assert.equal(accepted.length+refused,streams.length);
+const closed = streams.filter(req=>!req.destroyed).map(req=>{
+  const done = once(req,'close');
+  req.close(constants.NGHTTP2_CANCEL);
+  return done;
+});
+await Promise.all([...closed,...accepted]);
+const last = client.request({...headers,':path':'/discard'});
+last.on('response',()=>assert.fail('destroy committed headers'));
+const end = once(last,'end');
+last.resume();
+await end;
+await new Promise(done=>client.close(done));
+await new Promise(done=>server.close(done));
+assert.equal(finishes,1);"#,
+    );
 }
 
 // @ref LLP 0019.003#32-binary-data — Vite reads SANs after starting

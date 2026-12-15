@@ -5,6 +5,37 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+// @ref LLP 0019.003#54-http2-server — plaintext listeners expect a
+// preface. TLS listeners use ALPN and may explicitly allow HTTP/1.1.
+pub(super) struct Http2 {
+    allow_http1: bool,
+    settings: Vec<u8>,
+    session_bytes: usize,
+}
+
+impl Http2 {
+    pub(super) fn options(vm: &mut Vm, args: &[Value]) -> Result<Option<Self>, Value> {
+        if args.get(7).and_then(|v| v.as_bool()) != Some(true)
+            || !args.get(24).is_some_and(|v| v.is_object())
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            settings: extract_bytes(vm, args[24])?,
+            session_bytes: (args.get(26).and_then(|v| v.as_f64()).unwrap_or(10.0) * 1_000_000.0)
+                .clamp(1_000_000.0, u32::MAX as f64) as usize,
+            allow_http1: args.get(25).and_then(|v| v.as_bool()) == Some(true),
+        }))
+    }
+    pub(super) fn alpn(&self) -> Vec<Vec<u8>> {
+        let mut protocols = vec![b"h2".to_vec()];
+        if self.allow_http1 {
+            protocols.push(b"http/1.1".to_vec());
+        }
+        protocols
+    }
+}
+
 pub(super) struct SocketOptions {
     no_delay: bool,
     keep_alive: bool,
@@ -366,6 +397,7 @@ impl Listener {
         };
         let raw = stream.clone();
         tokio::pin!(stopped);
+        let mut h2 = cfg.h2.as_ref();
         let (io, tls): (Box<dyn HttpIo>, _) = if let Some(acceptor) = &cfg.tls {
             let stream = tokio::select! {
                 _ = &mut stopped => return,
@@ -376,6 +408,14 @@ impl Listener {
                 }
             };
             let session = stream.get_ref().1;
+            if let Some(protocol) = h2
+                && session.alpn_protocol() != Some(b"h2")
+            {
+                if !protocol.allow_http1 {
+                    return;
+                }
+                h2 = None;
+            }
             let info = TlsInfo {
                 name: session.server_name().map(str::to_owned),
                 alpn: session.alpn_protocol() == Some(b"http/1.1"),
@@ -406,6 +446,7 @@ impl Listener {
             return;
         }
         let c = Arc::new(HttpConnection {
+            h2: h2.is_some(),
             id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             // @ref LLP 0019.003#5-http-server — pending VM events must
             // never keep the underlying HTTP or TLS connection open.
@@ -440,6 +481,32 @@ impl Listener {
             return;
         }
 
+        if let Some(protocol) = h2 {
+            let driver = crate::host::http2_ops::listener::Driver {
+                connection: c.id,
+                loopback: cfg.is_loopback,
+                tx: tx.clone(),
+                dispatch: cfg.dispatch_budget.clone(),
+                budget: cfg.body_budget.clone(),
+                session_bytes: protocol.session_bytes,
+            };
+            let drain = async {
+                let mut changes = c.state.subscribe();
+                tokio::select! {
+                    _ = closing.changed() => (),
+                    _ = changes.wait_for(|s|s.draining) => (),
+                }
+            };
+            tokio::select! {
+                _ = driver.serve(io, &protocol.settings, drain) => (),
+                _ = &mut stopped => (),
+                _ = c.close.notified() => (),
+            }
+            let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::ConnectionClosed {
+                id: c.id,
+            }));
+            return;
+        }
         // Node allows sendDate to vary on every response.
         builder
             .title_case_headers(true)
@@ -577,7 +644,8 @@ pub(super) fn deliver(
         None
     };
 
-    let mut args = [Value::UNDEFINED; 9];
+    let mut args = [Value::UNDEFINED; 10];
+    args[9] = Value::from_bool(c.h2);
     args[0] = Value::from_f64(server_id as f64);
     args[1] = Value::from_f64(c.id as f64);
     if let Some((local, local_port, peer, peer_port)) = addresses {
