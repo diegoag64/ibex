@@ -421,7 +421,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:v8", &["getHeapStatistics", "getHeapSpaceStatistics", "serialize", "deserialize"]),
     ("node:vm", &["constants","Script","createScript","createContext","isContext","runInContext","runInNewContext","runInThisContext","compileFunction"]),
     ("node:worker_threads", &["isMainThread","isInternalThread","threadName","threadId","resourceLimits","parentPort","workerData","SHARE_ENV","getEnvironmentData","setEnvironmentData",
-        "MessageChannel","MessagePort","receiveMessageOnPort","markAsUncloneable","markAsUntransferable","isMarkedAsUntransferable"]),
+        "MessageChannel","MessagePort","BroadcastChannel","receiveMessageOnPort","markAsUncloneable","markAsUntransferable","isMarkedAsUntransferable"]),
     ("node:zlib", &["constants","crc32","codes","Gzip","Gunzip","Deflate","DeflateRaw","Inflate","InflateRaw","Unzip","unzipSync","unzip","createUnzip","gzipSync","gunzipSync","deflateSync","inflateSync","deflateRawSync","inflateRawSync","gzip","gunzip","deflate","inflate","deflateRaw","inflateRaw","createGzip","createGunzip","createDeflate","createInflate","createDeflateRaw","createInflateRaw","BrotliCompress","createBrotliCompress","brotliCompress","brotliCompressSync","BrotliDecompress","createBrotliDecompress","brotliDecompress","brotliDecompressSync","ZstdCompress","createZstdCompress","zstdCompress","zstdCompressSync","ZstdDecompress","createZstdDecompress","zstdDecompress","zstdDecompressSync"]),
 ];
 

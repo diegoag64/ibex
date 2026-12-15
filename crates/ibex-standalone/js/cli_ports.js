@@ -1,12 +1,13 @@
 // @ref LLP 0019.003#45-worker-threads — both standalone hosts own ports.
 // Starting a thread requires a separate source-only dispatcher.
-export function init(ops, handle) {
+export function init(ops, handle, listenerAccess) {
   const host = ops.messagePort;
   const {modules, proc, EventEmitter, captureCallback} = handle._ctx;
-  const {MessageEvent} = globalThis;
   const api = modules["node:worker_threads"];
   const PAIR = 1, POST = 2, RECEIVE = 3, REF = 4, LISTEN = 5, CLOSE = 6;
+  const SUBSCRIBE = 7, BROADCAST = 8;
   const ports = new Map(), owned = new WeakMap();
+  const channels = new Map(), channelState = new WeakMap();
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
   function send(target, value, transfer, spawn) {
@@ -51,6 +52,7 @@ export function init(ops, handle) {
   }
   handle._ctx.portResources = active => {
     for (const slot of ports.values()) if (slot.active?._ref) active.push("MessagePort");
+    for (const slot of channels.values()) if (slot.ref) active.push("MessagePort");
   };
   function retain(port) {
     const slot = ports.get(owned.get(port));
@@ -75,6 +77,12 @@ export function init(ops, handle) {
     }
   }
   function receiveMessageOnPort(port) {
+    const state = channelState.get(port);
+    if (state?.open) {
+      const fields = host(RECEIVE,state.id,true);
+      if (fields !== undefined) return {message:decode(fields)};
+      return;
+    }
     if (!(port instanceof MessagePort))
       throw Object.assign(new TypeError('The "port" argument must be a MessagePort instance'), {code:"ERR_INVALID_ARG_TYPE"});
     return receive(port,true);
@@ -102,7 +110,6 @@ export function init(ops, handle) {
     _event(type,data) {
       const ports = this._delivering?.ports || [];
       if (type !== "message" && type !== "messageerror") return {type,detail:data,target:this,currentTarget:this};
-      if (typeof MessageEvent !== "function") return {type,data,ports,target:this,currentTarget:this};
       const event = new MessageEvent(type,{data,ports});
       return Object.defineProperties(event,{target:{value:this},currentTarget:{value:this}});
     }
@@ -212,6 +219,27 @@ export function init(ops, handle) {
   MessagePort.prototype = Port.prototype;
   Object.defineProperty(Port.prototype,"constructor",{value:MessagePort,configurable:true,writable:true});
   Object.setPrototypeOf(MessagePort,PortEvents);
+  const MessageEvent = listenerAccess.messageEventClass((source,ports) => {
+    const prefix = "MessageEvent constructor: ";
+    function check(value,field) {
+      if (!(value instanceof MessagePort)) {
+        const repr = typeof value === "string" ? value : modules["node:util"].inspect(value);
+        throw new TypeError(prefix + 'Expected eventInitDict.' + field + ' ("' + repr + '") to be an instance of MessagePort.');
+      }
+      return value;
+    }
+    if (source !== null) check(source,"source");
+    if (ports === undefined) return Object.freeze([]);
+    const iterator = object(ports) && ports[Symbol.iterator];
+    if (typeof iterator !== "function") {
+      const repr = typeof ports === "string" ? JSON.stringify(ports) : modules["node:util"].inspect(ports);
+      throw new TypeError(prefix + "eventInitDict.ports (" + repr + ") is not iterable.");
+    }
+    const items = {[Symbol.iterator]() { return iterator.call(ports); }};
+    return Object.freeze(Array.from(items,(value,i) => check(value,"ports[" + i + "]")));
+  });
+  if (typeof globalThis.MessageEvent !== "function")
+    Object.defineProperty(globalThis,"MessageEvent",{value:MessageEvent,writable:true,configurable:true});
   // @ref LLP 0019.003#44-child-processes — only a child IPC send needs a
   // property snapshot. Keep EventEmitter and port state in this process.
   const portState = new Set(["_events","_eventsCount","_maxListeners","_listeners",
@@ -247,13 +275,101 @@ export function init(ops, handle) {
     this.port2 = new Port(id+1);
   }
 
-  handle.onPortEvent = handle._ctx.turn(id => lookup(id)?._deliver());
+  // @ref LLP 0019.003#45-worker-threads — named channels are EventTargets,
+  // not transferable ports. A synchronous read consumes the same inbox.
+  function channel(target) {
+    const state = channelState.get(target);
+    if (!state) throw Object.assign(new TypeError("Value of this must be of type BroadcastChannel"),
+      {code:"ERR_INVALID_THIS"});
+    return state;
+  }
+  function missing(arg) {
+    throw Object.assign(new TypeError('The "' + arg + '" argument must be specified'),{code:"ERR_MISSING_ARGS"});
+  }
+  function setHandler(target,type,value) {
+    const state = channel(target);
+    const key = "on" + type;
+    const previous = state[key];
+    if (value == null) {
+      if (previous) target.removeEventListener(type,previous);
+      state[key] = null;
+    } else if (previous) previous.value = value;
+    else {
+      const listener = event => {
+        if (typeof listener.value === "function") return listener.value.call(target,event);
+      };
+      listener.value = value;
+      state[key] = listener;
+      target.addEventListener(type,listener);
+    }
+  }
+  function setRef(target,ref) {
+    const state = channel(target);
+    if (state.open && state.ref !== ref) {
+      state.ref = ref;
+      host(REF,state.id,ref);
+    }
+    return target;
+  }
+  class BroadcastChannel extends EventTarget {
+    constructor(name) {
+      super();
+      if (!arguments.length) missing("name");
+      name = `${name}`;
+      const id = host(SUBSCRIBE,name);
+      const state = {name,id,open:true,ref:true};
+      channelState.set(this,state);
+      channels.set(id,state);
+      state.deliver = captureCallback(() => {
+        const fields = host(RECEIVE,id,false);
+        if (fields === undefined) return;
+        let type = "message", data;
+        try { data = decode(fields); }
+        catch (err) { type = "messageerror"; data = err; }
+        this.dispatchEvent(new MessageEvent(type,{data}));
+      },"MESSAGEPORT",true,this);
+    }
+    get name() { return channel(this).name; }
+    close() {
+      const state = channel(this);
+      if (!state.open) return;
+      state.open = false;
+      channels.delete(state.id);
+      host(CLOSE,state.id,false);
+      state.deliver.destroy?.();
+    }
+    postMessage(message) {
+      const state = channel(this);
+      if (!arguments.length) missing("message");
+      if (!state.open) throw new DOMException("BroadcastChannel is closed.","InvalidStateError");
+      const {fields,ids,buffers,fileMoves} = pack(message,undefined,false,state.id,false);
+      host(BROADCAST,state.id,fields,ids,buffers,fileMoves);
+    }
+    ref() { return setRef(this,true); }
+    unref() { return setRef(this,false); }
+    get onmessage() { return channel(this).onmessage?.value ?? null; }
+    set onmessage(fn) { setHandler(this,"message",fn); }
+    get onmessageerror() { return channel(this).onmessageerror?.value ?? null; }
+    set onmessageerror(fn) { setHandler(this,"messageerror",fn); }
+    [Symbol.for("nodejs.util.inspect.custom")](depth,options,inspect) {
+      const {name,open} = channel(this);
+      return depth < 0 ? "BroadcastChannel" : "BroadcastChannel " + inspect({name,active:open},options);
+    }
+  }
+  for (const key of ["name","close","postMessage","onmessage","onmessageerror"])
+    Object.defineProperty(BroadcastChannel.prototype,key,{enumerable:true});
+
+  handle.onPortEvent = handle._ctx.turn(id => {
+    const state = channels.get(id);
+    if (state) state.deliver();
+    else lookup(id)?._deliver();
+  });
   handle._ctx.portBridge = {send, decode, errors, owned, MessageChannel, receiveMessageOnPort};
-  Object.assign(api,{MessagePort,MessageChannel,receiveMessageOnPort,
+  Object.assign(api,{MessagePort,MessageChannel,BroadcastChannel,receiveMessageOnPort,
     markAsUncloneable(x) { if (object(x)) uncloneable.add(x); },
     markAsUntransferable(x) { if (object(x)) untransferable.add(x); },
     isMarkedAsUntransferable(x) { return object(x) && untransferable.has(x); },
   });
-  for (const ctor of [MessageChannel, MessagePort])
+  for (const ctor of [MessageChannel, MessagePort, BroadcastChannel])
     Object.defineProperty(globalThis,ctor.name,{value:ctor,writable:true,configurable:true});
 }

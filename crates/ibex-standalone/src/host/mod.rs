@@ -175,6 +175,7 @@ impl Drop for CliHostHandle {
         let _ = EVENT_LOOP.try_with(|el| {
             if let Ok(mut el) = el.try_borrow_mut() {
                 el.ports.clear();
+                el.broadcasts = Default::default();
                 el.children.clear();
                 #[cfg(unix)]
                 el.channels.clear();
@@ -256,6 +257,7 @@ impl CliHostHandle {
                     // just like a failure in any other synchronous host callback.
                     return self.call_hook(vm, "onExit", &[Value::from_f64(final_code as f64)]);
                 }
+                EVENT_LOOP.with_borrow_mut(|el| el.resume_broadcasts());
                 continue;
             }
 
@@ -334,6 +336,7 @@ impl CliHostHandle {
             #[cfg(feature = "workers")]
             HostEvent::Worker(event) => workers::deliver(self, vm, event),
             HostEvent::MessagePort(id) => self.call_hook(vm, "onPortEvent", &[Value::from_f64(id as f64)]),
+            HostEvent::Broadcast => ports::deliver_broadcast(self, vm),
             HostEvent::Fs(event) => fs_ops::deliver(self, vm, *event),
             #[cfg(feature = "crypto")]
             HostEvent::Crypto(id, result) => crypto_ops::deliver(self, vm, id, result),
@@ -1212,7 +1215,10 @@ fn install_cli_host_inner(
         let clone = install_web(vm, CLI_CLONE_IBC)?;
         vm.pop_roots(web);
         bind_cli_global(vm, "structuredClone", clone).inspect_err(|_| vm.pop_roots(r_b))?;
-        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ports.ibc")))?;
+        let access = ibex_web_core::event_listener_access(vm);
+        let args = [vm.root_at(r_b), vm.root_at(r_h), access];
+        let ports = include_bytes!(concat!(env!("OUT_DIR"), "/cli_ports.ibc"));
+        run_shim_init(vm, ports, &args).inspect_err(|_| vm.pop_roots(r_b))?;
     }
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_readline.ibc")))?;
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_inspect.ibc")))?;

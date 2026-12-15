@@ -222,6 +222,134 @@ clearTimeout(guard);"#,
 }
 
 #[test]
+fn broadcast_channels_clone_once_and_share_the_synchronous_inbox() {
+    check_both(
+        "broadcast.mjs",
+        r#"import assert from "node:assert/strict";
+import {BroadcastChannel, receiveMessageOnPort as read} from "node:worker_threads";
+assert.equal(globalThis.BroadcastChannel, BroadcastChannel);
+const guard = setTimeout(()=>process.exit(2),10000);
+const name = "work\0items";
+const [a,b,c] = Array.from({length:3},()=>new BroadcastChannel(name));
+const alias = new BroadcastChannel("work").unref();
+const other = new BroadcastChannel("other").unref();
+assert.equal(a.name,name);
+assert.ok(b instanceof EventTarget);
+const {port1,port2} = new MessageChannel();
+let lookups = 0;
+const ports = {get [Symbol.iterator]() { lookups++; return function*(){ yield port2; }; }};
+const event = new MessageEvent("message",{data:undefined,source:port1,ports});
+assert.equal(event.data,null);
+assert.equal(event.source,port1);
+assert.equal(event.ports[0],port2);
+assert.ok(Object.isFrozen(event.ports));
+assert.equal(lookups,1);
+assert.throws(()=>new MessageEvent("message",{ports:[{}]}),TypeError);
+port1.close();
+port2.close();
+const received = [];
+let reads = 0;
+const bytes = new Uint8Array([42]);
+const message = {get bytes(){ reads++; return bytes; }};
+message.self = message;
+assert.throws(()=>a.postMessage(Symbol()),{name:"DataCloneError"});
+a.postMessage(message);
+bytes.fill(0);
+assert.equal(reads,1);
+const first = read(b).message;
+assert.equal(first.self,first);
+assert.equal(first.bytes[0],42);
+first.bytes.fill(1);
+assert.equal(read(a),undefined);
+assert.equal(read(b),undefined);
+assert.equal(read(alias).message.bytes[0],42);
+alias.close();
+assert.equal(read(other),undefined);
+c.onmessage = function(event) {
+  assert.ok(event instanceof MessageEvent);
+  assert.equal(event.target,this);
+  assert.equal(event.data.bytes[0],42);
+  received.push("c");
+  c.close();
+  assert.throws(()=>c.postMessage(0),{name:"InvalidStateError"});
+  assert.deepEqual(received,["b","c"]);
+  clearTimeout(guard);
+  console.log("cloned");
+};
+b.addEventListener("message",event=>{
+  assert.equal(event.data,"second");
+  received.push("b");
+  b.close();
+},{once:true});
+a.postMessage("second");
+a.close();"#,
+        "cloned\n",
+    );
+}
+
+#[test]
+fn broadcast_reference_and_event_listener_exceptions() {
+    check_both(
+        "errors.cjs",
+        r#"const sender = new BroadcastChannel("unref").unref();
+const receiver = new BroadcastChannel("unref").unref();
+process.on("uncaughtException",(err,origin)=>console.log(origin,err.message));
+process.once("beforeExit",()=>{
+  console.log("ref");
+  receiver.ref();
+  setTimeout(()=>process.exit(2),10000).unref();
+});
+receiver.addEventListener("message",()=>{ throw new Error("sync"); });
+receiver.onmessage = async ()=>{ throw new Error("async"); };
+receiver.addEventListener("message",event=>{
+  console.log(event.data);
+  receiver.close();
+});
+sender.postMessage("last");"#,
+        "ref\nlast\nuncaughtException sync\nuncaughtException async\n",
+    );
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn nested_workers_exchange_broadcasts_and_shared_memory() {
+    check_source(
+        "nested.mjs",
+        r#"import assert from "node:assert/strict";
+import {once} from "node:events";
+import {Worker, workerData} from "node:worker_threads";
+const guard = setTimeout(()=>process.exit(2),10000);
+const role = workerData || 0;
+const bus = new BroadcastChannel("tasks");
+if (role < 2) {
+  const ready = once(bus,"message");
+  const child = new Worker(new URL(import.meta.url),{workerData:role+1});
+  const done = once(child,"exit");
+  const [event] = await ready;
+  assert.equal(event.data.name,"ready");
+  if (role === 0) {
+    const next = once(bus,"message");
+    bus.postMessage("start");
+    assert.equal((await next)[0].data,"done");
+    assert.equal(Atomics.load(event.data.words,0),42);
+  }
+  assert.deepEqual(await done,[0]);
+  if (!role) console.log("joined");
+} else {
+  const words = new Int32Array(new SharedArrayBuffer(4));
+  const start = once(bus,"message");
+  bus.postMessage({name:"ready",words});
+  assert.equal((await start)[0].data,"start");
+  Atomics.store(words,0,42);
+  bus.postMessage("done");
+}
+bus.close();
+clearTimeout(guard);"#,
+        "joined\n",
+    );
+}
+
+#[test]
 fn queued_ports_move_between_owners_and_share_one_inbox() {
     check_both(
         "inbox.mjs",
@@ -286,10 +414,19 @@ pair.port1.postMessage("pending");
 export function main() { console.log(pair.port2.hasRef()); }"#);
     assert!(!rejected.status.success(), "{rejected:?}");
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("open MessagePort"), "{rejected:?}");
-    let ready = build(r#"import {MessageChannel,receiveMessageOnPort} from "node:worker_threads";
+    let rejected = build(r#"const bus = new BroadcastChannel("live").unref();
+export function main() { bus.close(); }"#);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("open MessagePort"), "{rejected:?}");
+    let ready = build(r#"import {BroadcastChannel,MessageChannel,receiveMessageOnPort} from "node:worker_threads";
 export function main() {
+  const a = new BroadcastChannel("restored");
+  const b = new BroadcastChannel("restored");
   const {port1,port2} = new MessageChannel();
-  port1.postMessage(42);
+  a.postMessage(42);
+  port1.postMessage(receiveMessageOnPort(b).message);
+  a.close();
+  b.close();
   console.log(receiveMessageOnPort(port2).message);
   port1.close();
   port2.close();

@@ -248,13 +248,18 @@ impl Profile {
     }
 }
 
+struct Parent {
+    events: Sender<HostEvent>,
+    directory: super::ports::Directory,
+}
+
 fn run(
     path: PathBuf,
     profile: Profile,
     id: u64,
     initial: Packet,
     stop: Arc<Stop>,
-    parent: &Sender<HostEvent>,
+    parent: &Parent,
     env: Option<SharedEnv>,
 ) -> Result<i32, String> {
     let mut vm = Vm::new(VmConfig {
@@ -275,7 +280,8 @@ fn run(
     if stop.cancelled.load(Ordering::Acquire) {
         return Ok(1);
     }
-    let _ = parent.send(HostEvent::Worker(Event::Online(id)));
+    EVENT_LOOP.with_borrow_mut(|el| el.broadcasts.directory = parent.directory.clone());
+    let _ = parent.events.send(HostEvent::Worker(Event::Online(id)));
     // @ref LLP 0019.003#45-worker-threads — inline programs use the launch
     // directory as their base. The private loader has no user entry to run.
     let base = if path.as_os_str().is_empty() {
@@ -321,7 +327,10 @@ fn launch(state: &mut State, path: PathBuf, packet: Packet, share: bool) -> std:
     let child = stop.clone();
     let profile = state.profile;
     let env = if share { state.env.clone() } else { None };
-    let parent = sender();
+    let parent = EVENT_LOOP.with_borrow(|el| Parent {
+        events: el.sender(),
+        directory: el.broadcasts.directory.clone(),
+    });
     let handle = thread::Builder::new()
         .name(format!("ibex-worker-{id}"))
         .stack_size(16 * 1024 * 1024)
@@ -339,7 +348,7 @@ fn launch(state: &mut State, path: PathBuf, packet: Packet, share: bool) -> std:
                     Err(e) => (1, Some(e)),
                 }
             };
-            let _ = parent.send(HostEvent::Worker(Event::Exit(id, code, error)));
+            let _ = parent.events.send(HostEvent::Worker(Event::Exit(id, code, error)));
         })?;
     state.children.insert(
         id,

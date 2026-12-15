@@ -16,7 +16,7 @@ use ibex_vm::{
 #[cfg(feature = "workers")]
 use std::sync::{Condvar, atomic::AtomicBool};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -63,9 +63,10 @@ impl Drop for Port {
     }
 }
 
+static NEXT: AtomicU64 = AtomicU64::new(2);
+
 impl Port {
     pub(super) fn pair(state: &mut EventLoop) -> u64 {
-        static NEXT: AtomicU64 = AtomicU64::new(2);
         let id = NEXT.fetch_add(2, Ordering::Relaxed);
         let a = Arc::<Mutex<Inbox>>::default();
         let b = Arc::<Mutex<Inbox>>::default();
@@ -129,7 +130,9 @@ impl Port {
                 inbox.notify(self.id ^ 1);
             }
             #[cfg(feature = "workers")]
-            if !inbox.listening && let Some(waiter) = &inbox.waiter {
+            if !inbox.listening
+                && let Some(waiter) = &inbox.waiter
+            {
                 waiter.notify_one();
             }
         }
@@ -165,6 +168,191 @@ impl Port {
             Err(Value::UNDEFINED)
         }
     }
+}
+
+// @ref LLP 0019.003#45-worker-threads — a standalone invocation and its
+// descendant workers share a directory. Other hosts on the same Rust
+// process must not be able to subscribe by guessing a name.
+type Name = Arc<str>;
+type Mail = BTreeMap<u64, VecDeque<Arc<Vec<Field>>>>;
+
+#[derive(Default)]
+struct Pending {
+    mail: Mail,
+    signaled: bool,
+}
+
+struct Subscriber {
+    pending: Arc<Mutex<Pending>>,
+    tx: Sender<HostEvent>,
+}
+
+type Members = HashMap<u64, Subscriber>;
+
+#[derive(Clone, Default)]
+pub(super) struct Directory(Arc<Mutex<HashMap<Name, Members>>>);
+
+struct Channel {
+    name: Name,
+    referenced: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Broadcasts {
+    pub(super) directory: Directory,
+    channels: HashMap<u64, Channel>,
+    pending: Arc<Mutex<Pending>>,
+    current: Mail,
+    deferred: bool,
+}
+
+impl Broadcasts {
+    fn open(&mut self, name: Name, tx: Sender<HostEvent>) -> u64 {
+        let id = NEXT.fetch_add(2, Ordering::Relaxed);
+        let subscriber = Subscriber {
+            pending: self.pending.clone(),
+            tx,
+        };
+        self.directory
+            .0
+            .lock()
+            .unwrap()
+            .entry(name.clone())
+            .or_default()
+            .insert(id, subscriber);
+        self.channels.insert(
+            id,
+            Channel {
+                name,
+                referenced: true,
+            },
+        );
+        id
+    }
+
+    fn close(&mut self, id: u64) {
+        let Some(channel) = self.channels.remove(&id) else {
+            return;
+        };
+        {
+            let mut names = self.directory.0.lock().unwrap();
+            if let Some(members) = names.get_mut(&channel.name) {
+                members.remove(&id);
+                if members.is_empty() {
+                    names.remove(&channel.name);
+                }
+            }
+        }
+        self.pending.lock().unwrap().mail.remove(&id);
+        self.current.remove(&id);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.channels.is_empty()
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.channels.values().any(|c| c.referenced)
+    }
+
+    fn post(&self, id: u64, packet: Packet) {
+        let Some(channel) = self.channels.get(&id) else {
+            return;
+        };
+        let fields = Arc::new(packet.fields);
+        let names = self.directory.0.lock().unwrap();
+        if let Some(members) = names.get(&channel.name) {
+            for (&target, subscriber) in members {
+                if target == id {
+                    continue;
+                }
+                let mut pending = subscriber.pending.lock().unwrap();
+                pending
+                    .mail
+                    .entry(target)
+                    .or_default()
+                    .push_back(fields.clone());
+                // Synchronous readers may empty this queue without pumping
+                // the event loop. Keep at most one outstanding wakeup per VM.
+                if !pending.signaled {
+                    pending.signaled = true;
+                    let _ = subscriber.tx.send(HostEvent::Broadcast);
+                }
+            }
+        }
+    }
+
+    // Dispatch the current batch by creation order. New posts wait for
+    // the next batch so a busy sender cannot starve later subscribers.
+    fn next(&mut self, active: bool) -> Option<u64> {
+        if !active && self.current.is_empty() {
+            self.deferred = true;
+            return None;
+        }
+        if self.current.is_empty() {
+            self.current = std::mem::take(&mut self.pending.lock().unwrap().mail);
+        }
+        self.current.keys().next().copied()
+    }
+
+    fn receive(&mut self, id: u64) -> Option<Packet> {
+        fn pop(mail: &mut Mail, id: u64) -> Option<Arc<Vec<Field>>> {
+            let queue = mail.get_mut(&id)?;
+            let data = queue.pop_front();
+            if queue.is_empty() {
+                mail.remove(&id);
+            }
+            data
+        }
+        let fields = pop(&mut self.current, id)
+            .or_else(|| pop(&mut self.pending.lock().unwrap().mail, id))?;
+        // Ordinary bytes become private to this receiver. Shared buffers and
+        // compiled modules retain the same backing as a direct port message.
+        Some(Packet {
+            fields: Arc::unwrap_or_clone(fields),
+            ports: Vec::new(),
+        })
+    }
+}
+
+impl Drop for Broadcasts {
+    fn drop(&mut self) {
+        for id in self.channels.keys().copied().collect::<Vec<_>>() {
+            self.close(id);
+        }
+    }
+}
+
+impl EventLoop {
+    // An unref'ed channel must not start a turn on its own. beforeExit can
+    // make the loop live again, in which case the same packets are ready.
+    pub(super) fn resume_broadcasts(&mut self) {
+        if std::mem::take(&mut self.broadcasts.deferred) {
+            let _ = self.sender().send(HostEvent::Broadcast);
+        }
+    }
+}
+
+pub(super) fn deliver_broadcast(
+    handle: &super::CliHostHandle,
+    vm: &mut Vm,
+) -> Result<(), ibex_vm::VmError> {
+    let active = super::has_active_work(vm);
+    if let Some(id) = EVENT_LOOP.with_borrow_mut(|el| el.broadcasts.next(active)) {
+        handle.call_hook(vm, "onPortEvent", &[Value::from_f64(id as f64)])?;
+    }
+    EVENT_LOOP.with_borrow(|el| {
+        let bus = &el.broadcasts;
+        if bus.deferred {
+            return;
+        }
+        let mut pending = bus.pending.lock().unwrap();
+        pending.signaled = !bus.current.is_empty() || !pending.mail.is_empty();
+        if pending.signaled {
+            let _ = el.sender().send(HostEvent::Broadcast);
+        }
+    });
+    Ok(())
 }
 
 // @ref LLP 0019.003#45-worker-threads — a cloned BlockList shares
@@ -228,6 +416,7 @@ impl SharedRules {
 
 // No Value, heap pointer or borrowed slice escapes the sender. JS records
 // object identity and view offsets.
+#[derive(Clone)]
 enum Field {
     File(Arc<Descriptor>),
     #[cfg(feature = "wasm")]
@@ -407,6 +596,8 @@ const RECEIVE: u64 = 3;
 const REF: u64 = 4;
 const LISTEN: u64 = 5;
 const CLOSE: u64 = 6;
+const SUBSCRIBE: u64 = 7;
+const BROADCAST: u64 = 8;
 
 pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or_default() as u64;
@@ -415,6 +606,19 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     EVENT_LOOP.with_borrow_mut(|state| {
         match number(0) {
             PAIR => return Ok(Value::from_f64(Port::pair(state) as f64)),
+            SUBSCRIBE => {
+                // Node exposes the full JS string but routes on the UTF-8
+                // name up to the first NUL, replacing lone surrogates.
+                let units = value_to_utf16_units(vm, args[1])?;
+                let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                let name = String::from_utf16_lossy(&units[..end]);
+                let id = state.broadcasts.open(name.into(), state.sender());
+                return Ok(Value::from_f64(id as f64));
+            }
+            BROADCAST => {
+                let packet = Packet::encode(vm, state, args, Some(id))?;
+                state.broadcasts.post(id, packet);
+            }
             POST => {
                 // Even after close, serialize and consume transfers. Dropping
                 // an undeliverable packet also releases any stream endpoints.
@@ -434,10 +638,15 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                         Err(empty) => Ok(empty),
                     };
                 }
+                if let Some(packet) = state.broadcasts.receive(id) {
+                    return packet.decode(vm, state);
+                }
             }
             REF => {
                 if let Some(port) = state.ports.get_mut(&id) {
                     port.referenced = enable;
+                } else if let Some(channel) = state.broadcasts.channels.get_mut(&id) {
+                    channel.referenced = enable;
                 }
             }
             LISTEN => {
@@ -449,10 +658,42 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                 if enable && state.ports.get(&id).is_some_and(Port::drain_on_close) {
                     return Ok(Value::TRUE);
                 }
-                state.ports.remove(&id);
+                if state.ports.remove(&id).is_none() {
+                    state.broadcasts.close(id);
+                }
             }
             _ => return Err(throw_io(vm, "Unknown message port operation")),
         }
         Ok(Value::UNDEFINED)
     })
+}
+
+#[test]
+fn broadcast_wakes_once_and_never_crosses_independent_hosts() {
+    let mut main = EventLoop::new();
+    let mut child = EventLoop::new();
+    let mut other = EventLoop::new();
+    child.broadcasts.directory = main.broadcasts.directory.clone();
+    let sender = main.broadcasts.open("same".into(), main.sender());
+    let target = child.broadcasts.open("same".into(), child.sender());
+    let unrelated = other.broadcasts.open("same".into(), other.sender());
+    for i in 0..256 {
+        main.broadcasts.post(
+            sender,
+            Packet {
+                fields: vec![Field::Number(i as f64)],
+                ports: Vec::new(),
+            },
+        );
+        let packet = child.broadcasts.receive(target).unwrap();
+        assert!(matches!(packet.fields[0], Field::Number(n) if n == i as f64));
+    }
+    assert!(main.try_recv_event().is_none());
+    assert!(other.try_recv_event().is_none());
+    assert!(other.broadcasts.receive(unrelated).is_none());
+    assert!(matches!(child.try_recv_event(), Some(HostEvent::Broadcast)));
+    assert!(child.try_recv_event().is_none());
+    drop(child);
+    main.broadcasts.close(sender);
+    assert!(main.broadcasts.directory.0.lock().unwrap().is_empty());
 }

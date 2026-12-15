@@ -170,6 +170,47 @@ export function init(bridge) {
   let signalRemoveInternalHook;
   let targetDispatchTrusted;
   let listenerAccess;
+  let reportListenerError;
+  // @ref LLP 0019.003#45-worker-threads — sockets and message channels
+  // must agree on the constructor, even in a host without network I/O.
+  // Core alone neither creates the constructor nor exposes a global.
+  let messageCtor, messagePorts;
+  function messageEventClass(validate) {
+    if (validate) messagePorts = validate;
+    if (messageCtor) return messageCtor;
+    const arrayFrom = Array.from;
+    class MessageEvent extends Event {
+      #data;
+      #origin;
+      #lastEventId;
+      #source;
+      #ports;
+
+      constructor(type, init = undefined) {
+        if (__ibex_argc() < 1) throw new TypeErrorCtor("MessageEvent constructor: 1 argument required, but 0 found.");
+        if (init != null && typeof init !== "object" && typeof init !== "function")
+          throw new TypeErrorCtor("Failed to construct 'MessageEvent': parameter 2 is not of type 'MessageEventInit'.");
+        super(type, init);
+        this.#data = init?.data ?? null;
+        const origin = init?.origin;
+        this.#origin = origin === undefined ? "" : `${origin}`;
+        const last = init?.lastEventId;
+        this.#lastEventId = last === undefined ? "" : `${last}`;
+        this.#source = init?.source ?? null;
+        const ports = init?.ports;
+        this.#ports = messagePorts ? messagePorts(this.#source,ports) :
+          (ports === undefined ? [] : arrayFrom(ports));
+      }
+
+      get data() { return this.#data; }
+      get origin() { return this.#origin; }
+      get lastEventId() { return this.#lastEventId; }
+      get source() { return this.#source; }
+      get ports() { return this.#ports; }
+      get [Symbol.toStringTag]() { return "MessageEvent"; }
+    }
+    return messageCtor = MessageEvent;
+  }
   const protectedOnce = Object.freeze({once:true});
 
   function parseListenerOptions(options) {
@@ -201,6 +242,10 @@ export function init(bridge) {
       // host needs copies of callbacks, never the private listener records or trusted dispatch.
       const add = EventTarget.prototype.addEventListener;
       listenerAccess = {
+        messageEventClass,
+        // @ref LLP 0019.003#4-scheduling — the standalone installer
+        // supplies this policy. Embedded dispatch ignores return values.
+        reportErrorsWith(report) { reportListenerError = report; },
         list(target, type) {
           const entries = target.#listeners.get(String(type));
           return entries ? entries.map(entry => entry.callback) : [];
@@ -326,16 +371,21 @@ export function init(bridge) {
             eventSetPassive(event, entry.passive);
             const cb = entry.callback;
             try {
+              let result;
               if (typeof cb === "function") {
-                cb.call(this, event);
+                result = cb.call(this, event);
               } else if (cb !== null && typeof cb === "object") {
                 const fn = cb.handleEvent;
                 if (typeof fn === "function") {
-                  fn.call(cb, event);
+                  result = fn.call(cb, event);
                 }
               }
-            } catch (_err) {
-              // WHATWG DOM §2.9: report exception without aborting remaining listeners.
+              if (reportListenerError && result != null) {
+                const then = result.then;
+                if (typeof then === "function") then.call(result, undefined, reportListenerError);
+              }
+            } catch (err) {
+              if (reportListenerError) reportListenerError(err);
             } finally {
               eventSetPassive(event, false);
             }

@@ -22,35 +22,7 @@ export function init(bridge, coreInternal) {
   let nextWsId = 1;
   const openSockets = new Map();
 
-  class MessageEvent extends Event {
-    #data;
-    #origin;
-    #lastEventId;
-    #source;
-    #ports;
-
-    constructor(type, eventInitDict = undefined) {
-      if (__ibex_argc() < 1) {
-        throw new TypeError("Failed to construct 'MessageEvent': 1 argument required.");
-      }
-      if (eventInitDict !== undefined && eventInitDict !== null && typeof eventInitDict !== "object") {
-        throw new TypeError("Failed to construct 'MessageEvent': parameter 2 is not of type 'MessageEventInit'.");
-      }
-      super(type, eventInitDict);
-      this.#data = (eventInitDict && "data" in eventInitDict) ? eventInitDict.data : null;
-      this.#origin = (eventInitDict && eventInitDict.origin !== undefined) ? String(eventInitDict.origin) : "";
-      this.#lastEventId = (eventInitDict && eventInitDict.lastEventId !== undefined) ? String(eventInitDict.lastEventId) : "";
-      this.#source = (eventInitDict && "source" in eventInitDict) ? eventInitDict.source : null;
-      this.#ports = (eventInitDict && eventInitDict.ports !== undefined) ? arrayFrom(eventInitDict.ports) : [];
-    }
-
-    get data() { return this.#data; }
-    get origin() { return this.#origin; }
-    get lastEventId() { return this.#lastEventId; }
-    get source() { return this.#source; }
-    get ports() { return this.#ports; }
-    get [Symbol.toStringTag]() { return "MessageEvent"; }
-  }
+  const MessageEvent = coreInternal.listenerAccess.messageEventClass();
 
   class CloseEvent extends Event {
     #wasClean;

@@ -218,6 +218,7 @@ export function init(host, handle, web) {
       if (typeof x === "number") return fields.push(NUMBER, x);
       if (typeof x === "string") return fields.push(TEXT, x);
       if (typeof x === "bigint") return fields.push(BIG, String(x));
+      if (typeof x === "symbol") throw cloneError(String(x) + " could not be cloned.");
       if (typeof x !== "object" || (x !== env && host.isProxy(x)) ||
           x instanceof Promise || x instanceof WeakMap || x instanceof WeakSet || x instanceof WeakRef)
         throw cloneError("Value could not be cloned");
