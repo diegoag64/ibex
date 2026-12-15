@@ -13,6 +13,7 @@ use ibex_compile::{
     ResolveError, ResolveRequest, ResolvedModule, compile_source, compile_with_resolver,
 };
 use oxc_resolver::{ModuleType, Resolver};
+pub(crate) mod compile_cache;
 mod package;
 use package::is_package_root;
 pub(crate) use package::{build_resolvers, package_type, resolve_node, resolvers_with_conditions};
@@ -97,6 +98,9 @@ pub(crate) struct HookGraph {
 struct StandaloneResolver {
     eager_bytes: usize,
     followed_lazy_edge: bool,
+    trace: Option<compile_cache::Trace>,
+    portable: Option<compile_cache::Portable>,
+    cache_read: Option<PathBuf>,
     source_files: Vec<ibex_vm::modules_rt::FunctionSourceFile>,
     mode: GraphMode,
     entry_canon: PathBuf,
@@ -138,6 +142,9 @@ impl StandaloneResolver {
         Self {
             eager_bytes: CompileLimits::default().max_source_bytes,
             followed_lazy_edge: false,
+            trace: None,
+            portable: None,
+            cache_read: None,
             source_files: Vec::new(),
             mode,
             entry_canon,
@@ -380,6 +387,11 @@ impl StandaloneResolver {
     }
 
     fn scan_source_features(&mut self, src: &str) {
+        // @ref LLP 0019.003#6-source-loader — a launcher can enable the
+        // cache before its first require. A false positive just defers work.
+        if !matches!(self.mode, GraphMode::Closed) && src.contains("enableCompileCache") {
+            self.eager_bytes = 0;
+        }
         if !self.needs_net
             && (src.contains("fetch(")
                 || src.contains("globalThis.fetch")
@@ -528,6 +540,20 @@ impl StandaloneResolver {
     }
 
     fn resolve_edge(
+        &mut self,
+        req: ResolveRequest<'_>,
+        guarded: bool,
+        offset: Option<u32>,
+    ) -> Result<ResolvedModule, ResolveError> {
+        if self.trace.is_none() {
+            return self.resolve_input(req, guarded, offset);
+        }
+        let result = self.cache_input(req.clone(), guarded, offset);
+        self.record_edge(req, guarded, offset, &result);
+        result
+    }
+
+    fn resolve_input(
         &mut self,
         req: ResolveRequest<'_>,
         guarded: bool,
@@ -711,7 +737,7 @@ impl StandaloneResolver {
         // @ref LLP 0019.003#6-source-loader — bound speculative reads of
         // dependency files. Keep static imports and built-ins in this unit.
         if can_defer && (self.total_source_bytes >= self.eager_bytes
-            || (req.import_kind == ImportKind::DynamicImport && spec.contains(['?', '#']))) {
+            || (req.import_kind == ImportKind::DynamicImport && (self.trace.is_some() || spec.contains(['?', '#'])))) {
             return Err(ResolveError::deferred_load(spec));
         }
 
@@ -1027,6 +1053,7 @@ pub fn compile_entry_native_with_mode_opts(
         ibx_mode,
         no_cache,
         GraphMode::Closed,
+        None,
     )
 }
 
@@ -1036,6 +1063,7 @@ pub(crate) fn compile_graph(
     ibx_mode: IbxLinkMode,
     no_cache: bool,
     mode: GraphMode,
+    cache: Option<&mut compile_cache::CompileCache>,
 ) -> Result<NativeCompileResult, NativeCompileError> {
     // @ref LLP 0019.003#6-source-loader — the live loader already chose
     // the identity. The main script and its dependencies can differ here.
@@ -1062,7 +1090,10 @@ pub(crate) fn compile_graph(
         ..CompileOptions::default()
     };
 
-    let (resolver, result) = resolver.compile(&opts);
+    let (resolver, result) = match cache {
+        Some(cache) => cache.compile(resolver, &opts),
+        None => resolver.compile(&opts),
+    };
     match result {
         Ok(ibc_bytes) => {
             if let Some(err) = resolver.fatal_error {

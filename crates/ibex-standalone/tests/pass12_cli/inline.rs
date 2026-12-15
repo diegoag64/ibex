@@ -978,3 +978,139 @@ process.argv[1] = require.resolve("./entry.ts"); require("node:module").runMain(
         assert_eq!(out, "compiled true 1\n");
     }
 }
+
+// @ref LLP 0019.003#6-source-loader — the cache must start between a
+// launcher's enable call and its first literal require, even without flags.
+#[test]
+fn compile_cache_programmatic_activation_and_flush() {
+    let dir = TempDir::new("cache-api");
+    fs::write(dir.path().join("launcher.cjs"), r#"
+const m = require("node:module");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const status = m.constants.compileCacheStatus;
+assert.equal(Object.getPrototypeOf(status),null);
+assert(Object.isFrozen(status) && Object.isFrozen(m.constants));
+assert.equal(m.getCompileCacheDir(),undefined);
+assert.equal(m.flushCompileCache(),undefined);
+assert.throws(() => m.enableCompileCache({directory:42}), {code:"ERR_INVALID_ARG_TYPE"});
+assert.equal(m.enableCompileCache(__filename).status,status.FAILED);
+const result = m.enableCompileCache({directory:"cache"});
+assert.equal(result.status,status.ENABLED);
+assert.equal(result.directory,process.cwd()+"/cache");
+const path = m.getCompileCacheDir();
+assert(path.startsWith(result.directory + "/"));
+assert.deepEqual(m.enableCompileCache("other"),{status:status.ALREADY_ENABLED,directory:path});
+const f = require("./lib.cjs");
+assert.equal(f.toString(),"function f() { return 42 }");
+assert.equal(f(),42);
+const count = () => fs.readdirSync(path).length;
+console.log(count());
+m.flushCompileCache();
+m.flushCompileCache();
+console.log(count());
+"#).unwrap();
+    fs::write(dir.path().join("lib.cjs"), "module.exports = function f() { return 42 }").unwrap();
+    let launch = || {
+        let out = Command::new(ibex_bin())
+            .current_dir(dir.path())
+            .env_remove("NODE_COMPILE_CACHE")
+            .env_remove("NODE_DISABLE_COMPILE_CACHE")
+            .env("IBEX_GC_STRESS", "1")
+            .arg("launcher.cjs")
+            .output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(launch(), "0\n1\n");
+    assert_eq!(launch(), "1\n1\n");
+    let disabled = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .env("NODE_COMPILE_CACHE", "disabled")
+        .env("NODE_DISABLE_COMPILE_CACHE", "0")
+        .args(["-e", "const m=require('module');console.log(m.enableCompileCache().status, m.getCompileCacheDir())"])
+        .output().unwrap();
+    assert!(disabled.status.success(), "{disabled:?}");
+    assert_eq!(disabled.stdout, b"3 undefined\n");
+    assert!(!dir.path().join("disabled").exists());
+}
+
+// @ref LLP 0019.003#6-source-loader — when a project moves, only loader
+// paths follow it. A user literal may equal a compiled filename.
+#[test]
+fn compile_cache_moves_and_revalidates_package_resolution() {
+    let dir = TempDir::new("cache-move");
+    let start = dir.path().join("start");
+    let moved = dir.path().join("next 漢 % #");
+    fs::create_dir_all(start.join("node_modules/pkg")).unwrap();
+    let initial = start.canonicalize().unwrap().join("app.mjs");
+    fs::write(start.join("app.mjs"), format!(r#"
+import {{getCompileCacheDir}} from 'node:module';
+import {{pathToFileURL}} from 'node:url';
+import assert from 'node:assert/strict';
+import lib from 'pkg';
+assert.equal(import.meta.url, pathToFileURL(process.cwd()+'/app.mjs').href);
+assert.equal(import.meta.filename,process.cwd()+'/app.mjs');
+assert.equal(lib.dir, process.cwd() + '/node_modules/pkg');
+assert.equal({:?},process.argv[2]);
+console.log(lib.value, getCompileCacheDir().startsWith(process.cwd()+'/cache/'));
+"#, initial.to_str().unwrap())).unwrap();
+    let set_main = |base: &std::path::Path, file: &str| {
+        fs::write(base.join("node_modules/pkg/package.json"),
+            format!(r#"{{"name":"pkg","main":"{file}.cjs"}}"#)).unwrap();
+    };
+    set_main(&start, "a");
+    for (file, n) in [("a", 1), ("b", 2)] {
+        fs::write(start.join(format!("node_modules/pkg/{file}.cjs")),
+            format!("module.exports = {{dir:__dirname,value:{n}}}")).unwrap();
+    }
+    let launch = |base: &std::path::Path, n: u8, hit: bool| {
+        let out = Command::new(ibex_bin())
+            .current_dir(base)
+            .env_remove("NODE_DISABLE_COMPILE_CACHE")
+            .env("NODE_COMPILE_CACHE", "cache")
+            .env("NODE_COMPILE_CACHE_PORTABLE", "1")
+            .env("NODE_DEBUG_NATIVE", "COMPILE_CACHE")
+            .arg("app.mjs").arg(&initial).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{n} true\n"));
+        let debug = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(debug.contains("app.mjs was accepted"), hit, "{debug}");
+        assert_eq!(debug.contains("writing cache for"), !hit, "{debug}");
+    };
+    launch(&start, 1, false);
+    fs::rename(&start, &moved).unwrap();
+    launch(&moved, 1, true);
+    set_main(&moved, "b");
+    launch(&moved, 2, false);
+    let only = |path| fs::read_dir(path).unwrap().next().unwrap().unwrap().path();
+    let cache = only(only(moved.join("cache")));
+    fs::write(&cache, "truncated").unwrap();
+    launch(&moved, 2, false);
+    launch(&moved, 2, true);
+}
+
+// @ref LLP 0019.003#45-worker-threads — the worker environment, not
+// the parent program, selects a cache for its entry file.
+#[cfg(feature = "workers")]
+#[test]
+fn compile_cache_worker_environment_applies_to_its_first_file() {
+    let dir = TempDir::new("cache-worker");
+    fs::write(dir.path().join("worker.cjs"), r#"
+const {Worker,isMainThread} = require("node:worker_threads");
+const {getCompileCacheDir,flushCompileCache} = require("node:module");
+if (isMainThread) {
+  new Worker(__filename, {env:{NODE_COMPILE_CACHE:"worker-cache"}})
+    .on("exit",code => console.log(code,getCompileCacheDir()));
+} else {
+  flushCompileCache();
+  const path = getCompileCacheDir();
+  console.log(path.startsWith(process.cwd()+"/worker-cache/"),require("node:fs").readdirSync(path).length);
+}
+"#).unwrap();
+    let out = Command::new(ibex_bin()).current_dir(dir.path())
+        .env_remove("NODE_COMPILE_CACHE")
+        .arg("worker.cjs").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"true 1\n0 undefined\n");
+}

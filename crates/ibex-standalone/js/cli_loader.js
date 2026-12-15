@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions, assertionSites) {
+export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions, assertionSites, nativeCache) {
   const {URL} = globalThis;
   const handle = globalThis.__ibex_cli_handle;
   const ctx = handle._ctx;
@@ -685,6 +685,41 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       proc.exit(9);
     }
   }
+  // @ref LLP 0019.003#6-source-loader — initialize after --env-file and
+  // before any preload. Workers consult their own process.env.
+  const compileCacheStatus = Object.freeze({__proto__:null,FAILED:0,ENABLED:1,ALREADY_ENABLED:2,DISABLED:3});
+  Module.constants = Object.freeze({__proto__:null,compileCacheStatus});
+  let cacheDirectory;
+  const debugCache = /(?:^|[, ])COMPILE_CACHE(?:$|[, ])/i.test(proc.env.NODE_DEBUG_NATIVE ?? "");
+  Module.getCompileCacheDir = function getCompileCacheDir() { return cacheDirectory; };
+  Module.flushCompileCache = function flushCompileCache() {
+    nativeCache();
+    if (debugCache) proc.stderr.write("COMPILE_CACHE: module.flushCompileCache() finished\n");
+  };
+  Module.enableCompileCache = function enableCompileCache(options) {
+    let directory = options;
+    let portable;
+    if (typeof options === "object" && options !== null) ({directory,portable} = options);
+    if (portable === undefined) portable = proc.env.NODE_COMPILE_CACHE_PORTABLE === "1";
+    if (directory === undefined)
+      directory = proc.env.NODE_COMPILE_CACHE || pathResolve(modules["node:os"].tmpdir(),"node-compile-cache");
+    if (typeof directory !== "string")
+      throw Object.assign(new TypeError("cacheDir should be a string"),{code:"ERR_INVALID_ARG_TYPE"});
+    if (proc.env.NODE_DISABLE_COMPILE_CACHE !== undefined) {
+      const message = "Disabled by NODE_DISABLE_COMPILE_CACHE";
+      if (debugCache) proc.stderr.write("COMPILE_CACHE: " + message + "\n");
+      return {status:compileCacheStatus.DISABLED,message};
+    }
+    if (cacheDirectory) return {status:compileCacheStatus.ALREADY_ENABLED,directory:cacheDirectory};
+    try {
+      directory = pathResolve(directory);
+      cacheDirectory = nativeCache(directory,debugCache,portable === true);
+      return {status:compileCacheStatus.ENABLED,directory};
+    } catch (err) {
+      return {status:compileCacheStatus.FAILED,message:err.message};
+    }
+  };
+  if (proc.env.NODE_COMPILE_CACHE) Module.enableCompileCache();
   const allowResolveParent = flags.includes("--experimental-import-meta-resolve");
   ctx.workerExecArgv = flags => {
     if (flags == null) return {execArgv:inherited.slice(),defaults:ctx.envDefaults};
@@ -719,7 +754,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     startup = undefined;
   } else {
     if (ctx.loaderWorker) ctx.loaderFlags = flags.slice();
-    if (requireModule && !preserveSymlinks && !preserveMain && !startup.requires.length && !startup.imports.length &&
+    // A file worker normally enters via its precompiled main, which
+    // would bypass an environment-enabled cache for the first graph.
+    if (!(worker && cacheDirectory) && requireModule && !preserveSymlinks && !preserveMain &&
+        !startup.requires.length && !startup.imports.length &&
         !startup.loaders.length && !extra.length) startup = undefined;
   }
   let hookSources;

@@ -153,6 +153,7 @@ fn compile_with_mode(
             ibx_mode,
             no_cache,
             graph_mode,
+            None,
         )? {
             NativeCompileResult::Compiled(out) => {
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
@@ -484,7 +485,8 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool, source_loader: bool) -> St
                 }
             }
             "node:module" => {
-                exports.push("registerHooks");
+                exports.extend(["registerHooks", "constants", "enableCompileCache",
+                    "getCompileCacheDir", "flushCompileCache"]);
                 if cfg!(feature = "workers") {
                     exports.push("register");
                 }

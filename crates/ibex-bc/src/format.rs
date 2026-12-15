@@ -644,6 +644,64 @@ pub struct StringEntry<'a> {
 }
 
 impl<'a> ModuleView<'a> {
+    /// @ref LLP 0019.003#6-source-loader — bind portable filenames before
+    /// loading. Preserve pool indices, including lone UTF-16 surrogates.
+    /// Packed strings can overlap, so editing their backing bytes in place
+    /// could also change unrelated literals.
+    pub fn rewrite_strings(
+        &self,
+        mut replace: impl FnMut(&str) -> Option<String>,
+        mut budget: usize,
+    ) -> Option<Vec<u8>> {
+        let mut pool = Vec::new();
+        for id in 0..self.header.num_strings {
+            let entry = self.string_entry(id)?;
+            budget = budget.checked_sub(entry.raw.len().checked_add(size_of::<PoolString>())?)?;
+            let original = if entry.is_two_byte {
+                PoolString::Utf16(entry.raw.as_chunks::<2>().0.iter()
+                    .map(|pair| u16::from_le_bytes(*pair)).collect())
+            } else {
+                PoolString::Ascii(std::str::from_utf8(entry.raw).ok()?.to_owned())
+            };
+            let new = match &original {
+                PoolString::Ascii(text) => replace(text),
+                PoolString::Utf16(units) => String::from_utf16(units).ok().as_deref().and_then(&mut replace),
+            };
+            pool.push(if let Some(text) = new {
+                budget = budget.checked_sub(text.len().checked_mul(2)?)?;
+                if text.is_ascii() {
+                    PoolString::Ascii(text)
+                } else {
+                    PoolString::Utf16(text.encode_utf16().collect())
+                }
+            } else {
+                original
+            });
+        }
+        let mut out = self.bytes.get(..self.header.strings_off as usize)?.to_vec();
+        crate::pack::encode_strings(&pool, &mut out);
+        pad8(&mut out);
+        let old = self.header.consts_off as usize;
+        let new = out.len();
+        // All offsets inside the remaining sections are section-relative.
+        // Only the header contains absolute offsets into this tail.
+        for offset in [
+            std::mem::offset_of!(IbcHeader, consts_off),
+            std::mem::offset_of!(IbcHeader, obj_tmpls_off),
+            std::mem::offset_of!(IbcHeader, arr_tmpls_off),
+            std::mem::offset_of!(IbcHeader, funcs_off),
+            std::mem::offset_of!(IbcHeader, code_off),
+            std::mem::offset_of!(IbcHeader, exc_off),
+        ] {
+            let pos = out.get_mut(offset..offset + 4)?;
+            let prev = u32::from_le_bytes((*pos).try_into().ok()?) as usize;
+            let next = u32::try_from(prev.checked_sub(old)?.checked_add(new)?).ok()?;
+            pos.copy_from_slice(&next.to_le_bytes());
+        }
+        out.extend_from_slice(self.bytes.get(old..)?);
+        Some(out)
+    }
+
     pub fn function_meta(&self, id: u32) -> Option<FunctionMeta> {
         crate::pack_meta::decode_func_meta(self.bytes, &self.header, id)
     }

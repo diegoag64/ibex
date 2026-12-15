@@ -676,6 +676,9 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     el.shutdown_network();
                 }
             });
+            // Explicit process.exit bypasses the source VM's destructors.
+            #[cfg(feature = "builder")]
+            super::source_loader::flush_compile_cache(vm);
             restore_tty_on_exit();
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();

@@ -1,6 +1,7 @@
 //! @ref LLP 0019.003#6-source-loader — the compiler stays out of stubs and embedded hosts.
 
-use super::{alloc_str_val, run_shim_init, throw_io};
+use super::{alloc_str_val, native_state::NativeState, run_shim_init, throw_io};
+use crate::native_resolver::compile_cache::CompileCache;
 use crate::native_resolver::{
     GraphMode, HookGraph, IbxLinkMode, NativeCompileResult, build_resolvers, compile_graph,
 };
@@ -139,12 +140,15 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         Value::from_object(alloc_external_native_fn(vm, "compileEval", module, 4)
             .map_err(|_| { vm.pop_roots(root); VmError::OutOfMemory })?)
     };
+    let eval = vm.push_root(eval);
+    let cache = alloc_external_native_fn(vm, "compileCache", module, 6)
+        .map_err(|_| { vm.pop_roots(root); VmError::OutOfMemory })?;
     let args = [
         vm.root_at(root), vm.root_at(file_root), vm.root_at(addon_root), vm.root_at(flags_root),
-        vm.root_at(info_root), eval,
+        vm.root_at(info_root), vm.root_at(eval),
         test.map_or(Value::UNDEFINED, |(i, _)| vm.root_at(i)),
         test.map_or(Value::UNDEFINED, |(_, i)| vm.root_at(i)),
-        vm.root_at(sites),
+        vm.root_at(sites), Value::from_object(cache),
     ];
     let result = run_shim_init(
         vm,
@@ -276,7 +280,28 @@ fn module_error(vm: &mut Vm, code: &str, message: &str) -> Value {
     out
 }
 
+pub(super) fn flush_compile_cache(vm: &mut Vm) {
+    if let Some(cache) = NativeState::get_mut(vm).and_then(|s| s.compile_cache.as_mut()) {
+        cache.flush();
+    }
+}
+
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == 6 {
+        let Some(&root) = args.first() else {
+            flush_compile_cache(vm);
+            return Ok(Value::UNDEFINED);
+        };
+        let path = to_string_val(vm, root)?;
+        let debug = args.get(1).and_then(|v| v.as_bool()) == Some(true);
+        let portable = args.get(2).and_then(|v| v.as_bool()) == Some(true);
+        let Some(cache) = CompileCache::open(Path::new(&path), debug, portable) else {
+            return Err(throw_io(vm, "Cannot create cache directory: not a directory"));
+        };
+        let directory = alloc_str_val(vm, &cache.directory.to_string_lossy())?;
+        NativeState::ensure(vm)?.compile_cache = Some(cache);
+        return Ok(directory);
+    }
     if op == 5 {
         return super::proc_ops::call_sites(
             vm, 3, args.first().copied(), false,
@@ -450,8 +475,9 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         )?;
         GraphMode::Runtime { cached: names.into_iter().collect(), extra, module_sync, typescript, preserve_symlinks }
     };
+    let cache = NativeState::get_mut(vm).and_then(|s| s.compile_cache.as_mut());
     let graph =
-        compile_graph(Path::new(&path), true, IbxLinkMode::Js, false, mode).map_err(|e| {
+        compile_graph(Path::new(&path), true, IbxLinkMode::Js, false, mode, cache).map_err(|e| {
             if let Some(d) = e.diagnostics.iter().find(|d| d.code.starts_with("ERR_")) {
                 module_error(vm, &d.code, &e.message)
             } else if e.diagnostics.iter().any(|d| d.code == "E_SYNTAX") {

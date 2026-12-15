@@ -8,6 +8,8 @@ pub(super) struct NativeState {
     last_major: u64,
     #[cfg(feature = "builder")]
     pub(super) contexts: super::script_context::Contexts,
+    #[cfg(feature = "builder")]
+    pub(super) compile_cache: Option<crate::native_resolver::compile_cache::CompileCache>,
     #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
     pub(super) addons: Option<super::node_api::Host>,
     #[cfg(feature = "wasm")]

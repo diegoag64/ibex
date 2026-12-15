@@ -214,7 +214,10 @@ pub(super) fn loader_start() -> Vec<u8> {
 }
 
 pub(super) fn needs_loader_start(flags: &[String]) -> bool {
-    env::var_os("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
+    // @ref LLP 0019.003#6-source-loader — initialize the per-VM cache
+    // before compiling the main file as well as any preloads.
+    env::var_os("NODE_COMPILE_CACHE").is_some_and(|v| !v.is_empty())
+        || env::var_os("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
         || env::var_os("NODE_PRESERVE_SYMLINKS").is_some_and(|v| v == "1")
         || env::var_os("NODE_PRESERVE_SYMLINKS_MAIN").is_some_and(|v| v == "1")
         || !require_module_enabled(flags)
