@@ -111,8 +111,8 @@
     OP_LABEL(OP_PUT_BY_IDX, put_by_idx) { sh_u32 = ip[3]; sh_next = ip + OP_LEN_PUT_BY_IDX; goto L_put_by_idx_body; }
     OP_LABEL(OP_PUT_BY_IDX16, put_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_PUT_BY_IDX16; goto L_put_by_idx_body; }
 
-    OP_LABEL(OP_GET_BY_VAL, get_by_val) {
-        uint8_t dst = ip[1], obj_r = ip[2], key_r = ip[3];
+    OP_LABEL(OP_GET_BY_VAL, get_by_val) { uint32_t ins = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(ins >> 8)), obj_r = ((uint8_t)(ins >> 16)), key_r = ((uint8_t)(ins >> 24));
         uint64_t ov = regs[obj_r], kv = regs[key_r];
         /* IEEE-754 bits < 0x41e0000000000000 <=> finite +0.0 <= kd < 2^31 (excludes NaN, -0, neg, >=2^31, all tags).
          * @ref LLP 0007.025#23-hardware-fp-to-u32-index-decode-in-op_get_by_val--op_put_by_val — hardware FP-to-u32 index decode */
@@ -271,8 +271,8 @@
         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
     }
 
-    OP_LABEL(OP_PUT_BY_VAL, put_by_val) {
-        uint8_t obj_r = ip[1], key_r = ip[2], val_r = ip[3];
+    OP_LABEL(OP_PUT_BY_VAL, put_by_val) { uint32_t ins = rd_u32(ip);
+        uint8_t obj_r = ((uint8_t)(ins >> 8)), key_r = ((uint8_t)(ins >> 16)), val_r = ((uint8_t)(ins >> 24));
         uint64_t ov = regs[obj_r], kv = regs[key_r], vv = regs[val_r];
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
             uint32_t idx;
