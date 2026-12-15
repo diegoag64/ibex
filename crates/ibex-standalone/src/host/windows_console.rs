@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED};
@@ -29,15 +29,21 @@ unsafe extern "system" fn restore_on_control(_: u32) -> i32 {
     0 // Continue to the default handler.
 }
 
+enum ReadCommand {
+    Next,
+    Restart(SyncSender<()>),
+}
+
 struct Reader {
     thread: JoinHandle<()>,
-    changes: Sender<Sender<()>>,
+    commands: Sender<ReadCommand>,
 }
 
 impl Reader {
     fn restart(&self) {
-        let (done, ack) = mpsc::channel();
-        if self.changes.send(done).is_err() {
+        // Do not reopen CONIN$ while the caller can still cancel synchronous I/O.
+        let (done, ack) = mpsc::sync_channel(0);
+        if self.commands.send(ReadCommand::Restart(done)).is_err() {
             return;
         }
         // The reader may be between checking the channel and entering ReadConsoleW.
@@ -58,7 +64,7 @@ impl Reader {
     }
 }
 
-fn read_console(tx: Sender<HostEvent>, changes: Receiver<Sender<()>>) {
+fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>) {
     // Cancelling a read alone can leave a cooked read in the console host that
     // consumes the next line. Closing our private handle retires that read.
     let mut file = None;
@@ -66,13 +72,21 @@ fn read_console(tx: Sender<HostEvent>, changes: Receiver<Sender<()>>) {
     let mut buf = [0u16; 4096];
     let mut carry = 0;
     let mut mode = 0;
+    let mut ready = true;
     loop {
-        match changes.try_recv() {
-            Ok(done) => {
+        // Give the data handler a chance to switch modes before reading ahead.
+        let command = if ready {
+            commands.try_recv()
+        } else {
+            commands.recv().map_err(|_| TryRecvError::Disconnected)
+        };
+        match command {
+            Ok(ReadCommand::Restart(done)) => {
                 drop(file.take());
                 let _ = done.send(());
                 continue;
             }
+            Ok(ReadCommand::Next) => ready = true,
             Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => {}
         }
@@ -125,6 +139,7 @@ fn read_console(tx: Sender<HostEvent>, changes: Receiver<Sender<()>>) {
         end -= carry;
         if end > 0 {
             let bytes = String::from_utf16_lossy(&buf[..end]).into_bytes();
+            ready = false;
             if tx.send(HostEvent::StdinChunk(bytes)).is_err() {
                 return;
             }
@@ -169,12 +184,18 @@ impl Console {
             return false;
         }
         let tx = tx.clone();
-        let (changes, rx) = mpsc::channel();
+        let (commands, rx) = mpsc::channel();
         self.reader = Some(Reader {
             thread: thread::spawn(move || read_console(tx, rx)),
-            changes,
+            commands,
         });
         true
+    }
+
+    pub fn resume_reader(&self) {
+        if let Some(reader) = &self.reader {
+            let _ = reader.commands.send(ReadCommand::Next);
+        }
     }
 
     pub fn set_raw_mode(&mut self, raw: bool, signals: bool) -> bool {
@@ -265,18 +286,22 @@ impl Console {
             None => timeout,
         }
     }
-}
 
-impl Drop for Console {
-    fn drop(&mut self) {
+    pub fn restore_on_exit(&mut self) {
         if let Some(reader) = self.reader.take() {
-            // Thread-local destructors can run after Windows has stopped the reader.
-            // Disconnect and wake it without waiting for an acknowledgement here.
-            drop(reader.changes);
+            // Exit needs no replacement read. Disconnect before restoring the mode
+            // and never wait for a thread Windows may have already stopped.
+            drop(reader.commands);
             unsafe { CancelSynchronousIo(reader.thread.as_raw_handle()) };
         }
         if self.saved_mode.is_some() {
             self.set_raw_mode(false, false);
         }
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        self.restore_on_exit();
     }
 }

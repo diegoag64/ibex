@@ -170,10 +170,14 @@ process.stderr.write("ready\n");
         let mut child = run(r#"
 let step = 0;
 process.stdin.on("data", b => {
-  if (++step === 1) process.stdin.setRawMode(true);
-  if (step === 2) process.stdin.setRawMode(false);
-  process.stderr.write(b.toString("hex") + "\n");
-  if (step === 3) process.exit(0);
+  if (b.toString() === "q") process.exit(0);
+  const toggle = () => {
+    process.stdin.setRawMode(!process.stdin.isRaw);
+    process.stderr.write(b.toString("hex") + "\n");
+  };
+  // Exercise a pending read in each mode, then switch inside the callback.
+  if (++step <= 2) setTimeout(toggle, 20);
+  else toggle();
 });
 setTimeout(() => process.exit(42), 5000);
 process.stderr.write("ready\n");
@@ -182,12 +186,24 @@ process.stderr.write("ready\n");
         assert_eq!(lines.next().unwrap().unwrap(), "ready");
         send(13, 13);
         assert_eq!(lines.next().unwrap().unwrap(), "0d0a");
-        send(b'X', b'x');
-        assert_eq!(lines.next().unwrap().unwrap(), "78");
-        send(b'Y', b'y');
-        send(13, 13);
-        assert_eq!(lines.next().unwrap().unwrap(), "790d0a");
+        for cycle in 0..16 {
+            send(b'X', b'x');
+            assert_eq!(
+                lines.next().transpose().unwrap().as_deref(),
+                Some("78"),
+                "raw cycle {cycle}"
+            );
+            send(b'Y', b'y');
+            send(13, 13);
+            assert_eq!(
+                lines.next().transpose().unwrap().as_deref(),
+                Some("790d0a"),
+                "line cycle {cycle}"
+            );
+        }
+        send(b'Q', b'q');
         assert!(child.wait().unwrap().success());
+        assert_eq!(mode(), original);
         return;
     }
     let mut child = run(r#"

@@ -241,7 +241,10 @@ impl CliHostHandle {
         match ev {
             HostEvent::StdinChunk(bytes) => {
                 let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
-                self.call_hook(vm, "onStdinChunk", &[v])
+                let result = self.call_hook(vm, "onStdinChunk", &[v]);
+                #[cfg(windows)]
+                EVENT_LOOP.with(|el| el.borrow().console.resume_reader());
+                result
             }
             HostEvent::StdinEof => {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());

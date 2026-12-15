@@ -48,7 +48,7 @@ static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
 /// Restore stdin TTY attributes on exit if raw mode was enabled.
 pub fn restore_tty_on_exit() {
     #[cfg(windows)]
-    EVENT_LOOP.with(|el| el.borrow_mut().console.set_raw_mode(false, false));
+    EVENT_LOOP.with(|el| el.borrow_mut().console.restore_on_exit());
     #[cfg(unix)]
     {
         if let Some(orig) = SAVED_TERMIOS.lock().unwrap().take() {
