@@ -26,6 +26,49 @@
 #include "dispatch_mega.h"
 #include "dispatch_cached_fields.h"
 
+static __attribute__((noinline)) const uint8_t *array_step(
+    const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t length,
+    uint64_t *regs, const uint8_t *instruction, const uint8_t *branch
+) {
+    uint8_t array = instruction[2], length_dst = instruction[1], index = branch[2];
+    if (branch[1] != length_dst || array == length_dst) return branch;
+    uint64_t key = regs[index];
+    if (key >= UINT64_C(0x41e0000000000000)) return branch;
+    double number = u64_to_f64(key);
+    int32_t offset = *branch == OP_JLE_N ? rd_i16(branch+3) : (int8_t)branch[3];
+    if (offset <= 0) return branch;
+    if ((double)length <= number) return branch + offset;
+    const uint8_t *get = branch + (*branch == OP_JLE_N ? OP_LEN_JLE_N : OP_LEN_JLE_N8);
+    
+    if (*get != OP_GET_BY_VAL || get[2] != array || get[3] != index) return get;
+    uint32_t i, store;
+    if (!decode_nonnegative_index(number, &i)) return get;
+    memcpy(&store, obj + OFF_ARR_STORAGE, 4);
+    if (!store) return get;
+    const uint8_t *data = cage + store;
+    uint32_t slots;
+    memcpy(&slots, data + 8, 4);
+    if (i >= slots) return get;
+    uint64_t value;
+    if ((meta >> 16) == 0u) {
+        double d; memcpy(&d, data + 16 + (size_t)i*8, 8); value = f64_to_u64(d);
+    } else {
+        uint32_t sv; memcpy(&sv, data + 16 + (size_t)i*4, 4);
+        if (sv == SV_EMPTY) return get;
+        value = unpack_sv(cage, sv);
+    }
+    uint8_t dst = get[1];
+    regs[dst] = value;
+    get += OP_LEN_GET_BY_VAL;
+    if (dst != index && *get == OP_ADD_I8_N && get[1] == index && get[2] == index && get[3] == 1u) {
+        regs[index] = f64_to_u64(number + 1.0);
+        get += OP_LEN_ADD_I8_N;
+    }
+
+    return get;
+}
+
+
 static __attribute__((noinline)) int ibex_try_getter_entry(
     const VmState *vm,
     const uint8_t *cage,
