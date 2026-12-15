@@ -15,9 +15,11 @@ use crate::abi::IbexAotFn;
 use crate::vm::Vm;
 use ibex_value::Value;
 
-// @ref LLP 0032.002#2.4 — matches READ_PROBE in dispatch_abi.h.
+// @ref LLP 0032.002#2.4 — entry markers match dispatch_direct.h.
 #[cfg(feature = "jit")]
 pub const READ_PROBE: u8 = 6;
+#[cfg(feature = "jit")]
+pub const PRIMITIVE_WRITER: u8 = 15;
 
 /// @ref LLP 0032.002#2.4 — prove an intrinsic method at compilation.
 /// The caller must still check the receiver for shadows and prototype changes.
@@ -621,9 +623,9 @@ pub unsafe extern "C" fn ibex_slow_jit_compile(
     let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     let mod_id = vm.active_module;
-    // A replacement entry must explicitly opt back into the probe ABI.
+    // A replacement entry must opt back into its dispatch hints.
     let f = vm.modules.get_mut(mod_id as usize)?.funcs.get_mut(fn_id as usize)?;
-    if f.pad0 == READ_PROBE {
+    if matches!(f.pad0, READ_PROBE | PRIMITIVE_WRITER) {
         f.pad0 = 0;
     }
     let mut hook = vm.jit_compile_hook.take()?;

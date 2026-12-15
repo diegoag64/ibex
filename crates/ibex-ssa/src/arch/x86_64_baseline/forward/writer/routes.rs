@@ -310,6 +310,67 @@ mod tests {
         );
     }
 
+    fn writer_state(src: &str) -> (bool, bool, u8, u16) {
+        use crate::driver_jit::install_runtime_jit;
+        use ibex_vm::{VmConfig, jit_rt::PRIMITIVE_WRITER};
+
+        let bc = ibex_compile::compile_source(src, &Default::default()).unwrap();
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        install_runtime_jit(&mut vm, Default::default(), 4);
+        vm.run_module(bc).unwrap();
+        let m = &vm.modules[0];
+        let id = m.func_metas.iter().position(|meta| {
+            m.view().string_to_rust(meta.name_str).as_deref() == Some("write")
+        }).unwrap();
+        (m.jit_fns[id].is_some(), m.funcs[id].pad0 == PRIMITIVE_WRITER,
+         m.jit_evictions[id], m.jit_hotness[id])
+    }
+
+    #[test]
+    fn primitive_writer_marker_requires_a_guard_on_argument_zero() {
+        let first = format!("{ROUTES}}})();");
+        let second = first
+            .replace("write(v, depth)", "write(depth, v)")
+            .replace("w.write(", "send(")
+            .replace("const w =", "function send(v,d){ w.write(d,v); } const w =");
+        let enabled = std::env::var_os("IBEX_JIT_NO_WRITER_ENTRY").is_none();
+        assert_eq!(writer_state(&first), (true, enabled, 0, u16::MAX));
+        assert_eq!(writer_state(&second), (true, false, 0, u16::MAX));
+    }
+
+    #[test]
+    fn evicted_writer_counts_object_calls_toward_recompilation() {
+        let misses = "w.write({},1,2);".repeat(9);
+        let objects = "w.write({},1);".repeat(3);
+        let (compiled, _, evictions, remaining) =
+            writer_state(&format!("{ROUTES}{misses}{objects}}})();"));
+        assert!(!compiled);
+        assert_eq!((evictions, remaining), (1, 5));
+    }
+
+    #[test]
+    fn object_arguments_preserve_writer_entry_and_call_order() {
+        compare(
+            r#"
+            const object = {};
+            w.write(object,1);
+            w.write([],1);
+            w.write(object);
+            w.write(object,1,2);
+            let hits = 0;
+            Object.defineProperty(w,"limit",{get(){
+                ++hits;
+                if (hits === 2) throw 71;
+                return 3;
+            }});
+            w.write([],1);
+            try { w.write(object,1); } catch (e) { print(e,w.cursor); }
+            w.write(42,1);
+            print(hits);
+        "#,
+        );
+    }
+
     #[test]
     fn two_staged_writes_resume_before_a_late_throw_or_getter() {
         compare(

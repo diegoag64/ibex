@@ -311,7 +311,8 @@ pub struct FuncExecMeta {
     /// arithmetic updates to a fresh record (7), mixed construction (8),
     /// superclass initializer prefix (9), append wrapper (10),
     /// one or two calls forwarding an object to a method (11),
-    /// a parent call (12), return append (13), or a unary test (14).
+    /// a parent call (12), return append (13), a unary test (14), or a JIT
+    /// writer specialized for a primitive first argument (15).
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,

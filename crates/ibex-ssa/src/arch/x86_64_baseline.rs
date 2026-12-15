@@ -942,7 +942,7 @@ pub(crate) fn compile(
     meta: &FunctionMeta,
     code: &[DecodedInst],
     previous: Option<(u32, u32)>,
-) -> Option<(CompiledCode, Option<u32>, bool)> {
+) -> Option<(CompiledCode, Option<u32>, u8)> {
     if previous.is_none()
         && let Some(c) = lookup::memo(vm, module, id, meta, code)
             .or_else(|| forward::prefix::compile(vm, module, id, meta, code))
@@ -954,24 +954,24 @@ pub(crate) fn compile(
             .or_else(|| region::field_map::compile(vm, module, id, meta, code))
             .or_else(|| region::reverse_lookup::compile(vm, module, id, meta, code))
     {
-        return Some((c, None, false));
+        return Some((c, None, 0));
     }
     if previous.is_none()
         && ascii::candidate(code)
         && let Some(c) = ascii::compile(vm, module, id, meta, code)
     {
-        return Some((c, None, false));
+        return Some((c, None, 0));
     }
     if previous.is_none()
         && let Some(c) = ascii::regexp_return(vm, module, id, meta, code)
     {
-        return Some((c, None, false));
+        return Some((c, None, 0));
     }
     if code.len() <= 24 && matches!(code.first()?.op, Op::NewRestArray { .. }) {
         if previous.is_some() {
             return None;
         }
-        return Some((forward::compile(vm, module, id, meta, code)?, None, false));
+        return Some((forward::compile(vm, module, id, meta, code)?, None, 0));
     }
     if meta.code_len <= 512 && previous.is_none() {
         let view = vm.modules.get(module as usize)?.view();
@@ -984,15 +984,15 @@ pub(crate) fn compile(
             let tail = project::tail(&baseline, id, code);
             baseline.prologue(true, tail.is_some());
             baseline.body(id, code, tail.as_ref(), None)?;
-            return Some((baseline.finish(id)?, None, false));
+            return Some((baseline.finish(id)?, None, 0));
         }
     }
     if previous.is_none()
-        && let Some(c) = continuations::compile(vm, module, id, meta, code)
-            .or_else(|| ascii::compile_text_push(vm, module, id, meta, code))
+        && let Some((c, hint)) = continuations::compile(vm, module, id, meta, code)
+            .or_else(|| ascii::compile_text_push(vm, module, id, meta, code)).map(|c| (c, 0))
             .or_else(|| forward::compile_writer(vm, module, id, meta, code))
     {
-        return Some((c, None, false));
+        return Some((c, None, hint));
     }
     if !eligible(meta) || code.len() > 24 || code.len() < 2 {
         return None;
@@ -1005,7 +1005,7 @@ pub(crate) fn compile(
         && std::env::var_os("IBEX_JIT_NO_TAIL_FORWARD").is_none()
         && let Some(c) = forward::compile(vm, module, id, meta, code)
     {
-        return Some((c, None, false));
+        return Some((c, None, 0));
     }
     if previous.is_none()
         && let Some(c) = access::compile_test(vm, module, id, code)
@@ -1015,7 +1015,7 @@ pub(crate) fn compile(
             .or_else(|| own::conditional_read(vm, module, id, code))
             .or_else(|| own::membership_return(vm, module, id, code))
     {
-        return Some((c, None, false));
+        return Some((c, None, 0));
     }
     let mut leaf = leaf::select(vm, module, id, code);
     if let Some((pc, prev)) = previous {
@@ -1035,7 +1035,7 @@ pub(crate) fn compile(
         && std::env::var_os("IBEX_JIT_NO_TAIL_CAPTURE").is_none()
         && let Some(compiled) = leaf::captured_tail(vm, module, id, code, tail)
     {
-        return Some((compiled, Some(tail.primary.id), false));
+        return Some((compiled, Some(tail.primary.id), 0));
     }
     if code.len() == 2 && leaf.is_none() {
         return None;
@@ -1050,10 +1050,10 @@ pub(crate) fn compile(
         )
         .any(|i| matches!(i.op, Op::GetByVal { .. } | Op::GetByIdx { .. }));
     let mut baseline = Baseline::new(vm, module, vm.modules.get(module as usize)?.view());
-    let probe = access::field(&mut baseline, id, code);
+    let hint = if access::field(&mut baseline, id, code) { ibex_vm::jit_rt::READ_PROBE } else { 0 };
     baseline.prologue(indexed, leaf.is_some());
     baseline.body(id, code, leaf.as_ref(), None)?;
-    Some((baseline.finish(id)?, leaf.map(|l| l.primary.id), probe))
+    Some((baseline.finish(id)?, leaf.map(|l| l.primary.id), hint))
 }
 
 #[cfg(test)]

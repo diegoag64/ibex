@@ -476,13 +476,14 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                     _ => None,
                 };
                 if (pcs.is_empty() || previous.is_some())
-                    && let Some((c, inline, probe)) =
+                    && let Some((c, inline, hint)) =
                         crate::arch::x86_64_baseline::compile(vm, mod_id, fn_id, &meta, &insts, previous)
                 {
                     let eng = vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?;
                     let entry = eng.publish_with_heap(&mut vm.heap, &c.bytes)?;
-                    if probe && vm.modules[mod_id as usize].funcs[fn_id as usize].pad0 == 0 {
-                        vm.modules[mod_id as usize].funcs[fn_id as usize].pad0 = ibex_vm::jit_rt::READ_PROBE;
+                    let tag = &mut vm.modules[mod_id as usize].funcs[fn_id as usize].pad0;
+                    if *tag == 0 {
+                        *tag = hint;
                     }
                     if let Some(child) = inline {
                         eng.callbacks.insert((mod_id, fn_id), child);

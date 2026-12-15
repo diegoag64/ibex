@@ -1243,6 +1243,15 @@ L_throw_error_body: {
 L_enter_closure: {
     CallFrame *next = fp + 1;
     if (frame_argc < frame_size) fill_undef_regs(frame_regs, frame_argc, frame_size);
+    /* @ref LLP 0032.002#2.4 — an object would miss every primitive route
+     * before the first effect. Preserve AOT priority and JIT warmup on eviction. */
+    if (__builtin_expect(frame_meta->init_kind == PRIMITIVE_WRITER, 0) &&
+        frame_argc == frame_meta->num_params && (frame_regs[0] & PTAG_MASK) == PTAG_OBJECT &&
+        !frame_meta->aot_fn && vm->jit_fns && vm->jit_fns[frame_id]) {
+        fp = next; regs = frame_regs; ics = frame_meta->ics;
+        if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(frame_code); }
+        NEXT_AT(frame_code);
+    }
     ENTER_CLOSURE_FRAME(frame_meta, frame_id, next, frame_code, frame_regs);
 }
 #endif

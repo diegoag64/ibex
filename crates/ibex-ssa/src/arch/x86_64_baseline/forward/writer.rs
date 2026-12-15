@@ -79,7 +79,7 @@ pub(in super::super) fn compile(
     id: u32,
     meta: &FunctionMeta,
     code: &[DecodedInst],
-) -> Option<CompiledCode> {
+) -> Option<(CompiledCode, u8)> {
     if !matches!(code.first()?.op, Op::LoadThis(_)) || !ordinary_frame(meta) {
         return None;
     }
@@ -125,6 +125,10 @@ pub(in super::super) fn compile(
     let args: Vec<_> = (0..fp.argc)
         .map(|i| Input::Memory(REGS, offset(i as u8), None))
         .collect();
+    // @ref LLP 0032.002#2.4 — direct writers have no primitive guard.
+    let first = args.first().is_some_and(|&arg| {
+        routes.iter().all(|r| r.is_some_and(|route| route.matches(arg)))
+    });
     let mut emitted = false;
     let reuse = std::env::var_os("IBEX_JIT_NO_WRITER_REUSE").is_none();
     let slots = std::env::var_os("IBEX_JIT_NO_WRITER_SLOTS").is_none();
@@ -178,7 +182,12 @@ pub(in super::super) fn compile(
     if !direct {
         X64Asm::new(&mut b.buf).jmp(cold);
     }
-    b.finish(id)
+    let hint = if first && std::env::var_os("IBEX_JIT_NO_WRITER_ENTRY").is_none() {
+        ibex_vm::jit_rt::PRIMITIVE_WRITER
+    } else {
+        0
+    };
+    Some((b.finish(id)?, hint))
 }
 
 impl Writer<'_, '_> {
