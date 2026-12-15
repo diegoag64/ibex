@@ -656,6 +656,8 @@ impl<'a> X64Emitter<'a> {
             Terminator::Jump { target, args, .. } => {
                 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
                 self.try_short_scan(bi);
+                #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+                self.try_bilinear(bi);
                 #[cfg(feature = "jit")]
                 if let Some(s) = super::x86_64_stencil::select(self.hir, bi)
                     && std::env::var_os("IBEX_JIT_NO_STENCIL").is_none()

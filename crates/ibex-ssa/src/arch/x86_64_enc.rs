@@ -1197,3 +1197,37 @@ mod register_tests;
 
 #[cfg(all(test, unix, feature = "jit", target_arch = "x86_64"))]
 mod tag_tests;
+
+#[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+impl X64Asm<'_> {
+    pub(super) fn movupd_rm_sib(&mut self, dst: Xmm, base: Gpr, idx: Gpr, disp: i32) {
+        self.buf.emit_u8(0x66);
+        self.rex(false, dst as u8, self.gpr_code(idx), self.gpr_code(base));
+        self.buf.emit_bytes(&[0x0f, 0x10]);
+        self.emit_modrm_sib(dst as u8, base, idx, 8, disp);
+    }
+
+    pub(super) fn addpd(&mut self, dst: Xmm, src: Xmm) {
+        self.packed_op(0x58, dst, src);
+    }
+    pub(super) fn subpd(&mut self, dst: Xmm, src: Xmm) {
+        self.packed_op(0x5c, dst, src);
+    }
+    pub(super) fn mulpd(&mut self, dst: Xmm, src: Xmm) {
+        self.packed_op(0x59, dst, src);
+    }
+    pub(super) fn maxpd(&mut self, dst: Xmm, src: Xmm) {
+        self.packed_op(0x5f, dst, src);
+    }
+    pub(super) fn minpd(&mut self, dst: Xmm, src: Xmm) {
+        self.packed_op(0x5d, dst, src);
+    }
+    pub(super) fn cvttpd2dq(&mut self, dst: Xmm, src: Xmm) {
+        self.packed_op(0xe6, dst, src);
+    }
+    pub(super) fn cvtdq2pd(&mut self, dst: Xmm, src: Xmm) {
+        self.buf.emit_u8(0xf3);
+        self.rex(false, dst as u8, 0, src as u8);
+        self.buf.emit_bytes(&[0x0f, 0xe6, 0xc0 | ((dst as u8 & 7) << 3) | (src as u8 & 7)]);
+    }
+}

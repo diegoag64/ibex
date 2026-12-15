@@ -1,5 +1,8 @@
 //! Interleave consecutive rows of packed-double stencil sweeps.
 //! @ref LLP 0032.003#2.2 — preflight the rectangle, preserve both dependencies at each cell.
+#[cfg(all(unix, target_arch = "x86_64"))]
+mod bilinear;
+
 use super::Label;
 use super::x86_64::{ALLOC_FP, ALLOC_GP, F_SCR0, F_SCR1, OFF_TMP_OUT, R_VM, X64Emitter};
 use super::x86_64_enc::{Cc, Gpr::*, X64Asm};
@@ -19,6 +22,7 @@ enum Input {
     Invariant(ValId),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Stride {
     Cell(u8),
     Number(ValId),
