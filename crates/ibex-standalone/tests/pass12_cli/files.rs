@@ -2,6 +2,59 @@
 use super::{TempDir, ibex_bin, run_node_fixture};
 use std::process::Command;
 
+// @ref LLP 0019.003#41-file-io — Blob ranges validate the original file on each read.
+#[cfg(feature = "web-fetch")]
+#[test]
+fn file_blob_ranges_read_on_demand() {
+    run_in_file_hosts(
+        "file_blob",
+        r#"import assert from "node:assert/strict";
+import { openAsBlob, writeFileSync, utimesSync, unlinkSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const file = "lazy.bin";
+assert.throws(() => openAsBlob(file+".missing"), {code:"ERR_INVALID_ARG_VALUE"});
+assert.throws(() => openAsBlob(file,{type:42}), {code:"ERR_INVALID_ARG_TYPE"});
+const data = "a".repeat(65536) + "bc" + "d".repeat(131072);
+writeFileSync(file,data);
+assert.throws(() => openAsBlob(file+"/"), {code:"ERR_INVALID_ARG_VALUE"});
+assert.throws(() => openAsBlob("no-such-dir/../"+file), {code:"ERR_INVALID_ARG_VALUE"});
+const blob = await openAsBlob(pathToFileURL(file), {type:"Text/PLAIN"});
+assert(blob instanceof Blob);
+assert.equal(blob.type,"Text/PLAIN");
+assert.equal(blob.size,data.length);
+assert.throws(() => structuredClone(blob), {code:"ERR_INVALID_STATE"});
+const middle = blob.slice(60000).slice(5535,5539);
+const first = await middle.bytes();
+first.fill(0);
+assert.equal(await middle.text(),"abcd");
+const view = new Uint8Array([33]);
+const combined = structuredClone(new Blob(["^",middle,view]));
+view.fill(0);
+assert.equal(await combined.text(),"^abcd!");
+const url = URL.createObjectURL(blob);
+const response = await fetch(url,{headers:{Range:"bytes=65535-65538"}});
+URL.revokeObjectURL(url);
+assert.equal(response.headers.get("content-range"),"bytes 65535-65538/"+data.length);
+assert.equal(await response.text(),"abcd");
+const reader = blob.stream().getReader();
+const chunk = await reader.read();
+assert(chunk.value.length > 0 && chunk.value.length < data.length);
+writeFileSync(file,"e".repeat(data.length));
+utimesSync(file,1000,1000);
+const changed = {name:"NotReadableError"};
+await assert.rejects(async () => { while (!(await reader.read()).done) {} },changed);
+await assert.rejects(combined.text(),changed);
+assert.equal(await combined.slice(-1).text(),"!");
+writeFileSync(file,"");
+const empty = await openAsBlob(Buffer.from(file));
+assert.equal(await empty.text(),"");
+unlinkSync(file);
+await assert.rejects(empty.arrayBuffer(),changed);
+console.log("ok");
+"#,
+    );
+}
+
 // @ref LLP 0019.003#32-binary-data — decode byte streams and expose
 // the host identity used by DOM clients in source and packaged programs.
 #[cfg(feature = "web-fetch")]

@@ -1,6 +1,141 @@
 //! @ref LLP 0019.003#5-http-server — status lines and headers over HTTP/1.
 use super::check_http_client;
 
+// @ref LLP 0019.003#41-file-io — Revalidate even on the next hop of a redirect.
+#[test]
+fn file_blob_redirects_reopen_the_original_ranges() {
+    check_http_client(
+        "file_redirect.mjs",
+        r#"import assert from "node:assert/strict";
+import { openAsBlob, writeFileSync, unlinkSync } from "node:fs";
+import { once } from "node:events";
+import http from "node:http";
+const guard = setTimeout(()=>{ throw Error("redirect stalled") },15000);
+const data = Buffer.alloc(256*1024+23,0x40);
+data[123456] = 0xff;
+writeFileSync("replay.bin",data);
+const blob = await openAsBlob("replay.bin");
+const form = new FormData();
+form.append("title","upload");
+form.append("file",blob.slice(17,-5),"a.bin");
+let seen, changed = false;
+const server = http.createServer((req,res) => {
+  req.on("error",()=>{});
+  if (req.url === "/early") {
+    res.writeHead(307,{location:"/308"});
+    res.end();
+    req.resume();
+    return;
+  }
+  const chunks = [];
+  req.on("data",chunk=>chunks.push(chunk));
+  req.on("end",()=>{
+    const body = Buffer.concat(chunks);
+    if (req.url === "/done") {
+      if (req.method === "GET") {
+        assert.equal(req.headers["content-type"],undefined);
+        assert.equal(body.length,0);
+      } else {
+        assert.equal(req.method,"POST");
+        assert(body.equals(seen));
+      }
+      res.end(req.method);
+    } else {
+      seen = body;
+      if (req.url === "/change") {
+        changed = true;
+        writeFileSync("replay.bin","changed");
+      }
+      res.writeHead(changed ? 307 : +req.url.slice(1),{location:"/done"});
+      res.end();
+    }
+  });
+});
+server.listen(0,"127.0.0.1");
+await once(server,"listening");
+const post = (route,body) => fetch("http://127.0.0.1:"+server.address().port+"/"+route,{method:"POST",body});
+try {
+  assert.equal(await (await post(302,blob)).text(),"GET");
+  assert.equal(await (await post(307,blob)).text(),"POST");
+  assert(seen.equals(data));
+  assert.equal(await (await post("early",form)).text(),"POST");
+  assert(seen.includes(data.subarray(17,-5)));
+  await assert.rejects(post("change",blob),TypeError);
+  assert(changed);
+  console.log("ok");
+} finally {
+  unlinkSync("replay.bin");
+  clearTimeout(guard);
+  server.close();
+}
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#41-file-io — Fetch streams file payloads with a known length.
+#[test]
+fn file_blob_uploads_include_multipart_framing() {
+    check_http_client(
+        "file_upload.mjs",
+        r#"import assert from "node:assert/strict";
+import { openAsBlob, writeFileSync, unlinkSync } from "node:fs";
+import http from "node:http";
+import { once } from "node:events";
+const guard = setTimeout(() => {throw Error("upload stalled")},10000);
+const src = Buffer.alloc(192*1024+3,65);
+src[65535] = 255;
+writeFileSync("part.bin",src);
+const blob = await openAsBlob("part.bin",{type:"image/png"});
+const form = new FormData();
+form.append("a","before");
+form.append("file",blob,"a.bin");
+form.append("b","middle");
+form.append("memory",new Blob(["hello"]),"m.txt");
+form.append("file",blob.slice(-2),"b.bin");
+const server = http.createServer((req,res) => {
+  const chunks = [];
+  req.on("data",chunk => chunks.push(chunk));
+  req.on("end",() => {
+    const bytes = Buffer.concat(chunks);
+    assert.equal(req.headers["content-length"],String(bytes.length));
+    res.setHeader("content-type",req.headers["content-type"]);
+    res.end(bytes);
+  });
+});
+server.listen(0,"127.0.0.1");
+await once(server,"listening");
+const url = "http://127.0.0.1:"+server.address().port;
+try {
+  const raw = await fetch(url,{method:"POST",body:blob});
+  assert.equal(raw.headers.get("content-type"),"image/png");
+  assert(Buffer.from(await raw.arrayBuffer()).equals(src));
+  const req = new Request(url,{method:"POST",body:form});
+  assert(!req.headers.has("content-length"));
+  const copy = new Request(req.clone());
+  const result = await (await fetch(copy)).formData();
+  assert.equal(result.get("a"),"before");
+  assert.equal(result.get("b"),"middle");
+  assert.equal(await result.get("memory").text(),"hello");
+  const [a,b] = result.getAll("file");
+  assert.equal(a.name,"a.bin");
+  assert.equal(a.type,"image/png");
+  assert(Buffer.from(await a.arrayBuffer()).equals(src));
+  assert.equal(await b.text(),"AA");
+  assert.equal((await req.formData()).get("file").size,src.length);
+  const pending = new Response(blob);
+  unlinkSync("part.bin");
+  await assert.rejects(pending.bytes(),{name:"NotReadableError"});
+  console.log("ok");
+} finally {
+  server.close();
+  clearTimeout(guard);
+}
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — JS transports enter through the public connection event.
 #[test]
 fn duplex_queues_replies_in_order_and_respects_request_limits() {

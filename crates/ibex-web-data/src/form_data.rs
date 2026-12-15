@@ -145,6 +145,16 @@ impl FormData {
     ///
     /// Returns `(content_type_header_value, body_bytes)`.
     pub fn encode_multipart(&self, boundary: &str) -> (String, SharedBytes) {
+        self.encode_multipart_with_offsets(boundary, |_| {})
+    }
+
+    /// Report the start of each file payload, in entry order. A streaming
+    /// caller can encode empty files and insert their contents at these offsets.
+    pub fn encode_multipart_with_offsets(
+        &self,
+        boundary: &str,
+        mut file_start: impl FnMut(usize),
+    ) -> (String, SharedBytes) {
         let content_type = format!("multipart/form-data; boundary={boundary}");
         let mut out = Vec::new();
 
@@ -179,6 +189,7 @@ impl FormData {
                     out.extend_from_slice(b"\"\r\nContent-Type: ");
                     out.extend_from_slice(ct.as_bytes());
                     out.extend_from_slice(b"\r\n\r\n");
+                    file_start(out.len());
                     out.extend_from_slice(file.bytes().as_slice());
                     out.extend_from_slice(b"\r\n");
                 }

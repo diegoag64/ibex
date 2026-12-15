@@ -64,7 +64,7 @@ const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 
 /// Events delivered from the dedicated Tokio network thread to the single-threaded VM EventLoop.
 pub enum NetEvent {
-    UploadPull { id: u64, reply: upload::Reply },
+    UploadPull { id: u64, hop: u32, reply: upload::Reply },
     UploadDone { id: u64 },
     UploadFailed { id: u64, reason: HostRoot },
     Headers {
@@ -441,13 +441,18 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
         return scope.vm().call_value(callback, Value::UNDEFINED, &args);
     }
     // @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — creating the Promise can move both objects.
-    let (promise_val, host_promise, signal_opt, reader) = {
+    let (promise_val, host_promise, signal_opt, reader, replayable) = {
         let mut scope = vm.root_scope();
         let signal = signal_opt.map(|v| scope.root(v));
         let reader = reader.map(|v| scope.root(v));
+        let replayable = reader.is_some_and(|root| {
+            let key = scope.vm().roots.atoms.intern("replayable");
+            let callback = scope.get(root);
+            ibex_vm::object::get_prop_by_atom(scope.vm(), callback, key).as_bool() == Some(true)
+        });
         let (value, hp) = scope.vm().create_host_promise(0)
             .map_err(|_| scope.vm().make_type_error("OOM creating fetch Promise"))?;
-        (value, hp, signal.map(|h| scope.get(h)), reader.map(|h| scope.get(h)))
+        (value, hp, signal.map(|h| scope.get(h)), reader.map(|h| scope.get(h)), replayable)
     };
     let r_p = vm.push_root(promise_val);
     let id = NEXT_FETCH_ID.fetch_add(1, Ordering::Relaxed);
@@ -486,7 +491,7 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
     let _ = net_worker_tx().send(NetWorkerMsg::Fetch(NetTaskCmd {
         id,
         req,
-        upload: has_upload.then(|| upload::Upload::new(id, event_tx.clone())),
+        upload: has_upload.then(|| upload::Upload::new(id, event_tx.clone(), replayable)),
         cancel_rx,
         pull_gate,
         event_tx,
@@ -500,7 +505,7 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
 /// Apply one `NetEvent` on the VM thread inside `EventLoop::run_until_idle`.
 pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
     match ev {
-        NetEvent::UploadPull { id, reply } => upload::pull(vm, id, reply),
+        NetEvent::UploadPull { id, hop, reply } => upload::pull(vm, id, hop, reply),
         NetEvent::UploadDone { id } => upload::done(vm, id),
         NetEvent::UploadFailed { id, reason } => {
             let hp = PENDING_FETCHES.with(|m| m.borrow_mut().get_mut(&id)?.promise.take());
@@ -1069,6 +1074,7 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
 
     let res = loop {
         let streaming = upload.is_some();
+        let replay = upload.as_ref().and_then(upload::Upload::next_hop);
         let hop_fut = send_single_hop(&cur_method, &cur_url, &cur_headers, cur_body.clone(), upload.take());
         let hop = tokio::select! {
             _ = &mut cancel_rx => {
@@ -1103,9 +1109,9 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                     }
                     RedirectMode::Manual => break (status, status_text, headers, body, pooled),
                     RedirectMode::Follow => {
-                        // @ref LLP 0019.003#47-node-and-web-streams — the
-                        // body has no replay source. Only 303 discards it.
-                        if streaming && status != 303 {
+                        // @ref LLP 0019.003#47-node-and-web-streams —
+                        // a caller-supplied stream has no replay source.
+                        if streaming && replay.is_none() && status != 303 {
                             let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
                                 id, message: "fetch failed".into(),
                             }));
@@ -1137,6 +1143,8 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                                          "content-language", "content-location", "transfer-encoding"] {
                                 let _ = cur_headers.delete(name);
                             }
+                        } else {
+                            upload = replay;
                         }
                         if cross_origin {
                             let _ = cur_headers.delete("authorization");

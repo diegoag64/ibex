@@ -278,7 +278,7 @@ export function init(host, handle, web) {
         throw cloneError("Stream must be transferred");
       } else if (web?.isBlob(x)) {
         const file = web.isFile(x);
-        fields.push(file ? FILE : BLOB, web.copyBlob(x), x.type);
+        fields.push(file ? FILE : BLOB, web.copyBlob(x,local), x.type);
         if (file) fields.push(x.name,x.lastModified);
       } else if (x instanceof DOMException && host.isNativeError(x)) {
         fields.push(EXCEPTION, String(x.name), String(x.message), String(x.stack || ""));

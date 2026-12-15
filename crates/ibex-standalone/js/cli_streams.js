@@ -32,10 +32,7 @@ export function init(host, handle, web) {
     const {ReadableStream} = globalThis;
     // @ref LLP 0019.003#47-node-and-web-streams — one network pull
     // permits one frame. The reader and any unconsumed tail stay here.
-    if (host.fetchUpload) web.installFetchUpload((body,headers,signal) => {
-      if (headers.has("transfer-encoding")) throw new TypeError("Invalid transfer-encoding header");
-      const length = headers.get("content-length");
-      if (length !== null && !/^\d+$/.test(length)) throw new TypeError("Invalid content-length");
+    function uploadReader(body,length,signal) {
       let remaining = length === null ? Infinity : Number(length);
       const reader = body.getReader();
       let tail, closed = false;
@@ -53,8 +50,8 @@ export function init(host, handle, web) {
             const item = await reader.read();
             if (closed) return;
             if (item.done) {
-              finish(false);
               if (remaining && length !== null) throw new TypeError("Request body length mismatch");
+              finish(false);
               return host.fetchUpload(id,null);
             }
             const chunk = item.value;
@@ -69,10 +66,28 @@ export function init(host, handle, web) {
           tail = tail.subarray(frame.length);
           host.fetchUpload(id,frame);
         } catch (cause) {
+          if (closed) return;
           finish(true);
           host.fetchUpload(id,undefined,new TypeError("fetch failed",{cause}));
         }
       };
+    }
+    if (host.fetchUpload) web.installFetchUpload((body,headers,signal,source) => {
+      if (headers.has("transfer-encoding")) throw new TypeError("Invalid transfer-encoding header");
+      const length = headers.get("content-length");
+      if (length !== null && !/^\d+$/.test(length)) throw new TypeError("Invalid content-length");
+      let read = uploadReader(body,length,signal);
+      let current = 0;
+      function pull(id,hop) {
+        if (id !== undefined && hop !== current) {
+          // An early redirect can arrive before the previous read finishes.
+          read();
+          read = uploadReader(source.stream(),length,signal);
+          current = hop;
+        }
+        return read(id);
+      }
+      return Object.defineProperty(pull,"replayable",{value:source !== null});
     });
     web.installIterableBody((source,method) => {
       const iterator = method.call(source);

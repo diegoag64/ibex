@@ -1262,6 +1262,46 @@ export function init(host, handle) {
   }
   if (Symbol.asyncDispose) FileHandle.prototype[Symbol.asyncDispose] = FileHandle.prototype.close;
   fsPromises.open = async (...args) => receive(await request(fsMod.open, args));
+  // @ref LLP 0019.003#41-file-io — capture the file version synchronously.
+  // A Blob can outlive any reader. Only hold a descriptor during one pull.
+  if (handle._ctx.standalone && typeof globalThis.Blob === "function") {
+    const {statSync} = fsMod, {open} = fsPromises;
+    fsMod.openAsBlob = function openAsBlob(path, options = {}) {
+      if (!options || typeof options !== "object" || Array.isArray(options))
+        throw handle._ctx.argumentTypeError("options","object",options);
+      const type = options.type ?? "";
+      if (typeof type !== "string") throw handle._ctx.argumentTypeError("options.type","string",type);
+      const name = toPathStr(path);
+      // Keep trailing separators and symlink/.. traversal for the OS.
+      const absolute = name && !pathMod.isAbsolute(name) ? proc.cwd() + pathMod.sep + name : name;
+      let initial;
+      try { initial = statSync(absolute,{bigint:true}); }
+      catch { throw fsError("ERR_INVALID_ARG_VALUE","Unable to open file as blob"); }
+      const unreadable = () => new DOMException("The blob could not be read","NotReadableError");
+      function check(stat) {
+        if (stat.dev !== initial.dev || stat.ino !== initial.ino ||
+            stat.size !== initial.size || stat.mtimeNs !== initial.mtimeNs) throw unreadable();
+      }
+      async function read(position,length) {
+        if (!initial.isFile()) throw unreadable();
+        let file;
+        try {
+          file = await open(absolute,"r");
+          check(await file.stat({bigint:true}));
+          const bytes = new Uint8Array(length);
+          for (let offset = 0; offset < length;) {
+            const {bytesRead} = await file.read(bytes,offset,length-offset,position+offset);
+            if (!bytesRead) throw unreadable();
+            offset += bytesRead;
+          }
+          check(await file.stat({bigint:true}));
+          return bytes;
+        } catch { throw unreadable(); }
+        finally { if (file) await file.close(); }
+      }
+      return Promise.resolve(handle._ctx.webStreams.createFileBlob(Number(initial.size),type,read));
+    };
+  }
   for (const name of ["readFile","writeFile","appendFile"]) {
     fsPromises[name] = async (file,...args) => {
       if (file instanceof FileHandle) return file[name](...args);

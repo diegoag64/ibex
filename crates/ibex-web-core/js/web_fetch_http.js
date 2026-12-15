@@ -16,6 +16,14 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   const UTF8_ENC = new TextEncoder();
   const UTF8_DEC = new TextDecoder("utf-8");
 
+  function blobBody(blob, contentType) {
+    const store = dataInternal.blobGetBytes(blob);
+    if (store instanceof dataInternal.BlobRanges) {
+      return { stream: store.stream(), bytes: null, contentType, source: store };
+    }
+    return { stream: null, bytes: store.slice(), contentType };
+  }
+
   function extractBody(object) {
     if (object === null || object === undefined) {
       return { stream: null, bytes: null, contentType: null };
@@ -24,12 +32,30 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       return { stream: object, bytes: null, contentType: null };
     }
     if (dataInternal.blobIsBlob(object)) {
-      const bytes = dataInternal.blobGetBytes(object).slice();
-      const ct = object.type ? object.type : null;
-      return { stream: null, bytes, contentType: ct };
+      return blobBody(object, object.type || null);
     }
     if (dataInternal.formDataIsFormData(object)) {
       const entries = dataInternal.formDataGetEntries(object);
+      if (entries.some(row => row[1] && dataInternal.blobIsBlob(row[4]))) {
+        // Ask the same encoder for the framing around empty payloads. Join
+        // those ranges and the actual files without reading any file here.
+        const files = [];
+        for (const row of entries) {
+          if (row[1]) {
+            files.push(row[4]);
+            row[4] = new Uint8Array(0);
+          }
+        }
+        const [type, framing, ...offsets] = bridge.encodeMultipart(entries, true);
+        const parts = [];
+        let start = 0;
+        for (let i = 0; i < files.length; i++) {
+          parts.push(framing.subarray(start, offsets[i]), files[i]);
+          start = offsets[i];
+        }
+        parts.push(framing.subarray(start));
+        return blobBody(new Blob(parts), type);
+      }
       const res = bridge.encodeMultipart(entries);
       return { stream: null, bytes: res[1], contentType: res[0] };
     }
@@ -262,6 +288,11 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         r.#type = respType ?? "default";
         r.#headers = dataInternal.headersMakeImmutable(headerPairs ?? []);
         if (bodyBytesOrNull !== null && bodyBytesOrNull !== undefined && !bridge.isNullBodyStatus(status)) {
+          if (streamsInternal.isReadableStream(bodyBytesOrNull)) {
+            r.#body = bodyBytesOrNull;
+            r.#hadBody = true;
+            return r;
+          }
           const u8 = bodyBytesOrNull instanceof Uint8Array
             ? bodyBytesOrNull.slice()
             : new Uint8Array(bodyBytesOrNull).slice();
@@ -506,6 +537,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     #keepalive = false;
     #body = null;
     #bodyBytes = null;
+    #bodySource = null;
     #hadBody = false;
     #bodyUsed = false;
 
@@ -517,6 +549,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           throw new TypeError("Failed to execute 'fetch': Request body has already been used.");
         }
         let upload = null;
+        let headers = req.#headers;
         if (req.#body !== null && streamsInternal.isReadableStreamLocked(req.#body)) {
           throw new TypeError("Request body is locked");
         }
@@ -524,7 +557,11 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           if (!allowUpload || !takeUpload) {
             throw new TypeError("Failed to execute 'fetch': Streaming Request bodies are not yet supported on sync transport.");
           }
-          if (!req.#url.startsWith("blob:")) upload = takeUpload(req.#body,req.#headers,req.#signal);
+          if (req.#bodySource && !headers.has("content-length")) {
+            headers = new Headers(headers);
+            headers.append("content-length", String(req.#bodySource.byteLength));
+          }
+          if (!req.#url.startsWith("blob:")) upload = takeUpload(req.#body,headers,req.#signal,req.#bodySource);
         }
         const body = req.#bodyBytes;
         if (req.#body !== null || req.#bodyBytes !== null) {
@@ -540,7 +577,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         return {
           method: req.#method,
           url: req.#url,
-          headers: dataInternal.headersGetRawEntries(req.#headers),
+          headers: dataInternal.headersGetRawEntries(headers),
           body,
           upload,
           redirect: req.#redirect,
@@ -662,7 +699,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       if (initBody !== null) {
         const extracted = extractBody(initBody);
         bodyStream = extracted.stream;
-        if (iterableBody && bodyStream !== null) {
+        if (Object.hasOwn(extracted, "source")) this.#bodySource = extracted.source;
+        if (iterableBody && bodyStream !== null && !this.#bodySource) {
           if (keepalive) throw new TypeError("keepalive");
           if (duplex === undefined) throw new TypeError("RequestInit: duplex option is required when sending a body.");
           if (mode !== "cors" && mode !== "same-origin") throw new TypeError("Invalid mode for streaming request body");
@@ -683,6 +721,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         }
         bodyStream = input.#body;
         bodyBytes = input.#bodyBytes;
+        this.#bodySource = input.#bodySource;
         input.#body = null;
         input.#bodyBytes = null;
         input.#bodyUsed = true;
@@ -757,6 +796,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       });
       cloned.#body = bodyClone;
       cloned.#bodyBytes = this.#bodyBytes ? this.#bodyBytes.slice() : null;
+      cloned.#bodySource = this.#bodySource;
       cloned.#hadBody = this.#hadBody;
       return cloned;
     }
@@ -822,15 +862,26 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       isFile: dataInternal.fileIsFile,
       isUncloneable: x => requestIsRequest(x) || responseIsResponse(x) ||
         dataInternal.headersIsHeaders(x) || dataInternal.formDataIsFormData(x),
-      copyBlob: value => dataInternal.blobGetBytes(value).slice().buffer,
+      createFileBlob: dataInternal.createFileBlob,
+      copyBlob(value, local) {
+        const store = dataInternal.blobGetBytes(value);
+        if (!(store instanceof dataInternal.BlobRanges)) return store.slice().buffer;
+        // A local slice or composite can share immutable parts. Never
+        // serialize the host's reader into another worker.
+        if (local && !store.direct) return value;
+        throw Object.assign(new TypeError("Invalid state: File-backed Blobs are not cloneable"),
+          { code: "ERR_INVALID_STATE" });
+      },
       // @ref LLP 0019.003#31-paths — return an ordinary immutable fetch
       // response. The URL registry stays in the standalone host.
       blobResponse(blob,start,end,url,partial) {
         const bytes = dataInternal.blobGetBytes(blob);
         const headers = [["content-length",String(end-start)],["content-type",blob.type]];
-        if (partial) headers.push(["content-range","bytes " + start + "-" + (end-1) + "/" + bytes.length]);
+        if (partial) headers.push(["content-range","bytes " + start + "-" + (end-1) + "/" + bytes.byteLength]);
+        const body = bytes instanceof dataInternal.BlobRanges
+          ? (partial ? bytes.slice(start,end) : bytes).stream() : bytes.subarray(start,end);
         return responseMakeInternal(partial ? 206 : 200,partial ? "Partial Content" : "OK",
-          url,false,headers,bytes.subarray(start,end),"basic");
+          url,false,headers,body,"basic");
       },
     },
     responseMakeInternal,

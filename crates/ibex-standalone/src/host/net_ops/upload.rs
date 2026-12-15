@@ -6,6 +6,7 @@ use ibex_web_core::{AbortHookId, register_abort_hook, unregister_abort_hook};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::task::{Context, Poll, ready};
 use tokio::sync::oneshot;
@@ -16,6 +17,7 @@ pub(super) type Reply = oneshot::Sender<Chunk>;
 /// Only the VM thread touches the reader or resolves the pending pull.
 pub(super) struct Reader {
     callback: HostRoot,
+    hop: u32,
     waiting: Option<Reply>,
     abort: Option<AbortHookId>,
 }
@@ -38,6 +40,7 @@ impl Reader {
         });
         Self {
             callback: vm.pin_host_root(callback, 0),
+            hop: 0,
             waiting: None,
             abort,
         }
@@ -57,10 +60,14 @@ impl Reader {
     }
 }
 
-pub(super) fn pull(vm: &mut Vm, id: u64, reply: Reply) {
+pub(super) fn pull(vm: &mut Vm, id: u64, hop: u32, reply: Reply) {
     let callback = PENDING_FETCHES.with(|fetches| {
         let mut map = fetches.borrow_mut();
         let reader = map.get_mut(&id)?.upload.as_mut()?;
+        if hop < reader.hop {
+            return None;
+        }
+        reader.hop = hop;
         let callback = vm.read_host_root(&reader.callback)?;
         reader.waiting = Some(reply);
         Some(callback)
@@ -68,7 +75,11 @@ pub(super) fn pull(vm: &mut Vm, id: u64, reply: Reply) {
     // Reader code may re-enter fetch(), even synchronously.
     if let Some(callback) = callback
         && vm
-            .call_value(callback, Value::UNDEFINED, &[Value::from_f64(id as f64)])
+            .call_value(
+                callback,
+                Value::UNDEFINED,
+                &[Value::from_f64(id as f64), Value::from_f64(hop as f64)],
+            )
             .is_err()
     {
         drop(take_reply(id));
@@ -121,21 +132,38 @@ pub(super) fn done(vm: &mut Vm, id: u64) {
     }
 }
 
-/// A single-use request body. Each poll with no outstanding read grants
-/// one frame of credit. Dropping the body also wakes a stalled JS reader.
-pub(super) struct Upload {
+// @ref LLP 0019.003#47-node-and-web-streams — retain the callback until
+// the last hop releases it, even if Hyper finishes before response headers.
+struct Session {
     id: u64,
     events: Sender<HostEvent>,
+}
+
+/// One frame of credit per poll. Only a Blob source permits another hop.
+pub(super) struct Upload {
+    session: Arc<Session>,
+    hop: u32,
+    replayable: bool,
     pending: Option<oneshot::Receiver<Chunk>>,
 }
 
 impl Upload {
-    pub(super) fn new(id: u64, events: Sender<HostEvent>) -> Self {
+    pub(super) fn new(id: u64, events: Sender<HostEvent>, replayable: bool) -> Self {
         Self {
-            id,
-            events,
+            session: Arc::new(Session { id, events }),
+            hop: 0,
+            replayable,
             pending: None,
         }
+    }
+
+    pub(super) fn next_hop(&self) -> Option<Self> {
+        self.replayable.then(|| Self {
+            session: self.session.clone(),
+            hop: self.hop + 1,
+            replayable: true,
+            pending: None,
+        })
     }
 }
 
@@ -151,8 +179,13 @@ impl Body for Upload {
         let pending = this.pending.get_or_insert_with(|| {
             let (reply, rx) = oneshot::channel();
             let _ = this
+                .session
                 .events
-                .send(HostEvent::Net(NetEvent::UploadPull { id: this.id, reply }));
+                .send(HostEvent::Net(NetEvent::UploadPull {
+                    id: this.session.id,
+                    hop: this.hop,
+                    reply,
+                }));
             rx
         });
         let result = ready!(Pin::new(pending).poll(cx));
@@ -162,7 +195,7 @@ impl Body for Upload {
     }
 }
 
-impl Drop for Upload {
+impl Drop for Session {
     fn drop(&mut self) {
         let _ = self
             .events

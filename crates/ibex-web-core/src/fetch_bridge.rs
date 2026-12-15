@@ -240,6 +240,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let Some(arr_ptr) = arr_v.as_ptr().filter(|_| arr_v.is_object()) else {
                 return Err(vm.make_type_error("encodeMultipart expects entries array"));
             };
+            let streaming = arg(1).as_bool() == Some(true);
             let mut scope = vm.root_scope();
             let h_arr = scope.root(arr_v);
             let n = array_len(scope.vm_ref(), arr_ptr);
@@ -282,8 +283,13 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 use core::fmt::Write;
                 let _ = write!(&mut boundary, "{b:02x}");
             }
-            let (ct, body) = fd.encode_multipart(&boundary);
-            let res = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+            let mut offsets = Vec::new();
+            let (ct, body) = if streaming {
+                fd.encode_multipart_with_offsets(&boundary, |offset| offsets.push(offset))
+            } else {
+                fd.encode_multipart(&boundary)
+            };
+            let res = alloc_array(scope.vm(), 2 + offsets.len(), ElementsKind::PackedValues)
                 .map_err(|_| scope.vm().make_range_error("out of memory"))?;
             let h_res = scope.root(Value::from_object(res));
             let ct_s = scope
@@ -297,6 +303,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let u8_live = scope.get(h_u8);
             let res_p = scope.get_ptr(h_res);
             let _ = array_push(scope.vm(), res_p, u8_live);
+            for offset in offsets {
+                let res_p = scope.get_ptr(h_res);
+                let _ = array_push(scope.vm(), res_p, Value::from_f64(offset as f64));
+            }
             Ok(scope.get(h_res))
         }
         OP_DECODE_MULTIPART => {
