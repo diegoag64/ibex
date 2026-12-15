@@ -592,6 +592,17 @@
     OP_LABEL(OP_CALL2, call2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT && regs[ip[4]] == UINT64_C(0x4000000000000000)) {
+            uint64_t header;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            uint64_t x = regs[ip[3]];
+            if ((header & UINT64_C(0xffffffff000000ff)) == (((uint64_t)BID_MATH_POW << 32) | CELL_NATIVE_FN)
+                    && x < FIRST_TAG_BITS) {
+                double value = u64_to_f64(x);
+                regs[dst] = f64_to_u64(value * value);
+                NEXT_AT(ip + OP_LEN_CALL2);
+            }
+        }
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
             new_regs[0] = regs[ip[3]];
             new_regs[1] = regs[ip[4]];
@@ -693,6 +704,21 @@
             }
         }
 #endif
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
+            uint64_t header;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            uint32_t bid = (uint32_t)(header >> 32);
+            if ((uint8_t)header == CELL_NATIVE_FN && (bid == BID_MATH_MIN || bid == BID_MATH_MAX)) {
+                uint64_t a = regs[ip[4]], b = regs[ip[5]];
+                if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) {
+                    double x = u64_to_f64(a), y = u64_to_f64(b);
+                    if (x != x || y != y) regs[dst] = CANONICAL_NAN_BITS;
+                    else if (x == y) regs[dst] = bid == BID_MATH_MIN ? (a | b) : (a & b);
+                    else regs[dst] = (bid == BID_MATH_MIN ? x < y : x > y) ? a : b;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS2);
+                }
+            }
+        }
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS2, dst, OP_LEN_CALL_THIS2, 2u, 1, {
             new_regs[0] = regs[ip[4]];
             new_regs[1] = regs[ip[5]];
