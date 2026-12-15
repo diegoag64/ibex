@@ -73,9 +73,10 @@ Split `crates/ibex-vm/src/json.rs` (currently 1,400 lines) cleanly at its natura
 
 The compact JSON writer keeps its integer path. For other finite numbers it
 writes the shortest ECMAScript decimal directly from a stack buffer into the
-output. Runtime number-to-string conversion and compiler numeric property keys
-use the same `zmij_ecma` formatter, including ties between equally short
-decimals.
+output. Runtime number-to-string conversion (`format_js_f64`), compiler numeric
+property keys, and `Number.prototype.toExponential()` share the same
+stack-allocated `zmij_ecma` formatter, matching `Number::toString` ties-to-even
+rounding on exact midpoints.
 
 ### 1.3 Part 1 Acceptance Criteria
 - `j3-json-1m` improves substantially on both Linux x86-64 and Apple M5 Pro (targeting `<= 1.6 ms` on M5 Pro, `>= 2×` faster than `3.19 ms`), with zero regressions on small/nested/escaped/Unicode JSON.

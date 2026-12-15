@@ -16,7 +16,7 @@ use crate::object::{
     put_own_prop_unchecked, set_prototype_of,
 };
 use crate::proxy::is_callable;
-use crate::string::{js_f64_to_string, string_parts};
+use crate::string::{F64FmtBuffer, format_js_f64, js_f64_to_string, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind};
 use ibex_value::{HeapPtr32, Value};
@@ -365,15 +365,36 @@ fn format_exponential_auto(x: f64) -> String {
         return "0e+0".to_string();
     }
     let sign = if x < 0.0 { "-" } else { "" };
-    let ax = x.abs();
-    let raw = format!("{ax:e}");
-    let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
-    let exp: i32 = exp_str.parse().unwrap_or(0);
-    if exp >= 0 {
-        format!("{sign}{mant}e+{exp}")
-    } else {
-        format!("{sign}{mant}e{exp}")
+    let mut buf = F64FmtBuffer::new();
+    let s = format_js_f64(x.abs(), &mut buf);
+    if s.contains('e') {
+        return format!("{sign}{s}");
     }
+    let mut digs_buf = [0u8; 24];
+    let (digs, exp): (&str, i32) = if let Some(frac) = s.strip_prefix("0.") {
+        let lz = frac.bytes().take_while(|&b| b == b'0').count();
+        (&frac[lz..], -((lz + 1) as i32))
+    } else if let Some(dot) = s.find('.') {
+        let mut len = 0usize;
+        for b in s.bytes() {
+            if b != b'.' {
+                digs_buf[len] = b;
+                len += 1;
+            }
+        }
+        (core::str::from_utf8(&digs_buf[..len]).expect("ASCII"), (dot - 1) as i32)
+    } else {
+        (s.trim_end_matches('0'), (s.len() - 1) as i32)
+    };
+    let mut out = String::with_capacity(28);
+    out.push_str(sign);
+    out.push(digs.as_bytes()[0] as char);
+    if digs.len() > 1 {
+        out.push('.');
+        out.push_str(&digs[1..]);
+    }
+    let _ = core::fmt::write(&mut out, format_args!("e{}{exp}", if exp >= 0 { "+" } else { "" }));
+    out
 }
 
 /// ES2024 §21.1.3.5 `Number.prototype.toPrecision(precision)`
