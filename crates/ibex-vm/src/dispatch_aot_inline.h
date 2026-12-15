@@ -8,6 +8,17 @@
 #ifndef IBEX_DISPATCH_AOT_INLINE_H
 #define IBEX_DISPATCH_AOT_INLINE_H
 
+/* @ref LLP 0031.020#revised-ownership-boundary — only record commits can
+ * have allocated within this continuous range, and no slot has escaped. */
+IBEX_ALWAYS_INLINE int aot_private_number(uint32_t sv, uint32_t floor, uint32_t bytes) {
+    return (sv & STAG_MASK) == STAG_BOXED_DOUBLE && (sv - floor) < bytes;
+}
+
+IBEX_ALWAYS_INLINE void aot_update_number(uint8_t *cage, uint32_t sv, double value) {
+    uint64_t bits = f64_to_u64(value);
+    memcpy(cage + (sv & ~STAG_MASK) + OFF_BD_VALUE, &bits, 8);
+}
+
 /* @ref LLP 0004#inline-direct-instanceof-probe-2026-12-14 — bounded prototype
  * walk (up to 8 hops) and primitive LHS inline; the shared cache certifies
  * default @@hasInstance without caching the slot value. */
