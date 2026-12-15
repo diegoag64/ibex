@@ -6,7 +6,6 @@
 use crate::coerce::{to_number, to_string_val};
 use crate::collections::SYM_ITERATOR;
 use crate::object::{get_prop_result, to_int32};
-use crate::string::js_f64_to_string;
 use crate::typed_array::{
     alloc_typed_array, alloc_typed_array_view_with_auto, is_typed_array_detached,
     require_typed_array, typed_array_effective_len, typed_array_elem_size, typed_array_get_val,
@@ -24,22 +23,7 @@ pub fn is_bigint_ta_kind(kind: TypedArrayKind) -> bool {
 /// ES2024 §7.1.21 `CanonicalNumericIndexString(argument)`.
 #[inline]
 pub fn canonical_numeric_index_string(s: &str) -> Option<f64> {
-    if s == "-0" {
-        return Some(-0.0);
-    }
-    if s.is_empty() {
-        return None;
-    }
-    let first = s.as_bytes()[0];
-    if !first.is_ascii_digit() && first != b'-' && first != b'N' && first != b'I' {
-        return None;
-    }
-    let n = crate::string::js_str_to_f64(s);
-    if js_f64_to_string(n) == s {
-        Some(n)
-    } else {
-        None
-    }
+    crate::subsystems::canonical_numeric_index_string(s)
 }
 
 /// ES2024 §10.4.5.9 `IsValidIntegerIndex(O, index)` returning valid `usize` index if in bounds.

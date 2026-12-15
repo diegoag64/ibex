@@ -12,7 +12,7 @@ use crate::json::{write_escaped_ascii, write_i64};
 use crate::object::{alloc_object_with_proto, proto_chain_has_prop, put_own_prop_unchecked};
 use crate::root::VmScratch;
 use crate::shape::{PROP_ENUMERABLE, SHAPE_FLAG_DICT, SHAPE_FLAG_HAS_ACCESSOR};
-use crate::string::{heap_string_to_rust, js_f64_to_string, string_parts};
+use crate::string::{F64FmtBuffer, format_js_f64, heap_string_to_rust, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{
     ArrayCell, CellHeader, CellKind, DoubleArrayCell, ObjectCell, SmallValueArrayCell,
@@ -336,7 +336,8 @@ pub fn json_stringify_full(
                     let v = scope.vm();
                     Some(unsafe { v.roots.atoms.intern_heap_string(&v.heap, item.as_ptr().unwrap()) })
                 } else if let Some(n) = item.as_f64() {
-                    Some(scope.vm().roots.atoms.intern(&js_f64_to_string(n)))
+                    let mut buf = F64FmtBuffer::new();
+                    Some(scope.vm().roots.atoms.intern(format_js_f64(n, &mut buf)))
                 } else if let Some(prim) =
                     crate::es2024_ops::unbox_primitive(scope.vm_ref(), item)
                     && (prim.is_string() || prim.is_number())

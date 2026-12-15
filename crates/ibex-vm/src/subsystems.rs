@@ -266,7 +266,8 @@ pub fn canonical_numeric_index_string(s: &str) -> Option<f64> {
         return None;
     }
     let n = crate::string::js_str_to_f64(s);
-    if crate::string::js_f64_to_string(n) == s {
+    let mut buf = crate::string::F64FmtBuffer::new();
+    if crate::string::format_js_f64(n, &mut buf) == s {
         Some(n)
     } else {
         None

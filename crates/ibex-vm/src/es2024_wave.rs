@@ -16,7 +16,7 @@ use crate::object::{
     put_own_prop_unchecked, set_prototype_of,
 };
 use crate::proxy::is_callable;
-use crate::string::{js_f64_to_string, string_parts};
+use crate::string::{F64FmtBuffer, format_js_f64, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind};
 use ibex_value::{HeapPtr32, Value};
@@ -286,8 +286,10 @@ fn builtin_number_to_exponential(vm: &mut Vm, this: Value, arg0: Value) -> Resul
         Some(to_integer_or_infinity(vm, arg0)?)
     };
     if !x.is_finite() {
-        let s = js_f64_to_string(x);
-        let p = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+        let mut buf = F64FmtBuffer::new();
+        let p = vm
+            .alloc_str(format_js_f64(x, &mut buf))
+            .map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(p));
     }
     let out = match f_val {
@@ -364,14 +366,18 @@ fn format_exponential_fixed(x: f64, digits: usize) -> String {
 fn builtin_number_to_precision(vm: &mut Vm, this: Value, arg0: Value) -> Result<Value, Value> {
     let x = unbox_number(vm, this, "Number.prototype.toPrecision")?;
     if arg0.is_undefined() {
-        let s = js_f64_to_string(x);
-        let p = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+        let mut buf = F64FmtBuffer::new();
+        let p = vm
+            .alloc_str(format_js_f64(x, &mut buf))
+            .map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(p));
     }
     let p_num = to_integer_or_infinity(vm, arg0)?;
     if !x.is_finite() {
-        let s = js_f64_to_string(x);
-        let p = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+        let mut buf = F64FmtBuffer::new();
+        let p = vm
+            .alloc_str(format_js_f64(x, &mut buf))
+            .map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(p));
     }
     if !(1.0..=100.0).contains(&p_num) {
