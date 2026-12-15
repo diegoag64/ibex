@@ -886,12 +886,11 @@ fn install_cli_host_inner(
     #[cfg(not(feature = "crypto"))]
     let _ = enable_crypto;
 
-    // Wrap only the default stdio sink before console is frozen. Embedders keep
-    // the VM's structured logging contract and diagnostic limits.
-    if vm.host_env.console.is_none() && vm.print_sink.is_none() {
-        run_shim_init(vm, CLI_CONSOLE_IBC, &[Value::from_bool(standalone)])?;
-    }
     let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
+    // Wrap only the default stdio sink before console is frozen.
+    if vm.host_env.console.is_none() && vm.print_sink.is_none() {
+        proc_ops::install_console(vm, standalone, mod_id)?;
+    }
     // @ref LLP 0019.003#3-built-in-identity-and-discovery — install the standalone
     // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
     if standalone {
@@ -974,6 +973,7 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
+        ("collectionKind", proc_ops::OP_COLLECTION),
         ("isNativeError", proc_ops::OP_NATIVE_ERROR),
         ("isProxy", proc_ops::OP_IS_PROXY),
         ("callSites", proc_ops::OP_CALL_SITES),
@@ -1268,7 +1268,7 @@ fn dispatch_cli_host(
         | 45..=46
         | 48
         | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK | proc_ops::OP_NATIVE_ERROR
-        | proc_ops::OP_IS_PROXY
+        | proc_ops::OP_IS_PROXY | proc_ops::OP_COLLECTION
         | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
         | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
             proc_ops::dispatch_proc(vm, args, op)

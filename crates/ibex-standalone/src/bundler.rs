@@ -417,6 +417,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:util/types", &[
         "isModuleNamespaceObject","isNativeError","isProxy","isDate","isRegExp","isPromise","isArrayBuffer","isSharedArrayBuffer",
         "isAnyArrayBuffer","isArrayBufferView","isDataView","isTypedArray","isKeyObject",
+        "isMap","isSet","isWeakMap","isWeakSet","isMapIterator","isSetIterator",
         "isInt8Array","isUint8Array","isUint8ClampedArray","isInt16Array","isUint16Array",
         "isInt32Array","isUint32Array","isFloat16Array","isFloat32Array","isFloat64Array",
         "isBigInt64Array","isBigUint64Array",

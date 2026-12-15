@@ -464,6 +464,14 @@ export function init(host, handle, listenerAccess, comparisons) {
       isProxy: value => value !== processEnv && !moduleNamespaces.has(value) && host.isProxy(value),
       isModuleNamespaceObject: value => moduleNamespaces.has(value),
       isKeyObject: handle._ctx.isKeyObject ?? (() => false),
+      // @ref LLP 0019.003#3-built-in-identity-and-discovery — InspectContainer
+      // reads the internal kind even if the prototype or tag has changed.
+      isMap: value => host.collectionKind(value) === 1,
+      isSet: value => host.collectionKind(value) === 2,
+      isMapIterator: value => { const k=host.collectionKind(value); return k===3 || k===4; },
+      isSetIterator: value => { const k=host.collectionKind(value); return k===5 || k===6; },
+      isWeakMap: value => host.collectionKind(value) === 7,
+      isWeakSet: value => host.collectionKind(value) === 8,
       isArrayBufferView: ArrayBuffer.isView,
       isTypedArray: x => viewType.call(x) !== undefined,
       isDataView: x => ArrayBuffer.isView(x) && viewType.call(x) === undefined,
@@ -1436,6 +1444,10 @@ export function init(host, handle, listenerAccess, comparisons) {
       bind();
       if (globalThis.__ibex_snapshotting) pending.push(bind);
       if (record) {
+        // @ref LLP 0019.003#6-source-loader — packages call module.require
+        // through aliases. Keep the compiler's live record and inherit the
+        // closed host's Module methods, including in restored snapshots.
+        Object.setPrototypeOf(record, Module.prototype);
         record.loaded = false;
       } else {
         target.resolve = function resolve(specifier) {

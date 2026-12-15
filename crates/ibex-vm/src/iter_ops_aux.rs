@@ -2,6 +2,44 @@
 
 use super::*;
 
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — inspect collection
+/// cursors by their internal kind, even after exhaustion or a prototype change.
+pub fn collection_iterator_kind(vm: &Vm, value: Value) -> Option<IterKind> {
+    let ptr = value.as_ptr().filter(|_| value.is_object())?;
+    // SAFETY: no allocation or reentry during the header and slot reads.
+    let header = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if header.kind() != Some(CellKind::Object) || !vm.shapes.is_iterator(header.extra) {
+        return None;
+    }
+    let kind = read_own_slot(vm, ptr, 2).as_f64()? as i32;
+    match iter_kind_from_u8((kind & !ITER_EXHAUSTED_BIT) as u8)? {
+        k @ (IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries
+            | IterKind::SetValues | IterKind::SetEntries) => Some(k),
+        _ => None,
+    }
+}
+
+/// Give diagnostic consumers an independent cursor. Let normal iteration
+/// handle deleted entries and a clear since the previous next() call.
+pub fn copy_collection_iterator(vm: &mut Vm, value: Value) -> Result<Option<Value>, OutOfMemory> {
+    let Some(kind) = collection_iterator_kind(vm, value) else { return Ok(None) };
+    let ptr = value.as_ptr().unwrap();
+    let target = read_own_slot(vm, ptr, 0);
+    if !target.is_object() {
+        return Ok(None); // exhausted cursors no longer retain the collection
+    }
+    let mut scope = vm.root_scope();
+    let original = scope.root(value);
+    let copy = make_iterator_obj(scope.vm(), kind, target)?;
+    let cursor = scope.root(copy);
+    for slot in [1, 3] {
+        let state = read_own_slot(scope.vm_ref(), scope.get_ptr(original), slot);
+        let dest = scope.get_ptr(cursor);
+        crate::object::write_own_slot(scope.vm(), dest, slot, state)?;
+    }
+    Ok(Some(scope.get(cursor)))
+}
+
 /// Allocate the null-prototype `{ index, input, groups }` props object for a RegExp match array
 /// using a pre-cached shape (zero atom interning or shape transitions per match).
 pub fn alloc_match_props_obj(

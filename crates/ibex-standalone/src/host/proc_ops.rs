@@ -86,6 +86,7 @@ pub const OP_RSS: u16 = 129;
 pub const OP_INSPECT_HOOK: u16 = 138;
 pub const OP_NATIVE_ERROR: u16 = 142;
 pub const OP_IS_PROXY: u16 = 147;
+pub const OP_COLLECTION: u16 = 168;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 #[cfg(unix)]
@@ -187,6 +188,98 @@ pub(super) fn read_js_string_array(vm: &mut Vm, val: Value) -> Result<Vec<String
     }
     vm.pop_roots(r);
     Ok(out)
+}
+
+pub(super) fn install_console(vm: &mut Vm, standalone: bool, mod_id: u16) -> Result<(), VmError> {
+    let preview = if standalone {
+        Value::from_object(ibex_vm::alloc_external_native_fn(vm, "collectionKind", mod_id, OP_COLLECTION)
+            .map_err(|_| VmError::OutOfMemory)?)
+    } else {
+        Value::UNDEFINED
+    };
+    super::run_shim_init(vm, super::CLI_CONSOLE_IBC, &[Value::from_bool(standalone), preview])?;
+    Ok(())
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — never call back
+// into JS while the formatter holds references into the moving heap.
+// Flat records and dense primitive arrays still use a single native call.
+enum InspectContainer {
+    Properties = 0,
+    Map = 1,
+    Set = 2,
+    MapEntries = 3,
+    MapIterator = 4,
+    SetEntries = 5,
+    SetIterator = 6,
+    WeakMap = 7,
+    WeakSet = 8,
+}
+
+fn collection_kind(vm: &Vm, value: Value, kind: ibex_heap::CellKind) -> Option<InspectContainer> {
+    use ibex_heap::CellKind;
+    use ibex_vm::callbacks::IterKind;
+    Some(match kind {
+        CellKind::Map => InspectContainer::Map,
+        CellKind::Set => InspectContainer::Set,
+        CellKind::WeakMap => InspectContainer::WeakMap,
+        CellKind::WeakSet => InspectContainer::WeakSet,
+        CellKind::Object => match ibex_vm::iter_ops::collection_iterator_kind(vm, value)? {
+            IterKind::MapEntries => InspectContainer::MapEntries,
+            IterKind::MapKeys | IterKind::MapValues => InspectContainer::MapIterator,
+            IterKind::SetEntries => InspectContainer::SetEntries,
+            IterKind::SetValues => InspectContainer::SetIterator,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) -> Option<InspectContainer> {
+    use ibex_heap::{CellHeader, CellKind};
+    use ibex_vm::array::{array_get, array_has, array_len};
+    use ibex_vm::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
+
+    let ptr = value.as_ptr().filter(|_| value.is_object())?;
+    // SAFETY: the value is a live object argument. Copy its header before
+    // examining the shape. No heap references survive this call.
+    let header = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    match header.kind()? {
+        kind @ (CellKind::Map | CellKind::Set) => collection_kind(vm, value, kind),
+        CellKind::Closure | CellKind::NativeFn => Some(InspectContainer::Properties),
+        CellKind::Array => {
+            let expand = detailed || !ibex_vm::object_es2024::aux_props_of(vm, ptr).is_null()
+                || ibex_vm::es2024_ops::prototype_of(vm, value) != vm.roots.intrinsics.array_proto
+                || (0..array_len(vm, ptr).min(limit))
+                    .any(|i| !array_has(vm, ptr, i) || array_get(vm, ptr, i).is_object());
+            expand.then_some(InspectContainer::Properties)
+        }
+        CellKind::Object => {
+            if vm.shapes.is_iterator(header.extra) {
+                return collection_kind(vm, value, CellKind::Object);
+            }
+            if ibex_vm::es2024_ops::object_to_string_special_tag(vm, value).is_some() {
+                return None;
+            }
+            if detailed {
+                return Some(InspectContainer::Properties);
+            }
+            for (atom, desc) in vm.shapes.own_keys_in_order(header.extra) {
+                if desc.attrs & PROP_ENUMERABLE == 0 || vm.roots.atoms.is_internal_atom(atom) {
+                    continue;
+                }
+                if vm.roots.atoms.symbol_for_atom(atom).is_some()
+                    || vm.roots.atoms.get_str(atom) == "__proto__"
+                    || desc.attrs & PROP_ACCESSOR == 0
+                        && ibex_vm::object::read_own_slot(vm, ptr, desc.slot).is_object()
+                {
+                    return Some(InspectContainer::Properties);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — resolve the caller in its original source file.
@@ -480,6 +573,20 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         // @ref LLP 0019.003#3-built-in-identity-and-discovery — match
         // the internal slot without looking up Symbol.toStringTag.
+        OP_COLLECTION => {
+            let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if args.get(1) == Some(&Value::TRUE) {
+                return ibex_vm::iter_ops::copy_collection_iterator(vm, value)
+                    .map(|v| v.unwrap_or(Value::UNDEFINED))
+                    .map_err(|_| throw_io(vm, "Cannot preview collection iterator"));
+            }
+            let kind = value.as_ptr().filter(|_| value.is_object()).and_then(|ptr| {
+                // SAFETY: only read the live argument's header, without allocation.
+                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader)).kind() }
+            });
+            let id = kind.and_then(|k| collection_kind(vm, value, k)).map_or(0, |k| k as u8);
+            Ok(Value::from_f64(id as f64))
+        }
         OP_IS_PROXY => {
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
             Ok(Value::from_bool(ibex_vm::proxy::is_proxy(vm, value)))
@@ -517,6 +624,14 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 ..Default::default()
             };
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            // The optional result slot requests a standalone descriptor walk.
+            // Otherwise return the regular bounded string, including for
+            // native objects and opaque proxies.
+            if let Some(detailed) = args.get(7).and_then(|v| v.as_bool())
+                && let Some(kind) = inspect_container(vm, value, detailed, opts.max_array_items)
+            {
+                return Ok(Value::from_f64(kind as u8 as f64));
+            }
             let layout = ibex_vm::inspect_fmt::InspectLayout {
                 break_length: limit(5, 80, opts.max_bytes),
                 numeric_separator: args.get(6).and_then(|v| v.as_bool()).unwrap_or(false),

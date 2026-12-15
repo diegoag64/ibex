@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — preserve the VM's inert object
 // inspector, but keep regular standalone string output free of diagnostic truncation.
-export function init(standalone) {
+export function init(standalone, collectionKind) {
   // Set enumerability before lockdown makes global descriptors permanent.
   // Leave any globals supplied by the application alone.
   for (const key of [
@@ -19,7 +19,7 @@ export function init(standalone) {
   }
   if (Object.isFrozen(console)) return;
   if (standalone && Object.getOwnPropertyDescriptor(globalThis,"console")?.configurable) {
-    installConsole();
+    installConsole(collectionKind);
     return;
   }
   for (const method of ["log", "info", "debug", "warn", "error"]) {
@@ -46,7 +46,7 @@ export function init(standalone) {
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — the standalone
 // console follows process streams. Install before lockdown and resolve the
 // streams lazily so a restored CLI snapshot uses its own descriptors.
-function installConsole() {
+function installConsole(collectionKind) {
   const state = Symbol("console state");
   const util = () => globalThis.__ibex_node_modules["node:util"];
   function invalid(code,message,C = TypeError) {
@@ -213,7 +213,7 @@ function installConsole() {
       if (properties !== undefined && !Array.isArray(properties))
         invalid("ERR_INVALID_ARG_TYPE","The properties argument must be an Array");
       if (data === null || typeof data !== "object") return this.log(data);
-      this.log(renderTable(data,properties,util(),inspectOptions(this,this._stdout)));
+      this.log(renderTable(data,properties,util(),inspectOptions(this,this._stdout),collectionKind));
     }
   });
   let current = Object.create(Console.prototype);
@@ -226,17 +226,24 @@ function installConsole() {
 
 // Keep column names separate from row data. Reading own data descriptors
 // avoids triggering getters just to display an object.
-function renderTable(data,properties,util,options) {
+function renderTable(data,properties,util,options,collectionKind) {
   const cell = v => util.inspect(v,{...options,depth:
     v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 2 ? -1 : 0});
   const rows = [];
   let headers;
-  if (data instanceof Map) {
-    headers = ["(iteration index)","Key","Values"];
-    for (const [key,val] of data) rows.push([String(rows.length),cell(key),cell(val)]);
-  } else if (data instanceof Set) {
-    headers = ["(iteration index)","Values"];
-    for (const val of data) rows.push([String(rows.length),cell(val)]);
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — take a copy
+  // of a live iterator instead of consuming the caller's next entry.
+  const kind = collectionKind(data);
+  if (kind >= 1 && kind <= 6) {
+    const pairs = kind === 1 || kind === 3;
+    headers = pairs ? ["(iteration index)","Key","Values"] : ["(iteration index)","Values"];
+    const entries = kind === 1 ? Map.prototype.entries.call(data) : kind === 2 ?
+      Set.prototype.values.call(data) : collectionKind(data,true) ?? [];
+    for (const entry of entries) {
+      if (pairs) rows.push([String(rows.length),cell(entry[0]),cell(entry[1])]);
+      else if (kind === 5) for (const v of entry) rows.push([String(rows.length),cell(v)]);
+      else rows.push([String(rows.length),cell(entry)]);
+    }
   } else {
     let primitives = false;
     const cols = new Set(properties?.map(String));

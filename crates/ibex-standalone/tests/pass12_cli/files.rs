@@ -519,9 +519,16 @@ fn packaged_module_paths_follow_the_executable() {
         src.join("lib/helper.js"),
         r#"const fs = require("node:fs");
 const assert = require("node:assert/strict");
+const record = module;
+assert(record instanceof require("node:module"));
+assert.equal(record.require("fs"),fs);
 assert.equal(module.loaded, false);
 module.exports = dir => {
   assert.equal(module.loaded, true);
+  assert.equal(record.require("node:util").types, require("util/types"));
+  assert.equal(record.require("util").types.isMap(new Map()),true);
+  assert.throws(() => record.require("./missing.cjs"), {code:"MODULE_NOT_FOUND"});
+  assert.throws(() => record.require("node:missing"), {code:"ERR_UNKNOWN_BUILTIN_MODULE"});
   assert.equal(module.id, __filename);
   assert.equal(__filename, dir + "/lib/helper.js");
   assert.equal(__dirname, dir + "/lib");
@@ -536,6 +543,8 @@ module.exports = dir => {
         src.join("main.cjs"),
         r#"const assert = require("node:assert/strict");
 assert.equal(require.main, module);
+assert.equal(module.constructor, require("node:module"));
+assert.equal(module.require("node:assert/strict"),assert);
 assert.equal(module.id, ".");
 assert.equal(module.filename, __filename);
 assert.equal(module.path, __dirname);

@@ -150,38 +150,253 @@ export function init(host, handle) {
       if (Object.hasOwn(obj,customInspect)) return;
     }
   }
-  function utilInspect(val, opts, depth, colors) {
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — only the standalone
+  // host requests a descriptor walk. The VM finishes its inert read before a
+  // guest inspector or an explicitly requested getter can run and trigger GC.
+  function utilInspect(value, opts, depth, colors) {
+    if (typeof value === "number" || typeof value === "bigint") {
+      const text = numeric(value,opts?.numericSeparator ?? defaults.numericSeparator);
+      return (opts?.colors ?? colors ?? defaults.colors) ? stylize(text,typeof value) : text;
+    }
+    let options = defaults;
     if (opts && typeof opts === "object") {
-      depth = opts.depth;
-      colors = opts.colors;
-    }
-    if (depth === undefined) depth = defaults.depth;
-    if (colors === undefined) colors = defaults.colors;
-    const items = opts?.maxArrayLength === undefined ? defaults.maxArrayLength : opts.maxArrayLength;
-    const length = opts?.maxStringLength === undefined ? defaults.maxStringLength : opts.maxStringLength;
-    if (typeof val === "number" || typeof val === "bigint") {
-      const text = numeric(val, opts?.numericSeparator ?? defaults.numericSeparator);
-      return colors ? stylize(text, typeof val) : text;
-    }
-    if (host.inspectHook && (opts?.customInspect ?? defaults.customInspect) && val != null &&
-        (typeof val === "object" || typeof val === "function")) {
-      const fn = inspectHook(val);
-      if (typeof fn === "function" && fn !== utilInspect) {
-        const result = Reflect.apply(fn,val,[depth,
-          {...defaults,depth,colors:!!colors,stylize:colors ? stylize : String,...opts},utilInspect]);
-        if (typeof result === "string") return result;
-        val = result;
-      }
+      options = {...defaults,...opts};
+    } else if (opts !== undefined || depth !== undefined || colors !== undefined) {
+      options = {...defaults};
+      if (typeof opts === "boolean") options.showHidden = opts;
+      if (depth !== undefined) options.depth = depth;
+      if (colors !== undefined) options.colors = colors;
     }
     // @ref LLP 0019.003#45-worker-threads — only snapshot the original
     // host-owned environment. Arbitrary proxies must stay opaque.
-    if (ctx.standalone && val === processEnv) val = {...processEnv};
-    let text = host.inspect(val, depth === null ? Infinity : (depth ?? 2) + 1, !!colors,
-      items === null ? Infinity : items, length === null ? Infinity : length,
-      opts?.breakLength ?? defaults.breakLength, !!(opts?.numericSeparator ?? defaults.numericSeparator));
-    text = errorText(val,text);
+    if (ctx.standalone && value === processEnv) value = {...processEnv};
+    const first = inspectValue(value,options,0,options.customInspect);
+    if (typeof first === "string") return first;
+    // Allocate traversal state only once we know a JS walk is needed.
+    return inspectGraph(value,options === defaults ? {...defaults} : options,first);
+  }
+
+  function inspectValue(value,options,level,custom) {
+    const object = value !== null && (typeof value === "object" || typeof value === "function");
+    if (object && custom && host.inspectHook && !host.isProxy(value)) {
+      const hook = inspectHook(value);
+      if (typeof hook === "function" && hook !== utilInspect) return hook;
+    }
+    const {depth,colors,maxArrayLength,maxStringLength,breakLength,numericSeparator} = options;
+    const detailed = level > 0 || options.showHidden || options.getters || options.sorted ||
+      options.compact === false || depth < 0;
+    const result = host.inspect(value,depth === null ? Infinity : (depth ?? defaults.depth)+1-level,
+      !!colors, maxArrayLength === null ? Infinity : maxArrayLength, maxStringLength === null ? Infinity : maxStringLength,
+      breakLength,!!numericSeparator,ctx.standalone && object ? !!detailed : undefined);
+    if (typeof result !== "string") return result;
+    const text = object ? errorText(value,result) : result;
     return colors ? text.replace(/\x1b\[(\d+)m([^\x1b]*)\x1b\[0m/g,
       (_,code,s)=>"\x1b["+code+"m"+s+"\x1b["+(code==="1"?"22":"39")+"m") : text;
+  }
+
+  function inspectGraph(value,options,first) {
+    const {showHidden, getters, customInspect, sorted, compact, depth = defaults.depth} = options;
+    const colors = !!options.colors;
+    const maxDepth = Number.isNaN(Number(depth)) ? 2 : Math.min(63, depth ?? Infinity);
+    const items = Math.max(0,Math.min(10000,options.maxArrayLength ?? Infinity));
+    const width = options.breakLength;
+    const paint = colors ? stylize : String;
+    const active = new Set(), references = new Map();
+    let nodes = 2048, remaining = 65536;
+
+    function render(val, level, result) {
+      if (--nodes < 0 || remaining <= 0) return "...";
+      if (active.has(val)) {
+        if (!references.has(val)) references.set(val,references.size+1);
+        return paint("[Circular *"+references.get(val)+"]","special");
+      }
+      if (ctx.standalone && val === processEnv) val = {...processEnv};
+      result ??= inspectValue(val,options,level,customInspect);
+      if (typeof result === "function") {
+        const replacement = Reflect.apply(result,val,[depth === null ? null : depth-level,
+          {...options,stylize:paint},utilInspect]);
+        if (typeof replacement === "string")
+          return replacement.slice(0,32768).replace(/\n/g,"\n"+"  ".repeat(level)).slice(0,32768);
+        if (replacement !== val) {
+          if (active.size >= 64) return "...";
+          active.add(val);
+          const text = render(replacement,level);
+          active.delete(val);
+          return text;
+        }
+        result = inspectValue(val,options,level,false);
+      }
+      if (typeof result === "string") return result;
+      active.add(val);
+      const text = container(val,level,result);
+      active.delete(val);
+      return text;
+    }
+
+    function field(receiver, desc, level) {
+      if ("value" in desc) return render(desc.value,level);
+      if (!desc.get) return desc.set ? paint("[Setter]","special") : paint("undefined","undefined");
+      const kind = desc.set ? "Getter/Setter" : "Getter";
+      const label = paint("["+kind+"]","special");
+      if (!(getters === true || getters === (desc.set ? "set" : "get"))) return label;
+      let value;
+      try { value = Reflect.apply(desc.get,receiver,[]); }
+      catch (err) {
+        return paint("["+kind+":","special")+" <Inspection threw ("+render(err,level)+")>"+paint("]","special");
+      }
+      const text = render(value,level);
+      return value !== null && typeof value === "object" ? label+" "+text :
+        paint("["+kind+":","special")+" "+text+paint("]","special");
+    }
+
+    function property(key, desc) {
+      if (key === "__proto__") return "['__proto__']";
+      let name = typeof key === "symbol" ? paint(String(key),"symbol") :
+        !desc.enumerable || /^[a-zA-Z_$][\w$]*$/.test(key) ? key :
+        paint(host.inspect(key,0,false,0,32768),"string");
+      return desc.enumerable ? name : "["+name+"]";
+    }
+
+    function constructorName(proto) {
+      for (let p = proto, n = 0; p && n < 32; p = Object.getPrototypeOf(p), n++) {
+        if (host.isProxy(p)) break;
+        const ctor = Object.getOwnPropertyDescriptor(p,"constructor")?.value;
+        if (typeof ctor !== "function" || host.isProxy(ctor)) continue;
+        const name = Object.getOwnPropertyDescriptor(ctor,"name")?.value;
+        if (typeof name === "string") return name;
+      }
+    }
+    // InspectContainer in proc_ops.rs distinguishes ordinary properties
+    // from Map key/value pairs and Set values without consulting a tag getter.
+    function container(val,level,kind) {
+      const array = Array.isArray(val), fn = typeof val === "function";
+      const proto = Object.getPrototypeOf(val);
+      const name = constructorName(proto);
+      const cursor = kind > 2;
+      const size = array ? val.length : cursor ? 0 : kind ? Reflect.apply(
+        Object.getOwnPropertyDescriptor(kind === 1 ? Map.prototype : Set.prototype,"size").get,val,[]) : 0;
+      let tag = "";
+      if (fn) {
+        const label = Object.getOwnPropertyDescriptor(val,"name")?.value;
+        tag = paint(typeof label === "string" && label ? "[Function: "+label+"]" : "[Function (anonymous)]","special");
+      } else if (cursor) tag = ["[Map Entries]","[Map Iterator]","[Set Entries]","[Set Iterator]"][kind-3];
+      else if (kind) tag = (kind === 1 ? "Map" : "Set")+"("+size+")";
+      else if (array) tag = name && name !== "Array" ? name+"("+size+")" : "";
+      else if (!proto) tag = "[Object: null prototype]";
+      else if (name && name !== "Object") tag = name;
+
+      // Dense indices live outside an array's property slots. Never
+      // materialize a key list proportional to the length of a large array.
+      let keys;
+      if (array) {
+        keys = host.viewNames(val).filter(k => !/^(0|[1-9]\d*)$/.test(k) || +k >= size);
+        if (showHidden) keys.unshift("length");
+      } else {
+        if (fn && showHidden) Object.getOwnPropertyDescriptor(val,"prototype");
+        keys = showHidden ? Object.getOwnPropertyNames(val) : Object.keys(val);
+      }
+      for (const key of Object.getOwnPropertySymbols(val))
+        if (showHidden || Object.getOwnPropertyDescriptor(val,key)?.enumerable) keys.push(key);
+      if (level > maxDepth && (size || keys.length || cursor)) {
+        if (fn) return tag;
+        if (cursor) return paint(kind <= 4 ? "[Object [Map Iterator]]" : "[Object [Set Iterator]]","special");
+        return paint("["+(name || (array ? "Array" : "Object"))+"]","special");
+      }
+      const fields = [];
+      function add(part) {
+        remaining -= part.length+2;
+        fields.push(part);
+      }
+      const available = () => nodes > 0 && remaining > 0;
+      if (array) {
+        // A run of holes consumes one display slot. Bound the scan even
+        // when the last occupied index is billions of elements away.
+        let index = 0, holes = 0;
+        for (; index < size && index < 10000 && fields.length < items && available(); index++) {
+          const d = Object.getOwnPropertyDescriptor(val,String(index));
+          if (!d) { holes++; continue; }
+          if (holes) {
+            add(emptyItems(holes));
+            holes = 0;
+            if (fields.length >= items || !available()) break;
+          }
+          add(field(val,d,level+1));
+        }
+        if (holes) add(emptyItems(holes));
+        if (index < size) add("... "+(size-index)+" more item"+(size-index===1?"":"s"));
+      } else if (kind) {
+        const entries = kind === 1 ? Map.prototype.entries : Set.prototype.values;
+        const it = cursor ? host.collectionKind(val,true) ?? [] : Reflect.apply(entries,val,[]);
+        let total = size;
+        for (const entry of it) {
+          if (fields.length >= items || !available()) {
+            if (!cursor || total >= 10000) break;
+            total++;
+            continue;
+          }
+          if (cursor) total++;
+          add(kind === 1 ? render(entry[0],level+1)+" => "+render(entry[1],level+1) : render(entry,level+1));
+        }
+        const more = total-fields.length;
+        if (more > 0) add("... "+more+" more item"+(more===1?"":"s"));
+      }
+      const indexed = array ? fields.length : 0;
+      let count = 0;
+      function append(owner,key) {
+        const d = Object.getOwnPropertyDescriptor(owner,key);
+        if (!d || !showHidden && !d.enumerable || owner !== val && typeof d.value === "function") return;
+        count++;
+        add(property(key,d)+": "+field(val,d,level+1));
+      }
+      for (let i=0; i<keys.length; i++) {
+        if (count >= 64 || !available()) {
+          add("... "+(keys.length-i)+" more properties");
+          break;
+        }
+        append(val,keys[i]);
+      }
+      if (showHidden && !fn && !kind && !array) {
+        const seen = new Set(keys);
+        for (let p=proto,n=0; p && n<3 && count<64 && available(); n++,p=Object.getPrototypeOf(p)) {
+          if (inspectPrototypes.has(p) || host.isProxy(p)) break;
+          for (const k of Reflect.ownKeys(p)) {
+            if (count>=64 || !available()) break;
+            if (k === "constructor" || seen.has(k)) continue;
+            seen.add(k);
+            append(p,k);
+          }
+        }
+      }
+      if (sorted) fields.push(...fields.splice(indexed).sort(typeof sorted === "function" ? sorted : undefined));
+      let prefix = tag ? tag+" " : "";
+      if (references.has(val)) prefix = paint("<ref *"+references.get(val)+">","special")+" "+prefix;
+      const open = prefix+(array ? "[" : "{"), close = array ? "]" : "}";
+      if (!fields.length) return fn ? tag : open+(cursor ? "  " : "")+close;
+      const flat = open+" "+fields.join(", ")+" "+close;
+      // Node reserves extra space for the enclosing field and punctuation
+      // when deciding whether the entries fit on one line.
+      if (compact !== false && !flat.includes("\n") &&
+          (colors ? stripVTControlCharacters(flat) : flat).length + level*2 + (compact === true ? 0 : 9) <= width) return flat;
+      const indent = "\n"+"  ".repeat(level);
+      return open+indent+"  "+fields.join(","+indent+"  ")+indent+close;
+    }
+
+    function emptyItems(count) {
+      return paint("<"+count+" empty item"+(count === 1 ? "" : "s")+">","undefined");
+    }
+
+    const text = render(value,0,first);
+    if (text.length <= 8192) return text;
+    // Match the VM byte budget even for a large user-supplied hook result.
+    let bytes = 0, end = 0, cut = 0;
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+      if (bytes > 32768) return text.slice(0,cut)+"... [truncated]";
+      end += ch.length;
+      if (bytes <= 32768-15) cut = end;
+    }
+    return text;
   }
   utilInspect.custom = customInspect;
   Object.defineProperty(utilInspect,"defaultOptions",{
@@ -244,7 +459,7 @@ export function init(host, handle) {
             throw err;
           }
         }
-        if (token === "%o") return utilInspect(v, { ...opts, depth: 4 });
+        if (token === "%o") return utilInspect(v, { ...opts, showHidden:true, showProxy:true, depth:4 });
         if (token === "%O") return utilInspect(v, opts);
         if (token === "%s") {
           if (v !== null && typeof v === "object") {

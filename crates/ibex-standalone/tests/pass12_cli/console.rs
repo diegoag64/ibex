@@ -170,6 +170,136 @@ console.log('ok');
 "#);
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — opt into accessor
+// evaluation on the receiver. Preserve symbol keys and nested hooks.
+#[test]
+fn inspect_properties_receivers_and_cycles() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { inspect, formatWithOptions } from 'node:util';
+const marker = Symbol("origin");
+let calls = 0;
+class Customer {
+  [inspect.custom](depth, opts, render) {
+    calls++;
+    assert.equal(this,customer);
+    assert.equal(render,inspect);
+    assert.equal(depth,opts.depth-1);
+    return 'Customer('+render(this.name,opts)+')';
+  }
+}
+const customer = Object.assign(new Customer(),{name:'Kim'});
+const record = {customer, [marker]:42};
+assert.equal(formatWithOptions({depth:0},'%O',record),"{ customer: Customer('Kim'), Symbol(origin): 42 }");
+assert.equal(inspect(record,{customInspect:false}),"{ customer: Customer { name: 'Kim' }, Symbol(origin): 42 }");
+assert.equal(calls,1);
+assert.equal(inspect([Buffer.from('ok'), , 7]),'[ <Buffer 6f 6b>, <1 empty item>, 7 ]');
+assert.equal(inspect([, , 1, 2],{maxArrayLength:2}),'[ <2 empty items>, 1, ... 1 more item ]');
+const keyed = {[marker]() {}};
+assert.equal(inspect(keyed),'{ Symbol(origin): [Function: [origin]] }');
+assert.equal(inspect({[inspect.custom]() {return {ok:true}}},{depth:0}),'{ ok: true }');
+assert.equal(inspect({n:42,a:1},{sorted:true,compact:false}),'{\n  a: 1,\n  n: 42\n}');
+let reads = 0;
+class Bill {
+  constructor() { this.price=9 }
+  get total(){ reads++; return this.price+1 }
+  get note(){ reads++; return 'paid' }
+  set note(v){ throw Error('unexpected set') }
+}
+const bill = new Bill();
+const display = getters => inspect(bill,{showHidden:true,getters,breakLength:200});
+assert.equal(display(false),'Bill { price: 9, [total]: [Getter], [note]: [Getter/Setter] }');
+assert.equal(reads,0);
+assert.equal(display('get'),'Bill { price: 9, [total]: [Getter: 10], [note]: [Getter/Setter] }');
+assert.equal(display('set'),"Bill { price: 9, [total]: [Getter], [note]: [Getter/Setter: 'paid'] }");
+assert.equal(reads,2);
+const self = {get owner(){return this},get status(){throw 'not ready'}};
+assert.equal(inspect(self,{getters:true,breakLength:200}),
+  "<ref *1> { owner: [Getter] [Circular *1], status: [Getter: <Inspection threw ('not ready')>] }");
+const trap = () => {throw Error('inspect ran a trap')};
+const proxy = new Proxy({}, { get:trap, ownKeys:trap, getPrototypeOf:trap, getOwnPropertyDescriptor:trap });
+inspect([proxy],{getters:true,showHidden:true});
+assert.equal(inspect({get field(){throw Error('unused')}}),'{ field: [Getter] }');
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — diagnostic limits
+// and opaque proxies are Ibex-specific, including on the descriptor path.
+#[test]
+fn inspect_keeps_its_output_and_side_effect_limits() {
+    check_both(r#"
+import {inspect} from 'node:util';
+import assert from 'node:assert/strict';
+const trap = () => {throw Error('inspect ran a trap')};
+const proxy = new Proxy({}, { get:trap, ownKeys:trap, getPrototypeOf:trap, getOwnPropertyDescriptor:trap });
+inspect([proxy,Object.create(proxy)],{getters:true,showHidden:true});
+const getter = Object.defineProperty({},inspect.custom,{enumerable:true,get:trap});
+assert.match(inspect([getter]),/\[Getter\]/);
+const many = {};
+for (let i=0;i<120;i++) many['k'+i] = {v:i};
+assert.match(inspect(many),/\.\.\. 56 more properties/);
+const big = {[inspect.custom]() {return '🎨'.repeat(10000)}};
+const text = inspect([big,big]);
+assert(Buffer.byteLength(text) <= 32768);
+assert(text.endsWith('... [truncated]'));
+assert(!text.includes('�'));
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — the table and
+// inspector share the iterator position without advancing it.
+#[test]
+fn collection_types_and_iterator_previews() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { inspect, types } from 'node:util';
+import { isMap, isSet, isWeakMap, isWeakSet, isMapIterator, isSetIterator } from 'node:util/types';
+import { Console } from 'node:console';
+import { Writable } from 'node:stream';
+const table = [];
+const out = new Writable({write(chunk,enc,done){table.push(String(chunk));done()}});
+const log = new Console({stdout:out,colorMode:false});
+const map = new Map([['a',1],['b',2],['c',3]]);
+const entries = map.entries(), values = map.values();
+const set = new Set(['x','y']), keys = set.keys();
+const samples = [map,set,new WeakMap(),new WeakSet(),entries,keys];
+for (const [i,test] of [isMap,isSet,isWeakMap,isWeakSet,isMapIterator,isSetIterator].entries()) {
+  for (const [j,value] of samples.entries()) assert.equal(test(value),i===j);
+  assert.equal(test(new Proxy(samples[i],{})),false);
+  assert.equal(test(Object.create(Object.getPrototypeOf(samples[i]))),false);
+  assert.equal(test({get [Symbol.toStringTag](){throw Error('unexpected tag')}}),false);
+}
+assert.equal(isSetIterator,types.isSetIterator);
+entries.next();
+values.next();
+map.delete('b');
+log.table(entries);
+assert(table.pop().includes("│ 0                 │ 'c' │ 3      │"));
+assert.equal(inspect(entries),"[Map Entries] { [ 'c', 3 ] }");
+assert.deepEqual(entries.next().value,['c',3]);
+assert(entries.next().done);
+assert(isMapIterator(entries));
+assert.equal(inspect(entries),"[Map Entries] {  }");
+assert.equal(inspect(values,{depth:-1}),"[Object [Map Iterator]]");
+log.table(values);
+assert(table.pop().includes("│ 0                 │ 3      │"));
+assert.equal(values.next().value,3);
+keys.next();
+set.clear();
+set.add('z');
+log.table(keys);
+assert(table.pop().includes("│ 0                 │ 'z'    │"));
+assert.equal(inspect(keys),"[Set Iterator] { 'z' }");
+assert.equal(keys.next().value,'z');
+const circular=new Map();
+circular.set('self',circular);
+assert.equal(inspect(circular),"<ref *1> Map(1) { 'self' => [Circular *1] }");
+console.log("ok");
+"#);
+}
+
 fn check_both(script: &str) {
     let dir = TempDir::new("console_capture");
     let entry = dir.path().join("capture.mjs");
