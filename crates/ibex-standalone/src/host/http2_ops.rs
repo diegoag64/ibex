@@ -37,13 +37,22 @@ enum Notice {
     Trailers(Vec<String>),
     Data(Bytes),
     Written,
-    Aborted(u32),
+    Reset(u32),
     End,
     Error(Failure),
     Closed,
 }
 
 struct Failure(&'static str, String, u32);
+
+// poll_reset returns a bare Reason. A read can observe the same reset
+// as an h2::Error instead. Keep both paths distinct from GOAWAY.
+fn stream_failure(e: h2::Error) -> Notice {
+    match e.reason() {
+        Some(code) if !e.is_go_away() => Notice::Reset(code.into()),
+        _ => Notice::Error(e.into()),
+    }
+}
 
 impl From<h2::Error> for Failure {
     fn from(e: h2::Error) -> Self {
@@ -199,21 +208,22 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                         let id = open.id;
                         post(&tx, id, Notice::Ready(send.stream_id().as_u32()));
                         let io = async {
-                            tokio::try_join!(
-                                upload(&tx, id, &mut send, open.writes, open.end),
-                                download(&tx, id, response, open.reads)
-                            )
+                            let write = upload(&tx, id, &mut send, open.writes, open.end);
+                            let read = download(&tx, id, response, open.reads);
+                            tokio::pin!(write, read);
+                            // A reset can stop a write while the reader still
+                            // holds DATA followed by the actual reset code.
+                            // Drain those frames before reporting the failure.
+                            tokio::select! {
+                                result = &mut read => { result?; write.await }
+                                result = &mut write => { read.await?; result }
+                            }
                         };
                         tokio::select! {
                             biased;
                             reason = open.reset => send.send_reset(Reason::from(reason.unwrap_or(8))),
                             result = io => if let Err(e) = result {
-                                let event = match e.reason() {
-                                    Some(Reason::NO_ERROR) if open.end => Notice::End,
-                                    Some(Reason::NO_ERROR) => Notice::Aborted(0),
-                                    _ => Notice::Error(e.into()),
-                                };
-                                post(&tx, id, event);
+                                post(&tx, id, stream_failure(e));
                             }
                         }
                     });
@@ -249,10 +259,13 @@ async fn upload(
     }
     // A handler can leave a response open indefinitely between writes.
     // Observe a peer reset even after the receive half reached EOF.
-    while let Some(data) = tokio::select! {
-        result = poll_fn(|cx| send.poll_reset(cx)) => return Err(result?.into()),
-        data = writes.recv() => data,
-    } {
+    loop {
+        // Only an explicit end write finishes the body. Dropping the
+        // sender on close leaves the outer reset receiver in charge.
+        let data = tokio::select! {
+            result = poll_fn(|cx| send.poll_reset(cx)) => return Err(result?.into()),
+            Some(data) = writes.recv() => data,
+        };
         let Some(mut bytes) = data else {
             send.send_data(Bytes::new(), true)?;
             post(tx, id, Notice::Written);
@@ -270,7 +283,6 @@ async fn upload(
         }
         post(tx, id, Notice::Written);
     }
-    Ok(())
 }
 
 fn headers(map: &HeaderMap) -> Vec<String> {
@@ -569,7 +581,7 @@ pub(super) fn deliver(
             "data",
             alloc_u8_array(vm, bytes.to_vec()).map_err(|_| VmError::OutOfMemory)?,
         ),
-        Notice::Aborted(n) => ("aborted", Value::from_f64(n as f64)),
+        Notice::Reset(n) => ("reset", Value::from_f64(n as f64)),
         Notice::Written => ("written", Value::UNDEFINED),
         Notice::End => ("end", Value::UNDEFINED),
         Notice::Closed => ("close", Value::UNDEFINED),

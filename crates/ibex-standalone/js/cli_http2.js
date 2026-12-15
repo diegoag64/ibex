@@ -232,14 +232,17 @@ export function init(host, handle) {
         const cb = this._ack;
         this._ack = null;
         cb?.();
-      } else if (kind === "aborted") {
+      } else if (kind === "reset") {
         this.rstCode = value;
-        this.destroy();
+        const err = value === 0 || value === 8 ? undefined :
+          failure(["ERR_HTTP2_STREAM_ERROR","Stream closed with error code " + value,value]);
+        this._peerReset(err);
       } else if (kind === "error") {
         this.rstCode = Number(value[2]);
         this.destroy(failure(value));
       }
     }
+    _peerReset(err) { this.destroy(err); }
     _pullBody() {
       if (this._frame) { this._frame = false; host.h2Read(this._id); }
     }
@@ -281,7 +284,7 @@ export function init(host, handle) {
       if (err && !this.rstCode) this.rstCode = err.code === "ABORT_ERR" ? 8 : 2;
       active.delete(this._id);
       host.h2Close(this._id, this.rstCode);
-      if (!this.writableEnded) { this.aborted = true; this.emit("aborted"); }
+      if (!this.writableEnded && !this.aborted) { this.aborted = true; this.emit("aborted"); }
       this.readable = false;
       this.readableBuffer.length = this.readableLength = 0;
       session._streams.delete(this);
@@ -302,9 +305,12 @@ export function init(host, handle) {
       super(session);
       this.sentHeaders = fields.headers;
       this.pending = true;
-      this._opening = true;
       const method = this.sentHeaders[":method"];
       this._endStream = opts.endStream ?? ["GET","HEAD","DELETE"].includes(method);
+      // A request body can queue its first chunk before the round trip
+      // through ready. Rust posts ready before acknowledging that write.
+      // A bodyless request finishes locally, so keep it gated on ready.
+      this._opening = this._endStream;
       register(this, host.h2Request(session._id, fields.pairs, this._endStream, this.sentHeaders[sensitiveHeaders]));
       if (this._endStream) this.end();
       if (opts.signal) {
@@ -318,6 +324,30 @@ export function init(host, handle) {
         if (opts.signal.aborted) proc.nextTick(this._abort);
         else opts.signal.addEventListener("abort", this._abort, {once:true});
       }
+    }
+    _peerReset(err) {
+      // @ref LLP 0019.003#53-http2-client — a peer can stop an open
+      // upload. Finish the writer locally and drain any received data.
+      this._endStream = true;
+      if (!this.writableEnded) {
+        this.aborted = true;
+        this.emit("aborted");
+        if (this.destroyed) return;
+        this.end();
+      }
+      if (this._writingItem) {
+        // A blocked write still owns its callback. Fail it on close,
+        // after delivering any response, without claiming it was sent.
+        if (!err && !this.readableEnded) this.once("end", () => this.destroy());
+        else return this.destroy(err);
+      } else if (this._ack) {
+        // A pending _final no longer has a transport to acknowledge it.
+        const done = this._ack;
+        this._ack = null;
+        done();
+      }
+      if (err) this.destroy(err);
+      else if (!this._eof) this._event("end");
     }
   }
   class ClientHttp2Session extends EventEmitter {

@@ -197,10 +197,61 @@ for (const mode of ['payload','empty','destroy']) {
     req.on('end',()=>{ events.push('end'); session.close(); });
     await closed;
     assert.deepEqual(events,mode === 'destroy' ? ['end'] : [200,'end']);
+    assert.equal(req.rstCode,0);
     assert.equal(body,mode === 'payload' ? 'reply' : '');
     await new Promise(done=>server.close(done));
   }
 }
+clearTimeout(guard);
+console.log('ok');"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#53-http2-client — preserve the peer's reset code,
+// any data ahead of it, and the next request on the same connection.
+#[test]
+fn http2_client_distinguishes_cancellation_from_refusal() {
+    check_http_client(
+        "resets.mjs",
+        r#"import {createServer,connect} from 'node:http2';
+import {once} from 'node:events';
+import assert from 'node:assert/strict';
+const guard = setTimeout(()=>process.exit(2),10000);
+const server = createServer((req,res)=>{
+  res.stream.on('error',()=>{});
+  if (req.url === '/ok') return res.end('ok');
+  if (req.url === '/after') return res.write('first',()=>res.stream.close(8));
+  res.stream.close(Number(req.url.slice(1)));
+});
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+const client = connect('http://127.0.0.1:'+server.address().port);
+for (const method of ['GET','POST']) {
+  for (const mode of [0,2,7,8,'after']) {
+    const req = client.request({':path':'/'+mode,':method':method});
+    const events = [];
+    let body = '';
+    req.on('data',chunk=>{ body += chunk; });
+    req.on('aborted',()=>events.push('aborted'));
+    req.on('finish',()=>events.push('finish'));
+    req.on('end',()=>events.push('end'));
+    req.on('error',err=>events.push(err.code));
+    await new Promise(done=>req.once('close',done));
+    assert.equal(req.rstCode,mode === 'after' ? 8 : mode);
+    assert.equal(body,mode === 'after' ? 'first' : '');
+    const expected = method === 'POST' ? ['aborted','finish'] : ['finish'];
+    expected.push(mode === 2 || mode === 7 ? 'ERR_HTTP2_STREAM_ERROR' : 'end');
+    assert.deepEqual(events,expected);
+  }
+}
+const last = client.request({':path':'/ok'});
+let text = '';
+last.on('data',chunk=>{ text += chunk; });
+await once(last,'end');
+assert.equal(text,'ok');
+await new Promise(done=>client.close(done));
+await new Promise(done=>server.close(done));
 clearTimeout(guard);
 console.log('ok');"#,
         "ok\n",

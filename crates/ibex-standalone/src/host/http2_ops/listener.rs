@@ -191,11 +191,7 @@ impl Driver {
                     biased;
                     code = reset_rx => reply.send_reset(Reason::from(code.unwrap_or(8))),
                     result = io => if let Err(e) = result {
-                        let event = match e.reason() {
-                            Some(code @ (Reason::CANCEL | Reason::NO_ERROR)) => Notice::Aborted(code.into()),
-                            _ => Notice::Error(e.into()),
-                        };
-                        post(&tx, id, event);
+                        post(&tx, id, stream_failure(e));
                     }
                 }
             });
@@ -212,7 +208,9 @@ async fn respond(
 ) -> Result<(), h2::Error> {
     let (headers, end) = tokio::select! {
         reset = poll_fn(|cx| reply.poll_reset(cx)) => return Err(reset?.into()),
-        result = head => result.map_err(|_|Reason::CANCEL)?,
+        // The VM can close between polls of reset_rx and head. Let
+        // reset_rx supply the requested code even if head is gone.
+        Ok(response) = head => response,
     };
     let mut send = reply.send_response(headers, end)?;
     upload(tx, id, &mut send, writes, end).await
