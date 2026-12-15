@@ -75,8 +75,10 @@
 
     OP_LABEL(OP_ADD, add) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
-            regs[ip[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+        double sum = u64_to_f64(a) + u64_to_f64(b);
+        if (__builtin_expect(sum == sum, 1)) {
+            uint64_t raw; memcpy(&raw, &sum, 8);
+            regs[ip[1]] = raw;
             NEXT_AT(ip + OP_LEN_ADD);
         }
         uint64_t cat;
@@ -98,19 +100,51 @@
         NEXT_AT(ip + OP_LEN_ADD);
     }
 
-    OP_LABEL(OP_ADD_N, add_n) { NUM_BINOP(0u, da + db); }
+    OP_LABEL(OP_ADD_N, add_n) { uint64_t a = regs[ip[2]], b = regs[ip[3]];
+        double value = u64_to_f64(a) + u64_to_f64(b);
+        if (__builtin_expect(value == value, 1)) {
+            uint64_t raw;
+            memcpy(&raw, &value, 8);
+            regs[ip[1]] = raw;
+            NEXT_AT(ip + 4);
+        }
+        NUM_BINOP(0u, da + db); }
 #ifdef IBEX_PORTABLE_SWITCH
     case OP_SUB_N:
 #endif
-    OP_LABEL(OP_SUB, sub) { NUM_BINOP(1u, da - db); }
+    OP_LABEL(OP_SUB, sub) { uint64_t a = regs[ip[2]], b = regs[ip[3]];
+        double value = u64_to_f64(a) - u64_to_f64(b);
+        if (__builtin_expect(value == value, 1)) {
+            uint64_t raw;
+            memcpy(&raw, &value, 8);
+            regs[ip[1]] = raw;
+            NEXT_AT(ip + 4);
+        }
+        NUM_BINOP(1u, da - db); }
 #ifdef IBEX_PORTABLE_SWITCH
     case OP_MUL_N:
 #endif
-    OP_LABEL(OP_MUL, mul) { NUM_BINOP(2u, da * db); }
+    OP_LABEL(OP_MUL, mul) { uint64_t a = regs[ip[2]], b = regs[ip[3]];
+        double value = u64_to_f64(a) * u64_to_f64(b);
+        if (__builtin_expect(value == value, 1)) {
+            uint64_t raw;
+            memcpy(&raw, &value, 8);
+            regs[ip[1]] = raw;
+            NEXT_AT(ip + 4);
+        }
+        NUM_BINOP(2u, da * db); }
 #ifdef IBEX_PORTABLE_SWITCH
     case OP_DIV_N:
 #endif
-    OP_LABEL(OP_DIV, div) { NUM_BINOP(3u, da / db); }
+    OP_LABEL(OP_DIV, div) { uint64_t a = regs[ip[2]], b = regs[ip[3]];
+        double value = u64_to_f64(a) / u64_to_f64(b);
+        if (__builtin_expect(value == value, 1)) {
+            uint64_t raw;
+            memcpy(&raw, &value, 8);
+            regs[ip[1]] = raw;
+            NEXT_AT(ip + 4);
+        }
+        NUM_BINOP(3u, da / db); }
     OP_LABEL(OP_MOD, mod) {
         NUM_BINOP(4u, ({
             double _mr;
