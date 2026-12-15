@@ -219,7 +219,7 @@ pub(super) fn enable_eval(vm: &mut Vm) {
     // realm's global scope. Direct calls receive their bindings separately.
     vm.allow_eval = true;
     vm.eval_compiler = Some(|vm, source| {
-        let bytes = ibex_compile::compile_vm_script(source, "<eval>")
+        let bytes = ibex_compile::compile_vm_script(source, "<eval>", &mut Default::default())
             .map_err(|e| vm.make_syntax_error(&e.message))?;
         run_generated(vm, bytes)
     });

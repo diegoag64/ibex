@@ -59,6 +59,7 @@ pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
 #[derive(Default)]
 pub(super) struct Contexts {
     entries: Vec<(HostRoot, Rc<Context>)>,
+    pub(super) filenames: std::collections::HashMap<u32, String>,
     allocations: usize,
     link: Option<Box<Link>>,
 }
@@ -486,29 +487,54 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
         }
         1 | 4 => {
             let src = to_string_val(vm, arg(1))?;
+            let file = to_string_val(vm, arg(2))?;
+            let mut origin = ibex_compile::ScriptOrigin {
+                line_offset: arg(3).as_f64().unwrap_or_default() as i32,
+                column_offset: arg(4).as_f64().unwrap_or_default() as i32,
+                ..Default::default()
+            };
             let bytes = if op == 1 {
-                let file = to_string_val(vm, arg(2))?;
-                ibex_compile::compile_vm_script(&src, &file)
+                ibex_compile::compile_vm_script(&src, &file, &mut origin)
             } else {
-                let body = to_string_val(vm, arg(2))?;
-                let file = to_string_val(vm, arg(3))?;
-                ibex_compile::compile_dynamic_function(
+                let params = to_string_val(vm, arg(6))?;
+                ibex_compile::compile_vm_function(
+                    &params,
                     &src,
-                    &body,
-                    false,
-                    false,
-                    Some((&file, crate::native_resolver::SOURCE_LOADER)),
+                    (&file, crate::native_resolver::SOURCE_LOADER),
+                    &mut origin,
                 )
             }
             .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
+            let root = vm.push_root(arg(5));
+            let result = (|| {
+                for (key, url) in [("sourceURL", origin.source_url), ("sourceMapURL", origin.source_map_url)] {
+                    if let Some(url) = url {
+                        let value = super::alloc_str_val(vm, &url)?;
+                        super::set_prop(vm, root, key, value)?;
+                    }
+                }
+                Ok(())
+            })();
+            vm.pop_roots(root);
+            result?;
             alloc_u8_array(vm, bytes)
         }
         2 => {
             let code = extract_bytes(vm, arg(1))?;
             let ms = millis(2);
+            // @ref LLP 0019.003#63-script-contexts — run_module appends
+            // its module before entering JS. A closure can outlive this call.
+            let id = vm.modules.len() as u32;
+            if arg(3).is_string() {
+                let file = to_string_val(vm, arg(3))?;
+                NativeState::ensure(vm)?.contexts.filenames.insert(id, file);
+            }
             let result =
-                run_timed(vm, ms, |vm| vm.run_module(code)).ok_or_else(|| timeout_error(vm, ms))?;
-            match result {
+                run_timed(vm, ms, |vm| vm.run_module(code));
+            if vm.modules.len() == id as usize && let Some(state) = NativeState::get_mut(vm) {
+                state.contexts.filenames.remove(&id);
+            }
+            match result.ok_or_else(|| timeout_error(vm, ms))? {
                 Ok(value) => Ok(value),
                 Err(VmError::Thrown(_)) => Err(vm.roots.pending_exception),
                 Err(e) => Err(throw_io(vm, &e.to_string())),

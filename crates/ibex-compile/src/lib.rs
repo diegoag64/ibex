@@ -302,23 +302,44 @@ pub fn compile_source_with_boundary_report(
     if cloned.return_module_namespace {
         return resolver::compile_module_with_report(source, &cloned);
     }
-    compile_with_report(source, &cloned, None, false)
+    compile_with_report(source, &cloned, None, None)
 }
 
 fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
-    compile_with_report(source, opts, None, false).map(|(bytes, _)| bytes)
+    compile_with_report(source, opts, None, None).map(|(bytes, _)| bytes)
+}
+
+/// @ref LLP 0019.003#63-script-contexts — caller-supplied offsets for
+/// generated code. Record the map directive during the same parse, without
+/// applying it to the line table seen by a user stack formatter.
+#[derive(Default)]
+pub struct ScriptOrigin {
+    pub line_offset: i32,
+    pub column_offset: i32,
+    pub source_url: Option<String>,
+    pub source_map_url: Option<String>,
 }
 
 /// @ref LLP 0019.003#63-script-contexts — parse as a script before
 /// capturing its completion. Never wrap it in a function or accept a
 /// top-level return in the supplied text.
-pub fn compile_vm_script(source: &str, filename: &str) -> Result<Vec<u8>> {
+pub fn compile_vm_script(source: &str, filename: &str, origin: &mut ScriptOrigin) -> Result<Vec<u8>> {
     let opts = CompileOptions {
         is_script: true,
         filename: filename.to_owned(),
         ..CompileOptions::default()
     };
-    compile_with_report(source, &opts, None, true).map(|(bytes, _)| bytes)
+    compile_with_report(source, &opts, None, Some(origin)).map(|(bytes, _)| bytes)
+}
+
+/// Compile a Node vm function. Locations refer to the supplied body.
+pub fn compile_vm_function(
+    params: &str,
+    body: &str,
+    loader: (&str, &'static str),
+    origin: &mut ScriptOrigin,
+) -> Result<Vec<u8>> {
+    compile_function(params, body, false, false, Some(loader), Some(origin))
 }
 
 /// @ref LLP 0019.003#6-source-loader — compile a closure in a fresh script scope.
@@ -329,6 +350,17 @@ pub fn compile_dynamic_function(
     is_async: bool,
     generator: bool,
     loader: Option<(&str, &'static str)>,
+) -> Result<Vec<u8>> {
+    compile_function(params, body, is_async, generator, loader, None)
+}
+
+fn compile_function(
+    params: &str,
+    body: &str,
+    is_async: bool,
+    generator: bool,
+    loader: Option<(&str, &'static str)>,
+    origin: Option<&mut ScriptOrigin>,
 ) -> Result<Vec<u8>> {
     let prefix = match (is_async, generator) {
         (false, false) => "return function(",
@@ -346,9 +378,10 @@ pub fn compile_dynamic_function(
         body_start: prefix.len() + params.len() + 2,
         loader: loader.map(|(_, name)| name),
     };
-    compile_with_report(&source, &opts, Some(function), false).map(|(bytes, _)| bytes)
+    compile_with_report(&source, &opts, Some(function), origin).map(|(bytes, _)| bytes)
 }
 
+#[derive(Clone, Copy)]
 struct DynamicFunction {
     body_start: usize,
     loader: Option<&'static str>,
@@ -389,7 +422,7 @@ fn compile_with_report(
     source: &str,
     opts: &CompileOptions,
     function: Option<DynamicFunction>,
-    completion: bool,
+    origin: Option<&mut ScriptOrigin>,
 ) -> Result<(Vec<u8>, BoundaryReport)> {
     // @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — uniform shebang stripping
     let stripped = strip_shebang(source);
@@ -441,7 +474,7 @@ fn compile_with_report(
         return Err(CompileError::with_diagnostics(msg, diags));
     }
     let mut program = parsed.program;
-    if completion {
+    if origin.is_some() && function.is_none() {
         use oxc_allocator::{ArenaBox, TakeIn};
         use oxc_ast::{ast::{Expression, Statement}, builder::AstBuilder};
         let builder = AstBuilder::new(&allocator);
@@ -512,7 +545,7 @@ fn compile_with_report(
         .or_else(|| {
             // Do not allow untrusted wrapped host snippets (`line_offset != 0`) to forge
             // stack-frame file/line numbers via inline `//# sourceMappingURL=data:...`!
-            if opts.line_offset == 0 {
+            if opts.line_offset == 0 && origin.is_none() {
                 sourcemap::SourceMapV3::from_source_inline(source)
             } else {
                 None
@@ -526,12 +559,40 @@ fn compile_with_report(
         function.is_some(),
     )?;
     if let Some(f) = function {
-        // Set the display name without introducing a binding named "anonymous".
-        analysis.fn_names.insert(1, "anonymous".into());
+        // Only the Function constructor invents an anonymous display name.
+        if origin.is_none() {
+            analysis.fn_names.insert(1, "anonymous".into());
+        }
         analysis.source_loader = f.loader;
         if let Some(hook) = f.loader {
             analysis.add_atoms([hook, "importFile"]);
         }
+    }
+    if let Some(origin) = origin {
+        let directive = |key: &str| {
+            program.comments.iter().rev().find_map(|comment| {
+                let span = comment.span;
+                let text = source.get(span.start as usize..span.end as usize)?;
+                let rest = text.strip_prefix("//#").or_else(|| text.strip_prefix("//@"))?;
+                let url = rest.strip_prefix([' ', '\t'])?.trim_start().strip_prefix(key)?.trim();
+                (!url.is_empty() && !url.contains(char::is_whitespace)).then(|| url.to_owned())
+            })
+        };
+        origin.source_url = directive("sourceURL=");
+        origin.source_map_url = directive("sourceMappingURL=");
+        let header = function.as_ref().map_or(0, |f| {
+            // body_start points at the opening brace. The body follows
+            // the newline after that brace, even with multiline parameters.
+            source[..f.body_start + 2].bytes().filter(|&b| b == b'\n').count() as u32
+        });
+        let (line, column) = if origin.source_url.is_some() {
+            (0, 0)
+        } else {
+            (origin.line_offset, origin.column_offset)
+        };
+        analysis.script_offsets = Some(debug_info::ScriptOffsets { header, line, column });
+        let file = origin.source_url.as_deref().unwrap_or(&opts.filename);
+        return compile_parsed_with_report(source, &program, analysis, file, None, opts);
     }
     compile_parsed_with_report(source, &program, analysis, &opts.filename, source_map, opts)
 }
@@ -590,7 +651,10 @@ fn compile_parsed_with_report<'a>(
         opts.check_cancelled(CancelPoint::Lower)?;
         let mut lower = lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?;
         lower.boundary = boundary_ctx.as_ref();
-        let (function, lines) = lower.compile(*unit, &line_index)?;
+        let (function, mut lines) = lower.compile(*unit, &line_index)?;
+        if let Some(offsets) = analysis.script_offsets {
+            offsets.apply(&mut lines);
+        }
         let actual_id = module.add_function(function);
         debug_assert_eq!(actual_id as usize, id);
         if !opts.strip_debug_info {

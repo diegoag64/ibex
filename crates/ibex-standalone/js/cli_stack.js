@@ -14,7 +14,7 @@ export function init(callSites) {
   class CallSite {
     constructor(record) { this._frame = record; }
     getFileName() { return this._frame.scriptName || null; }
-    getScriptNameOrSourceURL() { return this.getFileName(); }
+    getScriptNameOrSourceURL() { return this._frame.sourceURL || this.getFileName(); }
     getFunctionName() { return this._frame.functionName || null; }
     getLineNumber() { return this._frame.lineNumber || null; }
     getColumnNumber() { return this._frame.columnNumber || null; }
@@ -33,7 +33,7 @@ export function init(callSites) {
     getPromiseIndex() { return null; }
     toString() {
       const name = this.getFunctionName();
-      let loc = this.getFileName() || "<anonymous>";
+      let loc = this.getScriptNameOrSourceURL() || "<anonymous>";
       if (this.getLineNumber()) loc += ":" + this.getLineNumber();
       if (this.getColumnNumber()) loc += ":" + this.getColumnNumber();
       return name ? (this.isConstructor() ? "new " : "") + name + " (" + loc + ")" : loc;

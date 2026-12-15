@@ -1,7 +1,7 @@
 // @ref LLP 0019.003#63-script-contexts — native source files alone install
 // this module. Never evaluate a script by passing it to the host's eval.
 export function init(host,connect,createRepl) {
-  const {queueMicrotask} = globalThis;
+  const {queueMicrotask,ArrayBuffer} = globalThis;
   const ctx = globalThis.__ibex_cli_handle._ctx;
   ctx.contextReference = connect.reference;
   ctx.walkContextGraph = connect.walk;
@@ -11,24 +11,49 @@ export function init(host,connect,createRepl) {
     DONT_CONTEXTIFY:Symbol("vm_context_no_contextify"),
   }));
   function fail(code,message,C = TypeError) { throw Object.assign(new C(message),{code}); }
-  function options(value) {
-    if (typeof value === "string") return {filename:value};
+  function options(value,filename = false) {
+    if (filename && typeof value === "string") return {filename:value};
     if (value === undefined) return {};
-    if (value === null || typeof value !== "object") fail("ERR_INVALID_ARG_TYPE","Expected an options object");
+    if (value === null || typeof value !== "object") throw ctx.argumentTypeError("options","object",value);
     return value;
+  }
+  function option(opts,key,type,fallback) {
+    const value = opts[key];
+    if (value === undefined) return fallback;
+    if (typeof value !== type) throw ctx.argumentTypeError("options."+key,type,value);
+    return value;
+  }
+  function offset(opts,key) {
+    const value = option(opts,key,"number",0);
+    if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647)
+      fail("ERR_OUT_OF_RANGE","Invalid options."+key,RangeError);
+    return value;
+  }
+  // @ref LLP 0019.003#63-script-contexts — collect magic comments from
+  // the parser and keep the original filename private to the compiled code.
+  function compile(code,o,params) {
+    const script = params === undefined;
+    const file = option(o,"filename","string",script ? "evalmachine.<anonymous>" : "");
+    const line = offset(o,"lineOffset"), column = offset(o,"columnOffset");
+    const cached = o.cachedData;
+    if (cached !== undefined && !ArrayBuffer.isView(cached))
+      throw ctx.argumentTypeError("options.cachedData","an instance of Buffer, TypedArray, or DataView",cached);
+    option(o,"produceCachedData","boolean");
+    const meta = Object.create(null);
+    meta.bytes = host(script ? 1 : 4,code,file,line,column,meta,params);
+    if (meta.sourceURL !== undefined) meta.filename = file;
+    if (cached !== undefined) meta.cachedDataRejected = true;
+    return meta;
   }
   function timeout(opts) {
     const n = opts.timeout;
+    option(opts,"displayErrors","boolean");
+    option(opts,"breakOnSigint","boolean");
     if (n === undefined) return 0;
     if (typeof n !== "number") fail("ERR_INVALID_ARG_TYPE","timeout must be a number");
     if (!Number.isInteger(n) || n < 1 || n > 4294967295)
       fail("ERR_OUT_OF_RANGE","Invalid timeout",RangeError);
     return n;
-  }
-  function name(opts) {
-    if (opts.filename === undefined) return "evalmachine.<anonymous>";
-    if (typeof opts.filename !== "string") fail("ERR_INVALID_ARG_TYPE","filename must be a string");
-    return opts.filename;
   }
   function isContext(value) {
     if (!value || typeof value !== "object") fail("ERR_INVALID_ARG_TYPE","Expected a context object");
@@ -39,6 +64,8 @@ export function init(host,connect,createRepl) {
     if (direct) sandbox = {};
     if (isContext(sandbox)) return sandbox;
     const {codeGeneration,microtaskMode} = options(opts);
+    option(opts,"name","string");
+    option(opts,"origin","string");
     if (codeGeneration !== undefined) {
       if (!codeGeneration || typeof codeGeneration !== "object")
         fail("ERR_INVALID_ARG_TYPE","Expected codeGeneration options");
@@ -88,37 +115,41 @@ export function init(host,connect,createRepl) {
   }
 
   class Script {
-    #bytes;
+    #compiled;
     constructor(code,opts) {
-      const o = options(opts);
-      this.#bytes = host(1,String(code),name(o));
-      if (o.cachedData !== undefined) this.cachedDataRejected = true;
+      const meta = this.#compiled = compile(String(code),options(opts,true));
+      this.sourceURL = meta.sourceURL;
+      this.sourceMapURL = meta.sourceMapURL;
+      if (meta.cachedDataRejected) this.cachedDataRejected = true;
     }
     runInThisContext(opts) {
-      return host(2,this.#bytes,timeout(options(opts)));
+      return host(2,this.#compiled.bytes,timeout(options(opts)),this.#compiled.filename);
     }
     runInContext(sandbox,opts) {
-      return transfer(sandbox,this.#bytes,timeout(options(opts)));
+      return transfer(sandbox,this.#compiled.bytes,timeout(options(opts)));
     }
     runInNewContext(sandbox,opts) {
       if (typeof this?.runInContext !== "function") throw new TypeError("this.runInContext is not a function");
       const config = options(opts);
       return this.runInContext(createContext(sandbox, {
+        name:option(config,"contextName","string"),origin:option(config,"contextOrigin","string"),
         codeGeneration:config.contextCodeGeneration, microtaskMode:config.microtaskMode,
       }),opts);
     }
   }
   function createScript(code,opts) { return new Script(code,opts); }
-  function runInContext(code,sandbox,opts) { return new Script(code,opts).runInContext(sandbox,opts); }
-  function runInNewContext(code,sandbox,opts) { return new Script(code,opts).runInNewContext(sandbox,opts); }
-  function runInThisContext(code,opts) { return new Script(code,opts).runInThisContext(opts); }
+  function runInContext(code,sandbox,opts) { return new Script(code,opts).runInContext(sandbox,options(opts,true)); }
+  function runInNewContext(code,sandbox,opts) { return new Script(code,opts).runInNewContext(sandbox,options(opts,true)); }
+  function runInThisContext(code,opts) { return new Script(code,opts).runInThisContext(options(opts,true)); }
   function compileFunction(code,params = [],opts) {
     if (typeof code !== "string" || !Array.isArray(params) || params.some(p => typeof p !== "string"))
       fail("ERR_INVALID_ARG_TYPE","Expected a string body and a list of parameter names");
     const o = options(opts);
     if (o.contextExtensions?.length) fail("ERR_NOT_IMPLEMENTED","Unsupported context extensions",Error);
-    const bytes = host(4,params.join(","),code,name(o));
-    return o.parsingContext === undefined ? host(2,bytes,0) : transfer(o.parsingContext,bytes,0);
+    const meta = compile(code,o,params.join(","));
+    const fn = o.parsingContext === undefined ? host(2,meta.bytes,0,meta.filename) : transfer(o.parsingContext,meta.bytes,0);
+    if (meta.cachedDataRejected) fn.cachedDataRejected = true;
+    return fn;
   }
   const api = {Script,createScript,createContext,isContext,runInContext,runInNewContext,runInThisContext,compileFunction,constants};
   const Module = ctx.modules["node:module"];

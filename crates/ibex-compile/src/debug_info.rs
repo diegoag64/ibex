@@ -15,7 +15,7 @@ use crate::{
 /// position selects the source map segment. In particular, bundlers often
 /// emit `(0, ns.fn)(arg)` and associate the argument list with the call.
 pub(crate) fn source_call_offset(analysis: &Analysis<'_>, call: &CallExpression<'_>) -> u32 {
-    if analysis.source_loader.is_none() {
+    if analysis.source_loader.is_none() && analysis.script_offsets.is_none() {
         return call.span.start;
     }
     let source = match analysis.functions.first() {
@@ -40,6 +40,27 @@ pub(crate) fn source_call_position(source: &str, call: &CallExpression<'_>) -> u
     let tail = rest.trim_start();
     let args = tail.strip_prefix("?.").unwrap_or(tail).trim_start();
     call.span.end - args.len() as u32
+}
+
+// @ref LLP 0019.003#63-script-contexts — remove the function parser's
+// prefix before applying Node's first-line UTF-16 column adjustment.
+#[derive(Clone, Copy)]
+pub(crate) struct ScriptOffsets {
+    pub header: u32,
+    pub line: i32,
+    pub column: i32,
+}
+
+impl ScriptOffsets {
+    pub fn apply(self, entries: &mut [LineEntry]) {
+        for entry in entries {
+            let line = entry.line.saturating_sub(self.header).max(1);
+            if line == 1 {
+                entry.col = entry.col.saturating_add_signed(self.column).max(1);
+            }
+            entry.line = line.saturating_add_signed(self.line).max(1);
+        }
+    }
 }
 
 /// Precomputed byte offsets of line starts for O(log N) span-to-(line, col) lookups,

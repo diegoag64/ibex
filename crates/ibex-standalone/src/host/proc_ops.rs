@@ -344,8 +344,36 @@ pub(super) fn call_sites(
         .map_err(|_| throw_io(vm, "Cannot allocate call sites"))?;
     let root = vm.push_root(Value::from_object(arr));
     let result = (|| {
-        for (depth, raw) in frames.into_iter().rev().enumerate().skip(start).take(count) {
+        let mut emitted = 0;
+        let mut wrapper = None;
+        for (depth, raw) in frames.into_iter().rev().enumerate().skip(start) {
+            if emitted == count {
+                break;
+            }
+            if wrapper.take() == Some(raw.mod_id) {
+                continue;
+            }
             let frame = vm.resolve_frame(raw);
+            // @ref LLP 0019.003#3-built-in-identity-and-discovery — these
+            // resumable helpers have no source span. They must not consume
+            // a stackTraceLimit slot or reach user source map consumers.
+            if frame.line == 0 {
+                match frame.fn_name.as_str() {
+                    // On first entry the driver has already supplied this
+                    // function's position. The caller of AsyncRun is its
+                    // wrapper. Resumed continuations have no such caller.
+                    "<async_run>" => {
+                        wrapper = Some(raw.mod_id);
+                        continue;
+                    }
+                    "<async_step>" | "<async_executor>" | "<async_fulfilled>"
+                    | "<async_rejected>" | "<async_gen_run>" | "<async_gen_executor>"
+                    | "<async_gen_step>" | "<mod_run_dep>" | "<mod_import_lazy>"
+                    | "<mod_resolve_ns>" | "<ibex-module-graph>" => continue,
+                    _ => {}
+                }
+            }
+            emitted += 1;
             let source = vm.modules[raw.mod_id as usize]
                 .view()
                 .debug_func_source_file(raw.fn_id)
@@ -353,6 +381,18 @@ pub(super) fn call_sites(
             let obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 6)
                 .map_err(|_| throw_io(vm, "Cannot allocate call site"))?;
             let site = vm.push_root(Value::from_object(obj));
+            #[cfg(feature = "builder")]
+            let source = if let Some(file) = super::native_state::NativeState::get(vm)
+                .and_then(|s| s.contexts.filenames.get(&raw.mod_id)).cloned()
+            {
+                if structured {
+                    let url = alloc_str_val(vm, &source)?;
+                    set_prop(vm, site, "sourceURL", url)?;
+                }
+                file
+            } else {
+                source
+            };
             // @ref LLP 0019.003#33-assertions — only a failed assertion
             // requests the first application call, skipping internal wrappers.
             #[cfg(feature = "builder")]

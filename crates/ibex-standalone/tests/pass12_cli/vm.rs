@@ -156,6 +156,110 @@ worker.postMessage(graph);
 "#, false);
 }
 
+// @ref LLP 0019.003#63-script-contexts — test runners map the raw
+// locations in transformed scripts through their own source maps.
+#[test]
+fn async_call_sites_count_application_frames_and_report_generated_columns() {
+    check("stack.cjs", r#"
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const util = require("node:util");
+const original = Error.prepareStackTrace;
+const limit = Error.stackTraceLimit;
+Error.stackTraceLimit = 3;
+Error.prepareStackTrace = (_,frames) => frames;
+function sites() {
+  const error = {};
+  Error.captureStackTrace(error,sites);
+  return [error.stack.map(s => s.getFunctionName()), util.getCallSites(4).slice(1).map(s => s.functionName)];
+}
+async function inner(){
+  const before = sites();
+  await Promise.resolve();
+  const after = sites();
+  return [before,after];
+}
+async function outer(){ return await inner(); }
+function caller(){ return outer(); }
+caller().then(([before,after]) => {
+  for (const names of before) assert.deepEqual(names,["inner","outer","caller"]);
+  for (const names of after) {
+    assert.equal(names[0],"inner");
+    assert.ok(names.every(s=>!s.startsWith("<async_")));
+  }
+  // A test runner supplies a transformed file, its own formatter and a
+  // source map. Give that formatter the generated filename and column.
+  const payload = {version:3,sources:["input.ts"],names:[],mappings:"AAUI"};
+  const url = "data:application/json;base64,"+Buffer.from(JSON.stringify(payload)).toString("base64");
+  const filename = "/app/build/suite.js";
+  const prefix = "(function check(util) { return ";
+  const script = new vm.Script(prefix+"util.getCallSites(1)[0] })\n//# sourceMappingURL="+url,
+    {filename,lineOffset:4,columnOffset:-prefix.length});
+  assert.equal(script.sourceMapURL,url);
+  const site = script.runInThisContext()(util);
+  assert.equal(site.scriptName,filename);
+  assert.equal(site.lineNumber,5);
+  assert.equal(site.columnNumber,6);
+  const code = "(function fault(){ throw new Error('bad') })";
+  const first = vm.runInThisContext(code+"\n//# sourceMappingURL="+url,{filename,lineOffset:3,columnOffset:8});
+  let frame;
+  try { first(); } catch (e) { frame = e.stack[0]; }
+  assert.equal(frame.getFileName(),filename);
+  assert.equal(frame.getLineNumber(),4);
+  assert.equal(frame.getColumnNumber(),code.indexOf("new Error")+9);
+  const other = vm.runInThisContext("\nnew Error('sample')",{filename,lineOffset:6,columnOffset:40});
+  assert.equal(other.stack[0].getLineNumber(),8);
+  assert.equal(other.stack[0].getColumnNumber(),1);
+  Error.stackTraceLimit = limit;
+  Error.prepareStackTrace = original;
+  console.log("ok");
+}).catch(e=>{ Error.prepareStackTrace=original; console.error(e);process.exitCode=1 });
+"#, true);
+}
+
+#[test]
+fn script_and_function_offsets_respect_source_directives() {
+    check("origin.cjs", r#"
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const filename = "file.js";
+const opts = {filename,lineOffset:3,columnOffset:7};
+const src = "new Error('x')\n//# sourceURL=render.js\n//# sourceMappingURL=render.js.map";
+const script = new vm.Script(src,opts);
+assert.equal(script.sourceURL,"render.js");
+assert.equal(script.sourceMapURL,"render.js.map");
+assert.equal(new vm.Script("`\n//# sourceMappingURL=not-a-comment\n`").sourceMapURL,undefined);
+assert.equal(new vm.Script("/*# sourceURL=block.js */").sourceURL,undefined);
+const old = Error.prepareStackTrace;
+Error.prepareStackTrace = (_,sites)=>sites[0];
+for (let i=0; i<2; i++) {
+  const frame = script.runInThisContext().stack;
+  assert.equal(frame.getFileName(),filename);
+  assert.equal(frame.getScriptNameOrSourceURL(),"render.js");
+  assert.equal(frame.getLineNumber(),1);
+  assert.equal(frame.getColumnNumber(),1);
+}
+const compiled = vm.compileFunction("return new Error('sample')",["x","y"],opts);
+const first = compiled(1,2).stack;
+assert.equal(first.getFileName(),filename);
+assert.equal(first.getLineNumber(),4);
+assert.equal(first.getColumnNumber(),15);
+const second = vm.compileFunction("\nreturn new Error('sample')",[],opts)().stack;
+assert.equal(second.getLineNumber(),5);
+assert.equal(second.getColumnNumber(),8);
+Error.prepareStackTrace = old;
+assert.match(script.runInThisContext().stack,/render\.js:1:1/);
+assert.match(vm.runInNewContext("new Error('x')",{},opts).stack,/file\.js:4:8/);
+for (const key of ["lineOffset","columnOffset"]) {
+  assert.throws(()=>new vm.Script("",{[key]:false}),{code:"ERR_INVALID_ARG_TYPE"});
+  assert.throws(()=>vm.compileFunction("",[],{[key]:2**31}),{code:"ERR_OUT_OF_RANGE"});
+  const sentinel = new Error(key);
+  assert.throws(()=>vm.createScript("",{get [key](){throw sentinel}}),e=>e===sentinel);
+}
+console.log("ok");
+"#, true);
+}
+
 #[test]
 fn context_escapes_dynamic_regular_expressions() {
     check("expressions.cjs", r#"
