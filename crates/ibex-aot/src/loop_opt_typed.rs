@@ -10,9 +10,13 @@ use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-fn resolve_math_intrinsic(view: &ModuleView<'_>, mc: &HoistedMathCall) -> Option<(u32, &'static str)> {
-    let se = view.string_entry(u32::from(mc.atom_p))?;
-    match (se.raw, mc.argc) {
+pub(crate) fn resolve_math_intrinsic(
+    view: &ModuleView<'_>,
+    atom: u16,
+    argc: u8,
+) -> Option<(u32, &'static str)> {
+    let se = view.string_entry(u32::from(atom))?;
+    match (se.raw, argc) {
         (b"abs", 1) => Some((90, "fabs")),
         (b"floor", 1) => Some((91, "floor")),
         (b"ceil", 1) => Some((92, "ceil")),
@@ -38,6 +42,26 @@ fn resolve_math_intrinsic(view: &ModuleView<'_>, mc: &HoistedMathCall) -> Option
     }
 }
 
+pub(crate) fn emit_unary_math(out: &mut String, dst: u8, a0: u8, c_fn: &str, indent: &str) {
+    match c_fn {
+        "js_round" => {
+            let _ = writeln!(
+                out,
+                "{indent}{{ double _x = _d{a0}, _f = floor(_x); _d{dst} = (_x != _x || !isfinite(_x) || _x == 0.0 || fabs(_x) >= 4503599627370496.0) ? _x : ((_x > 0.0 && _x < 0.5) ? 0.0 : ((_x >= -0.5 && _x < 0.0) ? -0.0 : ((_x - _f >= 0.5) ? (_f + 1.0) : _f))); }}"
+            );
+        }
+        "clz32" => {
+            let _ = writeln!(
+                out,
+                "{indent}{{ uint32_t _u = (uint32_t)js_to_i32(_d{a0}); _d{dst} = (double)(_u == 0u ? 32u : (uint32_t)__builtin_clz(_u)); }}"
+            );
+        }
+        _ => {
+            let _ = writeln!(out, "{indent}_d{dst} = {c_fn}(_d{a0});");
+        }
+    }
+}
+
 fn emit_hoisted_math_op(
     out: &mut String,
     dst: u8,
@@ -48,23 +72,7 @@ fn emit_hoisted_math_op(
 ) {
     let a0 = base.wrapping_add(2);
     if argc == 1 {
-        match c_fn {
-            "js_round" => {
-                let _ = writeln!(
-                    out,
-                    "{indent}{{ double _x = _d{a0}, _f = floor(_x); _d{dst} = (_x != _x || !isfinite(_x) || _x == 0.0 || fabs(_x) >= 4503599627370496.0) ? _x : ((_x > 0.0 && _x < 0.5) ? 0.0 : ((_x >= -0.5 && _x < 0.0) ? -0.0 : ((_x - _f >= 0.5) ? (_f + 1.0) : _f))); }}"
-                );
-            }
-            "clz32" => {
-                let _ = writeln!(
-                    out,
-                    "{indent}{{ uint32_t _u = (uint32_t)js_to_i32(_d{a0}); _d{dst} = (double)(_u == 0u ? 32u : (uint32_t)__builtin_clz(_u)); }}"
-                );
-            }
-            _ => {
-                let _ = writeln!(out, "{indent}_d{dst} = {c_fn}(_d{a0});");
-            }
-        }
+        emit_unary_math(out, dst, a0, c_fn, indent);
     } else {
         let a1 = base.wrapping_add(3);
         match c_fn {
@@ -130,7 +138,7 @@ pub(crate) fn emit_typed_numeric_loop(
 ) {
     let mut math_by_pc: BTreeMap<usize, (u32, &'static str, u8, u8, u8)> = BTreeMap::new();
     for mc in math_calls {
-        let Some((bid, c_fn)) = resolve_math_intrinsic(view, mc) else {
+        let Some((bid, c_fn)) = resolve_math_intrinsic(view, mc.atom_p, mc.argc) else {
             return;
         };
         math_by_pc.insert(mc.call_pc, (bid, c_fn, mc.base, mc.dst, mc.argc));

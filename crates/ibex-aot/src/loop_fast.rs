@@ -3,6 +3,7 @@
 use crate::PreparedModule;
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
 use crate::loop_opt::emit_unboxed_body;
+use crate::loop_opt_typed::{emit_unary_math, resolve_math_intrinsic};
 use std::fmt::Write;
 
 struct Context<'a> {
@@ -143,6 +144,21 @@ fn declare(out: &mut String, regs: RegSet, inputs: RegSet) {
     }
 }
 
+// @ref LLP 0031.021#guard-one-call — read both bindings from the current
+// objects. A method replacement can preserve the shape and slot.
+fn math_guard(out: &mut String, gi: u8, mi: u8, builtin: impl std::fmt::Display) {
+    let _ = writeln!(
+        out,
+        "        uint64_t _receiver, _method;
+        if (!_sites || !inline_pic_get_own_props(cage, vm->global_obj, &_sites[{gi}], &_receiver) ||
+            (_receiver & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)_receiver] != CELL_OBJECT ||
+            !rd_u32(cage + (uint32_t)_receiver + OFF_HDR_EXTRA) ||
+            !inline_pic_get_own_props(cage, (uint32_t)_receiver, &_sites[{mi}], &_method) ||
+            (_method & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)_method] != CELL_NATIVE_FN ||
+            rd_u32(cage + (uint32_t)_method + OFF_HDR_EXTRA) != {builtin}) break;"
+    );
+}
+
 // Expand one straight-line wrapper. Track outstanding object bindings separately
 // from proven numbers so reuse of a method register after the call is harmless.
 fn wrapper(
@@ -179,17 +195,8 @@ fn wrapper(
         return None;
     }
     let id = fa.fn_id;
-    let _ = writeln!(
-        guards,
-        "        Pic4 *_sites = vm->funcs[{id}].ics;
-        uint64_t _receiver, _method;
-        if (!_sites || !inline_pic_get_own_props(cage, vm->global_obj, &_sites[{gi}], &_receiver) ||
-            (_receiver & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)_receiver] != CELL_OBJECT ||
-            !rd_u32(cage + (uint32_t)_receiver + OFF_HDR_EXTRA) ||
-            !inline_pic_get_own_props(cage, (uint32_t)_receiver, &_sites[{mi}], &_method) ||
-            (_method & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)_method] != CELL_NATIVE_FN ||
-            rd_u32(cage + (uint32_t)_method + OFF_HDR_EXTRA) != BID_MATH_SQRT) break;"
-    );
+    let _ = writeln!(guards, "        Pic4 *_sites = vm->funcs[{id}].ics;");
+    math_guard(guards, gi, mi, "BID_MATH_SQRT");
     let mut numbers = RegSet::all_below(fa.meta.num_params.into());
     numbers.remove(receiver);
     numbers.remove(method);
@@ -427,6 +434,8 @@ struct Row {
     inputs: RegSet,
     defs: RegSet,
     body: String,
+    math: Option<(u8, u8, u32)>, // global site, method site, builtin id
+    arm_end: Option<usize>,      // insertion point in body for a conditional commit
 }
 
 impl Row {
@@ -446,8 +455,147 @@ impl Row {
         Some(index)
     }
 
-    fn plan(ctx: &Context<'_>, obj: u8, code: &[Inst]) -> Option<Self> {
+    fn plan(ctx: &Context<'_>, obj: u8, code: &[Inst], reserved: RegSet) -> Option<Self> {
         let mut row = Self::default();
+        if matches!(code.first()?.op, GetGlobalById { .. }) {
+            row.math_call(ctx, obj, code, reserved)?;
+        } else if let Some(pos) = code.iter().position(|i| matches!(i.op, JLess { .. })) {
+            row.conditional_update(ctx, obj, code, pos)?;
+        } else {
+            row.linear(ctx, obj, code)?;
+        }
+        (!row.fields.is_empty() && !row.defs.contains(obj)).then_some(row)
+    }
+
+    // @ref LLP 0031.021#guard-one-call — object temporaries must be
+    // unobservable outside the guarded lookup and its one matching call.
+    fn math_call(
+        &mut self,
+        ctx: &Context<'_>,
+        obj: u8,
+        code: &[Inst],
+        reserved: RegSet,
+    ) -> Option<()> {
+        let [first, second, rest @ ..] = code else {
+            return None;
+        };
+        let GetGlobalById {
+            dst: receiver,
+            atom,
+            ic: gi,
+        } = first.op
+        else {
+            return None;
+        };
+        let name = ctx.view.string_entry(atom.into())?;
+        let GetById {
+            obj: base,
+            dst: method,
+            atom,
+            ic: mi,
+        } = second.op
+        else {
+            return None;
+        };
+        if name.is_two_byte
+            || name.raw != b"Math"
+            || base != receiver
+            || method == receiver
+            || reserved.contains(receiver)
+            || reserved.contains(method)
+        {
+            return None;
+        }
+        let (bid, op) = resolve_math_intrinsic(ctx.view, atom, 1)?;
+        if !matches!(
+            op,
+            "sqrt" | "fabs" | "floor" | "ceil" | "trunc" | "js_round"
+        ) {
+            return None;
+        }
+        let pos = rest.iter().position(|i| matches!(i.op, CallThis1 { .. }))?;
+        let call = &rest[pos];
+        let CallThis1 {
+            dst,
+            callee,
+            this_r,
+            a0,
+        } = call.op
+        else {
+            return None;
+        };
+        let mut pointers = RegSet::EMPTY;
+        pointers.insert(receiver);
+        pointers.insert(method);
+        // Only the matching call can use either pointer. Both registers
+        // may be defined again as numbers after the call.
+        let mut live = ctx.fa.live_in_at_pc(call.pc + call.len);
+        live.remove(dst);
+        if callee != method
+            || this_r != receiver
+            || pointers.contains(a0)
+            || !live.intersect(pointers).is_empty()
+        {
+            return None;
+        }
+        self.linear(ctx, obj, &rest[..pos])?;
+        if !self.stores.is_empty() || !self.inputs.union(self.defs).intersect(pointers).is_empty() {
+            return None;
+        }
+        if !self.defs.contains(a0) {
+            self.inputs.insert(a0);
+        }
+        self.defs.insert(dst);
+        self.math = Some((gi, mi, bid));
+        emit_unary_math(&mut self.body, dst, a0, op, "            ");
+        self.linear(ctx, obj, &rest[pos + 1..])?;
+        Some(())
+    }
+
+    // @ref LLP 0031.022#conditional-commit — the taken path can change one
+    // staged field. Only that field may carry a value across the join.
+    fn conditional_update(
+        &mut self,
+        ctx: &Context<'_>,
+        obj: u8,
+        code: &[Inst],
+        pos: usize,
+    ) -> Option<()> {
+        let JLess { a, b, target } = code[pos].op else {
+            return None;
+        };
+        let Jmp { target: join } = code.get(pos + 1)?.op else {
+            return None;
+        };
+        let arm = code.get(pos + 2..)?;
+        let end = arm.iter().position(|i| i.pc == join)?;
+        if arm.first()?.pc != target || end == 0 || !matches!(arm[end - 1].op, PutById { .. }) {
+            return None;
+        }
+        let live = ctx.fa.live_in_at_pc(join);
+        for inst in &arm[..end] {
+            let (_, defs) = op_use_def(inst.op, ctx.fa.meta.num_regs);
+            if !live.intersect(defs).is_empty() {
+                return None;
+            }
+        }
+        self.linear(ctx, obj, &code[..pos])?;
+        for r in [a, b] {
+            if !self.defs.contains(r) {
+                self.inputs.insert(r);
+            }
+        }
+        let _ = writeln!(self.body, "            if (_d{a} < _d{b}) {{");
+        self.linear(ctx, obj, &arm[..end])?;
+        // Publish inside the arm. All fields are guarded before the branch,
+        // so the common tail can only read staged values and do arithmetic.
+        self.arm_end = Some(self.body.len());
+        self.body.push_str("            }\n");
+        self.linear(ctx, obj, &arm[end..])?;
+        (self.stores.len() == 1).then_some(())
+    }
+
+    fn linear(&mut self, ctx: &Context<'_>, obj: u8, code: &[Inst]) -> Option<()> {
         for inst in code {
             match inst.op {
                 GetById {
@@ -456,9 +604,9 @@ impl Row {
                     ic,
                     dst,
                 } if obj == r => {
-                    let field = row.field(atom, ic)?;
-                    let _ = writeln!(row.body, "            _d{dst} = _field{field};");
-                    row.defs.insert(dst);
+                    let field = self.field(atom, ic)?;
+                    let _ = writeln!(self.body, "            _d{dst} = _field{field};");
+                    self.defs.insert(dst);
                 }
                 PutById {
                     obj: r,
@@ -466,23 +614,23 @@ impl Row {
                     ic,
                     val,
                 } if obj == r => {
-                    let field = row.field(atom, ic)?;
-                    if !row.defs.contains(val)
-                        || row.stores.contains(&field)
-                        || row.stores.len() == 2
+                    let field = self.field(atom, ic)?;
+                    if !self.defs.contains(val)
+                        || self.stores.contains(&field)
+                        || self.stores.len() == 2
                     {
                         return None;
                     }
-                    row.stores.push(field);
-                    let _ = writeln!(row.body, "            _field{field} = _d{val};");
+                    self.stores.push(field);
+                    let _ = writeln!(self.body, "            _field{field} = _d{val};");
                 }
                 _ => {
                     let dst = numeric(inst)?;
                     let uses = op_use_def(inst.op, ctx.fa.meta.num_regs).0;
-                    row.inputs.union_with(uses.difference(row.defs));
-                    row.defs.insert(dst);
+                    self.inputs.union_with(uses.difference(self.defs));
+                    self.defs.insert(dst);
                     emit_unboxed_body(
-                        &mut row.body,
+                        &mut self.body,
                         ctx.view,
                         std::slice::from_ref(inst),
                         None,
@@ -491,10 +639,14 @@ impl Row {
                 }
             }
         }
-        (!row.stores.is_empty() && !row.defs.contains(obj)).then_some(row)
+        Some(())
     }
 
     fn guards(&self, out: &mut String) {
+        if let Some((gi, mi, bid)) = self.math {
+            out.push_str("        Pic4 *_sites = ics;\n");
+            math_guard(out, gi, mi, bid);
+        }
         let _ = writeln!(
             out,
             "        uint32_t _shape = ics[{}].entries[0].shape_id;
@@ -522,6 +674,24 @@ impl Row {
         }
     }
 
+    fn emit_loop(&self, out: &mut String, carried: RegSet, reuse: bool) {
+        out.push_str(
+            "        for (; _i < _limit; ++_i) {
+            uint32_t _row = rd_u32(cage + _storage + OFF_SVA_SLOTS + (size_t)_i * 4u);
+            if (!_row || (_row & STAG_MASK) != STAG_OBJECT) break;
+            uint8_t *_record = cage + _row;
+            uint32_t _meta = rd_u32(_record);
+            if ((_meta & (255u | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO)) != CELL_OBJECT ||
+                rd_u32(_record + OFF_HDR_EXTRA) != _shape || (_meta >> 16) <= _last) break;
+",
+        );
+        self.update(out, reuse);
+        for r in carried.iter() {
+            let _ = writeln!(out, "            r{r} = f64_to_u64(_d{r});");
+        }
+        out.push_str("            --budget;\n        }\n");
+    }
+
     fn update(&self, out: &mut String, reuse: bool) {
         for k in 0..self.fields.len() {
             let _ = writeln!(
@@ -535,7 +705,15 @@ impl Row {
             else break;"
             );
         }
-        out.push_str(&self.body);
+        let (before, after) = self.body.split_at(self.arm_end.unwrap_or(self.body.len()));
+        out.push_str(before);
+        if !self.stores.is_empty() {
+            self.commit(out, reuse);
+        }
+        out.push_str(after);
+    }
+
+    fn commit(&self, out: &mut String, reuse: bool) {
         if reuse {
             // @ref LLP 0031.020#revised-ownership-boundary — decide for the entire
             // row before changing a payload. This path never needs nursery space.
@@ -637,9 +815,9 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
         || !(8..=32).contains(&end)
         || !matches!(tail[end-1].op,Jmp { target } if target == tail[0].pc)
         || !matches!(tail[end-2].op,AddI8N { dst, src, imm: 1 } if dst == index && src == index)
-        || tail[1..end].iter().any(|i| {
-            (i.pc != body && fa.label_pcs.contains(&i.pc)) || fa.counted_loops.contains_key(&i.pc)
-        })
+        || tail[1..end]
+            .iter()
+            .any(|i| fa.counted_loops.contains_key(&i.pc))
     {
         return None;
     }
@@ -650,7 +828,17 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
         }
         reserved.insert(r);
     }
-    let row = Row::plan(ctx, obj, &tail[4..end - 2])?;
+    let row = Row::plan(ctx, obj, &tail[4..end - 2], reserved)?;
+    // The planner accounted for every internal edge. No outside branch can
+    // enter the body, including at the start of a conditional arm or its join.
+    if fa.insts.iter().any(|i| {
+        (i.pc < tail[0].pc || i.pc >= exit)
+            && i.op
+                .jump_target()
+                .is_some_and(|t| tail[0].pc < t && t < exit)
+    }) {
+        return None;
+    }
     // The length scratch may be reused, but only after a fresh numeric definition.
     if !row.inputs.intersect(reserved).is_empty()
         || row.defs.contains(array)
@@ -680,47 +868,35 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
     }
     row.guards(&mut out);
     declare(&mut out, row.defs.union(row.inputs), row.inputs);
-    // Only fresh number boxes are allocated by this loop. A changed bump
-    // pointer between chunks invalidates the whole previous range.
-    out.push_str(
-        // @ref LLP 0031.020#revised-ownership-boundary — compiled caches rely on immutable box payloads.
-        "        const int _keep_boxes = !vm->jit_stubs;
+    if row.stores.is_empty() {
+        row.emit_loop(&mut out, carried, false);
+    } else {
+        // Only fresh number boxes are allocated by this loop. A changed bump
+        // pointer between chunks invalidates the whole previous range.
+        out.push_str(
+            // @ref LLP 0031.020#revised-ownership-boundary — compiled caches rely on immutable box payloads.
+            "        const int _keep_boxes = !vm->jit_stubs;
         uint32_t _box_floor = _keep_boxes ? vm->record_box_floor : 0u;
         if (!_box_floor || _box_floor < vm->nursery_start || _box_floor > vm->nursery_ptr ||
             vm->record_box_end != vm->nursery_ptr) _box_floor = vm->nursery_ptr;
         uint32_t _box_bytes = vm->nursery_ptr - _box_floor;
         if (__builtin_expect(_box_bytes == 0u, 1)) {
 ",
-    );
-    // Keep the original loop for the first pass and integer-only workloads.
-    for reuse in [false, true] {
-        if reuse {
-            out.push_str("        } else {\n");
-        }
-        out.push_str(
-            "        for (; _i < _limit; ++_i) {
-            uint32_t _row = rd_u32(cage + _storage + OFF_SVA_SLOTS + (size_t)_i * 4u);
-            if (!_row || (_row & STAG_MASK) != STAG_OBJECT) break;
-            uint8_t *_record = cage + _row;
-            uint32_t _meta = rd_u32(_record);
-            if ((_meta & (255u | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO)) != CELL_OBJECT ||
-                rd_u32(_record + OFF_HDR_EXTRA) != _shape || (_meta >> 16) <= _last) break;
-",
         );
-        row.update(&mut out, reuse);
-        for r in carried.iter() {
-            let _ = writeln!(out, "            r{r} = f64_to_u64(_d{r});");
-        }
-        out.push_str("            --budget;\n        }\n");
+        row.emit_loop(&mut out, carried, false);
+        out.push_str("        } else {\n");
+        row.emit_loop(&mut out, carried, true);
+        // The only possible Rust call is the leaf write barrier. It cannot
+        // collect, reenter JS or duplicate any raw slots.
+        out.push_str(
+            "        }
+        vm->record_box_floor = _keep_boxes ? _box_floor : 0u;
+        vm->record_box_end = vm->nursery_ptr;\n",
+        );
     }
-    // The only possible Rust call within this chunk is the leaf write
-    // barrier. It cannot collect, reenter JS or duplicate any raw slots.
     let _ = writeln!(
         out,
-        "        }}
-        vm->record_box_floor = _keep_boxes ? _box_floor : 0u;
-        vm->record_box_end = vm->nursery_ptr;
-        r{index} = f64_to_u64((double)_i);
+        "        r{index} = f64_to_u64((double)_i);
     }} while (0);"
     );
     Some(out)
@@ -793,5 +969,94 @@ mod tests {
             }
         }
         assert!(plan(&module, &update, "test").is_empty());
+    }
+
+    #[test]
+    fn reject_clobbered_or_live_math_bindings() {
+        let ibc = ibex_compile::compile_source(
+            r#"
+            function lengthSum(a) {
+                let sum = 0;
+                for (let i=0; i<a.length; i++) {
+                    const p = a[i];
+                    sum += Math.sqrt(p.x*p.x + p.y*p.y);
+                }
+                return sum;
+            }
+            "#,
+            &Default::default(),
+        )
+        .unwrap();
+        let module = crate::prepare_module(&ibc, &Default::default()).unwrap();
+        let mut fa = crate::analyze::analyze_function(&module.view, 1).unwrap();
+        assert_eq!(plan(&module, &fa, "test").len(), 1);
+        let (call, method, receiver) = fa
+            .insts
+            .iter()
+            .enumerate()
+            .find_map(|(idx, i)| match i.op {
+                CallThis1 { callee, this_r, .. } => Some((idx, callee, this_r)),
+                _ => None,
+            })
+            .unwrap();
+        let arg = fa.insts[call - 1].op;
+        for reg in [method, receiver] {
+            fa.live_in[call + 1].insert(reg);
+            assert!(plan(&module, &fa, "test").is_empty());
+            fa.live_in[call + 1].remove(reg);
+            let Add { dst, .. } = &mut fa.insts[call - 1].op else {
+                panic!()
+            };
+            *dst = reg;
+            assert!(plan(&module, &fa, "test").is_empty());
+            fa.insts[call - 1].op = arg;
+        }
+    }
+
+    #[test]
+    fn reject_live_arm_results_and_outside_entries() {
+        let ibc = ibex_compile::compile_source(
+            r#"
+            function credit(a) {
+                let sum = 0;
+                for (let i=0; i<a.length; i++) {
+                    const p = a[i];
+                    if (p.delta > 0) p.balance += p.delta;
+                    sum += p.balance;
+                }
+                return sum;
+            }
+            "#,
+            &Default::default(),
+        )
+        .unwrap();
+        let module = crate::prepare_module(&ibc, &Default::default()).unwrap();
+        let mut fa = crate::analyze::analyze_function(&module.view, 1).unwrap();
+        assert_eq!(plan(&module, &fa, "test").len(), 1);
+        let (join, val) = fa
+            .insts
+            .iter()
+            .enumerate()
+            .find_map(|(idx, i)| match i.op {
+                PutById { val, .. } => Some((idx + 1, val)),
+                _ => None,
+            })
+            .unwrap();
+        fa.live_in[join].insert(val);
+        assert!(plan(&module, &fa, "test").is_empty());
+        fa.live_in[join].remove(val);
+        let arm = fa
+            .insts
+            .iter()
+            .rev()
+            .find_map(|i| match i.op {
+                JLess { target, .. } => Some(target),
+                _ => None,
+            })
+            .unwrap();
+        for target in [arm, fa.insts[join].pc] {
+            fa.insts[0].op = Jmp { target };
+            assert!(plan(&module, &fa, "test").is_empty());
+        }
     }
 }
