@@ -15,6 +15,14 @@
 #include <emmintrin.h>
 #endif
 #include "dispatch_abi.h"
+#include <stdio.h>
+#include <inttypes.h>
+static uint64_t pairs[257][256];
+__attribute__((destructor)) static void dump_pairs(void) {
+    for (unsigned i=0; i<257; ++i) for (unsigned j=0; j<256; ++j)
+        if (pairs[i][j]) fprintf(stderr,"%u %u %" PRIu64 "\n",i,j,pairs[i][j]);
+}
+
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
 #include "dispatch_ctor_inline.h"
@@ -836,7 +844,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 #if defined(IBEX_USE_CGOTO) && (defined(__clang__) || defined(__GNUC__))
 #  define OP_LABEL(code, name) L_##name:
-#  define NEXT_AT(next_ip) do { ip = (next_ip); goto *jt[*ip]; } while (0)
+#  define NEXT_AT(next_ip) do { ip = (next_ip); unsigned op=*ip; ++pairs[previous_op][op]; previous_op=op; goto *jt[op]; } while (0)
 #else
 #  define IBEX_PORTABLE_SWITCH 1
 #  define OP_LABEL(code, name) case code:
@@ -1008,6 +1016,7 @@ int32_t ibex_dispatch_enter(
     Pic4 *ics,
     uint32_t budget
 ) {
+    unsigned previous_op = 256;
     CallFrame *fp = vm->fp;
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
     FuncExecMeta *frame_meta;
