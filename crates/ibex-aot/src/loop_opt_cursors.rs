@@ -52,24 +52,31 @@ pub(crate) struct Loop<'a> {
 
 /// Shared eligibility policy used by both C emission and `--aot-report`:
 /// match loop headers not already handled by a specialized counted loop, plus
-/// non-vectorized register-bounded `TypedNumericLoop`s (shifted reads / multiple cursors).
+/// register-bounded `TypedNumericLoop`s (shifted reads / multiple cursors).
 pub(crate) fn plan_affine_loops(fa: &FuncAnalysis) -> BTreeMap<usize, Loop<'_>> {
     let mut out = BTreeMap::new();
     if !fa.has_loops {
         return out;
     }
     for &pc in &fa.cfg_label_pcs {
-        let eligible = match fa.counted_loops.get(&pc) {
-            None => true,
-            Some(cl @ CountedLoop::TypedNumericLoop { top_test, .. }) => {
-                top_test.is_none() && !crate::loop_opt_typed::is_typed_loop_simple_vec(fa, cl)
-            }
-            Some(_) => false,
+        let typed = match fa.counted_loops.get(&pc) {
+            None => false,
+            Some(CountedLoop::TypedNumericLoop { top_test: None, .. }) => true,
+            Some(_) => continue,
         };
-        if eligible
-            && let Some(&top) = fa.pc_to_idx.get(&pc)
+        if let Some(&top) = fa.pc_to_idx.get(&pc)
             && let Some(plan) = detect(fa, top)
         {
+            // Leave direct counter accesses to the existing typed emitter.
+            // Only add a prefix if we proved a second cursor or a shift.
+            if typed
+                && plan
+                    .accesses
+                    .values()
+                    .all(|&(_, base, off)| base == plan.counter && off == 0)
+            {
+                continue;
+            }
             out.insert(top, plan);
         }
     }

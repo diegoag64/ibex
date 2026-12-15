@@ -4,83 +4,11 @@
 //! emitting fuel-chunked, hoisted-bounds, kind-specialized loops that Clang auto-vectorizes
 //! into NEON / AVX2 with 100% exact IEEE-754 and `--step-fuel` interpreter parity.
 
-use crate::analyze::{CountedLoop, DecodedOp, FuncAnalysis, HoistedMathCall, Inst, RegSet, TopTest};
+use crate::analyze::{DecodedOp, HoistedMathCall, Inst, RegSet, TopTest};
 use crate::loop_opt::{emit_live_spill_line, emit_unboxed_body};
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-
-/// True when `TypedNumericLoop` takes its hoisted-bounds vectorized chunk path
-/// (every array access uses the loop counter directly with no offset or second cursor).
-pub(crate) fn is_typed_loop_simple_vec(fa: &FuncAnalysis, cl: &CountedLoop) -> bool {
-    let CountedLoop::TypedNumericLoop {
-        loop_top,
-        back_idx,
-        ra,
-        rb,
-        inc_at_backedge,
-        is_le,
-        top_test,
-        arr_regs,
-        live_in_nums,
-        all_num_regs,
-        ..
-    } = cl
-    else {
-        return false;
-    };
-    let Some(&top_idx) = fa.pc_to_idx.get(loop_top) else {
-        return false;
-    };
-    let captured = matches!(top_test, Some(TopTest::Cell { .. }));
-    let body = if let Some(test) = top_test {
-        &fa.insts[(top_idx + test.header_len())..(*back_idx - 1)]
-    } else {
-        &fa.insts[top_idx..*back_idx]
-    };
-    is_simple_vec_body(
-        body,
-        *ra,
-        *rb,
-        *inc_at_backedge,
-        *is_le,
-        captured,
-        arr_regs,
-        live_in_nums,
-        all_num_regs,
-        fa.live_in[top_idx],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn is_simple_vec_body(
-    body: &[Inst],
-    ra: u8,
-    rb: u8,
-    inc_at_backedge: bool,
-    is_le: bool,
-    captured: bool,
-    arr_regs: &[(u8, bool)],
-    live_in_nums: &[u8],
-    all_num_regs: &[u8],
-    live_at_loop_top: RegSet,
-) -> bool {
-    !captured
-        && inc_at_backedge
-        && !is_le
-        && !arr_regs.is_empty()
-        && body.iter().all(|inst| match inst.op {
-            DecodedOp::GetByVal { key, dst, .. } => key == ra && dst != ra,
-            DecodedOp::PutByVal { key, .. } => key == ra,
-            _ => {
-                let (_, defs) = crate::analyze::op_use_def(inst.op, 256);
-                !defs.contains(ra)
-            }
-        })
-        && all_num_regs
-            .iter()
-            .all(|&r| r == ra || r == rb || live_in_nums.contains(&r) || !live_at_loop_top.contains(r))
-}
 
 fn resolve_math_intrinsic(view: &ModuleView<'_>, mc: &HoistedMathCall) -> Option<(u32, &'static str)> {
     let se = view.string_entry(u32::from(mc.atom_p))?;
@@ -290,18 +218,21 @@ pub(crate) fn emit_typed_numeric_loop(
     // Fast fuel-chunked, bounds-hoisted, kind-specialized auto-vectorizable path:
     // Applies to `for (let i = 0; i < n; i++)` where all array accesses index strictly by `ra`,
     // `ra` is not mutated inside the body, and no non-carried temporary is live at `loop_top`.
-    let simple_vec_eligible = is_simple_vec_body(
-        body,
-        ra,
-        rb,
-        inc_at_backedge,
-        is_le,
-        captured,
-        arr_regs,
-        live_in_nums,
-        all_num_regs,
-        live_at_loop_top,
-    );
+    let simple_vec_eligible = !captured
+        && inc_at_backedge
+        && !is_le
+        && !arr_regs.is_empty()
+        && body.iter().all(|inst| match inst.op {
+            DecodedOp::GetByVal { key, dst, .. } => key == ra && dst != ra,
+            DecodedOp::PutByVal { key, .. } => key == ra,
+            _ => {
+                let (_, defs) = crate::analyze::op_use_def(inst.op, 256);
+                !defs.contains(ra)
+            }
+        })
+        && all_num_regs
+            .iter()
+            .all(|&r| r == ra || r == rb || live_in_set.contains(&r) || !live_at_loop_top.contains(r));
 
     if simple_vec_eligible {
         emit_vectorizable_typed_chunk_loop(
