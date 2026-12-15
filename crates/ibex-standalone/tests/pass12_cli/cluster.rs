@@ -16,6 +16,78 @@ fn run(name: &str, source: &str, expected: &str) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
 }
 
+#[cfg(feature = "net")]
+#[test]
+fn unix_child_stdio_duplex_writes_and_half_close() {
+    run(
+        "duplex.cjs",
+        r#"const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
+const {Socket} = require('node:net');
+const {Duplex} = require('node:stream');
+const timer = setTimeout(() => process.exit(7), 10000);
+// Block on stderr before reading stdout or stdin. The parent must drive
+// all three writes independently and still receive bytes after end().
+const child = spawn('sh',['-c','cat <&2 >&2 && printf B >&2 && cat <&1 && printf A && cat']);
+assert.equal(child.stdio[1],child.stdout);
+assert.equal(child.stdio[2],child.stderr);
+const data = [[],[],[]];
+let completed = 0;
+for (const [fd,stream] of child.stdio.entries()) {
+  assert(stream instanceof Socket);
+  assert(stream instanceof Duplex);
+  assert.equal(stream.readable, fd !== 0);
+  assert.equal(stream.writable,true);
+  assert.equal(stream.pending,false);
+  assert.equal(stream.readyState,fd ? 'open' : 'writeOnly');
+  assert.equal(stream.unref()._handle.hasRef(),false);
+  assert.equal(stream.ref()._handle.hasRef(),true);
+  if (fd) stream.on('data', b => data[fd].push(b));
+  assert.equal(stream.write(Buffer.alloc(512*1024,97+fd),err=>{assert.ifError(err);completed++}),false);
+  stream.end();
+}
+child.on('close',(code,signal)=>{
+  assert.equal(code,0);
+  assert.equal(signal,null);
+  assert.equal(completed,3);
+  assert.equal(Buffer.concat(data[1]).toString(),'b'.repeat(512*1024)+'A'+'a'.repeat(512*1024));
+  assert.equal(Buffer.concat(data[2]).toString(),'c'.repeat(512*1024)+'B');
+  clearTimeout(timer);
+  console.log("duplex ok");
+});
+"#,
+        "duplex ok\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn child_auto_close_runs_the_stdin_destroy_hook_after_exit_status_is_set() {
+    run(
+        "cleanup.cjs",
+        r#"const assert = require('node:assert/strict');
+const child = require('node:child_process').spawn('sh',['-c','exit 3']);
+const {stdin} = child;
+const original = stdin._destroy;
+let cleanups = 0;
+stdin._destroy = function(err, done) {
+  assert.equal(this, stdin);
+  assert.equal(child.exitCode, 3);
+  assert.equal(err, null);
+  setImmediate(() => {
+    cleanups++;
+    original.call(this, err, done);
+  });
+};
+child.on('close', code => {
+  assert.equal(cleanups, 1);
+  assert.equal(code, 3);
+  console.log('clean');
+});"#,
+        "clean\n",
+    );
+}
+
 #[test]
 fn advanced_fork_preserves_graphs_and_large_views() {
     run(

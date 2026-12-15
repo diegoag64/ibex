@@ -13,7 +13,11 @@ pub(super) enum Request {
     #[cfg(unix)]
     Share(u8, Sender<io::Result<std::os::fd::OwnedFd>>),
     Read(usize),
-    Write(Vec<u8>),
+    #[cfg(unix)]
+    Stop(u8),
+    #[cfg(unix)]
+    Shutdown(u8),
+    Write(u8, Vec<u8>),
     Close(u8),
 }
 
@@ -32,7 +36,6 @@ mod unix {
             fd::{AsFd, AsRawFd, OwnedFd},
             unix::net::UnixStream,
         },
-        process::ChildStdin,
         sync::mpsc::Receiver,
     };
 
@@ -51,23 +54,21 @@ mod unix {
             let (wake, reader) = UnixStream::pair()?;
             wake.set_nonblocking(true)?;
             let (tx, rx) = mpsc::channel();
-            let mut outputs = vec![
-                child.stdout.take().map(|s| File::from(OwnedFd::from(s))),
-                child.stderr.take().map(|s| File::from(OwnedFd::from(s))),
+            let mut pipes = vec![
+                Pipe::new(child.stdin.take()),
+                Pipe::new(child.stdout.take()),
+                Pipe::new(child.stderr.take()),
             ];
             for (fd, file) in extra {
-                outputs.resize_with(outputs.len().max(fd), || None);
-                outputs[fd - 1] = Some(file);
+                pipes.resize_with(pipes.len().max(fd + 1), Pipe::default);
+                pipes[fd] = Pipe::new(Some(file));
             }
             let pump = Pump {
                 id,
                 events,
                 reader,
                 rx,
-                input: child.stdin.take(),
-                reading: vec![false; outputs.len()],
-                outputs,
-                pending: None,
+                pipes,
             };
             thread::Builder::new()
                 .name("ibex-child-io".into())
@@ -95,11 +96,35 @@ mod unix {
         events: Sender<HostEvent>,
         reader: UnixStream,
         rx: Receiver<Request>,
-        input: Option<ChildStdin>,
-        // Index i is child fd i + 1. Extra readers belong to spawnSync.
-        outputs: Vec<Option<File>>,
-        reading: Vec<bool>,
+        // Indexed by child fd. Extra readers belong to spawnSync.
+        pipes: Vec<Pipe>,
+    }
+
+    #[derive(Default)]
+    struct Pipe {
+        file: Option<File>,
+        reading: bool,
         pending: Option<(Vec<u8>, usize)>,
+    }
+
+    impl Pipe {
+        fn new(file: Option<impl Into<OwnedFd>>) -> Self {
+            Self {
+                file: file.map(|s| File::from(s.into())),
+                ..Self::default()
+            }
+        }
+
+        fn interest(&self) -> libc::pollfd {
+            let mut events = 0;
+            if self.reading {
+                events |= libc::POLLIN;
+            }
+            if self.pending.is_some() {
+                events |= libc::POLLOUT;
+            }
+            interest(self.file.as_ref().filter(|_| events != 0), events)
+        }
     }
 
     fn interest(pipe: Option<&impl AsRawFd>, events: i16) -> libc::pollfd {
@@ -116,44 +141,54 @@ mod unix {
                 // Only the owner may duplicate an open endpoint. Stop a
                 // pending read before the new child can consume the data.
                 Request::Share(fd, reply) => {
-                    let source = if fd == 0 {
-                        self.input.as_ref().map(AsFd::as_fd)
-                    } else {
-                        let i = fd as usize - 1;
-                        self.reading[i] = false;
-                        self.outputs[i].as_ref().map(AsFd::as_fd)
-                    };
+                    let pipe = &mut self.pipes[fd as usize];
+                    pipe.reading = false;
                     let _ = reply.send(
-                        source
+                        pipe.file
+                            .as_ref()
                             .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
-                            .and_then(|s| s.try_clone_to_owned()),
+                            .and_then(|s| s.as_fd().try_clone_to_owned()),
                     );
                 }
-                Request::Read(fd) => self.reading[fd - 1] = true,
-                Request::Write(bytes) if self.input.is_some() && !bytes.is_empty() => {
-                    self.pending = Some((bytes, 0));
-                }
-                Request::Write(_) => {
-                    self.written(self.input.is_none().then_some(io::ErrorKind::BrokenPipe))
-                }
-                Request::Close(0) => {
-                    self.input = None;
-                    if self.pending.is_some() {
-                        self.written(Some(io::ErrorKind::BrokenPipe));
+                Request::Read(fd) => self.pipes[fd].reading = true,
+                Request::Stop(fd) => self.pipes[fd as usize].reading = false,
+                Request::Write(fd, bytes) => {
+                    let pipe = &mut self.pipes[fd as usize];
+                    if pipe.file.is_none() {
+                        self.written(fd, Some(io::ErrorKind::BrokenPipe));
+                    } else if bytes.is_empty() {
+                        self.written(fd, None);
+                    } else {
+                        pipe.pending = Some((bytes, 0));
                     }
                 }
-                Request::Close(fd @ 1..=2) => self.outputs[fd as usize - 1] = None,
-                _ => {}
+                Request::Shutdown(fd) => {
+                    // JS submits FIN after the last write. Keep receiving
+                    // the child's response even after the peer sees EOF.
+                    if let Some(file) = &self.pipes[fd as usize].file {
+                        unsafe { libc::shutdown(file.as_raw_fd(), libc::SHUT_WR) };
+                    }
+                }
+                Request::Close(fd) => {
+                    let pipe = &mut self.pipes[fd as usize];
+                    pipe.file = None;
+                    if pipe.pending.is_some() {
+                        self.written(fd, Some(io::ErrorKind::BrokenPipe));
+                    }
+                }
             }
         }
 
-        fn written(&mut self, error: Option<io::ErrorKind>) {
-            self.pending = None;
-            let _ = self.events.send(HostEvent::ChildWritten(self.id, error));
+        fn written(&mut self, fd: u8, error: Option<io::ErrorKind>) {
+            self.pipes[fd as usize].pending = None;
+            let _ = self
+                .events
+                .send(HostEvent::ChildWritten(self.id, fd, error));
         }
 
-        fn write(&mut self) {
-            let (Some((bytes, offset)), Some(input)) = (&mut self.pending, &mut self.input) else {
+        fn write(&mut self, fd: u8) {
+            let pipe = &mut self.pipes[fd as usize];
+            let (Some((bytes, offset)), Some(input)) = (&mut pipe.pending, &pipe.file) else {
                 return;
             };
             // send() with MSG_DONTWAIT affects only this operation. F_SETFL
@@ -178,11 +213,11 @@ mod unix {
                 Ok(n as usize)
             };
             match result {
-                Ok(0) => self.written(Some(io::ErrorKind::WriteZero)),
+                Ok(0) => self.written(fd, Some(io::ErrorKind::WriteZero)),
                 Ok(n) => {
                     *offset += n;
                     if *offset == bytes.len() {
-                        self.written(None);
+                        self.written(fd, None);
                     }
                 }
                 Err(e)
@@ -190,34 +225,28 @@ mod unix {
                         e.kind(),
                         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
                     ) => {}
-                Err(e) => self.written(Some(e.kind())),
+                Err(e) => self.written(fd, Some(e.kind())),
             }
         }
 
         fn run(mut self) {
             let mut buffer = vec![0; CHUNK];
-            let mut fds = Vec::with_capacity(2 + self.outputs.len());
+            let mut fds = Vec::with_capacity(1 + self.pipes.len());
             loop {
                 fds.clear();
                 fds.push(interest(Some(&self.reader), libc::POLLIN));
-                fds.push(interest(
-                    self.input.as_ref().filter(|_| self.pending.is_some()),
-                    libc::POLLOUT,
-                ));
-                for (output, reading) in self.outputs.iter().zip(&self.reading) {
-                    fds.push(interest(output.as_ref().filter(|_| *reading), libc::POLLIN));
-                }
+                fds.extend(self.pipes.iter().map(Pipe::interest));
                 // All entries borrow descriptors owned by this worker.
                 let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
                 if rc < 0 {
                     if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
-                    if self.pending.is_some() {
-                        self.written(Some(io::ErrorKind::Other));
-                    }
-                    for fd in 1..=self.outputs.len() {
-                        if self.outputs[fd - 1].is_none() {
+                    for fd in 0..self.pipes.len() {
+                        if self.pipes[fd].pending.is_some() {
+                            self.written(fd as u8, Some(io::ErrorKind::Other));
+                        }
+                        if fd == 0 || self.pipes[fd].file.is_none() {
                             continue;
                         }
                         let _ = self
@@ -238,25 +267,31 @@ mod unix {
                         }
                     }
                 }
-                if fds[1].revents != 0 {
-                    self.write();
-                }
-                for (i, output) in self.outputs.iter_mut().enumerate() {
-                    if !self.reading[i] || fds[2 + i].revents == 0 {
+                for (fd, poll) in fds[1..].iter().enumerate() {
+                    let ready = poll.revents;
+                    if ready == 0 {
                         continue;
                     }
-                    let Some(stream) = output else { continue };
+                    let failed = ready & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+                    if self.pipes[fd].pending.is_some() && (failed || ready & libc::POLLOUT != 0) {
+                        self.write(fd as u8);
+                    }
+                    let pipe = &mut self.pipes[fd];
+                    if !pipe.reading || (!failed && ready & libc::POLLIN == 0) {
+                        continue;
+                    }
+                    let Some(stream) = &mut pipe.file else {
+                        continue;
+                    };
                     let n = match stream.read(&mut buffer) {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         result => result.unwrap_or(0),
                     };
-                    self.reading[i] = false;
-                    if n == 0 {
-                        *output = None;
-                    }
+                    // EOF only closes the read half of a duplex endpoint.
+                    pipe.reading = false;
                     if self
                         .events
-                        .send(HostEvent::ChildRead(self.id, i + 1, buffer[..n].to_vec()))
+                        .send(HostEvent::ChildRead(self.id, fd, buffer[..n].to_vec()))
                         .is_err()
                     {
                         return;
@@ -288,7 +323,7 @@ impl Pipes {
             thread::Builder::new().spawn(move || {
                 for bytes in rx {
                     let error = stream.write_all(&bytes).err().map(|e| e.kind());
-                    if events.send(HostEvent::ChildWritten(id, error)).is_err() {
+                    if events.send(HostEvent::ChildWritten(id, 0, error)).is_err() {
                         break;
                     }
                 }
@@ -329,7 +364,9 @@ impl Pipes {
             Request::Read(fd @ 1..=2) => self.read[fd - 1]
                 .as_ref()
                 .is_some_and(|tx| tx.send(()).is_ok()),
-            Request::Write(bytes) => self.input.as_ref().is_some_and(|tx| tx.send(bytes).is_ok()),
+            Request::Write(0, bytes) => {
+                self.input.as_ref().is_some_and(|tx| tx.send(bytes).is_ok())
+            }
             Request::Close(0) => {
                 self.input = None;
                 true

@@ -29,18 +29,18 @@ pub struct ChildControl {
     open: u8,
     refs: u8,
     shared: u8,
-    writing: bool,
+    writing: u8,
 }
 
 impl ChildControl {
     pub(super) fn active(&self) -> bool {
         // Idle stdin has no pending read to keep the loop alive. A submitted
         // write remains active even after unref, until its callback runs.
-        self.refs & !(1 | self.shared) != 0 || self.writing
+        self.refs & !(1 | self.shared) != 0 || self.writing != 0
     }
 
     fn closed(&self) -> bool {
-        self.open == 0 && !self.writing
+        self.open == 0 && self.writing == 0
     }
 
     fn signal(&self, signal: i32) -> bool {
@@ -81,6 +81,14 @@ impl ChildControl {
             3 if fd == 1 || fd == 2 => {
                 self.shared &= !bit;
                 self.submit(Request::Read(fd.into()));
+            }
+            #[cfg(unix)]
+            4 if fd == 1 || fd == 2 => {
+                self.submit(Request::Shutdown(fd));
+            }
+            #[cfg(unix)]
+            5 if fd == 1 || fd == 2 => {
+                self.submit(Request::Stop(fd));
             }
             _ => {}
         }
@@ -130,7 +138,7 @@ impl ChildControl {
             open,
             refs: open,
             shared: 0,
-            writing: false,
+            writing: 0,
         })
     }
 }
@@ -248,7 +256,7 @@ fn collect_sync(
     };
     if mask & 1 != 0 {
         if let Some(bytes) = input.filter(|v| !v.is_empty()) {
-            if !control.submit(Request::Write(bytes)) {
+            if !control.submit(Request::Write(0, bytes)) {
                 control.control(0, 0);
             }
         } else {
@@ -295,7 +303,7 @@ fn collect_sync(
                 }
                 libc::ENOBUFS
             }
-            Ok(HostEvent::ChildWritten(_, error)) => {
+            Ok(HostEvent::ChildWritten(_, _, error)) => {
                 control.control(0, 0);
                 if let Some(kind) = error.filter(|k| *k != io::ErrorKind::BrokenPipe) {
                     out.error.get_or_insert_with(|| kind.into());
@@ -402,14 +410,24 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         // @ref LLP 0019.003#44-child-processes — use per-call nonblocking
         // sends. A duplicate passed to another child must remain blocking.
         #[cfg(unix)]
-        let stdin = if mask & 1 != 0 {
+        let [stdin, stdout, stderr] = {
             use std::os::{fd::OwnedFd, unix::net::UnixStream};
-            let (writer, reader) =
-                UnixStream::pair().map_err(|e| throw_errno(vm, &e, "socketpair", None))?;
-            command.stdin(OwnedFd::from(reader));
-            Some(std::process::ChildStdin::from(OwnedFd::from(writer)))
-        } else {
-            None
+            let mut pipes = [None, None, None];
+            for (fd, pipe) in pipes.iter_mut().enumerate() {
+                if mask & (1 << fd) == 0 {
+                    continue;
+                }
+                let (parent, child) =
+                    UnixStream::pair().map_err(|e| throw_errno(vm, &e, "socketpair", None))?;
+                let end = OwnedFd::from(child);
+                match fd {
+                    0 => command.stdin(end),
+                    1 => command.stdout(end),
+                    _ => command.stderr(end),
+                };
+                *pipe = Some(OwnedFd::from(parent));
+            }
+            pipes
         };
         let mut child = match command.spawn() {
             Ok(c) => c,
@@ -423,7 +441,9 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         drop(command);
         #[cfg(unix)]
         {
-            child.stdin = stdin;
+            child.stdin = stdin.map(Into::into);
+            child.stdout = stdout.map(Into::into);
+            child.stderr = stderr.map(Into::into);
         }
         let pid = child.id();
         if sync {
@@ -456,14 +476,16 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
             });
             #[cfg(unix)]
             let channel = match ends.ipc {
-                Some(endpoint) => match super::ipc::Channel::start(id, endpoint, None, tx.clone()) {
-                    Ok(channel) => Some(channel),
-                    Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(throw_errno(vm, &e, "open", None));
+                Some(endpoint) => {
+                    match super::ipc::Channel::start(id, endpoint, None, tx.clone()) {
+                        Ok(channel) => Some(channel),
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(throw_errno(vm, &e, "open", None));
+                        }
                     }
-                },
+                }
                 None => None,
             };
             let control = ChildControl::start(id, child, mask, tx, Vec::new())
@@ -490,11 +512,11 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
     result.map(|()| obj)
 }
 
-pub(super) fn finish_write(id: u64) {
+pub(super) fn finish_write(id: u64, fd: u8) {
     EVENT_LOOP.with(|el| {
         let mut el = el.borrow_mut();
         if let Some(c) = el.children.get_mut(&id) {
-            c.writing = false;
+            c.writing &= !(1 << fd);
             if c.closed() {
                 el.children.remove(&id);
             }
@@ -523,11 +545,19 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
         };
         match op {
             WRITE => {
-                if c.writing || c.open & 1 == 0 {
+                let fd = number(2) as u8;
+                if fd > 2 || (cfg!(not(unix)) && fd != 0) {
                     return Ok(Value::FALSE);
                 }
-                c.writing = c.submit(Request::Write(bytes.unwrap()));
-                Ok(Value::from_bool(c.writing))
+                let bit = 1 << fd;
+                if c.writing & bit != 0
+                    || c.open & bit == 0
+                    || !c.submit(Request::Write(fd, bytes.unwrap()))
+                {
+                    return Ok(Value::FALSE);
+                }
+                c.writing |= bit;
+                Ok(Value::TRUE)
             }
             CONTROL => {
                 c.control(number(1) as u8, number(2) as u8);

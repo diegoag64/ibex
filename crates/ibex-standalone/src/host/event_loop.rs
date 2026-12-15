@@ -41,7 +41,7 @@ pub enum HostEvent {
     StdinChunk(Vec<u8>),
     StdinEof,
     ChildRead(u64, usize, Vec<u8>),
-    ChildWritten(u64, Option<io::ErrorKind>),
+    ChildWritten(u64, u8, Option<io::ErrorKind>),
     ChildExit(u64, i32),
     #[cfg(unix)]
     Ipc(u64, super::ipc::Event),

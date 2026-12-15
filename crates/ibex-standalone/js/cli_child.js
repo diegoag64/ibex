@@ -201,6 +201,49 @@ export function init(host, handle, validators) {
 
   // @ref LLP 0019.003#44-child-processes — each handle has its own reference.
   // The wait result triggers exit. Only the last handle to close triggers close.
+  // @ref LLP 0019.003#44-child-processes — Unix stdio is a socket pair.
+  // Keep the endpoint in the child pump so another spawn can borrow it
+  // without inheriting nonblocking mode or competing with a parent read.
+  class Pipe {
+    #socket;
+    #id;
+    #fd;
+    constructor(socket, id, fd) {
+      this.#socket = socket;
+      this.#id = id;
+      this.#fd = fd;
+    }
+    readStart() {
+      if (!this.#fd || this.#socket.destroyed) return -1;
+      host.childControl(this.#id, this.#fd, 3);
+      return 0;
+    }
+    readStop() {
+      this.#socket._reading = false;
+      host.childControl(this.#id, this.#fd, 5);
+      return 0;
+    }
+    write(bytes) {
+      if (host.childPipeWrite(this.#id, bytes, this.#fd)) return true;
+      proc.nextTick(() => this.#socket.destroy(Object.assign(new Error("write EPIPE"), {code:"EPIPE"})));
+      return false;
+    }
+    shutdown() {
+      // Close stdin on finish. A duplicated writer might still need it.
+      if (this.#fd) host.childControl(this.#id, this.#fd, 4);
+      proc.nextTick(() => this.#socket._finished());
+      return true;
+    }
+    setRef(refed) { host.childControl(this.#id, this.#fd, refed ? 1 : 2); }
+    ref() { this.#socket.ref(); }
+    unref() { this.#socket.unref(); }
+    hasRef() { return this.#socket._refed; }
+    close(callback) {
+      if (callback) this.#socket.once("close", callback);
+      this.#socket.destroy();
+    }
+  }
+
   function spawn(cmd, args = [], opts = {}) {
     const {file, argv0, argv, cwd, mask, envPairs, options, ipc, count, routes, shared, mode} =
       launchOptions(cmd, args, opts);
@@ -238,6 +281,7 @@ export function init(host, handle, validators) {
     } else if (spawnTrace.end.hasSubscribers) spawnTrace.end.publish({process:ch});
     ch._id = id;
     ch.pid = pid;
+    const Socket = host.tcpAdopt && modules["node:net"]?.Socket;
     let remaining = 1, pending;
     const bind = handle._ctx.bindContext || (fn => fn);
     function closed(fd) {
@@ -251,6 +295,17 @@ export function init(host, handle, validators) {
       if (!(mask & (1 << fd))) return null;
       remaining++;
       const state = {id, fd};
+      if (Socket) {
+        const socket = new Socket();
+        socket._handle = new Pipe(socket, id, fd);
+        if (!fd) {
+          socket.readable = false;
+          socket.readableEnded = socket._ended = socket._eof = true;
+        }
+        childStreams.set(socket, state);
+        socket.once("close", () => closed(fd));
+        return socket;
+      }
       const stream = fd ? new Readable({
         read() {
           if (state.shared && this.isPaused()) { this._reading = false; return; }
@@ -259,7 +314,7 @@ export function init(host, handle, validators) {
         },
       }) : new Writable({
         write(bytes, enc, done) {
-          if (host.childStdinWrite(id, bytes)) pending = bind(done);
+          if (host.childPipeWrite(id, bytes, fd)) pending = bind(done);
           else proc.nextTick(done, Object.assign(new Error("write EPIPE"), {code:"EPIPE"}));
         },
       });
@@ -330,6 +385,12 @@ export function init(host, handle, validators) {
     const dispatch = bind((fd, payload) => {
       if (fd >= 4) {
         onIpc(fd, payload);
+      } else if (fd <= 0 && Socket) {
+        const socket = ch.stdio[-fd];
+        if (!socket.destroyed) {
+          if (payload) socket.destroy(payload);
+          else socket._written();
+        }
       } else if (fd === 0) {
         const done = pending;
         pending = null;
@@ -343,15 +404,20 @@ export function init(host, handle, validators) {
         if (onIpc && ch.connected && handle._ctx.ipcHungUp(id)) pendingExit = payload;
         else reportExit(payload);
       } else {
-        ch.stdio[fd].push(payload === null ? null : pipeBuffer(payload));
+        const stream = ch.stdio[fd];
+        if (Socket) {
+          if (!stream.destroyed) stream._receive(payload);
+        } else stream.push(payload === null ? null : pipeBuffer(payload));
       }
     });
     dispatch.child = ch;
     activeChildren.set(id, dispatch);
     proc.nextTick(() => {
       ch.emit("spawn");
-      ch.stdout?._requestRead();
-      ch.stderr?._requestRead();
+      for (const stream of [ch.stdout, ch.stderr]) {
+        if (Socket) stream?._pull();
+        else stream?._requestRead();
+      }
     });
     return ch;
   }

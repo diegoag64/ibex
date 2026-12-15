@@ -357,11 +357,11 @@ impl CliHostHandle {
                     Value::from_f64(id as f64), Value::from_f64(fd as f64), data,
                 ])
             }
-            HostEvent::ChildWritten(id, error) => {
-                child_ops::finish_write(id);
+            HostEvent::ChildWritten(id, fd, error) => {
+                child_ops::finish_write(id, fd);
                 let result = error.map_or(Value::NULL, |kind| throw_errno(vm, &kind.into(), "write", None));
                 self.call_hook(vm, "onChildEvent", &[
-                    Value::from_f64(id as f64), Value::from_f64(0.0), result,
+                    Value::from_f64(id as f64), Value::from_f64(-(fd as f64)), result,
                 ])
             }
             HostEvent::ChildExit(id, code) => self.call_hook(vm, "onChildEvent", &[
@@ -997,7 +997,7 @@ fn install_cli_host_inner(
         ("signalWatch", proc_ops::OP_SIGNAL_WATCH),
         ("spawnSync", child_ops::SPAWN_SYNC),
         ("spawnAsync", child_ops::SPAWN),
-        ("childStdinWrite", child_ops::WRITE),
+        ("childPipeWrite", child_ops::WRITE),
         ("childControl", child_ops::CONTROL),
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),

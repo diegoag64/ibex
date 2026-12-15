@@ -227,6 +227,7 @@ export function init(host, handle) {
   function handleRef(target, refed) {
     target._refed = refed;
     if (target._id) host.tcpRef(target._id, refed);
+    else target._handle?.setRef?.(refed);
     return target;
   }
   function bindHandle(target, id) {
@@ -347,6 +348,9 @@ export function init(host, handle) {
   class SocketHandle {
     #socket;
     constructor(socket) { this.#socket = socket; }
+    readStart(size) { return host.tcpRead(this.#socket._id, size) ? 0 : -1; }
+    write(bytes) { return host.tcpWrite(this.#socket._id, bytes); }
+    shutdown() { return host.tcpWrite(this.#socket._id, null); }
     setNoDelay(value) {
       const socket = this.#socket;
       if (socket._handle === this && !socket.pending) return host.tcpOptions(socket._id, !!value);
@@ -448,20 +452,20 @@ export function init(host, handle) {
     }
     get readableEncoding() { return this._encoding; }
     get _connecting() { return this.connecting; }
-    get pending() { return !this._id || this.connecting || this.destroyed; }
+    get pending() { return !this._handle || this.connecting || this.destroyed; }
     get readyState() {
       if (this.connecting) return "opening";
       if (this.readable) return this.writable ? "open" : "readOnly";
       return this.writable ? "writeOnly" : "closed";
     }
-    get bufferSize() { return this._id ? this.writableLength : undefined; }
+    get bufferSize() { return this._handle ? this.writableLength : undefined; }
     address() {
       return this.localAddress ? {address:this.localAddress, port:this.localPort, family:this.localFamily} : {};
     }
     ref() { return handleRef(this, true); }
     unref() { return handleRef(this, false); }
     connect(...args) {
-      if (this._id || this.connecting) throw error("ERR_SOCKET_ALREADY_BOUND", "Socket is already connected");
+      if (this._handle || this.connecting) throw error("ERR_SOCKET_ALREADY_BOUND", "Socket is already connected");
       const cb = callback(args);
       const opts = options(args);
       if (clientSocket.hasSubscribers) clientSocket.publish({socket:this});
@@ -652,8 +656,8 @@ export function init(host, handle) {
       if (!accepted) this._pull();
     }
     _options(delay, keepAlive) {
-      if (delay) this._handle.setNoDelay(this._noDelay);
-      if (keepAlive) this._handle.setKeepAlive(this._keepAlive, this._keepAliveDelay,
+      if (delay) this._handle.setNoDelay?.(this._noDelay);
+      if (keepAlive) this._handle.setKeepAlive?.(this._keepAlive, this._keepAliveDelay,
         this._keepAliveInterval, this._keepAliveCount);
     }
     setNoDelay(value) {
@@ -750,7 +754,7 @@ export function init(host, handle) {
       if (this.pending || this._reading || this._eof || this._paused) return;
       const space = this.readableHighWaterMark - this.readableLength;
       if (space <= 0 && this.readableLength) return;
-      this._reading = host.tcpRead(this._id, Math.min(space || CHUNK, CHUNK));
+      this._reading = this._handle.readStart(Math.min(space || CHUNK, CHUNK)) === 0;
     }
     // Upgrade consumers can put bytes read past the HTTP headers back on this socket.
     _afterUnshift() {
@@ -825,7 +829,7 @@ export function init(host, handle) {
       if (typeof chunk === "string") chunk = Buffer.from(chunk, encoding);
       else if (!ArrayBuffer.isView(chunk)) throw error("ERR_INVALID_ARG_TYPE", "Expected a string or byte array", TypeError);
       else if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      if (this.writableEnded || this.destroyed || (!this._id && !this.connecting)) {
+      if (this.writableEnded || this.destroyed || (!this._handle && !this.connecting)) {
         const err = this.writableEnded ? error("ERR_STREAM_WRITE_AFTER_END", "write after end") :
           error("ERR_SOCKET_CLOSED", "Socket is closed");
         proc.nextTick(() => { if (cb) cb(err); this.destroy(err); });
@@ -833,6 +837,9 @@ export function init(host, handle) {
       }
       this.bytesWritten += chunk.byteLength;
       this.writableLength += chunk.byteLength;
+      // Child streams deliver events in the spawn context. A queued
+      // write completes in the context of its own caller.
+      if (cb && !this._id && !this.connecting) cb = handle._ctx.bindContext(cb);
       this._outgoing.push({chunk, cb, offset:0});
       if (this.writableLength >= this.writableHighWaterMark) this.writableNeedDrain = true;
       this._flush();
@@ -842,14 +849,14 @@ export function init(host, handle) {
       if (this.pending || this.writableCorked || this._inFlight || this._finSent) return;
       if (!this._outgoing.length) {
         if (this.writableEnded) {
-          this._finSent = host.tcpWrite(this._id, null);
+          this._finSent = this._handle.shutdown();
         }
         return;
       }
       const item = this._outgoing[0];
       const end = Math.min(item.offset + CHUNK, item.chunk.length);
       const data = item.chunk.subarray(item.offset, end);
-      this._inFlight = host.tcpWrite(this._id, data);
+      this._inFlight = this._handle.write(data);
       item.offset = end;
     }
     _written() {
@@ -879,7 +886,7 @@ export function init(host, handle) {
       this.writableEnded = true;
       this.writable = false;
       this.writableCorked = 0;
-      if (!this._id && !this.connecting) proc.nextTick(() => this._finished());
+      if (!this._handle && !this.connecting) proc.nextTick(() => this._finished());
       else this._flush();
       return this;
     }
@@ -888,13 +895,19 @@ export function init(host, handle) {
       this.writableFinished = true;
       this.writableNeedDrain = false;
       this.emit("finish");
-      if (this.readableEnded || !this._id) this.destroy();
+      if (this.readableEnded || !this._handle) this.destroy();
     }
     destroySoon() {
       if (this.writableFinished) this.destroy();
       else this.end(() => this.destroy());
     }
     resetAndDestroy() { this._resetPeer = true; return this.destroy(); }
+    // @ref LLP 0019.003#44-child-processes — stream consumers wrap this
+    // hook to distinguish automatic stdin cleanup from an early abort.
+    _destroy(err, done) {
+      if (this._id) this._handle.close(() => this._closed());
+      done(err);
+    }
     destroy(err) {
       if (this.destroyed) return this;
       this.destroyed = true;
@@ -906,14 +919,21 @@ export function init(host, handle) {
       this._outgoing = [];
       this.readableBuffer.length = 0;
       this.writableLength = this.readableLength = 0;
-      if (this._id) this._handle.close(() => this._closed());
-      proc.nextTick(() => {
-        for (const item of writes) {
-          if (item.cb) item.cb(err || error("ERR_STREAM_DESTROYED", "Socket was destroyed"));
-        }
-        if (err) { this._writeErrorEmitted = true; this.emit("error", err); }
-        if (!this._id) this._closed();
-      });
+      let finished = false;
+      const done = failure => {
+        if (finished) return;
+        finished = true;
+        this._hadError = !!failure;
+        proc.nextTick(() => {
+          for (const item of writes) {
+            if (item.cb) item.cb(failure || error("ERR_STREAM_DESTROYED", "Socket was destroyed"));
+          }
+          if (failure) { this._writeErrorEmitted = true; this.emit("error", failure); }
+          if (!this._id) this._closed();
+        });
+      };
+      try { this._destroy(err ?? null, done); }
+      catch (failure) { done(failure); }
       return this;
     }
     _closed() {
