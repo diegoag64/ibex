@@ -95,9 +95,9 @@ pub(super) fn bind(
             path: None,
         });
     }
+    let backlog = args.get(12).and_then(|v| v.as_f64()).unwrap_or(511.) as i32;
     if let Some(v) = path {
         let path = to_string_val(vm, *v)?;
-        let backlog = args.get(12).and_then(|v| v.as_f64()).unwrap_or(511.) as i32;
         let (listener, guard) = tcp_ops::bind_path(&path, backlog, number(13) as u32)
             .map_err(|e| tcp_ops::error_value(vm, "listen", &e))?;
         return Ok(Binding {
@@ -125,11 +125,18 @@ pub(super) fn bind(
                 )
             })?
     };
-    let listener = StdTcpListener::bind(addr)
-        .map_err(|e| throw_errno(vm, &e, "listen", Some(&format!("{hostname}:{port}"))))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| throw_errno(vm, &e, "listen", None))?;
+    let listener = if node {
+        let flag = |i| args.get(i).and_then(|v: &Value| v.as_bool()) == Some(true);
+        tcp_ops::bind_tcp(addr, backlog, flag(28), flag(29))
+            .map_err(|e| tcp_ops::error_value(vm, "listen", &e))?
+    } else {
+        let listener = StdTcpListener::bind(addr)
+            .map_err(|e| throw_errno(vm, &e, "listen", Some(&format!("{hostname}:{port}"))))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| throw_errno(vm, &e, "listen", None))?;
+        listener
+    };
     let bound = listener
         .local_addr()
         .map_err(|e| throw_errno(vm, &e, "listen", None))?;

@@ -120,7 +120,8 @@ impl TcpHandles {
         self.entries.values().any(|h| {
             h.cancel.is_none()
                 || h.writing
-                || (h.refed && (h.requests.is_none() || (h.stream.is_none() && !h.tls_ready) || h.reading))
+                || (h.refed
+                    && (h.requests.is_none() || (h.stream.is_none() && !h.tls_ready) || h.reading))
         })
     }
 }
@@ -200,25 +201,49 @@ fn post(tx: &Sender<HostEvent>, id: u64, notice: Notice) -> io::Result<()> {
         .map_err(|_| io::ErrorKind::Interrupted.into())
 }
 
-fn bind(host: &str, port: u16, backlog: i32, only_v6: bool) -> io::Result<StdListener> {
-    fn listen(addr: SocketAddr, backlog: i32, only_v6: bool) -> io::Result<StdListener> {
-        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
-        #[cfg(unix)]
-        socket.set_reuse_address(true)?;
-        if addr.is_ipv6() {
-            socket.set_only_v6(only_v6)?;
-        }
-        socket.set_nonblocking(true)?;
-        socket.bind(&addr.into())?;
-        socket.listen(backlog)?;
-        Ok(socket.into())
+// @ref LLP 0019.003#51-duplex-tcp — HTTP and TCP set the same options before binding.
+pub(super) fn bind_tcp(
+    addr: SocketAddr,
+    backlog: i32,
+    only_v6: bool,
+    reuse_port: bool,
+) -> io::Result<StdListener> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(only_v6)?;
     }
+    if reuse_port {
+        // Node requires load distribution. Darwin's SO_REUSEPORT only
+        // allows duplicate binds and does not provide that guarantee.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        socket.set_reuse_port(true)?;
+        #[cfg(target_os = "freebsd")]
+        socket.set_reuse_port_lb(true)?;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(backlog)?;
+    Ok(socket.into())
+}
+
+fn bind(
+    host: &str,
+    port: u16,
+    backlog: i32,
+    only_v6: bool,
+    reuse_port: bool,
+) -> io::Result<StdListener> {
+    let listen = |addr| bind_tcp(addr, backlog, only_v6, reuse_port);
     if host.is_empty() {
-        return listen(([0u16; 8], port).into(), backlog, only_v6).or_else(|err| {
+        return listen(([0u16; 8], port).into()).or_else(|err| {
             if only_v6 || err.kind() == io::ErrorKind::AddrInUse {
                 Err(err)
             } else {
-                listen(([0u8; 4], port).into(), backlog, false)
+                listen(([0u8; 4], port).into())
             }
         });
     }
@@ -226,7 +251,7 @@ fn bind(host: &str, port: u16, backlog: i32, only_v6: bool) -> io::Result<StdLis
         .to_socket_addrs()?
         .next()
         .ok_or(io::ErrorKind::NotFound)?;
-    listen(addr, backlog, only_v6)
+    listen(addr)
 }
 
 fn listen(
@@ -947,10 +972,11 @@ pub(super) fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value 
             let _ = set_prop(vm, root, key, s);
         }
     }
-    let errno = if code == "ENOTFOUND" {
-        -3008
-    } else {
-        -err.raw_os_error().unwrap_or(5)
+    let errno = match code {
+        "ENOTFOUND" => -3008,
+        #[cfg(unix)]
+        "ENOTSUP" => -libc::ENOTSUP,
+        _ => -err.raw_os_error().unwrap_or(5),
     };
     let _ = set_prop(vm, root, "errno", Value::from_f64(errno as f64));
     let result = vm.root_at(root);
@@ -1045,7 +1071,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     .map_err(|e| error_value(vm, "listen", &e))?;
                 (listener, None, Some(guard))
             } else {
-                let listener = bind(&host, number(1) as u16, backlog, boolean(3))
+                let listener = bind(&host, number(1) as u16, backlog, boolean(3), boolean(12))
                     .map_err(|e| error_value(vm, "listen", &e))?;
                 let addr = listener
                     .local_addr()

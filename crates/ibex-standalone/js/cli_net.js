@@ -41,13 +41,15 @@ export function init(host, handle) {
   handle._ctx.disposeServer = async server => {
     await new Promise((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
   };
+  const dc = modules["node:diagnostics_channel"];
+  const serverListen = dc.tracingChannel("net.server.listen");
+  const listeners = new WeakMap();
+  Object.assign(handle._ctx, {listenServer, listenError, stopListening});
   if (!host.tcpListen) return;
   // @ref LLP 0019.003#42-diagnostics-channels — publish the live socket
   // at connect and after the connection listener has seen an accepted peer.
-  const dc = modules["node:diagnostics_channel"];
   const clientSocket = dc.channel("net.client.socket");
   const serverSocket = dc.channel("net.server.socket");
-  const serverListen = dc.tracingChannel("net.server.listen");
   const handles = new Map();
   const CHUNK = 65536;
   function error(code, message, Type = Error) {
@@ -208,7 +210,6 @@ export function init(host, handle) {
     return { path:socketPath(opts.path), backlog:Number(opts.backlog) || 511,
       mode:(opts.readableAll ? 0o444 : 0) | (opts.writableAll ? 0o222 : 0) };
   }
-  handle._ctx.pipeOptions = pipeOptions;
   function pipeError(err, path) {
     const {syscall} = err;
     let {code, errno} = err;
@@ -220,7 +221,6 @@ export function init(host, handle) {
     if (syscall === "listen") out.port = -1;
     return out;
   }
-  handle._ctx.pipeError = pipeError;
   function local(info) {
     return { address: info.address, family: family(info.address), port: info.port };
   }
@@ -248,6 +248,85 @@ export function init(host, handle) {
     if (signal !== undefined && (typeof signal?.aborted !== "boolean" ||
         typeof signal.addEventListener !== "function" || typeof signal.removeEventListener !== "function"))
       throw error("ERR_INVALID_ARG_TYPE", 'The "options.signal" property must be an AbortSignal', TypeError);
+  }
+  // @ref LLP 0019.003#51-duplex-tcp — each listen owns its pending
+  // lookup and abort listener, even when a previous bind is draining.
+  function stopListening(server, failed = false) {
+    handle._ctx.clusterServers?.get(server)?.release();
+    const state = listeners.get(server);
+    if (!state) return false;
+    listeners.delete(server);
+    if (state.signal && !state.signal.aborted) {
+      const cleanup = () => state.signal.removeEventListener("abort", state.abort);
+      if (failed) cleanup();
+      else server.once("close", cleanup);
+    }
+    return true;
+  }
+  function listenServer(server, transport, args) {
+    if (server.listening || listeners.has(server))
+      throw error("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
+    const cb = callback(args);
+    const opts = options(args);
+    if (serverListen.asyncStart.hasSubscribers) serverListen.asyncStart.publish({server, options:opts});
+    if (opts.handle != null)
+      throw error("ERR_NOT_IMPLEMENTED", "Cannot adopt an existing listener");
+    const missing = !("port" in opts) && !("path" in opts);
+    if (missing || (!("port" in opts) && (typeof opts.path !== "string" || !opts.path)) ||
+        (opts.port != null && !["number","string"].includes(typeof opts.port))) {
+      const detail = missing ? 'must have the property "port" or "path"' : "is invalid";
+      throw error("ERR_INVALID_ARG_VALUE", "The argument 'options' " + detail +
+        ". Received " + modules["node:util"].inspect(opts), TypeError);
+    }
+    const signal = opts.signal;
+    checkSignal(signal);
+    const pipe = opts.port == null && opts.path != null ? pipeOptions(opts) : null;
+    if (pipe && !host.tcpListen)
+      throw error("ERR_NOT_IMPLEMENTED", "Local sockets require standalone networking");
+    const port = portNumber(opts.port ?? 0);
+    let hostname = pipe?.path ?? opts.host ?? "";
+    if (typeof hostname !== "string") throw error("ERR_INVALID_ARG_TYPE", "Invalid hostname", TypeError);
+    if (hostname.includes("\0")) throw error("ERR_INVALID_ARG_VALUE", "Invalid hostname", TypeError);
+    const lookup = !pipe && !!hostname;
+    if (!pipe && transport === "http" && (!hostname || hostname === "localhost")) hostname = "127.0.0.1";
+    const backlog = pipe?.backlog ?? (Number(opts.backlog) || 511);
+    const ipv6Only = !!opts.ipv6Only;
+    const reusePort = !!opts.reusePort;
+    const shared = handle._ctx.clusterListen && !opts.exclusive && !reusePort;
+    const state = {signal, abort() { if (listeners.get(server) === state) server.close(); }};
+    if (signal?.aborted) proc.nextTick(state.abort);
+    else signal?.addEventListener("abort", state.abort, {once:true});
+    listeners.set(server, state);
+    if (cb) server.once("listening", cb);
+    function ready(err, binding) {
+      if (listeners.get(server) !== state) return;
+      const local = binding?.address;
+      server._listen({port:local?.port ?? port, hostname:local?.address ?? hostname,
+        backlog, ipv6Only, reusePort, pipe, clusterToken:binding?.token}, err);
+    }
+    function start() {
+      if (listeners.get(server) !== state) return;
+      if (!shared) return ready();
+      // Only the socket options cross IPC. Cancellation belongs to this worker.
+      const bind = pipe ? {path:pipe.path, readableAll:!!(pipe.mode & 0o444), writableAll:!!(pipe.mode & 0o222)}
+        : {host:hostname, port, ipv6Only};
+      handle._ctx.clusterListen(server, transport, {...bind, backlog}, ready);
+    }
+    if (lookup) proc.nextTick(start);
+    else start();
+    return server;
+  }
+  function listenError(server, err, {pipe, hostname, port}) {
+    stopListening(server, true);
+    if (pipe && err.syscall === "listen") err = pipeError(err, pipe.path);
+    else if (!pipe) {
+      err.address = hostname || "0.0.0.0";
+      if (port) err.port = port;
+      if (err.code === "ENOTSUP")
+        err.message = "listen ENOTSUP: operation not supported on socket " + err.address + (port ? ":" + port : "");
+    }
+    if (serverListen.error.hasSubscribers) serverListen.error.publish({server, error:err});
+    proc.nextTick(() => server.emit("error", err));
   }
   function checkList(list) {
     if (list != null && !net.BlockList.isBlockList(list))
@@ -894,56 +973,21 @@ export function init(host, handle) {
       return this;
     }
     [Symbol.asyncDispose]() { return this.listening ? handle._ctx.disposeServer(this) : Promise.resolve(); }
-    listen(...args) {
-      if (this.listening || handle._ctx.clusterServers?.has(this))
-        throw error("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
-      const cb = callback(args);
-      const opts = options(args);
-      if (serverListen.asyncStart.hasSubscribers) serverListen.asyncStart.publish({server:this, options:opts});
-      const missing = !("port" in opts) && !("path" in opts);
-      if (missing || (!("port" in opts) && (typeof opts.path !== "string" || !opts.path)) ||
-          (opts.port != null && !["number","string"].includes(typeof opts.port))) {
-        const detail = missing ? 'must have the property "port" or "path"' : "is invalid";
-        throw error("ERR_INVALID_ARG_VALUE", "The argument 'options' " + detail +
-          ". Received " + modules["node:util"].inspect(opts), TypeError);
-      }
-      checkSignal(opts.signal);
-      const pipe = opts.port == null && opts.path != null ? pipeOptions(opts) : null;
-      const port = portNumber(opts.port ?? 0);
-      const address = pipe?.path ?? opts.host ?? "";
-      if (typeof address !== "string") throw error("ERR_INVALID_ARG_TYPE", "Invalid hostname", TypeError);
-      if (address.includes("\0")) throw error("ERR_INVALID_ARG_VALUE", "Invalid hostname", TypeError);
-      if (handle._ctx.clusterListen && !opts.exclusive && !opts.reusePort) {
-        const bind = pipe ? {path:address, readableAll:opts.readableAll, writableAll:opts.writableAll}
-          : {host:address, port, ipv6Only:opts.ipv6Only};
-        handle._ctx.clusterListen(this, "tcp", {...bind, backlog:opts.backlog}, (err, binding) => {
-          this._listen(opts, cb, address, port, pipe, err, binding);
-        });
-        return this;
-      }
-      return this._listen(opts, cb, address, port, pipe);
-    }
-    _listen(opts, cb, address, port, pipe, failure, binding) {
+    listen(...args) { return listenServer(this, "tcp", args); }
+    _listen(opts, failure) {
       let info;
+      const {port, hostname, pipe, backlog, ipv6Only, clusterToken, reusePort} = opts;
       try {
         if (failure) throw failure;
-        const local = binding?.address;
         const tls = handle._ctx.tlsServers?.get(this);
-        info = host.tcpListen(local?.address ?? address, local?.port ?? port,
-          pipe?.backlog || Number(opts.backlog) || 511, !!opts.ipv6Only, !!pipe, pipe?.mode,
-          binding?.token, handle._ctx.sharedListeners?.has(this), !!tls, tls?.cert, tls?.key, tls?.alpn);
+        info = host.tcpListen(hostname, port, backlog, ipv6Only, !!pipe, pipe?.mode,
+          clusterToken, handle._ctx.sharedListeners?.has(this), !!tls, tls?.cert, tls?.key, tls?.alpn, reusePort);
       } catch (err) {
-        handle._ctx.clusterServers?.get(this)?.release();
-        if (pipe) err = pipeError(err, address);
-        else { err.address = address; err.port = port; }
-        if (serverListen.error.hasSubscribers) serverListen.error.publish({server:this, error:err});
-        proc.nextTick(() => this.emit("error", err));
-        return this;
+        return listenError(this, err, opts);
       }
-      return this._bound(info, pipe?.path, port, opts.signal, cb);
+      return this._bound(info, pipe?.path, port);
     }
-    _bound(info, path, port, signal, cb) {
-      if (cb) this.once("listening", cb);
+    _bound(info, path, port) {
       bindHandle(this, info.id);
       this._handle = {close:cb => this.close(cb)};
       serverHandles.set(this._handle,this);
@@ -952,13 +996,12 @@ export function init(host, handle) {
       this._address = path ?? local(info);
       if (serverListen.asyncEnd.hasSubscribers) serverListen.asyncEnd.publish({server:this});
       this._connectionKey = path ? "-1:" + path + ":-1" : this._address.family.slice(-1) + ":" + info.address + ":" + port;
-      watchAbort(this, signal, () => this.close());
       proc.nextTick(() => { if (this.listening && info.id === this._id) this.emit("listening"); });
       return this;
     }
     close(cb) {
       const active = this.listening;
-      handle._ctx.clusterServers?.get(this)?.release();
+      stopListening(this);
       if (typeof cb === "function") {
         this.once("close", () => {
           if (active) cb.call(this);

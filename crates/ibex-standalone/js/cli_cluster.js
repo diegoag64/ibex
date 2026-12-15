@@ -316,7 +316,9 @@ export function init(host, handle) {
         entry.busy = busy;
       }
       function bound() {
-        if (options.udp && server._closed) return;
+        // @ref LLP 0019.003#44-child-processes — an earlier listening
+        // callback may already have closed or replaced this binding.
+        if (!servers.has(id) || (options.udp && server._closed)) return;
         const local = server.address();
         const address = options.path ?? local.address;
         const addressType = options.udp || (options.path ? -1 : modules["node:net"].isIP(address));

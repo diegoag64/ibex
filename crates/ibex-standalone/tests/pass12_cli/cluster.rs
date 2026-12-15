@@ -315,6 +315,43 @@ if (cluster.isPrimary) {
 
 #[cfg(feature = "net")]
 #[test]
+fn abort_and_relisten_inside_worker_listening_callback() {
+    run(
+        "restart.cjs",
+        r#"
+const cluster = require("node:cluster"), http = require("node:http");
+const assert = require("node:assert/strict");
+const guard = setTimeout(() => { throw Error("restart timeout"); }, 8000);
+if (cluster.isPrimary) {
+  const worker = cluster.fork();
+  let ready = 0;
+  worker.on("listening", () => ready++);
+  worker.on("exit", code => {
+    assert.equal(code, 0);
+    console.log("restarted",ready);
+    clearTimeout(guard);
+  });
+} else {
+  const server = http.createServer();
+  let binds = 0;
+  function start() {
+    const ac = new AbortController();
+    server.once("close", () => {
+      if (++binds < 2) return start();
+      clearTimeout(guard);
+      process.disconnect();
+    });
+    server.listen({port:0,host:"127.0.0.1",signal:ac.signal,backlog:32}, () => ac.abort());
+  }
+  start();
+}
+"#,
+        "restarted 0\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
 fn full_workers_yield_connections() {
     run(
         "capacity.cjs",

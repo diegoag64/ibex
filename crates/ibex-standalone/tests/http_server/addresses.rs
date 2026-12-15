@@ -2,6 +2,111 @@
 //! deterministic lookups in both source and packaged applications.
 use super::check_http_client;
 
+// @ref LLP 0019.003#5-http-server — abort cancels a pending bind or drains an active listener.
+#[test]
+fn listen_options_and_cancellation() {
+    check_http_client(
+        "listen_options.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import {once, getEventListeners} from "node:events";
+const host = "127.0.0.1";
+const guard = setTimeout(() => { throw Error("server did not close"); }, 7000);
+for (const transport of [net, http]) {
+  const server = transport.createServer();
+  assert.throws(() => server.listen({port:0, signal:{}}), {code:"ERR_INVALID_ARG_TYPE"});
+  for (const before of [true, false]) {
+    const ac = new AbortController();
+    if (before) ac.abort();
+    const closed = once(server, "close");
+    server.listen({port:0, host, signal:ac.signal}, () => assert.fail("cancelled listen"));
+    assert.equal(server.address(), null);
+    ac.abort();
+    await closed;
+    assert.equal(server.listening, false);
+    assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+  }
+  const old = new AbortController();
+  const reusable = transport.createServer();
+  reusable.listen({port:0, host, signal:old.signal, backlog:16, ipv6Only:false});
+  await once(reusable, "listening");
+  await new Promise(resolve => reusable.close(resolve));
+  assert.equal(getEventListeners(old.signal, "abort").length, 0);
+  await new Promise(resolve => reusable.listen(0, host, 32, resolve));
+  old.abort();
+  assert.equal(reusable.address().address, host);
+  const other = transport.createServer();
+  const failed = once(other, "error");
+  const port = reusable.address().port;
+  other.listen({port, host, backlog:8});
+  const [err] = await failed;
+  assert.equal(err.code, "EADDRINUSE");
+  assert.equal(err.port, port);
+  assert.equal(err.address, host);
+  await new Promise(resolve => reusable.close(resolve));
+}
+const controller = new AbortController();
+const server = http.createServer((req, res) => {
+  res.setHeader("Connection", "close");
+  controller.abort();
+  assert.equal(server.listening, false);
+  setImmediate(() => res.end("drained"));
+});
+server.listen({host, port:0, signal:controller.signal, backlog:32, application:true});
+await once(server, "listening");
+const closed = once(server, "close");
+const reply = await fetch("http://127.0.0.1:" + server.address().port);
+assert.equal(await reply.text(), "drained");
+await closed;
+assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+await new Promise(resolve => server.listen(0, 16, resolve));
+await new Promise(resolve => server.close(resolve));
+clearTimeout(guard);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn listen_with_port_reuse() {
+    check_http_client(
+        "reuse_port.mjs",
+        r#"
+import assert from "node:assert/strict";
+import net from "node:net";
+import http from "node:http";
+import {once} from "node:events";
+const opts = {port:0, host:"127.0.0.1", reusePort:true};
+for (const transport of [net, http]) {
+  const first = transport.createServer();
+  if (process.platform === "darwin") {
+    first.listen(opts);
+    const [err] = await once(first, "error");
+    assert.equal(err.code, "ENOTSUP");
+    assert.equal(err.errno, -45);
+    assert.equal(err.syscall, "listen");
+    assert.equal(err.address, opts.host);
+    assert.equal(first.listening, false);
+    continue;
+  }
+  first.listen(opts);
+  await once(first, "listening");
+  const second = transport.createServer();
+  second.listen({...opts, port:first.address().port});
+  await once(second, "listening");
+  assert.deepEqual(first.address(), second.address());
+  await Promise.all([first,second].map(server => new Promise(resolve => server.close(resolve))));
+}
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
 #[test]
 fn address_and_rule_round_trip() {
     check_http_client(
