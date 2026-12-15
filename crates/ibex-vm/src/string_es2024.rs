@@ -133,6 +133,13 @@ pub fn builtin_string_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
     if prim.is_string() {
         return Ok(prim);
     }
+    if let Some(n) = prim.as_f64() {
+        let mut buf = crate::string::F64FmtBuffer::new();
+        let sp = vm
+            .alloc_str(crate::string::format_js_f64(n, &mut buf))
+            .map_err(|_| vm.make_range_error("oom"))?;
+        return Ok(Value::from_string(sp));
+    }
     let s = to_string_val(vm, prim)?;
     let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(sp))

@@ -580,9 +580,22 @@ pub fn alloc_utf16_string(
     alloc_utf16_raw_bytes(heap, raw_bytes, roots)
 }
 
+/// Stack buffer for zero-allocation ECMA-262 `Number::toString(x, 10)` formatting.
+pub type F64FmtBuffer = zmij_ecma::Buffer;
+
+/// Format an `f64` following ECMAScript `Number::toString(x, 10)` rules (ECMA-262 §6.1.6.1.20)
+/// into a caller-owned stack buffer with zero heap allocation.
+///
+/// @ref LLP 0008#12-targeted-rust-native-optimizations — shared zero-alloc ECMA-262 f64 formatter
+#[inline]
+pub fn format_js_f64(n: f64, buf: &mut F64FmtBuffer) -> &str {
+    buf.format(n)
+}
+
 /// Format an `f64` following ECMAScript `Number::toString(x, 10)` rules (ECMA-262 §6.1.6.1.20).
 pub fn js_f64_to_string(n: f64) -> String {
-    zmij_ecma::Buffer::new().format(n).to_owned()
+    let mut buf = F64FmtBuffer::new();
+    format_js_f64(n, &mut buf).to_owned()
 }
 
 /// Parse a string into a JS `f64` (`ToNumber(string)`).
@@ -1342,34 +1355,24 @@ mod tests {
 
     #[test]
     fn ecmascript_number_to_string_formatting_and_keys() {
-        // Boundary exponents, signs, and shortest round-tripping values (Issue 8).
-        assert_eq!(js_f64_to_string(1e21), "1e+21");
-        assert_eq!(js_f64_to_string(-1e21), "-1e+21");
-        assert_eq!(js_f64_to_string(1e20), "100000000000000000000");
-        assert_eq!(js_f64_to_string(-1e20), "-100000000000000000000");
-        assert_eq!(
-            js_f64_to_string(9.999_999_999_999_999e20),
-            "999999999999999900000"
-        );
-        assert_eq!(js_f64_to_string(1.23e21), "1.23e+21");
-        assert_eq!(js_f64_to_string(1e-7), "1e-7");
-        assert_eq!(js_f64_to_string(-1e-7), "-1e-7");
-        assert_eq!(js_f64_to_string(1e-6), "0.000001");
-        assert_eq!(js_f64_to_string(-1e-6), "-0.000001");
-        assert_eq!(js_f64_to_string(1.23e-7), "1.23e-7");
-        assert_eq!(js_f64_to_string(1.23e-6), "0.00000123");
-        assert_eq!(js_f64_to_string(-0.0), "0");
-        assert_eq!(js_f64_to_string(0.0), "0");
-        assert_eq!(js_f64_to_string(f64::NAN), "NaN");
-        assert_eq!(js_f64_to_string(f64::INFINITY), "Infinity");
-        assert_eq!(js_f64_to_string(f64::NEG_INFINITY), "-Infinity");
-        assert_eq!(js_f64_to_string(f64::MAX), "1.7976931348623157e+308");
-        assert_eq!(js_f64_to_string(f64::from_bits(1)), "5e-324");
-        assert_eq!(js_f64_to_string(0.1 + 0.2), "0.30000000000000004");
-        assert_eq!(
-            js_f64_to_string(9_007_199_254_740_991.0),
-            "9007199254740991"
-        );
+        for (n, want) in [
+            (1e21, "1e+21"), (-1e21, "-1e+21"), (1e20, "100000000000000000000"),
+            (-1e20, "-100000000000000000000"), (9.999_999_999_999_999e20, "999999999999999900000"),
+            (1.23e21, "1.23e+21"), (1e-7, "1e-7"), (-1e-7, "-1e-7"), (1e-6, "0.000001"),
+            (-1e-6, "-0.000001"), (f64::from_bits(0xbeb0_c6f7_a0b5_ed8e), "-0.0000010000000000000002"),
+            (1.23e-7, "1.23e-7"), (1.23e-6, "0.00000123"), (-0.0, "0"), (0.0, "0"),
+            (f64::NAN, "NaN"), (f64::from_bits(0x7ff0_0000_0000_0001), "NaN"),
+            (f64::from_bits(0xfff8_0000_0000_0000), "NaN"), (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"), (f64::MAX, "1.7976931348623157e+308"),
+            (f64::from_bits(1), "5e-324"), (0.1 + 0.2, "0.30000000000000004"),
+            (-2_147_483_648.0, "-2147483648"), (9_007_199_254_740_991.0, "9007199254740991"),
+            // Exact decimal midpoints use ties-to-even (recommended in ECMA-262 §6.1.6.1.20 Note 2; matches Node/V8).
+            (f64::from_bits(0x430c_6bf5_2634_0002), "1000000000000000.2"),
+            (f64::from_bits(0xc30c_6bf5_2634_0002), "-1000000000000000.2"),
+            (f64::from_bits(0x430c_6bf5_2634_0006), "1000000000000000.8"),
+        ] {
+            assert_eq!(js_f64_to_string(n), want);
+        }
 
         // Property keys and JSON serialization both inherit ECMAScript formatting.
         let mut vm = Vm::new(VmConfig::default()).unwrap();
@@ -1377,10 +1380,72 @@ mod tests {
         let a_small = crate::collections::prop_key_to_atom(&mut vm, Value::from_f64(1e-7));
         assert_eq!(vm.roots.atoms.get_str(a_big), "1e+21");
         assert_eq!(vm.roots.atoms.get_str(a_small), "1e-7");
-        let j_big = crate::json::json_stringify(&mut vm, Value::from_f64(1e21)).unwrap();
-        assert_eq!(vm.format_value(j_big), "1e+21");
-        let j_small = crate::json::json_stringify(&mut vm, Value::from_f64(1e-7)).unwrap();
-        assert_eq!(vm.format_value(j_small), "1e-7");
+        for (n, want) in [(1e21, "1e+21"), (1e-7, "1e-7"), (f64::from_bits(0x430c_6bf5_2634_0002), "1000000000000000.2")] {
+            let j = crate::json::json_stringify(&mut vm, Value::from_f64(n)).unwrap();
+            assert_eq!(vm.format_value(j), want);
+        }
+
+        // End-to-end String(x), toString(10), toExponential(), literal keys, and error paths.
+        let js = r#"
+            const vals = [0, -0, 1, -2147483648, 2147483647, 0.1 + 0.2, 1e-6, -1e-6, 1e-7,
+                1e20, 1e21, -1e21, 1000000000000000.25, -1000000000000000.25, 5e-324,
+                1.7976931348623157e+308, NaN, Infinity, -Infinity];
+            let ok = vals.every(v => {
+                const a = String(v);
+                return a === v.toString() && a === v.toString(10) && a === v.toString(undefined);
+            });
+            ok = ok && String(-0) === "0" && (-0).toString() === "0"
+                && String(-2147483648) === "-2147483648" && String(0.1 + 0.2) === "0.30000000000000004"
+                && String(1e21) === "1e+21" && (5e-324).toString() === "5e-324"
+                && String(NaN) === "NaN" && (-Infinity).toString() === "-Infinity"
+                && String(1000000000000000.25) === "1000000000000000.2"
+                && (1000000000000000.25).toExponential() === "1.0000000000000002e+15"
+                && (-1000000000000000.25).toExponential() === "-1.0000000000000002e+15"
+                && (-0).toExponential() === "0e+0" && (1e-6).toExponential() === "1e-6"
+                && (0.00123).toExponential() === "1.23e-3" && (1e20).toExponential() === "1e+20"
+                && (9.999999999999999e20).toExponential() === "9.999999999999999e+20"
+                && (1e21).toExponential() === "1e+21" && (1e-7).toExponential() === "1e-7"
+                && (1).toExponential() === "1e+0" && (120).toExponential() === "1.2e+2"
+                && String(Symbol("tag")) === "Symbol(tag)"
+                && typeof new String(1.5) === "object" && new String(1.5).valueOf() === "1.5";
+            let side = 0;
+            ok = ok && (1.5).toString({ valueOf() { side++; return 10; } }) === "1.5" && side === 1;
+            let badRec = false, badRad = false, badObj = false;
+            try { Number.prototype.toString.call("1.5"); } catch (e) { badRec = e instanceof TypeError; }
+            try { (1.5).toString(99); } catch (e) { badRad = e instanceof RangeError; }
+            try { String({ toString() { throw new Error("boom"); } }); } catch (e) { badObj = e.message === "boom"; }
+            const litObj = { 1000000000000000.25: 7 };
+            const litKey = 1000000000000000.25;
+            class LitC { 1000000000000000.25() { return 7; } }
+            const { 1000000000000000.25: litDestr } = { [litKey]: 9 };
+            ok = ok && Object.keys(litObj)[0] === "1000000000000000.2"
+                && litObj[litKey] === 7
+                && JSON.stringify(litObj, [litKey]) === '{"1000000000000000.2":7}'
+                && new LitC()[litKey]() === 7 && litDestr === 9;
+            Number.prototype.toString = function() { return "patched"; };
+            ok && badRec && badRad && badObj && String(1.5) === "1.5" && (1.5).toString() === "patched";
+        "#;
+        let ibc = ibex_compile::compile_source(js, &ibex_compile::CompileOptions::default()).unwrap();
+        for gc_stress in [false, true] {
+            let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+            vm.heap.gc_stress = gc_stress;
+            vm.state.gc_stress = u32::from(gc_stress);
+            let res = vm.run_module(ibc.clone()).unwrap();
+            assert_eq!(res.as_bool(), Some(true), "gc_stress={gc_stress}");
+        }
+        // Retain the longest fixed-point spelling across minor collections.
+        let gc_js = r#"
+            const kept = [], v = -0.0000010000000000000002;
+            for (let i = 0; i < 60000; i++) {
+                const a = String(v), b = v.toString(10);
+                if ((i & 511) === 0) kept.push(a, b);
+            }
+            kept.length > 0 && kept.every(s => s === "-0.0000010000000000000002");
+        "#;
+        let gc_ibc = ibex_compile::compile_source(gc_js, &ibex_compile::CompileOptions::default()).unwrap();
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        assert_eq!(vm.run_module(gc_ibc).unwrap().as_bool(), Some(true));
+        assert!(vm.heap.minor_gcs >= 1, "expected nursery exhaustion to trigger minor GC");
     }
 
     #[test]

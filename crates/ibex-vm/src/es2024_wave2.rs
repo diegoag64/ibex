@@ -6,7 +6,7 @@ use crate::array::{array_get, array_len};
 use crate::coerce::{PrimHint, to_number, to_primitive, to_string_val};
 use crate::es2024_ops::{to_object, unbox_primitive};
 use crate::object::{get_prop_result, put_prop_with_ic};
-use crate::string::{js_f64_to_radix_string, js_f64_to_string, string_parts};
+use crate::string::{F64FmtBuffer, format_js_f64, js_f64_to_radix_string, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind};
 use ibex_value::Value;
@@ -42,6 +42,8 @@ pub fn to_property_key_atom(vm: &mut Vm, key: Value) -> Result<u32, Value> {
                 let s = unsafe { core::str::from_utf8_unchecked(&buf[pos..]) };
                 return Ok(vm.roots.atoms.intern(s));
             }
+            let mut buf = F64FmtBuffer::new();
+            return Ok(vm.roots.atoms.intern(format_js_f64(d, &mut buf)));
         }
         let s = vm.format_value(key);
         return Ok(vm.roots.atoms.intern(&s));
@@ -202,8 +204,10 @@ pub(crate) fn builtin_number_to_fixed(vm: &mut Vm, this: Value, arg0: Value) -> 
         return Err(vm.make_range_error("toFixed() digits argument must be between 0 and 100"));
     }
     if !x.is_finite() || x.abs() >= 1e21 {
-        let s = js_f64_to_string(x);
-        let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
+        let mut buf = F64FmtBuffer::new();
+        let sp = vm
+            .alloc_str(format_js_f64(x, &mut buf))
+            .map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(sp));
     }
     let d = f as usize;
@@ -242,11 +246,14 @@ pub(crate) fn builtin_number_to_string(vm: &mut Vm, this: Value, arg0: Value) ->
         }
         r as u32
     };
-    let s = if radix == 10 {
-        js_f64_to_string(x)
-    } else {
-        js_f64_to_radix_string(x, radix)
-    };
+    if radix == 10 {
+        let mut buf = F64FmtBuffer::new();
+        let sp = vm
+            .alloc_str(format_js_f64(x, &mut buf))
+            .map_err(|_| vm.make_range_error("oom"))?;
+        return Ok(Value::from_string(sp));
+    }
+    let s = js_f64_to_radix_string(x, radix);
     let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(sp))
 }
