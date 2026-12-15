@@ -1191,18 +1191,40 @@ const _: () = {
     assert!(DISPATCH_BUDGET == 3);
 };
 
+#[cfg(test)]
+fn add_strings(vm: &mut Vm, a: Value, b: Value) -> Option<Value> {
+    let mut out = 0;
+    // SAFETY: operands are live string values in this VM. The helper
+    // bumps the nursery directly and cannot collect or enter guest code.
+    let hit =
+        unsafe { ibex_try_add_str_fast(vm.state.as_ptr(), vm.state.cage_base, a.0, b.0, &mut out) };
+    (hit != 0).then_some(Value(out))
+}
+
+#[test]
+fn short_concat_copies_every_nonempty_split_up_to_64_bytes() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let left: String = ('!'..='~').collect();
+    let right: String = left.chars().rev().collect();
+    for n in 1..64 {
+        let x = &left[..n];
+        let a = Value::from_string(vm.alloc_str(x).unwrap());
+        let root = vm.push_root(a);
+        for m in 1..=64 - n {
+            let y = &right[..m];
+            let b = Value::from_string(vm.alloc_str(y).unwrap());
+            let a = vm.root_at(root);
+            let result = add_strings(&mut vm, a, b).unwrap();
+            assert_eq!(vm.format_value(result), format!("{x}{y}"));
+        }
+        vm.pop_roots(root);
+    }
+}
+
 #[test]
 fn short_concat_reuses_both_additions_only_until_heap_sync() {
-    fn add(vm: &mut Vm, a: Value, b: Value) -> Option<Value> {
-        let mut out = 0;
-        // SAFETY: operands are live string values in this VM. The helper
-        // bumps the nursery directly and cannot collect or enter guest code.
-        let hit = unsafe {
-            ibex_try_add_str_fast(vm.state.as_ptr(), vm.state.cage_base, a.0, b.0, &mut out)
-        };
-        (hit != 0).then_some(Value(out))
-    }
-
     let mut vm = Vm::new(crate::vm::VmConfig::default()).unwrap();
     vm.heap.gc_stress = false;
     vm.state.gc_stress = 0;
@@ -1211,16 +1233,16 @@ fn short_concat_reuses_both_additions_only_until_heap_sync() {
         let root = vm.push_root(a);
         let b = Value::from_string(vm.alloc_str(y).unwrap());
         let a = vm.root_at(root);
-        let first = add(&mut vm, a, b).unwrap();
-        let second = add(&mut vm, first, b).unwrap();
+        let first = add_strings(&mut vm, a, b).unwrap();
+        let second = add_strings(&mut vm, first, b).unwrap();
         let cursor = vm.state.nursery_ptr;
-        assert_eq!(add(&mut vm, a, b), Some(first));
-        assert_eq!(add(&mut vm, first, b), Some(second));
+        assert_eq!(add_strings(&mut vm, a, b), Some(first));
+        assert_eq!(add_strings(&mut vm, first, b), Some(second));
         assert_eq!(vm.state.nursery_ptr, cursor);
         vm.state.gc_stress = 1;
-        assert_eq!(add(&mut vm, a, b), None);
+        assert_eq!(add_strings(&mut vm, a, b), None);
         vm.state.gc_stress = 0;
-        let reverse = add(&mut vm, b, a).unwrap();
+        let reverse = add_strings(&mut vm, b, a).unwrap();
         assert_eq!(vm.format_value(reverse), format!("{y}{x}"));
         let live = vm.push_root(second);
         vm.collect_minor().unwrap();
