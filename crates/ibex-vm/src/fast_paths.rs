@@ -541,7 +541,13 @@ fn dense_fill_range(vm: &mut Vm, this_val: Value, args: &[Value]) -> Option<Fill
     } else {
         clamp(a2.as_f64()?, len)
     };
-    Some(FillRange { len, start, end, storage, ek: hdr.aux() })
+    Some(FillRange {
+        len,
+        start,
+        end,
+        storage,
+        ek: hdr.aux(),
+    })
 }
 
 /// @ref LLP 0031.007#charge — only a direct call with already evaluated operands may retry.
@@ -573,13 +579,20 @@ pub(crate) fn try_fast_array_fill(
     let Some(range) = dense_fill_range(vm, this_val, args) else {
         return Ok(None);
     };
-    let FillRange { len, start, end, storage, ek } = range;
+    let FillRange {
+        len,
+        start,
+        end,
+        storage,
+        ek,
+    } = range;
     if start >= end {
         return Ok(Some(this_val));
     }
     let fuel = range.fuel();
     if fuel > 0 {
-        vm.charge_synchronous_fuel(fuel).map_err(|_| Value::UNDEFINED)?;
+        vm.charge_synchronous_fuel(fuel)
+            .map_err(|_| Value::UNDEFINED)?;
     }
     let fill_val = args.first().copied().unwrap_or(Value::UNDEFINED);
     if ek == ibex_heap::ElementsKind::PackedDouble as u16

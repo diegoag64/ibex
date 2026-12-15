@@ -419,14 +419,19 @@ pub fn get_session_scope_object(vm: &mut Vm) -> Option<Value> {
 pub fn recover_artifact_brand(vm: &Vm) -> Result<OpaqueHandleBrand, String> {
     let cont = vm.web_slot(AGENT_REALM_SLOT);
     // @ref LLP 0031.006#a-second-copy — recovery must neither allocate in the VM nor invoke JS.
-    let ptr = cont.as_ptr().filter(|_| cont.is_object())
+    let ptr = cont
+        .as_ptr()
+        .filter(|_| cont.is_object())
         .ok_or_else(|| "missing agent realm slot container".to_owned())?;
     // SAFETY: the private web slot is a traced root and no allocation can move it here.
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Object) {
         return Err("invalid agent realm slot container".into());
     }
-    let desc = vm.roots.atoms.lookup(BRAND_SENTINEL_KEY)
+    let desc = vm
+        .roots
+        .atoms
+        .lookup(BRAND_SENTINEL_KEY)
         .and_then(|atom| vm.shapes.lookup(hdr.extra, atom))
         .filter(|desc| desc.attrs & ibex_vm::shape::PROP_ACCESSOR == 0)
         .ok_or_else(|| "missing artifact brand sentinel".to_owned())?;

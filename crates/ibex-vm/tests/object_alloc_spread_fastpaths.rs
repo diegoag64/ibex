@@ -727,12 +727,18 @@ fn array_fill_accumulates_grants_before_the_first_write() {
         globalThis.done = a[299999];
         "#,
     );
-    assert!(matches!(vm.run_module_stepped(ibc), Ok(RunOutcome::OutOfFuel)));
+    assert!(matches!(
+        vm.run_module_stepped(ibc),
+        Ok(RunOutcome::OutOfFuel)
+    ));
     assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1000, 0));
     assert_eq!(vm.get_global("done").as_f64(), Some(0.0));
     assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
     assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1001, 0));
-    assert!(matches!(vm.resume_with_fuel(74_000), Ok(RunOutcome::Completed(_))));
+    assert!(matches!(
+        vm.resume_with_fuel(74_000),
+        Ok(RunOutcome::Completed(_))
+    ));
     assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1, 75_000));
     assert_eq!(vm.get_global("done").as_f64(), Some(7.0));
 }
@@ -740,21 +746,30 @@ fn array_fill_accumulates_grants_before_the_first_write() {
 #[test]
 fn array_fill_preserves_total_fuel_and_side_effects() {
     for (src, expected) in [
-        ("var a=new Array(8192).fill(0), b=new Array(8192).fill(0); print(a.length+b.length);", "16384"),
+        (
+            "var a=new Array(8192).fill(0), b=new Array(8192).fill(0); print(a.length+b.length);",
+            "16384",
+        ),
         // No backing store to patch. A partial fill takes the generic writes after the charge.
-        (r#"
+        (
+            r#"
             let calls = 0;
             function value() { ++calls; return 7; }
             const a = new Array(8192);
             const b = a.fill(value(), 1024, -3072);
             print([calls, a === b, a[1023], a[1024], a[5119], a[5120]].join(","));
-        "#, "1,true,,7,7,"),
-        (r#"
+        "#,
+            "1,true,,7,7,",
+        ),
+        (
+            r#"
             let calls = 0;
             const args = { length: 1, get 0() { ++calls; return 42; } };
             const a = Array.prototype.fill.apply(new Array(8192), args);
             print(calls + "," + a[8191]);
-        "#, "1,42"),
+        "#,
+            "1,42",
+        ),
     ] {
         let ibc = compile_js(src);
         let answer = run_vm(&ibc, false, true);
@@ -804,11 +819,49 @@ fn abandoning_an_unpaid_fill_clears_the_call_without_relaxing_other_charges() {
     })
     .unwrap();
     let src = "globalThis.a = new Array(8192); a.fill(1);";
-    assert!(matches!(vm.run_module_stepped(compile_js(src)), Ok(RunOutcome::OutOfFuel)));
+    assert!(matches!(
+        vm.run_module_stepped(compile_js(src)),
+        Ok(RunOutcome::OutOfFuel)
+    ));
     vm.abandon_paused_turn(None);
     assert!(vm.resume_with_fuel(2048).is_err());
     vm.set_fuel_budget(512);
-    vm.run_module(compile_js("if (0 in a) throw new Error('early write');")).unwrap();
-    assert!(matches!(vm.charge_runtime_fuel(1024), Err(ibex_vm::VmError::BudgetExceeded)));
+    vm.run_module(compile_js("if (0 in a) throw new Error('early write');"))
+        .unwrap();
+    assert!(matches!(
+        vm.charge_runtime_fuel(1024),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
     assert_eq!(vm.fuel_remaining(), 0);
+}
+
+#[test]
+fn loaded_module_returns_to_the_host_for_unpaid_fill_debt() {
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1000,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    vm.load_module(compile_js(
+        r#"
+        globalThis.reads = 0;
+        const args = { length: 1, get 0() { ++reads; return 3; } };
+        Array.prototype.fill.apply(new Array(8192), args);
+        "#,
+    ))
+    .unwrap();
+    assert!(matches!(
+        vm.run_loaded_module_stepped(),
+        Ok(RunOutcome::OutOfFuel)
+    ));
+    let spent = vm.fuel_spent();
+    assert!(spent >= 2048);
+    assert_eq!(vm.get_global("reads").as_f64(), Some(1.0));
+    assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
+    assert!(matches!(
+        vm.resume_with_fuel(spent),
+        Ok(RunOutcome::Completed(_))
+    ));
+    assert_eq!(vm.fuel_spent(), spent);
+    assert_eq!(vm.get_global("reads").as_f64(), Some(1.0));
 }

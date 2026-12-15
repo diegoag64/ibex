@@ -600,7 +600,9 @@ fn checkpoint_keeps_either_old_space_and_relocates_at_other_heap_limits() {
     for in_b in [true, false] {
         let read = source.get_global("read");
         let before = source.heap.major_gcs;
-        let checkpoint = source.capture_checkpoint_with_prelude_caps(read, &[]).unwrap();
+        let checkpoint = source
+            .capture_checkpoint_with_prelude_caps(read, &[])
+            .unwrap();
         assert_eq!(source.heap.major_gcs - before, 1);
         assert_eq!(source.heap.old_space_snapshot().1, in_b);
         let mut fresh = Vm::from_template(&checkpoint, config(64)).unwrap();

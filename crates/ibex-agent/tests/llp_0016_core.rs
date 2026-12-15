@@ -996,8 +996,14 @@ fn llp_0016_004_opaque_artifacts_taint_redaction_and_zero_copy_seam() {
             !artifacts.isArtifact({}) && artifacts.isArtifact(artifacts.fromText("child"))
     "#;
     for _ in 0..2 {
-        assert_eq!(child.eval(check, "child.ts").result_json, Some(JsonValue::Bool(true)));
-        assert_eq!(child.artifact_store().lock().unwrap().live_count(), count + 1);
+        assert_eq!(
+            child.eval(check, "child.ts").result_json,
+            Some(JsonValue::Bool(true))
+        );
+        assert_eq!(
+            child.artifact_store().lock().unwrap().live_count(),
+            count + 1
+        );
         assert_eq!(sess.artifact_store().lock().unwrap().live_count(), count);
         child.rollback(&cp).unwrap();
         assert_eq!(child.artifact_store().lock().unwrap().live_count(), count);

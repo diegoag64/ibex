@@ -1186,6 +1186,11 @@ fn aot_array_fill_retains_the_unused_grant_on_resume() {
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "{stderr}");
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), output);
-        assert!(stderr.lines().any(|line| line == format!("fuel_spent={fuel}")), "{stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == format!("fuel_spent={fuel}")),
+            "{stderr}"
+        );
     }
 }

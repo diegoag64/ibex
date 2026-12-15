@@ -186,9 +186,16 @@ impl Vm {
         let left = if self.overdraw_slice_active {
             0
         } else {
-            self.state.fuel_budget_left.min(self.state.fuel_slice_granted)
+            self.state
+                .fuel_budget_left
+                .min(self.state.fuel_slice_granted)
         };
-        if units <= self.state.fuel_remaining_u64.saturating_add(u64::from(left)) {
+        if units
+            <= self
+                .state
+                .fuel_remaining_u64
+                .saturating_add(u64::from(left))
+        {
             return false;
         }
         self.settle_fuel_slice();
@@ -934,13 +941,7 @@ impl Vm {
     }
 
     pub(crate) fn begin_drain_phase(&mut self, res: Value) -> Result<RunOutcome, VmError> {
-        // A final charge can use exactly the grant. Returning its unused sentinel
-        // leaves no debt and a completed turn needs no additional fuel.
-        if !self.has_pending_microtasks()
-            && (!self.pause_pending
-                || (self.nested_overdraw_used == 0 && self.last_pause_reason.is_none()))
-        {
-            self.pause_pending = false;
+        if !self.has_pending_microtasks() && !self.pause_pending {
             self.state.pad0 = TURN_IDLE;
             if self.restore_unlimited_after_drain {
                 self.set_fuel_budget(u64::MAX);
