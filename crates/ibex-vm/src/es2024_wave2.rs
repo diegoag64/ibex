@@ -207,15 +207,25 @@ pub(crate) fn builtin_number_to_fixed(vm: &mut Vm, this: Value, arg0: Value) -> 
         return Ok(Value::from_string(sp));
     }
     let d = f as usize;
-    let s = if x == 0.0 {
-        if d == 0 {
-            "0".to_owned()
-        } else {
-            format!("0.{}", "0".repeat(d))
-        }
-    } else {
-        format!("{x:.d$}")
-    };
+    // Normalize negative zero. Negative nonzero inputs keep their sign even
+    // when rounding produces zero.
+    let x = if x == 0.0 { 0.0 } else { x };
+    let mut s = format!("{x:.d$}");
+    // @ref LLP 0007.019#25-high-frequency-c-builtins--op_add-str--i32-dispatch_fast_w16c-dispatch_nativec-dispatch_arithincc — exact toFixed ties
+    // Rust rounds ties to even. ES chooses the larger unsigned integer at
+    // an exact tie. If |x| = odd * 2^e, scaling by 10^d gives a half-integer
+    // exactly when e + d == -1. Since 5^d is 1 mod 4, odd mod 4 tells which
+    // way Rust rounded. A downward tie ends in an even digit, so no carry.
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let significand = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
+    let zeros = significand.trailing_zeros();
+    if exponent != 0 && exponent - 1023 - 52 + zeros as i32 + d as i32 == -1
+        && (significand >> zeros) & 3 == 1
+    {
+        let last = s.pop().unwrap() as u8;
+        s.push(char::from(last + 1));
+    }
     let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(sp))
 }

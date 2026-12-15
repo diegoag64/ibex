@@ -935,25 +935,27 @@ impl<'a> Lower<'_, '_, 'a> {
             let is_fast = self.alloc()?;
             self.call_builtin(is_fast, crate::class::BUILTIN_IS_FAST_ARRAY, &[iterable])?;
             let idx = self.alloc()?;
-            let one = self.alloc()?;
             let next = self.alloc()?;
             let iterator = self.alloc()?;
             let done = self.alloc()?;
             let init_slow = self.ir.label();
-            let init_done = self.ir.label();
+            let fast_step = self.ir.label();
+            let slow_step = self.ir.label();
             self.ir.branch(Opcode::JFalse, &[is_fast], init_slow);
             self.number(idx, 0.0)?;
-            self.number(one, 1.0)?;
             self.emit(Opcode::LoadUndef, &[iterator]);
             self.emit(Opcode::LoadUndef, &[next]);
             self.emit(Opcode::LoadTrue, &[done]);
-            self.ir.jump(init_done);
+            self.ir.jump(fast_step);
             self.ir.bind(init_slow);
             self.emit(Opcode::IterOpen, &[iterator, iterable]);
             self.get_id(next, iterator, "next")?;
-            self.emit(Opcode::LoadFalse, &[done]);
-            self.ir.bind(init_done);
-            (Some((is_fast, idx, one)), iterator, next, done)
+            (
+                Some((is_fast, idx, fast_step, slow_step)),
+                iterator,
+                next,
+                done,
+            )
         } else {
             let (iterator, next, done) = self.open_iterator(iterable)?;
             (None, iterator, next, done)
@@ -972,7 +974,6 @@ impl<'a> Lower<'_, '_, 'a> {
         let top = self.ir.label();
         let try_end = self.ir.label();
         let exceptional = self.ir.label();
-        let normal = self.ir.label();
         let final_entry = self.ir.label();
         let end = self.ir.label();
 
@@ -1006,28 +1007,24 @@ impl<'a> Lower<'_, '_, 'a> {
         });
 
         self.ir.bind(try_start);
-        self.ir.bind(top);
         let step_mark = self.mark();
         let value = self.alloc()?;
-        if let Some((is_fast, idx, one)) = fast_arr {
-            let slow_step = self.ir.label();
-            let fast_in_bounds = self.ir.label();
+        if let Some((_, idx, fast_step, slow_step)) = fast_arr {
             let bind_body = self.ir.label();
-            self.ir.branch(Opcode::JFalse, &[is_fast], slow_step);
-            let len = self.alloc()?;
-            self.emit(Opcode::GetLength, &[len, iterable]);
-            self.ir.branch(Opcode::JLessN, &[idx, len], fast_in_bounds);
-            self.ir.jump(end);
-            self.ir.bind(fast_in_bounds);
-            self.emit(Opcode::GetByVal, &[value, iterable, idx]);
-            self.emit(Opcode::AddN, &[idx, idx, one]);
-            self.ir.jump(bind_body);
             self.ir.bind(slow_step);
             self.emit(Opcode::LoadTrue, &[done]);
-            self.ir.branch_iter_next(value, iterator, next, normal);
+            self.ir.branch_iter_next(value, iterator, next, end);
             self.emit(Opcode::LoadFalse, &[done]);
+            self.ir.jump(bind_body);
+            self.ir.bind(fast_step);
+            let len = self.alloc()?;
+            self.emit(Opcode::GetLength, &[len, iterable]);
+            self.ir.branch(Opcode::JLeN, &[len, idx], end);
+            self.emit(Opcode::GetByVal, &[value, iterable, idx]);
+            self.emit(Opcode::AddI8N, &[idx, idx, 1]);
             self.ir.bind(bind_body);
         } else {
+            self.ir.bind(top);
             // Mark done = true while calling next() and reading .done / .value;
             // errors there must NOT invoke IteratorClose.
             if let Some((_, _, done_s)) = spilled_iter {
@@ -1046,7 +1043,7 @@ impl<'a> Lower<'_, '_, 'a> {
             } else {
                 (iterator, next)
             };
-            self.ir.branch_iter_next(value, cur_iter, cur_next, normal);
+            self.ir.branch_iter_next(value, cur_iter, cur_next, end);
 
             // From here on, iterator is open; abrupt exit in binding or body must close it.
             if let Some((_, _, done_s)) = spilled_iter {
@@ -1068,97 +1065,70 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         self.release(step_mark);
         self.stmt(&statement.body)?;
-        self.ir.jump(top);
+        if let Some((is_fast, _, fast_step, slow_step)) = fast_arr {
+            self.ir.bind(top);
+            self.ir.branch(Opcode::JTrue, &[is_fast], fast_step);
+            self.ir.jump(slow_step);
+        } else {
+            self.ir.jump(top);
+        }
         self.ir.bind(try_end);
 
-        // Catch exceptions from next/value/binding/body.
-        self.ir.bind(exceptional);
-        self.ir.handler(try_start, try_end, exceptional, exception);
-        if let Some(slot) = value_slot {
-            self.store_spill(slot, exception)?;
-        } else {
-            self.mov(saved_val, exception);
-        }
-        if let Some(slot) = kind_slot {
-            let tmp = self.alloc()?;
-            self.number(tmp, -1.0)?;
-            self.store_spill(slot, tmp)?;
-        } else {
-            self.number(kind, -1.0)?;
-        }
-        self.ir.jump(final_entry);
-
-        // Normal exhaustion
-        self.ir.bind(normal);
-        if let Some(slot) = kind_slot {
-            let tmp = self.alloc()?;
-            self.number(tmp, 0.0)?;
-            self.store_spill(slot, tmp)?;
-        } else {
-            self.number(kind, 0.0)?;
-        }
-        self.ir.jump(final_entry);
-
-        // Cleanup pad (runs on exhaustion, break, return, continue-outer, and throw)
-        self.ir.bind(final_entry);
         self.controls.pop();
-        let context = self.finalizers.pop().unwrap();
-        let (close_iter, close_done) = if let Some((iter_s, _, done_s)) = spilled_iter {
-            let i = self.alloc()?;
-            let d = self.alloc()?;
-            self.load_spill(i, iter_s)?;
-            self.load_spill(d, done_s)?;
-            (i, d)
-        } else {
-            (iterator, done)
-        };
-        let kind_val = if let Some(slot) = kind_slot {
-            let r = self.alloc()?;
-            self.load_spill(r, slot)?;
-            r
-        } else {
-            kind
-        };
-        let tag = self.alloc()?;
-        let on_throw = self.ir.label();
-        self.number(tag, -1.0)?;
-        self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], on_throw);
-
-        // Non-throw completion (normal, break, return, continue-outer): close without suppressing close errors.
-        self.iterator_close(close_iter, close_done, false)?;
-        let action_labels = context
-            .actions
-            .iter()
-            .map(|_| self.ir.label())
-            .collect::<Vec<_>>();
-        for (index, &label) in action_labels.iter().enumerate() {
-            self.number(tag, (index + 1) as f64)?;
-            self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], label);
-        }
-        self.ir.jump(end);
-
-        // Throw completion: close suppressing close errors, then rethrow original exception.
-        self.ir.bind(on_throw);
-        self.iterator_close(close_iter, close_done, true)?;
-        let saved_exc = if let Some(slot) = value_slot {
-            let r = self.alloc()?;
-            self.load_spill(r, slot)?;
-            r
-        } else {
-            saved_val
-        };
-        self.emit(Opcode::Throw, &[saved_exc]);
-
-        for (action, label) in context.actions.into_iter().zip(action_labels) {
-            self.ir.bind(label);
-            let saved_action_val = if let Some(slot) = value_slot {
-                let r = self.alloc()?;
-                self.load_spill(r, slot)?;
-                r
+        let actions = self.finalizers.pop().unwrap().actions;
+        let close = |this: &mut Self, on_throw| -> Result<()> {
+            let mark = this.mark();
+            let (iter, done) = if let Some((iter_slot, _, done_slot)) = spilled_iter {
+                let iter = this.alloc()?;
+                let done = this.alloc()?;
+                this.load_spill(iter, iter_slot)?;
+                this.load_spill(done, done_slot)?;
+                (iter, done)
             } else {
-                saved_val
+                (iterator, done)
             };
-            self.abrupt(action, Some(saved_action_val))?;
+            this.iterator_close(iter, done, on_throw)?;
+            this.release(mark);
+            Ok(())
+        };
+
+        self.ir.handler(try_start, try_end, exceptional, exception);
+        self.ir.bind(exceptional);
+        close(self, true)?;
+        self.emit(Opcode::Throw, &[exception]);
+
+        // Exhaustion skips cleanup. Only an abrupt exit from the body reaches this entry.
+        self.ir.bind(final_entry);
+        if !actions.is_empty() {
+            close(self, false)?;
+            let kind_val = if actions.len() > 1 && let Some(slot) = kind_slot {
+                let reg = self.alloc()?;
+                self.load_spill(reg, slot)?;
+                reg
+            } else {
+                kind
+            };
+            let action_count = actions.len();
+            for (index, action) in actions.into_iter().enumerate() {
+                let next = self.ir.label();
+                if index + 1 < action_count {
+                    let mark = self.mark();
+                    let tag = self.alloc()?;
+                    self.number(tag, (index + 1) as f64)?;
+                    self.ir.branch(Opcode::JStrictNeq, &[kind_val, tag], next);
+                    self.release(mark);
+                }
+                let value = if action == Abrupt::Return {
+                    if let Some(slot) = value_slot {
+                        self.load_spill(saved_val, slot)?;
+                    }
+                    Some(saved_val)
+                } else {
+                    None
+                };
+                self.abrupt(action, value)?;
+                self.ir.bind(next);
+            }
         }
 
         self.ir.bind(end);

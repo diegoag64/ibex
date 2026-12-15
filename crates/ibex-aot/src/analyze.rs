@@ -572,7 +572,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         live_after,
         pc_to_idx,
     };
-    fa.is_fast_leaf = crate::fast_leaf::is_fast_leaf_candidate(&fa);
+    fa.is_fast_leaf = crate::fast_leaf::is_fast_leaf_candidate(view, &fa);
     Ok(fa)
 }
 

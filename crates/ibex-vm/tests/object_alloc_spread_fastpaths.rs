@@ -867,3 +867,102 @@ fn loaded_module_returns_to_the_host_for_unpaid_fill_debt() {
     assert_eq!(vm.fuel_spent(), spent);
     assert_eq!(vm.get_global("reads").as_f64(), Some(1.0));
 }
+
+#[test]
+fn regexp_ctor_cache_four_way_parity_gc_and_low_misses() {
+    // 72 regularly-spaced route literals (exec + test) + 12 patterns x 6 flag combinations
+    // plus nursery allocations that trigger minor GCs while tenured literals stay cached.
+    let mut src = String::from("\"use strict\";\nfunction matchStrided(p) {\n");
+    for i in 0..72 {
+        src.push_str(&format!(
+            "  if (/^\\/v1\\/r{i:02}\\/[a-z]/.exec(p) !== null) return {};\n",
+            i + 1
+        ));
+    }
+    src.push_str(
+        r#"  return 0;
+}
+function testFastLits(s) {
+  let n = 0;
+  if (/[0-9]/.test(s)) n += 1;
+  if (/[A-Z]/.test(s)) n += 2;
+  if (/^[a-z0-9\/_]+$/.test(s)) n += 4;
+  if (/z/.test(s)) n += 8;
+  return n;
+}
+function scanFlags(s) {
+  let n = 0;
+"#,
+    );
+    let flags = ["", "i", "g", "m", "gi", "gm"];
+    for i in 0..12 {
+        for (fi, flg) in flags.iter().enumerate() {
+            src.push_str(&format!(
+                "  if (/tok{i:02}_[a-z]+/{flg}.exec(s) !== null) n += {};\n",
+                i + fi + 1
+            ));
+        }
+    }
+    src.push_str(
+        r#"  return n;
+}
+let total = 0;
+let junk = [];
+for (let r = 0; r < 72; r++) {
+  const path = "/v1/r" + String(r).padStart(2, "0") + "/abc";
+  total += matchStrided(path);
+  total += testFastLits(path);
+  total += scanFlags("TOK00_a tok05_b TOK11_z");
+  // Call RegExp(...) without `new` so nursery pattern/flag strings also enter
+  // regexp_ctor_cache across minor GCs alongside tenured literals.
+  const dyn = RegExp("tok0" + String(r % 4) + "_[a-z]+", (r & 4) ? "i" : "g");
+  if (dyn.test("TOK00_a")) total += 1;
+  for (let k = 0; k < 800; k++) junk.push({ r, k, t: "tmp_" + r + "_" + k });
+  if (junk.length > 2048) junk = [];
+}
+print(total);
+"#,
+    );
+    let ibc = compile_js(&src);
+    let mut vm = Vm::new(VmConfig::default()).expect("Vm::new failed");
+    // Explicitly disable GC stress on the miss-count VM (env IBEX_GC_STRESS=1 disables
+    // the C fast path in dispatch_coll.c); GC-stress parity is verified separately below.
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    vm.slow_stats.detail = true;
+    let buf = Arc::new(Mutex::new(String::new()));
+    let buf2 = buf.clone();
+    vm.print_sink = Some(Box::new(move |s| {
+        let mut g = buf2.lock().unwrap();
+        g.push_str(s);
+        g.push('\n');
+    }));
+    vm.run_module(ibc.clone()).expect("run_module failed");
+    let expected = buf.lock().unwrap().trim().to_owned();
+    assert_eq!(expected, "9261", "unexpected RegExp match checksum");
+    assert!(
+        vm.heap.minor_gcs >= 1,
+        "test must trigger at least one minor GC to exercise per-way nursery clearing"
+    );
+
+    // Verify Rust record_regexp_ctor_cache and C regexp_ctor_lookup stay in lockstep on
+    // both BID_REGEXP_CTOR (170) and BID_REGEXP_LIT_TEST (410) slow-path calls:
+    // ~148 unique literals + 72 dynamic nursery RegExp(...) calls across ~8,100 lookups
+    // (288 RegExpLitTest calls on 4 fast literals -> 4..8 cold/post-GC slow calls).
+    let ctor_slow = vm.slow_stats.builtin_ids.get(&170).copied().unwrap_or(0);
+    let lit_test_slow = vm.slow_stats.builtin_ids.get(&410).copied().unwrap_or(0);
+    assert!(
+        ctor_slow > 0 && ctor_slow < 900,
+        "unexpected BID_REGEXP_CTOR (170) slow-path calls: {ctor_slow}"
+    );
+    assert!(
+        lit_test_slow > 0 && lit_test_slow < 50,
+        "unexpected BID_REGEXP_LIT_TEST (410) slow-path calls: {lit_test_slow}"
+    );
+
+    // Also verify GC stress & stepped fuel output parity (RegExpLitTest intentionally
+    // falls back under finite fuel in dispatch_coll.c, so stepped fuel differs by regex steps).
+    assert_parity_gc_and_fuel(&src, &expected, true, false, false);
+    let (out_step, _) = run_vm_stepped(&ibc, 53, true);
+    assert_eq!(out_step, expected, "stepped fuel interpreter output mismatch");
+}

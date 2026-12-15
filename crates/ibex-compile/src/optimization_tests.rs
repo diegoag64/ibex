@@ -271,6 +271,10 @@ fn fused_conditions_preserve_nan_and_short_circuit_order() {
     assert_eq!(count(&f, Opcode::JStrictEq), 1);
     assert_eq!(count(&f, Opcode::JStrictNeq), 1);
     assert_eq!(count(&f, Opcode::JLess), 1);
+    let greater = compile("function f(a,b){if(a>3)return 1;if(a>b)return 2;return 0;}");
+    let f = code(&greater, "f");
+    assert_eq!(count(&f, Opcode::JLess), 1);
+    assert_eq!(count(&f, Opcode::Gt), 1);
     for (body, expected) in [
         ("let a=0,b=2;while(a<b)a++;if(a<=b)a++;return a;", 3.0),
         (
@@ -451,6 +455,16 @@ fn immutable_captures_and_specialized_calls_preserve_semantics() {
     assert!(!opcodes(&bytes).contains(&Opcode::LoadCell));
     assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 10.0);
 
+    let once = compile(
+        "function make(n){var x=n+1;return ()=>x;}function benchMain(){return make(8)();}",
+    );
+    assert!(!opcodes(&once).contains(&Opcode::NewCell));
+    assert_eq!(crate::oracle::evaluate(&once, "benchMain"), 9.0);
+
+    let hoisted = compile("function factory(n){const read=()=>f;function f(){return n;}return read;}function benchMain(){return factory(12)()();}");
+    assert!(!opcodes(&hoisted).contains(&Opcode::NewCell));
+    assert_eq!(crate::oracle::evaluate(&hoisted, "benchMain"), 12.0);
+
     let loop_const = compile(
         "function benchMain(){const a=[];for(let i=0;i<3;i++){const x=i*10;a.push(()=>x);}return a[0]()+a[1]()+a[2]();}",
     );
@@ -461,6 +475,22 @@ fn immutable_captures_and_specialized_calls_preserve_semantics() {
         (
             "const a=[];for(var i=0;i<3;i++){var x=i*10;a.push(()=>x);}return a[0]()+a[1]()+a[2]();",
             60.0,
+        ),
+        (
+            "function make(){const read=()=>x;const first=read();var x=7;return (first===undefined?10:0)+read();}return make();",
+            17.0,
+        ),
+        (
+            "function make(){var x=1;const read=()=>x;x=3;return read();}return make();",
+            3.0,
+        ),
+        (
+            "function make(){const read=()=>f;const first=read();function f(){return 3;}f=()=>9;return first()+read()();}return make();",
+            12.0,
+        ),
+        (
+            "function make(){const read=()=>left;function left(n){return n?right(n-1):5;}function right(n){return n?left(n-1):8;}return read()(3);}return make();",
+            8.0,
         ),
         (
             "function f(a,b){if(a)b=9;return ()=>b;}return f(true,1)()+f(false,2)();",

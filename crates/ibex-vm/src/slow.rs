@@ -121,6 +121,7 @@ pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_
     }
 }
 
+// @ref LLP 0004#budget-refill-and-backing-storage — typed loops keep raw views on a positive grant.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
     let mut vm_guard = unsafe { vm_from_state(state) };
