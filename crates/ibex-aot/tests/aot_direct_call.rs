@@ -409,3 +409,127 @@ fn int64_loops_entry_proven_twins_and_global_call_leaf_parity() {
         assert_eq!(aot_fuel, interp_fuel, "step={step} fuel mismatch");
     }
 }
+
+#[test]
+fn direct_args_arity_boundaries_frame_backed_gc_exceptions_and_fuel_resume() {
+    // Exercises emit_call direct_args across 3/4 and 16/17 boundaries in scalar
+    // (!frame_backed) callers and keeps the fp->regs loop for frame_backed argc > 3,
+    // with live-across heap objects, dead-after-call object args, exception unwinding,
+    // stepped fuel, GC stress, and UBSan.
+    let mut dead_labels = String::new();
+    for j in 0..70 {
+        dead_labels.push_str(&format!("if (flag === {}) {{ acc += {}; }}\n", j + 100, j));
+    }
+    let src = format!(
+        r#"
+        const api = {{
+            s4(a, b, c, d) {{
+                const t = [a.v, b.v, c.v, d.v];
+                if (a.v === 99) throw new Error("e4");
+                return t[0] + t[1] + t[2] + t[3];
+            }},
+            s16(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {{
+                const t = [a0.v, a15.v];
+                if (a0.v === 99) throw new Error("e16");
+                return t[0] + t[1] + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14;
+            }},
+            s17(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16) {{
+                return a0.v + a16.v + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15;
+            }},
+            s5(a0, a1, a2, a3, a4) {{
+                return a0.v + a1 + a2 + a3 + a4;
+            }}
+        }};
+
+        function scalarCall4(k) {{
+            const keep = {{ base: k * 10 }};
+            try {{
+                return keep.base + api.s4({{ v: k }}, {{ v: k + 1 }}, {{ v: k + 2 }}, {{ v: k + 3 }});
+            }} catch (e) {{
+                return keep.base + e.message.length;
+            }}
+        }}
+        function scalarCall16(k) {{
+            const keep = {{ base: k * 10 }};
+            try {{
+                return keep.base + api.s16({{ v: k }}, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, {{ v: k + 15 }});
+            }} catch (e) {{
+                return keep.base + e.message.length;
+            }}
+        }}
+        function scalarCall17(k) {{
+            const keep = {{ base: k * 10 }};
+            return keep.base + api.s17({{ v: k }}, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, {{ v: k + 16 }});
+        }}
+        function frameBackedCall5(flag, k) {{
+            let acc = 0;
+            {dead_labels}
+            acc += api.s5({{ v: k }}, 1, 2, 3, 4);
+            return acc;
+        }}
+
+        let out = [
+            scalarCall4(5), scalarCall4(99),
+            scalarCall16(5), scalarCall16(99),
+            scalarCall17(5),
+            frameBackedCall5(0, 6)
+        ];
+        console.log(out.join(","));
+    "#
+    );
+
+    let ibc = compile_source(
+        &src,
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("_nr[3u] = r"), "expected direct_args for argc=4");
+    assert!(code.contains("_nr[15u] = r"), "expected direct_args for argc=16");
+    assert!(
+        code.contains("for (uint32_t _i = 0; _i < 17u; _i++) _nr[_i] = fp->regs["),
+        "expected fp->regs loop for argc=17"
+    );
+    assert!(
+        code.contains("for (uint32_t _i = 0; _i < 5u; _i++) _nr[_i] = fp->regs["),
+        "expected fp->regs loop for frame_backed argc=5"
+    );
+
+    let (expected, fuel) = run_interpreted(&ibc);
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("direct_args");
+    let bin = dir.path().join("direct_args").with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for (step, gc) in [(None, false), (None, true), (Some("1"), false), (Some("7"), true)] {
+        let mut cmd = Command::new(&bin);
+        if let Some(step) = step {
+            cmd.args(["--step-fuel", step]);
+        }
+        cmd.env_remove("IBEX_GC_STRESS");
+        if gc {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.arg("--print-fuel").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "step={step:?} gc={gc} stderr={err}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "step={step:?} gc={gc}"
+        );
+        assert_eq!(parse_fuel(&err).0, fuel, "step={step:?} gc={gc} {err}");
+    }
+}
