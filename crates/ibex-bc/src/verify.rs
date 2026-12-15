@@ -444,6 +444,37 @@ pub fn verify_function_demands_cached(
     verify_heap_operands(module, func_id, &decoded, Some(cache))
 }
 
+// @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — compact instruction-boundary index
+/// Instruction starts in a 64-byte block and the index of its first instruction.
+#[derive(Default, Clone, Copy)]
+struct BoundaryBlock {
+    starts: u64,
+    first_index: u32,
+}
+
+struct InstructionBoundaries(Vec<BoundaryBlock>);
+
+impl InstructionBoundaries {
+    fn new(byte_len: usize) -> Self {
+        Self(vec![BoundaryBlock::default(); byte_len.div_ceil(64)])
+    }
+
+    fn insert(&mut self, pc: usize, index: u32) {
+        let block = &mut self.0[pc / 64];
+        if block.starts == 0 {
+            block.first_index = index;
+        }
+        block.starts |= 1u64 << (pc % 64);
+    }
+
+    fn index(&self, pc: usize) -> Option<usize> {
+        let block = self.0[pc / 64];
+        let bit = 1u64 << (pc % 64);
+        (block.starts & bit != 0)
+            .then(|| (block.first_index + (block.starts & (bit - 1)).count_ones()) as usize)
+    }
+}
+
 struct DecodedFunction {
     num_regs: usize,
     num_upvalues: u16,
@@ -451,7 +482,7 @@ struct DecodedFunction {
     has_jumps: bool,
     num_leaders: usize,
     inst_pcs: Vec<u32>,
-    pc_to_idx: Vec<u32>,
+    boundaries: InstructionBoundaries,
     leader_id: Vec<u32>,
     closure_targets: Vec<u32>,
     handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
@@ -511,7 +542,7 @@ fn verify_function_structure(
     }
 
     // Pass 1: record valid instruction boundaries and verify operands.
-    let mut pc_to_idx = vec![u32::MAX; code.len()];
+    let mut boundaries = InstructionBoundaries::new(code.len());
     let mut inst_pcs: Vec<u32> = Vec::with_capacity(code.len() / 3 + 1);
     let mut closure_targets = Vec::new();
     let mut jumps: Vec<(usize, isize)> = Vec::new();
@@ -527,7 +558,7 @@ fn verify_function_structure(
     };
 
     while pc < code.len() {
-        pc_to_idx[pc] = inst_pcs.len() as u32;
+        boundaries.insert(pc, inst_pcs.len() as u32);
         inst_pcs.push(pc as u32);
         let spec = crate::spec::spec_for_byte(code[pc]).ok_or_else(|| {
             VerifyError::new(
@@ -833,13 +864,13 @@ fn verify_function_structure(
                 format!("fn {func_id} pc {src}: invalid jump target"),
             ));
         };
-        if pc_to_idx[tgt] == u32::MAX {
+        let Some(target_idx) = boundaries.index(tgt) else {
             return Err(VerifyError::new(
                 "inst.jump_target",
                 format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
             ));
-        }
-        mark_leader(pc_to_idx[tgt] as usize);
+        };
+        mark_leader(target_idx);
     }
 
     // Pass 3: verify exception handlers.
@@ -859,16 +890,16 @@ fn verify_function_structure(
             ));
         };
         if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
-            || pc_to_idx[s] == u32::MAX
-            || (e < code.len() && pc_to_idx[e] == u32::MAX)
-            || pc_to_idx[hp] == u32::MAX
+            || boundaries.index(s).is_none()
+            || (e < code.len() && boundaries.index(e).is_none())
+            || boundaries.index(hp).is_none()
         {
             return Err(VerifyError::new(
                 "func.exc",
                 "invalid exception handler offsets",
             ));
         }
-        let hidx = pc_to_idx[hp] as usize;
+        let hidx = boundaries.index(hp).unwrap();
         mark_leader(hidx);
         handlers.push((s, e, hidx, exc_reg));
     }
@@ -880,7 +911,7 @@ fn verify_function_structure(
         has_jumps,
         num_leaders,
         inst_pcs,
-        pc_to_idx,
+        boundaries,
         leader_id,
         closure_targets,
         handlers,

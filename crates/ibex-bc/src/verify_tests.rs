@@ -1,6 +1,18 @@
 use super::*;
 use crate::format::{Emitter, FuncBuild, ModuleBuilder};
 
+#[test]
+fn boundary_indices_count_starts_across_blocks() {
+    let mut boundaries = InstructionBoundaries::new(134);
+    let starts = [0, 1, 58, 63, 66, 69, 127, 129, 133];
+    for (index, &pc) in starts.iter().enumerate() {
+        boundaries.insert(pc, index as u32);
+    }
+    for pc in 0..134 {
+        assert_eq!(boundaries.index(pc), starts.binary_search(&pc).ok(), "pc {pc}");
+    }
+}
+
 fn build_single_fn(num_regs: u16, num_upvalues: u16, code: Vec<u8>) -> Vec<u8> {
     let mut mb = ModuleBuilder::new();
     let name = mb.intern_string("main");

@@ -277,9 +277,13 @@
         }
         for (; i < count; i++) {
             uint32_t sv; memcpy(&sv, src + (size_t)i * 4u, 4);
-            /* Keep mixed numeric captures off the decoder's indirect branch. */
-            if (__builtin_expect((sv & STAG_MASK) == STAG_SMI, 1)) {
+            /* @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — decode mixed groups and odd tails directly. */
+            uint32_t tag = sv & STAG_MASK;
+            if (__builtin_expect(tag == STAG_SMI, 1)) {
                 dst[i] = f64_to_u64((double)((int32_t)sv >> 3));
+            } else if (tag == STAG_OBJECT || tag == STAG_CELL) {
+                uint64_t ptag = tag == STAG_CELL ? PTAG_CELL : PTAG_OBJECT;
+                dst[i] = ptag | (sv & ~STAG_MASK);
             } else {
                 dst[i] = unpack_sv(cage, sv);
             }
