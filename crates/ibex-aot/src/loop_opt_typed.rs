@@ -330,7 +330,7 @@ pub(crate) fn emit_typed_numeric_loop(
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 6u) {{ uint32_t _uv = (uint32_t)js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 4u, &_uv, 4); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 0u) {{ _tdp_{obj}[_ix] = (uint8_t)js_to_i32(_d{val}); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 2u) {{ double _cv = _d{val}; _tdp_{obj}[_ix] = (_cv <= 0.0 || _cv != _cv) ? 0u : ((_cv >= 255.0) ? 255u : (uint8_t)rint(_cv)); }}");
-                let _ = writeln!(out, "                  else if (_ttk_{obj} == 8u || _ttk_{obj} == 255u) {{ double _dv = _d{val}; memcpy(_tdp_{obj} + (size_t)_ix * 8u, &_dv, 8); }}");
+                let _ = writeln!(out, "                  else if (_ttk_{obj} == 8u || _ttk_{obj} == 255u) {{ uint64_t _dv = f64_to_u64(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 8u, &_dv, 8); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 5u) {{ int32_t _iv = js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 4u, &_iv, 4); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 1u) {{ _tdp_{obj}[_ix] = (uint8_t)(int8_t)js_to_i32(_d{val}); }}");
                 let _ = writeln!(out, "                  else if (_ttk_{obj} == 3u) {{ int16_t _iv = (int16_t)js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 2u, &_iv, 2); }}");
@@ -590,15 +590,17 @@ fn emit_vectorizable_typed_chunk_loop(
                         _ => 4,
                     };
                     if is_float {
-                        let conv = if kind_id == 7 {
-                            format!("f64_to_f32_safe(_d{val})")
+                        if kind_id == 7 {
+                            let _ = writeln!(
+                                out,
+                                "                                    {{ float _tv = f64_to_f32_safe(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 4u, &_tv, 4); }}"
+                            );
                         } else {
-                            format!("({c_ty})_d{val}")
-                        };
-                        let _ = writeln!(
-                            out,
-                            "                                    {{ {c_ty} _tv = {conv}; memcpy(_tdp_{obj} + (size_t)_k * {elem_sz}u, &_tv, {elem_sz}); }}"
-                        );
+                            let _ = writeln!(
+                                out,
+                                "                                    {{ uint64_t _tv = f64_to_u64(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 8u, &_tv, 8); }}"
+                            );
+                        }
                     } else if kind_id == 2 {
                         let _ = writeln!(
                             out,
@@ -841,7 +843,7 @@ fn emit_typed_store(out: &mut String, obj: u8, val: u8, kind_id: u16, indent: &s
             let _ = writeln!(out, "{indent}{{ float _tv = f64_to_f32_safe(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 4u, &_tv, 4); }}");
         }
         _ => {
-            let _ = writeln!(out, "{indent}{{ double _tv = _d{val}; memcpy(_tdp_{obj} + (size_t)_k * 8u, &_tv, 8); }}");
+            let _ = writeln!(out, "{indent}{{ uint64_t _tv = f64_to_u64(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 8u, &_tv, 8); }}");
         }
     }
 }
