@@ -529,3 +529,109 @@ console.log("quota");"#,
     .unwrap();
     check_node_entry(&entry, "quota\n");
 }
+
+// @ref LLP 0019.003#32-binary-data — exercise source and packaged programs under moving GC.
+#[test]
+fn rsa_keys_signatures_and_encryption() {
+    let dir = TempDir::new("rsa_keys_signatures_and_encryption");
+    let entry = dir.path().join("rsa.mjs");
+    std::fs::write(
+        &entry,
+        r#"import assert from "node:assert/strict";
+import {constants, generateKeyPair, createPrivateKey, createPublicKey, sign, verify,
+        createSign, createVerify, publicEncrypt, privateDecrypt} from "node:crypto";
+import {promisify} from "node:util";
+import {RSA_PKCS1_PSS_PADDING} from "node:constants";
+assert.equal(RSA_PKCS1_PSS_PADDING, constants.RSA_PKCS1_PSS_PADDING);
+const pss = {padding:constants.RSA_PKCS1_PSS_PADDING,saltLength:constants.RSA_PSS_SALTLEN_DIGEST};
+const data = Buffer.from("Ibex test fixture");
+// SPKI and PSS signature from Node v26.7.0. Only the public half is needed.
+const spki = Buffer.from("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5cCftbzi2TvY6ssZiIkQM1u4KGShGyZnA3Zv1PoZid8fGr9vhHKB0drxyWwG0H5kn19EYNndkAiQOyYRSsIpRDMwSWcCMwSlCh28cnENOU6PmgtHqEyRfAQDCfCL9Ad8iy6LU/S+LZTqWsUr1qgs+tI8ViWi5cPZ8b/iN8rPI0sEcs0KAbLZRwjn5nd1PpoF/+QLSRvq4gthxm3w+eBkS4XCtu+kBQiKuQNCkIUikW7XmByOR1+yMIZ7TLYVlSG5CFN5LEqIBa7Bt9QK86lVfo9QMzSgRTKp3YEvdfuSy45idlbUg0ObWff+9mpUqtfg/6Uk05X99eWZ5+yYjcVZfQIDAQAB","base64");
+const signature = Buffer.from("qsWN/YUL62Lqq5vglYRZ8Um7oBb+Px7ciFSxSnMOKPgvoBURsHxFSs/BCP6Xk8P+udVtlIX8AGidZOq7+197lgvYE6TcEOeWdVLxk4z8Hlcc2L5iUyHcJdWDv8TrNDqIhCI3xw8xqX6Z3lQ/ASnfAaX8liMkiu+igm6eCwP5vWebg8FMy61rhnECC7h5BQixqCeyvKenA/gy2CzK5ZXGNJSHgCJ3CHf4lN1idTYHRdzV5tQZ8wPBDI4P7yhR9YeNUlqFqr01fHJHtZdWkorESwZneM0qELeaqw/rVizpOl1rttbfJf7RJ8ARgTLDrBpln/R+3OLgg8JgyCBlVYIt2A==","base64");
+assert.ok(verify("sha256",data,{...pss,key:spki,type:"spki",format:"der"},signature));
+assert.ok(!verify("sha256",data,{...pss,key:spki,type:"spki",format:"der",saltLength:0},signature));
+const pair = await promisify(generateKeyPair)("rsa",{modulusLength:2048});
+const {publicKey,privateKey} = pair;
+assert.equal(privateKey.asymmetricKeyType,"rsa");
+assert.deepEqual(publicKey.asymmetricKeyDetails,{modulusLength:2048,publicExponent:65537n});
+const pub = createPublicKey(privateKey);
+const jwk = pub.export({format:"jwk"});
+assert.deepEqual(Object.keys(jwk).sort(),["e","kty","n"]);
+assert.ok(createPublicKey({key:jwk,format:"jwk"}).equals(publicKey));
+const secret = privateKey.export({format:"jwk"});
+assert.ok(createPrivateKey({key:secret,format:"jwk"}).equals(privateKey));
+assert.throws(()=>createPrivateKey({key:jwk,format:"jwk"}),{code:"ERR_CRYPTO_INVALID_JWK"});
+for (const type of ["pkcs1","pkcs8"]) {
+  const pem = privateKey.export({format:"pem",type});
+  assert.ok(createPrivateKey(pem).equals(privateKey));
+  const der = privateKey.export({format:"der",type});
+  assert.ok(createPrivateKey({key:der,format:"der",type}).equals(privateKey));
+}
+const publicPem = publicKey.export({format:"pem",type:"pkcs1"});
+const signer = createSign("RSA-SHA384");
+signer.write(data.subarray(0,4));
+signer.end(data.subarray(4));
+const sig = signer.sign(privateKey);
+const verifier = createVerify("SHA384");
+verifier.update(data);
+assert.ok(verifier.verify(publicPem,sig));
+assert.ok(sig.equals(sign("sha384",data,privateKey)));
+const asyncSig = await promisify(sign)("sha512",data,{...pss,key:privateKey});
+assert.ok(await promisify(verify)("sha512",data,{...pss,key:publicKey},asyncSig));
+assert.ok(!verify("sha512",data.subarray(1),{...pss,key:publicKey},asyncSig));
+const label = new DataView(data.buffer,data.byteOffset+2,5);
+const opts = {oaepHash:"sha256",oaepLabel:label};
+const encrypted = publicEncrypt({key:publicKey,...opts},data);
+assert.throws(()=>privateDecrypt({key:privateKey,oaepHash:"sha256"},encrypted),{code:"ERR_OSSL_RSA_OAEP_DECODING_ERROR"});
+assert.ok(privateDecrypt({key:privateKey,...opts},encrypted).equals(data));
+assert.ok(privateDecrypt(privateKey,publicEncrypt(publicPem,data)).equals(data));
+console.log("rsa");"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "rsa\n");
+}
+
+// @ref LLP 0019.003#32-binary-data — exercise source and packaged programs under moving GC.
+#[test]
+fn key_agreement_and_web_crypto_brand() {
+    let dir = TempDir::new("key_agreement_and_web_crypto_brand");
+    let entry = dir.path().join("agreement.mjs");
+    std::fs::write(
+        &entry,
+        r#"import assert from "node:assert/strict";
+import {diffieHellman, generateKeyPairSync, webcrypto} from "node:crypto";
+import {isCryptoKey,isKeyObject} from "node:util/types";
+import {AsyncLocalStorage} from "node:async_hooks";
+const store = new AsyncLocalStorage();
+const web = await webcrypto.subtle.importKey("raw",new Uint8Array(16),"AES-GCM",false,["encrypt"]);
+assert.equal(isCryptoKey(web),true);
+assert.equal(isKeyObject(web),false);
+assert.equal(isCryptoKey(Object.create(CryptoKey.prototype)),false);
+let previous;
+for (const [namedCurve,len] of [["prime256v1",32],["secp384r1",48]]) {
+  const alice = generateKeyPairSync("ec",{namedCurve}), bob = generateKeyPairSync("ec",{namedCurve});
+  assert.equal(isCryptoKey(alice.privateKey),false);
+  const expected = diffieHellman({privateKey:alice.privateKey,publicKey:bob.publicKey});
+  assert.equal(expected.length,len);
+  const actual = await store.run(len,()=>new Promise((resolve,reject)=>{
+    let sync = true;
+    diffieHellman({privateKey:bob.privateKey,publicKey:alice.publicKey},(err,bytes)=>{
+      assert.equal(sync,false);
+      assert.equal(store.getStore(),len);
+      if (err) reject(err);
+      else resolve(bytes);
+    });
+    sync = false;
+  }));
+  assert.ok(actual.equals(expected));
+  assert.throws(()=>diffieHellman({privateKey:bob.publicKey,publicKey:alice.publicKey}),
+    {code:"ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE"});
+  if (previous) assert.throws(()=>diffieHellman({privateKey:previous,publicKey:alice.publicKey}),
+    {code:"ERR_OSSL_MISMATCHING_DOMAIN_PARAMETERS"});
+  previous = bob.privateKey;
+}
+console.log("agreement");"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "agreement\n");
+}

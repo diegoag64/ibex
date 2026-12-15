@@ -108,7 +108,7 @@ flowchart LR
    - **`core`:** `ibex-vm` + `ibex-web-core` Tier 1 (pure compute, `URL`, `TextEncoder`, `EventTarget`, `AbortController`, `performance`). Zero OS I/O, zero reactor.
    - **`cli`:** `core` + corpus-validated Tier 1 CLI host (`node:fs` sync/async core, `node:path`, `node:os`, `node:process`, `node:buffer`, `node:events`, `node:url`, `node:util`, `node:timers`, `node:assert`, plus `node:child_process` / `node:stream` only as required by real corpus). **Zero `tokio`/`hyper`/`rustls`.**
    - **`net`:** `cli` + single-threaded `tokio` (`current_thread`) + `hyper` + `rustls` + `ibex-web-core` Tier 2/3 (`fetch`, `Request`, `Response`, `ReadableStream`, `WebSocket`).
-   - **`full` (future, demand-gated):** `net` + pure-Rust `node:crypto`, `node:zlib`, `node:sqlite`.
+   - **`full` (future, demand-gated):** `net` + `node:crypto`, `node:zlib`, `node:sqlite`. The standalone crypto profile uses RustCrypto and AWS-LC for RSA per [LLP 0019.003 §3.2](./0019.003-node-compatibility.rfc.md#32-binary-data).
 4. **Opt-in native AOT (`--aot` / `--aot-select`):** For compute-bound CLIs with profiled hot numeric/TypedArray kernels, link `ibex-aot` C11 output against a matching prebuilt `libibex_rt_<profile>.a` archive under `LLP 0005.006`'s absolute `__TEXT` cap.
 
 ### 3.2 Product & Security Boundary (Decoupled from `ibex-agent`)

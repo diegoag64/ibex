@@ -41,6 +41,9 @@ const GENERATE_KEY: u16 = 162;
 const SIGN: u16 = 163;
 pub(super) const VERIFY: u16 = 164;
 pub(super) const RANDOM_INT: u16 = 169;
+const RSA_ENCRYPT: u16 = 170;
+const RSA_DECRYPT: u16 = 171;
+pub(super) const AGREE: u16 = 172;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoRandomBytes", OP_CRYPTO_RANDOM_BYTES),
@@ -63,6 +66,9 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoGenerateKey", GENERATE_KEY),
     ("cryptoSign", SIGN),
     ("cryptoVerify", VERIFY),
+    ("cryptoPublicEncrypt", RSA_ENCRYPT),
+    ("cryptoPrivateDecrypt", RSA_DECRYPT),
+    ("cryptoAgree", AGREE),
 ];
 
 // @ref LLP 0019.003#32-binary-data — retain the compression state, never
@@ -335,7 +341,7 @@ fn random_integer(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
 
 pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
-        IMPORT_KEY..=VERIFY => keys::dispatch(vm, args, op),
+        IMPORT_KEY..=VERIFY | RSA_ENCRYPT..=AGREE => keys::dispatch(vm, args, op),
         CIPHER_OPEN..=CIPHER_FINISH => cipher::dispatch(vm, args, op),
         CERTIFICATE => certificate::parse(vm, args.first().copied().unwrap_or(Value::UNDEFINED)),
         RANDOM_INT => random_integer(vm, args),

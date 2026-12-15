@@ -1,8 +1,11 @@
 //! @ref LLP 0019.003#32-binary-data — parse and validate keys in the
 //! provider. The JS owner keeps ordinary bytes, never a native pointer.
 
+mod rsa;
+
 use super::{
-    GENERATE_KEY, IMPORT_KEY, VERIFY, extract_bytes, fill_os_random, run_or_submit, throw_io,
+    AGREE, GENERATE_KEY, IMPORT_KEY, RSA_DECRYPT, RSA_ENCRYPT, VERIFY, extract_bytes,
+    fill_os_random, run_or_submit, throw_io,
 };
 use crate::host::{alloc_str_val, alloc_u8_array, set_prop};
 use ed25519_dalek as ed;
@@ -98,6 +101,8 @@ impl Key {
                     "PRIVATE KEY" => "pkcs8",
                     "PUBLIC KEY" => "spki",
                     "EC PRIVATE KEY" => "sec1",
+                    "RSA PUBLIC KEY" => "pkcs1-public",
+                    "RSA PRIVATE KEY" => "pkcs1-private",
                     "CERTIFICATE" => "certificate",
                     _ => return None,
                 };
@@ -115,8 +120,10 @@ impl Key {
                     Self::p256(pk)
                 } else if let Ok(pk) = p384::PublicKey::from_public_key_der(bytes) {
                     Self::p384(pk)
+                } else if let Ok(pk) = ed::VerifyingKey::from_public_key_der(bytes) {
+                    Self::ed(pk)
                 } else {
-                    Self::ed(ed::VerifyingKey::from_public_key_der(bytes).ok()?)
+                    rsa::from_spki(bytes)
                 }
             }
             "pkcs8" => {
@@ -124,10 +131,15 @@ impl Key {
                     Self::private256(sk)
                 } else if let Ok(sk) = p384::SecretKey::from_pkcs8_der(bytes) {
                     Self::private384(sk)
+                } else if let Ok(sk) = ed::SigningKey::from_pkcs8_der(bytes) {
+                    Self::private_ed(sk)
                 } else {
-                    Self::private_ed(ed::SigningKey::from_pkcs8_der(bytes).ok()?)
+                    rsa::from_pkcs8(bytes)
                 }
             }
+            "pkcs1-private" => rsa::from_private(bytes),
+            "pkcs1-public" => rsa::from_public(bytes),
+            "pkcs1" => rsa::from_public(bytes).or_else(|| rsa::from_private(bytes)),
             "sec1" => match sec1::EcPrivateKey::from_der(bytes)
                 .ok()?
                 .parameters?
@@ -158,6 +170,9 @@ impl Key {
         let result = (|| {
             let curve = alloc_str_val(vm, self.curve)?;
             set_prop(vm, root, "curve", curve)?;
+            if self.curve == "RSA" {
+                rsa::components(vm, root, &self)?;
+            }
             for (field, value) in [
                 ("public", Some(self.public)),
                 ("spki", Some(self.spki)),
@@ -180,6 +195,9 @@ impl Key {
 type Bytes = Result<Vec<u8>, &'static str>;
 
 fn generate(curve: &str) -> Bytes {
+    if let Some(size) = curve.strip_prefix("RSA-") {
+        return rsa::generate(size);
+    }
     let len = match curve {
         "P-256" | "Ed25519" => 32,
         "P-384" => 48,
@@ -260,34 +278,77 @@ fn verify(curve: &str, key: &[u8], data: &[u8], signature: &[u8], p1363: bool) -
     }
 }
 
+fn agree(curve: &str, private: &[u8], public: &[u8]) -> Bytes {
+    const BAD: &str = "Invalid ECDH key";
+    match curve {
+        "P-256" => {
+            let sk = p256::SecretKey::from_slice(private).map_err(|_| BAD)?;
+            let pk = p256::PublicKey::from_sec1_bytes(public).map_err(|_| BAD)?;
+            let shared = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
+            Ok(shared.raw_secret_bytes().to_vec())
+        }
+        "P-384" => {
+            let sk = p384::SecretKey::from_slice(private).map_err(|_| BAD)?;
+            let pk = p384::PublicKey::from_sec1_bytes(public).map_err(|_| BAD)?;
+            let shared = p384::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
+            Ok(shared.raw_secret_bytes().to_vec())
+        }
+        _ => Err("Unsupported ECDH curve"),
+    }
+}
+
 pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     let arg = |index: usize| args.get(index).copied().unwrap_or(Value::UNDEFINED);
     let kind = to_string_val(vm, arg(0))?;
     if op == GENERATE_KEY {
         return run_or_submit(vm, args.get(1).copied(), move || generate(&kind));
     }
-    let key = extract_bytes(vm, arg(1))?;
     if op == IMPORT_KEY {
-        return match Key::decode(&kind, &key) {
+        let decoded = if kind == "RSA-JWK" {
+            let fields = args[1..]
+                .iter()
+                .map(|v| extract_bytes(vm, *v))
+                .collect::<Result<Vec<_>, _>>()?;
+            rsa::from_jwk(&fields)
+        } else {
+            Key::decode(&kind, &extract_bytes(vm, arg(1))?)
+        };
+        return match decoded {
             Some(key) => key.into_js(vm),
             None => Ok(Value::UNDEFINED),
         };
     }
+    let key = extract_bytes(vm, arg(1))?;
+    let data = extract_bytes(vm, arg(2))?;
+    if op == AGREE {
+        return run_or_submit(vm, args.get(3).copied(), move || agree(&kind, &key, &data));
+    }
+    if matches!(op, RSA_ENCRYPT | RSA_DECRYPT) {
+        let label = extract_bytes(vm, arg(3))?;
+        let bytes = if op == RSA_ENCRYPT {
+            rsa::encrypt(&key, &data, &kind, &label)
+        } else {
+            rsa::decrypt(&key, &data, &kind, &label)
+        };
+        let bytes = bytes.map_err(|msg| throw_io(vm, msg))?;
+        return alloc_u8_array(vm, bytes);
+    }
     // A streaming operation has already consumed the message into a
     // digest. One-shot calls can hash on the worker. Ed25519 takes the
     // original message and has no external digest.
-    let data = extract_bytes(vm, arg(2))?;
     let algorithm = to_string_val(vm, arg(3))?;
     let p1363 = arg(4).as_bool() == Some(true);
+    let salt = arg(4).as_f64().map(|n| n as i32);
+    let prehashed = arg(5) == Value::TRUE;
     let signature = if op == VERIFY {
-        Some(extract_bytes(vm, arg(5))?)
+        Some(extract_bytes(vm, arg(6))?)
     } else {
         None
     };
-    let callback = args.get(if op == VERIFY { 6 } else { 5 }).copied();
+    let callback = args.get(if op == VERIFY { 7 } else { 6 }).copied();
     run_or_submit(vm, callback, move || {
         let digest;
-        let message = if kind == "Ed25519" || algorithm.is_empty() {
+        let message = if kind == "Ed25519" || prehashed {
             &data[..]
         } else {
             let alg = super::fixed_algorithm(&algorithm).ok_or("Invalid digest")?;
@@ -298,6 +359,9 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             digest = hash.finalize();
             &digest[..]
         };
+        if kind == "RSA" {
+            return rsa::signature(&key, message, &algorithm, salt, signature.as_deref());
+        }
         match signature {
             Some(bytes) => Ok(vec![u8::from(
                 verify(&kind, &key, message, &bytes, p1363).is_some(),

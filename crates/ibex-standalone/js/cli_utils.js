@@ -3,6 +3,10 @@
 
 export function init(host, handle, listenerAccess, comparisons) {
   const {Date, queueMicrotask, URL} = globalThis;
+  // The Web Crypto getter checks a private field, even on objects with
+  // a replaced prototype. Never consult a caller's own 'type' property.
+  const cryptoType = typeof CryptoKey === "function" &&
+    Object.getOwnPropertyDescriptor(CryptoKey.prototype,"type").get;
   const { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance } = comparisons;
   const { viewType } = handle._ctx;
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
@@ -465,6 +469,10 @@ export function init(host, handle, listenerAccess, comparisons) {
       isProxy: value => value !== processEnv && !moduleNamespaces.has(value) && host.isProxy(value),
       isModuleNamespaceObject: value => moduleNamespaces.has(value),
       isKeyObject: handle._ctx.isKeyObject ?? (() => false),
+      isCryptoKey(value) {
+        if (!cryptoType || !value || typeof value !== "object") return false;
+        try { cryptoType.call(value); return true; } catch { return false; }
+      },
       // @ref LLP 0019.003#3-built-in-identity-and-discovery — InspectContainer
       // reads the internal kind even if the prototype or tag has changed.
       isMap: value => host.collectionKind(value) === 1,

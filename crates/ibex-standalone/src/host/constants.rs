@@ -237,6 +237,24 @@ const GROUPS: &[(&str, Group)] = &[
     #[cfg(unix)]
     ("signals", SIGNALS),
     ("priority", PRIORITY),
+    #[cfg(feature = "crypto")]
+    (
+        "crypto",
+        &[
+            ("RSA_PKCS1_PADDING", 1),
+            ("RSA_SSLV23_PADDING", 2),
+            ("RSA_NO_PADDING", 3),
+            ("RSA_PKCS1_OAEP_PADDING", 4),
+            ("RSA_X931_PADDING", 5),
+            ("RSA_PKCS1_PSS_PADDING", 6),
+            ("RSA_PSS_SALTLEN_DIGEST", -1),
+            ("RSA_PSS_SALTLEN_MAX_SIGN", -2),
+            ("RSA_PSS_SALTLEN_AUTO", -2),
+            ("POINT_CONVERSION_COMPRESSED", 2),
+            ("POINT_CONVERSION_UNCOMPRESSED", 4),
+            ("POINT_CONVERSION_HYBRID", 6),
+        ],
+    ),
 ];
 
 #[cfg(feature = "builder")]

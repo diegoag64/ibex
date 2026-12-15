@@ -1283,7 +1283,7 @@ fn dispatch_cli_host(
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
         #[cfg(feature = "crypto")]
-        60..=69 | crypto_ops::CERTIFICATE | crypto_ops::RANDOM_INT
+        60..=69 | crypto_ops::CERTIFICATE | crypto_ops::RANDOM_INT..=crypto_ops::AGREE
         | crypto_ops::CIPHER_OPEN..=crypto_ops::VERIFY => crypto_ops::dispatch_crypto(vm, args, op),
         #[cfg(feature = "sqlite")]
         70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),

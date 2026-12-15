@@ -216,12 +216,20 @@ export function init(host, handle) {
         info.type = "private";
         keys.set(obj,info);
       } else {
-        const {curve,public:point,spki} = info;
-        keys.set(obj,{type:"public",curve,public:point,spki});
+        const {curve,public:point,spki,n,e} = info;
+        keys.set(obj,{type:"public",curve,public:point,spki,n,e});
       }
       return obj;
     }
+    const rsaFields = ["n","e","d","p","q","dp","dq","qi"];
     function encodeJwk(info) {
+      if (info.curve === "RSA") {
+        const jwk = {kty:"RSA"};
+        for (const field of rsaFields) {
+          if (Object.hasOwn(info,field)) jwk[field] = asBuffer(info[field]).toString("base64url");
+        }
+        return jwk;
+      }
       const point = asBuffer(info.public), ed = info.curve === "Ed25519";
       const size = (point.length - 1) / 2;
       const d = info.secret && asBuffer(info.secret).toString("base64url");
@@ -235,9 +243,16 @@ export function init(host, handle) {
       return jwk;
     }
     class AsymmetricKeyObject extends KeyObject {
-      get asymmetricKeyType() { return keys.get(this).curve === "Ed25519" ? "ed25519" : "ec"; }
-      get asymmetricKeyDetails() {
+      get asymmetricKeyType() {
         const {curve} = keys.get(this);
+        return curve === "RSA" ? "rsa" : curve === "Ed25519" ? "ed25519" : "ec";
+      }
+      get asymmetricKeyDetails() {
+        const {curve,n,e} = keys.get(this);
+        if (curve === "RSA") return {
+          modulusLength:(n.length - 1) * 8 + 32 - Math.clz32(n[0]),
+          publicExponent:BigInt("0x" + asBuffer(e).toString("hex")),
+        };
         return curve === "Ed25519" ? {} : {namedCurve:curve === "P-256" ? "prime256v1" : "secp384r1"};
       }
       export(options) {
@@ -247,13 +262,17 @@ export function init(host, handle) {
           throw cryptoError("ERR_CRYPTO_UNSUPPORTED_OPERATION","Encrypted private key export is unavailable");
         if (format === "jwk") return encodeJwk(info);
         if (format !== "der" && format !== "pem") throw valueError("Invalid key format");
-        if (info.secret ? type !== "pkcs8" && type !== "sec1" : type !== "spki")
+        if (type !== "pkcs1" && (info.secret ? type !== "pkcs8" && type !== "sec1" : type !== "spki"))
           throw valueError("The property 'options.type' is invalid. Received '" + type + "'");
-        if (!info[type]) throw cryptoError("ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
+        if (type === "pkcs1" && info.curve !== "RSA")
+          throw cryptoError("ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS","The selected key encoding pkcs1 can only be used for RSA keys.");
+        const bytes = type === "pkcs1" ? info.secret ?? info.public : info[type];
+        if (!bytes) throw cryptoError("ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
           "The selected key encoding sec1 can only be used for EC keys.");
-        if (format === "der") return Buffer.from(info[type]);
-        const label = type === "spki" ? "PUBLIC KEY" : type === "sec1" ? "EC PRIVATE KEY" : "PRIVATE KEY";
-        const body = asBuffer(info[type]).toString("base64").match(/.{1,64}/g).join("\n");
+        if (format === "der") return Buffer.from(bytes);
+        const label = (type === "pkcs1" ? "RSA " : type === "sec1" ? "EC " : "") +
+          (info.secret ? "PRIVATE KEY" : "PUBLIC KEY");
+        const body = asBuffer(bytes).toString("base64").match(/.{1,64}/g).join("\n");
         return "-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n";
       }
     }
@@ -262,6 +281,19 @@ export function init(host, handle) {
 
     function decodeJwk(jwk, wantPrivate) {
       const bad = () => cryptoError("ERR_CRYPTO_INVALID_JWK","Invalid JWK data",TypeError);
+      if (jwk?.kty === "RSA") {
+        const parts = [];
+        for (const name of wantPrivate ? rsaFields : ["n","e"]) {
+          const value = jwk[name];
+          if (typeof value !== "string" || !value.length) throw bad();
+          const part = Buffer.from(value,"base64url");
+          if (!part.length) throw bad();
+          parts.push(part);
+        }
+        const info = host.cryptoImportKey("RSA-JWK",...parts);
+        if (!info) throw bad();
+        return info;
+      }
       const curve = jwk?.crv, ed = curve === "Ed25519";
       if ((!ed && curve !== "P-256" && curve !== "P-384") || jwk.kty !== (ed ? "OKP" : "EC"))
         throw bad();
@@ -297,6 +329,7 @@ export function init(host, handle) {
       if (format === "pem") return host.cryptoImportKey("pem",bytes);
       if (format !== "der") throw valueError("Invalid key format");
       const type = input.type;
+      if (type === "pkcs1") return host.cryptoImportKey(wantPrivate ? "pkcs1-private" : "pkcs1",bytes);
       if (type !== "pkcs8" && type !== "sec1" && (wantPrivate || type !== "spki"))
         throw valueError("Invalid key type");
       return host.cryptoImportKey(type,bytes);
@@ -306,6 +339,15 @@ export function init(host, handle) {
 
     function generationCurve(type, options) {
       if (type === "ed25519") return "Ed25519";
+      if (type === "rsa") {
+        const bits = integer("options.modulusLength", options?.modulusLength, 0, 0xffffffff);
+        if (![2048,3072,4096,8192].includes(bits))
+          throw cryptoError("ERR_CRYPTO_UNSUPPORTED_OPERATION","Unsupported RSA modulus length");
+        const exp = options.publicExponent;
+        if (exp !== undefined && integer("options.publicExponent",exp,0,0xffffffff) !== 65537)
+          throw cryptoError("ERR_CRYPTO_UNSUPPORTED_OPERATION","Unsupported RSA public exponent");
+        return "RSA-" + bits;
+      }
       if (type !== "ec") throw valueError("Unsupported key type");
       if (options?.paramEncoding !== undefined && options.paramEncoding !== "named")
         throw valueError("Unsupported EC parameter encoding");
@@ -348,6 +390,53 @@ export function init(host, handle) {
           err ? reject(err) : resolve({publicKey,privateKey}))),
     });
 
+    // @ref LLP 0019.003#32-binary-data — public APIs select the padding.
+    // Only canonical encodings and owned byte ranges reach the provider.
+    const constants = host.constants("crypto");
+    for (const name of Object.keys(constants))
+      Object.defineProperty(constants,name,{writable:false,configurable:false});
+
+    function diffieHellman(options, callback) {
+      if (!options || typeof options !== "object" || Array.isArray(options))
+        throw invalid("options","object",options);
+      const {privateKey, publicKey} = options;
+      const priv = keys.get(privateKey), pub = keys.get(publicKey);
+      if (!priv) throw valueError("The property 'options.privateKey' is invalid");
+      if (priv.type !== "private") throw wrongKey(priv.type);
+      if (!pub) throw valueError("The property 'options.publicKey' is invalid");
+      if (privateKey.asymmetricKeyType === "ec" && publicKey.asymmetricKeyType === "ec" && priv.curve !== pub.curve)
+        throw cryptoError("ERR_OSSL_MISMATCHING_DOMAIN_PARAMETERS","Mismatching domain parameters");
+      if (priv.curve !== pub.curve || (priv.curve !== "P-256" && priv.curve !== "P-384"))
+        throw cryptoError("ERR_CRYPTO_INCOMPATIBLE_KEY", "Incompatible key types for Diffie-Hellman: " +
+          privateKey.asymmetricKeyType + " and " + publicKey.asymmetricKeyType);
+      const args = [priv.curve,priv.secret,pub.public];
+      if (callback === undefined) return asBuffer(host.cryptoAgree(...args));
+      submit(host.cryptoAgree,args,callback,"DERIVEBITSREQUEST",asBuffer);
+    }
+
+    function rsaCipher(decrypt, key, buffer) {
+      const info = readKey(key,decrypt,true);
+      if (!info || info.curve !== "RSA" || (decrypt && !info.secret))
+        throw cryptoError("ERR_OSSL_UNSUPPORTED","Expected an RSA key");
+      const padding = key.padding ?? constants.RSA_PKCS1_OAEP_PADDING;
+      if (padding !== constants.RSA_PKCS1_OAEP_PADDING && (decrypt || padding !== constants.RSA_PKCS1_PADDING))
+        throw valueError("Unsupported RSA padding");
+      const hash = padding === constants.RSA_PKCS1_PADDING ? "" : kdfAlgorithm(key.oaepHash ?? "sha1");
+      if (hash && !["sha1","sha256","sha384","sha512"].includes(hash))
+        throw cryptoError("ERR_CRYPTO_UNSUPPORTED_OPERATION","Unsupported OAEP hash");
+      const bytes = keyBytes(buffer,key.encoding,"buffer");
+      const raw = key.oaepLabel;
+      const label = raw === undefined ? Buffer.alloc(0) : keyBytes(raw,key.encoding,"key.oaepLabel");
+      if (!decrypt) return asBuffer(host.cryptoPublicEncrypt(hash,info.spki,bytes,label));
+      try { return asBuffer(host.cryptoPrivateDecrypt(hash,info.pkcs8,bytes,label)); }
+      catch (err) {
+        if (err.message !== "RSA decryption failed") throw err;
+        throw cryptoError("ERR_OSSL_RSA_OAEP_DECODING_ERROR","RSA OAEP decoding failed");
+      }
+    }
+    function publicEncrypt(key, buffer) { return rsaCipher(false,key,buffer); }
+    function privateDecrypt(key, buffer) { return rsaCipher(true,key,buffer); }
+
     function signatureAlgorithm(name) {
       return kdfAlgorithm(typeof name === "string" ? name.replace(/^rsa-/i,"") : name);
     }
@@ -357,12 +446,20 @@ export function init(host, handle) {
         throw cryptoError("ERR_OSSL_UNSUPPORTED","Unsupported key or invalid key encoding");
       const encoding = key?.dsaEncoding ?? "der";
       if (encoding !== "der" && encoding !== "ieee-p1363") throw valueError("Invalid dsaEncoding");
-      let digest = prehashed ? "" : algorithm == null ? "sha256" : signatureAlgorithm(algorithm);
+      let digest = algorithm == null ? "sha256" : signatureAlgorithm(algorithm);
+      let mode = encoding === "ieee-p1363";
+      if (info.curve === "RSA") {
+        const padding = key.padding ?? constants.RSA_PKCS1_PADDING;
+        if (padding !== constants.RSA_PKCS1_PADDING && padding !== constants.RSA_PKCS1_PSS_PADDING)
+          throw valueError("Unsupported RSA signature padding");
+        mode = padding === constants.RSA_PKCS1_PSS_PADDING ?
+          integer("saltLength",key.saltLength ?? constants.RSA_PSS_SALTLEN_AUTO,-2,65535) : undefined;
+      }
       if (info.curve === "Ed25519") {
         if (prehashed || algorithm != null) throw cryptoError("ERR_OSSL_INVALID_DIGEST","Invalid digest");
         digest = "";
       }
-      const args = [info.curve,signing ? info.secret : info.public,data,digest,encoding === "ieee-p1363"];
+      const args = [info.curve,signing ? info.secret : info.public,data,digest,mode,prehashed];
       if (!signing) args.push(signature);
       const operation = signing ? host.cryptoSign : host.cryptoVerify;
       const convert = signing ? asBuffer : bytes => bytes[0] === 1;
@@ -382,7 +479,7 @@ export function init(host, handle) {
     const signatureHashes = new WeakMap();
     class SignatureStream extends Writable {
       update(data, encoding) {
-        signatureHashes.get(this).update(data,encoding);
+        signatureHashes.get(this).hash.update(data,encoding);
         return this;
       }
       _write(data, encoding, done) {
@@ -393,7 +490,8 @@ export function init(host, handle) {
     function signatureStream(proto, algorithm, options) {
       const stream = Object.create(proto);
       Writable.call(stream,options);
-      signatureHashes.set(stream,createHash(signatureAlgorithm(algorithm)));
+      const name = signatureAlgorithm(algorithm);
+      signatureHashes.set(stream,{name,hash:createHash(name)});
       return stream;
     }
     function Sign(algorithm, options) {
@@ -407,11 +505,13 @@ export function init(host, handle) {
       Object.setPrototypeOf(ctor,Writable);
     }
     Sign.prototype.sign = function sign(key, encoding) {
-      const result = signatureRequest(true,null,signatureHashes.get(this).digest(),key,undefined,undefined,true);
+      const {name,hash} = signatureHashes.get(this);
+      const result = signatureRequest(true,name,hash.digest(),key,undefined,undefined,true);
       return encoding && encoding !== "buffer" ? result.toString(encoding) : result;
     };
     Verify.prototype.verify = function verify(key, signature, encoding) {
-      return signatureRequest(false,null,signatureHashes.get(this).digest(),key,
+      const {name,hash} = signatureHashes.get(this);
+      return signatureRequest(false,name,hash.digest(),key,
         keyBytes(signature,encoding,"signature"),undefined,true);
     };
     function createSign(algorithm, options) { return new Sign(algorithm,options); }
@@ -955,6 +1055,7 @@ export function init(host, handle) {
     };
 
     const cryptoMod = {
+      diffieHellman, publicEncrypt, privateDecrypt,
       createPrivateKey, createPublicKey, generateKeyPairSync, generateKeyPair,
       sign, verify, createSign, createVerify, Sign, Verify,
       getCiphers, getCipherInfo, createCipheriv, createDecipheriv, Cipheriv, Decipheriv,
@@ -966,6 +1067,7 @@ export function init(host, handle) {
       getHashes: () => Object.keys(sizes),
       getFips: () => 0,
     };
+    Object.defineProperty(cryptoMod, "constants", {value:constants,enumerable:true});
     for (const name of ["pseudoRandomBytes", "rng", "prng"]) {
       let fn;
       Object.defineProperty(cryptoMod, name, {

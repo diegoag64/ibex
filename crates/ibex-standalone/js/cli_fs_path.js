@@ -222,7 +222,7 @@ export function init(host, handle) {
       if (!legacyConstants) {
         const os = getOsConstants();
         legacyConstants = Object.freeze(Object.assign({}, os.dlopen, os.errno, os.signals,
-          os.priority, getFsConstants()));
+          os.priority, getFsConstants(), host.constants("crypto")));
       }
       return legacyConstants;
     },

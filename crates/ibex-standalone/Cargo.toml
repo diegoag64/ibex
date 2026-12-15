@@ -23,6 +23,8 @@ crypto = [
     "dep:p256",
     "dep:p384",
     "dep:ed25519-dalek",
+    "dep:aws-lc-rs",
+    "dep:pkcs1",
     "dep:sec1",
     "dep:sha1",
     "dep:sha2",
@@ -89,13 +91,15 @@ icu_locale = { version = "2.4", optional = true }
 wasmi = { version = "2.0.5", optional = true, default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }
 wasmparser = { version = "0.228", optional = true, default-features = false }
 
-# Optional pure-Rust `crypto` feature
+# Optional standalone crypto. AWS-LC supplies RSA operations.
+aws-lc-rs = { version = "1.20", optional = true, default-features = false, features = ["aws-lc-sys", "alloc"] }
+pkcs1 = { version = "0.7", optional = true, features = ["alloc", "pkcs8"] }
 aes = { version = "0.8", optional = true }
 cbc = { version = "0.1", optional = true }
 ctr = { version = "0.9", optional = true }
 ghash = { version = "0.5", optional = true }
-p256 = { version = "0.13", optional = true, default-features = false, features = ["ecdsa", "pkcs8", "alloc"] }
-p384 = { version = "0.13", optional = true, default-features = false, features = ["ecdsa", "pkcs8", "alloc"] }
+p256 = { version = "0.13", optional = true, default-features = false, features = ["ecdsa", "ecdh", "pkcs8", "alloc"] }
+p384 = { version = "0.13", optional = true, default-features = false, features = ["ecdsa", "ecdh", "pkcs8", "alloc"] }
 ed25519-dalek = { version = "2.2", optional = true, default-features = false, features = ["fast", "pkcs8", "alloc", "zeroize"] }
 sec1 = { version = "0.7", optional = true, default-features = false, features = ["der"] }
 sha1 = { version = "0.10", optional = true }

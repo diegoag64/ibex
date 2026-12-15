@@ -364,7 +364,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:cluster", &["Worker","isPrimary","isMaster","isWorker","worker","workers","settings","schedulingPolicy","SCHED_RR","SCHED_NONE","setupPrimary","setupMaster","fork","disconnect"]),
     ("node:console", &["Console","log","info","warn","error","debug","dir","dirxml","trace","assert","time","timeEnd","timeLog","count","countReset","clear","group","groupCollapsed","groupEnd","table"]),
     ("node:crypto", &["hash","getRandomValues","randomBytes","randomFill","randomFillSync","randomUUID","randomUUIDv7","randomInt","timingSafeEqual",
-        "generateKey","generateKeySync",
+        "generateKey","generateKeySync","constants","publicEncrypt","privateDecrypt","diffieHellman",
         "createHash","createHmac","Hash","Hmac","KeyObject","createSecretKey","pbkdf2Sync","pbkdf2","hkdfSync","hkdf",
         "createCipheriv","createDecipheriv","Cipheriv","Decipheriv","getCiphers","getCipherInfo",
         "createPublicKey","createPrivateKey","generateKeyPair","generateKeyPairSync","sign","verify","createSign","createVerify","Sign","Verify",
@@ -417,7 +417,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:util", &["parseEnv","getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &[
         "isModuleNamespaceObject","isNativeError","isProxy","isDate","isRegExp","isPromise","isArrayBuffer","isSharedArrayBuffer",
-        "isAnyArrayBuffer","isArrayBufferView","isDataView","isTypedArray","isKeyObject",
+        "isAnyArrayBuffer","isArrayBufferView","isDataView","isTypedArray","isKeyObject","isCryptoKey",
         "isMap","isSet","isWeakMap","isWeakSet","isMapIterator","isSetIterator",
         "isInt8Array","isUint8Array","isUint8ClampedArray","isInt16Array","isUint16Array",
         "isInt32Array","isUint32Array","isFloat16Array","isFloat32Array","isFloat64Array",
