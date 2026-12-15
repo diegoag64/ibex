@@ -11,6 +11,18 @@
  * @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — threaded dispatch & 4-entry PICs
  */
 
+
+#include <stdio.h>
+static unsigned long long captures[256], tags[8], kinds[32], cases[16], cachepos[5], lens[257];
+__attribute__((destructor)) static void counters_out(void) {
+    for (unsigned i=0; i<256; ++i) if (captures[i]) fprintf(stderr,"captures %u %llu\n",i,captures[i]);
+    for (unsigned i=0; i<8; ++i) if (tags[i]) fprintf(stderr,"capturetag %u %llu\n",i,tags[i]);
+    for (unsigned i=0; i<32; ++i) if (kinds[i]) fprintf(stderr,"getkind %u %llu\n",i,kinds[i]);
+    for (unsigned i=0; i<16; ++i) if (cases[i]) fprintf(stderr,"getresult %u %llu\n",i,cases[i]);
+    for (unsigned i=0; i<5; ++i) if (cachepos[i]) fprintf(stderr,"getpos %u %llu\n",i,cachepos[i]);
+    for (unsigned i=0; i<257; ++i) if (lens[i]) fprintf(stderr,"slot %u %llu\n",i,lens[i]);
+}
+
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include "ibex_isa_gen.h"
@@ -1090,7 +1102,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 8); \
+        NEXT_AT(ip + 4); \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
@@ -1111,7 +1123,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 8); \
+        NEXT_AT(ip + 3); \
     } while (0)
 #else
 #define NUM_BINOP(op_id_, expr_) \
@@ -1131,7 +1143,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 8); \
+        NEXT_AT(ip + 4); \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
@@ -1151,7 +1163,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[ip[1]] = _r; \
             } \
         } \
-        NEXT_AT(ip + 8); \
+        NEXT_AT(ip + 3); \
     } while (0)
 #endif
 

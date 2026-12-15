@@ -39,26 +39,27 @@
     OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
     OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
         uint8_t dst = ip[1], obj_r = ip[2];
-        uint64_t ov = regs[obj_r];
+        uint64_t ov = regs[obj_r]; cases[0]++;
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
-            uint8_t *obj = cage + (uint32_t)ov;
+            cases[1]++; uint8_t *obj = cage + (uint32_t)ov;
             uint64_t ohdr; memcpy(&ohdr, obj, 8);
             uint32_t meta = (uint32_t)ohdr;
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
-                uint32_t sh = (uint32_t)(ohdr >> 32);
+                cases[2]++; uint32_t sh = (uint32_t)(ohdr >> 32);
                 const PicEntry *e = ics[ip[4]].entries;
                 if (__builtin_expect(e->shape_id != sh, 0)) {
                     if (e[1].shape_id == sh) e += 1;
                     else if (e[2].shape_id == sh) e += 2;
                     else if (e[3].shape_id == sh) e += 3;
-                    else { sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
+                    else { cachepos[4]++; sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
                 }
+                cachepos[e-ics[ip[4]].entries]++; kinds[e->kind_epoch & 31u]++;
                 if (__builtin_expect((e->kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {
-                    uint32_t sl = e->slot;
+                    uint32_t sl = e->slot; lens[sl<256?sl:256]++;
                     if (__builtin_expect(sl < (meta >> 16), 1)) {
                         uint32_t sv; memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)sl * 4u, 4);
                         if (__builtin_expect(sv != SV_EMPTY, 1)) {
-                            regs[dst] = unpack_sv(cage, sv);
+                            cases[3+(sv&7)]++; regs[dst] = unpack_sv(cage, sv);
                             NEXT_AT(ip + OP_LEN_GET_BY_ID8);
                         }
                     }

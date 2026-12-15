@@ -100,9 +100,10 @@
     OP_LABEL(OP_GET_UPVALS, get_upvals) {
         uint32_t cl_off = (uint32_t)fp->closure;
         const uint8_t *src = cage + cl_off + 24 + (size_t)ip[2] * 4u;
+        captures[ip[3]]++;
         for (uint32_t i = 0; i < ip[3]; i++) {
             uint32_t sv; memcpy(&sv, src + (size_t)i * 4u, 4);
-            regs[ip[1] + i] = unpack_sv(cage, sv);
+            tags[sv & 7]++; regs[ip[1] + i] = unpack_sv(cage, sv);
         }
         NEXT_AT(ip + OP_LEN_GET_UPVALS);
     }

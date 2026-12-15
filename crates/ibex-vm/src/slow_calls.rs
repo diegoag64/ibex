@@ -314,7 +314,7 @@ fn estimate_ctor_inline_cap(code: &[u8]) -> u16 {
                 }
             }
         }
-        pc += 8;
+        pc += inst.len;
     }
     if n_atoms == 0 {
         0

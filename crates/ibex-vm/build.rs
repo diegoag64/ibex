@@ -17,10 +17,9 @@ fn generate_isa_header() -> String {
 
     let mut lengths = [0u8; 256];
     for spec in OPCODE_SPECS {
-        assert!(spec.byte_len <= 8);
-        lengths[spec.byte as usize] = 8;
+        lengths[spec.byte as usize] = spec.byte_len;
         let _ = writeln!(out, "#define OP_{} 0x{:02X}u", spec.c_const, spec.byte);
-        let _ = writeln!(out, "#define OP_LEN_{} {}u", spec.c_const, 8);
+        let _ = writeln!(out, "#define OP_LEN_{} {}u", spec.c_const, spec.byte_len);
         for opnd in spec.operands {
             let field = opnd.name.to_ascii_uppercase();
             let _ = writeln!(
