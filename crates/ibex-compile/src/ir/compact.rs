@@ -10,7 +10,9 @@ impl Ir {
         let first = num_params as usize;
         let end = temp_start as usize;
         // The extra liveness pass pays for itself on wide dispatch functions.
-        if end < first + 24 {
+        let policy = std::env::var("IBEX_EXPERIMENT_LOCAL_SLOTS").unwrap_or_default();
+        let threshold = if policy.is_empty() { 24 } else { 4 };
+        if end < first + threshold {
             return;
         }
         let mut pinned = Registers::default();
@@ -34,9 +36,11 @@ impl Ir {
                 }
                 // On exhaustion IterNext leaves the destination untouched.
                 Instruction::Branch {
-                    op: Opcode::IterNext,
-                    ..
-                } => return,
+                    op: Opcode::IterNext, regs, ..
+                } => {
+                    if policy != "iterator" { return; }
+                    pinned.insert(regs[0]);
+                }
                 _ => {}
             }
         }
