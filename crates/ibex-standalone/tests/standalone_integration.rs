@@ -72,6 +72,59 @@ globalThis.__test_out = "ok";
     assert_eq!(out, "ok");
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_child_kill_interrupts_inherited_stdio() {
+    let src = r#"
+const cp = globalThis.__ibex_node_modules["node:child_process"];
+const child = cp.spawn(process.argv[1], ["-e", "setTimeout(() => process.exit(42), 2000)"], { stdio: "inherit" });
+let killed = false;
+child.on("close", code => { globalThis.__test_out = String(killed && code !== 42); });
+setTimeout(() => { killed = child.kill(); }, 100);
+"#;
+    let (out, _) = run_cli_js(src, vec!["ibex".into(), env!("CARGO_BIN_EXE_ibex").into()]);
+    assert_eq!(out, "true");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_child_options_without_arguments() {
+    let src = r#"
+const cp = globalThis.__ibex_node_modules["node:child_process"];
+const options = { input: "b\r\na\r\n", encoding: "utf8" };
+const sync = cp.spawnSync("sort.exe", options);
+const file = cp.execFileSync("sort.exe", options);
+const child = cp.spawn("sort.exe", { cwd: process.cwd() });
+let output = "";
+child.stdout.setEncoding("utf8");
+child.stdout.on("data", chunk => { output += chunk; });
+child.on("close", code => {
+  globalThis.__test_out = String(sync.status === 0 && code === 0 &&
+    sync.stdout === "a\r\nb\r\n" && file === sync.stdout && output === file);
+});
+child.stdin.end(options.input);
+"#;
+    let (out, _) = run_cli_js(src, vec!["ibex".into()]);
+    assert_eq!(out, "true");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_child_custom_environment() {
+    let src = r#"
+const cp = globalThis.__ibex_node_modules["node:child_process"];
+const env = { IBEXCASE: "upper", ibexCase: "lower" };
+const args = ["/d", "/c", "echo %IBEXCASE%:%SystemRoot%"];
+const result = cp.execFileSync("cmd.exe", args, { env, encoding: "utf8" });
+globalThis.__test_out = result.trim();
+"#;
+    let (out, _) = run_cli_js(src, vec!["ibex".into()]);
+    assert_eq!(
+        out,
+        format!("upper:{}", std::env::var("SystemRoot").unwrap())
+    );
+}
+
 #[test]
 fn cli_host_fs_errno_streams_timers_spawn_readline_zlib_crypto() {
     let tmp = std::env::temp_dir().join(format!("ibex-standalone-it-{}", std::process::id()));
@@ -143,7 +196,7 @@ const rlLines = [];
 const rl = readline.createInterface({{ input: Readable.from(["first\nsecond\nthird"]) }});
 rl.on("line", (l) => rlLines.push(l));
 
-const child = cp.spawn("cat", []);
+const child = cp.spawn({ibex:?}, ["-e", "import fs from 'node:fs'; process.stdout.write(fs.readFileSync(0));"]);
 let childOut = "";
 child.stdout.setEncoding("utf8");
 child.stdout.on("data", (d) => {{ childOut += d; }});
@@ -180,6 +233,7 @@ Promise.all([
   fs.rmSync(dir, {{ recursive: true, force: true }});
 }});
 "#,
+        ibex = env!("CARGO_BIN_EXE_ibex"),
         missing_path = sample.to_string_lossy(),
         tmp_prefix = tmp.join("sub-").to_string_lossy(),
     );

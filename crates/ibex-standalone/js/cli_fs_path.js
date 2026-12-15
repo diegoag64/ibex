@@ -467,13 +467,22 @@ export function init(host, handle) {
   function packEnvPairs(envObj) {
     if (!envObj || typeof envObj !== "object") return null;
     const out = [];
-    for (const k of Object.keys(envObj)) {
+    const keys = Object.keys(envObj);
+    const seen = getOsInfo().platform === "win32" ? new Set() : null;
+    if (seen) keys.sort();
+    for (const k of keys) {
+      if (seen) {
+        const name = k.toUpperCase();
+        if (seen.has(name)) continue;
+        seen.add(name);
+      }
       if (envObj[k] !== undefined) { out.push(k); out.push(String(envObj[k])); }
     }
     return out;
   }
 
   function spawnSync(cmd, args = [], opts = {}) {
+    if (args && typeof args === "object" && !Array.isArray(args)) opts = args;
     const argv = Array.isArray(args) ? args.map(String) : [];
     const cwd = opts && opts.cwd ? String(opts.cwd) : "";
     const inherit = opts && opts.stdio === "inherit";
@@ -508,6 +517,7 @@ export function init(host, handle) {
   }
 
   function spawn(cmd, args = [], opts = {}) {
+    if (args && typeof args === "object" && !Array.isArray(args)) opts = args;
     const argv = Array.isArray(args) ? args.map(String) : [];
     const cwd = opts && opts.cwd ? String(opts.cwd) : "";
     const inherit = opts && opts.stdio === "inherit";
