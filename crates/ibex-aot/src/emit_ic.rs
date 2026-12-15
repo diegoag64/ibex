@@ -348,7 +348,9 @@ fn emit_pic_entry_select(out: &mut String) {
 /// and `_hit = 1`. Everything it does not handle falls through to `compact_get_by_id`.
 /// Non-dict shapes cached in PICs (`!is_dict`, `object.rs`) never leave `SV_EMPTY` in defined
 /// slots (`delete` transitions to a dict shape before writing `SV_EMPTY`), so own-slot reads
-/// unpack directly without an `SV_EMPTY` check.
+/// unpack directly without an `SV_EMPTY` check. Prototype holders may have dict shapes, but
+/// deleting from an `is_proto` shape bumps `proto_epoch`, so epoch-guarded prototype reads
+/// likewise never observe `SV_EMPTY`.
 fn emit_pic_get_probe(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, fb_kind: Option<IcFeedbackKind>) {
     let inline_at = |out: &mut String, k: usize| {
         let _ = writeln!(out, "          if (__builtin_expect(_pic->entries[{k}].shape_id == _sh && (_pic->entries[{k}].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[{k}].slot < _ic, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[{k}].slot * 4u, 4); _gv = unpack_sv(cage, _sv); _hit = 1; }}");
@@ -379,8 +381,11 @@ fn emit_pic_get_probe(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, fb_k
             let _ = writeln!(out, "              uint32_t _ke = _pe->kind_epoch, _kd = _ke & 0xffu, _sl = _pe->slot, _sv;");
             let _ = writeln!(out, "              if (__builtin_expect(_kd == PIC_OWN_INLINE && _sl < _ic, 1)) {{ memcpy(&_sv, _o + 16 + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }}");
             let _ = writeln!(out, "              if (_kd == PIC_OWN_OVERFLOW && _ic == _pe->aux_u32) {{ uint32_t _ov, _ovl; memcpy(&_ov, _o + 8, 4); memcpy(&_ovl, cage + _ov + 8, 4); if (__builtin_expect(_ov != 0u && _sl < _ovl, 1)) {{ memcpy(&_sv, cage + _ov + 16 + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }} }}");
+            // @ref LLP 0004#implementation-status-2026-12-02 — inline epoch-guarded prototype data reads
+            let _ = writeln!(out, "              else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{ memcpy(&_sv, cage + _pe->aux_u32 + OFF_OBJ_SLOTS + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }}");
+            let _ = writeln!(out, "              else if (_kd == PIC_PROTO_OVERFLOW && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{ uint32_t _ov, _ovl; memcpy(&_ov, cage + _pe->aux_u32 + OFF_OBJ_OVERFLOW, 4); if (_ov != 0u) {{ memcpy(&_ovl, cage + _ov + OFF_SVA_LEN, 4); if (_sl < _ovl) {{ memcpy(&_sv, cage + _ov + OFF_SVA_SLOTS + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }} }} }}");
             let _ = writeln!(out, "              else if (_kd == PIC_ABSENT && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) _hit = 1;");
-            // Both loads share one unpack; a flag instead of the jump would stay in the hot path.
+            // Shared unpack tail for own and prototype data loads; a flag would stay in the hot path.
             let _ = writeln!(out, "              if (0) {{ L_sv_{inst_idx}: _gv = unpack_sv(cage, _sv); _hit = 1; }}");
             let _ = writeln!(out, "          }}");
         }
