@@ -160,8 +160,8 @@ fn record_planner_declines_other_control_flow_and_effects() {
         "if (p.x>0) p.y+=p.x; else p.y-=p.x;",
         "if (p.x>0) { p.y+=p.x; p.z+=p.x; }",
         "if (p.x>0) p.y=Math.sqrt(p.x);",
-        "p.y+=p.x; p.z=Math.sqrt(p.y);",
-        "p.y=Math.sqrt(p.x); p.z=Math.abs(p.y);",
+        "p.y+=p.x; p.z=Math.sin(p.y);",
+        "p.y=Math.sqrt(Math.abs(p.x));",
         "p.y=Math.sin(p.x);",
     ] {
         let ibc = compile_ts(&format!(
@@ -188,4 +188,133 @@ fn record_planner_declines_other_control_flow_and_effects() {
             "{body}"
         );
     }
+}
+
+// @ref LLP 0031.023#numeric-segments — each lookup must still see its actual binding.
+#[test]
+fn record_math_crosses_numeric_segments_but_replays_guest_effects() {
+    let ibc = compile_ts(
+        r#"
+        "use strict";
+        function distance(a) {
+            let sum = 0;
+            for (let i=0; i<a.length; i++) {
+                const p=a[i];
+                const dx=p.x-300, dy=p.y-100;
+                sum+=Math.sqrt(dx*dx+dy*dy);
+            }
+            return sum;
+        }
+        function step(a) {
+            let sum = 0;
+            for (let i=0; i<a.length; i++) {
+                const p=a[i];
+                p.x = Math.floor(p.x+p.dx);
+                p.y = Math.abs(p.y+p.dy);
+                sum += p.x+p.y;
+            }
+            return sum;
+        }
+        const rows=[];
+        for(let i=0;i<18;i++) rows.push({x:i+.25,y:-i,dx:1.5,dy:.25});
+        print(distance(rows), step(rows), distance(rows), step(rows));
+        const sqrt=Math.sqrt;
+        Math.sqrt=x=>x+1;
+        print(distance(rows));
+        Math.sqrt=sqrt;
+        print(distance(rows));
+        const abs=Math.abs;
+        Math.abs=x=>x-1;
+        print(step(rows));
+        Math.abs=abs;
+        print(step(rows));
+        rows[9].dy={valueOf(){print("late",rows[9].x);throw 42;}};
+        try {step(rows);} catch(e){print(e,rows[8].y,rows[9].y);}
+        rows[9].dy=-0;
+        Object.defineProperty(Math,"abs",{get(){print("get",rows[0].x);return abs;}});
+        print(step(rows));
+        rows[5]=Math;
+        rows[6]=globalThis;
+        print(distance(rows));
+    "#,
+    );
+    check_chunks(&ibc, "numeric_record_loop", 2, false);
+}
+
+// @ref LLP 0031.024#two-receivers — equality can occur after successful rows.
+#[test]
+fn record_inputs_preserve_aliases_across_rows_and_short_storage() {
+    let ibc = compile_ts(
+        r#"
+        function move(a,b) {
+            let sum=0;
+            for(let i=0;i<a.length;i++) {
+                const p=a[i], q=b[i];
+                p.x+=q.y;
+                p.y+=q.x;
+                sum+=p.x+p.y;
+            }
+            return sum;
+        }
+        const a=[], b=[];
+        for(let j=0;j<18;j++){
+            a.push({x:j+.25,y:j+.125});
+            b.push({x:j+.5,y:j+.75});
+        }
+        print(move(a,b),move(a,b));
+        b[5]=a[3]; b[8]=a[8]; b[13]=a[14];
+        print(move(a,b),a[8].x,a[8].y,move(a,a),move(a,b));
+        Object.defineProperty(b[10],"x",{get(){print("late",a[10].x);throw 42;}});
+        try {move(a,b);}catch(e){print(e,a[10].y);}
+        delete b[6];
+        try {move(a,b);}catch(e){print(e.name,a[5].x,a[6].x);}
+        b.length=4;
+        try {move(a,b);}catch(e){print(e.name,a[3].x,a[4].x);}
+    "#,
+    );
+    check_chunks(&ibc, "numeric_record_loop", 1, true);
+}
+
+// @ref LLP 0031.025#review-and-revision — the final increment still changes the observable index.
+#[test]
+fn record_counted_bound_keeps_final_index_and_combines_fixed_inputs_with_math() {
+    let ibc = compile_ts(
+        r#"
+        function move(a,c,n) {
+            let sum=0;
+            let i=1;
+            for(;i<n;i++) {
+                const p=a[i];
+                p.x=Math.floor(p.x+c.x);
+                p.y+=c.y;
+                sum+=p.x+p.y;
+            }
+            print(sum,i);
+        }
+        function cached(a) {
+            let total=0;
+            const n=a.length;
+            for(let i=0;i<n;i++) {
+                const p=a[i];
+                p.x+=p.y;
+                total+=p.x;
+            }
+            return total;
+        }
+        const a=[];
+        for(let j=0;j<18;j++)a.push({x:j+.25,y:j+.125});
+        const c=Object.freeze({x:1.5,y:.25});
+        print(cached(a),cached(a));
+        move(a,c,18);move(a,c,18);
+        move(a,a[6],13);
+        for(let n of [0,1,2,3,17,18,18.5,4.5,-1,NaN,Infinity,1e50,"12",
+                     {valueOf(){print("bound");return 5;}}]){
+            try {move(a,c,n);}catch(e){print(e.name);}
+            print(a[1].x,a[17].y);
+        }
+        Object.defineProperty(a[8],"y",{get(){print("at",a[8].x);throw 42;}});
+        try {move(a,c,18);}catch(e){print(e,a[7].y,a[8].x);}
+    "#,
+    );
+    check_chunks(&ibc, "numeric_record_loop", 2, true);
 }
