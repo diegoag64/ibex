@@ -688,6 +688,27 @@ fn check_chunks(ibc: &[u8], kind: &str, count: usize, lockdown: bool) {
     }
 }
 
+#[test]
+fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
+    let ibc = compile_ts("function square(x) { return x * x; }");
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let fa = ibex_aot::analyze::analyze_function(&view, 1).unwrap();
+    let hints = ibex_aot::emit::ModuleCallHints {
+        compiled_fns: &Default::default(),
+        dispatch_leaf_set: &Default::default(),
+        dispatch_ctor_set: &Default::default(),
+        unique_fn_by_name: &Default::default(),
+        unique_ctor_by_name: &Default::default(),
+        upval_fn_hints: &Default::default(),
+        num_leaves: &[],
+        numeric_twins: &[],
+        selective_mode: false,
+    };
+    let mut out = String::new();
+    ibex_aot::emit::emit_function(&mut out, &view, &fa, "external", &[], false, &hints, None);
+    assert!(out.contains("external_fn_1("));
+}
+
 // @ref LLP 0031.018#guarded-chunk — every global and intrinsic can change between calls.
 #[test]
 fn numeric_call_chain_rechecks_bindings_and_resumes_at_exact_cost() {
