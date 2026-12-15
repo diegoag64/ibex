@@ -2,6 +2,64 @@
 //! worker startup, synchronous receive and queued delivery under GC stress.
 use super::check_source;
 
+#[test]
+fn file_handle_round_trip_keeps_the_open_file_and_position() {
+    check_source(
+        "move.mjs",
+        r#"import assert from "node:assert/strict";
+import {open, mkdtempDisposable, rename, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {once} from "node:events";
+import {Worker, isMainThread, workerData, parentPort, MessageChannel, receiveMessageOnPort} from "node:worker_threads";
+
+if (isMainThread) {
+  await using dir = await mkdtempDisposable(join(tmpdir(),"ibex-transfer-"));
+  const path = join(dir.path, "data");
+  await writeFile(path,"abcdef");
+  const original = await open(path,"r+");
+  await rename(path, path + ".moved");
+  await writeFile(path,"replacement");
+  const {port1, port2} = new MessageChannel();
+  const error = {name:"DataCloneError", code:25};
+  assert.throws(() => port1.postMessage(original),error);
+  let pending;
+  const message = {original, get next() {
+    pending = original.read(Buffer.alloc(1));
+    return 1;
+  }};
+  assert.throws(() => port1.postMessage(message,[original]),error);
+  assert.equal((await pending).buffer.toString(),"a");
+  const worker = new Worker(new URL(import.meta.url),{
+    workerData:{file:original,again:original}, transferList:[original]
+  });
+  const exit = once(worker,"exit");
+  assert.equal(original.fd,-1);
+  await assert.rejects(original.read(),{code:"EBADF",syscall:"read"});
+  await original.close();
+  const [returned] = await once(worker,"message");
+  assert.deepEqual(await exit,[0]);
+  port1.postMessage([returned,returned],[returned]);
+  const {message:[received,alias]} = receiveMessageOnPort(port2);
+  assert.equal(returned.fd,-1);
+  assert.equal(received,alias);
+  assert.equal(await received.readFile("utf8"),"def");
+  await received.close();
+  port1.close();
+  port2.close();
+  console.log("ok");
+} else {
+  const {file,again} = workerData;
+  assert.equal(file,again);
+  assert.equal((await file.read(Buffer.alloc(2))).buffer.toString(),"bc");
+  parentPort.postMessage(file,[file]);
+  assert.equal(file.fd,-1);
+}
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#44-child-processes — launches from worker threads
 // must handle ordinary stdio and the worker's own HTTP client.
 #[cfg(feature = "web-fetch")]

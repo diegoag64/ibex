@@ -1,7 +1,7 @@
 // Tier 1 FS, Path, OS and URL shims (`LLP 0019`).
 
 export function init(host, handle) {
-  const {Date} = globalThis;
+  const {Date, ReadableStream} = globalThis;
   const { Buffer, EventEmitter, normEnc, modules, getOsInfo } = handle._ctx;
 
   // @ref LLP 0019.003#31-paths — both dialects are lexical on every host.
@@ -795,7 +795,32 @@ export function init(host, handle) {
     readdir((err, entries) => err ? cb(err) : cb(null,new Dir(dir,entries)),dir,options);
   });
   method("mkdir", mkdir);
-  method("mkdtemp", (cb, prefix, opts) => run("fsMkdtemp",[toPathStr(prefix)],cb,pathEncoding(opts)));
+  let warnedTemplate = false;
+  function temporaryPrefix(prefix) {
+    const name = toPathStr(prefix, "prefix");
+    if (!warnedTemplate && name.endsWith("X")) {
+      warnedTemplate = true;
+      proc.emitWarning("mkdtemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html");
+    }
+    return name;
+  }
+  method("mkdtemp", (cb, prefix, opts) => run("fsMkdtemp",[temporaryPrefix(prefix)],cb,pathEncoding(opts)));
+  // @ref LLP 0019.003#41-file-io — keep cleanup independent of chdir,
+  // display encoding and later assignments to the public path property.
+  function disposableTemp(prefix, opts, cb) {
+    const name = temporaryPrefix(prefix), convert = pathEncoding(opts);
+    const base = pathMod.isAbsolute(name) ? "" : proc.cwd() + pathMod.sep;
+    return run("fsMkdtemp",[base + name],cb, absolute => {
+      const relative = absolute.slice(base.length);
+      const path = convert ? convert(relative) : relative;
+      const options = {recursive:true, force:true};
+      const remove = cb ? () => fsPromises.rm(absolute,options) : () => fsMod.rmSync(absolute,options);
+      return {path, remove, [cb ? Symbol.asyncDispose : Symbol.dispose]:remove};
+    });
+  }
+  fsMod.mkdtempDisposableSync = (prefix, opts) => disposableTemp(prefix, opts, null);
+  fsPromises.mkdtempDisposable = (prefix, opts) =>
+    new Promise((resolve, reject) => disposableTemp(prefix, opts, (e, v) => e ? reject(e) : resolve(v)));
   method("rm", (cb, path, opts) => run("fsRm",[toPathStr(path),!!opts?.recursive,!!opts?.force],cb));
   method("rmdir", (cb, path) => run("fsRmdir",[toPathStr(path)],cb));
   method("unlink", (cb, path) => run("fsUnlink",[toPathStr(path)],cb));
@@ -1044,29 +1069,68 @@ export function init(host, handle) {
     }
     if (flush) await request(fsMod.fsync,[fd]);
   }
+  // @ref LLP 0019.003#41-file-io — the transferable owner and outstanding
+  // operations must not be inferred from writable properties on the wrapper.
+  const owners = new WeakMap();
+  function receive(fd) { return new FileHandle(owners, fd); }
+  handle._ctx.fileHandles = {
+    has:file => owners.has(file),
+    receive,
+    transferable(file) {
+      const state = owners.get(file);
+      if (state.closed || state.moved)
+        throw new DOMException("Cannot clone object of unsupported type.", "DataCloneError");
+      if (state.active || state.closing || state.streams)
+        throw new DOMException("Cannot transfer FileHandle while in use", "DataCloneError");
+      return state.fd;
+    },
+    detach(file, discard) {
+      const state = owners.get(file), fd = state.fd;
+      state.moved = true;
+      state.fd = -1;
+      if (discard) host.fsCloseFd(fd);
+    },
+  };
   class FileHandle extends EventEmitter {
-    constructor(fd) {
+    constructor(key, fd) {
       super();
-      this.fd = fd;
-      this._active = 0;
+      if (key !== owners) throw new TypeError("Illegal constructor");
+      owners.set(this,{__proto__:null, fd, active:0, streams:0});
     }
+    get fd() { return owners.get(this).fd; }
     async _run(name, args) {
-      if (this.fd < 0 || this._closing) {
-        throw Object.assign(new Error("file closed"), {code:"EBADF",syscall:name});
+      const state = owners.get(this), fd = state.fd;
+      if (fd < 0 || state.closing) {
+        const message = state.moved ? "The FileHandle has been transferred" : "file closed";
+        throw Object.assign(new Error(message), {code:"EBADF",syscall:name});
       }
-      this._active++;
+      state.active++;
       try {
-        if (transfers.has(name)) return await transfer(name, true, this.fd, args);
+        if (transfers.has(name)) return await transfer(name, true, fd, args);
         if ((name === "writeFile" || name === "appendFile") && iterableData(args[0]))
-          return await writeIterable(this.fd,...args);
-        return await request(fsMod[name],[this.fd,...args]);
+          return await writeIterable(fd,...args);
+        return await request(fsMod[name],[fd,...args]);
       } finally {
-        this._active--;
-        if (!this._active && this._waiting) this._waiting();
+        if (!--state.active) state.waiting?.();
       }
     }
     createReadStream(opts) { return fsMod.createReadStream(undefined, {...opts,fd:this}); }
     createWriteStream(opts) { return fsMod.createWriteStream(undefined, {...opts,fd:this}); }
+    readableWebStream(options = {}) {
+      if (!options || typeof options !== "object" || Array.isArray(options))
+        throw handle._ctx.argumentTypeError("options","object",options);
+      const {type, autoClose = false} = options;
+      if (typeof autoClose !== "boolean")
+        throw handle._ctx.argumentTypeError("options.autoClose","boolean",autoClose);
+      if (type !== undefined && type !== "bytes")
+        proc.emitWarning('A non-"bytes" options.type has no effect. A byte-oriented steam is always created.',
+          "ExperimentalWarning");
+      const state = owners.get(this);
+      if (state.closing || state.fd < 0 || state.locked)
+        throw fsError("ERR_INVALID_STATE", "Invalid state: The FileHandle is " +
+          (state.locked ? "locked" : state.fd < 0 ? "closed" : "closing"), Error);
+      return byteStream(this, state, autoClose);
+    }
     readLines(options) {
       return modules["node:readline"].createInterface({input:this.createReadStream(options), crlfDelay:Infinity});
     }
@@ -1091,21 +1155,66 @@ export function init(host, handle) {
     writeFile(...args) { return this._run("writeFile", args); }
     appendFile(...args) { return this._run("appendFile", args); }
     close() {
-      if (!this._closing) {
-        this._closing = this._release();
+      const state = owners.get(this);
+      if (state.moved) return Promise.resolve();
+      if (!state.closing) {
+        state.closing = release(state);
         this.emit("close");
       }
-      return this._closing;
-    }
-    async _release() {
-      if (this._active) await new Promise(resolve => { this._waiting = resolve; });
-      const fd = this.fd;
-      this.fd = -1;
-      await request(fsMod.close,[fd]);
+      return state.closing;
     }
   }
+  async function release(state) {
+    if (state.active) await new Promise(resolve => { state.waiting = resolve; });
+    const fd = state.fd;
+    state.fd = -1;
+    try { await request(fsMod.close,[fd]); }
+    finally { state.closed = true; }
+  }
+  // @ref LLP 0019.003#41-file-io — one pull, one read into the pending
+  // request. Web core resolves pending BYOB reads on controller.close().
+  function byteStream(file, state, autoClose) {
+    let controller, done = false;
+    function stop() {
+      if (done) return;
+      done = true;
+      state.streams--;
+      file.off("close", end);
+      if (autoClose) return file.close();
+    }
+    function end() {
+      if (done) return;
+      const closing = stop();
+      controller.close();
+      return closing;
+    }
+    return new ReadableStream({
+      type:"bytes", autoAllocateChunkSize:16384,
+      start(c) {
+        controller = c;
+        state.locked = true;
+        state.streams++;
+        file.once("close", end);
+      },
+      async pull() {
+        if (done) return;
+        const byob = controller.byobRequest;
+        try {
+          const {bytesRead} = await file.read(byob.view);
+          if (done) return;
+          if (!bytesRead) return end();
+          byob.respond(bytesRead);
+        } catch (e) {
+          if (done) return;
+          await stop();
+          throw e;
+        }
+      },
+      cancel:stop,
+    });
+  }
   if (Symbol.asyncDispose) FileHandle.prototype[Symbol.asyncDispose] = FileHandle.prototype.close;
-  fsPromises.open = async (...args) => new FileHandle(await request(fsMod.open, args));
+  fsPromises.open = async (...args) => receive(await request(fsMod.open, args));
   for (const name of ["readFile","writeFile","appendFile"]) {
     fsPromises[name] = async (file,...args) => {
       if (file instanceof FileHandle) return file[name](...args);
@@ -1136,6 +1245,6 @@ export function init(host, handle) {
   handle._ctx.readFileSync = readFileSync;
   return {
     validators:{received, invalidType, fsError, checkInt, toPathStr, parseEncodingOpt, abortError},
-    FileHandle, fdValue, fileFlags, fileMode, checkedEncoding, checkSignal, checkFlush, maxTransfer,
+    FileHandle, owners, fdValue, fileFlags, fileMode, checkedEncoding, checkSignal, checkFlush, maxTransfer,
   };
 }

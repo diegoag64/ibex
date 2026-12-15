@@ -66,8 +66,14 @@ export function init(host, handle, files) {
     }
     if (file) {
       const destroy = () => s.destroy();
+      const owner = files.owners.get(file);
+      owner.streams++;
       file.once("close", destroy);
-      s._detachFile = () => file.off("close", destroy);
+      s._detachFile = () => {
+        s._detachFile = null;
+        owner.streams--;
+        file.off("close", destroy);
+      };
     }
     if (opts.signal) {
       const abort = () => s.destroy(abortError(opts.signal));

@@ -1,7 +1,7 @@
 // @ref LLP 0019.003#45-worker-threads — one graph format for standalone
 // structuredClone, worker startup and messages. Only the latter two cross VMs.
 export function init(host, handle, web) {
-  const {proc, viewType} = handle._ctx;
+  const {proc, viewType, fileHandles} = handle._ctx;
   const env = proc.env;
   const {structuredClone:copyBuffer, SharedArrayBuffer, Blob, File, ReadableStream, WritableStream, TransformStream, Date} = globalThis;
   const detach = ArrayBuffer.prototype.transfer;
@@ -174,16 +174,18 @@ export function init(host, handle, web) {
   // visiting children so references can point back to their enclosing object.
   const UNDEFINED=0, NULL=1, BOOL=2, NUMBER=3, TEXT=4, BIG=5, BACK=6,
     ARRAY=7, RECORD=8, MAP=9, SET=10, DATE=11, REGEXP=12, ERROR=13, BINARY=14, VIEW=15, PORT=16,
-    EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21, ADDRESS=22, BLOCK_LIST=23, WASM=24, READABLE=25, WRITABLE=26, TRANSFORM=27;
+    EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21, ADDRESS=22, BLOCK_LIST=23, WASM=24, READABLE=25, WRITABLE=26, TRANSFORM=27,
+    HANDLE=28;
   function pack(value, transfer, local, source, includePorts) {
-    const fields = [], ids = [], buffers = [], movedPorts = [];
+    const fields = [], ids = [], buffers = [], movedPorts = [], fileMoves = [];
+    const files = new Map();
     const seen = new Map(), moved = new Set(), streams = new Map(), ends = new Set();
     for (const item of transfer || []) {
       if (local && !object(item)) throw invalid("transfer in Options[" + moved.size + "] is not an object.");
       if (host.isProxy(item)) throw cloneError("Found invalid object in transferList");
       const port = ports && item instanceof ports.MessagePort;
       if (moved.has(item)) throw cloneError("Transfer list contains duplicate " +
-        (port ? "MessagePort" : "ArrayBuffer"));
+        (port ? "MessagePort" : files.has(item) ? "FileHandle" : "ArrayBuffer"));
       if (untransferable.has(item)) throw cloneError("Cannot transfer object of unsupported type");
       if (port) {
         if (!ports.owned.has(item)) throw cloneError("MessagePort in transfer list is already detached");
@@ -191,6 +193,9 @@ export function init(host, handle, web) {
         if (id === source) throw cloneError("Transfer list contains source port");
         ids.push(id);
         movedPorts.push(item);
+      } else if (fileHandles.has(item)) {
+        fileHandles.transferable(item);
+        files.set(item, -1);
       } else if (item instanceof ArrayBuffer) {
         checkBuffer(item);
         buffers.push(item);
@@ -218,7 +223,11 @@ export function init(host, handle, web) {
         throw cloneError("Value could not be cloned");
       if (seen.has(x)) return fields.push(BACK, seen.get(x));
       seen.set(x, seen.size);
-      if (x instanceof ArrayBuffer || (SharedArrayBuffer && x instanceof SharedArrayBuffer)) {
+      if (fileHandles.has(x)) {
+        if (!files.has(x)) throw cloneError("Object that needs transfer was found in message but not listed in transferList");
+        files.set(x, fields.length + 1);
+        fields.push(HANDLE, 0);
+      } else if (x instanceof ArrayBuffer || (SharedArrayBuffer && x instanceof SharedArrayBuffer)) {
         if (x instanceof ArrayBuffer) checkBuffer(x);
         if (local && moved.has(x)) slots.set(x, fields.length + 1);
         fields.push(BINARY, local && !moved.has(x) ? copyLocal(x) : x);
@@ -296,6 +305,13 @@ export function init(host, handle, web) {
     for (const port of movedPorts)
       if (!ports.owned.has(port)) throw cloneError("MessagePort in transfer list is already detached");
     for (const end of ends) if (web.isLocked(end)) throw cloneError("Cannot transfer a locked stream");
+    // @ref LLP 0019.003#45-worker-threads — a local clone keeps the table
+    // entry. Cross-VM sends replace each slot with a packet-owned file.
+    for (const [file,slot] of files) {
+      const fd = fileHandles.transferable(file);
+      if (!local) fileMoves.push(fd,slot);
+      else if (slot >= 0) fields[slot] = fd;
+    }
     const links = [];
     if (local) {
       for (const b of buffers) {
@@ -307,6 +323,7 @@ export function init(host, handle, web) {
         if (slot >= 0) fields[slot] = copy;
       }
       for (const port of movedPorts) ports.move(port,seen.has(port));
+      for (const [file,slot] of files) fileHandles.detach(file,slot < 0);
     } else {
       for (const [stream,slot] of streams) {
         let index = slot;
@@ -316,7 +333,7 @@ export function init(host, handle, web) {
         }
       }
     }
-    return {fields, ids, buffers, movedPorts, links};
+    return {fields, ids, buffers, movedPorts, links, files, fileMoves};
   }
 
   const views = {DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
@@ -345,6 +362,7 @@ export function init(host, handle, web) {
       refs.push(null);
       let out;
       if (tag === BINARY || tag === STREAM) out = fields[i++];
+      else if (tag === HANDLE) out = fileHandles.receive(fields[i++]);
       else if (tag === READABLE || tag === WRITABLE) out = endpoint(tag === READABLE);
       else if (tag === TRANSFORM) out = web.joinTransform(endpoint(true),endpoint(false));
       else if (tag === WASM) {

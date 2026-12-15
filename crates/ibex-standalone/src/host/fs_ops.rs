@@ -454,6 +454,24 @@ pub(super) fn has_open_files() -> bool {
     FD_TABLE.with(|table| !table.borrow().1.is_empty())
 }
 
+pub(super) fn reserve_fd() -> i32 {
+    FD_TABLE.with_borrow_mut(next_fd)
+}
+
+pub(super) fn install_fd(id: i32, file: Arc<Descriptor>) {
+    FD_TABLE.with_borrow_mut(|table| {
+        table.1.insert(id, file);
+    });
+}
+
+pub(super) fn lookup_fd(id: i32) -> Option<Arc<Descriptor>> {
+    FD_TABLE.with_borrow(|table| table.1.get(&id).cloned())
+}
+
+pub(super) fn remove_fd(id: i32) -> Option<Arc<Descriptor>> {
+    FD_TABLE.with_borrow_mut(|table| table.1.remove(&id))
+}
+
 fn descriptor(id: i32, op: FileOp) -> Operation {
     #[cfg(unix)]
     let standalone = EMBEDDED_CONFIG.with(|c| c.borrow().is_none());
@@ -486,13 +504,11 @@ fn descriptor(id: i32, op: FileOp) -> Operation {
         );
     }
     // Take an owned reference at submission, before close can remove this number.
-    let file = FD_TABLE.with(|table| {
-        if matches!(op, FileOp::Close) {
-            table.borrow_mut().1.remove(&id)
-        } else {
-            table.borrow().1.get(&id).cloned()
-        }
-    });
+    let file = if matches!(op, FileOp::Close) {
+        remove_fd(id)
+    } else {
+        lookup_fd(id)
+    };
     Operation::Descriptor(file, op)
 }
 
@@ -651,12 +667,8 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
         Output::Count(n) => Ok(Value::from_f64(n as f64)),
         Output::Exists(exists) => Ok(Value::from_bool(exists)),
         Output::File(file) => {
-            let id = FD_TABLE.with(|table| {
-                let mut table = table.borrow_mut();
-                let id = next_fd(&mut table);
-                table.1.insert(id, Arc::new(file));
-                id
-            });
+            let id = reserve_fd();
+            install_fd(id, Arc::new(file));
             Ok(Value::from_f64(id as f64))
         }
         Output::Stat(meta, big) => stat_value(vm, &meta, big),

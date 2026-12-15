@@ -2,6 +2,71 @@
 use super::{TempDir, ibex_bin, run_node_fixture};
 use std::process::Command;
 
+#[cfg(feature = "web-fetch")]
+#[test]
+fn node_file_handle_web_streams_and_disposable_directories() {
+    run_in_file_hosts(
+        "web_files",
+        r#"import assert from "node:assert/strict";
+import {mkdtempDisposableSync, existsSync} from "node:fs";
+import {mkdtempDisposable, open, writeFile} from "node:fs/promises";
+const base = mkdtempDisposableSync("files-");
+const dir = await mkdtempDisposable(base.path + "/data-");
+const path = dir.path + "/bytes";
+const bytes = Buffer.alloc(32773, 42);
+bytes[bytes.length - 1] = 13;
+await writeFile(path,bytes);
+const source = await open(path);
+const controller = new AbortController();
+const signal = new Proxy(controller.signal,{get:Reflect.get});
+const pending = source.readFile({signal});
+controller.abort("stop");
+await assert.rejects(pending,{name:"AbortError",cause:"stop"});
+await source.close();
+
+const handle = await open(path);
+assert.throws(() => structuredClone(handle),{name:"DataCloneError"});
+const file = structuredClone(handle,{transfer:[handle]});
+assert.equal(handle.fd,-1);
+const stream = file.readableWebStream({autoClose:true});
+assert.throws(() => structuredClone(file,{transfer:[file]}),{name:"DataCloneError"});
+const reader = stream.getReader({mode:"byob"});
+const chunks = [];
+for (;;) {
+  const {done,value} = await reader.read(new Uint8Array(8192));
+  if (done) break;
+  chunks.push(Buffer.from(value));
+}
+assert.deepEqual(Buffer.concat(chunks),bytes);
+assert.equal(file.fd,-1);
+await assert.rejects(file.read(),{code:"EBADF"});
+
+const second = await open(path);
+const body = second.readableWebStream();
+assert.deepEqual(Buffer.from(await new Response(body).arrayBuffer()),bytes);
+assert.throws(() => second.readableWebStream(),{code:"ERR_INVALID_STATE"});
+await second.close();
+for (const cancel of [true,false]) {
+  const current = await open(path);
+  const active = current.readableWebStream({autoClose:true}).getReader({mode:"byob"});
+  const reading = active.read(new Uint8Array(32));
+  await (cancel ? active.cancel() : current.close());
+  assert.equal((await reading).done,true);
+  await active.closed;
+  assert.equal(current.fd,-1);
+}
+const cwd = process.cwd();
+process.chdir(base.path);
+try { await dir[Symbol.asyncDispose](); }
+finally { process.chdir(cwd); }
+assert(!existsSync(dir.path));
+base[Symbol.dispose]();
+assert(!existsSync(base.path));
+console.log("ok");
+"#,
+    );
+}
+
 // @ref LLP 0019.003#41-file-io — keep filters and callbacks on the VM thread.
 #[test]
 fn copy_trees_in_source_and_packaged_hosts() {

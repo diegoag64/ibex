@@ -2,7 +2,8 @@
 //! in its inbox during transfer and can be consumed without pumping host events.
 use super::{Event, HostEvent, State};
 use crate::host::{
-    alloc_array, alloc_array_buffer_from_box, array_push, extract_bytes, get_prop_by_atom, throw_io,
+    alloc_array, alloc_array_buffer_from_box, array_push, extract_bytes, fs_io::Descriptor, fs_ops,
+    get_prop_by_atom, throw_io,
 };
 use ibex_heap::ElementsKind;
 use ibex_shared_mem::{SharedBacking, export_shared_buffer, import_shared_buffer};
@@ -214,6 +215,7 @@ impl SharedRules {
 // No Value, heap pointer or borrowed slice escapes the sender. JS records
 // object identity and view offsets.
 enum Field {
+    File(Arc<Descriptor>),
     #[cfg(feature = "wasm")]
     Module(Arc<crate::host::wasm::Compiled>),
     Number(f64),
@@ -281,6 +283,29 @@ impl Packet {
             }
             ids.push(id);
         }
+        // @ref LLP 0019.003#45-worker-threads — validate all (fd, field)
+        // pairs before detaching. A slot of -1 means transfer and discard.
+        // An unread packet drops its own references without needing a VM.
+        let moves = scope.slice_get(roots, 5);
+        let mut files = Vec::new();
+        for i in (0..count(scope.vm(), moves)).step_by(2) {
+            let vm = scope.vm();
+            let fd = item(vm, moves, &i.to_string()).as_f64().unwrap_or(-1.) as i32;
+            let slot = item(vm, moves, &(i + 1).to_string()).as_f64().unwrap_or(-2.) as i64;
+            let Some(file) = fs_ops::lookup_fd(fd) else {
+                return Err(throw_io(vm, "File descriptor has been closed"));
+            };
+            if files.contains(&fd) {
+                return Err(throw_io(vm, "Duplicate file transfer"));
+            }
+            if slot != -1 {
+                let Some(field @ Field::Number(_)) = fields.get_mut(slot as usize) else {
+                    return Err(throw_io(vm, "Invalid file transfer"));
+                };
+                *field = Field::File(file);
+            }
+            files.push(fd);
+        }
         let buffers = scope.slice_get(roots, 4);
         for i in 0..count(scope.vm(), buffers) {
             let buffers = scope.slice_get(roots, 4);
@@ -288,6 +313,9 @@ impl Packet {
             let buffer = item(vm, buffers, &i.to_string());
             vm.detach_array_buffer(buffer)
                 .map_err(|_| throw_io(vm, "Cannot transfer ArrayBuffer"))?;
+        }
+        for fd in files {
+            fs_ops::remove_fd(fd);
         }
         let ports = ids
             .into_iter()
@@ -310,9 +338,15 @@ impl Packet {
         let array = alloc_array(vm, self.fields.len(), ElementsKind::PackedValues)
             .map_err(|_| throw_io(vm, "Cannot allocate worker message"))?;
         let root = scope.root(Value::from_object(array));
+        let mut files = Vec::new();
         for field in self.fields {
             let vm = scope.vm();
             let value = match field {
+                Field::File(file) => {
+                    let id = fs_ops::reserve_fd();
+                    files.push((id, file));
+                    Value::from_f64(id as f64)
+                }
                 #[cfg(feature = "wasm")]
                 Field::Module(module) => crate::host::wasm::receive(vm, module)?,
                 Field::Number(n) => Value::from_f64(n),
@@ -334,6 +368,10 @@ impl Packet {
             let arr = scope.get(root).as_ptr().unwrap();
             array_push(scope.vm(), arr, value)
                 .map_err(|_| throw_io(scope.vm(), "Cannot append message field"))?;
+        }
+        // Publish descriptors only after all VM allocations succeeded.
+        for (id, file) in files {
+            fs_ops::install_fd(id, file);
         }
         for port in self.ports {
             port.attach(state);

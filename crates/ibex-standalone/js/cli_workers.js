@@ -12,13 +12,14 @@ export function init(host, handle) {
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
   function send(op, target, value, transfer) {
-    const {fields, ids, buffers, movedPorts, links} = pack(value,transfer,false,target,op === POST);
+    const {fields, ids, buffers, movedPorts, links, files, fileMoves} = pack(value,transfer,false,target,op === POST);
     let result;
-    try { result = host(op, target, fields, ids, buffers); }
+    try { result = host(op, target, fields, ids, buffers, fileMoves); }
     catch (err) {
       for (const finish of links) finish(false);
       throw err;
     }
+    for (const file of files.keys()) handle._ctx.fileHandles.detach(file,false);
     for (const port of movedPorts) release(port);
     for (const finish of links) finish(true);
     if (op === POST && result === false)

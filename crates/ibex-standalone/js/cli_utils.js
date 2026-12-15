@@ -45,6 +45,7 @@ export function init(host, handle, listenerAccess, comparisons) {
 
   const eventTypeError = what => Object.assign(new TypeError("Invalid " + what), {code:"ERR_INVALID_ARG_TYPE"});
   if (listenerAccess) {
+    listenerAccess.enableSignalProxies(host.isProxy);
     EventEmitter.getEventListeners = (emitter, name) => {
       if (typeof emitter?.listeners === "function") return emitter.listeners(name);
       if (emitter instanceof EventTarget) return listenerAccess.list(emitter, name);

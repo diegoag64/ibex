@@ -206,6 +206,10 @@ export function init(bridge) {
           return entries ? entries.map(entry => entry.callback) : [];
         },
         watchAbort(target, fn) { add.call(target, "abort", fn, protectedOnce); },
+        enableSignalProxies(isProxy) {
+          proxySignal = isProxy;
+          readSignal = Symbol("read signal");
+        },
       };
       targetDispatchTrusted = (target, ev) => {
         return target.#dispatchInner(ev, true);
@@ -358,6 +362,8 @@ export function init(bridge) {
 
   let abortSignalRun;
   let createAbortSignal;
+  let proxySignal, readSignal;
+  const defineProperty = Object.defineProperty;
 
   class AbortSignal extends EventTarget {
     #id;
@@ -433,10 +439,22 @@ export function init(bridge) {
       this.#aborted = Boolean(aborted);
       this.#reason = this.#aborted ? reason : undefined;
       bridge.stampSignal(this, this.#id, this.#aborted);
+      // @ref LLP 0019.003#41-file-io — Node's read-only options wrappers
+      // forward property access with a proxy receiver. Give them only the
+      // two public reads, leaving the private brand and host hooks intact.
+      if (readSignal) defineProperty(this, readSignal, {
+        value:wantReason => wantReason ? this.#reason : this.#aborted,
+      });
     }
 
-    get aborted() { return this.#aborted; }
-    get reason() { return this.#reason; }
+    get aborted() {
+      if (proxySignal && !(#id in this) && proxySignal(this)) return this[readSignal](false);
+      return this.#aborted;
+    }
+    get reason() {
+      if (proxySignal && !(#id in this) && proxySignal(this)) return this[readSignal](true);
+      return this.#reason;
+    }
 
     get onabort() { return this.#onabort; }
     set onabort(fn) {
