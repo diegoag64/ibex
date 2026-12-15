@@ -11,29 +11,7 @@
 L_load_str_body: {
     uint32_t sp = vm->mod_strings[sh_u32];
     if (__builtin_expect(sp != 0u, 1)) {
-        uint64_t literal = PTAG_STRING | (uint64_t)sp;
-        regs[ip[1]] = literal;
-        uint8_t branch = *sh_next;
-        if ((branch == OP_JSTRICT_EQ8 || branch == OP_JSTRICT_NEQ8 ||
-             branch == OP_JSTRICT_EQ || branch == OP_JSTRICT_NEQ) &&
-            sh_next[2] == ip[1]) {
-            uint64_t left = regs[sh_next[1]];
-            int equal = left == literal;
-            if (!equal && (left & PTAG_MASK) == PTAG_STRING) {
-                const uint8_t *other = cage + (uint32_t)left;
-                if (rd_u32(other + OFF_HDR_EXTRA) == rd_u32(cage + sp + OFF_HDR_EXTRA))
-                    NEXT_AT(sh_next);
-            }
-            if (equal == (branch == OP_JSTRICT_EQ8 || branch == OP_JSTRICT_EQ)) {
-                int rel = branch == OP_JSTRICT_EQ8 || branch == OP_JSTRICT_NEQ8
-                    ? (int8_t)sh_next[3] : rd_i16(sh_next + 3);
-                if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                    REFILL_BUDGET_AT(sh_next + rel);
-                }
-                NEXT_AT(sh_next + rel);
-            }
-            NEXT_AT(sh_next + OP_LENGTHS[branch]);
-        }
+        regs[ip[1]] = PTAG_STRING | (uint64_t)sp;
         NEXT_AT(sh_next);
     }
     PREP_SLOW();
