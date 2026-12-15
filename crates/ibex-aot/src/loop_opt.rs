@@ -733,6 +733,8 @@ fn analyze_typed_numeric_loop(
 }
 
 
+#[path = "loop_opt_affine.rs"]
+pub(crate) mod affine;
 #[path = "loop_opt_emit.rs"]
 mod loop_opt_emit;
 pub use loop_opt_emit::{canonical_f64_bits, emit_counted_loop};

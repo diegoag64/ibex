@@ -353,6 +353,8 @@ pub fn emit_function(
     emit_glicm_decls(out, &glicm_plan);
     let ta_plan = plan_ta_opt(fa);
     emit_ta_decls(out, &ta_plan);
+    let affine_plan = crate::loop_opt::affine::plan_affine_loops(fa);
+    crate::loop_opt::affine::emit_decls(out, &affine_plan);
 
     let ctx = EmitCtx {
         view,
@@ -395,6 +397,9 @@ pub fn emit_function(
         if let Some(cl) = counted && captured {
             emit_loop(out, cl);
         }
+        if let Some(plan) = affine_plan.get(&inst_idx) {
+            crate::loop_opt::affine::emit_preheader_reset(out, inst_idx, plan);
+        }
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
@@ -402,10 +407,14 @@ pub fn emit_function(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
+        if let Some(plan) = affine_plan.get(&inst_idx) {
+            crate::loop_opt::affine::emit_affine_loop(out, &ctx, inst_idx, plan);
+        }
         if let Some(cl) = counted && !captured {
             emit_loop(out, cl);
         }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
+        crate::loop_opt::affine::emit_exit_reset(out, &affine_plan, inst_idx);
     }
 
     // Shared local exception handler dispatcher (only emitted when function has handlers).

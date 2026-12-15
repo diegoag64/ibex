@@ -736,3 +736,397 @@ fn compile_resume_binary(ibc: &[u8], dir: &TempDir) -> PathBuf {
     .unwrap();
     bin
 }
+
+#[test]
+fn affine_array_loops_preserve_aliases_shifted_reads_bailouts_and_fuel() {
+    let ibc = compile_js(r#"
+function relax(x, y, i, j, width, s) {
+  for (var k = 1; k <= width; ++k)
+    s = x[i] = (s + x[++i] + y[++j]) * 0.5;
+  return [s, i, j, k];
+}
+function smooth3(dst, src, o, i, n) {
+  for (let k = 0; k < n; k++) {
+    dst[o++] = 0.25 * src[i] + 0.5 * src[i + 1] + 0.25 * src[i + 2];
+    i++;
+  }
+  return [o, i];
+}
+function diffShift(dst, src, n) {
+  for (let i = 0; i < n; i++) {
+    dst[i] = src[i + 1] - src[i];
+  }
+}
+function shift(x, y, i, j, n, s) {
+  while (--n >= 0) {
+    s = (s + x[i++]) & 255;
+    y[j++] = s;
+  }
+  return [s, i, j, n];
+}
+function swap(x, y, i, j, n) {
+  for (var k = 0; k < n; k++) {
+    x[i++] = y[j];
+    y[j++] = k;
+  }
+  return [i, j, k];
+}
+function adjust(x, y, i, j, n) {
+  for (var k = 0; k < n; k++) {
+    x[i] -= y[++j];
+    y[i] += x[j];
+    ++i;
+  }
+  return [i, j, k];
+}
+function makeCaptured(size) {
+  var width = size;
+  function capturedLoop(x, y, i, j, s) {
+    for (var k = 1; k <= width; ++k)
+      s = x[i] = (s + x[++i] + y[++j]) * 0.5;
+    return [s, i, j, k];
+  }
+  width = width + 1;
+  return capturedLoop;
+}
+
+// PackedDouble literal arrays, SmallValue SMI arrays, HoleyValues arrays, and Float64Arrays.
+var pdA = [0.25, 1.25], pdB = [0.5, 1.5];
+for (var i = 2; i < 48; i++) { pdA.push(i + 0.25); pdB.push(i + 0.5); }
+var smi = [], holey = new Array(48);
+for (var i = 0; i < 48; i++) { smi.push(i); holey[i] = i; }
+var f64Buf = new ArrayBuffer(64 * 8);
+var f64Lo = new Float64Array(f64Buf, 0, 48);
+var f64Hi = new Float64Array(f64Buf, 8, 48);
+for (var i = 0; i < 48; i++) f64Lo[i] = i + 0.125;
+
+// 1. Aliases and shifted reads/writes on PackedDouble and overlapping Float64Array views.
+print(relax(pdA, pdA, 0, 3, 20, 1), pdA[19]);
+print(smooth3(pdB, pdB, 0, 0, 20), pdB[0], pdB[19]);
+print(smooth3(f64Lo, f64Hi, 0, 0, 20), f64Lo[0], f64Lo[19]);
+print(smooth3(f64Hi, f64Lo, 0, 0, 20), f64Hi[0], f64Hi[19]);
+diffShift(pdB, pdA, 20);
+print(pdB[0], pdB[19]);
+diffShift(f64Lo, f64Hi, 20);
+print(f64Lo[0], f64Lo[19]);
+
+// 2. Signed zero, object key coercion side-effects, RequireObject throw.
+print(adjust(pdA, pdA, -0, 0, 24), pdA[0], pdA[23]);
+var calls = "";
+var key = {
+  toString: function() { calls += "s"; return "0"; },
+  valueOf: function() { calls += "v"; return 0; }
+};
+print(adjust(pdA, pdA, key, 0, 3), calls, pdA[0]);
+try { adjust(null, pdA, key, 0, 2); } catch (e) { print(e.name, calls); }
+
+// 3. SmallValue SMI arrays, aliased countdown, holes, mixed element bailout, prototype setter on hole.
+print(shift(smi, smi, 0, 1, 25, 2), smi[24]);
+delete holey[10]; holey[12] = "7";
+print(shift(holey, smi, 0, 1, 25, 4), smi[24]);
+var protoHits = 0;
+var customProto = Object.create(Array.prototype);
+Object.defineProperty(customProto, 10, {
+  configurable: true,
+  set: function(v) { protoHits += v; },
+  get: function() { return 99; }
+});
+Object.setPrototypeOf(holey, customProto);
+print(shift(smi, holey, 0, 1, 25, 4), holey[10], holey[12], protoHits);
+Object.setPrototypeOf(holey, Array.prototype);
+
+// 4. Differing lengths, non-integer cursor, zero/fractional countdown.
+var shortArr = [1, 2, 3, 4];
+print(relax(shortArr, pdA, 0, 4, 10, 1), shortArr.length);
+print(relax(pdA, pdA, 0.25, 0, 2, 1), pdA[0.25]);
+print(shift(smi, pdA, 0, 0, 0, 3), shift(smi, pdA, 0, 0, 1.5, 3));
+
+// 5. Partial-write replay safety: second access fails on multi-store / read-after-store loops.
+var s1 = [10, 20, 30, 40, 50, 60];
+var s2 = [1, 2, 3, 4, 5, 6];
+delete s2[3];
+print(swap(s1, s2, 0, 0, 5), s1[2], s1[3], s2[2], s2[3]);
+var a1 = [10, 20, 30, 40, 50, 60];
+var a2 = [1, 2, 3, "4", 5, 6];
+print(adjust(a1, a2, 0, 0, 4), a1[2], a1[3], a2[2], a2[3]);
+print(swap(smi, smi, 1, 0, 24), smi[24]);
+print(swap(smi, new Uint16Array(20), 0, 0, 19), smi[18]);
+
+// 6. Frozen target throws without corrupting earlier arrays; frozen read-only source still works.
+var roFrozen = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5];
+Object.freeze(roFrozen);
+var dstForFrozen = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+print(smooth3(dstForFrozen, roFrozen, 0, 0, 6), dstForFrozen[0], dstForFrozen[5]);
+Object.freeze(smi);
+var beforeFreeze = pdA[0];
+try { adjust(pdA, smi, 0, 0, 10); } catch (e) { print(e.name, pdA[0] === beforeFreeze); }
+try { swap(smi, pdA, 0, 0, 10); } catch (e) { print(e.name, pdA[0] === beforeFreeze); }
+
+// 7. BoxedDouble reads from HoleyValues (read-only reduction hitting -0 & NaN, PackedDouble write, and SMI write bailout).
+function dotShifted(a, b, i, j, n) {
+  var s = 0;
+  for (let k = 0; k < n; k++) {
+    s += a[i++] * b[j++];
+  }
+  return s;
+}
+function copyScale(dst, src, o, i, n, scale) {
+  for (let k = 0; k < n; k++) {
+    dst[o++] = src[i++] * scale;
+  }
+}
+var boxedIn = new Array(20);
+for (var k = 0; k < 20; k++) boxedIn[k] = k === 4 ? -0 : k === 5 ? NaN : k + 0.5;
+print(dotShifted(boxedIn, pdA, 0, 1, 5), dotShifted(boxedIn, pdA, 0, 1, 7), dotShifted(boxedIn, pdA, 6, 2, 10));
+var pdFromBoxed = [0.5, 0.5];
+for (var k = 2; k < 20; k++) pdFromBoxed.push(0.5);
+copyScale(pdFromBoxed, boxedIn, 0, 0, 10, 2);
+print(Object.is(pdFromBoxed[4], -0), 1 / pdFromBoxed[4], pdFromBoxed[5], pdFromBoxed[9]);
+var smiOut = [];
+for (var k = 0; k < 20; k++) smiOut.push(k);
+diffShift(smiOut, boxedIn, 16);
+print(smiOut[0], smiOut[3], smiOut[4], smiOut[15]);
+
+// 8. Signed-zero carry & store preservation (PackedDouble and SmallValue bailout).
+function negZeroSweep(dst, src, n) {
+  var c = -0;
+  for (let i = 0; i < n; i++) {
+    c = src[i] * -0;
+    dst[i] = c;
+  }
+  return c;
+}
+var nzSrc = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
+var nzPd = [1.5, 1.5, 1.5, 1.5, 1.5, 1.5];
+var nzCarry = negZeroSweep(nzPd, nzSrc, 6);
+print(Object.is(nzCarry, -0), Object.is(nzPd[0], -0), Object.is(nzPd[5], -0));
+var nzSmi = [1, 2, 3, 4, 5, 6];
+var nzCarry2 = negZeroSweep(nzSmi, nzSrc, 6);
+print(Object.is(nzCarry2, -0), Object.is(nzSmi[0], -0), Object.is(nzSmi[5], -0));
+
+// 9. Bit-level NaN canonicalization across affine prefix, final TypedNumericLoop tail, vectorized typed store, and stepped OSR.
+function copyShift(dst, src, n) {
+  for (let i = 0; i < n; i++) {
+    dst[i] = src[i + 1];
+  }
+}
+function copyDirect(dst, src, n) {
+  for (let i = 0; i < n; i++) {
+    dst[i] = src[i];
+  }
+}
+var nanSrcBuf = new ArrayBuffer(12 * 8);
+var nanDstBuf = new ArrayBuffer(12 * 8);
+var nanDirBuf = new ArrayBuffer(12 * 8);
+var nanSrcDv = new DataView(nanSrcBuf);
+var nanDstDv = new DataView(nanDstBuf);
+var nanDirDv = new DataView(nanDirBuf);
+for (var k = 0; k < 12; k++) {
+  if (k % 3 === 0) {
+    nanSrcDv.setUint32(k * 8, 1 + k, true);
+    nanSrcDv.setUint32(k * 8 + 4, 0x7ff80000, true);
+  } else if (k % 3 === 1) {
+    nanSrcDv.setUint32(k * 8, 7 + k, true);
+    nanSrcDv.setUint32(k * 8 + 4, 0x7ff00000, true);
+  } else {
+    nanSrcDv.setFloat64(k * 8, k === 2 ? -0 : k + 0.25, true);
+  }
+}
+var nanSrc = new Float64Array(nanSrcBuf);
+var nanDst = new Float64Array(nanDstBuf);
+var nanDir = new Float64Array(nanDirBuf);
+copyShift(nanDst, nanSrc, 10);
+copyDirect(nanDir, nanSrc, 12);
+var nanBits = [];
+for (var k = 0; k < 10; k++) {
+  nanBits.push(nanDstDv.getUint32(k * 8, true) + ":" + nanDstDv.getUint32(k * 8 + 4, true));
+}
+for (var k = 0; k < 12; k++) {
+  nanBits.push(nanDirDv.getUint32(k * 8, true) + ":" + nanDirDv.getUint32(k * 8 + 4, true));
+}
+print(nanBits.join(","));
+
+// 10. Negative cursor with positive offset, sealed array, own getter/non-writable index, try/catch, near-INT32_MAX bound.
+var negDst = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+print(smooth3(negDst, pdA, 0, -2, 0), negDst[0]);
+function shiftedRead(dst, src, i, n) {
+  for (let k = 0; k < n; k++) {
+    dst[k] = src[i + 2];
+    i++;
+  }
+  return i;
+}
+print(shiftedRead(negDst, pdA, -2, 8), negDst[0], negDst[7]);
+var sealedArr = [1, 2, 3, 4, 5, 6];
+Object.seal(sealedArr);
+print(shift(pdA, sealedArr, 0, 0, 5, 1), sealedArr[0], sealedArr[4]);
+var defArr = [1, 2, 3, 4, 5, 6, 7, 8];
+var getHits = 0;
+Object.defineProperty(defArr, 3, {
+  configurable: true,
+  get: function() { getHits++; return 100; }
+});
+print(shift(defArr, negDst, 0, 0, 6, 1), getHits, negDst[3]);
+var nwArr = [1, 2, 3, 4, 5, 6];
+Object.defineProperty(nwArr, 2, { value: 99, writable: false, configurable: true });
+var caughtVal = -1;
+try {
+  shift(pdA, nwArr, 0, 0, 5, 1);
+} catch (e) {
+  caughtVal = nwArr[2];
+}
+print(nwArr[1], nwArr[2], caughtVal);
+function nearMaxBound(a, n) {
+  var s = 0;
+  for (var k = 2147483645; k <= n; ++k) {
+    s += a[k - 2147483645] | 0;
+  }
+  return s;
+}
+print(nearMaxBound(smi, 2147483647));
+
+// 11. Genuinely frame_backed function (num_regs > 48) with affine multi-cursor loop.
+function wideFrameAffine(dst, src, o, i, n) {
+  var v0=1,v1=2,v2=3,v3=4,v4=5,v5=6,v6=7,v7=8,v8=9,v9=10;
+  var v10=11,v11=12,v12=13,v13=14,v14=15,v15=16,v16=17,v17=18,v18=19,v19=20;
+  var v20=21,v21=22,v22=23,v23=24,v24=25,v25=26,v26=27,v27=28,v28=29,v29=30;
+  var v30=31,v31=32,v32=33,v33=34,v34=35,v35=36,v36=37,v37=38,v38=39,v39=40;
+  var v40=41,v41=42,v42=43,v43=44,v44=45,v45=46,v46=47,v47=48,v48=49,v49=50;
+  for (let k = 0; k < n; k++) {
+    dst[o++] = src[i] + src[i + 1];
+    i++;
+  }
+  return v0+v1+v2+v3+v4+v5+v6+v7+v8+v9+v10+v11+v12+v13+v14+v15+v16+v17+v18+v19
+    +v20+v21+v22+v23+v24+v25+v26+v27+v28+v29+v30+v31+v32+v33+v34+v35+v36+v37+v38+v39
+    +v40+v41+v42+v43+v44+v45+v46+v47+v48+v49 + dst[0] + dst[n - 1];
+}
+var wfDst = [0.5, 0.5];
+for (var k = 2; k < 20; k++) wfDst.push(0.5);
+print(wideFrameAffine(wfDst, pdA, 0, 1, 16));
+
+// 12. Back-off path: >4 consecutive HoleyValues float-write misses, outer-loop promotion (LLP 0031.000),
+// and repeated empty ranges must stay exact.
+var holeyFloat = new Array(128);
+for (var k = 0; k < 128; k++) holeyFloat[k] = k + 0.25;
+var rhs128 = [0.5, 0.5];
+for (var k = 2; k < 128; k++) rhs128.push(k * 0.125);
+function nestedPromote(x, rhs, n) {
+  var s = 1;
+  for (var r = 0; r < 6; r++) {
+    var i = 0;
+    for (var k = 1; k <= 0; ++k) s += x[i++]; // empty range must not disable fast path
+    i = 0;
+    for (var k = 1; k <= n; ++k) {
+      s = x[i] = (s + x[++i] + rhs[k]) * 0.5;
+    }
+  }
+  return [s, x[0], x[n - 1]];
+}
+print(nestedPromote(holeyFloat, rhs128, 120));
+print(relax(holeyFloat, pdA, 0, 0, 12, 1), holeyFloat[11]);
+
+var cap = makeCaptured(6);
+print(cap(pdA, pdB, 0, 0, 1));
+"#);
+    let report = ibex_aot::analyze_module_report(&ibc).unwrap();
+    for name in [
+        "relax",
+        "smooth3",
+        "diffShift",
+        "copyShift",
+        "shift",
+        "swap",
+        "adjust",
+        "shiftedRead",
+        "dotShifted",
+        "copyScale",
+        "nearMaxBound",
+        "wideFrameAffine",
+        "nestedPromote",
+    ] {
+        assert!(
+            report.functions.iter().any(|f| f.name == name
+                && f.counted_loops.iter().any(|lp| lp.kind == "affine_array")),
+            "expected affine_array on {name}, report:\n{}",
+            report.format_text()
+        );
+    }
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c_src.contains("_aff_miss_"), "missing affine miss back-off");
+    assert!(
+        c_src.lines().any(|l| l.contains("f64_to_u64(_d") && l.contains(" - (double)_i)")),
+        "missing countdown bound lowering"
+    );
+    assert!(
+        c_src.lines().any(|l| l.contains("uint32_t _count = (uint32_t)_d") && l.ends_with("+ 1u;")),
+        "missing inclusive top-tested bound lowering"
+    );
+    assert!(
+        c_src.lines().any(|l| l.contains("uint32_t _count = (uint32_t)_d") && l.ends_with("- 1u;")),
+        "missing bottom-tested < bound lowering"
+    );
+    let wf = report.functions.iter().find(|f| f.name == "wideFrameAffine").unwrap();
+    assert!(
+        wf.num_regs > 48,
+        "wideFrameAffine must be frame_backed (num_regs={})",
+        wf.num_regs
+    );
+    // Verify diffShift and copyShift matched on the hot IncAndJLessN loop (same PC as typed_numeric),
+    // not just the cold generic fallback.
+    for name in ["diffShift", "copyShift"] {
+        let fn_rep = report.functions.iter().find(|f| f.name == name).unwrap();
+        let typed_pc = fn_rep
+            .counted_loops
+            .iter()
+            .find(|lp| lp.kind == "typed_numeric")
+            .unwrap()
+            .pc;
+        assert!(
+            fn_rep
+                .counted_loops
+                .iter()
+                .any(|lp| lp.pc == typed_pc && lp.kind == "affine_array"),
+            "expected affine_array on {name} hot IncAndJLessN pc={typed_pc}: {:?}",
+            fn_rep.counted_loops
+        );
+    }
+    assert!(
+        !report.functions.iter().any(|f| f.name == "capturedLoop"
+            && f.counted_loops.iter().any(|lp| lp.kind == "affine_array")),
+        "captured-cell bound must not match affine_array"
+    );
+    let (expected, fuel) = run_interpreted(&ibc);
+    let dir = TempDir::new("affine");
+    let bin = dir.path().join("loops").with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for step in [None, Some("1"), Some("7"), Some("64"), Some("89")] {
+        let mut cmd = Command::new(&bin);
+        if let Some(step) = step {
+            cmd.args(["--step-fuel", step]);
+        }
+        let out = cmd.arg("--print-fuel").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "step={step:?}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "step={step:?}");
+        let (spent, pauses) = parse_fuel_from_stderr(&err);
+        assert_eq!(spent, fuel, "step={step:?}");
+        if step.is_some() {
+            assert!(pauses.unwrap() > 0, "expected OSR pauses for step={step:?}");
+        }
+    }
+    let out = Command::new(&bin)
+        .env("IBEX_GC_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+}

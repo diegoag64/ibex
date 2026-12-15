@@ -298,6 +298,9 @@ pub struct FuncAnalysis {
     pub meta: FunctionMeta,
     pub insts: Vec<Inst>,
     pub label_pcs: BTreeSet<usize>,
+    /// Real CFG jump and exception-handler target PCs (excluding synthetic
+    /// bailout labels inserted later by `detect_counted_loops`).
+    pub cfg_label_pcs: BTreeSet<usize>,
     pub handlers: Vec<ExceptionHandler>,
     pub has_loops: bool,
     pub needs_budget: bool,
@@ -539,6 +542,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
     }
 
     let (live_in, live_after, pc_to_idx) = compute_liveness(&insts, &handlers, meta.num_regs);
+    let cfg_label_pcs = label_pcs.clone();
     let counted_loops = crate::loop_opt::detect_counted_loops(&insts, &mut label_pcs);
     let is_pure_leaf = !needs_fm
         && !needs_budget
@@ -554,6 +558,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         meta,
         insts,
         label_pcs,
+        cfg_label_pcs,
         handlers,
         has_loops,
         needs_budget,
