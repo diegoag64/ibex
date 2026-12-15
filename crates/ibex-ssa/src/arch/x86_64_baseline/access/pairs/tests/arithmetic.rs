@@ -3,6 +3,7 @@ use super::check;
 #[test]
 fn returning_record_region_preserves_nested_identity_and_replays_getters() {
     use super::super::chains::EMITTED_WHOLE_RECORDS;
+    use super::{CompileOptions, RunOutcome, Vm, VmConfig, compile_source};
     let src = r#"
         function Rec(){this.init.apply(this,arguments)}
         Rec.prototype={init:null,dot:null,scale:null,combine:null};
@@ -26,6 +27,9 @@ fn returning_record_region_preserves_nested_identity_and_replays_getters() {
             if(old && (r===old || r.value===old.value || old.value.x!==31)) throw 2;
             r.value.x=31;old=r;
         }
+        let extra=make(owner,a,b,old);
+        if(extra.key!==owner || extra.value.z!==14.25) throw 10;
+        try {make(owner,a);throw 11} catch(e){if(!(e instanceof TypeError))throw e}
         // The private product is negative zero. The escaping field
         // must always observe the constructor's positive zero.
         a.x=0; b.x=0;
@@ -51,6 +55,16 @@ fn returning_record_region_preserves_nested_identity_and_replays_getters() {
     EMITTED_WHOLE_RECORDS.set(false);
     let controls = ["WHOLE_RECORDS", "RECORD_MATH", "INIT_FORWARD", "FORWARD_CACHE", "FACTORY_LOOP", "WIDE_RECORD_TAIL"];
     check(src, 8, &controls, |_| assert!(EMITTED_WHOLE_RECORDS.get()));
+    // @ref LLP 0029#3.1 — on entry overflow, replay the constructor call
+    // with its original arguments and leave the caller's root stack intact.
+    let bc = compile_source(src, &CompileOptions { is_script: true, ..Default::default() }).unwrap();
+    let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+    crate::driver_jit::install_runtime_jit(&mut vm, Default::default(), 4);
+    let initial = vm.state.jit_root_sp;
+    vm.state.jit_root_end = initial;
+    assert!(matches!(vm.run_module_stepped(bc).unwrap(), RunOutcome::Completed(_)));
+    assert_eq!(vm.state.jit_root_sp, initial);
+
     // The local layout policy admits four or twelve slots. Exercise the
     // twelve-slot path with IBEX_JIT_NO_COMPACT_RECORD and grow both
     // receivers past the compact boundary in either mode.

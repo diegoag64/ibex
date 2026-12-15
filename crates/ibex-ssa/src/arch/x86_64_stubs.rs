@@ -1295,6 +1295,8 @@ impl X64Emitter<'_> {
         }
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         let eligible = self.lir.methods.iter().any(|m| m.id == self.hir.fn_id)
+            || (self.buf.factory_checks && self.lir.leaf_copy.is_none()
+                && std::env::var_os("IBEX_JIT_NO_FACTORY_ROOTS").is_none())
             || (self.hir.insts.iter().any(|i| self.empty_cell(i).is_some())
                 && std::env::var_os("IBEX_JIT_NO_EMPTY_CELLS").is_none());
         #[cfg(not(all(unix, feature = "jit", target_arch = "x86_64")))]
