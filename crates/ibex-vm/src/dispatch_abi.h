@@ -95,7 +95,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 7u
+#define IBEX_AOT_ABI_VERSION 8u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -333,9 +333,9 @@ struct VmState {
     uint32_t map_proto_shape, map_set_slot;
     uint32_t iter_proto_clean_epoch;
     uint32_t ta_subarray_clean_epoch;
-    uint32_t uint8_array_proto;
-    uint32_t int32_array_proto;
-    uint32_t float64_array_proto, string_split_clean_epoch, regexp_split_valid_epoch;
+    uint32_t uint8_array_proto, int32_array_proto, float64_array_proto;
+    uint32_t string_split_clean_epoch, regexp_split_valid_epoch;
+    uint32_t record_box_floor, record_box_end; /* Clear floor before copying raw object fields. */
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)

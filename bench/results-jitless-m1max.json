@@ -11713,5 +11713,408 @@
         "compact": 13640076
       }
     }
+  },
+  "application_dispatch_site_counts": {
+    "probe_source": "4c5dbe30699ca4c7c412803fe3533079a339ee59",
+    "runtime_base_source": "d2aabd7bd368a70e70305abb15fe8fb779652f76",
+    "capture_handler_source": "45ba100338f444b32db675623efce70edb86a879",
+    "first_probe_runtime_sha256": "1c465d4f458830eb6e4ac2188ab00ac7305fff413e47e9748d5781e0236aaf18",
+    "repeat_probe_runtime_sha256": "134e4b9693e28c97aa2d9a140e7641b0dfd83520cf0f16c8240015ea13ba00e8",
+    "method": "Each M1 Max process ran one pinned compact bytecode module, including initialization, warmups and timed batches. The two probes linked the same archived release objects with the grouped capture handler and counted transfers through the computed-goto NEXT_AT macro. The repeat probe uses the counter code in probe_source. Each process passed its workload checksum. Every function ID and byte offset resolved in the disassembly, and both probes produced identical counts for all sites. Fused handlers and helpers can execute work between counted transfers. These are frequency measurements.",
+    "raw_by_function_and_offset": {
+      "path": "bench/results-jitless-dispatch-sites-m1max.json",
+      "sha256": "443e59b3ba78906d335084f22cf79669c99d5859bd7841dd3fc6f40e668f7047"
+    },
+    "applications": {
+      "exact3-shop-page": {
+        "bytecode_sha256": "e5a04e5a0f6bae91fe2ee8b4e2da965e815b64767e52e74e114a9a20ace65b21",
+        "check": "1834000098",
+        "observed_sites": 283,
+        "dispatches": 5908464,
+        "top_functions": [
+          {
+            "id": 2,
+            "name": "benchMain",
+            "dispatches": 3177420
+          },
+          {
+            "id": 1,
+            "name": "card",
+            "dispatches": 2721758
+          },
+          {
+            "id": 0,
+            "name": "<script>",
+            "dispatches": 9286
+          }
+        ]
+      },
+      "server-access-log": {
+        "bytecode_sha256": "7b4611eaebc078e53c88bc79181b9f4a2c78632e67991ad148dfbc41a633f5d4",
+        "check": "306537848",
+        "observed_sites": 184,
+        "dispatches": 8030036,
+        "top_functions": [
+          {
+            "id": 1,
+            "name": "benchMain",
+            "dispatches": 7935797
+          },
+          {
+            "id": 0,
+            "name": "<script>",
+            "dispatches": 94239
+          }
+        ]
+      },
+      "server-position-feed": {
+        "bytecode_sha256": "1cf905512932e76264175ec0765d27a10ad49d82efe378f7494696170c941dab",
+        "check": "-994722320",
+        "observed_sites": 152,
+        "dispatches": 24336586,
+        "top_functions": [
+          {
+            "id": 1,
+            "name": "benchMain",
+            "dispatches": 24302511
+          },
+          {
+            "id": 0,
+            "name": "<script>",
+            "dispatches": 34075
+          }
+        ]
+      },
+      "react-tsx-native": {
+        "bytecode_sha256": "ce07a0bf1bd0ee414b29c53f38055145d68f46a6ac90b714fc9c46703f0aa93a",
+        "check": "patches=3258 html=79050 snap=205 tick=25",
+        "observed_sites": 3235,
+        "dispatches": 47341372,
+        "top_functions": [
+          {
+            "id": 53,
+            "name": "diffTrees",
+            "dispatches": 11148080
+          },
+          {
+            "id": 52,
+            "name": "renderTree",
+            "dispatches": 10220701
+          },
+          {
+            "id": 51,
+            "name": "createElement",
+            "dispatches": 7969043
+          },
+          {
+            "id": 20,
+            "name": "<arrow>",
+            "dispatches": 2677511
+          },
+          {
+            "id": 56,
+            "name": "toHtml",
+            "dispatches": 2632865
+          }
+        ]
+      },
+      "edge-api-hono": {
+        "bytecode_sha256": "6a767f7dc401a398b91d1d7f5f67bba7a9cd15565d74d6fad8f57546f156ab00",
+        "check": "ok=300 err=60 bytes=136475 db=1040",
+        "observed_sites": 4944,
+        "dispatches": 16986717,
+        "top_functions": [
+          {
+            "id": 239,
+            "name": "<arrow>",
+            "dispatches": 5207520
+          },
+          {
+            "id": 215,
+            "name": "MiniHeaders",
+            "dispatches": 1044480
+          },
+          {
+            "id": 246,
+            "name": "dispatch",
+            "dispatches": 820808
+          },
+          {
+            "id": 82,
+            "name": "get req",
+            "dispatches": 819752
+          },
+          {
+            "id": 36,
+            "name": "getPath",
+            "dispatches": 677824
+          }
+        ]
+      },
+      "graphql-engine": {
+        "bytecode_sha256": "11887fb1deafd58f0bef3130072df541a8ed168df146ab6ab3c5ff7b76a30a91",
+        "check": "nodes=684 err=0 bytes=216600",
+        "observed_sites": 17305,
+        "dispatches": 236576757,
+        "top_functions": [
+          {
+            "id": 296,
+            "name": "enter",
+            "dispatches": 29088342
+          },
+          {
+            "id": 297,
+            "name": "leave",
+            "dispatches": 27488402
+          },
+          {
+            "id": 294,
+            "name": "visit",
+            "dispatches": 18612004
+          },
+          {
+            "id": 295,
+            "name": "visitInParallel",
+            "dispatches": 15187445
+          },
+          {
+            "id": 760,
+            "name": "executeField",
+            "dispatches": 10523526
+          }
+        ]
+      },
+      "react-dom-ssr": {
+        "bytecode_sha256": "8e3c4f61547c6a4b1144ee0b7225c3dfabb90fb5b32ddc44a33bac41fb3981ac",
+        "check": "ssr=127286 static=273841 tick=25",
+        "observed_sites": 11578,
+        "dispatches": 10326761,
+        "top_functions": [
+          {
+            "id": 341,
+            "name": "renderElement",
+            "dispatches": 1071086
+          },
+          {
+            "id": 385,
+            "name": "push",
+            "dispatches": 827796
+          },
+          {
+            "id": 344,
+            "name": "retryNode",
+            "dispatches": 811683
+          },
+          {
+            "id": 86,
+            "name": "$createElement",
+            "dispatches": 758446
+          },
+          {
+            "id": 368,
+            "name": "flushSubtree",
+            "dispatches": 736201
+          }
+        ]
+      },
+      "search-etl-minisearch": {
+        "bytecode_sha256": "63c84d2486376d6717fb7b6ff66cf8dccd46db11443d43c0d72939703097a467",
+        "check": "hits=19800 bytes=66756 facets=data=60,infra=30,lang=60,security=120,web=90",
+        "observed_sites": 2250,
+        "dispatches": 31527468,
+        "top_functions": [
+          {
+            "id": 17,
+            "name": "recurse",
+            "dispatches": 19124232
+          },
+          {
+            "id": 38,
+            "name": "createPath",
+            "dispatches": 5155219
+          },
+          {
+            "id": 90,
+            "name": "termResults",
+            "dispatches": 1995587
+          },
+          {
+            "id": 103,
+            "name": "calcBM25Score",
+            "dispatches": 1339800
+          },
+          {
+            "id": 114,
+            "name": "byScore",
+            "dispatches": 877545
+          }
+        ]
+      },
+      "css-linter-postcss": {
+        "bytecode_sha256": "46bdead7705aece9ce57d541fd5e485fc272913924c190a65313466ee5fc65d0",
+        "check": "len=104428 imp=108 vend=150 hex=628 dup=0 unused=3",
+        "observed_sites": 4481,
+        "dispatches": 7715901,
+        "top_functions": [
+          {
+            "id": 330,
+            "name": "nextToken",
+            "dispatches": 1983509
+          },
+          {
+            "id": 272,
+            "name": "fromOffset",
+            "dispatches": 1612815
+          },
+          {
+            "id": 341,
+            "name": "decl",
+            "dispatches": 771469
+          },
+          {
+            "id": 351,
+            "name": "other",
+            "dispatches": 673734
+          },
+          {
+            "id": 156,
+            "name": "walk",
+            "dispatches": 356013
+          }
+        ]
+      },
+      "prettier-format-js": {
+        "bytecode_sha256": "c64b5300ebea62749231dd320150a6862213b0857bd55e215a4a427d15c039a8",
+        "check": "len=17270 lines=705 head=export async function handle_0(r",
+        "observed_sites": 37720,
+        "dispatches": 30739904,
+        "top_functions": [
+          {
+            "id": 2021,
+            "name": "Sm",
+            "dispatches": 4109969
+          },
+          {
+            "id": 125,
+            "name": "nt",
+            "dispatches": 2066724
+          },
+          {
+            "id": 2016,
+            "name": "Tm",
+            "dispatches": 1958044
+          },
+          {
+            "id": 15,
+            "name": "<arrow>",
+            "dispatches": 1610268
+          },
+          {
+            "id": 45,
+            "name": "Ku",
+            "dispatches": 1316014
+          }
+        ]
+      },
+      "async-sse-pipeline": {
+        "bytecode_sha256": "d862f00bb19711aca643bf717dde20c23fa4bf7db7d625992b88149a641ac405",
+        "check": "streams=16 text=20040 tc=256 ok=256 chk=899424",
+        "observed_sites": 1124,
+        "dispatches": 2189365,
+        "top_functions": [
+          {
+            "id": 19,
+            "name": "parseSse",
+            "dispatches": 348398
+          },
+          {
+            "id": 39,
+            "name": "<async_gen_step>",
+            "dispatches": 273554
+          },
+          {
+            "id": 30,
+            "name": "<async_executor>",
+            "dispatches": 206429
+          },
+          {
+            "id": 21,
+            "name": "dispatch",
+            "dispatches": 176963
+          },
+          {
+            "id": 22,
+            "name": "processAgentStream",
+            "dispatches": 138027
+          }
+        ]
+      },
+      "protocols-msgpack-xml-csv": {
+        "bytecode_sha256": "bcf65ee6a91c9273e9fa76038d2aa972a7a12cd020dbc3c6b4adbdf527f41858",
+        "check": "mp=262356/18000 xml=350/51373/90655 csv=350/90655",
+        "observed_sites": 8424,
+        "dispatches": 20165195,
+        "top_functions": [
+          {
+            "id": 186,
+            "name": "doDecodeSync",
+            "dispatches": 2064380
+          },
+          {
+            "id": 101,
+            "name": "utf8EncodeJs",
+            "dispatches": 1917744
+          },
+          {
+            "id": 100,
+            "name": "utf8Count",
+            "dispatches": 1626928
+          },
+          {
+            "id": 162,
+            "name": "find",
+            "dispatches": 1125053
+          },
+          {
+            "id": 104,
+            "name": "utf8DecodeJs",
+            "dispatches": 978779
+          }
+        ]
+      },
+      "spatial-delaunay-rbush": {
+        "bytecode_sha256": "62637ed4ed8eab285630ef9d1308cca2348c1eddf77f873b4e35c7d499e57e4a",
+        "check": "tri=8976 hull=22 near=1346504 verts=6896 hits=11025",
+        "observed_sites": 3468,
+        "dispatches": 16853144,
+        "top_functions": [
+          {
+            "id": 72,
+            "name": "_step",
+            "dispatches": 4561919
+          },
+          {
+            "id": 14,
+            "name": "_legalize",
+            "dispatches": 2802994
+          },
+          {
+            "id": 12,
+            "name": "update",
+            "dispatches": 1281455
+          },
+          {
+            "id": 19,
+            "name": "inCircle",
+            "dispatches": 1257728
+          },
+          {
+            "id": 87,
+            "name": "search",
+            "dispatches": 850491
+          }
+        ]
+      }
+    }
   }
 }

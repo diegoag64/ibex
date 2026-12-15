@@ -249,6 +249,8 @@ impl Vm {
         let vm_nn = core::ptr::NonNull::from(&mut *self);
         unsafe {
             let state_ptr = (*vm_nn.as_ptr()).state.as_ptr();
+            // @ref LLP 0031.020#revised-ownership-boundary — host entry and reentry
+            (*state_ptr).record_box_floor = 0;
             (*state_ptr).vm_ptr = vm_nn.as_ptr().cast();
             crate::vm::ibex_dispatch_enter(state_ptr, ip, regs, cage, ics, budget)
         }
@@ -268,6 +270,8 @@ impl Vm {
         let vm_nn = core::ptr::NonNull::from(&mut *self);
         unsafe {
             let state_ptr = (*vm_nn.as_ptr()).state.as_ptr();
+            // @ref LLP 0031.020#revised-ownership-boundary — host entry and reentry
+            (*state_ptr).record_box_floor = 0;
             (*state_ptr).vm_ptr = vm_nn.as_ptr().cast();
             aot(state_ptr, frame_ptr, out_ret)
         }
