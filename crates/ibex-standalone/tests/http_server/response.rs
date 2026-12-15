@@ -1,6 +1,148 @@
 //! @ref LLP 0019.003#5-http-server — status lines and headers over HTTP/1.
 use super::check_http_client;
 
+// @ref LLP 0019.003#5-http-server — an unused request must finish on
+// a persistent socket even if the application never attaches a reader.
+#[test]
+fn request_cleanup_preserves_reader_demand_and_socket_reuse() {
+    check_http_client(
+        "cleanup.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const guard = setTimeout(()=>process.exit(2),10000);
+const agent = new http.Agent({keepAlive:true,maxSockets:1});
+const events = [];
+let socket;
+const server = http.createServer({highWaterMark:8192},(req,res)=>{
+  socket ??= req.socket;
+  assert.equal(req.socket,socket);
+  assert.throws(()=>socket.setEncoding('utf8'),{code:'ERR_HTTP_SOCKET_ENCODING'});
+  const log = [];
+  events.push(log);
+  req.on('end',()=>{
+    assert.equal(req.destroyed,false);
+    assert.equal(req.complete,true);
+    log.push('end');
+  });
+  req.on('close',()=>{
+    assert.equal(req.destroyed,true);
+    assert.equal(req.signal.aborted,false);
+    log.push('close');
+  });
+  res.on('finish',()=>log.push('finish'));
+  res.on('close',()=>log.push('reply'));
+  if (req.url==='/pause') {
+    req.pause();
+    req.on('data',assert.fail);
+    socket.once('pause',()=>{
+      assert(req.readableLength>=req.readableHighWaterMark);
+      res.end('ok');
+    });
+  } else if (req.url==='/read') {
+    req.resume();
+    req.on('close',()=>res.end('ok'));
+  } else res.end('ok');
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for (const path of ['/empty','/pause','/read','/empty']) {
+    const method = path==='/pause' ? 'POST' : 'GET';
+    await new Promise((resolve,reject)=>{
+      const options = {host:'127.0.0.1',port:server.address().port,path,method,agent};
+      const request = http.request(options,res=>{
+        res.resume();
+        res.once('end',resolve);
+      });
+      request.once('error',reject);
+      request.end(method==='POST' ? Buffer.alloc(160000) : undefined);
+    });
+  }
+  const ignored = ['finish','reply','end','close'];
+  assert.deepEqual(events,[ignored,ignored,['end','close','finish','reply'],ignored]);
+  agent.destroy();
+  server.close(()=>{clearTimeout(guard);console.log('ok')});
+});"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — custom connectors can lend the
+// same Duplex again from the first response's end listener.
+#[test]
+fn custom_client_releases_the_parser_and_both_stream_ends() {
+    check_http_client(
+        "reuse.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const {duplexPair} = require('node:stream');
+const [client,peer] = duplexPair();
+const events = [];
+for (const socket of [client,peer]) socket.once('end',()=>events.push('end'));
+client.on('free',()=>events.push('free'));
+const server = http.createServer((req,res)=>res.end(req.url));
+server.emit('connection',peer);
+function request(path,keep) {
+  const headers = {Connection:keep?'keep-alive':'close'};
+  const req = http.request({createConnection:()=>client,headers,path},res=>{
+    let text = '';
+    res.on('data',chunk=>text+=chunk);
+    res.on('end',()=>{
+      assert.equal(text,path);
+      assert.equal(req.outputSize,0);
+      assert.equal(req.outputData.length,0);
+      if (keep) {
+        assert.equal(req.destroyed,true);
+        assert.equal(res.socket,null);
+        assert.equal(client.parser,null);
+        request('/second',false);
+      }
+    });
+  });
+  req.shouldKeepAlive = keep;
+  req.end();
+  assert(req.outputSize>0);
+  assert(req.outputData.length>0);
+}
+request('/first',true);
+process.on('exit',()=>assert.deepEqual(events,['free','end','end']));
+"#,
+        "",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — destroying a response before
+// the bodyless request's completion tick must preserve read-ahead.
+#[test]
+fn abort_in_a_pipeline_keeps_the_buffered_requests() {
+    check_http_client(
+        "abort-pipeline.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const guard = setTimeout(()=>process.exit(2),3000);
+const seen = [];
+const server = http.createServer((req,res)=>{
+  seen.push(req.url);
+  if (req.url==='/first') {
+    res.write('wait');
+    setImmediate(()=>res.end('done'));
+  } else if (req.url==='/abort') {
+    res.destroy();
+  } else {
+    assert.deepEqual(seen,['/first','/abort','/last']);
+    res.end('end');
+    server.close(()=>{clearTimeout(guard);console.log('ok')});
+  }
+});
+server.listen(0,'127.0.0.1',()=>{
+  const s = net.connect(server.address().port,'127.0.0.1');
+  s.on('error',err=>assert.equal(err.code,'ECONNRESET'));
+  s.resume();
+  s.end(['first','abort','last'].map(path=>'GET /'+path+' HTTP/1.1\r\nHost: localhost\r\n\r\n').join(''));
+});"#,
+        "ok\n",
+    );
+}
+
 #[test]
 fn peer_eof_drains_completed_pipeline_replies_in_order() {
     check_http_client(

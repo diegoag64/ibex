@@ -29,9 +29,8 @@ export function init(host, handle) {
     if (!state.upload && state.response?.req) state.response.req._cancelBody = undefined;
     // Finishing the response does not abort an unread upload. Keep
     // dispatching until EOF so the connection can be reused safely.
-    if (state.upload && !state.upload.complete && (!state.upload.destroyed || state.discarding) && !state.closed) {
-      if (state.upload.readableFlowing === null) state.upload.resume();
-    } else activeReqs.delete(reqId);
+    if (!state.upload || state.upload.complete || (state.upload.destroyed && !state.discarding) || state.closed)
+      activeReqs.delete(reqId);
     if (state.server.pending > 0) state.server.pending--;
   }
 
@@ -537,6 +536,11 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         this.setTimeout(ms + (Number.isFinite(buffer) && buffer >= 0 ? buffer : 1000));
     }
     get pending() { return this.destroyed; }
+    setEncoding(encoding) {
+      if (this._connectionId) throw error("ERR_HTTP_SOCKET_ENCODING",
+        "Changing the socket encoding is not allowed per RFC7230 Section 3.");
+      return super.setEncoding(encoding);
+    }
     connect() { throw error("ERR_SOCKET_ALREADY_BOUND", "HTTP socket is already connected"); }
     write(...args) {
       if (this._id) return super.write(...args);
@@ -653,7 +657,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     state.upload = req;
     req._uploadId = id;
     const receive = part => {
-      if (state.discarding && !Array.isArray(part)) {
+      if ((state.discarding || req._dumped) && !Array.isArray(part)) {
         host.httpSrvRead(id);
         return;
       }
@@ -664,12 +668,22 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         req._addHeaderLines(part, true);
         req._cancelBody = undefined;
         req.push(null);
-      } else req.push(Buffer.from(part.buffer, part.byteOffset, part.byteLength));
+      } else if (!req.push(Buffer.from(part.buffer, part.byteOffset, part.byteLength)) &&
+          !req.destroyed && !req.upgrade && req.socket && !req.socket.isPaused()) {
+        state.paused = true;
+        req.socket.pause();
+      }
     };
     // Network callbacks inherit the server's context. A reader requesting
     // the next frame from inside middleware must not rebind the socket.
     state.receive = ctx.bindContext(receive);
-    req._read = () => host.httpSrvRead(id);
+    req._read = () => {
+      if (state.paused) {
+        state.paused = false;
+        req.socket?.resume();
+      }
+      host.httpSrvRead(id);
+    };
     req._cancelBody = cancelRequest;
     // @ref LLP 0019.003#5-http-server — stream.destroy(req) detaches
     // the input while leaving the socket available for the response.
@@ -677,6 +691,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       if (req.complete || state.closed) return;
       state.discarding = true;
       if (req.socket?._upload === req) req.socket._upload = null;
+      if (state.paused) req.socket?.resume();
       detachRequest.call(req);
       if (!req._reading) host.httpSrvRead(id);
     };
@@ -806,7 +821,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         this.state = "head";
         req.complete = true;
         req._cancelBody = req._detachUpload = undefined;
-        if (!req._dumped) req.push(null);
+        if (!req.destroyed) req.push(null);
       }
       head(trailers) {
         const fields = this.fields(trailers,this.headerSize,true);
@@ -874,11 +889,13 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             res.destroyed = res.closed = true;
             res.emit("close");
           });
-          if (res.req.readableFlowing === null) res.req.resume();
           if (res._closeAfterReply) {
             this.state = "done";
             this.buffer = null;
             this.socket.end();
+            // A Duplex may finish its last write only once its peer
+            // consumes EOF. Release the pause taken at the last head.
+            this.socket.resume();
           } else {
             this.pending[0]?.assignSocket(this.socket);
             this.consume();
@@ -1059,10 +1076,18 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
               req.headers["transfer-encoding"] === undefined) {
             // @ref LLP 0019.003#5-http-server — skip the empty stream's
             // end and close events without cancelling the connection.
-            req._dumped = req._eof = req._ended = req.readableEnded = true;
+            req._optimizedEmpty = req._dumped = req._eof = req._ended = req.readableEnded = true;
             req._closeEmitted = req.closed = req.destroyed = true;
             req.readable = false;
             proc.nextTick(() => { req.complete = true; });
+          } else if (!body?.length && !tunnel && !req.headers.upgrade) {
+            // The parser completes an empty message after dispatch.
+            // A synchronous read(0) during dispatch only requests input.
+            req._read = () => {};
+            proc.nextTick(() => {
+              req.complete = true;
+              if (!req.destroyed) req.push(null);
+            });
           } else {
             req.complete = true;
             if (body?.length) req.push(Buffer.from(body));
@@ -1082,7 +1107,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
               res.writeHead(503);
               res.end();
             };
-            if (req.complete || req._dumped) reject();
+            if (!state.upload || req.complete || req._dumped) reject();
             else {
               req.once("end", reject);
               req.resume();
@@ -1136,6 +1161,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           }
           const res = state.response = this._responseFor(req, id, done);
           dispatchRequest(this, req, res, state.upload);
+          // @ref LLP 0019.003#5-http-server — fill at most the normal
+          // readable window while a handler waits before consuming a body.
+          if (state.upload && !res.writableEnded && !req.headers.expect && !req.readableFlowing &&
+              !req._consuming && req.readableHighWaterMark > 0) req._requestRead();
         };
         const {headersTimeout,requestTimeout,connectionsCheckingInterval,noDelay,keepAlive,keepAliveInitialDelay} = this;
         const head = incoming?.readableLength ?
@@ -1171,7 +1200,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     _responseFor(req, id, done) {
       // A bodyless request is complete on the wire, but its reader
       // can still be destroyed before the response is sent.
-      if (req.complete) {
+      if (id !== undefined && req._uploadId === undefined) {
         req._cancelBody = cancelRequest;
         req._detachUpload = detachRequest;
       }

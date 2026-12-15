@@ -387,7 +387,7 @@ export function init(host, handle) {
       this.shouldKeepAlive = !!this.agent && (this.agent.keepAlive || Number.isFinite(this.agent.maxSockets));
       this.writableHighWaterMark = opts.highWaterMark ?? 65536;
       this.writableCorked = this.writableLength = this._pending = 0;
-      this._queue = [];
+      this.outputData = this._queue;
       this._bodyDefault = !["GET","HEAD","DELETE","OPTIONS","TRACE","CONNECT"].includes(this.method);
       this._uniqueHeaders = uniqueHeaders(opts.uniqueHeaders);
       if (opts.joinDuplicateHeaders !== undefined && typeof opts.joinDuplicateHeaders !== "boolean")
@@ -582,6 +582,7 @@ export function init(host, handle) {
     _enqueue(data, cb, more = false) {
       this.writableLength += data.length;
       this._pending++;
+      this.outputSize += data.length;
       this._queue.push({data, cb});
       if (!more) this._flush();
     }
@@ -595,6 +596,7 @@ export function init(host, handle) {
         while (count < this._queue.length && size + this._queue[count].data.length <= 65536)
           size += this._queue[count++].data.length;
         const batch = this._queue.splice(0,count);
+        this.outputSize -= size;
         const data = count === 1 ? batch[0].data : Buffer.concat(batch.map(item => item.data),size);
         this.socket.write(data, err => {
           this.writableLength -= data.length;
@@ -679,11 +681,13 @@ export function init(host, handle) {
       const release = () => {
         this._close();
         if (pool) pool._release(this, this.socket);
-        else this.socket.destroy();
+        else if (this.shouldKeepAlive) this.socket.emit("free");
+        else if (this.socket.destroySoon) this.socket.destroySoon();
+        else this.socket.end();
       };
-      if (this.shouldKeepAlive && pool) {
+      if (this.shouldKeepAlive) {
         this.destroyed = true;
-        this._detach(true);
+        this._detach(!!pool);
         this.res.socket = null;
         proc.nextTick(release);
       } else {
@@ -724,6 +728,7 @@ export function init(host, handle) {
     }
     _notifyDestroyed(err) {
       if (!err && !this.aborted && !this.res) err = hangup();
+      this.outputSize = 0;
       for (const item of this._queue.splice(0)) if (item.cb) item.cb(err || hangup());
       if (this._writeFailure)
         for (const cb of this._endCallbacks.splice(0)) cb.call(this,this._writeFailure);

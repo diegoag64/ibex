@@ -77,12 +77,26 @@ export function init(host, handle) {
     get connection() { return this.socket; }
     set connection(socket) { this.socket = socket; }
     get readableEncoding() { return this._encoding; }
+    read(size) {
+      // Prefetch fills the queue without taking ownership from a later
+      // consumer. An application read, including read(0), does take it.
+      if (!this._readingMore && !this._dumped) this._consuming = true;
+      return super.read(size);
+    }
     get signal() {
       if (!this._ac) {
         this._ac = new AbortController();
-        if (this.aborted || this._dumped && this.destroyed) this._ac.abort();
+        if (this.aborted || this._optimizedEmpty) this._ac.abort();
       }
       return this._ac.signal;
+    }
+    // @ref LLP 0019.003#5-http-server — an untouched request still
+    // needs to reach EOF. A reader that stopped mid-body owns its demand.
+    _dump() {
+      if (this.destroyed || this._dumped || this._consuming || this._resumeScheduled) return;
+      this._dumped = true;
+      this.removeAllListeners("data");
+      this.resume();
     }
     _addHeaderLines(lines, trailers = false, count = 0) {
       const headers = trailers ? this.trailers : this.headers;
@@ -147,7 +161,7 @@ export function init(host, handle) {
     this.trailersDistinct = Object.create(null);
     this.rawHeaders = [];
     this.rawTrailers = [];
-    this._dumped = this.complete = this.aborted = this.destroyed = this.closed = false;
+    this._consuming = this._dumped = this.complete = this.aborted = this.destroyed = this.closed = false;
     this.readableHighWaterMark = socket?.readableHighWaterMark ?? this.readableHighWaterMark;
   }
   function IncomingMessage(socket) {
@@ -551,6 +565,7 @@ export function init(host, handle) {
       this.writableFinished = true;
       this.writableNeedDrain = false;
       for (const cb of this._endCallbacks.splice(0)) cb.call(this,null);
+      if (this._server) this.req._dump();
       if (this._server && finished.hasSubscribers) finished.publish({
         request:this.req, response:this, server:this._server, socket:this.req.socket,
       });
@@ -564,9 +579,10 @@ export function init(host, handle) {
       if (this._id !== undefined) {
         if (!this._finishing) {
           this._transport?._detach(this);
-          // An aborted response already closes the transport through
-          // httpSrvRespAbort. Preserve requests dispatched ahead of it.
-          if (this.req.complete) this.req._cancelBody = undefined;
+          // httpSrvRespAbort already closes the transport. A bodyless
+          // request can still be awaiting its completion tick. Closing
+          // its socket here would discard other requests in the pipeline.
+          if (this.req.complete || this.req._uploadId === undefined) this.req._cancelBody = undefined;
           if (!this.req.destroyed) this.req.destroy();
           host.httpSrvRespAbort(this._id);
           this._done();
@@ -791,10 +807,11 @@ export function init(host, handle) {
       }
       proc.nextTick(() => {
         this._emitFinish();
-        if (!this.closed) {
+        proc.nextTick(() => {
+          if (this.closed) return;
           this.closed = this.destroyed = true;
           this.emit("close");
-        }
+        });
       });
     }
   }
