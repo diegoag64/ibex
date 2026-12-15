@@ -11,6 +11,8 @@ pub(super) struct Batch {
     slots: [(u8, Kind); 2],
     arrays: Vec<Literal>,
     join: Option<Join>,
+    packed: bool,
+    shared_bytes: i32,
 }
 
 struct Literal {
@@ -141,11 +143,22 @@ impl Batch {
             *old = kind;
         }
         let slots = [(x, written[x as usize]), (y, written[y as usize])];
+        let join = Join::select(inputs, slots);
+        let packed = join.is_some()
+            && arrays.len() == 1
+            && std::env::var_os("IBEX_JIT_NO_PACKED_BATCH").is_none();
+        let shared_bytes = if packed && std::env::var_os("IBEX_JIT_NO_SHARED_LITERALS").is_none() {
+            arrays[0].storage()
+        } else {
+            0
+        };
         Some(Self {
             tid,
             slots,
-            join: Join::select(inputs, slots),
+            join,
             arrays,
+            packed,
+            shared_bytes,
         })
     }
 
@@ -159,7 +172,13 @@ impl Batch {
             .iter()
             .map(|lit| lit.storage() + SIZE_ARRAY_CELL as i32)
             .sum();
-        (2 * leaves - 1) * PAIR_BYTES + leaves * arrays
+        (2 * leaves - 1) * PAIR_BYTES + leaves * (arrays - self.shared_bytes)
+    }
+
+    // @ref LLP 0032.003#2.3 — the common store precedes the entire
+    // postorder tree, so exclude it from every child displacement.
+    fn reservation(&self, depth: i32) -> i32 {
+        self.shared_bytes + self.bytes(1 << depth)
     }
 
     pub(super) fn prepare(
@@ -184,7 +203,7 @@ impl Batch {
             a.cmp32_ri(SCR0, 2);
             a.jcc(Cc::Ne, retry);
         }
-        let bytes = self.bytes(1 << self.levels());
+        let bytes = self.reservation(self.levels());
         // The weakest free-space bound occurs at the last addition.
         // Leave room for the largest cached cell even after all allocations.
         a.lea(
@@ -202,7 +221,7 @@ impl Batch {
         let young = a.buf.new_label();
         for depth in (2..=self.levels()).rev() {
             a.mov_ri64(SCR0, input(depth));
-            a.mov_ri32(Gpr::Rdi, self.bytes(1 << depth));
+            a.mov_ri32(Gpr::Rdi, self.reservation(depth));
             a.cmp_rm64(SCR0, Gpr::R8, 0);
             a.jcc(Cc::E, call);
         }
@@ -287,7 +306,7 @@ impl Literal {
 
     // Initialize every backing word directly, including spare capacity
     // and odd-length padding. Neither cell is visible during construction.
-    fn write(&self, a: &mut X64Asm<'_>) {
+    fn write_storage(&self, a: &mut X64Asm<'_>) {
         debug_assert_eq!(SVA_OFF_DATA + self.words.len() * 4, self.storage() as usize);
         a.lea_sib(SCR3, R_CAGE, Batch::CURSOR, 1, 0);
         let cap = self.len.max(4) as u64;
@@ -299,6 +318,10 @@ impl Literal {
             a.mov_ri64(SCR1, u64::from(pair[0].0) | (u64::from(pair[1].0) << 32));
             a.mov_mr64(SCR3, (SVA_OFF_DATA + 8 * i) as i32, SCR1);
         }
+    }
+
+    fn write(&self, a: &mut X64Asm<'_>) {
+        self.write_storage(a);
         a.lea(SCR0, Batch::CURSOR, self.storage());
         a.lea_sib(SCR3, R_CAGE, SCR0, 1, 0);
         let kind = ElementsKind::PackedValues as u64;
@@ -333,17 +356,13 @@ pub(super) struct Packed<'a> {
 
 impl Batch {
     pub(super) fn packed(&self) -> Option<Packed<'_>> {
-        let [array] = self.arrays.as_slice() else {
-            return None;
-        };
-        let string = self.join.as_ref()?.dst;
-        if std::env::var_os("IBEX_JIT_NO_PACKED_BATCH").is_some() {
+        if !self.packed {
             return None;
         }
         Some(Packed {
             batch: self,
-            array,
-            string,
+            array: &self.arrays[0],
+            string: self.join.as_ref()?.dst,
         })
     }
 }
@@ -398,15 +417,25 @@ impl Packed<'_> {
         self.headers(a, tid);
         let lit = self.array;
         let len = lit.len as u64;
-        let mut words = vec![u64::from(CELL_SV_ARRAY) | (len.max(4) << 32), len];
-        for pair in lit.words.as_chunks::<2>().0 {
-            words.push(u64::from(pair[0].0) | (u64::from(pair[1].0) << 32));
-        }
-        let desc = lit.storage();
+        let mut words = Vec::new();
+        let desc = lit.storage() - self.batch.shared_bytes;
+        let kind = if desc == 0 {
+            lit.write_storage(a);
+            // Pack proto and storage once for all the descriptors.
+            a.mov32_rr(SCR0, Batch::CURSOR);
+            a.shl_imm(SCR0, 32);
+            a.or_rr(Self::PROTO, SCR0);
+            a.add_ri32(Batch::CURSOR, lit.storage());
+            ElementsKind::SharedSmis
+        } else {
+            words.extend([u64::from(CELL_SV_ARRAY) | (len.max(4) << 32), len]);
+            for pair in lit.words.as_chunks::<2>().0 {
+                words.push(u64::from(pair[0].0) | (u64::from(pair[1].0) << 32));
+            }
+            ElementsKind::PackedValues
+        };
         debug_assert_eq!(desc, words.len() as i32 * 8);
-        words.push(
-            u64::from(CELL_ARRAY) | ((ElementsKind::PackedValues as u64) << 16) | (len << 32),
-        );
+        words.push(u64::from(CELL_ARRAY) | ((kind as u64) << 16) | (len << 32));
         // At most 16 elements, two backing header words and one array
         // header. Keep the final 8-byte lane separate for odd word counts.
         for (i, pair) in words.chunks(2).enumerate() {
@@ -436,9 +465,13 @@ impl Packed<'_> {
                     a.movsd_mr(SCR3, base + i as i32 * 16, DATA[i]);
                 }
             }
-            a.mov_mr32(SCR3, base + desc + ARR_OFF_PROTO as i32, Self::PROTO);
-            a.lea(SCR0, Batch::CURSOR, base);
-            a.mov_mr32(SCR3, base + desc + ARR_OFF_STORAGE as i32, SCR0);
+            if desc == 0 {
+                a.mov_mr64(SCR3, base + ARR_OFF_PROTO as i32, Self::PROTO);
+            } else {
+                a.mov_mr32(SCR3, base + desc + ARR_OFF_PROTO as i32, Self::PROTO);
+                a.lea(SCR0, Batch::CURSOR, base);
+                a.mov_mr32(SCR3, base + desc + ARR_OFF_STORAGE as i32, SCR0);
+            }
             a.movsd_mr(SCR3, base + desc + ARR_OFF_PROPS as i32, Self::PROPS);
             a.movdqu_mr(SCR3, base + record, Self::LEAF);
             let slots = base + record + OBJ_OFF_SLOTS as i32;

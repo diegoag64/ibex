@@ -129,7 +129,7 @@ The async function runner calls the driver synchronously. At the first suspensio
 
 Because `ibex-heap` stores every in-cage pointer as a relocatable 32-bit byte offset (`HeapPtr32`) from `cage_base`:
 - **Saving a turn-boundary snapshot** (when call stack is empty and microtask queue is drained):
-  1. Run `collect_major` to compact all live cells densely into `[old_start, old_ptr)` and promote any `HostArena` strings.
+  1. Run `collect_major` to compact all live cells densely into `[old_start, old_ptr)` and promote any `HostArena` strings. In JIT builds, if any live arrays share integer literal storage, root their owners, materialize private stores, then compact again. The saved image uses the ordinary array kinds on every build.
   2. Reject any reachable `HostCap` values (preventing capability smuggling across snapshots).
   3. Serialize a compact header (`"IBS0"`, checksum, `old_in_b`, `template_ptr`, `old_start`, `old_ptr`) + `ShapeTable` + `AtomTable` + `Intrinsics` offsets + `[0, template_ptr)` + `[old_start, old_ptr)` + live external payloads + compiled `RegExp` source/flags table.
 - **Restoring a snapshot:**

@@ -32,7 +32,7 @@ fn read_array_elem_for_json(
     idx: usize,
 ) -> Result<Value, Value> {
     if !cur_has_props
-        && let Some(v) = read_own_dense_elem(vm, cur_arr, idx)
+        && let Some(v) = crate::array::array_get_dense(vm, cur_arr, idx)
     {
         return Ok(v);
     }
@@ -368,34 +368,6 @@ pub(super) fn stringify_object_fast(
             Ok(true)
         }
     }
-}
-
-#[inline(always)]
-fn read_own_dense_elem(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Option<Value> {
-    let base = vm.heap.cage_base();
-    let arr = unsafe { &*(base.add(arr_ptr.raw() as usize) as *const ArrayCell) };
-    if idx >= arr.header.extra as usize || arr.storage.is_null() {
-        return None;
-    }
-    let ek = (arr.header.meta >> 16) as u16;
-    let st_raw = unsafe { base.add(arr.storage.raw() as usize) };
-    if ek == 0 {
-        let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
-        if idx < da.len as usize {
-            return Some(Value::from_f64(unsafe {
-                *(st_raw.add(16 + idx * 8) as *const f64)
-            }));
-        }
-    } else if ek == 1 || ek == 2 {
-        let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
-        if idx < sva.len as usize {
-            let sv = unsafe { *(st_raw.add(16 + idx * 4) as *const SmallValue) };
-            if sv != SmallValue::EMPTY {
-                return Some(vm.unpack_small_value(sv));
-            }
-        }
-    }
-    None
 }
 
 pub(super) fn stringify_prop_general(

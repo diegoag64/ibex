@@ -954,8 +954,10 @@ fn retained_batches_trace_later_young_writes_across_collections() {
     let code = compile_source(src, &CompileOptions { is_script: true, ..Default::default() }).unwrap();
     let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
     install_runtime_jit(&mut vm, CompileConfig::default(), 4);
+    // Even with one shared backing, each tree needs 63 objects and 32 arrays.
     // Retain more than a nursery. Under stress every allocation already collects.
-    let count = if vm.heap.gc_stress { 2.0 } else { 1600.0 };
+    let nursery = vm.heap.nursery_end - vm.heap.nursery_start;
+    let count = if vm.heap.gc_stress { 2.0 } else { f64::from(nursery / (95 * 24) + 32) };
     vm.set_global("count", Value::from_f64(count)).unwrap();
     vm.collect_minor().unwrap();
     vm.run_module(code).unwrap();
@@ -1008,5 +1010,95 @@ fn packed_siblings_preserve_every_backing_and_child_offset() {
         {
             assert!(key_scan::record::PACKED.get(), "{fields}");
         }
+    }
+}
+
+#[test]
+fn shared_integer_literals_keep_private_lengths_and_detach_on_mutation() {
+    let src = r#"
+        function make(n, x) {
+            if (n == 0) return {data:[3,-1,2], text:"["+x+"]"};
+            return {left:make(n-1,x), right:make(n-1,x)};
+        }
+        function change(op) {
+            const tree=make(3,"abc").left.left;
+            const a=tree.left.data, b=tree.right.data;
+            print(a===b,op(a),JSON.stringify(a),Object.keys(a).join(),b.join());
+        }
+        make(0,"abc"); make(1,"abc");
+        change(a=>a[1]={value:7});
+        change(a=>delete a[0]);
+        change(a=>a.push(9));
+        change(a=>{let v=a.pop(); a.length=4; return v+":"+(2 in a)});
+        change(a=>{a.length=1; a[2]=8; return 1 in a});
+        change(a=>{a.length=0; return a.push(9)});
+        change(a=>a.reverse());
+        change(a=>a.shift());
+        change(a=>a.unshift(4));
+        change(a=>a.fill(7,1));
+        change(a=>a.copyWithin(1,0));
+        change(a=>a.splice(0,1,7));
+        change(a=>a.sort((x,y)=>x-y));
+        change(a=>Object.defineProperty(a,"1",{get(){return 9}})[1]);
+        change(a=>{Object.freeze(a); return Object.isFrozen(a)});
+    "#;
+    check_records(src, |op| matches!(op, Op::NewArrayWithBuffer { .. }));
+}
+
+#[test]
+fn shared_integer_literals_survive_gc_and_snapshot_as_private_arrays() {
+    use crate::{CompileConfig, driver_jit::install_runtime_jit};
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_heap::{ArrayCell, ElementsKind};
+    use ibex_value::Value;
+    use ibex_vm::{VmConfig, restore_snapshot, save_snapshot};
+    let src = r#"
+        function make(n, x) {
+            if (n == 0) return {data:[3,-1,2], text:"["+x+"]"};
+            return {left:make(n-1,x), right:make(n-1,x)};
+        }
+        var a,b,c;
+        make(0,"abc"); make(1,"abc");
+        for(let i=0;i<32;i++) {
+            const t=make(3,"abc").left;
+            a=t.left.left.data; b=t.left.right.data; c=t.right.left.data;
+        }
+        a.pop();
+        function write() { c[1]={value:7} }
+        function check() {
+            a.length=3; b[1]=9;
+            return a!==b && a[1]===-1 && !(2 in a) && b[2]===2 && c[1].value===7;
+        }
+    "#;
+    let code = compile_source(src, &CompileOptions { is_script: true, ..Default::default() }).unwrap();
+    let config = || VmConfig { lockdown: false, ..Default::default() };
+    let mut vm = Vm::new(config()).unwrap();
+    install_runtime_jit(&mut vm, CompileConfig::default(), 4);
+    vm.run_module(code).unwrap();
+    vm.collect_major().unwrap();
+    let storage = |vm: &mut Vm, name| {
+        let ptr = vm.get_global(name).as_ptr().unwrap();
+        let arr = unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<ArrayCell>() };
+        (arr.header.aux(), arr.storage)
+    };
+    let enabled = ["SHARED_LITERALS", "PACKED_BATCH", "OLD_BATCH", "RECORD_BATCH",
+        "RECORD_TREE", "RECORD_BASE", "TEMPLATE_TWO", "LITERAL_SMIS", "REPEAT_CONCAT", "ZERO_PREFIX"]
+        .iter().all(|flag| std::env::var_os(format!("IBEX_JIT_NO_{flag}")).is_none());
+    if !vm.heap.gc_stress && enabled {
+        assert_eq!(storage(&mut vm, "a").0, ElementsKind::SharedSmis as u16);
+        assert_eq!(storage(&mut vm, "a"), storage(&mut vm, "b"));
+        assert_eq!(storage(&mut vm, "a"), storage(&mut vm, "c"));
+    }
+    vm.heap.gc_stress = true;
+    vm.state.gc_stress = 1;
+    vm.call_global("write", &[]).unwrap();
+    vm.collect_minor().unwrap();
+    assert_ne!(storage(&mut vm, "a").1, storage(&mut vm, "c").1);
+    let bytes = save_snapshot(&mut vm).unwrap();
+    let mut copy = restore_snapshot(&bytes, config()).unwrap();
+    for engine in [&mut vm, &mut copy] {
+        assert_eq!(storage(engine, "a").0, ElementsKind::PackedValues as u16);
+        assert_ne!(storage(engine, "a").1, storage(engine, "b").1);
+        assert_eq!(engine.call_global("check", &[]).unwrap(), Value::TRUE);
     }
 }

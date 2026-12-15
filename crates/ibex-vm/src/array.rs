@@ -17,6 +17,9 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
+#[cfg(feature = "jit")]
+pub(crate) mod shared;
+
 /// @ref LLP 0031.002#loop — only the initialized prefix may receive direct map stores.
 pub(crate) const MAP_PREFIX: usize = 65_536;
 
@@ -275,6 +278,10 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
         let mut scope = vm.root_scope();
         let vm = scope.vm();
         let saved = vm.push_root(Value::from_object(arr_ptr));
+        #[cfg(feature = "jit")]
+        if kind == ElementsKind::SharedSmis as u16 {
+            shared::detach(vm, saved, len)?;
+        }
         if kind == (ElementsKind::PackedDouble as u16) {
             let cap = unsafe {
                 let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
@@ -558,6 +565,14 @@ pub fn array_set(
         }
     }
 
+    #[cfg(feature = "jit")]
+    if kind == ElementsKind::SharedSmis as u16
+        && let Err(e) = shared::detach(vm, saved, cur_len)
+    {
+        vm.pop_roots(saved);
+        return Err(e);
+    }
+
     // SmallValueArray path
     let arr_live = vm.root_at(saved).as_ptr().unwrap();
     let st_ptr = unsafe { (*(vm.heap.ptr_to_raw(arr_live) as *const ArrayCell)).storage };
@@ -698,6 +713,10 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) -> Result
         (arr.header.aux(), arr.header.extra)
     };
     if new_len > old_len {
+        #[cfg(feature = "jit")]
+        if kind == ElementsKind::SharedSmis as u16 {
+            return shared::grow(vm, arr_ptr, old_len, new_len);
+        }
         if kind == (ElementsKind::PackedDouble as u16) {
             let saved = vm.push_root(Value::from_object(arr_ptr));
             let res = array_transition_double_to_values(
@@ -730,7 +749,10 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) -> Result
     let props_ptr = unsafe {
         let arr = &mut *(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell);
         arr.header.extra = new_len;
-        if !arr.storage.is_null() {
+        let trim = !arr.storage.is_null();
+        #[cfg(feature = "jit")]
+        let trim = trim && kind != ElementsKind::SharedSmis as u16;
+        if trim {
             let st_raw = vm.heap.ptr_to_raw(arr.storage);
             if arr.header.aux() == (ElementsKind::PackedDouble as u16) {
                 let da = &mut *(st_raw as *mut DoubleArrayCell);

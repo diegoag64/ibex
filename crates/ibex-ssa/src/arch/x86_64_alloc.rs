@@ -713,8 +713,10 @@ impl<'a> X64Emitter<'a> {
             a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, SCR0);
             a.jmp(lbl_done);
 
-            // PackedValues (`ek != 0`): fast push if `len < cap && st_off in nursery && pack_sv_noalloc`!
+            // Only private value stores can be extended in place.
             a.buf.bind(lbl_sv);
+            a.cmp32_ri(SCR1, ibex_heap::ElementsKind::HoleyValues as i32);
+            a.jcc(Cc::A, lbl_slow);
             a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // len
             a.mov_rm32_sib(SCR1, R_CAGE, Gpr::Rdi, 1, 4); // sva->cap
             a.cmp32_rr(SCR0, SCR1);
@@ -1005,8 +1007,10 @@ impl<'a> X64Emitter<'a> {
             a.movq_gpr_xmm(SCR0, F_SCR0);
             a.jmp(lbl_done);
 
-            // PackedValues (`ek != 0`): fast push if `len < cap && st_off in nursery && pack_sv_noalloc`!
+            // Only private value stores can be extended in place.
             a.buf.bind(lbl_sv);
+            a.cmp32_ri(SCR1, ibex_heap::ElementsKind::HoleyValues as i32);
+            a.jcc(Cc::A, lbl_slow);
             a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR3); // save val
             a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // len
             a.mov_rm32_sib(SCR1, R_CAGE, Gpr::Rdi, 1, 4); // sva->cap

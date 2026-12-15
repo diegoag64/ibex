@@ -516,6 +516,8 @@ pub fn save_snapshot_with_prelude_caps(
     vm.shapes.bump_proto_epoch();
     vm.bump_obj_hash_epoch();
     vm.sync_state_from_heap();
+    #[cfg(feature = "jit")]
+    crate::array::shared::prepare_snapshot(vm)?;
     let regexp_ptrs = scan_live_cells_for_snapshot(vm, prelude_caps)?;
 
     let mut w = Writer::new();

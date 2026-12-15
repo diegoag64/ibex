@@ -101,6 +101,9 @@ int ibex_aot_try_array_push(VmState *vm, uint8_t *cage, uint64_t arr, uint64_t v
     memcpy(&pr, ar + 16, 4);
     if (__builtin_expect((m & (0xffu | FLAG_FROZEN)) != CELL_ARRAY || pr != 0u, 0)) return 0;
     uint32_t ek = m >> 16, nl = len + 1u;
+#ifdef IBEX_JIT
+    if (ek > 2u) return 0; /* Shared integer literals detach in array_set. */
+#endif
     if (st != 0u && (ek != 0u || v < FIRST_TAG_BITS)) {
         uint8_t *sp = cage + st;
         uint32_t cap;

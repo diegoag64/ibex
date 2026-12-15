@@ -145,6 +145,9 @@ pub enum ElementsKind {
     PackedValues = 1,
     HoleyValues = 2,
     Dictionary = 3,
+    /// An array-specific length over a read-only SmallValueArray of immediate integers.
+    #[cfg(feature = "jit")]
+    SharedSmis = 4,
 }
 
 /// TypedArray element kinds.
