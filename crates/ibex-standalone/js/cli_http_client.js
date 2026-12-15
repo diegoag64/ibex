@@ -4,6 +4,12 @@ export function init(host, handle) {
   const { modules, proc, Buffer, EventEmitter, SocketImpl, idleSockets } = handle._ctx;
   const net = modules["node:net"];
   const http = modules["node:http"];
+  // @ref LLP 0019.003#52-http-client — replacing a global in an adapter
+  // leaves the built-in module's original constructors intact.
+  for (const key of ["WebSocket","MessageEvent","CloseEvent"]) {
+    const value = globalThis[key];
+    Object.defineProperty(http,key,{get:() => value,enumerable:true,configurable:true});
+  }
   const {channel} = modules["node:diagnostics_channel"];
   const created = channel("http.client.request.created");
   const started = channel("http.client.request.start");

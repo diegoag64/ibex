@@ -948,7 +948,7 @@ fn install_cli_host_inner(
         if standalone {
             let clocks = ["Date", "Intl", "queueMicrotask", "performance"];
             let fetch = ["Request", "Response", "Headers", "FormData", "Blob", "File"];
-            let sockets = ["WebSocket", "CloseEvent", "MessageEvent"];
+            let sockets = ["WebSocket", "CloseEvent", "MessageEvent", "ErrorEvent"];
             let web = fetch.into_iter().chain(sockets);
             let enabled = cfg!(feature = "web-fetch") && enable_web_fetch;
             for name in clocks.into_iter().chain(web.filter(|_| enabled)) {

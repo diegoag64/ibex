@@ -53,7 +53,8 @@ pub use ws_bridge::{
     WsCapError, WsHostActions, install_websocket, install_websocket_with_options,
     set_websocket_host, unregister_websocket_host, ws_create_instance, ws_create_instance_with_cap,
     ws_deliver_binary, ws_deliver_binary_checked, ws_deliver_close, ws_deliver_error,
-    ws_deliver_open, ws_deliver_text, ws_deliver_text_checked, ws_ids_for_cap, ws_prototype,
+    ws_deliver_failure, ws_deliver_open, ws_deliver_text, ws_deliver_text_checked, ws_deliver_written,
+    ws_ids_for_cap, ws_prototype,
 };
 
 use ibex_value::{HeapPtr32, Value};
@@ -388,7 +389,7 @@ pub fn lockdown_web_core_with_options(vm: &mut Vm, freeze_global_this: bool) {
     {
         let ws_slot = vm.web_slot(WEB_SLOT_WS);
         if ws_slot.is_object() {
-            for key in ["WebSocket", "WebSocketProto", "MessageEvent", "CloseEvent"] {
+            for key in ["WebSocket", "WebSocketProto", "MessageEvent", "CloseEvent", "ErrorEvent"] {
                 let a = vm.roots.atoms.intern(key);
                 let v = get_prop_by_atom(vm, ws_slot, a);
                 if v.is_object()

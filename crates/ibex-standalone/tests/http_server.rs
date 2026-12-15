@@ -844,6 +844,8 @@ mod client;
 mod connections;
 #[path = "http_server/response.rs"]
 mod response;
+#[path = "http_server/websocket.rs"]
+mod websocket;
 use client::check_http_client;
 
 // @ref LLP 0019.003#5-http-server — clients send the rest only after JS sees the first bytes.
