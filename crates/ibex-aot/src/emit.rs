@@ -66,6 +66,8 @@ pub struct ModuleCallHints<'a> {
     pub selective_mode: bool,
 }
 
+pub(crate) use emit_call::infer_upval_fn_hints;
+
 pub(crate) struct EmitCtx<'a> {
     pub(crate) view: &'a ModuleView<'a>,
     pub(crate) fa: &'a FuncAnalysis,
@@ -85,6 +87,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) cell_cache: CellCachePlan,
     pub(crate) glicm_plan: GlobalLicmPlan,
     pub(crate) ta_plan: TaOptPlan,
+    pub(crate) entry_upval_regs: Option<[Option<(u8, u32)>; 256]>,
 }
 
 /// Pack a call site for the `ibex_aot_compact_*` helpers (`AOT_SITE_*` in `dispatch_abi.h`).
@@ -400,6 +403,7 @@ pub(super) fn emit_function_inner(
         cell_cache,
         glicm_plan,
         ta_plan,
+        entry_upval_regs: emit_call::compute_entry_upval_regs(fa),
     };
 
     if let Some(Some(twin)) = hints.numeric_twins.get(fn_id as usize) {
