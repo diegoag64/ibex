@@ -66,6 +66,18 @@ const values = [1879617340194654.25, -1566965896481983.25, -0, 5e-324, 1e-7, 1e-
 const object = {1879617340194654.25: 1};
 console.log(values.map(String).join(','), JSON.stringify(values), Object.keys(object)[0], object[values[0]]);
 ` },
+  { name: 'dense-concat-values-and-doubles', src: `
+    const refs = Array.from({length: 520}, (_, i) => ({i}));
+    const nums = Array.from({length: 504}, (_, i) => i + 0.25);
+    nums[0] = -0; nums[1] = NaN;
+    for (const size of [502, 503, 504]) {
+      const joined = refs.concat(nums.slice(0, size));
+      console.log(joined.length, joined[519] === refs[519], Object.is(joined[520], -0),
+                  Number.isNaN(joined[521]), joined[joined.length - 1]);
+    }
+    delete refs[5];
+    console.log(5 in refs.concat(nums), nums.concat("end")[504]);
+  ` },
   { name: 'json-shape-after-tojson', src: `
     const row = {first: 1, second: 2};
     const boxed = Object(3);

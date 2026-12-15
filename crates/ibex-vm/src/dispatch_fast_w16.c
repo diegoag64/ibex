@@ -569,6 +569,25 @@ static int ibex_try_regexp_test_global_fast(
     return 1;
 }
 
+static int copy_concat_values(
+    VmState *vm, uint8_t *cage, uint32_t storage, uint16_t kind, uint32_t len, uint32_t *dst
+) {
+    if (len == 0u) return 1;
+    if (storage == 0u) return 0;
+    uint32_t st_len; memcpy(&st_len, cage + storage + 8, 4);
+    if (st_len < len) return 0;
+    const uint8_t *src = cage + storage + 16;
+    if (kind == 1u) {
+        memcpy(dst, src, (size_t)len * 4u);
+        return 1;
+    }
+    for (uint32_t i = 0u; i < len; i++) {
+        double value; memcpy(&value, src + (size_t)i * 8u, 8);
+        if (!try_pack_sv_fast(vm, cage, f64_to_u64(value), &dst[i])) return 0;
+    }
+    return 1;
+}
+
 /* @ref LLP 0007.018#24-graphql-engine--postcss-gval-regexpprototypetest172--dense-arrayprototypeconcat46-dispatch_fast_w16c-dispatch_objincc-dispatch_nativec — dense 1-arg Array.prototype.concat(46) C fast path */
 static int ibex_try_array_concat_fast(
     VmState *vm,
@@ -596,9 +615,7 @@ static int ibex_try_array_concat_fast(
     uint32_t ap_meta; memcpy(&ap_meta, ap, 4);
     uint64_t ctor_v;
     if (!inline_read_own_slot(cage, ap, ap_meta >> 16, vm->array_ctor_slot, &ctor_v)
-        || (ctor_v & PTAG_MASK) != PTAG_OBJECT) return 0;
-    uint64_t chdr; memcpy(&chdr, cage + (uint32_t)ctor_v, 8);
-    if (((uint32_t)chdr & 0xffu) != CELL_NATIVE_FN || (uint32_t)(chdr >> 32) != 30u) return 0;
+        || ctor_v != (PTAG_OBJECT | (uint64_t)vm->array_ctor)) return 0;
 
     uint64_t arg = slow_args[0];
     int arg_is_arr = 0;
@@ -621,8 +638,9 @@ static int ibex_try_array_concat_fast(
             return 0;
         }
     }
+    /* At 1024 elements a source iteration must charge runtime fuel. */
+    if (l0 > 1023u || l1 > 1023u - l0) return 0;
     uint32_t total = l0 + l1;
-    if (total > 128u) return 0;
     if (total == 0u) {
         if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < 24u) return 0;
         uint32_t aoff = vm->nursery_ptr; vm->nursery_ptr = aoff + 24u;
@@ -634,48 +652,25 @@ static int ibex_try_array_concat_fast(
         *out_res = PTAG_OBJECT | (uint64_t)aoff;
         return 1;
     }
-    uint32_t out_svs[128];
-    if (l0 > 0u) {
-        if (s0 == 0u) return 0;
-        const uint8_t *st0 = cage + s0;
-        uint32_t st0_len; memcpy(&st0_len, st0 + 8, 4);
-        if (st0_len < l0) return 0;
-        if (ek0 == 1u) {
-            memcpy(out_svs, st0 + 16, (size_t)l0 * 4u);
-        } else {
-            for (uint32_t i = 0u; i < l0; i++) {
-                double dv; memcpy(&dv, st0 + 16 + (size_t)i * 8u, 8);
-                if (!try_pack_sv_fast(vm, cage, f64_to_u64(dv), &out_svs[i])) return 0;
-            }
-        }
-    }
-    if (arg_is_arr) {
-        if (l1 > 0u) {
-            if (s1 == 0u) return 0;
-            const uint8_t *st1 = cage + s1;
-            uint32_t st1_len; memcpy(&st1_len, st1 + 8, 4);
-            if (st1_len < l1) return 0;
-            if (ek1 == 1u) {
-                memcpy(out_svs + l0, st1 + 16, (size_t)l1 * 4u);
-            } else {
-                for (uint32_t i = 0u; i < l1; i++) {
-                    double dv; memcpy(&dv, st1 + 16 + (size_t)i * 8u, 8);
-                    if (!try_pack_sv_fast(vm, cage, f64_to_u64(dv), &out_svs[l0 + i])) return 0;
-                }
-            }
-        }
-    } else {
-        if (!try_pack_sv_fast(vm, cage, arg, &out_svs[l0])) return 0;
-    }
     uint32_t st_sz = (16u + total * 4u + 7u) & ~7u;
     if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < st_sz + 24u) return 0;
     uint32_t np = vm->nursery_ptr;
     vm->nursery_ptr = np + st_sz + 24u;
     uint8_t *nst = cage + np;
+    uint32_t *slots = (uint32_t *)(nst + 16);
+    /* No safepoints until publication. Boxed doubles bump the same nursery frontier. */
+    int copied = copy_concat_values(vm, cage, s0, ek0, l0, slots);
+    if (copied) {
+        copied = arg_is_arr ? copy_concat_values(vm, cage, s1, ek1, l1, slots + l0)
+                            : try_pack_sv_fast(vm, cage, arg, slots + l0);
+    }
+    if (!copied) {
+        vm->nursery_ptr = np;
+        return 0;
+    }
     uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)total << 32);
     uint32_t z = 0u;
     memcpy(nst, &sw0, 8); memcpy(nst + 8, &total, 4); memcpy(nst + 12, &z, 4);
-    memcpy(nst + 16, out_svs, (size_t)total * 4u);
     uint32_t aoff = np + st_sz;
     uint8_t *na = cage + aoff;
     uint64_t aw0 = (uint64_t)CELL_ARRAY | (1ull << 16) | ((uint64_t)total << 32);
