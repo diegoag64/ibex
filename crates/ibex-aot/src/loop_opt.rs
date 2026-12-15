@@ -741,5 +741,5 @@ pub(crate) struct LoopHelpers {
     pub code: String,
 }
 
-pub use loop_opt_emit::canonical_f64_bits;
-pub(crate) use loop_opt_emit::{emit_counted_loop, emit_live_spill_line, emit_unboxed_body};
+pub use loop_opt_emit::{canonical_f64_bits, emit_counted_loop};
+pub(crate) use loop_opt_emit::{emit_counted_loop_with_helpers, emit_live_spill_line, emit_unboxed_body};

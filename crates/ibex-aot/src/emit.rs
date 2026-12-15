@@ -21,7 +21,7 @@ use crate::emit_ic::{
     GetByIdCsePlan, emit_array_push, emit_dense_array_load, emit_get_by_id, emit_get_by_val, emit_get_global_by_id,
     emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
 };
-use crate::loop_opt::{canonical_f64_bits, emit_counted_loop};
+use crate::loop_opt::{canonical_f64_bits, emit_counted_loop_with_helpers};
 use crate::num_opt::{
     GlobalLicmPlan, KnownNumPlan, emit_abs_eq, emit_glicm_decls, emit_glicm_entry_reset,
     emit_glicm_invalidate, emit_glicm_preheader, emit_jcmp, emit_jstrict, emit_num_binop,
@@ -392,7 +392,7 @@ pub fn emit_function(
             top_test: Some(TopTest::Cell { .. }), ..
         }));
         let mut emit_loop = |out: &mut String, cl| {
-            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, &mut helpers);
+            emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(&mut helpers));
         };
         if let Some(cl) = counted && captured {
             emit_loop(out, cl);
