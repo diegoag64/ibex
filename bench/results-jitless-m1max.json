@@ -15216,5 +15216,1116 @@
         [[96.0,107.961709,104.7129999999905],[108.0,120.09608399999999,116.60100000001128]]
       ]
     }
+  },
+  "native_dispatch_profiles_and_trials": {
+    "source": "548d4f6e20fd7412aee9f55b5e20a773d49dc647",
+    "prototype_commits": {
+      "hoist": "55b82e502246e8d527f2d84ce9792d8f5f4aa145",
+      "reuse": "ef0f4b532602ee30e22dfeb5acd2290bb4566a2d",
+      "block": "ab74b55930cbd2464046fb15ba465ea1ba5fd916",
+      "counts": "7b8668282e154f8b1b97dddd067d0ac34015c14e",
+      "shared-frame": "2442919b78b125299db46c00494733e9eef57fa2",
+      "simple-fill": "5d78a6aa75a61778803a363d764cba3abff8debf",
+      "shared-simple": "bc4afebce9a8bddefe10c22da6f135f82e191642",
+      "fields": "65d4c7c48abe9cf1900bede18342300fec53ec79",
+      "globals": "13a0f2dd3c6a5afd70491411716ad3b59bbebdab",
+      "fields-globals": "df7272046e4ca2e83d3fca642993993aad00848d",
+      "fields-count": "38ba22ad2f66a122115ec3d443382fca9f97dddc",
+      "fields-globals-count": "b27eb5d687798d9114ca2519c189851e46056097",
+      "archive": "e3e1827f7b4e6a294c0d58c3ba6a610e652ce22d"
+    },
+    "method": "Fresh processes on Apple M1 Max, no JIT or native compilation of guest code. Each process must return the pinned application checksum. Raw values are [in-app milliseconds, process elapsed milliseconds, process CPU milliseconds]. Speedups are median paired ratios per workload, aggregated by equal-weight geometric mean. The 95% intervals resample 10,000 whole rounds with seed 350765. Four variants use a rotated Williams design, offset by app. Two or three variants cycle through their permutations shuffled with seed 731843, offset by app. Other CPU-intensive builds ran on this machine during these experiments.",
+    "profile_method": "Apple Time Profiler, 1 ms samples on the release interpreter. Repeat the same benchmark operations for 120 spatial, 70 MiniSearch and 85 protocols iterations. Verify each application checksum. Resolve sampled PCs with a release linker map and a DWARF line-table rebuild of the dispatch C object. The linker-map binary and the profiled release have identical executable text, and the line-table object and original dispatch object also have identical executable text. Source line zero counts toward its file but is excluded from top_dispatch_lines. Sample counts cover all symbolized leaf frames, including startup and runtime work.",
+    "release_text_sha256": "1aad054fc068211c54e3efaba92af231567d22c88b6be3fa178088f6b271f02d",
+    "profile": {
+      "protocols-msgpack-xml-csv": {
+        "samples": 16105,
+        "dispatch_samples": 12563,
+        "dispatch_by_source_file": {
+          "dispatch_call.inc.c": 1033,
+          "dispatch_obj.inc.c": 2184,
+          "dispatch_shared.inc.c": 3047,
+          "dispatch.c": 1578,
+          "dispatch_abi.h": 2246,
+          "dispatch_arith.inc.c": 2194,
+          "dispatch_fast_inline.h": 281
+        },
+        "top_dispatch_lines": [
+          [
+            "dispatch_abi.h",
+            512,
+            606
+          ],
+          [
+            "dispatch.c",
+            1040,
+            389
+          ],
+          [
+            "dispatch_shared.inc.c",
+            1041,
+            290
+          ],
+          [
+            "dispatch_shared.inc.c",
+            984,
+            237
+          ],
+          [
+            "dispatch_abi.h",
+            606,
+            206
+          ],
+          [
+            "dispatch_obj.inc.c",
+            47,
+            189
+          ],
+          [
+            "dispatch_obj.inc.c",
+            45,
+            177
+          ],
+          [
+            "dispatch_abi.h",
+            615,
+            166
+          ],
+          [
+            "dispatch_obj.inc.c",
+            51,
+            142
+          ],
+          [
+            "dispatch_obj.inc.c",
+            44,
+            137
+          ],
+          [
+            "dispatch_shared.inc.c",
+            510,
+            129
+          ],
+          [
+            "dispatch_obj.inc.c",
+            48,
+            128
+          ],
+          [
+            "dispatch_obj.inc.c",
+            53,
+            125
+          ],
+          [
+            "dispatch_abi.h",
+            1028,
+            125
+          ],
+          [
+            "dispatch_call.inc.c",
+            351,
+            110
+          ],
+          [
+            "dispatch_shared.inc.c",
+            1149,
+            101
+          ],
+          [
+            "dispatch_arith.inc.c",
+            171,
+            87
+          ],
+          [
+            "dispatch.c",
+            1164,
+            86
+          ],
+          [
+            "dispatch_arith.inc.c",
+            379,
+            85
+          ],
+          [
+            "dispatch_obj.inc.c",
+            116,
+            84
+          ],
+          [
+            "dispatch_arith.inc.c",
+            399,
+            83
+          ],
+          [
+            "dispatch_arith.inc.c",
+            77,
+            81
+          ],
+          [
+            "dispatch.c",
+            1265,
+            79
+          ],
+          [
+            "dispatch_obj.inc.c",
+            59,
+            78
+          ],
+          [
+            "dispatch_obj.inc.c",
+            60,
+            78
+          ]
+        ],
+        "top_sampled_symbols": {
+          "_ibex_dispatch_enter": 12563,
+          "_ibex_try_call_native_body": 608,
+          "_ibex_try_call_native_fast": 513,
+          "_ibex_call_dataview_fast_ool": 285,
+          "_ibex_try_get_by_id_prim": 213,
+          "_ibex_pic_get_obj_non_obj_ool": 143,
+          "__RINvMNtNtCs4mjwvLI21Hq_9ibex_heap2gc11gc_snapshotNtB5_4Heap11scan_cheneyKb0_EB7_": 138,
+          "external: _platform_memmove": 108,
+          "_ibex_try_getter_entry": 79,
+          "_ibex_try_add_str_fast": 78,
+          "_inline_by_val_lookup_2way": 74,
+          "_ibex_try_mega_get_key": 70,
+          "_ibex_try_get_non_obj_cell": 64,
+          "__RNvMs0_NtCsgfwrpAG7RfO_7ibex_vm11regexp_execNtNtB7_6regexp14CompiledRegExp8exec_ops": 62,
+          "_inline_by_val_get_read": 59,
+          "_ibex_try_array_push_fast": 54,
+          "_ibex_rt_instanceof_fast": 49,
+          "_ibex_try_call_builtin_extra": 44,
+          "_str_key_eq_1b": 42,
+          "_ibex_try_call_extra_fast": 36
+        },
+        "profile_input_sha256": "107fe7d6ef09f32dca6630e0115ab9043346cc8c22e9d1c69f9cb1e8d4b63c99"
+      },
+      "spatial-delaunay-rbush": {
+        "samples": 13334,
+        "dispatch_samples": 12802,
+        "dispatch_by_source_file": {
+          "dispatch_arith.inc.c": 3880,
+          "dispatch_abi.h": 1967,
+          "dispatch_fast_inline.h": 1627,
+          "dispatch.c": 2106,
+          "dispatch_obj.inc.c": 1787,
+          "dispatch_shared.inc.c": 833,
+          "dispatch_call.inc.c": 602
+        },
+        "top_dispatch_lines": [
+          [
+            "dispatch.c",
+            1040,
+            1071
+          ],
+          [
+            "dispatch_arith.inc.c",
+            431,
+            450
+          ],
+          [
+            "dispatch_fast_inline.h",
+            1367,
+            441
+          ],
+          [
+            "dispatch_abi.h",
+            512,
+            341
+          ],
+          [
+            "dispatch_obj.inc.c",
+            116,
+            250
+          ],
+          [
+            "dispatch_abi.h",
+            849,
+            240
+          ],
+          [
+            "dispatch_fast_inline.h",
+            1355,
+            229
+          ],
+          [
+            "dispatch_obj.inc.c",
+            129,
+            213
+          ],
+          [
+            "dispatch_fast_inline.h",
+            1350,
+            206
+          ],
+          [
+            "dispatch_arith.inc.c",
+            115,
+            206
+          ],
+          [
+            "dispatch_arith.inc.c",
+            109,
+            203
+          ],
+          [
+            "dispatch_obj.inc.c",
+            123,
+            178
+          ],
+          [
+            "dispatch_arith.inc.c",
+            399,
+            173
+          ],
+          [
+            "dispatch_arith.inc.c",
+            105,
+            165
+          ],
+          [
+            "dispatch_arith.inc.c",
+            16,
+            161
+          ],
+          [
+            "dispatch_call.inc.c",
+            595,
+            143
+          ],
+          [
+            "dispatch_abi.h",
+            871,
+            143
+          ],
+          [
+            "dispatch_abi.h",
+            853,
+            141
+          ],
+          [
+            "dispatch_obj.inc.c",
+            119,
+            122
+          ],
+          [
+            "dispatch_arith.inc.c",
+            77,
+            122
+          ],
+          [
+            "dispatch_obj.inc.c",
+            45,
+            120
+          ],
+          [
+            "dispatch_call.inc.c",
+            351,
+            118
+          ],
+          [
+            "dispatch_obj.inc.c",
+            48,
+            106
+          ],
+          [
+            "dispatch_fast_inline.h",
+            1361,
+            103
+          ],
+          [
+            "dispatch.c",
+            1265,
+            102
+          ]
+        ],
+        "top_sampled_symbols": {
+          "_ibex_dispatch_enter": 12802,
+          "_ibex_try_call_native_fast": 304,
+          "_ibex_try_array_push_fast": 63,
+          "_inline_arr_sv_put_fast": 26,
+          "_ibex_try_get_non_obj_cell": 22,
+          "_ibex_pic_get_obj_non_obj_ool": 18,
+          "external: _platform_memmove": 17,
+          "_ibex_try_call_extra_fast": 9,
+          "_OUTLINED_FUNCTION_12": 8,
+          "_ibex_try_array_slice_fast": 5,
+          "_OUTLINED_FUNCTION_0": 5,
+          "_OUTLINED_FUNCTION_1": 4,
+          "__RINvMNtNtCs4mjwvLI21Hq_9ibex_heap2gc11gc_snapshotNtB5_4Heap11scan_cheneyKb0_EB7_": 3,
+          "_ibex_try_call_w16_fast": 3,
+          "__RNvYINtNtNtCs4mjwvLI21Hq_9ibex_heap2gc11gc_snapshot4EvacKb0_ENtNtB9_12gc_telemetry11SlotVisitor11visit_valueB9_": 3,
+          "_ibex_try_construct_fast": 2,
+          "_ibex_dispatch_enter.cold.1": 2,
+          "_ibex_try_iter_next_raw": 2,
+          "_OUTLINED_FUNCTION_9": 2,
+          "_ibex_slow_construct": 2
+        },
+        "profile_input_sha256": "46d8de0b92992a8fe957ad8ad806e1b3e70ee9c9d3898451bb82986f603a67c5"
+      },
+      "search-etl-minisearch": {
+        "samples": 17701,
+        "dispatch_samples": 13123,
+        "dispatch_by_source_file": {
+          "dispatch_shared.inc.c": 1424,
+          "dispatch_obj.inc.c": 2232,
+          "dispatch_arith.inc.c": 3650,
+          "dispatch.c": 2210,
+          "dispatch_fast_inline.h": 691,
+          "dispatch_abi.h": 2136,
+          "dispatch_call.inc.c": 780
+        },
+        "top_dispatch_lines": [
+          [
+            "dispatch_abi.h",
+            512,
+            797
+          ],
+          [
+            "dispatch_arith.inc.c",
+            77,
+            401
+          ],
+          [
+            "dispatch.c",
+            1389,
+            390
+          ],
+          [
+            "dispatch.c",
+            1040,
+            337
+          ],
+          [
+            "dispatch_obj.inc.c",
+            116,
+            282
+          ],
+          [
+            "dispatch_obj.inc.c",
+            129,
+            210
+          ],
+          [
+            "dispatch_call.inc.c",
+            351,
+            178
+          ],
+          [
+            "dispatch_arith.inc.c",
+            428,
+            144
+          ],
+          [
+            "dispatch.c",
+            1265,
+            127
+          ],
+          [
+            "dispatch_arith.inc.c",
+            379,
+            119
+          ],
+          [
+            "dispatch_abi.h",
+            509,
+            115
+          ],
+          [
+            "dispatch_obj.inc.c",
+            47,
+            110
+          ],
+          [
+            "dispatch_call.inc.c",
+            595,
+            103
+          ],
+          [
+            "dispatch_abi.h",
+            849,
+            100
+          ],
+          [
+            "dispatch_arith.inc.c",
+            105,
+            96
+          ],
+          [
+            "dispatch_obj.inc.c",
+            45,
+            95
+          ],
+          [
+            "dispatch_shared.inc.c",
+            67,
+            94
+          ],
+          [
+            "dispatch_fast_inline.h",
+            1355,
+            92
+          ],
+          [
+            "dispatch_fast_inline.h",
+            1350,
+            89
+          ],
+          [
+            "dispatch_arith.inc.c",
+            8,
+            89
+          ],
+          [
+            "dispatch_obj.inc.c",
+            51,
+            88
+          ],
+          [
+            "dispatch_shared.inc.c",
+            1041,
+            85
+          ],
+          [
+            "dispatch_arith.inc.c",
+            431,
+            83
+          ],
+          [
+            "dispatch_arith.inc.c",
+            14,
+            80
+          ],
+          [
+            "dispatch_abi.h",
+            1028,
+            79
+          ]
+        ],
+        "top_sampled_symbols": {
+          "_ibex_dispatch_enter": 13123,
+          "_ibex_try_coll_lookup_fast": 849,
+          "_ibex_try_iter_next_raw": 746,
+          "_ibex_pic_get_obj_non_obj_ool": 375,
+          "_ibex_str_eq_same_len": 337,
+          "_ibex_try_call_native_fast": 188,
+          "_ibex_try_call_coll_fast": 186,
+          "_ibex_try_call_native_body": 135,
+          "__RINvMNtNtCs4mjwvLI21Hq_9ibex_heap2gc11gc_snapshotNtB5_4Heap11scan_cheneyKb0_EB7_": 105,
+          "_ibex_try_object_assign_fast": 103,
+          "external: _platform_memmove": 83,
+          "_ibex_try_get_non_obj_cell": 82,
+          "_w25_sort_kv_stable": 76,
+          "_inline_try_str_split_fast": 66,
+          "_OUTLINED_FUNCTION_12": 64,
+          "_str_key_eq_1b": 58,
+          "_inline_by_val_str_eq": 58,
+          "_coll_hash_sv_1b_or_num": 56,
+          "_ibex_try_iter_open_fast": 50,
+          "_ibex_try_has_own_fast": 43
+        },
+        "profile_input_sha256": "c1e60760f6ec2c0cd6f4395b81cacd12939f0c1f1490f9e37a745dd03fe986cf"
+      }
+    },
+    "clang_dispatch_flags": {
+      "control": [],
+      "dup32": [
+        "-mllvm=-tail-dup-indirect-size=32"
+      ],
+      "dup128": [
+        "-mllvm=-tail-dup-indirect-size=128"
+      ],
+      "align32": [
+        "-mllvm=-align-all-nofallthru-blocks=5"
+      ],
+      "dup32align": [
+        "-mllvm=-tail-dup-indirect-size=32",
+        "-mllvm=-align-all-nofallthru-blocks=5"
+      ]
+    },
+    "dispatch_objects": {
+      "control": {
+        "object_sha256": "6071efd2cf07a3cb50e707c530ac89a4d3bc168df5876a6f02af771232f4c032",
+        "object_bytes": 110976,
+        "code_bytes": 88068
+      },
+      "dup32": {
+        "object_sha256": "6071efd2cf07a3cb50e707c530ac89a4d3bc168df5876a6f02af771232f4c032",
+        "object_bytes": 110976,
+        "code_bytes": 88068
+      },
+      "dup128": {
+        "object_sha256": "6071efd2cf07a3cb50e707c530ac89a4d3bc168df5876a6f02af771232f4c032",
+        "object_bytes": 110976,
+        "code_bytes": 88068
+      },
+      "align32": {
+        "object_sha256": "e4046a019f9efdca693250c68a4b49e829d155e5e7b6d114bb55a5b9d3124be8",
+        "object_bytes": 130824,
+        "code_bytes": 107876
+      },
+      "dup32align": {
+        "object_sha256": "e4046a019f9efdca693250c68a4b49e829d155e5e7b6d114bb55a5b9d3124be8",
+        "object_bytes": 130824,
+        "code_bytes": 107876
+      }
+    },
+    "alignment": {
+      "rounds": 10,
+      "raw_variant_order": [
+        "control",
+        "align32"
+      ],
+      "runtime_sha256": {
+        "control": "6830665da4561885076e4d54f1e647129599cd8c1428241d086a674bc08b710a",
+        "align32": "77e1e168a8666a8f17af8ecfe231f11fb2c5603a3521d14f42bb36452a308362"
+      },
+      "bytecode_sha256": {
+        "control": {
+          "exact3-shop-page": "7f6b3817cb34ce0fa4723fb5b20fee739c0b36b8575a360b60d3ebe7c9749346",
+          "server-access-log": "7b4611eaebc078e53c88bc79181b9f4a2c78632e67991ad148dfbc41a633f5d4",
+          "server-position-feed": "1cf905512932e76264175ec0765d27a10ad49d82efe378f7494696170c941dab",
+          "react-tsx-native": "c3010c1c9d8c598e676c2b35021af441ddfb78b5709965b7488d79f87c1202fb",
+          "edge-api-hono": "4ea7f726f9809e574b0743bc822da89bd0013e7a4c134f4efe6bdf054c8dd334",
+          "graphql-engine": "d1ad19a28beb5c684f661849af070bed90189bc0b50fb3f44b2f2926f98e1126",
+          "react-dom-ssr": "c6966d8d8177940f5b4d5b993789c993c6f5dc22ec802e9ca64bdc6b7379c6af",
+          "search-etl-minisearch": "4a289b17dc45a248bca33c5634178e234d7754fd260c8c4fdcfcec22c9e6b09c",
+          "css-linter-postcss": "8f2c13e7b6beb8021fb8a34a898abb02ae99dd3f64c21203193a5fa2d9bf823f",
+          "prettier-format-js": "54fca6cdcafb11ad97a007ba3e015b54c9505e8eed3904aeb84360fc66f162d5",
+          "async-sse-pipeline": "bd7167111b186246360f93523eb3da01b24230860f32ccc055662a8ee72ae6ab",
+          "protocols-msgpack-xml-csv": "405344e9cba762a58c2e17287e8bf68c03f49328ae168b939a4cfccf4f0685af",
+          "spatial-delaunay-rbush": "b9c21d7bab134aab6133089b85aed0ce92370a35be6a3e180899b232ee557e5d"
+        },
+        "align32": {
+          "exact3-shop-page": "7f6b3817cb34ce0fa4723fb5b20fee739c0b36b8575a360b60d3ebe7c9749346",
+          "server-access-log": "7b4611eaebc078e53c88bc79181b9f4a2c78632e67991ad148dfbc41a633f5d4",
+          "server-position-feed": "1cf905512932e76264175ec0765d27a10ad49d82efe378f7494696170c941dab",
+          "react-tsx-native": "c3010c1c9d8c598e676c2b35021af441ddfb78b5709965b7488d79f87c1202fb",
+          "edge-api-hono": "4ea7f726f9809e574b0743bc822da89bd0013e7a4c134f4efe6bdf054c8dd334",
+          "graphql-engine": "d1ad19a28beb5c684f661849af070bed90189bc0b50fb3f44b2f2926f98e1126",
+          "react-dom-ssr": "c6966d8d8177940f5b4d5b993789c993c6f5dc22ec802e9ca64bdc6b7379c6af",
+          "search-etl-minisearch": "4a289b17dc45a248bca33c5634178e234d7754fd260c8c4fdcfcec22c9e6b09c",
+          "css-linter-postcss": "8f2c13e7b6beb8021fb8a34a898abb02ae99dd3f64c21203193a5fa2d9bf823f",
+          "prettier-format-js": "54fca6cdcafb11ad97a007ba3e015b54c9505e8eed3904aeb84360fc66f162d5",
+          "async-sse-pipeline": "bd7167111b186246360f93523eb3da01b24230860f32ccc055662a8ee72ae6ab",
+          "protocols-msgpack-xml-csv": "405344e9cba762a58c2e17287e8bf68c03f49328ae168b939a4cfccf4f0685af",
+          "spatial-delaunay-rbush": "b9c21d7bab134aab6133089b85aed0ce92370a35be6a3e180899b232ee557e5d"
+        }
+      },
+      "checks": {
+        "exact3-shop-page": "1834000098",
+        "server-access-log": "306537848",
+        "server-position-feed": "-994722320",
+        "react-tsx-native": "patches=3258 html=79050 snap=205 tick=25",
+        "edge-api-hono": "ok=300 err=60 bytes=136475 db=1040",
+        "graphql-engine": "nodes=684 err=0 bytes=216600",
+        "react-dom-ssr": "ssr=127286 static=273841 tick=25",
+        "search-etl-minisearch": "hits=19800 bytes=66756 facets=data=60,infra=30,lang=60,security=120,web=90",
+        "css-linter-postcss": "len=104428 imp=108 vend=150 hex=628 dup=0 unused=3",
+        "prettier-format-js": "len=17270 lines=705 head=export async function handle_0(r",
+        "async-sse-pipeline": "streams=16 text=20040 tc=256 ok=256 chk=899424",
+        "protocols-msgpack-xml-csv": "mp=262356/18000 xml=350/51373/90655 csv=350/90655",
+        "spatial-delaunay-rbush": "tri=8976 hull=22 near=1346504 verts=6896 hits=11025"
+      },
+      "paired_control_over_variant": {
+        "align32": {
+          "processing": {
+            "geomean": 1.00843,
+            "geomean_95pct_interval": [
+              0.969142,
+              1.075377
+            ],
+            "median_paired_speedup_by_app": {
+              "exact3-shop-page": 0.918001,
+              "server-access-log": 0.930955,
+              "server-position-feed": 1.016386,
+              "react-tsx-native": 1.006877,
+              "edge-api-hono": 0.995644,
+              "graphql-engine": 1.089877,
+              "react-dom-ssr": 0.901832,
+              "search-etl-minisearch": 1.06378,
+              "css-linter-postcss": 1.047467,
+              "prettier-format-js": 0.995823,
+              "async-sse-pipeline": 0.981595,
+              "protocols-msgpack-xml-csv": 1.213912,
+              "spatial-delaunay-rbush": 0.985569
+            }
+          },
+          "process_wall": {
+            "geomean": 1.008217,
+            "geomean_95pct_interval": [
+              0.979871,
+              1.04781
+            ],
+            "median_paired_speedup_by_app": {
+              "exact3-shop-page": 0.99441,
+              "server-access-log": 0.910816,
+              "server-position-feed": 0.998307,
+              "react-tsx-native": 1.007403,
+              "edge-api-hono": 1.032512,
+              "graphql-engine": 1.097819,
+              "react-dom-ssr": 0.92489,
+              "search-etl-minisearch": 1.053186,
+              "css-linter-postcss": 0.98531,
+              "prettier-format-js": 0.976591,
+              "async-sse-pipeline": 1.107921,
+              "protocols-msgpack-xml-csv": 1.117293,
+              "spatial-delaunay-rbush": 0.928447
+            }
+          },
+          "process_cpu": {
+            "geomean": 0.995888,
+            "geomean_95pct_interval": [
+              0.992422,
+              1.0024
+            ],
+            "median_paired_speedup_by_app": {
+              "exact3-shop-page": 1.003078,
+              "server-access-log": 0.996893,
+              "server-position-feed": 0.996859,
+              "react-tsx-native": 0.988035,
+              "edge-api-hono": 1.002585,
+              "graphql-engine": 0.99696,
+              "react-dom-ssr": 1.000219,
+              "search-etl-minisearch": 0.998547,
+              "css-linter-postcss": 1.002647,
+              "prettier-format-js": 0.985806,
+              "async-sse-pipeline": 0.983934,
+              "protocols-msgpack-xml-csv": 1.006073,
+              "spatial-delaunay-rbush": 0.98526
+            }
+          }
+        }
+      },
+      "raw_ms_by_app": {
+        "exact3-shop-page": [
+          [[1.11014375,410.468417,98.70799999999998],[1.18117135,418.15608299999997,98.33399999999999]],
+          [[1.6740489500000002,171.97825,94.68999999999828],[1.6603531249999999,156.580791,97.59700000000026]],
+          [[1.3993625,143.45137499999998,95.86400000000184],[1.5615541625,153.25995799999998,95.63900000000048]],
+          [[1.4022812500000001,134.5005,95.2299999999997],[1.7121734375,171.041042,98.11200000000176]],
+          [[1.6304421875,157.149917,95.6029999999981],[1.5231416750000002,156.025917,94.41700000000309]],
+          [[2.2024255249999998,268.847834,98.77700000000056],[2.9971307375,263.0595,96.89800000000237]],
+          [[4.6977474,459.298542,99.95499999999913],[5.516890624999999,489.820041,98.55499999999795]],
+          [[5.018080725,501.524458,96.84700000000346],[5.8468474,573.825167,99.31599999999906]],
+          [[5.3859375,506.15433299999995,101.1430000000022],[3.1784567749999995,401.43725,102.31600000000628]],
+          [[6.67904635,700.956416,98.05699999999095],[4.6660974,519.251416,97.52099999999864]]
+        ],
+        "server-access-log": [
+          [[2.4692494750000002,220.02266699999998,193.13599999999997],[2.7654166625000003,248.34525,191.649]],
+          [[3.1906171874999996,288.44291699999997,193.85000000000147],[3.4628187500000003,313.42125,198.23900000000006]],
+          [[3.8081510375,356.307083,198.76299999999912],[3.5547484375,317.82849999999996,195.9699999999982]],
+          [[3.3280651000000008,306.789083,195.10300000000137],[4.1266953125,367.683875,196.13099999999739]],
+          [[4.154424475,366.25145799999996,195.9220000000017],[3.8588223999999998,374.30725,195.92799999999698]],
+          [[3.9748349,356.388125,198.09799999999723],[4.226227087500001,395.403709,200.26100000000423]],
+          [[15.632704175,1300.607916,198.240999999999],[11.7667651125,1042.5884999999998,198.81400000000227]],
+          [[8.734803125000001,888.366958,197.74100000000772],[10.4835791625,990.330833,198.40199999999132]],
+          [[8.145323950000002,760.924584,197.42099999999675],[9.648243237500001,964.2584589999999,198.5429999999968]],
+          [[12.16368385,1164.0976249999999,199.31800000000078],[10.6741671875,1019.358292,198.51800000000398]]
+        ],
+        "server-position-feed": [
+          [[6.763311462500001,566.5900829999999,442.887],[6.883613025000001,585.9722919999999,445.1500000000001]],
+          [[7.317453125,613.0414999999999,444.89400000000137],[6.6343947875,582.222667,439.83799999999854]],
+          [[8.250289587500001,716.172708,446.55300000000176],[9.1689041625,768.2523749999999,449.53300000000064]],
+          [[12.275588537500001,1034.303416,443.9539999999964],[9.5376927125,795.543375,442.87800000000277]],
+          [[14.3062067625,1195.940625,445.1759999999987],[13.6029671875,1182.96175,449.29400000000254]],
+          [[10.069040625000001,902.42075,446.9229999999975],[10.7781958375,906.877209,440.9779999999977]],
+          [[33.7671567625,2769.996417,459.0290000000037],[30.635589574999994,2511.5437079999997,451.16999999999985]],
+          [[18.897640099999997,1643.114458,443.6740000000041],[25.667884375,2258.8174169999998,449.742000000001]],
+          [[18.726884375,1657.432875,450.8359999999989],[22.3097125,1935.7368749999998,452.4350000000079]],
+          [[32.541615099999994,2691.3635,448.4710000000054],[30.984709887500003,2687.256916,449.70699999999744]]
+        ],
+        "react-tsx-native": [
+          [[45.584666625000004,752.234792,596.3489999999998],[46.784416625,771.038917,605.146]],
+          [[52.596164062499994,864.450292,606.9910000000003],[56.8647995,935.90175,615.0489999999998]],
+          [[69.38001037500001,1167.994542,625.5379999999996],[66.75018225,1123.942,618.9079999999982]],
+          [[88.1197369375,1474.759791,614.1960000000045],[91.4778515625,1512.1615,637.9749999999964]],
+          [[71.42468231249998,1187.9679999999998,640.5399999999943],[89.23494006249999,1506.1582919999998,651.4710000000028]],
+          [[87.02305725,1424.123417,626.0070000000039],[78.07951299999999,1291.208875,622.8980000000001]],
+          [[213.4157421875,3501.979708,647.5110000000077],[162.4353359375,2660.732,624.5769999999924]],
+          [[163.804127625,2714.5714159999998,639.1119999999995],[149.50673175,2493.850875,620.8999999999932]],
+          [[154.7414948125,2586.562375,633.101999999988],[147.42806249999998,2463.231583,645.3570000000024]],
+          [[169.94676825000002,2815.9914169999997,627.7109999999997],[253.5551900625,4178.546958,634.5830000000024]]
+        ],
+        "edge-api-hono": [
+          [[21.4490755,373.34079099999997,288.4480000000003],[21.9268698125,373.562791,287.41799999999984]],
+          [[30.36571875,510.565167,314.38199999999847],[28.483544312499998,479.09183299999995,301.8320000000002]],
+          [[29.910156249999996,533.213542,303.6339999999995],[24.398867187500002,417.58849999999995,292.5740000000033]],
+          [[46.573453125,873.306167,327.88199999999625],[45.9722056875,802.350959,324.15600000000455]],
+          [[27.619177062499997,469.737958,303.2410000000036],[31.901179687500008,552.3054579999999,311.33999999999685]],
+          [[39.828083375000006,688.360916,331.94400000000536],[42.701385437499994,746.7278749999999,342.4559999999954]],
+          [[128.387309875,2112.411125,342.36299999999756],[101.8977291875,1761.2281249999999,335.545000000006]],
+          [[67.4960546875,1156.6282919999999,311.7240000000079],[62.55558075,1085.405291,311.7939999999981]],
+          [[66.8829869375,1214.660833,320.0700000000034],[74.13620575,1245.603541,319.56300000000095]],
+          [[100.60148175,1788.9424999999999,308.21400000000796],[200.7828150625,3358.3140829999998,354.0569999999916]]
+        ],
+        "graphql-engine": [
+          [[233.4267005625,3772.5752089999996,2400.641],[202.0594115,3278.853417,2326.7969999999996]],
+          [[191.1135833125,3097.012667,2304.707],[284.16956774999994,4597.949,2367.966]],
+          [[274.0600703125,4440.022625,2412.495999999997],[266.2909635625,4316.411083,2413.421]],
+          [[353.1552109375,5785.135125,2411.383000000004],[321.32368749999995,5210.970041,2465.544999999999]],
+          [[258.07425524999996,4190.25325,2373.9179999999988],[238.80517968750002,3860.367334,2357.4230000000025]],
+          [[307.581026,4984.690584,2377.481999999999],[374.7591640625,6045.737708,2428.671999999997]],
+          [[1172.25110675,18948.277834,2544.8140000000003],[715.855145875,11663.313083,2528.2819999999992]],
+          [[697.936247375,11349.814708,2478.4949999999976],[561.8955859375001,9258.780458,2470.964000000001]],
+          [[826.6059713125001,13314.852499999999,2473.756999999999],[564.0431953125,9243.040167,2487.9299999999953]],
+          [[533.0858931875,8835.789459,2422.9780000000023],[561.5347265624999,9114.604458,2469.2340000000004]]
+        ],
+        "react-dom-ssr": [
+          [[144.0,187.8165,130.27800000000016],[123.0,160.872208,125.61799999999945]],
+          [[160.0,216.361042,129.637],[171.0,228.707458,128.79500000000155]],
+          [[169.0,207.68937499999998,128.7930000000027],[191.0,242.403041,129.05799999999888]],
+          [[215.0,258.229792,139.87799999999817],[211.0,272.93204199999997,146.92999999999734]],
+          [[181.0,222.21279099999998,133.2230000000012],[171.0,218.032917,132.89199999999647]],
+          [[279.0,415.85195899999997,143.04600000000224],[401.0,476.708083,142.42199999999983]],
+          [[610.0,704.7759169999999,138.24499999999017],[775.0,886.237125,139.13300000000817]],
+          [[351.0,422.75320899999997,138.27300000000076],[382.0,467.76958399999995,137.26100000000096]],
+          [[318.0,435.30899999999997,127.74300000000993],[403.0,531.860792,134.0979999999994]],
+          [[391.0,487.19033399999995,136.34200000001061],[462.0,505.790667,140.5269999999894]]
+        ],
+        "search-etl-minisearch": [
+          [[306.0,327.981209,268.41300000000103],[309.0,335.753375,269.42100000000016]],
+          [[681.0,731.127833,278.6980000000001],[685.0,737.9868749999999,283.9729999999996]],
+          [[412.0,442.828083,267.80999999999835],[435.0,494.018875,271.53900000000095]],
+          [[498.0,534.695334,284.7180000000047],[560.0,627.763375,282.67100000000033]],
+          [[672.0,702.136083,286.0290000000001],[415.0,464.989417,273.0030000000061]],
+          [[704.0,746.5376249999999,284.03500000000116],[624.0,678.4984999999999,279.1609999999958]],
+          [[1682.0,1769.0622919999998,280.73700000001224],[1485.0,1588.168542,288.60599999998993]],
+          [[893.0,1022.28275,277.6639999999948],[875.0,1016.091417,277.43200000000235]],
+          [[1283.0,1393.468791,281.1940000000015],[1159.0,1261.2588329999999,284.187999999991]],
+          [[892.0,1001.4644579999999,280.6049999999942],[654.0,750.3529169999999,270.7849999999943]]
+        ],
+        "css-linter-postcss": [
+          [[105.0,130.735375,107.55299999999917],[115.0,139.032625,109.09500000000011]],
+          [[309.0,368.855167,121.11999999999968],[227.0,270.272583,120.76699999999863]],
+          [[148.0,201.929792,106.89400000000072],[183.0,229.12533399999998,112.44400000000043]],
+          [[236.0,284.66274999999996,123.27200000000116],[241.0,300.335583,119.92099999999839]],
+          [[202.0,278.22175,119.31099999999728],[258.0,339.146542,117.93100000000089]],
+          [[838.0,944.2898749999999,124.3150000000015],[450.0,531.394291,117.4930000000005]],
+          [[1185.0,1289.962792,119.3839999999966],[517.0,656.5019589999999,115.11299999999247]],
+          [[217.0,325.638833,113.38300000000379],[371.0,479.75095799999997,117.78699999999675]],
+          [[398.0,551.9031669999999,116.2310000000013],[339.0,527.71575,115.95600000000505]],
+          [[434.0,510.916209,114.11099999998964],[389.0,499.52458299999995,114.91900000001066]]
+        ],
+        "prettier-format-js": [
+          [[371.0,420.678834,352.92800000000057],[385.0,436.539042,357.85099999999943]],
+          [[581.0,673.687291,374.15799999999945],[522.0,573.502125,365.2900000000011]],
+          [[640.0,690.29575,358.35599999999926],[587.0,659.412958,371.0890000000007]],
+          [[597.0,670.672459,381.17000000000087],[557.0,629.218625,359.5339999999969]],
+          [[808.0,894.645375,388.2769999999973],[803.0,925.2206659999999,392.01499999999777]],
+          [[3379.0,3643.311667,393.4559999999978],[3429.0,3694.1891659999997,399.2980000000008]],
+          [[2498.0,2905.3372919999997,382.4060000000022],[2884.0,3068.075,391.3169999999999]],
+          [[1055.0,1187.222125,364.6909999999983],[1108.0,1265.2575829999998,372.9920000000075]],
+          [[1731.0,1878.714084,383.502],[1329.0,1538.3217499999998,374.5289999999959]],
+          [[1151.0,1269.641625,365.25800000000606],[1232.0,1443.795666,377.9399999999997]]
+        ],
+        "async-sse-pipeline": [
+          [[24.0,50.177167,38.19400000000006],[24.0,45.220082999999995,39.32999999999948]],
+          [[32.0,83.178584,40.483999999999966],[72.0,118.76558399999999,44.150000000000354]],
+          [[35.0,82.448375,38.550999999999334],[42.0,67.57925,39.41000000000017]],
+          [[33.0,82.331792,37.599999999997856],[48.0,113.87920799999999,40.50099999999879]],
+          [[92.0,200.313625,45.26800000000475],[60.0,142.572,45.849999999998836]],
+          [[214.0,319.42699999999996,43.04000000000219],[278.0,372.330042,41.95599999999988]],
+          [[157.0,233.703417,42.97500000000909],[163.0,280.558917,42.127999999999055]],
+          [[84.0,212.008875,42.72100000000157],[76.0,191.65158399999999,41.42999999999031]],
+          [[177.0,247.48475,41.95099999999874],[79.0,195.67945799999998,40.327000000010216]],
+          [[160.0,260.315291,41.818999999994055],[80.0,198.25937499999998,42.64800000000113]]
+        ],
+        "protocols-msgpack-xml-csv": [
+          [[312.0,338.04420799999997,218.77100000000016],[213.0,240.397709,214.46200000000093]],
+          [[386.0,415.47279199999997,222.9440000000008],[513.0,556.585458,227.3570000000007]],
+          [[369.0,445.292375,224.33299999999724],[356.0,408.75149999999996,219.5900000000015]],
+          [[372.0,397.915167,224.449000000001],[305.0,358.91112499999997,219.8559999999985]],
+          [[645.0,711.746208,239.31600000000097],[527.0,634.3902079999999,241.1349999999972]],
+          [[1668.0,1764.264125,230.9550000000007],[1302.0,1415.0059589999998,228.87400000000068]],
+          [[1178.0,1289.553958,223.31000000000722],[992.0,1158.994667,227.56899999998836]],
+          [[830.0,888.556375,223.62100000000896],[687.0,765.266834,222.93999999999414]],
+          [[750.0,853.185209,220.51600000000616],[936.0,1047.9540829999999,227.40099999998665]],
+          [[918.0,981.0386669999999,229.7710000000097],[667.0,786.54625,224.6699999999966]]
+        ],
+        "spatial-delaunay-rbush": [
+          [[204.0,231.22341699999998,161.03299999999942],[238.0,265.482042,164.95800000000048]],
+          [[247.0,277.79325,165.40399999999912],[268.0,314.015625,167.57299999999842]],
+          [[215.0,234.97787499999998,162.67699999999996],[274.0,312.21358299999997,167.97099999999986]],
+          [[239.0,269.67420899999996,164.84699999999754],[251.0,298.354083,164.57200000000526]],
+          [[364.0,411.421792,168.66900000000462],[319.0,344.289208,167.75899999999467]],
+          [[1081.0,1177.047541,169.43100000000078],[902.0,1025.237625,172.27999999999844]],
+          [[1118.0,1193.164458,174.3479999999975],[667.0,768.419666,171.58099999999797]],
+          [[523.0,631.152958,164.2869999999994],[707.0,796.0124169999999,169.84899999999658]],
+          [[705.0,753.3902919999999,166.3549999999958],[691.0,779.2479999999999,170.1380000000081]],
+          [[484.0,540.7854159999999,168.16600000000292],[475.0,567.443166,170.22100000000196]]
+        ]
+      }
+    },
+    "property_reads_three_apps": {
+      "rounds": 12,
+      "raw_variant_order": [
+        "control",
+        "fields",
+        "globals",
+        "fields-globals"
+      ],
+      "runtime_sha256": {
+        "control": "6830665da4561885076e4d54f1e647129599cd8c1428241d086a674bc08b710a",
+        "fields": "d87280b42e5a5f16e02106b2bf6f1a3fac3f542dcb1d05f2a84b9bef2473ad13",
+        "globals": "93237b36d9b24d7283744dae921bb399641ddfe3396a01c6dafbf0eea679b3e1",
+        "fields-globals": "e28ec59cb93fe64bfa572683c34b4448685a03d03d49544eaed862fbb263a6fa"
+      },
+      "bytecode_sha256": {
+        "control": {
+          "spatial-delaunay-rbush": "b9c21d7bab134aab6133089b85aed0ce92370a35be6a3e180899b232ee557e5d",
+          "search-etl-minisearch": "4a289b17dc45a248bca33c5634178e234d7754fd260c8c4fdcfcec22c9e6b09c",
+          "protocols-msgpack-xml-csv": "405344e9cba762a58c2e17287e8bf68c03f49328ae168b939a4cfccf4f0685af"
+        },
+        "fields": {
+          "spatial-delaunay-rbush": "b9c21d7bab134aab6133089b85aed0ce92370a35be6a3e180899b232ee557e5d",
+          "search-etl-minisearch": "4a289b17dc45a248bca33c5634178e234d7754fd260c8c4fdcfcec22c9e6b09c",
+          "protocols-msgpack-xml-csv": "405344e9cba762a58c2e17287e8bf68c03f49328ae168b939a4cfccf4f0685af"
+        },
+        "globals": {
+          "spatial-delaunay-rbush": "b9c21d7bab134aab6133089b85aed0ce92370a35be6a3e180899b232ee557e5d",
+          "search-etl-minisearch": "4a289b17dc45a248bca33c5634178e234d7754fd260c8c4fdcfcec22c9e6b09c",
+          "protocols-msgpack-xml-csv": "405344e9cba762a58c2e17287e8bf68c03f49328ae168b939a4cfccf4f0685af"
+        },
+        "fields-globals": {
+          "spatial-delaunay-rbush": "b9c21d7bab134aab6133089b85aed0ce92370a35be6a3e180899b232ee557e5d",
+          "search-etl-minisearch": "4a289b17dc45a248bca33c5634178e234d7754fd260c8c4fdcfcec22c9e6b09c",
+          "protocols-msgpack-xml-csv": "405344e9cba762a58c2e17287e8bf68c03f49328ae168b939a4cfccf4f0685af"
+        }
+      },
+      "checks": {
+        "spatial-delaunay-rbush": "tri=8976 hull=22 near=1346504 verts=6896 hits=11025",
+        "search-etl-minisearch": "hits=19800 bytes=66756 facets=data=60,infra=30,lang=60,security=120,web=90",
+        "protocols-msgpack-xml-csv": "mp=262356/18000 xml=350/51373/90655 csv=350/90655"
+      },
+      "paired_control_over_variant": {
+        "fields": {
+          "processing": {
+            "geomean": 0.995553,
+            "geomean_95pct_interval": [
+              0.940488,
+              1.078379
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 1.087452,
+              "search-etl-minisearch": 0.971253,
+              "protocols-msgpack-xml-csv": 0.934222
+            }
+          },
+          "process_wall": {
+            "geomean": 0.964031,
+            "geomean_95pct_interval": [
+              0.918153,
+              1.044686
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 1.045604,
+              "search-etl-minisearch": 0.957019,
+              "protocols-msgpack-xml-csv": 0.895335
+            }
+          },
+          "process_cpu": {
+            "geomean": 1.02508,
+            "geomean_95pct_interval": [
+              1.020375,
+              1.030417
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 1.0665,
+              "search-etl-minisearch": 0.997629,
+              "protocols-msgpack-xml-csv": 1.01238
+            }
+          }
+        },
+        "globals": {
+          "processing": {
+            "geomean": 1.011196,
+            "geomean_95pct_interval": [
+              0.891227,
+              1.092484
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 1.007843,
+              "search-etl-minisearch": 1.028973,
+              "protocols-msgpack-xml-csv": 0.997031
+            }
+          },
+          "process_wall": {
+            "geomean": 1.005851,
+            "geomean_95pct_interval": [
+              0.886856,
+              1.075559
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 1.002778,
+              "search-etl-minisearch": 1.01523,
+              "protocols-msgpack-xml-csv": 0.999614
+            }
+          },
+          "process_cpu": {
+            "geomean": 0.987201,
+            "geomean_95pct_interval": [
+              0.981268,
+              0.998461
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 0.99631,
+              "search-etl-minisearch": 0.979181,
+              "protocols-msgpack-xml-csv": 0.986186
+            }
+          }
+        },
+        "fields-globals": {
+          "processing": {
+            "geomean": 1.020373,
+            "geomean_95pct_interval": [
+              0.938577,
+              1.095628
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 1.110626,
+              "search-etl-minisearch": 1.028607,
+              "protocols-msgpack-xml-csv": 0.929949
+            }
+          },
+          "process_wall": {
+            "geomean": 0.991994,
+            "geomean_95pct_interval": [
+              0.924104,
+              1.070009
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 1.025602,
+              "search-etl-minisearch": 1.038721,
+              "protocols-msgpack-xml-csv": 0.916326
+            }
+          },
+          "process_cpu": {
+            "geomean": 1.02448,
+            "geomean_95pct_interval": [
+              1.018481,
+              1.031345
+            ],
+            "median_paired_speedup_by_app": {
+              "spatial-delaunay-rbush": 1.062563,
+              "search-etl-minisearch": 1.007171,
+              "protocols-msgpack-xml-csv": 1.004738
+            }
+          }
+        }
+      },
+      "raw_ms_by_app": {
+        "spatial-delaunay-rbush": [
+          [[556.0,643.595167,169.65999999999997],[539.0,976.459291,159.31500000000003],[596.0,975.0117919999999,169.76100000000005],[465.0,833.729333,159.52299999999997]],
+          [[721.0,829.235541,169.8810000000003],[771.0,875.7847919999999,163.14600000000036],[516.0,623.862,166.34499999999966],[590.0,733.397125,157.62699999999973]],
+          [[650.0,711.224958,167.04299999999972],[585.0,670.498208,158.59400000000028],[605.0,722.9476659999999,168.52000000000032],[479.0,620.2780829999999,157.75300000000018]],
+          [[829.0,949.976,172.26199999999986],[618.0,788.2083329999999,161.28400000000025],[820.0,908.947375,170.32700000000034],[614.0,712.0163329999999,159.94600000000008]],
+          [[969.0,1088.753541,171.50999999999993],[720.0,890.1463749999999,157.84700000000117],[604.0,747.7517919999999,167.22199999999998],[765.0,933.632541,159.1229999999999]],
+          [[617.0,770.2668749999999,170.51300000000003],[580.0,685.509959,158.3060000000005],[919.0,1009.6620829999999,176.51699999999948],[929.0,1037.688333,166.2980000000005]],
+          [[697.0,764.3765,166.1709999999995],[474.0,620.552834,156.29300000000035],[575.0,687.599167,166.88099999999972],[682.0,798.157083,156.92400000000129]],
+          [[602.0,673.100875,171.2849999999977],[638.0,731.696458,159.9600000000021],[680.0,793.166625,169.61599999999999],[587.0,624.801209,160.95600000000033]],
+          [[598.0,699.891,168.04600000000124],[566.0,682.900792,156.02600000000155],[771.0,856.0934589999999,168.69399999999723],[612.0,738.9245,158.29799999999938]],
+          [[579.0,655.486459,165.52100000000135],[645.0,711.7541249999999,161.92199999999767],[731.0,841.5721669999999,171.8140000000006],[703.0,793.6324999999999,158.58099999999985]],
+          [[640.0,718.877083,167.81199999999697],[562.0,697.623083,155.4630000000008],[637.0,703.5593339999999,168.40799999999857],[646.0,738.1419579999999,160.75700000000205]],
+          [[804.0,942.199083,171.92799999999897],[634.0,735.5520829999999,162.74499999999992],[693.0,833.677375,176.53500000000167],[610.0,706.270667,154.67300000000205]]
+        ],
+        "search-etl-minisearch": [
+          [[1178.0,1270.670833,276.9860000000001],[1333.0,1419.5696249999999,278.11799999999994],[1315.0,1475.404875,283.802],[1081.0,1219.085,275.824]],
+          [[1097.0,1252.970333,275.80100000000033],[1453.0,1593.462625,279.80599999999987],[1165.0,1257.917084,282.3120000000003],[878.0,998.475875,276.37]],
+          [[1337.0,1449.909041,279.6269999999997],[1166.0,1274.154,276.9369999999996],[1313.0,1387.380167,282.2470000000004],[1358.0,1451.957167,276.82300000000004]],
+          [[1169.0,1267.4134999999999,277.90699999999896],[1458.0,1609.6208749999998,277.6759999999996],[1015.0,1109.317125,280.06799999999936],[894.0,1088.168792,273.5000000000008]],
+          [[1037.0,1164.130709,275.2459999999994],[1046.0,1215.7499169999999,279.83400000000023],[949.0,1060.391584,278.2289999999996],[1204.0,1252.0032079999999,279.21499999999963]],
+          [[856.0,972.95875,274.9469999999989],[900.0,1017.2105419999999,275.13200000000046],[981.0,1085.862791,286.9989999999988],[1138.0,1219.520792,282.5610000000006]],
+          [[1112.0,1195.58775,276.5779999999983],[1002.0,1090.2620419999998,271.6820000000004],[1045.0,1157.978042,282.6560000000022],[994.0,1122.8225419999999,272.48899999999963]],
+          [[1345.0,1451.174292,280.06999999999704],[1041.0,1156.393084,277.57100000000213],[1173.0,1320.4597919999999,285.82499999999857],[1275.0,1401.9301249999999,276.8659999999993]],
+          [[1252.0,1369.394083,277.86200000000247],[1250.0,1360.857292,283.6720000000013],[1173.0,1230.9067499999999,282.0529999999988],[958.0,1180.826542,275.03099999999824]],
+          [[867.0,981.033292,272.4209999999987],[933.0,1050.415542,274.4040000000001],[988.0,1044.0501669999999,279.5829999999997],[865.0,930.353541,273.3909999999995]],
+          [[1127.0,1212.4910419999999,282.4529999999987],[986.0,1143.633625,275.44400000000024],[1084.0,1214.9445409999998,283.4250000000014],[1263.0,1360.9399999999998,278.7430000000011]],
+          [[972.0,1049.9652079999998,276.85599999999823],[1157.0,1279.837458,280.03500000000156],[1499.0,1609.364541,285.3899999999978],[1244.0,1438.2595,279.6529999999993]]
+        ],
+        "protocols-msgpack-xml-csv": [
+          [[897.0,1074.351292,225.33699999999982],[1158.0,1230.7685,227.72500000000005],[1195.0,1360.9982499999999,228.5469999999999],[1060.0,1232.807042,226.33399999999997]],
+          [[947.0,1116.502125,227.00100000000046],[925.0,1249.08675,224.59499999999954],[861.0,925.959875,221.57099999999963],[1247.0,1379.086417,221.3249999999996]],
+          [[1253.0,1473.241458,226.51600000000045],[1035.0,1123.9111659999999,216.60399999999967],[980.0,1139.392917,223.66000000000042],[1114.0,1254.364167,220.95799999999966]],
+          [[964.0,1095.229042,222.35899999999975],[1186.0,1334.7303749999999,221.56499999999974],[834.0,959.195333,226.94600000000065],[1289.0,1436.145583,223.9190000000001]],
+          [[790.0,909.4600829999999,222.92500000000015],[735.0,839.8272089999999,215.33399999999904],[696.0,839.1112499999999,219.0380000000006],[767.0,821.398917,214.46000000000055]],
+          [[781.0,867.339833,223.198],[838.0,940.9729169999999,219.5990000000001],[1162.0,1282.389459,226.7209999999993],[577.0,714.118333,216.8940000000008]],
+          [[678.0,770.3885409999999,219.71999999999792],[724.0,872.611084,217.36600000000195],[706.0,781.834666,225.06000000000193],[713.0,816.205125,216.36399999999844]],
+          [[744.0,861.7937079999999,222.87300000000033],[803.0,960.949,221.86300000000315],[979.0,1082.091792,225.94199999999876],[916.0,1085.342708,223.14699999999843]],
+          [[797.0,939.9768329999999,223.74799999999985],[944.0,1077.281291,220.67400000000072],[771.0,936.3382909999999,222.24200000000116],[712.0,811.309,222.63900000000004]],
+          [[892.0,995.477417,221.25400000000008],[605.0,726.581458,215.63800000000043],[822.0,964.981958,224.67199999999977],[933.0,1097.043208,220.2640000000018]],
+          [[690.0,859.135,225.40100000000152],[956.0,1099.5535419999999,223.46799999999823],[843.0,972.810625,229.35799999999884],[912.0,1104.6024579999998,230.0970000000002]],
+          [[789.0,909.514333,222.20099999999897],[791.0,895.657709,217.98700000000147],[829.0,913.7709169999999,223.98599999999936],[868.0,983.011666,222.31800000000047]]
+        ]
+      }
+    },
+    "executed_dispatches_on_existing_bytecode": {
+      "exact3-shop-page": {
+        "counts": 5849424,
+        "fields-count": 5849424,
+        "fields-globals-count": 5849417
+      },
+      "server-access-log": {
+        "counts": 8030036,
+        "fields-count": 8030036,
+        "fields-globals-count": 8027908
+      },
+      "server-position-feed": {
+        "counts": 24336586,
+        "fields-count": 24336586,
+        "fields-globals-count": 24335603
+      },
+      "react-tsx-native": {
+        "counts": 47219540,
+        "fields-count": 47097742,
+        "fields-globals-count": 46684044
+      },
+      "edge-api-hono": {
+        "counts": 15858150,
+        "fields-count": 15856232,
+        "fields-globals-count": 15855271
+      },
+      "graphql-engine": {
+        "counts": 221856065,
+        "fields-count": 221334142,
+        "fields-globals-count": 221332991
+      },
+      "react-dom-ssr": {
+        "counts": 8806349,
+        "fields-count": 8597389,
+        "fields-globals-count": 8594526
+      },
+      "search-etl-minisearch": {
+        "counts": 30184392,
+        "fields-count": 30176706,
+        "fields-globals-count": 29406051
+      },
+      "css-linter-postcss": {
+        "counts": 7706443,
+        "fields-count": 7685781,
+        "fields-globals-count": 7685781
+      },
+      "prettier-format-js": {
+        "counts": 28307339,
+        "fields-count": 28245881,
+        "fields-globals-count": 28228757
+      },
+      "async-sse-pipeline": {
+        "counts": 1724898,
+        "fields-count": 1724898,
+        "fields-globals-count": 1722659
+      },
+      "protocols-msgpack-xml-csv": {
+        "counts": 20151896,
+        "fields-count": 20151896,
+        "fields-globals-count": 20151896
+      },
+      "spatial-delaunay-rbush": {
+        "counts": 16824615,
+        "fields-count": 16667439,
+        "fields-globals-count": 16608218
+      }
+    },
+    "dispatch_count_method": "Increment the corresponding opcode counter at each NEXT_AT transfer, with identical compiled workload bytecode and output checks. Instrumented runtimes are used only for counts."
   }
 }
