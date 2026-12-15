@@ -1,6 +1,36 @@
 use super::{Command, TempDir, ibex_bin, run_node_fixture};
 use std::fs;
 
+// @ref LLP 0019.003#31-paths — loaders distinguish absent options from empty fields.
+#[test]
+fn query_fields_keep_empty_values_and_malformed_escapes() {
+    check_both(r#"
+import query, {parse, stringify, unescapeBuffer} from 'node:querystring';
+import assert from 'node:assert/strict';
+import {format} from 'node:url';
+const options = {page:"/api",nextConfigOutput:undefined,flags:[true,null,Infinity,[],4n]};
+const encoded = stringify(options);
+assert.equal(encoded,"page=%2Fapi&nextConfigOutput=&flags=true&flags=&flags=&flags=&flags=4");
+const result = parse(encoded);
+assert.equal(Object.getPrototypeOf(result),null);
+assert.equal(result.nextConfigOutput,"");
+assert.deepEqual(result.flags,["true","","","","4"]);
+assert.equal(format({pathname:"/search",query:{q:undefined}}),"/search?q=");
+assert.equal(query.encode,stringify);
+assert.equal(query.decode,parse);
+assert.equal(unescapeBuffer("%ff+%2G%2B",true).toString("hex"),"ff202532472b");
+assert.equal(parse("q=a+b%2B%FF").q,"a b+�");
+assert.equal(query.unescape("x+y"),"x+y");
+assert.equal(query.escape("\ud801test"),"%F0%90%91%B4est");
+assert.throws(()=>query.escape("\udc00"),{code:"ERR_INVALID_URI"});
+assert.equal(parse("a=>b&&c=>d","&&","=>",{maxKeys:1}).c,undefined);
+assert.equal(parse("x=a+b",null,null,{decodeURIComponent:s=>s}).x,"a%20b");
+assert.equal(parse("x=%61",null,null,{decodeURIComponent(){throw Error()}}).x,"a");
+assert.equal(stringify({a:2},null,null,{encodeURIComponent:s=>s+s}),"aa=22");
+console.log("ok");
+"#);
+}
+
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — test runners replace the global for each file.
 #[test]
 fn console_replacement_keeps_the_module_and_binds_streams() {

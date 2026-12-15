@@ -14,6 +14,46 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#63-script-contexts — framework loaders freeze the
+// manifest returned by a script before caching it in the parent realm.
+#[test]
+fn context_freeze_and_seal_follow_the_owner() {
+    check("integrity.cjs", r#"
+const vm = require('node:vm'), assert = require('node:assert/strict');
+const ctx = vm.createContext({record:{a:42}});
+const item = vm.runInContext(`
+  globalThis.manifest = {list:[1,2], name:"page", get fail(){throw Error("read")}};
+  manifest[Symbol.for('route')] = "/";
+  Object.freeze(record);
+  manifest
+`,ctx);
+assert.ok(Object.isFrozen(ctx.record));
+assert.equal(Object.freeze(item),item);
+assert.equal(Object.freeze(item.list),item.list);
+assert.equal(item[Symbol.for('route')],"/");
+assert.ok(Object.isFrozen(item) && Object.isFrozen(item.list));
+assert.ok(vm.runInContext("Object.isFrozen(manifest) && Object.isFrozen(manifest.list)",ctx));
+assert.equal(Reflect.set(item,"name","other"),false);
+assert.equal(Reflect.deleteProperty(item.list,"0"),false);
+const entry = vm.runInContext("globalThis.entry = {x:1, y:2, z:3}",ctx);
+Object.preventExtensions(entry);
+assert.equal(vm.runInContext("Reflect.set(entry,'abc',4)",ctx),false);
+assert.ok(delete entry.x);
+assert.ok(vm.runInContext("delete entry.y",ctx));
+assert.equal("y" in entry,false);
+assert.deepEqual(Reflect.ownKeys(entry),["z"]);
+assert.ok(vm.runInContext("Object.seal(entry)",ctx));
+assert.ok(Object.isSealed(entry));
+assert.equal(delete entry.z,false);
+assert.equal(Reflect.set(entry,"z",99),true);
+assert.equal(entry.z,99);
+const own = vm.runInContext("Object.freeze({answer:42})",ctx);
+assert.ok(Object.isFrozen(own));
+assert.equal(own.answer,42);
+console.log("ok");
+"#, true);
+}
+
 // @ref LLP 0019.003#6-source-loader — live local variables, nested calls
 // and closures must survive the caller's frame and moving collection.
 #[test]

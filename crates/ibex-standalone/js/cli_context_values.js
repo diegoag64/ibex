@@ -2,7 +2,7 @@
 // reference names an object in its owning VM. Sending a proxy back to
 // that VM recovers the original object, including on a nested callback.
 export function init() {
-  const {Array,ArrayBuffer,Date,Error,Map,Object,Proxy,Reflect,RegExp,Symbol,TypeError} = globalThis;
+  const {Array,ArrayBuffer,Date,Error,Map,Object,Proxy,Reflect,RegExp,Set,Symbol,TypeError} = globalThis;
   const known = new Map();
   for (const key of Object.getOwnPropertyNames(Symbol))
     if (typeof Symbol[key] === "symbol") known.set(Symbol[key],key);
@@ -58,6 +58,8 @@ export function init() {
       if (op === "apply") return encode(Reflect.apply(obj,decode(key),arg.map(decode)));
       if (op === "construct") return encode(Reflect.construct(obj,arg.map(decode)));
       if (op === "keys") return ["keys",Reflect.ownKeys(obj).map(encode)];
+      if (op === "extensible") return encode(Reflect.isExtensible(obj));
+      if (op === "prevent") return encode(Reflect.preventExtensions(obj));
       const k = decode(key);
       switch (op) {
         case "get": return encode(Reflect.get(obj,k,decode(arg)));
@@ -73,22 +75,53 @@ export function init() {
       // A bound function is constructible and has no fixed prototype property.
       const target = kind === "function" ? (function() {}).bind(null) : kind === "array" ? [] : {};
       const ask = (op,key,value) => request([id,op,encode(key),value]);
-      function describe(k) {
+      function describe(k,mirror = false) {
         const d = ask("describe",k);
         // Proxy invariants require fixed properties to exist on the target too.
-        if (d && !d.configurable) Reflect.defineProperty(target,k,d);
+        if (d && (mirror || !d.configurable)) Reflect.defineProperty(target,k,d);
+        if (!d) Reflect.deleteProperty(target,k);
         return d;
+      }
+      // @ref LLP 0019.003#63-script-contexts — a non-extensible target
+      // must have exactly the owner's keys, even before freeze fixes them.
+      function ownKeys(mirror = false) {
+        const keys = ask("keys");
+        if (mirror || !Reflect.isExtensible(target)) {
+          const present = new Set(keys);
+          for (const k of Reflect.ownKeys(target)) if (!present.has(k)) Reflect.deleteProperty(target,k);
+          if (mirror) for (const k of keys) describe(k,true);
+        }
+        return keys;
+      }
+      function lock() {
+        if (Reflect.isExtensible(target)) {
+          ownKeys(true);
+          Reflect.preventExtensions(target);
+        }
       }
       return new Proxy(target,{
         // A subclass can inherit from a proxy. Keep its static writes and
         // accessor calls on the receiver, even across a nested callback.
         get(t,k,receiver) { return ask("get",k,encode(receiver)); },
         set(t,k,v,receiver) { return ask("set",k,[encode(v),encode(receiver)]); },
-        has(t,k) { return ask("has",k); },
-        deleteProperty(t,k) { return ask("delete",k); },
+        has(t,k) {
+          const found = ask("has",k);
+          if (!found) Reflect.deleteProperty(t,k);
+          return found;
+        },
+        deleteProperty(t,k) { return ask("delete",k) && Reflect.deleteProperty(t,k); },
         apply(t,self,args) { return ask("apply",self,args.map(encode)); },
         construct(t,args) { return ask("construct",undefined,args.map(encode)); },
-        ownKeys() { return ask("keys"); },
+        ownKeys() { return ownKeys(); },
+        isExtensible() {
+          if (!ask("extensible")) lock();
+          return Reflect.isExtensible(target);
+        },
+        preventExtensions() {
+          if (!ask("prevent")) return false;
+          lock();
+          return true;
+        },
         getOwnPropertyDescriptor(t,k) { return describe(k); },
         defineProperty(t,k,d) {
           const ok = ask("define",k,descriptor(d,encode));

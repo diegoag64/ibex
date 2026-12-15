@@ -9,7 +9,10 @@
 export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — keep the native
   // Fetch family together even when the application installs a polyfill.
-  const { Headers, Blob } = globalThis;
+  const { Headers, Blob, ReadableStream } = globalThis;
+  // @ref LLP 0019.003#47-node-and-web-streams — only the standalone host
+  // opts into Node's additional BodyInit conversions.
+  let iterableBody;
   const UTF8_ENC = new TextEncoder();
   const UTF8_DEC = new TextDecoder("utf-8");
 
@@ -45,6 +48,12 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     if (ArrayBuffer.isView(object)) {
       const bytes = new Uint8Array(object.buffer, object.byteOffset, object.byteLength).slice();
       return { stream: null, bytes, contentType: null };
+    }
+    if (iterableBody && (typeof object === "object" || typeof object === "function")) {
+      const method = object[Symbol.asyncIterator];
+      if (method != null) {
+        return { stream: iterableBody(object, method), bytes: null, contentType: null };
+      }
     }
     const bytes = UTF8_ENC.encode(String(object));
     return {
@@ -587,6 +596,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       }
 
       let initBody = null;
+      let duplex;
       if (init !== undefined && init !== null) {
         if (typeof init !== "object") {
           throw new TypeError("Failed to construct 'Request': parameter 2 is not of type 'RequestInit'.");
@@ -611,6 +621,12 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         if (init.referrerPolicy !== undefined) referrerPolicy = String(init.referrerPolicy);
         if (init.integrity !== undefined) integrity = String(init.integrity);
         if (init.keepalive !== undefined) keepalive = Boolean(init.keepalive);
+        if (iterableBody) {
+          duplex = init.duplex;
+          if (duplex !== undefined && String(duplex) !== "half") {
+            throw new TypeError("RequestInit: duplex must be half");
+          }
+        }
         if ("signal" in init) {
           if (init.signal === null || init.signal === undefined) {
             signal = null;
@@ -632,6 +648,14 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       if (initBody !== null) {
         const extracted = extractBody(initBody);
         bodyStream = extracted.stream;
+        if (iterableBody && bodyStream !== null) {
+          if (keepalive) throw new TypeError("keepalive");
+          if (duplex === undefined) throw new TypeError("RequestInit: duplex option is required when sending a body.");
+          if (mode !== "cors" && mode !== "same-origin") throw new TypeError("Invalid mode for streaming request body");
+          if (streamsInternal.isReadableStreamLocked(bodyStream) || streamsInternal.isReadableStreamDisturbed(bodyStream)) {
+            throw new TypeError("Response body object should not be disturbed or locked");
+          }
+        }
         bodyBytes = extracted.bytes;
         if (extracted.contentType !== null && !headers.has("content-type")) {
           headers.append("content-type", extracted.contentType);
@@ -679,6 +703,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     get referrerPolicy() { return this.#referrerPolicy; }
     get integrity() { return this.#integrity; }
     get keepalive() { return this.#keepalive; }
+    get duplex() { return "half"; }
     get body() {
       if (this.#body === null && this.#hadBody) {
         if (this.#bodyBytes !== null) {
@@ -777,6 +802,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     // Web Core. The message encoder can only take a snapshot of a real Blob.
     streamAccess: {
       ...streamsInternal.streamAccess,
+      installIterableBody(convert) { iterableBody = convert; },
       isBlob: dataInternal.blobIsBlob,
       isFile: dataInternal.fileIsFile,
       isUncloneable: x => requestIsRequest(x) || responseIsResponse(x) ||

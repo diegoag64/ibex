@@ -921,13 +921,19 @@ fn execute_run(opts: RunOpts) -> i32 {
         eprintln!("ibex: failed to install command loader: {e}");
         return EXIT_RUNTIME_ERROR;
     }
-    if let Some(path) = source_entry
-        && let Err(e) = ibex_standalone::cli_host::install_source_loader_with_preloads(
+    if let Some(path) = source_entry {
+        if let Err(e) = ibex_standalone::cli_host::install_source_loader_with_preloads(
             &mut vm, path, &opts.preloads,
-        )
-    {
-        eprintln!("ibex: failed to install source loader: {e}");
-        return EXIT_RUNTIME_ERROR;
+        ) {
+            eprintln!("ibex: failed to install source loader: {e}");
+            return EXIT_RUNTIME_ERROR;
+        }
+        // @ref LLP 0019.003#6-source-loader — short-lived Promise resolvers
+        // otherwise force repeated scans of a large live module graph. Wait
+        // for the loader to apply the final heap limit, including env files.
+        if vm.heap.max_heap_bytes >= FILE_HEAP_BYTES {
+            vm.set_callback_gc_threshold(32_768);
+        }
     }
 
     let entry = vm.run_source_module(ibc_bytes, source_files);

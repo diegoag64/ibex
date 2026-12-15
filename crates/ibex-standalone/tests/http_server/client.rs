@@ -34,6 +34,65 @@ pub(super) fn check_http_client(name: &str, script: &str, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#47-node-and-web-streams — a router can consume an
+// IncomingMessage through the Fetch API and tee the body for middleware.
+#[test]
+fn node_streams_as_request_and_response_bodies() {
+    check_http_client(
+        "bodies.mjs",
+        r#"
+import {Readable} from 'node:stream';
+import assert from 'node:assert/strict';
+import http from "node:http";
+import {once} from "node:events";
+const url = "http://localhost/upload";
+const stream = Readable.from([Buffer.from('{"n":'),Buffer.from("42}")]);
+const request = new Request(url, {method:"POST",body:stream,duplex:"half"});
+assert.equal(request.duplex,"half");
+assert.equal(request.headers.get("content-type"),null);
+assert.equal(request.bodyUsed,false);
+const copy = request.clone();
+assert.deepEqual(await request.json(),{n:42});
+assert.equal(request.bodyUsed,true);
+assert.equal(await copy.text(),'{"n":42}');
+await assert.rejects(request.text(),TypeError);
+let released = 0;
+const response = new Response({
+  [Symbol.asyncIterator]() {
+    return {next:async()=>({value:"é"}), return:async()=>{released++;return {done:true}}};
+  }
+});
+const reader = response.body.getReader();
+const chunk = (await reader.read()).value;
+assert.equal(chunk.constructor,Uint8Array);
+assert.deepEqual([...chunk],[195,169]);
+await reader.cancel();
+assert.equal(released,1);
+const err = new Error("bad body");
+await assert.rejects(new Response({async *[Symbol.asyncIterator]() {throw err}}).bytes(),e=>e===err);
+for (const opt of [{},{duplex:"full"},{duplex:"half",keepalive:true},{duplex:"half",mode:"no-cors"}]) {
+  assert.throws(()=>new Request(url,{method:"POST",body:Readable.from([]),...opt}),TypeError);
+}
+assert.equal(await new Response([1,2]).text(),"1,2");
+
+const server = http.createServer(async (incoming,outgoing)=>{
+  const req = new Request(url,{method:incoming.method,body:incoming,duplex:"half"});
+  const {value} = await req.json();
+  outgoing.end(String(value.length));
+});
+server.listen(0,"127.0.0.1");
+await once(server,"listening");
+try {
+  const input = JSON.stringify({value:"🌍".repeat(40000)});
+  const res = await fetch("http://127.0.0.1:"+server.address().port+"/upload",{method:"POST",body:input});
+  assert.equal(await res.text(),"80000");
+} finally { server.close(); }
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters may replace
 // globals while the host still uses its original constructors and brands.
 #[test]

@@ -5,6 +5,26 @@ export function init(host, handle, web) {
   const {Buffer, proc, modules} = ctx;
   const {Blob} = modules["node:buffer"];
   if (web?.resolveObjectURL) modules["node:buffer"].resolveObjectURL = web.resolveObjectURL;
+  // @ref LLP 0019.003#47-node-and-web-streams — frameworks pass an
+  // IncomingMessage directly to Request. Pull one chunk per Web read.
+  if (web) {
+    const {ReadableStream} = globalThis;
+    web.installIterableBody((source,method) => {
+      const iterator = method.call(source);
+      const next = iterator.next;
+      if (typeof next !== "function") throw new TypeError("Invalid async iterator");
+      return new ReadableStream({
+        async pull(controller) {
+          const item = await next.call(iterator);
+          if (!item || typeof item !== "object") throw new TypeError("Invalid iterator result");
+          if (item.done) return controller.close();
+          const chunk = item.value;
+          controller.enqueue(new Uint8Array(chunk instanceof Uint8Array ? chunk : Buffer.from(chunk)));
+        },
+        async cancel() { await iterator.return?.(); },
+      },{highWaterMark:0});
+    });
+  }
   const stream = modules["node:stream"];
   const {Readable, Writable, Duplex} = stream;
   const invalid = name => Object.assign(new TypeError("Invalid " + name),{code:"ERR_INVALID_ARG_TYPE"});

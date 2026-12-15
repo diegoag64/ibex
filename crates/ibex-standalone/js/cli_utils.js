@@ -1,4 +1,4 @@
-// Pure-JS Tier 1 Node utility modules: util, querystring, perf_hooks,
+// Pure-JS Tier 1 Node utility modules: util, perf_hooks,
 // stream/web, stream/promises, string_decoder, tty, console, module (`LLP 0019`).
 
 export function init(host, handle, listenerAccess, comparisons) {
@@ -565,42 +565,6 @@ export function init(host, handle, listenerAccess, comparisons) {
     toASCII(value) { return mapLabels(value, label => /[^\x00-\x7f]/.test(label) ? "xn--" + encodeLabel(label) : label); },
     toUnicode(value) { return mapLabels(value, label => /^xn--/i.test(label) ? decodeLabel(label.slice(4).toLowerCase()) : label); },
   };
-
-  // --- node:querystring ---
-  const qsMod = {
-    parse(str, sep = "&", eq = "=") {
-      const out = Object.create(null);
-      if (!str || typeof str !== "string") return out;
-      for (const part of str.split(sep)) {
-        if (!part) continue;
-        const idx = part.indexOf(eq);
-        const k = decodeURIComponent((idx === -1 ? part : part.slice(0, idx)).replace(/\+/g, " "));
-        const v = idx === -1 ? "" : decodeURIComponent(part.slice(idx + eq.length).replace(/\+/g, " "));
-        if (Object.hasOwn(out, k)) {
-          if (Array.isArray(out[k])) out[k].push(v);
-          else out[k] = [out[k], v];
-        } else out[k] = v;
-      }
-      return out;
-    },
-    stringify(obj, sep = "&", eq = "=") {
-      if (!obj || typeof obj !== "object") return "";
-      const parts = [];
-      for (const k of Object.keys(obj)) {
-        const v = obj[k];
-        if (Array.isArray(v)) {
-          for (const item of v) parts.push(encodeURIComponent(k) + eq + encodeURIComponent(String(item)));
-        } else if (v !== undefined) {
-          parts.push(encodeURIComponent(k) + eq + encodeURIComponent(String(v)));
-        }
-      }
-      return parts.join(sep);
-    },
-    escape: encodeURIComponent,
-    unescape: (s) => decodeURIComponent(String(s).replace(/\+/g, " ")),
-  };
-  qsMod.decode = qsMod.parse;
-  qsMod.encode = qsMod.stringify;
 
   // @ref LLP 0019.003#47-node-and-web-streams — leave unread chunks in
   // the source queue. Only a pending next() can take a chunk out of it.
@@ -1320,7 +1284,6 @@ export function init(host, handle, listenerAccess, comparisons) {
   });
   modules["node:util/types"] = utilMod.types;
   Object.assign(modules["node:readline"], { cursorTo, moveCursor, clearLine, clearScreenDown });
-  modules["node:querystring"] = qsMod;
   modules["node:perf_hooks"] = perfHooks;
   modules["node:stream/web"] = streamWeb;
   modules["node:stream"].destroy = destroyStream;

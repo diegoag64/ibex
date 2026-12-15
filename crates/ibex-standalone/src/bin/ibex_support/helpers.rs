@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) const FILE_HEAP_BYTES: usize = 256 * 1024 * 1024;
+
 pub(super) fn heap_flag(flag: &str) -> bool {
     matches!(flag.split('=').next(), Some("--max-old-space-size" | "--max_old_space_size"))
 }
@@ -17,7 +19,7 @@ pub(super) fn valid_heap_size(flag: &str) -> bool {
 // apply the requested budget only once the loader has parsed all options.
 pub(super) fn run_vm(flags: &[String], live: bool, file: bool) -> Result<Vm, VmError> {
     const MIB: usize = 1024 * 1024;
-    let default = if file { 256 * MIB } else { ibex_heap::DEFAULT_MAX_HEAP_BYTES };
+    let default = if file { FILE_HEAP_BYTES } else { ibex_heap::DEFAULT_MAX_HEAP_BYTES };
     let reserve = live && (flags.iter().any(|s| heap_flag(s) || s.starts_with("--env-file"))
         || env::var("NODE_OPTIONS").is_ok_and(|s| !s.is_empty()));
     // The two copying semispaces, nursery and template share 32-bit offsets.

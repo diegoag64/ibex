@@ -387,7 +387,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:perf_hooks", &["performance","Performance","createHistogram","PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver","PerformanceObserverEntryList","PerformanceResourceTiming"]),
     ("node:process", &["getActiveResourcesInfo","loadEnvFile","getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","ppid","platform","arch","version","versions","release","title","exitCode","stdin","stdout","stderr","openStdin","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
     ("node:punycode", &["ucs2","encode","decode","toASCII","toUnicode"]),
-    ("node:querystring", &["parse","stringify","escape","unescape","decode","encode"]),
+    ("node:querystring", &["unescapeBuffer","unescape","escape","stringify","encode","parse","decode"]),
     ("node:readline", &["Interface","createInterface","emitKeypressEvents","cursorTo","moveCursor","clearLine","clearScreenDown","promises"]),
     ("node:readline/promises", &["Interface","createInterface","Readline"]),
     ("node:sqlite", &["DatabaseSync","StatementSync"]),

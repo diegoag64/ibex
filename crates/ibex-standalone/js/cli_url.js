@@ -64,8 +64,8 @@ export function init(host, handle, files) {
   }
   // Decode escapes as bytes without interpreting their encoding. Retain
   // literal percent signs that don't introduce a complete hex pair.
-  function unescapeBytes(text) {
-    const bytes = Buffer.from(text);
+  function unescapeBytes(text,query,spaces) {
+    const bytes = Buffer.from(text,query ? "latin1" : "utf8");
     let out = 0;
     for (let i = 0; i < bytes.length; i++) {
       if (bytes[i] === 37 && i + 2 < bytes.length) {
@@ -76,10 +76,98 @@ export function init(host, handle, files) {
           continue;
         }
       }
-      bytes[out++] = bytes[i];
+      bytes[out++] = spaces && bytes[i] === 43 ? 32 : bytes[i];
     }
     return bytes.subarray(0,out);
   }
+  // @ref LLP 0019.003#31-paths — query strings map an unsupported
+  // scalar to an empty value. Loaders distinguish that from a missing key.
+  function queryStrings() {
+    function qsEscape(value) {
+      const text = `${value}`;
+      try { return encodeURIComponent(text); }
+      catch (err) {
+        if (err.name !== "URIError") throw err;
+        // The legacy encoder takes the low ten bits of the following
+        // code unit even for a mismatched pair. A final surrogate fails.
+        let fixed = "", start = 0;
+        for (let i = 0; i < text.length; i++) {
+          const unit = text.charCodeAt(i);
+          if (unit < 0xd800 || unit > 0xdfff) continue;
+          if (i + 1 === text.length) throw Object.assign(err,{code:"ERR_INVALID_URI"});
+          fixed += text.slice(start,i) + String.fromCharCode(
+            0xd800 | (unit & 1023), 0xdc00 | (text.charCodeAt(++i) & 1023));
+          start = i + 1;
+        }
+        return encodeURIComponent(fixed + text.slice(start));
+      }
+    }
+    function unescapeBuffer(text,spaces) {
+      return unescapeBytes(text,true,spaces);
+    }
+    function qsUnescape(text,spaces) {
+      try { return decodeURIComponent(text); }
+      catch { return unescapeBuffer(text,spaces).toString(); }
+    }
+    function stringify(obj,sep,eq,options) {
+      if (!obj || typeof obj !== "object") return "";
+      const custom = options?.encodeURIComponent;
+      const encode = typeof custom === "function" ? custom : api.escape;
+      function encodeValue(value) {
+        const t = typeof value;
+        return encode(t === "string" || t === "boolean" || t === "bigint" || Number.isFinite(value)
+          ? String(value) : "");
+      }
+      const parts = [];
+      for (const key of Object.keys(obj)) {
+        const prefix = encode(key) + (eq || "=");
+        const value = obj[key];
+        if (Array.isArray(value)) {
+          const n = value.length;
+          for (let i = 0; i < n; i++) parts.push(prefix + encodeValue(value[i]));
+        } else parts.push(prefix + encodeValue(value));
+      }
+      return parts.join(sep || "&");
+    }
+    function parse(text,sep,eq,options) {
+      const result = Object.create(null);
+      if (!text || typeof text !== "string") return result;
+      sep = String(sep || "&");
+      eq = String(eq || "=");
+      const limit = options?.maxKeys;
+      let left = typeof limit === "number" ? limit : 1000;
+      const custom = options?.decodeURIComponent;
+      const decode = typeof custom === "function" ? custom : api.unescape;
+      function component(raw) {
+        if (!raw) return "";
+        if (raw.includes("+")) raw = raw.replaceAll("+",decode === qsUnescape ? " " : "%20");
+        if (decode === qsUnescape && !/%[0-9a-fA-F]{2}/.test(raw)) return raw;
+        try { return decode(raw); }
+        catch { return api.unescape(raw,true); }
+      }
+      // Bound the scan before splitting. Empty fields also consume a slot.
+      let start = 0;
+      while (start < text.length) {
+        const next = sep.length ? text.indexOf(sep,start) : -1;
+        const part = text.slice(start,next < 0 ? text.length : next);
+        if (part) {
+          const split = part.indexOf(eq);
+          const key = component(split < 0 ? part : part.slice(0,split));
+          const value = split < 0 ? "" : component(part.slice(split + eq.length));
+          if (!Object.hasOwn(result,key)) result[key] = value;
+          else if (Array.isArray(result[key])) result[key].push(value);
+          else result[key] = [result[key],value];
+        }
+        if (next < 0 || --left === 0) break;
+        start = next + sep.length;
+      }
+      return result;
+    }
+    const api = {unescapeBuffer,unescape:qsUnescape,escape:qsEscape,stringify,encode:stringify,parse,decode:parse};
+    return api;
+  }
+  modules["node:querystring"] = queryStrings();
+
   function fromFileURL(input,options,binary) {
     const url = asFileURL(input);
     const win = windows(options);
