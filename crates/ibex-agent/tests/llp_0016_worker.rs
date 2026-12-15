@@ -17,7 +17,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 fn obj_schema(props: &[(&str, &str)], required: &[&str], no_extra: bool) -> JsonValue {
     let mut pmap = BTreeMap::new();
@@ -218,8 +217,6 @@ fn llp_0016_005_agent_pool_fork_batch_approvals_and_stepped_pause() {
     struct TestPauser {
         captured_frames: Vec<ResolvedFrame>,
         action: PauseAction,
-        wait_for_fn: Option<&'static str>,
-        rearm: Option<InterruptHandle>,
     }
     impl PauseHandler for TestPauser {
         fn on_pause(
@@ -228,21 +225,26 @@ fn llp_0016_005_agent_pool_fork_batch_approvals_and_stepped_pause() {
             _fuel_spent: u64,
             _waiting_on_host: bool,
         ) -> PauseAction {
-            if let Some(target) = self.wait_for_fn
-                && !frames.iter().any(|f| f.fn_name == target)
-            {
-                if let Some(ih) = &self.rearm {
-                    ih.request_pause();
-                }
-                return PauseAction::Resume;
-            }
             self.captured_frames = frames;
             self.action
         }
     }
 
+    let interrupt = InterruptHandle::new();
+    let signal = interrupt.clone();
+    let mut pause_tools = ToolRegistry::new();
+    pause_tools.register(
+        ToolMeta::new("pause", "Request a test pause", obj_schema(&[], &[], true)),
+        Arc::new(move |_vm, args| {
+            // Join before JS continues so fuel and thread scheduling cannot race.
+            std::thread::scope(|scope| {
+                scope.spawn(|| signal.request_pause());
+            });
+            Ok(ToolOutcome::Sync(args))
+        }),
+    ).unwrap();
     let mut psess = AgentSession::new(
-        ToolRegistry::new(),
+        pause_tools,
         AgentSandboxConfig {
             fuel_budget: 200_000_000,
             ..AgentSandboxConfig::default()
@@ -250,57 +252,36 @@ fn llp_0016_005_agent_pool_fork_batch_approvals_and_stepped_pause() {
         Arc::new(TaskBudget::new(500_000_000, 100)),
     )
     .unwrap();
-    let ih = InterruptHandle::new();
-    let ih_bg = ih.clone();
-    let p_bg = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(2));
-        ih_bg.request_pause();
-    });
     let mut pauser = TestPauser {
         captured_frames: Vec::new(),
         action: PauseAction::Resume,
-        wait_for_fn: None,
-        rearm: None,
     };
     let resumed = psess.eval_with_options(
-        "function spin() { let s = 0; for (let i = 0; i < 4000000; i++) s += i; return s; } spin()",
+        "function spin() { tools.pause({}); let s = 0; for (let i = 0; i < 4000000; i++) s += i; return s; } spin()",
         "pause_resume.ts",
         TurnOptions {
-            interrupt: Some(ih),
+            interrupt: Some(interrupt.clone()),
             pause_handler: Some(&mut pauser),
             ..TurnOptions::default()
         },
     );
-    p_bg.join().unwrap();
     assert!(resumed.ok, "err: {:?}", resumed.error);
-    assert!(
-        !pauser.captured_frames.is_empty(),
-        "PauseHandler should have captured live JS frames"
-    );
+    assert_eq!(resumed.result_json, Some(JsonValue::Number(7_999_998_000_000.0)));
+    assert!(pauser.captured_frames.iter().any(|f| f.fn_name == "spin"));
 
-    let ih2 = InterruptHandle::new();
-    let ih2_bg = ih2.clone();
-    let ih2_rearm = ih2.clone();
-    let p2_bg = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(15));
-        ih2_bg.request_pause();
-    });
     let mut aborter = TestPauser {
         captured_frames: Vec::new(),
         action: PauseAction::Abort,
-        wait_for_fn: Some("forever"),
-        rearm: Some(ih2_rearm),
     };
     let aborted = psess.eval_with_options(
-        "function forever() { while (true) {} } forever()",
+        "function forever() { tools.pause({}); while (true) {} } forever()",
         "pause_abort.ts",
         TurnOptions {
-            interrupt: Some(ih2),
+            interrupt: Some(interrupt),
             pause_handler: Some(&mut aborter),
             ..TurnOptions::default()
         },
     );
-    p2_bg.join().unwrap();
     assert!(!aborted.ok);
     assert_eq!(aborted.exit_code(), 4);
     assert!(
