@@ -1342,7 +1342,7 @@ extern int ibex_rt_instanceof_fast(
 #define IBEX_INLINE_TA_GET_SHARED(vm, obj, tk, idx, out) 0
 #define IBEX_INLINE_TA_PUT_SHARED(vm, obj, tk, idx, vv) 0
 #endif
-IBEX_ALWAYS_INLINE int inline_ta_get(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t idx, uint64_t *out_val) {
+IBEX_ALWAYS_INLINE int inline_ta_get_span(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t idx, uint64_t *out_val, const uint8_t **span, uint32_t *capacity) {
     if (__builtin_expect((meta & FLAG_TA_AUTO_LEN) != 0u, 0)) return 0;
     uint32_t ab_off, byte_off, ta_h;
     memcpy(&ab_off, obj + 8, 4);
@@ -1360,6 +1360,10 @@ IBEX_ALWAYS_INLINE int inline_ta_get(const VmState *vm, const uint8_t *cage, con
         return IBEX_INLINE_TA_GET_SHARED(vm, obj, tk, idx, out_val);
     const uint8_t *dp = buf_ptr + byte_off;
     uint32_t avail_bytes = buf_len - byte_off;
+    if (span && (tk==0u || tk==2u || tk==8u)) {
+        *span=dp;
+        *capacity=tk==8u?avail_bytes/8:avail_bytes;
+    }
     double dv;
     if (__builtin_expect(tk == 0u || tk == 2u, 1)) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
@@ -1388,6 +1392,8 @@ IBEX_ALWAYS_INLINE int inline_ta_get(const VmState *vm, const uint8_t *cage, con
     } else { return 0; }
     uint64_t u; memcpy(&u, &dv, 8); *out_val = u; return 1;
 }
+
+IBEX_ALWAYS_INLINE int inline_ta_get(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t idx, uint64_t *out_val) { return inline_ta_get_span(vm,cage,obj,meta,idx,out_val,NULL,NULL); }
 
 IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uint8_t *obj, uint32_t meta, uint32_t idx, uint64_t vv) {
     if (__builtin_expect((meta & (FLAG_FROZEN | FLAG_TA_AUTO_LEN)) != 0u || vv >= FIRST_TAG_BITS, 0)) return 0;
