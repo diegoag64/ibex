@@ -23,9 +23,10 @@ use crate::emit_ic::{
 };
 use crate::loop_opt::{canonical_f64_bits, emit_counted_loop};
 use crate::num_opt::{
-    GlobalLicmPlan, KnownNumPlan, emit_abs_eq, emit_glicm_decls, emit_glicm_entry_reset,
-    emit_glicm_invalidate, emit_glicm_preheader, emit_jcmp, emit_jstrict, emit_num_binop,
-    emit_rel_cmp, emit_strict_eq, plan_global_licm, plan_known_num,
+    CellCachePlan, CellStoreAction, GlobalLicmPlan, KnownNumPlan, emit_abs_eq, emit_glicm_decls,
+    emit_glicm_entry_reset, emit_glicm_invalidate, emit_glicm_preheader, emit_jcmp, emit_jstrict,
+    emit_num_binop, emit_rel_cmp, emit_strict_eq, plan_cell_cache, plan_global_licm,
+    plan_known_num,
 };
 use crate::ta_opt::{
     TaOptPlan, emit_ta_decls, emit_ta_entry_reset, emit_ta_invalidate, emit_ta_preheader,
@@ -78,6 +79,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) cse: GetByIdCsePlan,
     pub(crate) dv_plan: DataViewOptPlan,
     pub(crate) num_plan: KnownNumPlan,
+    pub(crate) cell_cache: CellCachePlan,
     pub(crate) glicm_plan: GlobalLicmPlan,
     pub(crate) ta_plan: TaOptPlan,
 }
@@ -348,7 +350,11 @@ pub fn emit_function(
     }
     let dv_plan = plan_dataview_opt(view, fa, compact_ics);
     emit_dv_decls(out, &dv_plan);
-    let num_plan = plan_known_num(fa);
+    let mut num_plan = plan_known_num(fa);
+    let cell_cache = plan_cell_cache(fa, &mut num_plan, frame_backed);
+    for &c in &cell_cache.cached_cells {
+        let _ = writeln!(out, "    uint64_t _uv_c{c} = ETAG_UNDEFINED;");
+    }
     let glicm_plan = plan_global_licm(fa, use_ool_helpers);
     emit_glicm_decls(out, &glicm_plan);
     let ta_plan = plan_ta_opt(fa);
@@ -370,6 +376,7 @@ pub fn emit_function(
         cse,
         dv_plan,
         num_plan,
+        cell_cache,
         glicm_plan,
         ta_plan,
     };
@@ -853,12 +860,26 @@ fn emit_inst(
             ctx.alloc(out, inst_idx, pc, live_after, dst, &format!("ibex_aot_try_new_cell(vm, cage, r{src}, &_r)"), &format!("ibex_slow_new_cell(vm, r{src})"));
         }
         DecodedOp::LoadCell { dst, cell } => {
-            // Pass-4 verifier (`verify_types.rs`) + IBS0 snapshot closure upvalue-demand checks
-            // guarantee `r{cell}` is a live non-null `PTAG_CELL` pointing to a `CELL_UPVAL_CELL`.
-            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            if ctx.cell_cache.forwarded_load[inst_idx] {
+                let _ = writeln!(out, "    r{dst} = _uv_c{cell};");
+            } else {
+                // Pass-4 verifier (`verify_types.rs`) + IBS0 snapshot closure upvalue-demand checks
+                // guarantee `r{cell}` is a live non-null `PTAG_CELL` pointing to a `CELL_UPVAL_CELL`.
+                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            }
         }
         DecodedOp::StoreCell { cell, val } => {
-            ctx.store_slot(out, inst_idx, pc, live_in, cell, 8, val);
+            match ctx.cell_cache.store_action[inst_idx] {
+                CellStoreAction::Keep => ctx.store_slot(out, inst_idx, pc, live_in, cell, 8, val),
+                CellStoreAction::CacheAndKeep => {
+                    let _ = writeln!(out, "    _uv_c{cell} = r{val};");
+                    ctx.store_slot(out, inst_idx, pc, live_in, cell, 8, val);
+                }
+                CellStoreAction::CacheAndElide => {
+                    let _ = writeln!(out, "    _uv_c{cell} = r{val};");
+                }
+                CellStoreAction::Elide => {}
+            }
         }
         DecodedOp::Call { dst, base, argc } => {
             if let Some(site) = ctx.dv_plan.call_sites[inst_idx] {
