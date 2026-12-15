@@ -1197,7 +1197,6 @@ fn aot_array_fill_retains_the_unused_grant_on_resume() {
 
 #[test]
 fn literal_branches_keep_strict_comparison_and_cold_loads() {
-    let dir = TempDir::new("literal-branches");
     let ibc = compile_js(
         r#"
         function tag(x) {
@@ -1248,10 +1247,15 @@ fn literal_branches_keep_strict_comparison_and_cold_loads() {
     let c = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(c.contains(r#"\x61\x00\x62"#));
     assert!(c.contains(r#"\x65\x76\x65\x6e\x74\x5f\x31\x30\x30"#));
-    let (output, fuel) = run_interpreted(&ibc);
-    let bin = dir.path().join("literal").with_extension(EXE_EXTENSION);
+    check_stepped_ubsan(&ibc, "literal-branches");
+}
+
+fn check_stepped_ubsan(ibc: &[u8], name: &str) {
+    let dir = TempDir::new(name);
+    let (output, fuel) = run_interpreted(ibc);
+    let bin = dir.path().join("program").with_extension(EXE_EXTENSION);
     compile_aot_binary(
-        &ibc,
+        ibc,
         &bin,
         &CompileAotOptions {
             rt_lib_path: Some(ensure_aot_rt_lib()),
@@ -1279,150 +1283,107 @@ fn literal_branches_keep_strict_comparison_and_cold_loads() {
     }
 }
 
-/// Regression: `op_use_def` keeps `IterNext.dst` out of `defs` to preserve liveness along the
-/// exhausted (`done`) edge, so `transfer_known_num` must still kill `IterNext.dst` (which receives
-/// an arbitrary yielded JS value on the fallthrough edge).
-///
-/// @ref LLP 0007.007#11-sound-forward-known-number-dataflow-knownnumplan-in-cratesibex-aotsrcnum_optrs — IterNext.dst known_num kill
 #[test]
-fn aot_known_num_kills_iter_next_dst() {
-    use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode, decode_inst, verify_module_header};
-
-    let rt = ensure_aot_rt_lib();
-    let dir = TempDir::new("iter_next_knum");
-
-    // 1. Raw verified `.ibc`: `r2` is known numeric (`LoadI8 0`), then `IterNext` yields `"x"`
-    //    into `r2`. `Add r3, r2, r1` MUST concatenate `"x1"` (not unguarded `f64` addition),
-    //    and a second `IterNext` takes the exhausted (`done`) edge where `r2` MUST stay live
-    //    and equal `"x"` across `IBEX_GC_STRESS=1`.
-    let mut mb = ModuleBuilder::new();
-    let s_main = mb.intern_string("main");
-    let s_x = mb.intern_string("x");
-    let s_x1 = mb.intern_string("x1");
-    let a_next = mb.intern_string("next");
-    let mut em = Emitter::new();
-    em.emit_u8_u16(Opcode::LoadStr16, 5, s_x as u16);
-    em.emit_u8_u16(Opcode::NewArray, 4, 1);
-    em.emit_u8_u8(Opcode::ArrayPush, 4, 5);
-    em.emit_u8_u8(Opcode::IterOpen, 5, 4);
-    let [a_lo, a_hi] = (a_next as u16).to_le_bytes();
-    em.emit_raw(&[Opcode::GetById as u8, 6, 5, a_lo, a_hi, 0]);
-    em.emit_u8_i8(Opcode::LoadI8, 1, 1);
-    em.emit_u8_i8(Opcode::LoadI8, 2, 0); // r2 is known numeric before IterNext
-    let iter1_start = em.pos();
-    em.emit_raw(&[Opcode::IterNext as u8, 2, 5, 6, 0, 0]);
-    let iter1_patch = iter1_start + 4;
-    em.emit_u8_u8_u8(Opcode::Add, 3, 2, 1); // MUST be "x1", not NaN
-    em.emit_u8_u16(Opcode::LoadStr16, 7, s_x1 as u16);
-    let (bad1_start, bad1_patch) = em.emit_jcond2(Opcode::JStrictNeq, 3, 7);
-    let iter2_start = em.pos();
-    em.emit_raw(&[Opcode::IterNext as u8, 2, 5, 6, 0, 0]); // exhausted -> jumps to done_pc
-    let iter2_patch = iter2_start + 4;
-    let fail_pc = em.pos();
-    em.patch_i16(iter1_start, iter1_patch, fail_pc);
-    em.patch_i16(bad1_start, bad1_patch, fail_pc);
-    em.emit_u8(Opcode::Throw, 3);
-    let done_pc = em.pos();
-    em.patch_i16(iter2_start, iter2_patch, done_pc);
-    em.emit_u8_u16(Opcode::LoadStr16, 7, s_x as u16);
-    let (ok_start, ok_patch) = em.emit_jcond2(Opcode::JStrictEq, 2, 7);
-    em.emit_u8(Opcode::Throw, 2);
-    let ok_pc = em.pos();
-    em.patch_i16(ok_start, ok_patch, ok_pc);
-    em.emit_u8(Opcode::Ret, 3);
-    let fid = mb.add_function(FuncBuild {
-        name_str: s_main,
-        num_regs: 8,
-        num_params: 0,
-        num_ics: 1,
-        num_upvalues: 0,
-        flags: 0,
-        code: em.finish(),
-        handlers: vec![],
-    });
-    mb.set_entry(fid as u32);
-    let ibc = mb.finish();
-
-    // Interpreter must succeed (returns "x1").
-    let mut vm = Vm::new(VmConfig::default()).unwrap();
-    vm.run_module(ibc.clone()).expect("interpreter run failed");
-
-    // Emitted C for fn_0 must keep the guarded Add path (not unguarded f64 addition on r2).
-    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
-    let fn_start = c_src
-        .find("ibex_aot_fn_0(VmState *vm, CallFrame *fp, uint64_t *out_ret) {")
-        .expect("missing fn_0");
-    let fn_end = c_src[fn_start..].find("\n}\n").unwrap() + fn_start + 3;
-    assert!(
-        c_src[fn_start..fn_end].contains("ibex_slow_add("),
-        "Add after IterNext into previously-numeric register must remain guarded"
-    );
-
-    let bin = dir.path().join("iter_next_raw").with_extension(EXE_EXTENSION);
-    compile_aot_binary(
-        &ibc,
-        &bin,
-        &CompileAotOptions {
-            rt_lib_path: Some(rt.clone()),
-            ubsan: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let out = Command::new(&bin).env("IBEX_GC_STRESS", "1").output().unwrap();
-    assert!(
-        out.status.success(),
-        "AOT failed on IterNext into previously-numeric reg: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // 2. Also verify JS `for..of` over a non-array iterable (`Set`, which uses `IterNext` rather
-    //    than the indexed array fast path) assigning into a previously-numeric local, including
-    //    immediate exhaustion on an empty Set (`done` edge).
-    let js_src = r##"
-function run(xs) {
-  let x = 0;
-  let out = "";
-  for (x of xs) {
-    out += (x + 1) + ",";
-  }
-  return out + "|" + x;
-}
-print(run(new Set(["a", "b"])) + "#" + run(new Set()));
-"##;
-    let js_ibc = compile_js(js_src);
-    let view = verify_module_header(&js_ibc).expect("parse js ibc");
-    let has_iter_next = (0..view.header.num_functions).any(|fid| {
-        let meta = view.function_meta(fid).expect("meta");
-        let code = view.function_code(&meta).expect("code");
-        let mut pc = 0usize;
-        while pc < code.len() {
-            let dec = decode_inst(code, pc).expect("decode");
-            if matches!(dec.opcode, Opcode::IterNext | Opcode::IterNext8) {
-                return true;
-            }
-            pc += dec.len;
+fn typed_transforms_preserve_views_registers_and_fuel() {
+    let ibc = compile_js(
+        r#"
+        function blur(a, b, n) {
+            for (let i = 1; i < n; i++) b[i] = .25*a[i-1] + .5*a[i] + .25*a[i+1];
         }
-        false
-    });
-    assert!(has_iter_next, "JS Set for..of test must actually emit IterNext");
-    let (interp_out, _) = run_interpreted(&js_ibc);
-    let js_bin = dir.path().join("iter_next_js").with_extension(EXE_EXTENSION);
-    compile_aot_binary(
-        &js_ibc,
-        &js_bin,
-        &CompileAotOptions {
-            rt_lib_path: Some(rt),
-            ubsan: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let js_out = Command::new(&js_bin).env("IBEX_GC_STRESS", "1").output().unwrap();
-    assert!(
-        js_out.status.success(),
-        "JS for..of AOT failed: {}",
-        String::from_utf8_lossy(&js_out.stderr)
+        function green(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = a[3*i+1] * .5 + a[3*i+2];
+        }
+        function extremes(a, b, n) {
+            for (let i = 2; i < n; i++) b[i] = a[8*i-16] + a[8*i+16];
+        }
+        function underflow(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = a[i-1];
+        }
+        function overwritten(a, b, n) {
+            for (let i = 0; i < n; i++) {
+                let j = i+1;
+                j = a[j];
+                b[i] = a[j];
+            }
+        }
+        function bits(dst, x, y, mask) {
+            for (let i = 0; i < dst.length; i++) dst[i] = (x[i]^y[i]) & mask;
+        }
+        function flags(a, b, keep, tag) {
+            const n = b.length;
+            for (let i = 0; i < n; i++) b[i] = (a[i] & keep) | tag;
+        }
+        function carry(a, b) {
+            let last = 3;
+            for (let i = 0; i < a.length; i++) {
+                last = last ^ a[i];
+                b[i] = last & 255;
+            }
+            return last;
+        }
+        const out = [];
+        function dump(a) { out.push(Array.prototype.join.call(a, ",")); }
+        for (let n of [0, 1, 2, 7, 8, 13, 32, 63]) {
+            let src = new Float32Array(n+3), dst = new Float32Array(n+2);
+            for (let i = 0; i < src.length; i++) src[i] = i*i-9;
+            blur(src, dst, n+1); dump(dst);
+            // Ties, saturation, and output overlapping a later input.
+            let bytes = new Uint8Array(3*n+1);
+            for (let i = 0; i < bytes.length; i++) bytes[i] = i*3+2;
+            let c = new Uint8ClampedArray(n);
+            green(bytes, c, n); dump(c);
+            green(bytes, new Uint8ClampedArray(bytes.buffer, n, n), n); dump(bytes);
+            let a = new Int32Array(n+1);
+            for (let i = 0; i < a.length; i++) a[i] = 0x7fffffff + i*7;
+            let f = a.subarray(0,n), g = a.subarray(1);
+            bits(g, f, g, 0xffffffff); dump(a);
+            let u = new Uint32Array(a.buffer);
+            flags(u, u, 0xf0ff00ff, 0x80000000); dump(u);
+            out.push(carry(a,a)); dump(a);
+        }
+        const f = new Float32Array([0,1,2,3,4,Infinity,NaN,-0,8,9]);
+        const small = new Float32Array(6);
+        blur(f, small, 6); dump(small);
+        blur(f, f, 9); dump(f);
+        blur(f, f.subarray(1), 8); dump(f);
+        blur(f, small, 8); dump(small);
+        blur(f, small, 5.5); dump(small);
+        const edge = new Float32Array([1,2,3,4,5,6]);
+        blur(edge, small, 6); dump(small);
+        blur(edge.subarray(0,3), small, 6); dump(small);
+        blur(new Float32Array([-0,-0,-0,-0]), small, 3);
+        out.push(Object.is(small[1], -0));
+        const wide = new Float32Array(57);
+        wide[0] = 3; wide[56] = 9;
+        extremes(wide, small, 6); dump(small);
+        extremes(wide.subarray(0, 48), small, 6); dump(small);
+        underflow(f, small, 6); dump(small);
+        overwritten(new Float32Array([0,3,1,2,4,0,1]), small, 6); dump(small);
+        const words = new Int32Array([-1,0,-2147483648,2147483647,1234,2048]);
+        for (let mask of [0xffffffff,NaN,Infinity,-3.75,1e25,0x80000000]) {
+            const w = new Int32Array(6);
+            bits(w, words, words.subarray(1), mask); dump(w);
+            bits(w, words, w, mask); dump(w);
+            flags(words, w, mask, 0x80000000); dump(w);
+        }
+        bits(small, words, f, -1); dump(small);
+        const narrow = new Uint8Array([0,1,2,3,254,255]);
+        bits(narrow, narrow, new Uint8Array(6), 0x81); dump(narrow);
+        const ab = new ArrayBuffer(64, {maxByteLength:128});
+        const fv = new Float32Array(ab);
+        fv[2] = 12;
+        blur(fv, small, 5); dump(small);
+        ab.resize(8); blur(fv, small, 5); dump(small);
+        ab.transfer(); blur(fv, small, 5); dump(small);
+        print(out.join("|"));
+        "#,
     );
-    assert_eq!(String::from_utf8_lossy(&js_out.stdout).trim(), interp_out);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    // Overwritten indices and carried bits must stay on the ordinary path.
+    assert_eq!(c.matches("affine typed reads").count(), 4);
+    assert_eq!(c.matches("bitwise typed transform").count(), 2);
+    check_stepped_ubsan(&ibc, "typed-transforms");
 }
+
+#[path = "aot_fastpaths/iter_next.rs"]
+mod iter_next;

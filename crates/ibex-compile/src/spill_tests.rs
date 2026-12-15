@@ -245,7 +245,8 @@ fn overflow_tdz_for_let_resumable_and_immutable_hoist() {
     for i in 0..220 {
         src_loop.push_str(&format!("  const c{i} = {i};\n"));
     }
-    src_loop.push_str("  var scale = 10;\n");
+    // Keep this function-scoped initializer inside a block to exercise the cell hoist.
+    src_loop.push_str("  { var scale = 10; }\n");
     src_loop.push_str("  function hotLoop() {\n    let s = 0;\n    for (let k = 0; k < 5; k++) s += scale;\n    return s;\n  }\n");
     src_loop.push_str("  const fns = [];\n");
     src_loop.push_str("  for (let i = 0; i < 4; i++) { fns.push(() => { i += 1; return i; }); }\n");
@@ -355,7 +356,8 @@ fn immutable_upvalue_hoist_only_runs_for_unconditional_loops_or_entry_reads() {
     for i in 0..220 {
         src.push_str(&format!("  const c{i} = {i};\n"));
     }
-    src.push_str("  var k = 7;\n");
+    // The block keeps k cell-backed so these checks exercise load placement.
+    src.push_str("  { var k = 7; }\n");
     // 1. Read inside a top-level loop (including direct-parent `while (k)`) -> hoisted.
     src.push_str(
         "  function loopHoist(n) {\n    let s = 0;\n    for (let i = 0; i < n; i++) { if (i >= 0) s += k; }\n    return s;\n  }\n",

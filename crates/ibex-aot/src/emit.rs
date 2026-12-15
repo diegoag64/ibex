@@ -646,10 +646,10 @@ fn emit_inst(
         DecodedOp::Neq { dst, a, b } => emit_abs_eq(out, ctx, inst_idx, pc, dst, a, b, true, live_after),
         DecodedOp::StrictEq { dst, a, b } => emit_strict_eq(out, ctx, inst_idx, pc, dst, a, b, false, live_after),
         DecodedOp::StrictNeq { dst, a, b } => emit_strict_eq(out, ctx, inst_idx, pc, dst, a, b, true, live_after),
-        DecodedOp::Lt { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, "<", "ibex_slow_lt", false, live_after),
-        DecodedOp::Le { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, "<=", "ibex_slow_le", false, live_after),
-        DecodedOp::Gt { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, ">", "ibex_slow_lt", true, live_after),
-        DecodedOp::Ge { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, ">=", "ibex_slow_le", true, live_after),
+        DecodedOp::Lt { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, "<", "ibex_slow_lt", live_after),
+        DecodedOp::Le { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, "<=", "ibex_slow_le", live_after),
+        DecodedOp::Gt { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, ">", "ibex_slow_gt", live_after),
+        DecodedOp::Ge { dst, a, b } => emit_rel_cmp(out, ctx, inst_idx, pc, dst, a, b, ">=", "ibex_slow_ge", live_after),
 
         DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => {
             if target <= pc {

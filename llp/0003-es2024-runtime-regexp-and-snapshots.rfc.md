@@ -58,6 +58,8 @@ Build cleanly on the existing `ibex-compile` CFG/IR and `generator.rs` state-mac
 
 Straight-line synchronous generator states with one incoming continuation are folded into their predecessor; suspension entries and exception-region states retain explicit dispatch. This removes intermediate state writes and switch dispatches from `j5-gen` without changing the bytecode ISA.
 
+The async function executor calls the driver synchronously. It allocates the resume closure and its two callbacks on the first suspension and reuses them across later awaits. Both async functions and async generators give each callback a direct reference to the resume closure. The existing Promise reaction queue determines resumption order.
+
 ## 4. Link-by-Use Capability-Scoped `eval` (`feature = "eval"`)
 
 - Default `ibex3` links **zero** `oxc` / `ibex-compile` bytes (`0.62–0.85 MiB` stripped), and `Function()` / `eval()` throw `TypeError` in default capability-safe mode.

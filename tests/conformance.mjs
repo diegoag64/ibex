@@ -113,6 +113,15 @@ console.log(values.map(String).join(','), JSON.stringify(values), Object.keys(ob
     const proxy = new Proxy(obj, {has() { calls.push("has"); return false; }});
     console.log(has("a", proxy), calls.join(","));
   ` },
+  { name: 'relational-operand-conversion-order', src: `
+    const seen = [];
+    function box(tag, value) { return {valueOf() { seen.push(tag); return value; }}; }
+    function greater(a, b) { return a > b; }
+    function atLeast(a, b) { return a >= b; }
+    console.log(greater(box('a', 4), box('b', 3)), atLeast(box('c', 5n), box('d', 5)), seen.join(''));
+    const fail = {valueOf() { throw 'left'; }};
+    try { greater(fail, box('unreached', 0)); } catch (e) { console.log(e, seen.join('')); }
+  ` },
   { name: 'dense-concat-values-and-doubles', src: `
     const refs = Array.from({length: 520}, (_, i) => ({i}));
     const nums = Array.from({length: 504}, (_, i) => i + 0.25);
