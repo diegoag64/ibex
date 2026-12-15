@@ -26,9 +26,602 @@ pub(super) fn resolve_call_hint_with_pgo(
     resolve_pgo_call_hint(ctx, pc, len).or_else(|| resolve_call_hint(ctx, inst_idx, reg))
 }
 
+/// Registers that `op` may overwrite (including `IterNext.dst`, which `op_use_def`
+/// intentionally omits from `defs` so liveness stays conservative on the done edge).
+fn op_may_def(op: DecodedOp, num_regs: u16) -> RegSet {
+    let (_, mut defs) = crate::analyze::op_use_def(op, num_regs);
+    if let DecodedOp::IterNext { dst, .. } = op {
+        defs.insert(dst);
+    }
+    defs
+}
+
+/// Infer module-local `GetUpval` -> `callee_fn_id` devirtualization hints across
+/// `NewClosure`, `NewCell`/`StoreCell`, `PutByIdx(0)`/`PutByVal(0)`/`ArrayPush`, and
+/// `SetClosureUpval`. Scans skipped functions without liveness or loop analysis, retaining
+/// only those that capture closures or write upvalue boxes; propagates nested-closure
+/// upvalue-box mutations to fixpoint via a linear worklist (Phase 1), then runs a
+/// double-buffered hint pass with per-cell conflict tracking and forward CFG joins (Phase 2).
+///
+/// @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — selective AOT upval call hints
+pub(crate) fn infer_upval_fn_hints(
+    view: &ModuleView<'_>,
+    nf: u32,
+    analyses: &[Option<FuncAnalysis>],
+    compiled_fns: &BTreeSet<u32>,
+) -> BTreeMap<(u32, u8), u32> {
+    use std::collections::btree_map::Entry;
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Slot {
+        Unset,
+        Known(u32),
+        Conflict,
+    }
+    impl Slot {
+        fn known(self) -> Option<u32> {
+            match self {
+                Self::Known(id) => Some(id),
+                Self::Unset | Self::Conflict => None,
+            }
+        }
+        fn merge(&mut self, rhs: Self) {
+            *self = match (*self, rhs) {
+                (Self::Unset, v) => v,
+                (Self::Known(a), Self::Known(b)) if a == b => Self::Known(a),
+                (Self::Known(_), Self::Unset) => *self,
+                _ => Self::Conflict,
+            };
+        }
+    }
+    enum FnOps<'a> {
+        Analyzed(&'a [crate::analyze::Inst]),
+        Decoded(Vec<(usize, DecodedOp)>),
+    }
+    impl FnOps<'_> {
+        fn for_each(&self, mut f: impl FnMut(usize, DecodedOp)) {
+            match self {
+                Self::Analyzed(insts) => {
+                    for inst in *insts {
+                        f(inst.pc, inst.op);
+                    }
+                }
+                Self::Decoded(ops) => {
+                    for &(pc, op) in ops {
+                        f(pc, op);
+                    }
+                }
+            }
+        }
+    }
+    struct HintFn<'a> {
+        id: u32,
+        num_regs: u16,
+        has_capture: bool,
+        ops: FnOps<'a>,
+    }
+
+    if compiled_fns.is_empty() || !analyses.iter().flatten().any(|fa| fa.meta.num_upvalues > 0) {
+        return BTreeMap::new();
+    }
+
+    let classify_op = |op: DecodedOp,
+                       num_upvalues: u16,
+                       prev_zero: &mut Option<u8>,
+                       has_capture: &mut bool,
+                       has_uv_write: &mut bool| {
+        *has_capture |= matches!(op, DecodedOp::NewClosure1 { .. } | DecodedOp::SetClosureUpval { .. });
+        if num_upvalues > 0 {
+            *has_uv_write |= matches!(
+                op,
+                DecodedOp::StoreCell { .. }
+                    | DecodedOp::PutByIdx { idx: 0, .. }
+                    | DecodedOp::ArrayPush { .. }
+            ) || matches!(op, DecodedOp::PutByVal { key, .. } if *prev_zero == Some(key));
+        }
+        *prev_zero = match op {
+            DecodedOp::LoadZero(d) => Some(d),
+            _ => None,
+        };
+    };
+
+    // Scan skipped functions cheaply (no liveness/loop analysis) and retain only functions
+    // that capture an upvalue for a child closure or write to a captured upvalue box.
+    let mut hint_fns: Vec<HintFn<'_>> = Vec::new();
+    for id in 0..nf {
+        if let Some(fa) = &analyses[id as usize] {
+            let (mut has_capture, mut has_uv_write, mut prev_zero) = (false, false, None);
+            for inst in &fa.insts {
+                classify_op(inst.op, fa.meta.num_upvalues, &mut prev_zero, &mut has_capture, &mut has_uv_write);
+            }
+            if has_capture || has_uv_write {
+                hint_fns.push(HintFn {
+                    id,
+                    num_regs: fa.meta.num_regs,
+                    has_capture,
+                    ops: FnOps::Analyzed(&fa.insts),
+                });
+            }
+        } else if let Some(meta) = view.function_meta(id)
+            && let Some(code) = view.function_code(&meta)
+        {
+            let mut ops = Vec::new();
+            let (mut pc, mut has_capture, mut has_uv_write, mut prev_zero) = (0usize, false, false, None);
+            while pc < code.len() {
+                let Ok(dec) = ibex_bc::decode_inst(code, pc) else {
+                    break;
+                };
+                classify_op(dec.op, meta.num_upvalues, &mut prev_zero, &mut has_capture, &mut has_uv_write);
+                ops.push((dec.pc, dec.op));
+                pc += dec.len;
+            }
+            if pc == code.len() && (has_capture || has_uv_write) {
+                hint_fns.push(HintFn {
+                    id,
+                    num_regs: meta.num_regs,
+                    has_capture,
+                    ops: FnOps::Decoded(ops),
+                });
+            }
+        }
+    }
+
+    // Phase 1: single linear pass builds the cell/upvalue capture graph (linking distinct
+    // nodes across forward CFG joins for conditional aliases) and seeds upvalue-box writes;
+    // an O(V + E) worklist propagates mutations across arbitrary nesting depth.
+    let mut upval_nodes: BTreeMap<(u32, u8), usize> = BTreeMap::new();
+    let mut adj: Vec<Vec<usize>> = Vec::new();
+    let mut mutated_nodes: Vec<bool> = Vec::new();
+    let mut worklist: Vec<usize> = Vec::new();
+    let new_node = |adj: &mut Vec<Vec<usize>>, mutated: &mut Vec<bool>| -> usize {
+        let id = adj.len();
+        adj.push(Vec::new());
+        mutated.push(false);
+        id
+    };
+    let uv_node = |key: (u32, u8),
+                   map: &mut BTreeMap<(u32, u8), usize>,
+                   adj: &mut Vec<Vec<usize>>,
+                   mutated: &mut Vec<bool>|
+     -> usize {
+        *map.entry(key).or_insert_with(|| new_node(adj, mutated))
+    };
+    let merge_node = |a: Option<usize>, b: Option<usize>, adj: &mut [Vec<usize>]| -> Option<usize> {
+        match (a, b) {
+            (Some(x), Some(y)) if x != y => {
+                adj[x].push(y);
+                adj[y].push(x);
+                Some(x)
+            }
+            (Some(x), _) | (_, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    };
+
+    for hf in &hint_fns {
+        let nregs = (hf.num_regs as usize).min(256);
+        let mut reg_uv: [bool; 256] = [false; 256];
+        let mut reg_cl: [Option<u32>; 256] = [None; 256];
+        let mut reg_node: [Option<usize>; 256] = [None; 256];
+        let mut label_node: BTreeMap<usize, Vec<(bool, Option<usize>)>> = BTreeMap::new();
+        let mut after_term = false;
+        let mut prev_zero: Option<u8> = None;
+
+        hf.ops.for_each(|pc, op| {
+            if let Some(in_buf) = label_node.remove(&pc) {
+                if after_term {
+                    for (r, &(uv, nid)) in in_buf.iter().enumerate() {
+                        (reg_uv[r], reg_node[r]) = (uv, nid);
+                    }
+                    after_term = false;
+                } else {
+                    for (r, &(uv, nid)) in in_buf.iter().enumerate() {
+                        reg_uv[r] |= uv;
+                        reg_node[r] = merge_node(reg_node[r], nid, &mut adj);
+                    }
+                }
+                prev_zero = None;
+            } else if after_term {
+                after_term = false;
+                prev_zero = None;
+            }
+            if let Some(target) = op.jump_target()
+                && target > pc
+            {
+                match label_node.entry(target) {
+                    Entry::Vacant(e) => {
+                        e.insert((0..nregs).map(|r| (reg_uv[r], reg_node[r])).collect());
+                    }
+                    Entry::Occupied(mut e) => {
+                        for (r, slot) in e.get_mut().iter_mut().enumerate() {
+                            slot.0 |= reg_uv[r];
+                            slot.1 = merge_node(slot.1, reg_node[r], &mut adj);
+                        }
+                    }
+                }
+            }
+            let mut link_capture = |target: u32, idx: u8, val: u8| {
+                if let Some(src_nid) = reg_node[val as usize] {
+                    let dst_nid = uv_node((target, idx), &mut upval_nodes, &mut adj, &mut mutated_nodes);
+                    adj[src_nid].push(dst_nid);
+                    adj[dst_nid].push(src_nid);
+                }
+            };
+            match op {
+                DecodedOp::LoadZero(d) => {
+                    (reg_uv[d as usize], reg_cl[d as usize], reg_node[d as usize]) = (false, None, None);
+                    prev_zero = Some(d);
+                    return;
+                }
+                DecodedOp::NewCell { dst, .. }
+                | DecodedOp::NewArray { dst, .. }
+                | DecodedOp::NewArrayWithBuffer { dst, .. } => {
+                    let nid = new_node(&mut adj, &mut mutated_nodes);
+                    (reg_uv[dst as usize], reg_cl[dst as usize], reg_node[dst as usize]) = (false, None, Some(nid));
+                }
+                DecodedOp::GetUpval { dst, idx } => {
+                    let nid = uv_node((hf.id, idx), &mut upval_nodes, &mut adj, &mut mutated_nodes);
+                    (reg_uv[dst as usize], reg_cl[dst as usize], reg_node[dst as usize]) = (true, None, Some(nid));
+                }
+                DecodedOp::GetUpvals { dst, start, count } => {
+                    for i in 0..count {
+                        let d = dst as usize + i as usize;
+                        if let (true, Some(u_idx)) = (d < 256, start.checked_add(i)) {
+                            let nid = uv_node((hf.id, u_idx), &mut upval_nodes, &mut adj, &mut mutated_nodes);
+                            (reg_uv[d], reg_cl[d], reg_node[d]) = (true, None, Some(nid));
+                        }
+                    }
+                }
+                DecodedOp::Mov { dst, src } => {
+                    (reg_uv[dst as usize], reg_cl[dst as usize], reg_node[dst as usize]) =
+                        (reg_uv[src as usize], reg_cl[src as usize], reg_node[src as usize]);
+                }
+                DecodedOp::NewClosure { dst, fn_id: target, .. } => {
+                    (reg_uv[dst as usize], reg_cl[dst as usize], reg_node[dst as usize]) =
+                        (false, Some(u32::from(target)), None);
+                }
+                DecodedOp::NewClosure1 { dst, fn_id: target, uv } => {
+                    let target = u32::from(target);
+                    link_capture(target, 0, uv);
+                    (reg_uv[dst as usize], reg_cl[dst as usize], reg_node[dst as usize]) =
+                        (false, Some(target), None);
+                }
+                DecodedOp::SetClosureUpval { cl, idx, val } => {
+                    if let Some(target) = reg_cl[cl as usize] {
+                        link_capture(target, idx, val);
+                    }
+                }
+                DecodedOp::StoreCell { cell, .. }
+                | DecodedOp::PutByIdx { obj: cell, idx: 0, .. }
+                | DecodedOp::ArrayPush { arr: cell, .. }
+                | DecodedOp::PutByVal { obj: cell, .. }
+                    if !matches!(op, DecodedOp::PutByVal { key, .. } if prev_zero != Some(key)) =>
+                {
+                    if reg_uv[cell as usize]
+                        && let Some(nid) = reg_node[cell as usize]
+                        && !mutated_nodes[nid]
+                    {
+                        mutated_nodes[nid] = true;
+                        worklist.push(nid);
+                    }
+                }
+                DecodedOp::Jmp { .. }
+                | DecodedOp::Jmp32 { .. }
+                | DecodedOp::Ret(_)
+                | DecodedOp::RetUndef
+                | DecodedOp::Throw(_)
+                | DecodedOp::ThrowError { .. } => {
+                    after_term = true;
+                }
+                other => {
+                    for r in op_may_def(other, hf.num_regs).iter() {
+                        (reg_uv[r as usize], reg_cl[r as usize], reg_node[r as usize]) = (false, None, None);
+                    }
+                }
+            }
+            prev_zero = None;
+        });
+    }
+    while let Some(u) = worklist.pop() {
+        for &v in &adj[u] {
+            if !mutated_nodes[v] {
+                mutated_nodes[v] = true;
+                worklist.push(v);
+            }
+        }
+    }
+    let mutated_uvs: BTreeSet<(u32, u8)> = upval_nodes
+        .into_iter()
+        .filter_map(|(k, nid)| mutated_nodes[nid].then_some(k))
+        .collect();
+
+    // Phase 2: double-buffered fixpoint (`prev_hints` -> `next_hints`) over closure-capturing
+    // functions only. Tracks box contents monotonically per cell identity (`cell_val`) so
+    // aliased local boxes (`Mov`) and early-return branches never lose conflicting writes, and
+    // merges forward CFG joins on `(reg_cl, reg_cell)`. Discards hints if the cap is hit.
+    const NO_CELL: u32 = 0;
+    const CONFLICT_CELL: u32 = 1;
+    let max_passes = hint_fns.len() + 2;
+
+    let merge_hint = |map: &mut BTreeMap<(u32, u8), Slot>, k: (u32, u8), v: Slot| {
+        if v == Slot::Unset {
+            return;
+        }
+        match map.entry(k) {
+            Entry::Vacant(e) => {
+                e.insert(v);
+            }
+            Entry::Occupied(mut e) => e.get_mut().merge(v),
+        }
+    };
+    let join_slot = |a: Slot, b: Slot| match (a, b) {
+        (Slot::Unset, Slot::Unset) => Slot::Unset,
+        (Slot::Known(x), Slot::Known(y)) if x == y => Slot::Known(x),
+        _ => Slot::Conflict,
+    };
+    let join_cell = |a: u32, b: u32| {
+        if a == b {
+            a
+        } else {
+            CONFLICT_CELL
+        }
+    };
+
+    let mut prev_hints: BTreeMap<(u32, u8), Slot> = BTreeMap::new();
+    let mut converged = false;
+    for _pass in 0..max_passes {
+        let mut next_hints: BTreeMap<(u32, u8), Slot> = BTreeMap::new();
+        for hf in hint_fns.iter().filter(|hf| hf.has_capture) {
+            let nregs = (hf.num_regs as usize).min(256);
+            let mut reg_cl = [Slot::Unset; 256];
+            let mut reg_cell = [NO_CELL; 256];
+            let mut cell_val: Vec<Slot> = vec![Slot::Unset, Slot::Conflict];
+            let mut label_state: BTreeMap<usize, Vec<(Slot, u32)>> = BTreeMap::new();
+            let mut after_term = false;
+            let mut set_uvs: Vec<(u32, u8, u32)> = Vec::new();
+            let mut prev_zero: Option<u8> = None;
+
+            let uv_slot = |idx: u8| {
+                if mutated_uvs.contains(&(hf.id, idx)) {
+                    Slot::Conflict
+                } else {
+                    prev_hints.get(&(hf.id, idx)).copied().unwrap_or(Slot::Unset)
+                }
+            };
+            let store_box = |cell: u8,
+                             val: u8,
+                             reg_cl: &mut [Slot; 256],
+                             reg_cell: &[u32; 256],
+                             cell_val: &mut [Slot]| {
+                let v = reg_cl[val as usize];
+                reg_cl[cell as usize] = Slot::Unset;
+                let cid = reg_cell[cell as usize];
+                if cid == CONFLICT_CELL {
+                    // A write through a conditionally-aliased box may target any local cell.
+                    for slot in &mut cell_val[2..] {
+                        *slot = Slot::Conflict;
+                    }
+                } else if cid >= 2 {
+                    match v {
+                        Slot::Unset => cell_val[cid as usize] = Slot::Conflict,
+                        v => cell_val[cid as usize].merge(v),
+                    }
+                }
+            };
+            hf.ops.for_each(|pc, op| {
+                if let Some(in_buf) = label_state.remove(&pc) {
+                    if after_term {
+                        for (r, &(cl, cid)) in in_buf.iter().enumerate() {
+                            (reg_cl[r], reg_cell[r]) = (cl, cid);
+                        }
+                        after_term = false;
+                    } else {
+                        for (r, &(cl, cid)) in in_buf.iter().enumerate() {
+                            reg_cl[r] = join_slot(reg_cl[r], cl);
+                            reg_cell[r] = join_cell(reg_cell[r], cid);
+                        }
+                    }
+                    prev_zero = None;
+                } else if after_term {
+                    // Unmarked block after terminator (e.g. catch handler): never skip it.
+                    after_term = false;
+                    prev_zero = None;
+                }
+                if let Some(target) = op.jump_target()
+                    && target > pc
+                {
+                    match label_state.entry(target) {
+                        Entry::Vacant(e) => {
+                            let buf = (0..nregs).map(|r| (reg_cl[r], reg_cell[r])).collect();
+                            e.insert(buf);
+                        }
+                        Entry::Occupied(mut e) => {
+                            for (r, slot) in e.get_mut().iter_mut().enumerate() {
+                                slot.0 = join_slot(slot.0, reg_cl[r]);
+                                slot.1 = join_cell(slot.1, reg_cell[r]);
+                            }
+                        }
+                    }
+                }
+                let mut record_hint = |target: u32, idx: u8, val: u8| {
+                    let (d, cid) = (reg_cl[val as usize], reg_cell[val as usize]);
+                    let b = cell_val[cid as usize];
+                    merge_hint(&mut next_hints, (target, idx), if d != Slot::Unset { d } else { b });
+                    if cid != NO_CELL && (d == Slot::Unset || b != Slot::Unset) {
+                        set_uvs.push((target, idx, cid));
+                    }
+                };
+                match op {
+                    DecodedOp::LoadZero(d) => {
+                        (reg_cl[d as usize], reg_cell[d as usize]) = (Slot::Unset, NO_CELL);
+                        prev_zero = Some(d);
+                        return;
+                    }
+                    DecodedOp::NewClosure { dst, fn_id, .. } => {
+                        (reg_cl[dst as usize], reg_cell[dst as usize]) = (Slot::Known(u32::from(fn_id)), NO_CELL);
+                    }
+                    DecodedOp::NewClosure1 { dst, fn_id, uv } => {
+                        let target = u32::from(fn_id);
+                        record_hint(target, 0, uv);
+                        (reg_cl[dst as usize], reg_cell[dst as usize]) = (Slot::Known(target), NO_CELL);
+                    }
+                    DecodedOp::GetUpval { dst, idx } => {
+                        let h = uv_slot(idx);
+                        let cid = cell_val.len() as u32;
+                        cell_val.push(h);
+                        (reg_cl[dst as usize], reg_cell[dst as usize]) = (h, cid);
+                    }
+                    DecodedOp::GetUpvals { dst, start, count } => {
+                        for i in 0..count {
+                            let d = dst as usize + i as usize;
+                            if let (true, Some(u_idx)) = (d < 256, start.checked_add(i)) {
+                                let h = uv_slot(u_idx);
+                                let cid = cell_val.len() as u32;
+                                cell_val.push(h);
+                                (reg_cl[d], reg_cell[d]) = (h, cid);
+                            }
+                        }
+                    }
+                    DecodedOp::NewCell { dst, src } => {
+                        let cid = cell_val.len() as u32;
+                        cell_val.push(reg_cl[src as usize]);
+                        (reg_cl[dst as usize], reg_cell[dst as usize]) = (Slot::Unset, cid);
+                    }
+                    DecodedOp::NewArray { dst, .. } | DecodedOp::NewArrayWithBuffer { dst, .. } => {
+                        let cid = cell_val.len() as u32;
+                        cell_val.push(Slot::Unset);
+                        (reg_cl[dst as usize], reg_cell[dst as usize]) = (Slot::Unset, cid);
+                    }
+                    DecodedOp::StoreCell { cell, val }
+                    | DecodedOp::PutByIdx { obj: cell, val, idx: 0 }
+                    | DecodedOp::ArrayPush { arr: cell, val } => {
+                        store_box(cell, val, &mut reg_cl, &reg_cell, &mut cell_val);
+                    }
+                    DecodedOp::PutByVal { obj, key, val } if prev_zero == Some(key) => {
+                        store_box(obj, val, &mut reg_cl, &reg_cell, &mut cell_val);
+                    }
+                    DecodedOp::LoadCell { dst, cell }
+                    | DecodedOp::GetByIdx { dst, obj: cell, idx: 0 } => {
+                        (reg_cl[dst as usize], reg_cell[dst as usize]) =
+                            (cell_val[reg_cell[cell as usize] as usize], NO_CELL);
+                    }
+                    DecodedOp::Mov { dst, src } => {
+                        (reg_cl[dst as usize], reg_cell[dst as usize]) = (reg_cl[src as usize], reg_cell[src as usize]);
+                    }
+                    DecodedOp::SetClosureUpval { cl, idx, val } => {
+                        if let Some(target) = reg_cl[cl as usize].known() {
+                            record_hint(target, idx, val);
+                        }
+                    }
+                    DecodedOp::Jmp { .. }
+                    | DecodedOp::Jmp32 { .. }
+                    | DecodedOp::Ret(_)
+                    | DecodedOp::RetUndef
+                    | DecodedOp::Throw(_)
+                    | DecodedOp::ThrowError { .. } => {
+                        after_term = true;
+                    }
+                    other => {
+                        for r in op_may_def(other, hf.num_regs).iter() {
+                            (reg_cl[r as usize], reg_cell[r as usize]) = (Slot::Unset, NO_CELL);
+                        }
+                    }
+                }
+                prev_zero = None;
+            });
+            for (target, idx, cid) in set_uvs {
+                merge_hint(&mut next_hints, (target, idx), cell_val[cid as usize]);
+            }
+        }
+        if next_hints == prev_hints {
+            converged = true;
+            break;
+        }
+        prev_hints = next_hints;
+    }
+    if !converged {
+        return BTreeMap::new();
+    }
+
+    prev_hints
+        .into_iter()
+        .filter_map(|((fid, idx), slot)| {
+            if mutated_uvs.contains(&(fid, idx)) {
+                return None;
+            }
+            let cid = slot.known()?;
+            (compiled_fns.contains(&fid) && compiled_fns.contains(&cid)).then_some(((fid, idx), cid))
+        })
+        .collect()
+}
+
+/// Map registers unconditionally populated in the entry block (before any branch or jump
+/// target) from `GetUpval`/`GetUpvals` (or hoisted `LoadCell`/`Mov` of one) and never
+/// redefined afterwards (nor targeted by an exception handler) to `(upval_idx, def_inst_idx)`.
+/// @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — entry-block invariant upval hints
+pub(super) fn compute_entry_upval_regs(fa: &FuncAnalysis) -> Option<[Option<(u8, u32)>; 256]> {
+    if fa.meta.num_upvalues == 0 || fa.insts.is_empty() {
+        return None;
+    }
+    let mut map: [Option<(u8, u32)>; 256] = [None; 256];
+    let mut entry_end = fa.insts.len();
+    for (i, inst) in fa.insts.iter().enumerate() {
+        if (i > 0 && fa.label_pcs.contains(&inst.pc))
+            || inst.op.jump_target().is_some()
+            || matches!(
+                inst.op,
+                DecodedOp::Ret(_) | DecodedOp::RetUndef | DecodedOp::Throw(_) | DecodedOp::ThrowError { .. }
+            )
+        {
+            entry_end = i;
+            break;
+        }
+        let pos = i as u32;
+        match inst.op {
+            DecodedOp::GetUpval { dst, idx } => map[dst as usize] = Some((idx, pos)),
+            DecodedOp::GetUpvals { dst, start, count } => {
+                for j in 0..count {
+                    let d = dst as usize + j as usize;
+                    if let (true, Some(u_idx)) = (d < 256, start.checked_add(j)) {
+                        map[d] = Some((u_idx, pos));
+                    }
+                }
+            }
+            DecodedOp::LoadCell { dst, cell } | DecodedOp::GetByIdx { dst, obj: cell, idx: 0 } => {
+                map[dst as usize] = map[cell as usize].map(|(idx, _)| (idx, pos));
+            }
+            DecodedOp::Mov { dst, src } => {
+                map[dst as usize] = map[src as usize].map(|(idx, _)| (idx, pos));
+            }
+            op => {
+                for r in op_may_def(op, fa.meta.num_regs).iter() {
+                    map[r as usize] = None;
+                }
+            }
+        }
+    }
+    for inst in &fa.insts[entry_end..] {
+        for r in op_may_def(inst.op, fa.meta.num_regs).iter() {
+            map[r as usize] = None;
+        }
+    }
+    for h in &fa.handlers {
+        map[h.exc_reg as usize] = None;
+    }
+    map.iter().any(Option::is_some).then_some(map)
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Statically infer a likely unique module-local callee `fn_id` for guarded AOT devirtualization.
 pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8) -> Option<u32> {
+    let is_callable = |id: u32| {
+        ctx.hints.compiled_fns.contains(&id)
+            && ctx
+                .view
+                .function_meta(id)
+                .is_some_and(|m| (m.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0)
+    };
+    let mut use_i = inst_idx;
     let start = inst_idx.saturating_sub(16);
     for i in (start..inst_idx).rev() {
         let prev = &ctx.fa.insts[i];
@@ -42,10 +635,15 @@ pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8)
             }
             DecodedOp::NewClosure { dst, fn_id, .. } | DecodedOp::NewClosure1 { dst, fn_id, .. } if dst == reg => {
                 let id = fn_id as u32;
-                return ctx.hints.compiled_fns.contains(&id).then_some(id);
+                return is_callable(id).then_some(id);
             }
             DecodedOp::GetUpval { dst, idx } if dst == reg => {
-                return ctx.hints.upval_fn_hints.get(&(ctx.fa.fn_id, idx)).copied();
+                return ctx
+                    .hints
+                    .upval_fn_hints
+                    .get(&(ctx.fa.fn_id, idx))
+                    .copied()
+                    .filter(|&id| is_callable(id));
             }
             DecodedOp::GetUpvals { dst, start, count }
                 if reg >= dst && (reg as usize) < (dst as usize) + (count as usize) =>
@@ -54,21 +652,21 @@ pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8)
                     .hints
                     .upval_fn_hints
                     .get(&(ctx.fa.fn_id, start.wrapping_add(reg - dst)))
-                    .copied();
+                    .copied()
+                    .filter(|&id| is_callable(id));
             }
-            DecodedOp::LoadCell { dst, cell } if dst == reg => reg = cell,
-            DecodedOp::GetByIdx { dst, obj, idx: 0 } if dst == reg => reg = obj,
+            DecodedOp::LoadCell { dst, cell } if dst == reg => (reg, use_i) = (cell, i),
+            DecodedOp::GetByIdx { dst, obj, idx: 0 } if dst == reg => (reg, use_i) = (obj, i),
             DecodedOp::GetByVal { dst, obj, key } if dst == reg => {
                 if i > 0 && matches!(ctx.fa.insts[i - 1].op, DecodedOp::LoadZero(z) if z == key) {
-                    reg = obj;
+                    (reg, use_i) = (obj, i);
                     continue;
                 }
                 return None;
             }
-            DecodedOp::Mov { dst, src } if dst == reg => reg = src,
+            DecodedOp::Mov { dst, src } if dst == reg => (reg, use_i) = (src, i),
             op => {
-                let (_, defs) = crate::analyze::op_use_def(op, ctx.fa.meta.num_regs);
-                if defs.contains(reg) {
+                if op_may_def(op, ctx.fa.meta.num_regs).contains(reg) {
                     return None;
                 }
             }
@@ -77,7 +675,12 @@ pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8)
             break;
         }
     }
-    None
+    ctx.entry_upval_regs
+        .as_ref()
+        .and_then(|m| m[reg as usize])
+        .filter(|&(_, def_i)| use_i > def_i as usize)
+        .and_then(|(idx, _)| ctx.hints.upval_fn_hints.get(&(ctx.fa.fn_id, idx)).copied())
+        .filter(|&id| is_callable(id))
 }
 
 // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — native retry operands
@@ -544,6 +1147,7 @@ fn resolve_ctor_hint_with_pgo(
     {
         return Some(cid);
     }
+    let mut use_i = inst_idx;
     let start = inst_idx.saturating_sub(16);
     for i in (start..inst_idx).rev() {
         let prev = &ctx.fa.insts[i];
@@ -568,11 +1172,28 @@ fn resolve_ctor_hint_with_pgo(
                     .copied()
                     .filter(|&id| is_valid_ctor(id));
             }
-            DecodedOp::LoadCell { dst, cell } if dst == reg => reg = cell,
-            DecodedOp::Mov { dst, src } if dst == reg => reg = src,
+            DecodedOp::GetUpvals { dst, start, count }
+                if reg >= dst && (reg as usize) < (dst as usize) + (count as usize) =>
+            {
+                return ctx
+                    .hints
+                    .upval_fn_hints
+                    .get(&(ctx.fa.fn_id, start.wrapping_add(reg - dst)))
+                    .copied()
+                    .filter(|&id| is_valid_ctor(id));
+            }
+            DecodedOp::LoadCell { dst, cell } if dst == reg => (reg, use_i) = (cell, i),
+            DecodedOp::GetByIdx { dst, obj, idx: 0 } if dst == reg => (reg, use_i) = (obj, i),
+            DecodedOp::GetByVal { dst, obj, key } if dst == reg => {
+                if i > 0 && matches!(ctx.fa.insts[i - 1].op, DecodedOp::LoadZero(z) if z == key) {
+                    (reg, use_i) = (obj, i);
+                    continue;
+                }
+                return None;
+            }
+            DecodedOp::Mov { dst, src } if dst == reg => (reg, use_i) = (src, i),
             op => {
-                let (_, defs) = crate::analyze::op_use_def(op, ctx.fa.meta.num_regs);
-                if defs.contains(reg) {
+                if op_may_def(op, ctx.fa.meta.num_regs).contains(reg) {
                     return None;
                 }
             }
@@ -581,7 +1202,12 @@ fn resolve_ctor_hint_with_pgo(
             break;
         }
     }
-    None
+    ctx.entry_upval_regs
+        .as_ref()
+        .and_then(|m| m[reg as usize])
+        .filter(|&(_, def_i)| use_i > def_i as usize)
+        .and_then(|(idx, _)| ctx.hints.upval_fn_hints.get(&(ctx.fa.fn_id, idx)).copied())
+        .filter(|&id| is_valid_ctor(id))
 }
 
 /// Emit `CallProp0/1/2`: look the callee up, then call it like any other callee. Hot functions find

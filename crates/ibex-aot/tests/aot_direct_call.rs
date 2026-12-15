@@ -5,7 +5,10 @@
 //! @ref LLP 0021.000#3-acceptance-criteria--verification-gates — numeric twins & call-leaf loop tests
 //! @ref LLP 0021.003#3-acceptance-criteria--verification-gates — optimize_size binary test
 
-use ibex_aot::{CompileAotOptions, analyze_module_report, compile_aot_binary, find_aot_rt_lib};
+use ibex_aot::{
+    CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,
+    compile_aot_binary_with_emit, emit_c_module_with_options, find_aot_rt_lib,
+};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
 use std::env::consts::EXE_EXTENSION;
@@ -902,5 +905,478 @@ fn compact_leaf_hint_guards_closure_kind_before_module_id_load() {
         assert!(out.status.success(), "step={step:?} gc={gc} stderr={err}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "step={step:?} gc={gc}");
         assert_eq!(parse_fuel(&err).0, fuel, "step={step:?} gc={gc} {err}");
+    }
+}
+
+#[test]
+fn selective_aot_upval_call_and_ctor_hints_swaps_closures_and_esm_parity() {
+    // @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — selective AOT upval call/ctor hints
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("upval_hints_esm");
+    let helper_path = dir.path().join("helper.mjs");
+    let main_path = dir.path().join("main.mjs");
+
+    std::fs::write(
+        &helper_path,
+        r#"
+function stepA(x, k) {
+    let y = (x ^ k) + (x & 7);
+    if ((y & 3) === 0) y += 5;
+    return (y * 3 + 1) | 0;
+}
+function stepB(x, k) {
+    let y = (x + k) ^ (k & 15);
+    if ((y & 3) === 1) y -= 3;
+    return (y * 5 + 7) | 0;
+}
+function stepC(x, k) {
+    let y = (x - k) + (x & 31);
+    if ((y & 3) === 2) y += 9;
+    return (y * 7 + 3) | 0;
+}
+function plainSlow(x, k) {
+    let s = 0;
+    for (let i = 0; i < 2; i++) s += i;
+    return (x + k + s) | 0;
+}
+function Pair(a, b) {
+    this.a = a;
+    this.b = b;
+}
+class Boxed {
+    constructor(v) {
+        this.v = v;
+    }
+}
+export function runMethodAndCtor(n) {
+    const eng = {
+        bias: 11,
+        run(limit) {
+            let acc = this.bias | 0;
+            for (let i = 0; i < limit; i++) {
+                let v = (i & 1) === 0 ? stepA(acc, i) : stepB(acc, i);
+                if ((i & 3) === 0) v = (v + stepC(acc, i)) | 0;
+                const p = new Pair(v & 63, i & 31);
+                const b = new Boxed(p.a + p.b);
+                acc = (acc + b.v) | 0;
+            }
+            return acc;
+        },
+    };
+    return eng.run(n);
+}
+export function runSingleUpvalAndForwarded(n) {
+    const child = (z) => stepA(z, 3);
+    let acc = child(1);
+    for (let i = 0; i < n; i++) {
+        if ((i & 1) === 0) acc = (acc + stepA(acc, i)) | 0;
+    }
+    return acc;
+}
+// Skipped top -> compiled outerBridge (inner declared before `let bridged = stepA`) -> compiled innerBridge
+export function outerBridge(n) {
+    function innerBridge(limit) {
+        let acc = 1;
+        for (let i = 0; i < limit; i++) acc = (acc + bridged(acc, i)) | 0;
+        return acc;
+    }
+    let bridged = stepA;
+    return innerBridge(n);
+}
+// Cross-function lazy-init self-rebind: slowInit (non-leaf) replaces itself with stepA (leaf).
+let lazyImpl = function slowInit(x, k) {
+    let s = 0;
+    for (let i = 0; i < 3; i++) s += i;
+    lazyImpl = stepA;
+    return (x + k + s) | 0;
+};
+export function runLazyImpl(n) {
+    let acc = 1;
+    for (let i = 0; i < n; i++) acc = (acc + lazyImpl(acc, i)) | 0;
+    return acc;
+}
+// Depth-5 nested writer: mutation 5 closures deep must still poison sibling `runDeepWriter`.
+let deepImpl = function deepSlow(x, k) {
+    let s = 0;
+    for (let i = 0; i < 2; i++) s += i;
+    return (x + k + s) | 0;
+};
+const triggerDeep = () => () => () => () => () => { deepImpl = stepA; };
+export function runDeepWriter(n) {
+    triggerDeep()()()()();
+    let acc = 1;
+    for (let i = 0; i < n; i++) acc = (acc + deepImpl(acc, i)) | 0;
+    return acc;
+}
+// Conditional factory on two unmutated targets (`stepA`, `plainSlow`): both register ternary
+// and pre-initialized boxed `if` rebind must become Conflict rather than pinning `plainSlow`.
+export function makeConditional(flag) {
+    const chosen = flag ? stepA : plainSlow;
+    let branched = stepA;
+    if (!flag) {
+        branched = plainSlow;
+    }
+    return function runConditional(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) {
+            acc = (acc + chosen(acc, i) + branched(acc, i)) | 0;
+        }
+        return acc;
+    };
+}
+// Isolated factories for aliased local array boxes (direct, conditional in either branch
+// order, and nested writer in either branch order) so no later write can mask an earlier one.
+export function makeAliasedBox() {
+    const box = [];
+    box[0] = plainSlow;
+    function runAliased(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) acc = (acc + box[0](acc, i)) | 0;
+        return acc;
+    }
+    const alias = box;
+    alias[0] = stepA;
+    return runAliased;
+}
+export function makeCondAlias1(flag) {
+    const box = [];
+    box[0] = plainSlow;
+    function runCondAlias1(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) acc = (acc + box[0](acc, i)) | 0;
+        return acc;
+    }
+    const alias = flag ? box : [];
+    alias[0] = stepA;
+    return runCondAlias1;
+}
+export function makeCondAlias2(flag) {
+    const box = [];
+    box[0] = plainSlow;
+    function runCondAlias2(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) acc = (acc + box[0](acc, i)) | 0;
+        return acc;
+    }
+    const alias = flag ? [] : box;
+    alias[0] = stepA;
+    return runCondAlias2;
+}
+export function makeCondAliasNested1(flag) {
+    const box = [];
+    box[0] = plainSlow;
+    function runCondAliasNested1(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) acc = (acc + box[0](acc, i)) | 0;
+        return acc;
+    }
+    const alias = flag ? box : [];
+    const write = () => { alias[0] = stepA; };
+    write();
+    return runCondAliasNested1;
+}
+export function makeCondAliasNested2(flag) {
+    const box = [];
+    box[0] = plainSlow;
+    function runCondAliasNested2(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) acc = (acc + box[0](acc, i)) | 0;
+        return acc;
+    }
+    const alias = flag ? [] : box;
+    const write = () => { alias[0] = stepA; };
+    write();
+    return runCondAliasNested2;
+}
+// Parameter copied before being overwritten by an entry-block upvalue load must NOT get
+// the post-overwrite hint (`use_i > def_i`).
+export function paramBeforeOverwrite(f) {
+    return f((f = stepA, 1), 2);
+}
+// Depth-9 capture chain of a reassigned non-function binding: must converge without
+// triggering the pass-cap fallback and dropping unrelated hints in this module.
+let deepCounter = 0;
+deepCounter = 1;
+const deepChain9 = () => () => () => () => () => () => () => () => () => deepCounter;
+// Early return rebind: mutating a captured cell in a returning branch must remain sticky.
+export function makeEarlyReturn(flag) {
+    let impl = plainSlow;
+    function runEarly(n) {
+        let acc = 1;
+        for (let i = 0; i < n; i++) acc = (acc + impl(acc, i)) | 0;
+        return acc;
+    }
+    if (flag) {
+        impl = stepA;
+        return runEarly;
+    }
+    return runEarly;
+}
+// Mutation inside a catch handler after a normal `try` block must not be skipped.
+let catchImpl = plainSlow;
+try {
+    throw 1;
+} catch {
+    catchImpl = stepA;
+}
+export function runCatchRebound(n) {
+    let acc = 1;
+    for (let i = 0; i < n; i++) acc = (acc + catchImpl(acc, i)) | 0;
+    return acc;
+}
+let mutableHelper = stepA;
+export function swapMutable(which) {
+    mutableHelper = which === 0 ? stepA : which === 1 ? stepB : 42;
+}
+export function runMutableSwap(n) {
+    let acc = 1;
+    for (let i = 0; i < n; i++) {
+        if (i === 4) swapMutable(1);
+        acc = (acc + mutableHelper(acc, i)) | 0;
+    }
+    return acc;
+}
+let staticRebound = stepA;
+export function runStaticRebound(n) {
+    let acc = 1;
+    for (let i = 0; i < n; i++) acc = (acc + staticRebound(acc, i)) | 0;
+    return acc;
+}
+staticRebound = stepB;
+export function badClassCall() {
+    try { Boxed(1); } catch (e) { return e.name; }
+    return "ok";
+}
+function makePoly(fn) {
+    return function runPoly(n) {
+        let s = 0;
+        for (let i = 0; i < n; i++) s = (s + fn(s, i)) | 0;
+        return s;
+    };
+}
+export function runEdgeCases() {
+    const rA = makePoly(stepA);
+    const rB = makePoly(stepB);
+    let err1 = "";
+    swapMutable(2);
+    try { runMutableSwap(1); } catch (e) { err1 = e.name; }
+    const err2 = badClassCall();
+    swapMutable(0);
+    let iterSum = 0;
+    for (const f of [stepA, stepB]) iterSum = (iterSum + f(iterSum, 2)) | 0;
+    const condRes = makeConditional(true)(8) + makeConditional(false)(8);
+    const aliasRes = (
+        makeAliasedBox()(8)
+        + makeCondAlias1(true)(8) + makeCondAlias1(false)(8)
+        + makeCondAlias2(true)(8) + makeCondAlias2(false)(8)
+        + makeCondAliasNested1(true)(8) + makeCondAliasNested1(false)(8)
+        + makeCondAliasNested2(true)(8) + makeCondAliasNested2(false)(8)
+        + paramBeforeOverwrite(stepB)
+        + deepChain9()()()()()()()()()
+    ) | 0;
+    const earlyRes = makeEarlyReturn(true)(8) + makeEarlyReturn(false)(8);
+    return [
+        rA(10), rB(10), runStaticRebound(8), runDeepWriter(8),
+        runCatchRebound(8), condRes, aliasRes, earlyRes, iterSum, err1, err2,
+    ].join(":");
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &main_path,
+        r#"
+import {
+    runMethodAndCtor,
+    runSingleUpvalAndForwarded,
+    outerBridge,
+    runLazyImpl,
+    runMutableSwap,
+    runEdgeCases,
+} from "./helper.mjs";
+console.log(
+    runMethodAndCtor(16),
+    runSingleUpvalAndForwarded(12),
+    outerBridge(10),
+    runLazyImpl(10),
+    runMutableSwap(10),
+    runEdgeCases()
+);
+"#,
+    )
+    .unwrap();
+
+    let ibc = ibex_compile::compile_file(&main_path, &CompileOptions::default()).unwrap();
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let nf = view.header.num_functions;
+
+    // Select hot callees + callers; deliberately skip <ibex-module-graph>,
+    // module <script> init bodies, makePoly, triggerDeep, and swapMutable.
+    let selected = [
+        "stepA",
+        "stepB",
+        "stepC",
+        "plainSlow",
+        "Pair",
+        "Boxed",
+        "run",
+        "runSingleUpvalAndForwarded",
+        "outerBridge",
+        "innerBridge",
+        "slowInit",
+        "runLazyImpl",
+        "deepSlow",
+        "runDeepWriter",
+        "makeConditional",
+        "runConditional",
+        "makeAliasedBox",
+        "makeCondAlias1",
+        "makeCondAlias2",
+        "makeCondAliasNested1",
+        "makeCondAliasNested2",
+        "paramBeforeOverwrite",
+        "runAliased",
+        "runCondAlias1",
+        "runCondAlias2",
+        "runCondAliasNested1",
+        "runCondAliasNested2",
+        "makeEarlyReturn",
+        "runEarly",
+        "runCatchRebound",
+        "runMutableSwap",
+        "runStaticRebound",
+        "badClassCall",
+        "runPoly",
+        "runEdgeCases",
+    ];
+    let mut mask = vec![false; nf as usize];
+    let mut name_to_id = std::collections::BTreeMap::new();
+    for id in 0..nf {
+        if let Some(se) = view
+            .function_meta(id)
+            .and_then(|m| view.string_entry(m.name_str))
+            .filter(|se| !se.is_two_byte)
+            && let Ok(name) = std::str::from_utf8(se.raw)
+            && selected.contains(&name)
+        {
+            mask[id as usize] = true;
+            name_to_id.insert(name.to_owned(), id);
+        }
+    }
+    let step_a = name_to_id["stepA"];
+    let step_b = name_to_id["stepB"];
+    let plain_slow = name_to_id["plainSlow"];
+    let pair_id = name_to_id["Pair"];
+    let boxed_id = name_to_id["Boxed"];
+    let slow_init = name_to_id["slowInit"];
+    let deep_slow = name_to_id["deepSlow"];
+
+    let emit_opts = EmitOptions {
+        compile_mask: Some(mask),
+        ..EmitOptions::default()
+    };
+    let c_src = emit_c_module_with_options(&ibc, &emit_opts).unwrap();
+
+    let extract_fn = |fid: u32| -> &str {
+        let sig = format!(
+            "IBEX_AOT_FN_LINK int32_t ibex_aot_fn_{fid}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
+        );
+        let start = c_src.find(&sig).unwrap_or_else(|| panic!("missing fn#{fid}"));
+        let rest = &c_src[start..];
+        let end = rest[sig.len()..]
+            .find("\nIBEX_AOT_FN_LINK ")
+            .or_else(|| rest[sig.len()..].find("\nconst IbexAotFn "))
+            .map_or(rest.len(), |i| sig.len() + i);
+        &rest[..end]
+    };
+
+    // Positive: LoadThis method `run` devirtualizes captured stepA leaf + Pair & Boxed ctors across loop.
+    let run_body = extract_fn(name_to_id["run"]);
+    assert!(run_body.contains(&format!("ibex_aot_fast_leaf_{step_a}(")));
+    assert!(run_body.contains(&format!("ibex_aot_fast_ctor_{pair_id}(")));
+    assert!(
+        run_body.contains(&format!("ibex_aot_fast_ctor_{boxed_id}("))
+            || run_body.contains(&format!("ibex_aot_fn_{boxed_id}("))
+    );
+    // Positive: forwarded immutable cell and skipped->compiled->compiled multi-pass ordering.
+    assert!(extract_fn(name_to_id["runSingleUpvalAndForwarded"]).contains(&format!("ibex_aot_fast_leaf_{step_a}(")));
+    assert!(extract_fn(name_to_id["innerBridge"]).contains(&format!("ibex_aot_fast_leaf_{step_a}(")));
+
+    // Negative: cross-fn lazy-init, depth-5 nested writer, catch rebind, conditional joins on
+    // unmutated targets, aliased local box, early-return rebind, sibling swap, poly, static rebind.
+    for (fname, bad_id) in [
+        ("runLazyImpl", slow_init),
+        ("runDeepWriter", deep_slow),
+        ("runCatchRebound", plain_slow),
+        ("runConditional", plain_slow),
+        ("runAliased", plain_slow),
+        ("runCondAlias1", plain_slow),
+        ("runCondAlias2", plain_slow),
+        ("runCondAliasNested1", plain_slow),
+        ("runCondAliasNested2", plain_slow),
+        ("runEarly", plain_slow),
+    ] {
+        let body = extract_fn(name_to_id[fname]);
+        assert!(
+            !body.contains(&format!("ibex_aot_fn_{bad_id}("))
+                && !body.contains(&format!("ibex_aot_fast_leaf_{step_a}("))
+                && body.contains("ibex_aot_dispatch_fast_leaf("),
+            "{fname} must not pin stale hint fn#{bad_id} or suppress generic leaf dispatch"
+        );
+    }
+    for (fname, cids) in [
+        ("runMutableSwap", vec![step_a, step_b]),
+        ("runStaticRebound", vec![step_a, step_b]),
+        ("runPoly", vec![step_a, step_b]),
+        ("paramBeforeOverwrite", vec![step_a, step_b]),
+    ] {
+        let body = extract_fn(name_to_id[fname]);
+        for cid in cids {
+            assert!(
+                !body.contains(&format!("ibex_aot_fast_leaf_{cid}("))
+                    && !body.contains(&format!("ibex_aot_fn_{cid}(")),
+                "{fname} must not pin fn#{cid}"
+            );
+        }
+    }
+    let bad_call_body = extract_fn(name_to_id["badClassCall"]);
+    assert!(
+        !bad_call_body.contains("compact_call")
+            && !bad_call_body.contains(&format!("ibex_aot_fn_{boxed_id}("))
+            && !bad_call_body.contains(&format!("ibex_aot_fast_leaf_{boxed_id}("))
+    );
+
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert!(expected.ends_with(":TypeError:TypeError"), "unexpected output: {expected}");
+
+    let bin = dir.path().join("upval_hints_esm").with_extension(EXE_EXTENSION);
+    compile_aot_binary_with_emit(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+        &emit_opts,
+    )
+    .unwrap();
+
+    for (step, gc) in [(None, false), (None, true), (Some("1"), false), (Some("7"), true)] {
+        let mut cmd = Command::new(&bin);
+        if let Some(step) = step {
+            cmd.args(["--step-fuel", step]);
+        }
+        cmd.env_remove("IBEX_GC_STRESS");
+        if gc {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.arg("--print-fuel").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "step={step:?} gc={gc} stderr={err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "step={step:?} gc={gc}");
+        if !gc {
+            assert_eq!(parse_fuel(&err).0, fuel, "step={step:?} {err}");
+        }
     }
 }
