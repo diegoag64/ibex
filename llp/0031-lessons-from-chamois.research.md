@@ -14,7 +14,7 @@ Which differences in [Chamois](https://github.com/tsapeta/chamois/tree/de271d8ed
 
 ## Outcome
 
-For the complete program see [the decisions and remaining gaps](#what-remains-worth-borrowing).
+For the complete program see [the decisions and remaining gaps](#what-remains-worth-borrowing). The December 15 follow-up kept seven extensions across [inputs, Math and bounds](#record-sources-and-loop-bounds) and [wider loops, branches, headers and neighbors](#wider-and-conditional-record-loops). The [older-record experiment](0031.030-tenured-record-updates.rfc.md#assessment) regressed integer loops and was withdrawn.
 
 Keep the bounded representation transition and the captured-limit AOT specialization. The important interaction is that the hottest sweep can use an unboxed loop only once both operands are dense numeric buffers. Changing just the compiler left the original program near baseline. This is a win for numerical JS on Linux. The canonical applications did not contain that hot loop. See the [measurements](#release-results) for the evidence and the adverse case.
 
@@ -494,7 +494,11 @@ At 128 rows and 13,600 timed passes the 14 primary cases saved at least 58% in t
 
 An earlier recheck against main at 98e4bf4 includes the independently landed [numeric store work](0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md#51-design). The [mixed point update](0031.010-numeric-field-updates.rfc.md#assessment) took 59 ms on 0f8a96a, 53 ms with this combined revision and 12 ms on Chamois. Medians cover 12 rotating rounds on CPU 8 with identical checksums. There is no new arithmetic guard in this loop. These results do not isolate the effect of the store work.
 
-The guarded loops and temporary ownership of record cells address the numeric gaps from that recheck. Further work needs an application profile or another specific workload.
+### Stopping point on 2026-12-15
+
+I rechecked [the upstream AOT passes](https://github.com/tsapeta/chamois/tree/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT) against the completed trials. The remaining differences do not justify another compiler or runtime change on the current evidence. Chamois still led on several write-heavy shapes. Ibex led on neighboring reads, three absolute differences and frozen lengths. None of the last seven changes affected the six application binaries.
+
+The remaining large-array loss is real. The [guarded barrier trial](0031.030-tenured-record-updates.rfc.md#assessment) saved 26–42% on unconditional fractional updates to 65,536 records. The most promising revision still slowed 2,048-row integer controls by 5.1–7.6% on both CPUs. Keep the original fallback. For temporary allocation, a separate 12-round comparison created a local point with the updated x and y each iteration and added those fields to the sum. Node agreed with both builds and Chamois. Ibex took 10.5 ms and Chamois 76.5 ms on that input. This is weak justification for new speculative allocation machinery. The next useful signal would be a profile showing repeated loss of number storage or a hot allocation that survives existing optimizations.
 
 | Area | Evidence or decision |
 |---|---|
