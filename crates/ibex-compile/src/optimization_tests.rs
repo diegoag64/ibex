@@ -452,6 +452,24 @@ fn inlining_keeps_argument_order_and_rejects_replaced_bindings() {
 }
 
 #[test]
+fn generic_for_enters_through_its_condition_and_repeats_with_one_branch() {
+    let bytes = compile("function visit(keep, emit) { for (let i=0; keep(i); i++) emit(i); }");
+    let body = code(&bytes, "visit");
+    let jumps: Vec<_> = ibex_bc::decode_all(&body)
+        .unwrap()
+        .into_iter()
+        .filter_map(|inst| {
+            inst.op.jump_target().map(|target| (canonical_op(inst.opcode), inst.pc, target))
+        })
+        .collect();
+    assert!(matches!(
+        jumps.as_slice(),
+        [(Opcode::Jmp, entry, test), (Opcode::JTrue, branch, body)]
+            if entry < body && body < test && test < branch
+    ));
+}
+
+#[test]
 fn dead_initialization_and_moves_fold_into_the_destination() {
     let bytes = compile("function f(){let x=0;return x;}");
     let f = code(&bytes, "f");
