@@ -167,6 +167,7 @@ export function init(host, handle) {
     const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
     let pos = 0;
     const refs = [];
+    if (!handle) Object.setPrototypeOf(refs,null);
     function invalid() { throw new Error("Unable to deserialize cloned data."); }
     function take(n) {
       if (n > bytes.length - pos) invalid();
@@ -195,7 +196,7 @@ export function init(host, handle) {
       for (let i = n - 1; i >= 0; i--) value = (value << 8n) | BigInt(bytes[start+i]);
       return (bits & 1) ? -value : value;
     }
-    function remember(obj) { refs.push(obj); return obj; }
+    function remember(obj) { refs[refs.length] = obj; return obj; }
     function text() {
       const s = read();
       if (typeof s !== "string") invalid();
@@ -256,6 +257,10 @@ export function init(host, handle) {
           const list = remember([]);
           if (dense) for (let i = 0; i < n; i++) {
             if (peek() === "-") pos++;
+            // @ref LLP 0019.003#63-script-contexts — the context may
+            // have installed getter-only indices on Object.prototype.
+            else if (!handle && i in list)
+              Object.defineProperty(list,i,{value:read(),configurable:true,writable:true,enumerable:true});
             else list[i] = read();
           }
           properties(list, dense ? "$" : "@");

@@ -42,11 +42,19 @@ export function init() {
   return connect;
   function connect(root,inner,request,inspect,kindOf,ports) {
     const isProxy = value => kindOf(value) === -1;
+    const followPrototype = !inner && root !== globalThis && !isProxy(root);
     let direct = false;
+    let sandboxPrototype, fallback, visible;
     const locals = [root], ids = new Map([[root,0]]);
     const proxies = new Map(), refs = new Map();
     const copyIds = new WeakMap();
     let nextCopy = 0;
+    // The guest can define read-only numeric keys on Object.prototype.
+    function append(list,value) {
+      if (inner && list.length in list)
+        Object.defineProperty(list,list.length,{value,configurable:true,writable:true,enumerable:true});
+      else list.push(value);
+    }
     function encode(value) {
       if (refs.has(value)) return ["back",refs.get(value)];
       if (!inner && value === root) return ["back",0];
@@ -67,7 +75,7 @@ export function init() {
       }
       if (!ids.has(value)) {
         ids.set(value,locals.length);
-        locals.push(value);
+        append(locals,value);
       }
       // Keep a native error copy, but recover the original when the
       // caller tests it against a constructor belonging to this realm.
@@ -140,10 +148,10 @@ export function init() {
       if (op === "entries" && inner) {
         const entries = [];
         if (kindOf(obj) === 1) {
-          mapEach.call(obj,(v,k) => entries.push([encode(k),encode(v)]));
+          mapEach.call(obj,(v,k) => append(entries,[encode(k),encode(v)]));
           return ["map",entries];
         }
-        setEach.call(obj,v => entries.push(encode(v)));
+        setEach.call(obj,v => append(entries,encode(v)));
         return ["set",entries];
       }
       if (op === "apply") return encode(Reflect.apply(obj,decode(key),arg.map(decode)));
@@ -151,18 +159,52 @@ export function init() {
       if (op === "keys") return ["keys",Reflect.ownKeys(obj).map(encode)];
       if (op === "extensible") return encode(Reflect.isExtensible(obj));
       if (op === "prevent") return encode(Reflect.preventExtensions(obj));
-      if (op === "prototype") return encode(Reflect.getPrototypeOf(obj));
-      if (op === "setPrototype") return encode(Reflect.setPrototypeOf(obj,decode(key)));
+      if (op === "prototype") return encode(id === 0 ? globalPrototype() : Reflect.getPrototypeOf(obj));
+      if (op === "setPrototype") {
+        const p = decode(key);
+        return encode(id === 0 ? setGlobalPrototype(p) : Reflect.setPrototypeOf(obj,p));
+      }
       const k = decode(key);
       switch (op) {
-        case "get": return encode(Reflect.get(obj,k,decode(arg)));
-        case "set": return encode(Reflect.set(obj,k,decode(arg[0]),decode(arg[1])));
+        case "get": return encode(Reflect.get(obj,k,receiver(obj,arg)));
+        case "set": return encode(Reflect.set(obj,k,decode(arg[0]),receiver(obj,arg[1])));
         case "has": return encode(Reflect.has(obj,k));
         case "delete": return encode(Reflect.deleteProperty(obj,k));
         case "describe": return ["descriptor",descriptor(Reflect.getOwnPropertyDescriptor(obj,k),encode)];
         case "define": return encode(Reflect.defineProperty(obj,k,descriptor(arg,decode)));
         default: throw new TypeError("Unknown context operation");
       }
+    }
+    // A getter inherited from the sandbox runs on the original instance.
+    // A method retrieved through it still receives the caller's own this.
+    function receiver(obj,entry) {
+      const value = decode(entry);
+      return obj === sandboxPrototype && refs.get(value) === 0 ? root : value;
+    }
+    function globalPrototype() {
+      const p = Reflect.getPrototypeOf(root);
+      return p === fallback ? visible : p;
+    }
+    // @ref LLP 0019.003#63-script-contexts — inherited sandbox values
+    // take precedence on reads. Only the window's own prototype chain
+    // participates in membership tests. A DOM can install the same
+    // prototype on both objects, in which case one reference suffices.
+    function setGlobalPrototype(p) {
+      if (p === root) return false;
+      const outer = sandboxPrototype;
+      const layer = !outer || outer === p ? undefined : new Proxy(Object.create(p),{
+        has(t,k) { return Reflect.has(t,k); },
+        get(t,k,self) {
+          return Reflect.get(Reflect.has(outer,k) ? outer : t,k,self);
+        },
+        set(t,k,v,self) {
+          return Reflect.set(Reflect.has(outer,k) ? outer : t,k,v,self);
+        }
+      });
+      if (!Reflect.setPrototypeOf(root,layer ?? p)) return false;
+      visible = p;
+      fallback = layer;
+      return true;
     }
     function makeProxy(kind,id,tag) {
       if (kind === "revoked") {
@@ -194,16 +236,16 @@ export function init() {
       function lock() {
         if (Reflect.isExtensible(target)) {
           ownKeys(true);
-          if (direct && id === 0) Reflect.setPrototypeOf(target,ask("prototype"));
+          if (id === 0) Reflect.setPrototypeOf(target,ask("prototype"));
           Reflect.preventExtensions(target);
         }
       }
       const proxy = new Proxy(target,{
         getPrototypeOf(t) {
-          return direct && id === 0 ? ask("prototype") : Reflect.getPrototypeOf(t);
+          return id === 0 ? ask("prototype") : Reflect.getPrototypeOf(t);
         },
         setPrototypeOf(t,p) {
-          return direct && id === 0 ? ask("setPrototype",p) : Reflect.setPrototypeOf(t,p);
+          return id === 0 ? ask("setPrototype",p) : Reflect.setPrototypeOf(t,p);
         },
         // A subclass can inherit from a proxy. Keep its static writes and
         // accessor calls on the receiver, even across a nested callback.
@@ -260,6 +302,16 @@ export function init() {
     function changes() {
       if (direct) return null;
       const diff = [];
+      // @ref LLP 0019.003#63-script-contexts — keep inherited methods
+      // live without adding own keys or publishing the host Object prototype.
+      if (followPrototype) {
+        const p = Reflect.getPrototypeOf(root);
+        const custom = p && p !== Object.prototype ? p : undefined;
+        if (custom !== sandboxPrototype) {
+          sandboxPrototype = custom;
+          diff.push([null,encode(custom)]);
+        }
+      }
       const before = new Map(saved);
       for (const k of keys()) {
         const d = Reflect.getOwnPropertyDescriptor(root,k);
@@ -267,11 +319,11 @@ export function init() {
         const old = before.get(k);
         before.delete(k);
         if (same(old,d)) continue;
-        diff.push([encode(k),descriptor(d,encode)]);
+        append(diff,[encode(k),descriptor(d,encode)]);
         saved.set(k,d);
       }
       for (const k of before.keys()) {
-        diff.push([encode(k),undefined]);
+        append(diff,[encode(k),undefined]);
         saved.delete(k);
       }
       return diff;
@@ -279,6 +331,11 @@ export function init() {
     function update(diff) {
       if (diff === null) { direct = true; return; }
       for (const [key,entry] of diff) {
+        if (key === null) {
+          sandboxPrototype = decode(entry);
+          setGlobalPrototype(globalPrototype());
+          continue;
+        }
         const k = decode(key);
         if (entry === undefined) {
           Reflect.deleteProperty(root,k);

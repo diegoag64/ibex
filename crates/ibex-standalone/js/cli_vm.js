@@ -83,7 +83,9 @@ export function init(host,connect,createRepl) {
     const strings = codeGeneration?.strings !== false, wasm = codeGeneration?.wasm !== false;
     const afterEvaluate = microtaskMode === "afterEvaluate";
     let queued = false;
-    const values = connect(sandbox,false,operation => run(undefined,0,operation));
+    const isProxy = ctx.modules["node:util"].types.isProxy;
+    const values = connect(sandbox,false,operation => run(undefined,0,operation),undefined,
+      value => isProxy(value) ? -1 : 0);
     function dispatch(data) {
       const [changes,operation] = deserialize(data);
       values.update(changes);

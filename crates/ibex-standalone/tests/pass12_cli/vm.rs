@@ -14,6 +14,81 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#63-script-contexts — inherited getters on a class
+// instance and on the window use different receivers.
+#[test]
+fn sandbox_inheritance_and_window_prototypes_are_independent() {
+    check("inherited.cjs", r#"
+const vm = require('node:vm'), assert = require('node:assert/strict');
+const mark = Symbol('private');
+let reads = 0;
+class Page {
+  constructor() { this[mark] = 4; }
+  get count() { assert.equal(this,box); reads++; return this[mark]; }
+  set count(n) { assert.equal(this,box); this[mark] = n; }
+  read() { assert.equal(this,view); return this[mark]; }
+}
+const box = vm.createContext(new Page());
+const run = code => vm.runInContext(code,box);
+const view = run('this');
+assert.equal(run('Object.hasOwn(this,"count")'),false);
+assert.equal(reads,0);
+assert.equal(run('count'),4);
+assert.equal(reads,1);
+assert.equal(run('this.count = 42; this.read()'),42);
+assert.equal(box[mark],42);
+assert.equal(run('"read" in this'),false);
+assert.equal(Object.hasOwn(box,'count'),false);
+assert.equal(view.read,Page.prototype.read);
+const other = { get count(){ return 99 }, get title(){ return this === view ? 'ok' : 'other' } };
+Object.setPrototypeOf(view,other);
+assert.equal(Object.getPrototypeOf(view),other);
+assert.equal(run('title'), 'ok');
+assert.equal(run('count'),42);
+assert.equal(run('"count" in this'),true);
+assert.equal(Object.getPrototypeOf(box),Page.prototype);
+Object.setPrototypeOf(box,{count:7});
+assert.equal(run('count'),7);
+assert.equal(run('typeof read'),'undefined');
+assert.equal(run('title'),'ok');
+console.log('ok');
+"#, true);
+}
+
+// @ref LLP 0019.003#63-script-contexts — a DOM installs its event target
+// after creating the context. Script handlers can run in later host calls.
+#[test]
+fn context_window_dispatches_through_a_live_prototype() {
+    check("window.cjs", r#"
+const vm = require('node:vm'), assert = require('node:assert/strict');
+const box = vm.createContext({});
+const view = vm.runInContext('this',box);
+const callbacks = new Map();
+const proto = {
+  on(name,fn) { callbacks.set(name,fn); },
+  emit(name,event) { callbacks.get(name)(event); }
+};
+Object.setPrototypeOf(box,proto);
+Object.setPrototypeOf(view,proto);
+const script = new vm.Script(`
+  Object.defineProperty(Object.prototype,2,{value:11});
+  on('click',event => { this.total = (this.total || 0) + event.value; });
+  emit('click',{value:12});
+`);
+script.runInContext(box);
+assert.equal(box.total,12);
+view.emit('click',{value:30});
+assert.equal(view.total,42);
+assert.equal(Object.hasOwn(box,'on'),false);
+proto.extra = () => 9;
+assert.equal(vm.runInContext('extra()',box),9);
+delete proto.extra;
+assert.equal(vm.runInContext('typeof extra',box),'undefined');
+assert.throws(() => vm.runInContext('missing',box), {name:'ReferenceError'});
+console.log('ok');
+"#, true);
+}
+
 // @ref LLP 0019.003#45-worker-threads — the same inbox survives both
 // moves. Decode in the final realm and preserve aliases on the reply.
 #[test]

@@ -708,6 +708,28 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
     };
     let global_val = Value(obj_raw);
     if !crate::object::has_prop_by_atom(vm, global_val, atom) {
+        // @ref LLP 0019.003#63-script-contexts — a sandbox can supply
+        // names through a window's prototype without advertising them
+        // through `in`. Read once. Either trap can throw or collect.
+        #[cfg(feature = "host-source-text")]
+        {
+            let parent = crate::object::prototype_of(vm, global_val);
+            if !parent.is_null() && crate::proxy::is_proxy(vm, Value::from_object(parent)) {
+                let value = get_prop_with_ic(vm, global_val, atom, None);
+                if !value.is_undefined() || vm.state.status != DISPATCH_OK {
+                    return value.raw();
+                }
+                let live = Value::from_object(vm.roots.intrinsics.global_obj);
+                match crate::object_es2024::has_prop_result(vm, live, atom) {
+                    Ok(false) => {}
+                    Ok(true) => return value.raw(),
+                    Err(err) => {
+                        set_throw(vm, err);
+                        return Value::UNDEFINED.raw();
+                    }
+                }
+            }
+        }
         let name = vm.roots.atoms.names.get(atom as usize).cloned().unwrap_or_default();
         let proto = vm.roots.intrinsics.reference_error_proto;
         let err = vm.make_error_with_proto(proto, "ReferenceError", &format!("{name} is not defined"));
