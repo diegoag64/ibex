@@ -470,6 +470,21 @@ fn generic_for_enters_through_its_condition_and_repeats_with_one_branch() {
 }
 
 #[test]
+fn generic_for_comparisons_keep_a_header_for_jit_scans() {
+    let bytes = compile(
+        "function walk(items, visit) { for (let i=0; i<items.size(); ++i) visit(i); }
+         function drain(input, visit) { for (; input.length !== 0;) visit(input.pop()); }",
+    );
+    for (name, test) in [("walk", Opcode::CallProp0), ("drain", Opcode::GetLength)] {
+        let insts = ibex_bc::decode_all(&code(&bytes, name)).unwrap();
+        let back = insts.iter().find(|i| i.op.jump_target().is_some_and(|t| t < i.pc)).unwrap();
+        assert_eq!(canonical_op(back.opcode), Opcode::Jmp);
+        let head = insts.iter().find(|i| Some(i.pc) == back.op.jump_target()).unwrap();
+        assert_eq!(canonical_op(head.opcode), test);
+    }
+}
+
+#[test]
 fn dead_initialization_and_moves_fold_into_the_destination() {
     let bytes = compile("function f(){let x=0;return x;}");
     let f = code(&bytes, "f");

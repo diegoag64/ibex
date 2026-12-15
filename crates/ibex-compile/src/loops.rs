@@ -480,9 +480,20 @@ impl<'a> Lower<'_, '_, 'a> {
         let body = self.ir.label();
         let step = self.ir.label();
         self.push_loop(end, step, labels);
-        // @ref LLP 0001#3.5 — enter through the test, then branch back to the body.
-        if statement.test.as_ref().is_some_and(|condition| {
-            opt::static_truthiness(condition, self.boundary.is_some()) != Some(true)
+        // @ref LLP 0001#3.5 — the JIT recognizes counted scans and stack
+        // drains by the comparison at the header, including numeric fallbacks.
+        let condition = statement.test.as_ref();
+        let bound = condition.filter(|test| {
+            matches!(test.without_parentheses(), Expression::BinaryExpression(e)
+                if e.operator.is_compare() || e.operator.is_equality())
+        });
+        if let Some(condition) = bound {
+            self.ir.bind(test);
+            self.branch_condition(condition, body, true)?;
+            self.release(mark);
+            self.ir.jump(end);
+        } else if condition.is_some_and(|c| {
+            opt::static_truthiness(c, self.boundary.is_some()) != Some(true)
         }) {
             self.ir.jump(test);
         }
@@ -494,12 +505,16 @@ impl<'a> Lower<'_, '_, 'a> {
             self.discard_expression(update)?;
             self.release(mark);
         }
-        self.ir.bind(test);
-        if let Some(condition) = &statement.test {
-            self.branch_condition(condition, body, true)?;
-            self.release(mark);
+        if bound.is_some() {
+            self.ir.jump(test);
         } else {
-            self.ir.jump(body);
+            self.ir.bind(test);
+            if let Some(condition) = condition {
+                self.branch_condition(condition, body, true)?;
+                self.release(mark);
+            } else {
+                self.ir.jump(body);
+            }
         }
         self.controls.pop();
         Ok(())
