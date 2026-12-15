@@ -31,6 +31,7 @@ enum Bound {
 enum Origin {
     Reg(u8, i32),
     Const(i32),
+    Element,
     Unknown,
 }
 
@@ -89,14 +90,11 @@ pub(crate) fn emit_preheader_reset(out: &mut String, top: usize, plan: &Loop<'_>
     }
 }
 
-/// Reset the miss counter after a bottom-tested or countdown loop exits so a
-/// subsequent outer-loop entry starts with a fresh speculation budget.
-pub(crate) fn emit_exit_reset(out: &mut String, plan: &BTreeMap<usize, Loop<'_>>, inst_idx: usize) {
-    for (&top, lp) in plan {
-        if lp.exit_inst_idx == Some(inst_idx) {
-            let _ = writeln!(out, "    _aff_miss_{top} = 0u;");
-        }
-    }
+/// Index exits once. A typed tail jumps directly to the successor label.
+pub(crate) fn exit_resets(plan: &BTreeMap<usize, Loop<'_>>) -> BTreeMap<usize, usize> {
+    plan.iter()
+        .filter_map(|(&top, lp)| lp.exit_inst_idx.map(|idx| (idx, top)))
+        .collect()
 }
 
 fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
@@ -248,6 +246,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
     let mut inputs = RegSet::EMPTY;
     let mut written = RegSet::EMPTY;
     let mut accesses = BTreeMap::new();
+    let mut computed_store = false;
     let mut origins = BTreeMap::new();
 
     for inst in body {
@@ -284,7 +283,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
                 Origin::Const(c) => c
                     .checked_add(i32::from(imm))
                     .map_or(Origin::Unknown, Origin::Const),
-                Origin::Unknown => Origin::Unknown,
+                Origin::Element | Origin::Unknown => Origin::Unknown,
             },
             Add { a, b, .. } | AddN { a, b, .. } => match (origin(a), origin(b)) {
                 (Origin::Reg(r, off), Origin::Const(c))
@@ -310,7 +309,8 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
                     return None;
                 }
                 arrays.insert(obj);
-                if matches!(inst.op, PutByVal { .. }) {
+                if let PutByVal { val, .. } = inst.op {
+                    computed_store |= origin(val) != Origin::Element;
                     written_arrays.insert(obj);
                 }
                 uses.remove(obj);
@@ -318,7 +318,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
                     return None;
                 };
                 accesses.insert(inst.pc, (obj, base, offset));
-                Origin::Unknown
+                Origin::Element
             }
             LoadConstF64 { .. }
             | Mul { .. }
@@ -363,7 +363,10 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
         }
     };
 
+    // A raw copy offers no evidence of numeric elements. Even one failed
+    // probe per call is expensive for short object or string transfers.
     if arrays.is_empty()
+        || (!written_arrays.is_empty() && !computed_store)
         || !required_objects.difference(arrays).is_empty()
         || !arrays.intersect(inputs.union(written)).is_empty()
         || accesses.values().any(|&(_, base, _)| !is_unit_cursor(base))
@@ -393,8 +396,8 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
 
     let exit_inst_idx = match bound {
         Bound::TopRegister { .. } => None,
-        Bound::BottomRegister { .. } => Some(end),
-        Bound::Countdown => Some(top + 4),
+        Bound::BottomRegister { .. } => Some(end + 1),
+        Bound::Countdown => Some(top + 5),
     };
 
     Some(Loop {
@@ -496,17 +499,16 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
         carried.insert(n);
     }
 
-    // Back off after 4 consecutive non-budget misses so loops hitting
-    // incompatible representations (e.g. non-f64 TypedArray or float writes to
-    // HoleyValues) do not re-run guards on every fallback iteration.
+    // Suppress retries for this traversal after a failed guard or a
+    // partial chunk. Alternating holes must not trigger a probe per pair.
     let _ = writeln!(
         out,
-        "    if (__builtin_expect(_aff_miss_{top} < 4u, 1)) do {{ /* unit-stride affine array loop */"
+        "    if (__builtin_expect(!_aff_miss_{top}, 1)) do {{ /* unit-stride affine array loop */"
     );
     // Leave at least one fuel unit for the original backedge so OSR pauses
     // always observe the exact bytecode PC and header temporaries.
     out.push_str("        if (budget <= 1u) break;\n");
-    let _ = writeln!(out, "        ++_aff_miss_{top};");
+    let _ = writeln!(out, "        _aff_miss_{top} = 1u;");
     for r in plan.inputs.iter() {
         let _ = writeln!(out, "        if (r{r} >= FIRST_TAG_BITS) break;");
     }
@@ -533,7 +535,7 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
             );
             let _ = writeln!(
                 out,
-                "        if (_d{limit} < _d{n}) {{ --_aff_miss_{top}; break; }}"
+                "        if (_d{limit} < _d{n}) {{ _aff_miss_{top} = 0u; break; }}"
             );
             let _ = writeln!(
                 out,
@@ -549,7 +551,7 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
             );
             let _ = writeln!(
                 out,
-                "        if (_d{limit} <= _d{n}) {{ --_aff_miss_{top}; break; }}"
+                "        if (_d{limit} <= _d{n}) {{ _aff_miss_{top} = 0u; break; }}"
             );
             let sub = u8::from(!inclusive);
             let _ = writeln!(
@@ -560,7 +562,7 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
     }
     let _ = writeln!(
         out,
-        "        if (_count >= budget) _count = budget - 1u; if (!_count) {{ --_aff_miss_{top}; break; }}"
+        "        if (_count >= budget) _count = budget - 1u; if (!_count) {{ _aff_miss_{top} = 0u; break; }}"
     );
 
     for r in plan.arrays.iter() {
@@ -624,11 +626,9 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
     emit_chunk(out, ctx.view, plan, saved, checked, inc_at_backedge);
 
     // Commit only completed iterations and fall through to the original header.
-    // Reset the miss counter on a full chunk or meaningful progress (>= 8 iters)
-    // so alternating 1-2 element bailouts do not thrash guards indefinitely.
     let _ = writeln!(
         out,
-        "        if (!_i) break; if (_i == _count || _i >= 8u) _aff_miss_{top} = 0u; budget -= _i;"
+        "        if (!_i) break; _aff_miss_{top} = (_i != _count); budget -= _i;"
     );
     if matches!(plan.bound, Bound::Countdown) {
         let _ = writeln!(out, "        r{n} = f64_to_u64(_d{n} - (double)_i);");
@@ -680,6 +680,8 @@ fn emit_chunk(
                         out,
                         "            if (_kind{obj}) {{ uint32_t old, sv; uint8_t *slot = _data{obj} + (_key{at} + _i) * 4u;"
                     );
+                    // @ref LLP 0031.000#review-refinements — raw SMI stores never
+                    // sample or promote, so cached backing survives aliased writes.
                     let _ = writeln!(
                         out,
                         "                __builtin_memcpy(&old, slot, 4); if (old == SV_EMPTY || !pack_sv_noalloc(f64_to_u64(_d{val}), &sv)) break; __builtin_memcpy(slot, &sv, 4); }} else"

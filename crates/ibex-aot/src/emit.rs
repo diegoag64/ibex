@@ -354,6 +354,7 @@ pub fn emit_function(
     let ta_plan = plan_ta_opt(fa);
     emit_ta_decls(out, &ta_plan);
     let affine_plan = crate::loop_opt::affine::plan_affine_loops(fa);
+    let affine_exits = crate::loop_opt::affine::exit_resets(&affine_plan);
     crate::loop_opt::affine::emit_decls(out, &affine_plan);
 
     let ctx = EmitCtx {
@@ -403,6 +404,9 @@ pub fn emit_function(
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
+        if let Some(top) = affine_exits.get(&inst_idx) {
+            let _ = writeln!(out, "    _aff_miss_{top} = 0u;");
+        }
         emit_dv_entry_reset(out, &ctx.dv_plan, inst_idx);
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
@@ -414,7 +418,6 @@ pub fn emit_function(
             emit_loop(out, cl);
         }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
-        crate::loop_opt::affine::emit_exit_reset(out, &affine_plan, inst_idx);
     }
 
     // Shared local exception handler dispatcher (only emitted when function has handlers).

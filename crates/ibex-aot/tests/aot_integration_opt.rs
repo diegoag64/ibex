@@ -907,7 +907,7 @@ print(Object.is(nzCarry2, -0), Object.is(nzSmi[0], -0), Object.is(nzSmi[5], -0))
 // 9. Bit-level NaN canonicalization across affine prefix, final TypedNumericLoop tail, vectorized typed store, and stepped OSR.
 function copyShift(dst, src, n) {
   for (let i = 0; i < n; i++) {
-    dst[i] = src[i + 1];
+    dst[i] = src[i + 1] * 1.0;
   }
 }
 function copyDirect(dst, src, n) {
@@ -951,7 +951,7 @@ var negDst = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
 print(smooth3(negDst, pdA, 0, -2, 0), negDst[0]);
 function shiftedRead(dst, src, i, n) {
   for (let k = 0; k < n; k++) {
-    dst[k] = src[i + 2];
+    dst[k] = -src[i + 2];
     i++;
   }
   return i;
@@ -1004,7 +1004,7 @@ var wfDst = [0.5, 0.5];
 for (var k = 2; k < 20; k++) wfDst.push(0.5);
 print(wideFrameAffine(wfDst, pdA, 0, 1, 16));
 
-// 12. Back-off path: >4 consecutive HoleyValues float-write misses, outer-loop promotion (LLP 0031.000),
+// 12. Back-off path: repeated HoleyValues float-write misses, outer-loop promotion (LLP 0031.000),
 // and repeated empty ranges must stay exact.
 var holeyFloat = new Array(128);
 for (var k = 0; k < 128; k++) holeyFloat[k] = k + 0.25;
@@ -1025,6 +1025,24 @@ function nestedPromote(x, rhs, n) {
 print(nestedPromote(holeyFloat, rhs128, 120));
 print(relax(holeyFloat, pdA, 0, 0, 12, 1), holeyFloat[11]);
 
+// 13. Plain transfers can carry arbitrary values. Arithmetic at one
+// header must recover after both generic misses and typed-tail exits.
+function transfer(dst, src, o, i, n) {
+  for (let k = 0; k < n; k++) dst[o++] = src[i++];
+}
+var mixed = [{x: 7}, "text", 3, 5], moved = [0, 0, 0, 0];
+transfer(moved, mixed, 0, 0, 4);
+print(moved[0] === mixed[0], moved[1], moved[3]);
+function retryShift(inputs, out, n) {
+  for (var j = 0; j < inputs.length; ++j) {
+    var a = inputs[j];
+    for (var i = 0; i < n; ++i) out[i] = a[i + 1] - a[i];
+    print(out[0], out[n - 1]);
+  }
+}
+var u16 = new Uint16Array([3, 7, 9, 15]);
+retryShift([mixed, u16, u16, nanSrc, pdA], nanDst, 3);
+
 var cap = makeCaptured(6);
 print(cap(pdA, pdB, 0, 0, 1));
 "#);
@@ -1043,6 +1061,7 @@ print(cap(pdA, pdB, 0, 0, 1));
         "nearMaxBound",
         "wideFrameAffine",
         "nestedPromote",
+        "retryShift",
     ] {
         assert!(
             report.functions.iter().any(|f| f.name == name
@@ -1052,7 +1071,12 @@ print(cap(pdA, pdB, 0, 0, 1));
         );
     }
     let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
-    assert!(c_src.contains("_aff_miss_"), "missing affine miss back-off");
+    assert!(!report.functions.iter().any(|f| f.name == "transfer"
+        && f.counted_loops.iter().any(|lp| lp.kind == "affine_array")));
+    assert!(c_src.lines().collect::<Vec<_>>().windows(2).any(|pair| {
+        pair[0].starts_with("L_pc_") && pair[1].starts_with("    _aff_miss_")
+            && pair[1].ends_with(" = 0u;")
+    }), "typed exits must land before the affine reset");
     assert!(
         c_src.lines().any(|l| l.contains("f64_to_u64(_d") && l.contains(" - (double)_i)")),
         "missing countdown bound lowering"
