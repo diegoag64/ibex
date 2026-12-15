@@ -393,6 +393,8 @@ static int ibex_try_object_assign_fast(
         uint32_t *ov_s = (dov != 0u) ? (uint32_t *)(cage + dov + 16) : NULL;
         int need_wb = ((dst_off - vm->nursery_start) >= vm->nursery_size);
         int need_ov_wb = (dov != 0u && (dov - vm->nursery_start) >= vm->nursery_size);
+        /* @ref LLP 0031.020#revised-ownership-boundary — assign copies raw fields */
+        vm->record_box_floor = 0u;
         for (uint32_t k = 0u; k < n_apply; k++) {
             const ObjectAssignEntry *ae = aes[k];
             const uint32_t *ss = (const uint32_t *)(srcs[k] + 16);

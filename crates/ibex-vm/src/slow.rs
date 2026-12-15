@@ -68,6 +68,10 @@ fn handle_slow_root_imbalance(vm: &mut Vm, saved: usize, after: usize) {
 impl Drop for SlowEntryGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
+        // Rust can copy slots, collect, or reenter JS. End the interval
+        // even when returning from a nested invocation.
+        // @ref LLP 0031.020#revised-ownership-boundary — end the nursery interval
+        self.vm.state.record_box_floor = 0;
         let after = self.vm.roots.handles.len();
         if after != self.saved_root_depth {
             handle_slow_root_imbalance(self.vm, self.saved_root_depth, after);
