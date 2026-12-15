@@ -38,6 +38,74 @@ fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
     (out, code)
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_unlink_junction_preserves_target() {
+    let dir = std::env::temp_dir().join(format!("ibex-junction-{}", std::process::id()));
+    let target = dir.join("target");
+    let link = dir.join("link");
+    let file = target.join("value");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(&file, "keep").unwrap();
+    // Junctions work without the Windows privilege required for symbolic links.
+    let result = std::process::Command::new("cmd.exe")
+        .current_dir(&dir)
+        .args(["/d", "/c", "mklink", "/J", "link", "target"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let src = format!(
+        r#"
+const fs = globalThis.__ibex_node_modules["node:fs"];
+try {{
+    fs.unlinkSync({link:?});
+    globalThis.__test_out = "removed";
+}} catch (e) {{
+    globalThis.__test_out = e.code;
+}}
+"#
+    );
+    let (out, _) = run_cli_js(&src, vec!["ibex".into()]);
+    let removed = !link.try_exists().unwrap();
+    let contents = fs::read_to_string(file).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(out, "removed");
+    assert!(removed);
+    assert_eq!(contents, "keep");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_locked_file_reports_busy_until_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let path = std::env::temp_dir().join(format!("ibex-locked-{}", std::process::id()));
+    let lock = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let src = format!(
+        r#"
+const fs = globalThis.__ibex_node_modules["node:fs"];
+try {{
+    fs.readFileSync({path:?});
+    globalThis.__test_out = "read";
+}} catch (e) {{
+    globalThis.__test_out = [e.code, e.errno, e.syscall, e.path === {path:?}].join(",");
+}}
+"#
+    );
+    let locked = run_cli_js(&src, vec!["ibex".into()]);
+    drop(lock);
+    let released = run_cli_js(&src, vec!["ibex".into()]);
+    fs::remove_file(path).unwrap();
+    assert_eq!(locked.0, "EBUSY,-4082,open,true");
+    assert_eq!(released.0, "read");
+}
+
 #[test]
 fn windows_file_urls_resolve_from_the_drive_or_share_root() {
     // Load the actual shim in Ibex with a Windows cwd, including on Unix CI.
@@ -705,7 +773,11 @@ fn standalone_buffer_base64url_deep_equality_file_urls_and_string_decoder() {
     let tmp = std::env::temp_dir().join(format!("ibex-fixes-it-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
-    let special_file = tmp.join("Chapter #4 why? %20.md");
+    let special_file = tmp.join(if cfg!(windows) {
+        "Chapter #4 日本語 %20.md"
+    } else {
+        "Chapter #4 why? %20.md"
+    });
     fs::write(&special_file, "special-file-ok").unwrap();
 
     let js = format!(
@@ -828,19 +900,27 @@ const urlPairs = [
   ["/", "file:///"],
   ["/tmp/a~b[1].txt", "file:///tmp/a%7Eb%5B1%5D.txt"],
 ];
-for (const [p, expectedHref] of urlPairs) {{
+const windows = globalThis.__ibex_node_modules["node:os"].platform() === "win32";
+for (const [input, href] of urlPairs) {{
+  const p = windows ? "C:" + input.replaceAll("/", "\\") : input;
+  const expectedHref = windows ? href.replace("file:///", "file:///C:/").replace("%5C", "/") : href;
   const u = url.pathToFileURL(p);
   expectEq("href:" + p, u.href, expectedHref);
   expectEq("rtObj:" + p, url.fileURLToPath(u), p);
   expectEq("rtStr:" + p, url.fileURLToPath(u.href), p);
 }}
-expectEq("localhostUrl", url.fileURLToPath("file://localhost/tmp/a"), "/tmp/a");
+expectEq("localhostUrl", url.fileURLToPath(windows ? "file://localhost/C:/tmp/a" : "file://localhost/tmp/a"),
+         windows ? "C:\\tmp\\a" : "/tmp/a");
 let nonFileCode = "";
 try {{ url.fileURLToPath("http://example.com/a"); }} catch (e) {{ nonFileCode = e.code; }}
 expectEq("nonFileCode", nonFileCode, "ERR_INVALID_URL_SCHEME");
-let badHostCode = "";
-try {{ url.fileURLToPath("file://otherhost/tmp/a"); }} catch (e) {{ badHostCode = e.code; }}
-expectEq("badHostCode", badHostCode, "ERR_INVALID_FILE_URL_HOST");
+if (windows) {{
+  expectEq("uncHost", url.fileURLToPath("file://otherhost/tmp/a"), "\\\\otherhost\\tmp\\a");
+}} else {{
+  let badHostCode = "";
+  try {{ url.fileURLToPath("file://otherhost/tmp/a"); }} catch (e) {{ badHostCode = e.code; }}
+  expectEq("badHostCode", badHostCode, "ERR_INVALID_FILE_URL_HOST");
+}}
 let encSlashCode = "";
 try {{ url.fileURLToPath("file:///tmp/a%2Fb"); }} catch (e) {{ encSlashCode = e.code; }}
 expectEq("encSlashCode", encSlashCode, "ERR_INVALID_FILE_URL_PATH");
@@ -955,8 +1035,11 @@ let assertRejected = false;
 try { assert.deepStrictEqual(new Uint8Array([1]).buffer, new Uint8Array([2]).buffer); } catch { assertRejected = true; }
 
 // 4. file URLs
-const rtHash = fileURLToPath(pathToFileURL("/tmp/Chapter #4.md"));
-const rtQuery = fileURLToPath(pathToFileURL("/tmp/why?.md"));
+const prefix = process.platform === "win32" ? "C:\\tmp\\" : "/tmp/";
+const hashPath = prefix + "Chapter #4.md";
+const queryPath = prefix + "why?.md";
+const rtHash = fileURLToPath(pathToFileURL(hashPath)) === hashPath;
+const rtQuery = fileURLToPath(pathToFileURL(queryPath)) === queryPath;
 
 // 5. StringDecoder
 const dec = new StringDecoder("utf8");
@@ -1025,7 +1108,7 @@ console.log(JSON.stringify({
     );
     assert_eq!(
         String::from_utf8_lossy(&run_out.stdout).trim(),
-        r#"{"markerExists":true,"emptyExists":true,"deepExists":true,"emptyIsDir":true,"deepIsDir":true,"dirEntries":["empty","marker","nested"],"dirents":[["empty",false,true],["marker",true,false],["nested",false,true]],"recEntries":["empty","marker","nested","nested/deep_empty"],"emptyList":[],"readDirCode":"EISDIR","readdirFileCode":"ENOTDIR","b64u":"-_8","b64uDec":[251,255],"sparseEq":false,"abEq":false,"assertRejected":true,"rtHash":"/tmp/Chapter #4.md","rtQuery":"/tmp/why?.md","sd":["","€"]}"#
+        r#"{"markerExists":true,"emptyExists":true,"deepExists":true,"emptyIsDir":true,"deepIsDir":true,"dirEntries":["empty","marker","nested"],"dirents":[["empty",false,true],["marker",true,false],["nested",false,true]],"recEntries":["empty","marker","nested","nested/deep_empty"],"emptyList":[],"readDirCode":"EISDIR","readdirFileCode":"ENOTDIR","b64u":"-_8","b64uDec":[251,255],"sparseEq":false,"abEq":false,"assertRejected":true,"rtHash":true,"rtQuery":true,"sd":["","€"]}"#
     );
 
     // Also test a packaged CLI embedding ONLY an empty directory tree (zero files)

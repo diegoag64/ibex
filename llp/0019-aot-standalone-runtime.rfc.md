@@ -117,6 +117,7 @@ flowchart LR
 
 - **In Scope (Corpus-Driven Tier 0 + Tier 1):**
   - **Tier 0 (Web / WinterTC):** Already implemented in `ibex-web-data` / `ibex-web-core` (`LLP 0010`), plus `fetch` transport in the `net` profile stub.
+  - On Windows, a file sharing violation reports `EBUSY` (`errno` -4082). Unlinking a junction or directory symlink removes the link and leaves the target intact.
   - **Tier 1 (CLI Core — pulled in strictly from real CLI census failures):** `node:fs` (core sync + `fs/promises`), `node:path`, `node:os`, `node:process` (`argv`, `env`, `cwd`, `exit`, `stdin`/`stdout`/`stderr`, `hrtime`), `node:buffer` (over `Uint8Array`), `node:events`, `node:url`, `node:util` (`format`, `inspect`, `promisify`, `types`), `node:timers`, `node:assert`; `node:child_process` and modern `node:stream` added only if demanded by the pinned target CLI(s).
   - **Unimplemented `node:*` specifiers:** Fail closed at bundle/compile time with exact `file:line:col` diagnostics.
 - **Explicitly Out of Scope (Cut from Roadmap):**

@@ -14,6 +14,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -393,6 +395,8 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let force = args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
             let p = Path::new(&path);
             let res = match fs::symlink_metadata(p) {
+                #[cfg(windows)]
+                Ok(meta) if meta.file_type().is_symlink_dir() => fs::remove_dir(p),
                 Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(p),
                 Ok(meta) if meta.is_dir() && recursive => fs::remove_dir_all(p),
                 Ok(meta) if meta.is_dir() => fs::remove_dir(p),
