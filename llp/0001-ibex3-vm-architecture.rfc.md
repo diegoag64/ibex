@@ -57,6 +57,20 @@ The product bar in [rules/RULES.md](../rules/RULES.md) is **≤ 1.0× Hermes** o
 | **Typed arrays (J7)** | 16 MiB `Uint8Array` fill + reduction | **≤ 1.0× Hermes** (SIMD-accelerated) |
 | **Binary size** | Stripped `arm64` core VM (without parser/`eval`/`Intl`/`RegExp`) | **< Hermes lean archive** (target ≤ 1.5 MB core; optional units link-by-use) |
 
+The application workloads measure CPU time on deterministic inputs. Run
+`node bench/run.mjs --apps --engines ibex3,node,bun --samples 5` to compare
+identical JS and check every engine against the expected digest.
+
+| Workload | Timed work |
+|---|---|
+| `exact3-shop-page` | Parse eight 24-product GraphQL pages, append the products, format card data and rebuild keyed two-column rows. The fixture follows the [Exact3 shop helpers](https://github.com/expo/exact3/blob/6af62003e042e6ef7ee85559199fc510be8125cb/apps/shop/helpers.contract). |
+| `server-access-log` | Parse 2,048 JSON log lines, normalize request paths, aggregate by method and route in a Map and serialize the report. |
+| `server-position-feed` | Filter 1,024 vehicle fixes for 12 polling windows and serialize their coordinates and metadata as GeoJSON responses. |
+
+`node bench/real-apps.mjs --only edge-api-hono --bun` exercises Hono routing and
+middleware with in-memory requests. Each response must retain its body when
+middleware sets headers. The digest includes the total body length.
+
 ## 3. Core VM architecture
 
 ### 3.1 Value representation: 64-bit register `Value`, 32-bit heap `SmallValue`

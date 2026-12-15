@@ -216,14 +216,15 @@ class MiniRequest {
 
 class MiniResponse {
   constructor(body, init = {}) {
-    this._body = body == null ? '' : String(body);
+    // Hono carries res.body into a new Response when middleware sets headers.
+    this.body = body == null ? null : String(body);
     this.status = init.status ?? 200;
     this.statusText = init.statusText ?? 'OK';
     this.ok = this.status >= 200 && this.status < 300;
     this.headers = new MiniHeaders(init.headers);
   }
-  async text() { return this._body; }
-  async json() { return JSON.parse(this._body); }
+  async text() { return this.body ?? ''; }
+  async json() { return JSON.parse(this.body ?? ''); }
   static json(data, init = {}) {
     const h = new MiniHeaders(init.headers);
     if (!h.has('content-type')) h.set('content-type', 'application/json; charset=UTF-8');
@@ -337,6 +338,7 @@ async function benchRun() {
     }
     const res = await app.fetch(req);
     const txt = await res.text();
+    if (!txt.length) throw new Error('missing response body for ' + req.url);
     totalBytes += txt.length;
     if (res.ok) okCount++; else errCount++;
   }

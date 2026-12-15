@@ -11,6 +11,7 @@
  *
  * Usage:
  *   node bench/run.mjs [--cpu 2] [--samples 5] [--engines hermes,bun,node] [--out bench/baseline.json]
+ *   node bench/run.mjs --apps --engines ibex3,node,bun [--samples 5]
  *
  * @ref LLP 0001#reference-benchmarks-and-bars — Hermes <= 1.0x boot/exec/RSS bars
  */
@@ -26,12 +27,14 @@ function parseArgs(argv) {
     cpu: null,
     samples: 5,
     engines: null,
+    apps: false,
     filter: null,
     out: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--cpu') opts.cpu = argv[++i];
+    else if (a === '--apps') opts.apps = true;
     else if (a === '--samples') opts.samples = Number(argv[++i]);
     else if (a === '--engines') opts.engines = (argv[++i] ?? '').split(',').filter(Boolean);
     else if (a === '--filter') opts.filter = argv[++i];
@@ -175,7 +178,15 @@ function main() {
     }
   }
 
-  const workloads = allWorkloads().filter((w) => !opts.filter || w.id.includes(opts.filter));
+  const suite = opts.apps ? [
+    ['exact3-shop-page', '1834000098'],
+    ['server-access-log', '306537848'],
+    ['server-position-feed', '-994722320'],
+  ].map(([id, expected]) => ({
+    id, expected, kind: 'exec',
+    src: readFileSync(new URL(`./apps/${id}.js`, import.meta.url), 'utf8'),
+  })) : allWorkloads();
+  const workloads = suite.filter((w) => !opts.filter || w.id.includes(opts.filter));
   if (workloads.length === 0) {
     errors.push(
       opts.filter
