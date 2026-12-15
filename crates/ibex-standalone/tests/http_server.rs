@@ -1450,7 +1450,7 @@ class Reply extends ServerResponse {
     this.mark = options.highWaterMark;
   }
 }
-const server = createServer({cert, key, highWaterMark:256,
+const server = createServer({cert, key, ca:undefined, pfx:undefined, highWaterMark:256,
   IncomingMessage:Request, ServerResponse:Reply}, (req, res) => {
   assert(req instanceof Request && res instanceof Reply);
   assert.equal(server.highWaterMark,256);

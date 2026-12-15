@@ -353,11 +353,69 @@ export function init(host, handle) {
       submit(host.cryptoHkdf,args,cb,"HKDFREQUEST",asArrayBuffer);
     }
 
+    // @ref LLP 0019.003#32-binary-data — keep DER private. The public raw
+    // Buffer is cached and mutable, so it cannot back PEM or fingerprints.
+    const CertificateDate = Date;
+    const signatureNames = {
+      "1.2.840.113549.1.1.4":"md5WithRSAEncryption",
+      "1.2.840.113549.1.1.5":"sha1WithRSAEncryption",
+      "1.2.840.113549.1.1.10":"rsassaPss",
+      "1.2.840.113549.1.1.11":"sha256WithRSAEncryption",
+      "1.2.840.113549.1.1.12":"sha384WithRSAEncryption",
+      "1.2.840.113549.1.1.13":"sha512WithRSAEncryption",
+      "1.2.840.113549.1.1.14":"sha224WithRSAEncryption",
+      "1.2.840.10045.4.1":"ecdsa-with-SHA1",
+      "1.2.840.10045.4.3.1":"ecdsa-with-SHA224",
+      "1.2.840.10045.4.3.2":"ecdsa-with-SHA256",
+      "1.2.840.10045.4.3.3":"ecdsa-with-SHA384",
+      "1.2.840.10045.4.3.4":"ecdsa-with-SHA512",
+      "1.3.101.112":"ED25519", "1.3.101.113":"ED448",
+    };
+    function fingerprint(data, algorithm) {
+      return data[algorithm] ??= hash(algorithm,data.bytes).toUpperCase().match(/../g).join(":");
+    }
+    class X509Certificate {
+      #data;
+      constructor(buffer) {
+        if (typeof buffer !== "string" && !ArrayBuffer.isView(buffer))
+          throw invalid("buffer","string or an instance of Buffer, TypedArray, or DataView",buffer);
+        const data = host.cryptoCertificate(inputBytes(buffer));
+        if (!data) throw Object.assign(new Error("error:0480006C:PEM routines::no start line"),
+          {code:"ERR_OSSL_PEM_NO_START_LINE"});
+        this.#data = data;
+      }
+      get subject() { return this.#data.subject; }
+      get issuer() { return this.#data.issuer; }
+      get subjectAltName() { return this.#data.subjectAltName; }
+      get serialNumber() { return this.#data.serialNumber; }
+      get ca() { return this.#data.ca; }
+      get infoAccess() { return this.#data.infoAccess; }
+      get keyUsage() { return this.#data.keyUsage; }
+      get signatureAlgorithmOid() { return this.#data.signatureAlgorithmOid; }
+      get signatureAlgorithm() { return signatureNames[this.#data.signatureAlgorithmOid]; }
+      get validFrom() { return this.#data.validFrom; }
+      get validTo() { return this.#data.validTo; }
+      get validFromDate() { return this.#data.start ??= new CertificateDate(this.#data.from); }
+      get validToDate() { return this.#data.end ??= new CertificateDate(this.#data.to); }
+      get fingerprint() { return fingerprint(this.#data,"sha1"); }
+      get fingerprint256() { return fingerprint(this.#data,"sha256"); }
+      get fingerprint512() { return fingerprint(this.#data,"sha512"); }
+      get raw() { return this.#data.raw ??= Buffer.from(this.#data.bytes); }
+      toString() {
+        const data = this.#data;
+        if (!data.pem) {
+          const body = asBuffer(data.bytes).toString("base64").match(/.{1,64}/g).join("\n");
+          data.pem = "-----BEGIN CERTIFICATE-----\n" + body + "\n-----END CERTIFICATE-----\n";
+        }
+        return data.pem;
+      }
+      toJSON() { return this.toString(); }
+    }
     const cryptoMod = {
       randomBytes, randomFill, randomFillSync, randomUUID, randomInt, timingSafeEqual,
       hash, createHash, createHmac, Hash, Hmac, KeyObject, createSecretKey, pbkdf2Sync, pbkdf2, hkdfSync, hkdf,
       getRandomValues: view => cryptoMod.webcrypto.getRandomValues(view),
-      webcrypto: globalThis.crypto,
+      X509Certificate, webcrypto: globalThis.crypto, subtle: globalThis.crypto?.subtle,
       getHashes: () => Object.keys(sizes),
       getFips: () => 0,
     };

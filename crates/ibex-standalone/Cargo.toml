@@ -24,6 +24,7 @@ crypto = [
     "dep:pbkdf2",
     "dep:hkdf",
     "dep:subtle",
+    "dep:x509-cert",
 ]
 net = [
     "web-fetch",
@@ -89,6 +90,7 @@ hmac = { version = "0.12", features = ["reset"], optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 hkdf = { version = "0.12", optional = true }
 subtle = { version = "2.6", optional = true }
+x509-cert = { version = "0.2.5", optional = true, default-features = false, features = ["pem"] }
 
 # Optional `+net` feature: B1-tokio/hyper + rustls (ring) + OS CA store (`rustls-platform-verifier`)
 socket2 = { version = "0.6", features = ["all"], optional = true }

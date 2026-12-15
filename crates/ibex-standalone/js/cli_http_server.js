@@ -569,7 +569,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     static initialize(options, listener) {
       if (typeof options === "function") { listener = options; options = undefined; }
       else if (options) {
-        if (Object.keys(options).some(k => !serverOptions.includes(k)))
+        if (Object.keys(options).some(k => !serverOptions.includes(k) && options[k] !== undefined))
           throw error("ERR_NOT_IMPLEMENTED", "Unsupported HTTP server option");
         if (options.shouldUpgradeCallback !== undefined && typeof options.shouldUpgradeCallback !== "function")
           throw new TypeError("shouldUpgradeCallback must be a function");

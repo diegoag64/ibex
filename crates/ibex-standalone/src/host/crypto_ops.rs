@@ -17,6 +17,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use subtle::ConstantTimeEq;
 
+mod certificate;
+
 pub const OP_CRYPTO_RANDOM_BYTES: u16 = 60;
 pub const OP_CRYPTO_RANDOM_UUID: u16 = 61;
 pub const OP_CRYPTO_TIMING_SAFE_EQ: u16 = 62;
@@ -27,6 +29,7 @@ pub const OP_CRYPTO_HKDF: u16 = 66;
 const UPDATE: u16 = 67;
 const COPY: u16 = 68;
 const FINISH: u16 = 69;
+pub(super) const CERTIFICATE: u16 = 154;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoRandomBytes", OP_CRYPTO_RANDOM_BYTES),
@@ -39,6 +42,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoHashUpdate", UPDATE),
     ("cryptoHashCopy", COPY),
     ("cryptoHashFinish", FINISH),
+    ("cryptoCertificate", CERTIFICATE),
 ];
 
 // @ref LLP 0019.003#32-binary-data — retain the compression state, never
@@ -266,6 +270,7 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
 
 pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        CERTIFICATE => certificate::parse(vm, args.first().copied().unwrap_or(Value::UNDEFINED)),
         OP_CRYPTO_RANDOM_BYTES => {
             let raw_len = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
             if !raw_len.is_finite() || raw_len < 0.0 || raw_len > (64 * 1024 * 1024) as f64 {

@@ -186,6 +186,8 @@ server.close();"#,
 // @ref LLP 0019.003#51-duplex-tcp — exercise both the clear transport
 // and the encrypted connection, including failure before application data.
 pub(super) fn verify_raw_tls(dir: &std::path::Path) {
+    #[cfg(feature = "crypto")]
+    verify_certificate(dir);
     let script = r#"import tls, {Server, TLSSocket, convertALPNProtocols} from 'node:tls';
 import net from 'node:net';
 import {readFileSync} from 'node:fs';
@@ -257,6 +259,43 @@ for (const silent of [false,true]) {
 }
 await new Promise(resolve=>server.close(resolve));"#;
     check("tls-echo.mjs", &script.replace("DIR", &format!("{dir:?}")));
+}
+
+// @ref LLP 0019.003#32-binary-data — Vite reads SANs after starting
+// HTTPS. Reuse the ephemeral certificate for both deployment modes.
+#[cfg(feature = "crypto")]
+fn verify_certificate(dir: &std::path::Path) {
+    let script = r#"import crypto, {X509Certificate, subtle, webcrypto} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+const pem = readFileSync(DIR+'/dev.cert');
+assert.equal(crypto.X509Certificate,X509Certificate);
+assert.equal(subtle,webcrypto.subtle);
+assert.equal(typeof subtle.digest,'function');
+assert.throws(()=>new X509Certificate(42),{code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(()=>new X509Certificate('bad'),{code:'ERR_OSSL_PEM_NO_START_LINE'});
+const x = new X509Certificate(pem);
+assert.equal(x.subject,'CN=localhost');
+assert.equal(x.issuer,x.subject);
+assert.equal(x.subjectAltName,'DNS:localhost, IP Address:127.0.0.1');
+assert.equal(x.ca,false);
+assert.equal(x.raw,x.raw);
+assert.ok(x.validToDate > x.validFromDate);
+assert.match(x.serialNumber,/^[0-9A-F]+$/);
+const padded = Buffer.concat([Buffer.from('!'),x.raw,Buffer.from('?')]);
+const der = new DataView(padded.buffer,padded.byteOffset+1,x.raw.length);
+const y = new X509Certificate(der);
+const z = new X509Certificate(pem.toString()+pem.toString());
+padded.fill(0);
+x.raw.fill(0);
+for (const other of [y,z]) {
+  assert.equal(other.toJSON(),pem.toString());
+  assert.equal(x.toString(),other.toString());
+  assert.equal(x.fingerprint,other.fingerprint);
+  assert.equal(x.fingerprint256,other.fingerprint256);
+  assert.equal(x.fingerprint512,other.fingerprint512);
+}
+assert.equal(x.fingerprint256,crypto.hash('sha256',y.raw).toUpperCase().match(/../g).join(':'));"#;
+    check("certificate.mjs", &script.replace("DIR", &format!("{dir:?}")));
 }
 
 pub(super) fn verify_tunnel(dir: &std::path::Path) {
