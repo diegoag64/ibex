@@ -173,7 +173,7 @@ export function init(host, handle) {
     const server = servers.get(serverId);
     if (!server?.onConnection) return host.httpSrvCloseConnection(id);
     server.unclaimed = null;
-    server.onConnection(id, endpoints);
+    return server.onConnection(id, endpoints);
   }
 
   function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull, connection, minor) {
@@ -353,6 +353,7 @@ export function init(host, handle) {
 
   return {
     onHttpConnection: handle._ctx.turn(onHttpConnection),
+    onHttpSocketData: handle._ctx.turn((id, bytes) => handle._ctx.httpSocketData(id, bytes)),
     onHttpRequest: handle._ctx.turn(onHttpRequest),
     onHttpUpload: handle._ctx.turn(onHttpUpload),
     onHttpClientClosed,
@@ -384,6 +385,52 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
 
   // Hyper owns the descriptor. Never pass these connection IDs to the TCP operations.
   const connections = new Map();
+  // @ref LLP 0019.003#5-http-server — an IPC router can pass on the
+  // descriptor while handling data. Let the parser proceed only if we
+  // still own it when the listener returns.
+  ctx.httpSocketId = socket => {
+    const id = socket?._connectionId;
+    return id && connections.get(id) === socket && !socket.destroyed ? id : 0;
+  };
+  ctx.httpSocketData = (id, bytes) => {
+    const socket = connections.get(id);
+    if (!socket || socket.destroyed) return;
+    socket._touch();
+    try { socket.emit("data", Buffer.from(bytes)); }
+    catch (err) { socket.destroy(); throw err; }
+    if (!socket.destroyed && connections.has(id)) return !!socket.listenerCount("data");
+  };
+
+  // An IPC recipient can emit the prefix synchronously, before the
+  // connection event from the HTTP driver. Copy it until we have an id.
+  const replays = new WeakMap();
+  ctx.isAdoptedHttp = socket => replays.has(socket);
+  function stopReplay(socket) {
+    const push = replays.get(socket);
+    if (push) {
+      socket.off("data", push);
+      replays.delete(socket);
+    }
+  }
+  function replayInput(socket) {
+    let queued = [], length = 0, id;
+    function push(bytes) {
+      if (socket.destroyed) return;
+      if (typeof bytes === "string") bytes = Buffer.from(bytes);
+      if (id) {
+        if (!host.httpSrvReplay(id, bytes, !!ctx.sharedHttp?.has(socket))) socket.destroy();
+      } else if (queued.length < 64 && (length += bytes.byteLength) <= 1024 * 1024) {
+        queued.push(Buffer.from(bytes));
+      } else socket.destroy();
+    }
+    EventEmitter.prototype.on.call(socket, "data", push);
+    replays.set(socket, push);
+    return cid => {
+      id = cid;
+      for (const bytes of queued) push(bytes);
+      queued = null;
+    };
+  }
   ctx.httpConnections = visit => {
     for (const socket of connections.values())
       if (!socket.destroyed)
@@ -524,6 +571,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     // Stop a pending pipe from committing a normal response on EOF.
     // The existing transport close notification tears down the response.
     if (socket._response) socket._response._blocked = true;
+    stopReplay(socket);
     connections.delete(id);
     socket.off("timeout",socket._httpTimeout);
     socket._connectionId = 0;
@@ -955,6 +1003,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       try {
         if (failure) throw failure;
         const tls = secure.get(this);
+        let replay;
         const accept = (cid, endpoints) => {
           const Socket = tls ? tls.Socket : HttpSocket;
           if (incoming?.destroyed) { host.httpSrvCloseConnection(cid); return; }
@@ -964,12 +1013,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             socket._initHttp(this, cid, ...endpoints);
           }
           connections.set(cid, socket);
+          if (replay) replay(cid);
           if (!incoming) this.emit("connection", socket);
           if (serverSocket.hasSubscribers) serverSocket.publish({socket});
           const h2 = endpoints[7];
           if (h2 && tls) socket.alpnProtocol = "h2";
           if (tls && !socket.destroyed) this.emit("secureConnection", socket);
           if (h2 && !socket.destroyed) ctx.h2Session(socket);
+          return socket.destroyed ? null : !incoming && !!socket.listenerCount("data");
         };
         const request = (id, method, url, pairs, body, state, done, cid, minor) => {
           const socket = connections.get(cid);
@@ -1044,6 +1095,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             }
             const tcpId = accept && !socket.destroyed && host.httpSrvUpgrade(id);
             if (tcpId) {
+              stopReplay(socket);
               connections.delete(cid);
               socket.off("timeout", socket._httpTimeout);
               socket._httpTimeout = null;
@@ -1092,6 +1144,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           ctx.netTransfer.detach(incoming);
           incoming.server = this;
           incoming.readableBuffer.length = incoming.readableLength = 0;
+          replay = replayInput(incoming);
           return this;
         }
         this._server = active;
@@ -1212,6 +1265,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   return id => {
     const socket = connections.get(id);
     if (socket) {
+      stopReplay(socket);
       connections.delete(id);
       socket._connectionId = 0;
       // @ref LLP 0019.003#5-http-server — a disconnect can strand the

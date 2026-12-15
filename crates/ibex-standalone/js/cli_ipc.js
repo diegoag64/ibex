@@ -9,6 +9,7 @@ export function init(host, handle) {
   // The handle belongs to a particular outbound frame, including
   // when the channel is still finishing a previous partial write.
   const sockets = new WeakMap();
+  const sharedHttp = handle._ctx.sharedHttp = new WeakSet();
   handle._ctx.sendSocket = (target, message, socket, cb) => {
     if (handle._ctx.isDatagram?.(socket)) return target.send(message, socket, cb);
     sockets.set(message, socket);
@@ -22,6 +23,18 @@ export function init(host, handle) {
       {encode:JSON.stringify,decode:JSON.parse};
     const channel = new EventEmitter();
     const incoming = [], queue = [];
+    const sources = new Map();
+    let nextSource = 0;
+    // @ref LLP 0019.003#44-child-processes — a shared sender may
+    // close during an upload. Release the receiver after earlier frames.
+    function releaseSource(key) {
+      const socket = sources.get(key);
+      if (!socket) return;
+      sources.delete(key);
+      sharedHttp.delete(socket);
+      const connection = handle._ctx.httpSocketId?.(socket);
+      if (connection) host.httpSrvReplay(connection, null);
+    }
     let manual = false, pending, backlog = 0, closing = false, awaiting;
     target.connected = true;
     target.channel = channel;
@@ -31,6 +44,7 @@ export function init(host, handle) {
 
     function emit(message, socket) {
       const cmd = message?.cmd;
+      if (cmd === "NODE_SOCKET_SOURCE_CLOSED") return releaseSource(message.key);
       if (cmd === "NODE_HANDLE_ACK" || cmd === "NODE_HANDLE_NACK") {
         if (awaiting) {
           const frame = awaiting;
@@ -58,6 +72,12 @@ export function init(host, handle) {
         if (!listener && message.type !== "net.Socket") return acknowledge(false);
         const info = host.ipc(id, CLAIM, listener ? 1 : 0);
         const transferred = handle._ctx.netTransfer.receive(info,listener);
+        if (message.sharedHttp && !listener) {
+          const key = message.sharedHttp;
+          sharedHttp.add(transferred);
+          sources.set(key,transferred);
+          transferred.once("close",() => sources.delete(key));
+        }
         if (message.key && !listener) track(message.key,transferred);
         acknowledge(true);
         emit(message.msg,transferred);
@@ -154,6 +174,7 @@ export function init(host, handle) {
     function finish() {
       if (closing || pending || awaiting || target.connected) return;
       closing = true;
+      for (const key of sources.keys()) releaseSource(key);
       for (const peer of sent.values()) peer.done();
       host.ipc(id, CLOSE);
       target.channel = null;
@@ -228,16 +249,25 @@ export function init(host, handle) {
         complete(cb, error("ERR_IPC_CHANNEL_CLOSED", "Channel closed"));
         return false;
       }
-      const transfer = !!endpoint?._id && (datagram ? !endpoint._closed : !!endpoint._handle);
+      const http = !listener && !datagram && handle._ctx.httpSocketId?.(endpoint);
+      const transfer = !!http || !!endpoint?._id && (datagram ? !endpoint._closed : !!endpoint._handle);
       const key = !datagram && !listener && endpoint?.server?._connectionKey;
+      const source = http && options?.keepOpen ? ++nextSource : undefined;
       const payload = encode(transfer ? {
         cmd:"NODE_HANDLE", type:datagram ? "dgram.Socket" : listener ? "net.Server" : "net.Socket",
+        sharedHttp:source,
         dgramType:datagram ? endpoint.type : undefined, msg:message, key:key || undefined,
       } : message);
       if (transfer) {
-        host.ipc(id, RESERVE, endpoint._id, datagram ? endpoint._family : 0);
+        host.ipc(id, RESERVE, http || endpoint._id, datagram ? endpoint._family : 0, !!http);
+        if (source) endpoint.once("close", () => {
+          if (target.connected) target.send({cmd:"NODE_SOCKET_SOURCE_CLOSED",key:source}, () => {});
+        });
         if (key) watch(key,endpoint.server);
-        if (!datagram && !listener && !options?.keepOpen) handle._ctx.netTransfer.detach(endpoint);
+        if (!datagram && !listener && !options?.keepOpen) {
+          if (http) endpoint.destroy();
+          else handle._ctx.netTransfer.detach(endpoint);
+        }
       }
       const queued = !!awaiting;
       queue.push({payload, cb, socket:sockets.get(message), transfer, attempts:0});

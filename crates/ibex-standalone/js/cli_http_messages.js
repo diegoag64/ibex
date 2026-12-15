@@ -349,6 +349,18 @@ export function init(host, handle) {
       // A callback for the pending reservation can enqueue another
       // write. It must follow everything already waiting for that slot.
       const queued = this._queue.length - this._nextWrite;
+      // @ref LLP 0019.003#5-http-server — let the worker finish its
+      // handoff callback before a one-shot reply can solicit another
+      // connection. Explicit flushes and streamed writes stay immediate.
+      if (!queued && !information && !this.writableCorked && !this._blocked &&
+          this._endBytes !== undefined && !this._headerSent && size <= 4194304 &&
+          ctx.isAdoptedHttp?.(this._transport)) {
+        this._blocked = true;
+        proc.nextTick(() => {
+          this._blocked = false;
+          this._flushOutput();
+        });
+      }
       if (queued || this.writableCorked || this._blocked || (this._id === undefined && !this.socket)) {
         if (this.outputSize + size > 4194304 || queued >= (this._blocked ? 1024 : 65536)) {
           this.destroy();

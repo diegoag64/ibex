@@ -415,6 +415,134 @@ if (process.argv[2] === "worker") {
 
 #[cfg(feature = "net")]
 #[test]
+fn http_router_forwards_a_shared_upload_and_transfers_an_upgrade() {
+    run(
+        "http_route.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const http = require("node:http"), net = require("node:net");
+const payload = Buffer.alloc(196627);
+for (let i=0;i<payload.length;i++) payload[i] = i % 251;
+setTimeout(()=>process.exit(71),10000).unref();
+if (process.argv[2] === "worker") {
+  let active;
+  const server = http.createServer((req,res)=>{
+    assert.equal(req.socket,active);
+    assert.equal(req.url,"/upload");
+    const chunks = [];
+    req.on("data",b=>chunks.push(b));
+    req.on("end",()=>{
+      assert.deepEqual(Buffer.concat(chunks),payload);
+      res.end("received");
+    });
+    process.send("body");
+  });
+  server.on("upgrade",(req,socket,head)=>{
+    assert.equal(socket,active);
+    assert.equal(head.toString(),"prefix");
+    socket.once("data",b=>socket.end("echo:"+b));
+    socket.write("ready");
+  });
+  process.on("message",(bytes,socket)=>{
+    if (socket) {
+      active = socket;
+      server.emit("connection",socket);
+    }
+    active.emit("data",bytes);
+    active.resume();
+  });
+} else {
+  const child = require("node:child_process").fork(__filename,["worker"],{serialization:"advanced"});
+  const front = http.createServer(req=>req.resume());
+  const head = "GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: chat\r\n\r\nprefix";
+  let keep = true;
+  front.on("connection",socket=>{
+    let sent = false;
+    socket.on("data",b=>{
+      if (!sent) {
+        sent = true;
+        child.send(b,socket,{keepOpen:keep});
+      } else child.send(b);
+    });
+  });
+  front.listen(0,"127.0.0.1",()=>{
+    const dial = () => net.connect(front.address().port,"127.0.0.1");
+    const upload = dial();
+    child.once("message",msg=>{
+      assert.equal(msg,"body");
+      upload.write(payload);
+    });
+    upload.write("POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: "+payload.length+"\r\n\r\n");
+    let ack = "";
+    upload.on("data",b=>ack+=b);
+    upload.on("end",()=>{
+      assert.ok(ack.endsWith("received"),ack);
+      keep = false;
+      const chat = dial();
+      chat.write(head);
+      let data = "";
+      chat.on("data",b=>{data+=b;if(data==="ready")chat.write("ping")});
+      chat.on("end",()=>{
+        assert.equal(data,"readyecho:ping");
+        console.log("echo");
+        front.close(()=>child.disconnect());
+      });
+    });
+  });
+  child.on("exit",code=>{assert.equal(code,0);console.log("drained")});
+}
+"#,
+        "echo\ndrained\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn interrupted_shared_upload_releases_the_recipient() {
+    run(
+        "http_abort.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const http = require("node:http"), net = require("node:net");
+setTimeout(()=>process.exit(74),10000).unref();
+if (process.argv[2] === "worker") {
+  const server = http.createServer(req=>{
+    let aborted = false;
+    req.on("aborted",()=>{aborted = true});
+    req.on("error",()=>{});
+    req.socket.on("close",()=>{
+      assert.ok(aborted);
+      process.send("done");
+    });
+    req.resume();
+    process.send("body");
+  });
+  process.on("message",(head,socket)=>{
+    server.emit("connection",socket);
+    socket.emit("data",Buffer.from(head));
+    socket.resume();
+  });
+} else {
+  const child = require("node:child_process").fork(__filename,["worker"]);
+  const front = http.createServer(req=>{req.on("error",()=>{});req.resume()});
+  front.on("connection",s=>s.once("data",b=>child.send(b.toString(),s,{keepOpen:true})));
+  front.listen(0,"127.0.0.1",()=>{
+    const socket = net.connect(front.address().port,"127.0.0.1");
+    child.on("message",m=>{
+      if (m==="body") socket.destroy();
+      else front.close(()=>child.disconnect());
+    });
+    socket.write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65000\r\n\r\nabc");
+  });
+  child.on("exit",code=>{assert.equal(code,0);console.log("aborted")});
+}
+"#,
+        "aborted\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
 fn listener_survives_parent_close() {
     run(
         "listenerapp.cjs",

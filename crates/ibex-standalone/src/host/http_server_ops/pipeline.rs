@@ -465,7 +465,7 @@ impl Pipeline {
     pub(super) fn read(
         &mut self,
         cx: &mut Context<'_>,
-        io: &mut Box<dyn HttpIo>,
+        io: &mut (impl AsyncRead + Unpin),
         bytes: &mut Vec<u8>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {

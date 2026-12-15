@@ -36,7 +36,17 @@ impl Http2 {
     }
 }
 
+pub(super) fn options(args: &[Value]) -> Result<Value, Value> {
+    let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+    let stream = HTTP_CONNECTIONS.with_borrow(|m| m.get(&id)?.tcp.upgrade());
+    if let Some(stream) = stream {
+        let _ = tcp_ops::socket_options(&stream, args);
+    }
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) struct SocketOptions {
+    adopted: bool,
     no_delay: bool,
     keep_alive: bool,
     initial_delay: u64,
@@ -45,6 +55,7 @@ pub(super) struct SocketOptions {
 impl SocketOptions {
     pub(super) fn new(args: &[Value], node: bool) -> Self {
         Self {
+            adopted: node && args.get(22).and_then(|v| v.as_f64()).is_some_and(|n| n > 0.0),
             no_delay: !node || args.get(17).and_then(|v| v.as_bool()) != Some(false),
             keep_alive: node && args.get(18).and_then(|v| v.as_bool()) == Some(true),
             initial_delay: args.get(19).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64 / 1000,
@@ -180,6 +191,9 @@ impl HttpConnection {
     }
 
     pub(super) fn begin(self: &Arc<Self>, id: u64, upload: bool) -> Exchange {
+        if !upload && let Some(replay) = &self.replay {
+            replay.received();
+        }
         self.state.send_modify(|s| {
             // Hyper may already have the next request in its read buffer.
             if s.phase != Phase::Headers {
@@ -199,6 +213,9 @@ impl HttpConnection {
     }
 
     pub(super) fn received(&self, id: u64) {
+        if let Some(replay) = &self.replay {
+            replay.received();
+        }
         self.state.send_if_modified(|s| {
             if s.id != id || s.phase != Phase::Upload {
                 return false;
@@ -277,6 +294,7 @@ struct Tracked {
     blocked_reader: Option<std::task::Waker>,
     pipeline: Arc<Mutex<pipeline::Pipeline>>,
     tail: [u8; 4],
+    input: Option<Box<input::Input>>,
     io: Box<dyn HttpIo>,
     connection: Arc<HttpConnection>,
 }
@@ -291,9 +309,10 @@ impl AsyncRead for Tracked {
         if pipe.stopped() {
             return Poll::Pending;
         }
+        let mut reader = input::Reader { io: &mut this.io, input: &mut this.input };
         if pipe.holding() {
             let mut bytes = std::mem::take(&mut pipe.buffered);
-            let result = pipe.read(cx, &mut this.io, &mut bytes, buf);
+            let result = pipe.read(cx, &mut reader, &mut bytes, buf);
             pipe.buffered = bytes;
             if result.is_pending() && !pipe.buffered.is_empty() {
                 this.blocked_reader = Some(cx.waker().clone());
@@ -303,7 +322,7 @@ impl AsyncRead for Tracked {
         this.blocked_reader = None;
         let n = buf.filled().len();
         let result = if pipe.buffered.is_empty() {
-            let result = Pin::new(&mut this.io).poll_read(cx, buf);
+            let result = Pin::new(&mut reader).poll_read(cx, buf);
             let bytes = &buf.filled()[n..];
             let len = pipe.split(bytes, &this.tail);
             if len < bytes.len() {
@@ -466,9 +485,18 @@ impl Listener {
             }
             return;
         }
+        let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+        let (input, replay, ready) = if h2.is_none() && tls.is_none() {
+            let budget = cfg.socket.adopted.then(|| cfg.body_budget.clone());
+            let (input, replay, ready) = input::Input::new(id, tx.clone(), budget);
+            (Some(input), replay, Some(ready))
+        } else {
+            (None, None, None)
+        };
         let c = Arc::new(HttpConnection {
             h2: h2.is_some(),
-            id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            replay,
             // @ref LLP 0019.003#5-http-server — pending VM events must
             // never keep the underlying HTTP or TLS connection open.
             tcp: match &raw {
@@ -496,6 +524,7 @@ impl Listener {
                 server_id: cfg.server_id,
                 connection: c.clone(),
                 _permit: dispatch,
+                ready,
             }))
             .is_err()
         {
@@ -541,6 +570,7 @@ impl Listener {
             pipeline: pipeline.clone(),
             blocked_reader: None,
             tail: [0; 4],
+            input,
         };
         loop {
             let svc = service_fn(|req| pipeline::Pipeline::serve(&pipeline, req));
@@ -567,13 +597,16 @@ impl Listener {
             };
             if let Some(sender) = c.upgrade.lock().unwrap().take() {
                 let parts = conn.into_parts();
-                let tracked = parts.io.into_inner();
+                let mut tracked = parts.io.into_inner();
                 let mut head = parts.read_buf.to_vec();
                 let state = pipeline.lock().unwrap();
                 if !state.stopped() {
                     head.extend_from_slice(&state.buffered);
                 }
                 drop(state);
+                if let Some(input) = &mut tracked.input {
+                    input.append_head(&mut head);
+                }
                 let _ = sender.send(Upgrade {
                     io: tracked.io,
                     stream: raw,
@@ -687,6 +720,7 @@ pub(super) fn deliver(
     root: Option<usize>,
     server_id: u64,
     c: Arc<HttpConnection>,
+    ready: Option<oneshot::Sender<bool>>,
 ) -> Result<(), VmError> {
     let Some(root) = root else {
         c.close.notify_one();
@@ -753,10 +787,13 @@ pub(super) fn deliver(
     let key = scope.vm().roots.atoms.intern("onHttpConnection");
     let callback = get_prop_by_atom(scope.vm(), obj, key);
     if callback.is_object() {
-        scope
+        let result = scope
             .vm()
             .call_value(callback, Value::UNDEFINED, &args)
             .map_err(|err| VmError::Thrown(scope.vm().format_value(err)))?;
+        if let Some(ready) = ready && !result.is_null() {
+            let _ = ready.send(result.as_bool() == Some(true));
+        }
     }
     Ok(())
 }

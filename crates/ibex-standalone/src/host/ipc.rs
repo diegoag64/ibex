@@ -494,7 +494,9 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         #[cfg(feature = "net")]
         if action == 8 {
             let socket = number(2) as u64;
-            ch.outgoing.push_back(if number(3) != 0. {
+            ch.outgoing.push_back(if args.get(4).and_then(|v| v.as_bool()) == Some(true) {
+                super::http_server_ops::input::duplicate(socket)?
+            } else if number(3) != 0. {
                 el.udp.duplicate(socket)?
             } else {
                 el.tcp.duplicate(socket)?

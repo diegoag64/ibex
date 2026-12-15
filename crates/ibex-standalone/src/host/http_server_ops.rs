@@ -44,6 +44,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot};
 use super::tcp_ops::{self, BoundListener, HttpIo, SocketPath, Upgrade};
 
 mod connection;
+pub(super) mod input;
 mod pipeline;
 mod response;
 mod source;
@@ -65,6 +66,7 @@ pub const OP_HTTP_SRV_UPGRADE: u16 = 134;
 pub const OP_HTTP_SRV_READ: u16 = 136;
 pub const OP_HTTP_SRV_CONNECTIONS: u16 = 137;
 pub const OP_HTTP_SRV_SOCKET_OPTIONS: u16 = 150;
+pub const OP_HTTP_SRV_REPLAY: u16 = 173;
 
 pub(super) const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -79,6 +81,7 @@ static NEXT_PROMISE_ID: AtomicU64 = AtomicU64::new(1);
 
 // @ref LLP 0019.003#5-http-server — ownership ends on close or a single HTTP upgrade.
 pub struct HttpConnection {
+    replay: Option<input::Replay>,
     h2: bool,
     id: u64,
     tcp: std::sync::Weak<tokio::net::TcpStream>,
@@ -92,7 +95,9 @@ pub struct HttpConnection {
 
 /// Events posted from the Tokio HTTP server tasks into the single-threaded VM `EventLoop`.
 pub enum HttpServerEvent {
+    SocketData { id: u64, bytes: Bytes, ack: oneshot::Sender<bool> },
     Connected {
+        ready: Option<oneshot::Sender<bool>>,
         server_id: u64,
         connection: Arc<HttpConnection>,
         _permit: OwnedSemaphorePermit,
@@ -962,14 +967,8 @@ async fn run_server_loop(
 pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_HTTPS_CHECK => tls_acceptor(vm, args).map(|_| Value::UNDEFINED),
-        OP_HTTP_SRV_SOCKET_OPTIONS => {
-            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            let stream = HTTP_CONNECTIONS.with_borrow(|m| m.get(&id)?.tcp.upgrade());
-            if let Some(stream) = stream {
-                let _ = tcp_ops::socket_options(&stream, args);
-            }
-            Ok(Value::UNDEFINED)
-        }
+        OP_HTTP_SRV_REPLAY => input::replay(vm, args),
+        OP_HTTP_SRV_SOCKET_OPTIONS => connection::options(args),
         OP_HTTP_SRV_CONNECTIONS => {
             let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             let count = EVENT_LOOP.with(|el| el.borrow().http_servers.get(&id)
@@ -1358,11 +1357,10 @@ pub fn handle_http_server_event(
     ev: HttpServerEvent,
 ) -> Result<(), VmError> {
     match ev {
-        HttpServerEvent::Connected {
-            server_id,
-            connection,
-            _permit,
-        } => connection::deliver(vm, server_handle_root, server_id, connection)?,
+        HttpServerEvent::SocketData { id, bytes, ack } => input::deliver(vm, server_handle_root, id, bytes, ack)?,
+        HttpServerEvent::Connected { server_id, connection, ready, .. } => {
+            connection::deliver(vm, server_handle_root, server_id, connection, ready)?
+        }
         HttpServerEvent::InvalidMethod { id, error } => {
             connection::invalid_method(vm, server_handle_root, id, 0, error)?
         }

@@ -41,6 +41,45 @@ console.log("ok");
 }
 
 #[test]
+fn http_data_listener_observes_the_original_request_once() {
+    check_http_client(
+        "observe.mjs",
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+
+const wire = "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello";
+let observed = "", body = "";
+const server = http.createServer((req,res)=>{
+  req.setEncoding("utf8");
+  req.on("data",text=>body+=text);
+  req.on("end",()=>{
+    assert.equal(observed,wire);
+    assert.equal(body,"hello");
+    res.end("accepted");
+  });
+});
+server.listen(0,"127.0.0.1",()=>{
+  server.on("connection",s=>s.on("data",bytes=>{
+    assert.ok(Buffer.isBuffer(bytes));
+    observed += bytes.toString();
+  }));
+  const socket = net.connect(server.address().port,"127.0.0.1");
+  socket.write(wire);
+  let reply = "";
+  socket.on("data",b=>reply+=b);
+  socket.on("end",()=>{
+    assert.ok(reply.endsWith("accepted"));
+    server.close(()=>console.log("ok"));
+  });
+});
+"#,
+        "ok\n",
+    );
+}
+
+#[test]
 fn retry_preserves_the_request_body() {
     check_http_client(
         "net_handoff.mjs",
