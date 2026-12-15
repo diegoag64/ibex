@@ -145,20 +145,63 @@ export function init(host, handle) {
       e.code = "ERR_INVALID_URL_SCHEME";
       throw e;
     }
-    if (url.hostname && url.hostname !== "localhost") {
+    const windows = getOsInfo().platform === "win32";
+    if (!windows && url.hostname && url.hostname !== "localhost") {
       const e = new TypeError('File URL host must be "localhost" or empty');
       e.code = "ERR_INVALID_FILE_URL_HOST";
       throw e;
     }
-    if (/%2f/i.test(url.pathname)) {
-      const e = new TypeError("File URL path must not include encoded / characters");
+    if (/%2f/i.test(url.pathname) || (windows && /%5c/i.test(url.pathname))) {
+      const e = new TypeError("File URL path must not include encoded separators");
       e.code = "ERR_INVALID_FILE_URL_PATH";
       throw e;
     }
-    return decodeURIComponent(url.pathname);
+    const path = decodeURIComponent(url.pathname);
+    if (!windows) return path;
+    if (url.hostname) return "\\\\" + url.hostname + path.replace(/\//g, "\\");
+    if (!/^\/[A-Za-z]:\//.test(path)) {
+      const e = new TypeError("File URL path must be absolute");
+      e.code = "ERR_INVALID_FILE_URL_PATH";
+      throw e;
+    }
+    return path.slice(1).replace(/\//g, "\\");
+  }
+  // @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — Windows entry URLs
+  function windowsPathParts(value) {
+    const path = value.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+    if (path.startsWith("//")) {
+      const share = /^\/\/([^/]+)\/+([^/]*)/.exec(path);
+      if (!share) throw new TypeError("Invalid UNC path");
+      return { root: "//" + share[1] + "/" + share[2], tail: path.slice(share[0].length) };
+    }
+    const drive = /^[A-Za-z]:/.test(path) ? path.slice(0, 2) : "";
+    return { root: drive, tail: path.slice(drive.length) };
+  }
+  function windowsFilePath(raw) {
+    let { root, tail } = windowsPathParts(raw);
+    if (!tail && root.startsWith("//")) return root;
+    const rooted = tail.startsWith("/");
+    if (!root || !rooted) {
+      // A leading slash inherits only the root. C:foo is relative to the cwd on drive C.
+      let base = windowsPathParts(host.cwd());
+      if (root && root.toUpperCase() !== base.root.toUpperCase()) {
+        base = windowsPathParts(handle._ctx.proc.env["=" + root.toUpperCase()] || root + "/");
+      }
+      if (!root) root = base.root;
+      if (!rooted) tail = base.tail + "/" + tail;
+    }
+    // Keep the share outside dot-segment normalization so ".." cannot remove it.
+    const path = normalizeArray(tail.split("/"), false).join("/");
+    return root + "/" + path + (path && /[\\/]$/.test(raw) ? "/" : "");
   }
   function pathToFileURL(p) {
     const raw = String(p);
+    if (getOsInfo().platform === "win32") {
+      // Drive letters belong in the path. Only UNC paths supply a URL host.
+      const path = windowsFilePath(raw);
+      const prefix = path.startsWith("//") ? "file:" : "file:///";
+      return new URL(prefix + path.split("/").map(encodeFilePathSegment).join("/"));
+    }
     let resolved = pathResolve(raw);
     if (raw.endsWith("/") && resolved !== "/") resolved += "/";
     const encoded = resolved.split("/").map(encodeFilePathSegment).join("/");

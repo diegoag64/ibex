@@ -11,7 +11,7 @@ use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_REPO: &str = "expo/ibex3";
+const DEFAULT_REPO: &str = "expo/ibex";
 static STUBS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn unique_tmp_nonce() -> String {
@@ -27,7 +27,7 @@ fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     let base = env::temp_dir();
     for _ in 0..32 {
         let dir = base.join(format!("{prefix}-{}", unique_tmp_nonce()));
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -81,6 +81,7 @@ pub fn host_target_name() -> &'static str {
         ("macos", "x86_64") => "macos-x64",
         ("linux", "x86_64") => "linux-x64",
         ("linux", "aarch64") => "linux-arm64",
+        ("windows", "x86_64") => "windows-x64",
         _ => "unknown",
     }
 }
@@ -92,9 +93,13 @@ pub fn default_stubs_root() -> Result<PathBuf, String> {
     {
         return Ok(PathBuf::from(d));
     }
-    let home = env::var("HOME")
-        .map_err(|_| "HOME is not set; pass `--dest <dir>` or set `IBEX_STUBS_DIR`".to_string())?;
-    Ok(PathBuf::from(home).join(".ibex").join("stubs"))
+    user_stubs_root().ok_or_else(|| {
+        "no home directory; pass `--dest <dir>` or set `IBEX_STUBS_DIR`".to_string()
+    })
+}
+
+pub fn user_stubs_root() -> Option<PathBuf> {
+    env::home_dir().map(|home| home.join(".ibex").join("stubs"))
 }
 
 /// Handle `ibex stubs <pull|list> [...]`.
@@ -104,7 +109,7 @@ pub fn run_stubs_command(args: &[String]) -> Result<(), String> {
         Some("list") => run_stubs_list(&args[1..]),
         Some("-h" | "--help") | None => {
             println!(
-                "Usage:\n  ibex stubs pull <target|host> [--version <tag|latest>] [--repo <owner/repo>] [--dest <dir>]\n  ibex stubs list [--dest <dir>]\n\nTargets: macos-arm64, linux-x64, linux-arm64 (or `host` = {})",
+                "Usage:\n  ibex stubs pull <target|host> [--version <tag|latest>] [--repo <owner/repo>] [--dest <dir>]\n  ibex stubs list [--dest <dir>]\n\nTargets: macos-arm64, linux-x64, linux-arm64, windows-x64 (or `host` = {})",
                 host_target_name()
             );
             Ok(())
@@ -229,7 +234,7 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let raw_target = target.ok_or("missing <target> (e.g. linux-x64, linux-arm64, macos-arm64, or host)")?;
+    let raw_target = target.ok_or("missing <target> (e.g. linux-x64, linux-arm64, macos-arm64, windows-x64, or host)")?;
     let target = if raw_target == "host" {
         host_target_name().to_string()
     } else {

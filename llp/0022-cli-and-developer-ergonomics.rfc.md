@@ -53,13 +53,15 @@ All five panel seats sat blind (**Neon xhigh**, **Fable xhigh**, **Astra max**, 
 ### 2.2 In-Process `ibex run`, Fixed Stub Lookup, and Shared AOT Linker
 
 1. **Single in-process `ibex run` engine (zero stubs required!):**
+   - On Windows, CLI startup and `node:url` resolve file URLs against the drive or UNC share before encoding. A drive-relative entry uses that drive's current directory when available. Rooted paths without a drive keep the current drive or share, and parent segments stop at that root.
    - `ibex [run]` compiles via `compile_entry` (or loads raw `.ibc` if input starts with `IBX3` magic bytes) and executes directly inside `ibex`'s own `Vm` + `install_cli_host_with_profile` + `run_event_loop` — mounting `--embed` VFS assets when passed and setting `process.argv` to `[exe, <entry>, args...]`.
    - Deletes the temp `/tmp/ibex-run-<pid>.ibc` stub-spawning code path completely. If a local stripped dev build lacks `net` or `sqlite` when a script requires them, fails closed with the exact `cargo build --features net,sqlite` hint (while `scripts/build-standalone-stubs.sh` and `.github/workflows/standalone-stubs.yml` build release `ibex` with full features).
    - Supports `-e "<code>"`, `-p "<expr>"` (prints formatted expression result), and `-` (reads TypeScript from stdin).
 2. **Fix `locate_stub` for `ibex build`:**
    - Always search `~/.ibex/stubs/<host_target>/` (where `ibex stubs pull host` installs!) even when `--target` is not passed.
+   - Windows x64 uses `windows-x64` and the Windows user profile for the home directory. The bytecode archive contains `ibex.exe`, four sibling `ibex-stub-<profile>.exe` files and `SHA256SUMS.txt`. It omits AOT libraries. Build it from Git Bash with LLVM on PATH using `bash -o igncr scripts/build-standalone-stubs.sh`. Extract `dist/ibex-stubs-windows-x64.tar.gz` and keep the executables together.
 3. **Default `-o` & `--no-emit` on `ibex build`:**
-   - `ibex build src/app.ts` writes `./app` (uses parent dir name if stem is `index`/`main`; refuses to overwrite the input source file).
+   - `ibex build src/app.ts` writes `./app` (`./app.exe` for a Windows x64 target). For `index` and `main`, it uses the parent directory name. It refuses to overwrite the input file.
    - `ibex build --no-emit [--json]` parses, resolves, checks profile compatibility, and compiles bytecode without touching stubs, running `--snapshot`, or writing any output file.
 4. **Shared `ibex-aot` native linker helper:**
    - Move shared Clang compilation/linking (`-O3`/`-Os`, `strip -x`, `--target-cpu`, `--aot-size`/`--aot=size`) into `crates/ibex-aot::link_c_with_runtime`, deleting `ibex-build`'s hand-rolled duplicate Clang driver. `ibex build --aot` always links `libibex_standalone_aot_rt.a` (never silently dropping ambient `process`/`Buffer`).

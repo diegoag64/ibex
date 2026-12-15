@@ -543,7 +543,7 @@ pub fn bundle_with_bun(entry: &Path, minify: bool) -> Result<(String, Vec<String
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let cand = base.join(format!("ibex-build-{}-{ns:x}-{seq}", process::id()));
-            let mut db = fs::DirBuilder::new();
+            let db = &mut fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;

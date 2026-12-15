@@ -373,7 +373,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     rnd_val = ts ^ ((pid as u64).wrapping_mul(2654435761)) ^ seq;
                 }
                 let cand = format!("{prefix}{:06x}", (rnd_val ^ seq) & 0xffffff);
-                let mut db = fs::DirBuilder::new();
+                let db = &mut fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::DirBuilderExt;
@@ -449,18 +449,16 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let _ = (path, mode);
             Ok(Value::UNDEFINED)
         }
+        #[cfg(unix)]
         OP_FS_SYMLINK => {
             let target = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let link = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target, &link)
-                    .map_err(|e| throw_errno(vm, &e, "symlink", Some(&link)))?;
-            }
-            #[cfg(not(unix))]
-            return Err(throw_io(vm, "symlink not supported on this platform"));
+            std::os::unix::fs::symlink(&target, &link)
+                .map_err(|e| throw_errno(vm, &e, "symlink", Some(&link)))?;
             Ok(Value::UNDEFINED)
         }
+        #[cfg(not(unix))]
+        OP_FS_SYMLINK => Err(throw_io(vm, "symlink not supported on this platform")),
         OP_FS_READLINK => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let target =

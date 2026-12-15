@@ -22,7 +22,7 @@ done
 TINY_STD="${IBEX_TINY_STD:-0}"
 LLD_PACK="${IBEX_LLD_PACK:-1}"
 TRIM_SQLITE="${IBEX_TRIM_SQLITE:-1}"
-HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+HOST_TRIPLE="$(rustc -vV | tr -d '\r' | awk '/^host:/{print $2}')"
 SIZE_RUSTFLAGS="${RUSTFLAGS:-} -C force-unwind-tables=no"
 BIN_EXTRA_RUSTFLAGS=""
 CARGO_CMD=(cargo)
@@ -72,6 +72,42 @@ fi
 
 BIN_RUSTFLAGS="${SIZE_RUSTFLAGS}${BIN_EXTRA_RUSTFLAGS}"
 
+build_stubs() {
+  local suffix="$1" features="web-fetch,zlib" profile
+  for profile in cli crypto net sqlite; do
+    if [[ "$profile" != cli ]]; then
+      features+=",$profile"
+    fi
+    echo "Building ibex-stub-$profile ($features)..."
+    RUSTFLAGS="$BIN_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" \
+      -p ibex-standalone --no-default-features --features "$features" --bin ibex-stub
+    cp "$OUT_DIR/ibex-stub$suffix" "target/release-size/ibex-stub-$profile$suffix"
+  done
+}
+
+if [[ "$HOST_TRIPLE" == x86_64-pc-windows-msvc ]]; then
+  if [[ "$AOT_RT_ONLY" == 1 ]]; then
+    echo "Windows x64 archives support bytecode builds only" >&2
+    exit 2
+  fi
+  export CC_x86_64_pc_windows_msvc="${CC_x86_64_pc_windows_msvc:-clang-cl}"
+  # Keep MSVC unwind tables and avoid requiring the VC++ redistributable.
+  BIN_RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
+  build_stubs .exe
+  RUSTFLAGS="$BIN_RUSTFLAGS" CARGO_PROFILE_RELEASE_LTO=thin cargo build --release \
+    --target "$HOST_TRIPLE" -p ibex-standalone --features net,sqlite --bin ibex
+
+  mkdir -p dist
+  stage="$(mktemp -d dist/ibex.XXXXXXXX)"
+  mkdir "$stage/windows-x64"
+  cp "target/$HOST_TRIPLE/release/ibex.exe" target/release-size/ibex-stub-{cli,crypto,net,sqlite}.exe "$stage/windows-x64/"
+  (cd "$stage/windows-x64" && sha256sum *.exe > SHA256SUMS.txt)
+  tar -czf dist/ibex-stubs-windows-x64.tar.gz -C "$stage" windows-x64
+  rm -r -- "$stage"
+  echo "Built dist/ibex-stubs-windows-x64.tar.gz"
+  exit 0
+fi
+
 echo "Building ibex-aot-rt (release-size staticlib for ibex3c --aot-size)..."
 RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-aot-rt
 cp "${OUT_DIR}/libibex_aot_rt.a" target/release-size/libibex_aot_rt.a
@@ -83,21 +119,7 @@ if [[ "$AOT_RT_ONLY" == "1" ]]; then
   exit 0
 fi
 
-echo "Building ibex-stub-cli (web-fetch, zlib)..."
-RUSTFLAGS="$BIN_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone --no-default-features --features web-fetch,zlib --bin ibex-stub
-cp "${OUT_DIR}/ibex-stub" target/release-size/ibex-stub-cli
-
-echo "Building ibex-stub-crypto (+crypto)..."
-RUSTFLAGS="$BIN_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto --bin ibex-stub
-cp "${OUT_DIR}/ibex-stub" target/release-size/ibex-stub-crypto
-
-echo "Building ibex-stub-net (+net: tokio/hyper/rustls/platform-verifier/WebSocket)..."
-RUSTFLAGS="$BIN_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto,net --bin ibex-stub
-cp "${OUT_DIR}/ibex-stub" target/release-size/ibex-stub-net
-
-echo "Building ibex-stub-sqlite (+sqlite: bundled SQLite / node:sqlite DatabaseSync)..."
-RUSTFLAGS="$BIN_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto,net,sqlite --bin ibex-stub
-cp "${OUT_DIR}/ibex-stub" target/release-size/ibex-stub-sqlite
+build_stubs ""
 
 echo "Building per-profile ibex-standalone-aot-rt archives (cli, crypto, net, sqlite)..."
 RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone-aot-rt --no-default-features --features web-fetch,zlib

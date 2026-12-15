@@ -14,7 +14,7 @@ use std::io::{self, Read};
 #[cfg(not(unix))]
 use std::process::Child;
 use std::process::ChildStdin;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -396,7 +396,8 @@ impl Default for EventLoop {
 }
 
 static SIGPIPE_IGNORED: AtomicBool = AtomicBool::new(false);
-static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+#[cfg(unix)]
+static SIGNAL_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static SIGNAL_WATCH_MASK: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_TX: Mutex<Option<(Sender<HostEvent>, ibex_vm::InterruptHandle)>> = Mutex::new(None);
 
