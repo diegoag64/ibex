@@ -3,7 +3,7 @@
 export function init(host, handle) {
   const {proc, EventEmitter, activeChildren, bindContext, modules} = handle._ctx;
   const INHERIT = 0, REF = 1, UNREF = 2, SEND = 3, CLOSE = 4, CAN_FORK = 5;
-  const RESERVE = 8, RELEASE = 9, CLAIM = 10, ADVANCED = 11, FD = 12;
+  const RESERVE = 8, RELEASE = 9, CLAIM = 10, ADVANCED = 11, FD = 12, HANGUP = 13;
   const error = (code, message) => Object.assign(new Error(message), {code});
   const invalid = (code, message) => Object.assign(new TypeError(message), {code});
   // The handle belongs to a particular outbound frame, including
@@ -158,8 +158,8 @@ export function init(host, handle) {
       host.ipc(id, CLOSE);
       target.channel = null;
       proc.nextTick(() => {
-        target.emit("disconnect");
-        onClose();
+        try { target.emit("disconnect"); }
+        finally { onClose(); }
       });
     }
     target.disconnect = function() {
@@ -289,6 +289,7 @@ export function init(host, handle) {
   }
 
   handle._ctx.connectIpc = (child,id,closed) => connect(child,id,host.ipc(id, FD),closed);
+  handle._ctx.ipcHungUp = id => host.ipc(id, HANGUP);
   handle._ctx.canFork = () => host.ipc(0, CAN_FORK);
   handle._ctx.restoreIpc = () => {
     const fd = host.ipc(0, INHERIT);

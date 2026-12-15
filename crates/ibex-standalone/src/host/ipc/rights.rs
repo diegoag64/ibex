@@ -44,18 +44,34 @@ fn transfer_error(socket: &UnixStream, err: io::Error) -> io::Error {
     if err.kind() == io::ErrorKind::BrokenPipe {
         return io::Error::from_raw_os_error(libc::ECONNRESET);
     }
-    if cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EINVAL) {
-        let mut fd = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll borrows the single live descriptor without waiting.
-        if unsafe { libc::poll(&mut fd, 1, 0) } > 0 && fd.revents & libc::POLLHUP != 0 {
-            return io::Error::from_raw_os_error(libc::ECONNRESET);
-        }
+    if cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EINVAL) && hung_up(socket) {
+        return io::Error::from_raw_os_error(libc::ECONNRESET);
     }
     err
+}
+
+pub(super) fn hung_up(socket: &UnixStream) -> bool {
+    let mut fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll borrows the single live descriptor without waiting.
+    (unsafe { libc::poll(&mut fd, 1, 0) }) > 0 && fd.revents & libc::POLLHUP != 0
+}
+
+#[test]
+fn hangup_tracks_the_last_peer_even_with_unread_data() {
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    let other = writer.try_clone().unwrap();
+    writer.write_all(b"frame").unwrap();
+    drop(writer);
+    assert!(!hung_up(&reader));
+    drop(other);
+    assert!(hung_up(&reader));
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).unwrap();
+    assert_eq!(data, b"frame");
 }
 
 #[test]

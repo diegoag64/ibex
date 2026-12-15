@@ -170,6 +170,38 @@ if (cluster.isPrimary) {
     );
 }
 
+// @ref LLP 0019.003#44-child-processes — let the process watcher
+// observe exit while the reader is awaiting its first acknowledgement.
+#[cfg(feature = "workers")]
+#[test]
+fn cluster_exit_preserves_the_last_messages_of_a_closed_peer() {
+    for mode in ["json", "advanced"] {
+        let app = r#"
+const assert = require("node:assert/strict");
+const cluster = require("node:cluster");
+if (cluster.isWorker) {
+  for (let i=0; i<32; i++) process.send(i);
+  process.exit(42);
+} else {
+  cluster.setupPrimary({serialization:"MODE"});
+  const worker = cluster.fork();
+  let received = 0;
+  worker.on("message", n=>{
+    assert.equal(n,received++);
+    if (n === 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,75);
+  });
+  worker.once("exit",(code,signal)=>{
+    assert.equal(code,42);
+    assert.equal(signal,null);
+    assert.equal(received,32);
+    console.log("drained");
+  });
+}
+"#;
+        run("drain.cjs", &app.replace("MODE", mode), "drained\n");
+    }
+}
+
 #[cfg(feature = "net")]
 #[test]
 fn round_robin_preserves_client_address_and_request_body() {

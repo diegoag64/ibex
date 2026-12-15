@@ -459,6 +459,13 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         }
         return super::tcp_ops::import_handle(vm, fd, number(2) == 1.);
     }
+    // The reader may still be handing buffered frames to the JS thread
+    // after waitpid returns. Only a real hangup guarantees a final read.
+    if action == 13 {
+        return Ok(Value::from_bool(EVENT_LOOP.with_borrow(|el| {
+            el.channels.get(&id).is_some_and(|ch| rights::hung_up(&ch.socket))
+        })));
+    }
     if action == 11 {
         return Ok(Value::from_bool(EVENT_LOOP.with_borrow(|el| {
             el.channels.get(&id).is_some_and(|ch| ch.advanced)

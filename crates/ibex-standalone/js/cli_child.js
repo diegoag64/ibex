@@ -309,10 +309,23 @@ export function init(host, handle, validators) {
     if (signal?.aborted) proc.nextTick(abort);
     else if (signal && EventEmitter.addAbortListener && signal instanceof EventTarget) EventEmitter.addAbortListener(signal, abort);
     else signal?.addEventListener("abort", abort, {once:true});
-    let onIpc;
+    let onIpc, pendingExit;
     if (ipc >= 0) {
       remaining++;
-      onIpc = handle._ctx.connectIpc(ch, id, () => closed());
+      onIpc = handle._ctx.connectIpc(ch, id, () => {
+        closed();
+        if (pendingExit !== undefined) reportExit(pendingExit);
+      });
+    }
+    function reportExit(payload) {
+      ch.exitCode = payload < 0 ? null : payload;
+      ch.signalCode = signalName(payload);
+      ch.stdin?.destroy();
+      ch.emit("exit", ch.exitCode, ch.signalCode);
+      for (const out of ch.stdio.slice(1)) {
+        if (out?.readableFlowing === null && !out.listenerCount("readable")) out.resume();
+      }
+      closed(3);
     }
     const dispatch = bind((fd, payload) => {
       if (fd >= 4) {
@@ -324,14 +337,11 @@ export function init(host, handle, validators) {
       } else if (fd === 3) {
         if (deadline) clearTimeout(deadline);
         signal?.removeEventListener("abort", abort);
-        ch.exitCode = payload < 0 ? null : payload;
-        ch.signalCode = signalName(payload);
-        ch.stdin?.destroy();
-        ch.emit("exit", ch.exitCode, ch.signalCode);
-        for (const out of ch.stdio.slice(1)) {
-          if (out?.readableFlowing === null && !out.listenerCount("readable")) out.resume();
-        }
-        closed(3);
+        // @ref LLP 0019.003#44-child-processes — waitpid and IPC reads
+        // race. Drain an already closed peer before reporting its exit.
+        // A live peer can be held by a grandchild and must not block us.
+        if (onIpc && ch.connected && handle._ctx.ipcHungUp(id)) pendingExit = payload;
+        else reportExit(payload);
       } else {
         ch.stdio[fd].push(payload === null ? null : pipeBuffer(payload));
       }
