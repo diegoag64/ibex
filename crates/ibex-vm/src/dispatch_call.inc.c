@@ -164,10 +164,10 @@
     OP_LABEL(OP_NEW_CLOSURE, new_closure) { sh_u32 = rd_u16(ip + 2); sh_u8 = ip[4]; sh_next = ip + OP_LEN_NEW_CLOSURE; goto L_new_closure_body; }
     OP_LABEL(OP_NEW_CLOSURE0, new_closure0) { sh_u32 = rd_u16(ip + 2); sh_u8 = 0u; sh_next = ip + OP_LEN_NEW_CLOSURE0; goto L_new_closure_body; }
     OP_LABEL(OP_NEW_CLOSURE0_8, new_closure0_8) { sh_u32 = ip[2]; sh_u8 = 0u; sh_next = ip + OP_LEN_NEW_CLOSURE0_8; goto L_new_closure_body; }
-    OP_LABEL(OP_NEW_CLOSURE8, new_closure8) { sh_u32 = ip[2]; sh_u8 = ip[3]; sh_next = ip + OP_LEN_NEW_CLOSURE8; goto L_new_closure_body; }
+    OP_LABEL(OP_NEW_CLOSURE8, new_closure8) { uint32_t operands = rd_u32(ip); sh_u32 = ((uint8_t)(operands >> 16)); sh_u8 = ((uint8_t)(operands >> 24)); sh_next = ip + OP_LEN_NEW_CLOSURE8; goto L_new_closure_body; }
 
-    OP_LABEL(OP_SET_CLOSURE_UPVAL, set_closure_upval) {
-        uint8_t cl_r = ip[1], idx = ip[2], val_r = ip[3];
+    OP_LABEL(OP_SET_CLOSURE_UPVAL, set_closure_upval) { uint32_t operands = rd_u32(ip);
+        uint8_t cl_r = ((uint8_t)(operands >> 8)), idx = ((uint8_t)(operands >> 16)), val_r = ((uint8_t)(operands >> 24));
         uint32_t sv = pack_sv(vm, fp, &cage, regs[val_r]);
         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
         uint32_t cl_off = (uint32_t)regs[cl_r];
@@ -176,10 +176,10 @@
         NEXT_AT(ip + OP_LEN_SET_CLOSURE_UPVAL);
     }
 
-    OP_LABEL(OP_GET_UPVAL, get_upval) {
+    OP_LABEL(OP_GET_UPVAL, get_upval) { uint16_t operands = rd_u16(ip + 1);
         uint32_t cl_off = (uint32_t)fp->closure;
-        uint32_t sv; memcpy(&sv, cage + cl_off + 24 + (size_t)ip[2] * 4u, 4);
-        regs[ip[1]] = unpack_sv(cage, sv);
+        uint32_t sv; memcpy(&sv, cage + cl_off + 24 + (size_t)((uint8_t)(operands >> 8)) * 4u, 4);
+        regs[((uint8_t)(operands >> 0))] = unpack_sv(cage, sv);
         NEXT_AT(ip + OP_LEN_GET_UPVAL);
     }
     OP_LABEL(OP_GET_UPVALS, get_upvals) {
@@ -300,8 +300,8 @@
         NEXT_AT(ip + OP_LEN_GET_UPVALS);
     }
 
-    OP_LABEL(OP_NEW_CELL, new_cell) {
-        uint8_t dst = ip[1], src = ip[2];
+    OP_LABEL(OP_NEW_CELL, new_cell) { uint16_t operands = rd_u16(ip + 1);
+        uint8_t dst = ((uint8_t)(operands >> 0)), src = ((uint8_t)(operands >> 8));
         if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
             uint32_t sv = pack_sv(vm, fp, &cage, regs[src]);
             if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
@@ -327,17 +327,17 @@
     /* Pass-4 verifier (`verify_types.rs` / Verus-verified `verify_core.rs`) and IBS0
      * snapshot closure upvalue-demand validation guarantee that `LoadCell`/`StoreCell`
      * cell operands always hold a non-null `PTAG_CELL` pointing to a live `CELL_UPVAL_CELL`. */
-    OP_LABEL(OP_LOAD_CELL, load_cell) {
-        uint32_t cell_off = (uint32_t)regs[ip[2]];
+    OP_LABEL(OP_LOAD_CELL, load_cell) { uint16_t operands = rd_u16(ip + 1);
+        uint32_t cell_off = (uint32_t)regs[((uint8_t)(operands >> 8))];
         uint32_t sv; memcpy(&sv, cage + cell_off + OFF_UPVAL_VALUE, 4);
-        regs[ip[1]] = unpack_sv(cage, sv);
+        regs[((uint8_t)(operands >> 0))] = unpack_sv(cage, sv);
         NEXT_AT(ip + OP_LEN_LOAD_CELL);
     }
 
-    OP_LABEL(OP_STORE_CELL, store_cell) {
+    OP_LABEL(OP_STORE_CELL, store_cell) { uint16_t operands = rd_u16(ip + 1);
         uint32_t sv;
-        if (__builtin_expect(pack_sv_noalloc(regs[ip[2]], &sv), 1)) {
-            uint32_t cell_off = (uint32_t)regs[ip[1]];
+        if (__builtin_expect(pack_sv_noalloc(regs[((uint8_t)(operands >> 8))], &sv), 1)) {
+            uint32_t cell_off = (uint32_t)regs[((uint8_t)(operands >> 0))];
             memcpy(cage + cell_off + OFF_UPVAL_VALUE, &sv, 4);
             check_write_barrier(vm, cage, cell_off, sv);
             NEXT_AT(ip + OP_LEN_STORE_CELL);
@@ -345,8 +345,8 @@
         goto L_store_cell_slow;
     }
 
-    OP_LABEL(OP_CALL, call) {
-        uint8_t dst = ip[1], base = ip[2], argc = ip[3];
+    OP_LABEL(OP_CALL, call) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8)), base = ((uint8_t)(operands >> 16)), argc = ((uint8_t)(operands >> 24));
         uint64_t callee_v = regs[base];
         TRY_CALL_CLOSURE(callee_v, regs[base + 1], ip + OP_LEN_CALL, dst, OP_LEN_CALL, argc, 1, {
             if (__builtin_expect(argc <= 3u, 1)) {
@@ -367,8 +367,8 @@
         goto L_call_native_slow;
     }
 
-    OP_LABEL(OP_CONSTRUCT, construct) {
-        uint8_t dst = ip[1], base = ip[2], argc = ip[3];
+    OP_LABEL(OP_CONSTRUCT, construct) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8)), base = ((uint8_t)(operands >> 16)), argc = ((uint8_t)(operands >> 24));
         CallFrame *cnxt = NULL;
         const uint8_t *ccode = NULL;
         int ck = ibex_try_construct_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CONSTRUCT,
@@ -425,8 +425,8 @@
         regs[dst] = r; NEXT_AT(ip + OP_LEN_CONSTRUCT);
     }
 
-    OP_LABEL(OP_CALL_BUILTIN, call_builtin) {
-        uint8_t dst = ip[1], base = ip[4], argc = ip[5];
+    OP_LABEL(OP_CALL_BUILTIN, call_builtin) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8)), base = ip[4], argc = ip[5];
         uint16_t bid = rd_u16(ip + 2);
         if (__builtin_expect(bid == BID_BIGINT_STEP && argc == 2u, 1)) {
             uint64_t a = regs[base], b = regs[base + 1];
@@ -531,11 +531,11 @@
     }
 
     OP_LABEL(OP_NEW_CLOSURE1, new_closure1) { sh_u32 = rd_u16(ip + 2); sh_u8 = ip[4]; sh_next = ip + OP_LEN_NEW_CLOSURE1; goto L_new_closure1_body; }
-    OP_LABEL(OP_NEW_CLOSURE1_8, new_closure1_8) { sh_u32 = ip[2]; sh_u8 = ip[3]; sh_next = ip + OP_LEN_NEW_CLOSURE1_8; goto L_new_closure1_body; }
+    OP_LABEL(OP_NEW_CLOSURE1_8, new_closure1_8) { uint32_t operands = rd_u32(ip); sh_u32 = ((uint8_t)(operands >> 16)); sh_u8 = ((uint8_t)(operands >> 24)); sh_next = ip + OP_LEN_NEW_CLOSURE1_8; goto L_new_closure1_body; }
 
-    OP_LABEL(OP_CALL0, call0) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]];
+    OP_LABEL(OP_CALL0, call0) { uint16_t operands = rd_u16(ip + 1);
+        uint8_t dst = ((uint8_t)(operands >> 0));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 8))];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL0, dst, OP_LEN_CALL0, 0u, 1, {});
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_args = NULL; slow_argc = 0u;
@@ -557,15 +557,15 @@
 #else
 #define TRY_UNARY_PREDICATE(ret_) ((void)0)
 #endif
-    OP_LABEL(OP_CALL1, call1) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]];
+    OP_LABEL(OP_CALL1, call1) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 16))];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL1, dst, OP_LEN_CALL1, 1u, 1, {
             TRY_UNARY_PREDICATE(ip + OP_LEN_CALL1);
-            new_regs[0] = regs[ip[3]];
+            new_regs[0] = regs[((uint8_t)(operands >> 24))];
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_args = slow_abuf; slow_argc = 1u;
+        slow_abuf[0] = regs[((uint8_t)(operands >> 24))]; slow_args = slow_abuf; slow_argc = 1u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL1;
         goto L_call_native_slow;
     }
@@ -589,37 +589,37 @@
 #define TRY_RECORD_FACTORY(ret_) ((void)0)
 #endif
 
-    OP_LABEL(OP_CALL2, call2) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]];
+    OP_LABEL(OP_CALL2, call2) { uint32_t operands = rd_u32(ip + 1);
+        uint8_t dst = ((uint8_t)(operands >> 0));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 8))];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
-            new_regs[0] = regs[ip[3]];
-            new_regs[1] = regs[ip[4]];
+            new_regs[0] = regs[((uint8_t)(operands >> 16))];
+            new_regs[1] = regs[((uint8_t)(operands >> 24))];
             TRY_RECORD_FACTORY(ip + OP_LEN_CALL2);
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]];
+        slow_abuf[0] = regs[((uint8_t)(operands >> 16))]; slow_abuf[1] = regs[((uint8_t)(operands >> 24))];
         slow_args = slow_abuf; slow_argc = 2u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL2;
         goto L_call_native_slow;
     }
 
-    OP_LABEL(OP_CALL3, call3) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]];
+    OP_LABEL(OP_CALL3, call3) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 16))];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL3, dst, OP_LEN_CALL3, 3u, 1, {
-            new_regs[0] = regs[ip[3]]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
+            new_regs[0] = regs[((uint8_t)(operands >> 24))]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
         });
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]]; slow_abuf[2] = regs[ip[5]];
+        slow_abuf[0] = regs[((uint8_t)(operands >> 24))]; slow_abuf[1] = regs[ip[4]]; slow_abuf[2] = regs[ip[5]];
         slow_args = slow_abuf; slow_argc = 3u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL3;
         goto L_call_native_slow;
     }
 
-    OP_LABEL(OP_CALL_THIS0, call_this0) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+    OP_LABEL(OP_CALL_THIS0, call_this0) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 16))], this_v = regs[((uint8_t)(operands >> 24))];
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS0, dst, OP_LEN_CALL_THIS0, 0u, 1, {});
         slow_callee = callee_v; slow_this = this_v;
         slow_args = NULL; slow_argc = 0u;
@@ -627,10 +627,10 @@
         goto L_call_native_slow;
     }
 
-    OP_LABEL(OP_CALL_THIS1, call_this1) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
-        uint64_t a0 = regs[ip[4]];
+    OP_LABEL(OP_CALL_THIS1, call_this1) { uint32_t operands = rd_u32(ip + 1);
+        uint8_t dst = ((uint8_t)(operands >> 0));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 8))], this_v = regs[((uint8_t)(operands >> 16))];
+        uint64_t a0 = regs[((uint8_t)(operands >> 24))];
 #ifdef IBEX_JIT
         /* @ref LLP 0003#2 — use the fixed arity and the live native ID.
          * Keep all slow operands ready if the matcher declines. */
@@ -670,9 +670,9 @@
         goto L_call_native_slow;
     }
 
-    OP_LABEL(OP_CALL_THIS2, call_this2) {
-        uint8_t dst = ip[1];
-        uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+    OP_LABEL(OP_CALL_THIS2, call_this2) { uint32_t operands = rd_u32(ip);
+        uint8_t dst = ((uint8_t)(operands >> 8));
+        uint64_t callee_v = regs[((uint8_t)(operands >> 16))], this_v = regs[((uint8_t)(operands >> 24))];
 #ifdef IBEX_JIT
         /* @ref LLP 0003#2 — same contract for two-argument replace. */
         if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
@@ -711,7 +711,7 @@
     OP_LABEL(OP_CALL_PROP1_8, call_prop1_8) { sh_u8 = ip[5]; goto L_call_prop1_body; }
     OP_LABEL(OP_CALL_PROP2, call_prop2) { sh_u8 = ip[7]; goto L_call_prop2_body; }
     OP_LABEL(OP_CALL_PROP2_8, call_prop2_8) { sh_u8 = ip[6]; goto L_call_prop2_body; }
-    OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
+    OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) { uint16_t operands = rd_u16(ip + 1);
 #ifdef IBEX_JIT
         if (vm->funcs[fp->fn_id].init_kind == INIT_ARGUMENT_FOLD) {
             const FuncExecMeta *fold = &vm->funcs[fp->fn_id];
@@ -730,39 +730,39 @@
 L_materialize_rest: ;
 #endif
         uint64_t r;
-        if (__builtin_expect(ibex_try_new_rest_array_fast(vm, cage, fp, ip[2], &r), 1)) {
-            regs[ip[1]] = r;
+        if (__builtin_expect(ibex_try_new_rest_array_fast(vm, cage, fp, ((uint8_t)(operands >> 8)), &r), 1)) {
+            regs[((uint8_t)(operands >> 0))] = r;
             NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);
         }
         PREP_SLOW();
-        r = ibex_slow_new_rest_array(vm, ip[2]);
+        r = ibex_slow_new_rest_array(vm, ((uint8_t)(operands >> 8)));
         CHECK_SLOW_STATUS();
-        regs[ip[1]] = r;
+        regs[((uint8_t)(operands >> 0))] = r;
         NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);
     }
 
     OP_LABEL(OP_THROW, throw_op) { HANDLE_THROW(regs[ip[1]]); }
     OP_LABEL(OP_THROW_ERROR, throw_error) { sh_u32 = rd_u16(ip + 2); goto L_throw_error_body; }
     OP_LABEL(OP_THROW_ERROR8, throw_error8) { sh_u32 = ip[2]; goto L_throw_error_body; }
-    OP_LABEL(OP_ITER_OPEN, iter_open) {
+    OP_LABEL(OP_ITER_OPEN, iter_open) { uint16_t operands = rd_u16(ip + 1);
         uint64_t r;
-        if (__builtin_expect(ibex_try_iter_open_fast(vm, cage, regs[ip[2]], &r), 1)) {
-            regs[ip[1]] = r;
+        if (__builtin_expect(ibex_try_iter_open_fast(vm, cage, regs[((uint8_t)(operands >> 8))], &r), 1)) {
+            regs[((uint8_t)(operands >> 0))] = r;
             NEXT_AT(ip + OP_LEN_ITER_OPEN);
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
-        r = ibex_slow_iter_open(vm, regs[ip[2]]);
+        r = ibex_slow_iter_open(vm, regs[((uint8_t)(operands >> 8))]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
-        regs[ip[1]] = r;
+        regs[((uint8_t)(operands >> 0))] = r;
         NEXT_AT(ip + OP_LEN_ITER_OPEN);
     }
     OP_LABEL(OP_ITER_NEXT, iter_next) { sh_rel = rd_i16(ip + 4); sh_next = ip + OP_LEN_ITER_NEXT; goto L_iter_next_body; }
     OP_LABEL(OP_ITER_NEXT8, iter_next8) { sh_rel = (int8_t)ip[4]; sh_next = ip + OP_LEN_ITER_NEXT8; goto L_iter_next_body; }
-    OP_LABEL(OP_ITER_CLOSE, iter_close) {
-        if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, regs[ip[1]]), 1)) {
+    OP_LABEL(OP_ITER_CLOSE, iter_close) { uint16_t operands = rd_u16(ip + 1);
+        if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, regs[((uint8_t)(operands >> 0))]), 1)) {
             NEXT_AT(ip + OP_LEN_ITER_CLOSE);
         }
-        uint32_t _tb = budget; int ck = ibex_try_iter_close_closure_fast(vm, cage, fp, ip + OP_LEN_ITER_CLOSE, regs[ip[1]], ip[2], &_tb); budget = _tb;
+        uint32_t _tb = budget; int ck = ibex_try_iter_close_closure_fast(vm, cage, fp, ip + OP_LEN_ITER_CLOSE, regs[((uint8_t)(operands >> 0))], ((uint8_t)(operands >> 8)), &_tb); budget = _tb;
         cage = vm->cage_base;
         if (__builtin_expect(ck == 1, 1)) {
             NEXT_AT(ip + OP_LEN_ITER_CLOSE);
@@ -772,7 +772,7 @@ L_materialize_rest: ;
             return vm->status;
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
-        ibex_slow_iter_close(vm, regs[ip[1]], ip[2]);
+        ibex_slow_iter_close(vm, regs[((uint8_t)(operands >> 0))], ((uint8_t)(operands >> 8)));
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
         NEXT_AT(ip + OP_LEN_ITER_CLOSE);
     }
@@ -797,15 +797,15 @@ L_materialize_rest: ;
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_INSTANCE_OF);
     }
-    OP_LABEL(OP_IN, in_op) {
-        uint64_t kv = regs[ip[2]], ov = regs[ip[3]];
+    OP_LABEL(OP_IN, in_op) { uint32_t operands = rd_u32(ip);
+        uint64_t kv = regs[((uint8_t)(operands >> 16))], ov = regs[((uint8_t)(operands >> 24))];
         uint64_t in_r;
         if (__builtin_expect(ibex_try_in_obj_str_fast(vm, cage, kv, ov, &in_r), 1)) {
-            regs[ip[1]] = in_r;
+            regs[((uint8_t)(operands >> 8))] = in_r;
             NEXT_AT(ip + OP_LEN_IN);
         }
         if (__builtin_expect(inline_in_dense_array(vm, cage, kv, ov), 0)) {
-            regs[ip[1]] = ETAG_TRUE;
+            regs[((uint8_t)(operands >> 8))] = ETAG_TRUE;
             NEXT_AT(ip + OP_LEN_IN);
         }
         /* @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — own data slot proves presence for string-key in */
@@ -816,7 +816,7 @@ L_materialize_rest: ;
                 const ByValEntry *entry = inline_by_val_lookup_2way(
                     vm, cage, vm->by_val_get, (uint32_t)(hdr >> 32), (uint32_t)kv);
                 if (entry != NULL && (entry->slot_kind >> 24) == PIC_OWN_INLINE) {
-                    regs[ip[1]] = ETAG_TRUE;
+                    regs[((uint8_t)(operands >> 8))] = ETAG_TRUE;
                     NEXT_AT(ip + OP_LEN_IN);
                 }
             }
@@ -824,6 +824,6 @@ L_materialize_rest: ;
         PREP_SLOW();
         uint32_t r = ibex_slow_in(vm, kv, ov);
         CHECK_SLOW_STATUS();
-        regs[ip[1]] = ETAG_BOOL | r;
+        regs[((uint8_t)(operands >> 8))] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_IN);
     }

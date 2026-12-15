@@ -936,19 +936,19 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #else
 #define NUM_BINOP(op_id_, expr_) \
     do { \
-        uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
+        uint32_t operands = rd_u32(ip); uint64_t _a = regs[(uint8_t)(operands >> 16)], _b = regs[(uint8_t)(operands >> 24)]; \
         if (__builtin_expect((_a < FIRST_TAG_BITS) & (_b < FIRST_TAG_BITS), 1)) { \
             double da = u64_to_f64(_a), db = u64_to_f64(_b); \
-            regs[ip[1]] = f64_to_u64(expr_); \
+            regs[(uint8_t)(operands >> 8)] = f64_to_u64(expr_); \
         } else { \
             double da, db; \
             if (__builtin_expect(inline_prim_to_f64(_a, &da) && inline_prim_to_f64(_b, &db), 1)) { \
-                regs[ip[1]] = f64_to_u64(expr_); \
+                regs[(uint8_t)(operands >> 8)] = f64_to_u64(expr_); \
             } else { \
                 PREP_SLOW(); \
                 uint64_t _r = ibex_slow_num_binop(vm, (op_id_), _a, _b); \
                 CHECK_SLOW_STATUS(); \
-                regs[ip[1]] = _r; \
+                regs[(uint8_t)(operands >> 8)] = _r; \
             } \
         } \
         NEXT_AT(ip + 4); \
