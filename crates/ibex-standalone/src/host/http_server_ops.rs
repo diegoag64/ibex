@@ -817,6 +817,16 @@ async fn handle_hyper_request(
 // @ref LLP 0019.003#5-http-server — validate before binding. Missing credentials
 // may create a server but can never send a connection to the plaintext parser.
 fn tls_acceptor(vm: &mut Vm, args: &[Value]) -> Result<tokio_rustls::TlsAcceptor, Value> {
+    server_tls(vm, args, vec![b"http/1.1".to_vec()])
+}
+
+// @ref LLP 0019.003#51-duplex-tcp — raw TLS shares credential checks
+// with HTTPS but has no default application protocol.
+pub(super) fn server_tls(
+    vm: &mut Vm,
+    args: &[Value],
+    protocols: Vec<Vec<u8>>,
+) -> Result<tokio_rustls::TlsAcceptor, Value> {
     use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     // Same provider as the HTTPS and raw TLS clients.
     #[allow(deprecated)]
@@ -840,7 +850,7 @@ fn tls_acceptor(vm: &mut Vm, args: &[Value]) -> Result<tokio_rustls::TlsAcceptor
         builder.with_single_cert(chain, private)
             .map_err(|_| throw_io(vm, "Invalid or mismatched HTTPS credentials"))?
     };
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = protocols;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 

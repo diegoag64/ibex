@@ -46,8 +46,8 @@ enum Notice {
     Adopted(Transport),
     Accept(Transport, OwnedSemaphorePermit),
     Resolved(Vec<String>),
-    Connected(Transport),
-    Secure,
+    Connected(Transport, Option<Negotiated>),
+    Secure(Negotiated),
     Upgrade(Transport, Vec<u8>),
     Data(Vec<u8>),
     Written,
@@ -69,6 +69,7 @@ struct Handle {
     reading: bool,
     writing: bool,
     tls_ready: bool,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
     cancel: Option<oneshot::Sender<()>>,
     requests: Option<mpsc::Sender<Request>>,
     stream: Option<Transport>,
@@ -130,6 +131,7 @@ impl Task {
                     reading: false,
                     writing: false,
                     tls_ready: false,
+                    acceptor: None,
                     cancel: Some(stop),
                     requests,
                     stream,
@@ -412,6 +414,66 @@ impl AsyncWrite for Transport {
 struct TlsOptions {
     name: String,
     ca: Option<String>,
+    protocols: Vec<Vec<u8>>,
+}
+
+// @ref LLP 0019.003#51-duplex-tcp — ALPN IDs are length-prefixed bytes.
+// Check the entire list before starting a worker, including binary input.
+fn protocols(vm: &mut Vm, value: Value) -> Result<Vec<Vec<u8>>, Value> {
+    if value.is_undefined() {
+        return Ok(Vec::new());
+    }
+    let bytes = extract_bytes(vm, value)?;
+    let mut rest = bytes.as_slice();
+    let mut list = Vec::new();
+    while let Some((&len, tail)) = rest.split_first() {
+        let n = usize::from(len);
+        if n == 0 || n > tail.len() || bytes.len() > 65533 {
+            return Err(throw_io(vm, "Invalid ALPN protocol list"));
+        }
+        list.push(tail[..n].to_vec());
+        rest = &tail[n..];
+    }
+    Ok(list)
+}
+
+struct Negotiated {
+    version: &'static str,
+    alpn: Option<Vec<u8>>,
+    name: Option<String>,
+}
+
+impl Negotiated {
+    fn new(session: &rustls::CommonState, name: Option<&str>) -> Self {
+        Self {
+            version: match session.protocol_version() {
+                Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+                Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+                _ => "unknown",
+            },
+            alpn: session.alpn_protocol().map(<[u8]>::to_vec),
+            name: name.map(str::to_owned),
+        }
+    }
+
+    fn attach(self, vm: &mut Vm, obj: Value) -> Result<Value, Value> {
+        let root = vm.push_root(obj);
+        let result = (|| {
+            let version = alloc_str_val(vm, self.version)?;
+            set_prop(vm, root, "version", version)?;
+            if let Some(bytes) = self.alpn {
+                let alpn = alloc_u8_array(vm, bytes)?;
+                set_prop(vm, root, "alpn", alpn)?;
+            }
+            if let Some(name) = self.name {
+                let name = alloc_str_val(vm, &name)?;
+                set_prop(vm, root, "servername", name)?;
+            }
+            Ok(vm.root_at(root))
+        })();
+        vm.pop_roots(root);
+        result
+    }
 }
 
 // @ref LLP 0019.003#53-http2-client — keep verifier and trust roots identical for both protocols.
@@ -444,7 +506,10 @@ impl TlsOptions {
         stream: S,
     ) -> io::Result<tokio_rustls::client::TlsStream<S>> {
         let name = rustls_pki_types::ServerName::try_from(self.name).map_err(io::Error::other)?;
-        let config = client_config(self.ca)?;
+        let mut config = client_config(self.ca)?;
+        if !self.protocols.is_empty() {
+            Arc::make_mut(&mut config).alpn_protocols = self.protocols;
+        }
         tokio_rustls::TlsConnector::from(config)
             .connect(name, stream)
             .await
@@ -511,30 +576,50 @@ async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+enum TlsEndpoint {
+    Client(TlsOptions),
+    Server(tokio_rustls::TlsAcceptor),
+}
+
 // @ref LLP 0019.003#52-http-client — leave the supplied Duplex in charge
 // of its reads and writes, including any data it has already buffered.
 // Two bounded pipes carry ciphertext. Only the verified side sees plaintext.
-fn tls_pair(vm: &mut Vm, tls: TlsOptions) -> Result<Value, Value> {
+fn tls_pair(vm: &mut Vm, tls: TlsEndpoint) -> Result<Value, Value> {
     use ibex_heap::ElementsKind;
     use ibex_vm::array::{alloc_array, array_push};
     let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
         .map_err(|_| throw_io(vm, "Cannot allocate TLS handles"))?;
     let (inner, outer) = tokio::io::duplex(CHUNK);
     let (requests, rx) = mpsc::channel(2);
-    let client = Task::register(Some(requests), None, None);
+    let app = Task::register(Some(requests), None, None);
     let (packets, wire_rx) = mpsc::channel(2);
     let wire = Task::register(Some(packets), None, None);
-    for id in [client.id, wire.id] {
+    for id in [app.id, wire.id] {
         // The two slots were allocated together before registering either task.
         array_push(vm, pair, Value::from_f64(id as f64))
             .map_err(|_| throw_io(vm, "Cannot store TLS handle"))?;
     }
     let (tx, id) = (wire.tx.clone(), wire.id);
     wire.spawn("read", transfer(tx, id, outer, wire_rx));
-    let (tx, id) = (client.tx.clone(), client.id);
-    client.spawn("tls", async move {
-        let secure = tls.handshake(inner).await?;
-        post(&tx, id, Notice::Secure)?;
+    let (tx, id) = (app.tx.clone(), app.id);
+    app.spawn("tls", async move {
+        let secure = match tls {
+            TlsEndpoint::Client(opts) => {
+                tokio_rustls::TlsStream::Client(opts.handshake(inner).await?)
+            }
+            TlsEndpoint::Server(acceptor) => {
+                tokio_rustls::TlsStream::Server(acceptor.accept(inner).await?)
+            }
+        };
+        let name = match &secure {
+            tokio_rustls::TlsStream::Server(s) => s.get_ref().1.server_name(),
+            _ => None,
+        };
+        post(
+            &tx,
+            id,
+            Notice::Secure(Negotiated::new(secure.get_ref().1, name)),
+        )?;
         if let Err(e) = transfer(tx.clone(), id, secure, rx).await {
             post(&tx, id, Notice::Error("read", e))?;
         }
@@ -556,10 +641,11 @@ fn connect(options: Connect, tls: Option<TlsOptions>, path: Option<String>) -> u
                 Ok(conn) => conn,
                 Err(e) => return post(&tx, id, Notice::Error("tls", e)),
             };
-            post(&tx, id, Notice::Connected(stream))?;
+            let info = Negotiated::new(secure.get_ref().1, None);
+            post(&tx, id, Notice::Connected(stream, Some(info)))?;
             transfer(tx.clone(), id, secure, rx).await
         } else {
-            post(&tx, id, Notice::Connected(stream))?;
+            post(&tx, id, Notice::Connected(stream, None))?;
             transfer(tx.clone(), id, io, rx).await
         };
         if let Err(e) = result {
@@ -820,6 +906,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             }),
         ),
         LISTEN => {
+            let acceptor = if boolean(8) {
+                let alpn = protocols(vm, arg(11))?;
+                Some(super::http_server_ops::server_tls(vm, &args[9..], alpn)?)
+            } else {
+                None
+            };
             let host = to_string_val(vm, arg(0))?;
             let backlog = number(2) as i32;
             let cluster = number(6) as i64;
@@ -855,12 +947,35 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             };
             let id =
                 listen(listener, guard, boolean(7)).map_err(|e| error_value(vm, "listen", &e))?;
+            if acceptor.is_some() {
+                EVENT_LOOP
+                    .with_borrow_mut(|el| el.tcp.entries.get_mut(&id).unwrap().acceptor = acceptor);
+            }
             addresses(vm, id, addr, None)
+        }
+        TLS_PAIR if arg(0).is_number() => {
+            // Clone the listener's config before the application can close
+            // it. Established connections outlive the listening socket.
+            let acceptor = EVENT_LOOP
+                .with_borrow(|el| el.tcp.entries.get(&id)?.acceptor.clone())
+                .ok_or_else(|| throw_io(vm, "Missing TLS listener"))?;
+            tls_pair(vm, TlsEndpoint::Server(acceptor))
         }
         TLS_PAIR => {
             let name = to_string_val(vm, arg(0))?;
-            let ca = arg(1).is_string().then(|| to_string_val(vm, arg(1))).transpose()?;
-            tls_pair(vm, TlsOptions { name, ca })
+            let ca = arg(1)
+                .is_string()
+                .then(|| to_string_val(vm, arg(1)))
+                .transpose()?;
+            let protocols = protocols(vm, arg(2))?;
+            tls_pair(
+                vm,
+                TlsEndpoint::Client(TlsOptions {
+                    name,
+                    ca,
+                    protocols,
+                }),
+            )
         }
         CONNECT => {
             let address = to_string_val(vm, arg(0))?;
@@ -877,6 +992,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let tls = if arg(5).is_string() {
                 Some(TlsOptions {
                     name: to_string_val(vm, arg(5))?,
+                    protocols: protocols(vm, arg(8))?,
                     ca: if arg(6).is_string() {
                         Some(to_string_val(vm, arg(6))?)
                     } else {
@@ -969,7 +1085,7 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             return false;
         };
         match notice {
-            Notice::Secure => h.tls_ready = true,
+            Notice::Secure(_) => h.tls_ready = true,
             Notice::Written | Notice::Finish => h.writing = false,
             Notice::Data(_) | Notice::End => h.reading = false,
             _ => {}
@@ -1016,7 +1132,7 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
                 alloc_u8_array(vm, head).map_err(|_| VmError::OutOfMemory)?,
             )
         }
-        Notice::Connected(stream) => {
+        Notice::Connected(stream, tls) => {
             let (local, peer) = match stream.endpoints() {
                 Ok(pair) => pair.unzip(),
                 Err(e) => {
@@ -1042,16 +1158,28 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
                     h.stream = Some(stream);
                 }
             });
+            let addr = addresses(vm, id, local, peer).map_err(|_| VmError::OutOfMemory)?;
             (
                 "connect",
-                addresses(vm, id, local, peer).map_err(|_| VmError::OutOfMemory)?,
+                match tls {
+                    Some(info) => info.attach(vm, addr).map_err(|_| VmError::OutOfMemory)?,
+                    None => addr,
+                },
             )
         }
         Notice::Data(bytes) => (
             "data",
             alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?,
         ),
-        Notice::Secure => ("secure", Value::UNDEFINED),
+        Notice::Secure(info) => {
+            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 3)
+                .map_err(|_| VmError::OutOfMemory)?;
+            (
+                "secure",
+                info.attach(vm, Value::from_object(obj))
+                    .map_err(|_| VmError::OutOfMemory)?,
+            )
+        }
         Notice::Written => ("written", Value::UNDEFINED),
         Notice::End => ("end", Value::UNDEFINED),
         Notice::Finish => ("finish", Value::UNDEFINED),

@@ -382,7 +382,7 @@ export function init(host, handle) {
         this._path = path;
         if (cb) this.once("connect", cb);
         if (opts.timeout) this.setTimeout(opts.timeout);
-        bindHandle(this, host.tcpConnect("", 0, "", 0, 0, this._tlsName, this._tlsCa, path));
+        bindHandle(this, host.tcpConnect("", 0, "", 0, 0, this._tlsName, this._tlsCa, path, this._alpn));
         return this;
       }
       if (opts.port === undefined) throw error("ERR_MISSING_ARGS", 'The "options" or "port" or "path" argument must be specified', TypeError);
@@ -511,7 +511,8 @@ export function init(host, handle) {
         if (this.destroyed) return;
         if (multiple) this.autoSelectFamilyAttemptedAddresses.push(address + ":" + port);
         const timeout = dial.index < candidates.length ? dial.limit : 0;
-        bindHandle(this, host.tcpConnect(address, port, local, localPort, timeout, this._tlsName, this._tlsCa));
+        bindHandle(this, host.tcpConnect(address, port, local, localPort, timeout,
+          this._tlsName, this._tlsCa, undefined, this._alpn));
         return;
       }
       if (!this.destroyed) {
@@ -548,7 +549,7 @@ export function init(host, handle) {
       this._options(this._noDelay, this._keepAlive);
       this._touch();
       if (!accepted) {
-        if (this.encrypted) this.authorized = true;
+        if (info.version) this._negotiated(info);
         this.emit("connect");
         if (!this.destroyed && this.encrypted) this.emit("secureConnect");
         if (!this.destroyed) this.emit("ready");
@@ -825,7 +826,8 @@ export function init(host, handle) {
       this._id = 0;
       this._handle = null;
       this.emit("close", this._hadError);
-      if (this.server) this.server._disconnected(this);
+      // The underlying socket owns the server's one connection slot.
+      if (this.server && this.server !== this._parent?.server) this.server._disconnected(this);
     }
   }
 
@@ -908,9 +910,10 @@ export function init(host, handle) {
       try {
         if (failure) throw failure;
         const local = binding?.address;
+        const tls = handle._ctx.tlsServers?.get(this);
         info = host.tcpListen(local?.address ?? address, local?.port ?? port,
           pipe?.backlog || Number(opts.backlog) || 511, !!opts.ipv6Only, !!pipe, pipe?.mode,
-          binding?.token, handle._ctx.sharedListeners?.has(this));
+          binding?.token, handle._ctx.sharedListeners?.has(this), !!tls, tls?.cert, tls?.key, tls?.alpn);
       } catch (err) {
         handle._ctx.clusterServers?.get(this)?.release();
         if (pipe) err = pipeError(err, address);
@@ -1044,9 +1047,10 @@ export function init(host, handle) {
     },
   };
   handle._ctx.SocketImpl = SocketImpl;
-  handle._ctx.startTls = socket => {
+  handle._ctx.startTls = (socket, server) => {
     const wire = new Socket({allowHalfOpen:true}).unref();
-    const [appId, wireId] = host.tcpTlsPair(socket._tlsName, socket._tlsCa);
+    const [appId, wireId] = server ? host.tcpTlsPair(server._id) :
+      host.tcpTlsPair(socket._tlsName, socket._tlsCa, socket._alpn);
     bindHandle(socket, appId);
     bindHandle(wire, wireId);
     tlsParents.add(socket._parent);
@@ -1098,7 +1102,7 @@ export function init(host, handle) {
         break;
       }
       case "connect": target._open(value, false); break;
-      case "secure": target._secure(); break;
+      case "secure": target._secure(value); break;
       case "upgrade": {
         const callback = target._onUpgrade;
         target._onUpgrade = undefined;

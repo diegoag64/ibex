@@ -1426,6 +1426,7 @@ fn https_server_validates_before_dispatch_and_streams_a_reply() {
         result => result.unwrap(),
     };
     assert!(output.status.success(), "{output:?}");
+    connections::verify_raw_tls(dir.path());
     connections::verify_tunnel(dir.path());
     let script = r#"import https, { createServer, Server } from 'node:https';
 import {IncomingMessage, ServerResponse} from 'node:http';

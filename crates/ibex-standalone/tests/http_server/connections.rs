@@ -183,6 +183,82 @@ server.close();"#,
     );
 }
 
+// @ref LLP 0019.003#51-duplex-tcp — exercise both the clear transport
+// and the encrypted connection, including failure before application data.
+pub(super) fn verify_raw_tls(dir: &std::path::Path) {
+    let script = r#"import tls, {Server, TLSSocket, convertALPNProtocols} from 'node:tls';
+import net from 'node:net';
+import {readFileSync} from 'node:fs';
+const cert = readFileSync(DIR+'/dev.cert'), key = readFileSync(DIR+'/dev.key');
+assert.throws(()=>tls.createServer({cert,key:'bad key'}));
+assert.throws(()=>tls.createServer({cert,key,requestCert:true}),{code:'ERR_NOT_IMPLEMENTED'});
+assert.throws(()=>convertALPNProtocols(['x'.repeat(256)],{}),{code:'ERR_OUT_OF_RANGE'});
+const out = {};
+convertALPNProtocols(['echo','v1'],out);
+assert.deepEqual([...out.ALPNProtocols],[4,101,99,104,111,2,118,49]);
+const data = Buffer.alloc(384*1024+7,97);
+data[data.length-1] = 98;
+for (const wrapped of [false,true]) {
+  const events = [];
+  let serverVersion, clientVersion;
+  const credentials = {cert:Buffer.from(cert), key:Buffer.from(key)};
+  const protocols = Buffer.from(out.ALPNProtocols);
+  const server = new Server({...credentials, ALPNProtocols:protocols},function(socket) {
+    events.push('secure');
+    assert.equal(this,server);
+    assert(socket instanceof TLSSocket && socket instanceof net.Socket);
+    assert.equal(socket.server,server);
+    assert.equal(socket.servername,'localhost');
+    assert.equal(socket.remoteAddress,'127.0.0.1');
+    assert.equal(socket.authorized,false);
+    assert.equal(socket.secureConnecting,false);
+    assert.equal(socket.alpnProtocol,wrapped ? false : 'echo');
+    serverVersion = socket.getProtocol();
+    server.getConnections((err,n)=>{ assert.ifError(err); assert.equal(n,1); });
+    server.close();
+    socket.pipe(socket);
+  });
+  assert(server instanceof net.Server && server instanceof tls.Server);
+  credentials.cert.fill(0);
+  credentials.key.fill(0);
+  protocols.fill(0);
+  server.on('connection',s=>{ assert(!(s instanceof TLSSocket)); events.push('tcp'); });
+  server.on('tlsClientError',err=>assert.fail(err));
+  await listen(server);
+  const closed = once(server,'close');
+  const address = wrapped ? {socket:open(server)} : {port:server.address().port,host:'127.0.0.1'};
+  const client = tls.connect({...address, ca:cert, servername:'localhost',
+    ALPNProtocols:wrapped ? undefined : ['v1','echo']});
+  const chunks = [];
+  client.once('secureConnect',()=>{ clientVersion = client.getProtocol(); });
+  client.on('data',chunk=>chunks.push(chunk));
+  const ended = once(client,'end');
+  client.end(data);
+  await Promise.all([ended,closed]);
+  assert(client.authorized);
+  assert(['TLSv1.2','TLSv1.3'].includes(clientVersion));
+  assert.equal(clientVersion,serverVersion);
+  assert.equal(client.alpnProtocol,wrapped ? false : 'echo');
+  assert.deepEqual(Buffer.concat(chunks),data);
+  assert.deepEqual(events,['tcp','secure']);
+}
+const server = tls.createServer({cert,key,handshakeTimeout:100},()=>assert.fail('invalid handshake'));
+await listen(server);
+for (const silent of [false,true]) {
+  const failed = once(server,'tlsClientError');
+  const raw = open(server);
+  raw.on('error',()=>{}).resume();
+  if (!silent) raw.write('GET / HTTP/1.1\r\n\r\n');
+  const [err,socket] = await failed;
+  assert(socket instanceof TLSSocket);
+  assert.equal(socket.remoteAddress,'127.0.0.1');
+  assert.equal(err.code,silent ? 'ERR_TLS_HANDSHAKE_TIMEOUT' : 'ERR_TLS_HANDSHAKE_FAILED');
+  raw.destroy();
+}
+await new Promise(resolve=>server.close(resolve));"#;
+    check("tls-echo.mjs", &script.replace("DIR", &format!("{dir:?}")));
+}
+
 pub(super) fn verify_tunnel(dir: &std::path::Path) {
     let script = r#"import https from 'node:https';
 import tls from 'node:tls';

@@ -883,24 +883,66 @@ export function init(host, handle) {
   }
   handle._ctx.validateTls = validateTls;
   handle._ctx.caBundle = caBundle;
+  // @ref LLP 0019.003#51-duplex-tcp — keep protocol IDs in their wire
+  // format. A caller can reuse or mutate its view after construction.
+  function convertALPNProtocols(protocols, out) {
+    if (Array.isArray(protocols)) {
+      const parts = [];
+      for (const protocol of protocols) {
+        const bytes = Buffer.from(protocol);
+        if (bytes.length > 255)
+          throw error("ERR_OUT_OF_RANGE", "ALPN protocol exceeds 255 bytes", RangeError);
+        parts.push(Buffer.from([bytes.length]), bytes);
+      }
+      out.ALPNProtocols = Buffer.concat(parts);
+    } else if (ArrayBuffer.isView(protocols)) {
+      out.ALPNProtocols = Buffer.from(new Uint8Array(protocols.buffer,protocols.byteOffset,protocols.byteLength));
+    }
+  }
+  function alpnList(protocols) {
+    if (protocols == null) return;
+    const out = {};
+    convertALPNProtocols(protocols, out);
+    const list = out.ALPNProtocols;
+    if (!list || list.length > 65533)
+      throw error("ERR_INVALID_ARG_VALUE", "Invalid ALPNProtocols", TypeError);
+    for (let i = 0; i < list.length; i += 1 + list[i]) {
+      if (!list[i] || i + list[i] >= list.length)
+        throw error("ERR_INVALID_ARG_VALUE", "Invalid ALPN protocol length", TypeError);
+    }
+    return list;
+  }
+  const acceptedBy = Symbol();
+  const tlsServers = handle._ctx.tlsServers = new WeakMap();
   class TLSSocket extends net.Socket {
     constructor(socket, opts = {}) {
-      validateTls(opts, !!socket);
+      const server = opts[acceptedBy];
+      if (!server) validateTls(opts, !!socket);
       if (socket && ["pipe","write","end","destroy","on","once","off"].some(k => typeof socket[k] !== "function"))
         throw handle._ctx.argumentTypeError("options.socket","Duplex",socket);
       super(opts);
       this.encrypted = true;
+      this.secureConnecting = true;
       this.authorized = false;
-      this._tlsName = this.servername = String(opts.servername || opts.host || socket?._host || "localhost");
-      this._tlsCa = caBundle(opts.ca);
-      if (socket) this._wrap(socket);
+      this.alpnProtocol = null;
+      if (server) {
+        this.server = server;
+        this.servername = null;
+      } else {
+        this._tlsName = this.servername = String(opts.servername || opts.host || socket?._host || "localhost");
+        this._tlsCa = caBundle(opts.ca);
+        this._alpn = alpnList(opts.ALPNProtocols);
+      }
+      if (socket) this._wrap(socket, server);
     }
+    getProtocol() { return this.destroyed ? null : this._version ?? null; }
     // @ref LLP 0019.003#52-http-client — tls.connect({socket}) consumes
     // the supplied stream, including unshifted input and queued writes.
-    _wrap(parent) {
+    _wrap(parent, server) {
       this._parent = parent;
+      if (server) this._copyEndpoints();
       this.connecting = true;
-      const wire = handle._ctx.startTls(this);
+      const wire = handle._ctx.startTls(this, server);
       const fail = err => this.destroy(err);
       const eof = () => wire.end();
       parent.on("error", fail).once("close", eof);
@@ -917,6 +959,10 @@ export function init(host, handle) {
         if (!parent.destroyed && !parent.writableFinished &&
             (this.writableFinished || parent.encrypted && !parent.connecting)) {
           parent.once("finish", release).once("close", release);
+          // @ref LLP 0019.003#51-duplex-tcp — if the peer already sent
+          // EOF and the listener closed, only this read can still deliver
+          // the last ciphertext and trigger the transport's finish.
+          if (this.writableFinished && this._refed) wire.ref();
           if (!this.writableFinished) {
             wire.destroy();
             parent.end();
@@ -929,14 +975,24 @@ export function init(host, handle) {
         catch (err) { this.destroy(); throw err; }
       }
     }
-    _secure() {
+    _negotiated(info) {
+      this.secureConnecting = false;
+      this._version = info.version;
+      this.alpnProtocol = info.alpn ? Buffer.from(info.alpn).toString("latin1") : false;
+      if (this.server) this.servername = info.servername ?? false;
+      else this.authorized = true;
+    }
+    _copyEndpoints() {
       for (const key of ["localAddress","localFamily","localPort","remoteAddress","remoteFamily","remotePort"])
         this[key] = this._parent[key];
+    }
+    _secure(info) {
+      this._copyEndpoints();
       this.connecting = false;
-      this.authorized = true;
+      this._negotiated(info);
       this._options(this._noDelay, this._keepAlive);
       this._touch();
-      this.emit("secureConnect");
+      this.emit(this.server ? "secure" : "secureConnect");
       this._flush();
       this._pull();
     }
@@ -966,7 +1022,48 @@ export function init(host, handle) {
     if (cb) socket.once("secureConnect", cb);
     return opts.socket ? socket : socket.connect(opts);
   }
-  modules["node:tls"] = {TLSSocket, connect:connectTls};
+  // @ref LLP 0019.003#51-duplex-tcp — keep the TCP connection visible to
+  // net.Server, then hand only the negotiated stream to the application.
+  function acceptTls(raw) {
+    const {handshakeTimeout} = tlsServers.get(this);
+    const socket = new TLSSocket(raw, {[acceptedBy]:this, allowHalfOpen:this.allowHalfOpen,
+      highWaterMark:this._opts.highWaterMark});
+    const timer = handshakeTimeout ? setTimeout(() => {
+      socket.destroy(error("ERR_TLS_HANDSHAKE_TIMEOUT", "TLS handshake timeout"));
+    }, handshakeTimeout).unref() : undefined;
+    const failed = err => {
+      clearTimeout(timer);
+      this.emit("tlsClientError", err, socket);
+    };
+    socket.once("error", failed);
+    socket.once("secure", () => {
+      clearTimeout(timer);
+      socket.off("error", failed);
+      this.emit("secureConnection", socket);
+    });
+  }
+  function TlsServer(options = {}, listener) {
+    if (!(this instanceof TlsServer)) return new TlsServer(options, listener);
+    if (typeof options === "function") { listener = options; options = {}; }
+    const {cert, key, ALPNProtocols, handshakeTimeout = 120000, requestCert, rejectUnauthorized,
+      ...netOptions} = options;
+    if (requestCert || Object.keys(netOptions).some(k => !["allowHalfOpen","pauseOnConnect",
+        "highWaterMark","noDelay","keepAlive","keepAliveInitialDelay","blockList"].includes(k)))
+      throw error("ERR_NOT_IMPLEMENTED", "Unsupported TLS server option");
+    if (!Number.isFinite(handshakeTimeout) || handshakeTimeout < 0 || handshakeTimeout > 0x7fffffff)
+      throw error("ERR_OUT_OF_RANGE", "Invalid handshakeTimeout", RangeError);
+    net.Server.call(this, netOptions, acceptTls);
+    const config = {cert:cert == null ? undefined : Buffer.from(cert),
+      key:key == null ? undefined : Buffer.from(key), alpn:alpnList(ALPNProtocols), handshakeTimeout};
+    host.httpsCheck(config.cert, config.key);
+    tlsServers.set(this, config);
+    if (listener) this.on("secureConnection", listener);
+  }
+  Object.setPrototypeOf(TlsServer, net.Server);
+  Object.setPrototypeOf(TlsServer.prototype, net.Server.prototype);
+  modules["node:tls"] = {TLSSocket, connect:connectTls, Server:TlsServer,
+    createServer(options, listener) { return new TlsServer(options,listener); },
+    convertALPNProtocols};
 
   class HttpsAgent extends Agent {
     constructor(opts = {}) {
@@ -975,8 +1072,9 @@ export function init(host, handle) {
       this.protocol = "https:";
     }
     getName(opts = {}) {
-      // Keep pools with different server names and trust roots separate.
-      return super.getName(opts) + ":" + JSON.stringify([opts.servername, caBundle(opts.ca)]);
+      // Keep pools with different server names, trust roots or protocols separate.
+      const alpn = alpnList(opts.ALPNProtocols)?.toString("hex");
+      return super.getName(opts) + ":" + JSON.stringify([opts.servername, caBundle(opts.ca), alpn]);
     }
     addRequest(req, opts) {
       validateTls({...opts, ...this.options});

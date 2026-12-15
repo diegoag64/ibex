@@ -395,7 +395,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:string_decoder", &["StringDecoder"]),
     ("node:timers", &["setTimeout","clearTimeout","setInterval","clearInterval","setImmediate","clearImmediate","promises"]),
     ("node:timers/promises", &["setTimeout","setImmediate","setInterval","scheduler"]),
-    ("node:tls", &["TLSSocket","connect"]),
+    ("node:tls", &["TLSSocket","connect","Server","createServer","convertALPNProtocols"]),
     ("node:tty", &["isatty","ReadStream","WriteStream"]),
     ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions",
         "domainToASCII","domainToUnicode","fileURLToPath","fileURLToPathBuffer","pathToFileURL"]),
