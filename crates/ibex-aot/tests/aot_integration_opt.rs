@@ -1125,12 +1125,20 @@ print(cap(pdA, pdB, 0, 0, 1));
     let (expected, fuel) = run_interpreted(&ibc);
     let dir = TempDir::new("affine");
     let bin = dir.path().join("loops").with_extension(EXE_EXTENSION);
-    compile_aot_binary(
+    // The entry builds fixtures and prints results. Run it in the interpreter and
+    // compile every nested function so UBSan covers all of the loop kernels.
+    let mut compile_mask = vec![true; report.functions.len()];
+    compile_mask[0] = false;
+    ibex_aot::compile_aot_binary_with_emit(
         &ibc,
         &bin,
         &CompileAotOptions {
             rt_lib_path: Some(ensure_aot_rt_lib()),
             ubsan: true,
+            ..Default::default()
+        },
+        &ibex_aot::EmitOptions {
+            compile_mask: Some(compile_mask),
             ..Default::default()
         },
     )
