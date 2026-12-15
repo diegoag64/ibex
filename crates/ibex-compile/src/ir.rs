@@ -4,6 +4,7 @@
 
 mod compact;
 mod literal_edges;
+mod loop_constants;
 
 use ibex_bc::{ExceptionHandler, LineEntry, Opcode};
 
@@ -221,6 +222,7 @@ impl Ir {
             self.remove_fallthrough_jumps();
         }
         self.thread_literal_edges();
+        self.share_block_constants(temp_start, num_params);
         self.compact_locals(temp_start, num_params);
         *max_regs = self.compute_max_regs(num_params);
         crate::opt::fuse_upval_runs(&mut self);
