@@ -9,6 +9,7 @@ use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, Pic4};
 use crate::object::{
     alloc_object_with_proto, alloc_typed_array, put_own_prop_unchecked, typed_array_set,
 };
+use crate::pic_cache::record_by_val_put_raw;
 use crate::vm::{Vm, VmError};
 use ibex_bc::{
     ExceptionHandler, FunctionMeta, IbcHeader, LiteralConst, ModuleView, VerifyCache,
@@ -1318,25 +1319,6 @@ pub(crate) fn fast_get_by_val_i16(
         }
     }
     Some(crate::object::get_prop_by_atom(vm, obj, atom).raw())
-}
-
-#[inline]
-fn record_by_val_put_raw(vm: &mut Vm, sh: u32, key_raw: u32, slot_kind: u32, new_shape_id: u32) {
-    // @ref LLP 0007.023#22-mapset-subclass-symbol-mega_get-recording--by_val_put-4k-mask-fix-pic_cachers-modules_rtrs — 4K 2-way mask alignment
-    let base = ((sh.wrapping_mul(2654435761) ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503))) & 4094) as usize;
-    let entry = crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id };
-    vm.caches_dirty |= 2;
-    let e0 = vm.caches.by_val_put[base];
-    if e0.shape_id == 0 || (e0.shape_id == sh && e0.key_str == key_raw) {
-        vm.caches.by_val_put[base] = entry;
-    } else if vm.caches.by_val_put[base + 1].shape_id == 0
-        || (vm.caches.by_val_put[base + 1].shape_id == sh && vm.caches.by_val_put[base + 1].key_str == key_raw)
-    {
-        vm.caches.by_val_put[base + 1] = entry;
-    } else {
-        vm.caches.by_val_put[base + 1] = e0;
-        vm.caches.by_val_put[base] = entry;
-    }
 }
 
 /// Fast zero-String-alloc integer-key `PutByVal` for `ObjectCell` (any `i16`) and `ArrayCell`

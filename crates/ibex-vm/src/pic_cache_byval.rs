@@ -158,6 +158,13 @@ pub(crate) fn by_val_str_slot(vm: &Vm, sh: u32, key_ptr: HeapPtr32) -> usize {
     ((sh.wrapping_mul(2654435761) ^ kh.wrapping_mul(40503)) & 4095) as usize
 }
 
+/// @ref LLP 0007.023#22-mapset-subclass-symbol-mega_get-recording--by_val_put-4k-mask-fix-pic_cachers-modules_rtrs — 4K 2-way mask alignment
+#[inline]
+fn by_val_raw_base(sh: u32, key_raw: u32) -> usize {
+    let kh = (key_raw >> 3) ^ key_raw;
+    ((sh.wrapping_mul(2654435761) ^ kh.wrapping_mul(40503)) & 4094) as usize
+}
+
 #[inline]
 fn insert_by_val_2way(
     table: &mut [crate::abi::ByValEntry; 4096],
@@ -178,7 +185,7 @@ fn insert_by_val_2way(
     }
 }
 
-/// Insert into 512x2-way `vm.by_val_get` for a string key (`LLP 0007.016` §2.5).
+/// Insert into 2048x2-way `vm.by_val_get` for a string key (`LLP 0007.016` §2.5).
 ///
 /// @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — 2-way by_val_get insert
 #[inline]
@@ -191,6 +198,7 @@ pub(crate) fn record_by_val_get(
 ) {
     let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
     vm.caches_dirty |= 1;
+    vm.caches.minor_writes.by_val_get.mark(base);
     insert_by_val_2way(
         &mut vm.caches.by_val_get,
         base,
@@ -198,7 +206,7 @@ pub(crate) fn record_by_val_get(
     );
 }
 
-/// Insert into 512x2-way `vm.by_val_get` for a sentinel raw key (e.g. `0xffff_fffe` for `toStringTag`).
+/// Insert into 2048x2-way `vm.by_val_get` for a sentinel raw key (e.g. `0xffff_fffe` for `toStringTag`).
 #[inline]
 pub(crate) fn record_by_val_get_raw(
     vm: &mut Vm,
@@ -207,10 +215,9 @@ pub(crate) fn record_by_val_get_raw(
     slot_kind: u32,
     new_shape_id: u32,
 ) {
-    let base = ((sh.wrapping_mul(2654435761)
-        ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503)))
-        & 4094) as usize;
+    let base = by_val_raw_base(sh, key_raw);
     vm.caches_dirty |= 1;
+    vm.caches.minor_writes.by_val_get.mark(base);
     insert_by_val_2way(
         &mut vm.caches.by_val_get,
         base,
@@ -218,7 +225,7 @@ pub(crate) fn record_by_val_get_raw(
     );
 }
 
-/// Insert into 512x2-way `vm.by_val_put` for a string key (`LLP 0007.016` §2.5).
+/// Insert into 2048x2-way `vm.by_val_put` for a string key (`LLP 0007.016` §2.5).
 #[inline]
 pub(crate) fn record_by_val_put(
     vm: &mut Vm,
@@ -229,10 +236,30 @@ pub(crate) fn record_by_val_put(
 ) {
     let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
     vm.caches_dirty |= 2;
+    vm.caches.minor_writes.by_val_put.mark(base);
     insert_by_val_2way(
         &mut vm.caches.by_val_put,
         base,
         crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind, new_shape_id },
+    );
+}
+
+/// Insert an integer-key sentinel into the same two-way table as string keys.
+#[inline]
+pub(crate) fn record_by_val_put_raw(
+    vm: &mut Vm,
+    sh: u32,
+    key_raw: u32,
+    slot_kind: u32,
+    new_shape_id: u32,
+) {
+    let base = by_val_raw_base(sh, key_raw);
+    vm.caches_dirty |= 2;
+    vm.caches.minor_writes.by_val_put.mark(base);
+    insert_by_val_2way(
+        &mut vm.caches.by_val_put,
+        base,
+        crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id },
     );
 }
 

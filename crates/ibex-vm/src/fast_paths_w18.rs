@@ -381,53 +381,39 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
     let ne = vm.heap.nursery_end;
     let is_n = |off: u32| off >= ns && off < ne;
     let dirty = vm.caches_dirty;
-    if (dirty & 1) != 0 {
-        for e in vm.caches.by_val_get.iter_mut() {
-            if e.shape_id == 0 {
-                continue;
-            }
-            let key_n = e.key_str < 0x8000_0000 && is_n(e.key_str);
-            let bk = e.slot_kind >> 24;
-            let holder_n = (bk == crate::abi::PIC_PROTO_INLINE || bk == crate::abi::PIC_PROTO_OVERFLOW)
-                && is_n(e.new_shape_id);
-            if key_n || holder_n {
-                *e = crate::abi::ByValEntry::default();
-            }
+    let caches = &mut *vm.caches;
+    let writes = &mut caches.minor_writes;
+    writes.by_val_get.sweep(&mut caches.by_val_get, |e| {
+        if e.shape_id == 0 {
+            return false;
         }
-    }
-    if (dirty & 2) != 0 {
-        for e in vm.caches.by_val_put.iter_mut() {
-            if e.shape_id != 0 && e.key_str < 0x8000_0000 && is_n(e.key_str) {
-                *e = crate::abi::ByValEntry::default();
-            }
+        let key_n = e.key_str < 0x8000_0000 && is_n(e.key_str);
+        let bk = e.slot_kind >> 24;
+        let holder_n = (bk == crate::abi::PIC_PROTO_INLINE || bk == crate::abi::PIC_PROTO_OVERFLOW)
+            && is_n(e.new_shape_id);
+        key_n || holder_n
+    });
+    writes.by_val_put.sweep(&mut caches.by_val_put, |e| {
+        e.shape_id != 0 && e.key_str < 0x8000_0000 && is_n(e.key_str)
+    });
+    writes.mega_get.sweep(&mut caches.mega_get, |e| {
+        if e.shape_id == 0 {
+            return false;
         }
-    }
-    if (dirty & 4) != 0 {
-        for e in vm.caches.mega_get.iter_mut() {
-            if e.shape_id == 0 {
-                continue;
-            }
-            let shape_n = (0x8000_0000..0xFFFF_FF00).contains(&e.shape_id)
-                && is_n(e.shape_id & 0x3FFF_FFFE);
-            let k = e.kind_epoch & 0xff;
-            let holder_n = matches!(
-                k,
-                crate::abi::PIC_PROTO_INLINE
-                    | crate::abi::PIC_PROTO_OVERFLOW
-                    | crate::abi::PIC_PROTO_GETTER
-            ) && is_n(e.aux_u32);
-            if shape_n || holder_n {
-                *e = crate::abi::MegaGetEntry::default();
-            }
-        }
-    }
-    if (dirty & 16) != 0 {
-        for e in vm.caches.mega_put.iter_mut() {
-            if e.shape_id != 0 && (e.kind_epoch & 0xff) == PIC_PROTO_SETTER && is_n(e.aux_u32) {
-                *e = crate::abi::MegaGetEntry::default();
-            }
-        }
-    }
+        let shape_n = (0x8000_0000..0xFFFF_FF00).contains(&e.shape_id)
+            && is_n(e.shape_id & 0x3FFF_FFFE);
+        let k = e.kind_epoch & 0xff;
+        let holder_n = matches!(
+            k,
+            crate::abi::PIC_PROTO_INLINE
+                | crate::abi::PIC_PROTO_OVERFLOW
+                | crate::abi::PIC_PROTO_GETTER
+        ) && is_n(e.aux_u32);
+        shape_n || holder_n
+    });
+    writes.mega_put.sweep(&mut caches.mega_put, |e| {
+        e.shape_id != 0 && (e.kind_epoch & 0xff) == PIC_PROTO_SETTER && is_n(e.aux_u32)
+    });
     if (dirty & 32) != 0 {
         for e in vm.caches.regexp_ctor_cache.iter_mut() {
             if e.pat_str != 0 && (is_n(e.pat_str) || is_n(e.flags_str) || is_n(e.src_str)) {

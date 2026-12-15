@@ -5,11 +5,11 @@
 //! - Dense `Array.prototype.{fill,map,filter,some,every,find,forEach,reduce,join}` & `ObjectRest`
 
 use crate::abi::{
-    ByValEntry, DISPATCH_OOM, MegaGetEntry, PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE,
+    DISPATCH_OOM, MegaGetEntry, PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE,
     PIC_OWN_OVERFLOW, PIC_PROTO_INLINE, Pic4, PicEntry,
 };
 use crate::object::{get_prop_with_ic, put_prop_with_ic};
-use crate::pic_cache::{record_by_val_get_raw, record_mega_get_key_impl};
+use crate::pic_cache::{record_by_val_get_raw, record_by_val_put_raw, record_mega_get_key_impl};
 use crate::shape::{PROP_ACCESSOR, PROP_WRITABLE};
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ObjectCell};
@@ -31,6 +31,7 @@ pub(crate) fn record_mega_put_key(vm: &mut Vm, mkey: u32, e: PicEntry) {
         let h = (((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023)
             as usize;
         vm.caches_dirty |= 16;
+        vm.caches.minor_writes.mega_put.mark(h);
         vm.caches.mega_put[h] = MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
@@ -39,39 +40,6 @@ pub(crate) fn record_mega_put_key(vm: &mut Vm, mkey: u32, e: PicEntry) {
             kind_epoch: e.kind_epoch,
             pad: 0,
         };
-    }
-}
-
-/// Insert into 512x2-way `vm.by_val_put` for a raw key (e.g., `0x8000_0000 | idx`).
-#[inline]
-pub(crate) fn record_by_val_put_raw(
-    vm: &mut Vm,
-    sh: u32,
-    key_raw: u32,
-    slot_kind: u32,
-    new_shape_id: u32,
-) {
-    let base = ((sh.wrapping_mul(2654435761)
-        ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503)))
-        & 4094) as usize;
-    vm.caches_dirty |= 2;
-    let entry = ByValEntry {
-        shape_id: sh,
-        key_str: key_raw,
-        slot_kind,
-        new_shape_id,
-    };
-    let e0 = vm.caches.by_val_put[base];
-    if e0.shape_id == 0 || (e0.shape_id == sh && e0.key_str == key_raw) {
-        vm.caches.by_val_put[base] = entry;
-    } else {
-        let e1 = vm.caches.by_val_put[base + 1];
-        if e1.shape_id == 0 || (e1.shape_id == sh && e1.key_str == key_raw) {
-            vm.caches.by_val_put[base + 1] = entry;
-        } else {
-            vm.caches.by_val_put[base + 1] = e0;
-            vm.caches.by_val_put[base] = entry;
-        }
     }
 }
 

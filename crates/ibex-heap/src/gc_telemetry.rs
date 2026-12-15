@@ -14,6 +14,11 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 
 pub trait SlotVisitor {
     fn visit_ptr(&mut self, slot: &mut HeapPtr32);
+    fn visit_ptr_slice(&mut self, slots: &mut [HeapPtr32]) {
+        for slot in slots {
+            self.visit_ptr(slot);
+        }
+    }
     fn visit_value(&mut self, slot: &mut Value) {
         if let Some(mut p) = slot.as_ptr()
             && !p.is_null()

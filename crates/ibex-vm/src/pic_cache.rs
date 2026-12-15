@@ -107,6 +107,7 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
             pad: 0,
         };
         vm.caches_dirty |= 4;
+        vm.caches.minor_writes.mega_get.mark(base);
         let e0 = vm.caches.mega_get[base];
         if e0.shape_id == 0 || (e0.shape_id == e.shape_id && e0.mod_key == mkey) {
             vm.caches.mega_get[base] = entry;
@@ -828,6 +829,7 @@ pub(crate) fn record_mega_put_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
         let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
         let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
         vm.caches_dirty |= 16;
+        vm.caches.minor_writes.mega_put.mark(h as usize);
         vm.caches.mega_put[h as usize] = crate::abi::MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
@@ -1182,5 +1184,5 @@ mod byval;
 pub use byval::collect_own_property_names_impl;
 pub(crate) use byval::{
     record_by_val_get, record_by_val_get_from_pic, record_by_val_get_raw, record_by_val_put,
-    record_by_val_put_from_pic, try_reflect_get_fast_and_cache,
+    record_by_val_put_from_pic, record_by_val_put_raw, try_reflect_get_fast_and_cache,
 };

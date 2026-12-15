@@ -766,6 +766,47 @@ impl Drop for StateBox {
     }
 }
 
+/// Blocks written since the previous minor sweep. A surviving entry cannot gain
+/// a nursery pointer without a write. Both ways of each aligned pair share a block.
+/// @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — minor sweep write tracking
+#[derive(Default)]
+#[repr(transparent)]
+pub(crate) struct CacheBlocks(u64);
+
+impl CacheBlocks {
+    #[inline]
+    pub(crate) fn mark(&mut self, index: usize) {
+        self.0 |= 1 << (index / 64);
+    }
+
+    pub(crate) fn sweep<T: Default, const N: usize>(
+        &mut self,
+        table: &mut [T; N],
+        stale: impl Fn(&T) -> bool,
+    ) {
+        const { assert!(N <= 4096 && N.is_multiple_of(64)) }
+        let mut blocks = core::mem::take(&mut self.0);
+        while blocks != 0 {
+            let start = blocks.trailing_zeros() as usize * 64;
+            blocks &= blocks - 1;
+            for entry in &mut table[start..start + 64] {
+                if stale(entry) {
+                    *entry = T::default();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct MinorCacheWrites {
+    pub by_val_get: CacheBlocks,
+    pub by_val_put: CacheBlocks,
+    pub mega_get: CacheBlocks,
+    pub mega_put: CacheBlocks,
+}
+
 /// Contiguous all-zero-initializable VM lookup cache slab (`~263.5 KiB >= 256 KiB`),
 /// allocated via a single `Box::new_zeroed()` so OS allocators (including macOS libmalloc's
 /// 128 KiB large-allocation threshold) return demand-zeroed VM pages with zero cold-boot RSS.
@@ -785,6 +826,7 @@ pub struct VmCaches {
     pub priv_brand_cache: [PrivBrandEntry; 64],
     pub instanceof_cache: [InstanceOfEntry; INSTANCEOF_CACHE_LEN],
     pub json_pred: [JsonKeyPredEntry; 64],
+    pub(crate) minor_writes: MinorCacheWrites,
 }
 
 /// Cross-call JSON.parse shape-guided `"key":` predictor (`LLP 0026`).
@@ -802,8 +844,7 @@ pub struct JsonKeyPredEntry {
 impl VmCaches {
     #[inline]
     pub fn new_zeroed() -> Box<Self> {
-        // SAFETY: Every field of `VmCaches` is a `#[repr(C)]` POD array of integer structs
-        // whose valid empty/unused sentinel (`shape_id == 0` / `pat_str == 0`) is all-zeroes.
+        // SAFETY: Integer-only entries and write masks all use zero as their empty state.
         unsafe { Box::<Self>::new_zeroed().assume_init() }
     }
 }

@@ -635,6 +635,7 @@ impl Vm {
                 if (dirty & 1024) != 0 { caches.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
                 if (dirty & 2048) != 0 { caches.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
                 if (dirty & 4096) != 0 { caches.json_pred.fill(crate::abi::JsonKeyPredEntry::default()); }
+                caches.minor_writes = Default::default();
                 *caches_dirty = 0;
             }
             has_nursery_pic_holders.set(false);
@@ -789,6 +790,7 @@ impl Vm {
             if (dirty & 1024) != 0 { self.caches.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
             if (dirty & 2048) != 0 { self.caches.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
             if (dirty & 4096) != 0 { self.caches.json_pred.fill(crate::abi::JsonKeyPredEntry::default()); }
+            self.caches.minor_writes = Default::default();
             self.caches_dirty = 0;
         }
         self.has_nursery_pic_holders.set(false);

@@ -1425,6 +1425,19 @@ struct MinorEvac<'a> {
     status: &'a mut u8,
 }
 impl SlotVisitor for MinorEvac<'_> {
+    // One dispatch for the whole root table. Only young pointers need evacuation.
+    // @ref LLP 0001#32-ios-safe-heap-cage-and-stop-the-world-generational-gc — dense pointer roots
+    fn visit_ptr_slice(&mut self, slots: &mut [HeapPtr32]) {
+        let mut i = 0;
+        while i < slots.len() {
+            let slot = &mut slots[i];
+            if self.heap.is_nursery(*slot) {
+                self.visit_ptr(slot);
+            }
+            i += 1;
+        }
+    }
+
     fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
         if *self.status != GC_STATUS_OK || slot.is_null() || !self.heap.is_nursery(*slot) {
             return;

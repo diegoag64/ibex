@@ -374,20 +374,14 @@ impl RootVisitor for VmRoots {
         // 3. Realm intrinsics.
         self.intrinsics.visit(v);
         // 4. Cached atom string cells and single-char ASCII string singletons.
-        for c in &mut self.atoms.cells {
-            v.visit_ptr(c);
-        }
+        v.visit_ptr_slice(&mut self.atoms.cells);
         v.visit_ptr(&mut self.empty_str);
         v.visit_ptr(&mut self.iter_proto);
         v.visit_ptr(&mut self.host_slots);
-        for c in self.ascii_chars.iter_mut() {
-            v.visit_ptr(c);
-        }
+        v.visit_ptr_slice(&mut self.ascii_chars[..]);
         // 5. Lazily materialized module string cells across all loaded modules.
         for ms in &mut self.mod_strings {
-            for s in ms {
-                v.visit_ptr(s);
-            }
+            v.visit_ptr_slice(ms);
         }
         // 6. Pre-materialized object template slots across all loaded modules.
         for mod_tmpls in &mut self.obj_tmpl_slots {
