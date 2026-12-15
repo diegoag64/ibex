@@ -271,6 +271,10 @@ fn fused_conditions_preserve_nan_and_short_circuit_order() {
     assert_eq!(count(&f, Opcode::JStrictEq), 1);
     assert_eq!(count(&f, Opcode::JStrictNeq), 1);
     assert_eq!(count(&f, Opcode::JLess), 1);
+    let greater = compile("function f(a,b){if(a>3)return 1;if(a>b)return 2;return 0;}");
+    let f = code(&greater, "f");
+    assert_eq!(count(&f, Opcode::JLess), 1);
+    assert_eq!(count(&f, Opcode::Gt), 1);
     for (body, expected) in [
         ("let a=0,b=2;while(a<b)a++;if(a<=b)a++;return a;", 3.0),
         (
