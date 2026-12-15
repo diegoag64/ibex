@@ -166,15 +166,39 @@ export function init(host, handle) {
     }
     return path.slice(1).replace(/\//g, "\\");
   }
+  // @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — Windows entry URLs
+  function windowsPathParts(value) {
+    const path = value.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+    if (path.startsWith("//")) {
+      const share = /^\/\/([^/]+)\/+([^/]*)/.exec(path);
+      if (!share) throw new TypeError("Invalid UNC path");
+      return { root: "//" + share[1] + "/" + share[2], tail: path.slice(share[0].length) };
+    }
+    const drive = /^[A-Za-z]:/.test(path) ? path.slice(0, 2) : "";
+    return { root: drive, tail: path.slice(drive.length) };
+  }
+  function windowsFilePath(raw) {
+    let { root, tail } = windowsPathParts(raw);
+    if (!tail && root.startsWith("//")) return root;
+    const rooted = tail.startsWith("/");
+    if (!root || !rooted) {
+      // A leading slash inherits only the root. C:foo is relative to the cwd on drive C.
+      let base = windowsPathParts(host.cwd());
+      if (root && root.toUpperCase() !== base.root.toUpperCase()) {
+        base = windowsPathParts(handle._ctx.proc.env["=" + root.toUpperCase()] || root + "/");
+      }
+      if (!root) root = base.root;
+      if (!rooted) tail = base.tail + "/" + tail;
+    }
+    // Keep the share outside dot-segment normalization so ".." cannot remove it.
+    const path = normalizeArray(tail.split("/"), false).join("/");
+    return root + "/" + path + (path && /[\\/]$/.test(raw) ? "/" : "");
+  }
   function pathToFileURL(p) {
     const raw = String(p);
     if (getOsInfo().platform === "win32") {
       // Drive letters belong in the path. Only UNC paths supply a URL host.
-      let path = raw.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
-      if (!/^[A-Za-z]:\//.test(path) && !path.startsWith("//")) {
-        const cwd = host.cwd().replace(/\\/g, "/");
-        path = path.startsWith("/") ? cwd.slice(0, 2) + path : cwd + "/" + path;
-      }
+      const path = windowsFilePath(raw);
       const prefix = path.startsWith("//") ? "file:" : "file:///";
       return new URL(prefix + path.split("/").map(encodeFilePathSegment).join("/"));
     }
