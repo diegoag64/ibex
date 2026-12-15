@@ -3,6 +3,7 @@
 use super::*;
 mod batch;
 mod cell_index;
+mod closure;
 mod constructor;
 mod fields;
 mod finish;
@@ -424,32 +425,7 @@ pub(super) fn compile(
                 // capture fits, the nursery cursor and dst stay put.
                 // The shared PackSv stub preserves R9.
                 let size = reserve_closure(&mut a, nuv, miss);
-                for (j, f) in fills.iter().enumerate() {
-                    let Op::SetClosureUpval { cl: r, idx, val } = f.op else {
-                        return None;
-                    };
-                    if r != cl || idx as usize != j || val == cl {
-                        return None;
-                    }
-                    if fresh.contains(val) {
-                        a.mov_rm32(SCR0, REGS, offset(val));
-                        a.or32_ri(SCR0, SV_TAG_CELL);
-                    } else if unchanged.contains(val) {
-                        unboxed_capture(&mut a, start.checked_add(val.checked_sub(dst)?)?, miss);
-                    } else {
-                        a.mov_rm64(SCR0, REGS, offset(val));
-                        call_vm_stub(&mut a, JitStubId::PackSv, SCR1);
-                        a.test32_rr(SCR1, SCR1);
-                        a.jcc(Cc::E, miss);
-                    }
-                    a.mov_mr32_sib(
-                        R_CAGE,
-                        Gpr::R9,
-                        1,
-                        CL_OFF_UPVALS as i32 + j as i32 * 4,
-                        SCR0,
-                    );
-                }
+                closure::fill(&mut a, cl, fills, fresh, unchanged, (dst, start), miss)?;
                 publish_closure(&mut a, size, fn_id, nuv);
                 next = k;
                 if fuse && let Some(cell) = adjacent(k, cl) {
