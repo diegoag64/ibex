@@ -251,3 +251,239 @@ print([
         assert_eq!(aot_step_fuel, interp_fuel, "aot ubsan={ubsan} step_fuel fuel mismatch");
     }
 }
+
+#[test]
+fn aot_fast_ctor_array_and_rollback_alloc_parity_guards_oom() {
+    // Exercises zero-arg built-in `new Array()` / `Array()` and numeric `NewArrayWithBuffer`
+    // (`[]`, `[1, 2.5]`) in fast_ctor and fast_leaf, plus nursery rollback on late bailout,
+    // non-dict late global transition, dict-shaped global `mega_get` own-data hits (after delete
+    // and >160 extra globals), lexical shadowing, global Array replacement, global getter
+    // redefinition, deleted global, exact fuel parity, GC stress, UBSan, and OOM containment.
+    let src = r#"
+class Bag {
+  constructor(tag) {
+    this.tag = tag;
+    this.a = new Array();
+    this.b = Array();
+    this.c = [];
+    this.d = [1, 2.5];
+    this.m = {};
+    this.m.k = tag + 1;
+  }
+}
+function LateBail(x) {
+  this.items = new Array();
+  this.extra = [];
+  this.val = x + 1;
+}
+function makeLeafRow() { return []; }
+function makeLeafArray() { return new Array(); }
+
+let out = [];
+// 1. Warm & run fast_ctor + fast_leaf allocations (including boxed doubles and overflow globals).
+let acc = 0;
+for (let i = 0; i < 32; i++) {
+  let b = new Bag(i + 0.25);
+  b.a.push(i);
+  b.b.push(i + 1);
+  b.c.push(i + 2);
+  let r1 = makeLeafRow();
+  let r2 = makeLeafArray();
+  acc += b.a[0] + b.b[0] + b.c[0] + b.d[1] + b.m.k + r1.length + r2.length;
+}
+out.push(acc);
+
+// 2. Non-dict global shape transition (late global property addition) re-warms monomorphic PIC.
+globalThis.lateAddedProp = 123;
+let bLate = new Bag(2);
+let bLate2 = new Bag(4);
+out.push(bLate.tag + ":" + bLate2.tag + ":" + Array.isArray(bLate2.a));
+
+// 3. Dict-shaped global (delete + >160 extra globals) hits own-data mega_get in fast_ctor/leaf.
+globalThis.tmpDel = 1;
+delete globalThis.tmpDel;
+for (let k = 0; k < 180; k++) globalThis["extra_g_" + k] = k;
+let dictAcc = 0;
+for (let i = 0; i < 16; i++) {
+  let bd = new Bag(i);
+  dictAcc += bd.a.length + bd.b.length + bd.c.length + bd.d.length + makeLeafArray().length + bd.tag;
+}
+out.push(dictAcc);
+
+// 4. Late bailout inside fast_ctor (string addition + prototype setter) must roll back nursery
+//    allocations cleanly with zero duplicate side effects.
+let setHits = 0;
+for (let i = 0; i < 8; i++) new LateBail(i);
+let lbStr = new LateBail("hi");
+out.push(lbStr.val + ":" + Array.isArray(lbStr.items) + ":" + Array.isArray(lbStr.extra));
+Object.defineProperty(LateBail.prototype, "val", {
+  set(v) { setHits++; this._v = v * 2; },
+  get() { return this._v; },
+  configurable: true,
+});
+let lbSet = new LateBail(10);
+out.push(lbSet.val + ":" + setHits + ":" + Array.isArray(lbSet.items));
+
+// 5. Lexical shadowing of Array must invoke the shadowing constructor.
+function makeShadowed() {
+  function Array() { this.shadowed = 99; }
+  return function ShadowBag() { this.elms = new Array(); };
+}
+let ShadowBag = makeShadowed();
+out.push(new ShadowBag().elms.shadowed);
+
+// 6. Global replacement of Array must bail and call the replacement.
+const OrigArray = globalThis.Array;
+let repCalls = 0;
+globalThis.Array = function FakeArray() { repCalls++; return { fake: repCalls }; };
+let bRep = new Bag(5);
+out.push(bRep.a.fake + ":" + bRep.b.fake + ":" + OrigArray.isArray(bRep.c) + ":" + repCalls);
+
+// 7. Global Array redefined as an accessor getter (on dict global) must bail and invoke getter.
+let getHits = 0;
+Object.defineProperty(globalThis, "Array", {
+  configurable: true,
+  get() { getHits++; return OrigArray; },
+});
+let bGet = new Bag(7);
+out.push(OrigArray.isArray(bGet.a) + ":" + OrigArray.isArray(bGet.b) + ":" + getHits);
+
+// 8. Deleted global Array must bail and throw ReferenceError; inherited getter on
+//    Object.prototype must bail and invoke the prototype getter; restoring resumes dict mega_get.
+delete globalThis.Array;
+let delErr = "none";
+try { new Bag(1); } catch (e) { delErr = e.name; }
+let protoGetHits = 0;
+Object.defineProperty(Object.prototype, "Array", {
+  configurable: true,
+  get() { protoGetHits++; return OrigArray; },
+});
+let bProto = new Bag(8);
+delete Object.prototype.Array;
+globalThis.Array = OrigArray;
+let bOk = new Bag(3);
+let bOk2 = new Bag(6);
+out.push(delErr + ":" + OrigArray.isArray(bProto.a) + ":" + protoGetHits + ":" + OrigArray.isArray(bOk.a) + ":" + OrigArray.isArray(bOk2.a) + ":" + bOk.d[0]);
+
+print(out.join("|"));
+"#;
+
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).expect("emit_c_module failed");
+    let extract_helper_body = |prefix: &str| -> String {
+        let start = c_src
+            .find(prefix)
+            .unwrap_or_else(|| panic!("missing emitted helper matching {prefix}"));
+        let rest = &c_src[start..];
+        let end = rest.find("#undef FL_BAIL").expect("missing #undef FL_BAIL");
+        rest[..end].to_owned()
+    };
+    let view = ibex_bc::verify_module_header(&ibc).expect("verify");
+    let find_fn = |name: &str| -> u32 {
+        (0..view.header.num_functions)
+            .find(|&id| {
+                let meta = view.function_meta(id).unwrap();
+                view.string_entry(meta.name_str)
+                    .is_some_and(|se| !se.is_two_byte && se.raw == name.as_bytes())
+            })
+            .unwrap_or_else(|| panic!("function {name} not found"))
+    };
+    let bag_body = extract_helper_body(&format!("int ibex_aot_fast_ctor_{}(", find_fn("Bag")));
+    assert!(
+        bag_body.contains("vm->array_ctor")
+            && bag_body.contains("inline_try_array_ctor_fast(vm, cage, NULL, 0u, &r")
+            && bag_body.contains("inline_new_array_buf_fast(vm, cage, ")
+            && bag_body.contains("vm->mega_get["),
+        "expected rollback-safe array alloc + dict mega_get inside Bag fast_ctor body:\n{bag_body}"
+    );
+    let leaf_row_body =
+        extract_helper_body(&format!("int ibex_aot_fast_leaf_{}(", find_fn("makeLeafRow")));
+    assert!(
+        leaf_row_body.contains("inline_new_array_buf_fast(vm, cage, "),
+        "expected inline_new_array_buf_fast inside makeLeafRow fast_leaf body"
+    );
+    let leaf_arr_body =
+        extract_helper_body(&format!("int ibex_aot_fast_leaf_{}(", find_fn("makeLeafArray")));
+    assert!(
+        leaf_arr_body.contains("inline_try_array_ctor_fast(vm, cage, NULL, 0u, &r"),
+        "expected inline_try_array_ctor_fast inside makeLeafArray fast_leaf body"
+    );
+
+    let (interp_out, interp_fuel) = run_interpreted(&ibc, false, false);
+    let (interp_gc_out, interp_gc_fuel) = run_interpreted(&ibc, true, false);
+    let (interp_step_out, interp_step_fuel) = run_step_fuel_interp(&ibc, 11, false);
+    assert_eq!(interp_gc_out, interp_out, "interp gc_stress mismatch");
+    assert_eq!(interp_step_out, interp_out, "interp step_fuel mismatch");
+    assert_eq!(interp_step_fuel, interp_fuel, "interp step_fuel fuel mismatch");
+
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("fast_ctor_array_rollback");
+    for ubsan in [false, true] {
+        let bin = dir
+            .path()
+            .join(if ubsan { "arr_ubsan" } else { "arr_o2" })
+            .with_extension(EXE_EXTENSION);
+        compile_aot_binary(
+            &ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(rt.clone()),
+                ubsan,
+                ..Default::default()
+            },
+        )
+        .expect("compile_aot_binary failed");
+
+        let (aot_out, aot_fuel) = run_aot_bin(&bin, false, None, false);
+        assert_eq!(aot_out, interp_out, "aot ubsan={ubsan} output mismatch");
+        assert_eq!(aot_fuel, interp_fuel, "aot ubsan={ubsan} fuel mismatch");
+
+        let (aot_gc_out, aot_gc_fuel) = run_aot_bin(&bin, true, None, false);
+        assert_eq!(aot_gc_out, interp_out, "aot ubsan={ubsan} gc_stress output mismatch");
+        assert_eq!(aot_gc_fuel, interp_gc_fuel, "aot ubsan={ubsan} gc_stress fuel mismatch");
+
+        let (aot_step_out, aot_step_fuel) = run_aot_bin(&bin, false, Some(11), false);
+        assert_eq!(aot_step_out, interp_out, "aot ubsan={ubsan} step_fuel output mismatch");
+        assert_eq!(aot_step_fuel, interp_fuel, "aot ubsan={ubsan} step_fuel fuel mismatch");
+    }
+
+    // 9. Tight-heap OOM containment: allocating inside fast_ctor under a small heap cap must bail
+    //    to the slow path and exit cleanly with code 1 + OOM diagnostic (never crash or UB).
+    let oom_src = r#"
+function Node(i) { this.i = i; this.elms = new Array(); this.buf = [1, 2]; }
+let keep = [];
+for (let i = 0; i < 200000; i++) keep.push(new Node(i));
+print(keep.length);
+"#;
+    let oom_ibc = compile_js(oom_src);
+    let oom_bin = dir.path().join("arr_oom_ub").with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        &oom_ibc,
+        &oom_bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .expect("OOM AOT UBSan compile failed");
+    let oom_out = Command::new(&oom_bin)
+        .args(["--max-heap-mb", "4"])
+        .output()
+        .expect("run OOM AOT bin");
+    let stderr = String::from_utf8_lossy(&oom_out.stderr);
+    assert_eq!(
+        oom_out.status.code(),
+        Some(1),
+        "expected exit code 1 on OOM, got {:?}; stderr: {stderr}",
+        oom_out.status
+    );
+    assert!(
+        stderr.contains("ibex3-aot: out of memory"),
+        "expected explicit OOM diagnostic in stderr, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("runtime error:"),
+        "UBSan error during fast_ctor OOM: {stderr}"
+    );
+}
