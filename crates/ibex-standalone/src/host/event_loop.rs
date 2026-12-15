@@ -429,8 +429,8 @@ impl EventLoop {
         #[cfg(not(feature = "net"))]
         let has_net_server = false;
         #[cfg(feature = "crypto")]
-        if super::crypto_ops::has_live_hashes() {
-            return Err("cannot capture --snapshot with an active digest".to_string());
+        if super::crypto_ops::has_live_state() {
+            return Err("cannot capture --snapshot with an active digest or cipher".to_string());
         }
         if self.pending_work > 0 || super::fs_ops::has_open_files() || !self.watches.is_empty() {
             return Err("cannot capture --snapshot with pending filesystem operations or open files, watchers or crypto jobs".to_string());

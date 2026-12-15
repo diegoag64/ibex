@@ -411,7 +411,207 @@ export function init(host, handle) {
       }
       toJSON() { return this.toString(); }
     }
+    // @ref LLP 0019.003#32-binary-data — expose just the algorithms we
+    // implement. NIDs and aliases are public inputs to getCipherInfo().
+    let catalog;
+    function cipherCatalog() {
+      if (catalog) return catalog;
+      const entries = new Map(), names = [];
+      function add(mode,keyLength,nid,name,alias) {
+        const blockSize = mode === "cbc" || mode === "ecb" ? 16 : 1;
+        const ivLength = mode === "ecb" ? undefined : mode === "gcm" ? 12 : 16;
+        const info = {mode,name:name.toLowerCase(),nid,keyLength,blockSize,ivLength};
+        entries.set(nid,info);
+        entries.set(info.name,info);
+        names.push(name);
+        if (alias) { entries.set(alias,info); names.push(alias); }
+      }
+      for (const [bits,ecb,ctr,gcm] of [[128,418,904,895],[192,422,905,898],[256,426,906,901]]) {
+        const stem = "aes-" + bits + "-";
+        add("ecb",bits/8,ecb,stem+"ecb");
+        add("cbc",bits/8,ecb+1,stem+"cbc","aes"+bits);
+        add("ctr",bits/8,ctr,stem+"ctr");
+        add("gcm",bits/8,gcm,"id-aes"+bits+"-GCM",stem+"gcm");
+      }
+      catalog = {entries,names:names.sort()};
+      return catalog;
+    }
+    function getCiphers() { return cipherCatalog().names.slice(); }
+    function getCipherInfo(nameOrNid, options = {}) {
+      if (typeof nameOrNid !== "string" && typeof nameOrNid !== "number")
+        throw invalid("nameOrNid","one of type string or number",nameOrNid);
+      if (!options || typeof options !== "object" || Array.isArray(options))
+        throw invalid("options","object",options);
+      const {keyLength, ivLength} = options;
+      for (const [field,n] of [["keyLength",keyLength],["ivLength",ivLength]]) {
+        if (n === undefined) continue;
+        if (typeof n !== "number") throw invalid("options."+field,"number",n);
+        if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) {
+          const expected = Number.isInteger(n) ? ">= 0 && <= 4294967295" : "an integer";
+          throw cipherError("ERR_OUT_OF_RANGE",'The value of "options.'+field+
+            '" is out of range. It must be '+expected+'. Received '+n,RangeError);
+        }
+      }
+      const id = typeof nameOrNid === "string" ? nameOrNid.toLowerCase() : nameOrNid;
+      const info = cipherCatalog().entries.get(id);
+      if (!info || (keyLength !== undefined && keyLength !== info.keyLength)) return;
+      if (ivLength !== undefined && info.mode !== "gcm" && ivLength !== (info.ivLength ?? 0)) return;
+      const result = Object.assign(Object.create(null),info);
+      if (ivLength !== undefined) result.ivLength = ivLength || undefined;
+      return result;
+    }
+    function cipherError(code, message, Type = Error) {
+      return Object.assign(new Type(message), {code});
+    }
+    function invalidState(method) {
+      return cipherError("ERR_CRYPTO_INVALID_STATE","Invalid state" + (method ? " for operation "+method : ""));
+    }
+    function invalidTag(length) {
+      return cipherError("ERR_CRYPTO_INVALID_AUTH_TAG","Invalid authentication tag length: "+length,TypeError);
+    }
+    function cipherLength(property, length) {
+      if (!Number.isInteger(length) || length < 0 || length > 0xffffffff)
+        throw valueError("The property 'options."+property+"' is invalid. Received " +
+          (typeof length === "string" ? "'"+length+"'" : length));
+      return length;
+    }
+    const cipherStates = new WeakMap();
+    const releaseCipher = typeof FinalizationRegistry === "function" ?
+      new FinalizationRegistry(id => host.cryptoCipherFinish(id)) : null;
+    function openCipher(proto, decrypt, name, key, iv, options) {
+      if (typeof name !== "string") throw invalid("cipher","string",name);
+      const raw = secrets.get(key) ?? keyBytes(key,options?.encoding);
+      const vector = iv === null ? Buffer.alloc(0) : keyBytes(iv,undefined,"iv");
+      const info = cipherCatalog().entries.get(name.toLowerCase());
+      if (!info) throw cipherError("ERR_CRYPTO_UNKNOWN_CIPHER","Unknown cipher");
+      const gcm = info.mode === "gcm";
+      if (gcm ? !vector.length || vector.length > 128 : vector.length !== (info.ivLength ?? 0))
+        throw cipherError("ERR_CRYPTO_INVALID_IV","Invalid initialization vector",TypeError);
+      if (raw.length !== info.keyLength)
+        throw cipherError("ERR_CRYPTO_INVALID_KEYLEN","Invalid key length",RangeError);
+      const length = cipherLength("authTagLength",options?.authTagLength ?? 16);
+      if (gcm && ![4,8,12,13,14,15,16].includes(length)) throw invalidTag(length);
+      const stream = Object.create(proto);
+      Transform.call(stream,options && typeof options === "object" ? options : {});
+      const id = host.cryptoCipherOpen(info.mode,raw,vector,decrypt,length);
+      cipherStates.set(stream,{id,gcm,decrypt,length,padding:true,started:false});
+      releaseCipher?.register(stream,id,stream);
+      return stream;
+    }
+    function encoded(state, data, encoding, last) {
+      if (!encoding || encoding === "buffer") return data;
+      const name = handle._ctx.normEnc(encoding);
+      if (state.decoder && state.decoder.encoding !== name)
+        throw valueError("The argument 'outputEncoding' cannot be changed from '" +
+          state.decoder.encoding + "'. Received '" + encoding + "'");
+      state.decoder ??= new modules["node:string_decoder"].StringDecoder(encoding);
+      return last ? state.decoder.end(data) : state.decoder.write(data);
+    }
+
+    // @ref LLP 0019.003#47-node-and-web-streams — write() and update()
+    // advance the same cipher. A stream flush must propagate auth errors.
+    class CipherStream extends Transform {
+      update(data, inputEncoding, outputEncoding) {
+        const state = cipherStates.get(this);
+        if (state.id === undefined) throw new Error("Trying to add data in unsupported state");
+        const bytes = inputBytes(data,inputEncoding);
+        const raw = host.cryptoCipherUpdate(state.id,state.padding,bytes);
+        if (bytes.length) state.started = true;
+        return encoded(state,asBuffer(raw),outputEncoding,false);
+      }
+      final(outputEncoding) {
+        const state = cipherStates.get(this);
+        const id = state.id;
+        if (id === undefined) throw invalidState();
+        state.id = undefined;
+        releaseCipher?.unregister(this);
+        let raw;
+        try {
+          raw = state.tag ? host.cryptoCipherFinish(id,state.padding,state.tag) :
+            host.cryptoCipherFinish(id,state.padding);
+        } catch (err) {
+          // Keep the Node error fields and a non-enumerable message for stream consumers.
+          const reason = err.message;
+          if (reason === "bad decrypt" || reason === "wrong final block length") {
+            const code = reason === "bad decrypt" ? "ERR_OSSL_BAD_DECRYPT" : "ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH";
+            throw Object.assign(new Error(reason),{library:"Provider routines",reason,code});
+          }
+          if (reason === "Unsupported state or unable to authenticate data") throw new Error(reason);
+          throw err;
+        }
+        if (state.gcm && !state.decrypt) {
+          state.tag = asBuffer(raw);
+          return encoded(state,Buffer.alloc(0),outputEncoding,true);
+        }
+        return encoded(state,asBuffer(raw),outputEncoding,true);
+      }
+      setAutoPadding(autoPadding) {
+        const state = cipherStates.get(this);
+        if (state.id === undefined) throw invalidState("setAutoPadding");
+        state.padding = !!autoPadding;
+        return this;
+      }
+      setAAD(data, options) {
+        const state = cipherStates.get(this);
+        cipherLength("plaintextLength",options?.plaintextLength ?? 0);
+        if (!state.gcm || state.id === undefined || state.started) throw invalidState("setAAD");
+        host.cryptoCipherAAD(state.id,false,keyBytes(data,options?.encoding,"buffer"));
+        return this;
+      }
+      _transform(data, encoding, done) {
+        let bytes;
+        try { bytes = this.update(data,encoding); }
+        catch (err) { done(err); return; }
+        done(null,bytes);
+      }
+      _flush(done) {
+        let bytes;
+        try { bytes = this.final(); }
+        catch (err) { done(err); return; }
+        done(null,bytes);
+      }
+      _destroy(err, done) {
+        const state = cipherStates.get(this);
+        if (state?.id !== undefined) {
+          releaseCipher?.unregister(this);
+          host.cryptoCipherFinish(state.id);
+          state.id = undefined;
+        }
+        done(err);
+      }
+    }
+    function Cipheriv(name,key,iv,options) {
+      return openCipher(new.target?.prototype ?? Cipheriv.prototype,false,name,key,iv,options);
+    }
+    function Decipheriv(name,key,iv,options) {
+      return openCipher(new.target?.prototype ?? Decipheriv.prototype,true,name,key,iv,options);
+    }
+    function createCipheriv(name,key,iv,options) {
+      return openCipher(Cipheriv.prototype,false,name,key,iv,options);
+    }
+    function createDecipheriv(name,key,iv,options) {
+      return openCipher(Decipheriv.prototype,true,name,key,iv,options);
+    }
+    for (const ctor of [Cipheriv,Decipheriv]) {
+      Object.setPrototypeOf(ctor.prototype,CipherStream.prototype);
+      Object.setPrototypeOf(ctor,Transform);
+    }
+    Cipheriv.prototype.getAuthTag = function getAuthTag() {
+      const state = cipherStates.get(this);
+      if (!state?.tag || state.decrypt) throw invalidState("getAuthTag");
+      return Buffer.from(state.tag);
+    };
+    Decipheriv.prototype.setAuthTag = function setAuthTag(tag, encoding) {
+      const state = cipherStates.get(this);
+      if (!state?.gcm || !state.decrypt || state.tag || state.id === undefined) throw invalidState("setAuthTag");
+      const bytes = keyBytes(tag,encoding,"buffer");
+      if (bytes.length !== state.length) throw invalidTag(bytes.length);
+      state.tag = bytes;
+      return this;
+    };
+
     const cryptoMod = {
+      getCiphers, getCipherInfo, createCipheriv, createDecipheriv, Cipheriv, Decipheriv,
       randomBytes, randomFill, randomFillSync, randomUUID, randomInt, timingSafeEqual,
       hash, createHash, createHmac, Hash, Hmac, KeyObject, createSecretKey, pbkdf2Sync, pbkdf2, hkdfSync, hkdf,
       getRandomValues: view => cryptoMod.webcrypto.getRandomValues(view),

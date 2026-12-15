@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use subtle::ConstantTimeEq;
 
 mod certificate;
+mod cipher;
 
 pub const OP_CRYPTO_RANDOM_BYTES: u16 = 60;
 pub const OP_CRYPTO_RANDOM_UUID: u16 = 61;
@@ -30,6 +31,10 @@ const UPDATE: u16 = 67;
 const COPY: u16 = 68;
 const FINISH: u16 = 69;
 pub(super) const CERTIFICATE: u16 = 154;
+pub(super) const CIPHER_OPEN: u16 = 157;
+const CIPHER_UPDATE: u16 = 158;
+const CIPHER_AAD: u16 = 159;
+pub(super) const CIPHER_FINISH: u16 = 160;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoRandomBytes", OP_CRYPTO_RANDOM_BYTES),
@@ -43,6 +48,10 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoHashCopy", COPY),
     ("cryptoHashFinish", FINISH),
     ("cryptoCertificate", CERTIFICATE),
+    ("cryptoCipherOpen", CIPHER_OPEN),
+    ("cryptoCipherUpdate", CIPHER_UPDATE),
+    ("cryptoCipherAAD", CIPHER_AAD),
+    ("cryptoCipherFinish", CIPHER_FINISH),
 ];
 
 // @ref LLP 0019.003#32-binary-data — retain the compression state, never
@@ -55,6 +64,7 @@ thread_local! {
 
 pub(super) fn reset() {
     HASHES.with_borrow_mut(HashMap::clear);
+    cipher::reset();
 }
 
 #[derive(Clone)]
@@ -64,8 +74,8 @@ enum Engine {
     Shake256(Box<Shake256>),
 }
 
-pub(super) fn has_live_hashes() -> bool {
-    HASHES.with_borrow(|map| !map.is_empty())
+pub(super) fn has_live_state() -> bool {
+    HASHES.with_borrow(|map| !map.is_empty()) || cipher::active()
 }
 
 // @ref LLP 0019.003#32-binary-data — both host modes own their inputs.
@@ -270,6 +280,7 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
 
 pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        CIPHER_OPEN..=CIPHER_FINISH => cipher::dispatch(vm, args, op),
         CERTIFICATE => certificate::parse(vm, args.first().copied().unwrap_or(Value::UNDEFINED)),
         OP_CRYPTO_RANDOM_BYTES => {
             let raw_len = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
