@@ -71,6 +71,13 @@ identical JS and check every engine against the expected digest.
 middleware with in-memory requests. Each response must retain its body when
 middleware sets headers. The digest includes the total body length.
 
+Run `node bench/v8-v7.mjs --samples 3` for the upstream V8 suite score. The
+runner fetches the sources at V8 tag 3.29.81, compiles them as a classic script,
+and runs the official warm-up, timing and scoring in fresh interpreter
+processes with a 512 MiB heap cap. Pass `--source-dir /path/to/v8/benchmarks`
+to use a local copy. `IBEX3_BIN` and `IBEX3C_BIN` select the binaries for
+before/after comparisons.
+
 ## 3. Core VM architecture
 
 ### 3.1 Value representation: 64-bit register `Value`, 32-bit heap `SmallValue`
