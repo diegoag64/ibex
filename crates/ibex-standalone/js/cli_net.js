@@ -665,6 +665,9 @@ export function init(host, handle) {
       return this;
     }
     _pull() {
+      // @ref LLP 0019.003#51-duplex-tcp — this is the socket equivalent
+      // of Readable._read. Let subclass pushes flow after the first pull.
+      this._syncRead = false;
       if (this.pending || this._reading || this._eof || this._paused) return;
       const space = this.readableHighWaterMark - this.readableLength;
       if (space <= 0 && this.readableLength) return;
@@ -707,7 +710,9 @@ export function init(host, handle) {
     }
     read(size) {
       if (size === 0 || !this.readableLength || this.destroyed) {
-        if (!this.destroyed) this._pull();
+        if (this._eof && !this.readableLength && !this.readableEnded)
+          proc.nextTick(() => this._endRead());
+        else if (!this.destroyed) this._pull();
         return null;
       }
       if (size > this.readableLength && !this._eof) {
@@ -722,7 +727,7 @@ export function init(host, handle) {
       this.readableLength -= count;
       this._pull();
       if (this._eof && !this.readableLength) proc.nextTick(() => this._endRead());
-      return all.slice(0, count);
+      return this._consume(all.slice(0, count));
     }
     _endRead() {
       if (this.readableEnded || this.destroyed) return;

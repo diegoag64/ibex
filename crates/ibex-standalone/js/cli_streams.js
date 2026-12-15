@@ -5,6 +5,27 @@ export function init(host, handle, web) {
   const {Buffer, proc, modules} = ctx;
   const {Blob} = modules["node:buffer"];
   if (web?.resolveObjectURL) modules["node:buffer"].resolveObjectURL = web.resolveObjectURL;
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — let adapters
+  // wrap Headers methods without changing the originals used by Fetch.
+  const CoreHeaders = globalThis.Headers;
+  if (CoreHeaders && Object.isFrozen(CoreHeaders)) {
+    class Headers extends CoreHeaders {
+      static [Symbol.hasInstance](value) {
+        // Include headers returned by Request and Response, even through
+        // a constructor proxy. Derived classes retain normal instanceof.
+        if (this.prototype === Headers.prototype) return value instanceof CoreHeaders;
+        return Function.prototype[Symbol.hasInstance].call(this,value);
+      }
+    }
+    for (const key of Reflect.ownKeys(CoreHeaders.prototype)) {
+      if (key === "constructor") continue;
+      const desc = Object.getOwnPropertyDescriptor(CoreHeaders.prototype,key);
+      desc.configurable = true;
+      if ("value" in desc) desc.writable = true;
+      Object.defineProperty(Headers.prototype,key,desc);
+    }
+    globalThis.Headers = Headers;
+  }
   // @ref LLP 0019.003#47-node-and-web-streams — frameworks pass an
   // IncomingMessage directly to Request. Pull one chunk per Web read.
   if (web) {

@@ -691,7 +691,9 @@ class Mock { constructor() { throw Error("internal call to a replacement constru
 for (const [key, value] of Object.entries(original)) {
   const desc = Object.getOwnPropertyDescriptor(globalThis, key);
   assert.ok(desc.writable && desc.configurable && !desc.enumerable, key);
-  assert.ok(Object.isFrozen(value) && Object.isFrozen(value.prototype), key);
+  const core = key === "Headers" ? Object.getPrototypeOf(value) : value;
+  assert.ok(Object.isFrozen(core) && Object.isFrozen(core.prototype), key);
+  if (key === "Headers") assert.equal(Object.getPrototypeOf(value.prototype), core.prototype);
   Object.defineProperty(globalThis, key, {value: Mock});
   assert.equal(globalThis[key], Mock);
 }
@@ -721,6 +723,95 @@ for (const [key, value] of Object.entries(original)) {
   globalThis[key] = value;
 }
 assert.equal(Request, original.Request);
+// A socket interceptor records case by wrapping the public mutators.
+const hook = Symbol("hook");
+const names = [];
+const append = Headers.prototype.append;
+Object.defineProperty(Headers,hook,{value:append,configurable:true});
+Headers.prototype.append = function(name,value) {
+  names.push(name);
+  return Headers[hook].call(this,name,value);
+};
+class Custom extends Headers {}
+const wrapped = new Custom();
+wrapped.append("X-Custom","ok");
+const other = new Response(null,{headers:wrapped}).headers;
+assert.equal(other.get("x-custom"),"ok");
+assert.ok(other instanceof Headers && !(other instanceof Custom));
+assert.ok(wrapped instanceof Custom && wrapped instanceof Headers);
+assert.deepEqual(names,["X-Custom"]);
+Headers.prototype.append = Headers[hook];
+assert.ok(delete Headers[hook]);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#52-http-client — intercept a request on a custom
+// socket. Use only application buffers, without a native connection.
+#[test]
+fn http_parser_socket_interception() {
+    check_http_client(
+        "parser.mjs",
+        r#"
+import {HTTPParser as P, methods} from "node:_http_common";
+import http from "node:http";
+import net from "node:net";
+import {once} from "node:events";
+import assert from "node:assert/strict";
+assert.equal(P,process.getBuiltinModule("_http_common").HTTPParser);
+assert.deepEqual(methods.slice().sort(),http.METHODS);
+const parser = new P();
+parser.initialize(P.REQUEST,{});
+const log = [];
+parser[P.kOnHeadersComplete] = function(major,minor,headers,id,path) {
+  assert.equal(this,parser);
+  log.push([methods[id],path]);
+};
+parser[P.kOnBody] = chunk => log.push(chunk.toString());
+parser[P.kOnMessageComplete] = () => log.push("end");
+class Adapter extends net.Socket {
+  write(data,encoding,cb) {
+    if (typeof encoding === "function") cb = encoding;
+    const bytes = Buffer.from(data,typeof encoding === "string" ? encoding : undefined);
+    for (const piece of [bytes.subarray(0,1),bytes.subarray(1)])
+      assert.equal(parser.execute(piece),piece.length);
+    if (cb) process.nextTick(cb);
+    if (log.at(-1) === "end") setImmediate(() => {
+      this.push("HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n");
+      this.push(Buffer.from("ok"));
+      this.push(null);
+    });
+    return true;
+  }
+}
+const req = http.request("http://localhost/a",{method:"POST",createConnection:()=>new Adapter()});
+const response = once(req,"response");
+req.end("abc");
+const [res] = await response;
+let body = "";
+for await (const chunk of res) body += chunk;
+assert.equal(res.statusCode,201);
+assert.equal(body,"ok");
+assert.deepEqual(log,[["POST","/a"],"abc","end"]);
+parser.initialize(P.REQUEST,{});
+const next = Buffer.from("GET / HTTP/1.1\r\n\r\nBAD / HTTP/1.1\r\n\r\n");
+const error = parser.execute(next);
+assert.equal(error.code,"HPE_INVALID_METHOD");
+assert.equal(error.bytesParsed,next.indexOf("BAD")+1);
+assert.deepEqual(log.slice(-2),[["GET","/"],"end"]);
+parser.initialize(P.REQUEST,{});
+const close = Buffer.from("GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+assert.equal(parser.execute(close),close.length);
+assert.equal(parser.execute(next).code,"HPE_CLOSED_CONNECTION");
+parser.initialize(P.REQUEST,{});
+const start = Buffer.from("POST / HTTP/1.1\r\nContent-Length: 1\r\n");
+assert.equal(parser.execute(start),start.length);
+const duplicate = parser.execute(Buffer.from("Content-Length: 2\r\n\r\n"));
+assert.equal(duplicate.code,"HPE_UNEXPECTED_CONTENT_LENGTH");
+assert.equal(duplicate.bytesParsed,"Content-Length: ".length);
+parser.close();
 console.log("ok");
 "#,
         "ok\n",

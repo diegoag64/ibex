@@ -704,8 +704,106 @@ export function init(host, handle) {
 
   // Consume a socket incrementally. Keep only incomplete framing and any unread
   // suffix of the current socket chunk when IncomingMessage signals backpressure.
-  class ResponseParser {
+  // @ref LLP 0019.003#52-http-client — use identical head and body framing
+  // for ClientRequest and the callback parser used by socket interceptors.
+  class WireParser {
+    fields(trailers, limit, request) {
+      let fields;
+      try { fields = host.httpParseHead(this.buffer, trailers, limit, request); }
+      catch (err) { this.fail(err); return; }
+      if (!fields) return;
+      this.buffer = this.buffer.subarray(+fields[0]);
+      return fields;
+    }
+    frame(fields, request, noBody) {
+      // Framing is independent of the number of fields exposed to the user.
+      let length, transfer = "", connection = "", upgrade = false;
+      for (let i = 4; i < fields.length; i += 2) {
+        const value = fields[i + 1];
+        switch (fields[i].toLowerCase()) {
+          case "content-length": length = Number(value); break;
+          case "transfer-encoding": transfer += "," + value; break;
+          case "connection": connection += "," + value; break;
+          case "upgrade": upgrade = !!value; break;
+        }
+      }
+      this.upgrade = (request && fields[2] === "CONNECT") ||
+        (upgrade && /\bupgrade\b/i.test(connection) && (request || +fields[2] === 101));
+      this.keepAlive = !/\bclose\b/i.test(connection) &&
+        (fields[1] === "1.1" || /\bkeep-alive\b/i.test(connection));
+      if (noBody) {
+        this.remaining = 0;
+        this.state = "fixed";
+      } else if (/,\s*chunked\s*$/i.test(transfer)) {
+        this.state = "size";
+      } else if (request && transfer) {
+        this.fail(error("HPE_INVALID_TRANSFER_ENCODING", "Parse Error: Invalid Transfer-Encoding"));
+        return false;
+      } else if (request || length !== undefined) {
+        if (length !== undefined && !Number.isSafeInteger(length)) {
+          this.fail(error("HPE_INVALID_CONTENT_LENGTH", "Parse Error: Invalid content length"));
+          return false;
+        }
+        this.state = "fixed";
+        this.remaining = length ?? 0;
+      } else {
+        this.state = "until-close";
+        this.keepAlive = false;
+      }
+      return true;
+    }
+    pump() {
+      this.blocked = false;
+      while (this.buffer?.length && this.state !== "done" && !this.stopped()) {
+        const buf = this.buffer;
+        if (this.state === "head" || this.state === "trailers") {
+          if (!this.head(this.state === "trailers")) return;
+          continue;
+        }
+        if (this.state === "size") {
+          const pos = buf.indexOf(10);
+          if (pos < 0 && buf.length < maxHeaderSize) return;
+          if (pos < 2 || pos >= maxHeaderSize || buf[pos - 1] !== 13)
+            return this.fail(error("HPE_INVALID_CHUNK_SIZE", "Parse Error: Invalid chunk size"));
+          const digits = buf.subarray(0, pos - 1).toString("latin1").split(";", 1)[0].trim();
+          const n = parseInt(digits, 16);
+          if (!/^[0-9a-f]+$/i.test(digits) || !Number.isSafeInteger(n))
+            return this.fail(error("HPE_INVALID_CHUNK_SIZE", "Parse Error: Invalid chunk size"));
+          this.buffer = buf.subarray(pos + 1);
+          this.remaining = n;
+          this.state = n ? "chunk" : "trailers";
+          continue;
+        }
+        if (this.state === "boundary") {
+          if (buf.length < 2) return;
+          if (buf[0] !== 13 || buf[1] !== 10)
+            return this.fail(error("HPE_CR_EXPECTED", "Parse Error: Invalid chunk ending"));
+          this.buffer = buf.subarray(2);
+          this.state = "size";
+          continue;
+        }
+        const size = this.state === "until-close" ? buf.length : Math.min(buf.length, this.remaining);
+        this.buffer = buf.subarray(size);
+        const canRead = this.body(buf.subarray(0, size));
+        if (this.state !== "until-close") {
+          this.remaining -= size;
+          if (!this.remaining) {
+            if (this.state === "fixed") { this.complete(); continue; }
+            this.state = "boundary";
+          }
+        }
+        if (!canRead) {
+          this.blocked = true;
+          this.pauseBody();
+          return;
+        }
+      }
+    }
+  }
+
+  class ResponseParser extends WireParser {
     constructor(req) {
+      super();
       this.req = req;
       this.state = "head";
       this.buffer = null;
@@ -735,13 +833,14 @@ export function init(host, handle) {
       this.pump();
       if (!this.blocked && !this.req.destroyed) this.req.socket.resume();
     }
+    fail(err) { this.req._fail(err); }
+    stopped() { return this.req.destroyed; }
+    pauseBody() { this.req.socket.pause(); }
+    body(bytes) { return this.req.res.push(bytes); }
     head(trailers) {
       const req = this.req;
-      let fields;
-      try { fields = host.httpParseHead(this.buffer, trailers, req.maxHeaderSize); }
-      catch (err) { req._fail(err); return false; }
+      const fields = this.fields(trailers,req.maxHeaderSize,false);
       if (!fields) return false;
-      this.buffer = this.buffer.subarray(+fields[0]);
       const raw = fields.slice(4, req.maxHeadersCount > 0 ? 4 + 2 * req.maxHeadersCount : undefined);
       if (trailers) {
         req.res._addHeaderLines(raw, true);
@@ -788,34 +887,9 @@ export function init(host, handle) {
       res._cancelBody = () => req.destroy();
       res._pullBody = () => this.pull();
 
-      // Framing is independent of how many fields were exposed to the user.
-      let length, transfer = "", connection = "";
-      for (let i = 4; i < fields.length; i += 2) {
-        const value = fields[i + 1];
-        switch (fields[i].toLowerCase()) {
-          case "content-length": length = Number(value); break;
-          case "transfer-encoding": transfer += "," + value; break;
-          case "connection": connection += "," + value; break;
-        }
-      }
-      if (/\bclose\b/i.test(connection) || (res.httpVersion !== "1.1" && !/\bkeep-alive\b/i.test(connection)))
-        req.shouldKeepAlive = false;
-      if (req.method === "HEAD" || status === 204 || status === 304) {
-        this.remaining = 0;
-        this.state = "fixed";
-      } else if (/,\s*chunked\s*$/i.test(transfer)) {
-        this.state = "size";
-      } else if (length !== undefined) {
-        if (!Number.isSafeInteger(length)) {
-          req._fail(error("HPE_INVALID_CONTENT_LENGTH", "Parse Error: Invalid content length"));
-          return false;
-        }
-        this.state = "fixed";
-        this.remaining = length;
-      } else {
-        this.state = "until-close";
-        req.shouldKeepAlive = false;
-      }
+      if (!this.frame(fields,false,req.method === "HEAD" || status === 204 || status === 304))
+        return false;
+      if (!this.keepAlive) req.shouldKeepAlive = false;
       req.res = res;
       req._responseTimeout = handle._ctx.bindContext(() => res.emit("timeout"));
       req.socket.on("timeout", req._responseTimeout);
@@ -828,55 +902,13 @@ export function init(host, handle) {
       }
       return true;
     }
-    pump() {
-      const req = this.req;
-      this.blocked = false;
-      while (!req.destroyed && this.buffer?.length && this.state !== "done") {
-        const buf = this.buffer;
-        if (this.state === "head" || this.state === "trailers") {
-          if (!this.head(this.state === "trailers")) return;
-          continue;
-        }
-        if (this.state === "size") {
-          const pos = buf.indexOf(10);
-          if (pos < 0 && buf.length < maxHeaderSize) return;
-          if (pos < 2 || pos >= maxHeaderSize || buf[pos - 1] !== 13)
-            return req._fail(error("HPE_INVALID_CHUNK_SIZE", "Parse Error: Invalid chunk size"));
-          const digits = buf.subarray(0, pos - 1).toString("latin1").split(";", 1)[0].trim();
-          const n = parseInt(digits, 16);
-          if (!/^[0-9a-f]+$/i.test(digits) || !Number.isSafeInteger(n))
-            return req._fail(error("HPE_INVALID_CHUNK_SIZE", "Parse Error: Invalid chunk size"));
-          this.buffer = buf.subarray(pos + 1);
-          this.remaining = n;
-          this.state = n ? "chunk" : "trailers";
-          continue;
-        }
-        if (this.state === "boundary") {
-          if (buf.length < 2) return;
-          if (buf[0] !== 13 || buf[1] !== 10)
-            return req._fail(error("HPE_CR_EXPECTED", "Parse Error: Invalid chunk ending"));
-          this.buffer = buf.subarray(2);
-          this.state = "size";
-          continue;
-        }
-        const size = this.state === "until-close" ? buf.length : Math.min(buf.length, this.remaining);
-        this.buffer = buf.subarray(size);
-        const canRead = req.res.push(buf.subarray(0, size));
-        if (this.state !== "until-close") {
-          this.remaining -= size;
-          if (!this.remaining) {
-            if (this.state === "fixed") { this.complete(); return; }
-            this.state = "boundary";
-          }
-        }
-        if (!canRead) {
-          this.blocked = true;
-          req.socket.pause();
-          return;
-        }
-      }
-    }
   }
+
+  // Keep interceptor classes and method tables out of worker startup.
+  let common;
+  Object.defineProperty(modules,"node:_http_common",{enumerable:true,get() {
+    return common ??= httpCommon(WireParser,handle._ctx.httpHeaders,Buffer,error,maxHeaderSize);
+  }});
 
   function request(input, options, callback) {
     return new ClientRequest(input, options, callback);
@@ -1200,5 +1232,186 @@ export function init(host, handle) {
     globalAgent: new HttpsAgent({keepAlive:true, scheduling:"lifo", timeout:5000}),
     request(input, options, callback) { return new ClientRequest(input, options, callback, https); },
     get(input, options, callback) { return https.request(input, options, callback).end(); },
+  };
+}
+
+function httpCommon(WireParser,headers,Buffer,error,maxHeaderSize) {
+  // @ref LLP 0019.003#52-http-client — the callback surface consumes
+  // buffers supplied by JS. It owns no socket or native connection list.
+  const {methods,token,invalid} = headers;
+  const methodIds = new Map(methods.map((method,id) => [method,id]));
+  // v26.7.0 exposes a compact methods array, but the parser's QUERY
+  // number follows the reserved upgrade and RTSP method numbers.
+  methodIds.set("QUERY",46);
+  const longestMethod = Math.max(...methods.map(method => method.length));
+  const reasons = {
+    HPE_INVALID_METHOD:"Invalid method encountered",
+    HPE_CLOSED_CONNECTION:"Data after `Connection: close`",
+    HPE_INVALID_CONTENT_LENGTH:"Invalid character in Content-Length",
+    HPE_INVALID_EOF_STATE:"Invalid EOF state",
+    HPE_HEADER_OVERFLOW:"Header overflow",
+    HPE_INVALID_CHUNK_SIZE:"Invalid character in chunk size",
+    HPE_INVALID_HEADER_TOKEN:"Invalid header token",
+  };
+  class CallbackParser extends WireParser {
+    constructor(owner,request,limit) {
+      super();
+      this.owner = owner;
+      this.request = request;
+      this.limit = Math.min(limit || maxHeaderSize,1048576);
+      this.state = "head";
+    }
+    stopped() { return this.paused || this.failure; }
+    fail(err,offset = 0,reason = reasons[err.code] || err.message) {
+      let code = err.code;
+      if (code === "HPE_INVALID_CONTENT_LENGTH" && this.state === "head" && this.buffer) {
+        const head = this.buffer.subarray(0,this.limit).toString("latin1");
+        const match = /\r\ncontent-length:[ \t]*[0-9]*/i.exec(head);
+        if (match) {
+          offset = match.index + match[0].length;
+          if (head[offset] === "\r") {
+            reason = "Empty Content-Length";
+            offset += 2;
+          }
+        }
+      } else if (code === "HPE_UNEXPECTED_CONTENT_LENGTH" && this.state === "head") {
+        // The transport rejects all conflicts alike. The callback API
+        // names the second field and reports its position.
+        const head = this.buffer.subarray(0,this.limit).toString("latin1");
+        const pattern = /\r\n(content-length|transfer-encoding):[ \t]*/gi;
+        let previous, match;
+        while ((match = pattern.exec(head))) {
+          const length = match[1].toLowerCase() === "content-length";
+          if (previous !== undefined && (length || previous)) {
+            if (length && previous) {
+              reason = "Duplicate Content-Length";
+              offset = pattern.lastIndex;
+            } else {
+              code = length ? "HPE_INVALID_CONTENT_LENGTH" : "HPE_INVALID_TRANSFER_ENCODING";
+              reason = length ? "Content-Length can't be present with Transfer-Encoding" :
+                "Transfer-Encoding can't be present with Content-Length";
+              offset = match.index + match[1].length + 3;
+            }
+            break;
+          }
+          previous = length;
+        }
+      }
+      // Report the position in this execute() call, excluding previous fragments.
+      const bytesParsed = Math.max(0,(this.current?.length || 0) - (this.buffer?.length || 0) + offset);
+      this.failure = Object.assign(error(code,"Parse Error"),{
+        reason,bytesParsed,
+      });
+      return this.failure;
+    }
+    complete() {
+      this.state = this.upgrade ? "done" : "head";
+      this.closed = !this.keepAlive;
+      this.begun = false;
+      this.owner[4]?.();
+    }
+    head(trailers) {
+      const parser = this.owner;
+      if (!this.begun) {
+        let i = 0;
+        while (this.buffer[i] === 13 || this.buffer[i] === 10) i++;
+        if (i) this.buffer = this.buffer.subarray(i);
+        if (!this.buffer.length) return false;
+        if (this.closed) {
+          this.fail(error("HPE_CLOSED_CONNECTION"),1);
+          return false;
+        }
+        this.begun = true;
+        parser[0]?.();
+      }
+      const request = this.request;
+      if (request && !trailers) {
+        const start = this.buffer.subarray(0,longestMethod + 1).toString("latin1");
+        const word = start.split(" ",1)[0];
+        if (!methodIds.has(word)) {
+          let i = 0;
+          while (i < word.length && methods.some(m => m.startsWith(word.slice(0,i+1)))) i++;
+          if (i < start.length) {
+            const known = methodIds.has(word.slice(0,i));
+            this.fail(error("HPE_INVALID_METHOD"),i,known ? "Expected space after method" : undefined);
+            return false;
+          }
+        }
+      }
+      const fields = this.fields(trailers,this.limit,request);
+      if (!fields) return false;
+      let headers = fields.slice(4);
+      if (trailers) {
+        if (headers.length) parser[1]?.(headers,"");
+        this.complete();
+        return true;
+      }
+      const status = request ? undefined : +fields[2];
+      const method = request ? methodIds.get(fields[2]) : undefined;
+      if (request && method === undefined) {
+        this.fail(error("HPE_INVALID_METHOD"));
+        return false;
+      }
+      if (!this.frame(fields,request,!request && (status < 200 || status === 204 || status === 304)))
+        return false;
+      let path = request ? fields[3] : undefined;
+      // Node flushes 31 pairs at a time. The URL travels with the first
+      // batch, and the completion callback receives no duplicate fields.
+      if (headers.length > 62 && parser[1]) {
+        for (let i=0; i<headers.length; i+=62)
+          parser[1](headers.slice(i,i+62),i ? "" : path || "");
+        headers = path = undefined;
+      }
+      const skip = parser[2]?.(+fields[1][0],+fields[1][2],headers,method,path,
+        status,request ? undefined : fields[3],this.upgrade,this.keepAlive);
+      if (skip === 2) this.upgrade = true;
+      if (this.upgrade || skip === 1 || skip === true || (this.state === "fixed" && !this.remaining))
+        this.complete();
+      return true;
+    }
+    body(bytes) {
+      this.owner[3]?.(Buffer.from(bytes));
+      return true;
+    }
+    execute(data) {
+      if (this.failure) return this.failure;
+      this.current = data;
+      try {
+        this.buffer = this.buffer?.length ? Buffer.concat([this.buffer,data]) : data;
+        this.pump();
+        const rest = this.buffer?.length || 0;
+        if (!rest || this.state === "done" || this.failure) this.buffer = null;
+        else this.buffer = Buffer.from(this.buffer);
+        return this.failure || (this.state === "done" ? Math.max(0,data.length-rest) : data.length);
+      } finally { this.current = undefined; }
+    }
+    finish() {
+      if (this.failure || this.state === "done") return;
+      if (this.state === "until-close") this.complete();
+      else if (this.begun) return this.fail(error("HPE_INVALID_EOF_STATE"));
+    }
+  }
+  class HTTPParser {
+    #decoder;
+    initialize(type,resource,limit,flags) {
+      if (type !== 1 && type !== 2) throw error("ERR_INVALID_ARG_VALUE","Invalid parser type",TypeError);
+      if (flags) throw error("ERR_NOT_IMPLEMENTED","Lenient HTTP parsing is unavailable");
+      this.#decoder = new CallbackParser(this,type === 1,limit);
+    }
+    execute(bytes) { return this.#decoder.execute(bytes); }
+    finish() { return this.#decoder.finish(); }
+    getCurrentBuffer() { return Buffer.from(this.#decoder.current || []); }
+    pause() { this.#decoder.paused = true; }
+    resume() { this.#decoder.paused = false; }
+    remove() { if (this.#decoder) this.#decoder.state = "done"; }
+    free() { this.#decoder = undefined; }
+    close() { this.free(); }
+  }
+  Object.assign(HTTPParser,{REQUEST:1,RESPONSE:2,kOnMessageBegin:0,kOnHeaders:1,kOnHeadersComplete:2,
+    kOnBody:3,kOnMessageComplete:4,kOnExecute:5,kOnTimeout:6,kLenientNone:0});
+  return {
+    HTTPParser, methods:methods.slice(), CRLF:"\r\n", chunkExpression:/(?:^|\W)chunked(?:$|\W)/i,
+    continueExpression:/(?:^|\W)100-continue(?:$|\W)/i,
+    _checkIsHttpToken:token, _checkInvalidHeaderChar:invalid,
   };
 }

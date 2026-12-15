@@ -9,13 +9,15 @@ export function init(host, handle) {
 
   // Node v26.7.0 spellings. Routers use these to enumerate routes and
   // supply a response body when no handler accepted the request.
-  const METHODS = [
-    "ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD", "LINK",
-    "LOCK", "M-SEARCH", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL", "MOVE", "NOTIFY",
-    "OPTIONS", "PATCH", "POST", "PROPFIND", "PROPPATCH", "PURGE", "PUT", "QUERY",
-    "REBIND", "REPORT", "SEARCH", "SOURCE", "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK",
-    "UNLOCK", "UNSUBSCRIBE",
+  // The callback parser reports numeric indices. Only http.METHODS is sorted.
+  const methods = [
+    "DELETE", "GET", "HEAD", "POST", "PUT", "CONNECT", "OPTIONS", "TRACE", "COPY",
+    "LOCK", "MKCOL", "MOVE", "PROPFIND", "PROPPATCH", "SEARCH", "UNLOCK", "BIND",
+    "REBIND", "UNBIND", "ACL", "REPORT", "MKACTIVITY", "CHECKOUT", "MERGE", "M-SEARCH",
+    "NOTIFY", "SUBSCRIBE", "UNSUBSCRIBE", "PATCH", "PURGE", "MKCALENDAR", "LINK",
+    "UNLINK", "SOURCE", "QUERY",
   ];
+  const METHODS = methods.slice().sort();
   const STATUS_CODES = {
     100: "Continue", 101: "Switching Protocols", 102: "Processing", 103: "Early Hints",
     200: "OK", 201: "Created", 202: "Accepted", 203: "Non-Authoritative Information",
@@ -38,8 +40,11 @@ export function init(host, handle) {
     509: "Bandwidth Limit Exceeded", 510: "Not Extended", 511: "Network Authentication Required",
   };
 
+  const token = value => /^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(value);
+  const invalid = (value, relaxed) => relaxed ? /[\0\r\n\u0100-\uffff]/.test(value) :
+    /[^\t\x20-\x7e\x80-\xff]/.test(value);
   function validateHeaderName(name, label = "Header name") {
-    if (typeof name !== "string" || !/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name)) {
+    if (typeof name !== "string" || !token(name)) {
       const e = new TypeError(label + ' must be a valid HTTP token ["' + name + '"]');
       e.code = "ERR_INVALID_HTTP_TOKEN";
       throw e;
@@ -51,7 +56,7 @@ export function init(host, handle) {
       e.code = "ERR_HTTP_INVALID_HEADER_VALUE";
       throw e;
     }
-    if (/[^\t\x20-\x7e\x80-\xff]/.test(String(value))) {
+    if (invalid(String(value))) {
       const e = new TypeError('Invalid character in ' + field + ' content ["' + name + '"]');
       e.code = "ERR_INVALID_CHAR";
       throw e;
@@ -192,7 +197,7 @@ export function init(host, handle) {
   function uniqueHeaders(names) {
     if (Array.isArray(names)) return new Set(names.map(headerKey));
   }
-  ctx.httpHeaders = {headerList,headerPairs,uniqueHeaders};
+  ctx.httpHeaders = {headerList,headerPairs,uniqueHeaders,methods,token,invalid};
 
   function bodyBytes(chunk, encoding) {
     if (typeof chunk === "string") return Buffer.from(chunk,encoding);

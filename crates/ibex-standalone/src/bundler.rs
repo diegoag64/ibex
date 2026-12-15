@@ -316,6 +316,7 @@ pub(crate) fn needs_network(name: &str) -> bool {
     matches!(
         name,
         "node:_http_agent"
+            | "node:_http_common"
             | "node:dgram"
             | "node:http"
             | "node:http2"
@@ -379,6 +380,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:http2", &["connect","createServer","createSecureServer","constants","sensitiveHeaders","Http2ServerRequest",
         "Http2ServerResponse","getDefaultSettings","getPackedSettings","getUnpackedSettings"]),
     ("node:_http_agent", &["Agent","globalAgent"]),
+    ("node:_http_common", &["HTTPParser","methods","CRLF","chunkExpression","continueExpression","_checkIsHttpToken","_checkInvalidHeaderChar"]),
     ("node:http", &["METHODS","STATUS_CODES","Agent","ClientRequest","OutgoingMessage","get","request","globalAgent","maxHeaderSize","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
     ("node:https", &["Agent","request","get","globalAgent","Server","createServer"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin","SourceMap","_nodeModulePaths",

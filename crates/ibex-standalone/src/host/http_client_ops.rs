@@ -16,9 +16,14 @@ fn parse_error(err: Error) -> &'static str {
     }
 }
 
-// Return consumed bytes, version, status, reason and alternating name/value pairs.
+// Return consumed bytes, version, status/reason or method/target, then name/value pairs.
 // Preserve case, ordering and duplicate fields for IncomingMessage.rawHeaders.
-fn parse(input: &[u8], trailers: bool, limit: usize) -> Result<Option<Vec<String>>, &'static str> {
+fn parse(
+    input: &[u8],
+    trailers: bool,
+    limit: usize,
+    request: bool,
+) -> Result<Option<Vec<String>>, &'static str> {
     let partial = || {
         if input.len() >= limit {
             Err("HPE_HEADER_OVERFLOW")
@@ -31,10 +36,10 @@ fn parse(input: &[u8], trailers: bool, limit: usize) -> Result<Option<Vec<String
     // status line. Parse its fields with the same limits and grammar as 1.0.
     // Only the version token changes, so the consumed byte count is exact.
     const LEGACY: &[u8] = b"HTTP/0.9 ";
-    if !trailers && bytes.len() < LEGACY.len() && LEGACY.starts_with(bytes) {
+    if !request && !trailers && bytes.len() < LEGACY.len() && LEGACY.starts_with(bytes) {
         return partial();
     }
-    let legacy = !trailers && bytes.starts_with(LEGACY);
+    let legacy = !request && !trailers && bytes.starts_with(LEGACY);
     let mut normalized;
     let bytes = if legacy {
         normalized = bytes.to_vec();
@@ -47,8 +52,20 @@ fn parse(input: &[u8], trailers: bool, limit: usize) -> Result<Option<Vec<String
     let (size, minor, code, reason, headers): (_, _, _, _, &[Header]) = if trailers {
         match httparse::parse_headers(bytes, &mut slots).map_err(parse_error)? {
             Status::Partial => return partial(),
-            Status::Complete((size, headers)) => (size, 0, 0, "", headers),
+            Status::Complete((size, headers)) => (size, 0, String::new(), "", headers),
         }
+    } else if request {
+        let mut req = httparse::Request::new(&mut slots);
+        let Status::Complete(size) = req.parse(bytes).map_err(parse_error)? else {
+            return partial();
+        };
+        (
+            size,
+            req.version.unwrap(),
+            req.method.unwrap().to_owned(),
+            req.path.unwrap(),
+            req.headers,
+        )
     } else {
         let mut res = httparse::Response::new(&mut slots);
         let Status::Complete(size) = res.parse(bytes).map_err(parse_error)? else {
@@ -57,7 +74,7 @@ fn parse(input: &[u8], trailers: bool, limit: usize) -> Result<Option<Vec<String
         (
             size,
             res.version.unwrap(),
-            res.code.unwrap(),
+            res.code.unwrap().to_string(),
             res.reason.unwrap_or(""),
             res.headers,
         )
@@ -77,7 +94,7 @@ fn parse(input: &[u8], trailers: bool, limit: usize) -> Result<Option<Vec<String
         } else {
             format!("1.{minor}")
         },
-        code.to_string(),
+        code,
         reason.to_owned(),
     ];
     let mut length = false;
@@ -112,7 +129,8 @@ pub(super) fn parse_head(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         .and_then(|v| v.as_f64())
         .unwrap_or(16384.0)
         .clamp(1., 1048576.) as usize;
-    match parse(&bytes, trailers, limit) {
+    let request = args.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+    match parse(&bytes, trailers, limit, request) {
         Ok(Some(fields)) => alloc_str_array(vm, &fields),
         Ok(None) => Ok(Value::NULL),
         Err(code) => {
