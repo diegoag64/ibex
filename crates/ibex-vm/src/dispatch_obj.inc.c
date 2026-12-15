@@ -38,140 +38,35 @@
 
     OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
     OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
-    uint8_t dst = ip[1], obj_r = ip[2];
-    uint64_t ov = regs[obj_r];
-    if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
-        uint8_t *obj = cage + (uint32_t)ov;
-        uint64_t ohdr; memcpy(&ohdr, obj, 8);
-        uint32_t meta = (uint32_t)ohdr;
-        if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
-            uint32_t sh = (uint32_t)(ohdr >> 32);
-            const PicEntry *e = ics[ip[4]].entries;
-            if (__builtin_expect(e->shape_id != sh, 0)) {
-                if (e[1].shape_id == sh) e += 1;
-                else if (e[2].shape_id == sh) e += 2;
-                else if (e[3].shape_id == sh) e += 3;
-                else {
-                    if (e[3].shape_id != 0u) {
-                        uint16_t atom = 1 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-                        uint64_t mv;
-                        int mr = ibex_try_mega_get(vm, cage, obj, meta, sh, atom, &mv);
-                        const uint8_t *nx = ip + OP_LEN_GET_BY_ID8;
-                        if (mr == 1) { regs[dst] = mv; NEXT_AT(nx); }
-                        else if (mr == 2) {
-                            slow_callee = mv; slow_this = ov; slow_dst = dst; slow_ret_ip = nx;
-                            goto L_call_getter_slow;
+        uint8_t dst = ip[1], obj_r = ip[2];
+        uint64_t ov = regs[obj_r];
+        if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
+            uint8_t *obj = cage + (uint32_t)ov;
+            uint64_t ohdr; memcpy(&ohdr, obj, 8);
+            uint32_t meta = (uint32_t)ohdr;
+            if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
+                uint32_t sh = (uint32_t)(ohdr >> 32);
+                const PicEntry *e = ics[ip[4]].entries;
+                if (__builtin_expect(e->shape_id != sh, 0)) {
+                    if (e[1].shape_id == sh) e += 1;
+                    else if (e[2].shape_id == sh) e += 2;
+                    else if (e[3].shape_id == sh) e += 3;
+                    else { sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
+                }
+                if (__builtin_expect((e->kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {
+                    uint32_t sl = e->slot;
+                    if (__builtin_expect(sl < (meta >> 16), 1)) {
+                        uint32_t sv; memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)sl * 4u, 4);
+                        if (__builtin_expect(sv != SV_EMPTY, 1)) {
+                            regs[dst] = unpack_sv(cage, sv);
+                            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
                         }
                     }
-                    goto L_get_by_id8_slow;
                 }
             }
-            uint32_t ke = e->kind_epoch;
-            uint32_t kind = ke & 0xffu;
-            if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
-                uint64_t val;
-                if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->slot, &val), 1)) {
-                    regs[dst] = val;
-                    NEXT_AT((ip + OP_LEN_GET_BY_ID8));
-                }
-            } else if (kind == PIC_OWN_OVERFLOW) {
-                uint64_t val;
-                if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->aux_u32 + e->slot, &val), 1)) {
-                    regs[dst] = val;
-                    NEXT_AT((ip + OP_LEN_GET_BY_ID8));
-                }
-            } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-                uint8_t *holder = cage + e->aux_u32;
-                uint32_t sv; memcpy(&sv, holder + 16 + e->slot * 4u, 4);
-                regs[dst] = unpack_sv(cage, sv);
-                NEXT_AT((ip + OP_LEN_GET_BY_ID8));
-            } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-                uint32_t ov_off, ov_len, sv;
-                memcpy(&ov_off, cage + e->aux_u32 + 8, 4);
-                if (__builtin_expect(ov_off != 0u, 1)) {
-                    memcpy(&ov_len, cage + ov_off + 8, 4);
-                    if (__builtin_expect(e->slot < ov_len, 1)) {
-                        memcpy(&sv, cage + ov_off + 16 + (size_t)e->slot * 4u, 4);
-                        regs[dst] = unpack_sv(cage, sv);
-                        NEXT_AT((ip + OP_LEN_GET_BY_ID8));
-                    }
-                }
-            } else if (kind == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-                regs[dst] = ETAG_UNDEFINED;
-                NEXT_AT((ip + OP_LEN_GET_BY_ID8));
-            } else {
-                uint64_t gv;
-                int gr = ibex_try_getter_entry(vm, cage, obj, e, &gv);
-                const uint8_t *nx = ip + OP_LEN_GET_BY_ID8;
-                if (gr == 1) { regs[dst] = gv; NEXT_AT(nx); }
-                else if (gr == 2) {
-                    slow_callee = gv; slow_this = ov; slow_dst = dst; slow_ret_ip = nx;
-                    goto L_call_getter_slow;
-                }
-            }
-        } else if ((meta & 0xffu) == CELL_PROXY) {
-            uint16_t kid = 1 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-            if (kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u) {
-                uint8_t op_len = OP_LEN_GET_BY_ID8;
-                slow_this = ov; slow_callee = PTAG_STRING | (uint64_t)vm->mod_strings[kid];
-                slow_dst = dst; slow_ret_ip = ip + op_len; slow_argc = op_len;
-                goto L_call_proxy_get_slow;
-            }
-        } else {
-            const int is8 = 1;
-            uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-            uint8_t ic = is8 ? ip[4] : ip[5];
-            uint64_t sv_val;
-            if (ibex_try_get_non_obj_cell(vm, cage, obj, ohdr, atom, &ics[ic], &sv_val)) {
-                regs[dst] = sv_val;
-                NEXT_AT(ip + OP_LEN_GET_BY_ID8);
-            }
         }
-    } else if ((ov & PTAG_MASK) == PTAG_STRING) {
-        const int is8 = 1;
-        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-        uint8_t ic = is8 ? ip[4] : ip[5];
-        uint64_t sv_val;
-        if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[ic], &sv_val)
-            || (ics[ic].entries[3].shape_id != 0u
-                && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_STRING, atom, &sv_val))) {
-            regs[dst] = sv_val;
-            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
-        }
-    } else if (ov < FIRST_TAG_BITS) {
-        const int is8 = 1;
-        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-        uint8_t ic = is8 ? ip[4] : ip[5];
-        uint64_t sv_val;
-        if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, &ics[ic], &sv_val)
-            || (ics[ic].entries[3].shape_id != 0u
-                && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_NUMBER, atom, &sv_val) == 1)) {
-            regs[dst] = sv_val;
-            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
-        }
-    } else if (ov == ETAG_TRUE || ov == ETAG_FALSE || (ov & ETAG_MASK) == ETAG_SYMBOL) {
-        const int is8 = 1;
-        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-        uint8_t ic = is8 ? ip[4] : ip[5];
-        uint32_t synth = ((ov & ETAG_MASK) == ETAG_SYMBOL) ? SYNTH_SHAPE_SYMBOL : SYNTH_SHAPE_BOOLEAN;
-        uint64_t sv_val;
-        if (inline_pic_get_proto_synth(vm, cage, synth, &ics[ic], &sv_val)
-            || (ics[ic].entries[3].shape_id != 0u
-                && ibex_try_mega_get(vm, cage, NULL, 0u, synth, atom, &sv_val) == 1)) {
-            regs[dst] = sv_val;
-            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
-        }
+        sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body;
     }
-L_get_by_id8_slow: {
-    const int is8 = 1;
-    uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-    uint8_t ic = is8 ? ip[4] : ip[5];
-    PREP_SLOW();
-    uint64_t r = ibex_slow_get_by_id(vm, ov, atom, &ics[ic]);
-    CHECK_SLOW_STATUS();
-    regs[dst] = r;
-    NEXT_AT(ip + OP_LEN_GET_BY_ID8);
-} }
 
     OP_LABEL(OP_PUT_BY_ID, put_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_PUT_BY_ID; goto L_put_by_id_body; }
     OP_LABEL(OP_PUT_BY_ID8, put_by_id8) {

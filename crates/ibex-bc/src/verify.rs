@@ -438,7 +438,6 @@ struct DecodedFunction {
     has_jumps: bool,
     num_leaders: usize,
     inst_pcs: Vec<u32>,
-    pc_to_idx: Vec<u32>,
     leader_id: Vec<u32>,
     closure_targets: Vec<u32>,
     handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
@@ -498,7 +497,6 @@ fn verify_function_structure(
     }
 
     // Pass 1: record valid instruction boundaries and verify operands.
-    let mut pc_to_idx = vec![u32::MAX; code.len()];
     let mut inst_pcs: Vec<u32> = Vec::with_capacity(code.len() / 3 + 1);
     let mut closure_targets = Vec::new();
     let mut jumps: Vec<(usize, isize)> = Vec::new();
@@ -514,7 +512,6 @@ fn verify_function_structure(
     };
 
     while pc < code.len() {
-        pc_to_idx[pc] = inst_pcs.len() as u32;
         inst_pcs.push(pc as u32);
         let op = Opcode::from_u8(code[pc]).ok_or_else(|| {
             VerifyError::new(
@@ -820,13 +817,13 @@ fn verify_function_structure(
                 format!("fn {func_id} pc {src}: invalid jump target"),
             ));
         };
-        if pc_to_idx[tgt] == u32::MAX {
+        let Ok(target_idx) = inst_pcs.binary_search(&(tgt as u32)) else {
             return Err(VerifyError::new(
                 "inst.jump_target",
                 format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
             ));
-        }
-        mark_leader(pc_to_idx[tgt] as usize);
+        };
+        mark_leader(target_idx);
     }
 
     // Pass 3: verify exception handlers.
@@ -846,16 +843,16 @@ fn verify_function_structure(
             ));
         };
         if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
-            || pc_to_idx[s] == u32::MAX
-            || (e < code.len() && pc_to_idx[e] == u32::MAX)
-            || pc_to_idx[hp] == u32::MAX
+            || inst_pcs.binary_search(&(s as u32)).is_err()
+            || (e < code.len() && inst_pcs.binary_search(&(e as u32)).is_err())
+            || inst_pcs.binary_search(&(hp as u32)).is_err()
         {
             return Err(VerifyError::new(
                 "func.exc",
                 "invalid exception handler offsets",
             ));
         }
-        let hidx = pc_to_idx[hp] as usize;
+        let hidx = inst_pcs.binary_search(&(hp as u32)).unwrap();
         mark_leader(hidx);
         handlers.push((s, e, hidx, exc_reg));
     }
@@ -867,7 +864,6 @@ fn verify_function_structure(
         has_jumps,
         num_leaders,
         inst_pcs,
-        pc_to_idx,
         leader_id,
         closure_targets,
         handlers,
