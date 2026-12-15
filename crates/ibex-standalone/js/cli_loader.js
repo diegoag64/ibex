@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
+export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval) {
   const handle = globalThis.__ibex_cli_handle;
   const ctx = handle._ctx;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
@@ -357,8 +357,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
 
   // @ref LLP 0019.003#45-worker-threads — capture the original flags before
   // any user code can change process.execArgv. Workers can override the list.
-  function parsePreloads(flags, environment = false) {
+  function parsePreloads(flags, environment = false, workerOverride = false) {
     const requires = [], imports = [], conditions = [], files = [];
+    let heapMiB = 0;
     let sourceMaps = false, requireModule = true;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
@@ -372,6 +373,12 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       }
       const eq = flag.indexOf("=");
       const name = eq < 0 ? flag : flag.slice(0, eq);
+      if (!workerOverride && (name === "--max-old-space-size" || name === "--max_old_space_size")) {
+        const value = flag.slice(eq + 1);
+        if (!/^\d+$/.test(value) || Number(value) >= 2 ** 64) throw new Error("bad option: " + flag);
+        heapMiB = Number(value);
+        continue;
+      }
       if (!environment && (name === "--env-file" || name === "--env-file-if-exists")) {
         const path = eq < 0 ? flags[++i] : flag.slice(eq+1);
         if (path === undefined) throw Object.assign(new Error(name + " requires an argument"),
@@ -395,7 +402,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
       }
       (condition ? conditions : name === "--import" ? imports : requires).push(spec);
     }
-    return {requires, imports, conditions, sourceMaps, requireModule, files};
+    return {requires, imports, conditions, sourceMaps, requireModule, files, heapMiB};
   }
 
   // @ref LLP 0019.003#6-source-loader — split NODE_OPTIONS before
@@ -464,10 +471,11 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     if (!Array.isArray(flags))
       throw Object.assign(new TypeError("Worker execArgv must be an array"), {code:"ERR_INVALID_ARG_TYPE"});
     const result = flags.map(String);
-    const parsed = parsePreloads(result);
+    const parsed = parsePreloads(result,false,true);
     return {execArgv:result,defaults:parsed.files.length ? ctx.envDefaults : undefined};
   };
   handle.runtimeFlags(flags, inherited);
+  const heapMiB = startup.heapMiB;
   if (command) {
     proc.execArgv = command.execArgv;
     proc._eval = command.source;
@@ -796,22 +804,18 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     }
   };
 
-  // @ref LLP 0019.003#6-source-loader — the compiler has already parsed
-  // the whole body. Accept only simple, distinct, unused formal names.
+  // @ref LLP 0019.003#6-source-loader — evaluate all arguments exactly
+  // once. Only a direct call to the original intrinsic sees local bindings.
   const originalEval = globalThis.eval;
-  const reserved = new Set(("arguments eval await break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield").split(" "));
-  link.arityWrapper = (callee, source, start, tail, used, fn) => {
-    if (callee !== originalEval) return callee(source);
-    const params = source.slice(start, source.length - tail).trim();
-    const names = params ? params.split(",").map(name => name.trim()) : [];
-    const blocked = new Set(used.split(" "));
-    for (const name of names) {
-      if (!/^[a-zA-Z_$][a-zA-Z_$0-9]*$/.test(name) || reserved.has(name) || blocked.has(name))
-        return originalEval(source);
-      blocked.add(name);
-    }
-    return Object.defineProperty(fn, "length", {value:names.length, configurable:true});
+  link.directEval = (callee, args, receiver, strict, scope, file, parent) => {
+    if (!compileEval || callee !== originalEval) return Reflect.apply(callee, undefined, args);
+    if (typeof args[0] !== "string") return args[0];
+    Object.setPrototypeOf(scope, parent || null);
+    const names = [];
+    for (const name in scope) names.push(name);
+    const evaluate = compileEval(args[0], names, strict, file);
+    return Reflect.apply(evaluate, receiver, [[scope, file]]);
   };
   Object.defineProperty(globalThis, "__ibex_link_source", {value: link, configurable: true, writable: true});
-  return !!startup || !!workerEntry;
+  return {start:!!startup || !!workerEntry, heapMiB};
 }

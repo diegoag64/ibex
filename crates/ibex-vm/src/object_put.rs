@@ -27,7 +27,15 @@ pub fn put_prop_with_ic(
     match hdr.kind() {
         Some(CellKind::Object) => {
             let shape_id = hdr.extra;
-            let is_locked_proto = vm.shapes.is_immutable_proto(shape_id);
+            // @ref LLP 0019.003#3-built-in-identity-and-discovery — a
+            // preinstalled Error inspection setter updates private state,
+            // never a slot or descriptor on the immutable prototype.
+            let is_locked_proto = vm.shapes.is_immutable_proto(shape_id)
+                && !(cfg!(feature = "host-error-stack")
+                    && ptr == vm.roots.intrinsics.error_proto
+                    && vm.roots.atoms.symbol_for_atom(atom).is_some()
+                    && vm.shapes.lookup(shape_id, atom)
+                        .is_some_and(|d| d.attrs & PROP_ACCESSOR != 0));
             if is_locked_proto {
                 return Err(vm.make_type_error("cannot mutate frozen or immutable intrinsic object"));
             }

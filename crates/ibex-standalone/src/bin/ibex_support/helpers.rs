@@ -2,6 +2,39 @@
 
 use super::*;
 
+pub(super) fn heap_flag(flag: &str) -> bool {
+    matches!(flag.split('=').next(), Some("--max-old-space-size" | "--max_old_space_size"))
+}
+
+pub(super) fn valid_heap_size(flag: &str) -> bool {
+    flag.split_once('=').is_some_and(|(_, value)| {
+        !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok()
+    })
+}
+
+// @ref LLP 0019.003#6-source-loader — the final NODE_OPTIONS may come
+// from an env file. Reserve virtual space before loading the CLI, then
+// apply the requested budget only once the loader has parsed all options.
+pub(super) fn run_vm(flags: &[String], live: bool, file: bool) -> Result<Vm, VmError> {
+    const MIB: usize = 1024 * 1024;
+    let default = if file { 256 * MIB } else { ibex_heap::DEFAULT_MAX_HEAP_BYTES };
+    let reserve = live && (flags.iter().any(|s| heap_flag(s) || s.starts_with("--env-file"))
+        || env::var("NODE_OPTIONS").is_ok_and(|s| !s.is_empty()));
+    // The two copying semispaces, nursery and template share 32-bit offsets.
+    let room = u32::MAX - ibex_heap::TEMPLATE_END - ibex_heap::DEFAULT_NURSERY_BYTES;
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        max_heap_bytes: if reserve { room as usize / (2 * MIB) * MIB } else { default },
+        ..VmConfig::default()
+    })?;
+    if reserve {
+        vm.heap.max_heap_bytes = default;
+        vm.roots.atoms.set_limit(default);
+        vm.sync_state_from_heap();
+    }
+    Ok(vm)
+}
+
 // @ref LLP 0019.003#6-source-loader — keep the original flag spelling
 // and its value together for execArgv, workers and the test runner.
 pub(super) fn parse_env_file(

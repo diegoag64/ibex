@@ -682,19 +682,19 @@ assert.equal(wrap.call({value:3},4,5),15);
 offset = 9;
 assert.equal(wrap.call({value:3},4,5),21);
 assert.equal(make("",()=>1)(),10);
-for (const names of ["fn","offset","arguments","a, a","x=1","...a","a) { return 0 }) //","this","a-b"]) {
-  assert.throws(()=>make(names,()=>1),TypeError);
-}
+for (const names of ["fn","offset"]) assert.equal(make(names,()=>1).length,1);
+for (const names of ["arguments","a, a","x=1","...a","a) { return 0 }) //","this","a-b"])
+  assert.throws(()=>make(names,()=>1),SyntaxError);
 function shadow(eval) { const args="a";return eval("(function ("+args+") { return 1; })"); }
 assert.equal(shadow(x=>x),"(function (a) { return 1; })");
 const params = "arg";
-assert.throws(()=>eval("(function (" + params + ") {return 1;})(), 2"),TypeError);
-assert.throws(()=>eval("(function (" + params + ") {return 1;})()"),TypeError);
-assert.throws(()=>eval("(function () {return " + params + ";})"),TypeError);
-assert.throws(()=>eval("(function (" + params + ") { return eval('1') })"),TypeError);
-assert.throws(()=>eval("(function (" + params + ") { return require('node:fs') })"),TypeError);
-assert.throws(()=>(0,eval)("(function (" + params + ") {})"),TypeError);
-assert.throws(()=>eval("2+2"),TypeError);
+assert.equal(eval("(function (" + params + ") {return 1;})(), 2"),2);
+assert.equal(eval("(function (" + params + ") {return 1;})()"),1);
+assert.throws(eval("(function () {return " + params + ";})"),ReferenceError);
+assert.equal(eval("(function (" + params + ") { return eval('arg') })")(42),42);
+assert.equal(eval("(function (" + params + ") { return require('node:fs') })")(),require("fs"));
+assert.equal((0,eval)("(function (" + params + ") {})").length,1);
+assert.equal(eval("2+2"),4);
 console.log('wrapper ok');
 "#,
     )
@@ -777,18 +777,20 @@ assert.equal(Function('return typeof local + typeof require + typeof anonymous')
 assert.equal(Function('return this')(), globalThis);
 assert.equal(Function('"use strict"; return this')(), undefined);
 assert.equal(Function('return (() => this)() === this && this.valueOf()').call(42), 42);
-assert.throws(() => eval('1'), TypeError);
-// A lexer can recover static and dynamic import names from quoted tokens.
+assert.equal(eval('1'), 1);
 const decode = (0, eval);
 assert.equal(decode("'./a\\x2Fb\\u{1f600}\\'s'"), "./a/b😀's");
 assert.equal(decode('"\\uD800"').charCodeAt(0), 0xd800);
 assert.equal(decode('""'), '');
 assert.equal(decode("'a\\\\'"), 'a\\');
-for (const source of ["'bad\\x'", "'open", "'a' + 'b'", "'a'; globalThis.ran = 1; 'b'",
-                      "`template`", "/*comment*/'str'", "'escaped\\'", "local", "'x'// 'y'"]) {
-  assert.throws(()=>decode(source), TypeError);
-}
-assert.equal(globalThis.ran, undefined);
+for (const source of ["'bad\\x'", "'open", "'escaped\\'"]) assert.throws(()=>decode(source),SyntaxError);
+assert.equal(decode("'a' + 'b'"), "ab");
+assert.equal(decode("'a'; globalThis.ran = 1; 'b'"), "b");
+assert.equal(decode("`template`"), "template");
+assert.equal(decode("/*comment*/'str'"), "str");
+assert.throws(()=>decode("local"), ReferenceError);
+assert.equal(decode("'x'// 'y'"),"x");
+assert.equal(globalThis.ran, 1);
 const order = [];
 assert.equal(new Function({toString(){order.push(1);return 'x'}},
                           {toString(){order.push(2);return 'return x + 1'}})(3), 4);
@@ -967,7 +969,7 @@ fn build_addon(dir: &std::path::Path, source: &str, output: &str) {
 // @ref LLP 0019.003#61-native-addons — exact code units, reentrant property probes and script policy.
 #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
 #[test]
-fn addon_strings_own_properties_and_disabled_script_execution() {
+fn addon_strings_own_properties_and_script_execution() {
     let dir = std::env::temp_dir().join(format!("ibex-addon-values-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     fs::write(
@@ -999,8 +1001,8 @@ static H probe(H env,H info) {
     return value;
   }
   if(n==1){
-    assert(napi_run_script(env,a[0],&value)==10);
-    return NULL;
+    if(napi_run_script(env,a[0],&value)) return NULL;
+    return value;
   }
   assert(n==4);
   if(napi_has_own_property(env,a[1],a[2],&own)) return NULL;
@@ -1059,8 +1061,9 @@ assert.throws(()=>probe({},trapped,'x',null), /trap/);
 const proxy = new Proxy(obj, {getPrototypeOf() { throw Error('trap'); }});
 assert.equal(probe({},proxy,'x',null).proto, null);
 assert.throws(()=>Object.getPrototypeOf(proxy), /trap/);
-assert.throws(()=>probe('globalThis.unexpected = true'), TypeError);
-assert.equal(globalThis.unexpected, undefined);
+assert.equal(probe('globalThis.answer = 6 * 7'), 42);
+assert.equal(globalThis.answer, 42);
+assert.throws(()=>probe('throw new Error("test script")'), /test script/);
 console.log('ok');"#,
     ).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))

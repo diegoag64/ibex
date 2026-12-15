@@ -1,6 +1,7 @@
 # Next.js dev server needs executable eval
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Trusted file evaluation loads the edge ponyfill. Next serves the page with HTTP 200 and reports the Ibex executable in server-side props.
 **Systems:** Standalone, Modules, Runtime
 **Author:** Codex
 **Date:** 2026-12-14
@@ -31,9 +32,9 @@ In `next/dist/compiled/@edge-runtime/primitives/load.js`,
 module text. It evaluates the expression and immediately calls the result
 with a custom global object, module, exports and local bindings.
 
-The [scope fence](../rules/NOT-DOING.md) currently excludes executable
-`eval`. Any change needs a scope trade and a decision on lexical scope
-in trusted source files. Keep the embedded VM and closed stubs free of
-runtime compilation. Recheck the full server with an HTTP request and
-verify the child runtime via `process.execPath` in server-side props.
-Passing the ponyfill alone would only clear the first startup failure.
+The [scope trade](../../rules/NOT-DOING.md) allows executable `eval`
+in trusted source files and retires two special cases. Keep the embedded
+VM and closed stubs free of runtime compilation. See the
+[loader design](../../llp/0019.003-node-compatibility.rfc.md#6-source-loader)
+and the [application checks](../../llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
+for the follow-up fixes and server results.

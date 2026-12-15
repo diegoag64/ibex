@@ -211,6 +211,7 @@ export function init(host, handle) {
   function initOutgoing(msg) {
     Object.defineProperty(msg,"writable",{value:true, writable:true, configurable:true, enumerable:true});
     msg.headersSent = msg.writableEnded = msg.writableFinished = false;
+    msg._header = null;
     msg.writableNeedDrain = msg.destroyed = msg.closed = false;
     msg._headers = Object.create(null);
     msg._names = Object.create(null);
@@ -329,7 +330,7 @@ export function init(host, handle) {
     _output(bytes, callback) {
       let size = bytes.length;
       if (size && this.chunkedEncoding) size += size.toString(16).length + 4;
-      if (!this._headerSent && !this._queue.length) size += this._headSize || this._header?.length || 0;
+      if (!this._headerSent && !this._queue.length) size += this._header?.length || 0;
       const item = {bytes, callback, size};
       this.writableLength += size;
       if (this.writableLength >= this.writableHighWaterMark) this.writableNeedDrain = true;
@@ -606,20 +607,15 @@ export function init(host, handle) {
         // A user-created response can write to an assigned Writable. It
         // has no transport ID and must never enter the Hyper operations.
         if (!this.hasHeader("connection")) pairs.push(["Connection", "close"]);
-        if (this.chunkedEncoding && !this.hasHeader("transfer-encoding")) {
-          pairs.push(["Transfer-Encoding", "chunked"]);
-        }
-        this._header = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n" +
-          pairs.map(([k, v]) => k + ": " + v + "\r\n").join("") + "\r\n";
       } else {
-        // Hyper serializes the head. Charge the equivalent HTTP/1 bytes
-        // without building another copy of the full header block.
-        let size = 17 + this.statusMessage.length;
-        for (const [name,value] of pairs) size += name.length + value.length + 4;
-        if (this.chunkedEncoding && !this.hasHeader("transfer-encoding")) size += 28;
-        this._headSize = size;
         this._pendingHead = {status, message:this.statusMessage, pairs};
       }
+      // @ref LLP 0019.003#5-http-server — middleware tests _header before
+      // invoking _implicitHeader. Keep the snapshot after Hyper takes the head.
+      const framing = this.chunkedEncoding && !this.hasHeader("transfer-encoding")
+        ? "Transfer-Encoding: chunked\r\n" : "";
+      this._header = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n" +
+        pairs.map(([k, v]) => k + ": " + v + "\r\n").join("") + framing + "\r\n";
       this.headersSent = true;
       return this;
     }

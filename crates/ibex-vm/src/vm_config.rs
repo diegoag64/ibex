@@ -34,9 +34,9 @@ pub struct FunctionSource<'a> {
 }
 
 pub type FunctionCompilerFn = fn(&Vm, FunctionSource<'_>) -> Result<Vec<u8>, String>;
-#[cfg(feature = "host-source-text")]
-pub type StringLiteralDecoderFn = fn(&[u16]) -> Option<Vec<u16>>;
-pub type EvalCompilerFn = Box<dyn FnMut(&mut Vm, &str) -> Result<Value, Value>>;
+/// @ref LLP 0019.003#6-source-loader — a script can evaluate another script.
+/// Copy the hook before calling it so nested evaluation retains the compiler.
+pub type EvalCompilerFn = fn(&mut Vm, &str) -> Result<Value, Value>;
 
 /// Outcome of a stepped/resumable execution (`run_module_stepped` / `resume_with_fuel`).
 #[derive(Copy, Clone, Debug)]

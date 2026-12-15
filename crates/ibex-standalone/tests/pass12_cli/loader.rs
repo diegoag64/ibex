@@ -87,6 +87,31 @@ console.log("done");
     assert!(!root.join("closed").exists());
 }
 
+// @ref LLP 0019.003#6-source-loader — Next passes half the system RAM to
+// its child. Keep Node's precedence and expose the actual VM limit.
+#[test]
+fn source_heap_budget_is_set_before_preloads() {
+    let dir = TempDir::new("heap_options");
+    fs::write(dir.path().join("defaults.env"), "NODE_OPTIONS=--max_old_space_size=96").unwrap();
+    fs::write(dir.path().join("pre.cjs"),
+        "globalThis.limit = require('v8').getHeapStatistics().heap_size_limit / 1048576;").unwrap();
+    fs::write(dir.path().join("entry.cjs"), "console.log(limit, process.execArgv.join(' '))").unwrap();
+    let invoke = |env: Option<&str>, flags: &[&str]| {
+        let mut cmd = Command::new(ibex_bin());
+        cmd.current_dir(dir.path()).env_remove("NODE_OPTIONS");
+        if let Some(value) = env { cmd.env("NODE_OPTIONS", value); }
+        let out = cmd.args(flags).args(["-r", "./pre.cjs", "entry.cjs"]).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(invoke(None, &[]), "256 -r ./pre.cjs\n");
+    assert_eq!(invoke(None, &["--env-file=defaults.env"]), "96 --env-file=defaults.env -r ./pre.cjs\n");
+    assert_eq!(invoke(Some("--max-old-space-size=32768"), &[]), "2045 -r ./pre.cjs\n");
+    assert_eq!(invoke(Some("--max-old-space-size=128"), &["--max_old_space_size=384"]),
+        "384 --max_old_space_size=384 -r ./pre.cjs\n");
+    assert!(run(&dir, &["--max-old-space-size=bad", "entry.cjs"], 9).contains("bad option"));
+}
+
 // @ref LLP 0019.003#6-source-loader — defaults precede all preloads.
 #[test]
 fn environment_flags_preserve_precedence_and_explicit_arguments() {

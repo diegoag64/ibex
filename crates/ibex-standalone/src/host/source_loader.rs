@@ -158,15 +158,43 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) 
     };
     #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
     let addon = Value::UNDEFINED;
+    let addon_root = vm.push_root(addon);
+    let eval = if command {
+        Value::UNDEFINED
+    } else {
+        Value::from_object(alloc_external_native_fn(vm, "compileEval", module, 4)
+            .map_err(|_| { vm.pop_roots(root); VmError::OutOfMemory })?)
+    };
     let args = [
-        vm.root_at(root), vm.root_at(file_root), addon, vm.root_at(flags_root), vm.root_at(info_root),
+        vm.root_at(root), vm.root_at(file_root), vm.root_at(addon_root), vm.root_at(flags_root),
+        vm.root_at(info_root), eval,
     ];
     let result = run_shim_init(
         vm,
         include_bytes!(concat!(env!("OUT_DIR"), "/cli_loader.ibc")),
         &args,
     );
-    let result = result.map(|v| v.as_bool() == Some(true));
+    // @ref LLP 0019.003#6-source-loader — never grow beyond the two
+    // already reserved semispaces. This happens before any preload runs.
+    let result = result.and_then(|options| {
+        let mut field = |name| {
+            let atom = vm.roots.atoms.intern(name);
+            ibex_vm::inspect_fmt::read_data_prop_inert(vm, options, atom).ok_or(VmError::OutOfMemory)
+        };
+        let start = field("start")?.as_bool() == Some(true);
+        let mib = field("heapMiB")?.as_f64().unwrap_or_default() as usize;
+        if mib > 0 {
+            let capacity = (vm.heap.cage_len() - vm.heap.nursery_end as usize) / 2;
+            let limit = mib.max(4).saturating_mul(1024 * 1024).min(capacity);
+            if limit < vm.heap.charged_bytes() {
+                return Err(VmError::OutOfMemory);
+            }
+            vm.heap.max_heap_bytes = limit;
+            vm.roots.atoms.set_limit(limit);
+            vm.sync_state_from_heap();
+        }
+        Ok(start)
+    });
     let result = result.and_then(|startup| {
         let inspect = alloc_external_native_fn(vm, "inspectModule", module, 3)
             .map_err(|_| VmError::OutOfMemory)?;
@@ -184,7 +212,14 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) 
     super::script_context::install(vm)?;
     #[cfg(feature = "wasm")]
     super::wasm::install(vm)?;
-    vm.string_literal_decoder = Some(ibex_compile::decode_string_literal);
+    // @ref LLP 0019.003#6-source-loader — indirect eval runs in this
+    // realm's global scope. Direct calls receive their bindings separately.
+    vm.allow_eval = true;
+    vm.eval_compiler = Some(|vm, source| {
+        let bytes = ibex_compile::compile_vm_script(source, "<eval>")
+            .map_err(|e| vm.make_syntax_error(&e.message))?;
+        run_generated(vm, bytes)
+    });
     vm.function_compiler = Some(|vm, src| {
         let mut stack = Vec::new();
         vm.capture_raw_stack(&mut stack);
@@ -201,6 +236,21 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) 
         .map_err(|e| e.to_string())
     });
     Ok(startup)
+}
+
+fn run_generated(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value> {
+    vm.run_module(bytes).map_err(|e| match e {
+        VmError::Thrown(_) => vm.roots.pending_exception,
+        VmError::BudgetExceeded => {
+            vm.state.status = ibex_vm::abi::DISPATCH_BUDGET;
+            Value::UNDEFINED
+        }
+        VmError::OutOfMemory => {
+            vm.state.status = ibex_vm::abi::DISPATCH_OOM;
+            Value::UNDEFINED
+        }
+        other => vm.make_type_error(&other.to_string()),
+    })
 }
 
 // @ref LLP 0019.003#6-source-loader — each row names a source or a resolved
@@ -232,6 +282,19 @@ fn hook_graph(vm: &mut Vm, value: Value) -> Result<HookGraph, Value> {
 }
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == 4 {
+        let [source, names, strict, filename] = args else {
+            return Err(vm.make_type_error("Invalid direct eval arguments"));
+        };
+        let source = to_string_val(vm, *source)?;
+        let bindings = super::proc_ops::read_js_string_array(vm, *names)?;
+        let file = to_string_val(vm, *filename)?;
+        let bytes = ibex_compile::compile_direct_eval(
+            &source, &bindings, strict.as_bool() == Some(true), &file,
+            crate::native_resolver::SOURCE_LOADER,
+        ).map_err(|e| vm.make_syntax_error(&e.message))?;
+        return run_generated(vm, bytes);
+    }
     if op == 3 {
         let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
         if let Some(&text) = args.get(1).filter(|v| v.is_string()) {

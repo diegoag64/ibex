@@ -14,6 +14,89 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#6-source-loader — live local variables, nested calls
+// and closures must survive the caller's frame and moving collection.
+#[test]
+fn trusted_eval_keeps_lexical_bindings_out_of_global_scope() {
+    check("scope.cjs", r#"
+const assert = require("node:assert/strict");
+const fixed = 40;
+let extra = 2;
+const __eval_scope = 1;
+assert.equal(eval("let __eval_scope0=1; __eval_scope + __eval_scope0 + fixed"),42);
+const before = globalThis.extra;
+const marker = {};
+function make(n) {
+  function receiver() { "use strict"; return this; }
+  assert.equal(eval("receiver()"), undefined);
+  assert.equal(eval("arguments[0]"), n);
+  assert.equal(eval("this"), marker);
+  assert.equal(eval("var local = n + 1; local"), 4);
+  assert.equal(eval("let n=100; eval('n + extra')"), 102);
+  assert.deepEqual(eval("({n,extra})"), {n:3,extra:2});
+  assert.equal(eval("typeof require"), "function");
+  assert.throws(() => eval("fixed = 1"), TypeError);
+  assert.throws(() => eval("later"), ReferenceError);
+  assert.throws(() => eval("throw marker"), e => e === marker);
+  const later = 4;
+  return eval("(function (amount) { n += amount; return [n,extra,later]; })");
+}
+const inc = make.call(marker, 3);
+extra++;
+assert.deepEqual(inc(5), [8,3,4]);
+assert.deepEqual(inc(2), [10,3,4]);
+assert.equal(globalThis.extra,before);
+assert.equal((0,eval)("typeof extra"),"undefined");
+assert.equal(eval?.("typeof extra"),"undefined");
+assert.equal((0,eval)("eval('6*7')"),42);
+assert.equal(eval(marker),marker);
+let i=0;
+assert.equal(eval((i++, "fixed + 2"),i++),42);
+assert.equal(i,2);
+assert.equal(eval(eval("'fixed'")),40);
+assert.throws(()=>eval("return 1"), SyntaxError);
+console.log("ok");
+"#, true);
+    check("scope.mjs", r#"
+import assert from 'node:assert/strict';
+import path from 'node:path';
+let value = 3;
+assert.equal(eval("value += 6"), 9);
+assert.equal(value, 9);
+assert.equal(eval("this"), undefined);
+assert.equal(eval("typeof require"), "undefined");
+assert.equal(eval("path.dirname('/a/b')"), "/a");
+assert.throws(()=>eval("path = 1"), TypeError);
+assert.equal(eval("(function(){return this})()"), undefined);
+console.log("ok");
+"#, false);
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — framework hooks
+// may update the formatter under lockdown, without changing the descriptor.
+#[test]
+fn error_inspection_respects_shadowing_and_lockdown() {
+    check("inspect.cjs", r#"
+"use strict";
+const assert = require('node:assert/strict');
+const {inspect} = require('node:util');
+const key = inspect.custom;
+const descriptor = Object.getOwnPropertyDescriptor(Error.prototype, key);
+Error.prototype[key] = function() { return "custom " + this.message; };
+const err = new TypeError("hello");
+assert.equal(inspect(err), "custom hello");
+assert(!inspect(err,{customInspect:false}).includes("custom hello"));
+err[key] = () => "own";
+assert.equal(inspect(err),"own");
+Object.defineProperty(err,key,{get(){throw Error("getter ran")}});
+assert(!inspect(err).includes("custom hello"));
+assert(Object.isFrozen(Error.prototype));
+assert.deepEqual(Object.getOwnPropertyDescriptor(Error.prototype, key), descriptor);
+assert.throws(()=>{Error.prototype[Symbol("unrelated")] = 1},TypeError);
+console.log("ok");
+"#, true);
+}
+
 #[test]
 fn source_script_identity_and_completion() {
     check(

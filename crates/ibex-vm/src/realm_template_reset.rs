@@ -441,8 +441,6 @@ impl Vm {
                 runtime_profile: _host_preserved_profile,
                 capability_resolver: _host_preserved_resolver,
                 function_compiler: _host_preserved_function_compiler,
-                #[cfg(feature = "host-source-text")]
-                string_literal_decoder: _host_preserved_string_literal_decoder,
                 eval_compiler: _host_preserved_eval,
                 profiler: _host_preserved_profiler,
                 locked_down,

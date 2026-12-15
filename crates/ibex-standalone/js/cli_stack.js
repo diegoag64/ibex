@@ -80,6 +80,20 @@ export function init(callSites) {
   define(errorCtor, "prepareStackTrace", {
     configurable:true, get() { return formatter; }, set(fn) { formatter = fn; },
   });
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — framework
+  // formatters install this alongside prepareStackTrace. Keep the slot
+  // private to this realm while leaving the prototype itself frozen.
+  const custom = Symbol.for("nodejs.util.inspect.custom");
+  const proto = errorCtor.prototype;
+  let inspect;
+  define(proto, custom, {
+    configurable:true,
+    get() { return inspect; },
+    set(value) {
+      if (this === proto) inspect = value;
+      else define(this,custom,{value,writable:true,configurable:true,enumerable:true});
+    }
+  });
   define(errorCtor, "captureStackTrace", {
     value:captureStackTrace, configurable:true, writable:true, enumerable:false,
   });

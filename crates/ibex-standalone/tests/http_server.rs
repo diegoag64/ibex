@@ -956,8 +956,12 @@ const server = http.createServer((req,res)=>{
   assert(accepted instanceof Socket && accepted.readable && accepted.writable);
   const data=[]; req.on('data',b=>data.push(b));
   req.on('end',()=>{
+    assert.strictEqual(res._header, null);
     res.writeHead(201,{'X-From':'api','Set-Cookie':['a=1','b=2']});
+    assert(res._header.startsWith('HTTP/1.1 201 Created\r\nX-From: api\r\n'));
     res.write(req.method+' '+req.url+' '+req.headers['x-req']+' ');
+    // Compression middleware checks this again in its end wrapper.
+    if (!res._header) res._implicitHeader();
     res.end(Buffer.concat(data));
   });
 });

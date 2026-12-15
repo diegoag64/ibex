@@ -573,12 +573,14 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             entry_line_offset,
             entry_raw_source,
         )?;
-        // @ref LLP 0019.003#6-source-loader — only trusted source CommonJS
-        // may lift constant wrapper bodies into the lexical caller.
+        // @ref LLP 0019.003#6-source-loader — only a trusted file host
+        // can compile direct eval against the caller's live bindings.
         let source = if let Some(loader) = resolver.source_loader()
-            && (is_cjs || detect)
             && self.opts.admit_policy.is_none()
-            && let Some(rewritten) = crate::cjs::wrappers::lift(source, loader, &self.opts.limits)
+            && self.opts.package_policy.is_none()
+            && let Some(rewritten) = crate::eval::lift(
+                source, loader, ty.with_unambiguous(detect), &self.opts.limits,
+            )
         {
             self.allocator.alloc_str(&rewritten)
         } else {

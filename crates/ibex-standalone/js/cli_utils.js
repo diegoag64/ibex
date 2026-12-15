@@ -103,6 +103,20 @@ export function init(host, handle, listenerAccess, comparisons) {
     return String(str).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
   }
   function styleText(_fmt, str) { return String(str); }
+  const errorProto = Error.prototype;
+  const customInspect = Symbol.for("nodejs.util.inspect.custom");
+  const errorFormatter = Object.getOwnPropertyDescriptor(errorProto,customInspect)?.get;
+  function inspectHook(value) {
+    const hook = host.inspectHook(value,customInspect);
+    if (hook !== undefined || !errorFormatter || !host.isNativeError(value)) return hook;
+    // Only the preinstalled getter may run. A shadowing property, even
+    // one set to undefined, suppresses the inherited formatter.
+    for (let obj = value, i = 0; obj && i < 32; i++, obj = Object.getPrototypeOf(obj)) {
+      if (host.isProxy(obj)) return;
+      if (obj === errorProto) return errorFormatter();
+      if (Object.hasOwn(obj,customInspect)) return;
+    }
+  }
   function utilInspect(val, opts, depth, colors) {
     if (opts && typeof opts === "object") {
       depth = opts.depth;
@@ -112,7 +126,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     const length = opts?.maxStringLength;
     if (host.inspectHook && opts?.customInspect !== false && val != null &&
         (typeof val === "object" || typeof val === "function")) {
-      const fn = host.inspectHook(val,utilInspect.custom);
+      const fn = inspectHook(val);
       if (typeof fn === "function" && fn !== utilInspect) {
         const result = Reflect.apply(fn,val,[depth === undefined ? 2 : depth,
           {depth:2,colors:!!colors,stylize:String,...opts},utilInspect]);
@@ -125,7 +139,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     return colors ? text.replace(/\x1b\[(\d+)m([^\x1b]*)\x1b\[0m/g,
       (_,code,s)=>"\x1b["+code+"m"+s+"\x1b["+(code==="1"?"22":"39")+"m") : text;
   }
-  utilInspect.custom = Symbol.for("nodejs.util.inspect.custom");
+  utilInspect.custom = customInspect;
   function utilFormat(...args) {
     return formatWithOptions({}, ...args);
   }

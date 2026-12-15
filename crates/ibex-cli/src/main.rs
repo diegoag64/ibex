@@ -754,7 +754,7 @@ fn main() {
                 .map_err(|e| e.to_string())
             });
         }
-        vm.eval_compiler = Some(Box::new(|vm, src| {
+        vm.eval_compiler = Some(|vm, src| {
             let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default())
                 .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
             vm.run_module(ibc).map_err(|e| match e {
@@ -769,7 +769,7 @@ fn main() {
                 }
                 other => vm.make_type_error(&other.to_string()),
             })
-        }));
+        });
     }
 
     #[cfg(feature = "inspect")]

@@ -37,8 +37,11 @@ standalone host has the explicit scope trade below.
   LLP 0019.003).** To serve development imports, let trusted source files
   decode one quoted string through `eval`. Retire standalone's eager stdin
   delivery and separate chunk decoder. Dev servers use ordinary Readable
-  demand instead. Keep execution of code through standalone `eval`, embedded
-  compilation and compiler-bearing packaged stubs out.
+  demand instead. **Scope trade (2026-12-14, LLP 0019.003).** To run Next.js
+  edge modules and libraries that generate closures, allow executable
+  `eval` in trusted standalone source files. Retire the quoted-token
+  decoder and the special compiler rewrite for generated parameter lists.
+  Keep runtime compilation out of embedded hosts and packaged stubs.
 - **A Contract interpreter.** Open as a future question with low confidence; do not design
   or complicate the JS VM for Contract execution unless proven worthwhile.
 - **Lazy `RecordView` proxy objects for Contract rows.** Eagerly materialize small flat rows

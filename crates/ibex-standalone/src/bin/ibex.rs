@@ -67,6 +67,7 @@ Run Options:
   --no-warnings              Silence warning output while retaining warning events
   --pending-deprecation      Include pending deprecation warnings in dependencies
   --env-file=FILE            Load environment defaults before preloads (repeatable)
+  --max-old-space-size=MiB   Set the source VM heap budget within its address space
   --env-file-if-exists=FILE  Continue if the environment file is missing
   --unhandled-rejections=MODE  throw (default), strict, warn, warn-with-error-code or none
   --experimental-import-meta-resolve
@@ -289,6 +290,12 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve"
             | "--no-warnings" | "--pending-deprecation" => preloads.push(arg.to_owned()),
             flag if require_module_flag(flag).is_some() => preloads.push(arg.to_owned()),
+            flag if heap_flag(flag) => {
+                if !valid_heap_size(flag) {
+                    return Ok(CliCommand::InvalidNodeOption(format!("bad option: {flag}")));
+                }
+                preloads.push(flag.to_owned());
+            }
             flag if flag.starts_with("--env-file") => {
                 if let Err(message) = parse_env_file(args, &mut i, &mut preloads) {
                     return Ok(CliCommand::InvalidNodeOption(message));
@@ -865,17 +872,7 @@ fn execute_run(opts: RunOpts) -> i32 {
     }
     argv.extend(opts.run_args);
 
-    let cfg = VmConfig {
-        lockdown: false,
-        // @ref LLP 0019.003#6-source-loader — source builds retain plugin graphs and native buffers.
-        max_heap_bytes: if source_entry.is_some() {
-            256 * 1024 * 1024
-        } else {
-            ibex_heap::DEFAULT_MAX_HEAP_BYTES
-        },
-        ..VmConfig::default()
-    };
-    let mut vm = match Vm::new(cfg) {
+    let mut vm = match run_vm(&opts.preloads, live, source_entry.is_some()) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ibex: failed to initialize VM: {e}");

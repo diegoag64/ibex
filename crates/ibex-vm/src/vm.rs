@@ -198,9 +198,6 @@ pub struct Vm {
     pub(crate) capability_resolver: Option<Box<dyn crate::modules_rt::CapabilityResolver>>,
     /// A separate, opt-in compiler for global-scope Function bodies.
     pub function_compiler: Option<FunctionCompilerFn>,
-    /// Optional data-only decoder for a single quoted string. Has no VM access.
-    #[cfg(feature = "host-source-text")]
-    pub string_literal_decoder: Option<StringLiteralDecoderFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
@@ -481,8 +478,6 @@ impl Vm {
             runtime_profile: crate::modules_rt::RuntimeProfile::default(),
             capability_resolver: None,
             function_compiler: None,
-            #[cfg(feature = "host-source-text")]
-            string_literal_decoder: None,
             eval_compiler: None,
             profiler: None,
             locked_down: false,
