@@ -417,12 +417,15 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         let mut fast_inline = true;
         loop {
             self.skip_ws();
+            // @ref LLP 0007.012#22-tight-jsonparse-hot-loop-cratesibex-vmsrcjsonrs — different record types share the root shape
+            let first_key_byte = self.bytes.get(self.pos + 1).copied().unwrap_or(0);
+            let prediction_slot = (cur_shape as usize ^ usize::from(first_key_byte)) & (PRED - 1);
             // Shape-guided key prediction: inline word-wise memcmp on raw `"key":` skips scanning, FNV, and trans_cache!
             // Checks per-parse predictor first, then persistent cross-call `vm.caches.json_pred` (`LLP 0026`).
             // @ref LLP 0007.012#22-tight-jsonparse-hot-loop-cratesibex-vmsrcjsonrs — inline word-wise key compare & deferred shape write
             if fast_inline {
                 let mut matched_pred: Option<(usize, u32, u16)> = None;
-                let pred = self.key_pred[(cur_shape as usize) & (PRED - 1)];
+                let pred = self.key_pred[prediction_slot];
                 let plen = pred.raw_len as usize;
                 let rstart = pred.raw_start as usize;
                 if plen > 0
@@ -523,7 +526,7 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                 };
                 if let Some((next_shape, slot)) = hit {
                     if !had_escape && key_raw_len <= 64 && key_raw_start <= u32::MAX as usize {
-                        self.key_pred[(cur_shape as usize) & (PRED - 1)] = KeyPred {
+                        self.key_pred[prediction_slot] = KeyPred {
                             parent_shape: cur_shape,
                             raw_start: key_raw_start as u32,
                             next_shape,
