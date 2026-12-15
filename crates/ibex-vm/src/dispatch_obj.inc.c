@@ -5,7 +5,7 @@
  * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — object/array slice
  */
 
-    OP_LABEL(OP_NEW_OBJECT, new_object) {
+    OP_LABEL(OP_NEW_OBJECT, new_object) { void *successor = jt[ip[OP_LEN_NEW_OBJECT]];
         uint8_t dst = ip[1];
         uint16_t cap = ip[2] < 4 ? 4 : ip[2];
         uint32_t sz = (16u + (uint32_t)cap * 4u + 7u) & ~7u;
@@ -24,20 +24,20 @@
             uint32_t *slots = (uint32_t *)(p + 16);
             for (uint16_t _i = 0; _i < cap; _i++) slots[_i] = SV_EMPTY;
             regs[dst] = PTAG_OBJECT | (uint64_t)off;
-            NEXT_AT(ip + OP_LEN_NEW_OBJECT);
+            do { ip += OP_LEN_NEW_OBJECT; goto *successor; } while (0);
         }
         PREP_SLOW();
         uint64_t r = ibex_slow_new_object(vm, cap);
         CHECK_SLOW_STATUS();
         regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_NEW_OBJECT);
+        do { ip += OP_LEN_NEW_OBJECT; goto *successor; } while (0);
     }
 
     OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER, new_object_buf) { sh_u32 = rd_u16(ip + 2); goto L_new_object_buf_body; }
     OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) { sh_u32 = ip[2]; goto L_new_object_buf_body; }
 
     OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
-    OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
+    OP_LABEL(OP_GET_BY_ID8, get_by_id8) { void *successor = jt[ip[OP_LEN_GET_BY_ID8]];
         /* @ref LLP 0030.002#2 — x86-64 JIT builds share the four-way
          * probe so a getter, overflow or miss never repeats the lookup. */
 #if !defined(IBEX_JIT) || !defined(__x86_64__)
@@ -62,7 +62,7 @@
                         uint32_t sv; memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)sl * 4u, 4);
                         if (__builtin_expect(sv != SV_EMPTY, 1)) {
                             regs[dst] = unpack_sv(cage, sv);
-                            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+                            do { ip += OP_LEN_GET_BY_ID8; goto *successor; } while (0);
                         }
                     }
                 }
@@ -73,7 +73,7 @@
     }
 
     OP_LABEL(OP_PUT_BY_ID, put_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_PUT_BY_ID; goto L_put_by_id_body; }
-    OP_LABEL(OP_PUT_BY_ID8, put_by_id8) {
+    OP_LABEL(OP_PUT_BY_ID8, put_by_id8) { void *successor = jt[ip[OP_LEN_PUT_BY_ID8]];
         uint8_t obj_r = ip[1], val_r = ip[2];
         uint64_t ov = regs[obj_r], vv = regs[val_r];
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -97,7 +97,7 @@
                         if (__builtin_expect(try_pack_sv_fast(vm, cage, vv, &sv), 1)) {
                             memcpy(obj + OFF_OBJ_SLOTS + (size_t)sl * 4u, &sv, 4);
                             check_write_barrier(vm, cage, obj_off, sv);
-                            NEXT_AT(ip + OP_LEN_PUT_BY_ID8);
+                            do { ip += OP_LEN_PUT_BY_ID8; goto *successor; } while (0);
                         }
                     }
                 }
@@ -111,7 +111,7 @@
     OP_LABEL(OP_PUT_BY_IDX, put_by_idx) { sh_u32 = ip[3]; sh_next = ip + OP_LEN_PUT_BY_IDX; goto L_put_by_idx_body; }
     OP_LABEL(OP_PUT_BY_IDX16, put_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_PUT_BY_IDX16; goto L_put_by_idx_body; }
 
-    OP_LABEL(OP_GET_BY_VAL, get_by_val) {
+    OP_LABEL(OP_GET_BY_VAL, get_by_val) { void *successor = jt[ip[OP_LEN_GET_BY_VAL]];
         uint8_t dst = ip[1], obj_r = ip[2], key_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r];
         /* IEEE-754 bits < 0x41e0000000000000 <=> finite +0.0 <= kd < 2^31 (excludes NaN, -0, neg, >=2^31, all tags).
@@ -135,12 +135,12 @@
                             if ((meta >> 16) == 0u) {
                                 double dv; memcpy(&dv, st + 16 + (size_t)idx * 8u, 8);
                                 regs[dst] = f64_to_u64(dv);
-                                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                                do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                             } else {
                                 uint32_t sv; memcpy(&sv, st + 16 + (size_t)idx * 4u, 4);
                                 if (__builtin_expect(sv == SV_EMPTY, 0)) goto L_get_by_val_slow;
                                 regs[dst] = unpack_sv(cage, sv);
-                                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                                do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                             }
                         }
                     }
@@ -148,13 +148,13 @@
                     uint64_t tv;
                     if (__builtin_expect(inline_ta_get(vm, cage, obj, meta, idx, &tv), 1)) {
                         regs[dst] = tv;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                        do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                     }
                 } else if (kind == CELL_OBJECT && (meta & FLAG_OBJ_NON_CONFIG) != 0u && idx < 16u) {
                     uint64_t av;
                     if (ibex_try_get_args_idx(vm, cage, obj, meta, len, idx, &av)) {
                         regs[dst] = av;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                        do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                     }
                 }
             }
@@ -164,7 +164,7 @@
                 memcpy(&aproto, obj + 8, 4); memcpy(&aprops, obj + 16, 4);
                 if (aproto == vm->array_proto && aprops == 0u) {
                     regs[dst] = ETAG_UNDEFINED;
-                    NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                    do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                 }
             }
             if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7fff0000u) {
@@ -173,7 +173,7 @@
                     uint64_t val;
                     if (inline_by_val_get_read(cage, obj, meta >> 16, be, &val)) {
                         regs[dst] = val;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                        do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                     }
                 }
             } else if ((meta & 0xffu) == CELL_PROXY) {
@@ -200,7 +200,7 @@
                         uint32_t cp = vm->ascii_chars[cu];
                         if (__builtin_expect(cp != 0u, 1)) {
                             regs[dst] = PTAG_STRING | (uint64_t)cp;
-                            NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                            do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                         }
                     }
                 }
@@ -216,21 +216,21 @@
                     uint64_t val;
                     if (__builtin_expect(inline_by_val_get_read(cage, obj, meta >> 16, be, &val), 1)) {
                         regs[dst] = val;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                        do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                     }
                 } else if (__builtin_expect(sh != 0u && sh == vm->null_proto_shape_id, 0)) {
                     /* @ref LLP 0007.027#3-settled-design — post-miss empty Object.create(null) fast path */
                     uint32_t op; memcpy(&op, obj + 12, 4);
                     if (op == 0u) {
                         regs[dst] = ETAG_UNDEFINED;
-                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                        do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                     }
                 }
             } else if ((meta & 0xffu) == CELL_ARRAY) {
                 uint64_t av;
                 if (ibex_try_get_arr_str_idx(vm, cage, obj, meta, kv, &av)) {
                     regs[dst] = av;
-                    NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                    do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
                 }
             } else if ((meta & 0xffu) == CELL_PROXY) {
                 slow_this = ov; slow_callee = kv; slow_dst = dst;
@@ -246,7 +246,7 @@
             uint64_t sv_v;
             if (ibex_try_get_by_val_sym(vm, cage, ov, kv, &sv_v)) {
                 regs[dst] = sv_v;
-                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
             }
         }
     L_get_by_val_slow:
@@ -254,24 +254,24 @@
             uint64_t bv;
             if (__builtin_expect(ibex_try_get_by_val_bool_str(vm, cage, kv, &bv), 1)) {
                 regs[dst] = bv;
-                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
             }
         }
         if (((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS)) {
             uint64_t iv;
             if (__builtin_expect(ibex_try_get_by_val_int_fast(vm, cage, ov, kv, &iv), 1)) {
                 regs[dst] = iv;
-                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
             }
         }
         PREP_SLOW();
         uint64_t r = ibex_slow_get_by_val(vm, ov, kv);
         CHECK_SLOW_STATUS();
         regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+        do { ip += OP_LEN_GET_BY_VAL; goto *successor; } while (0);
     }
 
-    OP_LABEL(OP_PUT_BY_VAL, put_by_val) {
+    OP_LABEL(OP_PUT_BY_VAL, put_by_val) { void *successor = jt[ip[OP_LEN_PUT_BY_VAL]];
         uint8_t obj_r = ip[1], key_r = ip[2], val_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r], vv = regs[val_r];
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
@@ -285,7 +285,7 @@
                 uint32_t kind = meta & 0xffu;
                 if (kind == CELL_TYPED_ARRAY) {
                     if (__builtin_expect(inline_ta_put(vm, cage, obj, meta, idx, vv), 1)) {
-                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                        do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
                     }
                 } else if (kind == CELL_ARRAY && (meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u) {
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
@@ -296,23 +296,23 @@
                         if (idx < da_len) {
                             double dv = u64_to_f64(vv);
                             memcpy(cage + st_off + 16 + (size_t)idx * 8u, &dv, 8);
-                            NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                            do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
                         }
                     } else if (ek == 1u || ek == 2u) {
                         if (__builtin_expect(inline_arr_sv_put_fast(vm, cage, obj, ek, st_off, idx, vv), 1)) {
-                            NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                            do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
                         }
                     }
                 }
             } else if (idx == len && (meta & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY) {
                 if (ibex_try_put_arr_append(vm, cage, (uint32_t)ov, obj, meta, len, vv)) {
-                    NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
                 }
             }
             if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7fff0000u) {
                 const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_put, len, 0x80000000u | idx);
                 if (be != NULL && inline_by_val_put_apply(vm, cage, (uint32_t)ov, obj, meta, be, vv)) {
-                    NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
                 }
             } else if ((meta & 0xffu) == CELL_PROXY) {
                 slow_this = ov; slow_callee = kv; slow_abuf[0] = vv;
@@ -328,11 +328,11 @@
                 uint32_t kptr = (uint32_t)kv;
                 const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_put, sh, kptr);
                 if (__builtin_expect(be != NULL && inline_by_val_put_apply(vm, cage, obj_off, obj, meta, be, vv), 1)) {
-                    NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
                 }
             } else if ((meta & 0xffu) == CELL_ARRAY && (meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u) {
                 if (ibex_try_put_arr_str_idx(vm, cage, obj, meta, kv, vv)) {
-                    NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                    do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
                 }
             } else if ((meta & 0xffu) == CELL_PROXY) {
                 slow_this = ov; slow_callee = kv; slow_abuf[0] = vv;
@@ -348,7 +348,7 @@
                 uint32_t meta = (uint32_t)ohdr;
                 if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                     if (inline_mega_put_key(vm, cage, obj_off, obj, meta, (uint32_t)(ohdr >> 32), sym_id | 0x80000000u, vv)) {
-                        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                        do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
                     }
                 } else if ((meta & 0xffu) == CELL_PROXY) {
                     slow_this = ov; slow_callee = kv; slow_abuf[0] = vv;
@@ -360,7 +360,7 @@
     L_put_by_val_slow:
         if (((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS)) {
             if (__builtin_expect(ibex_try_put_by_val_int_fast(vm, cage, ov, kv, vv), 1)) {
-                NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+                do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
             }
         }
         PREP_SLOW();
@@ -371,7 +371,7 @@
             if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
             return vm->status;
         }
-        NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+        do { ip += OP_LEN_PUT_BY_VAL; goto *successor; } while (0);
     }
 
     OP_LABEL(OP_NEW_ARRAY, new_array) { sh_u32 = rd_u16(ip + 2); sh_next = ip + OP_LEN_NEW_ARRAY; goto L_new_array_body; }
@@ -379,7 +379,7 @@
     OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER, new_array_buf) { sh_u32 = rd_u16(ip + 2); goto L_new_array_buf_body; }
     OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER8, new_array_buf8) { sh_u32 = ip[2]; goto L_new_array_buf_body; }
 
-    OP_LABEL(OP_ARRAY_PUSH, array_push) {
+    OP_LABEL(OP_ARRAY_PUSH, array_push) { void *successor = jt[ip[OP_LEN_ARRAY_PUSH]];
         uint64_t av = regs[ip[1]], vv = regs[ip[2]];
         if (__builtin_expect((av & PTAG_MASK) == PTAG_OBJECT, 1)) {
             uint32_t arr_off = (uint32_t)av;
@@ -400,11 +400,11 @@
                         memcpy(da + 16 + (size_t)len * 8u, &d, 8);
                         memcpy(da + 8, &nlen, 4);
                         memcpy(ar + 4, &nlen, 4);
-                        NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
+                        do { ip += OP_LEN_ARRAY_PUSH; goto *successor; } while (0);
                     }
                 } else if (ek == 0u && len == 0u) {
                     if (ibex_try_array_push_empty_sv(vm, cage, arr_off, ar, meta, vv)) {
-                        NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
+                        do { ip += OP_LEN_ARRAY_PUSH; goto *successor; } while (0);
                     }
                 } else if (st_off != 0u && ek != 0u) {
                     uint8_t *sva = cage + st_off;
@@ -421,21 +421,21 @@
                         memcpy(sva + 8, &nlen, 4);
                         memcpy(ar + 4, &nlen, 4);
                         check_write_barrier(vm, cage, st_off, sv);
-                        NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
+                        do { ip += OP_LEN_ARRAY_PUSH; goto *successor; } while (0);
                     }
                 }
                 if (ibex_try_array_push_grow_1(vm, cage, arr_off, ar, meta, len, st_off, vv)) {
-                    NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
+                    do { ip += OP_LEN_ARRAY_PUSH; goto *successor; } while (0);
                 }
             }
         }
         PREP_SLOW();
         (void)ibex_slow_array_push(vm, av, vv);
         CHECK_SLOW_STATUS();
-        NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
+        do { ip += OP_LEN_ARRAY_PUSH; goto *successor; } while (0);
     }
 
-    OP_LABEL(OP_GET_LENGTH, get_length) {
+    OP_LABEL(OP_GET_LENGTH, get_length) { void *successor = jt[ip[OP_LEN_GET_LENGTH]];
         uint64_t ov = regs[ip[2]];
         if ((ov & PTAG_MASK) == PTAG_OBJECT) {
             uint8_t *obj = cage + (uint32_t)ov;
@@ -445,14 +445,14 @@
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                 regs[ip[1]] = u;
-                NEXT_AT(ip + OP_LEN_GET_LENGTH);
+                do { ip += OP_LEN_GET_LENGTH; goto *successor; } while (0);
             }
             if (kind == CELL_OBJECT) {
                 uint64_t lv;
                 int lr = ibex_try_obj_get_length(vm, cage, obj, meta, &lv);
                 if (lr == 1) {
                     regs[ip[1]] = lv;
-                    NEXT_AT(ip + OP_LEN_GET_LENGTH);
+                    do { ip += OP_LEN_GET_LENGTH; goto *successor; } while (0);
                 } else if (lr == 2) {
                     slow_callee = lv; slow_this = ov; slow_dst = ip[1]; slow_ret_ip = ip + OP_LEN_GET_LENGTH;
                     goto L_call_getter_slow;
@@ -471,7 +471,7 @@
                         uint32_t len; memcpy(&len, obj + 4, 4);
                         double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                         regs[ip[1]] = u;
-                        NEXT_AT(ip + OP_LEN_GET_LENGTH);
+                        do { ip += OP_LEN_GET_LENGTH; goto *successor; } while (0);
                     }
                 }
             }
@@ -479,7 +479,7 @@
             uint32_t len; memcpy(&len, cage + (uint32_t)ov + 4, 4);
             double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
             regs[ip[1]] = u;
-            NEXT_AT(ip + OP_LEN_GET_LENGTH);
+            do { ip += OP_LEN_GET_LENGTH; goto *successor; } while (0);
         }
         PREP_SLOW();
         /* @ref LLP 0032.003#2.1 — the first read must enter the same getter frame as a cache hit. */
@@ -491,10 +491,10 @@
             goto L_call_getter_slow;
         }
         regs[ip[1]] = r;
-        NEXT_AT(ip + OP_LEN_GET_LENGTH);
+        do { ip += OP_LEN_GET_LENGTH; goto *successor; } while (0);
     }
 
-    OP_LABEL(OP_PUT_OWN_BY_SLOT, put_own_slot) {
+    OP_LABEL(OP_PUT_OWN_BY_SLOT, put_own_slot) { void *successor = jt[ip[OP_LEN_PUT_OWN_BY_SLOT]];
         uint8_t obj_r = ip[1], slot = ip[2], val_r = ip[3];
         uint64_t ov = regs[obj_r];
         uint64_t vv = regs[val_r];
@@ -507,35 +507,35 @@
                 obj_off = (uint32_t)regs[obj_r];
                 memcpy(cage + obj_off + 16 + (size_t)slot * 4u, &sv, 4);
                 check_write_barrier(vm, cage, obj_off, sv);
-                NEXT_AT(ip + OP_LEN_PUT_OWN_BY_SLOT);
+                do { ip += OP_LEN_PUT_OWN_BY_SLOT; goto *successor; } while (0);
             }
         }
         PREP_SLOW();
         (void)ibex_slow_put_own_slot(vm, ov, slot, vv);
         CHECK_SLOW_STATUS();
-        NEXT_AT(ip + OP_LEN_PUT_OWN_BY_SLOT);
+        do { ip += OP_LEN_PUT_OWN_BY_SLOT; goto *successor; } while (0);
     }
 
-    OP_LABEL(OP_NEW_OBJECT_WITH_PROTO, new_object_proto) {
+    OP_LABEL(OP_NEW_OBJECT_WITH_PROTO, new_object_proto) { void *successor = jt[ip[OP_LEN_NEW_OBJECT_WITH_PROTO]];
         PREP_SLOW();
         uint64_t r = ibex_slow_new_object_proto(vm, regs[ip[2]], ip[3]);
         CHECK_SLOW_STATUS();
         regs[ip[1]] = r;
-        NEXT_AT(ip + OP_LEN_NEW_OBJECT_WITH_PROTO);
+        do { ip += OP_LEN_NEW_OBJECT_WITH_PROTO; goto *successor; } while (0);
     }
-    OP_LABEL(OP_DELETE_BY_ID, delete_by_id) {
+    OP_LABEL(OP_DELETE_BY_ID, delete_by_id) { void *successor = jt[ip[OP_LEN_DELETE_BY_ID]];
         PREP_SLOW();
         uint32_t r = ibex_slow_delete_by_id(vm, regs[ip[2]], rd_u16(ip + 3));
         CHECK_SLOW_STATUS();
         regs[ip[1]] = ETAG_BOOL | r;
-        NEXT_AT(ip + OP_LEN_DELETE_BY_ID);
+        do { ip += OP_LEN_DELETE_BY_ID; goto *successor; } while (0);
     }
-    OP_LABEL(OP_DELETE_BY_VAL, delete_by_val) {
+    OP_LABEL(OP_DELETE_BY_VAL, delete_by_val) { void *successor = jt[ip[OP_LEN_DELETE_BY_VAL]];
         PREP_SLOW();
         uint32_t r = ibex_slow_delete_by_val(vm, regs[ip[2]], regs[ip[3]]);
         CHECK_SLOW_STATUS();
         regs[ip[1]] = ETAG_BOOL | r;
-        NEXT_AT(ip + OP_LEN_DELETE_BY_VAL);
+        do { ip += OP_LEN_DELETE_BY_VAL; goto *successor; } while (0);
     }
     OP_LABEL(OP_REQUIRE_OBJECT, require_object) {
         uint64_t v = regs[ip[1]];
@@ -552,14 +552,14 @@
         if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
         return vm->status;
     }
-    OP_LABEL(OP_DEFINE_OWN, define_own) {
+    OP_LABEL(OP_DEFINE_OWN, define_own) { void *successor = jt[ip[OP_LEN_DEFINE_OWN]];
         /* @ref LLP 0007.026#3-settled-design — shared C CreateDataProperty fast path for flags == 0x1c */
         if (__builtin_expect(ip[4] == 0x1cu
             && ibex_try_create_data_prop_fast(vm, cage, regs[ip[1]], regs[ip[2]], regs[ip[3]]), 1)) {
-            NEXT_AT(ip + OP_LEN_DEFINE_OWN);
+            do { ip += OP_LEN_DEFINE_OWN; goto *successor; } while (0);
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         ibex_slow_define_own(vm, regs[ip[1]], regs[ip[2]], regs[ip[3]], ip[4]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
-        NEXT_AT(ip + OP_LEN_DEFINE_OWN);
+        do { ip += OP_LEN_DEFINE_OWN; goto *successor; } while (0);
     }
