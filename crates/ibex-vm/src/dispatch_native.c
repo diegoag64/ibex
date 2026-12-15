@@ -9,6 +9,18 @@
 extern int ibex_try_replace_ascii_suffix(VmState *vm, uint8_t *cage, const RegExpFastEntry *fe,
     uint64_t source, const uint8_t *bytes, uint32_t len, uint64_t replacement, uint64_t *out);
 
+extern uint32_t ibex_format_f64(double n, uint8_t *out);
+
+/* Out-of-line nursery allocator for non-i32 ECMA-262 Number::toString(10), isolating the
+ * 32-byte floating-point buffer from the inline i32 String(x) path's 12-byte buffer.
+ * Callers must check !vm->gc_stress before invoking. */
+__attribute__((noinline)) int ibex_fmt_f64_nursery(VmState *vm, uint8_t *cage, double d, uint64_t *out_res) {
+    IBEX_ASSERT(!vm->gc_stress);
+    uint8_t buf[32];
+    uint32_t len = ibex_format_f64(d, buf);
+    if (__builtin_expect(len == 0u || len > 32u, 0)) return 0;
+    return inline_alloc_ascii_nursery(vm, cage, buf, len, out_res);
+}
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
 static inline int ibex_try_str_indexof_1_inline(
@@ -1382,40 +1394,10 @@ static __attribute__((noinline)) int ibex_try_call_native_fast_tail(
             return 1;
         }
     } else if (bid == BID_NUMBER_TO_STRING && slow_this < FIRST_TAG_BITS && !vm->gc_stress) {
-        /* Number.prototype.toString(radix=10) C fast path for 32-bit integers */
+        /* Number.prototype.toString(radix=10) shares String(number) nursery fast path. */
         int ok_r10 = (slow_argc == 0u || slow_args[0] == ETAG_UNDEFINED);
         if (!ok_r10 && slow_args[0] < FIRST_TAG_BITS && u64_to_f64(slow_args[0]) == 10.0) ok_r10 = 1;
-        if (ok_r10) {
-            double d = u64_to_f64(slow_this);
-            if (d >= -2147483648.0 && d <= 2147483647.0) {
-                int32_t iv = (int32_t)d;
-                if ((double)iv == d) {
-                    if (iv >= 0 && iv <= 9 && vm->ascii_chars[(uint8_t)('0' + iv)] != 0u) {
-                        *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[(uint8_t)('0' + iv)];
-                        return 1;
-                    }
-                    char buf[12];
-                    uint32_t pos = 12u;
-                    uint32_t n = (iv < 0) ? (uint32_t)(-(int64_t)iv) : (uint32_t)iv;
-                    do { buf[--pos] = (char)('0' + (n % 10u)); n /= 10u; } while (n != 0u);
-                    if (iv < 0) buf[--pos] = '-';
-                    uint32_t nlen = 12u - pos;
-                    uint32_t sz = (16u + nlen + 7u) & ~7u;
-                    if (__builtin_expect(vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
-                        uint32_t off = vm->nursery_ptr;
-                        vm->nursery_ptr = off + sz;
-                        uint8_t *dst = cage + off;
-                        uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)nlen << 32);
-                        uint64_t hdr1 = (uint64_t)nlen << 32;
-                        memcpy(dst, &hdr0, 8);
-                        memcpy(dst + 8, &hdr1, 8);
-                        memcpy(dst + 16, buf + pos, nlen);
-                        *out_res = PTAG_STRING | (uint64_t)off;
-                        return 1;
-                    }
-                }
-            }
-        }
+        if (ok_r10 && inline_try_string_ctor_fast(vm, cage, &slow_this, 1u, out_res)) return 1;
     }
     return 0;
 }

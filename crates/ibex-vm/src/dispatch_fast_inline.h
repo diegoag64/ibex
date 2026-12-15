@@ -909,7 +909,24 @@ static inline uint32_t inline_fmt_i32_ascii(int32_t v, uint8_t buf[12]) {
     return pos;
 }
 
-/* C nursery fast path for String(x) (BuiltinId 60, non-construct call). */
+/* Allocate a 1-byte inline ASCII string in the nursery (caller ensures !vm->gc_stress). */
+static inline int inline_alloc_ascii_nursery(
+    VmState *vm, uint8_t *cage, const uint8_t *src, uint32_t len, uint64_t *out_res
+) {
+    uint32_t sz = (16u + len + 7u) & ~7u;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
+    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+    uint8_t *dst = cage + off;
+    uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)len << 32), h1 = (uint64_t)len << 32, z = 0ull;
+    if (sz > 16u) memcpy(dst + sz - 8u, &z, 8);
+    memcpy(dst, &h0, 8); memcpy(dst + 8, &h1, 8);
+    if (len > 0u) memcpy(dst + 16, src, len);
+    *out_res = PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
+/* C nursery fast path for String(x) (BuiltinId 60, non-construct) and Number.prototype.toString(10). */
+extern int ibex_fmt_f64_nursery(VmState *vm, uint8_t *cage, double d, uint64_t *out_res);
 static inline int inline_try_string_ctor_fast(
     VmState *vm,
     uint8_t *cage,
@@ -917,16 +934,7 @@ static inline int inline_try_string_ctor_fast(
     uint32_t argc,
     uint64_t *out_res
 ) {
-    if (argc == 0u) {
-        if (!vm->gc_stress && vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= 16u) {
-            uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 16u;
-            uint64_t h0 = (uint64_t)CELL_STRING_INLINE, h1 = 0ull;
-            memcpy(cage + off, &h0, 8); memcpy(cage + off + 8, &h1, 8);
-            *out_res = PTAG_STRING | (uint64_t)off;
-            return 1;
-        }
-        return 0;
-    }
+    if (argc == 0u) return vm->gc_stress ? 0 : inline_alloc_ascii_nursery(vm, cage, NULL, 0u, out_res);
     uint64_t a0 = args[0];
     if ((a0 & PTAG_MASK) == PTAG_STRING) { *out_res = a0; return 1; }
     if (vm->gc_stress) return 0;
@@ -935,9 +943,9 @@ static inline int inline_try_string_ctor_fast(
     uint32_t len = 0u;
     if (a0 < FIRST_TAG_BITS) {
         double d = u64_to_f64(a0);
-        if (d >= -2147483647.0 && d <= 2147483647.0) {
+        if (__builtin_expect(d >= -2147483648.0 && d <= 2147483647.0, 1)) {
             int32_t iv = (int32_t)d;
-            if ((double)iv == d) {
+            if (__builtin_expect((double)iv == d, 1)) {
                 len = inline_fmt_i32_ascii(iv, buf);
                 if (len == 1u && vm->ascii_chars[buf[0]] != 0u) {
                     *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[buf[0]];
@@ -946,23 +954,13 @@ static inline int inline_try_string_ctor_fast(
                 src = buf;
             }
         }
+        if (!src) return ibex_fmt_f64_nursery(vm, cage, d, out_res);
     } else if (a0 == ETAG_TRUE) { src = (const uint8_t *)"true"; len = 4u; }
     else if (a0 == ETAG_FALSE) { src = (const uint8_t *)"false"; len = 5u; }
     else if (a0 == ETAG_NULL) { src = (const uint8_t *)"null"; len = 4u; }
     else if (a0 == ETAG_UNDEFINED) { src = (const uint8_t *)"undefined"; len = 9u; }
     if (src == NULL) return 0;
-    uint32_t sz = (16u + len + 7u) & ~7u;
-    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
-    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
-    uint8_t *dst = cage + off;
-    uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)len << 32);
-    uint64_t h1 = (uint64_t)len << 32;
-    uint64_t z = 0ull;
-    memcpy(dst + sz - 8u, &z, 8);
-    memcpy(dst, &h0, 8); memcpy(dst + 8, &h1, 8);
-    memcpy(dst + 16, src, len);
-    *out_res = PTAG_STRING | (uint64_t)off;
-    return 1;
+    return inline_alloc_ascii_nursery(vm, cage, src, len, out_res);
 }
 
 /* C nursery fast path for Array() / new Array() and Array(n) / new Array(n) when 0 <= n <= 64. */
