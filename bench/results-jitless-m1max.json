@@ -7342,5 +7342,353 @@
         ]
       }
     }
+  },
+  "instruction_encoding_and_dispatch_profiles": {
+    "candidate_source": "d2aabd7bd368a70e70305abb15fe8fb779652f76",
+    "runtime_sha256": "5eb2161836ff73f157b1ddece10f8c5eac7f3c155d59133b455e309574a179dc",
+    "encoded_size_method": "Walk each verified module and each function using ibex_bc::verify_module_header_rust, function_meta, function_code and Opcode::byte_len. Count shared instruction offsets once. The sum of instruction widths must equal header.code_len. Compute extra bytes by rounding each existing instruction length up to a multiple of four or eight and subtracting the current width. These are estimates of file size under padding alone. Branch relaxation, offset tables, changes to metadata, and resident memory are outside the calculation.",
+    "bytecode_sha256": {
+      "exact3-shop-page": "e5a04e5a0f6bae91fe2ee8b4e2da965e815b64767e52e74e114a9a20ace65b21",
+      "server-access-log": "7b4611eaebc078e53c88bc79181b9f4a2c78632e67991ad148dfbc41a633f5d4",
+      "server-position-feed": "1cf905512932e76264175ec0765d27a10ad49d82efe378f7494696170c941dab",
+      "react-tsx-native": "ce07a0bf1bd0ee414b29c53f38055145d68f46a6ac90b714fc9c46703f0aa93a",
+      "edge-api-hono": "6a767f7dc401a398b91d1d7f5f67bba7a9cd15565d74d6fad8f57546f156ab00",
+      "graphql-engine": "11887fb1deafd58f0bef3130072df541a8ed168df146ab6ab3c5ff7b76a30a91",
+      "react-dom-ssr": "8e3c4f61547c6a4b1144ee0b7225c3dfabb90fb5b32ddc44a33bac41fb3981ac",
+      "search-etl-minisearch": "63c84d2486376d6717fb7b6ff66cf8dccd46db11443d43c0d72939703097a467",
+      "css-linter-postcss": "46bdead7705aece9ce57d541fd5e485fc272913924c190a65313466ee5fc65d0",
+      "prettier-format-js": "c64b5300ebea62749231dd320150a6862213b0857bd55e215a4a427d15c039a8",
+      "async-sse-pipeline": "d862f00bb19711aca643bf717dde20c23fa4bf7db7d625992b88149a641ac405",
+      "protocols-msgpack-xml-csv": "bcf65ee6a91c9273e9fa76038d2aa972a7a12cd020dbc3c6b4adbdf527f41858",
+      "spatial-delaunay-rbush": "62637ed4ed8eab285630ef9d1308cca2348c1eddf77f873b4e35c7d499e57e4a"
+    },
+    "layout_by_app": {
+      "edge-api-hono": {
+        "module_bytes": 51449,
+        "distinct_instructions": 10174,
+        "instruction_bytes": 35438,
+        "extra_bytes_if_4_byte_aligned": 11626,
+        "extra_bytes_if_8_byte_aligned": 45954,
+        "instructions_over_eight_bytes": 0
+      },
+      "exact3-shop-page": {
+        "module_bytes": 2254,
+        "distinct_instructions": 322,
+        "instruction_bytes": 1146,
+        "extra_bytes_if_4_byte_aligned": 382,
+        "extra_bytes_if_8_byte_aligned": 1430,
+        "instructions_over_eight_bytes": 0
+      },
+      "graphql-engine": {
+        "module_bytes": 275244,
+        "distinct_instructions": 47406,
+        "instruction_bytes": 172889,
+        "extra_bytes_if_4_byte_aligned": 60175,
+        "extra_bytes_if_8_byte_aligned": 206359,
+        "instructions_over_eight_bytes": 0
+      },
+      "react-tsx-native": {
+        "module_bytes": 23829,
+        "distinct_instructions": 3993,
+        "instruction_bytes": 14655,
+        "extra_bytes_if_4_byte_aligned": 4957,
+        "extra_bytes_if_8_byte_aligned": 17289,
+        "instructions_over_eight_bytes": 0
+      },
+      "server-access-log": {
+        "module_bytes": 1508,
+        "distinct_instructions": 198,
+        "instruction_bytes": 718,
+        "extra_bytes_if_4_byte_aligned": 222,
+        "extra_bytes_if_8_byte_aligned": 866,
+        "instructions_over_eight_bytes": 0
+      },
+      "server-position-feed": {
+        "module_bytes": 1323,
+        "distinct_instructions": 167,
+        "instruction_bytes": 607,
+        "extra_bytes_if_4_byte_aligned": 165,
+        "extra_bytes_if_8_byte_aligned": 729,
+        "instructions_over_eight_bytes": 0
+      },
+      "async-sse-pipeline": {
+        "module_bytes": 8202,
+        "distinct_instructions": 1635,
+        "instruction_bytes": 5474,
+        "extra_bytes_if_4_byte_aligned": 1650,
+        "extra_bytes_if_8_byte_aligned": 7606,
+        "instructions_over_eight_bytes": 0
+      },
+      "css-linter-postcss": {
+        "module_bytes": 87220,
+        "distinct_instructions": 15529,
+        "instruction_bytes": 57291,
+        "extra_bytes_if_4_byte_aligned": 21445,
+        "extra_bytes_if_8_byte_aligned": 66941,
+        "instructions_over_eight_bytes": 0
+      },
+      "prettier-format-js": {
+        "module_bytes": 645997,
+        "distinct_instructions": 105510,
+        "instruction_bytes": 403611,
+        "extra_bytes_if_4_byte_aligned": 146817,
+        "extra_bytes_if_8_byte_aligned": 440469,
+        "instructions_over_eight_bytes": 0
+      },
+      "protocols-msgpack-xml-csv": {
+        "module_bytes": 142910,
+        "distinct_instructions": 21791,
+        "instruction_bytes": 80920,
+        "extra_bytes_if_4_byte_aligned": 26192,
+        "extra_bytes_if_8_byte_aligned": 93408,
+        "instructions_over_eight_bytes": 0
+      },
+      "react-dom-ssr": {
+        "module_bytes": 207415,
+        "distinct_instructions": 35056,
+        "instruction_bytes": 131587,
+        "extra_bytes_if_4_byte_aligned": 44149,
+        "extra_bytes_if_8_byte_aligned": 148861,
+        "instructions_over_eight_bytes": 0
+      },
+      "search-etl-minisearch": {
+        "module_bytes": 30086,
+        "distinct_instructions": 5568,
+        "instruction_bytes": 19542,
+        "extra_bytes_if_4_byte_aligned": 7658,
+        "extra_bytes_if_8_byte_aligned": 25002,
+        "instructions_over_eight_bytes": 0
+      },
+      "spatial-delaunay-rbush": {
+        "module_bytes": 36607,
+        "distinct_instructions": 7003,
+        "instruction_bytes": 25158,
+        "extra_bytes_if_4_byte_aligned": 7162,
+        "extra_bytes_if_8_byte_aligned": 30866,
+        "instructions_over_eight_bytes": 0
+      }
+    },
+    "profile_method": "Run the standard release under Xcode Time Profiler on the same M1 Max. Use the sustained app sources with the loop counts below. Hono runs its original 16 batches across nine fresh launches because it accumulates state. Every launch must return the existing six-workload check. Count Running samples of one millisecond from the target process. For leaf PCs inside the dispatch function, match Mach-O UUID and subtract the load address, add __TEXT vmaddr and round down to a four-byte boundary. Classification uses Apple otool -tvV and llvm-objdump --macho --function-starts=addrs. Sample shares describe PC locations and cannot predict the speedup of a new encoding.",
+    "profile_binary_uuid": "86935052-4325-3BF5-90A1-0A9A17FB5502",
+    "dispatch_virtual_address_interval": [
+      "0x1002224dc",
+      "0x100237230"
+    ],
+    "sample_fields": {
+      "samples": "All process samples, including native helpers and system libraries.",
+      "dispatch_function": "All samples within the dispatch function, overlapping the instruction categories.",
+      "dispatch_sequence": "An indirect br preceded by a handler-table ldr indexed from x28, that table load, or the associated preceding ldrb of w8 from x25 identified within eight instructions without an intervening register definition or branch.",
+      "other_bytecode_load": "Other load instructions addressed from bytecode PC register x25 within dispatch.",
+      "frame_register_load_store": "Other loads or stores addressed from the VM register frame x22 within dispatch.",
+      "other": "Every remaining sample in the target process."
+    },
+    "profile_program_batches": {
+      "edge-api-hono": 16,
+      "exact3-shop-page": 3300,
+      "graphql-engine": 45,
+      "react-tsx-native": 150,
+      "server-access-log": 1500,
+      "server-position-feed": 1100
+    },
+    "profile_source_sha256": {
+      "edge-api-hono": "c81d6dcc41dc54382bad844f664a722c755b30170a6697ce140217c2a04c6867",
+      "exact3-shop-page": "d2d3306bad4bf2eb86cacc8c372fd9f5ac5e5045a427aaec7777788aa3384765",
+      "graphql-engine": "e1ec8589dcda4aaeb50da35b50ff959e9ab02e3999b6d98d192404f7b961cbaf",
+      "react-tsx-native": "eb7d76247387f5abc266052be2f4f0c05389cb570d660473be2b4e6f986fdd69",
+      "server-access-log": "547c4bd2b537abafefcf4b7ffb4082f0df4ce9cc7c6588f6ac888bf1039d2548",
+      "server-position-feed": "c1d2e60c93cba3d591820b7f953428964a09fef82787c5c9a153c42a818063b2"
+    },
+    "profile_bytecode_sha256": {
+      "edge-api-hono": "5f632970e926670bcb4cd954e5e101350d86866c1a82b14f2bd653494785abf9",
+      "exact3-shop-page": "6f1a73f3f983908661f0cbe338f0a39584928b228a32a2d80052d850a4e10cad",
+      "graphql-engine": "0d3288ebd5a919e964238e87a827a2c9cb4ea03b3c030cbe157641c1d7609b29",
+      "react-tsx-native": "8a4d8ae18e9e6883e5bc2ab4bb87161221027646a831e27f5830691db9b3a733",
+      "server-access-log": "21bf4faefceb5204f797873556eda52af848101e2435fb8d81b772ad49ec968a",
+      "server-position-feed": "b7157a18a53330c7a060e35d8839ae390f246f00ccd58c94ebe0742997d40ad7"
+    },
+    "profile_checks": {
+      "exact3-shop-page": "1834000098",
+      "server-access-log": "306537848",
+      "server-position-feed": "-994722320",
+      "react-tsx-native": "patches=3258 html=79050 snap=205 tick=25",
+      "edge-api-hono": "ok=300 err=60 bytes=136475 db=1040",
+      "graphql-engine": "nodes=684 err=0 bytes=216600"
+    },
+    "sample_counts": {
+      "edge-api-hono": {
+        "samples": 1456,
+        "dispatch_function": 581,
+        "other_bytecode_load": 56,
+        "frame_register_load_store": 51,
+        "dispatch_sequence": 98,
+        "other": 1251
+      },
+      "exact3-shop-page": {
+        "samples": 1119,
+        "dispatch_function": 563,
+        "other_bytecode_load": 41,
+        "dispatch_sequence": 156,
+        "frame_register_load_store": 47,
+        "other": 875
+      },
+      "graphql-engine": {
+        "samples": 5173,
+        "dispatch_function": 4048,
+        "other_bytecode_load": 638,
+        "dispatch_sequence": 723,
+        "frame_register_load_store": 405,
+        "other": 3407
+      },
+      "react-tsx-native": {
+        "samples": 3960,
+        "dispatch_function": 2468,
+        "other_bytecode_load": 259,
+        "dispatch_sequence": 438,
+        "frame_register_load_store": 208,
+        "other": 3055
+      },
+      "server-access-log": {
+        "samples": 1416,
+        "dispatch_function": 321,
+        "dispatch_sequence": 54,
+        "frame_register_load_store": 26,
+        "other_bytecode_load": 9,
+        "other": 1327
+      },
+      "server-position-feed": {
+        "samples": 1882,
+        "dispatch_function": 660,
+        "dispatch_sequence": 151,
+        "other_bytecode_load": 55,
+        "frame_register_load_store": 56,
+        "other": 1620
+      }
+    },
+    "sample_counts_per_trace": {
+      "edge-api-hono": [
+        {
+          "samples": 99,
+          "dispatch_function": 42,
+          "other_bytecode_load": 6,
+          "frame_register_load_store": 3,
+          "dispatch_sequence": 5,
+          "other": 85
+        },
+        {
+          "samples": 97,
+          "dispatch_function": 35,
+          "dispatch_sequence": 5,
+          "other_bytecode_load": 5,
+          "frame_register_load_store": 5,
+          "other": 82
+        },
+        {
+          "samples": 98,
+          "dispatch_function": 43,
+          "other_bytecode_load": 2,
+          "frame_register_load_store": 4,
+          "dispatch_sequence": 7,
+          "other": 85
+        },
+        {
+          "samples": 158,
+          "dispatch_function": 56,
+          "other_bytecode_load": 7,
+          "frame_register_load_store": 3,
+          "dispatch_sequence": 11,
+          "other": 137
+        },
+        {
+          "samples": 183,
+          "dispatch_function": 70,
+          "frame_register_load_store": 9,
+          "other_bytecode_load": 9,
+          "dispatch_sequence": 12,
+          "other": 153
+        },
+        {
+          "samples": 206,
+          "dispatch_function": 87,
+          "frame_register_load_store": 7,
+          "dispatch_sequence": 15,
+          "other_bytecode_load": 5,
+          "other": 179
+        },
+        {
+          "samples": 249,
+          "dispatch_function": 96,
+          "dispatch_sequence": 17,
+          "other_bytecode_load": 9,
+          "frame_register_load_store": 7,
+          "other": 216
+        },
+        {
+          "samples": 180,
+          "dispatch_function": 83,
+          "other_bytecode_load": 10,
+          "dispatch_sequence": 12,
+          "frame_register_load_store": 7,
+          "other": 151
+        },
+        {
+          "samples": 186,
+          "dispatch_function": 69,
+          "dispatch_sequence": 14,
+          "frame_register_load_store": 6,
+          "other_bytecode_load": 3,
+          "other": 163
+        }
+      ],
+      "exact3-shop-page": [
+        {
+          "samples": 1119,
+          "dispatch_function": 563,
+          "other_bytecode_load": 41,
+          "dispatch_sequence": 156,
+          "frame_register_load_store": 47,
+          "other": 875
+        }
+      ],
+      "graphql-engine": [
+        {
+          "samples": 5173,
+          "dispatch_function": 4048,
+          "other_bytecode_load": 638,
+          "dispatch_sequence": 723,
+          "frame_register_load_store": 405,
+          "other": 3407
+        }
+      ],
+      "react-tsx-native": [
+        {
+          "samples": 3960,
+          "dispatch_function": 2468,
+          "other_bytecode_load": 259,
+          "dispatch_sequence": 438,
+          "frame_register_load_store": 208,
+          "other": 3055
+        }
+      ],
+      "server-access-log": [
+        {
+          "samples": 1416,
+          "dispatch_function": 321,
+          "dispatch_sequence": 54,
+          "frame_register_load_store": 26,
+          "other_bytecode_load": 9,
+          "other": 1327
+        }
+      ],
+      "server-position-feed": [
+        {
+          "samples": 1882,
+          "dispatch_function": 660,
+          "dispatch_sequence": 151,
+          "other_bytecode_load": 55,
+          "frame_register_load_store": 56,
+          "other": 1620
+        }
+      ]
+    }
   }
 }
