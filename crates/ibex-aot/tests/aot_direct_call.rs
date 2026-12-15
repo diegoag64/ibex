@@ -70,7 +70,11 @@ fn compile_ts(src: &str) -> Vec<u8> {
 }
 
 fn run_interpreted(ibc: &[u8]) -> (String, u64) {
-    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    interpret_with_lockdown(ibc, true)
+}
+
+fn interpret_with_lockdown(ibc: &[u8], lockdown: bool) -> (String, u64) {
+    let mut vm = Vm::new(VmConfig { lockdown, ..Default::default() }).unwrap();
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_cb = Arc::clone(&logs);
     vm.print_sink = Some(Box::new(move |line| {
@@ -632,4 +636,160 @@ fn one_shot_aot_refuses_unpaid_join_before_the_following_print() {
     let paid = Command::new(&bin).args(["--fuel", "1024"]).output().unwrap();
     assert!(paid.status.success());
     assert_eq!(String::from_utf8_lossy(&paid.stdout).trim(), "1024");
+}
+
+fn check_chunks(ibc: &[u8], kind: &str, count: usize, lockdown: bool) {
+    let report = analyze_module_report(ibc).unwrap();
+    let matches = report
+        .functions
+        .iter()
+        .flat_map(|f| &f.counted_loops)
+        .filter(|lp| lp.kind == kind)
+        .count();
+    assert_eq!(matches, count);
+    let (expected, fuel) = interpret_with_lockdown(ibc, lockdown);
+    let dir = TempDir::new(kind);
+    let bin = dir.path().join(kind).with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for step in [0, 1, 2, 3, 4, 7, 16, 17, 29, 97] {
+        let mut cmd = Command::new(&bin);
+        if !lockdown {
+            cmd.arg("--no-lockdown");
+        }
+        if step > 0 {
+            cmd.arg("--step-fuel").arg(step.to_string());
+        }
+        if step == 17 {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let result = cmd.arg("--print-fuel").output().unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success() && !err.contains("runtime error"),
+            "{err}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout).trim(),
+            expected,
+            "step {step}"
+        );
+        let (used, pauses) = parse_fuel(&err);
+        assert_eq!(used, fuel, "step {step}");
+        assert_eq!(pauses, fuel.checked_div(step), "step {step}");
+    }
+}
+
+// @ref LLP 0031.018#guarded-chunk — every global and intrinsic can change between calls.
+#[test]
+fn numeric_call_chain_rechecks_bindings_and_resumes_at_exact_cost() {
+    let ibc = compile_ts(
+        r#"
+        function clip(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+        function norm(x, y, z, w) { const len = Math.sqrt(x*x + y*y + z*z + w*w); return clip(len, 0, 12); }
+        function run() {
+            let acc=0;
+            for(let i=0;i<49;i++) acc+=norm(i,1,2,3);
+            return acc;
+        }
+        function dist(x,y,z,w){return Math.sqrt(x*x+y*y+z*z+w*w);}
+        function sum(value) {
+            let acc=0;
+            for(let i=0;i<29;i++) acc+=dist(i,value,2,3);
+            return acc;
+        }
+        print(run(), run(), sum(-0), sum(NaN));
+        let log=0;
+        const x={valueOf(){log++;return 1;}};
+        print(sum(x),log);
+        const clampSaved=clip;
+        clip=function replacement(a,b,c){log++;return a;};
+        print(run(),log);
+        clip=clampSaved;
+        const saved=norm;
+        norm=function different(x,y,z,w){log++;return x;};
+        print(run(),log);
+        norm=saved;
+        print(run());
+        const m=Math;
+        try {
+            Math={get sqrt(){log++; return m.sqrt;}};
+            print(run(), log);
+            Math={sqrt(x){log++;return x;}};
+            print(run(), log);
+        } catch (e) {print(e.name);}
+    "#,
+    );
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches("/* numeric call chain */").count(), 2);
+    // Selective AOT may omit the nested leaf. The independent sqrt chain survives.
+    let mut mask = vec![true; analyze_module_report(&ibc).unwrap().functions.len()];
+    mask[1] = false;
+    let partial = ibex_aot::emit_c_module_with_options(
+        &ibc,
+        &ibex_aot::EmitOptions {
+            compile_mask: Some(mask),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(partial.matches("/* numeric call chain */").count(), 1);
+    check_chunks(&ibc, "numeric_call_chain", 2, false);
+}
+
+// @ref LLP 0031.019#commit-one-row — bail before the first store, even on a late miss.
+#[test]
+fn numeric_record_loop_preserves_aliases_throw_order_and_partial_progress() {
+    let ibc = compile_ts(
+        r#"
+        "use strict";
+        function move(a) {
+            let sum=0;
+            for(let i=0;i<a.length;i++) {
+                const p=a[i];
+                p.x+=p.dx;
+                p.y+=p.dy;
+                sum+=p.x+p.y;
+            }
+            return sum;
+        }
+        function row(i) {return {x:i*0.5,y:i*0.25,dx:0.25,dy:0.5};}
+        const a=[];
+        for(let i=0;i<36;i++)a.push(row(i));
+        print(move(a),move(a));
+        a[6]=a[5];
+        const shared=1.25;
+        a[7].x=shared;
+        a[8].dy={valueOf(){print("convert",a[8].x,a[7].x);return 0.375;}};
+        print(move(a),a[6].x,a[7].x,shared);
+        a[8]=row(8);
+        a[10].x=-0;
+        a[10].dx=-0;
+        a[11].x=Infinity;
+        a[11].dx=-Infinity;
+        print(move(a),1/a[10].x,a[11].x);
+        a[11]=row(11);
+        Object.defineProperty(a[13],"y",{writable:false});
+        try{move(a);}catch(e){print(e.name,a[13].x,a[13].y);}
+        a[13]=Object.freeze(row(13));
+        try{move(a);}catch(e){print(e.name,a[13].x);}
+        a[13]=Object.create(row(13));
+        print(move(a),a[13].x);
+        Object.defineProperty(a[17],"dy",{get(){print("get",a[17].x);throw 37;}});
+        try{move(a);}catch(e){print(e);}
+        delete a[14];
+        try{move(a);}catch(e){print(e.name,a[13].x);}
+    "#,
+    );
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches("/* numeric record loop */").count(), 1);
+    check_chunks(&ibc, "numeric_record_loop", 1, true);
 }

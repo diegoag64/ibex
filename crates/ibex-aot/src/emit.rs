@@ -51,7 +51,11 @@ const SCALAR_PROMOTE_MAX_REGS: usize = 48;
 /// @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — liveness-filtered safepoint spills
 pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize, _keep: RegSet, _prefix: &str) {}
 
+#[path = "loop_fast.rs"]
+pub(crate) mod loop_fast;
+
 pub struct ModuleCallHints<'a> {
+    pub(super) module: &'a crate::PreparedModule<'a>,
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,
@@ -246,12 +250,7 @@ pub fn emit_function(
         "IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
     );
 
-    // Keep `frame_backed` for functions with high register pressure (> 48 regs, > 64 labels,
-    // or > 24 regs + > 24 labels in large modules) so safepoint spills don't bloat codegen and
-    // thrash Clang's register allocator, while small hot loops (<= 24 regs) stay fully scalar.
-    let frame_backed = nregs > SCALAR_PROMOTE_MAX_REGS
-        || fa.label_pcs.len() > 64
-        || (view.header.num_functions > 96 && nregs > 24 && fa.label_pcs.len() > 24);
+    let frame_backed = frame_backed(view, fa);
     let pgo_hot = feedback.is_some_and(|fb| {
         fb.ic_kinds
             .range((fn_id, 0)..=(fn_id, u8::MAX))
@@ -400,6 +399,17 @@ pub fn emit_function(
     } else {
         0
     };
+    let chunks = if frame_backed || use_ool_helpers {
+        Vec::new()
+    } else {
+        loop_fast::plan(hints.module, fa, prefix)
+    };
+    // A cold IC needs one scalar iteration. After two consecutive misses,
+    // stop probing this loop for the rest of the activation.
+    for chunk in &chunks {
+        let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
+    }
+    let mut next_chunk = chunks.iter().peekable();
     let mut run_end = 0;
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
@@ -436,6 +446,11 @@ pub fn emit_function(
         }
         if let Some(cl) = counted && !captured {
             emit_loop(out, cl);
+        }
+        if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {
+            let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
+            out.push_str(&chunk.code);
+            let _ = writeln!(out, "        _tries_{pc} = budget == _before ? _tries_{pc} - 1u : 2u; }}");
         }
         if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
             continue;
@@ -1189,3 +1204,13 @@ fn emit_inst(
 #[path = "emit_call.rs"]
 mod emit_call;
 use emit_call::{emit_call, emit_call_prop, emit_construct, emit_direct_call, resolve_call_hint_with_pgo};
+
+pub(crate) fn frame_backed(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
+    // Keep `frame_backed` for functions with high register pressure (> 48 regs, > 64 labels,
+    // or > 24 regs + > 24 labels in large modules) so safepoint spills don't bloat codegen and
+    // thrash Clang's register allocator, while small hot loops (<= 24 regs) stay fully scalar.
+    let nregs = fa.meta.num_regs as usize;
+    nregs > SCALAR_PROMOTE_MAX_REGS
+        || fa.label_pcs.len() > 64
+        || (view.header.num_functions > 96 && nregs > 24 && fa.label_pcs.len() > 24)
+}
