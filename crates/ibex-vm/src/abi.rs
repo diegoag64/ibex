@@ -265,7 +265,7 @@ pub struct InstanceOfEntry {
 pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 7;
+pub const IBEX_AOT_ABI_VERSION: u32 = 8;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -722,6 +722,11 @@ pub struct VmState {
     pub string_split_clean_epoch: u32,
     /// Epoch at which a locked realm proved the intrinsic RegExp split method and species.
     pub regexp_split_valid_epoch: u32,
+    /// Earliest private allocation in this uninterrupted AOT interval. Zero revokes all.
+    /// @ref LLP 0031.020#revised-ownership-boundary — invalidate before sharing raw slots
+    pub record_box_floor: u32,
+    /// Bump pointer at the end of the last numeric record chunk.
+    pub record_box_end: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
