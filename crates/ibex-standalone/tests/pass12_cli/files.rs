@@ -503,6 +503,97 @@ fn run_with_files(name: &str, script: &str, files: &[(&str, &str)]) {
     }
 }
 
+// @ref LLP 0019.003#47-node-and-web-streams — order errors as well as values in both hosts.
+#[test]
+fn concurrent_readable_operators() {
+    run_in_file_hosts(
+        "ordered_streams",
+        r#"import assert from "node:assert/strict";
+import {Readable} from "node:stream";
+const options = {concurrency:2, highWaterMark:0};
+const later = Error("second");
+const earlier = Error("first");
+for (const method of ["map","flatMap","filter","forEach","some","every","find"]) {
+  const first = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const source = Readable.from([1,2,3]);
+  const log = [];
+  let calls = 0;
+  const result = source[method](value => {
+    calls++;
+    if (value === 1) return first.promise;
+    started.resolve();
+    if (method === "filter") throw later;
+    return Promise.reject(later);
+  },options);
+  const read = async () => {
+    if (result instanceof Readable) {
+      for await (const item of result) log.push(item);
+    } else log.push(await result);
+  };
+  const done = read().catch(err => log.push(err));
+  await started.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(log,[]);
+  first.resolve(method === "flatMap" ? [1] : method !== "every");
+  await done;
+  if (method === "map") assert.deepEqual(log,[true,later]);
+  else if (method === "filter" || method === "flatMap") assert.deepEqual(log,[1,later]);
+  else if (method === "forEach") assert.deepEqual(log,[later]);
+  else assert.deepEqual(log,[method === "find" ? 1 : method === "some"]);
+  assert.equal(calls,2);
+}
+const control = new AbortController();
+let observed;
+const mapped = Readable.from([1,2]).map(async (n,{signal}) => {
+  observed = signal;
+  if (n === 1) await new Promise(resolve => setImmediate(resolve));
+  throw n === 1 ? earlier : later;
+},{...options,signal:control.signal});
+await assert.rejects(mapped.toArray(),err => err === earlier);
+assert.equal(observed.aborted,false);
+control.abort(earlier);
+assert.equal(observed.reason,earlier);
+const cancelled = Readable.from([1]);
+const events = [];
+cancelled.on("error",e => events.push(e));
+cancelled.on("close",() => events.push("close"));
+await assert.rejects(cancelled.reduce(() => assert.fail(),0,{signal:control.signal}),
+  e => e === cancelled.errored && e.cause === earlier && e.code === "ABORT_ERR");
+assert.deepEqual(events,[cancelled.errored,"close"]);
+// The source can fail after starting the first mapper. Deliver its result first.
+const reader = new Readable({objectMode:true,read(){}});
+const streamError = Error("read failed");
+const held = Promise.withResolvers();
+const items = [];
+const output = reader.map(async n => {
+  reader.destroy(streamError);
+  await held.promise;
+  return n;
+},{concurrency:2});
+reader.push(7);
+const reading = (async () => { for await (const n of output) items.push(n); })();
+const rejected = assert.rejects(reading,err => err === streamError);
+await new Promise(resolve => setImmediate(resolve));
+held.resolve();
+await rejected;
+assert.deepEqual(items,[7]);
+const input = Readable.from([1,2,3]);
+assert.deepEqual(await input.take(0).toArray(),[]);
+assert.equal(input.destroyed,true);
+assert.deepEqual(await Readable.from([1,2,3]).drop(.5).take(1.1).toArray(),[2,3]);
+assert.throws(() => Readable.from([]).drop(-.5), RangeError);
+for (const method of ["take","drop","some","every"]) {
+  const fn = Readable.prototype[method];
+  assert.equal(fn.name,method);
+  assert.equal(fn.length,1);
+  assert.throws(() => new fn(1),{code:"ERR_ILLEGAL_CONSTRUCTOR"});
+}
+console.log("ok");
+"#,
+    );
+}
+
 // @ref LLP 0006.004#3-json-text--binary-asset-imports — preserve JSON.parse data semantics.
 #[test]
 fn json_module_data_in_source_and_closed_graphs() {

@@ -74,8 +74,9 @@ export function init(host, handle, web) {
   const invalid = name => Object.assign(new TypeError("Invalid " + name),{code:"ERR_INVALID_ARG_TYPE"});
   const locked = () => Object.assign(new TypeError("Invalid state: stream is locked"),{code:"ERR_INVALID_STATE"});
   const premature = () => Object.assign(new Error("Premature close"),{code:"ERR_STREAM_PREMATURE_CLOSE"});
-  const aborted = signal => Object.assign(new Error("The operation was aborted"),
-    {name:"AbortError", code:"ABORT_ERR", cause:signal?.reason});
+  const aborted = signal => Object.assign(
+    new Error("The operation was aborted", signal ? {cause:signal.reason} : undefined),
+    {code:"ABORT_ERR",name:"AbortError"});
   const isBufferSource = value => value instanceof ArrayBuffer ||
     (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer);
   const isNode = s => s instanceof Readable || s instanceof Writable;
@@ -332,9 +333,9 @@ export function init(host, handle, web) {
   // @ref LLP 0019.003#47-node-and-web-streams — limit work in flight
   // independently of completed values waiting behind an earlier item.
   function operationOptions(opts) {
-    if (opts === undefined) return;
-    if (!opts || typeof opts !== "object") throw ctx.argumentTypeError("options","object",opts);
-    if (opts.signal !== undefined && typeof opts.signal?.aborted !== "boolean")
+    if (opts == null) return;
+    if (typeof opts !== "object" || Array.isArray(opts)) throw ctx.argumentTypeError("options","object",opts);
+    if (opts.signal != null && typeof opts.signal.aborted !== "boolean")
       throw ctx.argumentTypeError("options.signal","AbortSignal",opts.signal);
   }
   function checkCallback(fn) {
@@ -354,70 +355,71 @@ export function init(host, handle, web) {
     if (!Number.isSafeInteger(buffer) || buffer < 0) throw range("options.highWaterMark");
     return run();
     async function* run() {
-      const controller = new AbortController();
-      const context = {signal:controller.signal};
+      const signal = AbortSignal.any(opts?.signal ? [opts.signal] : []);
+      const context = {signal};
       const iter = source[Symbol.asyncIterator]();
       const queue = [];
       let active = 0, pulling = false, ended = false, stopped = false;
-      let failed = false, failure, waiting;
+      let waiting;
       function wake() {
         const resolve = waiting;
         waiting = null;
         resolve?.();
       }
-      function fail(err) {
-        if (failed || stopped) return;
-        failed = true;
-        failure = err;
+      // @ref LLP 0019.003#47-node-and-web-streams — a rejection stops
+      // new work but belongs to its position in the input. An earlier
+      // predicate may still decide the result before that position.
+      function rejectInput(err) {
+        if (stopped) return;
+        stopped = true;
+        queue.push({ready:true,failed:true,result:err});
         wake();
       }
-      function abort() {
-        // Notify active mappers now. A pending read observes cancellation
-        // when it supplies a value, and an empty stream can still finish.
-        controller.abort(opts.signal.reason);
+      function settle(slot,failed,result) {
+        active--;
+        slot.failed = failed;
+        slot.result = result;
+        slot.ready = true;
+        if (failed) stopped = true;
+        wake();
+        pump();
       }
       function pump() {
-        if (pulling || failed || ended || stopped || active >= concurrency ||
+        if (pulling || ended || stopped || active >= concurrency ||
             queue.length >= concurrency + buffer) return;
         pulling = true;
         iter.next().then(({value,done}) => {
           pulling = false;
-          if (stopped || failed) return;
+          if (stopped) return;
           if (done) { ended = true; wake(); return; }
-          if (opts?.signal?.aborted) { fail(aborted(opts.signal)); return; }
+          if (signal.aborted) { rejectInput(aborted()); return; }
           const slot = {value,ready:false};
           queue.push(slot);
           active++;
           let result;
           try { result = fn(value,context); }
-          catch (err) { fail(err); return; }
-          Promise.resolve(result).then(mapped => {
-            active--;
-            slot.result = mapped;
-            slot.ready = true;
-            wake();
-            pump();
-          },fail);
+          catch (err) { settle(slot,true,err); return; }
+          Promise.resolve(result).then(
+            mapped => settle(slot,false,mapped),
+            err => settle(slot,true,err));
           pump();
-        },fail);
+        },rejectInput);
       }
-      if (opts?.signal?.aborted) abort();
-      else opts?.signal?.addEventListener("abort",abort,{once:true});
       try {
         while (true) {
-          if (failed) throw failure;
           pump();
-          if (queue[0]?.ready) {
-            if (opts?.signal?.aborted) throw aborted(opts.signal);
-            yield queue.shift();
+          const slot = queue[0];
+          if (slot?.ready) {
+            if (slot.failed) throw slot.result;
+            if (signal.aborted) throw aborted();
+            yield slot;
+            queue.shift();
           }
           else if (ended && !queue.length) return;
           else await new Promise(resolve => { waiting = resolve; });
         }
       } finally {
         stopped = true;
-        opts?.signal?.removeEventListener("abort",abort);
-        controller.abort();
         if (!ended) await iter.return?.();
       }
     }
@@ -431,8 +433,16 @@ export function init(host, handle, web) {
       } else yield item.result;
     }
   }
-  function operator(name,fn) {
-    Object.defineProperty(Readable.prototype,name,{value:fn,writable:true,configurable:true});
+  function operator(name,fn,length = fn.length) {
+    function method(...args) {
+      if (new.target)
+        throw Object.assign(new TypeError("Illegal constructor"),{code:"ERR_ILLEGAL_CONSTRUCTOR"});
+      return Reflect.apply(fn,this,args);
+    }
+    Object.defineProperties(method,{
+      name:{value:name,configurable:true}, length:{value:length,configurable:true},
+    });
+    Object.defineProperty(Readable.prototype,name,{value:method,writable:true,configurable:true});
   }
   operator("compose",function compose(stage,opts) {
     if (opts != null) options(opts);
@@ -449,12 +459,12 @@ export function init(host, handle, web) {
       if (mode === "find" && item.result) return item.value;
     }
     if (mode === "some" || mode === "every") return mode === "every";
-  });
+  }, mode === "some" || mode === "every" ? 1 : 2);
   async function* slice(source,count,take,signal) {
-    if (signal?.aborted) throw aborted(signal);
-    if (take && !count) return;
+    if (signal?.aborted) throw aborted();
     for await (const value of source) {
-      if (signal?.aborted) throw aborted(signal);
+      if (signal?.aborted) throw aborted();
+      if (take && !count) return;
       if (!take && count > 0) { count--; continue; }
       yield value;
       if (take && !--count) return;
@@ -462,10 +472,10 @@ export function init(host, handle, web) {
   }
   for (const mode of ["take","drop"]) operator(mode,function(n,opts) {
     operationOptions(opts);
-    const count = Math.trunc(Number(n)) || 0;
+    const count = Number(n) || 0;
     if (count < 0) throw range("number");
-    return Readable.from(slice(this,count,mode === "take",opts?.signal));
-  });
+    return Readable.from(slice(this,Math.ceil(count),mode === "take",opts?.signal));
+  }, 1);
   operator("toArray",async function(opts) {
     operationOptions(opts);
     return collect(this,opts?.signal);
@@ -476,17 +486,22 @@ export function init(host, handle, web) {
     const controller = new AbortController();
     const context = {signal:controller.signal};
     const signal = opts?.signal;
-    const abort = () => controller.abort(signal.reason);
+    const abort = () => controller.abort();
     let seen = arguments.length > 1;
     let result = initial;
     if (signal?.aborted) {
-      this.destroy();
-      throw aborted(signal);
+      // @ref LLP 0019.003#47-node-and-web-streams — even a pre-aborted
+      // reduction must deliver its error to the stream's destroy hook.
+      const err = aborted(signal);
+      const closed = stream.promises.finished(this,{cleanup:true});
+      this.destroy(err);
+      await closed;
+      throw err;
     }
     signal?.addEventListener("abort",abort,{once:true});
     try {
       for await (const value of this) {
-        if (signal?.aborted) throw aborted(signal);
+        if (signal?.aborted) throw aborted();
         result = seen ? await fn(result,value,context) : value;
         seen = true;
       }
