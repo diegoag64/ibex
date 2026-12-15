@@ -123,12 +123,19 @@ fn is_compute_op(op: DecodedOp) -> bool {
     )
 }
 
+#[cfg(feature = "jit")]
+pub(crate) enum CallProbe {
+    Entry,
+    ProtectedEntry,
+    Loop(u32),
+}
+
 // @ref LLP 0032.002#2.4 — skip SSA construction for call-heavy formatters and factories.
 #[cfg(feature = "jit")]
-pub(crate) fn call_heavy(code: &[DecodedInst], sampled_pc: Option<u32>) -> bool {
+pub(crate) fn call_heavy(code: &[DecodedInst], probe: CallProbe) -> bool {
     use DecodedOp as Op;
     // Ignore calls in a loop's setup. A byte sum can follow several setup calls.
-    let body = if let Some(pc) = sampled_pc {
+    let body = if let CallProbe::Loop(pc) = probe {
         let Ok(start) = code.binary_search_by_key(&(pc as usize), |di| di.pc) else {
             return false;
         };
@@ -145,6 +152,7 @@ pub(crate) fn call_heavy(code: &[DecodedInst], sampled_pc: Option<u32>) -> bool 
     };
     let mut calls = 0;
     let mut captures = 0;
+    let mut stores = 0;
     let mut scalar = 0;
     let mut strings = 0;
     let mut closures = false;
@@ -169,16 +177,22 @@ pub(crate) fn call_heavy(code: &[DecodedInst], sampled_pc: Option<u32>) -> bool 
             Op::NewObjectWithBuffer { .. } => objects += 1,
             Op::Add { .. } => adds += 1,
             Op::LoadCell { .. } => captures += 1,
+            Op::StoreCell { .. } => stores += 1,
             Op::GetByVal { .. } | Op::PutByVal { .. } => scalar += 1,
             op if is_compute_op(op) => scalar += 1,
             _ => {}
         }
     }
-    // Preserve captured character scanners and kernels with substantial indexed work.
-    calls > 1
-        && (captures < calls || objects >= calls)
-        && scalar <= calls * 3
-        && (sampled_pc.is_some() || closures || (adds >= 3 && strings >= 3))
+    if calls <= 1 || scalar > calls * 3 {
+        return false;
+    }
+    // @ref LLP 0032.002#2.4 — repeated saves and restores of mutable state
+    // can look like a captured scanner. Handlers prevent CFG call inlining.
+    if matches!(probe, CallProbe::ProtectedEntry) && captures > 0 && stores >= 2 {
+        return true;
+    }
+    (captures < calls || objects >= calls)
+        && (matches!(probe, CallProbe::Loop(_)) || closures || (adds >= 3 && strings >= 3))
 }
 
 /// @ref LLP 0032.002#2.4 — a conditional state update followed by a method call.
