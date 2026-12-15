@@ -5,7 +5,16 @@
  * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — arithmetic/control slice
  */
 
-    OP_LABEL(OP_MOV, mov) { regs[ip[1]] = regs[ip[2]]; NEXT_AT(ip + OP_LEN_MOV); }
+    OP_LABEL(OP_MOV, mov) { regs[ip[1]] = regs[ip[2]];const uint8_t *next = ip + OP_LEN_MOV;for (;;) {
+            switch (*next) {
+            case OP_MOV: regs[next[1]] = regs[next[2]]; next += OP_LEN_MOV; continue;
+            case OP_LOAD_UNDEF: regs[next[1]] = ETAG_UNDEFINED; next += OP_LEN_LOAD_UNDEF; continue;
+            case OP_LOAD_ZERO: regs[next[1]] = 0; next += OP_LEN_LOAD_ZERO; continue;
+            case OP_LOAD_ONE: regs[next[1]] = UINT64_C(0x3ff0000000000000); next += OP_LEN_LOAD_ONE; continue;
+            default: break;
+            }
+            break;
+        } NEXT_AT(next); }
     OP_LABEL(OP_LOAD_UNDEF, load_undef) { regs[ip[1]] = ETAG_UNDEFINED; NEXT_AT(ip + OP_LEN_LOAD_UNDEF); }
     OP_LABEL(OP_LOAD_NULL, load_null) { regs[ip[1]] = ETAG_NULL; NEXT_AT(ip + OP_LEN_LOAD_NULL); }
     OP_LABEL(OP_LOAD_TRUE, load_true) { regs[ip[1]] = ETAG_TRUE; NEXT_AT(ip + OP_LEN_LOAD_TRUE); }
