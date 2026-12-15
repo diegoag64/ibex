@@ -8,8 +8,17 @@ fn growth_reserve_keeps_old_geometry_and_hard_cap() {
     // @ref LLP 0029#3.5 — two moderately productive scans can expand the
     // allocation window, including past the first write-barrier boundary.
     const CAP: usize = 768 << 20;
-    for cap in [DEFAULT_MAX_HEAP_BYTES, 640 << 20, 2040 << 20] {
+    for cap in [DEFAULT_MAX_HEAP_BYTES, (256 << 20) - 1, 2040 << 20] {
         assert_eq!(Heap::growable_layout(cap), Heap::compute_layout(cap));
+    }
+    for cap in [256 << 20, 512 << 20, 640 << 20] {
+        let mut heap = Heap::new_with_nursery_growth(cap).unwrap();
+        heap.enable_old_growth_gc();
+        assert_eq!(heap.old_gc_target, 0);
+        assert_eq!(heap.old_start_for(false) - heap.nursery_start, 32 << 20);
+        assert_eq!(heap.nursery_end - heap.nursery_start, DEFAULT_NURSERY_BYTES);
+        assert_eq!(heap.max_heap_bytes, cap);
+        assert_eq!(heap.old_start_for(true) - heap.old_start_for(false), cap as u32);
     }
     let mut heap = Heap::new_with_nursery_growth(CAP).unwrap();
     heap.gc_stress = false;

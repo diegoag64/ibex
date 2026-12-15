@@ -26,8 +26,11 @@ impl super::Heap {
     /// The caller must use the same layout for snapshot validation and construction.
     pub fn growable_layout(max_heap_bytes: usize) -> Result<HeapLayout, &'static str> {
         let mut layout = Self::compute_layout(max_heap_bytes)?;
-        const EXTRA: u32 = 7 * super::DEFAULT_NURSERY_BYTES;
-        if layout.old_space_size > super::GROWTH_FLOOR && layout.cage_len <= (u32::MAX - EXTRA) as usize {
+        // Keep the widened nursery within one eighth of the heap cap.
+        // The separate old-generation collection target need not be active.
+        const WIDE: u32 = 8 * super::DEFAULT_NURSERY_BYTES;
+        const EXTRA: u32 = WIDE - super::DEFAULT_NURSERY_BYTES;
+        if WIDE <= layout.old_space_size / 8 && layout.cage_len <= (u32::MAX - EXTRA) as usize {
             // Both starts are below cage_len. No page is touched by the reservation.
             layout.old_a_start += EXTRA;
             layout.old_b_start += EXTRA;
