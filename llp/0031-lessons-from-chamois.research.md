@@ -456,6 +456,40 @@ In 12 rotating rounds on CPU 8, Node agreed with both Ibex builds and Chamois 0.
 
 In a separate 11-pair comparison over 2,300 passes the coefficient loop took 1.08–1.11× the time with scalars cached by hand. Cached and explicit bounds took 1.06–1.09× the direct-length time. Distance using locals took 0.93× the inline time. One long boolean-coefficient control on CPU 10 slowed 15.9%. A 21-pair repeat measured 2.4% on each CPU. The vehicle, shop, logs, feed, pipeline and dashboard binaries were unchanged. Gains remain specific to matching workloads.
 
+## Wider and conditional record loops
+
+**Keep [wider rows](0031.026-record-width.rfc.md#assessment), [structured conditional writes](0031.027-guarded-record-arms.rfc.md#assessment), [two header forms](0031.028-record-header-variants.rfc.md#assessment) and [neighbor reads](0031.029-adjacent-record-reads.rfc.md#assessment).** The [Chamois object-loop pass](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/ObjLoopOpt.swift) motivated this final coverage check. Ibex still requires exact state at every fuel boundary. The [record planner](../crates/ibex-aot/src/record_loop.rs) now lives separately from the [chunk selector](../crates/ibex-aot/src/loop_fast.rs).
+
+Baseline 949c155 includes the preceding three RFCs. Each primary case missed that compiler's planner or completed zero optimized rows. Use the same runtime archive for both compilers. The time columns give median elapsed ms in 12 rotating rounds on Linux x86-64 CPU 8. Node agreed with both Ibex builds and Chamois 0.3.0 on every warmup and timed checksum. The host frequency varied substantially between workloads. Compare programs within rows. Savings are independent medians of 11 alternating pairwise elapsed reductions on each of CPUs 6 and 10, with exactly equal fuel and output. We reused stage measurements only for byte-identical binaries. Text is combined executable growth in bytes.
+
+| Program | Baseline | Revised | Chamois | Paired savings | Text |
+|---|---:|---:|---:|---:|---:|
+| Three coordinates | 118.5 | 27.5 | 24 | 78.8–79.5% | 8,384 |
+| Three integer coordinates | 77.5 | 30 | 36 | 58.2–59.8% | 8,384 |
+| Four coordinates | 209.5 | 43 | 41 | 77.7–78.7% | 10,752 |
+| Three absolute differences | 61 | 5 | 6 | 92.1–92.4% | 6,912 |
+| Frozen point lengths | 69.5 | 8 | 12 | 89.0–89.8% | 0 |
+| Captured array | 57 | 15 | 12 | 76.7–76.9% | 6,528 |
+| Literal bound | 99.5 | 25 | 21 | 74.6–75.4% | 6,464 |
+| Two conditional writes | 42 | 11 | 9 | 77.4–77.8% | 7,488 |
+| Conditional floor | 40 | 13 | 11 | 71.8–72.4% | 5,888 |
+| Two predicates | 62 | 13 | 14 | 77.9–79.8% | 4,544 |
+| Same-field alternatives | 36.5 | 9 | 8 | 75.0–75.0% | 3,968 |
+| Previous point distance | 73 | 12 | 19.5 | 87.2–87.8% | 3,072 |
+| Next point distance | 107 | 15 | 25 | 86.8–86.9% | 3,712 |
+| Previous point absolute differences | 55 | 7 | 9 | 87.1–87.3% | 5,440 |
+| Threshold pair | 81 | 21 | 17 | 73.8–74.7% | 7,232 |
+| Change dx as well | 91.5 | 23 | 20.5 | 76.4–77.2% | 7,936 |
+| Previous point differences | 44.5 | 7 | 48 | 81.7–82.4% | 1,792 |
+
+Use the [mixed point harness](#measurement) for 2,048 rows, one warmup pass and 850 timed passes. For three coordinates add z = j × 0.125 and dz = 0.75, and for integers use j for each coordinate and 1, 2, 3 for increments. For four add z and w = j × 0.375 and reuse dx and dy. Sum every updated value. For the other three-write case increment dx by dy after moving x and y. For three differences use x − 300, y − 150 and dx − 1. Freeze each point before the length test. Capture the array directly or use a literal 2,048 for the ordinary two-coordinate update.
+
+For the conditional pair alternate dx between ±0.25 and update when it is positive. In the threshold case use ordinary points and x > 350. For conditional floor replace x by floor(x + dx) under that threshold. For the conjunction require y < 400 too and add dx. For alternatives add dx above the threshold, subtract otherwise and sum x. For neighbor tests begin at one and read i − 1, or append the origin, cache length minus one and read i + 1. Sum Euclidean distances, absolute coordinate differences or plain differences in order.
+
+At 128 rows and 13,600 timed passes the 14 primary cases saved at least 58% in the separate 11-pair repeat. Adjust the thresholds to 20 and 24 and the literal length to 128. Replacing a Math method and using nonnumeric inputs still exercised fallback. The six application controls had no eligible loops and all six binaries were byte-identical. These are gains on matching numeric workloads. They do not establish a mobile or application-wide speedup.
+
+[Committed tests](../crates/ibex-aot/tests/aot_direct_call/records.rs) compare the interpreter with UBSan AOT under ten fuel settings including GC stress. An independent instrumented UBSan run matched the previous compiler on 3,915 pauses over the 14 primary programs, checking active frames, PCs, raw registers, watched x, y, dx and z fields, output and fuel. Three additional cold or rare pairs and both one-sided alternatives matched another 1,390 pauses. The [original step sizes](0031.021-record-math.rfc.md#assessment) and 18-row alias setup are unchanged. Under 64 KiB nursery pressure, 111 measured passes after warmup matched output and fuel with 18 minor collections for conditional pairs, 2 for floor, 6 for conjunction, 16 for alternatives and 86 for literal updates. The first test of 65,536 rows showed a different bottleneck when freshly boxed writes go to older records.
+
 ## What remains worth borrowing
 
 An earlier recheck against main at 98e4bf4 includes the independently landed [numeric store work](0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md#51-design). The [mixed point update](0031.010-numeric-field-updates.rfc.md#assessment) took 59 ms on 0f8a96a, 53 ms with this combined revision and 12 ms on Chamois. Medians cover 12 rotating rounds on CPU 8 with identical checksums. There is no new arithmetic guard in this loop. These results do not isolate the effect of the store work.
@@ -468,5 +502,5 @@ The guarded loops and temporary ownership of record cells address the numeric ga
 | Arrays, JSON and startup | Keep [the original JSON and reduction work](0008-chamois-inspired-fast-paths.rfc.md), [numeric storage and loop guards](#release-results) and [callback changes](#array-callback-results). Reopen cold cache deferral or a larger key predictor only on a measurable boot or collision cost. |
 | Checkpoints and branches | [The agent trials](#checkpoints-and-array-follow-ups) favor reusing a semi-space and restoring once. A different memory mapping needs a real fork workload that amortizes it. [Literal comparison and record trials](#dispatch-and-record-updates) separate wins from proposals that missed their gates. |
 | AOT loops | [Typed transforms](#typed-array-transform-trials) and [store conversion](#conversion-experiments) pay on arithmetic kernels. More index shapes require an actual hot loop. Chamois [rolls back private allocations in speculative loops](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/AllocLoopOpt.swift#L5-L24). Extending Ibex's existing leaf rollback to whole iterations needs an allocation-heavy application and proof that no published mutation or pause can be lost. |
-| Numeric calls and records | Keep the [loop specializations](#two-guarded-loop-experiments), [short-lived number storage](#reusing-numeric-record-storage), [Math and conditional record loops](#math-and-conditional-updates-on-records), and [broader record inputs and bounds](#record-sources-and-loop-bounds). Investigate a longer ownership lifetime only if an application repeatedly loses reuse at refills or copies. Chamois still leads on mixed points. |
+| Numeric calls and records | Keep the [loop specializations](#two-guarded-loop-experiments), [short-lived number storage](#reusing-numeric-record-storage), [Math and conditional record loops](#math-and-conditional-updates-on-records), [broader record inputs and bounds](#record-sources-and-loop-bounds) and [wider and conditional rows](#wider-and-conditional-record-loops). Investigate a longer ownership lifetime only if an application repeatedly loses reuse at refills or copies. Chamois still leads on mixed points. |
 | Platform integration | A separate JSI compatibility layer falls outside [the project scope](../rules/NOT-DOING.md). No mobile performance conclusion follows from the Linux data. |
