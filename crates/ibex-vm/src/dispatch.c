@@ -983,18 +983,18 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 #if defined(IBEX_USE_CGOTO) && (defined(__clang__) || defined(__GNUC__))
 #  define OP_LABEL(code, name) L_##name:
-#  define NEXT_AT(next_ip) do { ip = (next_ip); memcpy(&word, ip, sizeof word); goto *jt[(uint8_t)word]; } while (0)
+#  define ENTER_WORD() do { \
+        memcpy(&word, ip, sizeof word); \
+        uint8_t op_ = (uint8_t)word; \
+        if (__builtin_expect(op_ == OP_CALL_PROP1 || op_ == OP_CALL_PROP2 || op_ == OP_CALL_PROP2_8, 0)) goto *jt[op_]; \
+        goto *(void *)((intptr_t)&&L_bad + (intptr_t)(int16_t)(word >> 48) * 4); \
+    } while (0)
+#  define NEXT_AT(next_ip) do { ip = (next_ip); ENTER_WORD(); } while (0)
 #else
 #  define IBEX_PORTABLE_SWITCH 1
 #  define OP_LABEL(code, name) case code:
 #  define NEXT_AT(next_ip) do { ip = (next_ip); goto dispatch_top; } while (0)
 #endif
-
-#define NEXT_LINEAR() do { \
-    uint8_t next_opcode = ((uint8_t)word == OP_CALL_PROP2) ? ip[8] : (uint8_t)(word >> 56); \
-    ip += 8; memcpy(&word, ip, sizeof word); \
-    goto *jt[next_opcode]; \
-} while (0)
 
 #define PREP_SLOW() do { vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; } while (0)
 
@@ -1096,7 +1096,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[((uint8_t)(word >> 8))] = _r; \
             } \
         } \
-        NEXT_LINEAR(); \
+        NEXT_AT(ip + 8); \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
@@ -1117,7 +1117,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[((uint8_t)(word >> 8))] = _r; \
             } \
         } \
-        NEXT_LINEAR(); \
+        NEXT_AT(ip + 8); \
     } while (0)
 #else
 #define NUM_BINOP(op_id_, expr_) \
@@ -1137,7 +1137,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[((uint8_t)(word >> 8))] = _r; \
             } \
         } \
-        NEXT_LINEAR(); \
+        NEXT_AT(ip + 8); \
     } while (0)
 
 #define NUM_UNOP(op_id_, expr_) \
@@ -1157,7 +1157,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                 regs[((uint8_t)(word >> 8))] = _r; \
             } \
         } \
-        NEXT_LINEAR(); \
+        NEXT_AT(ip + 8); \
     } while (0)
 #endif
 
@@ -1194,6 +1194,14 @@ int32_t ibex_dispatch_enter(
     Pic4 *ics,
     uint32_t budget
 ) {
+    static void *const jt[256] = IBEX_DISPATCH_TABLE_INIT;
+    if (!vm) {
+        for (unsigned i=0; i<256; ++i) {
+            int32_t delta = (int32_t)((intptr_t)jt[i] - (intptr_t)&&L_bad);
+            memcpy((uint8_t *)regs + i * sizeof(delta), &delta, sizeof(delta));
+        }
+        return 0;
+    }
     uint64_t word;
     CallFrame *fp = vm->fp;
     uint32_t slow_fn_id = 0u;
@@ -1212,9 +1220,8 @@ int32_t ibex_dispatch_enter(
     const uint8_t *sh_next = NULL;
 #ifndef IBEX_PORTABLE_SWITCH
     /* @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — generated dispatch table */
-    static void *const jt[256] = IBEX_DISPATCH_TABLE_INIT;
-    memcpy(&word, ip, sizeof word);
-    goto *jt[(uint8_t)word];
+
+    ENTER_WORD();
 #else
     dispatch_top:
     for (;;) {
@@ -1503,4 +1510,8 @@ L_call_aot_slow: {
     if (st == DISPATCH_THROW) HANDLE_THROW(vm->exception);
     vm->fp = fp; return st;
 }
+}
+
+void ibex_get_thread_offsets(int32_t *table) {
+    ibex_dispatch_enter(NULL, NULL, (uint64_t *)(void *)table, NULL, NULL, 0);
 }

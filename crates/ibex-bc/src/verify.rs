@@ -57,7 +57,30 @@ impl std::error::Error for VerifyError {}
 /// precedence on rejection). Under `--no-default-features` or Miri, runs the pure-Rust oracle
 /// [`verify_module_header_rust`].
 pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError> {
-    verify_module_header_rust(bytes)
+    let view = verify_module_header_rust(bytes)?;
+    static OFFSETS: std::sync::OnceLock<[i32; 256]> = std::sync::OnceLock::new();
+    unsafe extern "C" { fn ibex_get_thread_offsets(table: *mut i32); }
+    let offsets = OFFSETS.get_or_init(|| {
+        let mut table = [0i32; 256];
+        unsafe { ibex_get_thread_offsets(table.as_mut_ptr()); }
+        table
+    });
+    for id in 0..view.header.num_functions {
+        let meta = view.function_meta(id).ok_or_else(|| VerifyError::new("func.meta", "missing metadata"))?;
+        if meta.code_off % 8 != 0 || meta.code_len % 8 != 0 {
+            return Err(VerifyError::new("func.align", "misaligned instruction word"));
+        }
+    }
+    let start = view.header.code_off as usize;
+    let length = view.header.code_len as usize;
+    if length % 8 != 0 { return Err(VerifyError::new("code.align", "truncated instruction word")); }
+    for ins in bytes[start..start + length].chunks_exact(8) {
+        let op = Opcode::from_u8(ins[0]).ok_or_else(|| VerifyError::new("inst.opcode", "unknown opcode"))?;
+        if op.byte_len() <= 6 && i32::from(i16::from_le_bytes([ins[6],ins[7]])) * 4 != offsets[ins[0] as usize] {
+            return Err(VerifyError::new("inst.target", "handler token does not match verified opcode"));
+        }
+    }
+    Ok(view)
 }
 
 /// Returns `true` when `len` fits in Laser's `u32` slice length (`len <= u32::MAX`).
@@ -524,10 +547,6 @@ fn verify_function_structure(
             ));
         }
         let ins = &code[pc..pc + len];
-        if op != Opcode::CallProp2 && pc + 8 < code.len() && ins[7] != code[pc + 8] {
-            return Err(VerifyError::new("inst.lookahead", format!("fn {func_id} pc {pc}: wrong successor")));
-        }
-
         // @ref LLP 0005.002#step-1--const-rust-isa-descriptor-table--unified-decodeencode-in-cratesibex-bc — spec-driven Pass 1 bounds checks
         for operand in spec.operands {
             let off = operand.byte_offset as usize;
