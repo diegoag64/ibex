@@ -11,10 +11,9 @@ use crate::object::{alloc_array, put_prop_with_ic, read_own_slot};
 use crate::proxy::is_callable;
 use crate::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
 use crate::string::{heap_string_to_rust, heap_strings_equal, js_str_to_f64, value_to_bool};
-use crate::typed_array::typed_array_get;
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, ClosureCell, ElementsKind, NativeFnCell, ObjectCell,
+    ArrayCell, CellHeader, CellKind, ElementsKind, ObjectCell, TypedArrayCell,
     SmallValueArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};

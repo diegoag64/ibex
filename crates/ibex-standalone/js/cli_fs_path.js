@@ -547,7 +547,7 @@ export function init(host, handle) {
     if (file !== 0 && enc && normEnc(enc) === "utf8")
       return run("fsReadFileUtf8", args, cb, null, opts?.signal);
     return run("fsReadFile", args, cb, raw => {
-      const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
+      const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
       return enc ? buf.toString(enc) : buf;
     }, opts?.signal);
   }

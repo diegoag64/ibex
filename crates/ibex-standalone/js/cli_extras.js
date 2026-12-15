@@ -16,7 +16,7 @@ export function init(host, handle) {
       const n = size | 0;
       if (n < 0) throw new RangeError("size must be >= 0");
       const raw = host.cryptoRandomBytes(n);
-      const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
+      const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
       if (typeof cb === "function") { Promise.resolve().then(() => cb(null, buf)); return undefined; }
       return buf;
     }
@@ -176,7 +176,7 @@ export function init(host, handle) {
         throw valueError("The argument 'encoding' is invalid for data of length " + data.length + ". Received 'hex'");
       return Buffer.from(data,Buffer.isEncoding(enc) ? enc : "utf8");
     }
-    function asBuffer(raw) { return new Buffer(raw.buffer,raw.byteOffset,raw.byteLength); }
+    function asBuffer(raw) { return Buffer.from(raw.buffer,raw.byteOffset,raw.byteLength); }
     function hash(name, data, options = "hex") {
       const alg = algorithm(name, "once");
       if (typeof options !== "string" && (!options || typeof options !== "object" || Array.isArray(options)))

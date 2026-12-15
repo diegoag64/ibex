@@ -289,7 +289,7 @@ export function init(host, handle) {
           if (type === -1) return remember(raw.buffer);
           const View = views[type];
           if (!View || n % (View.BYTES_PER_ELEMENT || 1)) invalid();
-          return remember(new View(raw.buffer));
+          return remember(View === Buffer ? Buffer.from(raw.buffer) : new View(raw.buffer));
         }
         case "D": return remember(new Date(double()));
         case "R": {

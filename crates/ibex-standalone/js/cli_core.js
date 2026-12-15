@@ -1330,7 +1330,7 @@ export function init(host, standalone, buffers, createEvents) {
     }
   }
   function onStdinChunk(raw) {
-    stdinStream.push(new Buffer(raw.buffer, raw.byteOffset, raw.byteLength));
+    stdinStream.push(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength));
     syncStdinRef();
   }
   function onStdinEof() {
@@ -1479,6 +1479,7 @@ export function init(host, standalone, buffers, createEvents) {
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
       getOsInfo: () => osInfo, activeChildren, modules, closeStream,
+      untransferable: buffers.attach(host, proc, modules),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,
     },

@@ -9,7 +9,7 @@ export function init(host, handle, web) {
   const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"resizable").get;
   const maximum = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"maxByteLength").get;
   let ports;
-  const uncloneable = new WeakSet(), untransferable = new WeakSet();
+  const uncloneable = new WeakSet(), {untransferable} = handle._ctx;
   function cloneError(message) { return new DOMException(message, "DataCloneError"); }
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 

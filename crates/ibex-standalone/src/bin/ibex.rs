@@ -65,6 +65,7 @@ Run Options:
   --import <module>          Import after all requires and before the entry (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
   --no-warnings              Silence warning output while retaining warning events
+  --pending-deprecation      Include pending deprecation warnings in dependencies
   --unhandled-rejections=MODE  throw (default), strict, warn, warn-with-error-code or none
   --experimental-import-meta-resolve
                              Accept a parent URL in import.meta.resolve
@@ -282,7 +283,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                     test_opts.push(value.clone());
                 }
             }
-            "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" | "--no-warnings" => preloads.push(arg.to_owned()),
+            "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve"
+            | "--no-warnings" | "--pending-deprecation" => preloads.push(arg.to_owned()),
             flag if require_module_flag(flag).is_some() => preloads.push(arg.to_owned()),
             flag if flag == "--unhandled-rejections"
                 || flag.starts_with("--unhandled-rejections=") =>

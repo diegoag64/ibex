@@ -60,7 +60,7 @@ pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
     while let Some(flag) = flags.next() {
         if flag == "--unhandled-rejections" {
             flags.next();
-        } else if flag != "--no-warnings"
+        } else if !matches!(flag.as_str(), "--no-warnings" | "--pending-deprecation")
             && !flag.starts_with("--unhandled-rejections=")
         {
             return false;

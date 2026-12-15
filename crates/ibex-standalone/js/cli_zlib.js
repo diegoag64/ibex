@@ -252,7 +252,7 @@ function setup(host,handle,states) {
       throw Object.assign(new Error(err.message),{code:errorCode(err),errno:err.errno});
     }
     engine.bytesWritten = out.written;
-    out.data = new Buffer(out.data.buffer,out.data.byteOffset,out.data.byteLength);
+    out.data = Buffer.from(out.data.buffer,out.data.byteOffset,out.data.byteLength);
     return out;
   }
   function bufferLimit(max) {

@@ -790,7 +790,18 @@ pub fn alloc_ta_from_arg(
             }
         }
     }
+    // @ref LLP 0019.003#32-binary-data — an impossible typed array length
+    // is a range error. Don't enter the allocator and latch an OOM.
+    let max_len = vm.heap.max_heap_bytes / typed_array_elem_size(kind);
+    if let Some(n) = first.as_f64()
+        && n.trunc() > max_len as f64
+    {
+        return Err(vm.make_range_error(&format!("Invalid typed array length: {n}")));
+    }
     let len = parse_ta_index(vm, first, "Invalid typed array length")?;
+    if len > max_len {
+        return Err(vm.make_range_error(&format!("Invalid typed array length: {len}")));
+    }
     let ta = alloc_typed_array(vm, kind, len).map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_object(ta))
 }

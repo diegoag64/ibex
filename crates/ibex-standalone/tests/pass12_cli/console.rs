@@ -4,9 +4,7 @@ use std::fs;
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — test runners replace the global for each file.
 #[test]
 fn console_replacement_keeps_the_module_and_binds_streams() {
-    let dir = TempDir::new("console_capture");
-    let entry = dir.path().join("capture.mjs");
-    fs::write(&entry, r#"
+    check_both(r#"
 import original, { Console } from 'node:console';
 import { Writable } from 'node:stream';
 import { channel } from 'node:diagnostics_channel';
@@ -50,7 +48,13 @@ new Console(fail).log('ignored');
 assert.throws(() => new Console(fail, fail, false).log('propagate'), /write failed/);
 globalThis.console = original;
 console.log('ok');
-"#).unwrap();
+"#);
+}
+
+fn check_both(script: &str) {
+    let dir = TempDir::new("console_capture");
+    let entry = dir.path().join("capture.mjs");
+    fs::write(&entry, script).unwrap();
     let exe = dir.path().join("capture");
     let build = Command::new(ibex_bin())
         .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
@@ -67,6 +71,96 @@ console.log('ok');
         assert!(output.status.success() && output.stderr.is_empty(), "{output:?}");
         assert_eq!(output.stdout, b"ok\n");
     }
+}
+
+// @ref LLP 0019.003#32-binary-data — only small copies and unsafe allocations share storage.
+#[test]
+fn buffer_pool_ownership_and_inspection() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
+import mod, { Buffer, transcode, INSPECT_MAX_BYTES, kStringMaxLength } from 'node:buffer';
+assert.equal(Buffer, globalThis.Buffer);
+assert.equal(kStringMaxLength, mod.constants.MAX_STRING_LENGTH);
+assert.equal(INSPECT_MAX_BYTES, 50);
+const a = Buffer.from('ok'), b = Buffer.allocUnsafe(3);
+assert.equal(a.parent, b.buffer);
+assert.equal(b.offset % 8, 0);
+assert.ok(a.offset + a.length <= b.offset);
+assert.equal(b.parent.byteLength, Buffer.poolSize);
+assert.equal(a.subarray(1).parent, a.parent);
+assert.equal(a.map(x => x).constructor, Buffer);
+assert.throws(() => a.parent.transfer(), TypeError);
+assert.throws(() => a.parent.transferToFixedLength(), TypeError);
+assert.throws(() => structuredClone(a,{transfer:[a.parent]}), {name:'DataCloneError'});
+assert.equal(a.toLocaleString(), 'ok');
+for (const buf of [Buffer.alloc(3), new Buffer.allocUnsafeSlow(3), Buffer.allocUnsafe(Buffer.poolSize/2)]) {
+  assert.equal(buf.parent.byteLength, buf.length);
+  buf.parent.transfer();
+  assert.equal(buf.length, 0);
+}
+let inner;
+const outer = Buffer.from({length:2, get 0(){ inner = Buffer.of(7); return 1; }, 1:2});
+assert.deepEqual([...outer], [1,2]);
+assert.equal(inner[0], 7);
+new Uint8Array(inner.parent).fill(255, inner.offset + 1);
+assert.deepEqual([...Buffer.concat([a],4)], [111,107,0,0]);
+const bytes = Uint8Array.of(0,1,2,3);
+assert.deepEqual([...Buffer.alloc(5,new DataView(bytes.buffer,1,2))], [1,2,1,2,1]);
+assert.deepEqual([...Buffer.alloc(4,new Uint16Array(bytes.buffer,2,1))], [2,3,2,3]);
+Object.defineProperty(b,'length',{value:9});
+assert.throws(() => b.fill(''), {code:'ERR_BUFFER_OUT_OF_BOUNDS'});
+a.note = 'yes';
+assert.equal(inspect(a), "<Buffer 6f 6b, note: 'yes'>");
+mod.INSPECT_MAX_BYTES = 1;
+assert.equal(a.inspect(), '<Buffer 6f ... 1 more byte>');
+const u16 = transcode(Buffer.from('é😀'), 'utf8', 'ucs-2');
+assert.equal(u16.toString('hex'), 'e9003dd800de');
+assert.equal(transcode(u16,'utf16le','binary').toString('hex'), 'e93f');
+assert.equal(transcode(new Uint8Array([0xe9]),'latin1','utf8').toString(), 'é');
+assert.throws(() => transcode(Buffer.of(255),'utf8','ucs2'), {code:'U_INVALID_CHAR_FOUND',errno:10});
+assert.throws(() => transcode(a,'hex','utf8'), {code:'U_ILLEGAL_ARGUMENT_ERROR',errno:1});
+assert.throws(() => Buffer.alloc(4,'x',20), {code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(() => Buffer.alloc(2**32 + 19), {code:'ERR_MEMORY_ALLOCATION_FAILED'});
+assert.throws(() => new Uint8Array(Number.MAX_SAFE_INTEGER), RangeError);
+console.log('ok');
+"#);
+}
+
+#[test]
+fn typed_array_enumeration_observes_getters_and_detachment() {
+    super::streams::check(r#"
+import assert from 'node:assert/strict';
+const view = new BigInt64Array([11n]);
+view[Symbol()] = 'hidden';
+Object.defineProperty(view,'hidden',{value:true});
+Object.defineProperty(view,'read',{enumerable:true,get(){delete this.tail; return 7}});
+view.tail = 42;
+assert.deepEqual(Object.keys(view), ['0','read','tail']);
+assert.deepEqual(Object.entries(view), [['0',11n],['read',7]]);
+view.buffer.transfer();
+assert.deepEqual(Object.values(view), [7]);
+console.log('ok');
+"#, &[], true);
+}
+
+#[test]
+fn legacy_buffer_warns_once_without_warning_for_internal_copies() {
+    super::streams::check(r#"
+import assert from 'node:assert/strict';
+const warnings = [];
+process.on('warning', w => warnings.push(w.code));
+assert.equal(Buffer.from('a').subarray().toString(),'a');
+process.nextTick(() => {
+  assert.deepEqual(warnings, []);
+  assert.equal(Buffer('ab').toString(), 'ab');
+  assert.deepEqual([...new Buffer(2)], [0,0]);
+  process.nextTick(() => {
+    assert.deepEqual(warnings, ['DEP0005']);
+    console.log('ok');
+  });
+});
+"#, &["--no-warnings"], false);
 }
 
 // @ref LLP 0019.003#32-binary-data — binary delimiters, view bounds and partial writes.

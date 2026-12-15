@@ -362,7 +362,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo) {
     let sourceMaps = false, requireModule = true;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
-      if (flag === "--experimental-import-meta-resolve" || flag === "--no-warnings") continue;
+      if (flag === "--experimental-import-meta-resolve" || flag === "--no-warnings" ||
+          flag === "--pending-deprecation") continue;
       const sync = ctx.requireModuleFlag(flag);
       if (sync !== undefined) { requireModule = sync; continue; }
       if (flag === "--enable-source-maps" || flag === "--no-enable-source-maps") {

@@ -134,7 +134,7 @@ export function init(host, handle, validators) {
     return error;
   }
   function pipeBuffer(bytes) {
-    return new Buffer(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
 
   function spawnSync(cmd, args = [], options = {}) {

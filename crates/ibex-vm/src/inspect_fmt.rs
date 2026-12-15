@@ -87,17 +87,14 @@ pub fn read_data_prop_inert(vm: &Vm, mut cur: Value, atom: u32) -> Option<Value>
         let ptr = cur.as_ptr()?;
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         let obj_ptr = match hdr.kind() {
-            Some(CellKind::Object) => Some(ptr),
-            Some(CellKind::Array) => {
-                let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
-                (!p.is_null()).then_some(p)
-            }
-            Some(CellKind::Closure) => {
-                let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
-                (!p.is_null()).then_some(p)
-            }
-            Some(CellKind::NativeFn) => {
-                let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
+            Some(
+                CellKind::Object
+                | CellKind::Array
+                | CellKind::TypedArray
+                | CellKind::Closure
+                | CellKind::NativeFn,
+            ) => {
+                let p = crate::object_es2024::aux_props_of(vm, ptr);
                 (!p.is_null()).then_some(p)
             }
             _ => None,

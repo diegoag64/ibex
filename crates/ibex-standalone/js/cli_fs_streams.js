@@ -149,7 +149,13 @@ export function init(host, handle, files) {
         if (this.pos != null) this.pos += count;
         this.bytesRead += count;
         // A small file should not pin the entire high-water mark in memory.
-        this.push(count === n ? buf : Buffer.from(buf.subarray(0, count)));
+        if (count === n) this.push(buf);
+        else {
+          // A short read should retain only the bytes returned by the filesystem.
+          const chunk = Buffer.allocUnsafeSlow(count);
+          chunk.set(buf.subarray(0, count));
+          this.push(chunk);
+        }
       });
     }
     close(cb) { onClose(this, cb); this.destroy(); }

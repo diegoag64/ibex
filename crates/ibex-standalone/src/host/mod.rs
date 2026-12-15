@@ -927,6 +927,11 @@ fn install_cli_host_inner(
     }
     let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 64).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
+    // @ref LLP 0019.003#32-binary-data — protect pooled ArrayBuffers before lockdown.
+    let limits = [Value::from_bool(standalone), Value::from_f64(vm.heap.max_heap_bytes as f64)];
+    let buffers = run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_buffer.ibc")), &limits)
+        .inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_buffers = vm.push_root(buffers);
     if standalone {
         // @ref LLP 0019.003#46-test-runner — install the private clock
         // selector before lockdown freezes AbortSignal.
@@ -1113,20 +1118,14 @@ fn install_cli_host_inner(
     )
     .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_events = vm.push_root(events);
-    let buffers = run_shim_init(
-        vm,
-        include_bytes!(concat!(env!("OUT_DIR"), "/cli_buffer.ibc")),
-        &[],
-    )
-    .inspect_err(|_| vm.pop_roots(r_b))?;
     let args = [
         vm.root_at(r_b),
         Value::from_bool(standalone),
-        buffers,
+        vm.root_at(r_buffers),
         vm.root_at(r_events),
     ];
     let handle_val = run_shim_init(vm, CLI_CORE_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
-    vm.pop_roots(r_events);
+    vm.pop_roots(r_buffers);
     let r_h = vm.push_root(handle_val);
     if standalone {
         let process = vm.get_global("process");
