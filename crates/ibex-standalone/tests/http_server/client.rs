@@ -567,6 +567,79 @@ try {
     );
 }
 
+// @ref LLP 0019.003#47-node-and-web-streams — preserve identity across
+// the transition from pending headers to a live streaming body.
+#[test]
+fn fetch_retains_the_abort_reason_through_headers_and_body() {
+    check_http_client(
+        "abort.mjs",
+        r#"
+import http from "node:http";
+import {once} from "node:events";
+import assert from "node:assert/strict";
+const guard = setTimeout(() => process.exit(2), 12000);
+let notify, hits = 0;
+const server = http.createServer((req,res) => {
+  hits++;
+  if (req.url === "/stream") res.write("headers");
+  if (req.url === "/success") res.end("ok");
+  if (req.url === "/wait") notify();
+});
+server.listen(0,"127.0.0.1");
+await once(server,"listening");
+const base = "http://127.0.0.1:" + server.address().port;
+async function rejected(job, reason) {
+  try { await job; }
+  catch (err) { assert.equal(err,reason); return; }
+  assert.fail("expected cancellation");
+}
+try {
+  for (const reason of [new Error("stop"),{id:42},"quit",0,false,null,Symbol("abort")]) {
+    const signal = AbortSignal.abort(reason);
+    await rejected(fetch(base+"/pre", {signal}), reason);
+  }
+  const order = [];
+  const pre = fetch(base+"/pre", {signal:AbortSignal.abort("cancel")}).catch(x=>order.push(x));
+  const turn = Promise.resolve().then(()=>order.push(1)).then(()=>order.push(2));
+  await Promise.all([pre,turn]);
+  assert.deepEqual(order,[1,"cancel",2]);
+  assert.equal(hits,0);
+  const ac = new AbortController(), reason = {stage:"headers"};
+  const req = new Request(base+"/wait",{signal:ac.signal});
+  const started = new Promise(resolve => { notify = resolve; });
+  const pending = fetch(req);
+  await started;
+  ac.abort(reason);
+  ac.abort("second");
+  await rejected(pending,reason);
+  const deadline = AbortSignal.timeout(5);
+  const timed = fetch(base+"/slow",{signal:deadline});
+  await assert.rejects(timed,e => e === deadline.reason && e.name === "TimeoutError");
+
+  const bodyController = new AbortController();
+  const response = await fetch(base+"/stream",{signal:bodyController.signal});
+  const reader = response.body.getReader();
+  assert.equal((await reader.read()).done,false);
+  const bodyError = new Error("body");
+  const closed = rejected(reader.closed,bodyError);
+  const read = rejected(reader.read(),bodyError);
+  bodyController.abort(bodyError);
+  await Promise.all([read,closed]);
+  const late = new AbortController();
+  const ok = await fetch(base+"/success",{signal:late.signal});
+  assert.equal(await ok.text(),"ok");
+  late.abort("late");
+  console.log("ok");
+} finally {
+  clearTimeout(guard);
+  server.close();
+  server.closeAllConnections();
+}
+"#,
+        "ok\n",
+    );
+}
+
 #[test]
 fn fetch_uploads_release_pending_reads_and_preserve_errors() {
     check_http_client(
@@ -596,18 +669,20 @@ try {
     const ac = new AbortController();
     if (path === "/pre") ac.abort();
     const started = new Promise(resolve => { observed = resolve; });
-    let cancelled = 0, notify;
+    let cancelled = 0, notify, cancellation;
     const stopped = new Promise(resolve => { notify = resolve; });
     const stream = new ReadableStream({
       start(c) { c.enqueue(new Uint8Array([42])); },
-      cancel() { cancelled++; notify(); }
+      cancel(reason) { cancelled++; cancellation = reason; notify(); }
     });
     const p = fetch(base + path,{...post(stream),signal:ac.signal});
     if (path === "/wait") await started;
     if (path === "/early") assert.equal(await (await p).text(),"ready");
     ac.abort();
-    if (path !== "/early") await assert.rejects(p,{name:"AbortError"});
+    if (path !== "/early")
+      await assert.rejects(p,e => e === ac.signal.reason && e.name === "AbortError");
     await stopped;
+    if (path !== "/early") assert.equal(cancellation,ac.signal.reason);
     assert.equal(cancelled,1);
     assert.equal(stream.locked,false);
   }

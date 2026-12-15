@@ -33,9 +33,9 @@ fn run_cli_bytecode(ibc: Vec<u8>, argv: Vec<String>) -> (String, i32) {
     let handle = install_cli_host(&mut vm, argv, true, true).expect("install_cli_host failed");
 
     let _ = vm.run_module(ibc).expect("run_module failed");
-    handle
-        .run_until_idle(&mut vm)
-        .expect("run_until_idle failed");
+    handle.run_until_idle(&mut vm).expect("run_until_idle failed");
+    // @ref LLP 0019.003#47-node-and-web-streams — completed I/O releases its cancellation observer.
+    assert!(vm.abort_hooks.is_empty(), "idle VM retained an abort hook or live resource");
     let val = vm.get_global("__test_out");
     let out = vm.format_value(val);
     let code = handle.exit_code(&mut vm);

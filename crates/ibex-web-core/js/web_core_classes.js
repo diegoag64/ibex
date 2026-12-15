@@ -166,6 +166,7 @@ export function init(bridge) {
 
   let signalCheckBrand;
   let signalIsAborted;
+  let signalReason;
   let signalAddInternalHook;
   let signalRemoveInternalHook;
   let targetDispatchTrusted;
@@ -431,6 +432,7 @@ export function init(bridge) {
         }
       };
       signalIsAborted = (sig) => sig.#aborted;
+      signalReason = (sig) => sig.#reason;
       signalAddInternalHook = (sig, fn) => {
         sig.#internalHooks.push(fn);
       };
@@ -650,6 +652,7 @@ export function init(bridge) {
     abortSignalRun,
     signalCheckBrand,
     signalIsAborted,
+    signalReason,
     signalAddInternalHook,
     signalRemoveInternalHook,
     targetDispatchTrusted,

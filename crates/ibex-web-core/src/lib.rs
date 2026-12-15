@@ -28,7 +28,9 @@ pub mod url_parser;
 #[cfg(feature = "websocket")]
 pub mod ws_bridge;
 
-pub use abort::{AbortHookId, is_signal_aborted, register_abort_hook, unregister_abort_hook};
+pub use abort::{
+    AbortHookId, aborted_signal_reason, is_signal_aborted, register_abort_hook, unregister_abort_hook,
+};
 #[cfg(feature = "compression")]
 pub use compression::install_compression;
 pub use dom_exception::make_dom_exception;

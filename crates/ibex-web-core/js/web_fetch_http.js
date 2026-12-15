@@ -160,7 +160,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           entry.closed = true;
           activeHttpStreams.delete(streamId);
           bridge.streamCancel(streamId, "aborted");
-          controller.error(signal.reason);
+          controller.error(coreInternal.signalReason(signal));
           return;
         }
         if (signal) {
@@ -168,7 +168,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
             if (entry.closed) return;
             detachStreamEntry(streamId);
             bridge.streamCancel(streamId, "aborted");
-            try { controller.error(signal.reason); } catch (_) {}
+            try { controller.error(coreInternal.signalReason(signal)); } catch (_) {}
           };
           entry.signal = signal;
           entry.abortHook = onAbort;
@@ -530,6 +530,12 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         if (req.#body !== null || req.#bodyBytes !== null) {
           req.#bodyUsed = true;
           req.#bodyBytes = null;
+        }
+        // @ref LLP 0019.003#47-node-and-web-streams — release a claimed
+        // upload before rejecting, without queuing a network event.
+        if (allowUpload && coreInternal.signalIsAborted(req.#signal)) {
+          if (upload) upload();
+          throw coreInternal.signalReason(req.#signal);
         }
         return {
           method: req.#method,

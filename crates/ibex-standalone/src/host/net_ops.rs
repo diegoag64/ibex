@@ -24,9 +24,9 @@ use ibex_value::Value;
 use ibex_vm::object::put_own_prop_unchecked;
 use ibex_vm::{HostPromise, HostRoot, Vm, VmError, alloc_external_native_fn};
 use ibex_web_core::{
-    HttpStreamHostActions, extract_streaming_fetch_request, http_stream_deliver_chunk_owned,
-    http_stream_deliver_close, http_stream_deliver_error, is_signal_aborted,
-    make_streaming_fetch_response, register_abort_hook, set_http_stream_host,
+    AbortHookId, HttpStreamHostActions, aborted_signal_reason, extract_streaming_fetch_request,
+    http_stream_deliver_chunk_owned, http_stream_deliver_close, http_stream_deliver_error,
+    make_streaming_fetch_response, register_abort_hook, set_http_stream_host, unregister_abort_hook,
 };
 use ibex_web_data::{Headers, HttpMethod, HttpRequest, HttpResponse, RedirectMode};
 use rustls::ClientConfig;
@@ -159,10 +159,27 @@ struct NetTaskCmd {
     event_tx: std::sync::mpsc::Sender<HostEvent>,
 }
 
+// @ref LLP 0019.003#47-node-and-web-streams — keep the signal alive
+// through header settlement. Response streams and uploads have their own
+// observers and can outlive this registration.
+struct FetchSignal {
+    root: HostRoot,
+    hook: AbortHookId,
+}
+
+impl FetchSignal {
+    fn release(self, vm: &mut Vm) -> Option<Value> {
+        unregister_abort_hook(self.hook);
+        let signal = vm.read_host_root(&self.root);
+        vm.unpin_host_root(self.root);
+        signal
+    }
+}
+
 struct PendingFetch {
     promise: Option<HostPromise>,
     upload: Option<upload::Reader>,
-    signal_root: Option<HostRoot>,
+    signal: Option<FetchSignal>,
     headers_delivered: bool,
     body_refed: bool,
     streaming: bool,
@@ -395,7 +412,10 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
             } else if vm.state.status != DISPATCH_OK {
                 return Err(reason);
             }
-            return ibex_vm::promise::builtin_promise_reject(vm, &[reason]);
+            // @ref LLP 0019.003#47-node-and-web-streams — propagate a
+            // synchronous failure through Fetch's promise reaction.
+            let rejected = ibex_vm::promise::builtin_promise_reject(vm, &[reason])?;
+            return ibex_vm::promise::builtin_promise_then(vm, rejected, &[]);
         }
     };
     // @ref LLP 0019.003#31-paths — reuse request validation and return the
@@ -433,48 +453,14 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
     let id = NEXT_FETCH_ID.fetch_add(1, Ordering::Relaxed);
     let upload = reader.map(|callback| upload::Reader::new(vm, callback, signal_opt, id));
 
-    // Pre-aborted AbortSignal rejects on the next quiescent EventLoop turn without touching the network.
-    if let Some(sig) = signal_opt
-        && is_signal_aborted(vm, sig)
-    {
-        PENDING_FETCHES.with(|m| {
-            m.borrow_mut().insert(
-                id,
-                PendingFetch {
-                    promise: Some(host_promise),
-                    upload,
-                    signal_root: None,
-                    headers_delivered: false,
-                    body_refed: false,
-                    streaming: false,
-                },
-            );
-        });
-        let event_tx = EVENT_LOOP.with(|el| {
-            let mut el = el.borrow_mut();
-            el.inc_net();
-            el.sender()
-        });
-        let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
-            id,
-            message: "The operation was aborted".to_string(),
-        }));
-        let out = vm.root_at(r_p);
-        vm.pop_roots(r_p);
-        return Ok(out);
-    }
-
     let (cancel_tx, cancel_rx) = oneshot::channel();
     cancel_map().lock().unwrap().insert(id, cancel_tx);
     let pull_gate = Arc::new(StreamPullGate::new());
     pull_map().lock().unwrap().insert(id, pull_gate.clone());
-
-    let signal_root = if let Some(sig) = signal_opt {
-        let _ = register_abort_hook(vm, sig, Box::new(move || trigger_cancel(id)));
-        Some(vm.pin_host_root(sig, 0))
-    } else {
-        None
-    };
+    let signal = signal_opt.and_then(|sig| {
+        let hook = register_abort_hook(vm, sig, Box::new(move || trigger_cancel(id))).ok()?;
+        Some(FetchSignal { root: vm.pin_host_root(sig, 0), hook })
+    });
 
     let has_upload = upload.is_some();
     PENDING_FETCHES.with(|m| {
@@ -483,7 +469,7 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
             PendingFetch {
                 promise: Some(host_promise),
                 upload,
-                signal_root,
+                signal,
                 headers_delivered: false,
                 body_refed: false,
                 streaming: false,
@@ -531,7 +517,7 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
                     let had_ref = !pf.headers_delivered;
                     pf.headers_delivered = true;
                     pf.streaming = has_body;
-                    let sig = pf.signal_root.take();
+                    let sig = pf.signal.take();
                     let hp = pf.promise.take();
                     if !has_body && pf.upload.is_none() {
                         map.remove(&id);
@@ -541,11 +527,7 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
                     (None, None, false)
                 }
             });
-            let sig_val = sig_root.and_then(|hr| {
-                let v = vm.read_host_root(&hr);
-                vm.unpin_host_root(hr);
-                v
-            });
+            let sig_val = sig_root.and_then(|signal| signal.release(vm));
             if had_header_ref {
                 EVENT_LOOP.with(|el| el.borrow_mut().dec_net());
             }
@@ -554,6 +536,13 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
                 pull_map().lock().unwrap().remove(&id);
             }
             if let Some(hp) = hp_opt {
+                // The signal can fire after the worker has queued headers
+                // but before the VM has delivered them to the caller.
+                if let Some(sig) = sig_val
+                    && let Some(reason) = aborted_signal_reason(vm, sig)?
+                {
+                    return vm.reject_host_promise(&hp, reason);
+                }
                 let resp_val = if has_body {
                     make_streaming_fetch_response(vm, id, &head, sig_val)?
                 } else {
@@ -597,17 +586,14 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
                 if let Some(reader) = pf.upload {
                     reader.finish(vm);
                 }
-                if let Some(hr) = pf.signal_root {
-                    vm.unpin_host_root(hr);
-                }
+                let signal = pf.signal.and_then(|signal| signal.release(vm));
                 if let Some(hp) = pf.promise {
-                    let err = if message.contains("aborted") {
-                        ibex_web_core::make_dom_exception(vm, &message, "AbortError")
-                            .unwrap_or_else(|_| vm.make_type_error(&message))
-                    } else {
-                        vm.make_type_error(&message)
+                    let reason = match signal {
+                        Some(sig) => aborted_signal_reason(vm, sig)?,
+                        None => None,
                     };
-                    let _ = vm.reject_host_promise(&hp, err);
+                    let err = reason.unwrap_or_else(|| vm.make_type_error(&message));
+                    vm.reject_host_promise(&hp, err)?;
                 } else if pf.streaming {
                     let err = vm.make_type_error(&message);
                     let _ = http_stream_deliver_error(vm, id, err);
