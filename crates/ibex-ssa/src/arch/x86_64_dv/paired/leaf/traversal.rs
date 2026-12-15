@@ -981,15 +981,38 @@ fn copy_wide(a: &mut X64Asm<'_>) {
         a.buf
             .emit_bytes(&[0x62, 0xc1, 0x7e, 0x48, 0x7f, 0x1c, 0x31]); // vmovdqu32 [r9+rsi],zmm19
     };
+    let aligned = std::env::var_os("IBEX_JIT_NO_WALK_ALIGN").is_none();
+    let last = if aligned {
+        // Cover the prefix with the ordinary mask, then advance both
+        // pointers by 64 minus the destination's cache-line offset.
+        pair(a);
+        a.mov_rr(SCR2, Rcx);
+        a.lea_sib(Rcx, R9, SCR3, 1, 0);
+        a.and32_ri(Rcx, 63);
+        a.lea(R9, R9, 64);
+        a.sub_rr(R9, Rcx);
+        // The aligned vector begins that many words before the next
+        // pair. Rotate the 16-bit payload mask left by the word offset.
+        a.shr32_imm(Rcx, 2);
+        a.buf.emit_bytes(&[0x66, 0xd3, 0xc0]); // rol ax,cl
+        a.buf.emit_bytes(&[0xc5, 0xf8, 0x92, 0xc8]); // kmovw k1,eax
+        SCR2
+    } else {
+        Rcx
+    };
     let next = a.buf.new_label();
     a.buf.bind(next);
     pair(a);
     a.lea(R9, R9, 64);
-    a.cmp_rr(R9, Rcx);
+    a.cmp_rr(R9, last);
     a.jcc(Cc::B, next);
-    // Finish exactly at the boundary. An odd count copies the penultimate
-    // record twice from the same immutable and disjoint source.
-    a.mov_rr(R9, Rcx);
+    // End on the original record boundary. Overlap is safe because
+    // both edge vectors read from the same immutable, disjoint source.
+    if aligned {
+        a.mov_ri32(SCR0, 0x3030);
+        a.buf.emit_bytes(&[0xc5, 0xf8, 0x92, 0xc8]); // kmovw k1,eax
+    }
+    a.mov_rr(R9, last);
     pair(a);
 }
 
@@ -1022,12 +1045,14 @@ fn wide_relocation_observes_tags_and_exact_span_bounds() {
         // The fragment preserves the cage register and returns the fresh top.
         let copy: unsafe extern "C" fn(*mut u32, u32, u32, u32) -> u32 =
             unsafe { core::mem::transmute(entry) };
-        for (len, delta) in (1024..=LIMIT as u32)
+        for (len, delta, alignment) in (1024..=LIMIT as u32)
             .step_by(32)
-            .flat_map(|len| [(len, len), (len, len + 16)])
+            .flat_map(|len| [len, len + 16].into_iter().map(move |delta| (len, delta)))
+            .flat_map(|(len, delta)| (0..64).step_by(8).map(move |n| (len, delta, n)))
         {
-            let base = 40;
-            let mut words = vec![0x5a5a_5a5a; ((base + delta + len) / 4 + 16) as usize];
+            let mut words = vec![0x5a5a_5a5a; ((delta + len) / 4 + 48) as usize];
+            let dst = (words.as_ptr() as usize + delta as usize) & 63;
+            let base = 64 + ((64 + alignment - dst) & 63) as u32;
             let keys = [base, base - 8, base + len - 8, base + len, 0, u32::MAX];
             for i in 0..len / 4 {
                 // In-range words in headers and empty fields must survive too.
@@ -1050,7 +1075,7 @@ fn wide_relocation_observes_tags_and_exact_span_bounds() {
             // SAFETY: both disjoint spans plus canary words are in the buffer.
             let top = unsafe { copy(words.as_mut_ptr(), delta, len, base) };
             assert_eq!(top, base + delta + len);
-            assert_eq!(words, expected, "len={len}, local={local}");
+            assert_eq!(words, expected, "len={len}, local={local}, alignment={alignment}");
         }
     }
 }
