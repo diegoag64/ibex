@@ -52,8 +52,14 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function json(mod, filename) {
     const init = delegated.get(mod);
     if (init) return init(mod);
-    mod.exports = JSON.parse(readFileSync(filename, "utf8").replace(/^\uFEFF/, ""));
+    const text = readFileSync(filename, "utf8").replace(/^\uFEFF/, "");
+    try { mod.exports = parseJSON(text); }
+    catch (err) {
+      err.message = filename + ": " + err.message;
+      throw err;
+    }
   }
+  const parseJSON = JSON.parse;
   extensions[".js"] = javascript;
   ctx.hasCustomLoader = ext => !!extensions[ext] && extensions[ext] !== javascript;
   extensions[".json"] = json;
@@ -533,16 +539,29 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
           checkRequire(root.path, asyncFlags[id], root.parent);
       }
     }
+    if (!ctx.hookImport) {
+      for (let id = 0; id < count; id++) {
+        if (paths[id]?.startsWith("/__ibex_hooks/") && paths[id].endsWith(".mjs"))
+          paths[id] = ctx.commonJSPath(paths[id]);
+      }
+    }
     for (const row of hints) {
       const path = paths[row[0]];
       if (cache[path] || pending[path]) continue;
       cjsNames.set(path, row.slice(1).map(x => typeof x === "number" ? {path:paths[x]} : x));
     }
     for (let id = 0; id < count; id++) {
-      const path = paths[id];
+      let path = paths[id];
       if (!path || path.startsWith("__ibex_")) continue;
+      // @ref LLP 0019.003#6-source-loader — the URL loader and static
+      // graph must use the same slot for a query-qualified import.
+      const qualified = path.startsWith("file:") && /[?#]/.test(path);
+      if (qualified && fileURLToPath(path).endsWith(".json")) {
+        path = paths[id] = ctx.moduleIdentity(path, "json");
+      }
       if (path.startsWith("file:") || path.startsWith("data:")) {
-        const file = path.startsWith("data:") ? path : fileURLToPath(path);
+        const file = path.startsWith("data:") ? path :
+          qualified ? ctx.moduleIdentity(path,"module") : fileURLToPath(path);
         if (file === entry || (command && file === inline)) ctx.esmEntry = true;
         const prefix = "/__ibex_node/";
         const key = file.startsWith(prefix) ? file.slice(prefix.length, -".mjs".length) : file;
@@ -708,14 +727,22 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // a chance to run before evaluation. Waiting for a timer would report a
   // rejection before a module can attach its top-level await to the promise.
   async function importCheckpoint() { await undefined; }
-  link.deferImport = (loader, id, base, spec, options) => importCheckpoint().then(() =>
-    ctx.hookImport ? ctx.hookImport(base, spec, options) : loader(id));
+  link.deferImport = (loader, id, base, spec, options) => importCheckpoint().then(() => {
+    if (ctx.hookImport) return ctx.hookImport(base, spec, options);
+    if (options !== undefined || spec.endsWith(".json"))
+      return link.importFile(base, spec, options);
+    return loader(id);
+  });
   link.importFile = async (base, specifier, options) => {
     const spec = `${specifier}`;
     await importCheckpoint();
     if (ctx.hookImport) return ctx.hookImport(base, spec, options);
-    if (spec.startsWith("data:") || base.startsWith("data:"))
-      return ctx.importData(base, spec, options);
+    // Qualified file URLs use the same graph and URL identity as data
+    // modules. Only the path is used for the physical read.
+    if (spec.startsWith("data:") || base.startsWith("data:") ||
+        (/^(?:\.{0,2}\/|file:)/.test(spec) && /[?#]/.test(spec)))
+      return ctx.importURL(base, spec, options);
+    base = ctx.originalModuleURL(base);
     const builtin = lookup(spec);
     const dir = pathDirname(fileURLToPath(base));
     const path = builtin !== undefined ? (spec.startsWith("node:") ? spec : "node:" + spec)
@@ -726,11 +753,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         : spec.startsWith("node:") ? "ERR_UNKNOWN_BUILTIN_MODULE" : "ERR_MODULE_NOT_FOUND";
       throw err;
     }
-    if (path.endsWith(".json") && options?.with?.type !== "json") {
-      const err = new TypeError("JSON module requires an import attribute of type json");
-      err.code = "ERR_IMPORT_ATTRIBUTE_MISSING";
-      throw err;
-    }
+    ctx.validateImportAttributes(path.endsWith(".json"), options?.with);
     if (imports.has(path)) return imports.get(path);
     const result = importResolved(path, builtin);
     imports.set(path, result);

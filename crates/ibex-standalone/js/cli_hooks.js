@@ -47,22 +47,40 @@ export function init(load, inspectModule) {
     }
     return {url:url.href,format:formatFor(resolved)};
   }
+  // @ref LLP 0019.003#6-source-loader — validation also applies to a
+  // cached namespace. User hooks can supply their own attribute policy.
+  function validateKeys(attrs) {
+    if (attrs && Object.keys(attrs).some(k => k !== "type"))
+      throw Object.assign(new TypeError("Unsupported import attribute"), {code:"ERR_IMPORT_ATTRIBUTE_UNSUPPORTED"});
+  }
+  function validateImportAttributes(json, attrs) {
+    validateKeys(attrs);
+    const type = attrs?.type;
+    let code;
+    if (type !== undefined && type !== "json") code = "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED";
+    else if (json && type === undefined) code = "ERR_IMPORT_ATTRIBUTE_MISSING";
+    else if (!json && type === "json") code = "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE";
+    if (code) throw Object.assign(new TypeError(code === "ERR_IMPORT_ATTRIBUTE_MISSING"
+      ? "JSON module requires an import attribute of type json" : "Invalid import attributes"), {code});
+  }
+  ctx.validateImportAttributes = validateImportAttributes;
   function loadDefault(url, {format,importAttributes}, sync = false) {
     if (url.startsWith("node:")) return {format:"builtin",responseURL:url,source:null};
     if (url.startsWith("data:")) {
       const comma = url.indexOf(",");
-      const mime = url.slice(5,comma);
-      if (comma < 0 || !/^(?:(?:text|application)\/javascript|application\/json)(?:;|$)/i.test(mime))
+      const mime = url.slice(5,comma).toLowerCase();
+      if (comma < 0 || !/^(?:(?:text|application)\/javascript|application\/json)(?:;|$)/.test(mime))
         throw failure("ERR_UNKNOWN_MODULE_FORMAT","Unsupported data URL format");
+      format ||= mime.startsWith("application/json") ? "json" : "module";
+      validateImportAttributes(format === "json", importAttributes);
       const text = decodeURIComponent(url.slice(comma+1).split(/[?#]/)[0]);
       const source = Buffer.from(text, mime.endsWith(";base64") ? "base64" : "utf8");
-      return {format:format || (mime.startsWith("application/json") ? "json" : "module"),responseURL:url,source};
+      return {format,responseURL:url,source};
     }
     if (!url.startsWith("file:")) throw failure("ERR_UNSUPPORTED_ESM_URL_SCHEME","Cannot load " + url);
     const file = fileURLToPath(url);
     format ||= formatFor(file);
-    if (format === "json" && importAttributes?.type !== "json")
-      throw Object.assign(new TypeError("JSON module requires an import attribute of type json"),{code:"ERR_IMPORT_ATTRIBUTE_MISSING"});
+    validateImportAttributes(format === "json", importAttributes);
     if (!format && !/\.js$/.test(file))
       throw failure("ERR_UNKNOWN_FILE_EXTENSION","Unknown file extension for " + file);
     const source = format === "commonjs" && !sync ? null : ctx.readFileSync(file);
@@ -226,6 +244,8 @@ export function init(load, inspectModule) {
   const virtual = new Map(), originals = new Map();
   function identity(url, format, variant = "") {
     if (format === "builtin") return url;
+    if (format === "commonjs" && url.startsWith("file:") && !ctx.hookImport)
+      return fileURLToPath(url);
     if (url.startsWith("data:") && format !== "json" && !variant) return url;
     if (format === "commonjs" && !/^(?:node|file|data):/.test(url) && !url.endsWith(".json")) return url;
     const retyped = url.endsWith(".json") && format && format !== "json";
@@ -239,6 +259,13 @@ export function init(load, inspectModule) {
     return virtual.get(key);
   }
   ctx.originalModuleURL = url => originals.get(url) ?? url;
+  ctx.moduleIdentity = identity;
+  // Only the compiler knows whether an ambiguous .js file uses module syntax.
+  // If it chose CommonJS, restore the filename before binding the initializer.
+  ctx.commonJSPath = id => {
+    const url = originals.get(pathToFileURL(id).href);
+    return url?.startsWith("file:") ? fileURLToPath(url) : id;
+  };
 
   function normalize(url, result) {
     const format = result.format || "detect";
@@ -295,7 +322,12 @@ export function init(load, inspectModule) {
     const context = {format:resolution.format, importAttributes:attributes, conditions:importConditions()};
     return importRequest("load",resolution.url,context,wait);
   }
-  const cacheKey = (url, attrs) => url + "\0" + (attrs.type || "");
+  function cacheKey(url, attrs) {
+    // Reject unknown keys before resolving the MIME type. The loader
+    // checks the type value once it knows the format of the resource.
+    if (!ctx.hookImport) validateKeys(attrs);
+    return url + "\0" + (attrs.type === undefined ? "" : "type:" + attrs.type);
+  }
   async function read(resolution, attributes) {
     const {url} = resolution;
     const key = cacheKey(url, attributes);
@@ -325,13 +357,16 @@ export function init(load, inspectModule) {
     const key = cacheKey(root.url,attributes);
     if (!imports.has(key) && !root.url.startsWith("node:")) {
       const id = identity(root.url,root.format);
-      if (ctx.hasLiveESM(id)) return ctx.importHookGraph(id,[]);
+      if (ctx.hasLiveESM(id)) {
+        if (!ctx.hookImport) validateImportAttributes(false,attributes);
+        return ctx.importHookGraph(id,[]);
+      }
     }
     if (!imports.has(key)) imports.set(key,compile(root,attributes));
     return imports.get(key);
   }
 
-  ctx.importData = importWithHooks;
+  ctx.importURL = importWithHooks;
 
   function prepareRequire(url, result, id) {
     const plan = graph();

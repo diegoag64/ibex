@@ -812,6 +812,12 @@ fn execute_run(opts: RunOpts) -> i32 {
                             (c.ibc_bytes, c.required_profile, label)
                         }
                         Err(e) => {
+                            // @ref LLP 0019.003#6-source-loader — report
+                            // Node module errors before executing the entry.
+                            if let Some(d) = e.diagnostics.iter().find(|d| d.code.starts_with("ERR_")) {
+                                eprintln!("{} {{\n  code: '{}'\n}}", e.message, d.code);
+                                return EXIT_RUNTIME_ERROR;
+                            }
                             eprintln!("{}", e.message);
                             return EXIT_COMPILE_ERROR;
                         }

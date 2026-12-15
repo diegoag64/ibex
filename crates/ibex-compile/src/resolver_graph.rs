@@ -42,8 +42,8 @@ pub(crate) struct ModMeta {
     exports: HashMap<String, ExpEntry>,
     type_exports: HashMap<String, ExpEntry>,
     star_exports: Vec<usize>,
-    imports_to_check: Vec<(usize, String)>,
-    indirects_to_check: Vec<(usize, String)>,
+    imports_to_check: Vec<(usize, String, oxc_span::Span)>,
+    indirects_to_check: Vec<(usize, String, oxc_span::Span)>,
     bare_imports: Vec<usize>,
     namespace_imports: Vec<usize>,
 }
@@ -146,14 +146,14 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                             continue;
                         }
                         let imported = export_name(&s.imported);
-                        meta.imports_to_check.push((dep, imported.clone()));
+                        meta.imports_to_check.push((dep, imported.clone(), d.source.span));
                         local_imports.insert(
                             s.local.symbol_id.get().unwrap(),
                             ExpEntry::Indirect(dep, imported),
                         );
                     }
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                        meta.imports_to_check.push((dep, "default".into()));
+                        meta.imports_to_check.push((dep, "default".into(), d.source.span));
                         local_imports.insert(
                             s.local.symbol_id.get().unwrap(),
                             ExpEntry::Indirect(dep, "default".into()),
@@ -266,7 +266,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                             .insert(exported, ExpEntry::Indirect(dep, local));
                         continue;
                     }
-                    meta.indirects_to_check.push((dep, local.clone()));
+                    meta.indirects_to_check.push((dep, local.clone(), d.source.span));
                     if meta
                         .exports
                         .insert(exported.clone(), ExpEntry::Indirect(dep, local))
@@ -389,12 +389,25 @@ fn resolve_type_export_seen(
 pub(crate) fn validate_esm_graph(nodes: &[Node<'_>], meta: &[ModMeta]) -> Result<()> {
     let formats: Vec<ModuleFormat> = nodes.iter().map(|n| n.format).collect();
     for (id, m) in meta.iter().enumerate() {
-        for (dep, imported) in m.imports_to_check.iter().chain(m.indirects_to_check.iter()) {
+        for (dep, imported, span) in m.imports_to_check.iter().chain(m.indirects_to_check.iter()) {
             match resolve_export(meta, &formats, *dep, imported) {
                 ResOutcome::Resolved(_) => {}
                 ResOutcome::NotFound => {
                     if resolve_type_export(meta, &formats, *dep, imported) {
                         continue;
+                    }
+                    // @ref LLP 0006.004#3-json-text--binary-asset-imports — JSON
+                    // has only a default export. Cite the original request,
+                    // including when a bare package resolves to a JSON file.
+                    if formats[*dep] == ModuleFormat::Json {
+                        let node = &nodes[id];
+                        let spec = &node.source[span.start as usize + 1..span.end as usize - 1];
+                        let message = format!(
+                            "The requested module '{spec}' does not provide an export named '{imported}'"
+                        );
+                        return Err(crate::resolver::import_syntax_error(
+                            &node.id, node.source, span.start, message,
+                        ));
                     }
                     return Err(CompileError::new(format!(
                         "{}: SyntaxError: module {:?} does not provide an export named {imported:?}",
@@ -515,7 +528,7 @@ pub(crate) fn compute_live_modules(
                     &mut exp_queue,
                 );
             }
-            for (dep, imported) in &meta[id].imports_to_check {
+            for (dep, imported, _) in &meta[id].imports_to_check {
                 if nodes[*dep].side_effects {
                     mark_mod(*dep, &mut live_mods, &mut mod_queue);
                 }

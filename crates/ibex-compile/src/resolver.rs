@@ -126,6 +126,17 @@ pub trait ModuleResolver {
         None
     }
 
+    /// A host can identify a file by URL until syntax detection selects
+    /// CommonJS. Its require cache then uses the physical filename.
+    fn commonjs_filename<'a>(&'a self, id: &'a str) -> &'a str {
+        id
+    }
+
+    /// Loader hooks can consume or replace attributes before compilation.
+    fn check_node_attributes(&self) -> bool {
+        false
+    }
+
     /// @ref LLP 0019.003#6-source-loader — source hosts may retain the parsed file
     /// and byte ranges indexed by local function ID. Never serialized in IBC.
     fn record_function_sources(
@@ -200,6 +211,48 @@ fn static_import<'a, 'b>(stmt: &'b Statement<'a>) -> Option<(&'b StringLiteral<'
     }
 }
 
+fn import_clause<'a, 'b>(stmt: &'b Statement<'a>) -> Option<&'b WithClause<'a>> {
+    match stmt {
+        Statement::ImportDeclaration(d) => d.with_clause.as_deref(),
+        Statement::ExportFromDeclaration(d) => d.with_clause.as_deref(),
+        Statement::ExportAllDeclaration(d) => d.with_clause.as_deref(),
+        _ => None,
+    }
+}
+
+fn attribute_error(stmt: &Statement<'_>, format: ModuleFormat) -> Option<&'static str> {
+    let mut json = false;
+    if let Some(clause) = import_clause(stmt) {
+        for attr in &clause.with_entries {
+            let key = match &attr.key {
+                ImportAttributeKey::Identifier(i) => Some(i.name.as_str()),
+                ImportAttributeKey::StringLiteral(s) => s.value.as_str(),
+            };
+            if key != Some("type") || attr.value.value.as_str() != Some("json") {
+                return Some("ERR_IMPORT_ATTRIBUTE_UNSUPPORTED");
+            }
+            json = true;
+        }
+    }
+    match (json, format == ModuleFormat::Json) {
+        (false, true) => Some("ERR_IMPORT_ATTRIBUTE_MISSING"),
+        (true, false) => Some("ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"),
+        _ => None,
+    }
+}
+
+pub(crate) fn import_syntax_error(file: &str, source: &str, start: u32, message: String) -> CompileError {
+    let (line, col) = LineIndex::new(source).line_col(start);
+    CompileError::with_diagnostics(
+        format!("{file}:{line}:{col}: SyntaxError: {message}"),
+        vec![crate::CompileDiagnostic {
+            file: file.to_owned(), line, col, end_line: None, end_col: None,
+            code: "E_SYNTAX".into(), message,
+            source_line: crate::limits::extract_source_line(source, line),
+        }],
+    )
+}
+
 /// @ref LLP 0019.003#6-source-loader — a host may need to await asynchronous
 /// resolve and load hooks before it can supply a synchronous ModuleResolver.
 /// Discover the same static edges the compiler will visit in the returned text.
@@ -213,12 +266,7 @@ pub fn static_module_requests(filename: &str, source: &str) -> Vec<String> {
         let Some((literal, _)) = static_import(stmt) else { continue };
         requests.push(literal.span.start.to_string());
         requests.push(literal.value.display().to_string());
-        let clause = match stmt {
-            Statement::ImportDeclaration(d) => d.with_clause.as_deref(),
-            Statement::ExportFromDeclaration(d) => d.with_clause.as_deref(),
-            Statement::ExportAllDeclaration(d) => d.with_clause.as_deref(),
-            _ => None,
-        };
+        let clause = import_clause(stmt);
         requests.push(clause.map_or(0, |c| c.with_entries.len()).to_string());
         if let Some(clause) = clause {
             for entry in &clause.with_entries {
@@ -829,6 +877,16 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             self.visiting_tla.push((resolved.id.clone(), own_tla));
             for stmt in &program.body {
                 if let Some((lit, kind)) = static_import(stmt) {
+                    // @ref LLP 0019.003#6-source-loader — Oxc parses both
+                    // spellings. Trusted Node source only accepts "with".
+                    if resolver.source_loader().is_some()
+                        && let Some(clause) = import_clause(stmt)
+                        && clause.keyword == WithClauseKeyword::Assert
+                    {
+                        return Err(import_syntax_error(
+                            &resolved.id, source, clause.span.start, "Unexpected identifier 'assert'".into(),
+                        ));
+                    }
                     let spec = lit.value.display().to_string();
                     let (l, c) = line_index.line_col(lit.span.start);
                     let request = ResolveRequest {
@@ -862,6 +920,19 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             ));
                         }
                     };
+                    if resolver.check_node_attributes()
+                        && let Some(code) = attribute_error(stmt, target.format)
+                    {
+                        let message = format!("Invalid import attributes for '{spec}'");
+                        return Err(CompileError::with_diagnostics(
+                            format!("{}:{l}:{c}: TypeError [{code}]: {message}", resolved.id),
+                            vec![crate::CompileDiagnostic {
+                                file: resolved.id.clone(), line: l, col: c, end_line: None, end_col: None,
+                                code: code.into(), message,
+                                source_line: crate::limits::extract_source_line(source, l),
+                            }],
+                        ));
+                    }
                     let dep_id = match self.load_resolved(
                         target,
                         Some((&resolved.id, &resolved.package_id, &spec)),
@@ -1108,7 +1179,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             let paths = live_nodes
                 .iter()
                 .map(|node| match node.format {
-                    ModuleFormat::Cjs | ModuleFormat::Json => Some(node.id.clone()),
+                    ModuleFormat::Cjs => Some(resolver.as_deref().unwrap().commonjs_filename(&node.id).to_owned()),
+                    ModuleFormat::Json => Some(node.id.clone()),
                     ModuleFormat::Esm => Some(crate::modules_bundle::filename_to_url(&node.id)),
                     _ => None,
                 })

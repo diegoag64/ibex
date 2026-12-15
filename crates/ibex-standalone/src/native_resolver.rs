@@ -181,8 +181,9 @@ struct StandaloneResolver {
     used_node: BTreeSet<String>,
     unsupported_node: Vec<String>,
     dynamic_subgraphs: std::collections::HashSet<String>,
+    qualified_paths: HashMap<String, PathBuf>,
     unresolved_reason: Option<String>,
-    ibx_error: Option<NativeCompileError>,
+    fatal_error: Option<NativeCompileError>,
     ibx_cache: HashMap<(PathBuf, bool), String>,
     ibx_leaves: Vec<CompiledIbxLeaf>,
     needs_net: bool,
@@ -221,8 +222,9 @@ impl StandaloneResolver {
             used_node: BTreeSet::new(),
             unsupported_node: Vec::new(),
             dynamic_subgraphs: std::collections::HashSet::new(),
+            qualified_paths: HashMap::new(),
             unresolved_reason: None,
-            ibx_error: None,
+            fatal_error: None,
             ibx_cache: HashMap::new(),
             ibx_leaves: Vec::new(),
             needs_net: false,
@@ -271,7 +273,7 @@ impl StandaloneResolver {
             Err(diags) => {
                 let err = ibx_diags_to_native_error(&diags);
                 let msg = err.message.clone();
-                self.ibx_error = Some(err);
+                self.fatal_error = Some(err);
                 return Err(ResolveError::new(msg));
             }
         };
@@ -319,13 +321,13 @@ impl StandaloneResolver {
             Err(diags) => {
                 let err = ibx_diags_to_native_error(&diags);
                 let msg = err.message.clone();
-                self.ibx_error = Some(err);
+                self.fatal_error = Some(err);
                 return Err(ResolveError::new(msg));
             }
         };
         if let Err(msg) = ibex_ts::check_embeddable_module(&cm.module, &cm.report) {
             let full = format!("ibex: {}: {msg}", resolved_path.display());
-            self.ibx_error = Some(NativeCompileError::from(full.clone()));
+            self.fatal_error = Some(NativeCompileError::from(full.clone()));
             return Err(ResolveError::new(full));
         }
 
@@ -417,7 +419,7 @@ impl StandaloneResolver {
         let result = compile_with_resolver(&opts.filename, &mut self, opts);
         if result.is_ok()
             || !self.followed_lazy_edge
-            || self.ibx_error.is_some()
+            || self.fatal_error.is_some()
             || !self.unsupported_node.is_empty()
             || self.unresolved_reason.is_some()
         {
@@ -565,6 +567,14 @@ impl ModuleResolver for StandaloneResolver {
         (!matches!(self.mode, GraphMode::Closed)).then_some(SOURCE_LOADER)
     }
 
+    fn commonjs_filename<'a>(&'a self, id: &'a str) -> &'a str {
+        self.qualified_paths.get(id).and_then(|p| p.to_str()).unwrap_or(id)
+    }
+
+    fn check_node_attributes(&self) -> bool {
+        matches!(self.mode, GraphMode::Source | GraphMode::Runtime(..))
+    }
+
     fn record_function_sources(
         &mut self,
         base: u16,
@@ -673,7 +683,7 @@ impl StandaloneResolver {
                     self.entry_canon.display(),
                     self.entry_canon.display()
                 );
-                self.ibx_error = Some(NativeCompileError::from(msg.clone()));
+                self.fatal_error = Some(NativeCompileError::from(msg.clone()));
                 return Err(ResolveError::new(msg));
             }
             if let Some((id, raw)) = &self.inline_entry {
@@ -815,7 +825,8 @@ impl StandaloneResolver {
 
         // @ref LLP 0019.003#6-source-loader — bound speculative reads of
         // dependency files. Keep static imports and built-ins in this unit.
-        if can_defer && self.total_source_bytes >= self.eager_bytes {
+        if can_defer && (self.total_source_bytes >= self.eager_bytes
+            || (req.import_kind == ImportKind::DynamicImport && spec.contains(['?', '#']))) {
             return Err(ResolveError::deferred_load(spec));
         }
 
@@ -863,7 +874,7 @@ impl StandaloneResolver {
         //    resolved natively via `oxc_resolver`.
         let importer_dir = req
             .importer_id
-            .and_then(|imp| Path::new(imp).parent())
+            .and_then(|imp| self.qualified_paths.get(imp).map_or(Path::new(imp), PathBuf::as_path).parent())
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| self.entry_canon.parent().unwrap_or_else(|| Path::new(".")));
 
@@ -875,6 +886,24 @@ impl StandaloneResolver {
 
         let resolution = match resolver.resolve(importer_dir, spec) {
             Ok(r) => r,
+            // @ref LLP 0019.003#6-source-loader — malformed package
+            // metadata is a load error. Keep optional requests catchable.
+            Err(oxc_resolver::ResolveError::Json(e)) if self.source_loader().is_some() => {
+                if can_defer {
+                    return Err(ResolveError::deferred_load(spec));
+                }
+                let file = e.path.display().to_string();
+                let parent = req.importer_id.unwrap_or_default();
+                let message = format!("Invalid package config {file} while importing {spec:?} from {parent}.");
+                self.fatal_error = Some(NativeCompileError {
+                    message: message.clone(),
+                    diagnostics: vec![CompileDiagnostic {
+                        file, line: e.line as u32, col: e.column as u32, end_line: None, end_col: None,
+                        code: "ERR_INVALID_PACKAGE_CONFIG".into(), message: e.message, source_line: None,
+                    }],
+                });
+                return Err(ResolveError::new(message));
+            }
             // @ref LLP 0019.003#6-source-loader — optional imports may probe a
             // private subpath. Let JS handle the failure at the call site.
             Err(e @ (oxc_resolver::ResolveError::NotFound(_)
@@ -926,7 +955,23 @@ throw err;"#
             .and_then(|pj| pj.name().map(ToOwned::to_owned))
             .unwrap_or_else(|| "app".to_string());
 
-        let resolved_id = resolved_path.to_string_lossy().into_owned();
+        // @ref LLP 0019.003#6-source-loader — ES module identity includes
+        // search and hash. Resolve children against the actual directory,
+        // even when a query or fragment itself contains a slash.
+        let resolved_id = if self.source_loader().is_some()
+            && req.import_kind != ImportKind::CjsRequire
+            && (resolution.query().is_some() || resolution.fragment().is_some())
+        {
+            let mut url = ibex_compile::path_to_file_url(&resolved_path);
+            url.push_str(resolution.query().unwrap_or_default());
+            url.push_str(resolution.fragment().unwrap_or_default());
+            let id = ibex_web_core::url_parser::ParsedUrl::parse(&url, None)
+                .map_err(ResolveError::new)?.href();
+            self.qualified_paths.insert(id.clone(), resolved_path.clone());
+            id
+        } else {
+            resolved_path.to_string_lossy().into_owned()
+        };
         // @ref LLP 0019.003#6-source-loader — a hook or require extension
         // may supply JavaScript for a non-source file after startup.
         if can_defer && let Some(ext) = resolved_path.extension().and_then(|s| s.to_str())
@@ -1104,7 +1149,7 @@ pub(crate) fn compile_graph(
     let (resolver, result) = resolver.compile(&opts);
     match result {
         Ok(ibc_bytes) => {
-            if let Some(err) = resolver.ibx_error {
+            if let Some(err) = resolver.fatal_error {
                 return Err(err);
             }
             if !resolver.unsupported_node.is_empty() {
@@ -1124,7 +1169,7 @@ pub(crate) fn compile_graph(
             }))
         }
         Err(e) => {
-            if let Some(err) = resolver.ibx_error {
+            if let Some(err) = resolver.fatal_error {
                 return Err(err);
             }
             if !resolver.unsupported_node.is_empty() {
@@ -1135,7 +1180,8 @@ pub(crate) fn compile_graph(
             let msg = e.to_string();
             if msg.contains("cyclic static imports")
                 || msg.contains("cyclic top-level await")
-                || msg.contains("does not provide an export named")
+                || (msg.contains("does not provide an export named")
+                    && !e.diagnostics.iter().any(|d| d.code == "E_SYNTAX"))
             {
                 return Ok(NativeCompileResult::NeedsBun(msg));
             }
@@ -1252,7 +1298,7 @@ fn compile_inline_entry(
     let (resolver, result) = resolver.compile(&opts);
     match result {
         Ok(ibc_bytes) => {
-            if let Some(err) = resolver.ibx_error {
+            if let Some(err) = resolver.fatal_error {
                 return Err(err);
             }
             if !resolver.unsupported_node.is_empty() {
@@ -1272,7 +1318,7 @@ fn compile_inline_entry(
             })
         }
         Err(e) => {
-            if let Some(err) = resolver.ibx_error {
+            if let Some(err) = resolver.fatal_error {
                 return Err(err);
             }
             if !resolver.unsupported_node.is_empty() {

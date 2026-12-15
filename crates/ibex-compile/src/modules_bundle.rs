@@ -22,7 +22,7 @@ use crate::{CompileError, Result, debug_info::LineIndex, ir::Ir, pool::Pools};
 /// Convert a filesystem path (canonicalized when available) into a canonical `file://` URL
 /// @ref LLP 0019.003#31-paths — Node's file URL encoding escapes even the
 /// otherwise unreserved tilde. A loader key must match pathToFileURL().
-pub(crate) fn path_to_file_url(path: &Path) -> String {
+pub fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if raw.starts_with("file://") {
         return raw.into_owned();

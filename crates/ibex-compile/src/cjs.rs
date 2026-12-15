@@ -8,6 +8,7 @@ use ibex_bc::{FuncBuild, LiteralConst, ModuleBuilder, Opcode};
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
+use std::borrow::Cow;
 
 use crate::{
     CompileError, Result,
@@ -334,13 +335,13 @@ impl<'a> Lower<'_, '_, 'a> {
 // =============================================================================
 
 #[derive(Clone, Debug)]
-enum JsonVal {
+enum JsonVal<'a> {
     Null,
     Bool(bool),
     Num(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(Vec<(String, JsonVal)>),
+    Str(Cow<'a, [u8]>),
+    Arr(Vec<JsonVal<'a>>),
+    Obj(Vec<(Cow<'a, [u8]>, JsonVal<'a>)>),
 }
 
 /// Compile a `ModuleFormat::Json` asset directly into `.ibc` constant/template initializers
@@ -557,7 +558,7 @@ fn json_to_literal_const(v: &JsonVal, module: &mut ModuleBuilder) -> Option<Lite
         JsonVal::Null => Some(LiteralConst::Null),
         JsonVal::Bool(b) => Some(LiteralConst::Bool(*b)),
         JsonVal::Num(n) => Some(LiteralConst::F64(*n)),
-        JsonVal::Str(s) => Some(LiteralConst::Str(module.intern_string(s))),
+        JsonVal::Str(s) => Some(LiteralConst::Str(module.intern_wtf8_bytes(s))),
         JsonVal::Arr(_) | JsonVal::Obj(_) => None,
     }
 }
@@ -589,7 +590,7 @@ fn emit_json_val(
             }
         }
         JsonVal::Str(s) => {
-            let [a, b, c, d] = module.intern_string(s).to_le_bytes();
+            let [a, b, c, d] = module.intern_wtf8_bytes(s).to_le_bytes();
             ir.emit(Opcode::LoadStr, &[dst, a, b, c, d]);
         }
         JsonVal::Arr(items) => {
@@ -622,14 +623,14 @@ fn emit_json_val(
             let can_tmpl = !entries.is_empty()
                 && entries.len() <= 64
                 && entries.iter().all(|(k, v)| {
-                    k != "__proto__"
-                        && seen.insert(k.as_str())
+                    k.as_ref() != b"__proto__"
+                        && seen.insert(module.intern_wtf8_bytes(k))
                         && !matches!(v, JsonVal::Arr(_) | JsonVal::Obj(_))
                 });
             if can_tmpl {
                 let mut tmpl = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
-                    let kid = module.intern_string(k);
+                    let kid = module.intern_wtf8_bytes(k);
                     let lit = json_to_literal_const(v, module).unwrap();
                     tmpl.push((kid, lit));
                 }
@@ -643,9 +644,12 @@ fn emit_json_val(
                 let val_reg = alloc_r(next_reg, max_regs)?;
                 for (k, v) in entries {
                     emit_json_val(v, val_reg, ir, module, pools, next_reg, max_regs)?;
-                    let [a, b, c, d] = module.intern_string(k).to_le_bytes();
+                    let [a, b, c, d] = module.intern_wtf8_bytes(k).to_le_bytes();
                     ir.emit(Opcode::LoadStr, &[key_reg, a, b, c, d]);
-                    ir.emit(Opcode::PutByVal, &[dst, key_reg, val_reg]);
+                    // JSON keys are own data properties, including "__proto__".
+                    use ibex_bc::spec::{DEFINE_ENUMERABLE, DEFINE_HAS_WRITABLE, DEFINE_WRITABLE};
+                    let flags = DEFINE_ENUMERABLE | DEFINE_HAS_WRITABLE | DEFINE_WRITABLE;
+                    ir.emit(Opcode::DefineOwn, &[dst, key_reg, val_reg, flags]);
                 }
                 *next_reg = saved;
             }
@@ -660,9 +664,9 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
-fn parse_json(src: &str) -> std::result::Result<JsonVal, String> {
+fn parse_json(src: &str) -> std::result::Result<JsonVal<'_>, String> {
     let mut p = JsonParser {
-        bytes: src.as_bytes(),
+        bytes: src.strip_prefix('\u{FEFF}').unwrap_or(src).as_bytes(),
         pos: 0,
     };
     p.skip_ws();
@@ -687,7 +691,7 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_val(&mut self, depth: usize) -> std::result::Result<JsonVal, String> {
+    fn parse_val(&mut self, depth: usize) -> std::result::Result<JsonVal<'a>, String> {
         if depth > 256 {
             return Err("invalid JSON: nesting depth exceeded".into());
         }
@@ -810,68 +814,60 @@ impl<'a> JsonParser<'a> {
             .map_err(|_| format!("invalid JSON number {s:?}"))
     }
 
-    fn parse_string(&mut self) -> std::result::Result<String, String> {
+    // @ref LLP 0006.004#3-json-text--binary-asset-imports — the input is
+    // already UTF-8. Scan each span once and borrow unescaped strings.
+    fn parse_string(&mut self) -> std::result::Result<Cow<'a, [u8]>, String> {
         if self.peek() != Some(b'"') {
             return Err(format!("expected JSON string at offset {}", self.pos));
         }
         self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
+        let mut out = Vec::new();
+        loop {
+            let start = self.pos;
+            while let Some(byte) = self.peek()
+                && byte >= b' ' && !matches!(byte, b'"' | b'\\')
+            {
+                self.pos += 1;
+            }
+            let span = &self.bytes[start..self.pos];
+            match self.peek() {
+                Some(b'"') => {
                     self.pos += 1;
-                    return Ok(out);
+                    if out.is_empty() {
+                        return Ok(Cow::Borrowed(span));
+                    }
+                    out.extend_from_slice(span);
+                    return Ok(Cow::Owned(out));
                 }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| "unterminated JSON string escape".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code)
-                                && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
-                            {
-                                self.pos += 2;
-                                let lo = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&lo) {
-                                    let cp = 0x10000
-                                        + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
-                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                } else {
-                                    out.push('\u{FFFD}');
-                                }
-                            } else {
-                                out.push(char::from_u32(code as u32).unwrap_or('\u{FFFD}'));
-                            }
-                        }
-                        _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
+                Some(b'\\') => out.extend_from_slice(span),
+                Some(_) => return Err(format!("unescaped control char in JSON at {}", self.pos)),
+                None => return Err("unterminated JSON string".into()),
+            }
+            self.pos += 1;
+            let esc = self.peek().ok_or_else(|| "unterminated JSON string escape".to_string())?;
+            self.pos += 1;
+            match esc {
+                b'"' | b'\\' | b'/' => out.push(esc),
+                b'b' => out.push(8),
+                b'f' => out.push(12),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    // Each escape contributes one UTF-16 unit. The string
+                    // pool decodes lone surrogates and pairs without loss.
+                    let unit = self.parse_hex4()?;
+                    if let Some(ch) = char::from_u32(u32::from(unit)) {
+                        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                    } else {
+                        out.extend_from_slice(&[
+                            0xed, 0x80 | ((unit >> 6) & 63) as u8, 0x80 | (unit & 63) as u8,
+                        ]);
                     }
                 }
-                0x00..=0x1F => {
-                    return Err(format!("unescaped control char in JSON at {}", self.pos));
-                }
-                _ => {
-                    let s = core::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = s.chars().next().unwrap();
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
+                _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
             }
         }
-        Err("unterminated JSON string".into())
     }
 
     fn parse_hex4(&mut self) -> std::result::Result<u16, String> {
@@ -879,8 +875,24 @@ impl<'a> JsonParser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "truncated \\u escape in JSON".to_string())?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("bad \\u escape".into());
+        }
         self.pos += 4;
         let s = core::str::from_utf8(slice).map_err(|_| "bad \\u escape".to_string())?;
         u16::from_str_radix(s, 16).map_err(|_| format!("invalid \\u{s} escape"))
+    }
+}
+
+#[test]
+fn json_string_spans_and_escapes() {
+    let src = r#""α🦌界""#;
+    assert!(matches!(
+        parse_json(src),
+        Ok(JsonVal::Str(Cow::Borrowed(s))) if s.as_ptr() == src.as_bytes()[1..].as_ptr()
+            && s == "α🦌界".as_bytes()
+    ));
+    for invalid in [r#""\u+123""#, r#""\u123"#, r#""\u12é""#, "\"a\nb\"", "\"a\\"] {
+        assert!(parse_json(invalid).is_err(), "{invalid:?}");
     }
 }

@@ -285,6 +285,21 @@ fn hook_graph(vm: &mut Vm, value: Value) -> Result<HookGraph, Value> {
     Ok(graph)
 }
 
+fn module_error(vm: &mut Vm, code: &str, message: &str) -> Value {
+    let err = if code.starts_with("ERR_IMPORT_ATTRIBUTE_") {
+        vm.make_type_error(message)
+    } else {
+        throw_io(vm, message)
+    };
+    let root = vm.push_root(err);
+    if let Ok(code) = alloc_str_val(vm, code) {
+        let _ = super::set_prop(vm, root, "code", code);
+    }
+    let out = vm.root_at(root);
+    vm.pop_roots(root);
+    out
+}
+
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
     if op == 4 {
         let [source, names, strict, filename] = args else {
@@ -384,14 +399,11 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         let found = match resolver.resolve(Path::new(&path), &spec) {
             Ok(found) => found,
             Err(e @ oxc_resolver::ResolveError::PackagePathNotExported { .. }) => {
-                let err = throw_io(vm, &e.to_string());
-                let root = vm.push_root(err);
-                if let Ok(code) = alloc_str_val(vm, "ERR_PACKAGE_PATH_NOT_EXPORTED") {
-                    let _ = super::set_prop(vm, root, "code", code);
-                }
-                let out = vm.root_at(root);
-                vm.pop_roots(root);
-                return Err(out);
+                return Err(module_error(vm, "ERR_PACKAGE_PATH_NOT_EXPORTED", &e.to_string()));
+            }
+            Err(oxc_resolver::ResolveError::Json(e)) => {
+                let msg = format!("Invalid package config {}.", e.path.display());
+                return Err(module_error(vm, "ERR_INVALID_PACKAGE_CONFIG", &msg));
             }
             Err(_) => return Ok(Value::UNDEFINED),
         };
@@ -410,7 +422,9 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
     };
     let graph =
         compile_graph(Path::new(&path), true, IbxLinkMode::Js, false, mode).map_err(|e| {
-            if e.diagnostics.iter().any(|d| d.code == "E_SYNTAX") {
+            if let Some(d) = e.diagnostics.iter().find(|d| d.code.starts_with("ERR_")) {
+                module_error(vm, &d.code, &e.message)
+            } else if e.diagnostics.iter().any(|d| d.code == "E_SYNTAX") {
                 vm.make_syntax_error(&e.message)
             } else {
                 throw_io(vm, &e.message)

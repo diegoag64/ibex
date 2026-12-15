@@ -465,7 +465,14 @@ console.log("ok");
 }
 
 fn run_in_file_hosts(name: &str, script: &str) {
+    run_with_files(name, script, &[]);
+}
+
+fn run_with_files(name: &str, script: &str, files: &[(&str, &str)]) {
     let dir = TempDir::new(name);
+    for (path, contents) in files {
+        std::fs::write(dir.path().join(path), contents).unwrap();
+    }
     let entry = dir.path().join(format!("{name}.mjs"));
     let exe = dir.path().join(name);
     std::fs::write(&entry, script).unwrap();
@@ -493,6 +500,109 @@ fn run_in_file_hosts(name: &str, script: &str) {
             .unwrap();
         assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
         assert_eq!(out.stdout, b"ok\n");
+    }
+}
+
+// @ref LLP 0006.004#3-json-text--binary-asset-imports — preserve JSON.parse data semantics.
+#[test]
+fn json_module_data_in_source_and_closed_graphs() {
+    let json = format!(
+        r#"{}{{"text":"{}","__proto__":{{"x":3}},"a":1,"\u0061":2,
+             "\ud800":"\udc01","units":["\ud83d\ude00","\ud800\u0062"]}}"#,
+        '\u{feff}', "é界a".repeat(10_000)
+    );
+    run_with_files(
+        "json_data",
+        r#"import assert from "node:assert/strict";
+import obj from "./meta.json" with {type:"json"};
+assert.equal(obj.text.length,30000);
+assert.equal(obj.text.slice(-3),"é界a");
+assert.equal(Object.getPrototypeOf(obj),Object.prototype);
+assert.ok(Object.hasOwn(obj,"__proto__"));
+assert.equal(obj.__proto__.x,3);
+assert.equal(obj.a,2);
+assert.equal(obj[String.fromCharCode(0xd800)].charCodeAt(0),0xdc01);
+assert.equal(obj.units[0],"😀");
+assert.equal(obj.units[1].charCodeAt(0),0xd800);
+assert.equal(obj.units[1][1],"b");
+console.log("ok");
+"#,
+        &[("meta.json", &json)],
+    );
+}
+
+// @ref LLP 0019.003#6-source-loader — ESM URL identity, CommonJS filename identity and cached attributes.
+#[test]
+fn node_url_identity_and_json_imports() {
+    let dir = TempDir::new("url_identity");
+    for (name, src) in [
+        ("meta.json", r#"{"v":4}"#),
+        ("bad.json", "{bad}"),
+        ("child.mjs", "export default 2;"),
+        ("mod.mjs", "import v from './child.mjs'; export default [v,import.meta.url];"),
+        ("dep.cjs", "module.exports = {name:__filename}"),
+        ("ambiguous.js", "module.exports = {name:__filename}"),
+        ("main.mjs", r#"import assert from "node:assert/strict";
+import {createRequire} from "node:module";
+import * as a from "./mod.mjs?a=b/c#d";
+import * as b from "./mod.mjs?b";
+import * as j from "./meta.json?q" with {type:"json"};
+import k from "./meta.json#q" with {type:"json"};
+import first from "./dep.cjs?first";
+import second from "./dep.cjs?second";
+const require = createRequire(import.meta.url);
+assert.equal(first,second);
+assert.equal(first,require("./dep.cjs"));
+assert.ok(first.name.endsWith("/dep.cjs"));
+assert.notEqual(a,b);
+assert.equal(a.default[0],2);
+assert.equal(a.default[1],new URL("./mod.mjs?a=b/c#d",import.meta.url).href);
+assert.equal(a,await import("./mod.mjs?a=b/c#d"));
+await assert.rejects(import("./mod.mjs?a=b/c#d",{with:{type:"json"}}),
+  {code:"ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"});
+const ambiguous = (await import("./ambiguous.js?test")).default;
+assert.equal(ambiguous,require("./ambiguous.js"));
+assert.ok(ambiguous.name.endsWith("/ambiguous.js"));
+assert.notEqual(j.default,k);
+assert.equal(j.default.v,4);
+const url = "./meta.json?q";
+await assert.rejects(import("data:text/css,", {with:{type:"css"}}),
+  {code:"ERR_UNKNOWN_MODULE_FORMAT"});
+await assert.rejects(import("data:text/css,", {with:{other:"css"}}),
+  {code:"ERR_IMPORT_ATTRIBUTE_UNSUPPORTED"});
+assert.equal(j,await import(url,{with:{type:"json"}}));
+await assert.rejects(import(url),{code:"ERR_IMPORT_ATTRIBUTE_MISSING"});
+await assert.rejects(import(url,{with:{type:"json",x:"y"}}),
+  {code:"ERR_IMPORT_ATTRIBUTE_UNSUPPORTED"});
+assert.throws(() => require("./bad.json"),e => e instanceof SyntaxError && e.message.includes("bad.json"));
+console.log("ok");"#),
+    ] {
+        std::fs::write(dir.path().join(name), src).unwrap();
+    }
+    assert_eq!(run_node_fixture(&dir, "main.mjs", &[]), "ok\n");
+}
+
+// @ref LLP 0019.003#6-source-loader — static import errors must precede entry execution.
+#[test]
+fn node_json_link_errors() {
+    let dir = TempDir::new("json_link_errors");
+    let pkg = dir.path().join("node_modules/broken");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("package.json"), "{broken}").unwrap();
+    std::fs::write(pkg.join("index.js"), "module.exports = 42").unwrap();
+    std::fs::write(dir.path().join("data.json"), r#"{"x":1}"#).unwrap();
+    let entry = dir.path().join("main.mjs");
+    for (statement, diagnostic) in [
+        ("import 'broken'", "ERR_INVALID_PACKAGE_CONFIG"),
+        ("import './data.json'", "ERR_IMPORT_ATTRIBUTE_MISSING"),
+        ("export {x} from './data.json' with {type:'json'}",
+         "'./data.json' does not provide an export named 'x'"),
+        ("import './data.json' with {other:'json'}", "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED"),
+    ] {
+        std::fs::write(&entry, format!("console.log('started'); {statement};")).unwrap();
+        let out = Command::new(ibex_bin()).arg(&entry).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic), "{out:?}");
     }
 }
 

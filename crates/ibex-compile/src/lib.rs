@@ -70,6 +70,7 @@ pub use dts::{
     parse_dts_ibc_sha256_header,
 };
 pub use limits::CompileLimits;
+pub use modules_bundle::path_to_file_url;
 pub use modules::{compile_file, compile_file_with_boundary_report};
 pub use resolver::{
     ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
