@@ -86,6 +86,13 @@ pub(crate) enum FastMatcher {
     },
     /// Necessary-condition ASCII byte that every match must consume at or after `start_index`.
     RequiredByte(u8),
+    /// One literal byte followed by a repeated character class and the end of input.
+    /// @ref LLP 0007.005#2-regexp-fastmatcherasciiliteralalt-cratesibex-vmsrcregexp_fastrs — capture-free Latin-1 suffix scan
+    DelimitedSuffix {
+        delimiter: u8,
+        latin1_mask: [u64; 4],
+        min_len: usize,
+    },
     /// Necessary-condition Latin-1 first-byte ASCII mask for unanchored complex alternations.
     FirstByteMask {
         ascii_mask: [u64; 2],
@@ -210,17 +217,15 @@ impl FastMatcher {
                     caps,
                 })
             }
-            Self::AnchoredClassRun { .. } | Self::AnchoredLiteralSet { .. } if !global => {
+            // Each of these can produce at most one match, including in global mode.
+            Self::DelimitedSuffix { .. }
+            | Self::AnchoredClassRun { .. }
+            | Self::AnchoredLiteralSet { .. } => {
                 let mut dummy = usize::MAX / 64;
                 let m = self.try_exec(input, 0, flags, &mut dummy).ok()??;
-                let mut caps = Vec::with_capacity(2);
-                if let Some((s, e)) = m {
-                    caps.push(s);
-                    caps.push(e);
-                }
                 Some(FlatMatches {
                     num_captures: 1,
-                    caps,
+                    caps: m.map_or_else(Vec::new, |(s, e)| vec![s, e]),
                 })
             }
             Self::Literal {
@@ -337,6 +342,30 @@ impl FastMatcher {
         let sticky = (flags & FLAG_Y) != 0;
         match self {
             Self::None => Ok(None),
+            Self::DelimitedSuffix { delimiter, latin1_mask, min_len } => {
+                let tail = &bytes[start_index..];
+                let cost = tail.len().div_ceil(32).max(1);
+                if cost > *steps_left {
+                    return Ok(None);
+                }
+                charge_fast_steps(steps_left, cost)?;
+                let Some(first) = crate::simd::find_byte_simd(tail, *delimiter) else {
+                    return Ok(Some(None));
+                };
+                // Search the final class run. If the delimiter belongs to the class
+                // itself, the earliest qualifying delimiter wins.
+                let mut candidate = None;
+                for i in (first..tail.len()).rev() {
+                    let b = tail[i];
+                    if b == *delimiter && tail.len() - i > *min_len {
+                        candidate = Some((start_index + i, len));
+                    }
+                    if (latin1_mask[usize::from(b / 64)] >> (b % 64)) & 1 == 0 {
+                        break;
+                    }
+                }
+                Ok(Some(candidate))
+            }
             Self::AnchoredClassRun {
                 ascii_mask,
                 min_len,

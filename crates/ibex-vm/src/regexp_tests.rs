@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn delimited_suffix_agrees_with_the_general_engine() {
+    for (pattern, flags) in [
+        (r"\?.*$", 0),
+        (r"\?.+$", FLAG_S),
+        (r"/\d+$", FLAG_G),
+        (r"1\d{2,}$", 0),
+        (r":\s*$", FLAG_U),
+        (r":[^x]+$", 0),
+        (r"a\w*$", 0),
+        (r":\p{Letter}+$", FLAG_U),
+        (r"bb*$", 0),
+    ] {
+        let re = compile_regexp(pattern, flags).unwrap();
+        assert!(matches!(
+            re.fast_matcher,
+            crate::regexp_fast::FastMatcher::DelimitedSuffix { .. }
+        ));
+        let mut generic = compile_regexp(pattern, flags).unwrap();
+        generic.fast_matcher = crate::regexp_fast::FastMatcher::None;
+        generic.dfa = None;
+        for text in [
+            b"".as_slice(),
+            b"?",
+            b"??a?b",
+            b"before?bad\rafter?ok",
+            b"?bad\n",
+            b"/2/135",
+            b"/123x",
+            b"/",
+            b"/2\n",
+            b"1112",
+            b"1x112",
+            b":\xa0",
+            b"?\xe9",
+            b"\xe9/123",
+            b":\xe9",
+            b"abca",
+            b"bbb",
+        ] {
+            let input = RegExpInput::Latin1(text);
+            for start in 0..=text.len() + 1 {
+                let span =
+                    |r: &CompiledRegExp| r.exec_at(input, start).unwrap().map(|m| (m.start, m.end));
+                assert_eq!(span(&re), span(&generic), "{pattern} {text:?} {start}");
+            }
+            for global in [true, false] {
+                let caps = |r: &CompiledRegExp| {
+                    r.exec_all_flat_budgeted(input, global, 10000)
+                        .0
+                        .unwrap()
+                        .caps
+                };
+                assert_eq!(caps(&re), caps(&generic), "{pattern} {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn regexp_literals_classes_groups_and_named_captures() {
     let re = compile_regexp(r"^(?<key>[a-z_]+)\s*=\s*(\d+)$", 0).unwrap();
     let m = re.exec_at(RegExpInput::Latin1(b"timeout_ms = 250"), 0).unwrap().unwrap();

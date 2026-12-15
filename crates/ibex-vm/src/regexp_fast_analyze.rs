@@ -30,6 +30,11 @@ pub(crate) fn analyze_fast_matcher(
     }
 
     if num_captures == 1 && !multiline {
+        if !icase && flags & FLAG_Y == 0
+            && let Some(matcher) = extract_delimited_suffix(ast, flags)
+        {
+            return (matcher, req_byte);
+        }
         if !icase
             && let Some((bytes, anchored_start, anchored_end)) = extract_exact_literal(ast)
         {
@@ -540,6 +545,47 @@ fn extract_single_class(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
         return None;
     }
     extract_atom_ascii_mask(seq[0], icase)
+}
+
+fn extract_delimited_suffix(ast: &Ast, flags: u32) -> Option<FastMatcher> {
+    let Ast::Seq(seq) = ast else { return None };
+    let [
+        Ast::Lit(delimiter),
+        Ast::Repeat {
+            inner,
+            min,
+            max: None,
+            greedy: true,
+        },
+        Ast::AnchorEnd,
+    ] = seq.as_slice()
+    else {
+        return None;
+    };
+    if *delimiter >= 128 {
+        return None;
+    }
+    let mut latin1_mask = [0u64; 4];
+    for byte in 0..=u8::MAX {
+        let unit = u16::from(byte);
+        let member = match inner.as_ref() {
+            Ast::Dot => flags & crate::regexp::FLAG_S != 0 || !matches!(byte, b'\r' | b'\n'),
+            Ast::Digit(neg) => is_digit(unit) != *neg,
+            Ast::Word(neg) => is_word(unit) != *neg,
+            Ast::Space(neg) => is_space(unit) != *neg,
+            Ast::Lit(literal) => unit == *literal,
+            Ast::Class(class) => class.matches(unit, false),
+            _ => return None,
+        };
+        if member {
+            latin1_mask[usize::from(byte / 64)] |= 1u64 << (byte % 64);
+        }
+    }
+    Some(FastMatcher::DelimitedSuffix {
+        delimiter: *delimiter as u8,
+        latin1_mask,
+        min_len: *min,
+    })
 }
 
 fn extract_unanchored_class_run(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
