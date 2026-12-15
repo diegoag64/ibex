@@ -1340,3 +1340,125 @@ console.log(narrow(fns));
     );
     verify_aot_parity("outlined_helpers", &src, 17);
 }
+
+#[test]
+fn aot_store_slot_skips_repeat_barrier_and_preserves_gc_invariants() {
+    // Exercises inline FLAG_REMEMBERED write-barrier elision in `aot_store_slot` across:
+    // - repeated old->young stores to same & distinct inline slots of an already-remembered object
+    // - clearing of FLAG_REMEMBERED across minor GC and compacting major GC
+    // - global-object repeated young stores alongside mixed young->young, young->old, old->old writes
+    // - GC stress, stepped fuel, and tight-heap memory pressure on both UBSan and -O2 binaries
+    let src = r#"
+"use strict";
+function Leaf(a, b) { this.a = a; this.b = b; }
+function Box(id) { this.id = id; this.p1 = null; this.p2 = null; this.p3 = null; }
+function churn(n, seed) {
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    const tmp = new Leaf(seed + i, (i * 3) & 255);
+    s = (s + (tmp.b & 1)) | 0;
+  }
+  return s;
+}
+function storeOld(box, y1, y2, oldRef, tag) {
+  const y3 = new Leaf(tag, tag + 3);
+  box.p1 = y1;
+  box.p2 = y2;
+  box.p1 = y2;
+  box.p2 = y3;
+  box.p3 = oldRef;
+  return y3;
+}
+function storeYoung(y, c1, c2) {
+  y.p1 = c1;
+  y.p2 = c2;
+  return y.p1.a + y.p2.b;
+}
+
+const N = 64;
+const oldBoxes = new Array(N);
+for (let i = 0; i < N; i++) oldBoxes[i] = new Box(i);
+let acc = churn(4000, 1);
+
+globalThis.__globalBox = new Box(999);
+let oldGarbage = [];
+for (let round = 0; round < 8; round++) {
+  // Retain medium-lived buffers across minor GCs so old-gen fills and triggers major GC compaction.
+  const keep = new Array(256);
+  for (let k = 0; k < 256; k++) keep[k] = new Array(256).fill(round + k);
+  oldGarbage.push(keep);
+  if (oldGarbage.length > 2) oldGarbage.shift();
+
+  for (let i = 0; i < N; i++) {
+    const b = oldBoxes[i];
+    const y1 = new Leaf(round * 1000 + i, round + 1);
+    const y2 = new Leaf(round * 2000 + i, round + 2);
+    const y3 = storeOld(b, y1, y2, oldBoxes[(i + 1) & (N - 1)], round * 3000 + i);
+    // Global object receiving repeated young stores across GC cycles.
+    globalThis.__globalSlot = y1;
+    globalThis.__globalSlot = y3;
+    // Young->young and young->old writes (no barrier).
+    const yb = new Box(i);
+    acc = (acc + storeYoung(yb, y1, y2)) | 0;
+    yb.p3 = b;
+  }
+  acc = (acc + churn(4000, round * 7)) | 0;
+  for (let i = 0; i < N; i++) {
+    const b = oldBoxes[i];
+    acc = (acc + b.p1.a + b.p1.b + b.p2.a + b.p2.b + b.p3.id) | 0;
+  }
+  acc = (acc + globalThis.__globalSlot.a + globalThis.__globalBox.id) | 0;
+}
+console.log(acc);
+"#;
+    let c_src = verify_aot_parity("remembered_barrier", src, 23);
+    let ibc = compile_js(src);
+    let fid = find_fn_id(&ibc, "storeOld");
+    assert!(
+        extract_fn_body(&c_src, fid).contains("_hit = aot_store_slot(vm, cage, _off"),
+        "expected storeOld to emit inline aot_store_slot on PIC_OWN_INLINE"
+    );
+    assert!(
+        !c_src.contains(&format!("_fast_leaf_{fid}(")),
+        "expected storeOld not to bypass aot_store_slot via fast_leaf"
+    );
+
+    // Run tight-heap pressure on both UBSan and -O2 binaries to force minor + compacting major GCs.
+    let (exp, _) = run_interpreted(&ibc, false);
+    let dir = TempDir::new("remembered_barrier_pressure");
+    let rt = ensure_aot_rt_lib();
+    for (tag, ubsan) in [("ubsan", true), ("opt", false)] {
+        let bin = dir.path().join(format!("bin_pressure_{tag}")).with_extension(EXE_EXTENSION);
+        compile_aot_binary_with_emit(
+            &ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(rt.clone()),
+                ubsan,
+                ..CompileAotOptions::default()
+            },
+            &EmitOptions::default(),
+        )
+        .expect("AOT pressure compile failed");
+        let out = Command::new(&bin)
+            .args(["--max-heap-mb", "4", "--stats"])
+            .output()
+            .expect("failed to run pressure AOT binary");
+        assert!(
+            out.status.success(),
+            "tight-heap AOT ({tag}) binary failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), exp, "{tag}: output mismatch");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stat = |k: &str| -> u64 {
+            stderr
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix(k)?.parse().ok())
+                .unwrap_or(0)
+        };
+        assert!(stat("minor_gcs=") >= 2, "{tag}: expected >=2 minor GCs in tight-heap run: {stderr}");
+        assert!(stat("major_gcs=") > 0, "{tag}: expected major GCs in tight-heap run: {stderr}");
+    }
+}

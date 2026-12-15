@@ -30,8 +30,10 @@ IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, 
     if ((v & (PTAG_MASK | 7u)) == PTAG_OBJECT) {
         sv = (uint32_t)v | STAG_OBJECT;
         memcpy(cage + off + slot_off, &sv, 4);
-        if (__builtin_expect(sv - vm->nursery_start < vm->nursery_size && off - vm->nursery_start >= vm->nursery_size, 0)) {
-            ibex_aot_ool_wb(vm, cage, off, sv);
+        /* @ref LLP 0024.003#51-design — skip barrier call when old container is already remembered */
+        if (__builtin_expect(sv - vm->nursery_start < vm->nursery_size && off - vm->nursery_start >= vm->nursery_size
+                && !(rd_u32(cage + off) & FLAG_REMEMBERED), 0)) {
+            ibex_slow_write_barrier(vm, off);
         }
         return 1;
     }
