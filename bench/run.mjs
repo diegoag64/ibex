@@ -3,21 +3,24 @@
  * ibex3 Phase 0 multi-engine benchmark harness.
  *
  * Compares pinned Hermes (HBC), QuickJS-ng (if present), Bun (JSC), Node (V8),
- * and ibex3 (once built) on identical workloads, measuring:
+ * and ibex3 on identical workloads, measuring:
  *   - Cold boot time (process launch + load bytecode + first checked answer)
- *   - Warm execution time (median of timed iterations inside process)
+ *   - Warm execution time (median of per-process means)
  *   - Peak RSS (VmHWM / maxrss in KiB)
  *   - Binary sizes (bytes)
  *
  * Usage:
  *   node bench/run.mjs [--cpu 2] [--samples 5] [--engines hermes,bun,node] [--out bench/baseline.json]
+ *   cargo build --locked --release -p ibex-cli --features jit -p ibex-compiler-cli
+ *   node bench/run.mjs --engines ibex3,ibex3-jit,bun,node [--warmup 20]
  *   node bench/run.mjs --apps --engines ibex3,node,bun [--samples 5]
+ * Use a lightly populated TMPDIR. Bun scans parent directories during startup.
  *
  * @ref LLP 0001#reference-benchmarks-and-bars — Hermes <= 1.0x boot/exec/RSS bars
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { allWorkloads } from './workloads.mjs';
@@ -26,6 +29,7 @@ function parseArgs(argv) {
   const opts = {
     cpu: null,
     samples: 5,
+    warmup: null,
     engines: null,
     apps: false,
     filter: null,
@@ -36,9 +40,11 @@ function parseArgs(argv) {
     if (a === '--cpu') opts.cpu = argv[++i];
     else if (a === '--apps') opts.apps = true;
     else if (a === '--samples') opts.samples = Number(argv[++i]);
+    else if (a === '--warmup') opts.warmup = Number(argv[++i]);
     else if (a === '--engines') opts.engines = (argv[++i] ?? '').split(',').filter(Boolean);
     else if (a === '--filter') opts.filter = argv[++i];
     else if (a === '--out') opts.out = argv[++i];
+    else throw new Error(`Unknown option: ${a}`);
   }
   return opts;
 }
@@ -48,7 +54,7 @@ function which(cmd) {
   return r.status === 0 ? r.stdout.trim() : null;
 }
 
-function detectEngines() {
+function detectEngines(includeJit) {
   const home = homedir();
   const hermesBin = process.env.HERMES_BIN || join(home, '.cache/exact/hermes-linux/install/bin/hermes');
   const hermescBin = process.env.HERMESC_BIN || join(home, '.cache/exact/hermes-linux/install/bin/hermesc');
@@ -82,6 +88,8 @@ function detectEngines() {
   }
   if (existsSync(ibexBin) && existsSync(ibexCompiler)) {
     engines.ibex3 = { bin: ibexBin, compiler: ibexCompiler };
+    // The feature is optional. Only attempt --jit when explicitly requested.
+    if (includeJit) engines['ibex3-jit'] = engines.ibex3;
   }
   if (existsSync(ibexCompiler) && existsSync(ibexAotRt)) {
     engines['ibex3-aot'] = { bin: ibexBin, compiler: ibexCompiler };
@@ -106,13 +114,49 @@ function wrapWarm(src, engine, warmup, runs) {
     ? 'print'
     : 'console.log';
   return `${src}
-for (let _w = 0; _w < ${warmup}; _w++) benchMain();
+let _ans = benchMain();
+for (let _w = 1; _w < ${warmup}; _w++) {
+  if (benchMain() !== _ans) throw new Error("Inconsistent warmup answer");
+}
 const _t0 = ${now};
-let _ans = 0;
-for (let _r = 0; _r < ${runs}; _r++) _ans = benchMain();
+for (let _r = 0; _r < ${runs}; _r++) {
+  if (benchMain() !== _ans) throw new Error("Inconsistent timed answer");
+}
 const _t1 = ${now};
 ${emit}("OK " + _ans + " " + ((_t1 - _t0) / ${runs}));
 `;
+}
+
+function prepare(workDir, id, body, eng, engine) {
+  const js = join(workDir, `${id}.${eng}.js`);
+  writeFileSync(js, body);
+  if (!engine.compiler) return { cmd: engine.bin, args: [js], bytes: statSync(js).size };
+
+  const compile = (output, args) => {
+    const c = spawnSync(engine.compiler, args, { encoding: 'utf8' });
+    if (c.status !== 0) {
+      const reason = c.error?.message || c.signal || c.stderr || c.stdout || `exit ${c.status}`;
+      throw new Error(`${engine.compiler} failed: ${reason}`);
+    }
+    return statSync(output).size;
+  };
+
+  if (eng === 'ibex3') {
+    const ibc = join(workDir, `${id}.ibc`);
+    return { cmd: engine.bin, args: [ibc], bytes: compile(ibc, [js, '-o', ibc]) };
+  }
+  if (eng === 'hermes') {
+    const hbc = join(workDir, `${id}.hbc`);
+    return { cmd: engine.bin, args: [hbc], bytes: compile(hbc, ['-O', '-emit-binary', '-out', hbc, js]) };
+  }
+
+  const bin = join(workDir, `${id}.${eng}`);
+  let args;
+  if (eng === 'ibex3-aot') args = ['--aot', js, '-o', bin];
+  else if (eng === 'static-hermes') args = ['-O', '-o', bin, js];
+  else if (eng === 'bun-aot') args = ['build', '--compile', js, '--outfile', bin];
+  else throw new Error(`Unknown compiler for ${eng}`);
+  return { cmd: bin, args: [], bytes: compile(bin, args) };
 }
 
 function runTimed(cmd, args, cpu) {
@@ -144,7 +188,7 @@ function runTimed(cmd, args, cpu) {
   return {
     code: r.status ?? 1,
     stdout: r.stdout || '',
-    stderr: errLines.join('\n'),
+    stderr: r.error?.message ?? r.signal ?? errLines.join('\n'),
     wall_ms: Number(t1 - t0) / 1e6,
     rss_kib: rssKib,
   };
@@ -152,24 +196,31 @@ function runTimed(cmd, args, cpu) {
 
 function median(vals) {
   const s = [...vals].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const detected = detectEngines();
+  const detected = detectEngines(opts.engines?.includes('ibex3-jit'));
   const errors = [];
+  if (!Number.isSafeInteger(opts.samples) || opts.samples < 1) {
+    errors.push('--samples must be a positive integer.');
+  }
+  if (opts.warmup !== null && (!Number.isSafeInteger(opts.warmup) || opts.warmup < 1)) {
+    errors.push('--warmup must be a positive integer.');
+  }
   let names = [];
   if (opts.engines !== null) {
     if (opts.engines.length === 0) {
       errors.push('--engines requires at least one engine name.');
     } else {
-      const missing = opts.engines.filter((e) => !detected[e]);
+      const missing = opts.engines.filter((e) => !Object.hasOwn(detected, e));
       if (missing.length > 0) {
         const available = Object.keys(detected).join(', ') || 'none';
         errors.push(`Requested engine(s) not available: ${missing.join(', ')} (available: ${available})`);
       }
-      names = opts.engines;
+      names = [...new Set(opts.engines)];
     }
   } else {
     names = Object.keys(detected);
@@ -200,12 +251,20 @@ function main() {
     process.exit(1);
   }
 
-  const workDir = join(tmpdir(), `ibex3-bench-${process.pid}`);
-  mkdirSync(workDir, { recursive: true });
+  const workDir = mkdtempSync(join(tmpdir(), 'ibex3-bench-'));
+  try {
+    benchmark(opts, detected, names, workloads, workDir);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+function benchmark(opts, detected, names, workloads, workDir) {
   const results = {
     meta: {
       date: new Date().toISOString(),
       cpu: opts.cpu,
+      tmpdir: tmpdir(),
       samples: opts.samples,
       engines: Object.fromEntries(names.map((n) => [n, {
         bin: detected[n].bin,
@@ -222,91 +281,84 @@ function main() {
   }
   console.log('');
 
+  let failures = 0;
   for (const w of workloads) {
-    results.workloads[w.id] = { kind: w.kind, expected: w.expected, engines: {} };
-    const rowParts = [w.id.padEnd(16)];
+    const isBoot = w.kind === 'boot';
+    const warmup = isBoot ? 0 : (opts.warmup ?? (w.id === 'j3-json-1m' || w.id === 'j7-u8-16m' ? 1 : 2));
+    const innerRuns = isBoot ? 1 : (w.innerRuns ?? (w.id.startsWith('j1-') ? 5 : 3));
+    const row = { kind: w.kind, expected: w.expected, warmup, innerRuns, engines: {} };
+    results.workloads[w.id] = row;
 
-    for (const eng of names) {
-      const e = detected[eng];
-      const isBoot = w.kind === 'boot';
-      const warmup = isBoot ? 0 : (w.id === 'j3-json-1m' || w.id === 'j7-u8-16m' ? 1 : 2);
-      const innerRuns = w.innerRuns ?? (['j1-1shape', 'j1-2shape', 'j1-4shape'].includes(w.id) ? 5 : 3);
-
-      const jsFile = join(workDir, `${w.id}.${eng}.js`);
-      const body = isBoot ? wrapBoot(w.src, eng) : wrapWarm(w.src, eng, warmup, innerRuns);
-      writeFileSync(jsFile, body);
-
-      let runCmd = e.bin;
-      let runArgs = [jsFile];
-      let artifactBytes = statSync(jsFile).size;
-
-      if (eng === 'hermes') {
-        const hbcFile = join(workDir, `${w.id}.hbc`);
-        const c = spawnSync(e.compiler, ['-O', '-emit-binary', '-out', hbcFile, jsFile], { encoding: 'utf8' });
-        if (c.status !== 0) throw new Error(`hermesc failed on ${w.id}: ${c.stderr}`);
-        runArgs = [hbcFile];
-        artifactBytes = statSync(hbcFile).size;
-      } else if (eng === 'ibex3') {
-        const ibcFile = join(workDir, `${w.id}.ibc`);
-        const c = spawnSync(e.compiler, [jsFile, '-o', ibcFile], { encoding: 'utf8' });
-        if (c.status !== 0) throw new Error(`ibex3c compile failed on ${w.id}: ${c.stderr}`);
-        runArgs = [ibcFile];
-        artifactBytes = statSync(ibcFile).size;
-      } else if (eng === 'ibex3-aot') {
-        const aotBin = join(workDir, `${w.id}.ibex3-aot`);
-        const c = spawnSync(e.compiler, ['--aot', jsFile, '-o', aotBin], { encoding: 'utf8' });
-        if (c.status !== 0) throw new Error(`ibex3c --aot failed on ${w.id}: ${c.stderr}`);
-        runCmd = aotBin;
-        runArgs = [];
-        artifactBytes = statSync(aotBin).size;
-      } else if (eng === 'static-hermes') {
-        const shBin = join(workDir, `${w.id}.shermes`);
-        const c = spawnSync(e.compiler, ['-O', '-o', shBin, jsFile], { encoding: 'utf8' });
-        if (c.status !== 0) throw new Error(`shermes failed on ${w.id}: ${c.stderr}`);
-        runCmd = shBin;
-        runArgs = [];
-        artifactBytes = statSync(shBin).size;
-      } else if (eng === 'bun-aot') {
-        const bunOut = join(workDir, `${w.id}.bun-aot`);
-        const c = spawnSync(e.compiler, ['build', '--compile', jsFile, '--outfile', bunOut], { encoding: 'utf8' });
-        if (c.status !== 0) throw new Error(`bun build --compile failed on ${w.id}: ${c.stderr}`);
-        runCmd = bunOut;
-        runArgs = [];
-        artifactBytes = statSync(bunOut).size;
+    // Compile once so the interpreter and JIT run the very same bytecode.
+    const artifacts = new Map();
+    const runs = [];
+    for (const name of names) {
+      const eng = name === 'ibex3-jit' ? 'ibex3' : name;
+      if (!artifacts.has(eng)) {
+        try {
+          const body = isBoot ? wrapBoot(w.src, eng) : wrapWarm(w.src, eng, warmup, innerRuns);
+          artifacts.set(eng, prepare(workDir, w.id, body, eng, detected[eng]));
+        } catch (e) {
+          artifacts.set(eng, { error: e.message });
+        }
       }
+      const { cmd, args, bytes, error } = artifacts.get(eng);
+      runs.push({
+        name, cmd, bytes, error,
+        args: name === 'ibex3-jit' && !error ? ['--jit', ...args] : args,
+        wall: [], exec: [], rss: [],
+      });
+    }
 
-      const wallSamples = [];
-      const execSamples = [];
-      const rssSamples = [];
-
-      for (let s = 0; s < opts.samples; s++) {
-        const r = runTimed(runCmd, runArgs, opts.cpu);
+    // @ref LLP 0032#83-osr-and-ssa-follow-up-2026-12-11 — rotate engines between fresh processes
+    for (let s = 0; s < opts.samples; s++) {
+      for (let i = 0; i < runs.length; i++) {
+        const run = runs[(s + i) % runs.length];
+        if (run.error) continue;
+        const r = runTimed(run.cmd, run.args, opts.cpu);
+        const line = r.stdout.trim().split('\n').at(-1);
+        const fields = line.split(/\s+/);
+        const elapsed = Number(fields[2]);
         if (r.code !== 0) {
-          throw new Error(`${eng} failed on ${w.id} (exit ${r.code}): ${r.stderr}\n${r.stdout}`);
+          run.error = `exit ${r.code}: ${r.stderr} ${r.stdout}`.trim();
+        } else if (fields[0] !== 'OK' || fields[1] !== w.expected) {
+          run.error = `wrong answer "${line}", expected "OK ${w.expected}"`;
+        } else if (fields.length !== (isBoot ? 2 : 3) || (!isBoot && (!Number.isFinite(elapsed) || elapsed < 0))) {
+          run.error = `invalid timing output "${line}"`;
         }
-        const okLine = r.stdout.trim().split('\n').pop() ?? '';
-        const parts = okLine.split(/\s+/);
-        if (parts[0] !== 'OK' || parts[1] !== w.expected) {
-          throw new Error(`${eng} wrong answer on ${w.id}: got "${okLine}", expected "OK ${w.expected}"`);
+        if (run.error) {
+          run.error = `sample ${s + 1}: ${run.error}`;
+          continue;
         }
-        wallSamples.push(r.wall_ms);
-        rssSamples.push(r.rss_kib);
-        if (!isBoot) execSamples.push(Number(parts[2]));
+        run.wall.push(r.wall_ms);
+        run.rss.push(r.rss_kib);
+        if (!isBoot) run.exec.push(elapsed);
       }
+    }
 
-      const metricMs = isBoot ? median(wallSamples) : median(execSamples);
-      const rssKib = median(rssSamples);
-      results.workloads[w.id].engines[eng] = {
+    const rowParts = [w.id.padEnd(16)];
+    for (const { name, bytes, error, wall, exec, rss } of runs) {
+      if (error) {
+        failures++;
+        console.error(`${name} failed on ${w.id}: ${error}`);
+        row.engines[name] = { error };
+        rowParts.push(`${name}=FAILED`.padEnd(28));
+        continue;
+      }
+      const metricMs = median(isBoot ? wall : exec);
+      const rssKib = median(rss);
+      row.engines[name] = {
         ms: Number(metricMs.toFixed(3)),
-        wall_ms: Number(median(wallSamples).toFixed(3)),
+        wall_ms: Number(median(wall).toFixed(3)),
         rss_kib: rssKib,
-        artifact_bytes: artifactBytes,
+        artifact_bytes: bytes,
       };
-      rowParts.push(`${eng}=${metricMs.toFixed(2)}ms (${(rssKib / 1024).toFixed(1)}M)`.padEnd(28));
+      rowParts.push(`${name}=${metricMs.toFixed(2)}ms (${(rssKib / 1024).toFixed(1)}M)`.padEnd(28));
     }
     console.log('  ' + rowParts.join(' '));
   }
 
+  if (failures) process.exitCode = 1;
   if (opts.out) {
     writeFileSync(opts.out, JSON.stringify(results, null, 2) + '\n');
     console.log(`\nWrote ${opts.out}`);

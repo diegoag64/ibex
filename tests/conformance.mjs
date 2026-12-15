@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-// Comprehensive ES2024 + TypeScript differential conformance suite:
-// compiles each program with `ibex3c`, runs on `ibex3`, and compares exact stdout
-// against `node` (with TypeScript stripped via `ibex3c` or expected literal)!
+// Compare compiled ES2024 and TypeScript output with Node or the expected literal.
 
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -56,6 +54,9 @@ const CASES = [
     console.log("ab?x?y".replace(/\?.*$/, "é"), "ab?x\ny".replace(/\?.*$/, "!"));
     console.log("u:é".replace(/:[^x]+$/, "done"), "u:λ".replace(/:[^x]+$/, "done"));
     console.log(("a".repeat(128) + "?x").replace(/\?.*$/, "ok").length);
+    for (const text of ["ab", "a/", "a123", "x111", "nothing", "1"]) {
+      console.log(/.[/"]/.test(text), /1\d{2,}$/.test(text), text.replace(/.[/"]/, "?"));
+    }
     rx.lastIndex = 12;
     console.log("x111".replace(rx, "done"), rx.lastIndex);
     const g = /1\d+$/g; g.lastIndex = 4;

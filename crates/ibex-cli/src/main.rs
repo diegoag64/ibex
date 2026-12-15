@@ -56,6 +56,9 @@ Options:\n\
   --print-boot-ms        Print VM boot latency to stderr\n\
   --print-fuel           Print fuel_spent to stderr\n\
   --stats[--detail]      Print GC and slow-path statistics\n\
+  --jit                  Compile hot bytecode at runtime (jit feature)\n\
+  --jit-threshold <n>    Fix the JIT call threshold (default adapts from 32)\n\
+  --jit-stats            Enable JIT and print compilation statistics\n\
   --describe             Describe realm capabilities\n\
   --cpu-profile <file>   Write V8 .cpuprofile (inspect feature)\n\
   --fuel-profile <file>  Write folded fuel flamegraph (inspect feature)\n\
@@ -111,6 +114,12 @@ struct CliOptions {
     heap_snapshot: Option<String>,
     #[cfg(feature = "inspect")]
     pgo_feedback: Option<String>,
+    #[cfg(feature = "jit")]
+    jit: bool,
+    #[cfg(feature = "jit")]
+    jit_threshold: u16,
+    #[cfg(feature = "jit")]
+    jit_stats: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -200,6 +209,25 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             "--stats-detail" => {
                 opts.print_stats = true;
                 opts.stats_detail = true;
+            }
+            #[cfg(feature = "jit")]
+            "--jit" => {
+                opts.jit = true;
+            }
+            #[cfg(feature = "jit")]
+            "--jit-stats" => {
+                opts.jit = true;
+                opts.jit_stats = true;
+            }
+            #[cfg(feature = "jit")]
+            "--jit-threshold" => {
+                let raw = take_flag_value("--jit-threshold", args, &mut i)?;
+                opts.jit = true;
+                opts.jit_threshold = parse_u64_flag("--jit-threshold", raw)?.clamp(1, 60000) as u16;
+            }
+            #[cfg(not(feature = "jit"))]
+            "--jit" | "--jit-stats" | "--jit-threshold" => {
+                return Err("--jit requires building ibex3 with `--features jit`".to_string());
             }
             "--web-core" => {
                 #[cfg(feature = "web-core")]
@@ -601,10 +629,26 @@ fn main() {
         heap_snapshot,
         #[cfg(feature = "inspect")]
         pgo_feedback,
+        #[cfg(feature = "jit")]
+        jit,
+        #[cfg(feature = "jit")]
+        jit_threshold,
+        #[cfg(feature = "jit")]
+        jit_stats,
     } = opts;
 
     let log_buf = Arc::new(Mutex::new(BoundedLogBuffer::default()));
     let mut cfg = VmConfig::default();
+    // @ref LLP 0029#3.5 — limit the larger first-touch cost to opt-in JIT runs
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    {
+        cfg.prefer_huge_pages = jit && std::env::var_os("IBEX_JIT_NO_HUGE_PAGES").is_none();
+        // @ref LLP 0029#3.5 — keep the CLI snapshot layout independent of execution tier.
+        cfg.grow_nursery = jit
+            && load_snap.is_none()
+            && save_snap.is_none()
+            && std::env::var_os("IBEX_GC_NO_NURSERY_GROWTH").is_none();
+    }
     if no_lockdown {
         cfg.lockdown = false;
     }
@@ -685,6 +729,20 @@ fn main() {
     };
     if stats_detail {
         vm.slow_stats.detail = true;
+    }
+    #[cfg(feature = "jit")]
+    if jit {
+        // @ref LLP 0029#3.5 — schedule collection separately from physical page advice.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if std::env::var_os("IBEX_GC_NO_OLD_GROWTH").is_none() {
+            vm.heap.enable_old_growth_gc();
+        }
+        let config = ibex_ssa::CompileConfig::default();
+        if jit_threshold == 0 {
+            ibex_ssa::driver_jit::install_adaptive_runtime_jit(&mut vm, config);
+        } else {
+            ibex_ssa::driver_jit::install_runtime_jit(&mut vm, config, jit_threshold);
+        }
     }
     if let Some(s) = seed {
         vm.rng_state = if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s };
@@ -863,6 +921,14 @@ fn main() {
         } else {
             EXIT_THROWN
         };
+    }
+
+    #[cfg(feature = "jit")]
+    if jit_stats
+        && !json_output
+        && let Some((compiled_fns, code_bytes)) = ibex_ssa::driver_jit::runtime_jit_stats(&vm)
+    {
+        eprintln!("jit: compiled_fns={compiled_fns} code_bytes={code_bytes}");
     }
 
     // Format result string BEFORE any major-GC snapshot export so `last_val` is never read stale!

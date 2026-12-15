@@ -325,6 +325,25 @@ impl Vm {
         Err(VmError::BudgetExceeded)
     }
 
+    /// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — a length getter or outer apply has already run
+    pub(crate) fn continue_apply<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        if !self.allow_pause_active
+            || self.nested_rust_depth != 0
+            || self.state.fuel_remaining_u64 == u64::MAX
+            || self.roots.active_frames == 0
+        {
+            return f(self);
+        }
+        self.nested_rust_depth += 1;
+        let result = f(self);
+        self.nested_rust_depth -= 1;
+        if self.overdraw_slice_active && self.state.status == DISPATCH_OK {
+            self.settle_fuel_slice();
+            self.install_unwind_sentinel_slice();
+        }
+        result
+    }
+
     /// Grant a bounded overdraw slice while unwinding a synchronous Rust reentrant frame.
     ///
     /// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — bounded nested-frame fuel overdraw
@@ -416,15 +435,32 @@ impl Vm {
             return 0;
         }
         if self.state.fuel_remaining_u64 == u64::MAX {
-            self.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
-            self.state.fuel_budget_left = DEFAULT_FUEL_SLICE;
-            return DEFAULT_FUEL_SLICE;
+            return self.grant_unlimited_slice();
         }
         let grant = self.state.fuel_remaining_u64.min(DEFAULT_FUEL_SLICE as u64) as u32;
         self.state.fuel_remaining_u64 -= grant as u64;
         self.state.fuel_slice_granted = grant;
         self.state.fuel_budget_left = grant;
         grant
+    }
+
+    #[inline]
+    fn grant_unlimited_slice(&mut self) -> u32 {
+        self.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
+        self.state.fuel_budget_left = DEFAULT_FUEL_SLICE;
+        DEFAULT_FUEL_SLICE
+    }
+
+    // @ref LLP 0032.002#2.4 — a verified job can renew its unlimited grant in place.
+    // No poll or guest operation intervenes between revalidation and the new slice.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn renew_job_slice(&mut self) -> u32 {
+        debug_assert_eq!(self.state.fuel_remaining_u64, u64::MAX);
+        debug_assert!(!self.overdraw_slice_active);
+        let spent = self.state.fuel_slice_granted.saturating_sub(self.state.fuel_budget_left);
+        self.state.fuel_spent = self.state.fuel_spent.saturating_add(u64::from(spent) + 1);
+        self.grant_unlimited_slice()
     }
 
     #[inline]
@@ -444,6 +480,37 @@ impl Vm {
         }
         self.state.fuel_slice_granted = 0;
         self.state.fuel_budget_left = 0;
+    }
+
+    // @ref LLP 0031.017#review-and-revision — keep interrupt diagnostics, reject traversal debt
+    // and discard the continuation when the caller has no way to resume.
+    pub(crate) fn run_module_once(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<RunOutcome, VmError>,
+    ) -> Result<Value, VmError> {
+        let previous = core::mem::replace(&mut self.runtime_charge, RuntimeCharge::OneShot);
+        let outcome = run(self);
+        self.runtime_charge = previous;
+        match outcome? {
+            RunOutcome::Completed(v) => Ok(v),
+            RunOutcome::OutOfFuel => {
+                if self.last_stop_context.is_none() {
+                    let reason = if self.last_pause_reason
+                        == Some(crate::interrupt::PauseReason::Interrupt)
+                    {
+                        crate::diagnostics::StopReason::Interrupted
+                    } else {
+                        crate::diagnostics::StopReason::OutOfFuel
+                    };
+                    self.record_stop_context(reason);
+                }
+                // Non-resumable `run_module`: abandon paused continuation so `active_frames` returns to 0
+                // and subsequent `reset_from_template` / `checkpoint` / `eval` calls see a clean VM.
+                self.clear_all_microtasks();
+                self.clear_paused_turn();
+                Err(VmError::BudgetExceeded)
+            }
+        }
     }
 
     /// Load and execute an `.ibc` module with resumable fuel stepping.
@@ -1059,139 +1126,5 @@ impl Vm {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::vm::VmConfig;
-    use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
-
-    /// Build bytecode for:
-    /// `globalThis.done = 0; queueMicrotask(() => { globalThis.done = 1 }); queueMicrotask(() => { globalThis.done = 2 });`
-    fn build_two_microtasks_module() -> Vec<u8> {
-        let mut mb = ModuleBuilder::new();
-        let s_main = mb.intern_string("main");
-        let s_cb1 = mb.intern_string("cb1");
-        let s_cb2 = mb.intern_string("cb2");
-        let s_done = mb.intern_string("done") as u16;
-        let s_qm = mb.intern_string("queueMicrotask") as u16;
-
-        // fn#0: () => { globalThis.done = 1; }
-        let mut e1 = Emitter::new();
-        e1.emit_u8_i32(Opcode::LoadI32, 0, 1);
-        e1.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
-        e1.emit_u8(Opcode::LoadUndef, 0);
-        e1.emit_u8(Opcode::Ret, 0);
-        let f1 = mb.add_function(FuncBuild {
-            name_str: s_cb1,
-            num_regs: 2,
-            num_params: 0,
-            num_ics: 1,
-            num_upvalues: 0,
-            flags: 0,
-            code: e1.finish(),
-            handlers: vec![],
-        });
-
-        // fn#1: () => { globalThis.done = 2; }
-        let mut e2 = Emitter::new();
-        e2.emit_u8_i32(Opcode::LoadI32, 0, 2);
-        e2.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
-        e2.emit_u8(Opcode::LoadUndef, 0);
-        e2.emit_u8(Opcode::Ret, 0);
-        let f2 = mb.add_function(FuncBuild {
-            name_str: s_cb2,
-            num_regs: 2,
-            num_params: 0,
-            num_ics: 1,
-            num_upvalues: 0,
-            flags: 0,
-            code: e2.finish(),
-            handlers: vec![],
-        });
-
-        // entry: globalThis.done = 0; queueMicrotask(f1); queueMicrotask(f2); return 42;
-        let mut em = Emitter::new();
-        em.emit_u8(Opcode::LoadZero, 0);
-        em.emit_u8_u16_u8(Opcode::PutGlobalById, 0, s_done, 0);
-        em.emit_u8_u16_u8(Opcode::GetGlobalById, 1, s_qm, 1);
-        em.emit_u8_u16_u8(Opcode::NewClosure, 2, f1, 0);
-        em.emit_u8_u8_u8(Opcode::Call1, 3, 1, 2);
-        em.emit_u8_u16_u8(Opcode::NewClosure, 2, f2, 0);
-        em.emit_u8_u8_u8(Opcode::Call1, 3, 1, 2);
-        em.emit_u8_i32(Opcode::LoadI32, 0, 42);
-        em.emit_u8(Opcode::Ret, 0);
-        let fm = mb.add_function(FuncBuild {
-            name_str: s_main,
-            num_regs: 4,
-            num_params: 0,
-            num_ics: 2,
-            num_upvalues: 0,
-            flags: 0,
-            code: em.finish(),
-            handlers: vec![],
-        });
-        mb.set_entry(fm as u32);
-        mb.finish()
-    }
-
-    #[test]
-    fn microtask_fuel_pause_and_resume_never_drops_jobs() {
-        let bytes = build_two_microtasks_module();
-
-        // Fuel = 1: pauses cleanly (OutOfFuel, NOT Err), then resume finishes BOTH jobs!
-        let mut vm1 = Vm::new(VmConfig {
-            fuel_budget: 1,
-            ..VmConfig::default()
-        })
-        .unwrap();
-        let out1 = vm1.run_module_stepped(bytes.clone()).unwrap();
-        assert!(matches!(out1, RunOutcome::OutOfFuel));
-        assert_eq!(vm1.get_global("done").as_f64(), Some(0.0));
-        let done1 = vm1.resume_with_fuel(8).unwrap();
-        assert!(matches!(done1, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
-        assert_eq!(vm1.get_global("done").as_f64(), Some(2.0));
-        assert!(vm1.roots.microtasks.is_empty());
-        // Calling resume after completion reports no paused execution.
-        assert!(vm1.resume_with_fuel(1).is_err());
-
-        // Fuel = 2: MUST pause before job2 completes (NOT return Completed with done=1!).
-        let mut vm2 = Vm::new(VmConfig {
-            fuel_budget: 2,
-            ..VmConfig::default()
-        })
-        .unwrap();
-        let out2 = vm2.run_module_stepped(bytes.clone()).unwrap();
-        assert!(matches!(out2, RunOutcome::OutOfFuel));
-        assert_eq!(vm2.get_global("done").as_f64(), Some(1.0));
-        let done2 = vm2.resume_with_fuel(1).unwrap();
-        assert!(matches!(done2, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
-        assert_eq!(vm2.get_global("done").as_f64(), Some(2.0));
-        assert!(vm2.roots.microtasks.is_empty());
-
-        // Fuel = 3: completes both jobs in one turn.
-        let mut vm3 = Vm::new(VmConfig {
-            fuel_budget: 3,
-            ..VmConfig::default()
-        })
-        .unwrap();
-        let out3 = vm3.run_module_stepped(bytes.clone()).unwrap();
-        assert!(matches!(out3, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
-        assert_eq!(vm3.get_global("done").as_f64(), Some(2.0));
-
-        // Fuel = 0 stepping 1 unit at a time finishes every queued job exactly once.
-        let mut vm0 = Vm::new(VmConfig {
-            fuel_budget: 0,
-            ..VmConfig::default()
-        })
-        .unwrap();
-        let mut out = vm0.run_module_stepped(bytes).unwrap();
-        let mut steps = 0u32;
-        while matches!(out, RunOutcome::OutOfFuel) {
-            steps += 1;
-            assert!(steps < 16);
-            out = vm0.resume_with_fuel(1).unwrap();
-        }
-        assert!(matches!(out, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
-        assert_eq!(vm0.get_global("done").as_f64(), Some(2.0));
-        assert!(vm0.roots.microtasks.is_empty());
-    }
-}
+#[path = "fuel_tests.rs"]
+mod tests;

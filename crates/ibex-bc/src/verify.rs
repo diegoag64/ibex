@@ -368,7 +368,13 @@ fn check_range(
 /// @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — per-module UpvalDemands cache & sparse RegState
 #[derive(Debug, Default, Clone)]
 pub struct VerifyCache {
-    demands: Vec<Option<UpvalDemands>>,
+    demands: Vec<Option<CachedDemands>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedDemands {
+    demands: UpvalDemands,
+    verified_child: bool,
 }
 
 impl VerifyCache {
@@ -378,18 +384,25 @@ impl VerifyCache {
         }
     }
 
+    /// True for a child already checked in full during demand inference.
+    /// Only valid for functions of the immutable module owning this cache.
     #[inline]
-    fn get(&self, fn_id: u32) -> Option<UpvalDemands> {
-        self.demands.get(fn_id as usize).copied().flatten()
+    pub fn verified_child(&self, fn_id: u32) -> bool {
+        matches!(self.demands.get(fn_id as usize), Some(Some(e)) if e.verified_child)
     }
 
     #[inline]
-    fn set(&mut self, fn_id: u32, d: UpvalDemands) {
+    fn get(&self, fn_id: u32) -> Option<UpvalDemands> {
+        self.demands.get(fn_id as usize)?.map(|e| e.demands)
+    }
+
+    #[inline]
+    fn set(&mut self, fn_id: u32, demands: UpvalDemands, verified_child: bool) {
         let idx = fn_id as usize;
         if idx >= self.demands.len() {
             self.demands.resize(idx + 1, None);
         }
-        self.demands[idx] = Some(d);
+        self.demands[idx] = Some(CachedDemands { demands, verified_child });
     }
 }
 
@@ -547,13 +560,13 @@ fn verify_function_structure(
     while pc < code.len() {
         boundaries.insert(pc, inst_pcs.len() as u32);
         inst_pcs.push(pc as u32);
-        let op = Opcode::from_u8(code[pc]).ok_or_else(|| {
+        let spec = crate::spec::spec_for_byte(code[pc]).ok_or_else(|| {
             VerifyError::new(
                 "inst.opcode",
                 format!("fn {func_id} pc {pc}: unknown opcode 0x{:02x}", code[pc]),
             )
         })?;
-        let spec = op.spec();
+        let op = spec.op;
         let len = spec.byte_len as usize;
         if pc + len > code.len() {
             return Err(VerifyError::new(

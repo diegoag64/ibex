@@ -22,7 +22,7 @@ pub(crate) struct InlineLeaf<'a> {
 /// call sites without changing ES2024 semantics. Also returns `immutable_upvalues`: `(fn_id, sym)`
 /// pairs for captured cell-backed symbols whose value cannot change during a single invocation of
 /// `fn_id` and that are read either inside a non-conditional loop or at least twice unconditionally
-/// in the function's entry straight-line prefix, so hoisting `LoadCell` to function entry avoids
+/// in the function's entry straight-line prefix, so hoisting the load to function entry avoids
 /// redundant cell loads without paying unconditional prologue loads on cold `if`/`switch` branches
 /// or early-return paths.
 pub(crate) fn collect_inline_leaves<'a>(
@@ -65,6 +65,7 @@ pub(crate) fn collect_inline_leaves<'a>(
         }
     }
 
+    // @ref LLP 0001#3.5 — a private one-element spill box obeys the same binding rules as a cell.
     let mut imm_upvals: FxHashSet<(u16, SymbolId)> = FxHashSet::default();
     for &sym in &analysis.captured {
         let Some(&owner) = analysis.owners.get(&sym) else {
@@ -73,7 +74,6 @@ pub(crate) fn collect_inline_leaves<'a>(
         if analysis.resumable.contains_key(&owner)
             || analysis.tdz.contains(&sym)
             || analysis.resumable_boxed_lets.contains(&sym)
-            || analysis.array_boxed_cells.contains(&sym)
             || analysis.module_imports.contains_key(&sym)
             || exported_syms.contains(&sym)
             || analysis.writes.get(&sym).is_some_and(|w| !w.is_empty())

@@ -661,7 +661,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.rest_reg = Some(reg);
             self.needs_argc = true;
         }
-        if plan.is_some() {
+        // @ref LLP 0001#3.5 — initialize private spill slots without consulting array prototypes
+        let mut next_upval = 0;
+        if let Some(plan) = plan {
+            // Spilled captures are initialized first. Reserve their leading slots
+            // before assigning indices to local bindings and TDZ flags.
+            self.frame_spill.next_slot =
+                plan.spilled_direct_upvals.iter().filter(|&&b| b).count() as u32;
             let spill_reg = self.alloc()?;
             self.emit_u16(Opcode::NewArray, spill_reg, 0);
             self.frame_spill.array_reg = Some(spill_reg);
@@ -710,8 +716,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let mark = self.mark();
                 let tmp = self.alloc()?;
                 self.emit(Opcode::GetUpval, &[tmp, index as u8]);
-                let s = self.frame_spill.alloc_slot();
-                self.write_frame_spill(s, tmp)?;
+                let s = next_upval;
+                next_upval += 1;
+                let arr = self.frame_spill.array_reg.expect("spilled capture without a frame");
+                self.emit(Opcode::ArrayPush, &[arr, tmp]);
                 self.release(mark);
                 match slot {
                     CaptureSlot::Binding(symbol) => {
@@ -796,12 +804,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         for (symbol, reg, forwarded_to_child) in pending_hoists {
+            let boxed = self.is_array_boxed(symbol);
             if !forwarded_to_child {
-                self.emit(Opcode::LoadCell, &[reg, reg]);
+                self.emit_cell_load(reg, reg, boxed)?;
                 self.bindings.insert(symbol, reg);
             } else if self.next_reg < 160 {
                 let vreg = self.alloc()?;
-                self.emit(Opcode::LoadCell, &[vreg, reg]);
+                self.emit_cell_load(vreg, reg, boxed)?;
                 self.bindings.insert(symbol, vreg);
             }
         }
@@ -987,7 +996,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 items.push((tdz_slot, kind));
             }
         }
+        // After the spilled captures, these are all remaining slots, in order.
+        // ArrayPush creates each own element even if a prototype has a setter.
         items.sort_by_key(|&(slot, _)| slot);
+        let first = self.frame_spill.next_slot - items.len() as u32;
+        debug_assert!(items.iter().enumerate().all(|(i, &(slot, _))| {
+            slot == first + i as u32
+        }));
 
         let arr = self
             .frame_spill
@@ -1054,7 +1069,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.ir.bind(top);
                 match kind {
                     SpillInit::Undef | SpillInit::False => {
-                        self.emit(Opcode::PutByVal, &[arr, idx, val_reg.unwrap()]);
+                        self.emit(Opcode::ArrayPush, &[arr, val_reg.unwrap()]);
                     }
                     SpillInit::ArrayBoxUndef => {
                         let tid = *undef_box_tmpl.get_or_insert_with(|| {
@@ -1063,7 +1078,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         });
                         let cell = self.alloc()?;
                         self.emit_u16(Opcode::NewArrayWithBuffer, cell, tid);
-                        self.emit(Opcode::PutByVal, &[arr, idx, cell]);
+                        self.emit(Opcode::ArrayPush, &[arr, cell]);
                     }
                     SpillInit::ArrayBoxFalse => {
                         let tid = *false_box_tmpl.get_or_insert_with(|| {
@@ -1072,7 +1087,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         });
                         let cell = self.alloc()?;
                         self.emit_u16(Opcode::NewArrayWithBuffer, cell, tid);
-                        self.emit(Opcode::PutByVal, &[arr, idx, cell]);
+                        self.emit(Opcode::ArrayPush, &[arr, cell]);
                     }
                     _ => unreachable!(),
                 }
@@ -1081,7 +1096,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 i += run;
                 continue;
             }
-            for &(slot, k) in &items[i..i + run] {
+            for &(_, k) in &items[i..i + run] {
                 let mark = self.mark();
                 match k {
                     SpillInit::Undef => {
@@ -1094,7 +1109,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                                 r
                             }
                         };
-                        self.write_frame_spill(slot, r)?;
+                        self.emit(Opcode::ArrayPush, &[arr, r]);
                     }
                     SpillInit::False => {
                         let r = match false_reg {
@@ -1106,7 +1121,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                                 r
                             }
                         };
-                        self.write_frame_spill(slot, r)?;
+                        self.emit(Opcode::ArrayPush, &[arr, r]);
                     }
                     SpillInit::ArrayBoxUndef => {
                         let tid = *undef_box_tmpl.get_or_insert_with(|| {
@@ -1115,7 +1130,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         });
                         let cell = self.alloc()?;
                         self.emit_u16(Opcode::NewArrayWithBuffer, cell, tid);
-                        self.write_frame_spill(slot, cell)?;
+                        self.emit(Opcode::ArrayPush, &[arr, cell]);
                     }
                     SpillInit::ArrayBoxFalse => {
                         let tid = *false_box_tmpl.get_or_insert_with(|| {
@@ -1124,7 +1139,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         });
                         let cell = self.alloc()?;
                         self.emit_u16(Opcode::NewArrayWithBuffer, cell, tid);
-                        self.write_frame_spill(slot, cell)?;
+                        self.emit(Opcode::ArrayPush, &[arr, cell]);
                     }
                     SpillInit::CellUndef => {
                         let u = match undefined_reg {
@@ -1138,7 +1153,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         };
                         let cell = self.alloc()?;
                         self.emit(Opcode::NewCell, &[cell, u]);
-                        self.write_frame_spill(slot, cell)?;
+                        self.emit(Opcode::ArrayPush, &[arr, cell]);
                     }
                     SpillInit::CellFalse => {
                         let f = match false_reg {
@@ -1152,14 +1167,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         };
                         let cell = self.alloc()?;
                         self.emit(Opcode::NewCell, &[cell, f]);
-                        self.write_frame_spill(slot, cell)?;
+                        self.emit(Opcode::ArrayPush, &[arr, cell]);
                     }
                     SpillInit::ResumableBoxedLet(boxed) => {
                         let box_reg = self.alloc()?;
                         let cell = self.alloc()?;
                         self.emit_u16(Opcode::NewArray, box_reg, 1);
                         self.emit_cell_new(cell, box_reg, boxed)?;
-                        self.write_frame_spill(slot, cell)?;
+                        self.emit(Opcode::ArrayPush, &[arr, cell]);
                     }
                 }
                 if undefined_reg.is_none() && false_reg.is_none() {

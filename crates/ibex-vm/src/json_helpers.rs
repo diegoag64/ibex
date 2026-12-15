@@ -490,6 +490,23 @@ mod tests {
     }
 
     #[test]
+    fn json_key_predictions_preserve_the_callers_encoding_rules() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let mut units: Vec<_> = r#"{"x":1}"#.encode_utf16().collect();
+        units[2] = 0xd800;
+        let raw = crate::string::encode_utf16_to_wtf8(&units);
+        assert!(json_parse_bytes(&mut vm, &raw).is_err());
+        for _ in 0..3 {
+            assert!(json_parse_utf16(&mut vm, &units).is_ok());
+        }
+        // Exercise the scalar record and the generic object reader.
+        assert!(json_parse_bytes(&mut vm, &raw).is_err());
+        let mut padded = raw;
+        padded.resize(257, b' ');
+        assert!(json_parse_bytes(&mut vm, &padded).is_err());
+    }
+
+    #[test]
     fn json_parse_rejects_invalid_utf8_in_key() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         let bad_key = b"{\"\xff\xfe\":1}";

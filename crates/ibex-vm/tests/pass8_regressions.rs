@@ -53,6 +53,22 @@ fn run_js_str(src: &str, gc_stress: bool) -> String {
 }
 
 #[test]
+fn halfway_numeric_keys_match_computed_access_and_string_conversion() {
+    let src = r#"
+        const k = 2 ** 50 + 0.25;
+        const obj = {1125899906842624.25: 7};
+        return [String(k), String(-k), obj["1125899906842624.2"], obj[k],
+                Object.keys(obj)[0], k.toExponential()].join("/");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(
+            run_js_str(src, stress),
+            "1125899906842624.2/-1125899906842624.2/7/7/1125899906842624.2/1.1258999068426242e+15"
+        );
+    }
+}
+
+#[test]
 fn utf16_property_key_identity_and_snapshot_roundtrip() {
     let src = r#"
 const hi = String.fromCharCode(0xd800);

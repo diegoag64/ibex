@@ -5,7 +5,13 @@
 //! (sequentially, after snapshot restore, or via opt-in `eval`/`Function`) never
 //! overwrites or aliases existing closures' function or constant tables.
 
+#[cfg(feature = "jit")]
+mod initializer;
+#[cfg(feature = "jit")]
+mod unread;
+
 use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, Pic4};
+use crate::fast_paths::record_by_val_put_raw;
 use crate::object::{
     alloc_object_with_proto, alloc_typed_array, put_own_prop_unchecked, typed_array_set,
 };
@@ -19,54 +25,8 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Bitmask of native runtime profiles enabled on a `Vm` instance (`LLP 0006.004`).
-///
-/// Checked eagerly at `.ibc` load time against `CapManifest::required_profiles`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct RuntimeProfile(pub u32);
-
-impl RuntimeProfile {
-    /// Core ES2024 profile only (zero optional native profile flags).
-    pub const CORE: Self = Self(0);
-
-    /// Default profile derived from compile-time crate features.
-    pub fn from_compiled_features() -> Self {
-        #[cfg(feature = "intl")]
-        {
-            Self(ibex_bc::PROFILE_INTL)
-        }
-        #[cfg(not(feature = "intl"))]
-        {
-            Self::CORE
-        }
-    }
-
-    #[inline]
-    pub const fn new(bits: u32) -> Self {
-        Self(bits)
-    }
-
-    #[inline]
-    pub const fn with(self, flag: u32) -> Self {
-        Self(self.0 | flag)
-    }
-
-    #[inline]
-    pub const fn has(self, flags: u32) -> bool {
-        (self.0 & flags) == flags
-    }
-
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-}
-
-impl Default for RuntimeProfile {
-    fn default() -> Self {
-        Self::from_compiled_features()
-    }
-}
+mod profile;
+pub use profile::RuntimeProfile;
 
 /// Host-supplied capability policy & binding resolver for virtual `exact:*` imports and
 /// per-package lexical capability injections (`LLP 0006.005`, `LLP 0013`).
@@ -189,6 +149,33 @@ pub struct LoadedModule {
     ///
     /// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — manifest-bound HostCapResolve
     pub declared_caps: HashSet<(String, String)>,
+    /// Module-owned runtime JIT dispatch slots (`0 B` when `jit` disabled, `LLP 0029` §3.3).
+    #[cfg(feature = "jit")]
+    pub jit_fns: Box<[Option<crate::abi::IbexAotFn>]>,
+    /// Per-function hotness countdown (`u16::MAX` = disabled/compiled; decremented to 0 -> compile).
+    #[cfg(feature = "jit")]
+    pub jit_hotness: Box<[u16]>,
+    #[cfg(feature = "jit")]
+    pub jit_loops: Option<Box<[crate::abi::JitLoop]>>,
+    /// Per-function deopt eviction count (caps adaptive recompilation to 1 retry per function).
+    #[cfg(feature = "jit")]
+    pub jit_evictions: Box<[u8]>,
+    /// Per-function deopting bytecode PCs recorded before eviction so recompile de-speculates
+    /// specifically those sites (`LLP 0032.000` §2.3).
+    #[cfg(feature = "jit")]
+    pub jit_despec_pcs: Box<[Vec<u32>]>,
+    /// Per-function observed 2-way polymorphic closure callback parameters `(param_reg, fn_id)`
+    /// captured on entry deopts (`LLP 0032.003` §2.1.4, e.g. `RBush.quickselect` `compareMinX`/`compareMinY`).
+    #[cfg(feature = "jit")]
+    pub jit_param_poly2: Box<[Vec<(u8, u32)>]>,
+    /// Selective same-frame loop-header OSR compiled entries (`LLP 0032.003` §2.3):
+    /// `(fn_id, osr_pc, Option<IbexAotFn>)` where `None` means permanently retired (declined or deopted once!).
+    #[cfg(feature = "jit")]
+    pub jit_osr_fns: Vec<(u32, u32, Option<crate::abi::IbexAotFn>)>,
+    #[cfg(feature = "jit")]
+    pub(crate) jit_reads: Option<Box<unread::ReadCache>>,
+    #[cfg(feature = "jit")]
+    pub(crate) batch_sample: crate::jit_rt::BatchSample,
 }
 
 impl LoadedModule {
@@ -226,6 +213,15 @@ impl Vm {
             self.state.arr_tmpls = m.arr_tmpls.as_mut_ptr();
             self.state.num_arr_tmpls = m.arr_tmpls.len() as u32;
             self.state.consts = m.consts.as_ptr();
+            #[cfg(feature = "jit")]
+            {
+                self.state.jit_fns = m.jit_fns.as_mut_ptr();
+                self.state.jit_hotness = m.jit_hotness.as_mut_ptr();
+                self.state.jit_loops = m
+                    .jit_loops
+                    .as_mut()
+                    .map_or(core::ptr::null_mut(), |v| v.as_mut_ptr());
+            }
             if let Some(ms) = self.roots.mod_strings.get(idx) {
                 self.state.mod_strings = ms.as_ptr();
                 self.state.num_mod_strings = ms.len() as u32;
@@ -241,6 +237,12 @@ impl Vm {
             self.state.arr_tmpls = core::ptr::null_mut();
             self.state.num_arr_tmpls = 0;
             self.state.consts = core::ptr::null();
+            #[cfg(feature = "jit")]
+            {
+                self.state.jit_fns = core::ptr::null_mut();
+                self.state.jit_hotness = core::ptr::null_mut();
+                self.state.jit_loops = core::ptr::null_mut();
+            }
             self.state.mod_strings = core::ptr::null();
             self.state.num_mod_strings = 0;
         }
@@ -353,6 +355,7 @@ impl Vm {
                 num_upvalues: meta.num_upvalues,
                 num_ics: meta.num_ics,
                 flags: meta.flags,
+                pad0: 0,
                 ctor_inline_cap: 0,
                 pad1: 0,
             });
@@ -446,6 +449,24 @@ impl Vm {
                 preverified: false,
                 entry_func,
                 declared_caps,
+                #[cfg(feature = "jit")]
+                jit_fns: vec![None; nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_hotness: vec![self.jit_hotness_threshold.max(1); nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_evictions: vec![0u8; nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_despec_pcs: vec![Vec::new(); nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
+                #[cfg(feature = "jit")]
+                jit_osr_fns: Vec::new(),
+                #[cfg(feature = "jit")]
+                jit_reads: None,
+                #[cfg(feature = "jit")]
+                batch_sample: Default::default(),
+                #[cfg(feature = "jit")]
+                jit_loops: None,
             },
             ns,
             no,
@@ -488,7 +509,14 @@ impl Vm {
             bytes: &m.bytes,
             header: m.header,
         };
-        if !m.preverified {
+        // @ref LLP 0007.012#2.3 — reuse the complete child proof in this
+        // module only. First entry still installs caches and classifies code.
+        #[cfg(feature = "jit")]
+        let checked = self.jit_compile_hook.is_some() && m.verify_cache.verified_child(fn_id)
+            && std::env::var_os("IBEX_JIT_NO_CHILD_VERIFY").is_none();
+        #[cfg(not(feature = "jit"))]
+        let checked = false;
+        if !m.preverified && !checked {
             verify_function_cached(&view, fn_id, &mut m.verify_cache)
                 .map_err(|e| VmError::Verify(e.to_string()))?;
         }
@@ -500,6 +528,10 @@ impl Vm {
             let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
             m.funcs[idx].ics = ics.as_mut_ptr();
             m.ics_storage[idx] = ics;
+        }
+        #[cfg(feature = "jit")]
+        if self.jit_compile_hook.is_some() && m.func_metas[idx].exc_count == 0 {
+            initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
         }
         m.funcs[idx].code = ptr;
         m.verified[idx] = true;
@@ -1303,25 +1335,6 @@ pub(crate) fn fast_get_by_val_i16(
         }
     }
     Some(crate::object::get_prop_by_atom(vm, obj, atom).raw())
-}
-
-#[inline]
-fn record_by_val_put_raw(vm: &mut Vm, sh: u32, key_raw: u32, slot_kind: u32, new_shape_id: u32) {
-    // @ref LLP 0007.023#22-mapset-subclass-symbol-mega_get-recording--by_val_put-4k-mask-fix-pic_cachers-modules_rtrs — 4K 2-way mask alignment
-    let base = ((sh.wrapping_mul(2654435761) ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503))) & 4094) as usize;
-    let entry = crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id };
-    vm.caches_dirty |= 2;
-    let e0 = vm.caches.by_val_put[base];
-    if e0.shape_id == 0 || (e0.shape_id == sh && e0.key_str == key_raw) {
-        vm.caches.by_val_put[base] = entry;
-    } else if vm.caches.by_val_put[base + 1].shape_id == 0
-        || (vm.caches.by_val_put[base + 1].shape_id == sh && vm.caches.by_val_put[base + 1].key_str == key_raw)
-    {
-        vm.caches.by_val_put[base + 1] = entry;
-    } else {
-        vm.caches.by_val_put[base + 1] = e0;
-        vm.caches.by_val_put[base] = entry;
-    }
 }
 
 /// Fast zero-String-alloc integer-key `PutByVal` for `ObjectCell` (any `i16`) and `ArrayCell`

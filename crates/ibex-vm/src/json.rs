@@ -484,7 +484,7 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                 return Err(self.syntax_err(vm, "JSON.parse: expected string key"));
             }
             let key_raw_start = self.pos;
-            let (atom, had_escape) = match self.parse_key_atom(vm) {
+            let (atom, needs_decoding) = match self.parse_key_atom(vm) {
                 Ok(a) => a,
                 Err(e) => {
                     vm.pop_roots(saved);
@@ -525,7 +525,7 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                     None
                 };
                 if let Some((next_shape, slot)) = hit {
-                    if !had_escape && key_raw_len <= 64 && key_raw_start <= u32::MAX as usize {
+                    if !needs_decoding && key_raw_len <= 64 && key_raw_start <= u32::MAX as usize {
                         self.key_pred[prediction_slot] = KeyPred {
                             parent_shape: cur_shape,
                             raw_start: key_raw_start as u32,
@@ -700,7 +700,7 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         Ok(res)
     }
 
-    /// Fast path: open-addressed key-slice cache avoids HashMap lookups on repeated JSON keys!
+    /// The second result marks keys that require decoding and cannot be reused as raw UTF-8.
     #[inline]
     fn parse_key_atom(&mut self, vm: &mut Vm) -> Result<(u32, bool), Value> {
         self.pos += 1; // opening '"'
@@ -724,7 +724,8 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                     Err(_) if self.allow_wtf8 => {
                         let units = crate::string::decode_wtf8_to_utf16(slice)
                             .ok_or_else(|| self.syntax_err(vm, "JSON.parse: invalid UTF-8 in key"))?;
-                        vm.roots.atoms.intern_utf16(&units)
+                        // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — cached raw keys also serve the strict UTF-8 reader.
+                        return Ok((vm.roots.atoms.intern_utf16(&units), true));
                     }
                     Err(_) => return Err(self.syntax_err(vm, "JSON.parse: invalid UTF-8 in key")),
                 };

@@ -174,9 +174,133 @@ pub unsafe extern "C" fn ibex_slow_call_native(
     args_ptr: *const u64,
     argc: u32,
 ) -> u64 {
+    // A native call from a helper or compiled caller always needs its result.
+    unsafe { call_native(state, callee_raw, this_raw, args_ptr, argc, false) }
+}
+
+// PREP_SLOW publishes the exact bytecode call site on interpreter entry.
+#[cfg(feature = "jit")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibex_slow_call_native_dispatch(
+    state: *mut VmState,
+    callee_raw: u64,
+    this_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    unsafe { call_native(state, callee_raw, this_raw, args_ptr, argc, true) }
+}
+
+#[inline]
+unsafe fn unused_result(_vm: &mut Vm, _dispatch: bool, _builtin: BuiltinId) -> bool {
+    #[cfg(feature = "jit")]
+    {
+        use std::sync::OnceLock;
+        static EXEC: OnceLock<bool> = OnceLock::new();
+        static REPLACE: OnceLock<bool> = OnceLock::new();
+        let enabled = || match _builtin {
+            BuiltinId::RegExpExec => *EXEC.get_or_init(|| std::env::var_os("IBEX_JIT_NO_UNREAD_EXEC").is_none()),
+            BuiltinId::StringReplace => *REPLACE.get_or_init(|| std::env::var_os("IBEX_JIT_NO_UNREAD_REPLACE").is_none()),
+            BuiltinId::StringSplit => true, // discard_split checks its own switch
+            _ => false,
+        };
+        if _dispatch && _vm.jit_compile_hook.is_some() && enabled()
+            && let Some(fp) = unsafe { _vm.state.fp.as_ref() }
+            && let Some(m) = _vm.modules.get_mut(fp.module_id() as usize)
+        {
+            let argc = if _builtin == BuiltinId::StringReplace { 2 } else { 1 };
+            return m.unread_native_call(fp.fn_id, _vm.state.cur_ip, argc);
+        }
+    }
+    false
+}
+
+// @ref LLP 0003#2 — only the interpreter can supply the actual bytecode destination.
+unsafe fn call_native(
+    state: *mut VmState,
+    callee_raw: u64,
+    this_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    dispatch: bool,
+) -> u64 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_call_cnt += 1;
+    // @ref LLP 0003#2 — primitive input and an ordinary lastIndex can run
+    // without user code or a collection. The hook must decline before commit.
+    if argc == 1
+        && !args_ptr.is_null()
+        && Value(callee_raw).is_object()
+        && Value(this_raw).is_object()
+        && let Some((hooks, trial)) = vm.regexp_trial
+        && vm.subsystems.regexp.is_some_and(|active| core::ptr::eq(active, hooks))
+        && let Some(ptr) = Value(callee_raw).as_ptr()
+        && let Some(header) = unsafe { (vm.heap.ptr_to_raw(ptr) as *const CellHeader).as_ref() }.copied()
+        && header.kind() == Some(CellKind::NativeFn)
+        && header.extra == BuiltinId::RegExpExec as u32
+        && vm.profiler.is_none()
+        && let Some(v) = {
+            let discard = unsafe { unused_result(vm, dispatch, BuiltinId::RegExpExec) };
+            trial(vm, Value(this_raw), Value(unsafe { *args_ptr }), discard)
+        }
+    {
+        vm.slow_stats.record_native_call(header.extra);
+        if vm.sync_atom_aux_bytes().is_err() {
+            return Value::UNDEFINED.raw();
+        }
+        return v.raw();
+    }
+    // @ref LLP 0003#2 — only the interpreter publishes a proven-unused
+    // destination. A declined trial must run the complete rooted call.
+    #[cfg(feature = "jit")]
+    if argc == 2
+        && !args_ptr.is_null()
+        && Value(this_raw).is_string()
+        && crate::collections::collections_builtins::is_intrinsic_native(
+            vm, Value(callee_raw), BuiltinId::StringReplace,
+        )
+        && unsafe { unused_result(vm, dispatch, BuiltinId::StringReplace) }
+        && crate::jit_rt::regexp_scan::discard_replace(
+            vm, Value(this_raw), Value(unsafe { *args_ptr }), Value(unsafe { *args_ptr.add(1) }),
+        ).is_some()
+    {
+        vm.slow_stats.record_native_call(BuiltinId::StringReplace as u32);
+        // As in dispatch_native, a synchronization failure publishes OOM.
+        let _ = vm.sync_atom_aux_bytes();
+        return Value::UNDEFINED.raw();
+    }
+    // @ref LLP 0003#2 — only the single-argument intrinsic may skip its output.
+    #[cfg(feature = "jit")]
+    if argc == 1
+        && !args_ptr.is_null()
+        && Value(this_raw).is_string()
+        && crate::collections::collections_builtins::is_intrinsic_native(
+            vm, Value(callee_raw), BuiltinId::StringSplit,
+        )
+        && Value(unsafe { *args_ptr }).is_object()
+        && unsafe { unused_result(vm, dispatch, BuiltinId::StringSplit) }
+        && crate::jit_rt::regexp_scan::discard_split(
+            vm, Value(this_raw), Value(unsafe { *args_ptr }),
+        ).is_some()
+    {
+        vm.slow_stats.record_native_call(BuiltinId::StringSplit as u32);
+        let _ = vm.sync_atom_aux_bytes();
+        return Value::UNDEFINED.raw();
+    }
+    unsafe { rooted_native(vm, callee_raw, this_raw, args_ptr, argc) }
+}
+
+// @ref LLP 0003#2 — leaf trials never need the rooted argument frame.
+#[cfg_attr(feature = "jit", inline(never))]
+#[cfg_attr(not(feature = "jit"), inline(always))]
+unsafe fn rooted_native(
+    vm: &mut Vm,
+    callee_raw: u64,
+    this_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
     let mut scope = vm.root_scope();
     let h_callee = scope.root(Value(callee_raw));
     let h_this = scope.root(Value(this_raw));
@@ -221,7 +345,7 @@ pub unsafe extern "C" fn ibex_slow_call_native(
                 let bid = BuiltinId::from_u32(extra);
                 scope.vm().slow_stats.record_native_call(extra);
                 if bid == BuiltinId::ArrayFill
-                    && crate::fast_paths::defer_array_fill(scope.vm(), live_this, live_args)
+                    && crate::fast_paths::defer_array_fill(scope.vm(), live_callee, live_this, live_args)
                 {
                     Err(Value::UNDEFINED)
                 } else if bid.requires_new() {
@@ -498,7 +622,7 @@ pub unsafe extern "C" fn ibex_slow_construct(
             .modules
             .get(cl_mod)
             .and_then(|m| m.funcs.get(cl_fn_id))
-            .map_or(0, |fm| fm.ctor_inline_cap);
+            .map_or(0, |fm| u16::from(fm.ctor_inline_cap));
         let static_est = if cached_cap != 0 {
             0
         } else {
@@ -534,6 +658,11 @@ pub unsafe extern "C" fn ibex_slow_construct(
         }
         let inst_v = Value::from_object(inst);
         let h_inst = scope.root(inst_v);
+        // @ref LLP 0001#8 — the fast paths charge when entering the prepared frame.
+        // Rust re-entry starts a new slice without charging the constructor call.
+        if scope.vm().charge_runtime_fuel(1).is_err() {
+            return Value::UNDEFINED.raw();
+        }
         let callee_live = scope.get(h_callee);
         let mut stack_args = [Value::UNDEFINED; 8];
         let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
@@ -588,12 +717,20 @@ pub unsafe extern "C" fn ibex_slow_construct(
             } else {
                 None
             };
+            // @ref LLP 0032.002#2.1 — keep the overflow offsets learned on the first instance.
+            // Growing the inline prefix moves fields without changing the shape.
+            #[cfg(feature = "jit")]
+            let best_cap = if scope.vm_ref().jit_compile_hook.is_none() {
+                best_cap
+            } else {
+                best_cap.map(|cap| cap.min(init_cap))
+            };
             if let Some(best_cap) = best_cap
                 && let Some(m) = scope.vm().modules.get_mut(cl_mod)
                 && let Some(fm) = m.funcs.get_mut(cl_fn_id)
-                && (fm.ctor_inline_cap == 0 || best_cap > fm.ctor_inline_cap)
+                && (fm.ctor_inline_cap == 0 || best_cap > u16::from(fm.ctor_inline_cap))
             {
-                fm.ctor_inline_cap = best_cap;
+                fm.ctor_inline_cap = best_cap as u8;
             }
         }
         let mapped = res.map(|v| if v.is_object() { v } else { inst_live });
@@ -702,7 +839,15 @@ pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *
         }
         if fp == entry_fp {
             vm.sync_heap_from_state();
-            vm.capture_throw_frames(exc);
+            // @ref LLP 0014.000#2.2 — a throwing callee may already have
+            // crossed a nested interpreter entry inside compiled code. Keep
+            // its immutable frames while propagating that same exception.
+            if vm.state.status != DISPATCH_THROW
+                || vm.last_throw_frames.is_empty()
+                || vm.roots.last_throw_exc.raw() != exc.raw()
+            {
+                vm.capture_throw_frames(exc);
+            }
             vm.state.exception = exc;
             vm.state.status = DISPATCH_THROW;
             return core::ptr::null();
@@ -767,4 +912,54 @@ pub unsafe extern "C" fn ibex_slow_new_rest_array(state: *mut VmState, start: u3
     vm.pop_roots(root);
     vm.sync_state_from_heap();
     out.raw()
+}
+
+/// Allocate `(PromiseCell, resolveFn, rejectFn)` for the pure-C `new Promise(executor)` trampoline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_alloc_promise_pair(
+    state: *mut VmState,
+    out_p: *mut u64,
+    out_r1: *mut u64,
+    out_r2: *mut u64,
+) -> i32 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    match crate::fast_paths_w18::alloc_promise_with_resolvers(vm) {
+        Ok((p, r1, r2)) => {
+            unsafe {
+                *out_p = Value::from_object(p).raw();
+                *out_r1 = r1.raw();
+                *out_r2 = r2.raw();
+            }
+            1
+        }
+        Err(_) => {
+            if vm.state.status != DISPATCH_OOM {
+                vm.state.status = DISPATCH_OOM;
+            }
+            0
+        }
+    }
+}
+
+/// Forward a synchronous executor throw to `reject(exc)` for the pure-C `new Promise(executor)` trampoline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_reject_promise_exc(
+    state: *mut VmState,
+    rej_fn_raw: u64,
+    exc_raw: u64,
+) {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    if vm.state.status == DISPATCH_THROW {
+        vm.state.status = DISPATCH_OK;
+        vm.state.exception = Value::UNDEFINED;
+        vm.roots.pending_exception = Value::UNDEFINED;
+    }
+    let _ = vm.call_value(Value(rej_fn_raw), Value::UNDEFINED, &[Value(exc_raw)]);
+    if vm.state.status == DISPATCH_THROW {
+        vm.state.status = DISPATCH_OK;
+        vm.state.exception = Value::UNDEFINED;
+        vm.roots.pending_exception = Value::UNDEFINED;
+    }
 }

@@ -1,4 +1,37 @@
 use super::*;
+#[cfg(feature = "jit")]
+use crate::regexp_exec::Trial;
+
+// @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — charge each committed flat scan once.
+#[test]
+fn short_suffix_replacement_charges_hits_misses_and_empty_inputs() {
+    let re = compile_regexp(r"1\d{2,}$", 0).unwrap();
+    let entry = crate::fast_paths_w21::build_regexp_fast_entry_w21(&re, &mut Vec::new());
+    assert_eq!((entry.kind, entry.flat_replace), (21, 1));
+    let bytes = ibex_compile::compile_source(
+        r#"
+        const rx = /1\d{2,}$/;
+        let n = 0;
+        for (let i = 0; i < 50; i++) {
+            n += "x1112".replace(rx, "!").length;
+            n += "zzzz".replace(rx, "?").length;
+            n += "".replace(rx, "$").length;
+            n += "prefix1a".replace(rx, "?").length;
+            n += "111".replace(rx, "r").length;
+        }
+        globalThis.answer = n;
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let run = |fuel_budget| {
+        let mut vm = crate::Vm::new(crate::VmConfig { fuel_budget, ..Default::default() }).unwrap();
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("answer").as_f64(), Some(750.0));
+        vm.fuel_spent()
+    };
+    assert_eq!(run(u64::MAX), run(1_000_000));
+}
 
 #[test]
 fn delimited_suffix_agrees_with_the_general_engine() {
@@ -437,4 +470,591 @@ fn regexp_default_ignorable_code_point_and_table_budget() {
     let zwsp: Vec<u8> = [0x200Bu16].iter().flat_map(|u| u.to_le_bytes()).collect();
     assert!(re.exec_at(RegExpInput::Utf16(&zwsp), 0).unwrap().is_some());
     assert!(re.exec_at(RegExpInput::Latin1(b"a"), 0).unwrap().is_none());
+}
+
+#[test]
+fn regexp_exec_commits_fuel_and_last_index_only_when_the_result_fits() {
+    use crate::object::{array_get, get_prop_by_atom};
+    use crate::regexp_es2024::try_exec;
+    use crate::regexp_js::{alloc_regexp, builtin_regexp_exec, set_regexp_last_index};
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let a_index = vm.roots.atoms.intern("lastIndex");
+    let re = alloc_regexp(&mut vm, r"(\w+):([^;]*)(;(\d+))?", "y").unwrap();
+    let rx = vm.push_root(re);
+    let s = Value::from_string(vm.alloc_str("abc:key;42").unwrap());
+    let arg = vm.push_root(s);
+    // Warm the match properties shape through the rooted path.
+    let re = vm.root_at(rx);
+    let before = vm.fuel_spent();
+    builtin_regexp_exec(&mut vm, re, &[s]).unwrap();
+    let cost = vm.fuel_spent() - before;
+    let re = vm.root_at(rx);
+    set_regexp_last_index(&mut vm, re.as_ptr().unwrap(), Value::from_f64(0.0)).unwrap();
+    let (re, s) = (vm.root_at(rx), vm.root_at(arg));
+    let before = vm.fuel_spent();
+    let limit = vm.state.nursery_end;
+    vm.state.nursery_end = vm.state.nursery_ptr;
+    assert_eq!(try_exec(&mut vm, re, s, false), None);
+    vm.state.nursery_end = limit;
+    vm.set_fuel_budget(200);
+    assert_eq!(try_exec(&mut vm, re, s, false), None);
+    vm.set_fuel_budget(u64::MAX);
+    assert_eq!(vm.fuel_spent(), before);
+    assert_eq!(get_prop_by_atom(&mut vm, re, a_index), Value::from_f64(0.0));
+
+    let m = try_exec(&mut vm, re, s, false).unwrap();
+    assert_eq!(vm.fuel_spent() - before, cost);
+    let key = array_get(&vm, m.as_ptr().unwrap(), 2);
+    assert_eq!(vm.format_value(key), "key");
+    assert_eq!(get_prop_by_atom(&mut vm, re, a_index), Value::from_f64(10.0));
+    assert_eq!(try_exec(&mut vm, re, s, false), Some(Value::NULL));
+    assert_eq!(get_prop_by_atom(&mut vm, re, a_index), Value::from_f64(0.0));
+    vm.pop_roots(rx);
+}
+
+#[test]
+fn unread_exec_preserves_exact_spans_and_charges() {
+    use crate::regexp_exec::ExecScratch;
+    let input = RegExpInput::Latin1(b"abbbb abab abc:456");
+    for pattern in [r"a|ab", r"ab+", r"\w+:\d+", r"(ab)\1", r"(?<=b)c", r"(z)?"] {
+        let re = compile_regexp(pattern, 0).unwrap();
+        let mut scratch = ExecScratch::default();
+        for start in [0, 2, 7, input.len(), input.len() + 1] {
+            for budget in 0..=128 {
+                let (full, full_cost) =
+                    re.exec_at_budgeted_with_scratch(input, start, budget, &mut scratch);
+                let (end, end_cost) =
+                    re.end_at_budgeted_with_scratch(input, start, budget, &mut scratch, true);
+                assert_eq!(
+                    full_cost, end_cost,
+                    "{pattern} start={start}, budget={budget}"
+                );
+                match (full, end) {
+                    (Ok(m), Ok(e)) => assert_eq!(m.map(|r| r.end), e),
+                    (Err(RegExpError::BudgetExceeded), Err(RegExpError::BudgetExceeded)) => {}
+                    pair => panic!("{pattern} {pair:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn only_unused_native_results_can_skip_the_match_array() {
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+    let bytes = ibex_compile::compile_source(
+        r#"
+        function ignore(r, s) { r.exec(s); }
+        function observe(r, s) { const result = r.exec(s); return result[2]; }
+        const re = /(ab):([0-9]+)/g;
+        ignore(re, 'ab:123');
+        const end = re.lastIndex;
+        ignore(re, 'abc');
+        const reset = re.lastIndex;
+        const captured = observe(re, 'ab:456');
+        let hits = 0;
+        re.exec = () => { hits++; throw 42; };
+        try { ignore(re, 'ab:7'); } catch (e) { hits += e; }
+        globalThis.result = end + reset + +captured + hits;
+    "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let run = |jit| {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        if jit {
+            vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+        }
+        thread_local! { static SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        SKIPPED.set(false);
+        let (hooks, _) = vm.regexp_trial.unwrap();
+        vm.regexp_trial = Some((hooks, |vm, rx, s, discard| {
+            let v = crate::regexp_es2024::try_exec(vm, rx, s, discard);
+            if discard {
+                assert_eq!(v, Some(Value::UNDEFINED));
+                SKIPPED.set(true);
+            }
+            v
+        }));
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(SKIPPED.get(), jit);
+        assert_eq!(vm.get_global("result").as_f64(), Some(505.0));
+        vm.fuel_spent()
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn unread_replace_skips_only_the_unobserved_output() {
+    use crate::{Vm, VmConfig};
+    let bytes = ibex_compile::compile_source(
+        r#"
+        function ignore(s, r) { s.replace(r, ""); }
+        function observe(s, r) { return s.replace(r, ""); }
+        const text = "a-b-c-d-e-f-g-h";
+        const r = /(-)(?=[a-z])/g;
+        r.lastIndex = 5;
+        ignore(text, r);
+        let score = r.lastIndex;
+        if (observe(text, r) !== "abcdefgh") throw "lost output";
+        const local = /([ab])\1/;
+        local.lastIndex = 9;
+        ignore("aaa", local);
+        score += local.lastIndex;
+        ignore("aba", /(?:)/g);
+        const sticky = /b/y;
+        sticky.lastIndex = 1;
+        ignore("aba", sticky);
+        score += sticky.lastIndex;
+        ignore(text, { [Symbol.replace]() { score += 10; } });
+        r.exec = function() { score += 100; throw "done"; };
+        try { ignore(text, r); } catch (e) { if (e !== "done") throw e; }
+        globalThis.result = score;
+    "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let run = |jit| {
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        if jit {
+            vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+        }
+        let start = vm.state.nursery_ptr;
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("result").as_f64(), Some(121.0));
+        (vm.fuel_spent(), vm.state.nursery_ptr - start)
+    };
+    let (ticks, bytes) = run(false);
+    let (actual, used) = run(true);
+    assert_eq!(ticks, actual);
+    assert!(used < bytes, "the unused string should not have been allocated");
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn wide_replace_keeps_small_heaps_on_the_rooted_path() {
+    use crate::jit_rt::regexp_scan::discard_replace;
+    use crate::object::get_prop_by_atom;
+    use crate::regexp_js::{alloc_regexp, set_regexp_last_index};
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+
+    for (mib, expected) in [(32, None), (64, Some(()))] {
+        let mut vm = Vm::new(VmConfig {
+            max_heap_bytes: mib * 1024 * 1024,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let key = vm.roots.atoms.intern("lastIndex");
+        let rx = alloc_regexp(&mut vm, "a+", "g").unwrap();
+        let root = vm.push_root(rx);
+        let text = Value::from_string(vm.alloc_str("a😀").unwrap());
+        let rx = vm.root_at(root);
+        set_regexp_last_index(&mut vm, rx.as_ptr().unwrap(), Value::from_f64(9.0)).unwrap();
+        let before = vm.fuel_spent();
+        let rep = Value::from_string(vm.roots.empty_str);
+        assert_eq!(discard_replace(&mut vm, text, rx, rep), expected);
+        assert_eq!(vm.fuel_spent() > before, expected.is_some());
+        let last = if expected.is_some() { 0.0 } else { 9.0 };
+        assert_eq!(get_prop_by_atom(&mut vm, rx, key), Value::from_f64(last));
+        vm.pop_roots(root);
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn unread_replace_declines_before_charging_or_resetting_last_index() {
+    use crate::jit_rt::regexp_scan::discard_replace;
+    use crate::object::get_prop_by_atom;
+    use crate::regexp_js::{alloc_regexp, set_regexp_last_index, string_replace_regexp};
+    use crate::{InterruptHandle, Vm, VmConfig};
+    use ibex_value::Value;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let key = vm.roots.atoms.intern("lastIndex");
+    let rx = alloc_regexp(&mut vm, "(?=b)|a+", "g").unwrap();
+    let root = vm.push_root(rx);
+    let s = Value::from_string(vm.alloc_str("aababb").unwrap());
+    let text = vm.push_root(s);
+    let rep = Value::from_string(vm.alloc_str("literal").unwrap());
+    let arg = vm.push_root(rep);
+    let sub = Value::from_string(vm.alloc_str("$&").unwrap());
+    let (rx, s, rep) = (vm.root_at(root), vm.root_at(text), vm.root_at(arg));
+    set_regexp_last_index(&mut vm, rx.as_ptr().unwrap(), Value::from_f64(9.0)).unwrap();
+    let before = vm.fuel_spent();
+    assert_eq!(discard_replace(&mut vm, s, rx, sub), None);
+    vm.set_fuel_budget(1);
+    assert_eq!(discard_replace(&mut vm, s, rx, rep), None);
+    vm.set_fuel_budget(u64::MAX);
+    vm.set_interrupt_handle(Some(InterruptHandle::new()));
+    assert_eq!(discard_replace(&mut vm, s, rx, rep), None);
+    vm.set_interrupt_handle(None);
+    vm.set_deadline(Some(std::time::Instant::now()));
+    assert_eq!(discard_replace(&mut vm, s, rx, rep), None);
+    vm.set_deadline(None);
+    let end = vm.state.nursery_end;
+    vm.state.nursery_end = vm.state.nursery_ptr;
+    assert_eq!(discard_replace(&mut vm, s, rx, rep), None);
+    vm.state.nursery_end = end;
+    assert_eq!(vm.fuel_spent(), before);
+    assert_eq!(get_prop_by_atom(&mut vm, rx, key), Value::from_f64(9.0));
+
+    assert_eq!(discard_replace(&mut vm, s, rx, rep), Some(()));
+    assert_eq!(get_prop_by_atom(&mut vm, rx, key), Value::from_f64(0.0));
+    let after = vm.fuel_spent();
+    string_replace_regexp(&mut vm, s, rx, rep, false).unwrap();
+    let cost = after - before;
+    assert_eq!(cost, vm.fuel_spent() - after);
+
+    // Repeated trials on a promoted string still owe each charge and reset.
+    vm.collect_minor().unwrap();
+    let (rx, s, rep) = (vm.root_at(root), vm.root_at(text), vm.root_at(arg));
+    for _ in 0..80 {
+        set_regexp_last_index(&mut vm, rx.as_ptr().unwrap(), Value::from_f64(9.0)).unwrap();
+        let before = vm.fuel_spent();
+        assert_eq!(discard_replace(&mut vm, s, rx, rep), Some(()));
+        assert_eq!(vm.fuel_spent() - before, cost);
+        assert_eq!(get_prop_by_atom(&mut vm, rx, key), Value::from_f64(0.0));
+    }
+    // Even an empty literal and a hot charge require output capacity
+    // before a replay can reset lastIndex.
+    let empty = Value::from_string(vm.roots.empty_str);
+    set_regexp_last_index(&mut vm, rx.as_ptr().unwrap(), Value::from_f64(9.0)).unwrap();
+    let before = vm.fuel_spent();
+    let limit = vm.state.nursery_end;
+    vm.state.nursery_end = vm.state.nursery_ptr;
+    assert_eq!(discard_replace(&mut vm, s, rx, empty), None);
+    vm.state.nursery_end = limit;
+    assert_eq!(vm.fuel_spent(), before);
+    assert_eq!(get_prop_by_atom(&mut vm, rx, key), Value::from_f64(9.0));
+    assert_eq!(discard_replace(&mut vm, s, rx, empty), Some(()));
+    assert_eq!(vm.fuel_spent() - before, cost);
+    assert_eq!(get_prop_by_atom(&mut vm, rx, key), Value::from_f64(0.0));
+    vm.set_fuel_budget(1);
+    assert_eq!(discard_replace(&mut vm, s, rx, rep), None);
+    vm.pop_roots(root);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn unread_trial_costs_follow_string_lifetimes_and_program_identity() {
+    use crate::regexp_exec::ExecScratch;
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let mut scratch = ExecScratch::default();
+    let young = vm.alloc_str("first subject").unwrap();
+    let root = vm.push_root(Value::from_string(young));
+    assert!(vm.heap.is_nursery(young));
+    for n in 64..192 {
+        assert_eq!(scratch.trial_cost(&vm.heap, 1, young, Trial::Exec, |_| Some(n)), Some(n));
+    }
+    assert_eq!(scratch.cached_cost(&vm.heap, 1, young, Trial::Exec), None);
+    vm.collect_minor().unwrap();
+    let old = vm.root_at(root).as_ptr().unwrap();
+    assert!(!vm.heap.is_nursery(old));
+    let warm = |scratch: &mut ExecScratch| {
+        for _ in 0..128 {
+            assert_eq!(scratch.trial_cost(&vm.heap, 1, old, Trial::Exec, |_| Some(199)), Some(199));
+        }
+    };
+    warm(&mut scratch);
+    if std::env::var_os("IBEX_JIT_NO_TRIAL_COSTS").is_none() {
+        assert_eq!(scratch.trial_cost(&vm.heap, 1, old, Trial::Exec, |_| None), Some(199));
+        if std::env::var_os("IBEX_JIT_NO_TRIAL_REPLAY").is_none() {
+            assert_eq!(scratch.cached_cost(&vm.heap, 1, old, Trial::Exec), Some(199));
+        }
+    }
+    for (id, mode) in [
+        (1, Trial::Replace), (1, Trial::Split), (2, Trial::Exec), (65537, Trial::Exec),
+    ] {
+        assert_eq!(scratch.cached_cost(&vm.heap, id, old, mode), None);
+        assert_eq!(scratch.trial_cost(&vm.heap, id, old, mode, |_| None), None);
+        assert_eq!(scratch.trial_cost(&vm.heap, id, old, mode, |_| Some(35)), Some(35));
+    }
+    scratch.reset_for_reuse();
+    assert_eq!(scratch.cached_cost(&vm.heap, 1, old, Trial::Exec), None);
+    assert_eq!(scratch.trial_cost(&vm.heap, 1, old, Trial::Exec, |_| None), None);
+    warm(&mut scratch);
+    // Two major collections can return a string to its original offset.
+    vm.collect_major().unwrap();
+    vm.collect_major().unwrap();
+    let live = vm.root_at(root).as_ptr().unwrap();
+    assert_eq!(scratch.cached_cost(&vm.heap, 1, live, Trial::Exec), None);
+    assert_eq!(scratch.trial_cost(&vm.heap, 1, live, Trial::Exec, |_| None), None);
+    vm.pop_roots(root);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn unread_indexed_exec_keeps_the_actual_end_and_charge() {
+    use crate::object::get_prop_by_atom;
+    use crate::regexp_es2024::{TRIAL_STEPS, try_exec};
+    use crate::regexp_js::{alloc_regexp, set_regexp_last_index};
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let key = vm.roots.atoms.intern("lastIndex");
+    assert!(Trial::exec(1024, 1).is_none());
+    assert!(Trial::exec(1, 64).is_none());
+    let ptr = vm.alloc_str("abbb").unwrap();
+    let subject = vm.push_root(Value::from_string(ptr));
+    vm.collect_minor().unwrap();
+    for (flags, bits) in [("g", FLAG_G), ("y", FLAG_Y)] {
+        for source in ["(?=abbb)|b+", "b+", "z+", "(?=abbb)abbb", "(?=bbb)bbb"] {
+            let compiled = compile_regexp(source, bits).unwrap();
+            let re = alloc_regexp(&mut vm, source, flags).unwrap();
+            let root = vm.push_root(re);
+            for start in [0; 80].into_iter().chain([-2, 1, 0, 2, 4, 5, 63, 64, 65, 1, 2, 4, 0]) {
+                let (m, cost) = compiled.exec_at_budgeted(
+                    RegExpInput::Latin1(b"abbb"), start.max(0) as usize, TRIAL_STEPS,
+                );
+                let end = m.unwrap().map_or(0, |m| m.end);
+                let rx = vm.root_at(root);
+                set_regexp_last_index(&mut vm, rx.as_ptr().unwrap(), Value::from_f64(start as f64)).unwrap();
+                let (rx, s) = (vm.root_at(root), vm.root_at(subject));
+                let before = vm.fuel_spent();
+                assert_eq!(try_exec(&mut vm, rx, s, true), Some(Value::UNDEFINED));
+                assert_eq!(vm.fuel_spent() - before, cost as u64);
+                assert_eq!(get_prop_by_atom(&mut vm, rx, key), Value::from_f64(end as f64));
+            }
+            let start = usize::from(source == "(?=bbb)bbb");
+            if matches!(source, "(?=abbb)abbb" | "(?=bbb)bbb")
+                && ["COSTS", "REPLAY", "ZERO", "END"]
+                    .iter()
+                    .all(|flag| std::env::var_os(format!("IBEX_JIT_NO_TRIAL_{flag}")).is_none())
+                && (start == 0 || std::env::var_os("IBEX_JIT_NO_TRIAL_START").is_none())
+            {
+                let (id, _) = vm.regexps.compile_or_get(source, bits).unwrap();
+                let (key, trial) = Trial::exec(id, start).unwrap();
+                let text = vm.root_at(subject).as_ptr().unwrap();
+                let scratch = vm.regexp_scratch.as_ref().unwrap();
+                let entry = scratch.cached_cost(&vm.heap, key, text, trial).unwrap();
+                let (_, cost) = compiled.exec_at_budgeted(RegExpInput::Latin1(b"abbb"), start, TRIAL_STEPS);
+                assert_eq!(crate::regexp_exec::ExecScratch::unpack_indexed(entry), (4, cost));
+            }
+            vm.pop_roots(root);
+        }
+    }
+    vm.pop_roots(subject);
+}
+
+// @ref LLP 0003#2 — admit longer scans only where the complete charge fits.
+#[cfg(feature = "jit")]
+#[test]
+fn promoted_global_replacements_keep_the_full_charge_and_decline_atomically() {
+    use crate::jit_rt::regexp_scan::discard_replace;
+    use crate::object::get_prop_by_atom;
+    use crate::regexp_js::{alloc_regexp, set_regexp_last_index, string_replace_regexp};
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let key = vm.roots.atoms.intern("lastIndex");
+    let rx = alloc_regexp(&mut vm, "(a)(b)", "g").unwrap();
+    let root = vm.push_root(rx);
+    for repeats in [900, 1500] {
+        let subject = Value::from_string(vm.alloc_str(&"ab".repeat(repeats)).unwrap());
+        let slot = vm.push_root(subject);
+        let empty = Value::from_string(vm.roots.empty_str);
+        let before = vm.fuel_spent();
+        let rx = vm.root_at(root);
+        assert_eq!(discard_replace(&mut vm, subject, rx, empty), None);
+        assert_eq!(vm.fuel_spent(), before);
+        vm.collect_minor().unwrap();
+        let (rx, subject) = (vm.root_at(root), vm.root_at(slot));
+        let empty = Value::from_string(vm.roots.empty_str);
+        let before = vm.fuel_spent();
+        string_replace_regexp(&mut vm, subject, rx, empty, false).unwrap();
+        let expected = vm.fuel_spent() - before;
+        assert!(expected > 4096);
+        assert_eq!(expected <= 16_384, repeats == 900);
+        let fits = repeats == 900
+            && std::env::var_os("IBEX_JIT_NO_LONG_SCAN").is_none()
+            && std::env::var_os("IBEX_JIT_NO_TRIAL_COSTS").is_none();
+        for _ in 0..if fits { 68 } else { 1 } {
+            let (rx, subject) = (vm.root_at(root), vm.root_at(slot));
+            set_regexp_last_index(&mut vm, rx.as_ptr().unwrap(), Value::from_f64(9.0)).unwrap();
+            let before = vm.fuel_spent();
+            assert_eq!(discard_replace(&mut vm, subject, rx, empty), fits.then_some(()));
+            assert_eq!(vm.fuel_spent() - before, if fits { expected } else { 0 });
+            let last = if fits { 0.0 } else { 9.0 };
+            assert_eq!(get_prop_by_atom(&mut vm, rx, key), Value::from_f64(last));
+        }
+        vm.pop_roots(slot);
+    }
+    vm.pop_roots(root);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn direct_regexp_calls_preserve_results_and_fuel_on_misses_and_fallbacks() {
+    use crate::{Vm, VmConfig};
+    let bytes = ibex_compile::compile_source(
+        r#"
+        const text = "plain";
+        if (/[,:]/.exec(text) !== null) throw 1;
+        const re = /[,:]/g;
+        re.lastIndex = 3;
+        if (text.replace(re, "") !== text || re.lastIndex !== 0) throw 2;
+        const m = re.exec("a,b");
+        if (m.index !== 1 || re.lastIndex !== 2) throw 3;
+        if ("a,b".replace(re, "/") !== "a/b" || re.lastIndex !== 0) throw 4;
+        if ("abc".replace("b", "B") !== "aBc") throw 5;
+        if (/b/.exec("abc", "extra").index !== 1) throw 8;
+        if ("abc".replace(/b/, "B", 3) !== "aBc") throw 9;
+        if (!/b/.test("abc") || "abc".match(/b/)[0] !== "b") throw 10;
+        let calls = 0;
+        const arg = { toString() { calls++; return "a,b"; } };
+        if (re.exec(arg).index !== 1 || calls !== 1 || re.lastIndex !== 2) throw 11;
+        const out = "a,b:c".replace(re, s => { calls++; return s + "!"; });
+        if (out !== "a,!b:!c" || calls !== 3 || re.lastIndex !== 0) throw 12;
+        const other = { exec(x) { return x; }, replace(x, y) { return y; } };
+        if (other.exec(9) !== 9 || other.replace(re, 8) !== 8) throw 13;
+        let n = 0;
+        re.exec = () => { n++; throw 6; };
+        try { text.replace(re, ""); } catch (x) { n += x; }
+        if (n !== 7) throw 7;
+        globalThis.done = true;
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let run = |no_regexp_route, fuel_budget| {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.state.no_regexp_route = no_regexp_route;
+        let result = vm.run_module(bytes.clone());
+        if fuel_budget == u64::MAX {
+            result.as_ref().unwrap();
+            assert_eq!(vm.get_global("done"), ibex_value::Value::TRUE);
+        }
+        (result.is_ok(), vm.fuel_spent(), vm.fuel_remaining())
+    };
+    let expected = run(1, u64::MAX);
+    assert_eq!(run(0, u64::MAX), expected);
+    for grant in [1, expected.1 / 2, expected.1 - 1, expected.1, expected.1 * 2] {
+        assert_eq!(run(0, grant), run(1, grant));
+    }
+}
+
+// @ref LLP 0003#2 — the first compilation can move all three arguments.
+fn check_regexp_cache_pressure(ctor: bool, keep_live: bool) {
+    use crate::iter_ops::builtin_regexp_lit_test;
+    use crate::regexp_js::{builtin_regexp_ctor, builtin_regexp_to_string};
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let roots = ["^ab$", "i", "AB"].map(|s| {
+        let p = vm.alloc_str(s).unwrap();
+        vm.push_root(Value::from_string(p))
+    });
+    let pad = vm.alloc_str(&"x".repeat(8192)).unwrap();
+    let saved = vm.push_root(Value::from_string(pad));
+    vm.collect_major().unwrap();
+    // Fill the cap with a fixed auxiliary charge. Only the old string can be reclaimed.
+    if !keep_live {
+        vm.pop_roots(saved);
+    }
+    vm.heap.charge_aux(vm.heap.max_heap_bytes - vm.heap.charged_bytes()).unwrap();
+    vm.sync_state_from_heap();
+    let before = vm.heap.major_gcs;
+    let args = roots.map(|r| vm.root_at(r));
+    let result = if ctor {
+        builtin_regexp_ctor(&mut vm, &args[..2])
+    } else {
+        builtin_regexp_lit_test(&mut vm, &args)
+    };
+    if keep_live {
+        assert!(result.is_err() && vm.memory_exhausted());
+        return;
+    }
+    let root = vm.push_root(result.unwrap());
+    assert_eq!(vm.heap.major_gcs, before + 1);
+    let live = roots.map(|r| vm.root_at(r));
+    assert!(args.iter().zip(live).all(|(&old, new)| old != new));
+    let [pat, flags, _] = live.map(|v| v.as_ptr().unwrap().raw());
+    assert!(vm.caches.regexp_ctor_cache.iter().any(|e| {
+        (e.pat_str, e.flags_str, e.src_str, e.flags) == (pat, flags, pat, FLAG_I)
+    }));
+    assert_eq!(vm.kernel_aux_charged_bytes, vm.kernel_aux_bytes_estimate());
+    let charged = vm.heap.charged_bytes();
+    assert_eq!(builtin_regexp_lit_test(&mut vm, &live), Ok(Value::TRUE));
+    assert_eq!(vm.heap.charged_bytes(), charged);
+    let value = vm.root_at(root);
+    if ctor {
+        let text = builtin_regexp_to_string(&mut vm, value).unwrap();
+        assert_eq!(vm.format_value(text), "/^ab$/i");
+    } else {
+        assert_eq!(value, Value::TRUE);
+    }
+}
+
+#[test]
+fn regexp_cache_pressure_constructor() {
+    check_regexp_cache_pressure(true, false);
+}
+
+#[test]
+fn regexp_cache_pressure_literal_test() {
+    check_regexp_cache_pressure(false, false);
+}
+
+#[test]
+fn regexp_cache_pressure_live_heap_still_stops() {
+    check_regexp_cache_pressure(true, true);
+}
+
+#[test]
+fn regexp_cache_pressure_fitting_program_reduces_inline_space() {
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let roots = ["^ab$", "i", "AB"].map(|s| {
+        let p = vm.alloc_str(s).unwrap();
+        vm.push_root(Value::from_string(p))
+    });
+    vm.heap.charge_aux(vm.heap.max_heap_bytes - vm.heap.charged_bytes() - 8192).unwrap();
+    vm.sync_state_from_heap();
+    let before = vm.heap.major_gcs;
+    let args = roots.map(|r| vm.root_at(r));
+    assert_eq!(crate::iter_ops::builtin_regexp_lit_test(&mut vm, &args), Ok(Value::TRUE));
+    assert_eq!(vm.heap.major_gcs, before);
+    let remaining = vm.heap.max_heap_bytes - vm.heap.charged_bytes();
+    assert!(remaining < 8192);
+    assert!((vm.state.nursery_end - vm.state.nursery_ptr) as usize <= remaining);
 }

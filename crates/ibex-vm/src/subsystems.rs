@@ -277,6 +277,8 @@ pub fn canonical_numeric_index_string(s: &str) -> Option<f64> {
 // Subsystem vtable definitions (C-ABI layout for ibex_aot_main_trimmed)
 // ---------------------------------------------------------------------------
 
+/// Private companion to the stock hooks. Keep the public C vtable unchanged.
+pub(crate) type RegExpTrial = (&'static RegExpHooks, fn(&mut Vm, Value, Value, bool) -> Option<Value>);
 pub type BuiltinDispatchFn = fn(&mut Vm, BuiltinId, Value, &[Value], u32) -> Result<Value, Value>;
 pub type PropGetFn = fn(&mut Vm, Value, HeapPtr32, u32, Option<&mut Pic4>) -> Result<Value, Value>;
 pub type BoundCallbackHookFn = fn(&mut Vm, u32, &[Value]) -> Option<Result<Value, Value>>;

@@ -857,10 +857,11 @@ fn private_record_storage_expires_before_raw_copies() {
         print(1/p.x, p.y);
     "#,
     );
-    assert!(
-        ibex_aot::emit_c_module(&ibc)
-            .unwrap()
-            .contains("aot_private_number(_sv")
-    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c.contains("aot_private_number(_sv"));
+    // The JIT may cache the unpacked value by box offset across calls.
+    assert!(c.contains("_keep_boxes = !vm->jit_stubs;"));
+    assert!(c.contains("_box_floor = _keep_boxes ? vm->record_box_floor : 0u;"));
+    assert!(c.contains("vm->record_box_floor = _keep_boxes ? _box_floor : 0u;"));
     check_chunks(&ibc, "numeric_record_loop", 1, true);
 }

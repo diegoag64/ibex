@@ -1334,12 +1334,13 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         return Ok(Value::from_string(dst_ptr));
     }
 
-    // Geometrically grown appendable external buffer (2x capacity when well within heap cap).
+    // @ref LLP 0007.015#2.3 — reserve one more prefix for streaming appends.
+    // Avoid zeroing a second copy of a large right operand in nested joins.
+    let prefix_bytes = (len_a as usize) << (out_two_byte as usize);
     let target_cap = total_bytes
-        .saturating_mul(2)
-        .checked_next_power_of_two()
-        .unwrap_or(total_bytes)
-        .max(4096);
+        .saturating_add(prefix_bytes.max(64))
+        .checked_next_multiple_of(64)
+        .unwrap_or(total_bytes);
     let cap = if vm.heap.charged_bytes().saturating_add(target_cap) <= vm.heap.max_heap_bytes / 2 {
         target_cap
     } else {

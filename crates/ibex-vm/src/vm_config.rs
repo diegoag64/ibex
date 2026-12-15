@@ -36,6 +36,15 @@ pub enum RunOutcome {
 
 pub struct VmConfig {
     pub max_heap_bytes: usize,
+    /// Ask Linux to use large pages for the nursery and first 2 MiB of old
+    /// space. Each partial page can occupy 2 MiB on the first write. Later
+    /// promotions can prefault up to 128 KiB ahead of the allocation cursor.
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    pub prefer_huge_pages: bool,
+    /// Allow a larger nursery after sustained promotion on large JIT heaps.
+    /// Save and restore snapshots with the same setting and heap budget.
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    pub grow_nursery: bool,
     /// Call-frame depth before `RangeError: Maximum call stack size exceeded`. Values above
     /// [`crate::vm::DEFAULT_MAX_FRAMES`] are rejected by `Vm::new`; values below 8 are raised
     /// to 8. A builtin that calls back into JS (`forEach`, `sort`, a host capability) spends
@@ -62,6 +71,10 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+            prefer_huge_pages: false,
+            #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+            grow_nursery: false,
             max_frames: DEFAULT_MAX_FRAMES,
             fuel_budget: u64::MAX,
             nested_overdraw_cap: DEFAULT_NESTED_OVERDRAW_CAP,
@@ -72,6 +85,25 @@ impl Default for VmConfig {
             hardened_va_cage: false,
             callback_gc_threshold: 16_384,
         }
+    }
+}
+
+impl VmConfig {
+    // @ref LLP 0028.003#2.1 — check the same old-space offsets before allocating the VM.
+    pub(crate) fn heap_layout(&self) -> Result<ibex_heap::HeapLayout, &'static str> {
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        if self.grow_nursery && !self.hardened_va_cage {
+            return Heap::growable_layout(self.max_heap_bytes);
+        }
+        Heap::compute_layout(self.max_heap_bytes)
+    }
+
+    fn new_heap(&self) -> Result<Heap, &'static str> {
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        if self.grow_nursery && !self.hardened_va_cage {
+            return Heap::new_with_nursery_growth(self.max_heap_bytes);
+        }
+        Heap::new_with_hardened_va(self.max_heap_bytes, self.hardened_va_cage)
     }
 }
 
@@ -395,6 +427,7 @@ impl RootVisitor for VmRoots {
         for job in self.c_microtasks.iter_mut() {
             v.visit_value(&mut job.callback);
             v.visit_value(&mut job.arg);
+            v.visit_ptr(&mut job.child);
         }
         // 9. Bound native callbacks: visited on minor GC to evacuate nursery captures;
         //    during major GC, tracing and retention are driven strictly by live NativeFnCells!
@@ -423,6 +456,14 @@ impl RootVisitor for VmRoots {
         // 13. Realm-side ES2024 tagged-template object cache.
         for val in self.template_cache.values_mut() {
             v.visit_value(val);
+        }
+        // 14. Dedicated SSA/JIT GC-traced temporary root stack & prototype handles (`LLP 0029` §3.1/§3.4, `LLP 0032.000` §2.4).
+        let jit_limit = self.jit_root_active_len.min(self.jit_root_stack.len());
+        for slot in &mut self.jit_root_stack[..jit_limit] {
+            v.visit_value(slot);
+        }
+        for p in &mut self.jit_handles {
+            v.visit_ptr(p);
         }
     }
 
@@ -480,4 +521,22 @@ impl RootVisitor for VmRoots {
         self.bound_preset_bytes =
             crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
     }
+}
+
+unsafe extern "C" {
+    pub(crate) fn ibex_dispatch_enter(
+        state: *mut VmState,
+        ip: *const u8,
+        regs: *mut u64,
+        cage: *mut u8,
+        ics: *mut Pic4,
+        budget: u32,
+    ) -> i32;
+    fn ibex_vm_laser_arith_dispatch_active() -> u32;
+}
+
+/// Returns true iff `dispatch.c` was compiled with `IBEX_LASER_ARITH_DISPATCH=1`
+/// (Laser A3 inline arithmetic/bitwise/comparison/`IncDec`/`IncAndJLessN8` handlers).
+pub fn laser_arith_dispatch_active() -> bool {
+    unsafe { ibex_vm_laser_arith_dispatch_active() != 0 }
 }

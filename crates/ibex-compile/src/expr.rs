@@ -164,6 +164,15 @@ impl<'a> Lower<'_, '_, 'a> {
 
     fn discard_expression_inner(&mut self, expression: &Expression<'a>) -> Result<()> {
         match expression.without_parentheses() {
+            // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — discarded logical expressions branch directly.
+            Expression::LogicalExpression(e) if matches!(e.operator.as_str(), "&&" | "||") => {
+                let mark = self.mark();
+                let end = self.ir.label();
+                self.branch_condition(&e.left, end, e.operator.as_str() == "||")?;
+                self.release(mark);
+                self.discard_expression(&e.right)?;
+                self.ir.bind(end);
+            }
             Expression::AssignmentExpression(e)
                 if e.operator.to_binary_operator().is_some()
                     && let AssignmentTarget::AssignmentTargetIdentifier(id) = &e.left

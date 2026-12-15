@@ -86,6 +86,313 @@ pub(crate) struct ExecScratch {
     bt_caps: Vec<usize>,
     bt_prog: Vec<usize>,
     sub_pool: Option<Box<ExecScratch>>,
+    #[cfg(feature = "jit")]
+    costs: TrialCosts,
+    #[cfg(feature = "jit")]
+    pub(crate) scans: crate::jit_rt::regexp_scan::ScanCosts,
+}
+
+// @ref LLP 0003#2 — retain the charge and, for indexed exec, the end.
+// Neither the immutable subject nor any match is rooted.
+#[cfg(feature = "jit")]
+#[derive(Default)]
+struct TrialCosts {
+    epoch: u64,
+    seen: u8,
+    evictions: u8,
+    scattered: bool,
+    entries: Box<[[u64; 2]]>,
+}
+
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy)]
+pub(crate) enum Trial {
+    Exec,
+    Replace,
+    Split,
+    ExecAt,
+}
+
+#[cfg(feature = "jit")]
+impl Trial {
+    // @ref LLP 0003#2 — keep zero-start keys unchanged. For a nonzero
+    // start, split the program field instead of truncating either value.
+    #[inline]
+    pub(crate) fn exec(program: u32, start: usize) -> Option<(u32, Self)> {
+        if start == 0 {
+            return Some((program, Self::Exec));
+        }
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if start < 64 && program < 1024
+            && !*SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_TRIAL_START").is_some())
+        {
+            return Some(((program << 6) | start as u32, Self::ExecAt));
+        }
+        None
+    }
+}
+
+#[cfg(feature = "jit")]
+impl TrialCosts {
+    const BUCKETS: usize = 8192;
+    const KEY_MASK: u64 = (1 << 48) - 1;
+    const GROW_AFTER: u8 = 128;
+
+    // The aligned offset identifies immutable old text until major GC.
+    // The low two bits distinguish the four trial modes.
+    fn key(program: u32, text: ibex_value::HeapPtr32, mode: Trial) -> u64 {
+        (u64::from(program) << 32) | u64::from(text.raw()) | (mode as u64)
+    }
+
+    fn buckets(&self, key: u64) -> (usize, usize) {
+        let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if self.scattered {
+            let bits = Self::BUCKETS.ilog2() + u32::from(self.entries.len() > Self::BUCKETS);
+            return ((hash >> (64 - bits)) as usize, ((hash << bits) >> (64 - bits)) as usize);
+        }
+        // @ref LLP 0003#2 — nearby old strings often occur in the same scan.
+        // Keep their first probes close, but scatter the fallback by full key.
+        let mask = self.entries.len().max(Self::BUCKETS) - 1;
+        let program = (key >> 32) as usize;
+        let mode = (key as usize) & 3;
+        // Mix the two mode bits into a separate base for each program.
+        let start = (program * 4 + mode).wrapping_mul(0x9e37) >> 2;
+        let first = start + ((key as u32 >> 5) as usize);
+        let second = (hash >> (64 - (2 * Self::BUCKETS).ilog2())) as usize;
+        (first & mask, second & mask)
+    }
+
+    fn lookup(&self, index: usize, key: u64) -> Option<usize> {
+        for &hit in self.entries.get(index)? {
+            if hit != 0 && hit & Self::KEY_MASK == key {
+                return Some((hit >> 48) as usize);
+            }
+        }
+        None
+    }
+
+    #[cold]
+    fn allocate(&mut self) {
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(Self::BUCKETS).is_ok() {
+            slots.resize(Self::BUCKETS, [0, 0]);
+            self.entries = slots.into_boxed_slice();
+            self.scattered = std::env::var_os("IBEX_JIT_NO_LOCAL_TRIAL").is_some();
+        }
+    }
+
+    // @ref LLP 0003#2 — allow one expansion under sustained collisions.
+    // Rehash exact keys only. The table owns no roots or match data.
+    #[cold]
+    fn grow(&mut self) {
+        let mut slots = Vec::new();
+        if std::env::var_os("IBEX_JIT_NO_TRIAL_GROW").is_some()
+            || slots.try_reserve_exact(Self::BUCKETS * 2).is_err()
+        {
+            return;
+        }
+        slots.resize(Self::BUCKETS * 2, [0, 0]);
+        let old = std::mem::replace(&mut self.entries, slots.into_boxed_slice());
+        for &entry in old.iter().flatten().filter(|&&e| e != 0) {
+            let (a, b) = self.buckets(entry & Self::KEY_MASK);
+            let index = if self.entries[b][1] < self.entries[a][1] { b } else { a };
+            Self::insert(&mut self.entries[index], entry);
+        }
+    }
+
+    fn record(&mut self, mut index: usize, entry: u64, can_grow: bool) {
+        if self.entries.is_empty() {
+            self.seen += 1;
+            if self.seen < 64 {
+                return;
+            }
+            self.seen = 0;
+            self.allocate();
+            // Allocation also selects the hash policy for this table.
+            index = self.buckets(entry & Self::KEY_MASK).0;
+        }
+        let small = self.entries.len() == Self::BUCKETS;
+        if let Some(bucket) = self.entries.get_mut(index) {
+            let full = bucket[1] != 0;
+            Self::insert(bucket, entry);
+            if full && small && can_grow && self.evictions < Self::GROW_AFTER {
+                self.evictions += 1;
+                if self.evictions == Self::GROW_AFTER {
+                    self.grow();
+                }
+            }
+        }
+    }
+
+    fn insert(bucket: &mut [u64; 2], entry: u64) {
+        // Keep one high-priority and one recent entry. Positive ends
+        // rank first, then larger charges within each class.
+        bucket[1] = entry;
+        if entry > bucket[0] {
+            bucket.swap(0, 1);
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+pub(crate) const TRIAL_MIN_HEAP: usize = 64 * 1024 * 1024;
+
+#[cfg(feature = "jit")]
+impl ExecScratch {
+    // @ref LLP 0003#2 — replay only an exact hit from the current heap
+    // epoch. On a miss the caller still runs all trial admission checks.
+    #[inline]
+    pub(crate) fn cached_cost(
+        &self,
+        heap: &ibex_heap::Heap,
+        program: u32,
+        text: ibex_value::HeapPtr32,
+        mode: Trial,
+    ) -> Option<usize> {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_TRIAL_REPLAY").is_some()) {
+            return None;
+        }
+        let c = &self.costs;
+        if c.epoch != heap.major_gcs || c.entries.is_empty() || program > u16::MAX as u32 {
+            return None;
+        }
+        let key = TrialCosts::key(program, text, mode);
+        let (index, other) = c.buckets(key);
+        c.lookup(index, key).or_else(|| c.lookup(other, key))
+    }
+
+    #[inline]
+    pub(crate) fn cacheable(heap: &ibex_heap::Heap, program: u32, text: ibex_value::HeapPtr32) -> bool {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !heap.is_nursery(text)
+            && program <= u16::MAX as u32
+            && heap.max_heap_bytes >= TRIAL_MIN_HEAP
+            && !*SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_TRIAL_COSTS").is_some())
+    }
+
+    #[inline]
+    pub(crate) fn trial_cost(
+        &mut self,
+        heap: &ibex_heap::Heap,
+        program: u32,
+        text: ibex_value::HeapPtr32,
+        mode: Trial,
+        run: impl FnOnce(&mut Self) -> Option<usize>,
+    ) -> Option<usize> {
+        if !Self::cacheable(heap, program, text) {
+            return run(self);
+        }
+        // Program IDs are append-only until a template reset.
+        let key = TrialCosts::key(program, text, mode);
+        let (mut index, other) = self.costs.buckets(key);
+        let cache = &mut self.costs;
+        if cache.epoch != heap.major_gcs {
+            cache.entries.fill([0, 0]);
+            cache.epoch = heap.major_gcs;
+            cache.evictions = 0;
+        }
+        if let Some(cost) = cache.lookup(index, key) {
+            return Some(cost);
+        }
+        // @ref LLP 0003#2 — consecutive strings of the same size can collide
+        // repeatedly. Only a miss needs a second bucket and a victim choice.
+        static SINGLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let alternate = !cache.entries.is_empty()
+            && !*SINGLE.get_or_init(|| std::env::var_os("IBEX_JIT_NO_TRIAL_ALTERNATE").is_some());
+        if alternate {
+            if let Some(cost) = cache.lookup(other, key) {
+                return Some(cost);
+            }
+            if cache.entries[other][1] < cache.entries[index][1] {
+                index = other;
+            }
+        }
+        let cost = run(self)?;
+        let (_, charge) = Self::unpack_indexed(cost);
+        if cost <= u16::MAX as usize && (charge >= 8 || alternate) {
+            self.costs.record(index, key | (cost as u64) << 48,
+                alternate && heap.max_heap_bytes >= 2 * TRIAL_MIN_HEAP);
+        }
+        Some(cost)
+    }
+
+    // @ref LLP 0003#2 — an indexed exec needs both the exact match end
+    // and its charge. An ordinary trial charge never sets bit 15.
+    fn pack_indexed(end: usize, cost: usize) -> Option<usize> {
+        const { assert!(crate::regexp_es2024::TRIAL_STEPS < 0x8000) }
+        if end == 0 {
+            return Some(cost);
+        }
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if end < 64
+            && cost < 512
+            && !*SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_TRIAL_END").is_some())
+        {
+            return Some(0x8000 | (cost << 6) | end);
+        }
+        None
+    }
+
+    pub(crate) fn unpack_indexed(entry: usize) -> (usize, usize) {
+        if entry & 0x8000 == 0 {
+            (0, entry)
+        } else {
+            (entry & 63, (entry >> 6) & 511)
+        }
+    }
+
+    pub(crate) fn discarded_indexed_exec(
+        &mut self,
+        heap: &ibex_heap::Heap,
+        program: u32,
+        compiled: &CompiledRegExp,
+        text: ibex_value::HeapPtr32,
+        input: RegExpInput<'_>,
+        start: usize,
+    ) -> Option<(usize, usize)> {
+        let scan = |scratch: &mut Self| {
+            let (r, cost) = compiled.end_at_budgeted_with_scratch(
+                input, start, crate::regexp_es2024::TRIAL_STEPS, scratch, true,
+            );
+            Some((r.ok()?.unwrap_or(0), cost))
+        };
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_TRIAL_ZERO").is_some()) {
+            return scan(self);
+        }
+        let Some((id, trial)) = Trial::exec(program, start) else {
+            return scan(self);
+        };
+        let mut uncached = None;
+        let cached = self.trial_cost(heap, id, text, trial, |scratch| {
+            let (end, cost) = scan(scratch)?;
+            uncached = Some((end, cost));
+            Self::pack_indexed(end, cost)
+        });
+        cached.map(Self::unpack_indexed).or(uncached)
+    }
+
+    #[inline]
+    pub(crate) fn discarded_exec_cost(
+        &mut self,
+        heap: &ibex_heap::Heap,
+        program: u32,
+        compiled: &CompiledRegExp,
+        text: ibex_value::HeapPtr32,
+        input: RegExpInput<'_>,
+    ) -> Option<usize> {
+        self.trial_cost(heap, program, text, Trial::Exec, |scratch| {
+            let (r, cost) = compiled.end_at_budgeted_with_scratch(
+                input,
+                0,
+                crate::regexp_es2024::TRIAL_STEPS,
+                scratch,
+                true,
+            );
+            r.ok().map(|_| cost)
+        })
+    }
 }
 
 impl ExecScratch {
@@ -97,6 +404,10 @@ impl ExecScratch {
             bt_caps: Vec::with_capacity(num_cap_slots * 8),
             bt_prog: Vec::with_capacity(num_prog_slots * 8),
             sub_pool: None,
+            #[cfg(feature = "jit")]
+            costs: TrialCosts::default(),
+            #[cfg(feature = "jit")]
+            scans: Default::default(),
         }
     }
 
@@ -108,6 +419,11 @@ impl ExecScratch {
         self.bt_caps.clear();
         self.bt_prog.clear();
         self.sub_pool = None;
+        #[cfg(feature = "jit")]
+        {
+            self.costs = TrialCosts::default();
+            self.scans = Default::default();
+        }
         if self.bt.capacity() > 4096 {
             self.bt.shrink_to(256);
         }
@@ -694,6 +1010,41 @@ impl CompiledRegExp {
                     if scratch.bt.len() >= MAX_BT_STACK {
                         return Err(RegExpError::StackOverflow);
                     }
+                    // @ref LLP 0003#2 — an immediate failure on the first
+                    // alternative would undo its capture and progress writes.
+                    // Keep the stack overflow check above and bound the probe.
+                    if !reverse {
+                        let mut probe = *first;
+                        while probe - *first < 4
+                            && matches!(
+                                ops[probe],
+                                Op::Save(_) | Op::ClearCaptures(_, _) | Op::MarkProgress(_)
+                            )
+                        {
+                            probe += 1;
+                        }
+                        let miss = match &ops[probe] {
+                            Op::Lit(u) => {
+                                sp == len || !units_eq(input.unit(sp), *u, icase, unicode)
+                            }
+                            Op::Space(neg) => sp == len || is_space(input.unit(sp)) == *neg,
+                            Op::Word(neg) => sp == len || is_word(input.unit(sp)) == *neg,
+                            Op::Digit(neg) => sp == len || is_digit(input.unit(sp)) == *neg,
+                            // The compiler coalesces only case-sensitive runs of two or more bytes.
+                            Op::LitBytes(bytes) => {
+                                len - sp < bytes.len() || input.unit(sp) != u16::from(bytes[0])
+                            }
+                            Op::AnchorStart => {
+                                sp != 0 && !(multiline && is_line_term(input.unit(sp - 1)))
+                            }
+                            _ => false,
+                        };
+                        if miss {
+                            charge_steps(steps_left, probe - *first + 1)?;
+                            pc = *second;
+                            continue;
+                        }
+                    }
                     let caps_off = scratch.bt_caps.len();
                     let prog_off = scratch.bt_prog.len();
                     scratch.bt_caps.extend_from_slice(&scratch.caps);
@@ -871,4 +1222,218 @@ fn push_range(
         prog_off,
     });
     Ok(())
+}
+
+#[test]
+fn rejected_alternative_restores_captures_and_charges_the_first_atom() {
+    let re = crate::regexp::compile_regexp("(a)?b", FLAG_I).unwrap();
+    // Only the failing arm clears the previously saved capture and progress.
+    let ops = [
+        Op::Save(0),
+        Op::Split(2, 7),
+        Op::MarkProgress(0),
+        Op::ClearCaptures(1, 1),
+        Op::Save(2),
+        Op::Lit(b'a' as u16),
+        Op::Save(3),
+        Op::Lit(b'b' as u16),
+        Op::Save(1),
+        Op::Match,
+    ];
+    for (bytes, cost, saved) in [(b"b".as_slice(), 9, 1), (b"Ab".as_slice(), 10, 0)] {
+        for budget in 0..=cost + 1 {
+            let mut state = ExecScratch::new(4, 1);
+            state.caps[2..].copy_from_slice(&[1, 1]);
+            state.prog[0] = 1;
+            let mut left = budget;
+            let hit = re.exec_ops(
+                &ops,
+                RegExpInput::Latin1(bytes),
+                0,
+                false,
+                &mut state,
+                &mut left,
+            );
+            if budget < cost {
+                assert!(matches!(hit, Err(RegExpError::BudgetExceeded)));
+                assert_eq!(left, 0);
+            } else {
+                assert!(hit.unwrap());
+                assert_eq!(left, budget - cost);
+                assert_eq!(state.caps, [0, bytes.len(), saved, 1]);
+                assert_eq!(state.prog[0], saved);
+            }
+        }
+    }
+}
+
+#[test]
+fn shorthand_alternatives_preserve_retries_and_charges() {
+    // All three initial tests fail on an astral non-word character. The
+    // negations fail on a matching ASCII character and at end of input.
+    for (atom, byte) in [('s', ' '), ('d', '5'), ('w', 'x')] {
+        for (c, text) in [(atom, "😀".to_owned()), (atom.to_ascii_uppercase(), byte.to_string())] {
+            let source = format!(r"(\{c})?(.?)");
+            let re = crate::regexp::compile_regexp(&source, FLAG_U).unwrap();
+            let bytes: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let input = RegExpInput::Utf16(&bytes);
+            for start in [0, input.len()] {
+                let mut s = ExecScratch::new(6, re.num_progress_slots);
+                let mut steps = 100;
+                assert!(re.exec_ops(&re.ops, input, start, false, &mut s, &mut steps).unwrap());
+                assert_eq!(&s.caps[2..], &[UNSET, UNSET, start, input.len()]);
+                let mut short = 99 - steps;
+                s.reset();
+                assert!(matches!(
+                    re.exec_ops(&re.ops, input, start, false, &mut s, &mut short),
+                    Err(RegExpError::BudgetExceeded)
+                ));
+                assert_eq!(short, 0);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn unread_trials_use_an_alternate_bucket_after_warmup() {
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let ptr = vm.alloc_str("subject").unwrap();
+    let root = vm.push_root(Value::from_string(ptr));
+    vm.collect_minor().unwrap();
+    let ptr = vm.root_at(root).as_ptr().unwrap();
+    let mut scratch = ExecScratch::default();
+    let trial = |scratch: &mut ExecScratch, id, result| {
+        scratch.trial_cost(&vm.heap, id, ptr, Trial::Exec, |_| result)
+    };
+    for _ in 0..80 {
+        assert_eq!(trial(&mut scratch, 0, Some(1)), Some(1));
+    }
+    assert!(scratch.costs.entries.is_empty());
+    let mut small = TrialCosts::default();
+    small.allocate();
+    let buckets = |id: u32| small.buckets((u64::from(id) << 32) | u64::from(ptr.raw()));
+    let first = buckets(0).0;
+    let mut others = (1..=u32::from(u16::MAX)).filter(|&id| {
+        let (a, b) = buckets(id);
+        a == first && b != first
+    });
+    let second = others.next().unwrap();
+    let third = others.next().unwrap();
+    for _ in 0..80 {
+        assert_eq!(trial(&mut scratch, 0, Some(80)), Some(80));
+    }
+    assert_eq!(trial(&mut scratch, second, Some(24)), Some(24));
+    assert_eq!(trial(&mut scratch, third, Some(2)), Some(2));
+    if std::env::var_os("IBEX_JIT_NO_TRIAL_COSTS").is_none()
+        && std::env::var_os("IBEX_JIT_NO_TRIAL_ALTERNATE").is_none()
+    {
+        for (id, cost) in [(0, 80), (second, 24), (third, 2)] {
+            assert_eq!(trial(&mut scratch, id, None), Some(cost));
+        }
+    }
+    vm.pop_roots(root);
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn indexed_trials_encode_only_exact_ends_and_charges() {
+    use crate::regexp_es2024::TRIAL_STEPS;
+    for cost in [0, 7, 8, 511, 512, TRIAL_STEPS] {
+        assert_eq!(ExecScratch::pack_indexed(0, cost), Some(cost));
+        assert_eq!(ExecScratch::unpack_indexed(cost), (0, cost));
+        for end in [1, 63, 64, TRIAL_STEPS] {
+            let entry = ExecScratch::pack_indexed(end, cost);
+            if end < 64 && cost < 512 && std::env::var_os("IBEX_JIT_NO_TRIAL_END").is_none() {
+                assert_eq!(ExecScratch::unpack_indexed(entry.unwrap()), (end, cost));
+            } else {
+                assert!(entry.is_none());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn unread_trial_growth_keeps_exact_keys_until_major_gc() {
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+    if [
+        "IBEX_JIT_NO_TRIAL_COSTS",
+        "IBEX_JIT_NO_TRIAL_ALTERNATE",
+        "IBEX_JIT_NO_TRIAL_GROW",
+        "IBEX_JIT_NO_TRIAL_REPLAY",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+    {
+        return;
+    }
+    let mut vm = Vm::new(VmConfig {
+        max_heap_bytes: 2 * TRIAL_MIN_HEAP,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let ptr = vm.alloc_str("subject").unwrap();
+    let root = vm.push_root(Value::from_string(ptr));
+    vm.collect_minor().unwrap();
+    let ptr = vm.root_at(root).as_ptr().unwrap();
+    let mut s = ExecScratch::default();
+    let hi = u32::from(u16::MAX);
+    for _ in 0..64 {
+        s.trial_cost(&vm.heap, hi, ptr, Trial::Exec, |_| Some(200));
+    }
+    assert_eq!(s.costs.entries.len(), TrialCosts::BUCKETS);
+    for id in 0..(2 * TrialCosts::BUCKETS + usize::from(TrialCosts::GROW_AFTER)) as u32 {
+        s.trial_cost(&vm.heap, id, ptr, Trial::Exec, |_| Some(8));
+    }
+    assert_eq!(s.costs.entries.len(), 2 * TrialCosts::BUCKETS);
+    assert_eq!(s.cached_cost(&vm.heap, hi, ptr, Trial::Exec), Some(200));
+    assert_eq!(s.cached_cost(&vm.heap, hi, ptr, Trial::Replace), None);
+    assert_eq!(s.cached_cost(&vm.heap, hi + 1, ptr, Trial::Exec), None);
+    vm.collect_major().unwrap();
+    assert_eq!(s.cached_cost(&vm.heap, hi, ptr, Trial::Exec), None);
+    let live = vm.root_at(root).as_ptr().unwrap();
+    assert_eq!(
+        s.trial_cost(&vm.heap, hi, live, Trial::Exec, |_| Some(17)),
+        Some(17)
+    );
+    assert_eq!(s.cached_cost(&vm.heap, hi, live, Trial::Exec), Some(17));
+    vm.pop_roots(root);
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn trial_buckets_match_only_full_keys_across_local_ranges() {
+    use ibex_value::HeapPtr32;
+
+    for count in [TrialCosts::BUCKETS, TrialCosts::BUCKETS * 2] {
+        let mut table = TrialCosts {
+            entries: vec![[0, 0]; count].into_boxed_slice(),
+            ..Default::default()
+        };
+        let subject = HeapPtr32::new(0x10000);
+        let key = TrialCosts::key(11, subject, Trial::Exec);
+        let neighbor = TrialCosts::key(11, HeapPtr32::new(subject.raw() + 8), Trial::Exec);
+        let wrapped = TrialCosts::key(
+            11, HeapPtr32::new(subject.raw() + 32 * count as u32), Trial::Exec,
+        );
+        let other = TrialCosts::key(11, subject, Trial::Replace);
+        let index = table.buckets(key).0;
+        assert_eq!(table.buckets(neighbor).0, index);
+        assert_eq!(table.buckets(wrapped).0, index);
+        assert_ne!(table.buckets(other).0, index);
+        TrialCosts::insert(&mut table.entries[index], key | (1 << 48));
+        TrialCosts::insert(&mut table.entries[index], neighbor | (9 << 48));
+        assert_eq!(table.lookup(index, key), Some(1));
+        assert_eq!(table.lookup(index, neighbor), Some(9));
+        assert_eq!(table.lookup(index, wrapped), None);
+        assert_eq!(table.lookup(index, other), None);
+    }
 }

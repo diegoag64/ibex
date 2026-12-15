@@ -296,7 +296,11 @@ pub fn ensure_aux_props(vm: &mut Vm, fn_ptr: HeapPtr32) -> Result<HeapPtr32, Out
         let raw = vm.heap.ptr_to_raw(fn_live);
         match hdr.kind() {
             Some(CellKind::NativeFn) => (*(raw as *mut NativeFnCell)).props = props_live,
-            Some(CellKind::Closure) => (*(raw as *mut ClosureCell)).props = props_live,
+            Some(CellKind::Closure) => {
+                #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+                vm.state.invalidate_forward_proofs();
+                (*(raw as *mut ClosureCell)).props = props_live;
+            }
             Some(CellKind::Array) => (*(raw as *mut ArrayCell)).props = props_live,
             Some(CellKind::TypedArray) => (*(raw as *mut ibex_heap::TypedArrayCell)).props = props_live,
             Some(CellKind::ArrayBuffer) => (*(raw as *mut ibex_heap::ArrayBufferCell)).props = props_live,
@@ -419,7 +423,9 @@ pub fn put_own_prop_with_attrs(
         vm.note_dict_shape_growth_no_gc();
         return Ok(());
     }
-    if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, attrs) {
+    if let Some((new_shape, slot)) = vm.shapes.transition_add_for_receiver(
+        shape_id, atom, attrs, obj_ptr == vm.roots.intrinsics.global_obj,
+    ) {
         let mut scope = vm.root_scope();
         let h_obj = scope.root(Value::from_object(obj_ptr));
         write_own_slot(scope.vm(), obj_ptr, slot, val)?;
@@ -533,7 +539,11 @@ pub fn set_prototype_of(vm: &mut Vm, obj_ptr: HeapPtr32, new_proto: HeapPtr32) -
             unsafe {
                 let raw = vm.heap.ptr_to_raw(obj_ptr);
                 match hdr.kind() {
-                    Some(CellKind::Closure) => (*(raw as *mut ClosureCell)).proto = new_proto,
+                    Some(CellKind::Closure) => {
+                        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+                        vm.state.invalidate_forward_proofs();
+                        (*(raw as *mut ClosureCell)).proto = new_proto;
+                    }
                     Some(CellKind::Array) => (*(raw as *mut ArrayCell)).proto = new_proto,
                     Some(CellKind::NativeFn) => (*(raw as *mut NativeFnCell)).proto = new_proto,
                     Some(CellKind::TypedArray) => {
@@ -569,6 +579,16 @@ pub fn get_prop_result(
     receiver: Value,
     atom: u32,
     pic: Option<&mut Pic4>,
+) -> Result<Value, Value> {
+    get_prop_result_with_getter(vm, receiver, atom, pic, None)
+}
+
+fn get_prop_result_with_getter(
+    vm: &mut Vm,
+    receiver: Value,
+    atom: u32,
+    pic: Option<&mut Pic4>,
+    getter: Option<&mut u64>,
 ) -> Result<Value, Value> {
     if receiver.is_string() {
         if atom == vm.wk.length {
@@ -609,7 +629,9 @@ pub fn get_prop_result(
             if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, ptr, desc.slot);
-                    crate::es2024_wave2::try_record_getter_pic(vm, shape_id, None, desc.slot, slot_val, pic);
+                    if crate::es2024_wave2::try_record_getter_pic(vm, shape_id, None, desc.slot, slot_val, pic, getter) {
+                        return Ok(receiver);
+                    }
                     return crate::descriptor::invoke_getter(vm, receiver, slot_val);
                 }
                 let inline_cap = hdr.aux() as u32;
@@ -630,7 +652,7 @@ pub fn get_prop_result(
             };
             let proto = unsafe { (*(raw as *const ObjectCell)).proto };
             let proto_pic = if vm.shapes.is_dict(shape_id) { None } else { pic };
-            lookup_proto_chain(vm, receiver, proto, atom, proto_pic, shape_id)
+            lookup_proto_with_getter(vm, receiver, proto, atom, proto_pic, shape_id, getter)
         }
         Some(CellKind::Array) => {
             let (arr_props, arr_proto) = unsafe { let a = &*(raw as *const ArrayCell); (a.props, a.proto) };
@@ -830,7 +852,18 @@ pub fn get_prop_result(
 
 /// Lookup property `atom` on `receiver`, optionally populating a 4-entry `Pic4`.
 pub fn get_prop_with_ic(vm: &mut Vm, receiver: Value, atom: u32, pic: Option<&mut Pic4>) -> Value {
-    match get_prop_result(vm, receiver, atom, pic) {
+    get_prop_for_dispatch(vm, receiver, atom, pic, None)
+}
+
+// @ref LLP 0032.003#2.1 — return cacheable getters to dispatch before the call
+pub(crate) fn get_prop_for_dispatch(
+    vm: &mut Vm,
+    receiver: Value,
+    atom: u32,
+    pic: Option<&mut Pic4>,
+    getter: Option<&mut u64>,
+) -> Value {
+    match get_prop_result_with_getter(vm, receiver, atom, pic, getter) {
         Ok(v) => v,
         Err(e) => {
             vm.record_throw(e);
@@ -847,10 +880,22 @@ pub fn get_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> Value {
 pub(crate) fn lookup_proto_chain(
     vm: &mut Vm,
     receiver: Value,
+    cur: HeapPtr32,
+    atom: u32,
+    pic: Option<&mut Pic4>,
+    receiver_shape: u32,
+) -> Result<Value, Value> {
+    lookup_proto_with_getter(vm, receiver, cur, atom, pic, receiver_shape, None)
+}
+
+fn lookup_proto_with_getter(
+    vm: &mut Vm,
+    receiver: Value,
     mut cur: HeapPtr32,
     atom: u32,
     pic: Option<&mut Pic4>,
     receiver_shape: u32,
+    getter: Option<&mut u64>,
 ) -> Result<Value, Value> {
     let mut all_objects = true;
     let mut hops = 0u32;
@@ -869,7 +914,9 @@ pub(crate) fn lookup_proto_chain(
                     let slot_val = read_own_slot(vm, cur, desc.slot);
                     if all_objects {
                         if atom == vm.wk.byte_length { crate::subsystems::try_record_dataview_byte_len_pic(vm, receiver_shape, slot_val, pic); }
-                        else { crate::es2024_wave2::try_record_getter_pic(vm, receiver_shape, Some(cur), desc.slot, slot_val, pic); }
+                        else if crate::es2024_wave2::try_record_getter_pic(vm, receiver_shape, Some(cur), desc.slot, slot_val, pic, getter) {
+                            return Ok(receiver);
+                        }
                     }
                     return crate::descriptor::invoke_getter(vm, receiver, slot_val);
                 }

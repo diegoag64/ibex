@@ -45,6 +45,9 @@ pub(crate) struct AsciiDfa {
     pub(crate) anchored_start: bool,
     pub(crate) exact_end: bool,
     pub(crate) bail_non_ascii: bool,
+    /// True when `num_captures == 2` and capture group 1 wraps the ENTIRE pattern (`Save(0), Save(2), ..., Save(3), Save(1)`),
+    /// so `group[1] == group[0]` (e.g. `text.split(/(\`[^\`]+\`|#INC-\d+)/g)` in React RichText!).
+    pub(crate) full_cap1: bool,
 }
 
 impl AsciiDfa {
@@ -246,7 +249,26 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
     let multiline = (c.flags & FLAG_M) != 0;
     let dot_all = (c.flags & FLAG_S) != 0;
     let unicode = (c.flags & FLAG_U) != 0;
-    if c.num_captures > 1 || multiline || (unicode && icase) || c.ops.is_empty() || c.ops.len() > 56 {
+    // Allow `num_captures == 2` ONLY when group 1 wraps the entire pattern (`Save(0), Save(2), ..., Save(3), Save(1), Match`),
+    // so group 1 is guaranteed identical to the whole match `(start, end)`!
+    let full_cap1 = if c.num_captures == 2 {
+        let len = c.ops.len();
+        len >= 5
+            && matches!(c.ops[0], Op::Save(0))
+            && matches!(c.ops[1], Op::Save(2))
+            && matches!(c.ops[len - 3], Op::Save(3))
+            && matches!(c.ops[len - 2], Op::Save(1))
+            && matches!(c.ops[len - 1], Op::Match)
+            && c.ops[2..len - 3].iter().all(|o| !matches!(o, Op::Save(_)))
+    } else {
+        false
+    };
+    if (c.num_captures > 1 && !full_cap1)
+        || multiline
+        || (unicode && icase)
+        || c.ops.is_empty()
+        || c.ops.len() > 56
+    {
         return None;
     }
 
@@ -650,7 +672,76 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
     let is_prefix_free = (0..trans.len()).all(|s| {
         ((accept >> s) & 1) == 0 || trans[s].iter().all(|&t| t == DEAD)
     });
-    let exact_end = only_eof_accept || is_prefix_free || !saw_user_split;
+    // Also detect disjoint-prefix alternations (e.g. `` (`[^`]+`|#INC-\d+) `` where branch 1 starts with `` ` ``
+    // and branch 2 starts with `#` — once the first byte commits a branch, both branches are deterministic greedy chains,
+    // so DFA longest-match end == ECMA-262 leftmost-first end!).
+    // Specifically: if `saw_user_split` came ONLY from top-level alternation where no NFA state in any
+    // DFA state after state 0 reaches `Split` (or every accepting state's outgoing transitions ONLY self-loop
+    // back to that same accepting state, like `#INC-\d+`!).
+    let accept_only_self_or_dead = (0..trans.len()).all(|s| {
+        ((accept >> s) & 1) == 0
+            || trans[s].iter().all(|&t| t == DEAD || t == s as u8)
+    });
+    // Verify top-level alternation branches have disjoint starting bytes if `saw_user_split` is true:
+    // i.e., if `accept_only_self_or_dead` AND state 0 is NOT accepting, check that `c.ops` has no nested non-greedy splits!
+    let top_alt_exact = if saw_user_split && accept_only_self_or_dead && (accept & 1) == 0 {
+        // Count user `Split` ops that are NOT greedy quantifiers: if every `Split` branches to
+        // sub-expressions whose first-byte masks are pairwise disjoint (verified by checking no
+        // non-start DFA state contains 2 distinct branches reaching `Match`), then longest == leftmost-first!
+        // Simple sound check: if there is at most 1 non-tail `Split` (or a chain of top-level `Split`s)
+        // at the very start of the pattern whose target first-byte masks are pairwise disjoint!
+        let mut cur_pc = if full_cap1 { 2 } else if matches!(c.ops[0], Op::Save(0)) { 1 } else { 0 };
+        let mut branch_starts = Vec::new();
+        while let Some(&Op::Split(a, b)) = c.ops.get(cur_pc) {
+            branch_starts.push(a);
+            cur_pc = b;
+        }
+        if !branch_starts.is_empty() {
+            branch_starts.push(cur_pc);
+            // Verify NO other `Split` exists outside `branch_starts` chain, and each branch's first_mask is disjoint!
+            let all_top_splits_count = branch_starts.len() - 1;
+            let total_splits = c.ops.iter().filter(|o| matches!(o, Op::Split(_, _))).count();
+            if total_splits == all_top_splits_count {
+                let mut union_mask = [0u64; 2];
+                let mut disjoint = true;
+                for &bs in &branch_starts {
+                    let Some(&nid) = op_to_node.get(bs) else {
+                        disjoint = false;
+                        break;
+                    };
+                    let (bkey, bacc, beof) = eps_closure(1u64 << nid);
+                    if bacc || beof {
+                        disjoint = false;
+                        break;
+                    }
+                    let mut bm = [0u64; 2];
+                    let mut s = bkey;
+                    while s != 0 {
+                        let i = s.trailing_zeros() as usize;
+                        s &= s - 1;
+                        if let NfaNode::Mask(m, _) = nodes[i] {
+                            bm[0] |= m[0];
+                            bm[1] |= m[1];
+                        }
+                    }
+                    if (union_mask[0] & bm[0]) != 0 || (union_mask[1] & bm[1]) != 0 {
+                        disjoint = false;
+                        break;
+                    }
+                    union_mask[0] |= bm[0];
+                    union_mask[1] |= bm[1];
+                }
+                disjoint
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let exact_end = only_eof_accept || is_prefix_free || !saw_user_split || top_alt_exact;
 
     Some(AsciiDfa {
         trans: trans.into_boxed_slice(),
@@ -660,6 +751,7 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
         anchored_start,
         exact_end,
         bail_non_ascii,
+        full_cap1,
     })
 }
 
@@ -692,10 +784,17 @@ pub(crate) fn try_dfa_exec_latin1(
     let res = dfa.find_latin1(hay, start_index, sticky, true, &mut steps_left)?;
     let used = step_budget.saturating_sub(steps_left);
     let out = res.map(|opt| {
-        opt.map(|(start, end)| crate::regexp::RegExpMatch {
-            start,
-            end,
-            captures: crate::regexp::CaptureSlots::from_single(Some((start, end)), false),
+        opt.map(|(start, end)| {
+            let captures = if dfa.full_cap1 {
+                crate::regexp::CaptureSlots::Heap(vec![Some((start, end)), Some((start, end))])
+            } else {
+                crate::regexp::CaptureSlots::from_single(Some((start, end)), false)
+            };
+            crate::regexp::RegExpMatch {
+                start,
+                end,
+                captures,
+            }
         })
     });
     Some((out, used))
@@ -708,6 +807,7 @@ pub(crate) fn try_dfa_test_latin1(
     input: crate::regexp::RegExpInput<'_>,
     start_index: usize,
     step_budget: usize,
+    exact: bool,
 ) -> Option<(Result<Option<usize>, RegExpError>, usize)> {
     let dfa = c.dfa.as_ref()?;
     let crate::regexp::RegExpInput::Latin1(hay) = input else {
@@ -715,7 +815,7 @@ pub(crate) fn try_dfa_test_latin1(
     };
     let global = (c.flags & crate::regexp::FLAG_G) != 0;
     let sticky = (c.flags & crate::regexp::FLAG_Y) != 0;
-    let need_exact = global || sticky;
+    let need_exact = exact || global || sticky;
     let mut steps_left = step_budget;
     let res = dfa.find_latin1(hay, start_index, sticky, need_exact, &mut steps_left)?;
     let used = step_budget.saturating_sub(steps_left);
@@ -776,20 +876,22 @@ pub(crate) fn try_fast_split_latin1(
     compiled: &CompiledRegExp,
     limit: usize,
 ) -> Result<bool, ibex_value::Value> {
-    if compiled.num_captures != 1 {
+    let full_cap1 = compiled.num_captures == 2 && compiled.dfa.as_ref().is_some_and(|d| d.full_cap1);
+    if compiled.num_captures != 1 && !full_cap1 {
         return Ok(false);
     }
-    let use_fast = matches!(
-        compiled.fast_matcher,
-        crate::regexp_fast::FastMatcher::ClassRun { .. }
-            | crate::regexp_fast::FastMatcher::SingleClass { .. }
-            | crate::regexp_fast::FastMatcher::Literal {
-                anchored_start: false,
-                anchored_end: false,
-                ..
-            }
-            | crate::regexp_fast::FastMatcher::AsciiLiteralAlt { .. }
-    );
+    let use_fast = compiled.num_captures == 1
+        && matches!(
+            compiled.fast_matcher,
+            crate::regexp_fast::FastMatcher::ClassRun { .. }
+                | crate::regexp_fast::FastMatcher::SingleClass { .. }
+                | crate::regexp_fast::FastMatcher::Literal {
+                    anchored_start: false,
+                    anchored_end: false,
+                    ..
+                }
+                | crate::regexp_fast::FastMatcher::AsciiLiteralAlt { .. }
+        );
     let use_dfa = !use_fast
         && compiled
             .dfa
@@ -848,6 +950,9 @@ pub(crate) fn try_fast_split_latin1(
                 return Ok(false);
             }
             out.push((last_end, ms));
+            if full_cap1 && out.len() < limit {
+                out.push((ms, me));
+            }
             last_end = me;
             pos = me;
         }

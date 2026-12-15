@@ -12,6 +12,7 @@ path = "src/main.rs"
 ibex-aot = { path = "../ibex-aot" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-compile = { path = "../ibex-compile" }
+ibex-ssa = { path = "../ibex-ssa" }
 ibex-ts = { path = "../ibex-ts" }
 ibex-value = { path = "../ibex-value" }
 ibex-vm = { path = "../ibex-vm" }

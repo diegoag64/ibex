@@ -3,7 +3,10 @@
 //! @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — register & heap value layouts
 //! @ref LLP 0002#1-core-principle-verify-what-justifies-unsafe-and-security-not-the-entire-js-library — Target 1 bit-level disjointness
 
+mod number;
 pub mod value_core;
+
+pub use number::{js_f64_to_exponential, js_f64_to_string};
 
 pub use crate::value_core::{
     CANONICAL_NAN_BITS, ETAG_BOOL, ETAG_EMPTY, ETAG_HOST_CAP, ETAG_MASK, ETAG_NULL, ETAG_SYMBOL,

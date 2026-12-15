@@ -101,6 +101,34 @@ pub(crate) fn is_promise_then_clean(vm: &mut Vm) -> bool {
         }
 }
 
+/// A missing own species may expose an inherited getter. A guard must never call that getter.
+/// @ref LLP 0007.020#2.5 — preserve observable species lookups in RegExp split
+#[inline]
+pub(crate) fn has_default_regexp_species(vm: &Vm) -> bool {
+    let ctor = vm.roots.intrinsics.regexp_ctor;
+    if ctor.is_null() {
+        return false;
+    }
+    let c = unsafe { &*(vm.heap.ptr_to_raw(ctor) as *const NativeFnCell) };
+    if c.proto != vm.roots.intrinsics.function_proto || c.props.is_null() {
+        return false;
+    }
+    let Some(&key) = vm.roots.atoms.by_symbol.get(&crate::collections::SYM_SPECIES) else {
+        return false;
+    };
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(c.props) as *const ObjectCell)).header.extra };
+    let Some(d) = vm.shapes.lookup(sh, key) else { return false };
+    if (d.attrs & PROP_ACCESSOR) == 0 {
+        return false;
+    }
+    let (getter, _) = crate::descriptor::read_accessor_pair(vm, read_own_slot(vm, c.props, d.slot));
+    getter.is_object()
+        && unsafe {
+            let h = *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const CellHeader);
+            h.kind() == Some(CellKind::NativeFn) && h.extra == BuiltinId::ReturnThisSpecies as u32
+        }
+}
+
 /// Cached per-`proto_epoch` check: `RegExp.prototype` has unmodified `exec`, `[Symbol.replace]`,
 /// `flags`, and all standard flag getters, and neither `RegExp.prototype` nor `Object.prototype`
 /// defines `unicodeSets`.
@@ -140,12 +168,14 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
             }
     };
     let a_exec = vm.roots.atoms.intern("exec");
+    let a_test = vm.roots.atoms.intern("test");
     let a_sym_rep = vm.roots.atoms.intern_symbol(crate::collections::SYM_REPLACE);
     let a_sym_mat = vm.roots.atoms.intern_symbol(crate::collections::SYM_MATCH);
     let a_sym_spl = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPLIT);
     let a_sym_sea = vm.roots.atoms.intern_symbol(crate::symbol::SYM_SEARCH);
     for (atom, bid) in [
         (a_exec, BuiltinId::RegExpExec),
+        (a_test, BuiltinId::RegExpTest),
         (a_sym_rep, BuiltinId::RegExpSymbolReplace),
         (a_sym_mat, BuiltinId::RegExpSymbolMatch),
         (a_sym_spl, BuiltinId::RegExpSymbolSplit),
@@ -165,7 +195,7 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
     if ctor_v != Value::from_object(vm.roots.intrinsics.regexp_ctor) {
         return false;
     }
-    if !crate::regexp_es2024::regexp_species_is_intrinsic(vm) {
+    if !has_default_regexp_species(vm) {
         return false;
     }
     for (name, bid) in [
@@ -452,7 +482,7 @@ pub(crate) fn fast_object_keys_values_entries(
             .map_err(|_| vm.make_range_error("out of memory"))?;
         if !vm.shapes.is_dict(cur_sh) {
             vm.caches_dirty |= 128;
-            vm.caches.for_in_cache[(cur_sh & 63) as usize] = crate::abi::ForInCacheEntry {
+            vm.caches.for_in_cache[(cur_sh & 255) as usize] = crate::abi::ForInCacheEntry {
                 shape_id: cur_sh,
                 count: 0,
                 keys: [0; 16],
@@ -498,7 +528,7 @@ pub(crate) fn fast_object_keys_values_entries(
                 keys_arr[i] = SmallValue::from_string(vm.roots.atoms.cells[atom as usize]).0;
             }
             vm.caches_dirty |= 128;
-            vm.caches.for_in_cache[(cur_sh & 63) as usize] = crate::abi::ForInCacheEntry {
+            vm.caches.for_in_cache[(cur_sh & 255) as usize] = crate::abi::ForInCacheEntry {
                 shape_id: cur_sh,
                 count: n as u32,
                 keys: keys_arr,

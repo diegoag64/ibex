@@ -1,6 +1,6 @@
 # Ibex
 
-**Ibex is a new JIT-less TypeScript VM where Rust and TypeScript share data directly.** It's very fast, very petite, and made to pair with Rust in your projects.
+**Ibex is a TypeScript VM with a JIT-free default build where Rust and TypeScript share data directly.** It's very fast, very petite, and made to pair with Rust in your projects.
 
 🌐 **[ibex.expo.dev](https://ibex.expo.dev/)**
 
@@ -72,6 +72,25 @@ Ibex is built for coding agents from the ground up. Instead of Chrome DevTools, 
 Ibex will be the JS VM powering **Exact** — and we've already found a bunch of other uses for it. Hopefully this gives some relief to all the computers out there on fire from compiling agentic Rust rewrites 24/7.
 
 ---
+
+### Optional JIT on Linux x86-64
+
+For the experimental JIT on Linux x86-64, build the runtime with the `jit` feature and opt in per process. The compiler and `.ibc` files are unchanged. Generated machine code is outside the [formal verification boundary](./TCB.md).
+
+```bash
+cargo build --release -p ibex-cli --features jit
+./target/release/ibex3 --jit /tmp/hello.ibc
+# --jit-stats also enables compilation and prints native code statistics.
+node bench/run.mjs --engines ibex3,ibex3-jit,bun,node --samples 9
+node bench/real-apps.mjs --jit --bun --samples 7 --no-detail
+```
+
+The real-app suite counts execution wins and ties against Node (V8), Bun (JSC)
+and the faster of the two on each app. It reports process time separately.
+Ibex loads precompiled bytecode. The timings exclude the cost of producing it.
+See [ten application results](./llp/0032-closing-jit-boundary-and-real-app-gap.research.md#830-avoiding-failed-compilations-on-the-ten-applications-2026-12-12)
+and [short benchmarks](./llp/0032-closing-jit-boundary-and-real-app-gap.research.md#825-cross-engine-results-after-packed-copies-2026-12-12)
+on Linux x86-64. Pass `--warmup 20` to `bench/run.mjs` to compare longer runs.
 
 ### Links & Docs
 

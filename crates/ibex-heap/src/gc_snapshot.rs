@@ -62,6 +62,8 @@ impl Heap {
         use crate::cell::{
             ArrayCell, BoxedDoubleCell, ObjectCell, double_array_size, object_size, sv_array_size,
         };
+        let compact = !IS_MAJOR && self.compact_scan_enabled();
+        let records = compact && gc_compact::record_scan_enabled();
         let mut evac = Evac::<IS_MAJOR>::new(self, status);
         let base = evac.base;
         let mut added_weak = false;
@@ -69,6 +71,15 @@ impl Heap {
             let off = *scan;
             let p = unsafe { base.add(off as usize) };
             let mut hdr = unsafe { *(p as *const CellHeader) };
+            if compact {
+                // @ref LLP 0028.001#2.2 — no weak cells in a compact run.
+                // SAFETY: off is the next initialized cell in the minor queue.
+                let next = unsafe { evac.heap.scan_run(off, hdr, records, evac.status) };
+                if next != off || *evac.status != GC_STATUS_OK {
+                    *scan = next;
+                    continue;
+                }
+            }
             if IS_MAJOR && (hdr.meta & FLAG_REMEMBERED) != 0 {
                 hdr.meta &= !FLAG_REMEMBERED;
                 unsafe {
@@ -221,9 +232,12 @@ impl Heap {
         }
     }
 
+    // @ref LLP 0028.001#2.2 — these ordinary layouts own no external
+    // payload. Templates reserve at least four inline slots.
+    #[inline]
     pub(super) fn evacuate_cell(&mut self, ptr: HeapPtr32) -> Result<HeapPtr32, OutOfMemory> {
-        let (to_start, to_end) = self.active_old_bounds();
-        let base = self.cage.base_ptr();
+        const ARRAY: usize = core::mem::size_of::<crate::cell::ArrayCell>();
+        const RECORD: usize = crate::cell::object_size(4);
         let src = self.raw_unchecked(ptr);
         let hdr = unsafe { *(src as *const CellHeader) };
         if hdr.is_forwarded() {
@@ -232,6 +246,9 @@ impl Heap {
                 self.poison();
                 return Err(OutOfMemory);
             };
+            // @ref LLP 0028.001#2.2 — most aliases already refer to the
+            // active destination. Recovery can still require a second hop.
+            let (to_start, to_end) = self.active_old_bounds();
             if fwd.raw() >= to_start && fwd.raw() < to_end {
                 return Ok(fwd);
             }
@@ -243,12 +260,35 @@ impl Heap {
             // Forwarded to old from-space during an aborted minor GC; follow into to-space.
             let final_dst = self.evacuate_cell(fwd)?;
             unsafe {
-                let fwd_hdr = base.add(ptr.raw() as usize) as *mut CellHeader;
+                let fwd_hdr = src.cast::<CellHeader>();
                 (*fwd_hdr).extra = final_dst.raw();
             }
             return Ok(final_dst);
         }
 
+        let size = match hdr.kind() {
+            Some(CellKind::Object) => crate::cell::object_size(hdr.aux()),
+            Some(CellKind::Array) => ARRAY,
+            Some(CellKind::SmallValueArray) => crate::cell::sv_array_size(hdr.extra),
+            _ => return self.evacuate_other(ptr),
+        };
+        #[cfg(test)]
+        self.consume_evac_fault()?;
+        // SAFETY: size covers the entire unforwarded cell, including padding.
+        unsafe {
+            match size {
+                RECORD => self.copy_to_old(src, RECORD),
+                ARRAY => self.copy_to_old(src, ARRAY),
+                _ => self.copy_to_old(src, size),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn evacuate_other(&mut self, ptr: HeapPtr32) -> Result<HeapPtr32, OutOfMemory> {
+        let base = self.cage.base_ptr();
+        let src = self.raw_unchecked(ptr);
+        let hdr = unsafe { *(src as *const CellHeader) };
         #[cfg(test)]
         self.consume_evac_fault()?;
 
@@ -347,9 +387,25 @@ impl Heap {
         }
 
         let sz = unsafe { cell_byte_size(src) };
+        unsafe { self.copy_to_old(src, sz) }
+    }
+
+    /// # Safety
+    /// `src` is an unforwarded cell in from-space or the nursery, with
+    /// exactly `sz` allocated bytes, disjoint from the destination space.
+    #[inline]
+    pub(super) unsafe fn copy_to_old(&mut self, src: *mut u8, sz: usize) -> Result<HeapPtr32, OutOfMemory> {
         let dst = self.alloc_old_raw(sz).ok_or(OutOfMemory)?;
         unsafe {
-            core::ptr::copy_nonoverlapping(src, base.add(dst.raw() as usize), sz);
+            let target = self.raw_unchecked(dst);
+            if (33..=64).contains(&sz) {
+                // Both copies stay within the same pair of disjoint cells.
+                // Their overlapping middle bytes always come from the same source.
+                core::ptr::copy_nonoverlapping(src, target, 32);
+                core::ptr::copy_nonoverlapping(src.add(sz - 32), target.add(sz - 32), 32);
+            } else {
+                core::ptr::copy_nonoverlapping(src, target, sz);
+            }
             let fwd = src as *mut CellHeader;
             (*fwd).meta |= FLAG_FORWARDED;
             (*fwd).extra = dst.raw();
@@ -520,6 +576,8 @@ impl Heap {
         self.old_in_b = old_in_b;
         self.old_ptr = old_start + old_bytes.len() as u32;
         self.old_limit = old_start + self.old_space_size;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        self.reset_growth_after_compaction();
         self.nursery_ptr = self.nursery_start;
         self.nursery_hwm = self.nursery_start;
         self.live_cells.get_mut().reset_all(self.nursery_start, old_start);
@@ -560,8 +618,8 @@ impl Heap {
                     let p = unsafe { base.add(off as usize) };
                     let sz = unsafe { cell_byte_size(p) };
                     // @ref LLP 0031.005#placement — include surviving WeakMap and WeakSet slots.
-                    unsafe {
-                        crate::gc_telemetry::scan_cell_slots::<true, _>(
+                    let _ = unsafe {
+                        crate::gc_telemetry::scan_cell_slots::<false, true, _>(
                             base,
                             HeapPtr32::new(off),
                             &mut reloc,
