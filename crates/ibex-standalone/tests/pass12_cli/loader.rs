@@ -1305,6 +1305,44 @@ console.log(import.meta.resolve('./missing', parent) === new URL('./dir/missing'
     );
 }
 
+// @ref LLP 0019.003#6-source-loader — resolving a package asset need not load it.
+#[test]
+fn import_meta_resolves_assets_from_directory_urls() {
+    let dir = TempDir::new("meta_assets");
+    let modules = dir.path().join("app/node_modules");
+    fs::create_dir_all(modules.join("@test/plain/lib")).unwrap();
+    fs::create_dir_all(modules.join("mapped")).unwrap();
+    fs::write(modules.join("@test/plain/index.js"), "throw 1").unwrap();
+    fs::write(modules.join("@test/plain/lib/index.js"), "throw 2").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("index.js", modules.join("@test/plain/link.js")).unwrap();
+    fs::write(modules.join("mapped/package.json"),
+        r#"{"exports":{"./open":"./asset.txt"}}"#).unwrap();
+    fs::write(modules.join("mapped/asset.txt"), "hello").unwrap();
+    fs::write(dir.path().join("input.mjs"), r#"
+import assert from "node:assert/strict";
+const parent = new URL("./app/", import.meta.url);
+const get = spec => import.meta.resolve(spec, parent);
+const base = parent.href + "node_modules/";
+assert.equal(get("@test/plain"), base + "@test/plain/index.js");
+for (const tail of ["/", "/lib", "/lib/", "/index", "/missing.svg?x=1#here"]) {
+  assert.equal(get("@test/plain" + tail), base + "@test/plain" + tail);
+}
+if (process.platform !== "win32")
+  assert.equal(get("@test/plain/link.js?raw#ok"), base + "@test/plain/index.js?raw#ok");
+assert.throws(() => get("@test/plain/a%2Fb"), {code:"ERR_INVALID_MODULE_SPECIFIER"});
+assert.equal(get("mapped/open"), base + "mapped/asset.txt");
+assert.throws(() => get("mapped/asset.txt"), {code:"ERR_PACKAGE_PATH_NOT_EXPORTED"});
+assert.throws(() => get("missing/"), {code:"ERR_MODULE_NOT_FOUND"});
+assert.throws(() => import.meta.resolve("pkg", "data:,x"), {code:"ERR_UNSUPPORTED_RESOLVE_REQUEST"});
+console.log(import.meta.resolve("./a", "https://example.org/b"));
+"#).unwrap();
+    let flag = "--experimental-import-meta-resolve";
+    assert_eq!(run(&dir, &[flag, "input.mjs"], 0), "https://example.org/a\n");
+    let err = run(&dir, &[flag, "-e", "import.meta.resolve('pkg', 'https://example.org/b')"], 1);
+    assert!(err.contains("ERR_INVALID_URL"), "{err}");
+}
+
 // @ref LLP 0019.003#6-source-loader — application and loader use separate
 // realms. Registration synchronously completes initialization and transfer.
 #[cfg(feature = "workers")]

@@ -191,6 +191,8 @@ pub(super) fn report_thrown(vm: &Vm) {
         && matches!(
             code,
             "ERR_REQUIRE_ASYNC_MODULE" | "ERR_REQUIRE_CYCLE_MODULE" | "ERR_REQUIRE_ESM"
+                | "ERR_INVALID_URL" | "ERR_UNSUPPORTED_RESOLVE_REQUEST" | "ERR_INVALID_MODULE_SPECIFIER"
+                | "ERR_MODULE_NOT_FOUND" | "ERR_PACKAGE_PATH_NOT_EXPORTED"
         )
     {
         if let Some((message, files)) = report.summary.split_once("\nRequire stack:\n") {

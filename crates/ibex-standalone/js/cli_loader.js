@@ -691,6 +691,25 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     return start(flags, () => load(entry, cachedFiles()),
       /\.(mjs|mts|ts|tsx)$/.test(entry));
   };
+  // @ref LLP 0019.003#6-source-loader — only existing files acquire
+  // real paths. Missing assets and directory URLs retain their spelling.
+  const {statSync, realpathSync} = modules["node:fs"];
+  function resolvedURL(url) {
+    if (url.protocol !== "file:") return url.href;
+    if (/%(?:2f|5c)/i.test(url.pathname))
+      throw Object.assign(new TypeError("Invalid module path with an encoded separator"),
+        {code:"ERR_INVALID_MODULE_SPECIFIER"});
+    const file = fileURLToPath(url);
+    if (!statSync(file, {throwIfNoEntry:false})?.isFile()) return url.href;
+    const result = ctx.pathToFileURL(realpathSync(file));
+    result.search = url.search;
+    result.hash = url.hash;
+    return result.href;
+  }
+  function unsupportedParent(spec, parent) {
+    return Object.assign(new TypeError("Cannot resolve " + spec + " from " + parent),
+      {code:"ERR_UNSUPPORTED_RESOLVE_REQUEST"});
+  }
   link.importMeta = url => {
     url = ctx.originalModuleURL?.(url) ?? url;
     function resolve(specifier, parent = url) {
@@ -702,12 +721,26 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       if (ctx.hookResolve) return ctx.hookResolve(spec, parent);
       if (spec.startsWith("node:")) return spec;
       if (lookup(spec) !== undefined) return "node:" + spec;
-      if (/^[a-z][a-z\d+.-]*:/i.test(spec)) return new URL(spec).href;
+      if (/^[a-z][a-z\d+.-]*:/i.test(spec)) return resolvedURL(new URL(spec));
+      if (/^\.{0,2}\//.test(spec)) {
+        let target;
+        try { target = new URL(spec, parent); }
+        catch { throw unsupportedParent(spec, parent); }
+        return resolvedURL(target);
+      }
+      if (parent.startsWith("data:")) throw unsupportedParent(spec, parent);
       if (!parent.startsWith("file:"))
-        throw Object.assign(new TypeError("Cannot resolve " + spec + " from " + parent), {code:"ERR_UNSUPPORTED_RESOLVE_REQUEST"});
-      if (/^\.{0,2}\//.test(spec)) return new URL(spec, parent).href;
+        throw Object.assign(new TypeError("Invalid URL"), {code:"ERR_INVALID_URL",input:parent});
       const filename = fileURLToPath(parent);
-      const path = load(pathDirname(filename), spec, true);
+      const dir = filename.endsWith("/") ? filename : pathDirname(filename);
+      // Preserve an asset's exact URL, including a trailing slash, search
+      // and fragment. The package entry itself still uses main/index lookup.
+      const asset = /^((?:@[^/]+\/)?[^/@.#][^/]*)(\/.*)$/.exec(spec);
+      if (asset) {
+        const root = load(dir, asset[1], "package");
+        if (root) return resolvedURL(new URL("." + asset[2], ctx.pathToFileURL(root + "/")));
+      }
+      const path = load(dir, spec, true);
       if (path === null) return "node:" + spec;
       if (path === undefined) {
         const err = new Error("Cannot find package '" + spec + "' imported from " + filename);

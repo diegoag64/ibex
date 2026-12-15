@@ -371,6 +371,26 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         .map(|&v| super::proc_ops::read_js_string_array(vm, v)).transpose()?.unwrap_or_default();
     if let Some(&spec) = args.get(1).filter(|arg| arg.is_string()) {
         let spec = to_string_val(vm, spec)?;
+        // @ref LLP 0019.003#6-source-loader — import.meta.resolve can name
+        // assets that have no loader, or that do not yet exist. Only expose
+        // the directory of a package without an exports map. Otherwise let
+        // the normal conditional resolver decide which subpaths are visible.
+        if let Some(&mode) = args.get(2).filter(|v| v.is_string())
+            && to_string_val(vm, mode)? == "package"
+        {
+            let dirs = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+                resolve_to_context: true,
+                symlinks: false,
+                ..Default::default()
+            });
+            let Ok(root) = dirs.resolve(Path::new(&path), &spec) else {
+                return Ok(Value::UNDEFINED);
+            };
+            if root.package_json().is_some_and(|pkg| pkg.exports().is_some()) {
+                return Ok(Value::UNDEFINED);
+            }
+            return alloc_str_val(vm, &root.path().to_string_lossy());
+        }
         if let Some(name) = crate::normalize_node_specifier(&spec) {
             // Distinguish a reserved Node API missing in this binary from a
             // missing package. Neither may fall through to a shadow package.
