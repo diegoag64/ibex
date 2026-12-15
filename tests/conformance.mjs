@@ -25,6 +25,30 @@ const CASES = [
 
   // 2. Objects, arrays, spread, rest, destructuring
   { name: 'destructure-defaults', src: `const [a, b = 10, ...rest] = [1, undefined, 3, 4]; const { x, y = 20 } = { x: 2 }; console.log(a, b, rest.join(":"), x, y);` },
+  { name: 'cached-field-order-and-receiver-changes', src: `
+    globalThis.fieldRoot = { outer: { inner: { n: 1 } } };
+    function chain() { return fieldRoot.outer.inner.n; }
+    function unpack(o) {
+      const { left, middle, right } = o;
+      return [left && left.n, middle, right];
+    }
+    const o = { left: { n: 3 }, middle: null, right: 7 };
+    for (let i = 0; i < 8; i++) { chain(); unpack(o); }
+    let calls = 0;
+    Object.defineProperty(o, 'middle', { get() { calls++; this.right = 'changed'; return 2; } });
+    console.log(JSON.stringify(unpack(o)), calls);
+    function holder() {}
+    holder.inner = { n: 5 }; fieldRoot.outer = holder;
+    console.log(chain());
+    Object.defineProperty(holder, 'inner', { get() { calls++; return { n: 6 }; } });
+    console.log(chain(), calls);
+    fieldRoot.outer = Object.create({ inner: { n: 9 } });
+    console.log(chain());
+    try { unpack({ left: null, get middle() { throw 11; }, get right() { calls += 100; } }); }
+    catch (e) { console.log(e, calls); }
+    const proxy = new Proxy(o, { get(target, key) { calls++; return target[key]; } });
+    console.log(JSON.stringify(unpack(proxy)), calls);
+  ` },
   { name: 'spread-calls-arrays-objs', src: `function sum(a, b, c) { return a + b + c; } const arr = [1, 2]; const arr2 = [0, ...arr, 3]; const o = { a: 1, ...{ b: 2, a: 9 } }; console.log(sum(...arr, 10), arr2.join(","), o.a, o.b);` },
   { name: 'array-es2024', src: `const a = [3, 1, 4, 1, 5]; console.log(a.at(-1), a.toReversed().join(","), a.toSorted((x,y)=>x-y).join(","), a.join(","), [[1,[2]],3].flat(2).join(","), a.findLast(x => x < 4), a.findLastIndex(x => x === 1));` },
   { name: 'array-splice-unshift', src: `const a = [2, 3, 4]; a.unshift(0, 1); const rem = a.splice(2, 2, 99); console.log(a.join(","), rem.join(","));` },
