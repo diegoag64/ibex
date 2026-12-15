@@ -950,6 +950,49 @@ extern int32_t ibex_dispatch_enter(
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
 #include "ibex_isa_gen.h"
 
+#if defined(__linux__) && (defined(__clang__) || defined(__GNUC__))
+#include <immintrin.h>
+
+/* @ref LLP 0032.002#2.1 — expand a prepared closure without entering dispatch.
+ * VPERMD uses just the three tag bits. The high word of a pointer has its
+ * sign bit set. Zero selects signed conversion, one requests scalar decoding. */
+__attribute__((target("avx2")))
+static unsigned expand_capture_groups(const uint8_t *src, uint64_t *dst, unsigned count) {
+    _Static_assert(STAG_MASK == 7 && STAG_OBJECT == 0 && STAG_STRING == 1 &&
+                   STAG_BIGINT == 2 && STAG_SMI == 4 && STAG_CELL == 5,
+                   "compact capture tag order");
+    const __m256i table = _mm256_setr_epi32((int)(PTAG_OBJECT >> 32), (int)(PTAG_STRING >> 32),
+                                            (int)(PTAG_BIGINT >> 32), 1, 0,
+                                            (int)(PTAG_CELL >> 32), 1, 1);
+    unsigned i = 0;
+    do {
+        /* count >= 8. The immutable input and register file are disjoint, so
+         * a short final group may repeat earlier lanes without reading past it. */
+        if (i + 8 > count) i = count - 8;
+        __m256i raw;
+        memcpy(&raw, src + i * 4, sizeof(raw));
+        __m256i high = _mm256_permutevar8x32_epi32(table, raw);
+        if (!_mm256_testz_si256(high, _mm256_set1_epi32(1))) return i;
+        __m256i low = _mm256_and_si256(raw, _mm256_set1_epi32(-8));
+        /* Unpack works within each 128-bit half. Join the two pairs in
+         * capture order before selecting pointers or converted integers. */
+        __m256i a = _mm256_unpacklo_epi32(low, high);
+        __m256i b = _mm256_unpackhi_epi32(low, high);
+        __m256d first = _mm256_castsi256_pd(_mm256_permute2x128_si256(a, b, 0x20));
+        __m256d last = _mm256_castsi256_pd(_mm256_permute2x128_si256(a, b, 0x31));
+        __m256i ints = _mm256_srai_epi32(raw, 3);
+        __m256d x = _mm256_cvtepi32_pd(_mm256_castsi256_si128(ints));
+        __m256d y = _mm256_cvtepi32_pd(_mm256_extracti128_si256(ints, 1));
+        x = _mm256_blendv_pd(x, first, first);
+        y = _mm256_blendv_pd(y, last, last);
+        memcpy(dst + i, &x, sizeof(x));
+        memcpy(dst + i + 4, &y, sizeof(y));
+        i += 8;
+    } while (i < count);
+    return count;
+}
+#endif
+
 /* @ref LLP 0032.002#2.1 — the prepared frame owns the return boundary.
  * Finish the bulk read, then follow published children in this same loop. */
 static int32_t capture_chain(VmState *vm, CallFrame *fp, const uint8_t *ip) {
@@ -959,7 +1002,13 @@ static int32_t capture_chain(VmState *vm, CallFrame *fp, const uint8_t *ip) {
         [STAG_OBJECT] = PTAG_OBJECT, [STAG_CELL] = PTAG_CELL,
         [STAG_STRING] = PTAG_STRING, [STAG_BIGINT] = PTAG_BIGINT,
     };
-    for (unsigned i = 0; i < ip[3]; ++i) {
+    unsigned count = ip[3], i = 0;
+#if defined(__linux__) && (defined(__clang__) || defined(__GNUC__))
+    if (count >= 8 && vm->wide_captures && __builtin_cpu_supports("avx2")) {
+        i = expand_capture_groups(src, dst, count);
+    }
+#endif
+    for (; i < count; ++i) {
         uint32_t v;
         memcpy(&v, src + i * 4, 4);
         uint64_t tag = tags[v & STAG_MASK];

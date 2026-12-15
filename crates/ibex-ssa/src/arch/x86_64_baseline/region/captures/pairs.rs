@@ -483,6 +483,55 @@ fn prepared_captures_preserve_aliases_child_returns_and_throws() {
 
 #[cfg(test)]
 #[test]
+fn prepared_captures_decode_mixed_values_and_replay_overlapping_tail() {
+    // @ref LLP 0032.002#2.1 — the compiled caller enters scan with eleven
+    // captures. The last argument can force scalar replay from lane three.
+    super::super::tests::compare_refill(
+        r#"
+        function bind(items, m, n, s, big, lo, hi, obj, zero, last) {
+            var scan; scan = function(i, arg) {
+                var next, key, value;
+                key = i;
+                value = items[i];
+                next = function(x, t) {
+                    var inner, found;
+                    found = items[x];
+                    inner = function() {
+                        return [m, n, key, value, found, next, inner, scan, s, big, lo, hi, obj, zero, last];
+                    };
+                    if (t === false) throw inner;
+                    return inner;
+                };
+                return next(value, arg);
+            };
+            return scan;
+        }
+        function call(scan, i) {
+            var result;
+            for (var k = 0; k < 3; k++) result = scan(k & 1, i);
+            return result;
+        }
+        var a = [1,0,{}];
+        var marker = Symbol('marker');
+        var variants = [12, -0, 0.125, undefined, null, NaN, marker, false];
+        for (var j = 0; j < 24; j++) {
+            var last = variants[j % variants.length];
+            var scan = bind(a, 71, -13, "text", 1234567890123456789n, -268435456, 268435455, a, 0, last);
+            var fn;
+            try { fn = call(scan, j === 17 ? false : j); } catch (e) { fn = e; }
+            var r = fn();
+            print(r[0], r[1], r[2], r[3], r[4], r[6] === fn, r[7] === scan, r[8],
+                  r[9] === 1234567890123456789n, r[10], r[11], r[12] === a, r[13], Object.is(r[14], last));
+        }
+        "#,
+        None,
+        2,
+        0,
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn paired_calls_keep_each_result_throw_and_changed_target() {
     EMITTED.set(false);
     super::super::tests::compare_refill(
