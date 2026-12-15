@@ -783,7 +783,7 @@ static inline uint32_t w23_fmt_clean_dec2(double d, uint8_t buf[24]) {
 
 int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res) {
     if (__builtin_expect(vm->gc_stress != 0u || a0 >= FIRST_TAG_BITS, 0)) return 0;
-    uint8_t buf[24];
+    uint8_t buf[32];
     uint32_t len = w23_fmt_clean_dec2(u64_to_f64(a0), buf);
 #ifdef IBEX_JIT
     /* @ref LLP 0032.002#2.1 — keep fixed-point doubles on the non-collecting call path. */
@@ -791,6 +791,12 @@ int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint6
         extern uint32_t ibex_jit_format_decimal(double n, uint8_t buf[24], VmState *vm);
         memset(buf, 0, sizeof(buf));
         len = ibex_jit_format_decimal(u64_to_f64(a0), buf, vm);
+    }
+#else
+    if (len == 0u) {
+        extern uint32_t ibex_format_f64(double n, uint8_t buf[32], VmState *vm);
+        memset(buf, 0, sizeof(buf));
+        len = ibex_format_f64(u64_to_f64(a0), buf, vm);
     }
 #endif
     if (len == 0u) return 0;

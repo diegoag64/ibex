@@ -988,3 +988,85 @@ pub fn decode_wtf8_to_utf16(bytes: &[u8]) -> Option<Vec<u16>> {
     }
     Some(out)
 }
+
+/// Format a number for the nursery path of `String(n)` and `n.toString(10)`, or return 0 if it does not fit.
+/// @ref LLP 0008#12-targeted-rust-native-optimizations — JIT builds keep their own guarded probe
+#[cfg(not(feature = "jit"))]
+#[unsafe(no_mangle)]
+extern "C" fn ibex_format_f64(n: f64, out: &mut [u8; 32], state: &mut crate::abi::VmState) -> u32 {
+    let mut buf = crate::string::F64FmtBuffer::new();
+    let s = crate::string::format_js_f64(n, &mut buf).as_bytes();
+    if state.nursery_end.saturating_sub(state.nursery_ptr) < ibex_heap::string_inline_size(s.len()) as u32 {
+        return 0;
+    }
+    // As in alloc_str, so later concatenations allocate as before.
+    state.invalidate_weak_offsets();
+    out[..s.len()].copy_from_slice(s);
+    s.len() as u32
+}
+
+#[cfg(all(test, not(feature = "jit")))]
+#[test]
+fn number_to_string_bumps_the_nursery_once_or_declines() {
+    use crate::{abi::VmState, builtin_ids::BuiltinId};
+    unsafe extern "C" {
+        fn ibex_try_call_native_fast(
+            vm: *mut VmState, cage: *mut u8, bid: u32, this_val: u64, args: *const u64, argc: u32, out: *mut u64,
+        ) -> i32;
+    }
+    fn attempt(vm: &mut Vm, bid: BuiltinId, this: Value, args: &[u64]) -> Option<Value> {
+        let mut out = 0;
+        // SAFETY: the operands are live numbers and the probe cannot collect.
+        let hit = unsafe {
+            ibex_try_call_native_fast(
+                vm.state.as_ptr(), vm.state.cage_base, bid as u32, this.raw(), args.as_ptr(), args.len() as u32, &mut out,
+            )
+        };
+        (hit != 0).then_some(Value(out))
+    }
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let longest = -1e-6_f64.next_up(); // 25 bytes
+    for n in [
+        longest, 1.0 / 3.0, 12.5, 1e21, f64::from_bits(1), f64::MAX, f64::NAN, f64::NEG_INFINITY,
+        -0.0, -2_147_483_648.0, 2_147_483_648.0,
+    ] {
+        let (v, want) = (Value::from_f64(n), crate::string::js_f64_to_string(n));
+        let ten = [Value::from_f64(10.0).raw()];
+        for (bid, this, args) in [
+            (BuiltinId::StringCtor, Value::UNDEFINED, &[v.raw()][..]),
+            (BuiltinId::NumberToString, v, &[]),
+            (BuiltinId::NumberToString, v, &ten),
+        ] {
+            let start = vm.state.nursery_ptr;
+            vm.state.concat_keys = [1, 2];
+            let got = attempt(&mut vm, bid, this, args).expect("nursery path");
+            assert_eq!(vm.format_value(got), want);
+            assert_eq!(vm.state.nursery_ptr - start, ibex_heap::string_inline_size(want.len()) as u32);
+            // Conversions the VM used to allocate must still drop the concat cache.
+            let keeps = n == 0.0 || n == if bid == BuiltinId::StringCtor { 12.5 } else { -2_147_483_648.0 };
+            assert_eq!(vm.state.concat_keys, if keeps { [1, 2] } else { [0; 2] });
+        }
+    }
+    let n = Value::from_f64(longest);
+    let (two, extra) = ([Value::from_f64(2.0).raw()], [Value::from_f64(10.0).raw(); 2]);
+    assert_eq!(attempt(&mut vm, BuiltinId::NumberToString, n, &two), None);
+    assert_eq!(attempt(&mut vm, BuiltinId::NumberToString, n, &extra), None);
+    let string_arg = [n.raw()];
+    for (bid, this, args) in
+        [(BuiltinId::StringCtor, Value::UNDEFINED, &string_arg[..]), (BuiltinId::NumberToString, n, &[])]
+    {
+        let (base, end) = (vm.state.nursery_ptr, vm.state.nursery_end);
+        vm.state.concat_keys = [1, 2];
+        vm.state.nursery_end = base + 40;
+        assert_eq!(attempt(&mut vm, bid, this, args), None);
+        vm.state.nursery_end = base + 48;
+        vm.state.gc_stress = 1;
+        assert_eq!(attempt(&mut vm, bid, this, args), None);
+        vm.state.gc_stress = 0;
+        assert_eq!((vm.state.nursery_ptr, vm.state.concat_keys), (base, [1, 2]));
+        assert!(attempt(&mut vm, bid, this, args).is_some());
+        vm.state.nursery_end = end;
+    }
+}
