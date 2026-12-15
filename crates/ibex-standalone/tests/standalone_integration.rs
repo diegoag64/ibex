@@ -113,6 +113,69 @@ child.stdout.on("data", chunk => console.log(chunk.toString().trim()));
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_children_use_restored_process_env() {
+    let src = r#"
+import { execFileSync, spawn } from "node:child_process";
+const saved = { ...process.env };
+process.env.IBEX_SCOPED = "temporary";
+process.env = saved;
+const args = ["/d", "/c", "echo %IBEX_SCOPED%"];
+console.log(execFileSync("cmd.exe", args, { encoding: "utf8" }).trim());
+const child = spawn("cmd.exe", args);
+child.stdout.on("data", chunk => console.log(chunk.toString().trim()));
+"#;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .args(["-e", src])
+        .env_remove("IBEX_SCOPED")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["%IBEX_SCOPED%", "%IBEX_SCOPED%"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_process_env_keeps_distinct_unicode_names() {
+    let src = r#"
+const env = process.env;
+env["IBEX_\u0131"] = "dotless";
+env.IBEX_I = "ascii";
+delete env["IBEX_\u0131"];
+if (env.IBEX_I !== "ascii") throw Error("distinct single letters");
+const names = () => Object.keys(env).filter(k => k === "IBEX_STRAße" || k === "IBEX_STRASSE");
+if (names().length !== 2 || env.ibex_straße !== "first" || env.ibex_strasse !== "second")
+  throw Error("distinct host names");
+env.ibex_straße = "updated";
+if (env.IBEX_STRAße !== "updated" || env.IBEX_STRASSE !== "second") throw Error("update");
+delete env.ibex_straße;
+if (names().length !== 1 || env.IBEX_STRASSE !== "second") throw Error("delete");
+env.Ibex_Ä = "value";
+if (env.IBEX_ä !== "value") throw Error("simple case pair");
+"#;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .args(["-e", src])
+        .env("IBEX_STRAße", "first")
+        .env("IBEX_STRASSE", "second")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn windows_file_urls_resolve_from_the_drive_or_share_root() {
     // Load the actual shim in Ibex with a Windows cwd, including on Unix CI.

@@ -543,9 +543,18 @@ export function init(host) {
   const envValues = {};
   let envNames;
   let envChanged;
+  // JS uppercasing can merge distinct Windows names (for example sharp S and SS).
+  const asciiName = /^[\x00-\x7f]*$/;
   function envKey(key) {
     if (!envNames || typeof key !== "string") return key;
-    return envNames.get(key.toUpperCase()) ?? key;
+    if (asciiName.test(key)) return envNames.get(key.toUpperCase()) ?? key;
+    if (Object.hasOwn(envValues, key)) return key;
+    for (const name of Object.getOwnPropertyNames(envValues)) {
+      if (name.length === key.length && !asciiName.test(name) && host.envNamesEqual(name, key)) {
+        return name;
+      }
+    }
+    return key;
   }
 
   function putEnv(key, value) {
@@ -555,7 +564,7 @@ export function init(host) {
     Object.defineProperty(envValues, name, {
       value, writable: true, enumerable, configurable: true,
     });
-    if (envNames) envNames.set(name.toUpperCase(), name);
+    if (envNames && asciiName.test(name)) envNames.set(name.toUpperCase(), name);
   }
 
   function setEnv(key, value) {
@@ -589,7 +598,7 @@ export function init(host) {
     deleteProperty(target, key) {
       const name = envKey(key);
       if (!delete target[name]) return false;
-      if (envNames && typeof key === "string") envNames.delete(key.toUpperCase());
+      if (envNames && typeof key === "string" && asciiName.test(key)) envNames.delete(key.toUpperCase());
       envChanged = true;
       return true;
     },
@@ -861,7 +870,10 @@ export function init(host) {
     _ctx: {
       Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, activeChildren, modules,
       getOsInfo: () => osInfo,
-      changedEnv: () => envChanged ? envValues : null,
+      changedEnv() {
+        if (proc.env !== envObj) return proc.env;
+        return envChanged ? envValues : null;
+      },
     },
   };
   globalThis.__ibex_cli_handle = handle;

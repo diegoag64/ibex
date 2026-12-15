@@ -41,6 +41,7 @@ pub const OP_CHILD_KILL: u16 = 39;
 pub const OP_SIGNAL_WATCH: u16 = 45;
 pub const OP_STDIN_SET_RAW_MODE: u16 = 46;
 pub const OP_TUI_INVALIDATE: u16 = 48;
+pub const OP_ENV_NAMES_EQUAL: u16 = 49;
 
 #[cfg(unix)]
 static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
@@ -85,6 +86,26 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_GET_ARGV => {
             let argv = CLI_ARGV.with(|c| c.borrow().clone());
             alloc_str_array(vm, &argv)
+        }
+        OP_ENV_NAMES_EQUAL => {
+            let [a, b, ..] = args else {
+                return Ok(Value::from_bool(false));
+            };
+            let a = to_string_val(vm, *a)?;
+            let b = to_string_val(vm, *b)?;
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+                let a: Vec<_> = a.encode_utf16().collect();
+                let b: Vec<_> = b.encode_utf16().collect();
+                // Both buffers live through the call and lengths count UTF-16 units.
+                let order = unsafe {
+                    CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                };
+                Ok(Value::from_bool(order == CSTR_EQUAL))
+            }
+            #[cfg(not(windows))]
+            Ok(Value::from_bool(a == b))
         }
         OP_GET_ENV_PAIRS => {
             let mut pairs = Vec::new();
