@@ -11,6 +11,34 @@ fn check_both(name: &str, script: &str, expected: &str) {
     check_node_entry(&entry, expected);
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — settings belong to the querying VM.
+#[cfg(all(feature = "workers", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn worker_report_uses_its_own_thread_and_settings() {
+    check_source(
+        "report.mjs",
+        r#"import {Worker, isMainThread, threadId, parentPort} from "node:worker_threads";
+import {report} from "node:process";
+import assert from "node:assert/strict";
+if (isMainThread) {
+  const worker = new Worker(new URL(import.meta.url));
+  const id = worker.threadId;
+  worker.once("message",row=>{
+    assert.deepEqual(row,[id,process.pid,false]);
+    assert.equal(report.excludeEnv,false);
+    console.log("ok");
+  });
+} else {
+  report.excludeEnv = true;
+  const result = report.getReport();
+  assert.equal(result.header.threadId,threadId);
+  parentPort.postMessage([result.header.threadId,result.header.processId,"environmentVariables" in result]);
+}
+"#,
+        "ok\n",
+    );
+}
+
 #[cfg(feature = "workers")]
 #[test]
 fn worker_environment_follows_only_explicit_sharing() {

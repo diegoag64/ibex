@@ -392,9 +392,9 @@ export function init(host, handle) {
     sockets.set(id,socket);
     return socket;
   };
-  handle._ctx.udpResources = active => {
+  handle._ctx.udpResources = visit => {
     for (const socket of sockets.values())
-      if (socket._refed && !socket._closed) active.push("UDPWrap");
+      if (!socket._closed) visit("UDPWrap",socket._refed,socket);
   };
   handle.onDatagram = handle._ctx.turn((id,kind,value,info)=>sockets.get(id)?._deliver(kind,value,info));
   modules["node:dgram"] = {Socket,createSocket(options,listener) { return new Socket(options,listener); }};

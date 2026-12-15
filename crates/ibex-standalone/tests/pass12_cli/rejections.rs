@@ -2,6 +2,69 @@
 //! runner. The identity checks also cover moves while listeners allocate.
 use super::{Command, TempDir, ibex_bin};
 
+// @ref LLP 0019.003#6-source-loader — apply report options before user code.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn uncaught_report_preserves_the_original_failure() {
+    use std::fs;
+    let dir = TempDir::new("report");
+    fs::create_dir(dir.path().join("logs")).unwrap();
+    fs::write(
+        dir.path().join("emit.cjs"),
+        r#"const {report:r} = require("node:process");
+const assert = require("node:assert/strict");
+assert.equal(r.excludeEnv,true);
+assert.equal(r.excludeNetwork,true);
+assert.equal(r.directory,"logs");
+assert.equal(r.compact,true);
+assert.equal(r.reportOnUncaughtException,true);
+assert.equal(r.filename,"exit.json");
+assert.equal(process.execArgv.includes("--report-exclude-env"),false);
+const err = Object.assign(new Error("fixture failure"),{code:"SAMPLE"});
+assert.equal(r.writeReport("first.json",err),"first.json");
+setImmediate(()=>{throw err});
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("read.cjs"),
+        r#"const fs = require("node:fs");
+const assert = require("node:assert/strict");
+for (const name of ["first.json","exit.json"]) {
+  const raw = fs.readFileSync("logs/"+name,"utf8");
+  assert.equal(raw.trim().split("\n").length,1);
+  const {header:h,javascriptStack:s,...rest} = JSON.parse(raw);
+  assert.equal(h.filename,name);
+  assert.equal(h.trigger,name==="first.json"?"API":"Exception");
+  assert(!("environmentVariables" in rest));
+  assert(!("networkInterfaces" in h));
+  assert.equal(s.errorProperties.code,"SAMPLE");
+  assert.equal(s.message,"Error: fixture failure");
+}
+console.log("ok");
+"#,
+    )
+    .unwrap();
+    let out = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .env_clear()
+        .env("NODE_OPTIONS", "--report-exclude-env --report-exclude-network --report-filename=ignore.json --no-report-compact")
+        .args(["--report-dir", "logs", "--report-filename=exit.json", "--report-compact",
+            "--report-uncaught-exception", "emit.cjs"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("fixture failure"), "{out:?}");
+    let check = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .env_clear()
+        .arg("read.cjs")
+        .output()
+        .unwrap();
+    assert!(check.status.success() && check.stderr.is_empty(), "{check:?}");
+    assert_eq!(check.stdout, b"ok\n");
+}
+
 fn check(name: &str, script: &str, flags: &[&str], args: &[&str], code: i32, expected: &str) {
     let dir = TempDir::new("rejection");
     std::fs::write(dir.path().join(name), script).unwrap();

@@ -1086,12 +1086,13 @@ export function init(host, handle) {
     bindHandle(socket, id);
   };
 
-  handle._ctx.netResources = active => {
+  handle._ctx.netResources = visit => {
     for (const [id,{target}] of handles) {
-      if (!target._refed || target._id !== id) continue;
+      if (target._id !== id) continue;
       if (target instanceof Server)
-        active.push(typeof target._address === "string" ? "PipeWrap" : "TCPServerWrap");
-      else active.push(target._path || typeof target.server?._address === "string" ? "PipeWrap" : "TCPSocketWrap");
+        visit(typeof target._address === "string" ? "PipeWrap" : "TCPServerWrap",target._refed,target);
+      else visit(target._path || typeof target.server?._address === "string" ? "PipeWrap" : "TCPSocketWrap",
+        target._refed,target);
     }
   };
   handle.onTcp = handle._ctx.turn((id, kind, value) => handles.get(id)?.dispatch(kind,value));

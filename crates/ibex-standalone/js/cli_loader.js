@@ -484,6 +484,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     let sourceMaps = false, requireModule = true, updateSnapshots = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
+      if (flag.startsWith("--report-") || flag.startsWith("--no-report-")) {
+        const end = ctx.reportOption?.(flags,i,false);
+        if (end >= i) { i = end; continue; }
+      }
       if (flag === "--experimental-import-meta-resolve" || flag === "--no-warnings" ||
           flag === "--pending-deprecation") continue;
       if (flag === "--test-update-snapshots" && !environment) {

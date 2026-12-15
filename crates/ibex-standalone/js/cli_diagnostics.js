@@ -2,6 +2,38 @@
 // that owns the publisher. An inactive channel can disappear after collection.
 export function init(host, handle) {
   const {modules,proc} = handle._ctx;
+  if (host.osQuery) {
+    const {Date} = globalThis;
+    let report;
+    // @ref LLP 0019.003#6-source-loader — validate each source of options
+    // separately. Apply them only to the VM being launched.
+    handle._ctx.reportOption = (flags,i,apply) => {
+      const flag = flags[i];
+      const enabled = !flag.startsWith("--no-");
+      let field, value = enabled;
+      switch (enabled ? flag : "--"+flag.slice(5)) {
+        case "--report-compact": field = "compact"; break;
+        case "--report-exclude-env": field = "excludeEnv"; break;
+        case "--report-exclude-network": field = "excludeNetwork"; break;
+        case "--report-uncaught-exception": field = "reportOnUncaughtException"; break;
+        default: {
+          const eq = flag.indexOf("=");
+          const name = eq < 0 ? flag : flag.slice(0,eq);
+          if (name === "--report-dir" || name === "--report-directory") field = "directory";
+          else if (name === "--report-filename") field = "filename";
+          else return -1;
+          value = eq < 0 ? flags[++i] : flag.slice(eq+1);
+          if (value === undefined)
+            throw Object.assign(new Error(name+" requires an argument"),{code:"ERR_WORKER_INVALID_EXEC_ARGV"});
+        }
+      }
+      if (apply) proc.report[field] = value;
+      return i;
+    };
+    Object.defineProperty(proc,"report",{configurable:true,enumerable:true,
+      get() { return report ??= processReport(host,handle._ctx,Date); },
+    });
+  }
   const channels = new Map();
   let sweep;
   function invalid(name, expected, field = "argument") {
@@ -229,4 +261,195 @@ export function init(host, handle) {
     boundedChannel: name => new BoundedChannel(name),
     tracingChannel: name => new TracingChannel(name),
   };
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — resolve live
+// process, heap and OS state on demand, including after snapshot restore.
+function processReport(host,ctx,Date) {
+  const {proc,modules} = ctx;
+  const os = modules["node:os"];
+  const settings = {directory:"",filename:"",compact:false,excludeNetwork:false,
+    signal:"SIGUSR2",reportOnFatalError:false,reportOnSignal:false,
+    reportOnUncaughtException:false,excludeEnv:false};
+  let sequence = 0;
+
+  function stackOf(err) {
+    const synthetic = err === undefined;
+    if (synthetic) err = new Error("JavaScript Callstack");
+    if (!err || typeof err !== "object" || Array.isArray(err))
+      throw ctx.argumentTypeError("err","object",err);
+    const trace = err.stack;
+    if (typeof trace !== "string") return {message:"No stack.",stack:["Unavailable."],errorProperties:{}};
+    const [first,...lines] = trace.split("\n");
+    const message = synthetic ? "Error [ERR_SYNTHETIC]: JavaScript Callstack" : first;
+    const props = [];
+    if (synthetic) props.push(["code","ERR_SYNTHETIC"]);
+    else for (const name of Object.keys(err)) {
+      if (name === "stack" || name === "message") continue;
+      try {
+        const value = err[name];
+        if (typeof value !== "symbol") props.push([name,String(value)]);
+      } catch {}
+    }
+    return {message, stack:lines.map(s=>s.trim()).filter(Boolean), errorProperties:Object.fromEntries(props)};
+  }
+
+  function heap() {
+    const stats = host.heapStats(), heapSpaces = {};
+    let totalMemory = 0, totalCommittedMemory = 0;
+    for (const region of modules["node:v8"].getHeapSpaceStatistics()) {
+      const {space_name,space_size,space_used_size,space_available_size,physical_space_size} = region;
+      totalMemory += space_size;
+      totalCommittedMemory += physical_space_size;
+      heapSpaces[space_name] = {memorySize:space_size,committedMemory:physical_space_size,
+        capacity:space_used_size+space_available_size,used:space_used_size,available:space_available_size};
+    }
+    return {totalMemory,executableMemory:0,totalCommittedMemory,availableMemory:stats.total_available_size,
+      usedMemory:stats.used_heap_size,memoryLimit:stats.heap_size_limit,externalMemory:stats.external_memory,heapSpaces};
+  }
+
+  function cpu(user,system) {
+    const elapsed = Math.max(1,proc.uptime()) * 10000;
+    return {userCpuSeconds:user/1e6,kernelCpuSeconds:system/1e6,cpuConsumptionPercent:(user+system)/elapsed,
+      userCpuConsumptionPercent:user/elapsed,kernelCpuConsumptionPercent:system/elapsed};
+  }
+
+  function resources() {
+    const r = proc.resourceUsage();
+    return {free_memory:os.freemem(),total_memory:os.totalmem(),rss:host.rss(),available_memory:proc.availableMemory(),
+      ...cpu(r.userCPUTime,r.systemCPUTime),maxRss:r.maxRSS*1024,
+      pageFaults:{IORequired:r.majorPageFault,IONotRequired:r.minorPageFault},
+      fsActivity:{reads:r.fsRead,writes:r.fsWrite}};
+  }
+
+  function endpoint(ip,port) {
+    if (!ip) return null;
+    return ip.includes(":") ? {ip6:ip,host:ip,port} : {ip4:ip,host:ip,port};
+  }
+
+  // The public libuv array describes Ibex handles. Never invent libuv
+  // pointers, descriptors or DNS names for the underlying transports.
+  function handles() {
+    const result = [];
+    ctx.visitResources((kind,refed,target)=>{
+      const h = {is_active:true,is_referenced:!!refed};
+      switch (kind) {
+        case "TCPServerWrap":
+          h.type = "tcp";
+          h.localEndpoint = endpoint(target._address?.address ?? target.hostname,target._address?.port ?? target.port);
+          h.remoteEndpoint = null;
+          h.readable = h.writable = false;
+          h.writeQueueSize = 0;
+          break;
+        case "TCPSocketWrap":
+          h.type = "tcp";
+          h.localEndpoint = endpoint(target.localAddress,target.localPort);
+          h.remoteEndpoint = endpoint(target.remoteAddress,target.remotePort);
+          h.readable = !!target.readable;
+          h.writable = !!target.writable;
+          h.writeQueueSize = target.writableLength || 0;
+          break;
+        case "UDPWrap": {
+          h.type = "udp";
+          const local = target._address("address");
+          const peer = target._connected && target._address("remoteAddress");
+          h.localEndpoint = endpoint(local.address,local.port);
+          h.remoteEndpoint = peer ? endpoint(peer.address,peer.port) : null;
+          break;
+        }
+        case "ProcessWrap": h.type = "process"; h.pid = target.pid; break;
+        case "Timeout": h.type = "timer"; h.repeat = target._repeat || 0; break;
+        case "Immediate": h.type = "check"; break;
+        case "MessagePort": h.type = "async"; break;
+        case "PipeWrap": h.type = "pipe"; break;
+        default: return;
+      }
+      result.push(h);
+    });
+    return result;
+  }
+
+  function snapshot(err,filename,trigger,event) {
+    const javascriptStack = stackOf(err);
+    const now = new Date();
+    const header = {reportVersion:5,event,trigger,filename,dumpEventTime:now.toISOString().slice(0,19)+"Z",
+      dumpEventTimeStamp:String(now.getTime()),processId:proc.pid,threadId:modules["node:worker_threads"].threadId,
+      cwd:proc.cwd(),commandLine:[proc.argv0,...proc.execArgv,...proc.argv.slice(1)],nodejsVersion:proc.version,
+      wordSize:proc.arch==="ia32" || proc.arch==="arm" ? 32 : 64,arch:proc.arch,platform:proc.platform,
+      componentVersions:{...proc.versions},release:{...proc.release},
+      osName:os.type(),osRelease:os.release(),osVersion:os.version(),osMachine:os.machine(),
+      cpus:os.cpus().map(({model,speed,times})=>({model,speed,...times})),host:os.hostname()};
+    const glibc = host.osQuery("glibcVersionRuntime");
+    if (glibc) header.glibcVersionRuntime = glibc;
+    if (!settings.excludeNetwork) {
+      header.networkInterfaces = [];
+      for (const [name,rows] of Object.entries(os.networkInterfaces()))
+        for (const {internal,mac,address,netmask,family,scopeid} of rows) {
+          const item = {name,internal,mac,address,netmask,family};
+          if (scopeid !== undefined) item.scopeid = scopeid;
+          header.networkInterfaces.push(item);
+        }
+    }
+    const thread = proc.threadCpuUsage();
+    const report = {header,javascriptStack,javascriptHeap:heap(),nativeStack:[],resourceUsage:resources(),
+      uvthreadResourceUsage:cpu(thread.user,thread.system),libuv:handles(),workers:[]};
+    if (!settings.excludeEnv) report.environmentVariables = Object.fromEntries(Object.entries(proc.env));
+    const limits = host.osQuery("userLimits");
+    report.userLimits = {};
+    for (let i=0;i<limits.length;i+=3)
+      report.userLimits[limits[i]] = {soft:limits[i+1],hard:limits[i+2]};
+    report.sharedObjects = host.osQuery("sharedObjects");
+    return report;
+  }
+
+  function getReport(err) { return snapshot(err,null,"GetReport","JavaScript API"); }
+
+  function save(file,err,trigger,event) {
+    if (!file) {
+      const date = new Date().toISOString().slice(0,19).replaceAll("-","").replaceAll(":","").replace("T",".");
+      const thread = modules["node:worker_threads"].threadId;
+      file = "report."+date+"."+proc.pid+"."+thread+"."+String(++sequence).padStart(3,"0")+".json";
+    }
+    const data = snapshot(err,file,trigger,event);
+    const contents = JSON.stringify(data,null,settings.compact ? 0 : 2)+"\n";
+    if (file==="stdout" || file==="stderr") {
+      proc[file].write(contents);
+      return file;
+    }
+    const path = settings.directory ? modules["node:path"].join(settings.directory,file) : file;
+    try {
+      modules["node:fs"].writeFileSync(path,contents,{mode:0o600});
+    } catch (e) {
+      proc.stderr.write("\nFailed to open Node.js report file: "+file+" (errno: "+Math.abs(e.errno)+")\n");
+      return "";
+    }
+    proc.stderr.write("\nWriting Node.js report to file: "+file+"\nNode.js report completed\n");
+    return file;
+  }
+  function writeReport(file,err) {
+    if (file && typeof file === "object") { err = file; file = undefined; }
+    if (file !== undefined && typeof file !== "string") throw ctx.argumentTypeError("file","string",file);
+    return save(file || settings.filename,err,"API","JavaScript API");
+  }
+  const api = {writeReport,getReport};
+  for (const key of Object.keys(settings)) {
+    Object.defineProperty(api,key,{enumerable:true,configurable:true,
+      get() { return settings[key]; },
+      set(value) {
+        const type = typeof settings[key];
+        if (typeof value !== type) throw ctx.argumentTypeError(key.startsWith("reportOn") ? "trigger" : key,type,value);
+        if (key === "signal" && !Object.hasOwn(os.constants.signals,value))
+          throw Object.assign(new TypeError("Unknown signal: "+value),{code:"ERR_UNKNOWN_SIGNAL"});
+        if (value && (key === "reportOnFatalError" || key === "reportOnSignal"))
+          throw Object.assign(new Error("Unsupported report trigger: "+key),{code:"ERR_NOT_IMPLEMENTED"});
+        if (key === "reportOnUncaughtException") {
+          ctx.reportException = value ? err => {
+            try { save(settings.filename,err,"Exception","Exception"); } catch {}
+          } : undefined;
+        }
+        settings[key] = value;
+      },
+    });
+  }
+  return api;
 }

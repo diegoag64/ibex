@@ -4,19 +4,21 @@ export function init(host, handle) {
   const ctx = handle._ctx;
   // @ref LLP 0019.003#4-scheduling — inspect existing request and handle
   // registries so observing a resource never prolongs its lifetime.
+  ctx.visitResources = visit => {
+    for (const {child} of ctx.activeChildren.values()) {
+      if (child && child.exitCode === null && child.signalCode === null)
+        visit("ProcessWrap",child._refed,child);
+    }
+    ctx.netResources?.(visit);
+    ctx.httpResources?.(visit);
+    ctx.udpResources?.(visit);
+    ctx.portResources?.(visit);
+    for (const {timer,type} of ctx.timerCallbacks.values()) visit(type,timer._refed,timer);
+  };
   ctx.proc.getActiveResourcesInfo = function getActiveResourcesInfo() {
     const active = [];
     for (let i = 0; i < ctx.fsRequests?.size; i++) active.push("FSReqCallback");
-    for (const {child} of ctx.activeChildren.values()) {
-      if (child?._refed && child.exitCode === null && child.signalCode === null)
-        active.push("ProcessWrap");
-    }
-    ctx.netResources?.(active);
-    ctx.httpResources?.(active);
-    ctx.udpResources?.(active);
-    ctx.portResources?.(active);
-    for (const {timer,type} of ctx.timerCallbacks.values())
-      if (timer._refed) active.push(type);
+    ctx.visitResources((type,refed) => { if (refed) active.push(type); });
     return active;
   };
   installRejections(handle);
@@ -416,11 +418,17 @@ function installRejections(handle) {
   };
   handle.runtimeFlags = (flags, explicit = flags) => {
     proc.execArgv = explicit.slice();
-    ctx.silenceWarnings = flags.includes("--no-warnings");
+    ctx.silenceWarnings = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
-      if (flag === "--env-file" || flag === "--env-file-if-exists") { i++; continue; }
-      if (flag === "--unhandled-rejections") mode = flags[++i];
+      if (flag === "--no-warnings") ctx.silenceWarnings = true;
+      else if (flag.startsWith("--report-") || flag.startsWith("--no-report-")) {
+        const end = ctx.reportOption?.(flags,i,true);
+        if (end >= i) i = end;
+      } else if (flag === "--env-file" || flag === "--env-file-if-exists" ||
+          flag === "--require" || flag === "-r" || flag === "--import" || flag === "--loader" ||
+          flag === "--experimental-loader" || flag === "--conditions" || flag === "-C") i++;
+      else if (flag === "--unhandled-rejections") mode = flags[++i];
       else if (flag.startsWith("--unhandled-rejections=")) mode = flag.slice(flag.indexOf("=")+1);
     }
   };

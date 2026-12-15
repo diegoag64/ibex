@@ -1331,6 +1331,7 @@ export function init(host, standalone, buffers, createEvents) {
     if (!standalone) return false;
     proc.emit("uncaughtExceptionMonitor", err, origin);
     if (proc.emit("uncaughtException", err, origin)) return true;
+    handle._ctx.reportException?.(err);
     proc.exitCode = 1;
     try { onExit(1); }
     finally { handle._ctx.workerFailure?.(err,getExitCode()); }

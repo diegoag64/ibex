@@ -45,9 +45,18 @@ pub(super) fn run_vm(flags: &[String], live: bool, file: bool) -> Result<Vm, VmE
     Ok(vm)
 }
 
+pub(super) fn report_switch(flag: &str) -> bool {
+    let key = flag.strip_prefix("--report-").or_else(|| flag.strip_prefix("--no-report-"));
+    matches!(key, Some("compact" | "exclude-env" | "exclude-network" | "uncaught-exception"))
+}
+
+pub(super) fn report_path(flag: &str) -> bool {
+    matches!(flag.split('=').next(), Some("--report-directory" | "--report-dir" | "--report-filename"))
+}
+
 // @ref LLP 0019.003#6-source-loader — keep the original flag spelling
 // and its value together for execArgv, workers and the test runner.
-pub(super) fn parse_env_file(
+pub(super) fn parse_path_option(
     args: &[String],
     index: &mut usize,
     flags: &mut Vec<String>,
@@ -55,7 +64,7 @@ pub(super) fn parse_env_file(
     let start = *index;
     let flag = &args[start];
     let (name, value) = flag.split_once('=').map_or((flag.as_str(), None), |(k, v)| (k, Some(v)));
-    if !matches!(name, "--env-file" | "--env-file-if-exists") {
+    if !matches!(name, "--env-file" | "--env-file-if-exists") && !report_path(name) {
         return Err(format!("bad option: {flag}"));
     }
     if value.is_none() {
@@ -171,9 +180,10 @@ pub(super) fn needs_loader_start(flags: &[String]) -> bool {
 pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
-        if flag == "--unhandled-rejections" {
+        if flag == "--unhandled-rejections" || (report_path(flag) && !flag.contains('=')) {
             flags.next();
         } else if !matches!(flag.as_str(), "--no-warnings" | "--pending-deprecation")
+            && !report_switch(flag) && !report_path(flag)
             && !flag.starts_with("--unhandled-rejections=")
         {
             return false;

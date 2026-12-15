@@ -589,6 +589,83 @@ fn usage(op: &str) -> io::Result<Vec<Field>> {
     Ok(fields)
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — read the dynamic
+// loader at report time, including addons loaded since the last report.
+#[cfg(target_os = "linux")]
+fn shared_objects() -> Vec<Field> {
+    unsafe extern "C" fn collect(
+        info: *mut libc::dl_phdr_info,
+        _: usize,
+        out: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: dl_iterate_phdr supplies a live entry for this callback
+        // and passes back our exclusive vector for this synchronous walk.
+        unsafe {
+            let name = (*info).dlpi_name;
+            if !name.is_null() && *name != 0 {
+                let path = CStr::from_ptr(name).to_string_lossy().into_owned();
+                (*out.cast::<Vec<Field>>()).push(Text(path));
+            }
+        }
+        0
+    }
+    let mut paths = Vec::<Field>::new();
+    // SAFETY: collect copies every name before returning to the loader.
+    unsafe { libc::dl_iterate_phdr(Some(collect), ptr::from_mut(&mut paths).cast()) };
+    paths
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated, reason = "use the two dyld declarations in our existing libc dependency")]
+fn shared_objects() -> Vec<Field> {
+    // SAFETY: dyld owns these terminated strings. Copy them immediately
+    // and tolerate missing indices if the list changes during the walk.
+    unsafe {
+        let mut paths = Vec::new();
+        for i in 0..libc::_dyld_image_count() {
+            let name = libc::_dyld_get_image_name(i);
+            if !name.is_null() {
+                paths.push(Text(CStr::from_ptr(name).to_string_lossy().into_owned()));
+            }
+        }
+        paths
+    }
+}
+
+fn user_limits() -> Vec<Field> {
+    let field = |value: libc::rlim_t| {
+        if value == libc::RLIM_INFINITY {
+            Text("unlimited".into())
+        } else {
+            Number(value as f64)
+        }
+    };
+    let mut fields = Vec::new();
+    for (key, kind) in [
+        ("core_file_size_blocks", libc::RLIMIT_CORE),
+        ("data_seg_size_bytes", libc::RLIMIT_DATA),
+        ("file_size_blocks", libc::RLIMIT_FSIZE),
+        ("max_locked_memory_bytes", libc::RLIMIT_MEMLOCK),
+        ("max_memory_size_bytes", libc::RLIMIT_RSS),
+        ("open_files", libc::RLIMIT_NOFILE),
+        ("stack_size_bytes", libc::RLIMIT_STACK),
+        ("cpu_time_seconds", libc::RLIMIT_CPU),
+        ("max_user_processes", libc::RLIMIT_NPROC),
+        ("virtual_memory_bytes", libc::RLIMIT_AS),
+    ] {
+        let mut value = MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: only read a limit which the OS has populated.
+        let limit = unsafe {
+            if libc::getrlimit(kind, value.as_mut_ptr()) != 0 {
+                continue;
+            }
+            value.assume_init()
+        };
+        fields.extend([Text(key.into()), field(limit.rlim_cur), field(limit.rlim_max)]);
+    }
+    fields
+}
+
 fn priority(vm: &mut Vm, args: &[Value], set: bool) -> Result<Value, Value> {
     let int = |index: usize| {
         args.get(index)
@@ -669,6 +746,18 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             return Ok(Value::from_f64(value));
         }
         "networkInterfaces" => interfaces(),
+        "sharedObjects" => Ok(shared_objects()),
+        "userLimits" => Ok(user_limits()),
+        "glibcVersionRuntime" => {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                // SAFETY: glibc returns a static, NUL-terminated version.
+                let version = unsafe { CStr::from_ptr(libc::gnu_get_libc_version()) };
+                return alloc_str_val(vm, &version.to_string_lossy());
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            return Ok(Value::UNDEFINED);
+        }
         "cpus" => platform::cpus(),
         "userInfo" => account(),
         "loadavg" => load_average(),

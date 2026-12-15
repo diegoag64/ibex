@@ -68,6 +68,12 @@ Run Options:
   --loader, --experimental-loader <module>  Register an ES module loader (repeatable)
   --enable-source-maps       Use source maps for stack traces in native source files
   --no-warnings              Silence warning output while retaining warning events
+  --report-uncaught-exception  Write a diagnostic report on an uncaught exception
+  --report-directory=DIR     Place reports in this directory (alias --report-dir)
+  --report-filename=FILE     Override the generated report name
+  --report-compact           Write reports as single-line JSON
+  --report-exclude-env       Omit environment variables from reports
+  --report-exclude-network   Omit network interfaces from reports
   --pending-deprecation      Include pending deprecation warnings in dependencies
   --env-file=FILE            Load environment defaults before preloads (repeatable)
   --max-old-space-size=MiB   Set the source VM heap budget within its address space
@@ -291,8 +297,9 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 }
                 preloads.push(flag.to_owned());
             }
-            flag if flag.starts_with("--env-file") => {
-                if let Err(message) = parse_env_file(args, &mut i, &mut preloads) {
+            flag if report_switch(flag) => preloads.push(arg.to_owned()),
+            flag if flag.starts_with("--env-file") || report_path(flag) => {
+                if let Err(message) = parse_path_option(args, &mut i, &mut preloads) {
                     return Ok(CliCommand::InvalidNodeOption(message));
                 }
             }

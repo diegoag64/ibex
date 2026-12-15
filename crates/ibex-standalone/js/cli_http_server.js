@@ -340,10 +340,10 @@ export function init(host, handle) {
     return api;
   }
 
-  handle._ctx.httpResources = active => {
+  handle._ctx.httpResources = visit => {
     for (const server of servers.values())
-      if (server.refed && !server.stopped) active.push(server.pipe ? "PipeWrap" : "TCPServerWrap");
-    handle._ctx.httpConnections(active);
+      if (!server.stopped) visit(server.pipe ? "PipeWrap" : "TCPServerWrap",server.refed,server.api);
+    handle._ctx.httpConnections(visit);
   };
   handle._ctx.httpClientClosed = onHttpClientClosed;
   const onHttpConnectionClosed = installNodeHttp(host, handle._ctx, listen, onHttpClientClosed);
@@ -384,10 +384,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
 
   // Hyper owns the descriptor. Never pass these connection IDs to the TCP operations.
   const connections = new Map();
-  ctx.httpConnections = active => {
+  ctx.httpConnections = visit => {
     for (const socket of connections.values())
-      if (socket._refed && !socket.destroyed)
-        active.push(socket.server?._socketPath ? "PipeWrap" : "TCPSocketWrap");
+      if (!socket.destroyed)
+        visit(socket.server?._socketPath ? "PipeWrap" : "TCPSocketWrap",socket._refed,socket);
   };
   const secure = new WeakMap();
   ctx.h2Servers = new WeakMap();

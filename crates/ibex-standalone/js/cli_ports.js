@@ -50,9 +50,9 @@ export function init(ops, handle, listenerAccess) {
     }
     ports.set(id,{weak:new WeakRef(port),active:null});
   }
-  handle._ctx.portResources = active => {
-    for (const slot of ports.values()) if (slot.active?._ref) active.push("MessagePort");
-    for (const slot of channels.values()) if (slot.ref) active.push("MessagePort");
+  handle._ctx.portResources = visit => {
+    for (const slot of ports.values()) if (slot.active) visit("MessagePort",slot.active._ref);
+    for (const slot of channels.values()) visit("MessagePort",slot.ref);
   };
   function retain(port) {
     const slot = ports.get(owned.get(port));

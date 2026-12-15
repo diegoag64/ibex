@@ -1,6 +1,69 @@
 use super::{Command, TempDir, ibex_bin, run_node_fixture};
 use std::fs;
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — snapshots of the current runtime.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn diagnostic_reports_keep_live_state_and_honor_exclusions() {
+    check_both(r#"
+import process, {report} from "node:process";
+import {getHeapStatistics} from "node:v8";
+import {threadId} from "node:worker_threads";
+import assert from "node:assert/strict";
+assert.equal(report,process.report);
+assert.equal(report.directory,"");
+assert.equal(report.filename,"");
+assert.equal(report.excludeNetwork,false);
+assert.equal(report.excludeEnv,false);
+assert.throws(()=>report.getReport(null),{code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(()=>report.writeReport(1),{code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(()=>{ report.compact = 1 },{code:"ERR_INVALID_ARG_TYPE"});
+assert.throws(()=>{ report.signal = "bad" },{code:"ERR_UNKNOWN_SIGNAL"});
+process.env.IBEX_REPORT_FIXTURE = "before";
+const err = Object.assign(new TypeError("oops"),{code:"SAMPLE",value:42});
+const a = report.getReport(err);
+assert.equal(a.header.reportVersion,5);
+assert.equal(a.header.trigger,"GetReport");
+assert.equal(a.header.event,"JavaScript API");
+assert.equal(a.header.filename,null);
+assert.equal(a.header.processId,process.pid);
+assert.equal(a.header.threadId,threadId);
+assert.equal(a.header.arch,process.arch);
+assert.equal(a.header.platform,process.platform);
+assert.equal(a.header.cwd,process.cwd());
+assert.equal(a.header.nodejsVersion,process.version);
+assert.equal(a.header.release.name,process.release.name);
+assert.equal(a.header.componentVersions.node,process.versions.node);
+assert(a.header.cpus.length && a.header.cpus[0].user >= 0);
+assert(Array.isArray(a.header.networkInterfaces));
+assert(a.sharedObjects.some(p=>typeof p==="string" && p.length));
+assert.equal(a.javascriptStack.message,"TypeError: oops");
+assert(a.javascriptStack.stack.length);
+assert.equal(a.javascriptStack.errorProperties.value,"42");
+assert.equal(a.javascriptStack.errorProperties.code,"SAMPLE");
+assert.equal(a.javascriptHeap.memoryLimit,getHeapStatistics().heap_size_limit);
+assert(a.javascriptHeap.usedMemory>0);
+assert(a.javascriptHeap.heapSpaces.old_space.used>=0);
+assert(a.resourceUsage.rss>0 && a.resourceUsage.total_memory>0);
+assert(a.uvthreadResourceUsage.userCpuSeconds>=0);
+assert(a.userLimits.open_files.soft>0 || a.userLimits.open_files.soft==="unlimited");
+assert.equal(a.environmentVariables.IBEX_REPORT_FIXTURE,"before");
+a.header.release.name = "changed";
+process.env.IBEX_REPORT_FIXTURE = "after";
+report.excludeNetwork = report.excludeEnv = true;
+const b = report.getReport();
+assert.equal(b.javascriptStack.errorProperties.code,"ERR_SYNTHETIC");
+assert(!("environmentVariables" in b));
+assert(!("networkInterfaces" in b.header));
+assert.notEqual(b.header.release.name,"changed");
+report.excludeEnv = false;
+assert.equal(report.getReport().environmentVariables.IBEX_REPORT_FIXTURE,"after");
+assert.equal(a.environmentVariables.IBEX_REPORT_FIXTURE,"before");
+delete process.env.IBEX_REPORT_FIXTURE;
+console.log("ok");
+"#);
+}
+
 // @ref LLP 0019.003#31-paths — loaders distinguish absent options from empty fields.
 #[test]
 fn query_fields_keep_empty_values_and_malformed_escapes() {

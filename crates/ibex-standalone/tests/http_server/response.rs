@@ -1,6 +1,41 @@
 //! @ref LLP 0019.003#5-http-server — status lines and headers over HTTP/1.
 use super::check_http_client;
 
+// @ref LLP 0019.003#4-scheduling — live endpoints include unreferenced listeners.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn report_distinguishes_the_listener_and_both_sides_of_a_request() {
+    check_http_client(
+        "report.cjs",
+        r#"const {report} = require("node:process");
+const http = require("node:http");
+const assert = require("node:assert/strict");
+report.excludeNetwork = report.excludeEnv = true;
+const server = http.createServer((req,res)=>{
+  const port = server.address().port;
+  server.unref();
+  const sockets = report.getReport().libuv.filter(h=>h.type==="tcp");
+  const listener = sockets.find(h=>h.localEndpoint?.port===port && !h.remoteEndpoint);
+  assert.equal(listener.is_referenced,false);
+  const outgoing = sockets.find(h=>h.remoteEndpoint?.port===port);
+  assert.equal(outgoing.localEndpoint.port,req.socket.remotePort);
+  assert.equal(outgoing.remoteEndpoint.ip4,"127.0.0.1");
+  const incoming = sockets.find(h=>h.remoteEndpoint?.port===outgoing.localEndpoint.port);
+  assert.equal(incoming.localEndpoint.port,port);
+  server.ref();
+  res.end("ok");
+});
+server.listen(0,"127.0.0.1",()=>{
+  http.get({host:"127.0.0.1",port:server.address().port,agent:false},res=>{
+    res.resume();
+    res.on("end",()=>server.close(()=>console.log("ok")));
+  });
+});
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — An unframed GET write starts the next method.
 #[test]
 fn unfinished_get_pipeline_closes_both_ends() {
