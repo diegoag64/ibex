@@ -537,6 +537,42 @@ pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: 
     Value::from_object(ptr).raw()
 }
 
+/// @ref LLP 0031.002#loop — retain Rust callback boundaries for host checks and profiling.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_array_hof_allowed(state: *mut VmState, bid: u32, len: u32) -> bool {
+    let vm = unsafe { vm_from_state(state) };
+    vm.deadline.is_none()
+        && vm.preempt_check.is_none()
+        && vm.interrupt_handle.is_none()
+        && vm.profiler.is_none()
+        && (bid != BuiltinId::ArrayMap as u32 || len as usize <= crate::array::MAP_PREFIX)
+        && (bid != BuiltinId::ArrayFilter as u32 || len as usize <= crate::array::MAX_DENSE_ARRAY_CAP)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_array_hof_result(state: *mut VmState, bid: u32, len: u32) -> u64 {
+    let mut vm = unsafe { vm_from_state(state) };
+    let result = if bid == BuiltinId::ArrayMap as u32 {
+        crate::array::alloc_map_result(&mut vm, len as usize)
+    } else {
+        alloc_array(&mut vm, 8, ElementsKind::PackedValues)
+    };
+    match result {
+        Ok(ptr) => Value::from_object(ptr).raw(),
+        Err(_) => {
+            vm.state.status = DISPATCH_OOM;
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_array_hof_charge(state: *mut VmState) {
+    let mut vm = unsafe { vm_from_state(state) };
+    // charge_runtime_fuel records DISPATCH_BUDGET on failure.
+    let _ = vm.charge_runtime_fuel(1024);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_array(state: *mut VmState, cap: u32) -> u64 {
     let mut vm_guard = unsafe { vm_from_state(state) };

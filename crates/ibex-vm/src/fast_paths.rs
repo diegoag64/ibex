@@ -779,35 +779,9 @@ pub(crate) fn try_fast_array_iter(
     let h_this_arg = scope.root(this_arg);
     let h_arr = scope.root(this_val);
     let h_out = if matches!(op, IterOp::Map) {
-        let prefix_len = len.min(65536);
-        let out = crate::array::alloc_array(
-            scope.vm(),
-            prefix_len,
-            ibex_heap::ElementsKind::HoleyValues,
-        )
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        let h_o = scope.root(Value::from_object(out));
-        if len > 0 {
-            let vm = scope.vm();
-            if len > 65536 {
-                crate::array::array_set_length(vm, out, len as u32)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
-            }
-            let out_live = scope.get_ptr(h_o);
-            let vm = scope.vm();
-            unsafe {
-                let ac = vm.heap.ptr_to_raw(out_live) as *mut ibex_heap::ArrayCell;
-                let st = (*ac).storage;
-                if !st.is_null() {
-                    let sva = vm.heap.ptr_to_raw(st) as *mut ibex_heap::SmallValueArrayCell;
-                    if ((*sva).header.extra as usize) >= prefix_len {
-                        (*sva).len = prefix_len as u32;
-                    }
-                }
-                (*ac).header.extra = len as u32;
-            }
-        }
-        Some(h_o)
+        let out = crate::array::alloc_map_result(scope.vm(), len)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        Some(scope.root(Value::from_object(out)))
     } else if matches!(op, IterOp::Filter) {
         let out = crate::array::alloc_array(
             scope.vm(),
@@ -828,12 +802,7 @@ pub(crate) fn try_fast_array_iter(
     let fast_cb = crate::array::resolve_fast_closure(scope.vm(), cb0);
     let mut out_all_filled = true;
     for i in 0..len {
-        if (i & 1023) == 1023 {
-            scope
-                .vm()
-                .charge_runtime_fuel(1024)
-                .map_err(|_| Value::UNDEFINED)?;
-        }
+        scope.vm().charge_array_callback_step(i as u64)?;
         let arr_live = scope.get(h_arr);
         let arr_ptr = arr_live.as_ptr().unwrap();
         // Fast direct element read (re-validating array state after any previous callback!).
@@ -920,7 +889,7 @@ pub(crate) fn try_fast_array_iter(
             IterOp::Map => {
                 let h_r = iter.root(r);
                 let out_ptr = iter.get_ptr(h_out.unwrap());
-                if i < 65536 {
+                if i < crate::array::MAP_PREFIX {
                     let rv = iter.get(h_r);
                     let sv = iter
                         .vm()
@@ -974,7 +943,7 @@ pub(crate) fn try_fast_array_iter(
             _ => {}
         }
     }
-    if matches!(op, IterOp::Map) && out_all_filled && len <= 65536 {
+    if matches!(op, IterOp::Map) && out_all_filled && len <= crate::array::MAP_PREFIX {
         let out_ptr = scope.get_ptr(h_out.unwrap());
         let vm = scope.vm();
         unsafe {

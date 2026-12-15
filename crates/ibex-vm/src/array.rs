@@ -17,11 +17,27 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
+/// @ref LLP 0031.002#loop — only the initialized prefix may receive direct map stores.
+pub(crate) const MAP_PREFIX: usize = 65_536;
+
+pub(crate) fn alloc_map_result(vm: &mut Vm, len: usize) -> Result<HeapPtr32, OutOfMemory> {
+    let prefix = len.min(MAP_PREFIX);
+    let out = alloc_array(vm, prefix, ElementsKind::HoleyValues)?;
+    // alloc_array initialized every slot to EMPTY. The suffix is implicitly absent.
+    unsafe {
+        let arr = &mut *(vm.heap.ptr_to_raw(out) as *mut ArrayCell);
+        let storage = &mut *(vm.heap.ptr_to_raw(arr.storage) as *mut SmallValueArrayCell);
+        storage.len = prefix as u32;
+        arr.header.extra = len as u32;
+    }
+    Ok(out)
+}
+
 /// Minimum index before a 4x capacity jump is routed to sparse `ArrayCell.props` storage.
 const SPARSE_GAP_MIN: usize = 1_024;
 /// Hard ceiling on dense backing-store capacity (64M elements) so `next_power_of_two` and
 /// `sv_array_size` / `double_array_size` never overflow `u32`.
-const MAX_DENSE_ARRAY_CAP: usize = 1 << 26;
+pub(crate) const MAX_DENSE_ARRAY_CAP: usize = 1 << 26;
 /// Maximum dense array index guaranteed below sparse backing threshold.
 pub const DENSE_INDEX_LIMIT: usize = 1_000_000;
 

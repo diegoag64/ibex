@@ -178,6 +178,21 @@ impl Vm {
     /// error to a thrown value still ends the turn: guest `catch` never observes exhaustion.
     #[inline]
     pub fn charge_runtime_fuel(&mut self, units: u64) -> Result<(), VmError> {
+        self.charge_runtime_fuel_inner(units, false)
+    }
+
+    /// @ref LLP 0031.002#resumption — a synchronous array traversal cannot replay earlier callbacks.
+    #[inline]
+    pub(crate) fn charge_array_callback_step(&mut self, step: u64) -> Result<(), Value> {
+        if (step & 1023) == 1023 {
+            self.charge_runtime_fuel_inner(1024, true)
+                .map_err(|_| Value::UNDEFINED)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_runtime_fuel_inner(&mut self, units: u64, in_callback_loop: bool) -> Result<(), VmError> {
         if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();
             return Err(VmError::BudgetExceeded);
@@ -190,7 +205,10 @@ impl Vm {
         if in_slice {
             self.settle_fuel_slice();
         }
-        let res = self.charge_fuel(units);
+        // Borrow only for the charge itself. Return to the outer slice with the
+        // usual one-unit sentinel so dispatch can commit the result before pausing.
+        let committed = in_callback_loop && in_slice && self.allow_pause_active;
+        let res = self.charge_fuel_inner(units, committed);
         if in_slice && res.is_ok() && self.take_fuel_slice() == 0 {
             if self.nested_rust_depth > 0 {
                 if self.take_overdraw_slice() == 0 {
@@ -227,6 +245,11 @@ impl Vm {
     /// Charge `units` of deterministic fuel from Rust runtime helpers (microtasks, RegExp, JSON).
     #[inline]
     pub fn charge_fuel(&mut self, units: u64) -> Result<(), VmError> {
+        self.charge_fuel_inner(units, false)
+    }
+
+    #[inline]
+    fn charge_fuel_inner(&mut self, units: u64, committed: bool) -> Result<(), VmError> {
         if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();
             return Err(VmError::BudgetExceeded);
@@ -240,7 +263,7 @@ impl Vm {
             self.state.fuel_spent = self.state.fuel_spent.saturating_add(units);
             return Ok(());
         }
-        if self.nested_rust_depth > 0 {
+        if self.nested_rust_depth > 0 || committed {
             let rem = self.state.fuel_remaining_u64;
             let need = units - rem;
             if self.nested_overdraw_used.saturating_add(need) <= self.nested_overdraw_cap {

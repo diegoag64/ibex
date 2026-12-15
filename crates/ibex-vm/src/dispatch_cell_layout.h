@@ -314,6 +314,7 @@
 #define BID_REFLECT_GET             250u
 #define BID_REFLECT_APPLY           254u
 #define BID_OBJECT_IS               260u
+#define BID_ARRAY_FIND_INDEX        276u
 #define BID_ARRAY_AT                279u
 #define BID_ARRAY_VALUES            283u
 #define BID_STRING_LAST_INDEX_OF    290u
@@ -358,5 +359,10 @@
 #define BID_CREATE_DATA_PROPERTY    571u
 #define BID_AWAIT_PROMISE_THEN      572u
 #define BID_COPY_DATA_PROPERTIES    574u
+
+/* @ref LLP 0031.004#search — findIndex is outside the original contiguous range. */
+static inline int ibex_is_array_hof(uint32_t bid) {
+    return (bid >= BID_ARRAY_MAP && bid <= BID_ARRAY_FIND) || bid == BID_ARRAY_FIND_INDEX;
+}
 
 #endif /* IBEX_DISPATCH_CELL_LAYOUT_H */

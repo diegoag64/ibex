@@ -133,3 +133,30 @@ In these rounds the same solver took 277 ms on Hermes, 272 ms on Chamois and 69 
 The [adverse case](0031.000-dense-numeric-promotion.rfc.md#assessment) costs about 4 ms when eight maximum-size arrays immediately switch to strings. Repeated integer overwrites also cost about 5% more interpreted. Keep the bounded transition for repeatedly overwritten numeric data given the independent time and memory savings. Leave the threshold and maximum length alone until real workloads show a need to move them.
 
 The seven numeric and stress cases emitted identical bytecode and agreed on output and fuel across both revisions and tiers with 10,000-unit AOT steps. At one-unit steps the solver and FFT also matched exactly, spending 7,160,006 and 600,422 units. For a [pre-existing exception in stepped Array.fill](../issues/20261215-small-aot-fuel-steps-can-stall.md), the [loop RFC](0031.001-captured-limits-in-numeric-loops.rfc.md#assessment) separates initialization from the loop under test.
+
+## Array callback results
+
+The second investigation found a discontinuity on ordinary records that the numeric benchmarks missed. Ibex fell back to per-element Rust calls after 256 inputs. [Chamois’s forward traversal](https://github.com/tsapeta/chamois/blob/v0.3.0/Sources/CChamoisABI/Dispatch.c#L3298-L3385) suggested checking the lifetime of the loop, output storage and index result separately. Keep [the shared callback loop](0031.002-larger-array-callbacks.rfc.md), [incremental filter storage](0031.003-selective-filter-storage.rfc.md) and [findIndex](0031.004-forward-find-index.rfc.md). Finite execution stays in Rust. The tests also exposed and fixed [callback replay under small grants](0031.002-larger-array-callbacks.rfc.md#resumption).
+
+### Method
+
+On the same Linux x86-64 host, compare `a0f2289` with the changes on `fc1cf4b` before the independent JSON and RegExp merge. Rust release, Clang 18, LTO off, 16 codegen units, no stripping. Pin to CPU 8 and alternate fresh processes for 11 interpreter pairs and nine AOT pairs. Use identical bytecode across interpreter builds and the matching native runtime for each AOT build. Use the in-VM high-resolution clock and verify results outside the timer. These are local measurements on a shared machine. Percentages are medians of paired changes in elapsed time, rounded to whole percentages.
+
+Build the array by pushing objects with consecutive integer id values from zero. Warm up 32 traversals and time floor(400,000 / length) traversals, capped at that same count for warmup. Pass named functions to sum the IDs with seed zero, retain even IDs, double the IDs, or search for a negative ID. Consume the sum, result length, final value or returned index. Verify against the formula for each workload. For early hits use 90,000 searches. Each table entry gives the time reduction for 257 / 4,096 inputs.
+
+| Method | Interpreter | AOT |
+|---|---:|---:|
+| reduce | 73% / 71% | 83% / 82% |
+| filter | 65% / 69% | 74% / 79% |
+| map | 71% / 71% | 79% / 81% |
+| findIndex miss | 72% / 72% | 80% / 82% |
+
+For a consumer of index search, use the EventEmitter class from `crates/ibex-standalone/js/cli_core.js`. Attach n−1 other listeners. Repeatedly attach and remove the last listener floor(200,000 / n) times and check the surviving count. At 8, 64 and 512 listeners the interpreter used 33%, 51% and 57% less time. AOT used 35%, 67% and 68% less. This isolates registration and removal in real library code. It says little about a program that rarely removes listeners.
+
+### Controls and costs
+
+At 64 and 256 entries the named reduce control took 6–10% longer, about two to three extra nanoseconds per input. Map and filter cost roughly 1–4% more. These are interpreter results from 19 and 21 paired runs on CPUs 2 and 10 with opposite starting orders. We accept that cost for the much larger savings beyond 256, the listener gains and the absence of a repeatable stock application slowdown. The measured release CLI grew 9,680 bytes. Compiler-inlined expressions and imported closures have different eligibility.
+
+Compile `bench/apps/mini-react-runtime.tsx` directly with its sibling dashboard source. The 140-row stock input and variants changing only the seed count to 1,024 and 4,096 returned identical patch, HTML, snapshot and tick checks and identical fuel in each pair. Per-run wall times varied substantially during concurrent builds. Two sets of 17 alternating pairs on different CPUs measured total child CPU time including boot. Paired changes were +2.0% and −0.3% at 140, −3.9% and −1.1% at 1,024, and 0.0% and −5.4% at 4,096. At 4,096 the Rust filter count fell from 26 to two. A separate bundled replay gave inconsistent end-to-end gains. The stock dashboard is effectively unchanged.
+
+Run the three `bench/run.mjs --apps` sources with two warmups, eight measured runs and their checked digests. Across 17 CPU-time pairs, Exact3 shop, server access log and position feed moved −2.2%, −2.1% and −0.5%. Treat these as controls. The evidence supports faster callback traversal and listener removal. It does not establish a general application speedup or a ranking across engines.

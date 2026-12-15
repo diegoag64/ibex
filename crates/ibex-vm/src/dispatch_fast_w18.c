@@ -1021,9 +1021,13 @@ extern int32_t ibex_dispatch_enter(
     uint32_t budget
 );
 
+extern _Bool ibex_array_hof_allowed(VmState *vm, uint32_t bid, uint32_t len);
+extern uint64_t ibex_slow_array_hof_result(VmState *vm, uint32_t bid, uint32_t len);
+extern void ibex_slow_array_hof_charge(VmState *vm);
+
 /*
- * Pure-C dense-array HOF trampoline for Array.prototype.{map(39), filter(40),
- * reduce(41), forEach(42), some(43), every(44), find(45)}.
+ * Shared dense-array HOF trampoline for Array.prototype.{map(39), filter(40),
+ * reduce(41), forEach(42), some(43), every(44), find(45), findIndex(276)}.
  * Eliminates per-element Rust FFI + enter_closure_inner crossings while preserving
  * exact GC rooting (via holder CallFrame `hfp = fp + 1`), exception unwinding,
  * mid-loop mutation fallback (via ibex_slow_in / ibex_slow_get_by_val), and AOT calls.
@@ -1067,7 +1071,15 @@ int ibex_try_array_hof_fast(
     memcpy(&ast_off, a0 + 12, 4);
     memcpy(&aprops, a0 + 16, 4);
     if (__builtin_expect((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY
-        || ek > 1u || aprops != 0u || aproto != vm->array_proto || len > 256u, 0)) return 0;
+        || aprops != 0u || aproto != vm->array_proto, 0)) return 0;
+    /* splice can leave a fully populated listener list tagged HoleyValues.
+     * Only admit backed slots. A missing value still goes through Get below. */
+    if (ek > 1u) {
+        if (nbid != BID_ARRAY_FIND_INDEX || ek != 2u || !ast_off) return 0;
+        uint32_t stored;
+        memcpy(&stored, cage + ast_off + OFF_SVA_LEN, 4);
+        if (len > stored) return 0;
+    }
 
     uint64_t cb_v = args[0];
     if (__builtin_expect((cb_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
@@ -1082,6 +1094,10 @@ int ibex_try_array_hof_fast(
         || (cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u
         || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
+    /* @ref LLP 0031.002#loop — keep host polling and representation limits on the Rust side. */
+    if ((len > 256u || nbid == BID_ARRAY_FIND_INDEX) && !ibex_array_hof_allowed(vm, nbid, len)) return 0;
+    int visits_holes = nbid == BID_ARRAY_FIND || nbid == BID_ARRAY_FIND_INDEX;
+
     /* Empty-array zero-callback fast paths (after validating callable!). */
     if (len == 0u) {
         if (nbid == BID_ARRAY_REDUCE) {
@@ -1089,6 +1105,7 @@ int ibex_try_array_hof_fast(
             *out_res = args[1];
             return 1;
         }
+        if (nbid == BID_ARRAY_FIND_INDEX) { *out_res = f64_to_u64(-1.0); return 1; }
         if (nbid == BID_ARRAY_FOR_EACH || nbid == BID_ARRAY_FIND) { *out_res = ETAG_UNDEFINED; return 1; }
         if (nbid == BID_ARRAY_SOME) { *out_res = ETAG_FALSE; return 1; }
         if (nbid == BID_ARRAY_EVERY) { *out_res = ETAG_TRUE; return 1; }
@@ -1136,7 +1153,7 @@ int ibex_try_array_hof_fast(
     if (__builtin_expect(fp + 2 >= vm->frames_end
         || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 5u + (size_t)cb_nregs, 0)) return 0;
 
-    if (needs_out) {
+    if (needs_out && len <= 256u) {
         uint32_t cap = len < 4u ? 4u : len;
         uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
         if (__builtin_expect(vm->nursery_ptr + sva_sz + 24u > vm->nursery_end, 0)) return 0;
@@ -1188,7 +1205,22 @@ int ibex_try_array_hof_fast(
     uint64_t final_res = ETAG_UNDEFINED;
     int have_early = 0;
 
+    /* Allocation can collect. Publish the holder first and never restart from here. */
+    if (needs_out && len > 256u) {
+        vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
+        hregs[3] = ibex_slow_array_hof_result(vm, nbid, len);
+        budget = vm->fuel_budget_left;
+        if (__builtin_expect(vm->status != DISPATCH_OK, 0)) goto L_hof_err;
+    }
+
     for (uint32_t i = start_i; i < len; i++) {
+        /* Match Vm::charge_array_callback_step, including the seed and skipped holes. */
+        if (__builtin_expect((i & 1023u) == 1023u, 0)) {
+            vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
+            ibex_slow_array_hof_charge(vm);
+            budget = vm->fuel_budget_left;
+            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) goto L_hof_err;
+        }
         uint64_t cur_arr = hregs[0];
         const uint8_t *ao = cage + (uint32_t)cur_arr;
         uint64_t chdr; memcpy(&chdr, ao, 8);
@@ -1198,7 +1230,7 @@ int ibex_try_array_hof_fast(
         int got_fast = 0;
         uint64_t elem = ETAG_UNDEFINED;
         if (__builtin_expect((cmeta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY
-            && cek <= 1u && cprops == 0u && cproto == vm->array_proto && cst_off != 0u && i < clen, 1)) {
+            && cek <= 2u && cprops == 0u && cproto == vm->array_proto && cst_off != 0u && i < clen, 1)) {
             uint32_t st_len; memcpy(&st_len, cage + cst_off + 8, 4);
             if (__builtin_expect(i < st_len, 1)) {
                 if (cek == 0u) {
@@ -1215,7 +1247,7 @@ int ibex_try_array_hof_fast(
         }
         if (__builtin_expect(!got_fast, 0)) {
             uint64_t idx_v = f64_to_u64((double)i);
-            if (nbid == BID_ARRAY_FIND) {
+            if (visits_holes) {
                 vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
                 elem = ibex_slow_get_by_val(vm, hregs[0], idx_v);
                 budget = vm->fuel_budget_left;
@@ -1300,6 +1332,19 @@ int ibex_try_array_hof_fast(
             check_write_barrier(vm, cage, ost_off, sv);
         } else if (nbid == BID_ARRAY_FILTER) {
             if (inline_truthy(vm, cage, cb_res)) {
+                /* @ref LLP 0031.003#growth — Rust owns the entire append at capacity.
+                 * Read capacity through the live holder, never across a collection. */
+                uint32_t backing, cap;
+                memcpy(&backing, cage + (uint32_t)hregs[3] + OFF_ARR_STORAGE, 4);
+                memcpy(&cap, cage + backing + OFF_HDR_EXTRA, 4);
+                if (__builtin_expect(out_len == cap, 0)) {
+                    vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
+                    ibex_slow_array_push(vm, hregs[3], hregs[4]);
+                    budget = vm->fuel_budget_left;
+                    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) goto L_hof_err;
+                    out_len++;
+                    continue;
+                }
                 uint64_t ev = hregs[4];
                 uint32_t sv;
                 if (__builtin_expect(!try_pack_sv_fast(vm, cage, ev, &sv), 0)) {
@@ -1320,8 +1365,10 @@ int ibex_try_array_hof_fast(
             if (inline_truthy(vm, cage, cb_res)) { final_res = ETAG_TRUE; have_early = 1; break; }
         } else if (nbid == BID_ARRAY_EVERY) {
             if (!inline_truthy(vm, cage, cb_res)) { final_res = ETAG_FALSE; have_early = 1; break; }
-        } else if (nbid == BID_ARRAY_FIND) {
-            if (inline_truthy(vm, cage, cb_res)) { final_res = hregs[4]; have_early = 1; break; }
+        } else if (visits_holes && inline_truthy(vm, cage, cb_res)) {
+            final_res = nbid == BID_ARRAY_FIND_INDEX ? f64_to_u64((double)i) : hregs[4];
+            have_early = 1;
+            break;
         }
     }
 
@@ -1345,7 +1392,7 @@ int ibex_try_array_hof_fast(
     } else if (nbid == BID_ARRAY_EVERY) {
         *out_res = ETAG_TRUE;
     } else {
-        *out_res = ETAG_UNDEFINED;
+        *out_res = nbid == BID_ARRAY_FIND_INDEX ? f64_to_u64(-1.0) : ETAG_UNDEFINED;
     }
     return 1;
 
