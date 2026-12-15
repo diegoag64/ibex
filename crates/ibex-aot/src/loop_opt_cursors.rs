@@ -703,6 +703,50 @@ fn emit_ranges(out: &mut String, n: u8, accesses: &BTreeMap<usize, (u8, u8, i32)
     cursors
 }
 
+// @ref LLP 0031.001#recognition-and-exits — reuse the packed guards and scalar tail.
+pub(crate) fn emit_captured_prefix(
+    out: &mut String,
+    view: &ibex_bc::ModuleView<'_>,
+    body: &[Inst],
+    n: u8,
+    inclusive: bool,
+) {
+    let Some(plan) = analyze_accesses(body, 256, Some(n), true) else {
+        return;
+    };
+    out.push_str("            do { /* captured cursor ranges */\n");
+    let _ = writeln!(
+        out,
+        "        if (!((r{n} >> 63) == 0u && _d_tlim <= 2147483647.0 && (double)(uint32_t)_d{n} == _d{n} && (double)(uint32_t)_d_tlim == _d_tlim)) break;"
+    );
+    // The enclosing guard proves start <= limit. Leave one iteration and
+    // one fuel unit to the scalar loop, including all live-out handling.
+    let tail = u8::from(!inclusive);
+    let _ = writeln!(
+        out,
+        "        uint32_t _count = (uint32_t)_d_tlim - (uint32_t)_d{n} - {tail}u;"
+    );
+    out.push_str(
+        "        if (budget <= 1u || !_count) break; if (_count >= budget) _count = budget - 1u;\n",
+    );
+    for r in plan.arrays.iter() {
+        let _ = writeln!(out, "        uint32_t _len{r} = _tlen_{r};");
+        let _ = writeln!(
+            out,
+            "        {}uint8_t *_data{r} = _tdp_{r};",
+            if plan.written_arrays.contains(r) {
+                ""
+            } else {
+                "const "
+            }
+        );
+    }
+    emit_ranges(out, n, &plan.accesses);
+    out.push_str("        uint32_t _i = 0u;\n");
+    emit_chunk(out, view, body, RegSet::EMPTY, false, Some(n));
+    out.push_str("        budget -= _count; _it_done = 1u;\n            } while (0);\n");
+}
+
 fn emit_chunk(
     out: &mut String,
     view: &ibex_bc::ModuleView<'_>,
