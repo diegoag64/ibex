@@ -452,6 +452,11 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         let fd = EVENT_LOOP
             .with_borrow_mut(|el| el.channels.get_mut(&id)?.incoming.take())
             .ok_or_else(|| super::throw_io(vm, "Missing IPC handle"))?;
+        if matches!(number(2), 4.0 | 6.0) {
+            return super::dgram_ops::import(fd, number(2) as u8)
+                .map(|id| Value::from_f64(id as f64))
+                .map_err(|e| throw_errno(vm, &e, "recvmsg", None));
+        }
         return super::tcp_ops::import_handle(vm, fd, number(2) == 1.);
     }
     if action == 11 {
@@ -481,7 +486,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         }
         #[cfg(feature = "net")]
         if action == 8 {
-            ch.outgoing.push_back(el.tcp.duplicate(number(2) as u64)?);
+            let socket = number(2) as u64;
+            ch.outgoing.push_back(if number(3) != 0. {
+                el.udp.duplicate(socket)?
+            } else {
+                el.tcp.duplicate(socket)?
+            });
             return Ok(0);
         }
         if action == 9 {

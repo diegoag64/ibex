@@ -181,14 +181,15 @@ export function init(host, handle, validators) {
     constructor() {
       super();
       this.exitCode = this.signalCode = null;
+      this._refed = true;
       this.killed = this.connected = false;
       const dc = modules["node:diagnostics_channel"];
       spawnTrace ??= dc.tracingChannel("child_process.spawn");
       if (dc.hasSubscribers("child_process")) dc.channel("child_process").publish({process:this});
     }
     [Symbol.dispose]() { if (!this.killed) this.kill(); }
-    ref() { host.childControl(this._id, 3, 1); }
-    unref() { host.childControl(this._id, 3, 2); }
+    ref() { host.childControl(this._id, 3, 1); this._refed = true; }
+    unref() { host.childControl(this._id, 3, 2); this._refed = false; }
     kill(sig = "SIGTERM") {
       const n = parseSignal(sig);
       if (!this.pid || !host.childKill(this._id, n)) return false;
@@ -312,7 +313,7 @@ export function init(host, handle, validators) {
       remaining++;
       onIpc = handle._ctx.connectIpc(ch, id, () => closed());
     }
-    activeChildren.set(id, bind((fd, payload) => {
+    const dispatch = bind((fd, payload) => {
       if (fd >= 4) {
         onIpc(fd, payload);
       } else if (fd === 0) {
@@ -333,7 +334,9 @@ export function init(host, handle, validators) {
       } else {
         ch.stdio[fd].push(payload === null ? null : pipeBuffer(payload));
       }
-    }));
+    });
+    dispatch.child = ch;
+    activeChildren.set(id, dispatch);
     proc.nextTick(() => {
       ch.emit("spawn");
       ch.stdout?._requestRead();

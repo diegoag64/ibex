@@ -978,7 +978,7 @@ export function init(host, standalone, buffers, createEvents) {
   }
   function scheduleTimer(fn, delay, args, repeat, type) {
     const ms = Math.max(0, Number(delay) || 0);
-    const entry = {callback:turn(fn), args, ms, repeat};
+    const entry = {callback:turn(fn), args, ms, repeat, type};
     captureTimer(entry, type);
     const id = host.timerSchedule(ms, repeat);
     const timer = type === "Timeout" ? new Timeout(id) : new Immediate(id);
@@ -1326,12 +1326,13 @@ export function init(host, standalone, buffers, createEvents) {
     if (!entry) return;
     const {timer, fn, args, repeat} = entry;
     if (!repeat) {
-      timerCallbacks.delete(id);
+      if (timer instanceof Immediate) timerCallbacks.delete(id);
       entry.fn = undefined;
     }
     try { fn.apply(timer,args); }
     finally {
       if (!repeat && timer._id === id) {
+        timerCallbacks.delete(id);
         timerNumbers.delete(timer._number);
         timer._destroyed = true;
         if (timer instanceof Immediate) timer[timerState] = undefined;
@@ -1487,7 +1488,7 @@ export function init(host, standalone, buffers, createEvents) {
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
-      getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone,
+      getOsInfo: () => osInfo, activeChildren, timerCallbacks, modules, closeStream, standalone,
       untransferable: buffers.attach(host, proc, modules),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,

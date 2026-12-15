@@ -130,35 +130,53 @@ export function init(host, handle) {
         this.emit("listening");
         for (const fn of this._afterBind.splice(0)) fn();
       };
+      const o = this._opts;
+      const complete = (err,incoming) => {
+        if (this._closed) return incoming?.close();
+        this._binding = false;
+        if (err) {
+          this._connecting = false;
+          this._afterBind.length = 0;
+          if (sync) throw err;
+          return this.emit("error",err);
+        }
+        if (incoming) {
+          // @ref LLP 0019.003#44-child-processes — the caller's socket
+          // takes over the received descriptor before the first packet.
+          this._id = incoming._id;
+          incoming._id = 0;
+          incoming._closed = true;
+          if (!this._refed) host.dgram("ref",this._id,false);
+        }
+        sockets.set(this._id,this);
+        if (o.recvBufferSize) this.setRecvBufferSize(o.recvBufferSize);
+        if (o.sendBufferSize) this.setSendBufferSize(o.sendBufferSize);
+        if (sync) proc.nextTick(ready);
+        else ready();
+      };
       try {
         this._resolve(address,sync,(err,ip)=>{
           if (this._closed) return;
-          this._binding = false;
-          const o = this._opts;
-          if (!err) {
-            try {
-              this._checkFamily(ip,"bind");
-              this._id = host.dgram("bind",0,ip,port,!!o.reuseAddr,!!o.reusePort,!!o.ipv6Only,this._refed);
-            } catch (failure) { err = annotate(failure,ip,port); }
+          if (err) return complete(err);
+          try { this._checkFamily(ip,"bind"); }
+          catch (failure) { return complete(annotate(failure,ip,port)); }
+          if (!sync && !options.exclusive && !o.reusePort && handle._ctx.clusterListen) {
+            return modules["node:cluster"]._getServer(this,{
+              udp:this.type,host:ip,port,reuseAddr:!!o.reuseAddr,ipv6Only:!!o.ipv6Only,
+            },complete);
           }
-          if (err) {
-            this._connecting = false;
-            this._afterBind.length = 0;
-            if (sync) throw err;
-            return this.emit("error",err);
-          }
-          sockets.set(this._id,this._deliver);
-          if (o.recvBufferSize) this.setRecvBufferSize(o.recvBufferSize);
-          if (o.sendBufferSize) this.setSendBufferSize(o.sendBufferSize);
-          if (sync) proc.nextTick(ready);
-          else ready();
+          try {
+            this._id = host.dgram("bind",0,ip,port,!!o.reuseAddr,!!o.reusePort,!!o.ipv6Only,
+              this._refed,handle._ctx.sharedListeners?.has(this));
+          } catch (failure) { return complete(annotate(failure,ip,port)); }
+          complete();
         });
       } catch (err) { this._binding = false; throw err; }
     }
     _bound(fn) {
       if (this._id) return fn();
       this._afterBind.push(bindContext(fn));
-      if (!this._binding) this.bind();
+      if (!this._binding) this.bind({exclusive:true});
     }
     _checkPeer(ip,syscall) {
       this._checkFamily(ip,syscall);
@@ -294,7 +312,13 @@ export function init(host, handle) {
       }
       this._closed = true;
       if (this._id) host.dgram("close",this._id);
-      else proc.nextTick(()=>this.emit("close"));
+      // The coordinator still owns the shared port. Once writes are
+      // done, detach this worker before its next interval callback.
+      if (this._id && handle._ctx.clusterServers?.has(this) && !this._writes.length) {
+        sockets.delete(this._id);
+        this._id = 0;
+      }
+      if (!this._id) proc.nextTick(()=>this.emit("close"));
       return this;
     }
     async [Symbol.asyncDispose]() {
@@ -361,6 +385,17 @@ export function init(host, handle) {
       this._sourceMembership("dropSourceSpecificMembership",source,group,iface);
     }
   }
-  handle.onDatagram = handle._ctx.turn((id,kind,value,info)=>sockets.get(id)?.(kind,value,info));
+  handle._ctx.isDatagram = socket => socket instanceof Socket;
+  handle._ctx.receiveDatagram = (type,id) => {
+    const socket = new Socket(type);
+    socket._id = id;
+    sockets.set(id,socket);
+    return socket;
+  };
+  handle._ctx.udpResources = active => {
+    for (const socket of sockets.values())
+      if (socket._refed && !socket._closed) active.push("UDPWrap");
+  };
+  handle.onDatagram = handle._ctx.turn((id,kind,value,info)=>sockets.get(id)?._deliver(kind,value,info));
   modules["node:dgram"] = {Socket,createSocket(options,listener) { return new Socket(options,listener); }};
 }

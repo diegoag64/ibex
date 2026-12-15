@@ -301,6 +301,8 @@ export function init(host, handle) {
       onRequest,
       onConnection,
       unclaimed: onConnection && options.incoming,
+      refed: !options.incoming,
+      pipe: !!pipe,
       fetchFn: options.fetch,
       errorFn: options.error,
       pending: 0,
@@ -322,8 +324,8 @@ export function init(host, handle) {
         });
         return srvState.stopPromise;
       },
-      ref() { host.httpSrvSetRef(serverId, true); },
-      unref() { host.httpSrvSetRef(serverId, false); },
+      ref() { host.httpSrvSetRef(serverId, true); srvState.refed = true; },
+      unref() { host.httpSrvSetRef(serverId, false); srvState.refed = false; },
       [Symbol.asyncDispose]() { return api.stop(false); },
     };
     if (onRequest) api.getConnections = () => host.httpSrvConnections(serverId);
@@ -332,6 +334,11 @@ export function init(host, handle) {
     return api;
   }
 
+  handle._ctx.httpResources = active => {
+    for (const server of servers.values())
+      if (server.refed && !server.stopped) active.push(server.pipe ? "PipeWrap" : "TCPServerWrap");
+    handle._ctx.httpConnections(active);
+  };
   const onHttpConnectionClosed = installNodeHttp(host, handle._ctx, listen, onHttpClientClosed);
   function serve(options) { return listen(options, null); }
   const ibexNs = Object.freeze({ serve });
@@ -368,6 +375,11 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
 
   // Hyper owns the descriptor. Never pass these connection IDs to the TCP operations.
   const connections = new Map();
+  ctx.httpConnections = active => {
+    for (const socket of connections.values())
+      if (socket._refed && !socket.destroyed)
+        active.push(socket.server?._socketPath ? "PipeWrap" : "TCPSocketWrap");
+  };
   const secure = new WeakMap();
   const httpSocket = Base => class HttpSocket extends Base {
     constructor(server, id, local, port, peer, peerPort) {

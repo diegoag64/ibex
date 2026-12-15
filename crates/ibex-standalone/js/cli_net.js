@@ -220,7 +220,8 @@ export function init(host, handle) {
   function bindHandle(target, id) {
     target._id = id;
     if (target instanceof Socket && !target._handle) target._handle = new SocketHandle(target);
-    handles.set(id, handle._ctx.bindContext((kind,value) => deliver(target,id,kind,value)));
+    const dispatch = handle._ctx.bindContext((kind,value) => deliver(target,id,kind,value));
+    handles.set(id, {target,dispatch});
     if (!target._refed) host.tcpRef(id, false);
   }
   function watchAbort(target, signal, fn) {
@@ -1068,7 +1069,15 @@ export function init(host, handle) {
     bindHandle(socket, id);
   };
 
-  handle.onTcp = handle._ctx.turn((id, kind, value) => handles.get(id)?.(kind,value));
+  handle._ctx.netResources = active => {
+    for (const [id,{target}] of handles) {
+      if (!target._refed || target._id !== id) continue;
+      if (target instanceof Server)
+        active.push(typeof target._address === "string" ? "PipeWrap" : "TCPServerWrap");
+      else active.push(target._path || typeof target.server?._address === "string" ? "PipeWrap" : "TCPSocketWrap");
+    }
+  };
+  handle.onTcp = handle._ctx.turn((id, kind, value) => handles.get(id)?.dispatch(kind,value));
   function deliver(target, id, kind, value) {
     if (kind === "close") {
       handles.delete(id);

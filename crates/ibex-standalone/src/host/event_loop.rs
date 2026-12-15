@@ -446,7 +446,7 @@ impl EventLoop {
             || has_net_server
         {
             return Err(
-                "cannot capture --snapshot while timers, stdin, child processes, HTTP servers, TCP sockets, or network requests are active"
+                "cannot capture --snapshot while timers, stdin, child processes, HTTP servers, TCP sockets, UDP sockets, or network requests are active"
                     .to_string(),
             );
         }

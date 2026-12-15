@@ -496,6 +496,7 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#41-file-io — only a numeric request ID leaves this heap.
   const pending = new Map();
+  handle._ctx.fsRequests = pending;
   let sequence = 0;
   function fileError(err) {
     if (err?.code === "ERR_FS_FILE_TOO_LARGE") return fsError(err.code, err.message, RangeError);

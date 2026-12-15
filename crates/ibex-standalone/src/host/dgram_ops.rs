@@ -47,6 +47,16 @@ pub(super) struct Handles {
 }
 
 impl Handles {
+    #[cfg(unix)]
+    pub(super) fn duplicate(&self, id: u64) -> io::Result<std::os::fd::OwnedFd> {
+        let h = self
+            .entries
+            .get(&id)
+            .filter(|h| !h.closing)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        Ok(h.socket.try_clone()?.into())
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -65,11 +75,11 @@ impl Handles {
 async fn run(
     socket: Socket,
     peer_change: Arc<Mutex<()>>,
+    mut receive: bool,
     mut commands: mpsc::UnboundedReceiver<Command>,
     post: &impl Fn(Notice) -> bool,
 ) -> io::Result<()> {
     let udp = UdpSocket::from_std(socket.into())?;
-    let mut receive = true;
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -116,7 +126,7 @@ async fn run(
     }
 }
 
-fn register(socket: Socket, refed: bool) -> io::Result<u64> {
+fn register(socket: Socket, refed: bool, receive: bool) -> io::Result<u64> {
     let io = socket.try_clone()?;
     let peer_change = Arc::new(Mutex::new(()));
     let (tx, rx) = mpsc::unbounded_channel();
@@ -138,12 +148,30 @@ fn register(socket: Socket, refed: bool) -> io::Result<u64> {
     });
     net_runtime_spawn(async move {
         let post = |notice| events.send(HostEvent::Datagram(Event(id, notice))).is_ok();
-        if let Err(err) = run(io, peer_change, rx, &post).await {
+        if let Err(err) = run(io, peer_change, receive, rx, &post).await {
             post(Notice::Error(err));
         }
         post(Notice::Closed);
     });
     Ok(id)
+}
+
+// @ref LLP 0019.003#44-child-processes — only import an IP datagram
+// socket of the declared family. Dropping the OwnedFd handles rejection.
+#[cfg(unix)]
+pub(super) fn import(fd: std::os::fd::OwnedFd, family: u8) -> io::Result<u64> {
+    let socket = Socket::from(fd);
+    let local = socket.local_addr()?;
+    let matches_family = match family {
+        4 => local.is_ipv4(),
+        6 => local.is_ipv6(),
+        _ => false,
+    };
+    if socket.r#type()? != Type::DGRAM || !matches_family {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    socket.set_nonblocking(true)?;
+    register(socket, true, true)
 }
 
 fn bind(addr: SocketAddr, reuse: bool, reuse_port: bool, only_v6: bool) -> io::Result<Socket> {
@@ -361,7 +389,9 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         let socket = endpoint(&ip, addr())
             .and_then(|addr| bind(addr, yes(4), yes(5), yes(6)))
             .map_err(|e| error_value(vm, "bind", &e))?;
-        let id = register(socket, yes(7)).map_err(|e| error_value(vm, "bind", &e))?;
+        // A cluster coordinator keeps the bound descriptor but never
+        // competes with its workers for incoming packets.
+        let id = register(socket, yes(7), !yes(8)).map_err(|e| error_value(vm, "bind", &e))?;
         return Ok(Value::from_f64(id as f64));
     }
     if op == "address" || op == "remoteAddress" {

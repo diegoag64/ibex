@@ -2,6 +2,22 @@
 // the stores. Writes fork the map so sibling continuations cannot share changes.
 export function init(host, handle) {
   const ctx = handle._ctx;
+  // @ref LLP 0019.003#4-scheduling — inspect existing request and handle
+  // registries so observing a resource never prolongs its lifetime.
+  ctx.proc.getActiveResourcesInfo = function getActiveResourcesInfo() {
+    const active = [];
+    for (let i = 0; i < ctx.fsRequests?.size; i++) active.push("FSReqCallback");
+    for (const {child} of ctx.activeChildren.values()) {
+      if (child?._refed && child.exitCode === null && child.signalCode === null)
+        active.push("ProcessWrap");
+    }
+    ctx.netResources?.(active);
+    ctx.httpResources?.(active);
+    ctx.udpResources?.(active);
+    for (const {timer,type} of ctx.timerCallbacks.values())
+      if (timer._refed) active.push(type);
+    return active;
+  };
   installSuppressedError();
   installFinalizers(handle);
   installRejections(handle);

@@ -146,9 +146,14 @@ export function init(host, handle) {
     // Keep one outstanding connection per participant until its event
     // loop acknowledges ownership. A closing server can decline a handoff.
     function open(key, options) {
-      const server = modules["node:net"].createServer({pauseOnConnect:true});
+      // @ref LLP 0019.003#44-child-processes — a UDP port always
+      // belongs to one kernel socket, independent of TCP scheduling.
+      const udp = options.udp;
+      const server = udp ? modules["node:dgram"].createSocket({
+        type:udp,reuseAddr:options.reuseAddr,ipv6Only:options.ipv6Only,
+      }) : modules["node:net"].createServer({pauseOnConnect:true});
       const members = new Map(), waiting = [], free = [];
-      const direct = policy === SCHED_NONE;
+      const direct = !!udp || policy === SCHED_NONE;
       if (direct) shared.add(server);
       let bound;
       function reply(member) {
@@ -199,7 +204,7 @@ export function init(host, handle) {
         else if (!msg.busy && !free.includes(m)) free.push(m);
         drain();
       }
-      server.on("connection", socket => { waiting.push(socket); drain(); });
+      if (!udp) server.on("connection", socket => { waiting.push(socket); drain(); });
       server.on("error", err => {
         groups.delete(key);
         for (const {worker,id} of members.values()) {
@@ -212,10 +217,12 @@ export function init(host, handle) {
         const relative = modules["node:path"].relative(proc.cwd(),options.path);
         if (relative && relative.length < options.path.length) options.path = relative;
       }
-      server.listen(options, () => {
+      const listening = () => {
         bound = server.address();
         for (const m of members.values()) reply(m);
-      });
+      };
+      if (udp) server.bind(options.port, options.host, listening);
+      else server.listen(options, listening);
       return {join, leave, ack};
     }
   }
@@ -239,8 +246,8 @@ export function init(host, handle) {
       const list = [...servers.values()];
       let pending = list.length;
       if (!pending || kill) return finish();
-      for (const {server} of list) {
-        if (server.listening) server.close(() => { if (!--pending) finish(); });
+      for (const {server,udp} of list) {
+        if (udp ? !server._closed : server.listening) server.close(() => { if (!--pending) finish(); });
         else if (!--pending) finish();
       }
     }
@@ -256,13 +263,14 @@ export function init(host, handle) {
       if (msg.act === "confirmed" && proc.connected) return proc.disconnect();
       const {id,key} = msg;
       const entry = servers.get(id);
+      if (msg.act === "bound" && !entry?.ready && ctx.isDatagram?.(socket)) return socket.close();
       if (msg.act === "bound" && entry && entry.ready) {
         const ready = entry.ready;
         entry.ready = undefined;
         if (msg.error) {
           ready(Object.assign(new Error(msg.error.message),msg.error));
         } else {
-          ready(null, {address:msg.address, token:msg.direct ? -id : id});
+          ready(null, {address:msg.address, token:msg.direct ? -id : id, socket});
         }
       }
       if (msg.act === "newconn" && socket) {
@@ -277,7 +285,7 @@ export function init(host, handle) {
     ctx.clusterListen = (server, transport, options, ready) => {
       if (options.path) options.path = modules["node:path"].resolve(options.path);
       // The Nth listen(0) in each worker denotes the same service.
-      const base = JSON.stringify([options.path ?? options.host, options.port, !!options.ipv6Only]);
+      const base = JSON.stringify([options.udp, options.path ?? options.host, options.port, !!options.ipv6Only]);
       let slots = indexes.get(base);
       if (!slots) indexes.set(base, slots = new Set());
       let index = 0;
@@ -287,7 +295,7 @@ export function init(host, handle) {
       const id = ++serial;
       // @ref LLP 0019.003#44-child-processes — HTTP inherits net.Server
       // but only the TCP driver calls capacity after accepting a socket.
-      const entry = {server, release, capacity, tcp:transport === "tcp"};
+      const entry = {server, release, capacity, tcp:transport === "tcp", udp:options.udp};
       listeners.set(server,entry);
       servers.set(id,entry);
       function release() {
@@ -308,9 +316,10 @@ export function init(host, handle) {
         entry.busy = busy;
       }
       function bound() {
+        if (options.udp && server._closed) return;
         const local = server.address();
         const address = options.path ?? local.address;
-        const addressType = options.path ? -1 : modules["node:net"].isIP(address);
+        const addressType = options.udp || (options.path ? -1 : modules["node:net"].isIP(address));
         worker.state = "listening";
         capacity(false);
         send(proc,"listening",{address, addressType, port:options.path ? -1 : local.port});
@@ -324,6 +333,8 @@ export function init(host, handle) {
       };
       send(proc,"query",{id,key,options});
     };
+    cluster._getServer = (server,options,cb) => ctx.clusterListen(server,options.udp,options,
+      (err,binding)=>cb(err || 0,binding?.socket));
     send(proc,"online");
   }
 }

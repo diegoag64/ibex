@@ -10,6 +10,7 @@ export function init(host, handle) {
   // when the channel is still finishing a previous partial write.
   const sockets = new WeakMap();
   handle._ctx.sendSocket = (target, message, socket, cb) => {
+    if (handle._ctx.isDatagram?.(socket)) return target.send(message, socket, cb);
     sockets.set(message, socket);
     return target.send(message, cb);
   };
@@ -45,6 +46,14 @@ export function init(host, handle) {
       }
       if (cmd === "NODE_HANDLE") {
         if (!socket || !handle._ctx.netTransfer) return acknowledge(false);
+        if (message.type === "dgram.Socket" && handle._ctx.receiveDatagram) {
+          const family = message.dgramType === "udp4" ? 4 : message.dgramType === "udp6" ? 6 : 0;
+          if (!family) return acknowledge(false);
+          const udp = handle._ctx.receiveDatagram(message.dgramType,host.ipc(id,CLAIM,family));
+          acknowledge(true);
+          emit(message.msg,udp);
+          return;
+        }
         const listener = message.type === "net.Server";
         if (!listener && message.type !== "net.Socket") return acknowledge(false);
         const info = host.ipc(id, CLAIM, listener ? 1 : 0);
@@ -199,12 +208,13 @@ export function init(host, handle) {
       }
       if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options)))
         throw invalid("ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object');
-      let endpoint, listener;
+      let endpoint, listener, datagram;
       if (sendHandle != null) {
         const net = modules["node:net"];
         endpoint = handle._ctx.netTransfer?.serverHandles.get(sendHandle) ?? sendHandle;
         listener = net && endpoint instanceof net.Server;
-        if (!net || (!listener && (!(endpoint instanceof net.Socket) || endpoint.encrypted)))
+        datagram = handle._ctx.isDatagram?.(endpoint);
+        if (!net || (!listener && !datagram && (!(endpoint instanceof net.Socket) || endpoint.encrypted)))
           throw invalid("ERR_INVALID_HANDLE_TYPE", "This handle type cannot be sent");
       }
       if (message === undefined) throw invalid("ERR_MISSING_ARGS", 'The "message" argument must be specified');
@@ -218,15 +228,16 @@ export function init(host, handle) {
         complete(cb, error("ERR_IPC_CHANNEL_CLOSED", "Channel closed"));
         return false;
       }
-      const transfer = !!endpoint?._id && !!endpoint._handle;
-      const key = !listener && endpoint?.server?._connectionKey;
-      const payload = encode(transfer ?
-        {cmd:"NODE_HANDLE", type:listener ? "net.Server" : "net.Socket", msg:message, key:key || undefined} :
-        message);
+      const transfer = !!endpoint?._id && (datagram ? !endpoint._closed : !!endpoint._handle);
+      const key = !datagram && !listener && endpoint?.server?._connectionKey;
+      const payload = encode(transfer ? {
+        cmd:"NODE_HANDLE", type:datagram ? "dgram.Socket" : listener ? "net.Server" : "net.Socket",
+        dgramType:datagram ? endpoint.type : undefined, msg:message, key:key || undefined,
+      } : message);
       if (transfer) {
-        host.ipc(id, RESERVE, endpoint._id);
+        host.ipc(id, RESERVE, endpoint._id, datagram ? endpoint._family : 0);
         if (key) watch(key,endpoint.server);
-        if (!listener && !options?.keepOpen) handle._ctx.netTransfer.detach(endpoint);
+        if (!datagram && !listener && !options?.keepOpen) handle._ctx.netTransfer.detach(endpoint);
       }
       const queued = !!awaiting;
       queue.push({payload, cb, socket:sockets.get(message), transfer, attempts:0});
