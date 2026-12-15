@@ -1023,11 +1023,19 @@ pub(crate) fn emit_call_leaf_loop(
     );
     let _ = writeln!(
         out,
-        "                    const uint8_t *_cl_p = cage + (uint32_t)_cl_cv; uint64_t _cl_w0; memcpy(&_cl_w0, _cl_p, 8); uint32_t _cl_mod; memcpy(&_cl_mod, _cl_p + 20, 4);"
+        "                    const uint8_t *_cl_p = cage + (uint32_t)_cl_cv; uint64_t _cl_w0; memcpy(&_cl_w0, _cl_p, 8);"
     );
     let _ = writeln!(
         out,
-        "                    if (__builtin_expect(((uint32_t)_cl_w0 & 0xffu) == CELL_CLOSURE && _cl_mod == vm->cur_module_id, 1)) {{"
+        "                    if (__builtin_expect(((uint32_t)_cl_w0 & 0xffu) == CELL_CLOSURE, 1)) {{"
+    );
+    let _ = writeln!(
+        out,
+        "                        uint32_t _cl_mod; memcpy(&_cl_mod, _cl_p + 20, 4);"
+    );
+    let _ = writeln!(
+        out,
+        "                        if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{"
     );
     let _ = writeln!(
         out,
@@ -1206,6 +1214,7 @@ pub(crate) fn emit_call_leaf_loop(
     }
     let _ = writeln!(out, "                            default: break;");
     let _ = writeln!(out, "                            }}");
+    let _ = writeln!(out, "                        }}");
     let _ = writeln!(out, "                        }}");
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                }}");

@@ -5,6 +5,9 @@
 //! @ref LLP 0021.000#3-acceptance-criteria--verification-gates — numeric twins & call-leaf loop tests
 //! @ref LLP 0021.003#3-acceptance-criteria--verification-gates — optimize_size binary test
 
+#[path = "aot_direct_call/closure_guard.rs"]
+mod closure_guard;
+
 use ibex_aot::{CompileAotOptions, analyze_module_report, compile_aot_binary, find_aot_rt_lib};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
