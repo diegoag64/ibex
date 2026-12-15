@@ -23,13 +23,16 @@ pub trait SlotVisitor {
             *slot = Value(tag | (p.raw() as u64));
         }
     }
+    #[inline(always)]
     fn visit_small_value(&mut self, slot: &mut SmallValue) {
         if let Some(mut p) = slot.as_ptr()
             && !p.is_null()
         {
-            let tag = slot.tag();
+            let before = p;
             self.visit_ptr(&mut p);
-            *slot = SmallValue(p.raw() | tag);
+            if p != before {
+                *slot = SmallValue(p.raw() | slot.tag());
+            }
         }
     }
 }
@@ -45,6 +48,7 @@ pub trait RootVisitor {
     ) {
     }
     fn on_live_host_cap(&mut self, _builtin_id: u32, _slot: u32, _aux: u16) {}
+    /// Called at least once per live `CellKind::Object` shape during major GC; must be idempotent.
     fn on_live_object_shape(&mut self, _shape_id: u32) {}
     fn finish_major_gc(&mut self, _commit: bool) {}
 }
