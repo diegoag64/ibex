@@ -533,3 +533,103 @@ fn direct_args_arity_boundaries_frame_backed_gc_exceptions_and_fuel_resume() {
         assert_eq!(parse_fuel(&err).0, fuel, "step={step:?} gc={gc} {err}");
     }
 }
+
+#[test]
+fn numeric_runs_guard_both_sides_of_calls_and_preserve_effects() {
+    let ibc = compile_ts(
+        r#"
+        function normalize(root, x, y, z, u, v, w) {
+          let l = root(x*x + y*y + z*z);
+          return x/l*u + y/l*v + z/l*w;
+        }
+        function combined(a,b,c,d,e,f) {
+          return Math.abs(a+b+c+d+e+f);
+        }
+        function diff(a,b,c,d,e,f) {
+          return Math.abs((a-b)*(a-b)+(c-d)*(c-d)+(e-f)*(e-f));
+        }
+        function both(op,a,b,c,d,e,f) {
+          let x=a*b + b*c, y=d*e + e*f;
+          return op(y)+x;
+        }
+        function negative(x){ return -1; }
+        function echo(x){ print("input "+x); return x; }
+        for (let i = 0; i < 32; ++i) {
+          let x = normalize(Math.sqrt,i+1,2,3,4,5,6);
+          print(x);
+        }
+        print(both(echo,1,2,3,4,5,6));
+        print(1/normalize(negative,0,0,0,1,1,1));
+        print(normalize(echo,Infinity,1,2,3,4,5));
+        print(normalize(echo,0,0,0,1,2,3));
+        print(diff(NaN,-1,2,3,4,5));
+        print(combined(1,2,3,4,5,"6"));
+        let trace="";
+        const late={valueOf(){trace+="l"; return this.z;}};
+        const first={valueOf(){late.z=19;trace+="f";return 1;}};
+        print(combined(first,2,3,4,5,late));
+        function boxed(x){trace+="b";return {valueOf(){trace+="v";return 3;}};}
+        print(normalize(boxed,2,3,4,5,6,7));
+        try {combined(1,2,3,4,5,{valueOf(){trace+="t";throw 7;}});}catch(e){trace+=e;}
+        try {combined(1,2,3,4,5,6n);}catch(e){trace+=e.name;}
+        print(trace);
+    "#,
+    );
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    // Two independent guards around root, one each in combined, diff and both.
+    assert_eq!(code.matches("/* numeric run */").count(), 5);
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert!(expected.contains("input 50\n58\n-Infinity"));
+    assert!(expected.ends_with("flbvvvt7TypeError"));
+    let dir = TempDir::new("numeric_runs");
+    let bin = dir.path().join("runs").with_extension(EXE_EXTENSION);
+    for ubsan in [false, true] {
+        compile_aot_binary(
+            &ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(ensure_aot_rt_lib()),
+                ubsan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for step in [None, Some("1"), Some("17")] {
+            let mut cmd = Command::new(&bin);
+            if let Some(n) = step {
+                cmd.args(["--step-fuel", n]);
+            }
+            if step == Some("17") {
+                cmd.env("IBEX_GC_STRESS", "1");
+            }
+            let result = cmd.arg("--print-fuel").output().unwrap();
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{err}");
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+            assert_eq!(parse_fuel(&err).0, fuel);
+        }
+    }
+}
+
+#[test]
+fn one_shot_aot_refuses_unpaid_join_before_the_following_print() {
+    let ibc = compile_ts("print(new Array(1025).join(',').length);");
+    let dir = TempDir::new("join");
+    let bin = dir.path().join("join").with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let denied = Command::new(&bin).args(["--fuel", "1023"]).output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("budget exceeded"));
+    assert!(denied.stdout.is_empty());
+    let paid = Command::new(&bin).args(["--fuel", "1024"]).output().unwrap();
+    assert!(paid.status.success());
+    assert_eq!(String::from_utf8_lossy(&paid.stdout).trim(), "1024");
+}

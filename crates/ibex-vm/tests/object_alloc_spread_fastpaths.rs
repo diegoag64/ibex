@@ -966,3 +966,230 @@ print(total);
     let (out_step, _) = run_vm_stepped(&ibc, 53, true);
     assert_eq!(out_step, expected, "stepped fuel interpreter output mismatch");
 }
+
+#[test]
+fn array_join_observes_each_element_once_across_small_grants() {
+    let ibc = compile_js(
+        r#"
+        let log = "";
+        const item = { toString() { log += "i"; return "B"; } };
+        const sep = { toString() { log += "s"; return "/"; } };
+        const receiver = {
+            length: 2049,
+            get 0() { log += "g"; return item; },
+            get 1023() { log += "x"; return new Array(1025).join(""); },
+            get 2048() { log += "z"; return "Z"; }
+        };
+        print(Array.prototype.join.call(receiver, sep).length);
+        const dense = new Array(1024).fill("a");
+        print(dense.join("-").length);
+        dense[1023] = item;
+        print(dense.join("").length);
+        print(["ab".repeat(4096), null].join(sep).length);
+        const locale = { toLocaleString() { log += "l"; return "X"; } };
+        print(Array.prototype.toLocaleString.call({ length: 1025, 0: locale }).length);
+        try {
+            Array.prototype.join.call({ length: 1025, get 1023() { log += "t"; throw 4; } });
+        } catch (e) { log += e; } finally { log += "f"; }
+        print(log);
+        "#,
+    );
+    let expected = run_vm(&ibc, false, true);
+    assert_eq!(expected.0, "2050\n2047\n1024\n8193\n1025\nsgixzislt4f");
+    assert_eq!(run_vm(&ibc, true, true), expected);
+    for step in [1, 3, 1023, 1024, 8192] {
+        assert_eq!(run_vm_stepped(&ibc, step, true), expected, "step {step}");
+    }
+}
+
+#[test]
+fn array_join_refunds_unused_sentinels_and_enforces_the_debt_limit() {
+    // One 1024-unit charge followed by 1024 zero-unit polls. The return
+    // reservation must not multiply with the number of appended pieces.
+    let ibc = compile_js("globalThis.len = new Array(2047).join(',').length;");
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1023,
+        nested_overdraw_cap: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.run_module_stepped(ibc.clone()),
+        Ok(RunOutcome::OutOfFuel)
+    ));
+    assert_eq!(vm.get_global("len").as_f64(), Some(2046.0));
+    assert_eq!((vm.fuel_spent(), vm.nested_overdraw_used), (1024, 1));
+    assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
+    assert_eq!((vm.fuel_remaining(), vm.nested_overdraw_used), (0, 0));
+    assert!(matches!(
+        vm.resume_with_fuel(1),
+        Ok(RunOutcome::Completed(_))
+    ));
+    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1, 1024));
+
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1022,
+        nested_overdraw_cap: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.run_module_stepped(ibc),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert_eq!(
+        vm.last_stop_context().unwrap().reason,
+        ibex_vm::diagnostics::StopReason::NestedOverdraw
+    );
+    assert!(vm.resume_with_fuel(4096).is_err());
+    assert!(vm.get_global("len").is_undefined());
+}
+
+#[test]
+fn array_join_respects_strict_fuel_and_host_preemption() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(compile_js("globalThis.a = new Array(1025);"))
+        .unwrap();
+    let a = vm.get_global("a");
+    vm.set_fuel_budget(1023);
+    assert!(ibex_vm::array_generic::builtin_array_join(&mut vm, a, &[]).is_err());
+    assert_eq!((vm.fuel_remaining(), vm.nested_overdraw_used), (0, 0));
+
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let polls = std::cell::Cell::new(0);
+    vm.set_preempt_check(Some(Box::new(move || {
+        polls.set(polls.get() + 1);
+        polls.get() > 150
+    })));
+    let ibc = compile_js("globalThis.len = new Array(1025).join(',').length;");
+    assert!(matches!(
+        vm.run_module_stepped(ibc),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert!(vm.timed_out());
+    assert!(vm.resume_with_fuel(4096).is_err());
+    assert!(vm.get_global("len").is_undefined());
+}
+
+#[test]
+fn array_traversals_keep_getters_mutations_and_totals_across_resumes() {
+    for method in [
+        "shift()",
+        "unshift(2)",
+        "slice()",
+        "splice(0,1025)",
+        "splice(1,0,5)",
+        "indexOf(7)",
+        "includes(7)",
+        "reverse()",
+        "toReversed()",
+        "lastIndexOf(7)",
+    ] {
+        let ibc = compile_js(&format!(
+            r#"
+            let gets=0, sets=0;
+            const a = new Array(2051);
+            Object.defineProperty(a,0,{{
+                get(){{ ++gets; return 1; }}, set(x){{ ++sets; }}, configurable:true
+            }});
+            a[1024] = 4;
+            a[2050] = 8;
+            const r = a.{method};
+            print([gets,sets,a.length,a[1],a[1024],a[2050],Array.isArray(r)?r.length:r].join("|"));
+        "#
+        ));
+        let expected = run_vm(&ibc, false, true);
+        assert!(expected.1 >= 1024, "{method}");
+        assert_eq!(run_vm(&ibc, true, true), expected, "{method}");
+        for step in [3, 1023, 4096] {
+            assert_eq!(
+                run_vm_stepped(&ibc, step, true),
+                expected,
+                "{method} {step}"
+            );
+        }
+    }
+    let ibc = compile_js(
+        r#"
+        const a=new Array(2048).fill("x");
+        const b=a.slice();
+        print(a.shift()+":"+a.length+":"+b.length);
+    "#,
+    );
+    let expected = run_vm(&ibc, false, true);
+    assert_eq!(expected.0, "x:2047:2048");
+    assert_eq!(run_vm_stepped(&ibc, 1, true), expected);
+}
+
+#[test]
+fn array_traversal_one_shot_refusal_cannot_be_resumed() {
+    let ibc = compile_js("globalThis.after = new Array(1025).join(',').length;");
+    let verified = ibex_vm::VerifiedModule::from_bytes(ibc.clone()).unwrap();
+    for entry in 0..3 {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 3,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let result = match entry {
+            0 => vm.run_module(ibc.clone()),
+            1 => vm.run_verified_module(&verified),
+            _ => vm.run_aot_module(
+                ibc.clone(),
+                ibex_vm::aot_rt::fnv1a64(&ibc),
+                ibex_vm::abi::IBEX_AOT_ABI_VERSION,
+                &vec![None; verified.num_functions()],
+            ),
+        };
+        assert!(matches!(result, Err(ibex_vm::VmError::BudgetExceeded)));
+        assert_eq!(
+            vm.last_stop_context().unwrap().reason,
+            ibex_vm::diagnostics::StopReason::OutOfFuel
+        );
+        assert!(vm.get_global("after").is_undefined());
+        assert!(vm.resume_with_fuel(4096).is_err());
+        vm.set_fuel_budget(3);
+        assert!(matches!(
+            vm.run_module_stepped(ibc.clone()),
+            Ok(RunOutcome::OutOfFuel)
+        ));
+        assert_eq!(vm.get_global("after").as_f64(), Some(1024.0));
+        assert!(matches!(
+            vm.resume_with_fuel(1022),
+            Ok(RunOutcome::Completed(_))
+        ));
+    }
+}
+
+#[test]
+fn array_traversal_accounts_for_the_outer_backedge_after_borrowing() {
+    let ibc = compile_js("new Array(2047).join(','); for(let i=0;i<2;++i) globalThis.i=i;");
+    for loaded in [false, true] {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 1023,
+            nested_overdraw_cap: 1,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let first = if loaded {
+            vm.load_module(ibc.clone()).unwrap();
+            vm.run_loaded_module_stepped()
+        } else {
+            vm.run_module_stepped(ibc.clone())
+        };
+        assert!(matches!(first, Ok(RunOutcome::OutOfFuel)));
+        // One unit paid for the join, one for the backedge that reached dispatch.
+        assert_eq!((vm.fuel_spent(), vm.nested_overdraw_used), (1025, 2));
+        assert!(matches!(vm.resume_with_fuel(2), Ok(RunOutcome::OutOfFuel)));
+        assert_eq!(vm.nested_overdraw_used, 0);
+        assert!(matches!(
+            vm.resume_with_fuel(1),
+            Ok(RunOutcome::Completed(_))
+        ));
+        assert_eq!((vm.fuel_spent(), vm.fuel_remaining()), (1025, 1));
+    }
+}

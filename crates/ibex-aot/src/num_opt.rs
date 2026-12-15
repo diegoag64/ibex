@@ -21,6 +21,62 @@ impl KnownNumPlan {
     }
 }
 
+/// Open a guarded block and leave its fallback to the ordinary instruction emitter.
+/// @ref LLP 0031.015#guard — only primitive Number pairs can skip boxing between operations.
+pub(crate) fn emit_numeric_run(out: &mut String, ctx: &EmitCtx<'_>, start: usize) -> Option<usize> {
+    use DecodedOp::*;
+    let fa = ctx.fa;
+    let arithmetic = |op| matches!(op, Add { .. } | Sub { .. } | Mul { .. } | Div { .. });
+    let call = |op| matches!(op, Call1 { .. } | CallThis1 { .. });
+    if !arithmetic(fa.insts[start].op) || (start > 0 && arithmetic(fa.insts[start - 1].op)) {
+        return None;
+    }
+    let len = fa.insts[start..]
+        .iter()
+        .take(17)
+        .take_while(|inst| arithmetic(inst.op))
+        .count();
+    let end = start + len;
+    if !(5..=16).contains(&len)
+        || !((start > 0 && call(fa.insts[start - 1].op))
+            || fa.insts.get(end).is_some_and(|inst| call(inst.op)))
+    {
+        return None;
+    }
+    let body = &fa.insts[start..end];
+    let mut inputs = RegSet::EMPTY;
+    let mut written = RegSet::EMPTY;
+    for inst in body {
+        let (reads, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        inputs.union_with(reads.difference(written));
+        written.union_with(defs);
+    }
+    if inputs.difference(ctx.num_plan.known_in[start]).is_empty() {
+        return None;
+    }
+    let guards = inputs
+        .iter()
+        .map(|r| format!("(r{r} < FIRST_TAG_BITS)"))
+        .collect::<Vec<_>>();
+    let _ = writeln!(
+        out,
+        "    if (__builtin_expect({}, 1)) {{ /* numeric run */",
+        guards.join(" & ")
+    );
+    for r in inputs.iter() {
+        let _ = writeln!(out, "        double _d{r} = u64_to_f64(r{r});");
+    }
+    for r in written.difference(inputs).iter() {
+        let _ = writeln!(out, "        double _d{r};");
+    }
+    crate::loop_opt::emit_unboxed_body(out, ctx.view, body, None, "        ");
+    for r in written.iter() {
+        let _ = writeln!(out, "        r{r} = f64_to_u64(_d{r});");
+    }
+    out.push_str("    } else {\n");
+    Some(end)
+}
+
 fn transfer_known_num(op: DecodedOp, in_set: RegSet, num_regs: u16) -> RegSet {
     let (_, defs) = op_use_def(op, num_regs);
     let mut out = in_set.difference(defs);

@@ -14,6 +14,8 @@ Which differences in [Chamois](https://github.com/tsapeta/chamois/tree/de271d8ed
 
 ## Outcome
 
+For the complete program see [the decisions and remaining gaps](#what-remains-worth-borrowing).
+
 Keep the bounded representation transition and the captured-limit AOT specialization. The important interaction is that the hottest sweep can use an unboxed loop only once both operands are dense numeric buffers. Changing just the compiler left the original program near baseline. This is a win for numerical JS on Linux. The canonical applications did not contain that hot loop. See the [measurements](#release-results) for the evidence and the adverse case.
 
 ## Evidence and limits
@@ -245,3 +247,48 @@ The saturating difference uses 1.5 times the first byte minus 0.5 times the seco
 All measured Ibex digests and fuel matched. All 18 full-output programs, including integer and channel-copy controls, matched interpreter bytes and fuel after one untimed pass. The [regression test](../crates/ibex-aot/tests/aot_fastpaths.rs) exercises the boundary cases with and without UBSan. Additional 1,025-element inputs covered vector lanes and remainders using unrestricted execution and grants of 1, 7, 17, 31 and 67. Targeting x86-64-v2 also exercised the original byte rounding. Clang reported widths four for blur and sixteen for luminance. A separate scalar differential across 20,971,520 inputs, including values near the Float32 overflow midpoint and subnormals, agreed with both previous conversions.
 
 Reusing the [three-binary comparison](#remaining-gap-with-chamois) on CPU 4 with 12 rounds, blur took 101 ms before, 40 ms after and 29 ms with Chamois. Grayscale took 225.5, 57 and 141 ms respectively. Chamois retains a smaller lead on blur. These results measure Linux x86-64. They say nothing about mobile speed.
+
+## Arithmetic across calls and progress inside calls
+
+The sixth [TypeScript AOT example](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisBench/TsAotBenchSuite.swift#L199-L243) exposed a different gap. Each iteration normalizes a three-vector, takes a dot product and clamps it. With one warmup and 32 timed calls to the 200,000-iteration loop, all four binaries returned 3693983.9853792186. Across 12 rounds on CPU 4 the initial Ibex build from the store experiment took 388 ms on JS and 398.5 ms on TS. Chamois 0.3.0 took 462 and 42 ms. That TS result merits investigation even though JS already competes.
+
+Chamois [guards entire numeric call chains](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/UnboxedNum.swift#L645-L687). Ibex already inlines the dot product, yet checks and boxes each intermediate around sqrt. The outer call takes six arguments and the callee makes two calls. Extending the existing three-argument leaf optimization alone cannot help. Try [local numeric guards](0031.015-numeric-runs.rfc.md) first. This tests whether keeping intermediate doubles earns its cost independently of any call substitution.
+
+A separate defect surfaced while checking full arrays with small fuel grants. Chamois [walks join elements synchronously](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisVM/Builtins.swift#L1435-L1457) with a rooted receiver. Ibex already does this until a fuel stop can replay the walk. The transferable property is observing every element once. [Stepped join](0031.016-stepped-array-join.rfc.md) adapts the existing bounded callback policy to this problem. Chamois supplies no solution for Ibex fuel accounting.
+
+The same observation applies to [Chamois searches](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisVM/Builtins.swift#L1525-L1590) and [reversal](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisVM/Builtins.swift#L1689-L1768). A search sees each index in order. A second partial reversal can undo prior swaps. Following the join review, try the [other generic traversals](0031.017-stepped-array-traversals.rfc.md) together. First preserve strict one-shot execution. A prototype with unconditional synchronous charges printed the join result with one unit of fuel before reporting the budget error.
+
+### Numeric run results
+
+Keep [0031.015](0031.015-numeric-runs.rfc.md#assessment). Compare against 0f8a96a, linking the same runtime, with 13 pairs per pinned CPU in alternating order. The percentage is the median of paired changes in elapsed time inside the workload. Distance uses the same iteration counts as shade and calls a six-argument JS helper computing the Euclidean distance between (i,20,7) and (8,−9,11). Write each squared difference as a product. Both programs include one warmup.
+
+| Workload | CPU 6 | CPU 10 | Extra text |
+|---|---:|---:|---:|
+| Shading TS | −15.7% | −18.1% | 688 bytes |
+| Shading JS | −17.0% | −18.5% | 688 bytes |
+| Distance JS | −26.6% | −15.5% | 656 bytes |
+
+Process CPU-time savings were 16.2–16.9% for shading and 17.4–17.5% for distance. Totals were 19,800,031 and 13,200,031 fuel respectively. The six application control binaries were byte-identical. On mixed-type distance, one nine-pair trial during concurrent builds showed 26.8% higher elapsed time when converting a string first. A full 13-pair recheck on CPU 6 gave −2.8%. With five timed calls on CPU 4, 21 pairs gave −1.4% on that string, +0.9% on a later string, −1.1% on an object with valueOf, and −0.3% on a string addition control. A shorter 19-pair check on CPU 8 had a noisy +8.8% object result, also absent from both original long runs.
+
+In a separate 12-round rotating comparison on CPU 8, median TS shading took 410 ms before, 330.5 ms after and 43 ms on Chamois 0.3.0. JS took 408, 348.5 and 495.5 ms respectively. The TS lead remains substantial. Bypassing the two inner calls in a diagnostic saved only about seven additional percentage points. A larger gain would need evidence for optimizing the outer call and loop together. No application in this set justifies adding a transitive guard graph yet.
+
+### Progress under small grants
+
+Keep [join](0031.016-stepped-array-join.rfc.md#assessment) and the [related traversals](0031.017-stepped-array-traversals.rfc.md#assessment) together. The transferable result is one ordered traversal. Ibex pays the original charges and uses its own host contract. A synchronous call can finish on credit and then owe many resumes. It still runs synchronously. Callers requiring short uninterrupted slices should bound the work passed to a single native call.
+
+The combined build on 560f03b, including the traversal fix, added 1,424–1,440 bytes of runtime text to the six controls. All six generated C files still matched exactly. On CPU 8, 13 paired trials against 0f8a96a saved 15.8% on TS shading, 18.9% on JS shading and 16.1% on distance.
+
+## What remains worth borrowing
+
+A final recheck against main at 98e4bf4 includes the independently landed [numeric store work](0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md#51-design). The [mixed point update](0031.010-numeric-field-updates.rfc.md#assessment) took 59 ms on 0f8a96a, 53 ms with this combined revision and 12 ms on Chamois. Medians cover 12 rotating rounds on CPU 8 with identical checksums. There is no new arithmetic guard in this loop. These results do not isolate the effect of the store work.
+
+The source comparison and timings support stopping here for this revision. These are the conditions for reopening the remaining candidates.
+
+| Area | Evidence or decision |
+|---|---|
+| Native data sharing | [Scoped transforms](0011.001-scoped-native-buffer-access.rfc.md#assessment), [page construction](0011.002-direct-page-publication.rfc.md#assessment) and [method bindings](0011.003-native-calls-and-declarations.rfc.md#assessment) cover the measured native handoffs. Next evidence should come from a Swift or Android app with a concrete lifetime and call pattern. [Transferring an arbitrary object graph](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisVM/VMSafety.swift#L308-L335) solves a different problem from sharing one backing allocation. |
+| Arrays, JSON and startup | Keep [the original JSON and reduction work](0008-chamois-inspired-fast-paths.rfc.md), [numeric storage and loop guards](#release-results) and [callback changes](#array-callback-results). Reopen cold cache deferral or a larger key predictor only on a measurable boot or collision cost. |
+| Checkpoints and branches | [The agent trials](#checkpoints-and-array-follow-ups) favor reusing a semi-space and restoring once. A different memory mapping needs a real fork workload that amortizes it. [Literal comparison and record trials](#dispatch-and-record-updates) separate wins from proposals that missed their gates. |
+| AOT loops | [Typed transforms](#typed-array-transform-trials) and [store conversion](#conversion-experiments) pay on arithmetic kernels. More index shapes require an actual hot loop. Chamois [rolls back private allocations in speculative loops](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/AllocLoopOpt.swift#L5-L24). Extending Ibex's existing leaf rollback to whole iterations needs an allocation-heavy application and proof that no published mutation or pause can be lost. |
+| Numeric call chains | [Local guards](#numeric-run-results) help both languages. Chamois's annotated result and the [point-update gap](0031.010-numeric-field-updates.rfc.md#assessment) remain useful targets if real application profiles implicate either. |
+| Platform integration | A separate JSI compatibility layer falls outside [the project scope](../rules/NOT-DOING.md). No mobile performance conclusion follows from the Linux data. |
