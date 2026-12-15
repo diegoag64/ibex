@@ -3,6 +3,85 @@
 
 use crate::hir::{HirFunction, HirOp, Terminator, ValId};
 
+// @ref LLP 0032.001#2.1 — propagate each distinct origin through cyclic
+// parameters before replacing anything. A second origin poisons all consumers,
+// even when it arrives through the other arm of a long backedge.
+pub(crate) fn fold_cycles(
+    hir: &HirFunction,
+    idom: &[Option<usize>],
+    keep: &[bool],
+    defs: &[Option<usize>],
+    replace: &mut [Option<ValId>],
+) -> bool {
+    #[derive(Copy, Clone, PartialEq)]
+    enum Origin {
+        Unknown,
+        Single(ValId),
+        Mixed,
+    }
+    use Origin::*;
+
+    // Adjacency lists in one allocation. BlockParam.idx can predate an
+    // earlier sweep, so pair the current parameters and edge arguments.
+    let mut first = vec![None; replace.len()];
+    let mut edges = Vec::new();
+    let mut work = Vec::new();
+    // Stop at the parameters used for fuel pauses. Loop motion needs the
+    // pair of header and body parameters intact to prove them invariant.
+    for b in hir.blocks.iter().skip(1).filter(|b| !b.params.is_empty() && !keep[b.id.0 as usize]) {
+        for args in crate::rules::incoming_args(hir, b.id) {
+            for (&p, &arg) in b.params.iter().zip(args) {
+                if arg == p {
+                    continue;
+                }
+                if matches!(hir.inst(arg).op, HirOp::BlockParam { block, .. }
+                    if block.0 != 0 && !keep[block.0 as usize])
+                {
+                    let head = &mut first[arg.0 as usize];
+                    edges.push((p, head.replace(edges.len())));
+                } else {
+                    work.push((p, Single(arg)));
+                }
+            }
+        }
+    }
+    let mut origins = vec![Unknown; replace.len()];
+    while let Some((p, input)) = work.pop() {
+        let old = &mut origins[p.0 as usize];
+        if *old == Mixed || *old == input {
+            continue;
+        }
+        *old = if *old == Unknown { input } else { Mixed };
+        let mut next = first[p.0 as usize];
+        while let Some(index) = next {
+            let (user, following) = edges[index];
+            work.push((user, *old));
+            next = following;
+        }
+    }
+
+    let mut changed = false;
+    for (bi, b) in hir.blocks.iter().enumerate().skip(1) {
+        if keep[bi] || idom[bi].is_none() {
+            continue;
+        }
+        for &p in &b.params {
+            let i = p.0 as usize;
+            if replace[i].is_none()
+                && let Single(source) = origins[i]
+                && let Some(db) = defs[source.0 as usize]
+                && db < bi
+                && crate::prove::dominates(idom, db, bi)
+                && hir.val_ty(p).repr == hir.val_ty(source).repr
+            {
+                replace[i] = Some(source);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Rewrite every occurrence of replaced SSA values across instructions, terminators, and deopts.
 pub fn apply_replacements(hir: &mut HirFunction, replace: &[Option<ValId>]) {
     // @ref LLP 0032.001#2.1 — forwarding through a series of stores can
@@ -299,6 +378,63 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::hir::{DeoptState, ValueType};
+
+    #[test]
+    fn loop_parameters_need_one_origin_on_every_arm() {
+        // With two distinct inputs the conflict can take the entire cycle
+        // to reach the first block. The snapshot must keep the original phi.
+        for mixed in [true, false] {
+            let mut h = HirFunction::new(0, 2, 0);
+            let entry = h.new_block(0);
+            let tag = ValueType::ANY_TAGGED;
+            let x = h.emit(entry, 0, tag, HirOp::EntryReg(0));
+            let y = h.emit(entry, 0, tag, HirOp::EntryReg(1));
+            let cond = h.emit(entry, 0, ValueType::UNBOXED_BOOL, HirOp::ToTruthy(x));
+            let blocks: Vec<_> = (1..=24).map(|pc| h.new_block(pc)).collect();
+            let params: Vec<_> = blocks.iter().map(|&b| h.add_block_param(b, tag)).collect();
+            h.blocks[0].term = Terminator::Jump {
+                target: blocks[0],
+                args: vec![x],
+                is_backedge: false,
+            };
+            for i in 0..blocks.len() - 1 {
+                let target = blocks[i + 1];
+                h.blocks[i + 1].term = Terminator::Branch {
+                    cond,
+                    then_bb: target,
+                    then_args: vec![params[i]],
+                    then_backedge: false,
+                    else_bb: target,
+                    else_args: vec![if mixed && i == 22 { y } else { params[i] }],
+                    else_backedge: false,
+                };
+            }
+            h.blocks[24].term = Terminator::Jump {
+                target: blocks[0],
+                args: vec![params[23]],
+                is_backedge: true,
+            };
+            let snapshot = h.add_deopt(DeoptState {
+                bc_pc: 1,
+                reg_map: vec![(0, params[0])],
+            });
+            h.emit(
+                blocks[0],
+                1,
+                ValueType::UNBOXED_F64,
+                HirOp::GuardNum {
+                    val: params[0],
+                    deopt: snapshot,
+                },
+            );
+            crate::rules::run_rules(&mut h);
+            assert_eq!(
+                h.deopts[snapshot as usize].reg_map,
+                [(0, if mixed { params[0] } else { x })]
+            );
+            crate::check::check_hir(&h).unwrap();
+        }
+    }
 
     #[test]
     fn long_replacements_reach_instructions_returns_and_snapshots() {

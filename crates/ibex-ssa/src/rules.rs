@@ -52,7 +52,7 @@ fn simplify_single_pred_params(hir: &mut HirFunction, children: &[Vec<usize>]) -
 }
 
 /// Predecessors are unique by block, but each arm contributes its own phi inputs.
-fn incoming_args(hir: &HirFunction, target: BlockId) -> impl Iterator<Item = &[ValId]> {
+pub(crate) fn incoming_args(hir: &HirFunction, target: BlockId) -> impl Iterator<Item = &[ValId]> {
     hir.blocks[target.0 as usize].preds.iter().flat_map(move |pred| {
         match &hir.blocks[pred.0 as usize].term {
             Terminator::Jump { args, .. } => [Some(args.as_slice()), None],
@@ -91,7 +91,7 @@ fn definition_blocks(hir: &HirFunction) -> Vec<Option<usize>> {
 // across nested `if/else` diamonds inside loops (e.g. Delaunator `_step` and `_legalize`, where
 // `triangles`, `halfedges`, `points`, `pow` previously copied through 14 block params per merge,
 // preventing LICM & `promote_gc_free_ta_loops` from seeing they were loop-invariant!).
-fn simplify_trivial_block_params(hir: &mut HirFunction, idom: &[Option<usize>], lazy: bool) -> bool {
+fn simplify_trivial_block_params(hir: &mut HirFunction, idom: &[Option<usize>], lazy: bool, cycles: bool) -> bool {
     let nvals = hir.val_to_inst.len();
     // Most later passes have no identical incoming arguments. Wait for a
     // candidate before indexing the live definitions in every block.
@@ -138,6 +138,15 @@ fn simplify_trivial_block_params(hir: &mut HirFunction, idom: &[Option<usize>], 
             }
         }
     }
+    if cycles && hir.blocks.iter().any(|b| {
+        let Terminator::Jump { target, args, is_backedge: true } = &b.term else { return false };
+        args.iter().zip(&hir.blocks[target.0 as usize].params).any(|(&arg, &p)| {
+            arg != p && matches!(hir.inst(arg).op, HirOp::BlockParam { .. })
+        })
+    }) {
+        let defs = defs.get_or_insert_with(|| definition_blocks(hir));
+        changed |= crate::rules_phi::fold_cycles(hir, idom, &is_branch_backedge_target, defs, &mut replace);
+    }
     if changed {
         apply_replacements(hir, &replace);
     }
@@ -182,7 +191,7 @@ pub(crate) fn run_with_dominators(
     for pass in 0..6 {
         let mut changed = pass == 0 && single;
         if let Some((idom, _)) = dom {
-            changed |= simplify_trivial_block_params(hir, idom, sweep.reuse());
+            changed |= simplify_trivial_block_params(hir, idom, sweep.reuse(), pass == 0);
             // Only tagged parameters are candidates for numeric or boolean promotion.
             if !sweep.reuse() || hir.blocks.iter().skip(1)
                 .any(|b| b.param_types.iter().any(|ty| ty.repr == Repr::Tagged))

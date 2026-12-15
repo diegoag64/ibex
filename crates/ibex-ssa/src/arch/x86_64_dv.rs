@@ -210,53 +210,21 @@ impl<'a> X64Emitter<'a> {
             X64Asm::new(&mut self.buf).mov_mr32_sib(R_CAGE, SCR2, 1, offset, SCR0);
             return;
         }
-        let lbl_wb = self.buf.new_label();
         let lbl_wb_done = self.buf.new_label();
+        // @ref LLP 0032.002#2.4 — PackSv itself must remain allocation-free.
+        // On a miss it preserves the value and the checked backing offset.
+        let box_value = self.buf.new_label();
         self.emit_pack_sv_scr0();
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::E, dlbl);
+            a.jcc(Cc::E, box_value);
             a.mov_mr32_sib(R_CAGE, SCR2, 1, offset, SCR0);
-            // Skip write barrier completely for non-pointer SmallValues (SMI / immediate / symbol)!
-            a.mov32_rr(SCR1, SCR0);
-            a.and32_ri(SCR1, SV_TAG_MASK);
-            a.cmp32_ri(SCR1, SV_TAG_SMI as i32);
-            a.jcc(Cc::E, lbl_wb_done);
-            a.cmp32_ri(SCR1, SV_TAG_IMMEDIATE as i32);
-            a.jcc(Cc::E, lbl_wb_done);
-            a.cmp32_ri(SCR1, SV_TAG_SYM_OR_CAP as i32);
-            a.jcc(Cc::E, lbl_wb_done);
-            // Generational write barrier on `ov_off` (`SCR2`)!
-            a.mov32_rr(SCR1, SCR2);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
-            a.sub32_rr(SCR1, SCR3);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
-            a.cmp32_rr(SCR1, SCR3);
-            a.jcc(Cc::B, lbl_wb_done);
-            a.mov32_rr(SCR1, SCR0);
-            a.and32_ri(SCR1, !7u32);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
-            a.sub32_rr(SCR1, SCR3);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
-            a.cmp32_rr(SCR1, SCR3);
-            a.jcc(Cc::Ae, lbl_wb_done);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
-            a.test32_ri(SCR1, 1u32 << 14); // FLAG_REMEMBERED
-            a.jcc(Cc::Ne, lbl_wb_done);
-            a.jmp(lbl_wb);
         }
-        self.buf.set_section(Section::Far);
-        self.buf.bind(lbl_wb);
-        self.emit_save_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rr(Gpr::Rdi, R_VM);
-            a.mov32_rr(Gpr::Rsi, SCR2);
-        }
-        self.emit_call_helper(JitHelperId::SlowWriteBarrier);
-        self.emit_restore_alloc_caller_gprs();
-        X64Asm::new(&mut self.buf).jmp(lbl_wb_done);
+        self.emit_slot_barrier(lbl_wb_done);
+        self.buf.bind(box_value);
+        self.box_number(super::x86_64_slots::BoxTarget::CheckedStorage(offset), lbl_wb_done);
+        X64Asm::new(&mut self.buf).jmp(dlbl);
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_wb_done);
     }

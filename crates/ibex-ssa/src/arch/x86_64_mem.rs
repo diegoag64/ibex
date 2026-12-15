@@ -762,7 +762,7 @@ impl<'a> X64Emitter<'a> {
         if (selected || numeric) && matches!(self.hir.inst(obj).op, HirOp::GuardObjShape { .. })
             && std::env::var_os("IBEX_JIT_NO_FIELD_BOX").is_none()
         {
-            self.box_number(Some(slot), lbl_wb_done);
+            self.box_number(super::x86_64_slots::BoxTarget::Inline(slot), lbl_wb_done);
         }
         self.emit_save_alloc_caller_gprs();
         {
@@ -785,7 +785,7 @@ impl<'a> X64Emitter<'a> {
         self.buf.bind(lbl_wb_done);
     }
 
-    fn emit_slot_barrier(&mut self, lbl_wb_done: super::Label) {
+    pub(super) fn emit_slot_barrier(&mut self, lbl_wb_done: super::Label) {
         {
             let mut a = X64Asm::new(&mut self.buf);
             // Skip write barrier completely when the written `SmallValue` is NOT a heap pointer
@@ -1282,7 +1282,7 @@ impl<'a> X64Emitter<'a> {
             if let Some(label) = boxed {
                 a.buf.set_section(Section::Far);
                 a.buf.bind(label);
-                self.box_number(None, lbl_done);
+                self.box_number(super::x86_64_slots::BoxTarget::CheckedStorage(UPVAL_OFF_VALUE as i32), lbl_done);
             }
         } else {
             self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::StoreCell, SCR1);

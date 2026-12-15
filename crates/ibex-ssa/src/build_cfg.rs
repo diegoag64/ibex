@@ -344,6 +344,14 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
         {
             return true;
         }
+        // @ref LLP 0032.002#2.2 — recheck the field reads after lowering.
+        if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+            && insts.len() <= 64 && pre_unsupported_ops == 0 && pre_compute_ops >= 2
+            && (1..=4).contains(&pre_call_ops) && byte_comparisons != 0
+            && insts.iter().any(|d| matches!(d.op, DecodedOp::Call1 { .. }))
+        {
+            return true;
+        }
         // Keep non-computational glue, such as object literal factories, in dispatch.
         let mut pre_ta_or_idx_ops = 0usize;
         for di in insts {
@@ -1166,6 +1174,15 @@ pub(crate) fn is_hir_worth_compiling(
         && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v)
             if matches!(hir.inst(v).op, HirOp::CallProp { obj, .. }
                 if matches!(hir.inst(obj).op, HirOp::LoadObjSlot { .. }))))
+    {
+        return true;
+    }
+    if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+        && !has_native_loop && !hir.has_exc_handlers && code_len <= 256
+        && (1..=4).contains(&call_ops) && helper_ops == call_ops
+        && native_ops >= call_ops + 2 && pure_compute_ops >= 2
+        && hir.insts.iter().any(|i| !i.dead && matches!(&i.op, HirOp::Call { args, .. }
+            if matches!(args.as_slice(), [v] if matches!(hir.inst(*v).op, HirOp::LoadObjSlot { .. }))))
     {
         return true;
     }

@@ -34,6 +34,11 @@ fn integral(hir: &crate::hir::HirFunction, v: ValId, depth: u8) -> bool {
     }
 }
 
+pub(super) enum BoxTarget {
+    Inline(u16),
+    CheckedStorage(i32),
+}
+
 impl X64Emitter<'_> {
     // @ref LLP 0032.001#2.1 — keep the boxed path adjacent to field
     // arithmetic. Both tags and the original replay point remain live.
@@ -53,12 +58,12 @@ impl X64Emitter<'_> {
     // @ref LLP 0001#3.2 — fresh boxes need no barrier for a nursery
     // receiver or an already remembered cell. On a field miss preserve
     // both tagged operands. A cell miss reloads them for SlowStoreCell.
-    pub(super) fn box_number(&mut self, field: Option<u16>, done: super::Label) {
+    pub(super) fn box_number(&mut self, target: BoxTarget, done: super::Label) {
         use super::x86_64::R_VM;
         let mut a = X64Asm::new(&mut self.buf);
         let miss = a.buf.new_label();
-        if field.is_none() {
-            // Cell packing leaves the checked offset in SCR2 and value in SCR0.
+        if matches!(target, BoxTarget::CheckedStorage(_)) {
+            // Cell and overflow stores pass checked storage in SCR2 and value in SCR0.
             a.mov32_rr(SCR1, SCR2);
             a.mov_rr(SCR2, SCR0);
             a.mov32_rr(SCR0, SCR1);
@@ -74,7 +79,7 @@ impl X64Emitter<'_> {
         a.test32_rr(SCR1, SCR1);
         a.jcc(Cc::Ne, miss);
         let ready = a.buf.new_label();
-        if field.is_none() {
+        if matches!(target, BoxTarget::CheckedStorage(_)) {
             a.mov_rm32_sib(SCR1, R_CAGE, SCR0, 1, 0);
             a.test32_ri(SCR1, ibex_heap::FLAG_REMEMBERED);
             a.jcc(Cc::Ne, ready);
@@ -85,14 +90,15 @@ impl X64Emitter<'_> {
         a.mov_rm32(SCR1, R_VM, VM_OFF_NURSERY_SIZE as i32);
         a.cmp32_rr(SCR3, SCR1);
         a.jcc(Cc::Ae, miss);
-        let offset = if let Some(slot) = field {
-            a.mov32_rr(SCR3, SCR0);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR3, 1, 0);
-            a.test32_ri(SCR1, C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | ibex_heap::FLAG_NON_EXTENSIBLE);
-            a.jcc(Cc::Ne, miss);
-            OBJ_OFF_SLOTS as i32 + i32::from(slot) * 4
-        } else {
-            UPVAL_OFF_VALUE as i32
+        let offset = match target {
+            BoxTarget::Inline(slot) => {
+                a.mov32_rr(SCR3, SCR0);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR3, 1, 0);
+                a.test32_ri(SCR1, C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | ibex_heap::FLAG_NON_EXTENSIBLE);
+                a.jcc(Cc::Ne, miss);
+                OBJ_OFF_SLOTS as i32 + i32::from(slot) * 4
+            }
+            BoxTarget::CheckedStorage(offset) => offset,
         };
         a.buf.bind(ready);
         a.mov_rm32(SCR1, R_VM, VM_OFF_NURSERY_PTR as i32);
