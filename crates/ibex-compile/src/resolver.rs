@@ -126,6 +126,13 @@ pub trait ModuleResolver {
         None
     }
 
+    /// Optional hook for relocatable closed graphs. It takes an entry-relative
+    /// path (empty for the entry) and either fills a CommonJS record supplied
+    /// as a second argument or returns an import.meta object. No loader access.
+    fn packaged_location(&self, _id: &str) -> Option<(&'static str, String)> {
+        None
+    }
+
     /// A host can identify a file by URL until syntax detection selects
     /// CommonJS. Its require cache then uses the physical filename.
     fn commonjs_filename<'a>(&'a self, id: &'a str) -> &'a str {
@@ -1085,6 +1092,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     &live_exports,
                 )?;
                 plan.source_loader = registration;
+                plan.packaged_location = resolver
+                    .as_deref()
+                    .and_then(|r| r.packaged_location(&live_nodes[id].id));
                 plan.freeze_cjs_exports = self
                     .opts
                     .package_policy

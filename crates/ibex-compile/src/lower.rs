@@ -871,9 +871,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         } else if symbol.is_none() && self.analysis.is_cjs && name == "module" {
             self.load_synth(dst, SynthId::CjsModule)?;
         } else if symbol.is_none()
-            && self.analysis.is_cjs
-            && self.analysis.source_loader.is_some()
-            && matches!(name, "require" | "__filename" | "__dirname")
+            && self.analysis.cjs_binding(name) == Some(SynthId::CjsModule)
         {
             let prop = match name {
                 "__filename" => "filename",
@@ -1420,6 +1418,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub(crate) fn init_import_meta(&mut self) -> Result<()> {
         let meta_reg = self.synth_locals[&SynthId::ImportMeta];
+        if self.analysis.packaged_location.is_some() {
+            return self.emit_packaged_location(meta_reg, None);
+        }
         let mark = self.mark();
         // @ref LLP 0019.003#6-source-loader — only the host knows the process entry.
         if let Some(hook) = self.analysis.source_loader {

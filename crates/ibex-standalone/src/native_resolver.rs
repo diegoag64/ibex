@@ -469,51 +469,12 @@ impl StandaloneResolver {
     }
 }
 
-fn preprocess_source(raw: &str, path: &Path, is_entry: bool, mode: &GraphMode) -> String {
-    // Strip leading shebang while preserving line count for stack traces
-    let mut src = if raw.starts_with("#!") {
-        match raw.find('\n') {
-            Some(nl) => format!("\n{}", &raw[nl + 1..]),
-            None => String::new(),
-        }
+fn preprocess_source(raw: &str) -> String {
+    // Preserve line numbers. The compiler handles import.meta as syntax.
+    if raw.starts_with("#!") {
+        raw.find('\n').map_or_else(String::new, |nl| raw[nl..].to_string())
     } else {
         raw.to_string()
-    };
-
-    if matches!(mode, GraphMode::Closed) && src.contains("import.meta.main") {
-        let repl = if is_entry {
-            "(!globalThis.__ibex_snapshotting)"
-        } else {
-            "false"
-        };
-        src = src.replace("import.meta.main", repl);
-    }
-    // @ref LLP 0019.003#6-source-loader — source files use the compiler's real file
-    // URLs, so createRequire(import.meta.url) resolves relative to nested ESM callers.
-    if matches!(mode, GraphMode::Closed) && src.contains("import.meta.url") {
-        let repl = if is_entry {
-            "globalThis.__ibex_main_url".to_string()
-        } else {
-            let base = path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "mod.js".to_string());
-            format!("{:?}", format!("file:///$ibex/mod/{base}"))
-        };
-        src = src.replace("import.meta.url", &repl);
-    }
-    src
-}
-
-// @ref LLP 0019.003#3-built-in-identity-and-discovery — let the compiler decide from
-// syntax unless preprocess_source will erase the only ESM marker.
-fn ambiguous_format(mode: &GraphMode, raw: &str) -> ModuleFormat {
-    if matches!(mode, GraphMode::Closed)
-        && (raw.contains("import.meta.url") || raw.contains("import.meta.main"))
-    {
-        ModuleFormat::Esm
-    } else {
-        ModuleFormat::Unambiguous
     }
 }
 
@@ -535,12 +496,7 @@ pub(crate) fn package_type(found: &oxc_resolver::Resolution) -> Option<ModuleTyp
     Some(kind)
 }
 
-fn classify_module_format(
-    mode: &GraphMode,
-    path: &Path,
-    module_type: Option<ModuleType>,
-    raw: &str,
-) -> ModuleFormat {
+fn classify_module_format(path: &Path, module_type: Option<ModuleType>) -> ModuleFormat {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -555,7 +511,7 @@ fn classify_module_format(
         Some(ModuleType::Module) => ModuleFormat::Esm,
         Some(ModuleType::CommonJs) => ModuleFormat::Cjs,
         Some(ModuleType::Json) => ModuleFormat::Json,
-        _ => ambiguous_format(mode, raw),
+        _ => ModuleFormat::Unambiguous,
     }
 }
 
@@ -565,6 +521,25 @@ impl ModuleResolver for StandaloneResolver {
     // @ref LLP 0019.003#6-source-loader — opt in only from trusted source execution.
     fn source_loader(&self) -> Option<&'static str> {
         (!matches!(self.mode, GraphMode::Closed)).then_some(SOURCE_LOADER)
+    }
+
+    // @ref LLP 0019.003#6-source-loader — keep the directory layout of packaged
+    // files relative to the entry, including dependencies above its directory.
+    fn packaged_location(&self, id: &str) -> Option<(&'static str, String)> {
+        let path = Path::new(id);
+        if !matches!(self.mode, GraphMode::Closed) || !path.is_absolute() {
+            return None;
+        }
+        let relative = if path == self.entry_canon {
+            String::new()
+        } else {
+            let dir = self.entry_canon.parent()?;
+            let base = dir.ancestors().find(|base| path.starts_with(base))?;
+            let up = "../".repeat(dir.strip_prefix(base).ok()?.components().count());
+            let tail = path.strip_prefix(base).ok()?.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+            format!("{up}{tail}")
+        };
+        Some(("__ibex_bundle_location", relative))
     }
 
     fn commonjs_filename<'a>(&'a self, id: &'a str) -> &'a str {
@@ -688,8 +663,8 @@ impl StandaloneResolver {
             }
             if let Some((id, raw)) = &self.inline_entry {
                 let id = id.clone();
-                let format = self.inline_format.unwrap_or_else(|| ambiguous_format(&self.mode, raw));
-                let src = preprocess_source(raw, &self.entry_canon, true, &self.mode);
+                let format = self.inline_format.unwrap_or(ModuleFormat::Unambiguous);
+                let src = preprocess_source(raw);
                 self.total_source_bytes += src.len();
                 self.local_modules += 1;
                 self.scan_source_features(&src);
@@ -720,8 +695,8 @@ impl StandaloneResolver {
             } else {
                 None
             };
-            let fmt = classify_module_format(&self.mode, &self.entry_canon, module_type, &raw);
-            let src = preprocess_source(&raw, &self.entry_canon, true, &self.mode);
+            let fmt = classify_module_format(&self.entry_canon, module_type);
+            let src = preprocess_source(&raw);
             self.total_source_bytes += src.len();
             self.local_modules += 1;
             self.scan_source_features(&src);
@@ -1039,7 +1014,7 @@ throw err;"#
         } else {
             resolution.module_type()
         };
-        let format = classify_module_format(&self.mode, &resolved_path, kind, &raw);
+        let format = classify_module_format(&resolved_path, kind);
 
         // @ref LLP 0019.003#6-source-loader — a bundler hint cannot
         // suppress execution of a source import, including CLI bootstraps.
@@ -1050,8 +1025,7 @@ throw err;"#
         let src = if format == ModuleFormat::Json {
             raw
         } else {
-            let is_entry = resolved_path == self.entry_canon;
-            let s = preprocess_source(&raw, &resolved_path, is_entry, &self.mode);
+            let s = preprocess_source(&raw);
             self.scan_source_features(&s);
             s
         };

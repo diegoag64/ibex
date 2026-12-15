@@ -204,6 +204,25 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0019.003#6-source-loader — closed graphs bind paths at launch.
+    pub(crate) fn emit_packaged_location(&mut self, dst: u8, record: Option<u8>) -> Result<()> {
+        let Some((hook, relative)) = &self.analysis.packaged_location else {
+            return Ok(());
+        };
+        let mark = self.mark();
+        let create = self.alloc()?;
+        self.get_global(create, hook)?;
+        let path = self.alloc()?;
+        self.string(path, relative);
+        if let Some(module) = record {
+            self.emit(Opcode::Call2, &[dst, create, path, module]);
+        } else {
+            self.emit(Opcode::Call1, &[dst, create, path]);
+        }
+        self.release(mark);
+        Ok(())
+    }
+
     /// Initialize CJS `module` and `exports` synthetic bindings at the entry of a CJS module.
     pub(crate) fn init_cjs_bindings(&mut self) -> Result<()> {
         let mark = self.mark();
@@ -218,6 +237,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, mod_idx]);
         self.store_synth(SynthId::CjsModule, mod_obj)?;
         let exp_obj = self.alloc()?;
+        self.emit_packaged_location(exp_obj, Some(mod_obj))?;
         self.get_id(exp_obj, mod_obj, "exports")?;
         self.store_synth(SynthId::CjsExports, exp_obj)?;
         self.release(mark);
@@ -243,6 +263,10 @@ impl<'a> Lower<'_, '_, 'a> {
         let mod_obj = self.alloc()?;
         self.load_synth(mod_obj, SynthId::CjsModule)?;
         let exp = self.alloc()?;
+        if self.analysis.packaged_location.is_some() {
+            self.emit(Opcode::LoadTrue, &[exp]);
+            self.put_id(mod_obj, "loaded", exp)?;
+        }
         self.get_id(exp, mod_obj, "exports")?;
 
         // If `exp` is an object or function, copy its own enumerable properties into `ns`.

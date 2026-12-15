@@ -503,6 +503,105 @@ fn run_with_files(name: &str, script: &str, files: &[(&str, &str)]) {
     }
 }
 
+// @ref LLP 0019.003#6-source-loader — the executable can move after the graph is closed.
+#[test]
+fn packaged_module_paths_follow_the_executable() {
+    use std::fs;
+    let dir = TempDir::new("relocate");
+    let src = dir.path().join("src");
+    let out = dir.path().join("out # é");
+    for root in [&src, &out] {
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(root.join("lib/data.txt"), "sidecar").unwrap();
+    }
+    fs::write(src.join("package.json"), "{}").unwrap();
+    fs::write(
+        src.join("lib/helper.js"),
+        r#"const fs = require("node:fs");
+const assert = require("node:assert/strict");
+assert.equal(module.loaded, false);
+module.exports = dir => {
+  assert.equal(module.loaded, true);
+  assert.equal(module.id, __filename);
+  assert.equal(__filename, dir + "/lib/helper.js");
+  assert.equal(__dirname, dir + "/lib");
+  assert.equal(((__filename) => __filename)("shadow"), "shadow");
+  assert.equal(typeof __dirname, "string");
+  assert.equal(fs.readFileSync(__dirname + "/data.txt", "utf8"), "sidecar");
+  return "import.meta.url import.meta.main";
+};"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.cjs"),
+        r#"const assert = require("node:assert/strict");
+assert.equal(require.main, module);
+assert.equal(module.id, ".");
+assert.equal(module.filename, __filename);
+assert.equal(module.path, __dirname);
+assert.equal(__filename, require("node:fs").realpathSync(process.argv[1]));
+process.argv[1] = "ignored";
+const check = require("./lib/helper.js");
+assert.equal(check(__dirname), "import." + "meta.url import." + "meta.main");
+console.log("ok");"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("lib/helper.mjs"),
+        "export const meta = import.meta;",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.mjs"),
+        r#"import assert from "node:assert/strict";
+import {realpathSync} from "node:fs";
+import {pathToFileURL} from "node:url";
+import {meta} from "./lib/helper.mjs";
+import check from "./lib/helper.js";
+export function main() {
+  assert.equal(import.meta.main, true);
+  assert.equal(meta.main, false);
+  assert.equal(import.meta.filename, realpathSync(process.argv[1]));
+  assert.equal(import.meta.url, pathToFileURL(import.meta.filename).href);
+  assert.equal(import.meta.resolve("./lib/helper.mjs"), meta.url);
+  assert.equal(import.meta.resolve("fs"), "node:fs");
+  assert.equal(meta.filename, import.meta.dirname + "/lib/helper.mjs");
+  assert.equal(meta.dirname, import.meta.dirname + "/lib");
+  assert.equal(check(import.meta.dirname), "import." + "meta.url import." + "meta.main");
+  console.log("ok");
+}
+if (import.meta.main) main();"#,
+    )
+    .unwrap();
+    let mut apps = Vec::new();
+    for (name, entry, snapshot) in [
+        ("commonjs", "main.cjs", false),
+        ("module", "main.mjs", false),
+        ("snapshot", "main.mjs", true),
+    ] {
+        let mut cmd = Command::new(ibex_bin());
+        cmd.args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")]);
+        if snapshot {
+            cmd.arg("--snapshot");
+        }
+        let exe = src.join(name);
+        let build = cmd.arg(src.join(entry)).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{name}: {build:?}");
+        fs::rename(exe, out.join(name)).unwrap();
+        apps.push(out.join(name));
+    }
+    fs::remove_dir_all(src).unwrap();
+    for app in apps {
+        let result = Command::new(&app)
+            .current_dir(dir.path())
+            .env("IBEX_GC_STRESS", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success() && result.stderr.is_empty(), "{app:?}: {result:?}");
+        assert_eq!(result.stdout, b"ok\n");
+    }
+}
+
 // @ref LLP 0019.003#47-node-and-web-streams — order errors as well as values in both hosts.
 #[test]
 fn concurrent_readable_operators() {

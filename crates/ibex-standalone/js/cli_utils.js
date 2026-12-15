@@ -1405,6 +1405,50 @@ export function init(host, handle, listenerAccess, comparisons) {
       dir = up;
     }
   }
+  // @ref LLP 0019.003#6-source-loader — a closed graph can locate adjacent
+  // files without gaining a runtime source loader. Pin the entry before user
+  // code can change cwd or process.argv, including on snapshot restore.
+  const entryPath = () => proc.argv[1] ? pathResolve(proc.argv[1]) : "/$ibex/entry";
+  let bundleEntry = entryPath();
+  const pending = [];
+  handle._ctx.refreshBundlePaths = () => {
+    bundleEntry = entryPath();
+    for (const bind of pending) bind();
+    pending.length = 0;
+  };
+  Object.defineProperty(globalThis, "__ibex_bundle_location", {
+    value(relative, record) {
+      const target = record || Object.create(null);
+      let url;
+      function bind() {
+        const filename = relative ? pathResolve(pathDirname(bundleEntry), relative) : bundleEntry;
+        const dirname = pathDirname(filename);
+        if (record) {
+          Object.assign(record, { filename, path:dirname, id:relative ? filename : "." });
+        } else {
+          url = handle._ctx.pathToFileURL(filename).href;
+          Object.assign(target, { dirname, filename, main:!relative && !globalThis.__ibex_snapshotting, url });
+        }
+      }
+      bind();
+      if (globalThis.__ibex_snapshotting) pending.push(bind);
+      if (record) {
+        record.loaded = false;
+      } else {
+        target.resolve = function resolve(specifier) {
+          const spec = String(specifier);
+          if (spec.startsWith("node:")) return spec;
+          if (isBuiltin(spec)) return "node:" + spec;
+          if (/^[a-z][a-z\d+.-]*:/i.test(spec) || /^\.{0,2}\//.test(spec))
+            return new URL(spec, url).href;
+          throw Object.assign(new Error("Cannot resolve package '" + spec + "' in a closed bundle"),
+            {code:"ERR_MODULE_NOT_FOUND"});
+        };
+      }
+      return target;
+    }
+  });
+
   handle._ctx.nodeModulePaths = nodeModulePaths;
   Module._nodeModulePaths = dir => {
     if (typeof dir !== "string") throw argumentTypeError("paths[0]", "string", dir);

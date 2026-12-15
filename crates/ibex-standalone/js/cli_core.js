@@ -1371,11 +1371,11 @@ export function init(host, standalone, buffers, createEvents) {
     if (waitingForWorkerEntry && proc.exitCode === undefined) code = proc.exitCode = 13;
     proc.emit("exit", code);
   }
-
   function refreshRuntime() {
     handle._ctx.restoreContext?.();
     osInfo = host.osInfo();
     refreshProcess();
+    handle._ctx.refreshBundlePaths?.();
     readonly(versions, "ibex", osInfo.ibexVersion);
     globalThis.__ibex_main_url = handle._ctx.pathToFileURL && proc.argv[1]
       ? handle._ctx.pathToFileURL(proc.argv[1]).href

@@ -152,6 +152,7 @@ pub(crate) struct ModulePlan {
     /// True if this module is lowered as strict CommonJS (`ModuleFormat::Cjs`).
     pub is_cjs: bool,
     pub source_loader: Option<&'static str>,
+    pub packaged_location: Option<(&'static str, String)>,
     /// When true, freeze CJS `module.exports` and `module` on export bridge completion.
     pub freeze_cjs_exports: bool,
     /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span -> `(dep_mod, kind)`).
@@ -330,6 +331,7 @@ pub(crate) struct Analysis<'a> {
     pub is_cjs: bool,
     pub cjs_main: Option<usize>,
     pub source_loader: Option<&'static str>,
+    pub packaged_location: Option<(&'static str, String)>,
     pub freeze_cjs_exports: bool,
     pub cjs_requires: HashMap<Span, (usize, CjsDepKind)>,
     pub jsx_runtime_mod: Option<usize>,
@@ -370,12 +372,15 @@ pub(crate) struct Analysis<'a> {
 
 impl<'a> Analysis<'a> {
     pub(crate) fn cjs_binding(&self, name: &str) -> Option<SynthId> {
+        if !self.is_cjs {
+            return None;
+        }
         match name {
-            "require" if self.is_cjs && self.source_loader.is_none() => Some(SynthId::ModulesArray),
-            "exports" if self.is_cjs => Some(SynthId::CjsExports),
-            "module" if self.is_cjs => Some(SynthId::CjsModule),
-            "require" | "__filename" | "__dirname"
-                if self.is_cjs && self.source_loader.is_some() =>
+            "require" if self.source_loader.is_none() => Some(SynthId::ModulesArray),
+            "exports" => Some(SynthId::CjsExports),
+            "module" | "require" => Some(SynthId::CjsModule),
+            "__filename" | "__dirname"
+                if self.source_loader.is_some() || self.packaged_location.is_some() =>
             {
                 Some(SynthId::CjsModule)
             }
@@ -391,55 +396,26 @@ impl<'a> Analysis<'a> {
         dynamic_function: bool,
     ) -> Result<Self> {
         let is_module = module_plan.is_some();
-        let (
-            module_id,
+        let ModulePlan {
+            mod_id: module_id,
             num_modules,
             module_url,
-            module_imports,
-            raw_exports,
-            module_static_deps,
-            module_dynamic_imports,
-            plan_is_async,
+            imports: module_imports,
+            exports: raw_exports,
+            static_deps: module_static_deps,
+            dynamic_imports: module_dynamic_imports,
+            is_async: plan_is_async,
             is_cjs,
             source_loader,
+            packaged_location,
             freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
             injected_globals,
-        ) = match module_plan {
-            Some(p) => (
-                p.mod_id,
-                p.num_modules,
-                p.module_url,
-                p.imports,
-                p.exports,
-                p.static_deps,
-                p.dynamic_imports,
-                p.is_async,
-                p.is_cjs,
-                p.source_loader,
-                p.freeze_cjs_exports,
-                p.cjs_requires,
-                p.jsx_runtime_mod,
-                p.injected_globals,
-            ),
-            None => (
-                0,
-                0,
-                fallback_url,
-                HashMap::new(),
-                Vec::new(),
-                Vec::new(),
-                HashMap::new(),
-                false,
-                false,
-                None,
-                false,
-                HashMap::new(),
-                None,
-                HashMap::new(),
-            ),
-        };
+        } = module_plan.unwrap_or_else(|| ModulePlan {
+            module_url: fallback_url,
+            ..ModulePlan::default()
+        });
         let (scoping, nodes) = semantic.into_scoping_and_nodes();
         let root = scoping.root_scope_id();
         let mut functions = vec![Unit::Script(program)];
@@ -597,6 +573,7 @@ impl<'a> Analysis<'a> {
             cjs_main: None,
             is_cjs,
             source_loader,
+            packaged_location,
             freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
@@ -1063,6 +1040,9 @@ impl<'a> Analysis<'a> {
                 "importFile",
                 "importMeta",
             ]);
+        }
+        if let Some((hook, _)) = &self.packaged_location {
+            self.add_atoms([*hook, "filename", "path", "loaded"]);
         }
         if self.is_cjs {
             self.add_synth(SynthId::CjsModule, 0, true);
