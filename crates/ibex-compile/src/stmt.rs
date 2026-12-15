@@ -1,6 +1,7 @@
 //! Structured statements become labeled control flow; abrupt completion crosses finally pads.
 
 use ibex_bc::Opcode;
+use ibex_bc::spec::{TYPEOF_TAG_NEGATE, TYPEOF_TAG_STRING};
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 
@@ -689,7 +690,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.branch(Opcode::JStrictNeq, &[discriminant, discriminant], default);
             self.release(mark);
             self.emit_switch_bsearch(discriminant, &sorted, default, mark)?;
-        } else {
+        } else if !self.try_string_switch(statement, discriminant, &labels, end)? {
             default = end;
             for (case, &label) in statement.cases.iter().zip(&labels) {
                 if let Some(test) = &case.test {
@@ -731,6 +732,60 @@ impl<'a> Lower<'_, '_, 'a> {
         self.controls.pop();
         self.ir.bind(end);
         Ok(())
+    }
+
+    /// @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — literal string switches
+    fn try_string_switch(
+        &mut self,
+        statement: &SwitchStatement<'a>,
+        discriminant: u8,
+        labels: &[Label],
+        end: Label,
+    ) -> Result<bool> {
+        // The length and a search pivot must fit in the function's register window.
+        let mark = self.mark();
+        if statement.cases.len() < 12 || mark + 2 > 256 {
+            return Ok(false);
+        }
+        let mut buckets = std::collections::BTreeMap::<i32, Vec<(&[u8], Label)>>::new();
+        let mut default = end;
+        for (case, &target) in statement.cases.iter().zip(labels) {
+            match &case.test {
+                None => default = target,
+                Some(Expression::StringLiteral(lit)) => {
+                    let Ok(length) = i32::try_from(lit.value.len_utf16()) else {
+                        return Ok(false);
+                    };
+                    buckets
+                        .entry(length)
+                        .or_default()
+                        .push((lit.value.as_bytes(), target));
+                }
+                Some(_) => return Ok(false),
+            }
+        }
+        if buckets.len() < 3 {
+            return Ok(false);
+        }
+
+        self.ir
+            .branch_typeof(discriminant, TYPEOF_TAG_STRING | TYPEOF_TAG_NEGATE, default);
+        let length = self.alloc()?;
+        self.emit(Opcode::GetLength, &[length, discriminant]);
+        let targets: Vec<_> = buckets.keys().map(|&n| (n, self.ir.label())).collect();
+        self.emit_switch_bsearch(length, &targets, default, self.mark())?;
+        self.release(mark);
+        let literal = self.alloc()?;
+        for ((_, cases), (_, label)) in buckets.into_iter().zip(targets) {
+            self.ir.bind(label);
+            for (bytes, target) in cases {
+                self.string_wtf8(literal, bytes);
+                self.ir.branch(Opcode::JStrictEq, &[discriminant, literal], target);
+            }
+            self.ir.jump(default);
+        }
+        self.release(mark);
+        Ok(true)
     }
 
     fn emit_switch_bsearch(
