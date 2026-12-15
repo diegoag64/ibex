@@ -945,6 +945,9 @@ export function init(host, handle) {
     }
   }
 
+  // @ref LLP 0019.003#5-http-server — application-owned Duplex streams
+  // have no native listener. Use the same parser for their request bytes.
+  handle._ctx.HttpWireParser = WireParser;
   // Keep interceptor classes and method tables out of worker startup.
   let common;
   Object.defineProperty(modules,"node:_http_common",{enumerable:true,get() {

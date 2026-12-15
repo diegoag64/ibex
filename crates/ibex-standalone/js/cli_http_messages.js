@@ -490,6 +490,9 @@ export function init(host, handle) {
       this.writableFinished = true;
       this.writableNeedDrain = false;
       for (const cb of this._endCallbacks.splice(0)) cb.call(this,null);
+      if (this._server && finished.hasSubscribers) finished.publish({
+        request:this.req, response:this, server:this._server, socket:this.req.socket,
+      });
       this.emit("finish");
     }
     destroy(err) {
@@ -677,7 +680,11 @@ export function init(host, handle) {
       if (this._id === undefined) {
         // A user-created response can write to an assigned Writable. It
         // has no transport ID and must never enter the Hyper operations.
-        if (!this.hasHeader("connection")) pairs.push(["Connection", "close"]);
+        if (!this._server && !this.hasHeader("connection")) pairs.push(["Connection", "close"]);
+        // The last allowed reply advertises close. Keep the writable
+        // side for 503 replies to requests already in the pipeline.
+        this._closeAfterReply = this._closeDelimited || !this._lastAllowed &&
+          pairs.some(([name,value]) => name.toLowerCase() === "connection" && /(?:^|,)\s*close\s*(?:,|$)/i.test(value));
       } else {
         this._pendingHead = {status, message:this.statusMessage, pairs};
       }
@@ -716,9 +723,6 @@ export function init(host, handle) {
         this.socket.writable = false;
       }
       proc.nextTick(() => {
-        if (finished.hasSubscribers) finished.publish({
-          request:this.req, response:this, server:this._server, socket:this.req.socket,
-        });
         this._emitFinish();
         if (!this.closed) {
           this.closed = this.destroyed = true;

@@ -549,6 +549,197 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     "headersTimeout", "requestTimeout", "connectionsCheckingInterval", "noDelay", "keepAlive", "keepAliveInitialDelay"];
   // Hosts without tcpListen install just the node:net address utilities.
   const NetServer = modules["node:net"].Server ?? EventEmitter;
+  let DuplexParser;
+
+  function dispatchRequest(server, req, res, upload, parser) {
+    if (created.hasSubscribers) created.publish({request:req, response:res});
+    if (started.hasSubscribers) started.publish({
+      request:req, response:res, server, socket:req.socket,
+    });
+    if (parser) parser.attach(res);
+    else req.socket?._attach(res, upload);
+    if (req.httpVersionMinor === 1 && req.headers.expect !== undefined) {
+      if (/(?:^|\W)100-continue(?:$|\W)/i.test(req.headers.expect)) {
+        res._expectContinue = true;
+        if (server.emit("checkContinue", req, res)) return;
+        res.writeContinue();
+      } else {
+        if (!server.emit("checkExpectation", req, res)) {
+          res.writeHead(417);
+          res.end();
+        }
+        return;
+      }
+    }
+    server.emit("request", req, res);
+  }
+
+  // @ref LLP 0019.003#5-http-server — only JS-supplied Duplex streams
+  // enter here. A native Socket always stays on the listener's driver.
+  function duplexParser(WireParser) {
+    return class extends WireParser {
+      constructor(server, socket) {
+        super();
+        this.server = server;
+        this.socket = socket;
+        this.state = "head";
+        this.pending = [];
+        this.requests = 0;
+        socket.server = server;
+        socket.parser = this;
+        this.onData = chunk => {
+          if (this.state === "done") return;
+          const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          this.buffer = this.buffer?.length ? Buffer.concat([this.buffer,data]) : data;
+          this.consume();
+        };
+        this.onEnd = () => {
+          this.eof = true;
+          this.consume();
+        };
+        this.onError = err => {
+          if (!server.emit("clientError",err,socket)) socket.destroy();
+        };
+        this.onClose = () => {
+          this.detach();
+          if (!this.incoming && !this.pending.length) return;
+          const err = socket.errored || error("ECONNRESET","aborted");
+          this.incoming?.destroy(err,true);
+          for (const res of this.pending) {
+            if (!res.req.readableEnded) res.req.destroy(err,true);
+            if (!res.destroyed) res.destroy(err);
+          }
+          this.pending.length = 0;
+        };
+        socket.on("error",this.onError).on("close",this.onClose)
+          .on("end",this.onEnd).on("data",this.onData);
+      }
+      detach() {
+        this.state = "done";
+        this.buffer = null;
+        this.socket.parser = null;
+        this.socket.off("data",this.onData).off("end",this.onEnd)
+          .off("close",this.onClose).off("error",this.onError);
+      }
+      fail(err) {
+        this.state = "done";
+        this.buffer = null;
+        const socket = this.socket;
+        socket.pause();
+        if (this.server.emit("clientError",err,socket)) return;
+        if (this.pending.length || socket.writableEnded) socket.destroy();
+        else socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n", () => socket.destroy());
+      }
+      // Hold at most sixteen outstanding responses. Never pause in the
+      // middle of an upload just because its response took the last slot.
+      stopped() {
+        return this.socket.destroyed || this.state === "head" &&
+          (this.pending.length >= 16 || this.lastRequest);
+      }
+      consume() {
+        if (this.running || this.blocked || this.stopped() || this.state === "done") return;
+        this.running = true;
+        try { this.pump(); }
+        finally { this.running = false; }
+        if (this.state === "done" || this.socket.destroyed) return;
+        if (!this.buffer?.length) this.buffer = null;
+        if (this.blocked || this.stopped()) this.socket.pause();
+        else if (!this.eof) this.socket.resume();
+        else if (this.state !== "head" || this.buffer?.length)
+          this.fail(error("HPE_INVALID_EOF_STATE","Parse Error: Invalid EOF state"));
+        else if (!this.pending.length) this.socket.end();
+      }
+      pauseBody() { this.socket.pause(); }
+      body(bytes) { return this.incoming._dumped || this.incoming.push(bytes); }
+      complete() {
+        const req = this.incoming;
+        this.incoming = null;
+        this.state = "head";
+        req.complete = true;
+        req._cancelBody = req._detachUpload = undefined;
+        if (!req._dumped) req.push(null);
+      }
+      head(trailers) {
+        const fields = this.fields(trailers,modules["node:http"].maxHeaderSize,true);
+        if (!fields) return false;
+        if (trailers) {
+          this.incoming._addHeaderLines(fields.slice(4),true);
+          this.complete();
+          return true;
+        }
+        if (!METHODS.includes(fields[2])) return this.fail(error("HPE_INVALID_METHOD","Parse Error: Invalid method"));
+        if (!this.frame(fields,true,false)) return false;
+        const {server,socket} = this;
+        const req = new server._IncomingMessage(socket);
+        req.method = fields[2];
+        req.url = fields[3];
+        req.httpVersion = fields[1];
+        req.httpVersionMajor = 1;
+        req.httpVersionMinor = +fields[1][2];
+        req.joinDuplicateHeaders = server.joinDuplicateHeaders;
+        req._addHeaderLines(fields.slice(4));
+        if (this.upgrade && (req.method === "CONNECT" ||
+            (server.shouldUpgradeCallback ? server.shouldUpgradeCallback(req) : server.listenerCount("upgrade")))) {
+          const head = this.buffer;
+          this.detach();
+          req.upgrade = true;
+          if (!server.emit(req.method === "CONNECT" ? "connect" : "upgrade",req,socket,head)) socket.destroy();
+          return false;
+        }
+        this.incoming = req;
+        this.lastRequest = !this.keepAlive;
+        req._cancelBody = cancelRequest;
+        req._read = () => {
+          if (this.incoming !== req || !this.blocked) return;
+          this.blocked = false;
+          proc.nextTick(() => this.consume());
+        };
+        req._detachUpload = () => {
+          req._dumped = true;
+          detachRequest.call(req);
+          req._read();
+        };
+        const res = server._responseFor(req);
+        if (req.httpVersionMinor && server.requireHostHeader && !req.headers.host) {
+          this.attach(res);
+          res.writeHead(400,{Connection:"close"});
+          res.end();
+          this.lastRequest = true;
+        } else if (server.maxRequestsPerSocket > 0 && this.requests >= server.maxRequestsPerSocket) {
+          this.attach(res);
+          server.emit("dropRequest",req,socket);
+          res.writeHead(503);
+          res.end();
+        } else dispatchRequest(server,req,res,undefined,this);
+        if (this.state === "fixed" && !this.remaining) this.complete();
+        return true;
+      }
+      attach(res) {
+        res._requestNumber = ++this.requests;
+        this.pending.push(res);
+        res.once("finish",() => {
+          res.detachSocket(this.socket);
+          this.pending.shift();
+          proc.nextTick(() => {
+            if (res.closed) return;
+            res.destroyed = res.closed = true;
+            res.emit("close");
+          });
+          if (res.req.readableFlowing === null) res.req.resume();
+          if (res._closeAfterReply) {
+            this.state = "done";
+            this.buffer = null;
+            this.socket.end();
+          } else {
+            this.pending[0]?.assignSocket(this.socket);
+            this.consume();
+          }
+        });
+        if (this.pending.length === 1) res.assignSocket(this.socket);
+      }
+    };
+  }
+
   class ServerImpl extends NetServer {
     // @ref LLP 0019.003#5-http-server — never include headers from
     // a failed handler in a replacement response. Once committed the
@@ -682,6 +873,14 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     // socket to an HTTP server without opening another listening port.
     emit(name, ...args) {
       const socket = args[0];
+      if (name === "connection" && ctx.HttpWireParser && ctx.SocketImpl && !secure.has(this) &&
+          !(socket instanceof ctx.SocketImpl) && socket instanceof modules["node:stream"].Duplex &&
+          !socket.destroyed && !socket.parser) {
+        DuplexParser ??= duplexParser(ctx.HttpWireParser);
+        new DuplexParser(this, socket);
+        super.emit(name, ...args);
+        return true;
+      }
       if (name !== "connection" || !ctx.SocketImpl || !(socket instanceof ctx.SocketImpl) ||
           !socket._id || socket._connectionId || socket.encrypted || secure.has(this))
         return super.emit(name, ...args);
@@ -816,25 +1015,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             return;
           }
           const res = state.response = this._responseFor(req, id, done);
-          if (created.hasSubscribers) created.publish({request:req, response:res});
-          if (started.hasSubscribers) started.publish({
-            request:req, response:res, server:this, socket:req.socket,
-          });
-          socket?._attach(res, state.upload);
-          if (minor === 1 && req.headers.expect !== undefined) {
-            if (/(?:^|\W)100-continue(?:$|\W)/i.test(req.headers.expect)) {
-              res._expectContinue = true;
-              if (this.emit("checkContinue", req, res)) return;
-              res.writeContinue();
-            } else {
-              if (!this.emit("checkExpectation", req, res)) {
-                res.writeHead(417);
-                res.end();
-              }
-              return;
-            }
-          }
-          this.emit("request", req, res);
+          dispatchRequest(this, req, res, state.upload);
         };
         const {headersTimeout,requestTimeout,connectionsCheckingInterval,noDelay,keepAlive,keepAliveInitialDelay} = this;
         const head = incoming?.readableLength ?
@@ -883,7 +1064,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       res._server = this;
       res._id = id;
       res._done = done;
-      res._waitForClose = true;
+      res._waitForClose = id !== undefined;
       res.writableHighWaterMark = mark;
       return res;
     }

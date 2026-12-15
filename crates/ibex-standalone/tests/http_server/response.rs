@@ -1,6 +1,203 @@
 //! @ref LLP 0019.003#5-http-server — status lines and headers over HTTP/1.
 use super::check_http_client;
 
+// @ref LLP 0019.003#5-http-server — JS transports enter through the public connection event.
+#[test]
+fn duplex_queues_replies_in_order_and_respects_request_limits() {
+    check_http_client(
+        "duplex_queues_replies_in_order_and_respects_request_limits.cjs",
+        r#"const {Duplex} = require('node:stream');
+const http = require('node:http'), assert = require('node:assert/strict');
+const guard = setTimeout(()=>{ throw Error('pipeline stalled') },5000);
+let completed = 0;
+for (const limit of [0,2]) {
+  const total = 25, served = limit || total;
+  const wire = [];
+  const socket = new Duplex({
+    read(){}, writableHighWaterMark:11,
+    write(chunk,enc,done){wire.push(Buffer.from(chunk)); setImmediate(done)}
+  });
+  let calls = 0, dropped = 0, finished = 0;
+  const server = http.createServer((req,res)=>{
+    const i = calls++;
+    assert.equal(req.url,'/'+i);
+    assert.equal(req.socket,socket);
+    assert.equal(req.socket.server,server);
+    if (i === 0) assert.equal(res.socket,socket);
+    if (i === 1) assert.equal(res.socket,null);
+    res.sendDate = false;
+    res.on('finish',()=>{assert(res.writableFinished); assert.equal(finished++,i)});
+    res.setHeader('X-Seq',i);
+    const reply = () => {
+      if (i === total-1) {
+        res.write('a');
+        res.addTrailers({'X-End':'yes'});
+        res.end('b');
+      } else res.end('reply-'+i+'!');
+    };
+    if (i % 5 === 0) setImmediate(reply);
+    else reply();
+  });
+  server.maxRequestsPerSocket = limit;
+  server.once('connection',s=>assert.equal(s.server,server));
+  server.on('dropRequest',(req,s)=>{assert.equal(s,socket);assert.equal(req.url,'/'+(served+dropped++))});
+  socket.once('finish',()=>{
+    const text = Buffer.concat(wire).toString('latin1');
+    assert.equal(calls,served);
+    assert.equal(finished,served);
+    assert.equal(dropped,total-served);
+    const replies = text.split('HTTP/1.1 ').slice(1);
+    assert.equal(replies.length,total);
+    for (let i=0; i<total; i++) {
+      if (i>=served) assert(replies[i].startsWith('503 '));
+      else {
+        assert(replies[i].startsWith('200 OK\r\nX-Seq: '+i+'\r\n'));
+        if (i<total-1) assert(replies[i].endsWith('\r\n\r\nreply-'+i+'!'));
+      }
+    }
+    if (!limit) assert(text.endsWith('\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\nX-End: yes\r\n\r\n'));
+    socket.destroy();
+    if (++completed === 2) {clearTimeout(guard); console.log('ok')}
+  });
+  assert(server.emit('connection',socket));
+  assert.equal(server.listening,false);
+  socket.push(Array.from({length:total},(_,i)=>'GET /'+i+' HTTP/1.1\r\nHost: test\r\n'+
+    (i===total-1 ? 'Connection: close\r\n' : '')+'\r\n').join(''));
+}"#,
+        "ok\n",
+    );
+}
+
+#[test]
+fn duplex_streams_a_fragmented_upload_with_continue_and_trailers() {
+    check_http_client(
+        "duplex_streams_a_fragmented_upload_with_continue_and_trailers.cjs",
+        r#"const http = require('node:http'), {Duplex} = require('node:stream');
+const assert = require('node:assert/strict'), {subscribe} = require('node:diagnostics_channel');
+const chunks = Array.from({length:17},(_,i)=>Buffer.alloc(7151+i,i));
+const body = Buffer.concat(chunks);
+const wire = Buffer.concat([
+  Buffer.from('POST /echo HTTP/1.1\r\nHost: test\r\nX-ID: a\r\nx-id: b\r\nTransfer-Encoding: chunked\r\n'+
+    'Expect: 100-continue\r\nConnection: close\r\n\r\n'),
+  ...chunks.flatMap(c=>[Buffer.from(c.length.toString(16)+'\r\n'),c,Buffer.from('\r\n')]),
+  Buffer.from('0\r\nx-final: ok\r\n\r\n')]);
+let offset = 0;
+const guard = setTimeout(()=>{throw Error('upload stalled')},5000);
+const output = [], events = [];
+const socket = new Duplex({
+  readableHighWaterMark:1024, writableHighWaterMark:1024,
+  read(){
+    const n = Math.min(wire.length-offset,offset<170 ? 3 : 4501);
+    if (n) { const bytes = wire.subarray(offset,offset+n); offset += n; this.push(bytes) }
+  },
+  write(data,enc,cb){output.push(Buffer.from(data));setImmediate(cb)}
+});
+subscribe('http.server.response.finish',({server:s,socket:peer})=>{
+  assert.equal(peer,socket);
+  assert.equal(s,server);
+  events.push('diagnostic');
+});
+const server = http.createServer((req,res)=>{
+  assert.equal(req.headers['x-id'],'a, b');
+  assert.deepEqual(req.headersDistinct['x-id'],['a','b']);
+  assert.equal(req.complete,false);
+  assert.equal(req.url,'/echo');
+  const input = [];
+  res.once('finish',()=>events.push('finish'));
+  setImmediate(()=>{
+    assert(offset<wire.length);
+    req.on('data',chunk=>{input.push(chunk);req.pause();setImmediate(()=>req.resume())});
+    req.on('end',()=>{
+      assert(req.complete);
+      assert.deepEqual(req.trailers,{'x-final':'ok'});
+      assert.deepEqual(Buffer.concat(input),body);
+      res.end(body,()=>events.push('end'));
+    });
+  });
+});
+socket.on('finish',()=>{
+  const result = Buffer.concat(output);
+  assert.equal(result.toString('latin1',0,25),'HTTP/1.1 100 Continue\r\n\r\n');
+  assert.deepEqual(result.subarray(result.length-body.length),body);
+  assert.deepEqual(events,['end','diagnostic','finish']);
+  clearTimeout(guard);
+  console.log('ok');
+  socket.destroy();
+});
+assert(server.emit('connection',socket));"#,
+        "ok\n",
+    );
+}
+
+#[test]
+fn duplex_delivers_the_original_error_to_response_callbacks() {
+    check_http_client(
+        "duplex_delivers_the_original_error_to_response_callbacks.cjs",
+        r#"const {Duplex} = require('node:stream'), http = require('node:http');
+const assert = require('node:assert/strict');
+let closed = 0, callbacks = 0;
+for (const immediate of [false,true]) {
+  const err = new Error('write failed');
+  const socket = new Duplex({read(){}, write(chunk,enc,cb){cb(err)}});
+  const server = http.createServer((req,res)=>{
+    res.on('finish',()=>assert.fail('failure emitted finish'));
+    res.on('close',()=>{assert.equal(res.writableFinished,false);closed++});
+    const end = e=>{assert.equal(e,err);assert.equal(res.writableFinished,false);callbacks++};
+    if (immediate) res.end('hello',end);
+    else {
+      res.setHeader('Content-Length',5);
+      res.write('hello',e=>{assert.equal(e,err);callbacks++});
+      setImmediate(()=>res.end(end));
+    }
+  });
+  server.emit('connection',socket);
+  socket.push('GET / HTTP/1.1\r\nHost: test\r\n\r\n');
+}
+process.on('exit',()=>{assert.equal(closed,2);assert.equal(callbacks,3);console.log('ok')});"#,
+        "ok\n",
+    );
+}
+
+#[test]
+fn duplex_handles_incomplete_uploads_and_releases_upgrades() {
+    check_http_client(
+        "duplex_handles_incomplete_uploads_and_releases_upgrades.cjs",
+        r#"const {Duplex} = require('node:stream'), http = require('node:http');
+const assert = require('node:assert/strict');
+const events = [];
+function feed(input,eof=false) {
+  const socket = new Duplex({read(){},write(chunk,enc,done){done()}});
+  const server = http.createServer((req,res)=>{
+    assert.equal(req.url,'/short');
+    req.once('aborted',()=>events.push('aborted'));
+    req.on('error',()=>{});
+    req.resume();
+    res.once('close',()=>events.push('closed'));
+  });
+  server.on('clientError',(err,s)=>{assert.equal(s,socket);events.push(err.code);s.destroy()});
+  for (const event of ['upgrade','connect']) server.on(event,(req,s,head)=>{
+    assert.equal(s,socket);
+    assert.equal(req.socket,s);
+    events.push(event+' '+req.url+' '+head.toString());
+    s.destroy();
+  });
+  server.emit('connection',socket);
+  socket.push(input);
+  if (eof) socket.push(null);
+}
+feed('POST /short HTTP/1.1\r\nHost: test\r\nContent-Length: 15\r\n\r\nhi',true);
+feed('WRONG / HTTP/1.1\r\nHost: test\r\n\r\n');
+feed('GET /chat HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: chat\r\nHost: test\r\n\r\nHello');
+feed('CONNECT test:443 HTTP/1.1\r\nHost: test:443\r\n\r\nabc');
+process.on('exit',()=>{
+  assert.deepEqual(events.sort(),['HPE_INVALID_EOF_STATE','HPE_INVALID_METHOD','aborted','closed',
+    'connect test:443 abc','upgrade /chat Hello']);
+  console.log('ok');
+});"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — responses created by a framework use an assigned stream.
 #[test]
 fn http_response_supports_legacy_construction_and_assigned_writable() {
