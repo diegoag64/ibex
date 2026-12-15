@@ -608,15 +608,6 @@ static __attribute__((noinline)) int init_argument_fold(
 
 /* @ref LLP 0007.019#2.2 — an own data slot in the first cache entry.
  * Other ways and overflow slots keep the full handlers. */
-IBEX_ALWAYS_INLINE uint8_t *init_inline_slot(uint8_t *obj, const Pic4 *pic) {
-    uint64_t hdr;
-    memcpy(&hdr, obj, 8);
-    const PicEntry *e = pic->entries;
-    if ((uint8_t)hdr != CELL_OBJECT || (uint32_t)(hdr >> 32) != e->shape_id ||
-        (e->kind_epoch & 0xffu) != PIC_OWN_INLINE || e->slot >= ((uint32_t)hdr >> 16)) return NULL;
-    return obj + OFF_OBJ_SLOTS + e->slot * 4u;
-}
-
 /* @ref LLP 0007.019#2.2 — both levels of forwarding check the live
  * owner, the closure in its own slot and the native prototype method. */
 typedef struct { uint32_t owner, base, native, id; } ParentCall;
@@ -679,7 +670,7 @@ IBEX_ALWAYS_INLINE int init_parent_fields(
     const Pic4 *ic = ctor->ics;
     uint32_t source = init_object_slot(cage, vm->global_obj, ic);
     if (!source) return 0;
-    const uint8_t *field = init_inline_slot(cage + source, ic + 1);
+    const uint8_t *field = own_inline_slot(cage + source, ic + 1);
     if (!field) return 0;
     uint32_t values[5];
     memcpy(values, field, 4);
@@ -959,7 +950,7 @@ IBEX_ALWAYS_INLINE int init_read_num(
 ) {
     uint64_t obj = regs[ip[2]];
     if ((obj & PTAG_MASK) != PTAG_OBJECT) return 0;
-    uint8_t *slot = init_inline_slot(cage + (uint32_t)obj, ics + ip[4]);
+    uint8_t *slot = own_inline_slot(cage + (uint32_t)obj, ics + ip[4]);
     if (!slot) return 0;
     uint32_t sv;
     memcpy(&sv, slot, 4);
@@ -1153,7 +1144,7 @@ static __attribute__((noinline)) const uint8_t *init_updates(
             b = regs[op[3]];
             if (b >= FIRST_TAG_BITS) break;
         }
-        uint8_t *slot = init_inline_slot(inst, ics + put[4]);
+        uint8_t *slot = own_inline_slot(inst, ics + put[4]);
         if (!slot) break;
         double x = u64_to_f64(a), y = u64_to_f64(b);
         uint64_t result = f64_to_u64(*op == OP_MUL ? x * y : *op == OP_ADD ? x + y :
@@ -1167,38 +1158,6 @@ static __attribute__((noinline)) const uint8_t *init_updates(
         regs[op[1]] = result;
         memcpy(slot, &sv, 4);
         ip = put + OP_LEN_PUT_BY_ID8;
-    }
-    return ip;
-}
-
-/* @ref LLP 0001#3.4 — expand successive own data reads following
- * RequireObject. A destination can replace the receiver. Commit it
- * and stop before another instruction can use the new receiver. */
-static __attribute__((noinline)) const uint8_t *unpack_fields(
-    const VmState *vm, const uint8_t *cage, const Pic4 *ics,
-    uint64_t *regs, const uint8_t *ip, uint8_t src
-) {
-    uint64_t v = regs[src];
-    if (!vm->jit_stubs || (v & PTAG_MASK) != PTAG_OBJECT) return ip;
-    const uint8_t *obj = cage + (uint32_t)v;
-    uint64_t hdr;
-    memcpy(&hdr, obj, 8);
-    if ((uint8_t)hdr != CELL_OBJECT) return ip;
-    while (*ip == OP_GET_BY_ID8 && ip[2] == src) {
-        const PicEntry *e = ics[ip[4]].entries;
-        if ((uint32_t)(hdr >> 32) != e->shape_id) break;
-        if ((e->kind_epoch & 0xffu) != PIC_OWN_INLINE || e->slot >= ((uint32_t)hdr >> 16)) break;
-        uint32_t sv;
-        memcpy(&sv, obj + OFF_OBJ_SLOTS + e->slot * 4u, 4);
-        uint64_t value;
-        if ((sv & STAG_MASK) == STAG_OBJECT) value = PTAG_OBJECT | sv;
-        else if (sv == SV_NULL) value = ETAG_NULL;
-        else if ((sv & STAG_MASK) == STAG_SMI) value = f64_to_u64((double)((int32_t)sv >> 3));
-        else break;
-        uint8_t dst = ip[1];
-        regs[dst] = value;
-        ip += OP_LEN_GET_BY_ID8;
-        if (dst == src) break;
     }
     return ip;
 }
@@ -1436,7 +1395,7 @@ IBEX_ALWAYS_INLINE int append_unchanged(
         if ((*read != OP_GET_BY_ID8 && *read != OP_GET_BY_ID) || read[2] != ip[1]) return 0;
         uint32_t owner = init_object_slot(cage, vm->global_obj, f->ics + read[-1]);
         if (!owner) return 0;
-        const uint8_t *member = init_inline_slot(cage + owner, f->ics + read[OP_LENGTHS[*read] - 1]);
+        const uint8_t *member = own_inline_slot(cage + owner, f->ics + read[OP_LENGTHS[*read] - 1]);
         if (!member) return 0;
         memcpy(&value, member, 4);
         if ((value & STAG_MASK) != STAG_SMI) return 0;

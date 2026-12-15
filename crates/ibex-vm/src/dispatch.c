@@ -24,6 +24,7 @@
 #endif
 
 #include "dispatch_mega.h"
+#include "dispatch_cached_fields.h"
 
 static __attribute__((noinline)) int ibex_try_getter_entry(
     const VmState *vm,
@@ -395,45 +396,7 @@ static __attribute__((noinline)) struct JitLoop *next_loop(
     return loop;
 }
 
-/* @ref LLP 0001#3.4 — a chain of own object reads starting at a global.
- * Keep intermediate receivers in registers for any later call or miss.
- * A closure's own slots belong to its separate properties object. */
-static __attribute__((noinline)) const uint8_t *global_chain(
-    uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint32_t off, uint8_t dst
-) {
-    while (*ip == OP_GET_BY_ID8 && ip[2] == dst) {
-        uint8_t *obj = cage + off;
-        if (*obj == CELL_CLOSURE) {
-            uint32_t props;
-            memcpy(&props, obj + OFF_CL_PROPS, 4);
-            if (!props) break;
-            obj = cage + props;
-        }
-        uint8_t *slot = init_inline_slot(obj, ics + ip[4]);
-        if (!slot) break;
-        memcpy(&off, slot, 4);
-        if ((off & STAG_MASK) != STAG_OBJECT) break;
-        dst = ip[1];
-        regs[dst] = PTAG_OBJECT | off;
-        ip += OP_LEN_GET_BY_ID8;
-    }
-    return ip;
-}
 #endif
-
-IBEX_ALWAYS_INLINE const uint8_t *global_result(
-    const VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs,
-    const uint8_t *next, uint32_t sv, uint8_t dst
-) {
-#ifdef IBEX_JIT
-    if ((sv & STAG_MASK) == STAG_OBJECT && *next == OP_GET_BY_ID8 && vm->jit_stubs) {
-        regs[dst] = PTAG_OBJECT | sv;
-        return global_chain(cage, ics, regs, next, sv, dst);
-    }
-#endif
-    regs[dst] = unpack_sv(cage, sv);
-    return next;
-}
 
 static __attribute__((noinline)) int ibex_try_construct_fast(
     VmState *vm,

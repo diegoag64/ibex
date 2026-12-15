@@ -2,7 +2,7 @@
 // Compare compiled ES2024 and TypeScript output with Node or the expected literal.
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -25,6 +25,7 @@ const CASES = [
 
   // 2. Objects, arrays, spread, rest, destructuring
   { name: 'destructure-defaults', src: `const [a, b = 10, ...rest] = [1, undefined, 3, 4]; const { x, y = 20 } = { x: 2 }; console.log(a, b, rest.join(":"), x, y);` },
+  { name: 'cached-field-order-and-receiver-changes', src: readFileSync(join(ROOT, 'tests/fixtures/cached-field-order.js'), 'utf8') },
   { name: 'spread-calls-arrays-objs', src: `function sum(a, b, c) { return a + b + c; } const arr = [1, 2]; const arr2 = [0, ...arr, 3]; const o = { a: 1, ...{ b: 2, a: 9 } }; console.log(sum(...arr, 10), arr2.join(","), o.a, o.b);` },
   { name: 'array-es2024', src: `const a = [3, 1, 4, 1, 5]; console.log(a.at(-1), a.toReversed().join(","), a.toSorted((x,y)=>x-y).join(","), a.join(","), [[1,[2]],3].flat(2).join(","), a.findLast(x => x < 4), a.findLastIndex(x => x === 1));` },
   { name: 'array-splice-unshift', src: `const a = [2, 3, 4]; a.unshift(0, 1); const rem = a.splice(2, 2, 99); console.log(a.join(","), rem.join(","));` },

@@ -64,6 +64,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_compact.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_ctor_inline.h");
     println!("cargo:rerun-if-changed=src/dispatch_mega.h");
+    println!("cargo:rerun-if-changed=src/dispatch_cached_fields.h");
     println!("cargo:rerun-if-changed=src/dispatch_assign.h");
     println!("cargo:rerun-if-changed=src/dispatch_coll.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_extra.c");
