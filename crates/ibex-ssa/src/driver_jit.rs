@@ -570,6 +570,8 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         #[cfg(all(unix, target_arch = "x86_64"))]
         let mut layout = None;
         #[cfg(all(unix, target_arch = "x86_64"))]
+        let pending;
+        #[cfg(all(unix, target_arch = "x86_64"))]
         let capture = profile_layout.then_some(&mut layout);
         #[cfg(not(all(unix, target_arch = "x86_64")))]
         let capture = None;
@@ -600,7 +602,15 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                         let _ = std::fs::write(format!("{path}_fn{fn_id}.bin"), &c.bytes);
                     }
                     #[cfg(all(unix, target_arch = "x86_64"))]
-                    crate::arch::x86_64_dv::paired::Plans::remember(vm, mod_id, &hir, &lir);
+                    {
+                        use crate::arch::x86_64_baseline::access::pairs::chains::Chain;
+                        pending = layout.is_some()
+                            && matches!(
+                                lir.record_chains.first(),
+                                Some(Chain::Flag(flag)) if matches!(m.jit_fns.get(flag.target as usize), Some(None))
+                            );
+                        crate::arch::x86_64_dv::paired::Plans::remember(vm, mod_id, &hir, &lir);
+                    }
                     c
                 }
                 Err(_e) => {
@@ -636,7 +646,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         {
             #[cfg(target_arch = "x86_64")]
             if let Some(layout) = layout {
-                return training::publish(eng, &mut vm.heap, mod_id, compiled, layout);
+                return training::publish(eng, &mut vm.heap, mod_id, compiled, layout, pending);
             }
             eng.publish_with_heap(&mut vm.heap, &compiled.bytes)
         }

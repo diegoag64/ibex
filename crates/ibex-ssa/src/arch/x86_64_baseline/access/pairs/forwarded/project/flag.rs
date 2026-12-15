@@ -15,7 +15,7 @@ use scalars::Scalars;
 #[derive(Clone, Debug)]
 pub(crate) struct Flag {
     pub(in super::super) first: ValId,
-    target: u32,
+    pub(crate) target: u32,
     receiver: (u32, u32, u16),
     exit: usize,
     fresh: Site,
