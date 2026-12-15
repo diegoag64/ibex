@@ -6,6 +6,9 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 
+extern int ibex_try_replace_ascii_suffix(VmState *vm, uint8_t *cage, const RegExpFastEntry *fe,
+    uint64_t source, const uint8_t *bytes, uint32_t len, uint64_t replacement, uint64_t *out);
+
 extern int ibex_try_call_extra_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
@@ -1032,7 +1035,7 @@ static __attribute__((noinline)) int ibex_try_call_native_fast_tail(
                             return 1;
                         }
                     } else if (fe->kind == 3u) {
-                        int hit = (slen > 0u && memchr(sdata, (int)fe->aux, slen) != NULL);
+                        int hit = (slen > 0u && memchr(sdata, (uint8_t)fe->aux, slen) != NULL);
                         if (!hit) {
                             *out_res = (bid == BID_REGEXP_TEST) ? ETAG_FALSE : ETAG_NULL;
                             return 1;
@@ -1080,8 +1083,8 @@ static __attribute__((noinline)) int ibex_try_call_native_fast_tail(
                                 return 1;
                             }
                         }
-                    } else if (fe->kind == 5u) {
-                        if (slen == 0u || memchr(sdata, (int)fe->aux, slen) == NULL) {
+                    } else if (fe->kind == 5u || fe->kind == 10u) {
+                        if (slen == 0u || memchr(sdata, (uint8_t)fe->aux, slen) == NULL) {
                             *out_res = (bid == BID_REGEXP_TEST) ? ETAG_FALSE : ETAG_NULL;
                             return 1;
                         }
@@ -1168,6 +1171,13 @@ static __attribute__((noinline)) int ibex_try_call_native_fast_tail(
                     const uint8_t *sdata; uint32_t slen, sbytes;
                     if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)
                         && (fe->kind == 2u || slen <= 65536u)) {
+                        if (fe->kind == 10u && bid == BID_STRING_REPLACE && !(rflags & 1u) && slen <= 128u) {
+                            uint32_t last_index;
+                            memcpy(&last_index, re + 20, sizeof(last_index));
+                            if ((last_index & 7u) == STAG_SMI)
+                                return ibex_try_replace_ascii_suffix(vm, cage, fe, slow_this, sdata,
+                                    slen, slow_args[1], out_res);
+                        }
                         int no_match = 0;
                         if (fe->kind == 1u || fe->kind == 6u || fe->kind == 7u) {
                             uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
@@ -1181,8 +1191,8 @@ static __attribute__((noinline)) int ibex_try_call_native_fast_tail(
                                 } else if (bail) { hit_or_bail = 1; break; }
                             }
                             if (!hit_or_bail) no_match = 1;
-                        } else if (fe->kind == 3u || fe->kind == 5u) {
-                            if (slen == 0u || memchr(sdata, (int)fe->aux, slen) == NULL) no_match = 1;
+                        } else if (fe->kind == 3u || fe->kind == 5u || fe->kind == 10u) {
+                            if (slen == 0u || memchr(sdata, (uint8_t)fe->aux, slen) == NULL) no_match = 1;
                         } else if (fe->kind == 4u) {
                             if (slen == 0u) {
                                 if (fe->aux & 1u) no_match = 1;

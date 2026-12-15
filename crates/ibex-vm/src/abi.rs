@@ -182,7 +182,7 @@ impl CapFastEntry {
 }
 
 /// 32-byte (64-bit) C-visible RegExp fast-path metadata entry (`kind`: 0=none, 1=single ASCII class,
-/// 2=anchored first-ASCII reject, 3=single ASCII literal byte, ..., 9=anchored ASCII literal set).
+/// 2=anchored first-ASCII reject, 3=single ASCII literal byte, ..., 9=anchored ASCII literal set, 10=delimited suffix).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct RegExpFastEntry {

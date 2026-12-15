@@ -215,6 +215,9 @@ pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
 
 fn json_parse_bytes_inner(vm: &mut Vm, bytes: &[u8], allow_wtf8: bool) -> Result<Value, Value> {
     if bytes.len() <= 256 {
+        if bytes.first() == Some(&b'{') && let Some(result) = try_scalar_record(vm, bytes) {
+            return result;
+        }
         return parse_with_caches::<1, 1>(vm, bytes, allow_wtf8);
     }
     parse_with_caches::<32, 64>(vm, bytes, allow_wtf8)

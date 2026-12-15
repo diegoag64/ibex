@@ -44,6 +44,88 @@ pub(super) fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
+enum RecordField<'a> {
+    Text(&'a [u8]),
+    Immediate(SmallValue),
+}
+
+// The predictor contains only successful, unique own-data transitions from the general
+// parser. Stage scalars before allocating so a miss can restart at the opening brace.
+// @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — predict short scalar records
+pub(super) fn try_scalar_record(vm: &mut Vm, bytes: &[u8]) -> Option<Result<Value, Value>> {
+    let mut rest = bytes.strip_prefix(b"{")?;
+    let mut fields = [RecordField::Immediate(SmallValue::EMPTY); 8];
+    let mut shape = vm.shapes.root_shape_id();
+    for (slot, field) in fields.iter_mut().enumerate() {
+        let key = &vm.caches.json_pred[shape as usize & 63];
+        if key.parent_shape != shape || usize::from(key.slot) != slot || key.raw_len == 0 {
+            return None;
+        }
+        rest = rest.strip_prefix(&key.raw_bytes[..usize::from(key.raw_len)])?;
+        shape = key.next_shape;
+        match *rest.first()? {
+            b'"' => {
+                let tail = &rest[1..];
+                let (len, ascii) = scan_json_string_ascii(tail);
+                if !ascii || tail.get(len) != Some(&b'"') {
+                    return None;
+                }
+                *field = RecordField::Text(&tail[..len]);
+                rest = &tail[len + 1..];
+            }
+            digit @ b'0'..=b'9' => {
+                let mut number = i32::from(digit - b'0');
+                rest = &rest[1..];
+                if number != 0 {
+                    while let Some(&digit @ b'0'..=b'9') = rest.first() {
+                        number = number.checked_mul(10)?.checked_add(i32::from(digit - b'0'))?;
+                        rest = &rest[1..];
+                    }
+                }
+                *field = RecordField::Immediate(SmallValue::from_smi(number)?);
+            }
+            b't' => {
+                rest = rest.strip_prefix(b"true")?;
+                *field = RecordField::Immediate(SmallValue::TRUE);
+            }
+            b'f' => {
+                rest = rest.strip_prefix(b"false")?;
+                *field = RecordField::Immediate(SmallValue::FALSE);
+            }
+            b'n' => {
+                rest = rest.strip_prefix(b"null")?;
+                *field = RecordField::Immediate(SmallValue::NULL);
+            }
+            _ => return None,
+        }
+        if rest == b"}" {
+            return Some(alloc_scalar_record(vm, shape, &fields[..=slot])
+                .map_err(|_| vm.make_range_error("out of memory")));
+        }
+        rest = rest.strip_prefix(b",")?;
+    }
+    None
+}
+
+fn alloc_scalar_record(vm: &mut Vm, shape: u32, fields: &[RecordField<'_>]) -> Result<Value, ibex_heap::OutOfMemory> {
+    let object = alloc_object_nursery_json(vm, vm.roots.intrinsics.object_proto, 8)?;
+    let mut scope = vm.root_scope();
+    let handle = scope.root(Value::from_object(object));
+    for (slot, field) in fields.iter().enumerate() {
+        let value = match field {
+            RecordField::Immediate(value) => *value,
+            RecordField::Text(bytes) => SmallValue::from_string(alloc_ascii_nursery_json(scope.vm(), bytes)?),
+        };
+        let object = scope.get_ptr(handle);
+        unsafe { object_inline_slots_mut(scope.vm_ref().heap.cage_base(), object)[slot] = value };
+        scope.vm().heap.write_barrier_sv(object, value);
+    }
+    let object = scope.get_ptr(handle);
+    unsafe { (*(scope.vm_ref().heap.ptr_to_raw(object) as *mut ObjectCell)).header.extra = shape };
+    Ok(Value::from_object(object))
+}
+
 /// Fast nursery bump-allocation for ASCII JSON strings (`<= 1024` B) avoiding `Heap::alloc_gc` sync.
 ///
 /// @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — nursery-direct JSON string & object alloc

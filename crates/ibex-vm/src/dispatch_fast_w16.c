@@ -1265,3 +1265,48 @@ int ibex_try_call_w16_fast(
     if (bid == BID_REFLECT_APPLY) return ibex_try_reflect_apply_fast(vm, cage, slow_args, slow_argc, out_res);
     return 0;
 }
+
+/* @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — short literal replacement of a class suffix */
+int ibex_try_replace_ascii_suffix(VmState *vm, uint8_t *cage, const RegExpFastEntry *fe,
+    uint64_t source, const uint8_t *bytes, uint32_t len, uint64_t replacement, uint64_t *out)
+{
+    uint8_t delimiter = (uint8_t)fe->aux;
+    uint32_t min_len = fe->aux >> 8;
+    uint32_t start = len;
+    for (uint32_t i = len; i > 0; i--) {
+        uint8_t ch = bytes[i - 1];
+        if (ch >= 128u) return 0;
+        if (ch == delimiter && len - i >= min_len) start = i - 1;
+        uint64_t mask = ch < 64u ? fe->mask_lo : fe->mask_hi;
+        if (((mask >> (ch & 63u)) & 1u) == 0) break;
+    }
+    if (start == len) {
+        *out = source;
+        return 1;
+    }
+    if ((replacement & PTAG_MASK) != PTAG_STRING) return 0;
+    const uint8_t *rep = cage + (uint32_t)replacement;
+    uint32_t meta, units, size;
+    const uint8_t *data;
+    memcpy(&meta, rep, sizeof(meta));
+    if ((meta & FLAG_TWO_BYTE) || !str_raw_view(vm, cage, rep, meta, &data, &units, &size)
+        || size > 128u - start || memchr(data, '$', size)) return 0;
+    if (start == 0) {
+        *out = replacement;
+        return 1;
+    }
+    uint32_t total = start + size;
+    uint32_t needed = (16u + total + 7u) & ~7u;
+    if (vm->gc_stress || vm->nursery_ptr > vm->nursery_end
+        || vm->nursery_end - vm->nursery_ptr < needed) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr += needed;
+    uint64_t header = CELL_STRING_INLINE | ((uint64_t)total << 32);
+    uint64_t lengths = (uint64_t)total << 32;
+    memcpy(cage + off, &header, 8);
+    memcpy(cage + off + 8, &lengths, 8);
+    memcpy(cage + off + 16, bytes, start);
+    memcpy(cage + off + 16 + start, data, size);
+    *out = PTAG_STRING | off;
+    return 1;
+}

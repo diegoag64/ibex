@@ -34,6 +34,40 @@ const CASES = [
   { name: 'function-bind', src: `function add(a, b, c) { return this.base + a + b + c; } const bound = add.bind({ base: 100 }, 10); console.log(bound(20, 3));` },
 
   // 3. Strings & Pure-Rust UTF-16/Latin-1 RegExp
+  { name: 'json-predicted-scalar-record', src: String.raw`
+    const warm = '{"key":"item","count":12,"valid":true,"data":null}';
+    for (let i = 0; i < 2; i++) JSON.parse(warm);
+    for (const text of [warm, '{"key":"a","count":0,"valid":false,"data":null}',
+      '{"key":"\\u0061","count":268435456,"valid":false,"data":1e2}',
+      '{"key":"é","count":-0,"valid":null,"data":["x"]}', '{"key":"a","key":"b"}',
+      '{"key":1,"count":0.25}', '{"__proto__":"own"}', '{"1":true,"0":null}']) {
+      const value = JSON.parse(text); value.extra = 1;
+      console.log(Object.keys(value).join(","), JSON.stringify(value));
+    }
+    for (const text of ['{"key":01}', '{"key":truex}', '{"key":"a",}', warm + 'x']) {
+      try { JSON.parse(text); console.log("accepted"); } catch (error) { console.log(error.name); }
+    }
+  ` },
+  { name: 'regexp-delimited-suffix-replace', src: String.raw`
+    const rx = /1\d{2,}$/;
+    for (const input of ["", "11", "111", "x1112", "1x112", "é111", "111é", "1\r111"]) {
+      console.log(input.replace(rx, "!"), input.replace(rx, "[$&]"), input.replace(rx, m => m.length));
+    }
+    console.log("ab?x?y".replace(/\?.*$/, "é"), "ab?x\ny".replace(/\?.*$/, "!"));
+    console.log("u:é".replace(/:[^x]+$/, "done"), "u:λ".replace(/:[^x]+$/, "done"));
+    console.log(("a".repeat(128) + "?x").replace(/\?.*$/, "ok").length);
+    rx.lastIndex = 12;
+    console.log("x111".replace(rx, "done"), rx.lastIndex);
+    const g = /1\d+$/g; g.lastIndex = 4;
+    console.log("x111".replace(g, "!"), g.lastIndex);
+    const y = /1\d+$/y; y.lastIndex = 1;
+    console.log("x111".replace(y, "!"), y.lastIndex);
+    Object.defineProperty(rx, Symbol.replace, {value: () => "custom"});
+    console.log("x111".replace(rx, "!"));
+    const other = /1\d+$/;
+    Object.defineProperty(other, "exec", {value: () => null});
+    console.log("x111".replace(other, "!"));
+  ` },
   { name: 'string-es2024', src: `console.log("  hi  ".trimStart(), "|", "  hi  ".trimEnd(), "5".padStart(3, "0"), "a".padEnd(3, "."), "abc".at(-1), "a-b-a".replaceAll("a", "X"), "hello".lastIndexOf("l"));` },
   { name: 'regexp-exec-groups', src: `const re = new RegExp("(?<key>[a-z]+)=([0-9]+)", "g"); const m1 = re.exec("a=10 b=20"); const m2 = re.exec("a=10 b=20"); console.log(m1[0], m1[1], m1[2], m1.groups.key, m1.index, m2[0], m2.groups.key, re.lastIndex);` },
   { name: 'regexp-literal-replace', src: `const s = "foo-12 bar-34 baz-56"; console.log(s.replace(/([a-z]+)-(\\d+)/g, "$2:$1"), s.match(/\\d+/g).join(","), s.search(/bar/), "a, b;  c".split(/[,;]\\s*/).join("|"));` },

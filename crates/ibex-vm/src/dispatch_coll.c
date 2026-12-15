@@ -785,8 +785,8 @@ int ibex_try_regexp_lit_test_fast(
         }
         if (!ok_all) { *out_val = ETAG_FALSE; return 1; }
         if (!bailed) { *out_val = ETAG_TRUE; return 1; }
-    } else if (fe->kind == 5u) {
-        if (slen == 0u || memchr(sdata, (int)fe->aux, slen) == NULL) { *out_val = ETAG_FALSE; return 1; }
+    } else if (fe->kind == 5u || fe->kind == 10u) {
+        if (slen == 0u || memchr(sdata, (uint8_t)fe->aux, slen) == NULL) { *out_val = ETAG_FALSE; return 1; }
     } else if (fe->kind == 2u) {
         if (slen == 0u) { *out_val = ETAG_FALSE; return 1; }
         if (fe->aux != 0u && (slen < (fe->aux & 0xffu) || slen > ((fe->aux >> 8) & 0xffu))) { *out_val = ETAG_FALSE; return 1; }

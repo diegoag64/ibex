@@ -262,6 +262,20 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
         };
     }
 
+    // Short non-stateful replacements use the low 128 bits of the class mask.
+    if let FastMatcher::DelimitedSuffix { delimiter, latin1_mask, min_len } = &c.fast_matcher
+        && c.flags & (crate::regexp::FLAG_G | FLAG_Y) == 0
+        && *min_len <= usize::from(u8::MAX)
+    {
+        return RegExpFastEntry {
+            mask_lo: latin1_mask[0],
+            mask_hi: latin1_mask[1],
+            kind: 10,
+            aux: u32::from(*delimiter) | ((*min_len as u32) << 8),
+            lit_ptr: core::ptr::null(),
+        };
+    }
+
     // Kind 5: unanchored required ASCII byte reject via `memchr` (`/[ \t]\n|\n[ \t]/`, `/&#...;/`).
     if let Some(req) = c.required_ascii_byte {
         return RegExpFastEntry {
