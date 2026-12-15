@@ -572,3 +572,82 @@ console.log('legacy ok');
         "legacy ok\n",
     );
 }
+
+// @ref LLP 0019.003#51-duplex-tcp — socket options on a connected peer
+#[test]
+fn socket_options_preserve_peer_reset() {
+    check_http_client(
+        "reset.cjs",
+        r#"
+const net = require('node:net');
+const assert = require('node:assert/strict');
+let peer, client, connected = false;
+function reset() {
+  if (!peer || !connected) return;
+  client.once('close', () => {
+    assert.equal(peer.destroyed, false);
+    assert.equal(peer.setNoDelay(), peer);
+    assert.equal(peer.setKeepAlive(true,1000), peer);
+    assert.equal(peer.setKeepAlive(false), peer);
+    assert.equal(peer.setNoDelay(false), peer);
+    peer.resume();
+  });
+  client.resetAndDestroy();
+}
+const server = net.createServer({pauseOnConnect:true}, socket => {
+  peer = socket;
+  const errors = [];
+  peer.on('error', err => errors.push(err.code));
+  peer.on('close', () => {
+    assert.deepEqual(errors,['ECONNRESET']);
+    server.close(() => console.log('ok'));
+  });
+  reset();
+});
+server.listen(0,'127.0.0.1', () => {
+  client = net.connect(server.address().port,'127.0.0.1', () => {
+    connected = true;
+    reset();
+  });
+});
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#51-duplex-tcp — socket options on a connected peer
+#[test]
+fn socket_options_forward_keepalive_changes_once() {
+    check_http_client(
+        "option.cjs",
+        r#"
+const net = require('node:net');
+const assert = require('node:assert/strict');
+const server = net.createServer(peer => {
+  const calls = [];
+  const handle = peer._handle;
+  const original = handle.setKeepAlive;
+  handle.setKeepAlive = function(...args) {
+    calls.push(args);
+    return original.apply(this, args);
+  };
+  assert.equal(peer.setKeepAlive({enable:true, initialDelay:5900, interval:10999, count:9}), peer);
+  peer.setKeepAlive(true, 5000, 10000, 9);
+  peer.setKeepAlive(true, 5000, 10000, 7);
+  peer.setKeepAlive(true, 5000);
+  assert.deepEqual(calls, [
+    [true, 5, 10, 9],
+    [true, 5, 10, 7],
+    [true, 5, undefined, undefined],
+  ]);
+  peer.end();
+});
+server.listen(0, '127.0.0.1', () => {
+  const client = net.connect(server.address().port, '127.0.0.1');
+  client.on('close', () => server.close(() => console.log('ok')));
+  client.resume();
+});
+"#,
+        "ok\n",
+    );
+}

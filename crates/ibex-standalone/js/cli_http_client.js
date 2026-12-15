@@ -945,7 +945,9 @@ export function init(host, handle) {
     _options(delay, keepAlive) {
       if (!this._parent) return super._options(delay,keepAlive);
       if (delay) this._parent.setNoDelay?.(this._noDelay);
-      if (keepAlive) this._parent.setKeepAlive?.(this._keepAlive, this._keepAliveDelay);
+      if (keepAlive) this._parent.setKeepAlive?.(this._keepAlive, this._keepAliveDelay * 1000,
+        this._keepAliveInterval === undefined ? undefined : this._keepAliveInterval * 1000,
+        this._keepAliveCount);
     }
   }
   function connectTls(...args) {

@@ -906,16 +906,38 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                         return Ok(());
                     }
                     let socket = SockRef::from(stream);
-                    socket.set_keepalive(boolean(2))?;
-                    if boolean(2) && number(3) >= 1.0 {
-                        let secs = number(3).min(i32::MAX as f64) as u64;
-                        socket.set_tcp_keepalive(
-                            &TcpKeepalive::new().with_time(Duration::from_secs(secs)),
-                        )?;
+                    if !boolean(2) {
+                        return socket.set_keepalive(false);
                     }
+                    let mut params = TcpKeepalive::new();
+                    if number(3) >= 1.0 {
+                        let secs = number(3).min(i32::MAX as f64) as u64;
+                        params = params.with_time(Duration::from_secs(secs));
+                    }
+                    #[cfg(any(
+                        target_vendor = "apple",
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "freebsd",
+                        target_os = "windows"
+                    ))]
+                    {
+                        let interval = (number(4) as i32).max(1) as u64;
+                        let count = number(5) as u32;
+                        params = params
+                            .with_interval(Duration::from_secs(interval))
+                            .with_retries(if count == 0 { 10 } else { count });
+                    }
+                    socket.set_tcp_keepalive(&params)?;
                 }
                 Ok(())
             });
+            // @ref LLP 0019.003#51-duplex-tcp — a failed tuning hint returns a
+            // status to the handle. Let I/O report the peer's actual reset.
+            if op == OPTIONS {
+                let status = result.err().map_or(0, |e| -e.raw_os_error().unwrap_or(5));
+                return Ok(Value::from_f64(status as f64));
+            }
             result.map_err(|e| error_value(vm, "setsockopt", &e))?;
             Ok(Value::UNDEFINED)
         }

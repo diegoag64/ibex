@@ -248,7 +248,7 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#51-duplex-tcp — use the OS default for an
   // unbounded delay, including one supplied by an HTTP agent.
-  const keepAliveDelay = ms => Number.isFinite(ms) ? Math.max(0,ms) : 0;
+  const keepAliveDelay = ms => ~~(Math.max(0, ms) / 1000);
   // @ref LLP 0019.003#51-duplex-tcp — keep a JS handle for this socket
   // lifetime while individual TCP attempts acquire different host IDs.
   class SocketHandle {
@@ -256,12 +256,12 @@ export function init(host, handle) {
     constructor(socket) { this.#socket = socket; }
     setNoDelay(value) {
       const socket = this.#socket;
-      if (socket._handle === this && !socket.pending) host.tcpOptions(socket._id, !!value);
+      if (socket._handle === this && !socket.pending) return host.tcpOptions(socket._id, !!value);
     }
-    setKeepAlive(value, seconds) {
+    setKeepAlive(value, seconds, interval, count) {
       const socket = this.#socket;
       if (socket._handle === this && !socket.pending)
-        host.tcpOptions(socket._id, undefined, !!value, seconds);
+        return host.tcpOptions(socket._id, undefined, !!value, seconds, interval, count);
     }
     close(callback) {
       const socket = this.#socket;
@@ -557,16 +557,34 @@ export function init(host, handle) {
     }
     _options(delay, keepAlive) {
       if (delay) this._handle.setNoDelay(this._noDelay);
-      if (keepAlive) this._handle.setKeepAlive(this._keepAlive, Math.floor(this._keepAliveDelay / 1000));
+      if (keepAlive) this._handle.setKeepAlive(this._keepAlive, this._keepAliveDelay,
+        this._keepAliveInterval, this._keepAliveCount);
     }
-    setNoDelay(value = true) {
-      this._noDelay = !!value;
+    setNoDelay(value) {
+      value = value === undefined || !!value;
+      if (this._noDelay === value) return this;
+      this._noDelay = value;
       if (!this.pending) this._options(true, false);
       return this;
     }
-    setKeepAlive(value = false, delay = 0) {
-      this._keepAlive = !!value;
-      this._keepAliveDelay = keepAliveDelay(delay);
+    setKeepAlive(enable, delay, interval, count) {
+      if (enable !== null && typeof enable === "object") {
+        const opts = enable;
+        enable = opts.enable;
+        delay = opts.initialDelay;
+        interval = opts.interval;
+        count = opts.count;
+      }
+      enable = !!enable;
+      delay = keepAliveDelay(delay);
+      if (interval !== undefined) interval = ~~(interval / 1000);
+      if (enable === this._keepAlive && (!enable ||
+          (delay === this._keepAliveDelay && interval === this._keepAliveInterval &&
+           count === this._keepAliveCount))) return this;
+      this._keepAlive = enable;
+      this._keepAliveDelay = delay;
+      this._keepAliveInterval = interval;
+      this._keepAliveCount = count;
       if (!this.pending) this._options(false, true);
       return this;
     }
