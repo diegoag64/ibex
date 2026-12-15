@@ -56,6 +56,53 @@ pub(super) fn trailers(pairs: Vec<(String, String)>) -> Option<Bytes> {
     (!out.is_empty()).then(|| Bytes::from(out))
 }
 
+// @ref LLP 0019.003#5-http-server — retain the first chunked head
+// through the synchronous writes. The frames occupy the same bounded
+// channel as an uncorked response. Check for cancellation on handoff.
+pub(super) struct Corked(pub oneshot::Sender<OutboundResponse>, pub OutboundResponse);
+
+impl PendingReqChannels {
+    fn publish(&mut self) -> bool {
+        let Some(held) = self.corked.take() else {
+            return true;
+        };
+        let Corked(tx, reply) = *held;
+        tx.send(reply).is_ok()
+    }
+}
+
+pub(super) fn flush(id: u64) -> bool {
+    let pending = shared_pending_map();
+    let mut map = pending.lock().unwrap();
+    if map.get_mut(&id).is_some_and(PendingReqChannels::publish) {
+        return true;
+    }
+    map.remove(&id);
+    false
+}
+
+pub(super) fn finish(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+    let fields = match args.get(1).filter(|v| v.is_object()) {
+        Some(&v) => trailers(read_header_pairs(vm, v)?),
+        None => None,
+    };
+    let pending = shared_pending_map();
+    let mut map = pending.lock().unwrap();
+    if let Some(p) = map.get_mut(&id) {
+        // Publish trailers before EOF even if every slot is occupied.
+        if let (Some(slot), Some(bytes)) = (p.trailers.take(), fields) {
+            let _ = slot.set(bytes);
+        }
+        p.stream_tx = None;
+        // The request may still need its read handle until the last frame.
+        if !p.publish() || p.upload.is_none() {
+            map.remove(&id);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
 // @ref LLP 0019.003#5-http-server — a handler can wait for the peer to
 // act on a 1xx before producing its final response. Wake the connection
 // independently of the final head and never write from the VM thread.
@@ -235,7 +282,7 @@ impl Writer {
 
     fn prepare(&mut self, buf: &[u8]) -> Option<()> {
         if self.chunked.is_some() {
-            return self.chunks(buf);
+            return self.chunks(buf, 0);
         }
         let Some((_, fields)) = self.replies.front().and_then(|slot| slot.head.as_ref()) else {
             // Interim response or parser-generated error.
@@ -304,8 +351,16 @@ impl Writer {
                 self.replacement[offset..offset + name.len()].copy_from_slice(name.as_bytes());
             }
         }
+        // @ref LLP 0019.003#5-http-server — a flattened write may
+        // already contain the whole response, including the end marker.
+        if self.chunked.is_some() {
+            self.chunks(buf, len)?;
+            if self.original != 0 {
+                return Some(());
+            }
+        }
         if !self.replacement.is_empty() {
-            // Keep a small fixed-length response together on one write.
+            // Limit the extra copy when restoring the field names.
             let n = self.remaining.min(buf.len() as u64).min(8192) as usize;
             self.original = n.max(len);
             self.replacement.extend_from_slice(&buf[len..self.original]);
@@ -314,8 +369,7 @@ impl Writer {
         Some(())
     }
 
-    fn chunks(&mut self, buf: &[u8]) -> Option<()> {
-        let mut offset = 0;
+    fn chunks(&mut self, buf: &[u8], mut offset: usize) -> Option<()> {
         while offset < buf.len() {
             let httparse::Status::Complete((prefix, size)) =
                 httparse::parse_chunk_size(&buf[offset..]).ok()?
@@ -323,20 +377,26 @@ impl Writer {
                 return None;
             };
             if size == 0 {
-                if offset != 0 {
-                    break;
-                }
-                if !buf.starts_with(b"0\r\n\r\n") {
+                if !buf[offset..].starts_with(b"0\r\n\r\n") {
                     return None;
                 }
-                if let Some(bytes) = self.chunked.take()?.get() {
+                if let Some(bytes) = self.chunked.as_ref()?.get() {
+                    // Send a large prefix in place before replacing
+                    // just the terminal chunk on the next call.
+                    if offset > 8192 {
+                        break;
+                    }
+                    self.replacement
+                        .extend_from_slice(&buf[self.replacement.len()..offset]);
                     self.replacement.extend_from_slice(b"0\r\n");
                     self.replacement.extend_from_slice(bytes);
                     self.replacement.extend_from_slice(b"\r\n");
-                    self.original = 5;
+                    self.original = offset + 5;
+                    self.remaining = 0;
                 } else {
-                    self.remaining = 5;
+                    self.remaining = (offset + 5) as u64;
                 }
+                self.chunked = None;
                 return Some(());
             }
             offset = offset
@@ -353,6 +413,45 @@ mod tests {
     use super::*;
     use std::future::poll_fn;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The first batch ends at the real zero chunk, even if the body
+    // contains a lookalike and the next response is already buffered.
+    #[test]
+    fn ready_chunked_frames_share_the_head_write() {
+        let first = "HTTP/1.1 200 OK\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n0\r\n\r\n\r\n1\r\ny\r\n0\r\n\r\n";
+        let batch = format!("{first}HTTP/1.1 204 No Content\r\n\r\n");
+        for (name, trailer) in [("X-A", false), ("x-A", false), ("x-A", true)] {
+            let mut writer = Writer::default();
+            let slot = Trailers::default();
+            if trailer {
+                slot.set(Bytes::from_static(b"X-End: yes\r\n")).unwrap();
+            }
+            writer.replies.push_back(Reply {
+                information: Information::default(),
+                head: Some((
+                    false,
+                    Fields {
+                        names: vec![name.into()],
+                        trailers: Some(slot),
+                    },
+                )),
+            });
+            writer.prepare(batch.as_bytes()).unwrap();
+            assert!(writer.chunked.is_none());
+            if name == "X-A" {
+                assert_eq!(writer.remaining, first.len() as u64);
+                assert!(writer.replacement.is_empty());
+            } else {
+                assert_eq!(writer.original, first.len());
+                assert_eq!(writer.remaining, 0);
+                let mut expected = first.replace("X-A", name);
+                if trailer {
+                    expected.insert_str(expected.len() - 2, "X-End: yes\r\n");
+                }
+                assert_eq!(writer.replacement, expected.as_bytes());
+            }
+        }
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn partial_hints_precede_final_head_without_changing_body_bytes() {

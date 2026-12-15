@@ -1,6 +1,81 @@
 //! @ref LLP 0019.003#5-http-server — status lines and headers over HTTP/1.
 use super::check_http_client;
 
+// @ref LLP 0019.003#5-http-server — let the first bytes reach a peer
+// that has to act before end(). Check callbacks independently of TCP reads.
+#[test]
+fn first_chunked_writes_release_on_end_tick_or_explicit_flush() {
+    check_http_client(
+        "batch.cjs",
+        r#"const http = require('node:http'), assert = require('node:assert/strict');
+const guard = setTimeout(()=>process.exit(2),8000);
+const agent = new http.Agent({keepAlive:true,maxSockets:1});
+let resume, peer;
+const calls = [];
+const server = http.createServer({highWaterMark:32},(req,res)=>{
+  peer ??= req.socket;
+  assert.equal(req.socket,peer);
+  if (req.url === '/head') {
+    res.flushHeaders();
+    resume = () => res.end('head');
+    return;
+  }
+  const now = req.url === '/now';
+  const events = [];
+  calls.push(events);
+  res.once('drain',()=>events.push('drain'));
+  res.once('finish',()=>{
+    assert.equal(res.socket,null);
+    events.push('finish');
+  });
+  function wrote(label,err) {
+    assert.ifError(err);
+    assert.equal(res.writableLength,0);
+    events.push(label);
+  }
+  assert.equal(res.write('a',err=>wrote('a',err)),false);
+  assert.equal(res.writableCorked,0);
+  assert.equal(peer.writableCorked,1);
+  process.nextTick(()=>{
+    assert.equal(peer.writableCorked,0);
+    assert.equal(res.writableLength,0);
+    events.push('tick');
+  });
+  res.write('b',err=>wrote('b',err));
+  function done() {
+    res.addTrailers({'X-Count':'3'});
+    res.end('c',()=>events.push('end'));
+    assert.equal(res.writableLength,0);
+    assert.equal(peer.writableCorked,0);
+  }
+  if (now) done();
+  else resume = done;
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for(const path of ['/now','/wait','/head']) await new Promise(resolve=>{
+    http.get({agent,host:'127.0.0.1',port:server.address().port,path},res=>{
+      if (path === '/head') resume();
+      let body = '';
+      res.on('data',chunk=>{
+        body += chunk;
+        if (path === '/wait' && body==='ab') resume();
+      });
+      res.on('end',()=>{
+        assert.equal(body,path==='/head'?'head':'abc');
+        if (path!=='/head') assert.equal(res.trailers['x-count'],'3');
+        resolve();
+      });
+    });
+  });
+  assert.deepEqual(calls,[['tick','a','b','end','finish'],['tick','drain','a','b','end','finish']]);
+  agent.destroy();
+  server.close(()=>{clearTimeout(guard);console.log('ok')});
+});
+"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#5-http-server — an unused request must finish on
 // a persistent socket even if the application never attaches a reader.
 #[test]

@@ -377,6 +377,7 @@ struct PendingReqChannels {
     upload: Option<upload::Reader>,
     upgrade: Option<Arc<HttpConnection>>,
     head_tx: Option<oneshot::Sender<OutboundResponse>>,
+    corked: Option<Box<response::Corked>>,
     stream_tx: Option<tokio_mpsc::Sender<StreamFrame>>,
     guard: Option<ResponseFlushGuard>,
 }
@@ -742,6 +743,7 @@ async fn handle_hyper_request(
             upload,
             upgrade,
             head_tx: Some(head_tx),
+            corked: None,
             stream_tx: None,
             guard: Some(guard),
         },
@@ -1229,23 +1231,26 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 if args.get(8).and_then(|v| v.as_bool()) == Some(true) {
                     ch.trailers = Some(response::Trailers::default());
                 }
-                let ok = head_tx
-                    .send(OutboundResponse {
-                        close_delimited: args.get(9).and_then(|v| v.as_bool()) == Some(true),
-                        trailers: ch.trailers.clone(),
-                        exhausted: args.get(7).and_then(|v| v.as_bool()) == Some(true),
-                        status,
-                        reason,
-                        headers,
-                        body: OutboundBody::Stream(StreamingRespBody {
-                            rx: stream_rx,
-                            done_guard: guard,
-                            remaining,
-                            ended: false,
-                        }),
-                        done_guard: None,
-                    })
-                    .is_ok();
+                let reply = OutboundResponse {
+                    close_delimited: args.get(9).and_then(|v| v.as_bool()) == Some(true),
+                    trailers: ch.trailers.clone(),
+                    exhausted: args.get(7).and_then(|v| v.as_bool()) == Some(true),
+                    status,
+                    reason,
+                    headers,
+                    body: OutboundBody::Stream(StreamingRespBody {
+                        rx: stream_rx,
+                        done_guard: guard,
+                        remaining,
+                        ended: false,
+                    }),
+                    done_guard: None,
+                };
+                if args.get(11).and_then(|v| v.as_bool()) == Some(true) {
+                    ch.corked = Some(Box::new(response::Corked(head_tx, reply)));
+                    return Ok(Value::TRUE);
+                }
+                let ok = head_tx.send(reply).is_ok();
                 if !ok {
                     map.remove(&req_id);
                 }
@@ -1255,10 +1260,10 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
         }
         OP_HTTP_SRV_RESP_CHUNK => {
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            let chunk_bytes = Bytes::from(extract_bytes(
-                vm,
-                args.get(1).copied().unwrap_or(Value::UNDEFINED),
-            )?);
+            let Some(&bytes) = args.get(1) else {
+                return Ok(Value::from_bool(response::flush(req_id)));
+            };
+            let chunk_bytes = Bytes::from(extract_bytes(vm, bytes)?);
             let tx_opt = shared_pending_map()
                 .lock()
                 .unwrap()
@@ -1297,29 +1302,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 }
             }
         }
-        OP_HTTP_SRV_RESP_END => {
-            let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            let trailers = match args.get(1).filter(|v| v.is_object()) {
-                Some(&v) => response::trailers(read_header_pairs(vm, v)?),
-                None => None,
-            };
-            // Finish the outgoing stream now. Its request can still be
-            // streaming and needs its read handle through the final frame.
-            let pending = shared_pending_map();
-            let mut map = pending.lock().unwrap();
-            if let Some(p) = map.get_mut(&req_id) {
-                // Publish before dropping the sender. This also works when
-                // every slot in the body channel contains a queued chunk.
-                if let (Some(slot), Some(bytes)) = (p.trailers.take(), trailers) {
-                    let _ = slot.set(bytes);
-                }
-                p.stream_tx = None;
-                if p.upload.is_none() {
-                    map.remove(&req_id);
-                }
-            }
-            Ok(Value::UNDEFINED)
-        }
+        OP_HTTP_SRV_RESP_END => response::finish(vm, args),
         OP_HTTP_SRV_RESP_ABORT => {
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             if let Some(ch) = shared_pending_map().lock().unwrap().remove(&req_id)

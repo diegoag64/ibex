@@ -439,16 +439,26 @@ export function init(host, handle) {
         const {status, reason, pairs} = information;
         ack = host.httpSrvRespHead(this._id, status, reason, pairs, false);
       } else if (!this._headerSent) ack = this._sendHead(bytes);
-      else if (bytes.length) ack = host.httpSrvRespChunk(this._id, bytes);
+      else if (bytes.length) {
+        if (this._corkedHead && this.writableLength > 65536) this._releaseHead(true);
+        ack = host.httpSrvRespChunk(this._id, bytes);
+      }
       // A rejected write can beat the transport's disconnect event.
       // Use the same teardown so an active upload sees the reset once.
       if (ack === false) return ctx.httpClientClosed(this._id);
       this.socket?._touch();
       if (ack === true) {
-        proc.nextTick(() => this._accepted(item));
+        const held = this._corkedHead;
+        if (held) {
+          held.size += item.size;
+          if (item.callback) held.callbacks.push(item.callback);
+          // Empty writes can enqueue callbacks without using channel slots.
+          if (held.callbacks.length >= 1024) this._releaseHead(true);
+        } else proc.nextTick(() => this._accepted(item));
         return;
       }
       this._blocked = this.writableNeedDrain = true;
+      if (this._corkedHead) this._releaseHead(true);
       ack.then(ok => {
         if (this.destroyed) return;
         if (!ok) return ctx.httpClientClosed(this._id);
@@ -536,6 +546,7 @@ export function init(host, handle) {
       if (this.strictContentLength) this._countBody(0, true);
       if (this.destroyed) return this;
       this.writableEnded = true;
+      this.writableNeedDrain = false;
       while (this.writableCorked) this.uncork();
       this._flushOutput();
       return this;
@@ -544,6 +555,10 @@ export function init(host, handle) {
       if (this._id !== undefined) {
         if (this.chunkedEncoding) this._chargeSocket(5 + this._trailerBlock().length);
         host.httpSrvRespEnd(this._id, this.chunkedEncoding ? this._trailerPairs : undefined);
+        if (this._corkedHead) this._releaseHead(false);
+        // All reservations have completed. A write callback can still
+        // be queued for the next tick, but no bytes are outstanding.
+        this.writableLength = 0;
         if (this._transport && this._transport._response !== this) {
           this._finishPending = true;
           return;
@@ -569,6 +584,7 @@ export function init(host, handle) {
       if (this._server && finished.hasSubscribers) finished.publish({
         request:this.req, response:this, server:this._server, socket:this.req.socket,
       });
+      if (this._id !== undefined) this.socket = null;
       this.emit("finish");
     }
     destroy(err) {
@@ -576,6 +592,7 @@ export function init(host, handle) {
       this.destroyed = true;
       this.errored = err;
       this._nextWrite = this._queue.length = this.outputSize = this.writableLength = 0;
+      if (this._corkedHead) this._releaseHead(false);
       if (this._id !== undefined) {
         if (!this._finishing) {
           this._transport?._detach(this);
@@ -776,6 +793,24 @@ export function init(host, handle) {
       this.headersSent = true;
       return this;
     }
+    // @ref LLP 0019.003#5-http-server — release the byte charge on
+    // uncork. Run drain and the batch's callbacks on the following tick.
+    // end() already published the head with EOF. An abort discards it.
+    _releaseHead(publish) {
+      const {socket,size,callbacks} = this._corkedHead;
+      this._corkedHead = null;
+      this.writableLength = Math.max(0,this.writableLength - size);
+      if (publish && !host.httpSrvRespChunk(this._id)) ctx.httpClientClosed(this._id);
+      socket.uncork();
+      if (this.writableNeedDrain || callbacks.length) {
+        const err = this.destroyed ? this.errored ||
+          error("ERR_STREAM_DESTROYED","Cannot call write after a stream was destroyed") : undefined;
+        proc.nextTick(() => {
+          this._maybeDrain();
+          for (const cb of callbacks) cb(err);
+        });
+      }
+    }
     // @ref LLP 0019.003#5-http-server — writeHead commits the fields.
     // The first write, end or explicit flush publishes them to the peer.
     _sendHead(first) {
@@ -791,9 +826,17 @@ export function init(host, handle) {
       // head reveals its declared length. A second end() may complete it.
       const complete = this._endBytes !== undefined && !this.chunkedEncoding &&
         !(this.strictContentLength && this._hasBody && this._endBytes < this._contentLength);
+      if (this.chunkedEncoding && first?.length && this.writableLength <= 65536 &&
+          this.socket && !this.socket.writableCorked) {
+        this._corkedHead = {socket:this.socket,size:0,callbacks:[]};
+        this.socket.cork();
+        if (!this.writableEnded && this._endBytes === undefined)
+          proc.nextTick(() => { if (this._corkedHead) this._releaseHead(true); });
+      }
       return host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
         this._hasBody && first?.length ? first : undefined, complete,
-        this._lastAllowed, this.chunkedEncoding, this._closeDelimited, this._expectContinue && !this._sent100);
+        this._lastAllowed, this.chunkedEncoding, this._closeDelimited, this._expectContinue && !this._sent100,
+        !!this._corkedHead);
     }
     _complete() {
       this._finishPending = false;
