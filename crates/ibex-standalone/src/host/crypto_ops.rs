@@ -1,4 +1,4 @@
-//! Feature-gated pure-Rust `node:crypto` host ops (`LLP 0019`).
+//! Feature-gated `node:crypto` host ops (`LLP 0019`).
 //!
 //! RustCrypto supplies the same algorithms for both streaming and one-shot calls.
 
@@ -44,6 +44,7 @@ pub(super) const RANDOM_INT: u16 = 169;
 const RSA_ENCRYPT: u16 = 170;
 const RSA_DECRYPT: u16 = 171;
 pub(super) const AGREE: u16 = 172;
+pub(super) const SCRYPT: u16 = 177;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoRandomBytes", OP_CRYPTO_RANDOM_BYTES),
@@ -54,6 +55,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("cryptoHashOpen", OPEN),
     ("cryptoPbkdf2", OP_CRYPTO_PBKDF2),
     ("cryptoHkdf", OP_CRYPTO_HKDF),
+    ("cryptoScrypt", SCRYPT),
     ("cryptoHashUpdate", UPDATE),
     ("cryptoHashCopy", COPY),
     ("cryptoHashFinish", FINISH),
@@ -213,6 +215,59 @@ fn derive(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     };
     run_or_submit(vm, callback.first().copied(), move || {
         (algorithm.derive)(request)
+    })
+}
+
+// @ref LLP 0019.003#32-binary-data — use the existing AWS-LC provider.
+// Its memory limit is a size_t, while JS accepts safe integers for maxmem.
+fn scrypt(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let [key, salt, len, n, r, p, limit, callback @ ..] = args else {
+        return Err(throw_io(vm, "Missing scrypt argument"));
+    };
+    let number = |v: &Value, max: u64| {
+        v.as_f64()
+            .filter(|x| x.fract() == 0.0 && (0.0..=max as f64).contains(x))
+            .map(|x| x as u64)
+    };
+    let Some(length) = number(len, i32::MAX as u64) else {
+        return Err(throw_io(vm, "Invalid key length"));
+    };
+    let [Some(n), Some(r), Some(p)] = [n, r, p].map(|v| number(v, u32::MAX as u64)) else {
+        return Err(throw_io(vm, "Invalid scrypt params"));
+    };
+    let Some(limit) = number(limit, (1 << 53) - 1).filter(|&v| v != 0) else {
+        return Err(throw_io(vm, "Invalid scrypt memory limit"));
+    };
+    let key = extract_bytes(vm, *key)?;
+    let salt = extract_bytes(vm, *salt)?;
+    run_or_submit(vm, callback.first().copied(), move || {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length as usize)
+            .map_err(|_| "Invalid key length")?;
+        bytes.resize(length as usize, 0);
+        // SAFETY: the three owned slices are disjoint, live for the entire
+        // call and passed with their byte lengths. AWS-LC retains no pointer.
+        let ok = unsafe {
+            aws_lc_sys::EVP_PBE_scrypt(
+                key.as_ptr().cast(),
+                key.len(),
+                salt.as_ptr(),
+                salt.len(),
+                n,
+                r,
+                p,
+                usize::try_from(limit).unwrap_or(usize::MAX),
+                bytes.as_mut_ptr(),
+                bytes.len(),
+            )
+        };
+        if ok != 1 {
+            // SAFETY: remove the provider error on this same worker thread.
+            unsafe { aws_lc_sys::ERR_clear_error() };
+            return Err("scrypt derivation failed");
+        }
+        Ok(bytes)
     })
 }
 
@@ -447,6 +502,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             Ok(Value::UNDEFINED)
         }
         OP_CRYPTO_PBKDF2 | OP_CRYPTO_HKDF => derive(vm, args, op),
+        SCRYPT => scrypt(vm, args),
         _ => Ok(Value::UNDEFINED),
     }
 }

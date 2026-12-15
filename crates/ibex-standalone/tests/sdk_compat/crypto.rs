@@ -214,9 +214,13 @@ fn key_derivation_copies_inputs_and_preserves_the_submitting_context() {
     std::fs::write(
         &entry,
         r#"const assert = require("node:assert/strict");
-const {AsyncLocalStorage} = require("node:async_hooks");
+const {AsyncLocalStorage,createHook,executionAsyncResource} = require("node:async_hooks");
 const {pbkdf2, pbkdf2Sync, hkdf, hkdfSync, createSecretKey} = require("node:crypto");
 const context = new AsyncLocalStorage();
+const jobs = [];
+const hook = createHook({init(id,type,trigger,owner) {
+  if (type === "PBKDF2REQUEST" || type === "DERIVEBITSREQUEST") jobs.push(owner);
+}}).enable();
 const view = Buffer.from("!abc?").subarray(1,4);
 const key = createSecretKey(view);
 const salt = Buffer.from("xyz");
@@ -227,25 +231,117 @@ assert.equal(Buffer.from(hkdfSync("sha256",key,salt,view,16)).toString("hex"),de
 assert.throws(() => pbkdf2(view,salt,0,12,"sha256",()=>{}),{code:"ERR_OUT_OF_RANGE"});
 assert.throws(() => hkdf("sha256",key,salt,view,8161,()=>{}),{code:"ERR_CRYPTO_INVALID_KEYLEN"});
 assert.throws(() => hkdfSync("sha256",key,salt,Buffer.alloc(1025),2),{code:"ERR_OUT_OF_RANGE"});
+assert.deepEqual(jobs.map(o => o.constructor.name),["PBKDF2Job","HKDFJob"]);
 let sync = true;
 let calls = 0;
 function check(err, value, format, expected) {
   assert(!sync);
   assert.equal(err,null);
+  assert.equal(this,executionAsyncResource());
+  assert.equal(this,jobs[format === "hkdf" ? 3 : 2]);
   assert.equal(context.getStore(),format);
   assert(format === "hkdf" ? value instanceof ArrayBuffer : Buffer.isBuffer(value));
   assert.equal(Buffer.from(value).toString("hex"),expected);
-  if (++calls === 2) console.log("derived");
+  if (++calls === 2) { hook.disable(); console.log("derived"); }
   assert(calls <= 2);
 }
-context.run("pbkdf2",()=>pbkdf2(view,salt,3,12,"sha256",(err,v)=>check(err,v,"pbkdf2",pass)));
-context.run("hkdf",()=>hkdf("sha256",key,salt,view,16,(err,v)=>check(err,v,"hkdf",derived)));
+context.run("pbkdf2",()=>pbkdf2(view,salt,3,12,"sha256",function(e,v){check.call(this,e,v,"pbkdf2",pass)}));
+context.run("hkdf",()=>hkdf("sha256",key,salt,view,16,function(e,v){check.call(this,e,v,"hkdf",derived)}));
+assert.equal(new Set(jobs).size,4);
 view.fill(0);
 salt.fill(0);
 sync = false;"#,
     )
     .unwrap();
     check_node_entry(&entry, "derived\n");
+}
+
+// @ref LLP 0019.003#32-binary-data — the memory threshold includes two
+// scratch blocks. Preserve the job and its original bytes across GC.
+#[test]
+fn scrypt_validates_before_submission_and_keeps_the_async_owner() {
+    let dir = TempDir::new("scrypt");
+    let entry = dir.path().join("derive.mjs");
+    std::fs::write(
+        &entry,
+        r#"import assert from 'node:assert/strict';
+import { AsyncLocalStorage, createHook, executionAsyncResource } from 'node:async_hooks';
+import crypto, { scrypt, scryptSync } from 'node:crypto';
+import { promisify } from 'node:util';
+assert.equal(crypto.scrypt, scrypt);
+assert.equal(crypto.scryptSync, scryptSync);
+assert.equal(scrypt.length, 4);
+assert.equal(scryptSync.length, 3);
+const options = { N:16, r:1, p:1, maxmem:2432 };
+let owner, sync = true, count = 0;
+const hook = createHook({init(id,type,trigger,resource) {
+  if (type === 'SCRYPTREQUEST') { owner = resource; count++; }
+}}).enable();
+const expected = '16e1e6d260d90c9256fd35ed875408b7e6ccc0bb837ac83a1a15fe567d505e6f';
+const input = new Uint8Array([0,97,98,99,0]);
+const pass = new DataView(input.buffer,1,3);
+const salt = Buffer.from('!xyz!').subarray(1,4);
+assert.equal(scryptSync(pass,salt,32,options).toString('hex'),expected);
+assert.deepEqual(scryptSync('','',-0,options),Buffer.alloc(0));
+assert.throws(() => scryptSync('','',1,{N:3}),{code:'ERR_CRYPTO_INVALID_SCRYPT_PARAMS'});
+assert.throws(() => scryptSync('','',1,{p:0,parallelization:1}),{code:'ERR_INCOMPATIBLE_OPTION_PAIR'});
+assert.throws(() => scryptSync('','',1,{maxmem:2**53}),{code:'ERR_OUT_OF_RANGE'});
+assert.throws(() => scrypt('','',1,{...options,maxmem:2431},()=>{}),
+              {code:'ERR_CRYPTO_INVALID_SCRYPT_PARAMS',message:/030000AC:.*memory limit exceeded/});
+assert.throws(() => scrypt('','',1,{N:3},null),{code:'ERR_INVALID_ARG_TYPE'});
+const store = new AsyncLocalStorage();
+assert.equal(count,2);
+store.run('request', () => {
+  scrypt(pass,salt,32,{cost:16,blockSize:1,parallelization:1,maxmem:2**52},function(err,result) {
+    assert.equal(err,null);
+    assert.equal(sync,false);
+    assert.equal(store.getStore(),'request');
+    assert.equal(this,owner);
+    assert.equal(executionAsyncResource(),owner);
+    assert.equal(owner.constructor.name,'ScryptJob');
+    assert.equal(count,3);
+    assert(Buffer.isBuffer(result));
+    assert.equal(result.toString('hex'),expected);
+    hook.disable();
+    promisify(scrypt)('','',4).then(bytes => {
+      assert.equal(bytes.toString('hex'),'d72c87d0');
+      console.log('scrypt ok');
+    });
+  });
+});
+input.fill(0);
+salt.fill(0);
+sync = false;"#,
+    )
+    .unwrap();
+    check_node_entry(&entry, "scrypt ok\n");
+}
+
+// @ref LLP 0019.003#45-worker-threads — only the source worker profile
+// provides shared memory. Copy it before returning from scrypt().
+#[cfg(feature = "workers")]
+#[test]
+fn scrypt_snapshots_shared_buffers_before_the_caller_reuses_them() {
+    super::check_source(
+        "shared.cjs",
+        r#"const assert = require('node:assert/strict');
+const {scrypt,scryptSync} = require('node:crypto');
+const input = new SharedArrayBuffer(3);
+const salt = new SharedArrayBuffer(3);
+new Uint8Array(input).set([97,98,99]);
+new Uint8Array(salt).set([120,121,122]);
+const opts = {N:16,r:1,p:1};
+const expected = '16e1e6d260d90c9256fd35ed875408b7';
+assert.equal(scryptSync(input,salt,16,opts).toString('hex'),expected);
+scrypt(input,salt,16,opts,(err,bytes) => {
+  assert.equal(err,null);
+  assert.equal(bytes.toString('hex'),expected);
+  console.log('shared');
+});
+new Uint8Array(input).fill(0);
+new Uint8Array(salt).fill(0);"#,
+        "shared\n",
+    );
 }
 
 // @ref LLP 0019.003#32-binary-data — match Node's per-update output and
@@ -381,6 +477,7 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
             "active digest or cipher",
         ),
         ("c.pbkdf2('abc','xyz',1,32,'sha256',()=>{});", "crypto jobs"),
+        ("c.scrypt('abc','xyz',32,{N:16},()=>{});", "crypto jobs"),
         // Neither authentication failure nor early destroy may strand a handle.
         (
             r#"const key = Buffer.alloc(16), iv = Buffer.alloc(12);

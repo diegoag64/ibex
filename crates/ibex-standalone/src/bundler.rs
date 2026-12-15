@@ -366,6 +366,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:crypto", &["hash","getRandomValues","randomBytes","randomFill","randomFillSync","randomUUID","randomUUIDv7","randomInt","timingSafeEqual",
         "generateKey","generateKeySync","constants","publicEncrypt","privateDecrypt","diffieHellman",
         "createHash","createHmac","Hash","Hmac","KeyObject","createSecretKey","pbkdf2Sync","pbkdf2","hkdfSync","hkdf",
+        "scrypt","scryptSync",
         "createCipheriv","createDecipheriv","Cipheriv","Decipheriv","getCiphers","getCipherInfo",
         "createPublicKey","createPrivateKey","generateKeyPair","generateKeyPairSync","sign","verify","createSign","createVerify","Sign","Verify",
         "webcrypto","subtle","X509Certificate","getHashes","getFips"]),

@@ -199,6 +199,17 @@ export function init(host, handle) {
     }
   }
 
+  // @ref LLP 0019.003#43-async-context — synchronous crypto jobs have
+  // an identity for hooks, but never enter a callback scope. A hook may
+  // keep the job alive, so hold only the ID for later destruction.
+  let syncJobs;
+  ctx.initSyncJob = (type, Job) => {
+    if (!hooks.size) return;
+    const owner = new Job();
+    const resource = new AsyncResource(type,undefined,wrap,owner);
+    syncJobs ??= new FinalizationRegistry(id => notify("destroy",id));
+    syncJobs.register(owner,resource.asyncId());
+  };
   ctx.captureCallback = (fn, type, repeat = false, owner) => {
     if (!enabled) return fn;
     const resource = owner ? new AsyncResource(type,undefined,wrap,owner) : new AsyncResource(type);

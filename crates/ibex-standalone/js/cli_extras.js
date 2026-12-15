@@ -676,16 +676,16 @@ export function init(host, handle) {
     const pending = new Map();
     let sequence = 0;
     handle.onCrypto = (id, err, bytes) => {
-      const {cb, convert} = pending.get(id);
+      const {cb, convert, owner} = pending.get(id);
       pending.delete(id);
-      cb(err, err ? undefined : convert(bytes));
+      Reflect.apply(cb,owner,[err,err ? undefined : convert(bytes)]);
     };
-    function submit(operation, args, cb, resource, convert) {
+    function submit(operation, args, cb, resource, convert, owner) {
       if (typeof cb !== "function") throw invalid("callback","function",cb);
       const id = ++sequence;
-      const bound = handle._ctx.captureCallback?.(cb,resource) || cb;
+      const bound = handle._ctx.captureCallback?.(cb,resource,false,owner) || cb;
       operation(...args,id);
-      pending.set(id,{cb:bound,convert});
+      pending.set(id,{cb:bound,convert,owner});
     }
     function integer(name, n, min, max) {
       if (typeof n !== "number") throw invalid(name,"number",n);
@@ -710,13 +710,20 @@ export function init(host, handle) {
       integer("keylen",length,0,1048576);
       return [kdfAlgorithm(digest),pass,bytes,iterations,length];
     }
+    // @ref LLP 0019.003#43-async-context — give each derivation its own
+    // resource. A rejected argument must not publish a job.
+    class PBKDF2Job {}
+    class HKDFJob {}
+    class ScryptJob {}
     function pbkdf2Sync(password, salt, iterations, length, digest) {
-      return asBuffer(host.cryptoPbkdf2(...pbkdfArgs(password,salt,iterations,length,digest)));
+      const args = pbkdfArgs(password,salt,iterations,length,digest);
+      handle._ctx.initSyncJob("PBKDF2REQUEST",PBKDF2Job);
+      return asBuffer(host.cryptoPbkdf2(...args));
     }
     function pbkdf2(password, salt, iterations, length, digest, cb) {
       if (typeof digest === "function") digest = undefined;
       const args = pbkdfArgs(password,salt,iterations,length,digest);
-      submit(host.cryptoPbkdf2,args,cb,"PBKDF2REQUEST",asBuffer);
+      submit(host.cryptoPbkdf2,args,cb,"PBKDF2REQUEST",asBuffer,new PBKDF2Job());
     }
     function hkdfArgs(digest, ikm, salt, info, length) {
       if (typeof digest !== "string") throw invalid("digest","string",digest);
@@ -734,11 +741,55 @@ export function init(host, handle) {
       return raw.buffer.slice(raw.byteOffset,raw.byteOffset + raw.byteLength);
     }
     function hkdfSync(digest, ikm, salt, info, length) {
-      return asArrayBuffer(host.cryptoHkdf(...hkdfArgs(digest,ikm,salt,info,length)));
+      const args = hkdfArgs(digest,ikm,salt,info,length);
+      handle._ctx.initSyncJob("DERIVEBITSREQUEST",HKDFJob);
+      return asArrayBuffer(host.cryptoHkdf(...args));
     }
     function hkdf(digest, ikm, salt, info, length, cb) {
       const args = hkdfArgs(digest,ikm,salt,info,length);
-      submit(host.cryptoHkdf,args,cb,"HKDFREQUEST",asArrayBuffer);
+      submit(host.cryptoHkdf,args,cb,"DERIVEBITSREQUEST",asArrayBuffer,new HKDFJob());
+    }
+
+    // @ref LLP 0019.003#32-binary-data — Node accepts either name per
+    // parameter. Validate the value read after checking for presence.
+    function scryptOption(options, short, long, fallback) {
+      const present = options?.[short] !== undefined;
+      const value = present ? integer(short,options[short],0,0xffffffff) : fallback;
+      if (options?.[long] === undefined) return value || fallback;
+      if (present) throw cryptoError("ERR_INCOMPATIBLE_OPTION_PAIR",
+        'Option "' + short + '" cannot be used in combination with option "' + long + '"',TypeError);
+      return integer(long,options[long],0,0xffffffff) || fallback;
+    }
+    function scryptArgs(password, salt, length, options, cb) {
+      for (const [name,value] of [["password",password],["salt",salt]]) {
+        if (typeof value !== "string" && !bufferSource(value))
+          throw invalid(name,"string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView",value);
+      }
+      integer("keylen",length,0,maxBytes);
+      const n = scryptOption(options,"N","cost",16384);
+      const r = scryptOption(options,"r","blockSize",8);
+      const p = scryptOption(options,"p","parallelization",1);
+      const limit = (options?.maxmem !== undefined &&
+        integer("maxmem",options.maxmem,0,Number.MAX_SAFE_INTEGER)) || 32 * 1024 * 1024;
+      if (arguments.length === 5 && typeof cb !== "function") throw invalid("callback","function",cb);
+      if (n < 2 || (n & (n - 1)))
+        throw cryptoError("ERR_CRYPTO_INVALID_SCRYPT_PARAMS","Invalid scrypt params",RangeError);
+      // Node accounts for two scratch blocks, one more than AWS-LC.
+      // scrypt-kdf checks the complete public diagnostic on rejection.
+      if ((r === 1 && n >= 65536) || r * p >= 2 ** 30 || 128 * r * (n + p + 2) > limit)
+        throw cryptoError("ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+          "Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded",RangeError);
+      return [keyBytes(password,undefined,"password"),keyBytes(salt,undefined,"salt"),length,n,r,p,limit];
+    }
+    function scryptSync(password, salt, length, options = undefined) {
+      const args = scryptArgs(password,salt,length,options);
+      handle._ctx.initSyncJob("SCRYPTREQUEST",ScryptJob);
+      return asBuffer(host.cryptoScrypt(...args));
+    }
+    function scrypt(password, salt, length, options, cb = undefined) {
+      if (cb === undefined) { cb = options; options = undefined; }
+      const args = scryptArgs(password,salt,length,options,cb);
+      submit(host.cryptoScrypt,args,cb,"SCRYPTREQUEST",asBuffer,new ScryptJob());
     }
 
     // @ref LLP 0019.003#32-binary-data — keep DER private. The public raw
@@ -1062,6 +1113,7 @@ export function init(host, handle) {
       randomBytes, randomFill, randomFillSync, randomUUID, randomUUIDv7, randomInt, timingSafeEqual,
       generateKey, generateKeySync,
       hash, createHash, createHmac, Hash, Hmac, KeyObject, createSecretKey, pbkdf2Sync, pbkdf2, hkdfSync, hkdf,
+      scrypt, scryptSync,
       getRandomValues: view => cryptoMod.webcrypto.getRandomValues(view),
       X509Certificate, webcrypto: globalThis.crypto, subtle: globalThis.crypto?.subtle,
       getHashes: () => Object.keys(sizes),
