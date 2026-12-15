@@ -813,21 +813,26 @@ impl<'a> X64Asm<'a> {
         self.buf.compact_immediates && self.buf.active == super::Section::Hot
     }
 
+    pub fn test8_ri(&mut self, reg: Gpr, mask: u8) {
+        if reg == Gpr::Rax {
+            self.buf.emit_bytes(&[0xa8, mask]);
+        } else {
+            // A REX prefix selects SPL/BPL/SIL/DIL instead of the high byte registers.
+            let id = self.gpr_code(reg);
+            if id >= 4 {
+                self.rex_force(false, 0, 0, id);
+            }
+            self.buf.emit_bytes(&[0xf6, 0xc0 | self.gpr_lo(reg), mask]);
+        }
+    }
+
     // @ref LLP 0032.002#2.4 — a mask below 128 clears SF at all three operand widths.
     fn test_immediate(&mut self, reg: Gpr, mask: u32, wide: bool) {
-        let id = self.gpr_code(reg);
-        let operand = 0xc0 | self.gpr_lo(reg);
         if self.compact_immediate() && mask < 128 {
-            if reg == Gpr::Rax {
-                self.buf.emit_bytes(&[0xa8, mask as u8]);
-            } else {
-                // A REX prefix selects SPL/BPL/SIL/DIL instead of the high byte registers.
-                if id >= 4 { self.rex_force(false, 0, 0, id); }
-                self.buf.emit_bytes(&[0xf6, operand, mask as u8]);
-            }
+            self.test8_ri(reg, mask as u8);
         } else {
-            self.rex(wide, 0, 0, id);
-            self.buf.emit_bytes(&[0xf7, operand]);
+            self.rex(wide, 0, 0, self.gpr_code(reg));
+            self.buf.emit_bytes(&[0xf7, 0xc0 | self.gpr_lo(reg)]);
             self.buf.emit_u32(mask);
         }
     }

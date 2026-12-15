@@ -4,9 +4,10 @@ use crate::{arch::CodeBuf, driver_jit::JitEngine};
 type Read = unsafe extern "C" fn(*const u64) -> u64;
 const MISS: u64 = 0xfeed_1234_9876_6543;
 
-fn reader(jit: &mut JitEngine, untag: bool, section: Section) -> Read {
+fn reader(jit: &mut JitEngine, untag: bool, compact: bool, section: Section) -> Read {
     let mut buf = CodeBuf::new();
     buf.offset_number_tags = untag;
+    buf.compact_immediates = compact;
     let [body, miss, done] = std::array::from_fn(|_| buf.new_label());
     let mut a = X64Asm::new(&mut buf);
     a.push(R_CAGE);
@@ -33,9 +34,9 @@ fn reader(jit: &mut JitEngine, untag: bool, section: Section) -> Read {
 #[test]
 fn raw_numeric_field_tags_in_hot_and_outlined_arithmetic() {
     let mut jit = JitEngine::new(Default::default());
-    for untag in [false, true] {
+    for (untag, compact) in [(false, false), (true, false), (true, true)] {
         for section in [Section::Hot, Section::Far] {
-            let code = reader(&mut jit, untag, section);
+            let code = reader(&mut jit, untag, compact, section);
             let mut cage = [0u64; 16];
             let read = |slot: u64, bits: u64, cage: &mut [u64; 16]| {
                 cage[4] = slot;
@@ -70,6 +71,21 @@ fn raw_numeric_field_tags_in_hot_and_outlined_arithmetic() {
             ] {
                 let slot = ((n as u32) << 3) | SV_TAG_SMI;
                 assert_eq!(read(u64::from(slot), 0, &mut cage), f64::from(n).to_bits());
+            }
+            // Exercise every possible low byte with nonzero payload bits
+            // above it, including the sign bit of a negative small integer.
+            for byte in 0..=255u32 {
+                let word = 0x8000_0100 | byte;
+                let tag = word & SV_TAG_MASK;
+                if tag == SV_TAG_BOXED_DOUBLE {
+                    continue; // Only the box at byte 64 is live.
+                }
+                let expected = if tag == SV_TAG_SMI {
+                    f64::from((word as i32) >> 3).to_bits()
+                } else {
+                    MISS
+                };
+                assert_eq!(read(u64::from(word), 0, &mut cage), expected);
             }
             for tag in [0u64, 1, 2, 5, 6, 7] {
                 for base in [0u64, 8, 64, 0xffff_fff8] {

@@ -559,7 +559,7 @@ pub fn install_cli_host_with_profile(
         enable_crypto,
         cfg!(feature = "net") && enable_web_fetch,
         lockdown,
-        None,
+        InstallMode::Native,
     )
 }
 
@@ -580,7 +580,7 @@ pub fn install_cli_host_with_net_profile(
         enable_crypto,
         enable_net,
         lockdown,
-        None,
+        InstallMode::Native,
     )
 }
 
@@ -601,7 +601,7 @@ pub fn install_cli_host_embedded(
         enable_crypto,
         cfg!(feature = "net") && enable_web_fetch,
         lockdown,
-        Some(embedded),
+        InstallMode::Embedded(embedded),
     )
 }
 
@@ -631,6 +631,32 @@ fn install_tui_global(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     Ok(())
 }
 
+enum InstallMode {
+    Native,
+    Embedded(EmbeddedHostConfig),
+    Snapshot { windows_paths: bool },
+}
+
+/// Bind node:path before snapshot evaluation copies named imports into the heap.
+pub fn install_snapshot_host(
+    vm: &mut Vm,
+    enable_web_fetch: bool,
+    enable_crypto: bool,
+    enable_net: bool,
+    lockdown: bool,
+    windows_paths: bool,
+) -> Result<CliHostHandle, VmError> {
+    install_cli_host_inner(
+        vm,
+        Vec::new(),
+        enable_web_fetch,
+        enable_crypto,
+        enable_net,
+        lockdown,
+        InstallMode::Snapshot { windows_paths },
+    )
+}
+
 fn install_cli_host_inner(
     vm: &mut Vm,
     argv: Vec<String>,
@@ -638,8 +664,13 @@ fn install_cli_host_inner(
     enable_crypto: bool,
     enable_net: bool,
     lockdown: bool,
-    embedded: Option<EmbeddedHostConfig>,
+    mode: InstallMode,
 ) -> Result<CliHostHandle, VmError> {
+    let (embedded, windows_paths) = match mode {
+        InstallMode::Native => (None, cfg!(windows)),
+        InstallMode::Embedded(config) => (Some(config), cfg!(windows)),
+        InstallMode::Snapshot { windows_paths } => (None, windows_paths),
+    };
     let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
@@ -826,7 +857,8 @@ fn install_cli_host_inner(
 
     let b1 = vm.root_at(r_b);
     let h1 = vm.root_at(r_h);
-    run_shim_init(vm, CLI_FS_PATH_IBC, &[b1, h1]).inspect_err(|_| vm.pop_roots(r_b))?;
+    run_shim_init(vm, CLI_FS_PATH_IBC, &[b1, h1, Value::from_bool(windows_paths)])
+        .inspect_err(|_| vm.pop_roots(r_b))?;
 
     let b2 = vm.root_at(r_b);
     let h2 = vm.root_at(r_h);
@@ -917,6 +949,9 @@ pub(crate) fn throw_errno(
     path: Option<&str>,
 ) -> Value {
     let (code, errno) = match err.kind() {
+        // Win32 ERROR_SHARING_VIOLATION shares its number with POSIX EPIPE.
+        #[cfg(windows)]
+        _ if err.raw_os_error() == Some(32) => ("EBUSY", -4082),
         io::ErrorKind::NotFound => ("ENOENT", -2),
         io::ErrorKind::PermissionDenied => ("EACCES", -13),
         io::ErrorKind::AlreadyExists => ("EEXIST", -17),

@@ -32,6 +32,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:os",
     "node:path",
     "node:path/posix",
+    "node:path/win32",
     "node:perf_hooks",
     "node:process",
     "node:querystring",

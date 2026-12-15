@@ -12,6 +12,14 @@ use ibex_vm::{Vm, VmConfig};
 use std::fs;
 
 fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
+    run_cli_js_with_rng(src, argv, ibex_vm::HostCryptoRng::default())
+}
+
+fn run_cli_js_with_rng(
+    src: &str,
+    argv: Vec<String>,
+    crypto_rng: ibex_vm::HostCryptoRng,
+) -> (String, i32) {
     let ibc = compile_source(
         src,
         &CompileOptions {
@@ -23,6 +31,10 @@ fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
 
     let cfg = VmConfig {
         lockdown: false,
+        host_env: ibex_vm::HostEnv {
+            crypto_rng,
+            ..Default::default()
+        },
         ..VmConfig::default()
     };
     let mut vm = Vm::new(cfg).expect("Vm::new failed");
@@ -36,6 +48,74 @@ fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
     let out = vm.format_value(val);
     let code = handle.exit_code(&mut vm);
     (out, code)
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unlink_junction_preserves_target() {
+    let dir = std::env::temp_dir().join(format!("ibex-junction-{}", std::process::id()));
+    let target = dir.join("target");
+    let link = dir.join("link");
+    let file = target.join("value");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(&file, "keep").unwrap();
+    // Junctions work without the Windows privilege required for symbolic links.
+    let result = std::process::Command::new("cmd.exe")
+        .current_dir(&dir)
+        .args(["/d", "/c", "mklink", "/J", "link", "target"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let src = format!(
+        r#"
+const fs = globalThis.__ibex_node_modules["node:fs"];
+try {{
+    fs.unlinkSync({link:?});
+    globalThis.__test_out = "removed";
+}} catch (e) {{
+    globalThis.__test_out = e.code;
+}}
+"#
+    );
+    let (out, _) = run_cli_js(&src, vec!["ibex".into()]);
+    let removed = !link.try_exists().unwrap();
+    let contents = fs::read_to_string(file).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(out, "removed");
+    assert!(removed);
+    assert_eq!(contents, "keep");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_locked_file_reports_busy_until_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let path = std::env::temp_dir().join(format!("ibex-locked-{}", std::process::id()));
+    let lock = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let src = format!(
+        r#"
+const fs = globalThis.__ibex_node_modules["node:fs"];
+try {{
+    fs.readFileSync({path:?});
+    globalThis.__test_out = "read";
+}} catch (e) {{
+    globalThis.__test_out = [e.code, e.errno, e.syscall, e.path === {path:?}].join(",");
+}}
+"#
+    );
+    let locked = run_cli_js(&src, vec!["ibex".into()]);
+    drop(lock);
+    let released = run_cli_js(&src, vec!["ibex".into()]);
+    fs::remove_file(path).unwrap();
+    assert_eq!(locked.0, "EBUSY,-4082,open,true");
+    assert_eq!(released.0, "read");
 }
 
 #[test]
@@ -68,6 +148,203 @@ globalThis.__test_out = "ok";
 "#
     );
     let (out, code) = run_cli_js(src, vec!["ibex".into(), "test.mjs".into()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn snapshot_binds_path_imports_for_the_target() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("ibex-path-snapshot-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("entry.mjs");
+    let app = dir.join(format!("snapshot{}", std::env::consts::EXE_SUFFIX));
+    fs::write(
+        &entry,
+        r#"
+import path, { join, sep, delimiter } from "node:path";
+import { readFileSync } from "node:fs";
+const captured = path.join("a", "b");
+const resolved = path.resolve("/$ibex", "test.txt");
+// Exercise another drive even when the builder and test runner share one.
+const other = path.win32.resolve(resolved.startsWith("C:") ? "D:\\" : "C:\\", "/$ibex", "test.txt");
+if (readFileSync(join("/$ibex", "test.txt"), "utf8") !== "asset") throw Error("missing asset");
+export function main() {
+  if (process.platform === "win32" && sep === "\\") {
+    for (const file of [resolved, other]) {
+      if (readFileSync(file, "utf8") !== "asset") throw Error("missing snapshot asset " + file);
+    }
+  }
+  console.log([captured, join("a", "b"), sep, delimiter, path.posix.sep, path.win32.sep].join("|"));
+}
+"#,
+    )
+    .unwrap();
+    // The native stub lets us execute the captured bindings without a foreign OS.
+    fs::write(dir.join("test.txt"), "asset").unwrap();
+    for (target, expected) in [
+        ("linux-x64", "a/b|a/b|/|:|/|\\"),
+        ("windows-x64", "a\\b|a\\b|\\|;|/|\\"),
+    ] {
+        let build = Command::new(env!("CARGO_BIN_EXE_ibex"))
+            .current_dir(&dir)
+            .arg("build")
+            .arg(&entry)
+            .args(["--snapshot", "--embed", "test.txt", "--target", target])
+            .args(["--stub", env!("CARGO_BIN_EXE_ibex-stub"), "-o"])
+            .arg(&app)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&app).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn drive_relative_reads_stay_on_disk_after_chdir() {
+    let dir = std::env::temp_dir().join(format!("ibex-drive-read-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("disk.txt"), "disk").unwrap();
+    fs::write(dir.join("embedded.txt"), "embedded").unwrap();
+    fs::write(
+        dir.join("check.mjs"),
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+const name = process.cwd().slice(0, 2) + "disk.txt";
+process.chdir(".");
+console.log(fs.readFileSync(name, "utf8"), fs.statSync(name).size,
+            fs.readFileSync(path.resolve(name), "utf8"));
+"#,
+    )
+    .unwrap();
+    let mount = dir.join("disk.txt").to_string_lossy().replace('\\', "/");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&dir)
+        .args(["run", "--embed"])
+        .arg(format!("embedded.txt={}", &mount[2..]))
+        .arg("check.mjs")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "disk 4 embedded");
+}
+
+#[test]
+fn windows_chdir_remembers_each_drive_until_snapshot_restore() {
+    // Simulate two drives without changing the test process's working directory.
+    let mut src = include_str!("../js/cli_core.js").replacen("function init(", "function core(", 1);
+    src.push_str(include_str!("../js/cli_fs_path.js"));
+    src.push_str(
+        r#"
+let cwd = "C:\\work";
+const host = {
+  osInfo: () => ({ platform: "win32" }), getEnvPairs: () => [],
+  getArgv: () => ["ibex"], pid: () => 1, isTty: () => false, ttySize: () => [80, 24],
+  cwd: () => cwd, fsReadFileUtf8: (p, disk) => disk || p,
+  chdir(dir) {
+    if (dir === "F:\\missing") throw Error("missing");
+    cwd = dir === "sub" ? cwd + "\\sub" : dir;
+  }
+};
+const handle = core(host);
+init(host, handle);
+const { proc, modules } = handle._ctx;
+const path = modules["node:path"];
+const url = modules["node:url"];
+proc.chdir("F:\\src");
+proc.chdir("sub");
+proc.chdir("C:\\work");
+try { proc.chdir("F:\\missing"); } catch {}
+if (path.resolve("F:file") !== "F:\\src\\sub\\file") throw Error(path.resolve("F:file"));
+if (url.pathToFileURL("f:file").href !== "file:///f:/src/sub/file") throw Error("file URL");
+const fs = modules["node:fs"];
+if (fs.readFileSync("f:file", "utf8") !== "F:\\src\\sub\\file") throw Error("drive-relative read");
+for (const p of ["file", "F:\\file", "\\\\server\\share\\file"]) {
+  if (fs.readFileSync(p, "utf8") !== p) throw Error("changed " + p);
+}
+if (Object.keys(proc.env).includes("=F:")) throw Error("enumerable drive");
+proc.chdir("f:next");
+if (cwd !== "F:\\src\\sub\\next") throw Error("drive-relative chdir");
+proc.chdir("C:\\work");
+handle.refreshRuntime();
+if (path.resolve("F:file") !== "F:\\file") throw Error("stale snapshot drive");
+globalThis.__test_out = "ok";
+"#,
+    );
+    let (out, code) = run_cli_js(&src, vec!["ibex".into()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn standalone_path_modules_follow_the_host_and_explicit_flavor() {
+    let src = concat!(
+        include_str!("../js/cli_fs_path.js"),
+        r#"
+function eq(actual, expected) {
+  if (actual !== expected) throw Error(JSON.stringify([actual, expected]));
+}
+function checkPaths(platform, cwd) {
+  const ctx = { modules: {}, proc: { argv: [], env: { "=E:": "E:\\src" } },
+                getOsInfo: () => ({ platform }) };
+  init({ cwd: () => cwd }, { _ctx: ctx });
+  const path = ctx.modules["node:path"];
+  const win = ctx.modules["node:path/win32"].default;
+  const posix = ctx.modules["node:path/posix"].default;
+  eq(path.default, platform === "win32" ? win : posix);
+  eq(path.win32, win);
+  eq(path.posix, posix);
+  eq(posix.join("a", "b"), "a/b");
+  eq(posix.basename("a\\b"), "a\\b");
+  eq(win.sep, "\\");
+  eq(win.delimiter, ";");
+  eq(win.isAbsolute("C:foo"), false);
+  eq(win.isAbsolute("C:/foo"), true);
+  eq(win.isAbsolute("\\foo"), true);
+  eq(win.normalize("C:/a\\..\\b/"), "C:\\b\\");
+  eq(win.normalize("C:..\\file"), "C:..\\file");
+  eq(win.normalize("a/../C:/file"), ".\\C:\\file");
+  eq(win.resolve("\\\\?\\C:\\a", ".."), "\\\\?\\C:");
+  eq(win.join("//server", "share", "..", "x"), "\\\\server\\share\\x");
+  eq(win.join("/", "a", "b"), "\\a\\b");
+  eq(win.resolve("D:\\a", "\\b", "c"), "D:\\b\\c");
+  eq(win.relative("C:\\a\\B", "c:/A/other"), "..\\other");
+  eq(win.relative("C:\\a", "D:\\b"), "D:\\b");
+  eq(win.dirname("C:\\file"), "C:\\");
+  eq(win.resolve("\\\\server\\share\\a", "\\x"), "\\\\server\\share\\x");
+  eq(win.resolve("C:\\src", "D:foo", "C:file"), "C:\\src\\file");
+  eq(win.parse("C:/work/main.ts").root, "C:/");
+  eq(win.basename("C:\\a/file.ts", ".ts"), "file");
+  eq(win.extname("a.b\\.env"), "");
+  const parsed = win.parse("\\\\host\\share\\dir\\a.b.ts");
+  eq(parsed.root, "\\\\host\\share\\");
+  eq(parsed.name, "a.b");
+  eq(win.format(parsed), "\\\\host\\share\\dir\\a.b.ts");
+  eq(win.format({ dir: "C:\\src", name: "app", ext: "ts" }), "C:\\src\\app.ts");
+  if (platform === "win32") {
+    eq(ctx.pathResolve("E:file"), "E:\\src\\file");
+    eq(ctx.pathDirname("C:\\data\\x"), "C:\\data");
+    eq(path.resolve("..", "x"), "C:\\work\\x");
+    eq(posix.resolve("x"), "/work/app/x");
+  }
+}
+checkPaths("win32", "C:\\work\\app");
+checkPaths("linux", "/work/app");
+globalThis.__test_out = "ok";
+"#
+    );
+    let (out, code) = run_cli_js(src, vec!["ibex".into()]);
     assert_eq!(code, 0);
     assert_eq!(out, "ok");
 }
@@ -202,6 +479,52 @@ Promise.all([
 }
 
 #[test]
+#[cfg(feature = "crypto")]
+fn standalone_crypto_random_bytes_and_uuid() {
+    let src = r#"
+const crypto = globalThis.__ibex_node_modules["node:crypto"];
+const bytes = crypto.randomBytes(32);
+if (crypto.randomBytes(0).length !== 0 || bytes.length !== 32) throw Error("wrong byte count");
+if (crypto.timingSafeEqual(bytes, crypto.randomBytes(32))) throw Error("repeated random bytes");
+const uuid = crypto.randomUUID();
+if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid)) {
+  throw Error("invalid UUID v4");
+}
+if (uuid === crypto.randomUUID()) throw Error("repeated UUID");
+globalThis.__test_out = "ok";
+"#;
+    let (out, code) = run_cli_js(src, vec!["ibex".into()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+#[cfg(feature = "crypto")]
+fn standalone_crypto_respects_host_entropy_policy() {
+    use ibex_vm::{HostCryptoRng, HostRng};
+
+    let src = r#"
+const crypto = globalThis.__ibex_node_modules["node:crypto"];
+let bytes, uuid;
+try { bytes = crypto.randomBytes(4).toString("hex"); } catch { bytes = "blocked"; }
+try { uuid = crypto.randomUUID(); } catch { uuid = "blocked"; }
+globalThis.__test_out = bytes + "|" + uuid;
+"#;
+    let run = |rng| run_cli_js_with_rng(src, vec!["ibex".into()], rng).0;
+    assert_eq!(run(HostCryptoRng::Disabled), "blocked|blocked");
+    let failing = HostRng::from_callbacks(
+        || Err("no entropy".into()),
+        |_| Err("no entropy".into()),
+    );
+    assert_eq!(run(HostCryptoRng::Custom(failing)), "blocked|blocked");
+    let fixed = HostRng::from_next_u64(|| 0xabab_abab_abab_abab);
+    assert_eq!(
+        run(HostCryptoRng::Custom(fixed)),
+        "abababab|abababab-abab-4bab-abab-abababababab"
+    );
+}
+
+#[test]
 fn trailer_append_and_read_compiled_ibc() {
     let tmp = std::env::temp_dir().join(format!("ibex-standalone-pkg-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -214,6 +537,8 @@ fn trailer_append_and_read_compiled_ibc() {
 
     let mut vfs = EmbeddedVfs::new();
     vfs.insert_file("/$ibex/assets/hello.txt", b"embedded-vfs-ok".to_vec());
+    vfs.insert_file("/custom/hello.txt", b"custom".to_vec());
+    vfs.insert_file("/$ibex-other/hello.txt", b"other".to_vec());
     vfs.insert_file("/$ibex/assets/sub/info.json", b"{\"v\":1}".to_vec());
 
     let stats =
@@ -230,6 +555,25 @@ fn trailer_append_and_read_compiled_ibc() {
     );
 
     // Verify transparent node:fs reads over EmbeddedVfs + fd API + zlib streams + keypress
+    #[cfg(windows)]
+    {
+        let cwd = std::env::current_dir().unwrap();
+        let other = if cwd.starts_with(r"C:\") { "D:" } else { "C:" };
+        assert!(!embedded.vfs.exists(&format!(r"{other}\custom\hello.txt")));
+        assert!(!embedded.vfs.exists(&format!(r"{other}\$ibex-other\hello.txt")));
+        assert!(embedded.vfs.exists(&format!(r"{other}\$ibex")));
+        for host_path in [
+            r"assets\hello.txt",
+            r"custom\hello.txt",
+            r"\\host\share\custom\hello.txt",
+            r"C:$ibex\assets\hello.txt",
+            r"C:\assets\hello.txt",
+            r"\\server\share\$ibex\assets\hello.txt",
+            r"C:\$ibex-other\assets\hello.txt",
+        ] {
+            assert!(!embedded.vfs.exists(host_path));
+        }
+    }
     set_embedded_vfs(embedded.vfs);
     let fd_file = tmp.join("fd_test.bin");
     let src = format!(
@@ -239,7 +583,15 @@ const zlib = globalThis.__ibex_node_modules["node:zlib"];
 const readline = globalThis.__ibex_node_modules["node:readline"];
 const {{ EventEmitter }} = globalThis.__ibex_node_modules["node:events"];
 
-const vfsText = fs.readFileSync("/$ibex/assets/hello.txt", "utf8");
+const path = globalThis.__ibex_node_modules["node:path"];
+const vfsText = fs.readFileSync(path.join("/$ibex/assets", "hello.txt"), "utf8");
+for (const makePath of [path.join, path.resolve]) {{
+  const asset = makePath("/custom", "hello.txt");
+  if (fs.readFileSync(asset, "utf8") !== "custom") throw Error("custom mount mismatch");
+  if (fs.realpathSync(asset) !== "/custom/hello.txt") throw Error("unexpected asset path");
+}}
+const resolved = path.resolve("/$ibex/assets", "hello.txt");
+if (fs.readFileSync(resolved, "utf8") !== vfsText) throw Error("resolved asset mismatch");
 const vfsExists = fs.existsSync("/$ibex/assets/sub/info.json");
 const vfsStat = fs.statSync("/$ibex/assets/hello.txt");
 const vfsDir = fs.readdirSync("/$ibex/assets");
@@ -531,7 +883,7 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     );
     let (out, code) = run_cli_js(&bundled, vec!["ibex".into(), "/tmp/cli.mjs".into()]);
     assert_eq!(code, 0);
-    assert_eq!(out, "a/function");
+    assert_eq!(out, format!("a{}function", std::path::MAIN_SEPARATOR));
 
     // 2. Fail-closed on unsupported Node built-in even in native zero-bun mode
     let bad = dir.join("bad.mjs");
@@ -570,7 +922,21 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     let multi = dir.join("entry.ts");
     fs::write(
         &multi,
-        "import { basename } from 'node:path';\nimport { add } from './math';\nimport { tag } from './util';\nimport meta from './meta.json';\nimport cjs from './cjs.js';\nglobalThis.__test_out = JSON.stringify({ sum: add({ a: 20, b: cjs.twice(11) }), name: meta.name, base: basename('/x/y/z'), tag: tag('ibex') });\n",
+        r#"
+import { basename, win32 } from "node:path";
+import { join } from "node:path/win32";
+import { sep } from "node:path/posix";
+import { add } from "./math";
+import { tag } from "./util";
+import meta from "./meta.json";
+import cjs from "./cjs.js";
+if (join("C:/src", "a") !== "C:\\src\\a" || win32.sep !== "\\" || sep !== "/") {
+    throw Error("wrong path flavor");
+}
+globalThis.__test_out = JSON.stringify({
+    sum: add({ a: 20, b: cjs.twice(11) }), name: meta.name, base: basename("/x/y/z"), tag: tag("ibex")
+});
+"#,
     )
     .unwrap();
 
@@ -581,7 +947,7 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     assert_eq!(compiled.module_count, 5);
     assert_eq!(
         compiled.used_node,
-        vec!["node:crypto".to_string(), "node:path".to_string()]
+        ["node:crypto", "node:path", "node:path/posix", "node:path/win32"]
     );
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     let handle =
@@ -705,7 +1071,11 @@ fn standalone_buffer_base64url_deep_equality_file_urls_and_string_decoder() {
     let tmp = std::env::temp_dir().join(format!("ibex-fixes-it-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
-    let special_file = tmp.join("Chapter #4 why? %20.md");
+    let special_file = tmp.join(if cfg!(windows) {
+        "Chapter #4 日本語 %20.md"
+    } else {
+        "Chapter #4 why? %20.md"
+    });
     fs::write(&special_file, "special-file-ok").unwrap();
 
     let js = format!(
@@ -828,19 +1198,27 @@ const urlPairs = [
   ["/", "file:///"],
   ["/tmp/a~b[1].txt", "file:///tmp/a%7Eb%5B1%5D.txt"],
 ];
-for (const [p, expectedHref] of urlPairs) {{
+const windows = globalThis.__ibex_node_modules["node:os"].platform() === "win32";
+for (const [input, href] of urlPairs) {{
+  const p = windows ? "C:" + input.replaceAll("/", "\\") : input;
+  const expectedHref = windows ? href.replace("file:///", "file:///C:/").replace("%5C", "/") : href;
   const u = url.pathToFileURL(p);
   expectEq("href:" + p, u.href, expectedHref);
   expectEq("rtObj:" + p, url.fileURLToPath(u), p);
   expectEq("rtStr:" + p, url.fileURLToPath(u.href), p);
 }}
-expectEq("localhostUrl", url.fileURLToPath("file://localhost/tmp/a"), "/tmp/a");
+expectEq("localhostUrl", url.fileURLToPath(windows ? "file://localhost/C:/tmp/a" : "file://localhost/tmp/a"),
+         windows ? "C:\\tmp\\a" : "/tmp/a");
 let nonFileCode = "";
 try {{ url.fileURLToPath("http://example.com/a"); }} catch (e) {{ nonFileCode = e.code; }}
 expectEq("nonFileCode", nonFileCode, "ERR_INVALID_URL_SCHEME");
-let badHostCode = "";
-try {{ url.fileURLToPath("file://otherhost/tmp/a"); }} catch (e) {{ badHostCode = e.code; }}
-expectEq("badHostCode", badHostCode, "ERR_INVALID_FILE_URL_HOST");
+if (windows) {{
+  expectEq("uncHost", url.fileURLToPath("file://otherhost/tmp/a"), "\\\\otherhost\\tmp\\a");
+}} else {{
+  let badHostCode = "";
+  try {{ url.fileURLToPath("file://otherhost/tmp/a"); }} catch (e) {{ badHostCode = e.code; }}
+  expectEq("badHostCode", badHostCode, "ERR_INVALID_FILE_URL_HOST");
+}}
 let encSlashCode = "";
 try {{ url.fileURLToPath("file:///tmp/a%2Fb"); }} catch (e) {{ encSlashCode = e.code; }}
 expectEq("encSlashCode", encSlashCode, "ERR_INVALID_FILE_URL_PATH");
@@ -955,8 +1333,11 @@ let assertRejected = false;
 try { assert.deepStrictEqual(new Uint8Array([1]).buffer, new Uint8Array([2]).buffer); } catch { assertRejected = true; }
 
 // 4. file URLs
-const rtHash = fileURLToPath(pathToFileURL("/tmp/Chapter #4.md"));
-const rtQuery = fileURLToPath(pathToFileURL("/tmp/why?.md"));
+const prefix = process.platform === "win32" ? "C:\\tmp\\" : "/tmp/";
+const hashPath = prefix + "Chapter #4.md";
+const queryPath = prefix + "why?.md";
+const rtHash = fileURLToPath(pathToFileURL(hashPath)) === hashPath;
+const rtQuery = fileURLToPath(pathToFileURL(queryPath)) === queryPath;
 
 // 5. StringDecoder
 const dec = new StringDecoder("utf8");
@@ -1025,7 +1406,7 @@ console.log(JSON.stringify({
     );
     assert_eq!(
         String::from_utf8_lossy(&run_out.stdout).trim(),
-        r#"{"markerExists":true,"emptyExists":true,"deepExists":true,"emptyIsDir":true,"deepIsDir":true,"dirEntries":["empty","marker","nested"],"dirents":[["empty",false,true],["marker",true,false],["nested",false,true]],"recEntries":["empty","marker","nested","nested/deep_empty"],"emptyList":[],"readDirCode":"EISDIR","readdirFileCode":"ENOTDIR","b64u":"-_8","b64uDec":[251,255],"sparseEq":false,"abEq":false,"assertRejected":true,"rtHash":"/tmp/Chapter #4.md","rtQuery":"/tmp/why?.md","sd":["","€"]}"#
+        r#"{"markerExists":true,"emptyExists":true,"deepExists":true,"emptyIsDir":true,"deepIsDir":true,"dirEntries":["empty","marker","nested"],"dirents":[["empty",false,true],["marker",true,false],["nested",false,true]],"recEntries":["empty","marker","nested","nested/deep_empty"],"emptyList":[],"readDirCode":"EISDIR","readdirFileCode":"ENOTDIR","b64u":"-_8","b64uDec":[251,255],"sparseEq":false,"abEq":false,"assertRejected":true,"rtHash":true,"rtQuery":true,"sd":["","€"]}"#
     );
 
     // Also test a packaged CLI embedding ONLY an empty directory tree (zero files)
