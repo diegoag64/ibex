@@ -62,7 +62,9 @@
                         uint32_t sv; memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)sl * 4u, 4);
                         if (__builtin_expect(sv != SV_EMPTY, 1)) {
                             regs[dst] = unpack_sv(cage, sv);
-                            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+                            const uint8_t *next = ip + OP_LEN_GET_BY_ID8;
+                            if (*next == OP_GET_BY_ID8) next = read_inline_run(cage, ics, regs, next);
+                            NEXT_AT(next);
                         }
                     }
                 }

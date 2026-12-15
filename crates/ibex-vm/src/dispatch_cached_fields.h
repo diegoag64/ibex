@@ -77,3 +77,21 @@ IBEX_ALWAYS_INLINE const uint8_t *global_result(
     regs[dst] = unpack_sv(cage, sv);
     return next;
 }
+
+/* Each completed own inline hit is non-allocating and cannot reenter JS. */
+static __attribute__((noinline)) const uint8_t *read_inline_run(
+    uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip
+) {
+    do {
+        uint64_t receiver = regs[ip[2]];
+        if ((receiver & PTAG_MASK) != PTAG_OBJECT) break;
+        uint8_t *slot = own_inline_slot(cage + (uint32_t)receiver, &ics[ip[4]]);
+        if (!slot) break;
+        uint32_t sv;
+        memcpy(&sv, slot, 4);
+        if (sv == SV_EMPTY) break;
+        regs[ip[1]] = unpack_sv(cage, sv);
+        ip += OP_LEN_GET_BY_ID8;
+    } while (*ip == OP_GET_BY_ID8);
+    return ip;
+}
