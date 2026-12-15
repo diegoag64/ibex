@@ -225,7 +225,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 Unit::AsyncGenNext
                 | Unit::AsyncGenReturn
                 | Unit::AsyncGenThrow
-                | Unit::AsyncGenRun
                 | Unit::AsyncGenExecutor
                 | Unit::AsyncGenStep => self.compile_async_gen_helper(unit)?,
                 _ => unreachable!(),

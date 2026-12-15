@@ -568,6 +568,39 @@ mod tests {
     }
 
     #[test]
+    fn generator_request_during_promise_resolution_waits_for_the_active_step() {
+        let src = r#"
+            let log = '', second;
+            async function* values() {
+                try {
+                    log += 'a'; yield 1;
+                    log += 'b'; yield 2;
+                    log += 'c'; yield 3;
+                } finally { log += 'f'; }
+            }
+            const it = values();
+            const first = it.next();
+            Object.defineProperty(Object.prototype, 'then', { configurable: true, get() {
+                if (this.done === false && this.value === 1) {
+                    delete Object.prototype.then;
+                    log += 'x';
+                    second = it.next().then(x => { log += x.value; });
+                    log += 'y';
+                }
+            }});
+            first.then(x => { log += x.value; return second; })
+                .then(() => it.next())
+                .then(x => { log += x.value; return it.return(4); })
+                .then(x => print(log + x.value));
+        "#;
+        for (step, stress) in [(7, false), (u64::MAX, false), (u64::MAX, true)] {
+            let expected = run_probing(src, step, false, false, None);
+            assert_eq!(expected.0, "axyb12c3f4");
+            assert_eq!(run_probing(src, step, true, stress, None), expected);
+        }
+    }
+
+    #[test]
     fn generator_jobs_handoff_keeps_fifo_roots_throw_and_fuel() {
         let src = r#"
             let log = '';

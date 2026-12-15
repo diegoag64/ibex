@@ -51,8 +51,6 @@ pub(crate) struct AsyncGenHelpers {
     pub next: u16,
     pub ret: u16,
     pub throw: u16,
-    #[allow(dead_code)]
-    pub run: u16,
     pub executor: u16,
     pub step: u16,
 }
@@ -187,7 +185,6 @@ pub(crate) enum Unit<'a> {
     AsyncGenNext,
     AsyncGenReturn,
     AsyncGenThrow,
-    AsyncGenRun,
     AsyncGenExecutor,
     AsyncGenStep,
     ModuleExportGetter(u16),
@@ -271,7 +268,6 @@ impl<'a> Unit<'a> {
             Self::AsyncGenNext => "next",
             Self::AsyncGenReturn => "return",
             Self::AsyncGenThrow => "throw",
-            Self::AsyncGenRun => "<async_gen_run>",
             Self::AsyncGenExecutor => "<async_gen_executor>",
             Self::AsyncGenStep => "<async_gen_step>",
             Self::ModuleExportGetter(_) => "<export_get>",
@@ -293,7 +289,6 @@ impl<'a> Unit<'a> {
             Self::AsyncStep => Some((2, 5)),
             Self::AsyncFulfilled | Self::AsyncRejected => Some((1, 1)),
             Self::AsyncGenNext | Self::AsyncGenReturn | Self::AsyncGenThrow => Some((1, 1)),
-            Self::AsyncGenRun => Some((3, 0)),
             Self::AsyncGenExecutor => Some((2, 3)),
             Self::AsyncGenStep => Some((2, 3)),
             _ => None,

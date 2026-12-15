@@ -262,19 +262,17 @@ impl<'a> Analysis<'a> {
             let next = self.push_helper_unit(Unit::AsyncGenNext);
             let ret = self.push_helper_unit(Unit::AsyncGenReturn);
             let throw = self.push_helper_unit(Unit::AsyncGenThrow);
-            let run = self.push_helper_unit(Unit::AsyncGenRun);
             let executor = self.push_helper_unit(Unit::AsyncGenExecutor);
             let step = self.push_helper_unit(Unit::AsyncGenStep);
             self.async_gen_helpers = Some(AsyncGenHelpers {
                 next,
                 ret,
                 throw,
-                run,
                 executor,
                 step,
             });
             self.atoms.extend(
-                ["asyncIterator", "next", "return", "throw", "value", "done", "shift"]
+                ["asyncIterator", "next", "return", "throw", "value", "done"]
                     .map(str::to_string),
             );
         }

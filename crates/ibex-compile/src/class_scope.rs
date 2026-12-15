@@ -1054,7 +1054,6 @@ pub(crate) fn compute_fn_flags(
         | Unit::AsyncGenNext
         | Unit::AsyncGenReturn
         | Unit::AsyncGenThrow
-        | Unit::AsyncGenRun
         | Unit::AsyncGenExecutor
         | Unit::AsyncGenStep
         | Unit::ModuleExportGetter(_) => {

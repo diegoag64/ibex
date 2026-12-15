@@ -167,7 +167,7 @@ pub fn is_cold_runtime_glue(name: &str) -> bool {
             | "<async_step>"
             | "<async_fulfilled>"
             | "<async_rejected>"
-            | "<async_gen_run>"
+            | "<async_tail_executor>"
             | "<async_gen_executor>"
             | "<async_gen_step>"
             | "__toESM"
@@ -1224,6 +1224,7 @@ mod tests {
     #[test]
     fn llp0026_000_excludes_cold_glue_and_seam_fallbacks() {
         let src = r#"
+            async function waitFor(x) { return await x; }
             async function* streamGen(x) {
                 yield x;
             }
@@ -1240,7 +1241,7 @@ mod tests {
                 for (let i = 0; i < n; i++) s = (s + i * 3 + (i ^ 5)) | 0;
                 return s;
             }
-            globalThis.__keep = [streamGen, __ibxImpl, realHotCompute];
+            globalThis.__keep = [waitFor, streamGen, __ibxImpl, realHotCompute];
         "#;
         let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default())
             .expect("compile_source");
@@ -1257,9 +1258,9 @@ mod tests {
             .collect();
         assert!(
             !selected_names.contains("<async_gen_step>")
-                && !selected_names.contains("<async_gen_run>")
+                && !selected_names.contains("<async_tail_executor>")
                 && !selected_names.contains("<async_gen_executor>"),
-            "cold async_gen glue must never be auto-selected: {selected_names:?}"
+            "cold async glue must never be auto-selected: {selected_names:?}"
         );
         assert!(
             !selected_names.contains("__ibx_seam_impl"),

@@ -94,6 +94,28 @@ fn terminal_await_queues_one_reaction_and_keeps_a_fresh_result() {
 }
 
 #[test]
+fn async_generator_drains_overlapping_requests_and_reuses_the_empty_queue() {
+    check(
+        r#"async function* values() {
+            try { yield 1; }
+            catch (e) { yield e; }
+            const v = yield 3;
+            yield v;
+        }
+        async function benchMain() {
+            const it = values();
+            const first = await Promise.all([it.next(), it.throw(2), it.next()]);
+            const next = it.next(4), end = it.return(Promise.resolve(5));
+            const last = it.next();
+            const after = it.throw(6).catch(e => e);
+            return first.map(x => x.value).join('') + (await next).value + (await end).value
+                + (await last).done + await after;
+        }"#,
+        "12345true6",
+    );
+}
+
+#[test]
 fn async_values_arrows_and_rejected_awaits() {
     for (body, expected) in [
         (
