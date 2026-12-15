@@ -180,3 +180,40 @@ Keep the [stepped fill fix](0031.007-stepped-array-fill.rfc.md). It resolves the
 [Strict comparisons against short strings](0031.009-string-switches.rfc.md#assessment) earned a place in AOT. On the 62280ed runtime the 32-label switch took 67% less time, with 11% and 21% savings for 14 dashboard actions supplied as literals and built from other strings. The React server-rendering binary lost 129,184 bytes of code and read-only data. The size result held across builds. Application timings varied. A further keyed switch saved more in the kernel but increased size and slowed the log pipeline, so withdraw it.
 
 [Numeric field updates](0031.010-numeric-field-updates.rfc.md#assessment) remain an open performance gap. The read-side prototype missed the point-loop target and none of six applications had the required sequence. Keep ordinary property access. A useful next example would be an application where repeated writes to one object's own numeric fields account for meaningful execution time.
+
+## Typed-array transform trials
+
+[Affine reads](0031.011-affine-typed-reads.rfc.md) and [integer operations](0031.012-bitwise-typed-transforms.rfc.md) are independent. Both use 5fc854a with the same release runtime and default AOT flags. Use 11 alternating pairs per CPU on 6 and 10, median paired change in timed JS duration. Warm once, then time 256 passes on each 250,000-element Chamois kernel and 96 on the companion transforms. Check outputs, exact fuel and untimed full output bytes against interpretation. Also require half the provisional savings on each primary with a ceiling measurement. Test separately and together. Apply the experiment contract to the combined program too. The guard workloads include dot, scaled addition, packed feed, shop, log, vehicle feed and dashboard. Compare process CPU including launch and GNU size text including read-only data. None of these are mobile measurements.
+
+A positive [budget refill](../crates/ibex-vm/src/slow.rs) must preserve backing addresses and effective lengths. This obligation applies to all loops holding a view, including those in LLP 0004. A pause instead spills the next iteration and exits native code.
+
+### Results on 2026-12-15
+
+Keep [offsets, strides and clamped output](0031.011-affine-typed-reads.rfc.md#assessment) and [32-bit bitwise transforms](0031.012-bitwise-typed-transforms.rfc.md#assessment). Two blind panel passes led to separate decisions for each capability, higher primary thresholds and byte comparisons. Opus covered Neon's seat because the OpenRouter key was unavailable. Two reviewers were from the same model family.
+
+The host was a Ryzen 5 PRO 6650H on Linux x86-64 with Clang 18.1.3. Build Ibex release without LTO, 16 codegen units, no stripping. Use `ibex3c --script --aot` with `--typescript` for the annotated cases. A/A paired medians differed by at most 1.2% for control process CPU and 0.7% for timed kernel duration. Load on this shared host varied between series. Use within-series pairs for the decision.
+
+| Combined time saved vs 5fc854a | CPU 6 | CPU 10 | Minimum |
+|---|---:|---:|---:|
+| Three-point blur | 84.6% | 81.6% | 40% |
+| Stereo average | 83.2% | 82.8% | 40% |
+| RGBA luminance | 71.1% | 63.3% | 39% |
+| XOR and mask | 94.4% | 94.6% | 47% |
+
+All six additional transforms saved at least 77% on both CPUs. Each of the ten programs linked to the same bytes as its winning individual variant. Maximum growth was 5,376 bytes. The six application controls (including the log pipeline), dot, scaled addition and the unsupported-loop program produced byte-identical executables to baseline. The largest paired median process CPU increase across those controls in the two combined runs was 3.4%. A preliminary 9% slowdown on the unsupported cases disappeared on repetition. No evidence here of a speedup in application code.
+
+Every timing pair agreed on the result digest and fuel. For each transform also run one full untimed pass, print every output byte through a Uint8Array in 256-byte groups, and compare with the interpreter including fuel. All ten passed. Rebuilding on 999e12c, the generated C still matched the measured build for all ten, and the other nine matched unmodified 999e12c. Bytecode was unchanged across all 19. The runtime change is documentation only.
+
+### Remaining gap with Chamois
+
+In a separate comparison on CPU 6, rotate and reverse the three binaries over 12 rounds. Median elapsed milliseconds inside the annotated TypeScript programs follow. All three agreed on return totals and output sums. The [Chamois kernels](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisBench/TsAotBenchSuite.swift#L45-L196) use the same 256-call harness, built with Chamois 0.3.0 for Linux x64 and `build --aot`.
+
+| Kernel | Ibex 5fc854a | Ibex with both changes | Chamois |
+|---|---:|---:|---:|
+| Three-point blur | 672 | 103 | 31 |
+| RGBA luminance | 1,347 | 417 | 252 |
+| XOR and mask | 217.5 | 11.5 | 10.5 |
+| Dot product | 22 | 22.5 | 51 |
+| Scaled addition | 21.5 | 21.5 | 20.5 |
+
+Chamois still leads on blur and grayscale. Ibex leads on dot product. The other differences are about one timer tick. This comparison excludes launch, compilation and validation. Ibex checks its own execution budget and accepts ordinary unannotated JavaScript. No global ranking follows from these five kernels.
