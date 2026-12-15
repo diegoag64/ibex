@@ -993,15 +993,24 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     if (ctx.hookImport) return ctx.hookImport(base, spec, options);
     // Qualified file URLs use the same graph and URL identity as data
     // modules. Only the path is used for the physical read.
-    if (spec.startsWith("data:") || base.startsWith("data:") ||
+    if (base.startsWith("data:") ||
+        (/^[a-z][a-z\d+.-]*:/i.test(spec) && !spec.startsWith("file:") && !spec.startsWith("node:")) ||
         (/^(?:\.{0,2}\/|file:)/.test(spec) && /[?#]/.test(spec)))
       return ctx.importURL(base, spec, options);
     base = ctx.originalModuleURL(base);
     const builtin = lookup(spec);
     const filename = fileURLToPath(base);
     const dir = filename.endsWith("/") ? filename : pathDirname(filename);
-    const path = builtin !== undefined ? (spec.startsWith("node:") ? spec : "node:" + spec)
-      : load(dir, spec.startsWith("file:") ? fileURLToPath(spec) : spec, true);
+    let path;
+    if (builtin !== undefined) path = spec.startsWith("node:") ? spec : "node:" + spec;
+    else {
+      // @ref LLP 0019.003#6-source-loader — an evaluated module survives
+      // unlink. Only exact paths can bypass a fresh package resolution.
+      const request = spec.startsWith("file:") ? fileURLToPath(spec) : spec;
+      const file = relative(request) ? pathResolve(dir,request) : request;
+      path = file.startsWith("/") && (esm.get(file)?.started || imports.has(file))
+        ? file : load(dir,request,true);
+    }
     if (!path) {
       const err = new Error("Cannot find module '" + spec + "' imported from " + base);
       err.code = path === null ? "ERR_NOT_IMPLEMENTED"

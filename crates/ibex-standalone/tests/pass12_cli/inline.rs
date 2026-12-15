@@ -452,6 +452,28 @@ assert.equal(reads, 0);
     assert_eq!(run(&dir, &["-e", source], None), "ok\n");
 }
 
+#[test]
+fn a_loaded_file_url_survives_unlink_but_a_resolution_miss_can_retry() {
+    let dir = TempDir::new("import-unlink");
+    let source = r#"
+import assert from "node:assert/strict";
+import {writeFileSync,unlinkSync} from "node:fs";
+const file = new URL("./transient.mjs", import.meta.url);
+await assert.rejects(import(file), {code:"ERR_MODULE_NOT_FOUND"});
+writeFileSync(file, "export const value = {}");
+const first = await import(file);
+unlinkSync(file);
+assert.equal(await import(file), first);
+const name = "./transient.mjs";
+assert.equal((await import(name)).value, first.value);
+await assert.rejects(import(file, {with:{type:"json"}}), {code:"ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"});
+const scheme = "custom:transient";
+await assert.rejects(import(scheme), {code:"ERR_UNSUPPORTED_ESM_URL_SCHEME"});
+console.log("ok");
+"#;
+    assert_eq!(run(&dir, &["--input-type=module", "-e", source], None), "ok\n");
+}
+
 // @ref LLP 0019.003#6-source-loader — test the process environment before
 // compilation, including eager imports and the automatic bundler retry.
 #[test]
