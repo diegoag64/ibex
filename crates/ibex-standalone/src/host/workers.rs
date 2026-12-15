@@ -209,6 +209,10 @@ impl Profile {
             },
         )?;
         let handle = install_cli_host_with_profile(vm, argv, self.web, self.crypto, self.lockdown)?;
+        #[cfg(feature = "wasm")]
+        if is_worker() {
+            super::wasm::install(vm)?;
+        }
         *stop.wake.lock().unwrap() = Some(sender());
         let module = register_named_external_native(vm, "ibex-standalone/workers", dispatch);
         let host = alloc_external_native_fn(vm, "workerHost", module, 0)
@@ -384,9 +388,15 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             RULES => return s.rules.sync(vm, args, id as usize),
             PAIR => return Ok(Value::from_f64(Port::pair(s) as f64)),
             POST => {
-                if s.ports.contains_key(&id) {
-                    let packet = Packet::encode(vm, s, args, Some(id))?;
-                    s.ports[&id].send(packet);
+                // Even after close, serialize and consume transfers. Dropping
+                // an undeliverable packet also releases any stream endpoints.
+                let packet = Packet::encode(vm, s, args, Some(id))?;
+                if let Some(port) = s.ports.get(&id) {
+                    // Never enqueue the receiver into its own inbox.
+                    if packet.contains_target(id) {
+                        return Ok(Value::FALSE);
+                    }
+                    port.send(packet);
                 }
             }
             RECEIVE => {

@@ -214,6 +214,8 @@ impl SharedRules {
 // No Value, heap pointer or borrowed slice escapes the sender. JS records
 // object identity and view offsets.
 enum Field {
+    #[cfg(feature = "wasm")]
+    Module(Arc<crate::host::wasm::Compiled>),
     Number(f64),
     Text(Vec<u16>),
     Bytes(Box<[u8]>),
@@ -247,6 +249,13 @@ impl Packet {
             let array = scope.slice_get(roots, 2);
             let vm = scope.vm();
             let value = item(vm, array, &i.to_string());
+            #[cfg(feature = "wasm")]
+            if value.is_object()
+                && let Some(module) = crate::host::wasm::compiled(vm, value)
+            {
+                fields.push(Field::Module(module));
+                continue;
+            }
             fields.push(if let Some(n) = value.as_f64() {
                 Field::Number(n)
             } else if value.is_string() {
@@ -265,7 +274,7 @@ impl Packet {
                 .as_f64()
                 .unwrap_or_default() as u64;
             if !state.ports.contains_key(&id)
-                || source.is_some_and(|src| src == id || (src ^ 1) == id)
+                || source == Some(id)
                 || ids.contains(&id)
             {
                 return Err(throw_io(scope.vm(), "Invalid port transfer"));
@@ -291,6 +300,10 @@ impl Packet {
         Ok(Self { fields, ports })
     }
 
+    pub(super) fn contains_target(&self, source: u64) -> bool {
+        self.ports.iter().any(|p| p.id == (source ^ 1))
+    }
+
     pub(super) fn decode(self, vm: &mut Vm, state: &mut State) -> Result<Value, Value> {
         let mut scope = vm.root_scope();
         let vm = scope.vm();
@@ -300,6 +313,8 @@ impl Packet {
         for field in self.fields {
             let vm = scope.vm();
             let value = match field {
+                #[cfg(feature = "wasm")]
+                Field::Module(module) => crate::host::wasm::receive(vm, module)?,
                 Field::Number(n) => Value::from_f64(n),
                 Field::Text(units) => Value::from_string(alloc_utf16_units(vm, &units)?),
                 Field::Bytes(buf) => Value::from_object(

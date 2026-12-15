@@ -1,0 +1,232 @@
+//! @ref LLP 0019.003#45-worker-threads — exercise the source host, including
+//! worker startup, synchronous receive and queued delivery under GC stress.
+use super::check_source;
+
+// @ref LLP 0019.003#44-child-processes — launches from worker threads
+// must handle ordinary stdio and the worker's own HTTP client.
+#[cfg(feature = "web-fetch")]
+#[test]
+fn worker_pipes_http_response_to_child() {
+    check_source(
+        "network.mjs",
+        r#"import assert from "node:assert/strict";
+import {once} from "node:events";
+import {createServer,get} from "node:http";
+import {Worker,isMainThread,parentPort,workerData} from "node:worker_threads";
+import {spawn} from "node:child_process";
+const guard = setTimeout(()=>assert.fail("worker HTTP or child stalled"),15000);
+if (isMainThread) {
+  const server = createServer((req,res)=>res.end("from parent"));
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  const worker = new Worker(new URL(import.meta.url),{workerData:server.address().port});
+  const reply = once(worker,"message"), exit = once(worker,"exit");
+  assert.deepEqual(await reply,["from parent!"]);
+  assert.deepEqual(await exit,[0]);
+  server.close();
+  console.log("worker");
+} else {
+  const req = get({host:"127.0.0.1",port:workerData,path:"/",agent:false});
+  const [response] = await once(req,"response");
+  const child = spawn(process.execPath,["-e",
+    'let s=""; process.stdin.on("data",c=>s+=c); process.stdin.on("end",()=>process.stdout.write(s+"!"));'
+  ],{stdio:["pipe","pipe","inherit"]});
+  const closed = once(child,"close");
+  let output = "";
+  child.stdout.on("data",chunk=>output+=chunk);
+  response.pipe(child.stdin);
+  const [code] = await closed;
+  assert.equal(code,0);
+  parentPort.postMessage(output);
+}
+clearTimeout(guard);"#,
+        "worker\n",
+    );
+}
+
+#[test]
+fn port_ownership_and_async_hooks() {
+    check_source(
+        "channel.mjs",
+        r#"import assert from "node:assert/strict";
+import {createHook,executionAsyncResource} from "node:async_hooks";
+import {inspect} from "node:util";
+import {MessageChannel, MessagePort} from "node:worker_threads";
+assert.throws(()=>MessageChannel(),{code:"ERR_CONSTRUCT_CALL_REQUIRED"});
+for (const create of [()=>MessagePort(),()=>new MessagePort()])
+  assert.throws(create,{code:"ERR_CONSTRUCT_CALL_INVALID"});
+const ports = [];
+const hook = createHook({init(id,type,trigger,port) {
+  if (type !== "MESSAGEPORT") return;
+  assert.match(inspect(port),/active: true, refed: false/);
+  ports.push(port);
+}}).enable();
+const {port1,port2} = new MessageChannel();
+assert.equal(ports.length,2);
+assert.ok(ports.includes(port1) && ports.includes(port2));
+assert.equal(port1.constructor,MessagePort);
+assert.throws(()=>port1.postMessage(1,[port1]),{name:"DataCloneError"});
+port2.onmessage = e => {
+  assert.equal(executionAsyncResource(),port2);
+  assert.equal(e.data,42);
+  hook.disable();
+  port1.close();
+  const abandoned = new ArrayBuffer(5);
+  port1.postMessage(null,[abandoned]);
+  assert.equal(abandoned.byteLength,0);
+  port2.close();
+  console.log("ports");
+};
+assert.ok(process.getActiveResourcesInfo().includes("MessagePort"));
+port1.postMessage(42);"#,
+        "ports\n",
+    );
+}
+
+#[cfg(feature = "web-fetch")]
+#[test]
+fn transfer_web_pipeline_to_worker() {
+    check_source(
+        "pipeline.mjs",
+        r#"import assert from "node:assert/strict";
+import {once} from "node:events";
+import {Worker} from "node:worker_threads";
+const guard = setTimeout(()=>assert.fail("pending pipeline"),15000);
+const seen = [];
+let n = 0, finish;
+const done = new Promise(resolve => finish = resolve);
+const input = new ReadableStream({
+  pull(c) {
+    if (n === 16) c.close();
+    else c.enqueue(new Uint8Array([0,n++,0]).subarray(1,2));
+  }
+});
+const map = new TransformStream({
+  transform(bytes,c) { c.enqueue(3*bytes[0]); }
+});
+const output = new WritableStream({write(n){seen.push(n);},close(){finish();}});
+const w = new Worker('const {parentPort,workerData} = require("node:worker_threads");'+
+  'parentPort.once("message",async ({map,output}) => {'+
+  '  await workerData.pipeThrough(map).pipeTo(output);'+
+  '  parentPort.postMessage("done");'+
+  '});',{eval:true,workerData:input,transferList:[input]});
+const reply = once(w,"message"), exit = once(w,"exit");
+assert.ok(input.locked);
+w.postMessage({map,output},[map,output]);
+assert.ok(output.locked && map.readable.locked && map.writable.locked);
+assert.equal((await reply)[0],"done");
+await done;
+assert.equal((await exit)[0],0);
+assert.deepEqual(seen,Array.from({length:16},(_,i)=>3*i));
+clearTimeout(guard);
+console.log("pipeline");"#,
+        "pipeline\n",
+    );
+}
+
+#[cfg(feature = "web-fetch")]
+#[test]
+fn transferred_web_stream_demand_errors_and_cancel() {
+    check_source(
+        "pressure.mjs",
+        r#"import assert from "node:assert/strict";
+import {MessageChannel,receiveMessageOnPort} from "node:worker_threads";
+const guard = setTimeout(()=>assert.fail("pending transfer"),15000);
+const {port1,port2} = new MessageChannel();
+function move(stream) {
+  port1.postMessage([stream,stream],{transfer:[stream]});
+  assert.ok(stream.locked);
+  const {message:[first,second]} = receiveMessageOnPort(port2);
+  assert.equal(first,second);
+  return first;
+}
+let cancel, pulls = 0;
+const cancelled = new Promise(resolve=>cancel=resolve);
+const original = new ReadableStream({pull(c){c.enqueue(++pulls);},cancel},{highWaterMark:0});
+const bytes = new ArrayBuffer(4);
+assert.throws(()=>port1.postMessage({original,bad(){}},[bytes,original]),{name:"DataCloneError"});
+assert.equal(bytes.byteLength,4);
+assert.equal(original.locked,false);
+const reader = move(original).getReader();
+assert.equal((await reader.read()).value,1);
+assert.ok(pulls<=2);
+await reader.cancel({reason:"stop"});
+assert.deepEqual(await cancelled,{reason:"stop"});
+let unblock, finish;
+const gate = new Promise(resolve=>unblock=resolve);
+const finished = new Promise(resolve=>finish=resolve);
+const received = [];
+const sink = new WritableStream({write(x){ received.push(x); return gate; },close:finish});
+const writer = move(sink).getWriter();
+await writer.write(1);
+await writer.write(2);
+let accepted = false;
+const third = writer.write(3).then(()=>accepted=true);
+await new Promise(resolve=>setImmediate(resolve));
+assert.deepEqual(received,[1]);
+assert.equal(accepted,false);
+unblock();
+await third;
+await writer.close();
+await finished;
+assert.deepEqual(received,[1,2,3]);
+const source = move(new ReadableStream({start(c){c.error(new Error("broken"));}}));
+await assert.rejects(source.getReader().read(),/broken/);
+const failure = move(new WritableStream({write(){ throw new Error("rejected"); }})).getWriter();
+await failure.write(1);
+await assert.rejects(failure.closed,/rejected/);
+const invalid = move(new ReadableStream({start(c){c.enqueue(()=>{});}}));
+await assert.rejects(invalid.getReader().read(),{name:"DataCloneError"});
+port1.close();
+port2.close();
+clearTimeout(guard);
+console.log("pressure");"#,
+        "pressure\n",
+    );
+}
+
+// @ref LLP 0019.003#62-webassembly — share code, isolate the stores.
+#[cfg(feature = "wasm")]
+#[test]
+fn clone_module_into_independent_instances() {
+    check_source(
+        "module.mjs",
+        r#"import assert from "node:assert/strict";
+import {Worker,MessageChannel,receiveMessageOnPort} from "node:worker_threads";
+import {once} from "node:events";
+// (module (memory (export "mem") 1))
+const src = Buffer.from("0061736d010000000503010001070701036d656d0200","hex");
+const code = await WebAssembly.compile(src);
+src.fill(0);
+const instance = new WebAssembly.Instance(code);
+const view = new Uint8Array(instance.exports.mem.buffer);
+view[0] = 42;
+function check(other) {
+  assert.ok(other instanceof WebAssembly.Module);
+  assert.notEqual(code,other);
+  assert.deepEqual(WebAssembly.Module.exports(other),WebAssembly.Module.exports(code));
+  assert.equal(new Uint8Array(new WebAssembly.Instance(other).exports.mem.buffer)[0],0);
+}
+check(structuredClone(code));
+const {port1,port2} = new MessageChannel();
+assert.throws(()=>port1.postMessage(instance),{name:"DataCloneError"});
+assert.throws(()=>port1.postMessage(instance.exports.mem),{name:"DataCloneError"});
+port1.postMessage(code);
+check(receiveMessageOnPort(port2).message);
+port1.close();port2.close();
+const w = new Worker('const {parentPort,workerData}=require("node:worker_threads");'+
+  'const view=new Uint8Array(new WebAssembly.Instance(workerData).exports.mem.buffer);'+
+  'view[0]=7;parentPort.once("message",m=>parentPort.postMessage([workerData,m,m,view[0]]));',
+  {eval:true,workerData:code});
+const reply = once(w,"message");
+w.postMessage(code);
+const [[initial,a,b,n]] = await reply;
+assert.equal(a,b);
+assert.equal(n,7);
+check(initial);
+check(a);
+assert.equal(view[0],42);
+console.log("module");"#,
+        "module\n",
+    );
+}

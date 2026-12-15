@@ -1062,6 +1062,10 @@ stream.end(compressed.slice(1));
     check_node_entry(&entry, "onetwo\n");
 }
 
+#[cfg(feature = "workers")]
+#[path = "sdk_compat/messages.rs"]
+mod messages;
+
 #[cfg(any(unix, feature = "workers"))]
 fn check_source(name: &str, source: &str, expected: &str) {
     let dir = TempDir::new("source");

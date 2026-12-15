@@ -11,7 +11,7 @@ use ibex_vm::{
     coerce::to_string_val,
     register_named_external_native,
 };
-use std::{any::Any, cell::RefCell, rc::Rc};
+use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 use wasmi::{
     Config, EnforcedLimits, Engine, ExternType, Func, Instance, Memory, Module, ResumableCall,
     ResumableCallHostTrap, Store, StoreLimits, StoreLimitsBuilder, Val, ValType,
@@ -28,6 +28,10 @@ fn call_fuel(memory_bytes: usize) -> u64 {
 }
 
 pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
+    // Worker startup needs the constructors before decoding workerData.
+    if vm.get_global("WebAssembly").is_object() {
+        return Ok(());
+    }
     let module = register_named_external_native(vm, "ibex-standalone/wasm", dispatch);
     let host = alloc_external_native_fn(vm, "wasm", module, 0).map_err(|_| VmError::OutOfMemory)?;
     run_shim_init(
@@ -68,6 +72,27 @@ fn lookup<T: Clone + 'static>(vm: &Vm, owner: Value) -> Option<T> {
                 None
             }
         })
+}
+
+// @ref LLP 0019.003#62-webassembly — the validated module and its ordered
+// descriptors are immutable. No store, functions or VM roots cross threads.
+pub(super) struct Compiled {
+    code: Module,
+    fields: Vec<String>,
+}
+
+pub(super) fn compiled(vm: &Vm, owner: Value) -> Option<Arc<Compiled>> {
+    lookup(vm, owner)
+}
+
+#[cfg(feature = "workers")]
+pub(super) fn receive(vm: &mut Vm, module: Arc<Compiled>) -> Result<Value, Value> {
+    let owner = ibex_vm::object::alloc_object_with_proto(vm, ibex_value::HeapPtr32::NULL, 0)
+        .map_err(|_| throw_io(vm, "Cannot allocate WebAssembly module"))?;
+    let mut scope = vm.root_scope();
+    let root = scope.root(Value::from_object(owner));
+    bind(scope.vm(), Value::from_object(owner), module)?;
+    Ok(scope.get(root))
 }
 
 fn bind(vm: &mut Vm, owner: Value, resource: impl Any) -> Result<(), Value> {
@@ -472,12 +497,25 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
         }
         let module = Module::new(&engine(), &bytes).map_err(|e| throw_io(vm, &e.to_string()))?;
         let fields = describe(&module, &bytes).map_err(|e| throw_io(vm, &e))?;
-        bind(vm, owner, module)?;
-        return alloc_str_array(vm, &fields);
+        let shared = Arc::new(Compiled {
+            code: module,
+            fields,
+        });
+        bind(vm, owner, shared.clone())?;
+        return alloc_str_array(vm, &shared.fields);
+    }
+    if op == 10 {
+        let source = arg(2);
+        let module = compiled(vm, if source.is_undefined() { owner } else { source })
+            .ok_or_else(|| throw_io(vm, "Unknown module"))?;
+        if !source.is_undefined() {
+            bind(vm, owner, module.clone())?;
+        }
+        return alloc_str_array(vm, &module.fields);
     }
     if op == 2 {
-        let module = lookup::<Module>(vm, arg(2)).ok_or_else(|| throw_io(vm, "Unknown module"))?;
-        let guest = Guest::new(&module).map_err(|e| throw_io(vm, &e))?;
+        let module = compiled(vm, arg(2)).ok_or_else(|| throw_io(vm, "Unknown module"))?;
+        let guest = Guest::new(&module.code).map_err(|e| throw_io(vm, &e))?;
         bind(vm, owner, Rc::new(RefCell::new(guest)))?;
         return Ok(Value::UNDEFINED);
     }

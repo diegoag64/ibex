@@ -23,19 +23,23 @@ export function init(host) {
       let fields;
       try { fields = host(1, this, src); }
       catch (e) { throw new CompileError(e.message); }
-      const imports = [], exports = [];
-      for (let i = 0; i < fields.length; i += 4) {
-        const kind = fields[i], name = fields[i+1], index = fields[i+2], sig = fields[i+3];
-        if (kind === "import") {
-          const [type,result] = sig.split(":");
-          imports.push({module:name, name:index, kind:type, result});
-        }
-        else exports.push({name, kind, index, sig});
-      }
-      modules.set(this, {imports, exports});
+      register(this,fields);
     }
     static imports(module) { return info(module).imports.map(({module,name,kind}) => ({module,name,kind})); }
     static exports(module) { return info(module).exports.map(({name, kind}) => ({name, kind})); }
+  }
+  function register(owner,fields) {
+    const imports = [], exports = [];
+    for (let i = 0; i < fields.length; i += 4) {
+      const kind = fields[i], name = fields[i+1], index = fields[i+2], sig = fields[i+3];
+      if (kind === "import") {
+        const [type,result] = sig.split(":");
+        imports.push({module:name, name:index, kind:type, result});
+      }
+      else exports.push({name, kind, index, sig});
+    }
+    modules.set(owner, {imports, exports});
+    return owner;
   }
 
   const token = {};
@@ -178,6 +182,20 @@ export function init(host) {
     }
   }
 
+  // @ref LLP 0019.003#62-webassembly — a received token has a native
+  // binding already. A local clone needs its own binding to the same code.
+  globalThis.__ibex_cli_handle._ctx.wasmClone = {
+    modules,
+    forbidden: v => instances.has(v) || memory.has(v) || tables.has(v) || globals.has(v),
+    copy(source) {
+      const owner = Object.create(Module.prototype);
+      return register(owner,host(10,owner,source));
+    },
+    receive(owner) {
+      Object.setPrototypeOf(owner,Module.prototype);
+      return register(owner,host(10,owner));
+    }
+  };
   const api = {
     validate(value) { return host(0, undefined, bytes(value)); },
     async compile(value) { return new Module(value); },

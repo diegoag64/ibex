@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#45-worker-threads — only the native source host installs this module.
 export function init(host, handle) {
-  const {modules, proc, EventEmitter, bindContext} = handle._ctx;
+  const {modules, proc, EventEmitter, captureCallback} = handle._ctx;
   const {MessageEvent} = globalThis;
   const api = modules["node:worker_threads"];
   const THREAD = 0, PAIR = 1, POST = 2, RECEIVE = 3, REF = 4, LISTEN = 5, CLOSE = 6;
@@ -12,9 +12,17 @@ export function init(host, handle) {
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
   function send(op, target, value, transfer) {
-    const {fields, ids, buffers, movedPorts} = pack(value,transfer,false,target,op === POST);
-    const result = host(op, target, fields, ids, buffers);
+    const {fields, ids, buffers, movedPorts, links} = pack(value,transfer,false,target,op === POST);
+    let result;
+    try { result = host(op, target, fields, ids, buffers); }
+    catch (err) {
+      for (const finish of links) finish(false);
+      throw err;
+    }
     for (const port of movedPorts) release(port);
+    for (const finish of links) finish(true);
+    if (op === POST && result === false)
+      proc.emitWarning("The target port was posted to itself, and the communication channel was lost");
     return result;
   }
 
@@ -39,6 +47,9 @@ export function init(host, handle) {
     }
     ports.set(id,{weak:new WeakRef(port),active:null});
   }
+  handle._ctx.portResources = active => {
+    for (const slot of ports.values()) if (slot.active?._ref) active.push("MessagePort");
+  };
   function retain(port) {
     const slot = ports.get(owned.get(port));
     if (slot) slot.active = port._ref || port._started || port.listenerCount("close") ? port : null;
@@ -47,7 +58,9 @@ export function init(host, handle) {
     ports.delete(owned.get(port));
     owned.delete(port);
     port._ref = false;
-    proc.nextTick(() => port.emit("close"));
+    proc.nextTick(() => {
+      try { port.emit("close"); } finally { port._deliver.destroy?.(); }
+    });
   }
   function receive(port, force) {
     if (!owned.has(port)) return;
@@ -140,13 +153,17 @@ export function init(host, handle) {
     throw Object.assign(new TypeError("Optional " + arg + " argument must be an iterable"),{code:"ERR_INVALID_ARG_TYPE"});
   }
 
-  class MessagePort extends PortEvents {
-    constructor(token,id) {
+  // The public constructor always rejects calls. Only the host can supply
+  // a port ID, including when reconstructing a transferred endpoint.
+  function MessagePort() {
+    throw Object.assign(new TypeError("Constructor cannot be called"),{code:"ERR_CONSTRUCT_CALL_INVALID"});
+  }
+  class Port extends PortEvents {
+    constructor(id) {
       super();
-      if (token !== key) throw new TypeError("Illegal constructor");
       owned.set(this,id);
       this._ref = this._started = false;
-      this._deliver = bindContext(() => {
+      this._deliver = captureCallback(() => {
         let result;
         try { result = receive(this,false); }
         catch (err) { this.emit("messageerror",err); return; }
@@ -154,8 +171,12 @@ export function init(host, handle) {
         this._delivering = result;
         try { this.emit("message",result.message); }
         finally { this._delivering = undefined; }
-      });
+      },"MESSAGEPORT",true,this);
       remember(this,id);
+    }
+    [Symbol.for("nodejs.util.inspect.custom")](depth,options,inspect) {
+      const fields = owned.has(this) ? {active:true,refed:this._ref} : {active:false};
+      return "MessagePort [EventTarget] " + inspect(fields,options);
     }
     postMessage(value, transfer) {
       if (this._closing) return;
@@ -186,6 +207,9 @@ export function init(host, handle) {
       }
     }
   }
+  MessagePort.prototype = Port.prototype;
+  Object.defineProperty(Port.prototype,"constructor",{value:MessagePort,configurable:true,writable:true});
+  Object.setPrototypeOf(MessagePort,PortEvents);
   // @ref LLP 0019.003#44-child-processes — only a child IPC send needs a
   // property snapshot. Keep EventEmitter and port state in this process.
   const portState = new Set(["_events","_eventsCount","_maxListeners","_listeners",
@@ -200,7 +224,7 @@ export function init(host, handle) {
     return copy;
   };
   const {pack, decode, untransferable, uncloneable} = handle._ctx.attachPorts({
-    MessagePort, owned, create: id => new MessagePort(key,id),
+    MessagePort, owned, create: id => new Port(id), channel: () => new MessageChannel(),
     // Local clones retain the same inbox without sending a packet to it.
     move(port, used) {
       const id = owned.get(port);
@@ -213,12 +237,12 @@ export function init(host, handle) {
     }
   });
   delete handle._ctx.attachPorts;
-  class MessageChannel {
-    constructor() {
-      const id = host(PAIR);
-      this.port1 = new MessagePort(key,id);
-      this.port2 = new MessagePort(key,id+1);
-    }
+  function MessageChannel() {
+    if (!new.target) throw Object.assign(new TypeError("Cannot call constructor without `new`"),
+      {code:"ERR_CONSTRUCT_CALL_REQUIRED"});
+    const id = host(PAIR);
+    this.port1 = new Port(id);
+    this.port2 = new Port(id+1);
   }
 
   // @ref LLP 0019.003#45-worker-threads — keep stdio off the user's port.

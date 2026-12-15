@@ -3,7 +3,7 @@
 export function init(host, handle, web) {
   const {proc, viewType} = handle._ctx;
   const env = proc.env;
-  const {structuredClone:copyBuffer, SharedArrayBuffer, Blob, File, TransformStream, Date} = globalThis;
+  const {structuredClone:copyBuffer, SharedArrayBuffer, Blob, File, ReadableStream, WritableStream, TransformStream, Date} = globalThis;
   const detach = ArrayBuffer.prototype.transfer;
   const detached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"detached").get;
   const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"resizable").get;
@@ -72,11 +72,109 @@ export function init(host, handle, web) {
     return web?.transformEnds(item);
   }
 
+  // @ref LLP 0019.003#45-worker-threads — each pull admits one chunk.
+  // Only use of the received stream keeps its event loop alive.
+  const PULL = 0, CHUNK = 1, END = 2, FAILURE = 3;
+  function streamLink(port, readable, origin = false) {
+    let done = false, controller, pending, demand = false;
+    function wake() {
+      pending?.resolve();
+      pending = undefined;
+    }
+    function finish(kind, value) {
+      if (done) return;
+      done = true;
+      try {
+        if (kind !== undefined) {
+          try { port.postMessage([kind,value]); }
+          catch (err) {
+            port.postMessage([FAILURE,cloneError("Cannot transfer stream error")]);
+            throw err;
+          }
+        }
+      } finally {
+        wake();
+        port.close();
+      }
+    }
+    function fail(err) {
+      if (done) return;
+      controller.error(err);
+      pending?.reject(err);
+      finish();
+    }
+    function start(ctrl) {
+      controller = ctrl;
+      port.on("messageerror",fail);
+      port.once("close",() => fail(new TypeError("Stream transfer channel closed")));
+      port.on("message",message => {
+        if (done || !Array.isArray(message)) return;
+        const [kind,value] = message;
+        if (kind === FAILURE) return fail(value);
+        if (readable) {
+          if (kind === END) { ctrl.close(); finish(); }
+          else if (kind === CHUNK) { ctrl.enqueue(value); wake(); }
+        } else if (kind === PULL) {
+          demand = true;
+          wake();
+        }
+      });
+      port.unref();
+    }
+    if (readable) return new ReadableStream({
+      start,
+      pull() {
+        if (!origin) port.ref();
+        return new Promise((resolve,reject) => {
+          pending = {resolve,reject};
+          port.postMessage([PULL]);
+        });
+      },
+      cancel(reason) { finish(FAILURE,reason); },
+    }, {highWaterMark:origin ? 1 : 0});
+    return new WritableStream({
+      start(ctrl) {
+        start(ctrl);
+        ctrl.signal.addEventListener("abort",wake,{once:true});
+      },
+      async write(chunk, ctrl) {
+        if (!origin) port.ref();
+        if (!demand) await new Promise((resolve,reject) => { pending = {resolve,reject}; });
+        if (ctrl.signal.aborted) throw ctrl.signal.reason;
+        demand = false;
+        try { port.postMessage([CHUNK,chunk]); }
+        catch (err) {
+          finish(FAILURE,cloneError("Cannot transfer stream chunk"));
+          throw err;
+        }
+      },
+      close() { finish(END); },
+      abort(reason) { finish(FAILURE,reason); },
+    });
+  }
+  function bridgeStream(stream, used, ids, movedPorts, links) {
+    const {port1,port2} = ports.channel();
+    const id = ports.owned.get(port2);
+    if (used) {
+      ids.push(id);
+      movedPorts.push(port2);
+    }
+    links.push(success => {
+      if (!success) { port1.close(); port2.close(); return; }
+      const read = web.isReadableStream(stream);
+      const other = streamLink(port1,!read,true);
+      const src = read ? stream : other, dst = read ? other : stream;
+      ReadableStream.prototype.pipeTo.call(src,dst).catch(() => {});
+      if (!used) port2.close();
+    });
+    return id;
+  }
+
   // One flat stream of scalars and buffer owners. Assign a graph index before
   // visiting children so references can point back to their enclosing object.
   const UNDEFINED=0, NULL=1, BOOL=2, NUMBER=3, TEXT=4, BIG=5, BACK=6,
     ARRAY=7, RECORD=8, MAP=9, SET=10, DATE=11, REGEXP=12, ERROR=13, BINARY=14, VIEW=15, PORT=16,
-    EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21, ADDRESS=22, BLOCK_LIST=23;
+    EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21, ADDRESS=22, BLOCK_LIST=23, WASM=24, READABLE=25, WRITABLE=26, TRANSFORM=27;
   function pack(value, transfer, local, source, includePorts) {
     const fields = [], ids = [], buffers = [], movedPorts = [];
     const seen = new Map(), moved = new Set(), streams = new Map(), ends = new Set();
@@ -97,7 +195,7 @@ export function init(host, handle, web) {
         checkBuffer(item);
         buffers.push(item);
       } else {
-        const parts = local && streamEnds(item);
+        const parts = streamEnds(item);
         if (!parts) throw cloneError("Found invalid object in transferList");
         for (const end of parts) {
           if (web.isLocked(end) || ends.has(end)) throw cloneError("Cannot transfer a locked stream");
@@ -129,6 +227,10 @@ export function init(host, handle, web) {
         const name = viewType.call(x) ?? "DataView";
         fields.push(VIEW, name, x.byteOffset, name === "DataView" ? x.byteLength : x.length);
         encode(x.buffer);
+      } else if (handle._ctx.wasmClone?.modules.has(x)) {
+        fields.push(WASM,x);
+      } else if (handle._ctx.wasmClone?.forbidden(x)) {
+        throw cloneError("WebAssembly object could not be cloned");
       } else if (handle._ctx.netClone?.addresses.has(x)) {
         const data = handle._ctx.netClone.addresses.get(x);
         fields.push(ADDRESS, data.address, data.family, data.port, data.flowlabel);
@@ -158,7 +260,10 @@ export function init(host, handle, web) {
         fields.push(PORT, ports.owned.get(x));
       } else if (streams.has(x)) {
         streams.set(x, fields.length + 1);
-        fields.push(STREAM, null);
+        if (local) fields.push(STREAM,null);
+        else if (web.isReadableStream(x)) fields.push(READABLE,0);
+        else if (web.isWritableStream(x)) fields.push(WRITABLE,0);
+        else fields.push(TRANSFORM,0,0);
       } else if (streamEnds(x)) {
         throw cloneError("Stream must be transferred");
       } else if (web?.isBlob(x)) {
@@ -191,6 +296,7 @@ export function init(host, handle, web) {
     for (const port of movedPorts)
       if (!ports.owned.has(port)) throw cloneError("MessagePort in transfer list is already detached");
     for (const end of ends) if (web.isLocked(end)) throw cloneError("Cannot transfer a locked stream");
+    const links = [];
     if (local) {
       for (const b of buffers) {
         const copy = detach.call(b);
@@ -201,8 +307,16 @@ export function init(host, handle, web) {
         if (slot >= 0) fields[slot] = copy;
       }
       for (const port of movedPorts) ports.move(port,seen.has(port));
+    } else {
+      for (const [stream,slot] of streams) {
+        let index = slot;
+        for (const end of streamEnds(stream)) {
+          const id = bridgeStream(end,slot >= 0,ids,movedPorts,links);
+          if (slot >= 0) fields[index++] = id;
+        }
+      }
     }
-    return {fields, ids, buffers, movedPorts};
+    return {fields, ids, buffers, movedPorts, links};
   }
 
   const views = {DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
@@ -211,7 +325,12 @@ export function init(host, handle, web) {
   const errors = {Error, TypeError, RangeError, ReferenceError, SyntaxError, URIError, EvalError};
   function decode(fields, transfers) {
     let i = 0;
-    const refs = [];
+    const refs = [], streamPorts = [];
+    function endpoint(readable) {
+      const port = ports.create(fields[i++]);
+      streamPorts.push(port);
+      return streamLink(port,readable);
+    }
     function read() {
       const tag = fields[i++];
       switch (tag) {
@@ -226,6 +345,12 @@ export function init(host, handle, web) {
       refs.push(null);
       let out;
       if (tag === BINARY || tag === STREAM) out = fields[i++];
+      else if (tag === READABLE || tag === WRITABLE) out = endpoint(tag === READABLE);
+      else if (tag === TRANSFORM) out = web.joinTransform(endpoint(true),endpoint(false));
+      else if (tag === WASM) {
+        const wasm = handle._ctx.wasmClone, token = fields[i++];
+        out = wasm.modules.has(token) ? wasm.copy(token) : wasm.receive(token);
+      }
       else if (tag === ADDRESS) {
         const {SocketAddress} = handle._ctx.modules["node:net"];
         out = new SocketAddress({address:fields[i++],family:fields[i++],port:fields[i++],flowlabel:fields[i++]});
@@ -268,7 +393,11 @@ export function init(host, handle, web) {
       return refs[index] = out;
     }
     const value = read();
-    if (transfers) while (i < fields.length) transfers.push(read());
+    if (transfers) {
+      while (i < fields.length) transfers.push(read());
+      // Node lists explicit ports before the stream endpoints.
+      for (const port of streamPorts) transfers.push(port);
+    }
     return value;
   }
 

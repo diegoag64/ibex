@@ -1047,8 +1047,8 @@ fn install_cli_host_inner(
 
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {
-        // @ref LLP 0019.003#51-duplex-tcp — keep raw TCP out of embedded terminal hosts.
-        if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+        // @ref LLP 0019.003#45-worker-threads — workers inherit the standalone network profile.
+        if standalone {
             #[cfg(unix)]
             {
                 dns_ops::install(vm, r_b, &mut ops)?;
@@ -1185,7 +1185,7 @@ fn install_cli_host_inner(
         }
         let server = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc")))?;
         let root = vm.push_root(server);
-        if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+        if standalone {
             install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_dgram.ibc")))?;
             #[cfg(unix)]
             install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_dns.ibc")))?;

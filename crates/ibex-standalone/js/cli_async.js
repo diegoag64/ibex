@@ -14,6 +14,7 @@ export function init(host, handle) {
     ctx.netResources?.(active);
     ctx.httpResources?.(active);
     ctx.udpResources?.(active);
+    ctx.portResources?.(active);
     for (const {timer,type} of ctx.timerCallbacks.values())
       if (timer._refed) active.push(type);
     return active;
@@ -135,8 +136,9 @@ export function init(host, handle) {
       disable() { hooks.delete(callbacks); return this; },
     };
   }
+  const wrap = Symbol();
   class AsyncResource {
-    constructor(type, options) {
+    constructor(type, options, token = undefined, owner) {
       if (typeof type !== "string")
         throw Object.assign(new TypeError('The "type" argument must be of type string'), {code:"ERR_INVALID_ARG_TYPE"});
       const trigger = typeof options === "number" ? options : options?.triggerAsyncId ?? current.id;
@@ -144,8 +146,9 @@ export function init(host, handle) {
         throw Object.assign(new RangeError("Invalid triggerAsyncId"), {code:"ERR_INVALID_ASYNC_ID"});
       enable();
       const id = ++nextId;
-      this._frame = {id, trigger, resource:this, stores:current.stores};
-      if (hooks.size) notify("init", id, type, trigger, this);
+      const resource = token === wrap ? owner : this;
+      this._frame = {id, trigger, resource, stores:current.stores};
+      if (hooks.size) notify("init", id, type, trigger, resource);
     }
     asyncId() { return this._frame.id; }
     triggerAsyncId() { return this._frame.trigger; }
@@ -183,9 +186,9 @@ export function init(host, handle) {
     }
   }
 
-  ctx.captureCallback = (fn, type, repeat = false) => {
+  ctx.captureCallback = (fn, type, repeat = false, owner) => {
     if (!enabled) return fn;
-    const resource = new AsyncResource(type);
+    const resource = owner ? new AsyncResource(type,undefined,wrap,owner) : new AsyncResource(type);
     function dispatch(...args) {
       try { return resource.runInAsyncScope(fn, this, ...args); }
       finally { if (!repeat) resource.emitDestroy(); }
