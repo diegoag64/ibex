@@ -538,16 +538,11 @@ IBEX_ALWAYS_INLINE int32_t ibex_fjcvtzs(double d) {
 #if defined(__has_builtin)
 #  if __has_builtin(__builtin_arm_jcvt)
     return __builtin_arm_jcvt(d);
-#  else
-    int32_t res;
-    __asm__("fjcvtzs %w0, %d1" : "=r"(res) : "w"(d) : "cc");
-    return res;
 #  endif
-#else
+#endif
     int32_t res;
     __asm__("fjcvtzs %w0, %d1" : "=r"(res) : "w"(d) : "cc");
     return res;
-#endif
 }
 #else
 #if defined(__clang__) || defined(__GNUC__)
@@ -563,6 +558,18 @@ static int32_t js_to_i32_slow(double d) {
     return (int32_t)(uint32_t)m;
 }
 #endif
+
+/* The caller's bit-range guard establishes +0 <= d < 2^31 before conversion. */
+IBEX_ALWAYS_INLINE int decode_nonnegative_index(double d, uint32_t *index) {
+#if IBEX_HAVE_JSCVT && defined(__GCC_ASM_FLAG_OUTPUTS__)
+    int exact;
+    __asm__("fjcvtzs %w0, %d2" : "=r"(*index), "=@cceq"(exact) : "w"(d));
+    return exact;
+#else
+    *index = (uint32_t)d;
+    return (double)*index == d;
+#endif
+}
 
 IBEX_ALWAYS_INLINE int32_t js_to_i32(double d) {
 #if IBEX_HAVE_JSCVT

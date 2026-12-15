@@ -113,9 +113,8 @@
         /* IEEE-754 bits < 0x41e0000000000000 <=> finite +0.0 <= kd < 2^31 (excludes NaN, -0, neg, >=2^31, all tags).
          * @ref LLP 0007.025#23-hardware-fp-to-u32-index-decode-in-op_get_by_val--op_put_by_val — hardware FP-to-u32 index decode */
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
-            double kd = u64_to_f64(kv);
-            uint32_t idx = (uint32_t)kd;
-            if (__builtin_expect((double)idx != kd, 0)) goto L_get_by_val_slow;
+            uint32_t idx;
+            if (__builtin_expect(!decode_nonnegative_index(u64_to_f64(kv), &idx), 0)) goto L_get_by_val_slow;
             uint8_t *obj = cage + (uint32_t)ov;
             uint64_t hdr; memcpy(&hdr, obj, 8);
             uint32_t meta = (uint32_t)hdr;
@@ -179,9 +178,8 @@
                 goto L_call_proxy_get_slow;
             }
         } else if (((ov & PTAG_MASK) == PTAG_STRING) & (kv < UINT64_C(0x41e0000000000000))) {
-            double kd = u64_to_f64(kv);
-            uint32_t idx = (uint32_t)kd;
-            if (__builtin_expect((double)idx != kd, 0)) goto L_get_by_val_slow;
+            uint32_t idx;
+            if (__builtin_expect(!decode_nonnegative_index(u64_to_f64(kv), &idx), 0)) goto L_get_by_val_slow;
             const uint8_t *sc = cage + (uint32_t)ov;
             uint32_t smeta; memcpy(&smeta, sc, 4);
             const uint8_t *sdata;
@@ -266,9 +264,8 @@
         uint8_t obj_r = ip[1], key_r = ip[2], val_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r], vv = regs[val_r];
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
-            double kd = u64_to_f64(kv);
-            uint32_t idx = (uint32_t)kd;
-            if (__builtin_expect((double)idx != kd, 0)) goto L_put_by_val_slow;
+            uint32_t idx;
+            if (__builtin_expect(!decode_nonnegative_index(u64_to_f64(kv), &idx), 0)) goto L_put_by_val_slow;
             uint8_t *obj = cage + (uint32_t)ov;
             uint64_t hdr; memcpy(&hdr, obj, 8);
             uint32_t meta = (uint32_t)hdr;
