@@ -270,13 +270,21 @@ impl Cage {
         }
     }
 
+    // @ref LLP 0029#3.5 — the CLI selected ordinary pages for this cage.
+    #[cfg(feature = "jit")]
+    pub(super) fn suppress_hints(&self) {
+        self.skip_hints.set(u8::MAX);
+    }
+
     #[cfg(feature = "jit")]
     fn hint_due(&self) -> bool {
         let skip = self.skip_hints.get();
         if skip == 0 {
             return true;
         }
-        self.skip_hints.set(skip - 1);
+        if skip != u8::MAX {
+            self.skip_hints.set(skip - 1);
+        }
         false
     }
 
@@ -348,6 +356,10 @@ fn promotion_retries_and_only_skips_whole_interior_batches() {
     assert!(cage.hint_due());
     cage.advise_dontneed(page as usize, page as usize);
     assert!(!cage.batch_covered(page + Cage::BATCH));
+    cage.suppress_hints();
+    for _ in 0..512 {
+        assert!(!cage.hint_due());
+    }
 }
 
 impl Drop for Cage {

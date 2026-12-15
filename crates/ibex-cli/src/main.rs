@@ -558,6 +558,41 @@ fn emit_simple_failure(
     process::exit(exit_code);
 }
 
+// @ref LLP 0029#3.5 — avoid synchronous compaction on the first write.
+// On x86-64 each order-9 block holds 512 base pages. Check for enough
+// free blocks to cover the initial 4 MiB nursery and 2 MiB of promotions.
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+fn fragmented_zones(info: &str) -> Option<bool> {
+    let mut normal = false;
+    let mut needed = 3usize;
+    for line in info.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        if fields.nth(3)? != "Normal" {
+            continue;
+        }
+        normal = true;
+        let mut counts = fields.skip(9);
+        let pairs = counts.next()?.parse::<usize>().ok()?;
+        needed = needed.saturating_sub(pairs);
+        for (i, count) in counts.enumerate() {
+            let blocks = count.parse::<usize>().ok()?;
+            needed = needed.saturating_sub(blocks.saturating_mul(if i == 0 { 2 } else { 4 }));
+        }
+    }
+    normal.then_some(needed != 0)
+}
+
+#[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+fn fragmented_host() -> Option<bool> {
+    let mut buf = [0; 4096];
+    let mut file = fs::File::open("/proc/buddyinfo").ok()?;
+    let len = file.read(&mut buf).ok()?;
+    if len == buf.len() || !buf[..len].ends_with(b"\n") {
+        return None;
+    }
+    fragmented_zones(std::str::from_utf8(&buf[..len]).ok()?)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let wants_json = args.iter().any(|a| a == "--json");
@@ -641,14 +676,18 @@ fn main() {
     let mut cfg = VmConfig::default();
     // @ref LLP 0029#3.5 — limit the larger first-touch cost to opt-in JIT runs
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-    {
-        cfg.prefer_huge_pages = jit && std::env::var_os("IBEX_JIT_NO_HUGE_PAGES").is_none();
+    let base_pages = {
+        let advise = jit && std::env::var_os("IBEX_JIT_NO_HUGE_PAGES").is_none();
+        let base_pages = advise && std::env::var_os("IBEX_GC_NO_PAGE_BACKOFF").is_none()
+            && fragmented_host() == Some(true);
+        cfg.prefer_huge_pages = advise && !base_pages;
         // @ref LLP 0029#3.5 — keep the CLI snapshot layout independent of execution tier.
         cfg.grow_nursery = jit
             && load_snap.is_none()
             && save_snap.is_none()
             && std::env::var_os("IBEX_GC_NO_NURSERY_GROWTH").is_none();
-    }
+        base_pages
+    };
     if no_lockdown {
         cfg.lockdown = false;
     }
@@ -727,6 +766,10 @@ fn main() {
             ),
         }
     };
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    if base_pages {
+        vm.heap.prefault_base_pages();
+    }
     if stats_detail {
         vm.slow_stats.detail = true;
     }
@@ -1117,6 +1160,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn only_back_off_with_evidence_of_fragmentation() {
+        let normal = "Node 0, zone Normal 90 80 70 60 50 40 30 20 10";
+        let dma = "Node 0, zone DMA32 0 0 0 0 0 0 0 0 0 20 40";
+        assert_eq!(fragmented_zones(dma), None);
+        assert_eq!(fragmented_zones(normal), None);
+        assert_eq!(fragmented_zones(&format!("{normal} 0 ?")), None);
+        assert_eq!(fragmented_zones(&format!("{dma}\n{normal} 0 1")), Some(true));
+        assert_eq!(fragmented_zones(&format!("{normal} 1 1")), Some(false));
+        assert_eq!(fragmented_zones(&format!("{normal} 2 0\n{normal} 1 0")), Some(false));
+        assert_eq!(fragmented_zones(&format!("{normal} 0 0 1")), Some(false));
+    }
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|x| (*x).to_string()).collect()

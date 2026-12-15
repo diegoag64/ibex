@@ -419,21 +419,30 @@ impl Heap {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn prefault_range(&self) -> Option<usize> {
+        let length = (self.old_a_start - TEMPLATE_END) as usize + 2 * 1024 * 1024;
+        (!self.cage.is_hardened_va() && self.nursery_start == TEMPLATE_END
+            && self.nursery_end == TEMPLATE_END + DEFAULT_NURSERY_BYTES
+            && self.old_space_size >= 2 * 1024 * 1024
+            && TEMPLATE_END as usize + length <= self.cage.len()).then_some(length)
+    }
+
+    /// @ref LLP 0029#3.5 — batch ordinary faults even on a fragmented host.
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    pub fn prefault_base_pages(&self) {
+        if self.prefault_range().is_some() {
+            self.cage.suppress_hints();
+            self.prefault_old.set(true);
+        }
+    }
+
     /// Prefer large pages for the reserved nursery and the first 2 MiB of promotions.
     /// Call before the first allocation. Unsupported advice leaves normal paging in place.
     /// @ref LLP 0001#3.2 — heap geometry and physical page use are independent
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn prefer_huge_pages(&self) {
-        const PROMOTIONS: u32 = 2 * 1024 * 1024;
-        let length = (self.old_a_start - TEMPLATE_END) as usize + PROMOTIONS as usize;
-        if self.cage.is_hardened_va()
-            || self.nursery_start != TEMPLATE_END
-            || self.nursery_end != TEMPLATE_END + DEFAULT_NURSERY_BYTES
-            || self.old_space_size < PROMOTIONS
-            || TEMPLATE_END as usize + length > self.cage.len()
-        {
-            return;
-        }
+        let Some(length) = self.prefault_range() else { return };
         self.prefault_old.set(true);
         // SAFETY: Both ends are page aligned and inside the owned anonymous
         // mapping. This changes neither permissions nor the contents.
