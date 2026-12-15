@@ -2,6 +2,9 @@
 use super::*;
 use crate::arch::x86_64_enc::Xmm;
 use Gpr::{R8, R9, R10, Rbp, Rcx, Rdi, Rsp};
+
+mod lanes;
+
 const NULL: i32 = SmallValue::NULL.0 as i32;
 const FUEL: i32 = VM_OFF_FUEL_BUDGET_LEFT as i32;
 const PTR: i32 = VM_OFF_NURSERY_PTR as i32;
@@ -141,8 +144,15 @@ pub(super) fn emit(
     }
     let keep = a.buf.walk_entry.is_some() && reuse;
     let publish = a.buf.new_label();
+    let depth = if !keep || !history() {
+        History::One
+    } else if lanes::enabled() {
+        History::Sixteen
+    } else {
+        History::Four
+    };
     if keep {
-        repeat_result(a, reset, publish);
+        repeat_result(a, reset, publish, depth);
     }
     let shortcut = std::env::var_os("IBEX_JIT_NO_WALK_ROW")
         .is_none()
@@ -164,7 +174,7 @@ pub(super) fn emit(
     let a = &mut X64Asm::new(&mut e.buf);
     a.buf.bind(finish);
     if keep {
-        observe(a, count, reset, publish);
+        observe(a, count, reset, publish, depth);
     }
     a.buf.bind(publish);
     a.mov_rm32(Rdi, R_ROOTS, 28);
@@ -574,9 +584,10 @@ fn shortcut_row(a: &mut X64Asm<'_>, reset: u16, ret: Label, abort: Label) {
 // marker have low bits zero, the poisoned marker has all three set.
 // Only this route stores a result offset plus one. No saved offset
 // survives a foreign call, ordinary scan or generic indexed read.
-// Four outcomes share the six reserved registers of replay.rs. The
+// Four outcomes share the six reserved registers of replay.rs. AVX-512F
+// can hold sixteen in a separate set of registers (lanes.rs). The
 // active token validates all lanes. The first publication after a poison
-// or a different recording must start with three impossible older keys.
+// or a different recording must start with impossible older keys.
 const OLD_KEYS: Xmm = Xmm::Xmm3;
 const OLD_SPANS: Xmm = Xmm::Xmm2;
 const OLD_COSTS: Xmm = Xmm::Xmm6;
@@ -585,13 +596,25 @@ const TOKEN: Xmm = Xmm::Xmm7;
 const SPAN: Xmm = Xmm::Xmm5;
 const COST: Xmm = Xmm::Xmm4;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum History {
+    One,
+    Four,
+    Sixteen,
+}
+
 fn history() -> bool {
     std::env::var_os("IBEX_JIT_NO_WALK_HISTORY").is_none()
 }
 
 // Keep newest first. Each 64-bit lane packs either output + 1 and input,
 // base and length, or the fuel charge and counter delta.
-fn shift(a: &mut X64Asm<'_>, recent: Xmm, older: Xmm, value: Gpr) {
+fn shift(a: &mut X64Asm<'_>, recent: Xmm, older: Xmm, value: Gpr, wide: bool) {
+    if wide {
+        a.movq_xmm_gpr(recent, value);
+        lanes::prepend(a, recent);
+        return;
+    }
     a.movaps_rr(F_SCR0, recent);
     a.punpckhqdq(F_SCR0, F_SCR0);
     a.punpcklqdq(F_SCR0, older);
@@ -601,15 +624,15 @@ fn shift(a: &mut X64Asm<'_>, recent: Xmm, older: Xmm, value: Gpr) {
     a.movaps_rr(recent, F_SCR0);
 }
 
-fn keys(a: &mut X64Asm<'_>) {
+fn keys(a: &mut X64Asm<'_>, wide: bool) {
     a.mov_rm32(SCR0, R_ROOTS, 40);
     a.shl_imm(SCR0, 32);
     a.lea(SCR1, R8, 1);
     a.or_rr(SCR0, SCR1);
-    shift(a, TOKEN, OLD_KEYS, SCR0);
+    shift(a, TOKEN, OLD_KEYS, SCR0, wide);
 }
 
-fn observe(a: &mut X64Asm<'_>, count: u16, reset: u16, done: Label) {
+fn observe(a: &mut X64Asm<'_>, count: u16, reset: u16, done: Label, depth: History) {
     a.cmp32_mi(R_ROOTS, 64, 1);
     a.jcc(Cc::Ne, done);
     a.mov_rm32(SCR2, R_ROOTS, 28);
@@ -631,17 +654,22 @@ fn observe(a: &mut X64Asm<'_>, count: u16, reset: u16, done: Label) {
     a.sub_rm32(SCR0, R_VM, FUEL);
     a.cmp32_ri(SCR0, 512);
     a.jcc(Cc::A, done);
-    let retaining = history();
+    let retaining = depth != History::One;
+    let wide = depth == History::Sixteen;
     if retaining {
         let keep = a.buf.new_label();
         a.movq_gpr_xmm(R9, TOKEN);
         a.and32_ri(R9, SV_TAG_MASK);
         a.cmp32_ri(R9, 1);
         a.jcc(Cc::E, keep);
-        a.pcmpeqd(TOKEN, TOKEN);
-        a.pcmpeqd(OLD_KEYS, OLD_KEYS);
+        if wide {
+            lanes::clear(a);
+        } else {
+            a.pcmpeqd(TOKEN, TOKEN);
+            a.pcmpeqd(OLD_KEYS, OLD_KEYS);
+        }
         a.buf.bind(keep);
-        shift(a, SPAN, OLD_SPANS, SCR1);
+        shift(a, SPAN, OLD_SPANS, SCR1, wide);
     } else {
         a.movq_xmm_gpr(SPAN, SCR1);
     }
@@ -651,8 +679,8 @@ fn observe(a: &mut X64Asm<'_>, count: u16, reset: u16, done: Label) {
     a.shl_imm(SCR1, 32);
     a.or_rr(SCR1, SCR0);
     if retaining {
-        shift(a, COST, OLD_COSTS, SCR1);
-        keys(a);
+        shift(a, COST, OLD_COSTS, SCR1, wide);
+        keys(a, wide);
     } else {
         a.movq_xmm_gpr(COST, SCR1);
         a.mov_rm32(SCR0, R_ROOTS, 40);
@@ -701,15 +729,18 @@ fn probe(a: &mut X64Asm<'_>, miss: Label) {
     a.mov_rr(SCR1, Rcx);
 }
 
-fn repeat_result(a: &mut X64Asm<'_>, reset: u16, publish: Label) {
+fn repeat_result(a: &mut X64Asm<'_>, reset: u16, publish: Label, depth: History) {
     let miss = a.buf.new_label();
     a.movq_gpr_xmm(SCR1, TOKEN);
     a.mov32_rr(SCR0, SCR1);
     a.and32_ri(SCR0, SV_TAG_MASK);
     a.cmp32_ri(SCR0, 1);
     a.jcc(Cc::Ne, miss);
-    let keep = history();
-    if keep {
+    let keep = depth != History::One;
+    let wide = depth == History::Sixteen;
+    if wide {
+        lanes::probe(a, miss);
+    } else if keep {
         probe(a, miss);
     } else {
         a.sub_ri32(SCR1, 1);
@@ -741,7 +772,7 @@ fn repeat_result(a: &mut X64Asm<'_>, reset: u16, publish: Label) {
     // offsets internal to the old span. This includes discarded binding
     // records. Publish new identities even for repeated input aliases.
     if keep {
-        shift(a, COST, OLD_COSTS, Rcx);
+        shift(a, COST, OLD_COSTS, Rcx, wide);
         a.movq_gpr_xmm(SCR0, F_SCR1);
         a.mov_mr32(R_ROOTS, 24, SCR0);
         a.mov32_rr(R8, R9);
@@ -761,8 +792,8 @@ fn repeat_result(a: &mut X64Asm<'_>, reset: u16, publish: Label) {
     a.or_rr(SCR0, R10);
     if keep {
         a.add32_rr(R8, SCR3);
-        shift(a, SPAN, OLD_SPANS, SCR0);
-        keys(a);
+        shift(a, SPAN, OLD_SPANS, SCR0, wide);
+        keys(a, wide);
     } else {
         a.movq_xmm_gpr(SPAN, SCR0);
     }
