@@ -29,15 +29,6 @@ pub(super) struct Offer {
 
 pub(super) type Head = (Response<()>, bool);
 
-pub(super) fn response(status: u16, fields: &[String]) -> Result<Response<()>, http::Error> {
-    let mut builder = Response::builder().version(Version::HTTP_2).status(status);
-    for pair in fields.as_chunks::<2>().0 {
-        let bytes: Vec<u8> = pair[1].chars().map(|c| c as u8).collect();
-        builder = builder.header(&pair[0], bytes);
-    }
-    builder.body(())
-}
-
 fn authority(req: &Request<h2::RecvStream>, loopback: bool) -> Result<String, StatusCode> {
     if req.method() == http::Method::CONNECT {
         return Err(StatusCode::NOT_IMPLEMENTED);
@@ -204,7 +195,7 @@ async fn respond(
     id: u64,
     reply: &mut SendResponse<Bytes>,
     head: oneshot::Receiver<Head>,
-    writes: mpsc::Receiver<Option<Bytes>>,
+    writes: mpsc::Receiver<Write>,
 ) -> Result<(), h2::Error> {
     let (headers, end) = tokio::select! {
         reset = poll_fn(|cx| reply.poll_reset(cx)) => return Err(reset?.into()),
@@ -213,5 +204,11 @@ async fn respond(
         Ok(response) = head => response,
     };
     let mut send = reply.send_response(headers, end)?;
-    upload(tx, id, &mut send, writes, end).await
+    if end {
+        // A trailers-only response has no DATA write to acknowledge.
+        // The VM can release the stream once h2 has accepted the head.
+        post(tx, id, Notice::Written);
+        return Ok(());
+    }
+    upload(tx, id, &mut send, writes, false).await
 }

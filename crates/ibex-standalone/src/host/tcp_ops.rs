@@ -648,6 +648,17 @@ enum TlsEndpoint {
     Server(tokio_rustls::TlsAcceptor),
 }
 
+// @ref LLP 0019.003#53-http2-client — run a native protocol over a
+// caller's Duplex. The socket driver supplies read credit in both directions.
+pub(super) fn protocol_pipe() -> (tokio::io::DuplexStream, u64) {
+    let (inner, outer) = tokio::io::duplex(CHUNK);
+    let (packets, rx) = mpsc::channel(2);
+    let wire = Task::register(Some(packets), None, None);
+    let (tx, id) = (wire.tx.clone(), wire.id);
+    wire.spawn("read", transfer(tx, id, outer, rx));
+    (inner, id)
+}
+
 // @ref LLP 0019.003#52-http-client — leave the supplied Duplex in charge
 // of its reads and writes, including any data it has already buffered.
 // Two bounded pipes carry ciphertext. Only the verified side sees plaintext.
@@ -656,18 +667,14 @@ fn tls_pair(vm: &mut Vm, tls: TlsEndpoint) -> Result<Value, Value> {
     use ibex_vm::array::{alloc_array, array_push};
     let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
         .map_err(|_| throw_io(vm, "Cannot allocate TLS handles"))?;
-    let (inner, outer) = tokio::io::duplex(CHUNK);
     let (requests, rx) = mpsc::channel(2);
     let app = Task::register(Some(requests), None, None);
-    let (packets, wire_rx) = mpsc::channel(2);
-    let wire = Task::register(Some(packets), None, None);
-    for id in [app.id, wire.id] {
+    let (inner, wire_id) = protocol_pipe();
+    for id in [app.id, wire_id] {
         // The two slots were allocated together before registering either task.
         array_push(vm, pair, Value::from_f64(id as f64))
             .map_err(|_| throw_io(vm, "Cannot store TLS handle"))?;
     }
-    let (tx, id) = (wire.tx.clone(), wire.id);
-    wire.spawn("read", transfer(tx, id, outer, wire_rx));
     let (tx, id) = (app.tx.clone(), app.id);
     app.spawn("tls", async move {
         let secure = match tls {

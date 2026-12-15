@@ -147,6 +147,47 @@ export function init(host, handle) {
     headers[sensitiveHeaders] = [];
     return headers;
   }
+  function headerLimit(value) {
+    if (value === undefined) return 65536;
+    if (!Number.isSafeInteger(value) || value < 0)
+      throw error("ERR_OUT_OF_RANGE","Invalid maxSendHeaderBlockLength",RangeError);
+    return value;
+  }
+  // @ref LLP 0019.003#54-http2-server — apply the pre-compression
+  // bound to each block, counting repeated names once per occurrence.
+  function fitsBlock(pairs, limit, size = 17) {
+    for (let i = 0; i < pairs.length; i += 2)
+      size += 12 + pairs[i].length + pairs[i+1].length;
+    return size <= limit;
+  }
+  function outgoingHeaders(headers, response) {
+    if (!headers || typeof headers !== "object" || Array.isArray(headers))
+      throw handle._ctx.argumentTypeError("headers","object",headers);
+    const pairs = [], sent = Object.create(null);
+    for (const raw of Object.keys(headers)) {
+      if (response && raw === ":status") continue;
+      const value = headers[raw];
+      if (value === undefined) continue;
+      const key = raw.toLowerCase();
+      if (key.startsWith(":"))
+        throw error("ERR_HTTP2_INVALID_PSEUDOHEADER","Invalid pseudoheader " + key,TypeError);
+      http.validateHeaderName(key);
+      if (["connection","upgrade","keep-alive","proxy-connection","transfer-encoding"].includes(key))
+        throw error("ERR_HTTP2_INVALID_CONNECTION_HEADERS","Invalid HTTP/2 connection header " + key,TypeError);
+      sent[key] = value;
+      for (const item of Array.isArray(value) ? value : [value]) {
+        const text = String(item);
+        http.validateHeaderValue(key,text);
+        pairs.push(key,text);
+      }
+    }
+    const sensitive = headers[sensitiveHeaders];
+    if (sensitive !== undefined) {
+      if (!Array.isArray(sensitive)) throw error("ERR_INVALID_ARG_TYPE","Expected sensitive header names",TypeError);
+      sent[sensitiveHeaders] = sensitive.map(String);
+    }
+    return {pairs,sent};
+  }
   function requestHeaders(session, input) {
     const headers = Object.create(null);
     const pairs = [];
@@ -182,7 +223,10 @@ export function init(host, handle) {
     if (sensitive !== undefined && !Array.isArray(sensitive))
       throw error("ERR_INVALID_ARG_TYPE", "Expected an array of sensitive header names", TypeError);
     if (sensitive) headers[sensitiveHeaders] = sensitive.map(String);
-    return {headers, pairs:[method, scheme + "://" + authority + path, ...pairs]};
+    // Four pseudo-fields contribute their names and four field prefixes.
+    const size = 17 + 4*12 + 29 + method.length + scheme.length + authority.length + path.length;
+    const fits = fitsBlock(pairs,session._headerLimit,size);
+    return {headers, pairs:[method, scheme + "://" + authority + path, ...pairs], fits};
   }
   function refresh(target) {
     if (target._timer) clearTimeout(target._timer);
@@ -262,14 +306,49 @@ export function init(host, handle) {
     }
     _final(done) {
       if (this._endStream) return done();
+      if (this._waitForTrailers) {
+        // The last DATA write has been acknowledged. A listener may
+        // provide the trailers on a later turn, even after finish.
+        done();
+        proc.nextTick(() => {
+          if (this.destroyed || !this._waitForTrailers) return;
+          this._trailersReady = true;
+          if (!this.emit("wantTrailers")) this.sendTrailers({});
+        });
+        return;
+      }
       this._ack = done;
       if (!host.h2Write(this._id, null)) {
         this._ack = null;
         done(error("ERR_HTTP2_INVALID_STREAM", "Cannot end a closed stream"));
       }
     }
+    _frameError(code = 6) {
+      proc.nextTick(() => {
+        if (this.destroyed) return;
+        this.emit("frameError",1,6,this.id);
+        this._event("reset",code);
+        this.session.close();
+      });
+    }
+    sendTrailers(headers) {
+      if (this.destroyed || this.closed) throw error("ERR_HTTP2_INVALID_STREAM","Stream closed");
+      if (this.sentTrailers) throw error("ERR_HTTP2_TRAILERS_ALREADY_SENT","Trailers have already been sent");
+      if (!this._trailersReady) throw error("ERR_HTTP2_TRAILERS_NOT_READY","Trailers are not ready");
+      const {pairs,sent} = outgoingHeaders(headers,false);
+      this.sentTrailers = sent;
+      if (pairs.length && !fitsBlock(pairs,this.session._headerLimit)) return this._frameError();
+      this._ack = err => {
+        this._waitForTrailers = false;
+        if (!err) this._close();
+      };
+      if (!host.h2Write(this._id,null,pairs.length ? pairs : undefined,sent[sensitiveHeaders])) {
+        this._ack = null;
+        this.destroy(error("ERR_HTTP2_INVALID_STREAM","Cannot send trailers on a closed stream"));
+      }
+    }
     _close() {
-      if (this.readableEnded && this.writableFinished) this.destroy();
+      if (this.readableEnded && this.writableFinished && !this._waitForTrailers) this.destroy();
     }
     close(code = 0, cb) {
       if (cb) this.once("close", cb);
@@ -283,7 +362,7 @@ export function init(host, handle) {
       if (this._signal) this._signal.removeEventListener("abort", this._abort);
       if (err && !this.rstCode) this.rstCode = err.code === "ABORT_ERR" ? 8 : 2;
       active.delete(this._id);
-      host.h2Close(this._id, this.rstCode);
+      if (this._id !== undefined) host.h2Close(this._id, this.rstCode);
       if (!this.writableEnded && !this.aborted) { this.aborted = true; this.emit("aborted"); }
       this.readable = false;
       this.readableBuffer.length = this.readableLength = 0;
@@ -307,11 +386,18 @@ export function init(host, handle) {
       this.pending = true;
       const method = this.sentHeaders[":method"];
       this._endStream = opts.endStream ?? ["GET","HEAD","DELETE"].includes(method);
+      this._waitForTrailers = !this._endStream && !!opts.waitForTrailers;
       // A request body can queue its first chunk before the round trip
       // through ready. Rust posts ready before acknowledging that write.
       // A bodyless request finishes locally, so keep it gated on ready.
-      this._opening = this._endStream;
-      register(this, host.h2Request(session._id, fields.pairs, this._endStream, this.sentHeaders[sensitiveHeaders]));
+      this._opening = this._endStream || !fields.fits;
+      if (fields.fits) {
+        register(this, host.h2Request(session._id, fields.pairs, this._endStream, this.sentHeaders[sensitiveHeaders]));
+      } else {
+        // The request was refused before it had a wire stream.
+        session._streams.add(this);
+        this._frameError(7);
+      }
       if (this._endStream) this.end();
       if (opts.signal) {
         this._signal = opts.signal;
@@ -329,6 +415,7 @@ export function init(host, handle) {
       // @ref LLP 0019.003#53-http2-client — a peer can stop an open
       // upload. Finish the writer locally and drain any received data.
       this._endStream = true;
+      this._waitForTrailers = false;
       if (!this.writableEnded) {
         this.aborted = true;
         this.emit("aborted");
@@ -348,6 +435,7 @@ export function init(host, handle) {
       }
       if (err) this.destroy(err);
       else if (!this._eof) this._event("end");
+      else this._close();
     }
   }
   class ClientHttp2Session extends EventEmitter {
@@ -356,12 +444,15 @@ export function init(host, handle) {
       const secure = url.protocol === "https:";
       if (!secure && url.protocol !== "http:")
         throw error("ERR_HTTP2_UNSUPPORTED_PROTOCOL", "Unsupported protocol " + url.protocol, TypeError);
-      if (options.createConnection || options.lookup || options.socketPath || options.localAddress)
+      if (options.createConnection !== undefined && typeof options.createConnection !== "function")
+        throw handle._ctx.argumentTypeError("options.createConnection","function",options.createConnection);
+      if (!options.createConnection && (options.lookup || options.socketPath || options.localAddress))
         throw error("ERR_NOT_IMPLEMENTED", "Custom HTTP/2 connection options are unavailable");
-      const config = secure ? tlsForSession(options) : undefined;
+      const config = secure && !options.createConnection ? tlsForSession(options) : undefined;
       if (options.settings?.enablePush || options.settings?.enableConnectProtocol || options.settings?.customSettings)
         throw error("ERR_NOT_IMPLEMENTED", "Server push, extended CONNECT and custom wire settings are unavailable");
       this._authority = url.host;
+      this._headerLimit = headerLimit(options.maxSendHeaderBlockLength);
       this._scheme = secure ? "https" : "http";
       this._streams = new Set();
       this.connecting = true;
@@ -370,7 +461,54 @@ export function init(host, handle) {
       const hostname = url.hostname.replace(/^\[|\]$/g, "");
       const servername = secure ? String(options.servername || hostname) : undefined;
       const settings = getPackedSettings(options.settings);
-      register(this, host.h2Connect(hostname, Number(url.port || (secure ? 443 : 80)), servername, config, settings));
+      this.localSettings = {...getDefaultSettings(),enablePush:false,maxHeaderListSize:65535,maxHeaderSize:65535,
+        ...getUnpackedSettings(settings)};
+      this.remoteSettings = getDefaultSettings();
+      this.pendingSettingsAck = true;
+      const port = Number(url.port || (secure ? 443 : 80));
+      if (!options.createConnection) {
+        register(this, host.h2Connect(hostname,port,servername,config,settings));
+        return;
+      }
+      const socket = options.createConnection(url,options);
+      if (!socket || ["on","once","off","pipe","write","end","destroy"].some(k=>typeof socket[k] !== "function"))
+        throw handle._ctx.argumentTypeError("socket","Duplex",socket);
+      const [id, wire] = host.h2Connect(hostname,port,servername,config,settings,true);
+      register(this,id);
+      this._attach(socket,handle._ctx.childPipe(wire).unref(),secure);
+    }
+    // @ref LLP 0019.003#53-http2-client — the returned Duplex is the
+    // only transport. Preserve buffered input, backpressure and ownership.
+    _attach(socket,wire,secure) {
+      this.socket = socket;
+      const event = secure ? "secureConnect" : "connect";
+      const fail = err => this.destroy(err);
+      const eof = () => {
+        if (!this._attached) fail(error("ERR_HTTP2_SOCKET_UNBOUND","Socket closed before connect"));
+        else if (!wire.writableEnded && !wire.destroyed) wire.end();
+      };
+      const start = () => {
+        if (this.destroyed) return;
+        if (secure && (!socket.encrypted || !socket.authorized || socket.alpnProtocol !== "h2"))
+          return fail(error("ERR_TLS_HANDSHAKE_FAILED","Expected a verified TLS socket with h2"));
+        this._attached = true;
+        try { socket.pipe(wire).pipe(socket); }
+        catch (err) { return fail(err); }
+        // Grant the session its first read only after the pipe is live.
+        host.h2Read(this._id);
+      };
+      socket.on("error",fail).once("close",eof);
+      wire.on("error",fail);
+      this._release = () => {
+        socket.off(event,start).off("close",eof).off("error",fail);
+        socket.unpipe?.(wire);
+        wire.unpipe(socket);
+        wire.destroy();
+        socket.destroy();
+      };
+      if (socket.destroyed) proc.nextTick(eof);
+      else if (socket.connecting || socket.secureConnecting) socket.once(event,start);
+      else proc.nextTick(start);
     }
     _event(kind, value) {
       refresh(this);
@@ -378,7 +516,13 @@ export function init(host, handle) {
         this.connecting = false;
         this.encrypted = this._scheme === "https";
         this.alpnProtocol = this.encrypted ? "h2" : "h2c";
-        this.emit("connect", this);
+        this.emit("connect", this, this.socket);
+      } else if (kind === "remoteSettings") {
+        this.remoteSettings = {...this.remoteSettings,...getUnpackedSettings(value)};
+        this.emit("remoteSettings",{...this.remoteSettings});
+      } else if (kind === "localSettings") {
+        this.pendingSettingsAck = false;
+        this.emit("localSettings",{...this.localSettings});
       } else if (kind === "error") this.destroy(failure(value));
       else if (kind === "close") {
         // The transport drained its response tasks. A paused reader may
@@ -392,11 +536,10 @@ export function init(host, handle) {
     }
     request(headers = {}, options = {}) {
       if (this.closed || this.destroyed) throw error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
-      if (options.waitForTrailers) throw error("ERR_NOT_IMPLEMENTED", "Request trailers are unavailable");
       return new ClientHttp2Stream(this, requestHeaders(this, headers), options);
     }
-    ref() { host.h2Ref(this._id, true); return this; }
-    unref() { host.h2Ref(this._id, false); return this; }
+    ref() { host.h2Ref(this._id, true); this.socket?.ref?.(); return this; }
+    unref() { host.h2Ref(this._id, false); this.socket?.unref?.(); return this; }
     close(cb) {
       if (cb) this.once("close", cb);
       this.closed = true;
@@ -413,6 +556,7 @@ export function init(host, handle) {
       active.delete(this._id);
       for (const stream of this._streams) stream.destroy(err);
       host.h2Close(this._id);
+      this._release?.();
       proc.nextTick(() => {
         if (err) this.emit("error", err);
         this.emit("close");
@@ -491,35 +635,24 @@ export function init(host, handle) {
     respond(headers = {}, options = {}) {
       if (this.destroyed) throw error("ERR_HTTP2_INVALID_STREAM","Stream closed");
       if (this.headersSent) throw error("ERR_HTTP2_HEADERS_SENT","Response has already been initiated.");
-      if (options.waitForTrailers) throw error("ERR_NOT_IMPLEMENTED","HTTP/2 response trailers are unavailable");
       const status = Number(headers[":status"] ?? 200);
       if (!Number.isInteger(status) || status < 200 || status > 599)
         throw error("ERR_HTTP2_STATUS_INVALID","Invalid status code: " + status, RangeError);
-      const pairs = [], sent = Object.create(null);
+      const {pairs,sent} = outgoingHeaders(headers,true);
       sent[":status"] = status;
-      for (const raw of Object.keys(headers)) {
-        if (raw === ":status" || headers[raw] === undefined) continue;
-        const key = raw.toLowerCase();
-        http.validateHeaderName(key);
-        if (["connection","upgrade","keep-alive","proxy-connection","transfer-encoding"].includes(key))
-          throw error("ERR_HTTP2_INVALID_CONNECTION_HEADERS","Invalid HTTP/2 connection header " + key,TypeError);
-        const value = headers[raw];
-        sent[key] = value;
-        for (const item of Array.isArray(value) ? value : [value]) {
-          http.validateHeaderValue(key,item);
-          pairs.push(key,String(item));
-        }
-      }
       if (options.sendDate !== false && sent.date === undefined) {
         sent.date = new Date().toUTCString();
         pairs.push("date",sent.date);
       }
       const end = !!options.endStream || this.headRequest || status === 204 || status === 205 || status === 304;
-      if (!host.h2Respond(this._id,status,pairs,end))
+      // The :status field contributes 12 + 7 + 3 bytes to the bound.
+      if (!fitsBlock(pairs,this.session._headerLimit,17+22)) this._frameError();
+      else if (!host.h2Respond(this._id,status,pairs,end,sent[sensitiveHeaders]))
         throw error("ERR_HTTP2_INVALID_STREAM","Stream closed");
       this.sentHeaders = sent;
       this.headersSent = true;
       this._endStream = end;
+      this._waitForTrailers = !end && !!options.waitForTrailers;
       if (end && !this.writableEnded) this.end();
     }
     _write(chunk,encoding,done) {
@@ -529,6 +662,10 @@ export function init(host, handle) {
     }
     _final(done) {
       if (!this.headersSent) this.respond();
+      if (this._endStream) {
+        this._ack = done;
+        return;
+      }
       super._final(done);
     }
   }
@@ -549,6 +686,8 @@ export function init(host, handle) {
       this.statusCode = 200;
       this.sendDate = true;
       this._headers = Object.create(null);
+      this._trailers = Object.create(null);
+      stream.on("wantTrailers",()=>stream.sendTrailers(this._trailers));
       this._ended = false;
       for (const name of ["drain","timeout"]) stream.on(name,()=>this.emit(name));
       stream.once("finish",()=>{ if (this._ended) this._finish(); });
@@ -597,14 +736,21 @@ export function init(host, handle) {
     _checkHeaders() {
       if (this.headersSent) throw error("ERR_HTTP2_HEADERS_SENT","Response has already been initiated.");
     }
-    setHeader(name,value) {
-      this._checkHeaders();
+    _setField(fields,name,value) {
       const key = headerKey(name);
       if (key.startsWith(":")) throw error("ERR_HTTP2_PSEUDOHEADER_NOT_ALLOWED","Cannot set HTTP/2 pseudo-headers",TypeError);
       http.validateHeaderName(key);
       if (value == null)
         throw error("ERR_HTTP2_INVALID_HEADER_VALUE",'Invalid value "' + value + '" for header "' + key + '"',TypeError);
-      this._headers[key] = value;
+      fields[key] = value;
+    }
+    setTrailer(name,value) { this._setField(this._trailers,name,value); }
+    addTrailers(headers) {
+      for (const name of Object.keys(headers)) this.setTrailer(name,headers[name]);
+    }
+    setHeader(name,value) {
+      this._checkHeaders();
+      this._setField(this._headers,name,value);
       return this;
     }
     appendHeader(name,value) {
@@ -635,7 +781,7 @@ export function init(host, handle) {
         for (const key of Object.keys(headers)) this.setHeader(key,headers[key]);
       }
       this.statusCode = Number(status);
-      this.stream.respond({...this._headers,":status":this.statusCode},{sendDate:this.sendDate});
+      this.stream.respond({...this._headers,":status":this.statusCode},{sendDate:this.sendDate,waitForTrailers:true});
       return this;
     }
     flushHeaders() { if (!this.headersSent) this.writeHead(this.statusCode); }
@@ -680,6 +826,7 @@ export function init(host, handle) {
       super();
       this.socket = socket;
       this.server = socket.server;
+      this._headerLimit = handle._ctx.h2Servers.get(this.server).headerLimit;
       this.type = 0;
       this.encrypted = !!socket.encrypted;
       this.alpnProtocol = this.encrypted ? "h2" : "h2c";
@@ -741,14 +888,15 @@ export function init(host, handle) {
 
   function h2Server(secure,options,listener) {
     if (typeof options === "function") { listener = options; options = {}; }
-    const {allowHTTP1 = false,settings = {},maxSessionMemory = 10,...rest} = options || {};
+    const {allowHTTP1 = false,settings = {},maxSessionMemory = 10,maxSendHeaderBlockLength,...rest} = options || {};
     if (!Number.isFinite(maxSessionMemory) || maxSessionMemory < 1)
       throw error("ERR_OUT_OF_RANGE","Invalid maxSessionMemory",RangeError);
     if (settings.enableConnectProtocol || settings.customSettings)
       throw error("ERR_NOT_IMPLEMENTED","Custom settings and extended CONNECT are unavailable");
     const mod = secure ? modules["node:https"] : http;
     const server = mod.createServer(rest,listener);
-    handle._ctx.h2Servers.set(server,{allowHTTP1:!!allowHTTP1,settings:getPackedSettings(settings),maxSessionMemory});
+    handle._ctx.h2Servers.set(server,{allowHTTP1:!!allowHTTP1,settings:getPackedSettings(settings),
+      maxSessionMemory,headerLimit:headerLimit(maxSendHeaderBlockLength)});
     return server;
   }
   function createServer(options,listener) { return h2Server(false,options,listener); }

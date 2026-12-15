@@ -18,6 +18,7 @@ use tokio::{
 };
 
 pub(super) mod listener;
+mod settings;
 
 pub(super) const CONNECT: u16 = 121;
 pub(super) const REQUEST: u16 = 122;
@@ -32,6 +33,8 @@ pub struct Event(u64, Notice);
 enum Notice {
     Incoming(Box<listener::Offer>),
     Connect,
+    Settings(Vec<u8>),
+    SettingsAck,
     Ready(u32),
     Response(Vec<String>, bool),
     Trailers(Vec<String>),
@@ -71,13 +74,22 @@ fn tls_error(error: impl ToString) -> Failure {
 
 struct Session {
     requests: mpsc::UnboundedSender<Open>,
+    start: Option<oneshot::Sender<()>>,
     stop: oneshot::Sender<()>,
     refed: bool,
 }
 
+// @ref LLP 0019.003#53-http2-client — one ordered queue for both
+// directions. Trailing HEADERS carry END_STREAM instead of final DATA.
+enum Write {
+    Data(Bytes),
+    End,
+    Trailers(HeaderMap),
+}
+
 struct Stream {
     head: Option<oneshot::Sender<listener::Head>>,
-    write: mpsc::Sender<Option<Bytes>>,
+    write: mpsc::Sender<Write>,
     read: mpsc::Sender<()>,
     reset: oneshot::Sender<u32>,
 }
@@ -86,7 +98,7 @@ struct Open {
     id: u64,
     request: Request<()>,
     end: bool,
-    writes: mpsc::Receiver<Option<Bytes>>,
+    writes: mpsc::Receiver<Write>,
     reads: mpsc::Receiver<()>,
     reset: oneshot::Receiver<u32>,
 }
@@ -123,6 +135,7 @@ struct Connection {
     server_name: Option<String>,
     tls: ClientTls,
     settings: Vec<u8>,
+    supplied: Option<(tokio::io::DuplexStream, oneshot::Receiver<()>)>,
 }
 
 impl Connection {
@@ -132,6 +145,14 @@ impl Connection {
         id: u64,
         requests: mpsc::UnboundedReceiver<Open>,
     ) -> Result<(), Failure> {
+        if let Some((socket, start)) = self.supplied {
+            // A queued request must not become ready before the supplied
+            // socket connects and, for TLS, finishes negotiating h2.
+            if start.await.is_err() {
+                return Ok(());
+            }
+            return drive(socket, tx, id, requests, self.settings).await;
+        }
         let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|e| {
@@ -188,6 +209,7 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             _ => continue,
         };
     }
+    let io = settings::Observed::new(io, tx.clone(), id);
     let (mut client, mut driver) = builder.handshake::<_, Bytes>(io).await?;
     post(&tx, id, Notice::Connect);
     // Polling the transport must continue while the peer's concurrent stream limit
@@ -204,9 +226,11 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             match client.send_request(open.request, open.end) {
                 Ok((response, mut send)) => {
                     let tx = tx.clone();
+                    // The ID is assigned now. Notify in request order,
+                    // independent of when each body task is scheduled.
+                    let id = open.id;
+                    post(&tx, id, Notice::Ready(send.stream_id().as_u32()));
                     streams.spawn(async move {
-                        let id = open.id;
-                        post(&tx, id, Notice::Ready(send.stream_id().as_u32()));
                         let io = async {
                             let write = upload(&tx, id, &mut send, open.writes, open.end);
                             let read = download(&tx, id, response, open.reads);
@@ -234,8 +258,9 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         Ok::<_, h2::Error>(())
     };
     tokio::select! {
-        result = &mut driver => result?,
+        biased;
         result = start => result?,
+        result = &mut driver => result?,
     }
     // @ref LLP 0019.003#53-http2-client — GOAWAY and the final
     // response may arrive together. Queue every per-stream terminal
@@ -251,7 +276,7 @@ async fn upload(
     tx: &Sender<HostEvent>,
     id: u64,
     send: &mut SendStream<Bytes>,
-    mut writes: mpsc::Receiver<Option<Bytes>>,
+    mut writes: mpsc::Receiver<Write>,
     end: bool,
 ) -> Result<(), h2::Error> {
     if end {
@@ -266,8 +291,12 @@ async fn upload(
             result = poll_fn(|cx| send.poll_reset(cx)) => return Err(result?.into()),
             Some(data) = writes.recv() => data,
         };
-        let Some(mut bytes) = data else {
-            send.send_data(Bytes::new(), true)?;
+        let Write::Data(mut bytes) = data else {
+            if let Write::Trailers(fields) = data {
+                send.send_trailers(fields)?;
+            } else {
+                send.send_data(Bytes::new(), true)?;
+            }
             post(tx, id, Notice::Written);
             return Ok(());
         };
@@ -349,11 +378,18 @@ async fn receive_body(
 }
 
 fn request(fields: &[String], sensitive: &[String]) -> Result<Request<()>, http::Error> {
-    let mut builder = Request::builder()
+    let mut request = Request::builder()
         .version(Version::HTTP_2)
         .method(fields[0].as_str())
-        .uri(fields[1].as_str());
-    for pair in fields[2..].as_chunks::<2>().0 {
+        .uri(fields[1].as_str())
+        .body(())?;
+    *request.headers_mut() = header_map(&fields[2..], sensitive)?;
+    Ok(request)
+}
+
+fn header_map(fields: &[String], sensitive: &[String]) -> Result<HeaderMap, http::Error> {
+    let mut map = HeaderMap::new();
+    for pair in fields.as_chunks::<2>().0 {
         let bytes: Vec<u8> = pair[1].chars().map(|c| c as u8).collect();
         let name = pair[0].as_str();
         let mut value = http::HeaderValue::from_bytes(&bytes)?;
@@ -362,9 +398,18 @@ fn request(fields: &[String], sensitive: &[String]) -> Result<Request<()>, http:
         {
             value.set_sensitive(true);
         }
-        builder = builder.header(name, value);
+        map.try_append(http::HeaderName::from_bytes(name.as_bytes())?, value)?;
     }
-    builder.body(())
+    Ok(map)
+}
+
+fn read_headers(vm: &mut Vm, pairs: Value, sensitive: Value) -> Result<HeaderMap, Value> {
+    let fields = read_js_string_array(vm, pairs)?;
+    if !fields.len().is_multiple_of(2) {
+        return Err(throw_io(vm, "Invalid HTTP/2 header pairs"));
+    }
+    let names = read_js_string_array(vm, sensitive)?;
+    header_map(&fields, &names).map_err(|e| throw_io(vm, &e.to_string()))
 }
 
 #[test]
@@ -390,7 +435,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
     let flag = arg(1).as_bool().unwrap_or(false);
     let ok = match op {
         CONNECT => {
-            let conn = Connection {
+            let mut conn = Connection {
                 host: to_string_val(vm, arg(0))?,
                 port: number(1) as u16,
                 server_name: arg(2)
@@ -399,6 +444,18 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     .transpose()?,
                 tls: ClientTls::read(vm, arg(3))?,
                 settings: extract_bytes(vm, arg(4))?,
+                supplied: None,
+            };
+            let (pair, start) = if arg(5).as_bool() == Some(true) {
+                let array =
+                    ibex_vm::array::alloc_array(vm, 2, ibex_heap::ElementsKind::PackedValues)
+                        .map_err(|_| throw_io(vm, "Cannot allocate HTTP/2 handles"))?;
+                let (socket, wire) = super::tcp_ops::protocol_pipe();
+                let (start, wait) = oneshot::channel();
+                conn.supplied = Some((socket, wait));
+                (Some((array, wire)), Some(start))
+            } else {
+                (None, None)
             };
             let (requests, rx) = mpsc::unbounded_channel();
             let (stop, mut cancel) = oneshot::channel();
@@ -410,12 +467,22 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     id,
                     Session {
                         requests,
+                        start,
                         stop,
                         refed: true,
                     },
                 );
                 (id, el.sender())
             });
+            let handle = if let Some((pair, wire)) = pair {
+                for n in [id, wire] {
+                    ibex_vm::array::array_push(vm, pair, Value::from_f64(n as f64))
+                        .map_err(|_| throw_io(vm, "Cannot store HTTP/2 handle"))?;
+                }
+                Value::from_object(pair)
+            } else {
+                Value::from_f64(id as f64)
+            };
             net_runtime_spawn(async move {
                 tokio::select! {
                     _ = &mut cancel => (),
@@ -425,7 +492,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 }
                 post(&tx, id, Notice::Closed);
             });
-            return Ok(Value::from_f64(id as f64));
+            return Ok(handle);
         }
         REQUEST => {
             let fields = read_js_string_array(vm, arg(1))?;
@@ -471,12 +538,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             return Ok(Value::from_f64(stream as f64));
         }
         RESPOND => {
-            let fields = read_js_string_array(vm, arg(2))?;
-            if !fields.len().is_multiple_of(2) {
-                return Err(throw_io(vm, "Invalid HTTP/2 header pairs"));
-            }
-            let head = listener::response(number(1) as u16, &fields)
+            let mut head = http::Response::builder()
+                .version(Version::HTTP_2)
+                .status(number(1) as u16)
+                .body(())
                 .map_err(|e| throw_io(vm, &e.to_string()))?;
+            *head.headers_mut() = read_headers(vm, arg(2), arg(4))?;
             let end = arg(3).as_bool().unwrap_or(false);
             // A peer reset can already be queued behind the incoming
             // request. The VM observes closure at that event, never in
@@ -490,10 +557,12 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             })
         }
         WRITE => {
-            let data = if arg(1).is_null() {
-                None
+            let data = if !arg(1).is_null() {
+                Write::Data(Bytes::from(extract_bytes(vm, arg(1))?))
+            } else if arg(2).is_object() {
+                Write::Trailers(read_headers(vm, arg(2), arg(3))?)
             } else {
-                Some(Bytes::from(extract_bytes(vm, arg(1))?))
+                Write::End
             };
             EVENT_LOOP.with(|el| {
                 el.borrow().http2.streams.get(&id).is_some_and(|s| {
@@ -506,12 +575,16 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 })
             })
         }
-        READ => EVENT_LOOP.with(|el| {
-            el.borrow()
-                .http2
-                .streams
-                .get(&id)
-                .is_some_and(|s| s.read.try_send(()).is_ok())
+        READ => EVENT_LOOP.with_borrow_mut(|el| {
+            let h = &mut el.http2;
+            if let Some(s) = h.streams.get(&id) {
+                s.read.try_send(()).is_ok()
+            } else {
+                h.sessions
+                    .get_mut(&id)
+                    .and_then(|s| s.start.take())
+                    .is_some_and(|tx| tx.send(()).is_ok())
+            }
         }),
         SET_REF => EVENT_LOOP.with(|el| {
             el.borrow_mut()
@@ -571,6 +644,11 @@ pub(super) fn deliver(
             ("incoming", data)
         }
         Notice::Connect => ("connect", Value::UNDEFINED),
+        Notice::Settings(bytes) => (
+            "remoteSettings",
+            alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?,
+        ),
+        Notice::SettingsAck => ("localSettings", Value::UNDEFINED),
         Notice::Ready(n) => ("ready", Value::from_f64(n as f64)),
         Notice::Response(items, end) => (
             if end { "responseEnd" } else { "response" },

@@ -133,6 +133,24 @@ request.end();
 await once(request,'end');
 assert.equal(Buffer.concat(chunks).toString(),'2.0');
 await new Promise(resolve=>session.close(resolve));
+const supplied = h2.connect('https://'+host+':'+port,{createConnection(){
+  return tls.connect({host,port,servername,secureContext:first,ALPNProtocols:['h2']});
+}});
+const reply = supplied.request();
+const order = [];
+supplied.on('connect',()=>order.push('connect'));
+reply.on('ready',()=>order.push('ready'));
+const body = [];
+reply.on('data',chunk=>body.push(chunk));
+await once(reply,'end');
+assert.equal(Buffer.concat(body).toString(),'2.0');
+assert.deepEqual(order,['connect','ready']);
+assert.equal(supplied.socket.alpnProtocol,'h2');
+await new Promise(resolve=>supplied.close(resolve));
+const wrong = h2.connect('https://'+host+':'+port,{createConnection(){
+  return tls.connect({host,port,servername,secureContext:first,ALPNProtocols:['http/1.1']});
+}});
+assert.equal((await once(wrong,'error'))[0].code,'ERR_TLS_HANDSHAKE_FAILED');
 const agent = new https.Agent({keepAlive:true,maxSockets:1,maxTotalSockets:1});
 function get(opts) {
   return new Promise((resolve,reject)=>{
@@ -161,6 +179,148 @@ console.log('verified');"#;
         .replace("PORT", &port.to_string());
     check_http_client("contexts.mjs", &script, "verified\n");
     peer.join().unwrap();
+}
+
+// @ref LLP 0019.003#53-http2-client — the advertised port cannot
+// accept a connection. Only the supplied socket reaches this peer.
+#[test]
+fn http2_supplied_socket_and_bidirectional_trailers() {
+    check_http_client(
+        "adopt.mjs",
+        r#"import {createServer,connect} from 'node:http2';
+import {connect as dial} from 'node:net';
+import {once} from 'node:events';
+import assert from 'node:assert/strict';
+const guard = setTimeout(()=>process.exit(2),10000);
+let accepted = 0, supplied = 0;
+const authority = '127.0.0.1:0';
+const server = createServer({settings:{maxConcurrentStreams:11,initialWindowSize:8192}});
+server.on('session',()=>accepted++);
+server.on('stream',(s,h)=>{
+  assert.equal(h[':authority'],authority);
+  if (h[':path'] === '/status') {
+    s.on('end',()=>s.respond({':status':200,'grpc-status':'3'},{endStream:true}));
+    s.resume();
+    return;
+  }
+  s.respond({':status':200},{waitForTrailers:true});
+  let n=0;
+  s.on('data',b=>{ n+=b.length; });
+  s.on('trailers',t=>assert.equal(t['x-size'],String(n)));
+  s.on('wantTrailers',()=>setImmediate(()=>s.sendTrailers({'x-count':n})));
+  s.on('end',()=>s.end('got '+n));
+});
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+for (const early of [true,false]) {
+  const socket=dial(server.address().port,'127.0.0.1');
+  if (!early) await once(socket,'connect');
+  const client=connect('http://'+authority,{createConnection(url){
+    assert.equal(url.port,'0');
+    supplied++;
+    return socket;
+  }});
+  const connected=once(client,'connect');
+  const remote=once(client,'remoteSettings');
+  const local=once(client,'localSettings');
+  await connected;
+  assert.equal(client.socket.remotePort,server.address().port);
+  const [settings]=await remote;
+  assert.equal(settings.maxConcurrentStreams,11);
+  assert.equal(client.remoteSettings.initialWindowSize,8192);
+  await local;
+  assert.equal(client.pendingSettingsAck,false);
+  const n=196613;
+  const req=client.request({':method':'POST'},{waitForTrailers:true});
+  assert.throws(()=>req.sendTrailers({}),{code:'ERR_HTTP2_TRAILERS_NOT_READY'});
+  req.on('wantTrailers',()=>{
+    assert.throws(()=>req.sendTrailers({':status':200}),{code:'ERR_HTTP2_INVALID_PSEUDOHEADER'});
+    req.sendTrailers({'x-size':String(n)});
+    assert.throws(()=>req.sendTrailers({}),{code:'ERR_HTTP2_TRAILERS_ALREADY_SENT'});
+  });
+  const trailers=once(req,'trailers');
+  let data='';
+  req.on('data',b=>{ data+=b; });
+  const closed=once(req,'close');
+  req.end(Buffer.alloc(n,97));
+  assert.equal((await trailers)[0]['x-count'],String(n));
+  await closed;
+  assert.equal(req.sentTrailers['x-size'],String(n));
+  assert.equal(data,'got '+n);
+  for (let i=0;i<12;i++) {
+    const rejected=client.request({':method':'POST',':path':'/status'});
+    const statuses=[];
+    rejected.on('response',fields=>statuses.push(fields['grpc-status']));
+    rejected.resume();
+    const end=once(rejected,'close');
+    rejected.end('x');
+    await end;
+    assert.deepEqual(statuses,['3']);
+  }
+  const done=once(socket,'close');
+  await new Promise(done=>client.close(done));
+  await done;
+}
+assert.equal(accepted,2);
+assert.equal(supplied,2);
+await new Promise(done=>server.close(done));
+clearTimeout(guard);
+console.log('ok');"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#54-http2-server — a status and one field fit
+// exactly. Adding one byte must fail before committing the response.
+#[test]
+fn http2_response_trailers_and_header_block_limit() {
+    check_http_client(
+        "response-trailers.mjs",
+        r#"import {createServer,connect} from 'node:http2';
+import {once} from 'node:events';
+import assert from 'node:assert/strict';
+const guard = setTimeout(()=>process.exit(2),10000);
+const server = createServer({maxSendHeaderBlockLength:58},(req,res)=>{
+  res.sendDate = false;
+  if (req.url === '/large') {
+    res.stream.on('frameError',(type,code)=>{ errors.push([type,code]); });
+    res.stream.on('error',e=>errors.push(e.code));
+    res.setHeader('abc','tests');
+  } else {
+    res.setHeader('abc','test');
+    res.write('ok');
+    res.addTrailers({'X-Tag':'value'});
+    res.setTrailer('X-End',42);
+  }
+  res.end();
+});
+const errors = [];
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+const client = connect('http://127.0.0.1:'+server.address().port);
+const req = client.request();
+const trailers = once(req,'trailers');
+const closed = once(req,'close');
+let text = '';
+req.on('data',b=>{ text+=b; });
+const [fields] = await trailers;
+assert.equal(fields['x-tag'],'value');
+assert.equal(fields['x-end'],'42');
+await closed;
+assert.equal(text,'ok');
+const done = once(client,'close');
+const large = client.request({':path':'/large'});
+large.on('response',()=>assert.fail('oversized response'));
+large.resume();
+assert.equal((await once(large,'error'))[0].code,'ERR_HTTP2_STREAM_ERROR');
+assert.equal(large.rstCode,6);
+await done;
+assert.deepEqual(errors,[[1,6],'ERR_HTTP2_STREAM_ERROR']);
+await new Promise(resolve=>server.close(resolve));
+clearTimeout(guard);
+console.log('ok');"#,
+        "ok\n",
+    );
 }
 
 // @ref LLP 0019.003#53-http2-client — clean peer shutdown must not
