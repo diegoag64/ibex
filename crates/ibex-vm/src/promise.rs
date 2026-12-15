@@ -456,7 +456,13 @@ pub fn perform_promise_then(
 
 /// Drain the realm's FIFO microtask queue while cooperatively consuming VM fuel.
 pub fn drain_microtasks(vm: &mut Vm) -> Result<(), VmError> {
-    match drain_microtasks_stepped(vm, false) {
+    // @ref LLP 0019.003#4-scheduling — native callbacks in a host drain
+    // must not start a recursive checkpoint. Mark the turn separately
+    // from nested_rust_depth, which grants overdraw to pausable drains.
+    let phase = std::mem::replace(&mut vm.state.pad0, crate::fuel::TURN_DRAINING_SYNC);
+    let result = drain_microtasks_stepped(vm, false);
+    vm.state.pad0 = phase;
+    match result {
         Ok(DrainStepOutcome::Done) => Ok(()),
         Ok(DrainStepOutcome::PausedQueue | DrainStepOutcome::PausedFrame(_))
         | Err(VmError::BudgetExceeded) => {

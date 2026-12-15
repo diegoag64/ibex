@@ -485,6 +485,38 @@ console.log("ok");
 "#, true);
 }
 
+// @ref LLP 0019.003#4-scheduling — the native callback runs without a
+// JavaScript caller but must preserve the enclosing promise checkpoint.
+#[test]
+fn native_promise_handlers_can_run_generated_code_in_the_current_turn() {
+    check("reaction.cjs", r#"
+const assert = require("node:assert/strict");
+globalThis.order = [];
+const one = Promise.resolve("order.push('eval'); ({answer:42})").then(eval);
+const two = Promise.resolve("throw new Error('caught')").then(eval).catch(e => e.message);
+const three = Promise.resolve("return 9").then(Function).then(fn => fn());
+Promise.resolve().then(() => order.push("sibling"));
+Promise.all([one,two,three]).then(([obj,message,result]) => {
+  assert.deepEqual(order, ["eval","sibling"]);
+  assert.equal(obj.answer, 42);
+  assert.equal(message, "caught");
+  assert.equal(result, 9);
+  setTimeout(() => {
+    const order = [];
+    Promise.resolve("42").then(eval).then(v => order.push(v));
+    Promise.resolve().then(() => {
+      order.push("peer");
+      Promise.resolve().then(() => order.push("child"));
+    });
+    setImmediate(() => {
+      assert.deepEqual(order, ["peer",42,"child"]);
+      console.log("ok");
+    });
+  }, 1);
+});
+"#, true);
+}
+
 // @ref LLP 0019.003#6-source-loader — live local variables, nested calls
 // and closures must survive the caller's frame and moving collection.
 #[test]

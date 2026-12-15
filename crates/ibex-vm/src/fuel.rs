@@ -14,6 +14,7 @@ pub(crate) const TURN_IDLE: u32 = 0;
 pub(crate) const TURN_PAUSED_MODULE: u32 = 1;
 pub(crate) const TURN_PAUSED_DRAIN_QUEUE: u32 = 2;
 pub(crate) const TURN_PAUSED_DRAIN_FRAME: u32 = 3;
+pub(crate) const TURN_DRAINING_SYNC: u32 = 4;
 
 impl Vm {
     /// Exact deterministic fuel units spent in this VM so far (identical across x86_64 and arm64).
@@ -360,6 +361,15 @@ impl Vm {
         self.state.fuel_budget_left = 0;
     }
 
+    // @ref LLP 0019.003#4-scheduling — a native promise reaction can
+    // reenter through eval or Function with no JS frame. The outer drain
+    // still owns its result handles, queued jobs and pause state.
+    fn inside_turn(&self) -> bool {
+        self.roots.active_frames > 0
+            || self.nested_rust_depth > 0
+            || self.state.pad0 == TURN_DRAINING_SYNC
+    }
+
     /// Load and execute an `.ibc` module with resumable fuel stepping.
     /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution or while draining
     /// microtasks; call `resume_with_fuel(extra)` to continue cleanly until `Completed`.
@@ -374,7 +384,7 @@ impl Vm {
         init: impl FnOnce(&mut crate::modules_rt::LoadedModule),
     ) -> Result<RunOutcome, VmError> {
         self.sync_heap_from_state();
-        let reentrant = self.roots.active_frames > 0;
+        let reentrant = self.inside_turn();
         if !reentrant {
             self.clear_paused_turn();
             self.clear_overdraw_state();
@@ -452,7 +462,7 @@ impl Vm {
 
     /// Invoke any callable JS `Value` with resumable fuel stepping and optional wall-clock
     /// deadline preemption, sharing `run_module_stepped`'s pause/resume and microtask drain state
-    /// machine (`allow_pause = true` at top-level `active_frames == 0`).
+    /// machine. Only the outermost call can pause.
     ///
     /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — Vm::call_value_stepped
     pub fn call_value_stepped(
@@ -465,7 +475,7 @@ impl Vm {
             return Err(VmError::OutOfMemory);
         }
         self.sync_heap_from_state();
-        let reentrant = self.roots.active_frames > 0;
+        let reentrant = self.inside_turn();
         if !reentrant {
             self.clear_paused_turn();
             self.clear_overdraw_state();
