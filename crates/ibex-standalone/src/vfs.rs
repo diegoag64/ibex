@@ -13,6 +13,7 @@ use std::path::Path;
 pub struct EmbeddedVfs {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
+    snapshot_windows_paths: Option<bool>,
 }
 
 impl EmbeddedVfs {
@@ -47,14 +48,42 @@ impl EmbeddedVfs {
         format!("/{}", parts.join("/"))
     }
 
+    /// Match the path imports used while evaluating a cross-target snapshot.
+    pub fn for_snapshot(mut self, windows_paths: bool) -> Self {
+        self.snapshot_windows_paths = Some(windows_paths);
+        self
+    }
+
+    pub(crate) fn lookup_path(&self, raw: &str) -> Option<String> {
+        Self::normalize_for_platform(raw, self.snapshot_windows_paths.unwrap_or(cfg!(windows)))
+    }
+
     /// Normalize a host-supplied lookup path strictly for VFS queries.
     /// Returns `None` for empty, relative, or NUL-containing paths so host OS paths
     /// (`""`, `"."`, `".."`, relative names) are never hijacked by the embedded VFS.
     pub fn normalize_lookup_path(raw: &str) -> Option<String> {
-        if !raw.starts_with('/') || raw.contains('\0') {
+        Self::normalize_for_platform(raw, cfg!(windows))
+    }
+
+    fn normalize_for_platform(raw: &str, windows: bool) -> Option<String> {
+        if raw.contains('\0') {
             return None;
         }
-        Some(Self::normalize_path(raw))
+        if windows {
+            // join produces a rooted path and resolve adds a drive. Only the
+            // reserved mount may shadow a drive-qualified host path.
+            let path = match raw.as_bytes() {
+                [drive, b':', ..] if drive.is_ascii_alphabetic() => &raw[2..],
+                _ => raw,
+            };
+            if let Some(rest) = path.strip_prefix(['\\', '/'])
+                && rest.split(['\\', '/']).next() == Some("$ibex")
+            {
+                let key = Self::normalize_path(&path.replace('\\', "/"));
+                return (key == "/$ibex" || key.starts_with("/$ibex/")).then_some(key);
+            }
+        }
+        raw.starts_with('/').then(|| Self::normalize_path(raw))
     }
 
     fn validate_bundle_path(raw: &str, allow_root: bool) -> Result<(), String> {
@@ -240,7 +269,7 @@ impl EmbeddedVfs {
         if self.files.is_empty() {
             return None;
         }
-        let norm = Self::normalize_lookup_path(path)?;
+        let norm = self.lookup_path(path)?;
         self.files.get(&norm).map(|v| v.as_slice())
     }
 
@@ -248,7 +277,7 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return false;
         }
-        let Some(norm) = Self::normalize_lookup_path(path) else {
+        let Some(norm) = self.lookup_path(path) else {
             return false;
         };
         self.files.contains_key(&norm) || self.dirs.contains(&norm)
@@ -259,7 +288,7 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return None;
         }
-        let norm = Self::normalize_lookup_path(path)?;
+        let norm = self.lookup_path(path)?;
         if let Some(bytes) = self.files.get(&norm) {
             return Some((bytes.len() as u64, false));
         }
@@ -278,7 +307,7 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return None;
         }
-        let norm = Self::normalize_lookup_path(path)?;
+        let norm = self.lookup_path(path)?;
         if !self.dirs.contains(&norm) {
             return None;
         }

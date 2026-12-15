@@ -1,6 +1,6 @@
 // Tier 1 FS, Path, OS, URL, and real async child_process shims (`LLP 0019`).
 
-export function init(host, handle) {
+export function init(host, handle, windowsPaths) {
   const { Buffer, EventEmitter, Readable, Writable, normEnc, activeChildren, modules, getOsInfo } = handle._ctx;
 
   // --- node:path (POSIX) ---
@@ -230,7 +230,7 @@ export function init(host, handle) {
   };
   posix.posix = win32.posix = posix;
   posix.win32 = win32.win32 = win32;
-  const pathMod = getOsInfo().platform === "win32" ? win32 : posix;
+  const pathMod = (windowsPaths ?? (getOsInfo().platform === "win32")) ? win32 : posix;
 
   // --- node:os (reads live refreshed osInfo — safe across IBS0 snapshots!) ---
   const osMod = {

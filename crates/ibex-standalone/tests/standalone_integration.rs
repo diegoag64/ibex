@@ -73,6 +73,54 @@ globalThis.__test_out = "ok";
 }
 
 #[test]
+fn snapshot_binds_path_imports_for_the_target() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("ibex-path-snapshot-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let entry = dir.join("entry.mjs");
+    let app = dir.join(format!("snapshot{}", std::env::consts::EXE_SUFFIX));
+    fs::write(
+        &entry,
+        r#"
+import path, { join, sep, delimiter } from "node:path";
+import { readFileSync } from "node:fs";
+const captured = path.join("a", "b");
+if (readFileSync(join("/$ibex", "test.txt"), "utf8") !== "asset") throw Error("missing asset");
+export function main() {
+  console.log([captured, join("a", "b"), sep, delimiter, path.posix.sep, path.win32.sep].join("|"));
+}
+"#,
+    )
+    .unwrap();
+    // The native stub lets us execute the captured bindings without a foreign OS.
+    fs::write(dir.join("test.txt"), "asset").unwrap();
+    for (target, expected) in [
+        ("linux-x64", "a/b|a/b|/|:|/|\\"),
+        ("windows-x64", "a\\b|a\\b|\\|;|/|\\"),
+    ] {
+        let build = Command::new(env!("CARGO_BIN_EXE_ibex"))
+            .current_dir(&dir)
+            .arg("build")
+            .arg(&entry)
+            .args(["--snapshot", "--embed", "test.txt", "--target", target])
+            .args(["--stub", env!("CARGO_BIN_EXE_ibex-stub"), "-o"])
+            .arg(&app)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&app).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn standalone_path_modules_follow_the_host_and_explicit_flavor() {
     let src = concat!(
         include_str!("../js/cli_fs_path.js"),
@@ -292,6 +340,18 @@ fn trailer_append_and_read_compiled_ibc() {
     );
 
     // Verify transparent node:fs reads over EmbeddedVfs + fd API + zlib streams + keypress
+    #[cfg(windows)]
+    {
+        for host_path in [
+            r"assets\hello.txt",
+            r"C:$ibex\assets\hello.txt",
+            r"C:\assets\hello.txt",
+            r"\\server\share\$ibex\assets\hello.txt",
+            r"C:\$ibex-other\assets\hello.txt",
+        ] {
+            assert_eq!(EmbeddedVfs::normalize_lookup_path(host_path), None);
+        }
+    }
     set_embedded_vfs(embedded.vfs);
     let fd_file = tmp.join("fd_test.bin");
     let src = format!(
@@ -301,7 +361,10 @@ const zlib = globalThis.__ibex_node_modules["node:zlib"];
 const readline = globalThis.__ibex_node_modules["node:readline"];
 const {{ EventEmitter }} = globalThis.__ibex_node_modules["node:events"];
 
-const vfsText = fs.readFileSync("/$ibex/assets/hello.txt", "utf8");
+const path = globalThis.__ibex_node_modules["node:path"];
+const vfsText = fs.readFileSync(path.join("/$ibex/assets", "hello.txt"), "utf8");
+const resolved = path.resolve("/$ibex/assets", "hello.txt");
+if (fs.readFileSync(resolved, "utf8") !== vfsText) throw Error("resolved asset mismatch");
 const vfsExists = fs.existsSync("/$ibex/assets/sub/info.json");
 const vfsStat = fs.statSync("/$ibex/assets/hello.txt");
 const vfsDir = fs.readdirSync("/$ibex/assets");

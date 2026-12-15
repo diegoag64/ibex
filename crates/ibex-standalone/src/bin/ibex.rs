@@ -1108,7 +1108,21 @@ fn execute_build(opts: BuildOpts) -> i32 {
     let t_snap = Instant::now();
     let mut compile_ms = compiled.compile_ms;
     let payload_bytes = if opts.snapshot {
-        match capture_snapshot_payload(&compiled.ibc_bytes, &vfs, chosen_profile, &opts) {
+        let windows_paths = match opts.target.as_deref() {
+            Some(target) => target.starts_with("windows-"),
+            None => match stub_fmt {
+                "PE" => true,
+                "ELF" | "Mach-O" => false,
+                _ => cfg!(windows),
+            },
+        };
+        match capture_snapshot_payload(
+            &compiled.ibc_bytes,
+            &vfs,
+            chosen_profile,
+            &opts,
+            windows_paths,
+        ) {
             Ok(bytes) => {
                 compile_ms += t_snap.elapsed().as_secs_f64() * 1000.0;
                 bytes
