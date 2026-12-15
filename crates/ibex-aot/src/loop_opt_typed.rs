@@ -229,6 +229,8 @@ pub(crate) fn emit_typed_numeric_loop(
         && inc_at_backedge
         && !is_le
         && !arr_regs.is_empty()
+        // A top test reloads its bound. Otherwise the chunk needs a fixed one.
+        && (top_test.is_some() || !written_nums.contains(&rb))
         && body.iter().all(|inst| match inst.op {
             DecodedOp::GetByVal { dst, .. } => dst != ra,
             DecodedOp::PutByVal { key, .. } => key == ra,
@@ -279,14 +281,14 @@ pub(crate) fn emit_typed_numeric_loop(
                         let _ = writeln!(out, "                      if (_it_done) r{r} = f64_to_u64(_d{r});");
                     }
                 }
-                for (&mbase, &mi) in &active_math {
-                    let _ = writeln!(out, "                      r{} = _tnl_mo_{mi}; r{mbase} = _tnl_mf_{mi};", mbase.wrapping_add(1));
-                }
                 if top_test.is_some() && !written_so_far.contains(&rb) {
                     let _ = writeln!(out, "                      r{rb} = f64_to_u64({lim_var});");
                 }
                 if let Some(p) = predicate && !written_so_far.contains(&p) {
                     let _ = writeln!(out, "                      r{p} = ETAG_TRUE;");
+                }
+                for (&mbase, &mi) in &active_math {
+                    let _ = writeln!(out, "                      r{} = _tnl_mo_{mi}; r{mbase} = _tnl_mf_{mi};", mbase.wrapping_add(1));
                 }
                 if pc == loop_top {
                     has_top_bail = true;
@@ -317,14 +319,14 @@ pub(crate) fn emit_typed_numeric_loop(
                         let _ = writeln!(out, "                      if (_it_done) r{r} = f64_to_u64(_d{r});");
                     }
                 }
-                for (&mbase, &mi) in &active_math {
-                    let _ = writeln!(out, "                      r{} = _tnl_mo_{mi}; r{mbase} = _tnl_mf_{mi};", mbase.wrapping_add(1));
-                }
                 if top_test.is_some() && !written_so_far.contains(&rb) {
                     let _ = writeln!(out, "                      r{rb} = f64_to_u64({lim_var});");
                 }
                 if let Some(p) = predicate && !written_so_far.contains(&p) {
                     let _ = writeln!(out, "                      r{p} = ETAG_TRUE;");
+                }
+                for (&mbase, &mi) in &active_math {
+                    let _ = writeln!(out, "                      r{} = _tnl_mo_{mi}; r{mbase} = _tnl_mf_{mi};", mbase.wrapping_add(1));
                 }
                 if pc == loop_top {
                     has_top_bail = true;
@@ -485,9 +487,10 @@ fn emit_vectorizable_typed_chunk_loop(
         None
     };
 
+    // The chunk counter is an integer, so -0.0 stays on the scalar loop.
     // Check integer bounds [0, lim), budget > 0, uniform TypedArrayKind, all bounds <= _tlen,
     // and no partial overlap between written arrays and any other array.
-    let _ = writeln!(out, "            if (__builtin_expect(_d{ra} >= 0.0 && _d{ra} <= 2147483646.0 && {lim_var} >= 0.0 && {lim_var} <= 2147483647.0 && budget > 0u, 1)) {{");
+    let _ = writeln!(out, "            if (__builtin_expect(!signbit(_d{ra}) && _d{ra} >= 0.0 && _d{ra} <= 2147483646.0 && {lim_var} >= 0.0 && {lim_var} <= 2147483647.0 && budget > 0u, 1)) {{");
     let _ = writeln!(out, "                uint32_t _vi = (uint32_t)_d{ra}, _vlim = (uint32_t){lim_var};");
     if let Some(reads) = affine {
         reads.emit_guard(out, ra, lim_var);
@@ -601,7 +604,7 @@ fn emit_vectorizable_typed_chunk_loop(
         let _ = writeln!(out, "#pragma clang loop vectorize(enable) interleave(enable)");
         let _ = writeln!(out, "#endif");
         let _ = writeln!(out, "                                for (uint32_t _k = _vi; _k < _vend; _k++) {{");
-        let _ = writeln!(out, "                                    int32_t _ic = (int32_t)_k; (void)_ic;");
+        let _ = writeln!(out, "                                    int32_t _ic = (int32_t)_k; const double _d{ra} = (double)_ic; (void)_ic; (void)_d{ra};");
         for inst in body {
             match inst.op {
                 DecodedOp::GetByVal { dst, obj, .. } => {
@@ -806,7 +809,7 @@ fn emit_mixed_pair_typed_chunk_loop(
         let _ = writeln!(out, "#pragma clang loop vectorize(enable) interleave(enable)");
         let _ = writeln!(out, "#endif");
         let _ = writeln!(out, "                                    for (uint32_t _k = _vi; _k < _vend; _k++) {{");
-        let _ = writeln!(out, "                                        int32_t _ic = (int32_t)_k; (void)_ic;");
+        let _ = writeln!(out, "                                        int32_t _ic = (int32_t)_k; const double _d{ra} = (double)_ic; (void)_ic; (void)_d{ra};");
         for inst in body {
             match inst.op {
                 DecodedOp::GetByVal { dst, obj, .. } => {

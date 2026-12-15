@@ -483,8 +483,9 @@ pub(super) fn capture_snapshot_payload(
     vfs: &EmbeddedVfs,
     chosen_profile: StubProfile,
     opts: &BuildOpts,
+    windows_paths: bool,
 ) -> Result<Vec<u8>, String> {
-    set_embedded_vfs(vfs.clone());
+    set_embedded_vfs(vfs.clone().for_snapshot(windows_paths));
     let cfg = VmConfig {
         lockdown: false,
         ..VmConfig::default()
@@ -495,13 +496,13 @@ pub(super) fn capture_snapshot_payload(
         StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
     );
     let snap_net = matches!(chosen_profile, StubProfile::Net | StubProfile::Sqlite);
-    ibex_standalone::cli_host::install_cli_host_with_net_profile(
+    ibex_standalone::cli_host::install_snapshot_host(
         &mut vm,
-        Vec::new(),
         opts.web_fetch,
         snap_crypto,
         snap_net,
         !opts.no_lockdown,
+        windows_paths,
     )
     .map_err(|e| format!("snapshot CLI host init failed: {e}"))?;
 

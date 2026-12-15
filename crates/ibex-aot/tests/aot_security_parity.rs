@@ -475,3 +475,259 @@ console.log([
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+#[test]
+fn aot_typed_loop_counter_store_and_negative_zero_parity() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("typed_counter_store");
+    let src = r#"
+function fillRamp(a, n) {
+  for (let i = 0; i < n; i++) a[i] = i;
+}
+function fillRampMixed(dst, src, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    dst[i] = i;
+    s += src[i];
+  }
+  return s;
+}
+function negZeroRecip(a, n) {
+  for (let i = -0; i < n; i++) a[i] = 1 / i;
+}
+function negZeroStore(a, n) {
+  for (let i = -0; i < n; i++) a[i] = i;
+}
+
+const f64 = new Float64Array(8);
+fillRamp(f64, 8);
+const i32 = new Int32Array(8);
+fillRamp(i32, 8);
+const f32 = new Float32Array(8);
+fillRamp(f32, 8);
+const u8 = new Uint8Array(8);
+fillRamp(u8, 8);
+const u8c = new Uint8ClampedArray(8);
+fillRamp(u8c, 8);
+const packed = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+fillRamp(packed, 8);
+
+const mixDst = new Float64Array(8);
+const mixSrc = new Int32Array([10, 20, 30, 40, 50, 60, 70, 80]);
+const mixSum = fillRampMixed(mixDst, mixSrc, 8);
+
+const nzRec = new Float64Array(4);
+negZeroRecip(nzRec, 4);
+const nzSt = new Float64Array(4);
+negZeroStore(nzSt, 4);
+
+console.log([
+  Array.from(f64).join(","),
+  Array.from(i32).join(","),
+  Array.from(f32).join(","),
+  Array.from(u8).join(","),
+  Array.from(u8c).join(","),
+  packed.join(","),
+  Array.from(mixDst).join(","),
+  mixSum,
+  nzRec[0] === -Infinity,
+  nzRec[1],
+  Object.is(nzSt[0], -0),
+  nzSt[1],
+].join("|"));
+"#;
+    let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+    let interp_out = run_interpreted(&ibc);
+    assert_eq!(
+        interp_out,
+        "0,1,2,3,4,5,6,7|0,1,2,3,4,5,6,7|0,1,2,3,4,5,6,7|0,1,2,3,4,5,6,7|0,1,2,3,4,5,6,7|0,1,2,3,4,5,6,7|0,1,2,3,4,5,6,7|360|true|1|true|1"
+    );
+    for ubsan in [false, true] {
+        let bin = dir
+            .path()
+            .join(if ubsan { "counter_ubsan" } else { "counter_o2" })
+            .with_extension(EXE_EXTENSION);
+        ibex_aot::compile_aot_binary(
+            &ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(rt.clone()),
+                ubsan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // A one-unit step pauses inside the chunk and resumes from the spilled counter.
+        for args in [&[][..], &["--step-fuel", "1"], &["--step-fuel", "3"]] {
+            let out = Command::new(&bin).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "AOT (ubsan={ubsan}, {args:?}) failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                interp_out,
+                "AOT (ubsan={ubsan}, {args:?}) mismatch on counter store / -0.0"
+            );
+        }
+    }
+}
+
+#[test]
+fn aot_typed_loop_counter_and_bound_registers_match_interpreter() {
+    use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
+
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("typed_loop_registers");
+
+    // Math.abs reads the counter register directly as its argument.
+    let ibc_math_arg = {
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        let s_math = mb.intern_string("Math") as u16;
+        let s_abs = mb.intern_string("abs") as u16;
+        let s_console = mb.intern_string("console") as u16;
+        let s_log = mb.intern_string("log") as u16;
+        let mut em = Emitter::new();
+        em.emit_u8_u16(Opcode::NewArray, 0, 4);
+        em.emit_u8(Opcode::LoadZero, 1);
+        for k in 0..4i8 {
+            em.emit_u8_i8(Opcode::LoadI8, 6, k);
+            em.emit_u8_u8_u8(Opcode::PutByVal, 0, 6, 1);
+        }
+        em.emit_u8_u16_u8(Opcode::GetGlobalById, 3, s_math, 0);
+        em.emit_u8_u8_u16_u8(Opcode::GetById, 2, 3, s_abs, 1);
+        em.emit_u8_i8(Opcode::LoadI8, 4, -2);
+        em.emit_u8_u8_u8(Opcode::Call, 6, 2, 1);
+        em.emit_u8(Opcode::LoadZero, 4); // ra = 0
+        em.emit_u8_i8(Opcode::LoadI8, 5, 4); // rb = 4
+        em.emit_u8(Opcode::LoadZero, 6); // sum = 0
+        let top = em.pos();
+        em.emit_u8_u8_u8(Opcode::GetByVal, 7, 0, 4);
+        em.emit_u8_u16_u8(Opcode::GetGlobalById, 3, s_math, 0);
+        em.emit_u8_u8_u16_u8(Opcode::GetById, 2, 3, s_abs, 1);
+        em.emit_u8_u8_u8(Opcode::Call, 8, 2, 1); // arg0 = 4 == ra
+        em.emit_u8_u8_u8(Opcode::AddN, 6, 6, 8);
+        em.emit_u8_u8_u8(Opcode::AddN, 6, 6, 7);
+        let (js, jp) = em.emit_jcond2(Opcode::IncAndJLessN, 4, 5);
+        em.patch_i16(js, jp, top);
+        em.emit_u8_u16_u8(Opcode::GetGlobalById, 9, s_console, 2);
+        em.emit_u8_u8_u16_u8(Opcode::GetById, 8, 9, s_log, 3);
+        em.emit_u8_u8(Opcode::Mov, 10, 6);
+        em.emit_u8_u8_u8(Opcode::Call, 8, 8, 1);
+        em.emit0(Opcode::RetUndef);
+        let fid = mb.add_function(FuncBuild {
+            name_str: s_main, num_regs: 11, num_params: 0, num_ics: 4, num_upvalues: 0, flags: 0,
+            code: em.finish(), handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        mb.finish()
+    };
+
+    // The body lowers its own loop bound.
+    let ibc_bound = {
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        let s_console = mb.intern_string("console") as u16;
+        let s_log = mb.intern_string("log") as u16;
+        let mut em = Emitter::new();
+        em.emit_u8_u16(Opcode::NewArray, 0, 4);
+        em.emit_u8_i8(Opcode::LoadI8, 1, 1);
+        for k in 0..4i8 {
+            em.emit_u8_i8(Opcode::LoadI8, 2, k);
+            em.emit_u8_u8_u8(Opcode::PutByVal, 0, 2, 1);
+        }
+        em.emit_u8(Opcode::LoadZero, 1); // ra = 0
+        em.emit_u8_i8(Opcode::LoadI8, 2, 4); // rb = 4
+        em.emit_u8(Opcode::LoadZero, 3); // sum = 0
+        let top = em.pos();
+        em.emit_u8_u8_u8(Opcode::GetByVal, 4, 0, 1);
+        em.emit_u8_u8_u8(Opcode::AddN, 3, 3, 4);
+        em.emit_u8_u8_i8(Opcode::AddI8N, 2, 2, -1); // mutates rb
+        let (js, jp) = em.emit_jcond2(Opcode::IncAndJLessN, 1, 2);
+        em.patch_i16(js, jp, top);
+        em.emit_u8_u16_u8(Opcode::GetGlobalById, 6, s_console, 0);
+        em.emit_u8_u8_u16_u8(Opcode::GetById, 5, 6, s_log, 1);
+        em.emit_u8_u8(Opcode::Mov, 7, 3);
+        em.emit_u8_u8_u8(Opcode::Call, 5, 5, 1);
+        em.emit0(Opcode::RetUndef);
+        let fid = mb.add_function(FuncBuild {
+            name_str: s_main, num_regs: 8, num_params: 0, num_ics: 2, num_upvalues: 0, flags: 0,
+            code: em.finish(), handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        mb.finish()
+    };
+
+    // Math.abs is loaded over the bound register, then an out-of-range read bails out before the call.
+    let ibc_callee = {
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        let s_math = mb.intern_string("Math") as u16;
+        let s_abs = mb.intern_string("abs") as u16;
+        let s_console = mb.intern_string("console") as u16;
+        let s_log = mb.intern_string("log") as u16;
+        let mut em = Emitter::new();
+        em.emit_u8_u16(Opcode::NewArray, 0, 2);
+        em.emit_u8_i8(Opcode::LoadI8, 1, 1);
+        for k in 0..2i8 {
+            em.emit_u8_i8(Opcode::LoadI8, 2, k);
+            em.emit_u8_u8_u8(Opcode::PutByVal, 0, 2, 1);
+        }
+        em.emit_u8_u16_u8(Opcode::GetGlobalById, 5, s_math, 0);
+        em.emit_u8_u8_u16_u8(Opcode::GetById, 4, 5, s_abs, 1);
+        em.emit_u8_i8(Opcode::LoadI8, 6, -5);
+        em.emit_u8_u8_u8(Opcode::Call, 7, 4, 1);
+        em.emit_u8(Opcode::LoadZero, 1); // ra = 0
+        em.emit_u8_i8(Opcode::LoadI8, 3, 99); // OOB index
+        em.emit_u8(Opcode::LoadZero, 7);
+        let top = em.pos();
+        em.emit_u8_u8(Opcode::GetLength, 4, 0); // rb = r4
+        let (j_body_s, j_body_p) = em.emit_jcond2(Opcode::JLessN, 1, 4);
+        let (j_exit_s, j_exit_p) = em.emit_jmp(Opcode::Jmp);
+        let body_pc = em.pos();
+        em.patch_i16(j_body_s, j_body_p, body_pc);
+        em.emit_u8_u16_u8(Opcode::GetGlobalById, 5, s_math, 0);
+        em.emit_u8_u8_u16_u8(Opcode::GetById, 4, 5, s_abs, 1); // r_fn == r4 == rb
+        em.emit_u8_u8_u8(Opcode::GetByVal, 6, 0, 3); // OOB bailout while r4 is pending Math.abs
+        em.emit_u8_u8_u8(Opcode::Call, 7, 4, 1);
+        em.emit_u8_u8_i8(Opcode::AddI8N, 1, 1, 1);
+        let (j_back_s, j_back_p) = em.emit_jmp(Opcode::Jmp);
+        em.patch_i16(j_back_s, j_back_p, top);
+        let exit_pc = em.pos();
+        em.patch_i16(j_exit_s, j_exit_p, exit_pc);
+        em.emit_u8_u16_u8(Opcode::GetGlobalById, 9, s_console, 2);
+        em.emit_u8_u8_u16_u8(Opcode::GetById, 8, 9, s_log, 3);
+        em.emit_u8_u8(Opcode::Mov, 10, 7);
+        em.emit_u8_u8_u8(Opcode::Call, 8, 8, 1);
+        em.emit0(Opcode::RetUndef);
+        let fid = mb.add_function(FuncBuild {
+            name_str: s_main, num_regs: 11, num_params: 0, num_ics: 4, num_upvalues: 0, flags: 0,
+            code: em.finish(), handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        mb.finish()
+    };
+
+    for (tag, ibc) in [
+        ("math_counter_arg", ibc_math_arg),
+        ("mutable_bound", ibc_bound),
+        ("bound_is_math_callee", ibc_callee),
+    ] {
+        let bin = dir.path().join(tag).with_extension(EXE_EXTENSION);
+        ibex_aot::compile_aot_binary(
+            &ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(rt.clone()),
+                ubsan: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = Command::new(&bin).output().unwrap();
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), run_interpreted(&ibc), "{tag}");
+    }
+}

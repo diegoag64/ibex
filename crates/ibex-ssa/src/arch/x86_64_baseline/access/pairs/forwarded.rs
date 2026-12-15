@@ -875,9 +875,7 @@ impl X64Emitter<'_> {
         self.finish_record(site, plan, args, done, miss);
     }
 
-    // SCR2 holds the guarded constructor unless its prototype was
-    // already checked in the caller. An arithmetic call or chain
-    // has already staged the numeric inputs in private argument slots.
+    // SCR2 holds the constructor unless the caller checked its prototype.
     fn finish_record(&mut self, site: Site, plan: Plan, args: &[ValId], done: Label, miss: Label) {
         self.finish_record_with_tail(site, plan, args, done, miss, None);
     }
@@ -941,9 +939,12 @@ impl X64Emitter<'_> {
         if let Inputs::Composite(c) = plan.inputs {
             c.guard_methods(&mut a, miss);
         }
-        if let Inputs::Unit(methods) = plan.inputs {
+        let fields = if let Inputs::Unit(methods) = plan.inputs {
             methods.guard(&mut a, miss);
-        }
+            methods.fields
+        } else {
+            None
+        };
         if let Inputs::Chain { shape, .. } = plan.inputs {
             a.cmp32_ri(Rdi, shape as i32);
             a.jcc(Cc::Ne, miss);
@@ -1004,7 +1005,11 @@ impl X64Emitter<'_> {
             0
         };
         for i in 0..numbers {
-            self.load_number_arg(args, i, staged);
+            if let Some(fields) = fields {
+                X64Asm::new(&mut self.buf).movq_gpr_xmm(SCR0, fields[i]);
+            } else {
+                self.load_number_arg(args, i, staged);
+            }
             let mut a = X64Asm::new(&mut self.buf);
             if defaults & (1 << i) != 0 {
                 a.guard_finite(SCR0, miss);
@@ -1019,9 +1024,7 @@ impl X64Emitter<'_> {
         let capacity = if compact { 4 } else { 12 };
         let receiver = 16 + 4 * capacity;
         let published = base + receiver + 16 * numbers as i32;
-        // Each unpacked value needs a private box, in argument order.
-        // The preflight covers all three. SCR3 can track the actual end
-        // once the receiver's prototype link has been stored.
+        // Once the prototype is stored, SCR3 tracks the end of the private boxes.
         const _: () = assert!(
             size_of::<ibex_heap::BoxedDoubleCell>() == 16
                 && offset_of!(ibex_heap::BoxedDoubleCell, value) == 8
@@ -1054,7 +1057,9 @@ impl X64Emitter<'_> {
             }
         }
         for i in 0..numbers {
-            self.load_number_arg(args, i, staged);
+            if fields.is_none() {
+                self.load_number_arg(args, i, staged);
+            }
             let mut a = X64Asm::new(&mut self.buf);
             if zeros {
                 let ready = a.buf.new_label();
@@ -1105,7 +1110,11 @@ impl X64Emitter<'_> {
             }
             let off = receiver + 16 * i as i32;
             a.mov_mr64_sib(R_CAGE, SCR2, 1, off, SCR1);
-            a.mov_mr64_sib(R_CAGE, SCR2, 1, off + 8, SCR0);
+            if let Some(fields) = fields {
+                a.movsd_mr_sib(R_CAGE, SCR2, off + 8, fields[i]);
+            } else {
+                a.mov_mr64_sib(R_CAGE, SCR2, 1, off + 8, SCR0);
+            }
             a.lea(SCR0, SCR2, off + SV_TAG_BOXED_DOUBLE as i32);
             a.mov_mr32_sib(R_CAGE, SCR2, 1, 16 + i as i32 * 4, SCR0);
         }

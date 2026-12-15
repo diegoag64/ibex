@@ -18,6 +18,12 @@ struct Shortcut {
     preserve: bool,
 }
 
+pub(super) struct Pair {
+    pub(super) excluded: Label,
+    resume: Label,
+    exit: Label,
+}
+
 pub(super) struct Scan {
     shortcut: Option<Shortcut>,
     owner: ValId,
@@ -272,7 +278,26 @@ impl Scan {
         })
     }
 
-    pub(super) fn next(&self, e: &mut X64Emitter<'_>, flag: &Flag, ticks: i32, miss: Label) {
+    pub(super) fn pair(&self, e: &mut X64Emitter<'_>) -> Option<Pair> {
+        let resume = self.resume?;
+        let exit = e.bb_labels[self.shortcut?.exit];
+        std::env::var_os("IBEX_JIT_NO_SCAN_PAIR")
+            .is_none()
+            .then(|| Pair {
+                excluded: e.buf.new_label(),
+                resume,
+                exit,
+            })
+    }
+
+    pub(super) fn next(
+        &self,
+        e: &mut X64Emitter<'_>,
+        flag: &Flag,
+        ticks: i32,
+        miss: Label,
+        excluded: Label,
+    ) {
         let mut a = X64Asm::new(&mut e.buf);
         a.cmp32_mi(
             R_VM,
@@ -319,7 +344,7 @@ impl Scan {
         e.load_gp(SCR2, self.excluded);
         let mut a = X64Asm::new(&mut e.buf);
         a.cmp_rr(SCR0, SCR2);
-        a.jcc(Cc::E, miss);
+        a.jcc(Cc::E, excluded);
         // The exclusion comparison needed the tag. The array read already checked it.
         a.mov32_rr(SCR0, SCR0);
         if let Some(shortcut) = self.shortcut {
@@ -339,6 +364,30 @@ impl Scan {
             return;
         }
         guard_method_offset(&mut a, miss, flag.receiver, flag.target);
+    }
+
+    // @ref LLP 0032.002#2.4 — next proved index + 1 < LENGTH and reserved
+    // both complete tests. An excluded second item only owes its backedge.
+    pub(super) fn finish_pair(&self, e: &mut X64Emitter<'_>, pair: Pair, charge: i32, size: i32) {
+        #[cfg(test)]
+        chains::EMITTED_SCAN_PAIR.set(true);
+        let mut a = X64Asm::new(&mut e.buf);
+        let advance = a.buf.new_label();
+        a.debit_record(2 * charge);
+        a.jmp(advance);
+        a.buf.bind(pair.excluded);
+        a.debit_record(charge + 1);
+        a.buf.bind(advance);
+        a.add_ri32(Gpr::Rsp, size);
+        e.load_gp(SCR3, self.index);
+        X64Asm::new(&mut e.buf).add_ri32(SCR3, 2);
+        e.store_gp(self.index, SCR3);
+        let mut a = X64Asm::new(&mut e.buf);
+        a.mov_rm32(Rdi, Gpr::Rbp, LENGTH);
+        a.cmp32_rr(SCR3, Rdi);
+        a.jcc(Cc::Ae, pair.exit);
+        a.mov_rm32(SCR2, Gpr::Rbp, BACKING);
+        a.jmp(pair.resume);
     }
 
     // Account for the intervening backedge. The final increment and

@@ -215,6 +215,71 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
 }
 
 #[test]
+fn captured_integer_branches_keep_values_and_charge_only_taken_backedges() {
+    use Opcode::{JStrictEqI8, JStrictEqI8_8, JStrictNeqI8, JStrictNeqI8_8};
+    for op in [JStrictEqI8, JStrictNeqI8, JStrictEqI8_8, JStrictNeqI8_8] {
+        let short = matches!(op, JStrictEqI8_8 | JStrictNeqI8_8);
+        let eq = matches!(op, JStrictEqI8 | JStrictEqI8_8);
+        for (literal, other) in [(-128_i8, (1 << 28) - 1), (127, -(1 << 28))] {
+            let (first, second) = if eq {
+                (i32::from(literal), other)
+            } else {
+                (other, i32::from(literal))
+            };
+            for (backedge, test) in [(false, 3), (false, 0), (true, 3)] {
+                let mut m = ModuleBuilder::new();
+                let name_str = m.intern_string("main");
+                let mut e = Emitter::new();
+                e.emit_u8_i32(Opcode::LoadI32, 0, first);
+                e.emit_u8_u8(Opcode::NewCell, 1, 0);
+                e.emit_u8_i32(Opcode::LoadI32, 2, second);
+                let top = e.pos();
+                e.emit_u8_u8(Opcode::StoreCell, 1, 0);
+                e.emit_u8_u8(Opcode::Mov, 0, 2);
+                e.emit_u8_u8(Opcode::LoadCell, 3, 1);
+                // r3 takes the branch exactly once. r0 already holds the other value.
+                let rel = if backedge {
+                    top as i16 - e.pos() as i16
+                } else if short {
+                    6
+                } else {
+                    7
+                };
+                e.emit_u8_i8(op, test, literal);
+                e.emit_raw(&rel.to_le_bytes()[..if short { 1 } else { 2 }]);
+                e.emit_u8(Opcode::Ret, if backedge { 3 } else { 2 });
+                e.emit_u8(Opcode::Ret, 3);
+                let id = m.add_function(FuncBuild {
+                    name_str,
+                    num_regs: 4,
+                    num_params: 0,
+                    num_ics: 0,
+                    num_upvalues: 0,
+                    flags: 0,
+                    code: e.finish(),
+                    handlers: vec![],
+                });
+                m.set_entry(u32::from(id));
+                let mut vm = Vm::new(VmConfig {
+                    fuel_budget: 1,
+                    ..VmConfig::default()
+                })
+                .unwrap();
+                let mut result = vm.run_module_stepped(m.finish()).unwrap();
+                if matches!(result, RunOutcome::OutOfFuel) {
+                    result = vm.resume_with_fuel(1).unwrap();
+                }
+                let expected = if backedge || test == 0 { second } else { first };
+                assert!(
+                    matches!(result, RunOutcome::Completed(v) if v.as_f64() == Some(f64::from(expected)))
+                );
+                assert_eq!(vm.fuel_spent(), u64::from(backedge), "{op:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn applied_array_methods_charge_once_on_success_throw_and_fallback() {
     fn check(src: &str, steps: &[u64], answer: f64, ticks: u64) {
         let code = ibex_compile::compile_source(src, &Default::default()).unwrap();

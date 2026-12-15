@@ -13,6 +13,7 @@ use std::path::Path;
 pub struct EmbeddedVfs {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
+    snapshot_windows_paths: Option<bool>,
 }
 
 impl EmbeddedVfs {
@@ -47,9 +48,45 @@ impl EmbeddedVfs {
         format!("/{}", parts.join("/"))
     }
 
-    /// Normalize a host-supplied lookup path strictly for VFS queries.
-    /// Returns `None` for empty, relative, or NUL-containing paths so host OS paths
-    /// (`""`, `"."`, `".."`, relative names) are never hijacked by the embedded VFS.
+    /// Match the path imports used while evaluating a cross-target snapshot.
+    pub fn for_snapshot(mut self, windows_paths: bool) -> Self {
+        self.snapshot_windows_paths = Some(windows_paths);
+        self
+    }
+
+    pub(crate) fn lookup_path(&self, raw: &str) -> Option<String> {
+        if !self.snapshot_windows_paths.unwrap_or(cfg!(windows)) {
+            return Self::normalize_lookup_path(raw);
+        }
+
+        let (drive, path) = match raw.as_bytes() {
+            [d, b':', ..] if d.is_ascii_alphabetic() => (Some(*d), &raw[2..]),
+            _ => (None, raw),
+        };
+        let rest = path.strip_prefix(['\\', '/'])?;
+        if rest.starts_with(['\\', '/']) {
+            return None;
+        }
+        let key = Self::normalize_lookup_path(&path.replace('\\', "/"))?;
+        if let Some(drive) = drive {
+            if !self.files.contains_key(&key) && !self.dirs.contains(&key) {
+                return None;
+            }
+            // A snapshot can retain the build drive in a resolved asset path.
+            // Only the reserved mount follows the executable across drives.
+            if key == "/$ibex" || key.starts_with("/$ibex/") {
+                return Some(key);
+            }
+            let cwd = std::env::current_dir().ok()?;
+            let current = cwd.as_os_str().as_encoded_bytes();
+            if current.get(1) != Some(&b':') || !current[0].eq_ignore_ascii_case(&drive) {
+                return None;
+            }
+        }
+        Some(key)
+    }
+
+    /// Normalize a slash-delimited VFS key without accepting relative host paths.
     pub fn normalize_lookup_path(raw: &str) -> Option<String> {
         if !raw.starts_with('/') || raw.contains('\0') {
             return None;
@@ -240,7 +277,7 @@ impl EmbeddedVfs {
         if self.files.is_empty() {
             return None;
         }
-        let norm = Self::normalize_lookup_path(path)?;
+        let norm = self.lookup_path(path)?;
         self.files.get(&norm).map(|v| v.as_slice())
     }
 
@@ -248,7 +285,7 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return false;
         }
-        let Some(norm) = Self::normalize_lookup_path(path) else {
+        let Some(norm) = self.lookup_path(path) else {
             return false;
         };
         self.files.contains_key(&norm) || self.dirs.contains(&norm)
@@ -259,7 +296,7 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return None;
         }
-        let norm = Self::normalize_lookup_path(path)?;
+        let norm = self.lookup_path(path)?;
         if let Some(bytes) = self.files.get(&norm) {
             return Some((bytes.len() as u64, false));
         }
@@ -278,7 +315,7 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return None;
         }
-        let norm = Self::normalize_lookup_path(path)?;
+        let norm = self.lookup_path(path)?;
         if !self.dirs.contains(&norm) {
             return None;
         }

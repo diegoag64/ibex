@@ -348,7 +348,29 @@
     OP_LABEL(OP_LOAD_CELL, load_cell) {
         uint32_t cell_off = (uint32_t)regs[ip[2]];
         uint32_t sv; memcpy(&sv, cage + cell_off + OFF_UPVAL_VALUE, 4);
-        regs[ip[1]] = unpack_sv(cage, sv);
+        /* @ref LLP 0001#3.4 — publish the exact numeric value before testing
+         * its signed integer. Leave taken backedges to the metered handler. */
+        if ((sv & STAG_MASK) == STAG_SMI) {
+            int32_t n = (int32_t)sv >> 3;
+            uint8_t dst = ip[1];
+            regs[dst] = f64_to_u64((double)n);
+            const uint8_t *next = ip + OP_LEN_LOAD_CELL;
+            uint8_t op = *next;
+            if (op == OP_JSTRICT_EQ_I8_8 || op == OP_JSTRICT_NEQ_I8_8) {
+                if (next[1] == dst) {
+                    if ((n == (int8_t)next[2]) != (op == OP_JSTRICT_EQ_I8_8))
+                        NEXT_AT(next + OP_LENGTHS[OP_JSTRICT_EQ_I8_8]);
+                    if ((int8_t)next[3] > 0) NEXT_AT(next + (int8_t)next[3]);
+                }
+            } else if ((op == OP_JSTRICT_EQ_I8 || op == OP_JSTRICT_NEQ_I8) && next[1] == dst) {
+                if ((n == (int8_t)next[2]) != (op == OP_JSTRICT_EQ_I8))
+                    NEXT_AT(next + OP_LENGTHS[OP_JSTRICT_EQ_I8]);
+                int32_t rel = rd_i16(next + 3);
+                if (rel > 0) NEXT_AT(next + rel);
+            }
+        } else {
+            regs[ip[1]] = unpack_sv(cage, sv);
+        }
         NEXT_AT(ip + OP_LEN_LOAD_CELL);
     }
 
