@@ -372,6 +372,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         {
             let dirs = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
                 resolve_to_context: true,
+                node_path: false,
                 symlinks: false,
                 ..Default::default()
             });
@@ -405,6 +406,22 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         );
         let resolver = if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
             esm
+        } else if args.get(6..).is_some_and(|rest| rest.iter().any(|v| v.is_object())) {
+            // @ref LLP 0019.003#6-source-loader — a CommonJS caller may
+            // supply exact search directories and registered extensions.
+            // Keep package exports and conditions in the native resolver.
+            let mut opts = cjs.options().clone();
+            if let Some(&roots) = args.get(6).filter(|v| v.is_object()) {
+                opts.modules = super::proc_ops::read_js_string_array(vm, roots)?;
+            }
+            if let Some(&extensions) = args.get(7).filter(|v| v.is_object()) {
+                for ext in super::proc_ops::read_js_string_array(vm, extensions)? {
+                    if ext.starts_with('.') && !ext.contains('/') && !opts.extensions.contains(&ext) {
+                        opts.extensions.push(ext);
+                    }
+                }
+            }
+            cjs.clone_with_options(opts)
         } else {
             cjs
         };

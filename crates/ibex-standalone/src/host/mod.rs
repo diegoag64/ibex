@@ -896,7 +896,7 @@ fn install_cli_host_inner(
     // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
     if standalone {
         strings::install(vm, mod_id)?;
-        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_iterators.ibc")), &[])?;
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intrinsics.ibc")), &[])?;
         #[cfg(feature = "intl")]
         {
             let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)

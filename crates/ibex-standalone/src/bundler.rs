@@ -181,7 +181,7 @@ fn compile_with_mode(
     }
 
     let t_bundle = Instant::now();
-    let (bundle_src, used_node) = bundle_with_bun(entry, minify)?;
+    let (bundle_src, used_node) = bundle_with_bun_mode(entry, minify, mode)?;
     let bundle_ms = t_bundle.elapsed().as_secs_f64() * 1000.0;
     let required_profile = detect_required_profile(&bundle_src, &used_node);
 
@@ -384,6 +384,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:http", &["METHODS","STATUS_CODES","Agent","ClientRequest","OutgoingMessage","get","request","globalAgent","maxHeaderSize","validateHeaderName","validateHeaderValue","createServer","Server","IncomingMessage","ServerResponse"]),
     ("node:https", &["Agent","request","get","globalAgent","Server","createServer"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin","SourceMap","_nodeModulePaths",
+        "_resolveFilename","_resolveLookupPaths","_findPath","_load","_initPaths","_extensions","_cache","globalPaths",
         "findSourceMap","getSourceMapsSupport","setSourceMapsSupport","runMain","_preloadModules"]),
     ("node:net", &["Server","Socket","Stream","SocketAddress","BlockList","createServer","createConnection","connect","isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
     ("node:os", &["constants","EOL","devNull","platform","arch","endianness","availableParallelism","homedir","tmpdir","hostname","type","cpus","machine","release","version","totalmem","freemem","uptime","loadavg","networkInterfaces","userInfo","getPriority","setPriority"]),
@@ -476,6 +477,14 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool) -> String {
 /// Bundle an entrypoint TypeScript/JS module via `Bun.build`, bridging all supported Tier 1
 /// `node:*` imports to `globalThis.__ibex_node_modules` and failing closed on unsupported built-ins.
 pub fn bundle_with_bun(entry: &Path, minify: bool) -> Result<(String, Vec<String>), String> {
+    bundle_with_bun_mode(entry, minify, BundlerMode::Bun)
+}
+
+fn bundle_with_bun_mode(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+) -> Result<(String, Vec<String>), String> {
     let abs_entry = fs::canonicalize(entry)
         .map_err(|e| format!("cannot resolve entry {}: {e}", entry.display()))?;
     let tmp_dir = {
@@ -642,7 +651,13 @@ writeFileSync({imports_out:?}, JSON.stringify([...usedNode].sort()));
 
     fs::write(&driver, driver_src).map_err(|e| format!("failed to write bundler driver: {e}"))?;
 
-    let out = Command::new("bun")
+    let mut driver_cmd = Command::new("bun");
+    if mode == BundlerMode::Auto {
+        // @ref LLP 0019.003#6-source-loader — Bun also uses NODE_PATH for
+        // static imports. Do not reintroduce it on an automatic retry.
+        driver_cmd.env_remove("NODE_PATH");
+    }
+    let out = driver_cmd
         .arg("run")
         .arg(&driver)
         .output()

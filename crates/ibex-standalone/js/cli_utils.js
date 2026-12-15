@@ -1452,7 +1452,6 @@ export function init(host, handle, listenerAccess, comparisons) {
     }
   });
 
-  handle._ctx.nodeModulePaths = nodeModulePaths;
   Module._nodeModulePaths = dir => {
     if (typeof dir !== "string") throw argumentTypeError("paths[0]", "string", dir);
     return nodeModulePaths(pathResolve(dir));

@@ -372,6 +372,161 @@ console.log("ok");
     assert_eq!(run(&dir, &["-"], Some(source)), "ok\n");
 }
 
+// @ref LLP 0019.003#6-source-loader — test the process environment before
+// compilation, including eager imports and the automatic bundler retry.
+#[test]
+fn node_path_is_only_for_commonjs() {
+    let dir = TempDir::new("commonjs-node-path");
+    let roots = dir.path().join("external");
+    fs::create_dir_all(roots.join("local-extra")).unwrap();
+    fs::write(
+        roots.join("local-extra/index.js"),
+        "module.exports = {value:'shadow'}",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("check.mjs"),
+        r#"
+import assert from "node:assert/strict";
+import Module, {createRequire, globalPaths} from "node:module";
+const require = createRequire(import.meta.url);
+const name = "local-" + "extra";
+assert.equal(globalPaths[0], process.env.NODE_PATH);
+const file = require.resolve(name);
+assert.equal(require("local-extra").value, "shadow");
+for (const spec of [name, name + "/asset.svg"])
+  assert.throws(() => import.meta.resolve(spec), {code:"ERR_MODULE_NOT_FOUND"});
+await assert.rejects(import(name), {code:"ERR_MODULE_NOT_FOUND"});
+await assert.rejects(import("local-extra"), {code:"ERR_MODULE_NOT_FOUND"});
+delete require.cache[file];
+delete process.env.NODE_PATH;
+Module._initPaths();
+assert.throws(() => require.resolve(name), {code:"MODULE_NOT_FOUND"});
+assert.throws(() => require("local-extra"), {code:"MODULE_NOT_FOUND"});
+console.log("ok");
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("static.mjs"), "import 'local-extra';").unwrap();
+    let check = |entry: &str, bundler: &str| {
+        Command::new(ibex_bin())
+            .current_dir(dir.path())
+            .env("NODE_PATH", &roots)
+            .args(["--bundler", bundler, entry])
+            .output()
+            .unwrap()
+    };
+    let out = check("check.mjs", "auto");
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"ok\n");
+    for mode in ["native", "auto"] {
+        if mode == "auto" && Command::new("bun").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = check("static.mjs", mode);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("local-extra"),
+            "{out:?}"
+        );
+    }
+}
+
+// @ref LLP 0019.003#6-source-loader — search roots and wrappers can
+// change after the compiler has bound a literal require to a real file.
+#[test]
+fn commonjs_lookup_and_interception() {
+    let dir = TempDir::new("commonjs-lookup");
+    let write = |file: &str, source: &str| fs::write(dir.path().join(file), source).unwrap();
+    for path in ["node_modules/pkg", "shared/pkg"] {
+        fs::create_dir_all(dir.path().join(path)).unwrap();
+    }
+    write("node_modules/pkg/index.js", "module.exports={name:'local'}");
+    write("shared/pkg/index.js", "module.exports={name:'shared'}");
+    write(
+        "shared/pkg/package.json",
+        r#"{"exports":{".":"./index.js"}}"#,
+    );
+    write("shared/pkg/private.js", "throw Error('hidden')");
+    write("shared/extra.js", "module.exports={}");
+    write("value.js", "module.exports={name:'value'}");
+    write("substitute.js", "module.exports={name:'alias'}");
+    write("child.js", "module.exports=require('./value').name");
+    write("custom.data.txt", "asset");
+    write(
+        "main.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const Module = require("node:module");
+const {resolve} = require("node:path");
+const {createRequire} = Module;
+const root = resolve("shared");
+const file = resolve("shared/pkg/index.js");
+const v = require("pkg");
+assert.equal(v.name,"local");
+delete require.cache[require.resolve("pkg")];
+module.paths.unshift(root);
+assert.equal(require.resolve("pkg"),file);
+assert.equal(require("pkg").name,"shared");
+assert.throws(()=>require("pkg/private"),{code:"ERR_PACKAGE_PATH_NOT_EXPORTED"});
+delete require.cache[file];
+module.paths.shift();
+assert.equal(require("pkg").name,"local");
+
+process.env.NODE_PATH = root + "::";
+Module._initPaths();
+assert.equal(Module.globalPaths.shift(),root);
+assert.equal(require.resolve.paths("fs"),null);
+assert.deepEqual(require.resolve.paths("./file"),[__dirname]);
+assert.equal(require.resolve.paths("extra")[module.paths.length],root);
+assert.equal(Module._findPath("pkg",[root]),file);
+assert.equal(Module._resolveFilename("extra",module),resolve("shared/extra.js"));
+assert.throws(()=>require.resolve("extra",{paths:[]}),{code:"MODULE_NOT_FOUND"});
+const from = createRequire(resolve("other/start.cjs"));
+assert.equal(from("extra"),require("extra"));
+assert.throws(()=>require(""),{code:"ERR_INVALID_ARG_VALUE"});
+assert.throws(()=>require(null),{code:"ERR_INVALID_ARG_TYPE"});
+
+const original = Module._resolveFilename;
+Module._resolveFilename = function(id, parent, main, options) {
+  if (id === "./value") id = "./substitute";
+  return original.call(this,id,parent,main,options);
+};
+const alias = require("./value");
+assert.equal(alias.name,"alias");
+Module._resolveFilename = original;
+assert.equal(require.resolve("./value"),resolve("value.js"));
+assert.equal(require("./value"),alias);
+delete require.cache[resolve("substitute.js")];
+assert.equal(require("./value").name,"value");
+
+const calls = [];
+const load = Module._load, proto = Module.prototype.require;
+Module.prototype.require = function(id) {
+  if (id === "./child") assert.equal(this,module);
+  calls.push("require " + id);
+  return proto.call(this,id);
+};
+Module._load = function(id,parent,main) {
+  calls.push("load " + id);
+  if (id === "./value") return {name:"mock"};
+  return load.call(this,id,parent,main);
+};
+assert.equal(require("./child"),"mock");
+assert.deepEqual(calls,["require ./child","load ./child","require ./value","load ./value"]);
+Module.prototype.require = proto;
+Module._load = load;
+assert.equal(require("./value").name,"value");
+
+require.extensions[".txt"] = () => { throw Error("short suffix"); };
+require.extensions[".data.txt"] = (mod, file) => { mod.exports = file; };
+assert.equal(require("./custom"),resolve("custom.data.txt"));
+console.log("ok");
+"#,
+    );
+    assert_eq!(run(&dir, &["main.cjs"], None), "ok\n");
+}
+
 #[test]
 fn preload_and_launcher_extensions_receive_the_original_main_source() {
     let dir = TempDir::new("entry-extensions");

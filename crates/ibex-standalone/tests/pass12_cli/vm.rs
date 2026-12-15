@@ -14,6 +14,18 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+#[test]
+fn context_escapes_dynamic_regular_expressions() {
+    check("expressions.cjs", r#"
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const escape = vm.runInNewContext("RegExp.escape");
+assert.notEqual(escape,RegExp.escape);
+assert.equal(escape("x.[5]"),"\\x78\\.\\[5\\]");
+console.log("ok");
+"#, false);
+}
+
 // @ref LLP 0019.003#63-script-contexts — the window object used by
 // script-enabled DOM libraries is the global of the script realm.
 #[cfg(all(feature = "workers", feature = "wasm"))]

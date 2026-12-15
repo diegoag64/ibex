@@ -105,6 +105,8 @@ pub(crate) fn resolvers_with_conditions(
         require.extend_from_slice(extra);
     }
     let esm = Resolver::new(ResolveOptions {
+        // @ref LLP 0019.003#6-source-loader — NODE_PATH is CommonJS-only.
+        node_path: false,
         condition_names: import,
         main_fields: vec!["module".into(), "main".into()],
         extensions: extensions.clone(),
@@ -122,6 +124,9 @@ pub(crate) fn resolvers_with_conditions(
     }
     extensions.push(".node".into());
     let cjs = Resolver::new(ResolveOptions {
+        // The live loader supplies the current search roots, even after
+        // Module._initPaths(). Only the builder needs the startup list.
+        node_path: !source,
         condition_names: require,
         main_fields: vec!["main".into(), "module".into()],
         extensions,
@@ -722,6 +727,11 @@ impl StandaloneResolver {
             req.import_kind,
             ImportKind::CjsRequire | ImportKind::DynamicImport
         ) && self.source_loader().is_some();
+        if can_defer && req.import_kind == ImportKind::CjsRequire && spec.is_empty() {
+            // @ref LLP 0019.003#6-source-loader — validate a literal empty
+            // request at its call site, like any computed request.
+            return Err(ResolveError::deferred_load(spec));
+        }
         if let Some(norm) = normalize_node_specifier(spec) {
             // @ref LLP 0019.003#63-script-contexts — only source execution
             // installs a compiler. Keep both modules out of closed graphs and stubs.
@@ -894,7 +904,17 @@ impl StandaloneResolver {
                 } else {
                     &self.cjs_resolver
                 };
-                match fallback.resolve(importer_dir, spec) {
+                // Retrying an import with require conditions must not also
+                // opt in to the build machine's CommonJS search directories.
+                let retry = if fallback.options().node_path {
+                    let mut opts = fallback.options().clone();
+                    opts.node_path = false;
+                    opts.modules.clone_from(&resolver.options().modules);
+                    fallback.clone_with_options(opts).resolve(importer_dir, spec)
+                } else {
+                    fallback.resolve(importer_dir, spec)
+                };
+                match retry {
                     Ok(r) => r,
                     // @ref LLP 0019.003#6-source-loader — bind an absent optional package
                     // at build time. The executable has no filesystem loader to retry it.

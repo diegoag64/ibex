@@ -470,6 +470,11 @@ assert.equal('é'.normalize('NFD'),'e\u0301');
 assert.equal('①'.normalize('NFKC'),'1');
 assert.throws(()=>'a'.normalize('bad'), RangeError);
 assert.throws(()=>String.prototype.normalize.call(null), TypeError);
+assert.equal(RegExp.escape("foo/a.b-[x]"),"\\x66oo\\/a\\.b\\x2d\\[x\\]");
+assert.equal(RegExp.escape("1 \n\t\u00a0\u2028"),"\\x31\\x20\\n\\t\\xa0\\u2028");
+assert.equal(RegExp.escape("\ud800😀\udfff"),"\\ud800😀\\udfff");
+assert.throws(()=>RegExp.escape({toString(){throw Error()}}),TypeError);
+assert.throws(()=>new RegExp.escape("a"),TypeError);
 const calls=[];
 function arg(value) { return {toString() { calls.push(value); return value; }}; }
 assert.equal(String.prototype.normalize.call(arg('é'),arg('NFD')),'e\u0301');

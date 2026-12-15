@@ -266,6 +266,11 @@ impl Realm {
         super::wasm::install_with_policy(&mut vm, wasm)?;
         #[cfg(not(feature = "wasm"))]
         let _ = wasm;
+        run_shim_init(
+            &mut vm,
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_intrinsics.ibc")),
+            &[],
+        )?;
         let language = run_shim_init(
             &mut vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_language.ibc")),

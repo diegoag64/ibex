@@ -15,7 +15,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   const inline = command || workerEntry?.source !== undefined ? pathResolve(entry, "[eval1]") : undefined;
   const dataURL = workerEntry?.url;
   const lookup = proc.getBuiltinModule;
-  const cache = Module._cache = Object.create(null);
+  Module._cache = Object.create(null);
   // Consume each precompiled initializer once. After eviction a real file may have changed.
   const pending = Object.create(null);
   const redirects = new Map();
@@ -67,7 +67,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   }
   const parseJSON = JSON.parse;
   extensions[".js"] = javascript;
-  ctx.hasCustomLoader = ext => !!extensions[ext] && extensions[ext] !== javascript;
+  ctx.hasCustomLoader = file => {
+    const loader = extensions[loaderExtension(file)];
+    return loader && loader !== javascript && loader !== json;
+  };
   extensions[".json"] = json;
   if (loadAddon) extensions[".node"] = (mod, path) => proc.dlopen(mod, path);
 
@@ -77,7 +80,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     mod.exports = loadAddon(filename, mod.exports);
   };
 
-  const searchPaths = ctx.nodeModulePaths;
+  const initialPaths = Module._nodeModulePaths;
+  const searchPaths = dir => Module._nodeModulePaths(dir);
 
   function requireStack(parent) {
     const stack = [];
@@ -98,76 +102,172 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     return err;
   }
 
-  function bindRequire(parent, dir = parent.path) {
-    function hooks() {
-      return ctx.hookRequire || (ctx.asyncRequires?.has(parent.filename) && ctx.workerRequire);
+  // @ref LLP 0019.003#6-source-loader — NODE_PATH and the legacy
+  // installation directories belong only to the CommonJS file loader.
+  // Expose a copy so editing globalPaths does not change resolution.
+  let globals;
+  function initPaths() {
+    const {NODE_PATH, HOME} = proc.env;
+    globals = NODE_PATH ? NODE_PATH.split(":").filter(Boolean) : [];
+    if (HOME) globals.push(pathResolve(HOME,".node_modules"),pathResolve(HOME,".node_libraries"));
+    globals.push(pathResolve(pathDirname(proc.execPath),"../lib/node"));
+    Module.globalPaths = globals.slice();
+  }
+  Module._initPaths = initPaths;
+  initPaths();
+  const relative = spec => spec === "." || spec === ".." ||
+    spec.startsWith("./") || spec.startsWith("../");
+  function lookupPaths(spec,parent) {
+    if (Module.isBuiltin(spec)) return null;
+    if (relative(spec)) return [parent?.id && parent.filename ? pathDirname(parent.filename) : "."];
+    return Array.isArray(parent?.paths) ? parent.paths.concat(globals) : globals.slice();
+  }
+  Module._resolveLookupPaths = lookupPaths;
+
+  // A suffix can contain several dots. Skip the leading dot in a hidden
+  // filename, and choose the longest registered suffix before falling back.
+  function loaderExtension(file) {
+    let dot = file.indexOf(".",file.lastIndexOf("/") + 2);
+    while (dot !== -1) {
+      const ext = file.slice(dot);
+      if (extensions[ext]) return ext;
+      dot = file.indexOf(".",dot + 1);
     }
-    function resolveFile(spec, forRequire, paths, conditions) {
-      let path;
-      if (paths === undefined) path = load(dir, spec, false, conditions);
-      else {
-        if (!Array.isArray(paths))
-          throw Object.assign(new TypeError("options.paths must be an array"), {code:"ERR_INVALID_ARG_VALUE"});
-        for (const base of paths) {
-          let from = pathResolve(base);
-          // A supplied package search root may itself be a node_modules
-          // directory. Match Module._nodeModulePaths when expanding it.
-          if (!/^(?:\.{0,2}\/|#)/.test(spec)) {
-            while (from.endsWith("/node_modules")) from = pathDirname(from);
-          }
-          path = load(from, spec, false, conditions);
-          if (path !== undefined) break;
-        }
-      }
+    return ".js";
+  }
+  function findPath(spec,dirs,isMain,conditions = undefined,base = undefined) {
+    if (!spec) return false;
+    const absolute = spec.startsWith("/");
+    if (!absolute && !dirs?.length) return false;
+    const exts = Object.keys(extensions).filter(ext => ext !== ".js" && ext !== ".json" && ext !== ".node");
+    const override = conditions == null ? undefined : Array.from(conditions);
+    function search(dir,roots) {
+      const path = nativeLoad(dir,spec,false,override,extra.length ? extra : undefined,
+        requireModule,roots,exts.length ? exts : undefined);
       if (path === null) {
         const name = spec.startsWith("node:") ? spec : "node:" + spec;
-        const err = new Error("ibex: unsupported Node built-in " + name);
-        err.code = "ERR_NOT_IMPLEMENTED";
-        throw err;
+        throw Object.assign(new Error("ibex: unsupported Node built-in " + name),{code:"ERR_NOT_IMPLEMENTED"});
       }
-      if (forRequire && spec.startsWith("node:")) {
-        const err = new Error("No such built-in module: " + spec);
-        err.code = "ERR_UNKNOWN_BUILTIN_MODULE";
-        throw err;
-      }
-      if (path === undefined) throw missing(spec, parent);
       return path;
     }
-    function resolve(spec, options) {
-      const hook = hooks();
-      if (hook) return hook(spec, parent, resolveFile, true, options?.paths);
-      return lookup(spec) !== undefined ? spec : resolveFile(spec, false, options?.paths);
+    if (relative(spec)) {
+      for (const dir of dirs) {
+        const path = search(pathResolve(dir));
+        if (path) return path;
+      }
+      return false;
+    }
+    const roots = absolute ? undefined : dirs.map(dir => dir.startsWith("/") ? dir : pathResolve(dir));
+    return search(base || proc.cwd(),roots) || false;
+  }
+  Module._findPath = findPath;
+  function resolveFile(spec,parent,paths,conditions,isMain) {
+    if (typeof spec !== "string") throw ctx.argumentTypeError("request","string",spec);
+    if (Module.isBuiltin(spec)) return spec;
+    let dirs;
+    if (paths === undefined) dirs = Module._resolveLookupPaths(spec,parent);
+    else {
+      if (!Array.isArray(paths))
+        throw Object.assign(new TypeError("options.paths must be an array"),{code:"ERR_INVALID_ARG_VALUE"});
+      if (relative(spec)) dirs = paths;
+      else {
+        const found = new Set();
+        for (const from of paths) {
+          const synthetic = {paths:Module._nodeModulePaths(from)};
+          for (const dir of Module._resolveLookupPaths(spec,synthetic)) found.add(dir);
+        }
+        dirs = Array.from(found);
+      }
+    }
+    const base = parent?.filename ? pathDirname(parent.filename) : parent?.path;
+    const result = Module._findPath === findPath
+      ? findPath(spec,dirs,isMain,conditions,base)
+      : Module._findPath(spec,dirs,isMain,new Set(conditions || [
+          "require","node","node-addons",...(requireModule ? ["module-sync"] : []),...extra]));
+    if (!result) throw missing(spec,parent);
+    return result;
+  }
+  function resolveFilename(spec,parent,isMain,options) {
+    return resolveFile(spec,parent,options?.paths,options?.conditions,isMain);
+  }
+  Module._resolveFilename = resolveFilename;
+  function hooks(parent) {
+    return ctx.hookRequire || (ctx.asyncRequires?.has(parent?.filename) && ctx.workerRequire);
+  }
+  const resolveHook = parent => (spec,forRequire,paths,conditions) =>
+    resolveFile(spec,parent,paths,conditions,false);
+
+  // A package can wrap the prototype, the loader, or filename resolution.
+  // A call to the saved original must delegate to the next layer exactly once.
+  function loadRequest(spec,parent,isMain) {
+    if (typeof spec !== "string") throw ctx.argumentTypeError("id","string",spec);
+    if (redirects.size && parent) {
+      const key = parent.path + "\0" + spec;
+      const path = redirects.get(key);
+      if (path && Module._cache[path]) return requireFile(path,parent);
+      if (path) redirects.delete(key);
+    }
+    const hook = hooks(parent);
+    if (hook && parent) return hook(spec,parent,resolveHook(parent),false);
+    const path = spec.startsWith("node:") ? spec : Module._resolveFilename(spec,parent,isMain);
+    const builtin = lookup(path);
+    if (builtin !== undefined) {
+      noteBuiltin(path);
+      return !path.startsWith("node:") && Module._cache[path] ? Module._cache[path].exports : builtin;
+    }
+    if (path.startsWith("node:")) {
+      // Preserve the distinction between an uninstalled and an unknown builtin.
+      if (load(proc.cwd(),path,false) === null)
+        throw Object.assign(new Error("ibex: unsupported Node built-in " + path),{code:"ERR_NOT_IMPLEMENTED"});
+      throw Object.assign(new Error("No such built-in module: " + path),{code:"ERR_UNKNOWN_BUILTIN_MODULE"});
+    }
+    // Remember a newly loaded alias until cache eviction. resolve() still
+    // asks the current resolver, even while require() returns that alias.
+    if (!parent || Module._cache[path]) return requireFile(path,parent);
+    return ctx.requireHookGraph(spec,parent,path);
+  }
+  Module._load = loadRequest;
+  function moduleRequire(spec) {
+    if (typeof spec !== "string") throw ctx.argumentTypeError("id","string",spec);
+    if (spec === "") throw Object.assign(
+      new TypeError("The argument 'id' must be a non-empty string. Received ''"),{code:"ERR_INVALID_ARG_VALUE"});
+    return Module._load(spec,this,false);
+  }
+  Module.prototype.require = moduleRequire;
+
+  const bindings = new WeakMap();
+  function bindRequire(parent) {
+    function require(spec) {
+      return Module.prototype.require.call(parent,spec);
+    }
+    function resolve(spec,options = {}) {
+      if (typeof spec !== "string") throw ctx.argumentTypeError("request","string",spec);
+      const hook = hooks(parent);
+      if (hook) return hook(spec,parent,resolveHook(parent),true,options?.paths);
+      return Module._resolveFilename(spec,parent,false,options);
     }
     resolve.paths = spec => {
-      if (lookup(spec) !== undefined) return null;
-      return spec.startsWith("./") || spec.startsWith("../") ? [dir] : parent.paths.slice();
+      if (typeof spec !== "string") throw ctx.argumentTypeError("request","string",spec);
+      return Module._resolveLookupPaths(spec,parent);
     };
-    function require(spec) {
-      if (redirects.size) {
-        const key = dir + "\0" + spec;
-        const path = redirects.get(key);
-        if (path && cache[path]) return requireFile(path, parent);
-        if (path) redirects.delete(key);
-      }
-      const hook = hooks();
-      if (hook) return hook(spec, parent, resolveFile, false);
-      const builtin = lookup(spec);
-      if (builtin !== undefined) {
-        noteBuiltin(spec);
-        return !spec.startsWith("node:") && cache[spec] ? cache[spec].exports : builtin;
-      }
-      if (spec === "") {
-        const err = new TypeError("The argument 'id' must be a non-empty string");
-        err.code = "ERR_INVALID_ARG_VALUE";
-        throw err;
-      }
-      return requireFile(resolveFile(spec, true), parent);
-    }
     require.resolve = resolve;
-    require.cache = cache;
+    require.cache = Module._cache;
     require.extensions = extensions;
     require.main = main;
+    bindings.set(parent,{require,paths:Module._nodeModulePaths === initialPaths && parent.paths?.slice()});
     return require;
+  }
+  function intercepted(parent,spec) {
+    if (Module.prototype.require !== moduleRequire || Module._load !== loadRequest ||
+        Module._resolveFilename !== resolveFilename || Module._resolveLookupPaths !== lookupPaths ||
+        Module._findPath !== findPath) return true;
+    const saved = bindings.get(parent);
+    if (!saved || parent.require !== saved.require) return true;
+    if (relative(spec) || spec.startsWith("/") || Module.isBuiltin(spec)) return false;
+    const before = saved.paths, now = parent.paths;
+    if (!before || before.length !== now?.length) return true;
+    for (let i=0; i<before.length; i++) if (before[i] !== now[i]) return true;
+    return false;
   }
 
   ctx.requireURLs = new WeakMap();
@@ -193,7 +293,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // Only CommonJS and JSON may be replaced with cached CommonJS slots
   // by a newly compiled graph. ESM needs its original live namespace.
   function cachedFiles() {
-    return Object.keys(cache).filter(key => !esm.has(key)).concat(Object.keys(pending));
+    return Object.keys(Module._cache).filter(key => !esm.has(key)).concat(Object.keys(pending));
   }
 
   function requireGraph(path, parent, rows) {
@@ -202,7 +302,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     request = { path, parent };
     try {
       const ns = rows ? load(path, [], rows) : load(path, cachedFiles());
-      if (cache[path]) return cache[path].exports;
+      if (Module._cache[path]) return Module._cache[path].exports;
       const linked = esm.get(path);
       return linked ? requireExports(linked) : ns;
     } finally {
@@ -213,7 +313,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function requireFile(path, parent, linkedESM = false) {
     let record = esm.get(path);
     if (record?.evaluating) throw requireCycle(record, parent);
-    const cached = cache[path];
+    const cached = Module._cache[path];
     if (cached) {
       if (parent && !parent.children.includes(cached)) parent.children.push(cached);
       return cached.exports;
@@ -224,10 +324,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     if (record?.hooked && !linkedESM) record = undefined;
     if (record) checkRequire(path, record.async, parent);
     const init = pending[path];
-    const dot = path.lastIndexOf(".");
-    const ext = dot > path.lastIndexOf("/") ? path.slice(dot) : "";
-    const loader = extensions[ext] || extensions[".js"];
-    const script = ext === ".js" || ext === ".cjs" || ext === ".mjs";
+    const ext = modules["node:path"].extname(path);
+    const loader = extensions[loaderExtension(path)];
+    const script = !ext || ext === ".js" || ext === ".cjs" || ext === ".mjs";
     const direct = ext === ".json" || (ext === ".node" ? loadAddon : !script && loader !== javascript);
     if (!record && !init && !direct) {
       if (!script) {
@@ -246,7 +345,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         proc.mainModule = mod;
       }
     }
-    cache[path] = mod;
+    Module._cache[path] = mod;
     try {
       mod.filename = path;
       if (!path.startsWith("/")) ctx.requireURLs.set(mod, path);
@@ -264,7 +363,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       mod.loaded = true;
       return mod.exports;
     } catch (err) {
-      delete cache[path];
+      delete Module._cache[path];
       if (parent) {
         const index = parent.children.indexOf(mod);
         if (index !== -1) parent.children.splice(index, 1);
@@ -536,8 +635,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // @ref LLP 0019.003#6-source-loader — nested loads must never replay flags.
   function runRequires(requires, dir) {
     const parent = new Module("internal/preload");
+    parent.path = dir;
     parent.paths = searchPaths(dir);
-    const require = bindRequire(parent, dir);
+    const require = bindRequire(parent);
     const previous = isPreloading;
     isPreloading = true;
     try { for (const spec of requires) require(spec); }
@@ -553,12 +653,12 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // the original source, before the native compiler can strip its types.
   function hasEntryLoader(file) {
     const ext = modules["node:path"].extname(file);
-    return ext !== ".mjs" && ext !== ".mts" && extensions[ext] !== json && ctx.hasCustomLoader(ext);
+    return ext !== ".mjs" && ext !== ".mts" && ctx.hasCustomLoader(file);
   }
   function executeUserEntryPoint(filename = proc.argv[1]) {
     const file = load(proc.cwd(), pathResolve(filename), false);
     if (!file) throw missing(filename);
-    if (cache[file]) return;
+    if (Module._cache[file]) return;
     entry = file;
     main = resolvedEntryURL = undefined;
     importedMain = false;
@@ -628,7 +728,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     }
     for (const row of hints) {
       const path = paths[row[0]];
-      if (cache[path] || pending[path]) continue;
+      if (Module._cache[path] || pending[path]) continue;
       cjsNames.set(path, row.slice(1).map(x => typeof x === "number" ? {path:paths[x]} : x));
     }
     for (let id = 0; id < count; id++) {
@@ -677,7 +777,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         paths[id] = record;
         continue;
       }
-      if (cache[path] || pending[path]) continue;
+      if (Module._cache[path] || pending[path]) continue;
       pending[path] = mod => {
         if (path.endsWith(".json")) {
           initializers[id](mods);
@@ -692,7 +792,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
 
     function run(id, parent, specifier) {
       if (parent && specifier !== undefined &&
-          (ctx.hookRequire || (redirects.size && redirects.has(parent.path + "\0" + specifier))))
+          (ctx.hookRequire || intercepted(parent,specifier) || (redirects.size && redirects.has(parent.path + "\0" + specifier))))
         return parent.require(specifier);
       const path = paths[id];
       if (path && typeof path === "object") {
@@ -707,19 +807,19 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       if (!path || path.startsWith("__ibex_")) {
         if (parent && path && path.startsWith("__ibex_node/")) {
           const spec = path.slice("__ibex_node/".length, -".cjs".length);
-          if (!spec.startsWith("node:") && cache[spec]) return cache[spec].exports;
+          if (!spec.startsWith("node:") && Module._cache[spec]) return Module._cache[spec].exports;
           noteBuiltin(spec);
         }
         const result = original(id);
         return parent ? mods[count + 2][id].exports : result;
       }
       if (parent) return requireFile(path, parent);
-      if (evaluating && cache[path]?.loaded === false) throw importCycle(path, true);
+      if (evaluating && Module._cache[path]?.loaded === false) throw importCycle(path, true);
       if (path === inline) {
         const mod = new Module(command?.id ?? "[worker eval]");
         mod.filename = pathResolve(mod.id);
         mod.paths = searchPaths(pathDirname(mod.filename));
-        mod.require = bindRequire(mod, pathDirname(mod.filename));
+        mod.require = bindRequire(mod);
         Object.assign(globalThis, {module:mod, exports:mod.exports, require:mod.require,
           __filename:mod.id, __dirname:mod.path});
         delete pending[path];
@@ -745,7 +845,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         namespace(path, value, mods[id]);
       }
       mods[id] = namespaces.get(path);
-      if (!path.endsWith(".json")) mods[count + 2][id] = cache[path] || { exports: mods[id].default };
+      if (!path.endsWith(".json")) mods[count + 2][id] = Module._cache[path] || { exports: mods[id].default };
     }
     if (!startup) return run;
     return function bootstrap(id, parent, specifier) {
@@ -922,7 +1022,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       noteBuiltin(path);
       return namespace(path, builtin);
     }
-    if (cache[path] || pending[path] || path.endsWith(".json")) {
+    if (Module._cache[path] || pending[path] || path.endsWith(".json")) {
       return namespace(path, requireFile(path, undefined));
     }
     if (!/\.(mjs|js|cjs|ts|mts|cts)$/.test(path)) {
@@ -948,7 +1048,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const builtin = id.startsWith("node:") ? lookup(id) : undefined;
     if (id.startsWith("node:") && builtin === undefined)
       throw Object.assign(new Error("No such built-in module: " + id), {code:"ERR_UNKNOWN_BUILTIN_MODULE"});
-    if (builtin !== undefined || namespaces.has(id) || esm.get(id)?.started || cache[id])
+    if (builtin !== undefined || namespaces.has(id) || esm.get(id)?.started || Module._cache[id])
       return importResolved(id, builtin);
     replaceInitializers(rows);
     return load(id, [], rows);
@@ -967,7 +1067,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const key = parent.path + "\0" + spec;
     redirects.set(key, id);
     try {
-      if (cache[id] || !prepare) return requireFile(id, parent);
+      if (Module._cache[id] || !prepare) return requireFile(id, parent);
       const rows = prepare();
       if (!rows) return requireFile(id, parent);
       replaceInitializers(rows);

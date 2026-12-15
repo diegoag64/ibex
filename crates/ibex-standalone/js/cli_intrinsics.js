@@ -1,5 +1,29 @@
-// @ref LLP 0019.003#47-node-and-web-streams — install before the CLI freezes Array.
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — install language
+// methods before lockdown in the CLI and in standalone script contexts.
 export function init() {
+  if (Object.isExtensible(RegExp) && RegExp.escape === undefined) {
+    const methods = {
+      escape(text) {
+        if (typeof text !== "string") throw new TypeError("input argument must be a string");
+        const parts = [];
+        for (const ch of text) {
+          const n = ch.codePointAt(0);
+          // An initial letter or digit might extend a preceding escape.
+          const initial = !parts.length && (n >= 48 && n <= 57 || n >= 65 && n <= 90 || n >= 97 && n <= 122);
+          if ("^$\\.*+?()[]{}|/".includes(ch)) parts.push("\\" + ch);
+          else if (n >= 9 && n <= 13) parts.push("\\" + "tnvfr"[n-9]);
+          else if (initial || ",-=<>#&!%:;@~'\"`".includes(ch) ||
+                   /\s/u.test(ch) || (n >= 0xd800 && n <= 0xdfff)) {
+            const hex = n.toString(16);
+            parts.push(n <= 255 ? "\\x" + hex.padStart(2,"0") : "\\u" + hex.padStart(4,"0"));
+          } else parts.push(ch);
+        }
+        return parts.join("");
+      }
+    };
+    Object.defineProperty(RegExp,"escape",{value:methods.escape,writable:true,configurable:true});
+  }
+  // @ref LLP 0019.003#47-node-and-web-streams — install before the CLI freezes Array.
   if (!Object.isExtensible(Array) || Array.fromAsync !== undefined) return;
   const object = v => v !== null && (typeof v === "object" || typeof v === "function");
   function constructor(C) {

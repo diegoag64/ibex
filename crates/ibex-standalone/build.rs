@@ -101,7 +101,7 @@ fn main() {
     compile_shim(&out_dir, "js/cli_streams.js", "cli_streams.ibc");
     compile_shim(&out_dir, "js/cli_clone.js", "cli_clone.ibc");
     compile_shim(&out_dir, "js/cli_ports.js", "cli_ports.ibc");
-    compile_shim(&out_dir, "js/cli_iterators.js", "cli_iterators.ibc");
+    compile_shim(&out_dir, "js/cli_intrinsics.js", "cli_intrinsics.ibc");
     compile_shim(&out_dir, "js/cli_performance.js", "cli_performance.ibc");
 
     if env::var_os("CARGO_FEATURE_ZLIB").is_some() {

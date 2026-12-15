@@ -359,7 +359,7 @@ export function init(load, inspectModule) {
       // A loader that supplied CommonJS source opts the module's nested
       // requires into the worker. A null source delegates to the file loader.
       if (worker && format === "commonjs" && !delegated) asyncRequires.add(id);
-      const custom = delegated && ctx.hasCustomLoader(modules["node:path"].extname(id));
+      const custom = delegated && ctx.hasCustomLoader(id);
       rows.push(format,id,custom ? "" : source);
       if (!["module","module-typescript","detect","detect-typescript"].includes(format)) return id;
       const resolved = new Map(), children = [];
