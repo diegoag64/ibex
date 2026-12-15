@@ -24,13 +24,16 @@ const SLAB_GRANULARITY: usize = 64 * 1024;
 mod os_mem;
 
 #[cfg(unix)]
-use os_mem::ExecSlab;
+mod slabs;
+#[cfg(unix)]
+use slabs::CodeSlab;
 
 /// Per-VM runtime JIT engine owning immutable RX slabs and retired slabs awaiting `jit_depth == 0`.
 pub struct JitEngine {
     #[cfg(all(unix, target_arch = "x86_64"))]
     pub(crate) forward_identities: forward_identities::Catalog,
     pub config: CompileConfig,
+    vm_owned: bool,
     pub code_budget: usize,
     pub live_bytes: usize,
     pub compiled_count: usize,
@@ -46,15 +49,15 @@ pub struct JitEngine {
     #[cfg(all(unix, target_arch = "x86_64"))]
     method_chain: method_chain::Plans,
     #[cfg(unix)]
-    live_slabs: Vec<ExecSlab>,
+    live_slabs: Vec<CodeSlab>,
     #[cfg(all(unix, target_arch = "x86_64"))]
     training: training::Profiles,
     #[cfg(unix)]
-    retired_slabs: Vec<ExecSlab>,
+    retired_slabs: Vec<CodeSlab>,
     /// Permanent RX slab owning VM-wide shared runtime stubs (`LLP 0032.001` §2.3, never retired
     /// on shape-generation resets so `VmState::jit_stubs` stays valid for the lifetime of `Vm`).
     #[cfg(unix)]
-    _stub_slab: Option<ExecSlab>,
+    stub_slab: Option<CodeSlab>,
     stub_table: Box<[*const core::ffi::c_void; ibex_vm::jit_rt::JIT_STUB_COUNT]>,
 }
 
@@ -64,13 +67,18 @@ impl JitEngine {
     }
 
     pub fn new(config: CompileConfig) -> Self {
+        Self::new_with_heap(config, None)
+    }
+
+    fn new_with_heap(config: CompileConfig, heap: Option<&mut ibex_heap::Heap>) -> Self {
+        let vm_owned = heap.is_some();
         let mut stub_table = Box::new([core::ptr::null(); ibex_vm::jit_rt::JIT_STUB_COUNT]);
         #[cfg(all(unix, target_arch = "x86_64"))]
         let stub_slab = {
             let blob = crate::arch::x86_64_vm_stubs::build_x86_64_shared_stubs();
-            let mut slab = ExecSlab::alloc_empty(blob.bytes.len()).ok();
+            let mut slab = CodeSlab::allocate(blob.bytes.len(), DEFAULT_JIT_CODE_BUDGET, heap);
             if let Some(ref mut s) = slab
-                && let Some(base_fn) = s.try_publish_pages(&blob.bytes)
+                && let Some(base_fn) = s.mapping.try_publish_pages(&blob.bytes)
             {
                 let base = base_fn as usize;
                 for (i, &off) in blob.offsets.iter().enumerate() {
@@ -80,9 +88,10 @@ impl JitEngine {
             slab
         };
         #[cfg(all(unix, not(target_arch = "x86_64")))]
-        let stub_slab: Option<ExecSlab> = None;
+        let stub_slab: Option<CodeSlab> = None;
         Self {
             config,
+            vm_owned,
             code_budget: DEFAULT_JIT_CODE_BUDGET,
             live_bytes: 0,
             compiled_count: 0,
@@ -105,7 +114,7 @@ impl JitEngine {
             #[cfg(unix)]
             retired_slabs: Vec::new(),
             #[cfg(unix)]
-            _stub_slab: stub_slab,
+            stub_slab,
             stub_table,
         }
     }
@@ -156,26 +165,7 @@ impl JitEngine {
         self.paired.reclaim();
     }
 
-    #[cfg(unix)]
-    pub fn publish_code(&mut self, bytes: &[u8]) -> Option<IbexAotFn> {
-        let need = (bytes.len().max(4096) + 4095) & !4095;
-        if let Some(last) = self.live_slabs.last_mut()
-            && let Some(fn_ptr) = last.try_publish_pages(bytes)
-        {
-            self.compiled_count += 1;
-            return Some(fn_ptr);
-        }
-        let slab_len = need.max(SLAB_GRANULARITY);
-        if self.live_bytes.saturating_add(slab_len) > self.code_budget {
-            return None;
-        }
-        let mut slab = ExecSlab::alloc_empty(slab_len).ok()?;
-        let fn_ptr = slab.try_publish_pages(bytes)?;
-        self.live_bytes = self.live_bytes.saturating_add(slab.len);
-        self.live_slabs.push(slab);
-        self.compiled_count += 1;
-        Some(fn_ptr)
-    }
+
 }
 
 fn dump_hir(
@@ -257,10 +247,11 @@ pub fn install_adaptive_runtime_jit(vm: &mut Vm, config: CompileConfig) {
 
 fn install_with_threshold(vm: &mut Vm, config: CompileConfig, threshold: Option<u16>) {
     // @ref LLP 0029#3.3 — module entries and active returns can still point into the installed slabs
-    if vm.jit_engine_state.is_some() {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) || vm.jit_engine_state.is_some() {
         return;
     }
-    install_engine(vm, JitEngine::new(config), threshold);
+    let engine = JitEngine::new_with_heap(config, Some(&mut vm.heap));
+    install_engine(vm, engine, threshold);
 }
 
 fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
@@ -489,7 +480,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                         crate::arch::x86_64_baseline::compile(vm, mod_id, fn_id, &meta, &insts, previous)
                 {
                     let eng = vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?;
-                    let entry = eng.publish_code(&c.bytes)?;
+                    let entry = eng.publish_with_heap(&mut vm.heap, &c.bytes)?;
                     if probe && vm.modules[mod_id as usize].funcs[fn_id as usize].pad0 == 0 {
                         vm.modules[mod_id as usize].funcs[fn_id as usize].pad0 = ibex_vm::jit_rt::READ_PROBE;
                     }
@@ -636,9 +627,9 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         {
             #[cfg(target_arch = "x86_64")]
             if let Some(layout) = layout {
-                return training::publish(eng, mod_id, compiled, layout);
+                return training::publish(eng, &mut vm.heap, mod_id, compiled, layout);
             }
-            eng.publish_code(&compiled.bytes)
+            eng.publish_with_heap(&mut vm.heap, &compiled.bytes)
         }
         #[cfg(not(unix))]
         {
@@ -766,7 +757,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                                     );
                                 }
                                 let eng = vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?;
-                                return eng.publish_code(&c.bytes);
+                                return eng.publish_with_heap(&mut vm.heap, &c.bytes);
                             }
                             try_loop_region(vm, mod_id, fn_id, &insts, Some(osr_pc), env_stats);
                         }
@@ -784,7 +775,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             .and_then(|s| s.downcast_mut::<JitEngine>())?;
         #[cfg(unix)]
         {
-            eng.publish_code(&compiled.bytes)
+            eng.publish_with_heap(&mut vm.heap, &compiled.bytes)
         }
         #[cfg(not(unix))]
         {
@@ -830,6 +821,7 @@ pub fn runtime_jit_stats(vm: &Vm) -> Option<(usize, usize)> {
 #[cfg(all(test, unix, target_arch = "x86_64"))]
 mod tests {
     mod profitability;
+    mod slab_budget;
     use super::*;
     use ibex_compile::{CompileOptions, compile_source};
     use ibex_value::Value;

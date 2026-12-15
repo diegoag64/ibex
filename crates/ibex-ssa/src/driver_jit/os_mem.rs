@@ -6,11 +6,14 @@ const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
 
 #[cfg(target_os = "linux")]
-const MAP_PRIVATE_ANON: i32 = 0x02 | 0x20;
+const MAPPING_FLAGS: Option<i32> = Some(0x02 | 0x20); // MAP_PRIVATE | MAP_ANONYMOUS
 #[cfg(target_os = "macos")]
-const MAP_PRIVATE_ANON: i32 = 0x0002 | 0x1000 | 0x0800; // MAP_PRIVATE | MAP_ANON | MAP_JIT
+const MAPPING_FLAGS: Option<i32> = Some(0x0002 | 0x1000 | 0x0800); // MAP_PRIVATE | MAP_ANON | MAP_JIT
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const MAPPING_FLAGS: Option<i32> = None;
 
 unsafe extern "C" {
+    fn getpagesize() -> core::ffi::c_int;
     fn mmap(
         addr: *mut c_void,
         len: usize,
@@ -28,17 +31,40 @@ unsafe extern "C" {
 }
 
 pub struct ExecSlab {
-    pub ptr: *mut u8,
+    ptr: *mut u8,
     pub len: usize,
-    pub used: usize,
+    used: usize,
+    page_size: usize,
 }
 
 // SAFETY: Each `ExecSlab` is owned exclusively by a single single-threaded `Vm`.
 unsafe impl Send for ExecSlab {}
 
+fn host_page_size() -> Option<usize> {
+    static PAGE_SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    MAPPING_FLAGS?;
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: getpagesize takes no arguments and returns a process-wide constant.
+        usize::try_from(unsafe { getpagesize() })
+            .ok()
+            .filter(|&size| size > 0)
+    })
+}
+
+// @ref LLP 0029#3.3 — each publication owns whole protection pages until retirement
+fn page_span(bytes: usize, page_size: usize) -> Option<usize> {
+    bytes.max(1).checked_next_multiple_of(page_size)
+}
+
 impl ExecSlab {
+    pub fn allocation_size(min_cap: usize) -> Option<usize> {
+        page_span(min_cap.max(super::SLAB_GRANULARITY), host_page_size()?)
+    }
+
     pub fn alloc_empty(min_cap: usize) -> Result<Self, String> {
-        let cap = (min_cap.max(super::SLAB_GRANULARITY) + 4095) & !4095;
+        let flags = MAPPING_FLAGS.ok_or("unsupported JIT host")?;
+        let page_size = host_page_size().ok_or("invalid host page size")?;
+        let cap = Self::allocation_size(min_cap).ok_or("JIT slab size overflow")?;
         let raw = unsafe {
             mmap(
                 core::ptr::null_mut(),
@@ -51,7 +77,7 @@ impl ExecSlab {
                 {
                     PROT_READ | PROT_WRITE
                 },
-                MAP_PRIVATE_ANON,
+                flags,
                 -1,
                 0,
             )
@@ -63,6 +89,7 @@ impl ExecSlab {
             ptr: raw as *mut u8,
             len: cap,
             used: 0,
+            page_size,
         })
     }
 
@@ -72,7 +99,7 @@ impl ExecSlab {
     /// page(s) transition once `RW -> RX` (`mprotect` only on the newly-written pages,
     /// amortizing `mmap` syscalls across `64 KiB` slabs!).
     pub fn try_publish_pages(&mut self, code: &[u8]) -> Option<IbexAotFn> {
-        let need = (code.len().max(1) + 4095) & !4095;
+        let need = page_span(code.len(), self.page_size)?;
         if self.used.checked_add(need)? > self.len {
             return None;
         }
@@ -106,5 +133,34 @@ impl Drop for ExecSlab {
             self.ptr = core::ptr::null_mut();
             self.len = 0;
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds_to_whole_host_pages() {
+        for page in [4096, 16384, 65536] {
+            assert_eq!(page_span(0, page), Some(page));
+            assert_eq!(page_span(page, page), Some(page));
+            assert_eq!(page_span(page + 1, page), Some(2 * page));
+            assert_eq!(page_span(usize::MAX, page), None);
+        }
+        let page = host_page_size().unwrap();
+        assert_eq!(ExecSlab::allocation_size(usize::MAX), None);
+        assert!(ExecSlab::allocation_size(1).unwrap().is_multiple_of(page));
+    }
+
+    #[test]
+    fn consecutive_publications_occupy_disjoint_host_pages() {
+        let page = host_page_size().unwrap();
+        let mut slab = ExecSlab::alloc_empty(2 * page).unwrap();
+        let first = slab.try_publish_pages(&[0]).unwrap() as usize;
+        let second = slab.try_publish_pages(&[0]).unwrap() as usize;
+        assert!(first.is_multiple_of(page));
+        assert_eq!(second - first, page);
+        assert_eq!(slab.used, 2 * page);
     }
 }

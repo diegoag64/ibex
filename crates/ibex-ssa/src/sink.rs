@@ -209,7 +209,7 @@ pub fn run_allocation_sinking(hir: &mut HirFunction) -> usize {
 
 /// Recognize pure `Uint8Array` horizontal sum loops (`for (let i = 0; i < buf.length; i++) sum += buf[i]`)
 /// after `narrow_counted_i32_loops` + `promote_gc_free_ta_loops` and vectorize them to a single
-/// `SumU8RangeFast { data_ptr, len, deopt }` (16B/iter SSE2 `psadbw`, gated on `fuel_remaining_u64 == u64::MAX`!).
+/// SSE2 sum when all taken backedges fit before the next dispatch poll.
 pub fn vectorize_u8_sum_loops(hir: &mut HirFunction) {
     hir.recompute_preds();
     let n = hir.blocks.len();
@@ -354,7 +354,7 @@ pub fn vectorize_u8_sum_loops(hir: &mut HirFunction) {
                 continue;
             };
             // Replace `bi`'s body with ONE `SumU8RangeFast { data_ptr: dp, len: len_v, deopt: deopt_id }`
-            // jumping straight to `else_bb`! (If fuel-limited, `SumU8RangeFast` deopts cleanly to `bi.bc_pc` with exact `idx=0, sum=0`!).
+            // jumping to the exit. A short slice replays at the loop entry before consuming any ticks.
             let bc_pc = hir.blocks[bi].bc_pc;
             for &iid in &hir.blocks[bi].insts {
                 hir.insts[iid.0 as usize].dead = true;
@@ -367,6 +367,7 @@ pub fn vectorize_u8_sum_loops(hir: &mut HirFunction) {
                 HirOp::SumU8RangeFast {
                     data_ptr: dp,
                     len: len_v,
+                    final_backedge: false,
                     deopt: deopt_id,
                 },
             );
@@ -460,13 +461,19 @@ pub fn vectorize_u8_sum_loops(hir: &mut HirFunction) {
             let mut add_info = None;
             let mut inc_info = None;
             let mut ok_body = true;
+            let mut saw_backedge_poll = false;
             for &iid in &hir.blocks[body_i].insts {
                 let inst = &hir.insts[iid.0 as usize];
                 if inst.dead {
                     continue;
                 }
                 match inst.op {
-                    HirOp::GuardBounds { .. } | HirOp::FuelCheck { .. } => {}
+                    HirOp::GuardBounds { .. } => {}
+                    HirOp::FuelCheck { target_pc, .. }
+                        if !saw_backedge_poll && target_pc == hir.blocks[bi].bc_pc =>
+                    {
+                        saw_backedge_poll = true;
+                    }
                     HirOp::LoadTaElemFast { data_ptr, idx, kind: 0 }
                         if load_info.is_none() && idx == idx_v =>
                     {
@@ -488,7 +495,7 @@ pub fn vectorize_u8_sum_loops(hir: &mut HirFunction) {
                     }
                 }
             }
-            if !ok_body {
+            if !ok_body || !saw_backedge_poll {
                 continue;
             }
             let (Some((elem_v, dp)), Some((new_sum, add_a, add_b)), Some(next_idx)) =
@@ -584,6 +591,7 @@ pub fn vectorize_u8_sum_loops(hir: &mut HirFunction) {
                 HirOp::SumU8RangeFast {
                     data_ptr: dp,
                     len: len_v,
+                    final_backedge: true,
                     deopt: deopt_id,
                 },
             );
@@ -925,4 +933,73 @@ pub(crate) fn osr_reduction(hir: &HirFunction, bi: usize) -> Option<OsrReduction
         period_mask: (period / stride).saturating_sub(1),
         mean_per_backedge: mean * f64::from(stride),
     })
+}
+
+#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[test]
+fn whole_byte_sums_preserve_dispatch_ticks_and_polling() {
+    use crate::{CompileConfig, driver_jit::install_runtime_jit};
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{Vm, VmConfig, VmError};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    let src = r#"
+        function sum(a) {
+            let s = 0;
+            for (let i = 0; i < a.length; i++) s += a[i];
+            return s;
+        }
+        let short = new Uint8Array(33);
+        short[0] = 9; short[32] = 5;
+        let long = new Uint8Array(60000);
+        long[0] = 4; long[59999] = 7;
+        let total = 0;
+        for (let i = 0; i < 12; i++) total += sum(short);
+        print("ready");
+        total + sum(long);
+    "#;
+    let bc = compile_source(src, &CompileOptions::default()).unwrap();
+    let run = |jit, fuel_budget, interrupt| {
+        let mut vm = Vm::new(VmConfig { fuel_budget, ..VmConfig::default() }).unwrap();
+        if jit {
+            install_runtime_jit(&mut vm, CompileConfig::default(), 3);
+            // Exercise callable function entry, separately from the OSR prefix.
+            vm.jit_osr_hook = None;
+        }
+        let polls = Arc::new(AtomicU32::new(0));
+        let ready = Arc::new(AtomicBool::new(false));
+        let armed = ready.clone();
+        vm.print_sink = Some(Box::new(move |_| armed.store(true, Relaxed)));
+        let count = polls.clone();
+        vm.set_preempt_check(Some(Box::new(move || {
+            if ready.load(Relaxed) {
+                count.fetch_add(1, Relaxed);
+            }
+            interrupt && count.load(Relaxed) == 3
+        })));
+        let result = vm.run_module(bc.clone());
+        if jit {
+            let m = &vm.modules[0];
+            assert!(m.jit_fns[1].is_some());
+            let snap = crate::snapshot::FeedbackSnapshot::capture_live(&vm, 0, 1);
+            let mut cfg = CompileConfig::default();
+            cfg.build.skip_profitability = true;
+            let (hir, _, _) = crate::compile_function_detailed(&m.view(), 1, &snap, cfg).unwrap();
+            assert!(hir.insts.iter().any(|i| {
+                !i.dead && matches!(i.op, HirOp::SumU8RangeFast { .. })
+            }));
+        }
+        let answer = match result {
+            Ok(value) => Some(value.as_f64().unwrap()),
+            Err(VmError::BudgetExceeded) => None,
+            Err(error) => panic!("{error}"),
+        };
+        (answer, vm.fuel_spent(), polls.load(Relaxed))
+    };
+    for (fuel, interrupt) in [(u64::MAX, false), (u64::MAX, true), (70_000, false)] {
+        let expected = run(false, fuel, interrupt);
+        assert_eq!(expected.0, (!interrupt).then_some(179.0));
+        assert_eq!(run(true, fuel, interrupt), expected);
+    }
 }

@@ -424,8 +424,8 @@ pub enum HirOp {
     /// Direct raw-pointer `data_ptr[idx]` load after `LoadTaDataPtr` + `GuardBounds` -> unboxed `f64` (2 x86-64 instructions!).
     LoadTaElemFast { data_ptr: ValId, idx: ValId, kind: u8 },
     /// Vectorized SSE2 `psadbw` horizontal sum `sum(data_ptr[0..len])` for `Uint8Array` (`kind == 0`)!
-    /// Executes ONLY when `vm->fuel_remaining_u64 == u64::MAX` (unlimited fuel), else deopts to the exact scalar loop (`--step-fuel` 100% parity!).
-    SumU8RangeFast { data_ptr: ValId, len: ValId, deopt: u32 },
+    /// Charge the taken backedges within the current dispatch slice, or replay at loop entry.
+    SumU8RangeFast { data_ptr: ValId, len: ValId, final_backedge: bool, deopt: u32 },
     /// Store `ta[idx] = val` into a guarded `TypedArray`.
     StoreTypedArrayElem { ta: ValId, idx: ValId, val: ValId, kind: u8, deopt: u32 },
     /// Direct raw-pointer `data_ptr[idx] = val` store after `LoadTaDataPtr` + `GuardBounds`.
@@ -915,8 +915,8 @@ impl HirOp {
             | Self::LoadTypedArrayElem { .. }
             | Self::DataViewGetU8 { .. }
             | Self::DataViewGetU16Be { .. }
-            | Self::DataViewGetF64Be { .. }
-            | Self::SumU8RangeFast { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
+            | Self::DataViewGetF64Be { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
+            Self::SumU8RangeFast { .. } => Effect::READ_ARR.union(Effect::CONTROL).union(Effect::MAY_DEOPT),
             Self::StorePackedDoubleElem { .. }
             | Self::StoreIntegerElem { .. }
             | Self::StoreTypedArrayElem { .. }

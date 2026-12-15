@@ -210,21 +210,22 @@ mod tests {
 
     #[test]
     fn captured_switch_includes_first_literal_and_preserves_duplicate_order() {
+        // Match a generated key length to keep the duplicate in the linear comparison chain.
         check(
             r#"
             function make(a,b) {
                 return function select(k) {
                     switch(k) {
-                        case "aa": return a;
+                        case "key!": return a;
                         CASES
-                        case "aa": return 100;
+                        case "key!": return 100;
                         default: return b;
                     }
                 };
             }
             const f=make(3,4), g=make(5,6);
-            for(let i=0;i<20;i++) print(f("missing"),g("aa"),f("key13"));
-            print(f("a"+"a"),f(null),g(45),f("aa"),g("not here"));
+            for(let i=0;i<20;i++) print(f("missing"),g("key!"),f("key13"));
+            print(f("ke"+"y!"),f(null),g(45),f("key!"),g("not here"));
         "#,
         );
     }

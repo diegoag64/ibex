@@ -107,7 +107,7 @@ fn publish_regions(
         let Some((header, compiled)) = candidate else {
             continue;
         };
-        let Some(entry) = engine.publish_code(&compiled.bytes) else {
+        let Some(entry) = engine.publish_with_heap(&mut vm.heap, &compiled.bytes) else {
             break;
         };
         let table = m
