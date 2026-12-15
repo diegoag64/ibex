@@ -8,7 +8,6 @@
 
 use crate::analyze::{CountedLoop, analyze_function, is_aot_eligible};
 use crate::{direct_call, loop_opt_call};
-use ibex_bc::{verify_function, verify_module_header};
 use std::fmt::Write;
 
 #[derive(Clone, Debug)]
@@ -40,23 +39,28 @@ pub struct AotModuleReport {
 
 /// Analyze a verified `.ibc` module and produce a structured per-function AOT fast-path report.
 pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String> {
-    let view = verify_module_header(ibc_bytes).map_err(|e| e.to_string())?;
-    let nf = view.header.num_functions;
-    for id in 0..nf {
-        verify_function(&view, id).map_err(|e| e.to_string())?;
-    }
+    let module = crate::prepare_module(ibc_bytes, &crate::EmitOptions::default())?;
+    let view = &module.view;
+    let nf = module.nf;
     let mut functions = Vec::with_capacity(nf as usize);
     for id in 0..nf {
-        let fa = analyze_function(&view, id)?;
+        let uncompiled;
+        let fa = match &module.analyses[id as usize] {
+            Some(fa) => fa,
+            None => {
+                uncompiled = analyze_function(view, id)?;
+                &uncompiled
+            }
+        };
         let name = view
             .string_entry(fa.meta.name_str)
             .map(|s| String::from_utf8_lossy(s.raw).into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "<anonymous>".to_owned());
-        let aot_compiled = is_aot_eligible(&fa);
+        let aot_compiled = is_aot_eligible(fa);
         let is_fast_leaf = aot_compiled && fa.is_fast_leaf;
-        let is_pure_numeric_leaf = aot_compiled && loop_opt_call::is_pure_numeric_leaf(&fa);
-        let is_numeric_twin = aot_compiled && direct_call::analyze_numeric_twin(&fa).is_some();
+        let is_pure_numeric_leaf = aot_compiled && loop_opt_call::is_pure_numeric_leaf(fa);
+        let is_numeric_twin = aot_compiled && direct_call::analyze_numeric_twin(fa).is_some();
         let mut counted_loops: Vec<AotLoopEntry> = fa
             .counted_loops
             .iter()
@@ -72,13 +76,23 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
                 AotLoopEntry { pc, kind }
             })
             .collect();
-        let affine = crate::loop_opt::affine::plan_affine_loops(&fa);
+        let affine = crate::loop_opt::affine::plan_affine_loops(fa);
         if !affine.is_empty() {
             for top in affine.into_keys() {
                 counted_loops.push(AotLoopEntry {
                     pc: fa.insts[top].pc,
                     kind: "affine_array",
                 });
+            }
+            counted_loops.sort_by_key(|lp| (lp.pc, lp.kind));
+        }
+
+        if module.compiled[id as usize]
+            && !crate::emit::frame_backed(view, fa)
+            && (nf <= 96 || fa.meta.code_len <= 128)
+        {
+            for chunk in crate::emit::loop_fast::plan(&module, fa, "ibex_aot") {
+                counted_loops.push(AotLoopEntry { pc: chunk.pc, kind: chunk.kind });
             }
             counted_loops.sort_by_key(|lp| (lp.pc, lp.kind));
         }
