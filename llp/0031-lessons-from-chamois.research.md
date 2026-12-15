@@ -375,6 +375,44 @@ There were zero in-place writes with 32,768 mixed rows for 75 passes, a Date.now
 
 Feed, shop, vehicle, logs, pipeline and dashboard emitted no record loop. The paired median process CPU cost increased by at most 3.7% in this set. One millisecond on the short pipeline and logs runs exceeded 5% on one CPU each. Both had zero median paired change in 35-pair repeats on each CPU. At ten times the work, pipeline took 2.8–4.2% longer and vehicle 1.2–1.7% longer over 15 pairs per CPU. Logs took 2.1–2.8% less time over 13 pairs per CPU. We draw no application speedup conclusion. GNU size text grew by 12,840–12,904 bytes in those six binaries, 14,632 bytes for signals and 16,216 bytes for mixed points. See [the decision and additional checks](0031.020-record-number-storage.rfc.md#assessment).
 
+## Math and conditional updates on records
+
+**Keep [one unary Math operation or a plain reduction](0031.021-record-math.rfc.md#assessment) and [one conditional field update](0031.022-conditional-record-updates.rfc.md#assessment).** These extend the existing row planner separately. The Math case can only start with a global load. The conditional case permits no calls. The programs in each trial therefore exercise only one extension.
+
+We first measured against 0af7019. After other AOT changes landed we rebuilt both compilers against 287f433 with [the same settings](#measurement-and-controls) and byte-identical runtime archives. The 50 comparisons used 11 alternating pairs per CPU. CPU 6 had variable host load during the short runs, including a 28% loss for a replaced method. We repeated all the new short cases on that CPU with 15 pairs, including the controls. The replaced-method loss fell to 0% and stayed below 1% in the long repeats. We use that repeat for the short Math and read-only cases on CPU 6. After moving publication inside the branch we reran the conditional workloads and controls in 11 alternating pairs per CPU. The Math and plain reduction executables stayed byte-identical. Two long credit runs on CPU 10 overlapped a separate build. They saved 62% and 78%. The table uses 11 fresh pairs after that build finished. All checksums and total fuel matched. Times are median in-program milliseconds. Savings are median paired changes on each CPU. Text growth is in bytes.
+
+| Workload | CPU 6, before → after | CPU 10, before → after | Time saved | Text growth |
+|---|---:|---:|---:|---:|
+| Sum lengths | 38 → 4 | 39 → 4 | 89–90% | 2,944 |
+| Floor and update | 58 → 18 | 59 → 18 | 69% | 8,192 |
+| Sum absolute differences | 29 → 3 | 29 → 3 | 89–90% | 2,624 |
+| Sum x + y | 19 → 3 | 19 → 3 | 84% | 832 |
+| Sum squared lengths | 28 → 3 | 29 → 3 | 89–90% | 832 |
+| Positive credits | 40 → 13 | 40 → 12 | 66.7–70.0% | 4,032 |
+| Fractional credits | 54 → 14 | 56 → 15 | 73.2–74.1% | 3,968 |
+| Long lengths | 103 → 12 | 104 → 12 | 88–89% | 2,944 |
+| Long floor | 156 → 47 | 156 → 47 | 70% | 8,192 |
+| Long positive credits | 106 → 32 | 107 → 33 | 69.2–69.5% | 4,032 |
+| Long fractional credits | 144 → 36 | 150 → 38 | 74.8–75.0% | 3,968 |
+
+Use [the same point and account harness](#measurement) with one warmup, then 850 passes or 2,300 for long runs. For lengths sum `Math.sqrt(p.x*p.x + p.y*p.y)`. Omit the square root for squared lengths. For floor replace just the x update with `p.x = Math.floor(p.x + p.dx)`. For the difference sum use `Math.abs(p.y - p.x + 300.125)`. Substituting ceil, trunc, round and floor saved 68–81%. For credits use `if (p.delta > 0) p.balance += p.delta` and sum every balance. For fractional credits start balances at j + 500.25 and multiply each delta by 0.125.
+
+### Comparison with Chamois
+
+In 12 rounds on CPU 8 we rotated the order of the old and new Ibex builds and Chamois 0.3.0 Linux AOT. We also ran Node as an independent checksum reference. Chamois still leads on floor. The credit row uses a fresh rotation after moving the write inside the branch.
+
+| Program | Ibex before | Ibex after | Chamois |
+|---|---:|---:|---:|
+| Lengths | 38 | 4 | 7 |
+| Floor and update | 59 | 18 | 15 |
+| Positive credits | 40 | 12 | 13 |
+| Sum x + y | 19 | 3 | 20 |
+| Squared lengths | 28 | 3 | 40 |
+
+We excluded a compound filter from timing comparisons. With the same points and `if (p.x > 350 && p.y < 400) sum += p.x + p.y`, Node, the Ibex interpreter and both Ibex AOT builds returned 659,078,950. Chamois returned 698,348,950. Ibex emitted identical scalar C for this case.
+
+The vehicle, shop, logs, feed, pipeline and dashboard executables were byte-identical before and after. No new path fired there. The evidence supports a benefit for these loops on this host. It does not establish an application or phone speedup.
+
 ## What remains worth borrowing
 
 An earlier recheck against main at 98e4bf4 includes the independently landed [numeric store work](0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md#51-design). The [mixed point update](0031.010-numeric-field-updates.rfc.md#assessment) took 59 ms on 0f8a96a, 53 ms with this combined revision and 12 ms on Chamois. Medians cover 12 rotating rounds on CPU 8 with identical checksums. There is no new arithmetic guard in this loop. These results do not isolate the effect of the store work.
@@ -387,5 +425,5 @@ The guarded loops and temporary ownership of record cells address the numeric ga
 | Arrays, JSON and startup | Keep [the original JSON and reduction work](0008-chamois-inspired-fast-paths.rfc.md), [numeric storage and loop guards](#release-results) and [callback changes](#array-callback-results). Reopen cold cache deferral or a larger key predictor only on a measurable boot or collision cost. |
 | Checkpoints and branches | [The agent trials](#checkpoints-and-array-follow-ups) favor reusing a semi-space and restoring once. A different memory mapping needs a real fork workload that amortizes it. [Literal comparison and record trials](#dispatch-and-record-updates) separate wins from proposals that missed their gates. |
 | AOT loops | [Typed transforms](#typed-array-transform-trials) and [store conversion](#conversion-experiments) pay on arithmetic kernels. More index shapes require an actual hot loop. Chamois [rolls back private allocations in speculative loops](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/AllocLoopOpt.swift#L5-L24). Extending Ibex's existing leaf rollback to whole iterations needs an allocation-heavy application and proof that no published mutation or pause can be lost. |
-| Numeric calls and records | Keep the [loop specializations](#two-guarded-loop-experiments) and [short-lived number storage](#reusing-numeric-record-storage). Investigate a longer ownership lifetime only if an application repeatedly loses reuse at refills or copies. Chamois still leads on mixed points. |
+| Numeric calls and records | Keep the [loop specializations](#two-guarded-loop-experiments), [short-lived number storage](#reusing-numeric-record-storage), and [Math and conditional record loops](#math-and-conditional-updates-on-records). Investigate a longer ownership lifetime only if an application repeatedly loses reuse at refills or copies. Chamois still leads on mixed points. |
 | Platform integration | A separate JSI compatibility layer falls outside [the project scope](../rules/NOT-DOING.md). No mobile performance conclusion follows from the Linux data. |
