@@ -34,6 +34,50 @@ pub(super) fn check_http_client(name: &str, script: &str, expected: &str) {
     }
 }
 
+// @ref LLP 0019.003#53-http2-client — clean peer shutdown must not
+// overtake the last body or reset in the client's VM queue.
+#[test]
+fn http2_client_drains_replies_before_session_close() {
+    check_http_client(
+        "session-end.mjs",
+        r#"import {createServer,connect} from 'node:http2';
+import {once} from 'node:events';
+import assert from 'node:assert/strict';
+const guard = setTimeout(()=>process.exit(2),10000);
+for (const mode of ['payload','empty','destroy']) {
+  for (let i=0; i<8; i++) {
+    const server = createServer((req,res)=>{
+      const session = req.stream.session;
+      res.on('finish',()=>session.close());
+      if (mode === 'destroy') res.destroy();
+      else res.end(mode === 'payload' ? 'reply' : '');
+    });
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    const session = connect('http://127.0.0.1:'+server.address().port);
+    const closed = once(session,'close');
+    const req = session.request();
+    const events = [];
+    let body = '';
+    if (mode === 'payload') req.pause();
+    req.on('response',headers=>{
+      events.push(headers[':status']);
+      if (mode === 'payload') setImmediate(()=>req.resume());
+    });
+    req.on('data',chunk=>{ body += chunk; });
+    req.on('end',()=>{ events.push('end'); session.close(); });
+    await closed;
+    assert.deepEqual(events,mode === 'destroy' ? ['end'] : [200,'end']);
+    assert.equal(body,mode === 'payload' ? 'reply' : '');
+    await new Promise(done=>server.close(done));
+  }
+}
+clearTimeout(guard);
+console.log('ok');"#,
+        "ok\n",
+    );
+}
+
 // @ref LLP 0019.003#47-node-and-web-streams — a router can consume an
 // IncomingMessage through the Fetch API and tee the body for middleware.
 #[test]

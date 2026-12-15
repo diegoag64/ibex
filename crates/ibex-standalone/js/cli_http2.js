@@ -349,7 +349,15 @@ export function init(host, handle) {
         this.alpnProtocol = this.encrypted ? "h2" : "h2c";
         this.emit("connect", this);
       } else if (kind === "error") this.destroy(failure(value));
-      else if (kind === "close") this.destroy();
+      else if (kind === "close") {
+        // The transport drained its response tasks. A paused reader may
+        // still hold the final bytes in JS. Let it consume them and emit
+        // end before closing the session. Unassigned requests cannot run.
+        for (const stream of this._streams) {
+          if (stream.pending) stream.destroy(error("ERR_HTTP2_STREAM_CANCEL","Session closed"));
+        }
+        this.close();
+      }
     }
     request(headers = {}, options = {}) {
       if (this.closed || this.destroyed) throw error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");

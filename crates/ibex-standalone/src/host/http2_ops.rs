@@ -183,8 +183,10 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     post(&tx, id, Notice::Connect);
     // Polling the transport must continue while the peer's concurrent stream limit
     // stalls ready(). Start streams in submission order and drive the bodies independently.
+    let mut streams = tokio::task::JoinSet::new();
     let start = async {
         while let Some(mut open) = requests.recv().await {
+            while streams.try_join_next().is_some() {}
             tokio::select! {
                 biased;
                 _ = &mut open.reset => continue,
@@ -193,7 +195,7 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             match client.send_request(open.request, open.end) {
                 Ok((response, mut send)) => {
                     let tx = tx.clone();
-                    tokio::spawn(async move {
+                    streams.spawn(async move {
                         let id = open.id;
                         post(&tx, id, Notice::Ready(send.stream_id().as_u32()));
                         let io = async {
@@ -225,6 +227,13 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         result = &mut driver => result?,
         result = start => result?,
     }
+    // @ref LLP 0019.003#53-http2-client — GOAWAY and the final
+    // response may arrive together. Queue every per-stream terminal
+    // event before reporting a clean session close to the VM.
+    drop(requests);
+    drop(client);
+    drop(driver);
+    while streams.join_next().await.is_some() {}
     Ok(())
 }
 
