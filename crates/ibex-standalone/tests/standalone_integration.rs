@@ -149,8 +149,15 @@ child.stdout.setEncoding("utf8");
 child.stdout.on("data", (d) => {{ childOut += d; }});
 child.stdin.end("piped-async-ok");
 
-setTimeout(() => {{
+const timerDone = new Promise(resolve => setTimeout(() => {{
   events.push("TIMER_OK");
+  resolve();
+}}, 25));
+Promise.all([
+  timerDone,
+  new Promise(resolve => rl.on("close", resolve)),
+  new Promise(resolve => child.on("close", resolve)),
+]).then(() => {{
   globalThis.__test_out = JSON.stringify({{
     lockedOk,
     enoentCode,
@@ -171,7 +178,7 @@ setTimeout(() => {{
     childOut,
   }});
   fs.rmSync(dir, {{ recursive: true, force: true }});
-}}, 25);
+}});
 "#,
         missing_path = sample.to_string_lossy(),
         tmp_prefix = tmp.join("sub-").to_string_lossy(),
