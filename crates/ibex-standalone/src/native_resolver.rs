@@ -81,6 +81,7 @@ pub(crate) enum GraphMode {
         extra: Vec<String>,
         module_sync: bool,
         typescript: bool,
+        preserve_symlinks: bool,
     },
     Hooks(HookGraph),
 }
@@ -124,8 +125,8 @@ struct StandaloneResolver {
 impl StandaloneResolver {
     fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode, no_cache: bool, mode: GraphMode) -> Self {
         let (esm_resolver, cjs_resolver) = match &mode {
-            GraphMode::Runtime { extra, module_sync, typescript, .. } => {
-                resolvers_with_conditions(true, *module_sync, None, extra, *typescript)
+            GraphMode::Runtime { extra, module_sync, typescript, preserve_symlinks, .. } => {
+                resolvers_with_conditions(true, *module_sync, None, extra, *typescript, *preserve_symlinks)
             }
             _ => build_resolvers(!matches!(mode, GraphMode::Closed)),
         };
@@ -406,13 +407,16 @@ fn preprocess_source(raw: &str) -> String {
     }
 }
 
-fn classify_module_format(path: &Path, module_type: Option<ModuleType>) -> ModuleFormat {
+fn classify_module_format(path: &Path, module_type: Option<ModuleType>, source: bool) -> ModuleFormat {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("json") => return ModuleFormat::Json,
+        // @ref LLP 0019.003#6-source-loader — source .ts follows .js
+        // package type and syntax detection. Closed builds still use ESM.
+        Some("ts") if source => {}
         Some("mjs" | "mts" | "ts" | "tsx") => return ModuleFormat::Esm,
         Some("cjs" | "cts") => return ModuleFormat::Cjs,
         _ => {}
@@ -590,12 +594,13 @@ impl StandaloneResolver {
                 .map_err(|e| ResolveError::new(format!("cannot read entry: {e}")))?;
             // Resolve the entry's package type too, without redirecting an explicit .js
             // entry to a .ts sibling via the import resolver's extension aliases.
-            let module_type = if self.entry_canon.extension().is_some_and(|e| e == "js") {
+            let source = self.source_loader().is_some();
+            let module_type = if self.entry_canon.extension().is_some_and(|e| e == "js" || (source && e == "ts")) {
                 self.esm_resolver
                     .resolve_file(&self.entry_canon, spec)
                     .ok()
                     .and_then(|r| {
-                        if self.source_loader().is_some() {
+                        if source {
                             package_type(&r)
                         } else {
                             r.module_type()
@@ -607,7 +612,7 @@ impl StandaloneResolver {
             let fmt = if self.typescript_disabled_for(&self.entry_canon) {
                 ModuleFormat::Unambiguous
             } else {
-                classify_module_format(&self.entry_canon, module_type)
+                classify_module_format(&self.entry_canon, module_type, source)
             };
             let src = preprocess_source(&raw);
             self.total_source_bytes += src.len();
@@ -838,8 +843,11 @@ throw err;"#
             }
         };
 
-        let resolved_path = fs::canonicalize(resolution.path())
-            .unwrap_or_else(|_| resolution.path().to_path_buf());
+        let resolved_path = if resolver.options().symlinks {
+            fs::canonicalize(resolution.path()).unwrap_or_else(|_| resolution.path().to_path_buf())
+        } else {
+            resolution.path().to_path_buf()
+        };
         let package_id = resolution
             .package_json()
             .and_then(|pj| pj.name().map(ToOwned::to_owned))
@@ -946,7 +954,7 @@ throw err;"#
         } else {
             resolution.module_type()
         };
-        let format = classify_module_format(&resolved_path, kind);
+        let format = classify_module_format(&resolved_path, kind, self.source_loader().is_some());
 
         // @ref LLP 0019.003#6-source-loader — a bundler hint cannot
         // suppress execution of a source import, including CLI bootstraps.
@@ -1029,7 +1037,9 @@ pub(crate) fn compile_graph(
     no_cache: bool,
     mode: GraphMode,
 ) -> Result<NativeCompileResult, NativeCompileError> {
-    let entry_canon = if matches!(mode, GraphMode::Hooks(_)) {
+    // @ref LLP 0019.003#6-source-loader — the live loader already chose
+    // the identity. The main script and its dependencies can differ here.
+    let entry_canon = if matches!(mode, GraphMode::Hooks(_) | GraphMode::Runtime { .. }) {
         entry.to_path_buf()
     } else {
         fs::canonicalize(entry)
@@ -1201,9 +1211,12 @@ fn compile_inline_entry(
     let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, mode);
     resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
     if let Some(ref options) = command {
+        // @ref LLP 0019.003#6-source-loader — even --print can acquire
+        // symlink settings from an env file after command compilation.
+        resolver.eager_bytes = 0;
         resolver.inline_format = Some(options.format);
         (resolver.esm_resolver, resolver.cjs_resolver) =
-            resolvers_with_conditions(true, options.module_sync, None, options.conditions, options.strip_types);
+            resolvers_with_conditions(true, options.module_sync, None, options.conditions, options.strip_types, false);
     }
     let opts = CompileOptions {
         is_typescript: command.is_none_or(|options| options.input_typescript && options.strip_types),

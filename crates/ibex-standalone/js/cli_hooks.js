@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#6-source-loader — trusted file runs only. Synchronous
 // hooks run in the caller's realm. Asynchronous hooks live in a private worker.
-export function init(load, inspectModule) {
+export function init(inspectModule) {
   const {URL} = globalThis;
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const {modules, proc, Buffer, pathResolve, pathDirname, pathToFileURL, fileURLToPath} = ctx;
@@ -48,7 +48,7 @@ export function init(load, inspectModule) {
     if (file && file.protocol !== "file:") return {url:file.href};
     const filename = fileURLToPath(file || parent);
     const dir = filename.endsWith("/") ? filename : pathDirname(filename);
-    const resolved = load(dir, file ? fileURLToPath(file) : spec, !require, conditions);
+    const resolved = ctx.resolveHookPath(dir, file ? fileURLToPath(file) : spec, !require, conditions, !parentURL);
     if (!resolved) {
       const error = failure("ERR_MODULE_NOT_FOUND", "Cannot find module '" + spec + "' imported from " + parent);
       if (file) error.url = file.href;

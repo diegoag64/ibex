@@ -56,8 +56,13 @@ fn warning_switch(flag: &str) -> bool {
         | "throw-deprecation" | "trace-deprecation"))
 }
 
+fn symlink_switch(flag: &str) -> bool {
+    matches!(flag, "--preserve-symlinks" | "--no-preserve-symlinks"
+        | "--preserve-symlinks-main" | "--no-preserve-symlinks-main")
+}
+
 pub(super) fn source_switch(flag: &str) -> bool {
-    warning_switch(flag) || report_switch(flag)
+    warning_switch(flag) || report_switch(flag) || symlink_switch(flag)
         || require_module_flag(flag).is_some() || strip_types_flag(flag).is_some()
 }
 
@@ -190,11 +195,11 @@ pub(super) fn parse_preload(
     Ok(())
 }
 
-pub(super) fn virtual_entry(path: &Path, opts: &RunOpts) -> bool {
-    opts.bundler != BundlerMode::Bun
-        && needs_loader_start(&opts.preloads)
-        && matches!(path.try_exists(), Ok(false))
-        && (path.extension().is_some() || !path.with_extension("js").is_file())
+pub(super) fn needs_entry_lookup(metadata: &std::io::Result<fs::Metadata>) -> bool {
+    match metadata {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 pub(super) fn entry_label(path: &Path) -> String {
@@ -210,9 +215,11 @@ pub(super) fn loader_start() -> Vec<u8> {
 
 pub(super) fn needs_loader_start(flags: &[String]) -> bool {
     env::var_os("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
+        || env::var_os("NODE_PRESERVE_SYMLINKS").is_some_and(|v| v == "1")
+        || env::var_os("NODE_PRESERVE_SYMLINKS_MAIN").is_some_and(|v| v == "1")
         || !require_module_enabled(flags)
         || !strip_types_enabled(flags)
-        || flags.iter().any(|flag| preload_option(flag) || flag.starts_with("--env-file"))
+        || flags.iter().any(|flag| preload_option(flag) || flag.starts_with("--env-file") || symlink_switch(flag))
 }
 
 pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
@@ -309,7 +316,8 @@ pub(super) fn report_thrown(vm: &Vm) {
             code,
             "ERR_REQUIRE_ASYNC_MODULE" | "ERR_REQUIRE_CYCLE_MODULE" | "ERR_REQUIRE_ESM"
                 | "ERR_INVALID_URL" | "ERR_UNSUPPORTED_RESOLVE_REQUEST" | "ERR_INVALID_MODULE_SPECIFIER"
-                | "ERR_MODULE_NOT_FOUND" | "ERR_PACKAGE_PATH_NOT_EXPORTED"
+                | "ERR_MODULE_NOT_FOUND" | "MODULE_NOT_FOUND" | "ERR_INVALID_PACKAGE_CONFIG"
+                | "ERR_PACKAGE_PATH_NOT_EXPORTED"
                 | "ERR_UNKNOWN_FILE_EXTENSION" | "ERR_UNKNOWN_MODULE_FORMAT"
                 | "ERR_INVALID_ARG_TYPE" | "ERR_INVALID_ARG_VALUE"
                 | "ERR_INVALID_RETURN_PROPERTY_VALUE" | "ERR_INVALID_RETURN_VALUE"

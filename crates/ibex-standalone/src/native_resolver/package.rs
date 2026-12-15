@@ -4,7 +4,7 @@ use oxc_resolver::{ModuleType, Resolution, ResolveError, ResolveOptions, Resolve
 use std::{fs, path::Path};
 
 pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
-    resolvers_with_conditions(source, source, None, &[], true)
+    resolvers_with_conditions(source, source, None, &[], true, false)
 }
 
 pub(crate) fn resolvers_with_conditions(
@@ -13,6 +13,7 @@ pub(crate) fn resolvers_with_conditions(
     conditions: Option<Vec<String>>,
     extra: &[String],
     typescript: bool,
+    preserve_symlinks: bool,
 ) -> (Resolver, Resolver) {
     let mut extensions: Vec<String> = vec![
         ".ts".into(),
@@ -79,7 +80,7 @@ pub(crate) fn resolvers_with_conditions(
         main_fields: import_fields,
         extensions: extensions.clone(),
         extension_alias: extension_alias.clone(),
-        symlinks: true,
+        symlinks: !preserve_symlinks,
         module_type: true,
         ..ResolveOptions::default()
     });
@@ -98,7 +99,7 @@ pub(crate) fn resolvers_with_conditions(
         main_fields: require_fields,
         extensions,
         extension_alias,
-        symlinks: true,
+        symlinks: !preserve_symlinks,
         module_type: true,
         ..ResolveOptions::default()
     });

@@ -59,13 +59,13 @@ fn c8_c12_c13_c14_cli_error_codes_and_guards() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // C14: missing file exits with code 2 (EXIT_USAGE_OR_IO), not compile error 7.
+    // @ref LLP 0019.003#6-source-loader — missing mains throw in the live loader.
     let missing = td.path().join("does_not_exist.ts");
-    let out_missing = Command::new(ibex_bin())
-        .arg(&missing)
-        .output()
-        .expect("run missing");
-    assert_eq!(out_missing.status.code(), Some(2));
+    let out = Command::new(ibex_bin()).arg(&missing).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("MODULE_NOT_FOUND"));
+    let out = Command::new(ibex_bin()).args(["--bundler", "bun"]).arg(&missing).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
 
     // C14: corrupt IBC file exits with code 2 (EXIT_USAGE_OR_IO).
     let bad_ibc = td.path().join("corrupt.ibc");

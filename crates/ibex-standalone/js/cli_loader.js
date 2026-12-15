@@ -14,6 +14,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   delete ctx.command;
   const inline = command || workerEntry?.source !== undefined ? pathResolve(entry, "[eval1]") : undefined;
   const dataURL = workerEntry?.url;
+  // Remember the launch path before any preload can chdir or replace argv.
+  const fileEntry = !command && !workerEntry && !testArgv && proc.argv[1];
+  const requested = fileEntry ? pathResolve(fileEntry) : entry;
+  if (fileEntry) proc.argv[1] = requested;
   const lookup = proc.getBuiltinModule;
   Module._cache = Object.create(null);
   // Consume each precompiled initializer once. After eviction a real file may have changed.
@@ -163,7 +167,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const override = conditions == null ? undefined : Array.from(conditions);
     function search(dir,roots) {
       const path = nativeLoad(dir,spec,false,override,extra.length ? extra : undefined,
-        requireModule,roots,exts.length ? exts : undefined,typescript);
+        requireModule,roots,exts.length ? exts : undefined,typescript,isMain ? preserveMain : preserveSymlinks);
       if (path === null) {
         const name = spec.startsWith("node:") ? spec : "node:" + spec;
         throw Object.assign(new Error("ibex: unsupported Node built-in " + name),{code:"ERR_NOT_IMPLEMENTED"});
@@ -548,6 +552,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function parsePreloads(flags, environment = false, workerOverride = false) {
     const requires = [], loaders = [], imports = [], conditions = [], files = [];
     let heapMiB = 0;
+    let preserveSymlinks = proc.env.NODE_PRESERVE_SYMLINKS === "1";
+    let preserveMain = proc.env.NODE_PRESERVE_SYMLINKS_MAIN === "1";
     let sourceMaps = false, requireModule = true, typescript = true, updateSnapshots = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
@@ -556,6 +562,14 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         if (end >= i) { i = end; continue; }
       }
       if (flag === "--experimental-import-meta-resolve") continue;
+      if (flag === "--preserve-symlinks" || flag === "--no-preserve-symlinks") {
+        preserveSymlinks = flag === "--preserve-symlinks";
+        continue;
+      }
+      if (flag === "--preserve-symlinks-main" || flag === "--no-preserve-symlinks-main") {
+        preserveMain = flag === "--preserve-symlinks-main";
+        continue;
+      }
       const warning = ctx.warningOption(flags,i,false);
       if (warning >= i) { i = warning; continue; }
       if (flag === "--test-update-snapshots" && !environment) {
@@ -607,7 +621,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       else if (name === "--import") imports.push(spec);
       else requires.push(spec);
     }
-    return {requires, loaders, imports, conditions, sourceMaps, requireModule, typescript, files, heapMiB, updateSnapshots};
+    return {requires, loaders, imports, conditions, sourceMaps, requireModule, typescript, files,
+      heapMiB, updateSnapshots, preserveSymlinks, preserveMain};
   }
 
   // @ref LLP 0019.003#6-source-loader — split NODE_OPTIONS before
@@ -660,7 +675,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   if (ctx.standalone && !ctx.loaderPort) {
     try {
       const options = environmentOptions(startup.files);
-      if (options.length) {
+      if (options.length || startup.files.length) {
         flags = options.concat(inherited);
         startup = parsePreloads(flags);
       }
@@ -688,7 +703,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     if (command) proc._eval = command.source;
     ctx.forkExecArgv = () => proc.execArgv === explicit ? inherited : proc.execArgv;
   }
-  const {requireModule, typescript} = startup;
+  const {requireModule, typescript, preserveSymlinks, preserveMain} = startup;
+  ctx.resolveHookPath = (dir, spec, esm, conditions, main) =>
+    nativeLoad(dir,spec,esm,conditions,undefined,requireModule,undefined,undefined,typescript,
+      main ? preserveMain : preserveSymlinks);
   proc.features = Object.freeze({...proc.features,require_module:requireModule,typescript:typescript && "transform"});
   if (startup.sourceMaps) proc.setSourceMapsEnabled(true);
   const extra = ctx.extraConditions = Object.freeze(startup.conditions);
@@ -701,7 +719,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     startup = undefined;
   } else {
     if (ctx.loaderWorker) ctx.loaderFlags = flags.slice();
-    if (requireModule && !startup.requires.length && !startup.imports.length &&
+    if (requireModule && !preserveSymlinks && !preserveMain && !startup.requires.length && !startup.imports.length &&
         !startup.loaders.length && !extra.length) startup = undefined;
   }
   let hookSources;
@@ -719,7 +737,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     }
     try {
       return nativeLoad(path,input,mode,override,extra.length ? extra : undefined,
-        requireModule,undefined,undefined,typescript);
+        requireModule,undefined,undefined,typescript,preserveSymlinks);
     } finally { hookSources = previous; }
   }
 
@@ -746,9 +764,55 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const ext = modules["node:path"].extname(file);
     return ext !== ".mjs" && ext !== ".mts" && ctx.hasCustomLoader(file);
   }
+  // @ref LLP 0019.003#6-source-loader — a command names a path, never
+  // an installed package. Look for files before trying directory entries.
+  function resolveMain(filename) {
+    const path = pathResolve(filename);
+    function stat(file) { return statSync(file, {throwIfNoEntry:false}); }
+    function withExtension(base) {
+      for (const ext of Object.keys(extensions)) {
+        const candidate = base + ext;
+        if (stat(candidate)?.isFile()) return candidate;
+      }
+    }
+    function directory() {
+      const config = pathResolve(path, "package.json");
+      let target, declared;
+      if (stat(config)?.isFile()) {
+        const text = readFileSync(config, "utf8").replace(/^\uFEFF/, "");
+        let pkg;
+        try { pkg = parseJSON(text); }
+        catch {
+          throw Object.assign(new Error("Invalid package config " + config + "."),
+            {code:"ERR_INVALID_PACKAGE_CONFIG"});
+        }
+        if (typeof pkg?.main === "string" && pkg.main) {
+          declared = pkg.main;
+          target = pathResolve(path, declared);
+          if (stat(target)?.isFile()) return target;
+          const file = withExtension(target) || withExtension(pathResolve(target, "index"));
+          if (file) return file;
+        }
+      }
+      const index = withExtension(pathResolve(path, "index"));
+      if (target) {
+        if (!index) {
+          const err = missing(target);
+          err.message += '. Please verify that the package.json has a valid "main" entry';
+          throw Object.assign(err, {path:config,requestPath:path});
+        }
+        proc.emitWarning("Invalid 'main' field in '" + config + "' of '" + declared +
+          "'. Please either fix that or report it to the module author", "DeprecationWarning", "DEP0128");
+      }
+      return index;
+    }
+    const info = stat(path);
+    const file = info?.isFile() ? path : withExtension(path) || (info?.isDirectory() && directory());
+    if (!file) throw missing(path);
+    return preserveMain ? file : realpathSync(file);
+  }
   function executeUserEntryPoint(filename = proc.argv[1]) {
-    const file = load(proc.cwd(), pathResolve(filename), false);
-    if (!file) throw missing(filename);
+    const file = resolveMain(filename);
     if (Module._cache[file]) return;
     entry = file;
     main = resolvedEntryURL = undefined;
@@ -989,7 +1053,13 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       handle.watchEntry(flags ? start(flags, evaluate, !!dataURL || forcedModule, true) : evaluate());
       return;
     }
+    entry = requested;
     const evaluate = () => {
+      entry = resolveMain(entry);
+      if (hasEntryLoader(entry) || entry.endsWith(".json")) {
+        requireFile(entry, null);
+        return;
+      }
       if (!typescript && ctx.isTypeScriptFile(entry) && ctx.inModulePackage(entry))
         throw ctx.unknownExtension(entry);
       return load(entry, cachedFiles());
@@ -1006,7 +1076,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       throw Object.assign(new TypeError("Invalid module path with an encoded separator"),
         {code:"ERR_INVALID_MODULE_SPECIFIER"});
     const file = fileURLToPath(url);
-    if (!statSync(file, {throwIfNoEntry:false})?.isFile()) return url.href;
+    if (preserveSymlinks || !statSync(file, {throwIfNoEntry:false})?.isFile()) return url.href;
     const result = ctx.pathToFileURL(realpathSync(file));
     result.search = url.search;
     result.hash = url.hash;

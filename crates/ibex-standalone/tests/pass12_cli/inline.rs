@@ -25,6 +25,80 @@ fn run(dir: &TempDir, args: &[&str], input: Option<&str>) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+// @ref LLP 0019.003#6-source-loader — resolve the original argument as a
+// filesystem path after preloads. Only the selected file is a cache key.
+#[test]
+fn launch_directory_and_file_candidates_keep_the_requested_argument() {
+    let dir = TempDir::new("main-lookup");
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    fs::create_dir_all(dir.path().join("app/lib")).unwrap();
+    write("app/package.json", r#"{"main":"lib","exports":"./missing.js"}"#);
+    write("app/lib/index.js", r#"
+const assert = require('node:assert/strict');
+assert.equal(process.argv[1], process.cwd() + "/app");
+assert.equal(require.main, module);
+assert.equal(require.cache[__filename], module);
+console.log(module.id, process.argv[2]);
+"#);
+    assert_eq!(run(&dir, &["./app/lib/../", "arg"], None), ". arg\n");
+    write("app.js", "console.log('file')");
+    assert_eq!(run(&dir, &["app/"], None), "file\n");
+    write("package.json", r#"{"type":"module","main":"start.here"}"#);
+    write("start.here.js", "console.log(import.meta.main, process.argv[1] === process.cwd())");
+    assert_eq!(run(&dir, &["."], None), "true true\n");
+    write("pre.cjs", "require.extensions['.custom'] = m => console.log(m.id)");
+    write("cli.custom", "invalid JS");
+    assert_eq!(run(&dir, &["-r", "./pre.cjs", "cli"], None), ".\n");
+    write("app/lib/plain.ts", "const value: number = 42; console.log(value, module === require.main)");
+    assert_eq!(run(&dir, &["app/lib/plain.ts"], None), "42 true\n");
+    for request in ["missing.mjs", "app/lib/plain"] {
+        let out = Command::new(ibex_bin()).current_dir(dir.path()).arg(request).output().unwrap();
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{message}");
+        assert!(message.contains("MODULE_NOT_FOUND") && message.contains("Cannot find module")
+            && message.contains(request), "{message}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_linked_entry_and_dependency_paths_are_independent() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new("main-links");
+    let root = dir.path();
+    fs::write(root.join("main.mjs"), r#"
+import {file} from './link.mjs';
+import assert from 'node:assert/strict';
+assert.equal(import.meta.resolve('./link.mjs'), file);
+assert.equal((await import(process.argv[2])).file, file);
+console.log(import.meta.filename.endsWith('/alias.mjs'), file.endsWith('/link.mjs'));
+"#).unwrap();
+    fs::write(root.join("real.mjs"), "export const file = import.meta.url").unwrap();
+    symlink("main.mjs", root.join("alias.mjs")).unwrap();
+    symlink("real.mjs", root.join("link.mjs")).unwrap();
+    let main = "--preserve-symlinks-main";
+    let deps = "--preserve-symlinks";
+    for (flags, expected) in [
+        (vec![], "false false\n"), (vec![main], "true false\n"),
+        (vec![deps], "false true\n"), (vec![main, deps], "true true\n"),
+    ] {
+        assert_eq!(run(&dir, &[&flags[..], &["alias.mjs", "./link.mjs"]].concat(), None), expected);
+    }
+    fs::create_dir_all(root.join("app/node_modules")).unwrap();
+    fs::write(root.join("app/node_modules/peer.js"), "module.exports = 42").unwrap();
+    fs::write(root.join("page.cjs"), "module.exports = require('peer')").unwrap();
+    symlink("../../page.cjs", root.join("app/node_modules/page.cjs")).unwrap();
+    let invoke = |flags: &[&str]| Command::new(ibex_bin()).current_dir(root.join("app"))
+        .env("NODE_OPTIONS", deps).args(flags).args(["-p","require('./node_modules/page.cjs')"])
+        .output().unwrap();
+    let out = invoke(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"42\n");
+    let out = invoke(&["--no-preserve-symlinks"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stderr).unwrap().contains("Cannot find module 'peer'"));
+}
+
 #[test]
 fn strip_types_controls_command_text_and_file_resolution_separately() {
     let dir = TempDir::new("strip-types");

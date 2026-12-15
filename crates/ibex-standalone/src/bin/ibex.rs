@@ -86,6 +86,8 @@ Run Options:
                              Accept a parent URL in import.meta.resolve
   --[no-]require-module      Allow synchronous require of ES modules (default on)
   --[no-]strip-types         Enable built-in TypeScript support (default on)
+  --preserve-symlinks        Keep linked paths for dependencies
+  --preserve-symlinks-main   Keep the linked path for the entry script
   -e, --eval <code>          Evaluate TypeScript/JS code directly
   --input-type <type>        commonjs or module for command text and piped stdin
   -p, --print <expr>         Evaluate expression and print formatted result (also -pe, -ep)
@@ -722,16 +724,16 @@ fn execute_run(opts: RunOpts) -> i32 {
             source_entry = Some(Path::new("."));
             (loader_start(), StubProfile::Cli, "--test".to_owned())
         }
-        // @ref LLP 0019.003#6-source-loader — a resolve hook may supply
-        // a virtual entry. Keep regular files on the bytecode-sniffing path.
-        RunSource::File(ref path) if virtual_entry(path, &opts) => {
-            source_entry = Some(path);
-            (loader_start(), StubProfile::Cli, entry_label(path))
-        }
-        RunSource::File(ref requested) => {
-            // @ref LLP 0019.003#6-source-loader — extensionless main scripts
-            // also occur in fork(). argv[1] keeps the spelling passed by the caller.
-            let (path, meta) = match fs::metadata(requested) {
+        RunSource::File(ref requested) => 'file: {
+            let label = entry_label(requested);
+            let metadata = fs::metadata(requested);
+            // @ref LLP 0019.003#6-source-loader — preloads can add extensions
+            // or supply a virtual file before directory or missing mains resolve.
+            if opts.bundler != BundlerMode::Bun && needs_entry_lookup(&metadata) {
+                source_entry = Some(requested);
+                break 'file (loader_start(), StubProfile::Cli, label);
+            }
+            let (path, meta) = match metadata {
                 Ok(meta) => (requested, meta),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && requested.extension().is_none() => {
                     js_entry = requested.with_extension("js");
@@ -749,9 +751,7 @@ fn execute_run(opts: RunOpts) -> i32 {
             if meta.is_dir() {
                 eprintln!("ibex: {}: is a directory", path.display());
                 return EXIT_USAGE_OR_IO;
-            }
-            let label = entry_label(requested);
-            if !meta.is_file() {
+            } else if !meta.is_file() {
                 // Non-regular input (FIFO / process substitution): read once bounded.
                 let mut raw = Vec::new();
                 if let Err(e) = fs::File::open(path)

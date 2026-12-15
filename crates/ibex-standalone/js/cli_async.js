@@ -462,7 +462,7 @@ function environmentFlags() {
     "enable-source-maps","strip-types","require-module","experimental-require-module",
     "warnings","trace-warnings","deprecation","trace-deprecation","throw-deprecation",
     "pending-deprecation","report-compact","report-exclude-env","report-exclude-network",
-    "report-uncaught-exception",
+    "report-uncaught-exception","preserve-symlinks","preserve-symlinks-main",
   ]) {
     names.add("--" + name);
     names.add("--no-" + name);

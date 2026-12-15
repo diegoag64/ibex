@@ -75,18 +75,11 @@ pub fn install_command_loader(
 fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>) -> Result<bool, VmError> {
     let command = matches!(kind, Entry::Command);
     let entry = entry.canonicalize().or_else(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound
-            && (!preloads.is_empty() || std::env::var_os("NODE_OPTIONS").is_some())
-        {
+        if error.kind() == std::io::ErrorKind::NotFound {
             return std::path::absolute(entry);
         }
         Err(error)
-    }).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            VmError::Thrown(format!("Cannot find module '{}'", entry.display()))
-        }
-        _ => VmError::Thrown(e.to_string()),
-    })?;
+    }).map_err(|e| VmError::Thrown(e.to_string()))?;
     let module = register_named_external_native(vm, "ibex-standalone/source", dispatch);
     let loader = alloc_external_native_fn(vm, "loadSourceFile", module, 0)
         .map_err(|_| VmError::OutOfMemory)?;
@@ -182,7 +175,7 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     let result = result.and_then(|startup| {
         let inspect = alloc_external_native_fn(vm, "inspectModule", module, 3)
             .map_err(|_| VmError::OutOfMemory)?;
-        let args = [vm.root_at(root), Value::from_object(inspect)];
+        let args = [Value::from_object(inspect)];
         run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_hooks.ibc")), &args)
             .map(|_| startup)
     });
@@ -364,6 +357,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
     let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     let module_sync = args.get(5).and_then(|v| v.as_bool()).unwrap_or(true);
     let typescript = args.get(8).and_then(|v| v.as_bool()).unwrap_or(true);
+    let preserve_symlinks = args.get(9).and_then(|v| v.as_bool()).unwrap_or(false);
     let extra = args.get(4).filter(|v| v.is_object())
         .map(|&v| super::proc_ops::read_js_string_array(vm, v)).transpose()?.unwrap_or_default();
     if let Some(&spec) = args.get(1).filter(|arg| arg.is_string()) {
@@ -409,6 +403,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             conditions,
             &extra,
             typescript,
+            preserve_symlinks,
         );
         let resolver = if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
             esm
@@ -453,7 +448,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         let names = super::proc_ops::read_js_string_array(
             vm, args.get(1).copied().unwrap_or(Value::UNDEFINED),
         )?;
-        GraphMode::Runtime { cached: names.into_iter().collect(), extra, module_sync, typescript }
+        GraphMode::Runtime { cached: names.into_iter().collect(), extra, module_sync, typescript, preserve_symlinks }
     };
     let graph =
         compile_graph(Path::new(&path), true, IbxLinkMode::Js, false, mode).map_err(|e| {
