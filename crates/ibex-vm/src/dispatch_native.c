@@ -9,7 +9,6 @@
 extern int ibex_try_replace_ascii_suffix(VmState *vm, uint8_t *cage, const RegExpFastEntry *fe,
     uint64_t source, const uint8_t *bytes, uint32_t len, uint64_t replacement, uint64_t *out);
 
-extern int ibex_try_call_extra_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
 static inline int ibex_try_str_indexof_1_inline(
