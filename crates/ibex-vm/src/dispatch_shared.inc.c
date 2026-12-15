@@ -1239,7 +1239,7 @@ L_throw_error_body: {
     return vm->status;
 }
 
-#if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+#if 1
 L_enter_closure: {
     CallFrame *next = fp + 1;
     if (frame_argc < frame_size) fill_undef_regs(frame_regs, frame_argc, frame_size);
