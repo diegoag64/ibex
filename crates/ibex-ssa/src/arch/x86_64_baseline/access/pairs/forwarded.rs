@@ -10,6 +10,7 @@ pub(crate) mod additions;
 use super::*;
 use ibex_vm::abi::{ForwardCache, ForwardEntry, VmState};
 mod certificate;
+mod owners;
 use std::mem::{offset_of, size_of};
 
 // @ref LLP 0032.002#2.4 — no call or collection from the prefix
@@ -526,6 +527,8 @@ impl Wrapper {
 fn load_constructor(a: &mut X64Asm<'_>, path: [Option<Global>; 4], checked: &[i32], miss: Label) {
     if let Some(&offset) = checked.last() {
         a.mov_rm32(SCR0, Gpr::Rsp, offset);
+    } else if owners::lookup(a, path, None, None, miss).is_some() {
+        return;
     } else {
         a.mov_rm32(SCR0, R_VM, VM_OFF_GLOBAL_OBJ as i32);
     }

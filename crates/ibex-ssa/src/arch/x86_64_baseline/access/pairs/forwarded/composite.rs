@@ -469,9 +469,11 @@ impl Composite {
         if wrapper.saved_prototype.is_some() {
             return;
         }
-        a.mov_rm32(SCR0, R_VM, VM_OFF_GLOBAL_OBJ as i32);
-        for step in self.path.into_iter().flatten() {
-            step.load_from(&mut a, R_CAGE, SCR0, SCR1, miss);
+        if owners::lookup(&mut a, self.path, None, None, miss).is_none() {
+            a.mov_rm32(SCR0, R_VM, VM_OFF_GLOBAL_OBJ as i32);
+            for step in self.path.into_iter().flatten() {
+                step.load_from(&mut a, R_CAGE, SCR0, SCR1, miss);
+            }
         }
         wrapper.raw(&mut a, ctor, None, miss);
     }
