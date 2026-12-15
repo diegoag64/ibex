@@ -1017,7 +1017,17 @@ static inline int inline_try_str_split_fast(
         if (db == 1u) {
             uint8_t sep = dd[0];
             uint32_t cur = 0u;
-            for (uint32_t i = 0u; i <= sb; i++) {
+            /* @ref LLP 0007.020#2.6 — scan long fields until the first short one. */
+            while (cur < sb && sb - cur >= 32u && !memchr(sd + cur, sep, 8u)) {
+                if (count >= 64u) return 0;
+                const uint8_t *hit = (const uint8_t *)memchr(sd + cur + 8u, sep, sb - cur - 8u);
+                uint32_t end = hit ? (uint32_t)(hit - sd) : sb;
+                uint32_t len = end - cur;
+                starts[count] = cur; lens[count++] = len;
+                str_bytes_need += (16u + len + 7u) & ~7u;
+                cur = end + 1u;
+            }
+            for (uint32_t i = cur; i <= sb; i++) {
                 if (i == sb || sd[i] == sep) {
                     if (count >= 64u) return 0;
                     uint32_t plen = i - cur;

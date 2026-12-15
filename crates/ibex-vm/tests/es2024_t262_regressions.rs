@@ -360,6 +360,32 @@ fn array_index_destructuring_does_not_poison_synth_pic() {
 }
 
 #[test]
+fn string_split_preserves_long_fields_and_empty_suffixes() {
+    let result = eval_str(
+        r#"
+        function check(text, sep, expected) {
+            const parts = text.split(sep);
+            if (parts.length !== expected || parts.join(sep) !== text) throw 1;
+            for (const part of parts) if (part.includes(sep)) throw 2;
+        }
+        for (const sep of ["|", "\x00", "\xff"]) {
+            for (const n of [7, 8, 9, 31, 32, 33, 1023, 1024, 1025]) {
+                const field = "a".repeat(n);
+                check(field, sep, 1);
+                check(field + sep, sep, 2);
+                check(field + sep + sep + "b" + sep + field, sep, 4);
+            }
+            const chunk = "abcdefgh" + sep;
+            for (const n of [62, 63, 64]) check(chunk.repeat(n) + "z".repeat(32), sep, n + 1);
+            if (chunk.repeat(8).split(sep, 2).length !== 2) throw 3;
+        }
+        return "ok";
+        "#,
+    );
+    assert_eq!(result, "ok");
+}
+
+#[test]
 fn string_split_rechecks_primitive_separator_method_after_prototype_changes() {
     let src = r#"
         const small = "a|b";
