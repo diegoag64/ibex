@@ -174,3 +174,9 @@ With both changes on 3584aa3, compare against that same parent in 13 alternating
 | 48,000 | −39% | −36% | −37% | +2% |
 
 Keep the [stepped fill fix](0031.007-stepped-array-fill.rfc.md). It resolves the chart initialization stall and preserves exact fuel. Withdraw the [small callback edit](0031.008-small-array-callbacks.rfc.md). On the combined build versus 3584aa3, 13 alternating CPU 8 pairs measured the three dashboard sizes within 1.3% on total child CPU time and the nine small callback kernels within 1.4% on in-VM elapsed time. All answer checks matched. Treat these as controls.
+
+## Dispatch and record updates
+
+[Strict comparisons against short strings](0031.009-string-switches.rfc.md#assessment) earned a place in AOT. On the 62280ed runtime the 32-label switch took 67% less time, with 11% and 21% savings for 14 dashboard actions supplied as literals and built from other strings. The React server-rendering binary lost 129,184 bytes of code and read-only data. The size result held across builds. Application timings varied. A further keyed switch saved more in the kernel but increased size and slowed the log pipeline, so withdraw it.
+
+[Numeric field updates](0031.010-numeric-field-updates.rfc.md#assessment) remain an open performance gap. The read-side prototype missed the point-loop target and none of six applications had the required sequence. Keep ordinary property access. A useful next example would be an application where repeated writes to one object's own numeric fields account for meaningful execution time.

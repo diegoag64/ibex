@@ -1194,3 +1194,87 @@ fn aot_array_fill_retains_the_unused_grant_on_resume() {
         );
     }
 }
+
+#[test]
+fn literal_branches_keep_strict_comparison_and_cold_loads() {
+    let dir = TempDir::new("literal-branches");
+    let ibc = compile_js(
+        r#"
+        function tag(x) {
+            switch (x) {
+                case "a\0b": return 1;
+                case "a\0c": return 2;
+                case "a\0b": return 3;
+                case '"\\??/': return 4;
+                case "": return 5;
+                case "é": return 6;
+                default: return 0;
+            }
+        }
+        function dispatch(x) {
+            if (x === "0123456789abcdef0123456789abcdef") return -1;
+            if (x === "0123456789abcdef0123456789abcdefg") return -2;
+            let n = 0;
+            for (let k = 0; k < 2; k++) {
+                if (x !== "event_100") n++;
+                switch (x) {
+                    case "event_100": n += 10; break;
+                    case "event_101": n += 20;
+                    case "event_102": n += 30; break;
+                    default: n += 40;
+                }
+            }
+            return n;
+        }
+        function choose(x, b) {
+            if (x === (b ? "first" : "second")) return 1;
+            return 0;
+        }
+        const prefix = "0123456789abcdef";
+        const cases = [prefix + prefix, prefix + prefix + "g", prefix + prefix + "h",
+            prefix + "0123456789abcdeX", "a\0b", "a\0c", "a\0d", '"\\??/', "", "é", "event_100",
+            "event_101", "event_102", "event_103", "event_" + 100, "Āevent_100".slice(1),
+            ("x".repeat(20000) + "event_101").slice(-9), 0, null, undefined, true,
+            { toString() { throw 1; } }, Symbol("event_100"), new String("event_100")];
+        // A jump can skip the adjacent load and leave "first" in the right operand.
+        const out = [choose("second", true), choose("first", true), choose("second", false)];
+        for (let i = 0; i < cases.length * 3; i++) {
+            const x = cases[i % cases.length];
+            out.push(tag(x), dispatch(x));
+        }
+        print(out.join(","));
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c.contains(r#"\x61\x00\x62"#));
+    assert!(c.contains(r#"\x65\x76\x65\x6e\x74\x5f\x31\x30\x30"#));
+    let (output, fuel) = run_interpreted(&ibc);
+    let bin = dir.path().join("literal").with_extension(EXE_EXTENSION);
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (step, stress) in [(None, false), (Some("1"), false), (Some("17"), true)] {
+        let mut cmd = Command::new(&bin);
+        if let Some(grant) = step {
+            cmd.args(["--step-fuel", grant]);
+        }
+        if stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let run = cmd.arg("--print-fuel").output().unwrap();
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{err}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), output);
+        assert!(
+            err.lines().any(|line| line == format!("fuel_spent={fuel}")),
+            "{err}"
+        );
+    }
+}
