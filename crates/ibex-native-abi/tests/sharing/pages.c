@@ -67,10 +67,15 @@ static IbexTypedSlab *pack(uint32_t count) {
 
 static int32_t produce(void *user, uint16_t op, const IbexCallContextC *ctx,
                        const IbexWireSliceC *input, IbexWireOut *out) {
-    (void)ctx;
     (void)user;
     uint16_t idx;
-    if (op == inbox_OP_messages) {
+    if (op == inbox_OP_sequence || op == inbox_OP_increment) {
+        uint8_t reply[4];
+        uint32_t v = op == inbox_OP_sequence ? (uint32_t)ctx->request_id
+                                            : (uint32_t)ibex_row_load(input->data, 4) + 1u;
+        ibex_row_store(reply, 4, v);
+        return ibex_wire_out_write(out, reply, sizeof reply) ? 0 : -1;
+    } else if (op == inbox_OP_messages) {
         idx = ibex_wire_out_push_slab_ref(out, source);
     } else if (op == inbox_OP_pack) {
         IbexTypedSlab *page = pack((uint32_t)ibex_row_load(input->data, 4));

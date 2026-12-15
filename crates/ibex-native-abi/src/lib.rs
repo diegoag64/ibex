@@ -5,6 +5,7 @@
 //!
 //! @ref LLP 0011#layer-a--ibex3cratesibex-native-abi-opt-in-mechanism-0-bytes-in-bare-ibex-vm — ibex-native-abi crate root
 
+pub mod buffers;
 pub mod c_abi;
 pub mod codegen;
 mod helpers;

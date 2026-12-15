@@ -28,24 +28,32 @@ pub(super) fn swift(out: &mut String, schema: &NativeModuleSchema) -> Result<(),
         storage = try IbexRows(owner, layout: {id}, stride: {stride})
     }}
     public var count: Int {{ storage.count }}
-    public static func build(_ records: [{name}]) throws -> Self {{
-        var builder = try IbexRowBuilder(count: records.count, stride: {stride})
-        for (i, record) in records.enumerated() {{"#
+    public static func build(_ records: [{name}]) throws -> Self {{"#
         )
         .unwrap();
+        // @ref LLP 0011.002#assessment — count once, fill exact buffers, seal through the existing ABI.
+        if layout.fields.iter().any(|f| f.kind == Kind::Str) {
+            writeln!(out, "        let limit = try IbexRowWriter.poolLimit(count: records.count, stride: {stride})").unwrap();
+            out.push_str("        var bytes = 0\n        for record in records {\n");
+            for f in layout.fields.iter().filter(|f| f.kind == Kind::Str) {
+                writeln!(out, "            bytes += record.{}.utf8.count", f.name).unwrap();
+                out.push_str("            guard bytes <= limit else { throw IbexWireError.custom(code: \"InvalidPage\", message: \"UTF-8 pool exceeds page budget\") }\n");
+            }
+            out.push_str("        }\n");
+        } else {
+            out.push_str("        let bytes = 0\n");
+        }
+        writeln!(out, "        let owner = try IbexRowWriter.build(layout: {id}, stride: {stride}, count: records.count, poolBytes: bytes) {{ builder in").unwrap();
+        out.push_str("            for (i, record) in records.enumerated() {\n");
         for f in &layout.fields {
             writeln!(
                 out,
-                "            try builder.put(record.{}, at: i * {stride} + {})",
+                "                try builder.put(record.{}, at: i * {stride} + {})",
                 f.name, f.byte_offset
             )
             .unwrap();
         }
-        writeln!(
-            out,
-            "        }}\n        return try Self(builder.finish(layout: {id}))\n    }}"
-        )
-        .unwrap();
+        out.push_str("            }\n        }\n        return try Self(owner)\n    }\n");
         for (f, spec) in rec.fields.iter().zip(&layout.fields) {
             let ty = swift_type(&f.ty);
             writeln!(

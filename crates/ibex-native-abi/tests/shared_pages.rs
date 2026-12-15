@@ -67,6 +67,8 @@ pub fn schema(module: &str) -> NativeModuleSchema {
                 op(5, "pack", Some(U32), rows),
                 op(3, "echo", Some(SharedBytes), SharedBytes),
                 op(4, "snapshot", Some(Bytes), Bytes),
+                op(8, "sequence", None, U32),
+                op(9, "increment", Some(U32), U32),
             ]
         },
     }
@@ -155,7 +157,7 @@ pub struct Data {
 unsafe extern "C" fn invoke(
     user: *mut c_void,
     op: u16,
-    _: *const IbexCallContextC,
+    ctx: *const IbexCallContextC,
     input: *const IbexWireSliceC,
     out: *mut IbexWireOut,
 ) -> i32 {
@@ -181,6 +183,18 @@ unsafe extern "C" fn invoke(
             }
             2 => ibex_wire_out_push_slab_ref(out, *arg.slab_items),
             3 | 4 => ibex_wire_out_push_bytes_ref(out, *arg.bytes_items),
+            8 | 9 => {
+                let value = if op == 8 {
+                    (*ctx).request_id as u32
+                } else {
+                    u32::from_le_bytes(arg.data.cast::<[u8; 4]>().read()).wrapping_add(1)
+                };
+                return if ibex_wire_out_write(out, value.to_le_bytes().as_ptr(), 4) != 0 {
+                    0
+                } else {
+                    -1
+                };
+            }
             6 => {
                 state.saw_address =
                     ibex_slab_bytes_ptr(*arg.slab_items) == state.slab.as_bytes().as_ptr();
@@ -512,4 +526,152 @@ fn generators_use_one_layout() {
             .content
             .contains(&format!("{id:016x}"))
     );
+}
+
+#[test]
+fn live_getters_and_methods_share_admission() {
+    use std::cell::Cell;
+    struct Policy(u32);
+    impl NativeHostHooks for Policy {
+        fn before_call(
+            &mut self,
+            _: u32,
+            _: &str,
+            op: &OpDecl,
+            _: &WirePayload,
+            ctx: IbexCallContextC,
+        ) -> NativeCallDecision {
+            assert_eq!(op.op_id, 8);
+            self.0 += 1;
+            match self.0 {
+                2 => {
+                    let mut w = WireWriter::new();
+                    w.write_u32(888).unwrap();
+                    NativeCallDecision::ReplayOk(w.finish())
+                }
+                3 => NativeCallDecision::Deny {
+                    code: "Denied".into(),
+                    message: "denied".into(),
+                },
+                _ => NativeCallDecision::Allow(ctx),
+            }
+        }
+    }
+    unsafe extern "C" fn count(
+        user: *mut c_void,
+        _: u16,
+        _: *const IbexCallContextC,
+        _: *const IbexWireSliceC,
+        out: *mut IbexWireOut,
+    ) -> i32 {
+        let calls = unsafe { &*user.cast::<Cell<u32>>() };
+        calls.set(calls.get() + 1);
+        unsafe { ibex_wire_out_write(out, calls.get().to_le_bytes().as_ptr(), 4) };
+        0
+    }
+    let calls = Cell::new(0u32);
+    let mut data = Data {
+        slab: page(0),
+        saw_address: false,
+    };
+    let mut vt = rust_table(&mut data, &schema("inbox"));
+    vt.userdata = std::ptr::from_ref(&calls).cast_mut().cast();
+    vt.invoke_sync = Some(count);
+    let host = NativeModuleHost::with_hooks(1, 1, 1, Box::new(Policy(0)));
+    let mut vm = Vm::new(Default::default()).unwrap();
+    install(&host, &mut vm, schema("inbox"), vt);
+    eval(
+        &mut vm,
+        r#"
+        const o = Object.defineProperty({}, "x", {get: inbox.sequence});
+        if (o.x !== 1 || inbox.sequence() !== 888) return false;
+        try { o.x; return false; } catch (_) {}
+        return inbox.sequence() === 2;
+    "#,
+    );
+    assert_eq!(calls.get(), 2);
+    host.teardown(&mut vm);
+}
+
+#[test]
+fn native_transform_lifetimes() {
+    use buffers::transform_bytes;
+    use ibex_vm::VmError;
+    let mut vm = Vm::new(Default::default()).unwrap();
+    eval(
+        &mut vm,
+        r#"
+        globalThis.edit = a => {
+            globalThis.original = a;
+            globalThis.alias = a.subarray(0);
+            if (a.length) a[1] += 1;
+            Promise.resolve().then(() => {globalThis.later = a.length;});
+        };
+        globalThis.fail = a => {globalThis.alias = a; throw 42;};
+        globalThis.spin = a => {globalThis.alias = a; for (;;) {} };
+        globalThis.moveIt = a => {globalThis.moved = new Uint8Array(a.buffer.transfer());};
+        return true;
+    "#,
+    );
+    let detached = |vm: &mut Vm| {
+        let alias = vm.get_global("alias");
+        assert_eq!(ibex_seam::as_bytes(vm, alias), Some(&[][..]));
+    };
+    let before = vm.heap.charged_bytes();
+    assert!(transform_bytes(&mut vm, "edit", usize::MAX, |_| panic!()).is_err());
+    assert!(
+        transform_bytes(&mut vm, "edit", 32, |_| Err(VmError::Internal(
+            "cancel".into()
+        )))
+        .is_err()
+    );
+    assert_eq!(before, vm.heap.charged_bytes());
+    let baseline = vm.heap.external_bytes();
+    for n in [0, 64, 65536, 1 << 20] {
+        let mut addr = std::ptr::null();
+        let output = transform_bytes(&mut vm, "edit", n, |data| {
+            assert!(data.iter().all(|v| *v == 0));
+            addr = data.as_ptr();
+            if n > 0 {
+                data[1] = 4;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(addr, output.as_ptr());
+        assert_eq!(baseline, vm.heap.external_bytes());
+        if n > 0 {
+            assert_eq!(output[1], 5);
+        }
+        detached(&mut vm);
+        eval(
+            &mut vm,
+            "return later === 0 && alias.length === 0 && original.length === 0;",
+        );
+    }
+    for n in [0, 64] {
+        assert!(
+            transform_bytes(&mut vm, "moveIt", n, |v| {
+                v.fill(7);
+                Ok(())
+            })
+            .is_err()
+        );
+        let moved = vm.get_global("moved");
+        assert_eq!(ibex_seam::as_bytes(&vm, moved).unwrap(), vec![7; n]);
+    }
+    let baseline = vm.heap.external_bytes();
+    assert!(matches!(
+        transform_bytes(&mut vm, "fail", 64, |_| Ok(())),
+        Err(VmError::Thrown(_))
+    ));
+    detached(&mut vm);
+    assert_eq!(baseline, vm.heap.external_bytes());
+    vm.set_fuel_budget(1000);
+    assert!(matches!(
+        transform_bytes(&mut vm, "spin", 64, |_| Ok(())),
+        Err(VmError::BudgetExceeded)
+    ));
+    detached(&mut vm);
+    assert_eq!(baseline, vm.heap.external_bytes());
 }

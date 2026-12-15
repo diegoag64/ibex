@@ -35,3 +35,23 @@ void kotlin_release(IbexNativeVTable *vt) {
     check();
     (*vm)->DestroyJavaVM(vm);
 }
+
+/* Only trusted glue sees this buffer. The Kotlin window invalidates before JNI returns. */
+int64_t kotlin_fill(uint8_t *p, size_t n, int32_t fail) {
+    static jmethodID method;
+    if (!method) {
+        method = (*env)->GetStaticMethodID(env, inbox, "fill", "(Ljava/nio/ByteBuffer;I)J");
+        check();
+    }
+    jobject b = (*env)->NewDirectByteBuffer(env, (void *)p, n);
+    check();
+    jlong result = (*env)->CallStaticLongMethod(env, inbox, method, b, fail);
+    if (fail && (*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        result = -1;
+    } else {
+        check();
+    }
+    (*env)->DeleteLocalRef(env, b);
+    return result;
+}

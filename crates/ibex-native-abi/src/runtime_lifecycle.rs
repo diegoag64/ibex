@@ -230,7 +230,7 @@ impl NativeModuleHost {
                     event_id,
                     payload,
                 } => {
-                    let (schema, ev_ty, listeners) = {
+                    let (binding, ev_ty, listeners) = {
                         let mut st = self.state.borrow_mut();
                         let Some(m) = st.modules.get(module_id as usize) else {
                             continue;
@@ -238,7 +238,7 @@ impl NativeModuleHost {
                         let Some(ev) = m.binding.schema.find_event(event_id) else {
                             continue;
                         };
-                        let schema = m.binding.schema.clone();
+                        let binding = m.binding.clone();
                         let ev_ty = ev.payload.clone();
                         st.hooks.on_event_delivered(module_id, event_id, &payload);
                         let list: Vec<(String, Value)> = st
@@ -253,7 +253,7 @@ impl NativeModuleHost {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        (schema, ev_ty, list)
+                        (binding, ev_ty, list)
                     };
                     if listeners.is_empty() {
                         continue;
@@ -278,7 +278,7 @@ impl NativeModuleHost {
                             rejected_handles: Vec::new(),
                         };
                         let decoded =
-                            decode_wire_to_js(vm, &schema, &ev_ty, &mut reader, &mut codec, 0);
+                            decode_wire_to_js(vm, &binding.schema, &ev_ty, &mut reader, &mut codec, 0);
                         rejected_handles.extend(codec.rejected_handles);
                         if let Ok(js_payload) = decoded {
                             deliveries.push((r_cb, vm.push_root(js_payload)));

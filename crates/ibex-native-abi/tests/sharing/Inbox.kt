@@ -11,6 +11,8 @@ object Inbox : InboxModule {
         Message(it.toUInt(), "Olá\u0000🚲", 0.25, true, -it.toLong())
     })
     override fun messages(ctx: IbexCallContext) = source.retained()
+    override fun sequence(ctx: IbexCallContext) = ctx.requestId.toUInt()
+    override fun increment(ctx: IbexCallContext, input: UInt) = input + 1u
     override fun pack(ctx: IbexCallContext, input: UInt): MessageBatch {
         require(input <= 4096u)
         return MessageBatch.build(List(input.toInt()) {
@@ -69,4 +71,22 @@ object Inbox : InboxModule {
         }
     }
     @JvmStatic fun release() = source.close()
+
+private var retained: IbexByteWindow? = null
+    @JvmStatic fun fill(buffer: java.nio.ByteBuffer, fail: Int): Long {
+        retained?.let { check(runCatching { it.size }.isFailure) }
+        retained = null
+        return IbexByteWindow.withUnsafeMutableBytes(buffer) { v ->
+            if (fail != 0) {
+                retained = v
+                val offThread = FutureTask { runCatching { v.size }.isFailure }
+                Thread(offThread).start()
+                if (!offThread.get()) return@withUnsafeMutableBytes 1L
+                error("cancel")
+            }
+            v.fill(5)
+            if (v.size > 0) check(v[v.size - 1].toInt() == 5)
+            0L
+        }
+    }
 }
