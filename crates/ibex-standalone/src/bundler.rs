@@ -420,6 +420,8 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
         "domainToASCII","domainToUnicode","fileURLToPath","fileURLToPathBuffer","pathToFileURL"]),
     ("node:util", &["parseEnv","getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &[
+        "isArgumentsObject","isAsyncFunction","isGeneratorFunction","isGeneratorObject","isExternal",
+        "isBoxedPrimitive","isBooleanObject","isNumberObject","isStringObject","isSymbolObject","isBigIntObject",
         "isModuleNamespaceObject","isNativeError","isProxy","isDate","isRegExp","isPromise","isArrayBuffer","isSharedArrayBuffer",
         "isAnyArrayBuffer","isArrayBufferView","isDataView","isTypedArray","isKeyObject","isCryptoKey",
         "isMap","isSet","isWeakMap","isWeakSet","isMapIterator","isSetIterator",

@@ -465,6 +465,60 @@ console.log('ok');
 "#);
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — changing
+// public properties leaves the native slots intact.
+#[test]
+fn util_type_checks_ignore_prototypes_tags_and_proxy_traps() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { types } from 'node:util';
+import {
+  isArgumentsObject, isAsyncFunction, isGeneratorFunction, isGeneratorObject,
+  isBooleanObject, isNumberObject, isStringObject, isSymbolObject, isBigIntObject,
+  isBoxedPrimitive, isDate, isRegExp, isPromise, isExternal
+} from 'node:util/types';
+const boxes = [Object(true),new Number(-0),new String('abc'),Object(Symbol()),Object(5n)];
+const checks = [isBooleanObject,isNumberObject,isStringObject,isSymbolObject,isBigIntObject,
+  isDate,isRegExp,isPromise,isArgumentsObject,isAsyncFunction,isGeneratorFunction,isGeneratorObject];
+const gen = function*(){ yield 42 };
+const samples = [...boxes,new Date(NaN),/abc/g,Promise.resolve(),
+  (function(){return arguments})(1,2),async()=>{},gen,gen()];
+assert.equal(types.isGeneratorObject,isGeneratorObject);
+assert.equal(types.isExternal,isExternal);
+for (const [i,x] of samples.entries()) {
+  const fake = Object.create(Object.getPrototypeOf(x));
+  const wrapped = new Proxy(x,{getPrototypeOf(){throw Error('prototype')},get(){throw Error('get')}});
+  const revoked = Proxy.revocable(x,{});
+  revoked.revoke();
+  Object.defineProperty(x,Symbol.toStringTag,{get(){throw Error('tag')}});
+  Object.setPrototypeOf(x,null);
+  assert.equal(isBoxedPrimitive(x),i < boxes.length);
+  for (const [j,test] of checks.entries()) {
+    assert.equal(test(x),i === j);
+    for (const other of [fake,wrapped,revoked.proxy,null,3,'x']) assert.equal(test(other),false);
+  }
+}
+const asyncGen = async function*(){ yield 1 };
+assert(isAsyncFunction(asyncGen) && isGeneratorFunction(asyncGen));
+assert(!isAsyncFunction(asyncGen.bind(null)));
+assert(!isGeneratorFunction(asyncGen.bind(null)));
+for (const make of [gen,asyncGen]) {
+  for (let i=0;i<12;i++) {
+    if (i===6) make.prototype = Object.prototype;
+    const iter = make();
+    assert(isGeneratorObject(iter));
+    assert(!isGeneratorObject({...iter}));
+    delete iter.next;
+    Object.setPrototypeOf(iter,null);
+    Object.freeze(iter);
+    assert(isGeneratorObject(iter));
+  }
+}
+assert(!isExternal(Object.create(null)));
+console.log('ok');
+"#);
+}
+
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — the table and
 // inspector share the iterator position without advancing it.
 #[test]

@@ -87,6 +87,8 @@ pub const OP_INSPECT_HOOK: u16 = 138;
 pub const OP_NATIVE_ERROR: u16 = 142;
 pub const OP_IS_PROXY: u16 = 147;
 pub const OP_COLLECTION: u16 = 168;
+pub const OP_VALUE_KIND: u16 = 175;
+pub const OP_IS_EXTERNAL: u16 = 176;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 #[cfg(unix)]
@@ -216,34 +218,106 @@ enum InspectContainer {
     WeakSet = 8,
 }
 
-fn object_kind(vm: &Vm, value: Value) -> Option<ibex_heap::CellKind> {
+fn object_header(vm: &Vm, value: Value) -> Option<ibex_heap::CellHeader> {
     let ptr = value.as_ptr().filter(|_| value.is_object())?;
-    // SAFETY: only read the live argument's header, without allocation.
-    unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader)).kind() }
+    // SAFETY: only copy the live argument's header, without allocation.
+    Some(unsafe { *(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader) })
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — negative tags
+// shared by cli_assert.js and cli_context_values.js. Positive values
+// are reserved for InspectContainer. Never query a JS property here.
+enum ValueKind {
+    Other = 0,
+    Proxy = -1,
+    Promise = -2,
+    WeakRef = -3,
+    #[cfg(feature = "builder")]
+    BoxedCopy = -4,
+    AsyncFunction = -5,
+    GeneratorFunction = -6,
+    AsyncGeneratorFunction = -7,
+    Generator = -8,
+    Arguments = -9,
+    RegExp = -10,
+    Boolean = -11,
+    Number = -12,
+    String = -13,
+    Symbol = -14,
+    BigInt = -15,
+    Date = -16,
+}
+
+fn value_kind(vm: &mut Vm, value: Value, h: ibex_heap::CellHeader) -> ValueKind {
+    use ibex_heap::CellKind;
+    use ibex_vm::es2024_ops::{
+        closure_async_gen_flags, object_to_string_special_tag, unbox_primitive,
+    };
+    match h.kind() {
+        Some(CellKind::Proxy) => ValueKind::Proxy,
+        Some(CellKind::Promise) => ValueKind::Promise,
+        Some(CellKind::WeakRef) => ValueKind::WeakRef,
+        Some(CellKind::Closure) => match closure_async_gen_flags(vm, value.as_ptr().unwrap()) {
+            (true, false) => ValueKind::AsyncFunction,
+            (false, true) => ValueKind::GeneratorFunction,
+            (true, true) => ValueKind::AsyncGeneratorFunction,
+            (false, false) => ValueKind::Other,
+        },
+        Some(CellKind::RegExp) => ValueKind::RegExp,
+        Some(CellKind::Object)
+            if vm.shapes.get(h.extra).flags & ibex_vm::shape::SHAPE_FLAG_GENERATOR != 0 =>
+        {
+            ValueKind::Generator
+        }
+        Some(CellKind::Object | CellKind::Array) => {
+            if let Some(inner) = unbox_primitive(vm, value) {
+                return if inner.is_bool() {
+                    ValueKind::Boolean
+                } else if inner.is_number() {
+                    ValueKind::Number
+                } else if inner.is_string() {
+                    ValueKind::String
+                } else if inner.is_symbol() {
+                    ValueKind::Symbol
+                } else {
+                    ValueKind::BigInt
+                };
+            }
+            match object_to_string_special_tag(vm, value) {
+                Some("[object Arguments]") => ValueKind::Arguments,
+                Some("[object Date]") => ValueKind::Date,
+                _ => ValueKind::Other,
+            }
+        }
+        _ => ValueKind::Other,
+    }
 }
 
 // @ref LLP 0019.003#63-script-contexts — only the owning heap can
 // distinguish a user proxy from the transparent reference in the caller.
-// Positive tags are the same InspectContainer values as OP_COLLECTION.
 #[cfg(feature = "builder")]
 pub(super) fn context_kind(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
-    use ibex_heap::CellKind;
     let value = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(inner) = ibex_vm::es2024_ops::unbox_primitive(vm, value) {
-        return Ok(if args.get(1) == Some(&Value::TRUE) {
-            inner
-        } else {
-            Value::from_f64(-4.0)
-        });
-    }
-    let tag = match object_kind(vm, value) {
-        Some(CellKind::Proxy) => -1,
-        Some(CellKind::Promise) => -2,
-        Some(CellKind::WeakRef) => -3,
-        Some(k) => collection_kind(vm, value, k).map_or(0, |kind| kind as i32),
-        None => 0,
+    let Some(h) = object_header(vm, value) else {
+        return Ok(Value::from_f64(0.0));
     };
-    Ok(Value::from_f64(tag as f64))
+    if let Some(kind) = h.kind().and_then(|k| collection_kind(vm, value, k)) {
+        return Ok(Value::from_f64(kind as i32 as f64));
+    }
+    let tag = match value_kind(vm, value, h) {
+        ValueKind::Boolean
+        | ValueKind::Number
+        | ValueKind::String
+        | ValueKind::Symbol
+        | ValueKind::BigInt => {
+            if args.get(1) == Some(&Value::TRUE) {
+                return Ok(ibex_vm::es2024_ops::unbox_primitive(vm, value).unwrap());
+            }
+            ValueKind::BoxedCopy
+        }
+        kind => kind,
+    };
+    Ok(Value::from_f64(tag as i32 as f64))
 }
 
 fn collection_kind(vm: &Vm, value: Value, kind: ibex_heap::CellKind) -> Option<InspectContainer> {
@@ -650,9 +724,24 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     .map(|v| v.unwrap_or(Value::UNDEFINED))
                     .map_err(|_| throw_io(vm, "Cannot preview collection iterator"));
             }
-            let kind = object_kind(vm, value);
+            let kind = object_header(vm, value).and_then(|h| h.kind());
             let id = kind.and_then(|k| collection_kind(vm, value, k)).map_or(0, |k| k as u8);
             Ok(Value::from_f64(id as f64))
+        }
+        OP_VALUE_KIND => {
+            let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let kind = object_header(vm, value).map_or(ValueKind::Other, |h| value_kind(vm, value, h));
+            Ok(Value::from_f64(kind as i32 as f64))
+        }
+        OP_IS_EXTERNAL => {
+            #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+            if let Some(&value) = args.first()
+                && value.is_object()
+                && super::node_api::owns_external(vm, value)
+            {
+                return Ok(Value::TRUE);
+            }
+            Ok(Value::FALSE)
         }
         OP_IS_PROXY => {
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);

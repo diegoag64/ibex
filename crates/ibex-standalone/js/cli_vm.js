@@ -6,6 +6,7 @@ export function init(host,connect,createRepl) {
   ctx.contextReference = connect.reference;
   ctx.walkContextGraph = connect.walk;
   const {serialize,deserialize} = ctx.modules["node:v8"];
+  const {isProxy,isDate,isRegExp} = ctx.modules["node:util"].types;
   const contexts = new WeakMap();
   const movePort = ctx.movePort;
   delete ctx.movePort;
@@ -83,9 +84,8 @@ export function init(host,connect,createRepl) {
     const strings = codeGeneration?.strings !== false, wasm = codeGeneration?.wasm !== false;
     const afterEvaluate = microtaskMode === "afterEvaluate";
     let queued = false;
-    const isProxy = ctx.modules["node:util"].types.isProxy;
     const values = connect(sandbox,false,operation => run(undefined,0,operation),undefined,
-      value => isProxy(value) ? -1 : 0);
+      value => isProxy(value) ? -1 : isDate(value) ? -16 : isRegExp(value) ? -10 : 0);
     function dispatch(data) {
       const [changes,operation] = deserialize(data);
       values.update(changes);

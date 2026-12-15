@@ -178,6 +178,23 @@ pub(super) fn is_external(f: &Frame<'_>, value: Value) -> bool {
     find(f, value, Kind::External).is_some()
 }
 
+// @ref LLP 0019.003#61-native-addons — callers outside an addon frame
+// can see the brand across environments, never the native data pointer.
+pub(in crate::host) fn owns_external(vm: &Vm, value: Value) -> bool {
+    let Some(host) =
+        crate::host::native_state::NativeState::get(vm).and_then(|s| s.addons.as_ref())
+    else {
+        return false;
+    };
+    host.environments.iter().any(|env| {
+        env.lifetime
+            .bindings
+            .borrow()
+            .iter()
+            .any(|b| b.kind == Kind::External && weak_target(vm, &b.weak) == Some(value))
+    })
+}
+
 // A napi_wrap result and its binding have independent lifetimes. The caller
 // can remove the wrap or delete the reference without invalidating the other.
 fn bind(

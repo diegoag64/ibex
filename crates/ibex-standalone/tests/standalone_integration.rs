@@ -1309,8 +1309,7 @@ fn native_work_keeps_wrapped_objects_alive_and_joins_before_cleanup() {
     fs::create_dir(&dir).unwrap();
     fs::write(
         dir.join("work.c"),
-        r#"
-#include <pthread.h>
+        r#"#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1331,6 +1330,7 @@ extern int napi_unwrap(H,H,H*);
 extern int napi_remove_wrap(H,H,H*);
 extern int napi_create_external(H,H,finalizer,H,H*);
 extern int napi_get_value_external(H,H,H*);
+extern int napi_set_named_property(H,H,const char*,H);
 extern int napi_create_async_work(H,H,H,void(*)(H,H),void(*)(H,int,H),H,H*);
 extern int napi_queue_async_work(H,H);
 extern int napi_cancel_async_work(H,H);
@@ -1383,6 +1383,7 @@ static H construct(H env,H info) {
   CHECK(!napi_get_cb_info(env,info,&n,args,&obj,NULL) && n==3);
   CHECK(!napi_create_external(env,jobs,NULL,NULL,&ext));
   CHECK(!napi_get_value_external(env,ext,&value) && value==jobs);
+  CHECK(!napi_set_named_property(env,obj,"external",ext));
   CHECK(!napi_wrap(env,obj,jobs,finalize,jobs+1,NULL));
   CHECK(!napi_remove_wrap(env,obj,&value) && value==jobs);
   CHECK(!napi_wrap(env,obj,jobs,finalize,jobs+1,&receiver));
@@ -1416,11 +1417,10 @@ H napi_register_module_v1(H env,H exports) {
     )
     .unwrap();
     let mut cc = Command::new("cc");
-    if cfg!(target_os = "macos") {
-        cc.args(["-bundle", "-undefined", "dynamic_lookup"]);
-    } else {
-        cc.args(["-shared", "-fPIC"]);
-    }
+    #[cfg(target_os = "macos")]
+    cc.args(["-bundle", "-undefined", "dynamic_lookup"]);
+    #[cfg(target_os = "linux")]
+    cc.args(["-shared", "-fPIC"]);
     let output = cc
         .current_dir(&dir)
         .args(["-pthread", "work.c", "-o", "work.node"])
@@ -1431,9 +1431,11 @@ H napi_register_module_v1(H env,H exports) {
         dir.join("app.cjs"),
         r#"'use strict';
 const Task = require('./work.node');
+const {isExternal} = require('node:util/types');
 const store = new (require('node:async_hooks').AsyncLocalStorage)();
 store.run('inside', () => {
   const task = new Task(function () {
+    if (!isExternal(this.external) || isExternal(this)) throw Error('wrong external brand');
     console.log(store.getStore(), this instanceof Task, this.n);
   }, Buffer.from([42]), 'operation');
   task.n = 99;
@@ -1458,10 +1460,8 @@ console.log('queued');"#,
             );
         } else {
             assert!(!out.status.success(), "{out:?}");
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("early shutdown"),
-                "{out:?}"
-            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("early shutdown"), "{out:?}");
             assert_eq!(String::from_utf8(out.stdout).unwrap(), "joined\n");
         }
     }

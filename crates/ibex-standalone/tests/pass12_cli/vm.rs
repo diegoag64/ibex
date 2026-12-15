@@ -218,6 +218,26 @@ assert.equal(types.isSetIterator(graph.set.entries()),true);
 assert.equal(types.isWeakSet(vm.runInContext("new WeakSet()",ctx)),true);
 assert.equal(types.isWeakMap(vm.runInContext("new WeakMap()",ctx)),true);
 assert.equal(types.isPromise(vm.runInContext("Promise.resolve(1)",ctx)),true);
+const asyncGen = vm.runInContext("async function* produce(){ yield 1 };produce",ctx);
+assert(types.isAsyncFunction(asyncGen) && types.isGeneratorFunction(asyncGen));
+const iter = asyncGen();
+assert(types.isGeneratorObject(iter));
+assert(!types.isProxy(iter));
+assert(types.isArgumentsObject(vm.runInContext("(function(){return arguments})(0)",ctx)));
+assert(types.isBoxedPrimitive(vm.runInContext("Object(12n)",ctx)));
+assert(!types.isAsyncFunction(vm.runInContext("new Proxy(produce,{})",ctx)));
+for (const [name,test] of [["Date",types.isDate],["RegExp",types.isRegExp]]) {
+  assert(!test(vm.runInContext("Object.create(" + name + ".prototype)",ctx)));
+}
+const date = vm.runInContext("Object.setPrototypeOf(new Date(123),null)",ctx);
+const regex = vm.runInContext("Object.setPrototypeOf(/hello/gi,null)",ctx);
+assert(types.isDate(date) && Date.prototype.getTime.call(date) === 123);
+assert(types.isRegExp(regex));
+const read = key => Object.getOwnPropertyDescriptor(RegExp.prototype,key).get.call(regex);
+assert(read("source") === "hello" && read("global") && read("ignoreCase"));
+const localDate = Object.setPrototypeOf(new Date(456),null);
+Object.defineProperty(localDate,"getTime",{get(){throw Error("getTime")}});
+assert.equal(vm.runInNewContext("Date.prototype.getTime.call(d)",{d:localDate}),456);
 const local = {id:7};
 assert.equal(isDeepStrictEqual(graph.key,local),false);
 assert.equal(isDeepStrictEqual(graph.key,local,true),true);

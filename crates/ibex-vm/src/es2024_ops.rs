@@ -896,6 +896,13 @@ pub fn dispatch_es2024(
                     // @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — populate C SetGeneratorProto cache
                     let live_callee = vm.root_at(r_callee);
                     let live_iter = vm.root_at(saved).as_ptr().unwrap();
+                    // @ref LLP 0019.003#3-built-in-identity-and-discovery — cache the
+                    // branded shape so C hits retain the same generator identity.
+                    // SAFETY: deriving a shape never allocates on the JS heap.
+                    let header = unsafe { &mut *(vm.heap.ptr_to_raw(live_iter) as *mut CellHeader) };
+                    if header.kind() == Some(CellKind::Object) {
+                        header.extra = vm.shapes.derive_with_flags(header.extra, crate::shape::SHAPE_FLAG_GENERATOR, false);
+                    }
                     crate::fast_paths_w18::record_gen_proto_cache(
                         vm, live_callee, live_iter, old_sh, old_proto, target_proto,
                     );

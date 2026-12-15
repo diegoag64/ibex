@@ -28,6 +28,11 @@ export function init() {
     return [...names];
   }
   const mapEach = Map.prototype.forEach, setEach = Set.prototype.forEach;
+  const time = Date.prototype.getTime;
+  const regexpGetter = name => Object.getOwnPropertyDescriptor(RegExp.prototype,name)?.get;
+  const source = regexpGetter("source");
+  const flags = ["hasIndices","global","ignoreCase","multiline","dotAll","unicode","unicodeSets","sticky"]
+    .map(regexpGetter);
   const foreign = new WeakMap();
   connect.reference = value => foreign.get(value);
   // @ref LLP 0019.003#63-script-contexts — reuse native copies only for
@@ -66,12 +71,21 @@ export function init() {
       } else if (value === null || (type !== "object" && type !== "function")) {
         return ["copy",value];
       }
-      const tag = inner ? kindOf(value) : 0;
-      if (tag === 0 && (value instanceof Date || value instanceof RegExp ||
-          value instanceof ArrayBuffer || ArrayBuffer.isView(value))) {
-        if (!inner) return ["copy",value];
-        if (!copyIds.has(value)) copyIds.set(value,++nextCopy);
-        return ["copy",value,copyIds.get(value)];
+      const tag = kindOf(value);
+      // @ref LLP 0019.003#63-script-contexts — native copies must work
+      // after prototype changes. Read the slots before the codec sees
+      // the value, without calling a shadowed getTime, source or flags.
+      if (tag === -16 || tag === -10 ||
+          (tag === 0 && (value instanceof ArrayBuffer || ArrayBuffer.isView(value)))) {
+        if (inner && !copyIds.has(value)) copyIds.set(value,++nextCopy);
+        const id = copyIds.get(value);
+        if (tag === -16) return ["date",time.call(value),id];
+        if (tag === -10) {
+          let options = "";
+          for (let i=0;i<flags.length;i++) if (flags[i]?.call(value)) options += "dgimsuvy"[i];
+          return ["regexp",[source.call(value),options],id];
+        }
+        return ["copy",value,id];
       }
       if (!ids.has(value)) {
         ids.set(value,locals.length);
@@ -97,7 +111,11 @@ export function init() {
     }
     function decode([kind,value,description]) {
       switch (kind) {
+        case "date":
+        case "regexp":
         case "copy": {
+          if (kind === "date") value = new Date(value);
+          if (kind === "regexp") value = new RegExp(value[0],value[1]);
           if (!copies || description === undefined) return value;
           // Each context numbers its copies independently.
           if (!copies.has(copyIds)) copies.set(copyIds,new Map());
@@ -279,7 +297,7 @@ export function init() {
       if (!inner) foreign.set(proxy,{
         collection:tag > 0 ? tag : 0,
         proxy:tag === -1,
-        promise:tag === -2,
+        valueKind:tag,
         cloneable:id !== 0 && (tag === 0 || tag === 1 || tag === 2),
         prototype:() => ask("prototype"),
         snapshot:() => ask("entries"),

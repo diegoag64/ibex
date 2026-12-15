@@ -144,6 +144,9 @@ pub const SHAPE_FLAG_ITERATOR: u16 = 1 << 7;
 pub const SHAPE_FLAG_HAS_NON_CONFIG: u16 = 1 << 8;
 /// Dormant slot reclaimed from a dead dictionary shape during major GC and awaiting reuse.
 pub const SHAPE_FLAG_RECLAIMED: u16 = 1 << 9;
+/// Generator instances keep their brand when their methods or prototype change.
+/// Distinct from SHAPE_FLAG_ITERATOR, which requires reserved cursor slots.
+pub const SHAPE_FLAG_GENERATOR: u16 = 1 << 10;
 
 pub const DICT_PROPERTY_THRESHOLD: u32 = 256;
 

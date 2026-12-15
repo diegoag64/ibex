@@ -36,7 +36,14 @@ export function init(host, handle) {
     return ref ? ref.prototype() : Object.getPrototypeOf(value);
   }
   const contents = value => reference(value)?.snapshot() ?? value;
-  const isPromise = value => host.isProxy(value) ? reference(value)?.promise === true : value instanceof Promise;
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — value_kind in
+  // proc_ops.rs also supplies the tag for references from script contexts.
+  const {valueKind} = host;
+  function nativeKind(value) {
+    const kind = valueKind(value);
+    return kind === -1 ? reference(value)?.valueKind ?? kind : kind;
+  }
+  const isPromise = value => nativeKind(value) === -2;
 
   function isArrayIndexKey(k, len) {
     if (typeof k !== "string" || k.length === 0) return false;
@@ -589,5 +596,28 @@ export function init(host, handle) {
   Object.assign(strictAssert,assert,aliases);
   modules["node:assert"] = assert;
   modules["node:assert/strict"] = strictAssert;
-  return { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance, collectionKind, isPromise };
+  const types = {
+    isPromise,
+    isAsyncFunction(value) { const k = nativeKind(value); return k === -5 || k === -7; },
+    isGeneratorFunction(value) { const k = nativeKind(value); return k === -6 || k === -7; },
+    isGeneratorObject: value => nativeKind(value) === -8,
+    isArgumentsObject: value => nativeKind(value) === -9,
+    // Dates, regexps and boxed primitives cross contexts as native copies.
+    isRegExp: value => valueKind(value) === -10,
+    isBooleanObject: value => valueKind(value) === -11,
+    isNumberObject: value => valueKind(value) === -12,
+    isStringObject: value => valueKind(value) === -13,
+    isSymbolObject: value => valueKind(value) === -14,
+    isBigIntObject: value => valueKind(value) === -15,
+    isBoxedPrimitive(value) { const k = valueKind(value); return k <= -11 && k >= -15; },
+    isDate: value => valueKind(value) === -16,
+    isExternal: value => host.isExternal(value),
+    isArrayBuffer: isArrayBufferInstance,
+    isSharedArrayBuffer: isSharedArrayBufferInstance,
+    isAnyArrayBuffer: value => isArrayBufferInstance(value) || isSharedArrayBufferInstance(value),
+    isArrayBufferView: ArrayBuffer.isView,
+    isTypedArray: value => viewType.call(value) !== undefined,
+    isDataView: value => ArrayBuffer.isView(value) && viewType.call(value) === undefined,
+  };
+  return { isDeepStrictEqual, collectionKind, types };
 }

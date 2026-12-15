@@ -981,6 +981,8 @@ fn install_cli_host_inner(
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
         ("collectionKind", proc_ops::OP_COLLECTION),
+        ("valueKind", proc_ops::OP_VALUE_KIND),
+        ("isExternal", proc_ops::OP_IS_EXTERNAL),
         ("isNativeError", proc_ops::OP_NATIVE_ERROR),
         ("isProxy", proc_ops::OP_IS_PROXY),
         ("callSites", proc_ops::OP_CALL_SITES),
@@ -1264,13 +1266,10 @@ fn dispatch_cli_host(
         #[cfg(unix)]
         ipc::IPC => ipc::dispatch(vm, args),
         child_ops::SPAWN_SYNC | child_ops::SPAWN..=child_ops::KILL => child_ops::dispatch(vm, args, op),
-        1..=9
-        | 22..=23
-        | 29..=35
-        | 45..=46
-        | 48
+        1..=9 | 22..=23 | 29..=35 | 45..=46 | 48
         | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK | proc_ops::OP_NATIVE_ERROR
         | proc_ops::OP_IS_PROXY | proc_ops::OP_COLLECTION
+        | proc_ops::OP_VALUE_KIND | proc_ops::OP_IS_EXTERNAL
         | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
         | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
             proc_ops::dispatch_proc(vm, args, op)

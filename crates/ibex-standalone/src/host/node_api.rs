@@ -26,7 +26,7 @@ mod threadsafe;
 mod values;
 mod work;
 
-pub(super) use lifetime::{has_weak_roots, sweep};
+pub(super) use lifetime::{has_weak_roots, owns_external, sweep};
 pub(super) use work::{complete, has_work};
 
 type Raw = *mut c_void;

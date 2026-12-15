@@ -7,7 +7,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   // a replaced prototype. Never consult a caller's own 'type' property.
   const cryptoType = typeof CryptoKey === "function" &&
     Object.getOwnPropertyDescriptor(CryptoKey.prototype,"type").get;
-  const { isDeepStrictEqual, isArrayBufferInstance, isSharedArrayBufferInstance, collectionKind, isPromise } = comparisons;
+  const { isDeepStrictEqual, collectionKind } = comparisons;
   const { viewType } = handle._ctx;
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
 
@@ -463,6 +463,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     stripVTControlCharacters, styleText, parseArgs, isDeepStrictEqual, inherits,
     TextEncoder: globalThis.TextEncoder, TextDecoder: globalThis.TextDecoder,
     types: {
+      ...comparisons.types,
       isNativeError: (value) => host.isNativeError(value),
       // @ref LLP 0019.003#3-built-in-identity-and-discovery — the original
       // environment record uses an internal proxy for string coercion.
@@ -482,15 +483,6 @@ export function init(host, handle, listenerAccess, comparisons) {
       isSetIterator: value => { const k=collectionKind(value); return k===5 || k===6; },
       isWeakMap: value => collectionKind(value) === 7,
       isWeakSet: value => collectionKind(value) === 8,
-      isArrayBufferView: ArrayBuffer.isView,
-      isTypedArray: x => viewType.call(x) !== undefined,
-      isDataView: x => ArrayBuffer.isView(x) && viewType.call(x) === undefined,
-      isAnyArrayBuffer: x => isArrayBufferInstance(x) || isSharedArrayBufferInstance(x),
-      isSharedArrayBuffer: x => isSharedArrayBufferInstance(x),
-      isDate: (x) => x instanceof Date,
-      isRegExp: (x) => x instanceof RegExp,
-      isPromise,
-      isArrayBuffer: (x) => isArrayBufferInstance(x),
     },
   };
 
