@@ -173,16 +173,16 @@ impl Sweep {
 }
 
 pub(crate) fn sweep(hir: &mut HirFunction) -> Sweep {
-    let nvals = hir.val_to_inst.len();
-    let mut used = vec![false; nvals];
-    let mut worklist = Vec::with_capacity(nvals);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mark {
+        Pending,
+        Live,
+        Skipped,
+    }
+    use Mark::*;
+    let mut used = vec![Pending; hir.val_to_inst.len()];
     let mut keep_backedge = vec![false; hir.blocks.len()];
-    let mut mark = |v: ValId| {
-        if !used[v.0 as usize] {
-            used[v.0 as usize] = true;
-            worklist.push(v);
-        }
-    };
+    let mut mark = |v: ValId| used[v.0 as usize] = Live;
     for block in &hir.blocks {
         match &block.term {
             Terminator::Return(v) => mark(*v),
@@ -206,24 +206,37 @@ pub(crate) fn sweep(hir: &mut HirFunction) -> Sweep {
             }
         }
     }
-    for inst in &hir.insts {
-        // LoadCell cannot call, throw or collect. Its effect only orders
-        // reads against writes. Snapshots still root any live reads.
-        if !inst.dead && inst.op.effect() != crate::hir::Effect::PURE
-            && !matches!(inst.op, HirOp::LoadCell(_))
-        {
-            mark(inst.val);
-            if let Some(did) = inst_deopt_id(&inst.op) {
-                for &(_, v) in &hir.deopts[did as usize].reg_map {
-                    mark(v);
-                }
+    // @ref LLP 0032.001#2.1 — most inputs precede their users in the
+    // instruction arena. Only queue a newly live definition the scan passed.
+    let mut worklist = Vec::new();
+    for inst in hir.insts.iter().rev() {
+        let vi = inst.val.0 as usize;
+        // LoadCell orders reads against writes but cannot throw or collect.
+        let root = !inst.dead
+            && inst.op.effect() != crate::hir::Effect::PURE
+            && !matches!(inst.op, HirOp::LoadCell(_));
+        if !root && used[vi] != Live {
+            used[vi] = Skipped;
+            continue;
+        }
+        used[vi] = Live;
+        let mut mark = |v: ValId| {
+            let k = v.0 as usize;
+            if std::mem::replace(&mut used[k], Live) == Skipped {
+                worklist.push(v);
+            }
+        };
+        if root && let Some(did) = inst_deopt_id(&inst.op) {
+            for &(_, v) in &hir.deopts[did as usize].reg_map {
+                mark(v);
             }
         }
+        inst.op.for_each_use(mark);
     }
     while let Some(v) = worklist.pop() {
         hir.inst(v).op.for_each_use(|u| {
-            if !used[u.0 as usize] {
-                used[u.0 as usize] = true;
+            if used[u.0 as usize] != Live {
+                used[u.0 as usize] = Live;
                 worklist.push(u);
             }
         });
@@ -232,7 +245,7 @@ pub(crate) fn sweep(hir: &mut HirFunction) -> Sweep {
     // Only pure definitions and unused LoadCell reads can be unmarked.
     let mut changed = false;
     for inst in &mut hir.insts {
-        if !inst.dead && !used[inst.val.0 as usize]
+        if !inst.dead && used[inst.val.0 as usize] != Live
             && !matches!(inst.op, HirOp::EntryReg(_) | HirOp::BlockParam { .. })
         {
             inst.dead = true;
@@ -246,7 +259,7 @@ pub(crate) fn sweep(hir: &mut HirFunction) -> Sweep {
     let block_count = hir.blocks.len();
     for (bi, b) in hir.blocks.iter_mut().enumerate() {
         b.insts.retain(|&id| !hir.insts[id.0 as usize].dead);
-        if bi == 0 || keep_backedge[bi] || b.params.iter().all(|v| used[v.0 as usize]) {
+        if bi == 0 || keep_backedge[bi] || b.params.iter().all(|v| used[v.0 as usize] == Live) {
             continue;
         }
         if masks.is_empty() {
@@ -254,7 +267,7 @@ pub(crate) fn sweep(hir: &mut HirFunction) -> Sweep {
         }
         let keep = &mut masks[bi];
         b.params.retain(|v| {
-            let live = used[v.0 as usize];
+            let live = used[v.0 as usize] == Live;
             if !live {
                 hir.insts[hir.val_to_inst[v.0 as usize].0 as usize].dead = true;
             }
@@ -378,6 +391,38 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::hir::{DeoptState, ValueType};
+
+    #[test]
+    fn later_definitions_feed_both_guard_inputs_and_recovery() {
+        let mut h = HirFunction::new(0, 1, 0);
+        let b = h.new_block(0);
+        let tag = ValueType::ANY_TAGGED;
+        let number = ValueType::UNBOXED_F64;
+        let entry = h.emit(b, 0, tag, HirOp::EntryReg(0));
+        let deopt = h.add_deopt(DeoptState { bc_pc: 0, reg_map: vec![(0, entry)] });
+        let guard = h.emit(b, 0, number, HirOp::GuardNum { val: entry, deopt });
+
+        // A rewrite inserts instructions before the guard in block order,
+        // but the definitions come after it in allocation order.
+        let x = h.emit(b, 0, number, HirOp::ConstF64(3.5f64.to_bits()));
+        let y = h.emit(b, 0, number, HirOp::F64Neg(x));
+        let input = h.emit(b, 0, tag, HirOp::BoxF64(y));
+        let saved = h.emit(b, 0, tag, HirOp::BoxF64(x));
+        let unused = h.emit(b, 0, tag, HirOp::BoxF64(y));
+        h.blocks[0].insts[1..].rotate_left(1);
+        h.insts[h.val_to_inst[guard.0 as usize].0 as usize].op = HirOp::GuardNum { val: input, deopt };
+        h.deopts[deopt as usize].reg_map[0].1 = saved;
+        h.blocks[0].term = Terminator::Return(entry);
+        crate::check::check_hir(&h).unwrap();
+
+        assert!(eliminate_dead_insts(&mut h));
+        assert!(h.inst(unused).dead);
+        for val in [guard, x, y, input, saved] {
+            assert!(!h.inst(val).dead);
+        }
+        assert!(!eliminate_dead_insts(&mut h));
+        crate::check::check_hir(&h).unwrap();
+    }
 
     #[test]
     fn loop_parameters_need_one_origin_on_every_arm() {
