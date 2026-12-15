@@ -563,17 +563,8 @@ static int ibex_try_array_concat_fast(
     }
     uint32_t total = l0 + l1;
     if (total > 128u) return 0;
-    if (total == 0u) {
-        if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < 24u) return 0;
-        uint32_t aoff = vm->nursery_ptr; vm->nursery_ptr = aoff + 24u;
-        uint8_t *na = cage + aoff;
-        uint64_t aw0 = (uint64_t)CELL_ARRAY | (1ull << 16);
-        uint32_t z = 0u;
-        memcpy(na, &aw0, 8); memcpy(na + 8, &p0, 4); memcpy(na + 12, &z, 4);
-        memcpy(na + 16, &z, 4); memcpy(na + 20, &z, 4);
-        *out_res = PTAG_OBJECT | (uint64_t)aoff;
-        return 1;
-    }
+    /* @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — use the same storage as Array() for empty results. */
+    if (total == 0u) return inline_try_array_ctor_fast(vm, cage, NULL, 0u, out_res);
     uint32_t out_svs[128];
     if (l0 > 0u) {
         if (s0 == 0u) return 0;

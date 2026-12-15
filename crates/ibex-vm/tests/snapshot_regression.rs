@@ -21,6 +21,35 @@ use ibex_vm::{
 
 const HEADER_LEN: usize = 16;
 
+#[test]
+fn empty_slice_and_concat_results_remain_writable_after_restore() {
+    let ibc = ibex_compile::compile_source(
+        r#"
+        const results = [];
+        for (let i = 0; i < 8; i++) {
+            const a = [];
+            results.push(a.slice(1), a.concat([]));
+        }
+        globalThis.check = () => {
+            for (let i = 0; i < results.length; i++) {
+                const a = results[i];
+                if (a.length !== 0) return false;
+                a.push(i, "ok");
+                if (a[0] !== i || a[1] !== "ok") return false;
+            }
+            return results.length === 16;
+        };
+        "#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    let image = save_snapshot(&mut vm).unwrap();
+    let mut restored = Vm::from_snapshot(&image, DEFAULT_MAX_HEAP_BYTES).unwrap();
+    assert_eq!(restored.call_global("check", &[]).unwrap(), Value::TRUE);
+}
+
 // @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — keep every key live so compaction alone cannot discard the index.
 #[test]
 fn snapshot_rebuilds_weak_indexes_with_all_keys_live() {
