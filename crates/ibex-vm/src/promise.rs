@@ -433,6 +433,9 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(feature = "jit")]
+mod forward;
+
 // @ref LLP 0007.021#2.5 — batch verified continuations on the outer frame.
 // @ref LLP 0032.002#2.4 — load each live JIT entry anew and preserve the ordinary exit.
 #[cfg(feature = "jit")]
@@ -530,6 +533,7 @@ fn drain_verified_jobs(
     vm: &mut Vm,
     handoff: bool,
     renew: bool,
+    forward: bool,
 ) -> Result<Option<DrainStepOutcome>, VmError> {
     loop {
         if vm.state.c_microtasks_len != 0 {
@@ -590,6 +594,8 @@ fn drain_verified_jobs(
             // are rooted before the single active C entry (LLP 0015 §4.2).
             let status = if let Some(entry) = jit {
                 unsafe { vm.run_jit_frame(entry) }
+            } else if forward && nregs == 5 && forward::resolve(vm, fn_id, &job) {
+                DISPATCH_OK
             } else {
                 unsafe { vm.enter_c_dispatch(code, regs, cage, ics, budget) }
             };
@@ -678,10 +684,12 @@ pub(crate) fn drain_microtasks_stepped(
     let handoff = staged && std::env::var_os("IBEX_JIT_NO_HANDOFF").is_none();
     #[cfg(feature = "jit")]
     let renew = handoff && std::env::var_os("IBEX_JIT_NO_JOB_SLICE").is_none();
+    #[cfg(feature = "jit")]
+    let forward = staged && std::env::var_os("IBEX_JIT_NO_JOB_RESOLVE").is_none();
     loop {
         #[cfg(feature = "jit")]
         if staged
-            && let Some(stop) = drain_verified_jobs(vm, handoff, renew)?
+            && let Some(stop) = drain_verified_jobs(vm, handoff, renew, forward)?
         {
             return Ok(stop);
         }
