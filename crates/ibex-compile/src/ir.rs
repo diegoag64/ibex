@@ -181,7 +181,6 @@ impl Ir {
         } else {
             self.remove_fallthrough_jumps();
         }
-        self.thread_literal_edges();
         *max_regs = self.compute_max_regs(num_params);
         crate::opt::fuse_upval_runs(&mut self);
         loop {
@@ -684,106 +683,6 @@ impl Ir {
                     Instruction::Label(_) => {}
                     _ => break,
                 }
-            }
-        }
-    }
-
-    fn thread_literal_edges(&mut self) {
-        fn literal(inst: &Instruction) -> Option<(u8, Opcode)> {
-            let Instruction::Bytes(b) = inst else { return None };
-            let op = Opcode::from_u8(*b.first()?)?;
-            matches!(op, Opcode::LoadUndef | Opcode::LoadNull | Opcode::LoadTrue | Opcode::LoadFalse)
-                .then(|| (b[1], op))
-        }
-        let mut starts = vec![usize::MAX; self.labels];
-        for (i, ins) in self.instructions.iter().enumerate() {
-            if let Instruction::Label(label) = ins { starts[label.0] = i; }
-        }
-        let mut live = None;
-        let mut routes = Vec::new();
-        for (i, inst) in self.instructions.iter().enumerate() {
-            let Some((seed, value)) = literal(inst) else { continue };
-            let mut cur = i + 1;
-            while matches!(self.instructions.get(cur), Some(Instruction::Bytes(b)) if b.is_empty()) {
-                cur += 1;
-            }
-            if !matches!(self.instructions.get(cur), Some(Instruction::Label(_))) {
-                continue;
-            }
-            let mut known = [None; 256];
-            known[seed as usize] = Some(value);
-            let mut dropped = Registers::default();
-            let mut guard = None;
-            let mut resolved = 0;
-            let mut skipped = 0;
-            for _ in 0..32 {
-                let Some(ins) = self.instructions.get(cur) else { break };
-                if let Some((r, k)) = literal(ins) {
-                    known[r as usize] = Some(k);
-                    dropped.insert(r);
-                    skipped += 1;
-                    cur += 1;
-                    continue;
-                }
-                match ins {
-                    Instruction::Label(_) => cur += 1,
-                    Instruction::Bytes(b) if b.is_empty() => cur += 1,
-                    Instruction::Branch {op,regs,target,..} if starts[target.0] > cur => {
-                        let taken = match *op {
-                            Opcode::Jmp => Some(true),
-                            Opcode::JStrictEq | Opcode::JStrictNeq => {
-                                known[regs[0] as usize].zip(known[regs[1] as usize])
-                                    .map(|(a,b)| (a == b) == (*op == Opcode::JStrictEq))
-                            }
-                            Opcode::JTrue | Opcode::JFalse => known[regs[0] as usize]
-                                .map(|k| (k == Opcode::LoadTrue) == (*op == Opcode::JTrue)),
-                            Opcode::JNullish | Opcode::JNotNullish => known[regs[0] as usize]
-                                .map(|k| matches!(k, Opcode::LoadNull | Opcode::LoadUndef) == (*op == Opcode::JNullish)),
-                            _ => break,
-                        };
-                        if let Some(take) = taken {
-                            skipped += 1;
-                            resolved += usize::from(*op != Opcode::Jmp);
-                            cur = if take { starts[target.0] } else { cur + 1 };
-                        } else {
-                            if guard.is_some() || regs.iter().any(|&r| dropped.contains(r)) { break; }
-                            guard = Some((*op, regs.clone(), cur + 1, dropped));
-                            cur = starts[target.0];
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            if resolved == 0 || skipped < 2 || cur >= self.instructions.len() { continue; }
-            let live = live.get_or_insert_with(|| self.liveness());
-            let reads_skipped = |r: Registers, pos: usize| r.diff(live[pos]) != r;
-            if reads_skipped(dropped,cur)
-                || guard.as_ref().is_some_and(|(_,_,fall,p)| reads_skipped(*p,*fall)) { continue; }
-            routes.push((i,guard,cur));
-        }
-        if routes.is_empty() { return; }
-        let mut anchors = std::collections::BTreeMap::new();
-        let mut insertions = std::collections::BTreeMap::new();
-        for (i, guard, dest) in routes {
-            let mut at = |pos| *anchors.entry(pos).or_insert_with(||self.label());
-            let target = at(dest);
-            let mut extra = Vec::new();
-            let jump = if let Some((op,regs,fall,_)) = guard {
-                extra.push(Instruction::Branch {op,regs,imm:None,target,wide:false});
-                at(fall)
-            } else { target };
-            extra.push(Instruction::Branch {op:Opcode::Jmp,regs:Vec::new(),imm:None,target:jump,wide:false});
-            insertions.insert(i,extra);
-        }
-        let ins = std::mem::take(&mut self.instructions);
-        let spans = std::mem::take(&mut self.spans);
-        for (i,(ins,span)) in ins.into_iter().zip(spans).enumerate() {
-            if let Some(label) = anchors.remove(&i) {
-                self.instructions.push(Instruction::Label(label)); self.spans.push(span);
-            }
-            self.instructions.push(ins); self.spans.push(span);
-            if let Some(extra) = insertions.remove(&i) {
-                for ins in extra { self.instructions.push(ins); self.spans.push(span); }
             }
         }
     }
