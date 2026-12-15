@@ -340,7 +340,7 @@ We rotated execution order in a separate 12-round comparison on CPU 8 using the 
 | Shade JS | 180.5 ms | 29 ms | 278.5 ms |
 | Mixed points | 50 ms | 18 ms | 11 ms |
 
-The TypeScript tie is within the resolution of this timer. The branch achieved the same performance without TypeScript annotations. Chamois retained a 7 ms lead on point updates. Ibex still allocates a fresh cell for each non-integer result that cannot use a small integer slot. This comparison does not isolate the cost of those allocations.
+The TypeScript tie is within the resolution of this timer. The branch achieved the same performance without TypeScript annotations. Chamois retained a 7 ms lead on point updates. At this revision Ibex still allocated a fresh cell for each non-integer result that could not use a small integer slot. This comparison does not isolate the cost of those allocations.
 
 No application in the set emitted either path. Feed, shop, vehicle, logs, pipeline, dashboard and the conditional account update produced identical generated C and identical executables. The strongest case is repeated numeric work on stable inputs. Replaced functions and boolean deltas incur a small cost. Branching updates, dynamic methods and uncommon shapes still need their ordinary machinery. The direct comparison measures elapsed time for these inputs on one Linux x86-64 CPU. It says nothing about mobile power, host boundary costs or overall application speed.
 
@@ -348,11 +348,38 @@ No application in the set emitted either path. Feed, shop, vehicle, logs, pipeli
 
 The [regressions](../crates/ibex-aot/tests/aot_direct_call.rs) compare sanitized AOT against the interpreter, including tiny grants. A separate temporary runtime logged the active call chain, PCs, raw registers and fuel at each out-of-fuel stop. Compared with scalar AOT, every log and every printed line matched for 31 grant sizes per program (1–20, 23, 29, 31, 37, 41, 63–65, 99, 120 and 200). The two short workloads were a 20-iteration shade loop with replaced bindings and a 14-record loop with a duplicate receiver, late observable conversion and read-only second write. Printed heap observations, exception order and checksums supplement the pause traces. These trials did not compare full heap images.
 
+## Reusing numeric record storage
+
+[The first two loops landed together](https://github.com/expo/ibex/pull/70). We then tested the [exclusive number cell idea](0031.020-record-number-storage.rfc.md#revised-ownership-boundary) from Chamois. Ibex now reuses only cells it just allocated for record updates, while it can account for all copies. This leaves the object layout and snapshot format intact. The native AOT ABI advances to 8.
+
+### Measurement and controls
+
+After the initial trials on 549573a we refreshed both sides against 7245428. We used the [same hardware, workloads and compiler settings](#measurement) with 15 alternating pairs per CPU. The release build used 16 codegen units and LTO off. All output values and fuel matched apart from time. The table gives median in-program milliseconds. The percentage column uses median paired savings per CPU, which can differ from the ratio of medians. Default-nursery counts include the warmup. For long runs change 850 passes to 3,250, or to 2,250 for accounts.
+
+| Workload | CPU 6, before → after | CPU 10, before → after | Time saved | Minor collections |
+|---|---:|---:|---:|---:|
+| Mixed points | 18 → 14 | 18 → 14 | 22.2% | 10 → 2 |
+| Fractional points | 19 → 13 | 19 → 13 | 31.6% | 13 → 1 |
+| Signals | 12 → 8 | 12 → 8 | 33.3% | 6 → 0 |
+| Long mixed points | 63 → 49 | 63 → 49 | 23.4% | — |
+| Long fractional points | 68 → 47 | 68 → 46 | 30.9–32.4% | — |
+| Long signals | 42 → 28 | 42 → 28 | 33.3% | — |
+| Long integer points | 50 → 50 | 50 → 50 | 0% | — |
+| Long accounts | 43 → 43 | 43 → 43 | 0% | — |
+
+In a separate 12-round rotation on CPU 8, the 850-pass mixed loop took **18 ms before, 14 ms after and 11.5 ms on Chamois**. The two printed checksums matched on all three executables. This narrows the gap on one loop. The Chamois binary was the same Linux 0.3.0 build used above. Variation in host load makes direct comparisons across runs unreliable.
+
+An instrumented build counted 2,691,514 in-place writes over 1,738,332 completed mixed rows, about 1.55 per row. It counted 3,037,106 over 1,740,153 fractional rows and 1,521,558 over 1,742,741 signal rows. For 4,096 rows and 1,250 passes with y starting at j + 0.25 and increasing by 0.5, keeping x integral (j plus 1 each pass) saved 4–6%. Starting x at j + 0.5 and increasing by 0.5 saved 17.6%.
+
+There were zero in-place writes with 32,768 mixed rows for 75 passes, a Date.now call before every pass, or copying and enumerating each record after every pass. A budget refill, unrelated allocation or copy can end reuse before the next visit. The large-array and clock-call controls changed by at most 3%. Reuse has a narrow scope even when the compiler finds a record loop.
+
+Feed, shop, vehicle, logs, pipeline and dashboard emitted no record loop. The paired median process CPU cost increased by at most 3.7% in this set. One millisecond on the short pipeline and logs runs exceeded 5% on one CPU each. Both had zero median paired change in 35-pair repeats on each CPU. At ten times the work, pipeline took 2.8–4.2% longer and vehicle 1.2–1.7% longer over 15 pairs per CPU. Logs took 2.1–2.8% less time over 13 pairs per CPU. We draw no application speedup conclusion. GNU size text grew by 12,840–12,904 bytes in those six binaries, 14,632 bytes for signals and 16,216 bytes for mixed points. See [the decision and additional checks](0031.020-record-number-storage.rfc.md#assessment).
+
 ## What remains worth borrowing
 
 An earlier recheck against main at 98e4bf4 includes the independently landed [numeric store work](0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md#51-design). The [mixed point update](0031.010-numeric-field-updates.rfc.md#assessment) took 59 ms on 0f8a96a, 53 ms with this combined revision and 12 ms on Chamois. Medians cover 12 rotating rounds on CPU 8 with identical checksums. There is no new arithmetic guard in this loop. These results do not isolate the effect of the store work.
 
-The two guarded loops above address the numeric gaps from that recheck. Further work needs an application profile or another specific workload.
+The guarded loops and temporary ownership of record cells address the numeric gaps from that recheck. Further work needs an application profile or another specific workload.
 
 | Area | Evidence or decision |
 |---|---|
@@ -360,5 +387,5 @@ The two guarded loops above address the numeric gaps from that recheck. Further 
 | Arrays, JSON and startup | Keep [the original JSON and reduction work](0008-chamois-inspired-fast-paths.rfc.md), [numeric storage and loop guards](#release-results) and [callback changes](#array-callback-results). Reopen cold cache deferral or a larger key predictor only on a measurable boot or collision cost. |
 | Checkpoints and branches | [The agent trials](#checkpoints-and-array-follow-ups) favor reusing a semi-space and restoring once. A different memory mapping needs a real fork workload that amortizes it. [Literal comparison and record trials](#dispatch-and-record-updates) separate wins from proposals that missed their gates. |
 | AOT loops | [Typed transforms](#typed-array-transform-trials) and [store conversion](#conversion-experiments) pay on arithmetic kernels. More index shapes require an actual hot loop. Chamois [rolls back private allocations in speculative loops](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/AllocLoopOpt.swift#L5-L24). Extending Ibex's existing leaf rollback to whole iterations needs an allocation-heavy application and proof that no published mutation or pause can be lost. |
-| Numeric calls and records | The [branch experiments](#two-guarded-loop-experiments) build on [local guards](#numeric-run-results). Profile the remaining cost of fresh number boxes before changing how objects store doubles. |
+| Numeric calls and records | Keep the [loop specializations](#two-guarded-loop-experiments) and [short-lived number storage](#reusing-numeric-record-storage). Investigate a longer ownership lifetime only if an application repeatedly loses reuse at refills or copies. Chamois still leads on mixed points. |
 | Platform integration | A separate JSI compatibility layer falls outside [the project scope](../rules/NOT-DOING.md). No mobile performance conclusion follows from the Linux data. |

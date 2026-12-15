@@ -28,7 +28,7 @@ pub fn alloc_regexp(vm: &mut Vm, source: &str, flags_str: &str) -> Result<Value,
         .map_err(|e| vm.make_syntax_error(&e))?;
     vm.state.regexp_fast = vm.regexps.fast_table.as_ptr();
     vm.state.num_regexp_fast = vm.regexps.fast_table.len() as u32;
-    vm.sync_kernel_aux_bytes()
+    vm.sync_regexp_aux_bytes(Some(&mut []))
         .map_err(|_| vm.make_range_error("Out of memory"))?;
 
     let saved = vm.roots.handles.len();
@@ -38,6 +38,7 @@ pub fn alloc_regexp(vm: &mut Vm, source: &str, flags_str: &str) -> Result<Value,
     vm.push_root(Value::from_string(src_ptr));
     let ptr = vm
         .alloc_gc(core::mem::size_of::<RegExpCell>())
+        .inspect_err(|_| vm.pop_roots(saved))
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     let src_live = vm.root_at(saved).as_ptr().unwrap();
     vm.pop_roots(saved);
@@ -445,13 +446,13 @@ pub fn builtin_regexp_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
     // Zero-alloc fast path for RegExp literals (`new RegExp(asciiStr, asciiFlags)`):
     // direct-mapped 64-entry pointer cache skips flag parsing, hashing, and string re-alloc.
     if p.is_string() && (f.is_undefined() || f.is_string()) {
-        let p_ptr = p.as_ptr().unwrap();
-        let f_ptr = if f.is_string() { f.as_ptr().unwrap() } else { HeapPtr32::NULL };
-        if let Some((compiled_id, flags)) = crate::iter_ops::resolve_regexp_lit_cached(vm, p_ptr, f_ptr)? {
-            let saved = vm.push_root(p);
-            let f_root = vm.push_root(f);
+        let mut live = [p, f];
+        if let Some((compiled_id, flags)) = crate::iter_ops::resolve_regexp_args(vm, &mut live)? {
+            let saved = vm.push_root(live[0]);
+            let f_root = vm.push_root(live[1]);
             let ptr = vm
                 .alloc_gc(core::mem::size_of::<RegExpCell>())
+                .inspect_err(|_| vm.pop_roots(saved))
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let src_live = vm.root_at(saved).as_ptr().unwrap();
             let f_live = vm.root_at(f_root);

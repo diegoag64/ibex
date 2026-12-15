@@ -246,15 +246,155 @@ pub unsafe extern "C" fn ibex_slow_require_object(state: *mut VmState) {
 pub unsafe extern "C" fn ibex_slow_iter_open(state: *mut VmState, src_raw: u64) -> u64 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
-    let res = iter_open(vm, Value(src_raw));
+    let mut scope = vm.root_scope();
+    let h_src = scope.root(Value(src_raw));
+    let res = iter_open(scope.vm(), Value(src_raw));
+    let sv = scope.get(h_src);
+    drop(scope);
     let out = settle_slow_call(vm, res);
     if vm.state.status == DISPATCH_OK {
         vm.sync_epoch_and_caches();
         if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
             crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
         }
+        // Cache absence of own `[Symbol.iterator]` on 1-level `Map` subclass prototypes
+        // (e.g. GraphQL `AccumulatorMap`) under sentinel `0xFFFF_FFFC` so C `OP_ITER_OPEN`
+        // skips Rust FFI on subsequent `for (const [k, v] of accMap)` loops.
+        if vm.state.iter_proto_clean_epoch == vm.state.proto_epoch
+            && sv.is_object()
+            && let Some(sp) = sv.as_ptr()
+        {
+            let (is_map, proto, props) = unsafe {
+                let hdr = *(vm.heap.ptr_to_raw(sp) as *const ibex_heap::CellHeader);
+                if hdr.kind() == Some(ibex_heap::CellKind::Map) {
+                    let cc = &*(vm.heap.ptr_to_raw(sp) as *const ibex_heap::CollectionCell);
+                    (true, cc.proto, cc.props)
+                } else {
+                    (false, ibex_value::HeapPtr32::NULL, ibex_value::HeapPtr32::NULL)
+                }
+            };
+            if is_map
+                && props.is_null()
+                && !proto.is_null()
+                && proto != vm.roots.intrinsics.map_proto
+            {
+                let (p_ok, p_sh) = unsafe {
+                    let po = &*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell);
+                    (
+                        po.header.kind() == Some(ibex_heap::CellKind::Object)
+                            && po.proto == vm.roots.intrinsics.map_proto,
+                        po.header.extra,
+                    )
+                };
+                if p_ok && p_sh != 0 && !vm.shapes.is_dict(p_sh) {
+                    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
+                    if vm.shapes.lookup(p_sh, a_iter).is_none() {
+                        crate::pic_cache::record_by_val_get_raw(
+                            vm,
+                            p_sh,
+                            0xFFFF_FFFC,
+                            crate::abi::PIC_ABSENT << 24,
+                            0,
+                        );
+                    }
+                }
+            } else if !is_map && out == sv.raw() {
+                // Cache generator / self-iterator shapes whose own `[Symbol.iterator]` is `LoadThis r0; Ret r0`.
+                cache_self_iterator_shape(vm, sp);
+            }
+        }
     }
     out
+}
+
+/// If `obj_ptr` is a non-dict `ObjectCell` with an own data `[Symbol.iterator]` holding a verified
+/// `[LoadThis r0; Ret r0]` closure (`iter_self`), cache its slot under sentinel `0xFFFF_FFF8` (and
+/// its own data `"next"` slot under `0xFFFF_FFF6`) in `by_val_get` for zero-FFI C `OP_ITER_OPEN`
+/// and `ArrayAppendIterable(411)`!
+pub(crate) fn cache_self_iterator_shape(vm: &mut Vm, sp: ibex_value::HeapPtr32) {
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(sp) as *const ibex_heap::CellHeader) };
+    if hdr.kind() != Some(ibex_heap::CellKind::Object) {
+        return;
+    }
+    let sh = hdr.extra;
+    if sh == 0 || vm.shapes.is_dict(sh) {
+        return;
+    }
+    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
+    if let Some(desc) = vm.shapes.lookup(sh, a_iter) {
+        if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 || desc.slot > 0x00ff_ffff {
+            return;
+        }
+        let fn_v = crate::object::read_own_slot(vm, sp, desc.slot);
+        if !fn_v.is_object() {
+            return;
+        }
+        let cl_p = fn_v.as_ptr().unwrap();
+        let (is_cl, cl_fn_id, cl_mod) = unsafe {
+            let cl = &*(vm.heap.ptr_to_raw(cl_p) as *const ibex_heap::ClosureCell);
+            (cl.header.kind() == Some(ibex_heap::CellKind::Closure), cl.header.extra, cl.module_id)
+        };
+        if !is_cl || cl_fn_id > 0xffff || cl_mod > 0xffff {
+            return;
+        }
+        let is_load_this_ret = vm
+            .modules
+            .get(cl_mod as usize)
+            .and_then(|m| {
+                let fm = m.func_metas.get(cl_fn_id as usize)?;
+                m.view().function_code(fm)
+            })
+            .is_some_and(|code| {
+                code.len() == 4
+                    && code[0] == ibex_bc::Opcode::LoadThis as u8
+                    && code[2] == ibex_bc::Opcode::Ret as u8
+                    && code[1] == code[3]
+            });
+        if !is_load_this_ret {
+            return;
+        }
+        let tag = (cl_mod << 16) | cl_fn_id;
+        crate::pic_cache::record_by_val_get_raw(vm, sh, 0xFFFF_FFF8, desc.slot, tag);
+    } else {
+        // Inherited `[Symbol.iterator]` (ES2024 `%GeneratorPrototype% -> %IteratorPrototype%`):
+        // verify clean prototype chain resolving to intrinsic `BuiltinId::ReturnThis`!
+        let mut cur = unsafe { (*(vm.heap.ptr_to_raw(sp) as *const ibex_heap::ObjectCell)).proto };
+        let mut found_return_this = false;
+        for _ in 0..8 {
+            if cur.is_null() {
+                break;
+            }
+            let chdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const ibex_heap::CellHeader) };
+            if chdr.kind() != Some(ibex_heap::CellKind::Object) {
+                break;
+            }
+            if let Some(d) = vm.shapes.lookup(chdr.extra, a_iter) {
+                if (d.attrs & crate::shape::PROP_ACCESSOR) == 0 {
+                    let mv = crate::object::read_own_slot(vm, cur, d.slot);
+                    found_return_this = is_intrinsic_native(vm, mv, BuiltinId::ReturnThis);
+                }
+                break;
+            }
+            cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
+        }
+        if !found_return_this {
+            return;
+        }
+        // Key on the exact instance prototype pointer in `new_shape_id` so a different
+        // prototype sharing the same shape (`{next, return, throw}`) never hits the fast path!
+        let proto_off = unsafe { (*(vm.heap.ptr_to_raw(sp) as *const ibex_heap::ObjectCell)).proto };
+        if proto_off.is_null() {
+            return;
+        }
+        crate::pic_cache::record_by_val_get_raw(vm, sh, 0xFFFF_FFF8, u32::MAX, proto_off.raw());
+    }
+    let a_next = vm.wk.next;
+    if let Some(nd) = vm.shapes.lookup(sh, a_next)
+        && (nd.attrs & crate::shape::PROP_ACCESSOR) == 0
+        && nd.slot <= 0x00ff_ffff
+    {
+        crate::pic_cache::record_by_val_get_raw(vm, sh, 0xFFFF_FFF6, nd.slot, 0);
+    }
 }
 
 /// Writes the step value (or `undefined`) to `*out` and returns 1 when the iterator is done.
@@ -282,17 +422,162 @@ pub unsafe extern "C" fn ibex_slow_iter_next(
     done
 }
 
+/// Extract `{ done, value }` from an already-computed iterator `.next()` result object
+/// (used by C `ibex_try_iter_next_closure_fast` when a JS closure iterator returns a non-standard shape).
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_slow_iter_extract_result(
+    state: *mut VmState,
+    res_raw: u64,
+    out: *mut u64,
+) -> u32 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    let res = Value(res_raw);
+    if !res.is_object() {
+        let err = vm.make_type_error("Iterator result is not an object");
+        set_throw(vm, err);
+        unsafe { *out = Value::UNDEFINED.raw() };
+        return 0;
+    }
+    let mut scope = vm.root_scope();
+    let h_res = scope.root(res);
+    let a_done = scope.vm_ref().wk.done;
+    let done_v = match crate::object::get_prop_result(scope.vm(), res, a_done, None) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(scope);
+            set_throw(vm, e);
+            unsafe { *out = Value::UNDEFINED.raw() };
+            return 0;
+        }
+    };
+    if unsafe { crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), done_v) } {
+        unsafe { *out = Value::UNDEFINED.raw() };
+        return 1;
+    }
+    let a_val = scope.vm_ref().wk.value;
+    let live = scope.get(h_res);
+    match crate::object::get_prop_result(scope.vm(), live, a_val, None) {
+        Ok(v) => {
+            unsafe { *out = v.raw() };
+            0
+        }
+        Err(e) => {
+            drop(scope);
+            set_throw(vm, e);
+            unsafe { *out = Value::UNDEFINED.raw() };
+            0
+        }
+    }
+}
+
+/// ES2024 `Array.prototype.flatMap` Proxy element helper called from `ibex_try_array_flat_map_fast`.
+/// Returns 0 on success, 1 on throw/OOM.
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_slow_flat_map_push_proxy(
+    state: *mut VmState,
+    out_arr_raw: u64,
+    proxy_raw: u64,
+) -> i32 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    let out_arr = Value(out_arr_raw);
+    let proxy = Value(proxy_raw);
+    let mut scope = vm.root_scope();
+    let h_out = scope.root(out_arr);
+    let h_px = scope.root(proxy);
+    let is_arr = match crate::es2024_wave2::is_array_es2024(scope.vm(), proxy) {
+        Ok(b) => b,
+        Err(e) => {
+            drop(scope);
+            set_throw(vm, e);
+            return 1;
+        }
+    };
+    let px_live = scope.get(h_px);
+    if !is_arr {
+        let out_ptr = scope.get_ptr(h_out);
+        if crate::array::array_push(scope.vm(), out_ptr, px_live).is_err() {
+            scope.vm().state.status = crate::abi::DISPATCH_OOM;
+            return 1;
+        }
+        return 0;
+    }
+    let len = match crate::array_generic::to_length(scope.vm(), px_live) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(scope);
+            set_throw(vm, e);
+            return 1;
+        }
+    };
+    for j in 0..len {
+        let px_c = scope.get(h_px);
+        let has = match crate::array_generic::elem_has(scope.vm(), px_c, j) {
+            Ok(b) => b,
+            Err(e) => {
+                drop(scope);
+                set_throw(vm, e);
+                return 1;
+            }
+        };
+        if !has {
+            continue;
+        }
+        let px_c = scope.get(h_px);
+        let elem = match crate::array_generic::elem_get(scope.vm(), px_c, j) {
+            Ok(v) => v,
+            Err(e) => {
+                drop(scope);
+                set_throw(vm, e);
+                return 1;
+            }
+        };
+        let out_ptr = scope.get_ptr(h_out);
+        if crate::array::array_push(scope.vm(), out_ptr, elem).is_err() {
+            scope.vm().state.status = crate::abi::DISPATCH_OOM;
+            return 1;
+        }
+    }
+    0
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_slow_iter_close(state: *mut VmState, iter_raw: u64, flags: u32) {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
-    let res = iter_close(vm, Value(iter_raw), flags != 0).map(|()| Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_iter = scope.root(Value(iter_raw));
+    let res = iter_close(scope.vm(), Value(iter_raw), flags != 0).map(|()| Value::UNDEFINED);
+    let live_iter = scope.get(h_iter);
+    drop(scope);
     settle_slow_call(vm, res);
     if vm.state.status == DISPATCH_OK {
         vm.sync_epoch_and_caches();
         if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
             crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+        }
+        // Cache own data `"return"` slot on generator / custom iterator shapes under `0xFFFF_FFF7`
+        // for zero-FFI C `OP_ITER_CLOSE` trampoline.
+        if live_iter.is_object()
+            && let Some(ip) = live_iter.as_ptr()
+        {
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(ip) as *const ibex_heap::CellHeader) };
+            if hdr.kind() == Some(ibex_heap::CellKind::Object)
+                && hdr.extra != 0
+                && !vm.shapes.is_dict(hdr.extra)
+            {
+                let a_ret = vm.wk.return_;
+                if let Some(rd) = vm.shapes.lookup(hdr.extra, a_ret)
+                    && (rd.attrs & crate::shape::PROP_ACCESSOR) == 0
+                    && rd.slot <= 0x00ff_ffff
+                {
+                    crate::pic_cache::record_by_val_get_raw(vm, hdr.extra, 0xFFFF_FFF7, rd.slot, 0);
+                }
+            }
         }
     }
 }

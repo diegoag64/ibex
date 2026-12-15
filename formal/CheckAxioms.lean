@@ -61,3 +61,20 @@ import IbexFormal
 #print axioms IbexFormal.Farkas.tnum_and_sound
 #print axioms IbexFormal.Farkas.transfer_preserves_sum
 #print axioms IbexFormal.Farkas.swap_preserves_pair_sum
+
+#print axioms IbexFormal.JitOpt.boxF64_always_passes_guardNum
+#print axioms IbexFormal.JitOpt.guardNum_boxF64_identity
+#print axioms IbexFormal.JitOpt.f64Neg_involution
+#print axioms IbexFormal.JitOpt.i32_bitor_zero
+#print axioms IbexFormal.JitOpt.i32_bitxor_zero
+#print axioms IbexFormal.JitOpt.i32_bitand_allones
+#print axioms IbexFormal.JitOpt.i32_add_zero
+#print axioms IbexFormal.JitOpt.i32_mul_one
+#print axioms IbexFormal.JitOpt.i32_mul_zero
+#print axioms IbexFormal.JitOpt.toTruthy_boxBool_roundtrip
+#print axioms IbexFormal.JitOpt.prove_bounds_elim_sound
+#print axioms IbexFormal.JitOpt.prove_bitand_nonneg_mask_range
+#print axioms IbexFormal.JitOpt.inline_str_char_code_range
+#print axioms IbexFormal.JitOpt.jit_root_stack_disjoint_and_complete
+#print axioms IbexFormal.JitOpt.gc_preserves_proto_mutation_epoch
+#print axioms IbexFormal.JitOpt.proto_mutation_invalidates_stale_guard

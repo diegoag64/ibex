@@ -169,65 +169,79 @@ fn is_plain_promise_cell(vm: &Vm, val: Value) -> bool {
     }
 }
 
-/// Fast check: `val` is a plain `ObjectCell` or `ArrayCell` guaranteed to have no `.then`
+/// Fast check: `val` is an ordinary `ObjectCell` or `ArrayCell` guaranteed to have no `.then`
 /// property on itself or its prototype chain (zero allocations, zero JS invocations).
 ///
 /// @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — non-thenable plain object/array check
 #[inline]
 pub(crate) fn is_non_thenable_plain_object(vm: &Vm, val: Value) -> bool {
-    let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
-        return false;
-    };
-    let cage = vm.heap.cage_base();
-    let hdr = unsafe { *(cage.add(ptr.raw() as usize) as *const ibex_heap::CellHeader) };
-    let then_atom = vm.wk.then;
-    let op = vm.roots.intrinsics.object_proto;
-    match hdr.kind() {
-        Some(ibex_heap::CellKind::Object) => {
-            let cell = unsafe { &*(cage.add(ptr.raw() as usize) as *const ibex_heap::ObjectCell) };
-            if cell.proto != op && !cell.proto.is_null() {
-                return false;
-            }
-            if vm.shapes.lookup(cell.header.extra, then_atom).is_some() {
-                return false;
-            }
-            if !cell.proto.is_null() {
-                let op_c =
-                    unsafe { &*(cage.add(op.raw() as usize) as *const ibex_heap::ObjectCell) };
-                if !op_c.proto.is_null()
-                    || vm.shapes.lookup(op_c.header.extra, then_atom).is_some()
-                {
-                    return false;
-                }
-            }
-            true
-        }
-        Some(ibex_heap::CellKind::Array) => {
-            let arr = unsafe { &*(cage.add(ptr.raw() as usize) as *const ibex_heap::ArrayCell) };
-            let ap = vm.roots.intrinsics.array_proto;
-            if arr.proto != ap || !arr.props.is_null() {
-                return false;
-            }
-            let ap_c = unsafe { &*(cage.add(ap.raw() as usize) as *const ibex_heap::ObjectCell) };
-            if ap_c.proto != op || vm.shapes.lookup(ap_c.header.extra, then_atom).is_some() {
-                return false;
-            }
-            let op_c = unsafe { &*(cage.add(op.raw() as usize) as *const ibex_heap::ObjectCell) };
-            op_c.proto.is_null() && vm.shapes.lookup(op_c.header.extra, then_atom).is_none()
-        }
-        _ => false,
-    }
+    non_thenable_prototype(vm, val).is_some()
 }
 
-/// Cached wrapper around [`is_non_thenable_plain_object`]: records verified non-dict plain
+// @ref LLP 0007.022#2.1 — retain a pointer-free proof of the prototype chain.
+// Zero means Object.prototype, MAX means null, and any other value is the
+// shape of an ordinary prototype directly inheriting from Object.prototype.
+// Array checks are uncached.
+fn non_thenable_prototype(vm: &Vm, val: Value) -> Option<u32> {
+    use ibex_heap::{CellHeader, CellKind, ObjectCell};
+    let ptr = val.as_ptr().filter(|_| val.is_object())?;
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    let then_atom = vm.wk.then;
+    let op = vm.roots.intrinsics.object_proto;
+    let proof = match hdr.kind() {
+        Some(CellKind::Object) => {
+            if vm.shapes.lookup(hdr.extra, then_atom).is_some() {
+                return None;
+            }
+            let proto = unsafe { (*(raw as *const ObjectCell)).proto };
+            if proto.is_null() {
+                return Some(u32::MAX);
+            }
+            if proto == op {
+                0
+            } else {
+                let parent = vm.heap.ptr_to_raw(proto);
+                let ph = unsafe { *(parent as *const CellHeader) };
+                if ph.kind() != Some(CellKind::Object)
+                    || ph.extra == 0
+                    || vm.shapes.is_dict(ph.extra)
+                    || unsafe { (*(parent as *const ObjectCell)).proto } != op
+                    || vm.shapes.lookup(ph.extra, then_atom).is_some()
+                {
+                    return None;
+                }
+                ph.extra
+            }
+        }
+        Some(CellKind::Array) => {
+            let arr = unsafe { &*(raw as *const ibex_heap::ArrayCell) };
+            let ap = vm.roots.intrinsics.array_proto;
+            if arr.proto != ap || !arr.props.is_null() {
+                return None;
+            }
+            let ap_c = unsafe { &*(vm.heap.ptr_to_raw(ap) as *const ObjectCell) };
+            if ap_c.proto != op || vm.shapes.lookup(ap_c.header.extra, then_atom).is_some() {
+                return None;
+            }
+            0
+        }
+        _ => return None,
+    };
+    let op_c = unsafe { &*(vm.heap.ptr_to_raw(op) as *const ObjectCell) };
+    (op_c.proto.is_null() && vm.shapes.lookup(op_c.header.extra, then_atom).is_none())
+        .then_some(proof)
+}
+
+/// Cached wrapper around [`is_non_thenable_plain_object`]. Records verified non-dict
 /// `ObjectCell` shapes in `by_val_get` under sentinel key `0xFFFF_FFFD` (`PIC_ABSENT`) for C fast paths.
 ///
 /// @ref LLP 0007.022#21-pure-c-promiseresolve-boundcallback160--plain-object-awaitpromisethen572-callbacksrs-promisers-promise_es2024rs-dispatch_fast_w16c-dispatch_fast_w18c — non-thenable plain object shape sentinel
 #[inline]
 pub(crate) fn is_non_thenable_plain_object_and_cache(vm: &mut Vm, val: Value) -> bool {
-    if !is_non_thenable_plain_object(vm, val) {
+    let Some(proof) = non_thenable_prototype(vm, val) else {
         return false;
-    }
+    };
     if let Some(ptr) = val.as_ptr() {
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader) };
         if hdr.kind() == Some(ibex_heap::CellKind::Object)
@@ -239,7 +253,7 @@ pub(crate) fn is_non_thenable_plain_object_and_cache(vm: &mut Vm, val: Value) ->
                 hdr.extra,
                 0xFFFF_FFFD,
                 crate::abi::PIC_ABSENT << 24,
-                0,
+                proof,
             );
         }
     }
@@ -298,7 +312,7 @@ pub fn builtin_promise_resolve_es2024(
     let x = args.first().copied().unwrap_or(Value::UNDEFINED);
     let default_ctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
     if ctor == default_ctor {
-        if !x.is_object() || is_non_thenable_plain_object(vm, x) {
+        if !x.is_object() || is_non_thenable_plain_object_and_cache(vm, x) {
             let p = alloc_fulfilled_promise_fast(vm, x)?;
             return Ok(Value::from_object(p));
         }

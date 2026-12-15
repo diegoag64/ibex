@@ -1,0 +1,123 @@
+/* @ref LLP 0007.019#2.2 — the constructor needs the live prototype offset.
+ * The compressed object tag is zero, so the slot already holds the offset. */
+IBEX_ALWAYS_INLINE int ctor_proto_offset(
+    const VmState *vm, const uint8_t *cage, uint32_t props, uint32_t *proto
+) {
+    const uint8_t *pr = cage + props;
+    uint64_t phdr; memcpy(&phdr, pr, 8);
+    uint32_t pmeta = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32);
+    uint32_t pslot;
+    if (!psh) return 0;
+    if (vm->ctor_proto_shapes[0] == psh) pslot = vm->ctor_proto_slots[0];
+    else if (vm->ctor_proto_shapes[1] == psh) pslot = vm->ctor_proto_slots[1];
+    else if (vm->ctor_proto_shapes[2] == psh) pslot = vm->ctor_proto_slots[2];
+    else if (vm->ctor_proto_shapes[3] == psh) pslot = vm->ctor_proto_slots[3];
+    else return 0;
+    if (__builtin_expect(pslot >= (pmeta >> 16), 0)) return 0;
+    uint32_t psv; memcpy(&psv, pr + OFF_OBJ_SLOTS + (size_t)pslot * 4u, 4);
+#ifdef IBEX_JIT
+    _Static_assert(STAG_OBJECT == 0u, "compressed object offset");
+    if (__builtin_expect((psv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
+    *proto = psv;
+#else
+    uint64_t value = unpack_sv(cage, psv);
+    if (__builtin_expect((value & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    *proto = (uint32_t)value;
+#endif
+    return cage[*proto] == CELL_OBJECT;
+}
+
+#ifdef IBEX_JIT
+/* @ref LLP 0007.019#2.2 — matches modules_rt/initializer.rs. */
+enum {
+    INIT_FORWARD = 1, INIT_FIELDS, INIT_DIRECT, INIT_NESTED, INIT_ARGUMENT_FOLD, READ_PROBE,
+    INIT_RECORD_UPDATES, INIT_MIXED, INIT_SUPER_PREFIX, APPEND_WRAPPER, APPEND_CALLS,
+    INIT_PARENT_CALL, RETURN_APPEND, UNARY_PREDICATE
+};
+
+#ifdef __x86_64__
+#if defined(__unix__) || defined(__APPLE__)
+const uint8_t *ibex_resume_parent(VmState *, CallFrame *, const struct ParentMethods *, int *);
+#endif
+int ibex_parent_terminal(VmState *, CallFrame *, const uint8_t *, int32_t *, int);
+const uint8_t *ibex_prepare_parent(VmState *vm, CallFrame *fp, const FuncExecMeta *ctor, int *prepared, uint32_t seen);
+#endif
+
+IBEX_ALWAYS_INLINE int can_init_constructor(const FuncExecMeta *f) {
+    return f->init_kind == INIT_FORWARD || f->init_kind == INIT_DIRECT || f->init_kind == INIT_NESTED
+        || f->init_kind == INIT_MIXED;
+}
+
+/* @ref LLP 0007.019#2.2 — no setter or observable writes can intervene
+ * along a full sequence of current inline-add transitions. */
+IBEX_ALWAYS_INLINE uint32_t ibex_init_shape(
+    VmState *vm, const FuncExecMeta *target, uint32_t shape, uint32_t argc
+) {
+    uint32_t add = (vm->proto_epoch << 8) | PIC_ADD_INLINE;
+    uint32_t mismatch = 0;
+    for (uint32_t i = 0; i < argc; ++i) {
+        const PicEntry *e = &target->ics[i].entries[0];
+        mismatch |= (e->shape_id ^ shape) | (e->kind_epoch ^ add) | (e->slot ^ i);
+        shape = e->aux_u32;
+        mismatch |= shape == 0;
+    }
+    return mismatch ? 0 : shape;
+}
+
+/* @ref LLP 0007.019#2.2 — validate the transition chain and all argument
+ * copies before publishing a single field. */
+IBEX_ALWAYS_INLINE uint32_t ibex_init_direct(
+    VmState *vm, const FuncExecMeta *ctor, uint8_t *inst, uint32_t shape,
+    const uint64_t *args, uint32_t argc
+) {
+    uint32_t values[8];
+    shape = ibex_init_shape(vm, ctor, shape, argc);
+    if (!shape) return 0;
+    for (uint32_t i = 0; i < argc; ++i) {
+        uint64_t v = args[i];
+        if ((v & PTAG_MASK) == PTAG_CELL || v == ETAG_EMPTY || !pack_sv_noalloc(v, &values[i])) return 0;
+    }
+    memcpy(inst + OFF_OBJ_SLOTS, values, argc * sizeof values[0]);
+    memcpy(inst + 4, &shape, 4);
+    return 1;
+}
+
+/* @ref LLP 0007.019#2.2 — both callers already checked room for a
+ * full object. Reserve two spare fields only after both arguments pack. */
+IBEX_ALWAYS_INLINE int ibex_init_pair(
+    VmState *vm, const FuncExecMeta *ctor, uint8_t *inst, uint32_t shape,
+    uint32_t proto, const uint64_t *args
+) {
+    if (!ibex_init_direct(vm, ctor, inst, shape, args, 2u)) return 0;
+    uint32_t meta = CELL_OBJECT | (4u << 16);
+    uint64_t links = (uint64_t)proto << 32;
+    uint64_t spares = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+    memcpy(inst, &meta, 4);
+    memcpy(inst + 8, &links, 8);
+    memcpy(inst + 24, &spares, 8);
+    vm->nursery_ptr += 32u;
+    return 1;
+}
+
+int ibex_init_factory(VmState *vm, uint8_t *cage, const FuncExecMeta *f, CallFrame *frame,
+                      uint64_t *args, uint64_t *result);
+
+uint32_t ibex_initialize_general(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *ctor, uint8_t *inst, uint32_t shape,
+    const CallFrame *frame, const uint64_t *args, uint32_t argc, size_t remaining, uint32_t budget
+);
+
+/* Keep two-field records in the caller, including the compact JIT helper.
+ * With a constant arity both loops and the copy have fixed bounds. */
+IBEX_ALWAYS_INLINE uint32_t ibex_try_initialize(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *ctor, uint8_t *inst, uint32_t shape,
+    const CallFrame *frame, const uint64_t *args, uint32_t argc, size_t remaining, uint32_t budget
+) {
+    if (argc > 8u || budget <= 1u) return 0;
+    if (ctor->init_kind == INIT_DIRECT) {
+        if (argc != ctor->num_params) return 0;
+        if (argc == 2u) return ibex_init_direct(vm, ctor, inst, shape, args, 2u);
+    }
+    return ibex_initialize_general(vm, cage, ctor, inst, shape, frame, args, argc, remaining, budget);
+}
+#endif

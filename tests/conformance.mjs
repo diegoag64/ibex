@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-// Comprehensive ES2024 + TypeScript differential conformance suite:
-// compiles each program with `ibex3c`, runs on `ibex3`, and compares exact stdout
-// against `node` (with TypeScript stripped via `ibex3c` or expected literal)!
+// Compare compiled ES2024 and TypeScript output with Node or the expected literal.
 
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -56,6 +54,9 @@ const CASES = [
     console.log("ab?x?y".replace(/\?.*$/, "é"), "ab?x\ny".replace(/\?.*$/, "!"));
     console.log("u:é".replace(/:[^x]+$/, "done"), "u:λ".replace(/:[^x]+$/, "done"));
     console.log(("a".repeat(128) + "?x").replace(/\?.*$/, "ok").length);
+    for (const text of ["ab", "a/", "a123", "x111", "nothing", "1"]) {
+      console.log(/.[/"]/.test(text), /1\d{2,}$/.test(text), text.replace(/.[/"]/, "?"));
+    }
     rx.lastIndex = 12;
     console.log("x111".replace(rx, "done"), rx.lastIndex);
     const g = /1\d+$/g; g.lastIndex = 4;
@@ -767,6 +768,33 @@ Object.defineProperty(baseProto, 'x', { set(v) { setterHit += v; }, configurable
 const a3 = Object.create(baseProto); setX(a3, 40);
 const a4 = Object.create(baseProto); setX(a4, 2);
 console.log(inlineRes, beforeTop, afterTop, eqRes, setterHit, Object.prototype.hasOwnProperty.call(a3, 'x'));` },
+  { name: 'string-switch-length', src: String.raw`
+function select(key) {
+  let out = '';
+  switch (key) {
+    case 'a': return 'first';
+    case 'a': return 'duplicate';
+    case '😀': return 'astral';
+    case '\uD800': return 'surrogate';
+    case 'e\u0301': return 'combining';
+    case '': return 'empty';
+    default: out += 'default-';
+    case 'hello': return out + 'fallthrough';
+    case 'abc': case 'four': case 'lengthy': case '六': return 'group';
+  }
+}
+const object = { get length() { throw Error('length'); }, toString() { throw Error('convert'); } };
+console.log(['a','😀','\uD800','e\u0301','','hello','abc','four','lengthy','六','absent',
+             new String('a'),null,undefined,object,Symbol('a'),17].map(select).join(','));
+let calls = 0;
+function mixed(key) {
+  switch (key) {
+    case 'a': case 'bb': case 'ccc': case 'dddd': case 'eeeee':
+    case (++calls, 'side'): return 1;
+    case 'a0': case 'a1': case 'a2': case 'a3': case 'a4': case 'a5': return 2;
+  }
+}
+console.log(mixed('a'), mixed('side'), mixed('a0'), calls);` },
   { name: 'suite-b-sweep-upval-switch-ta-join', src: `
 // 1. Immutable captured upvalue LoadCell hoisting + nested closure + var in outer loop
 const upvRes = (() => {

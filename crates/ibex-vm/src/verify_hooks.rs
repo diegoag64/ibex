@@ -157,35 +157,43 @@ impl Vm {
             fn_id: cl.header.extra,
             pc: 0,
         });
-        if initial.fn_name != "<async_fulfilled>" && initial.fn_name != "<async_rejected>" {
+        if initial.fn_name != "<async_fulfilled>"
+            && initial.fn_name != "<async_rejected>"
+            && initial.fn_name != "<async_step>"
+        {
             return Some(initial);
         }
-        // Unwrap synthetic `<async_fulfilled>`/`<async_rejected>` -> upval[0] `UpvalCell(step)`
-        // -> `AsyncStep` closure -> upval[0] `ResumableDriver` closure (`resumable.rs:1348-1425`).
+        // Unwrap synthetic `<async_step>` (upval[0] = driver directly) or
+        // `<async_fulfilled>`/`<async_rejected>` -> upval[0] `step` -> upval[0] `ResumableDriver`.
         if cl.header.aux() == 0 {
             return Some(initial);
         }
-        let uv0_sv = unsafe {
-            let base = (self.heap.ptr_to_raw(ptr) as *const u8)
-                .add(core::mem::size_of::<ClosureCell>()) as *const SmallValue;
-            *base
-        };
-        let step_cell_val = self.unpack_small_value(uv0_sv);
-        let Some(step_cell_ptr) = step_cell_val.as_ptr().filter(|p| !p.is_null()) else {
-            return Some(initial);
-        };
-        let step_cell_hdr = unsafe { *(self.heap.ptr_to_raw(step_cell_ptr) as *const CellHeader) };
-        let step_val = if step_cell_hdr.kind() == Some(CellKind::UpvalCell) {
-            let uv = unsafe { &*(self.heap.ptr_to_raw(step_cell_ptr) as *const UpvalCell) };
-            self.unpack_small_value(uv.value)
+        let step_ptr = if initial.fn_name == "<async_step>" {
+            ptr
         } else {
-            step_cell_val
-        };
-        let Some(step_ptr) = step_val
-            .as_ptr()
-            .filter(|p| !p.is_null() && step_val.is_object())
-        else {
-            return Some(initial);
+            let uv0_sv = unsafe {
+                let base = (self.heap.ptr_to_raw(ptr) as *const u8)
+                    .add(core::mem::size_of::<ClosureCell>()) as *const SmallValue;
+                *base
+            };
+            let step_cell_val = self.unpack_small_value(uv0_sv);
+            let Some(step_cell_ptr) = step_cell_val.as_ptr().filter(|p| !p.is_null()) else {
+                return Some(initial);
+            };
+            let step_cell_hdr = unsafe { *(self.heap.ptr_to_raw(step_cell_ptr) as *const CellHeader) };
+            let step_val = if step_cell_hdr.kind() == Some(CellKind::UpvalCell) {
+                let uv = unsafe { &*(self.heap.ptr_to_raw(step_cell_ptr) as *const UpvalCell) };
+                self.unpack_small_value(uv.value)
+            } else {
+                step_cell_val
+            };
+            let Some(sp) = step_val
+                .as_ptr()
+                .filter(|p| !p.is_null() && step_val.is_object())
+            else {
+                return Some(initial);
+            };
+            sp
         };
         let step_hdr = unsafe { *(self.heap.ptr_to_raw(step_ptr) as *const CellHeader) };
         if step_hdr.kind() != Some(CellKind::Closure) || step_hdr.aux() == 0 {

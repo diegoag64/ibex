@@ -72,6 +72,10 @@ pub const FLAG_CAP_DENIED: u32 = 1 << 15;
 /// preserved across shape/prototype mutations).
 /// @ref LLP 0007.023#21-flag_dataview-1--12-on-cellkindobject--c-arraybufferisview331-cellrs-dispatch_abih-dataviewrs-dispatch_fast_w16c — DataView header flag
 pub const FLAG_DATAVIEW: u32 = 1 << 12;
+/// On `CellKind::NativeFn`, bit 12 marks that `NativeFnCell.bound_cap` stores a GC-traced
+/// `HeapPtr32` (currently used by direct Promise resolve/reject functions pointing at their
+/// `PromiseCell`, avoiding `BoundCallback` side-table growth and major GC churn).
+pub const FLAG_NF_BOUND_PTR: u32 = 1 << 12;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -254,6 +258,7 @@ pub struct ArrayCell {
 
 #[repr(C)]
 pub struct StringInlineCell {
+    // @ref LLP 0007.015#2.3 — aux counts bounded medium appends (0–4).
     pub header: CellHeader, // flags & FLAG_TWO_BYTE, extra = utf16 code units
     pub hash: u32,
     pub byte_len: u32,
@@ -443,6 +448,7 @@ pub const fn closure_size(num_upvals: u16) -> usize {
 ///
 /// # Safety
 /// `cell_ptr` must point to a valid, initialized cell inside the cage.
+#[inline(always)]
 pub unsafe fn cell_byte_size(cell_ptr: *const u8) -> usize {
     let hdr = unsafe { *(cell_ptr as *const CellHeader) };
     match hdr.kind().expect("valid CellKind") {

@@ -1,0 +1,189 @@
+use super::*;
+
+#[test]
+fn typed_transforms_preserve_views_registers_and_fuel() {
+    let ibc = compile_js(
+        r#"
+        function blur(a, b, n) {
+            for (let i = 1; i < n; i++) b[i] = .25*a[i-1] + .5*a[i] + .25*a[i+1];
+        }
+        function green(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = a[3*i+1] * .5 + a[3*i+2];
+        }
+        function extremes(a, b, n) {
+            for (let i = 2; i < n; i++) b[i] = a[8*i-16] + a[8*i+16];
+        }
+        function underflow(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = a[i-1];
+        }
+        function overwritten(a, b, n) {
+            for (let i = 0; i < n; i++) {
+                let j = i+1;
+                j = a[j];
+                b[i] = a[j];
+            }
+        }
+        function bits(dst, x, y, mask) {
+            for (let i = 0; i < dst.length; i++) dst[i] = (x[i]^y[i]) & mask;
+        }
+        function flags(a, b, keep, tag) {
+            const n = b.length;
+            for (let i = 0; i < n; i++) b[i] = (a[i] & keep) | tag;
+        }
+        function carry(a, b) {
+            let last = 3;
+            for (let i = 0; i < a.length; i++) {
+                last = last ^ a[i];
+                b[i] = last & 255;
+            }
+            return last;
+        }
+        const out = [];
+        function dump(a) { out.push(Array.prototype.join.call(a, ",")); }
+        for (let n of [0, 1, 2, 7, 8, 13, 32, 63]) {
+            let src = new Float32Array(n+3), dst = new Float32Array(n+2);
+            for (let i = 0; i < src.length; i++) src[i] = i*i-9;
+            blur(src, dst, n+1); dump(dst);
+            // Ties, saturation, and output overlapping a later input.
+            let bytes = new Uint8Array(3*n+1);
+            for (let i = 0; i < bytes.length; i++) bytes[i] = i*3+2;
+            let c = new Uint8ClampedArray(n);
+            green(bytes, c, n); dump(c);
+            green(bytes, new Uint8ClampedArray(bytes.buffer, n, n), n); dump(bytes);
+            let a = new Int32Array(n+1);
+            for (let i = 0; i < a.length; i++) a[i] = 0x7fffffff + i*7;
+            let f = a.subarray(0,n), g = a.subarray(1);
+            bits(g, f, g, 0xffffffff); dump(a);
+            let u = new Uint32Array(a.buffer);
+            flags(u, u, 0xf0ff00ff, 0x80000000); dump(u);
+            out.push(carry(a,a)); dump(a);
+        }
+        const f = new Float32Array([0,1,2,3,4,Infinity,NaN,-0,8,9]);
+        const small = new Float32Array(6);
+        blur(f, small, 6); dump(small);
+        blur(f, f, 9); dump(f);
+        blur(f, f.subarray(1), 8); dump(f);
+        blur(f, small, 8); dump(small);
+        blur(f, small, 5.5); dump(small);
+        const edge = new Float32Array([1,2,3,4,5,6]);
+        blur(edge, small, 6); dump(small);
+        blur(edge.subarray(0,3), small, 6); dump(small);
+        blur(new Float32Array([-0,-0,-0,-0]), small, 3);
+        out.push(Object.is(small[1], -0));
+        const wide = new Float32Array(57);
+        wide[0] = 3; wide[56] = 9;
+        extremes(wide, small, 6); dump(small);
+        extremes(wide.subarray(0, 48), small, 6); dump(small);
+        underflow(f, small, 6); dump(small);
+        overwritten(new Float32Array([0,3,1,2,4,0,1]), small, 6); dump(small);
+        const words = new Int32Array([-1,0,-2147483648,2147483647,1234,2048]);
+        for (let mask of [0xffffffff,NaN,Infinity,-3.75,1e25,0x80000000]) {
+            const w = new Int32Array(6);
+            bits(w, words, words.subarray(1), mask); dump(w);
+            bits(w, words, w, mask); dump(w);
+            flags(words, w, mask, 0x80000000); dump(w);
+        }
+        bits(small, words, f, -1); dump(small);
+        const narrow = new Uint8Array([0,1,2,3,254,255]);
+        bits(narrow, narrow, new Uint8Array(6), 0x81); dump(narrow);
+        const ab = new ArrayBuffer(64, {maxByteLength:128});
+        const fv = new Float32Array(ab);
+        fv[2] = 12;
+        blur(fv, small, 5); dump(small);
+        ab.resize(8); blur(fv, small, 5); dump(small);
+        ab.transfer(); blur(fv, small, 5); dump(small);
+        print(out.join("|"));
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    // Overwritten indices and carried bits must stay on the ordinary path.
+    assert_eq!(c.matches("affine typed reads").count(), 4);
+    assert_eq!(c.matches("bitwise typed transform").count(), 2);
+    check_stepped(&ibc, "typed-transforms", true);
+}
+
+#[test]
+fn affine_stores_match_interpreter_bits_across_chunks() {
+    let ibc = compile_js(
+        r#"
+        function average(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = (a[2*i] + a[2*i+1]) * .5;
+        }
+        function shift(a, b, n, x) {
+            for (let i = 0; i < n; i++) b[i] = a[2*i+1] + x;
+        }
+        function scale(a, b, n) {
+            for (let i = 0; i < n; i++) b[i] = a[2*i] * 1.0000000000000002;
+        }
+        function dump(x) { print(Array.prototype.join.call(x, ",")); }
+        const n = 67, words = new Uint32Array(2*n);
+        const src = new Float32Array(words.buffer), dst = new Float32Array(n);
+        const bits = new Uint32Array(dst.buffer);
+        // Rotate through vector lanes and the scalar tail. Include NaN payloads,
+        // signed zeros, subnormals, infinities and both signs of FLT_MAX.
+        const cases = [0x7f7fffff,0xff7fffff,0x7f800000,0xff800000,0x7fc12345,
+                       0xff800001,0x80000000,0,1,2,0x80000001];
+        for (let j = 0; j < cases.length; j++) {
+            for (let i = 0; i < n; i++) {
+                words[2*i] = cases[(i+j)%cases.length];
+                words[2*i+1] = cases[(i+j+1)%cases.length];
+            }
+            average(src,dst,n); dump(bits);
+            scale(src,dst,n); dump(bits);
+        }
+        const mid = 2**128 - 2**103, ulp = 2**75;
+        const zeros = new Float32Array(2*n);
+        for (let x of [mid-ulp,mid,mid+ulp,-mid+ulp,-mid,-mid-ulp,NaN,1e300]) {
+            shift(zeros,dst,n,x); dump(bits);
+        }
+
+        const buf = new ArrayBuffer(3*n);
+        const input = new Uint8Array(buf,0,2*n);
+        const out = new Uint8ClampedArray(buf,2*n,n);
+        let step = 2**-53;
+        for (let k = 0; k < 256; k++) {
+            if (k && (k & (k-1)) == 0) step *= 2;
+            for (let x of [k+.5-step, k+.5, k+.5+step]) {
+                shift(input,out,n,x);
+                dump(out);
+            }
+        }
+        for (let i = 0; i < input.length; i++) input[i] = i*29;
+        for (let x of [NaN,Infinity,-Infinity,-16.5,127.5]) {
+            shift(input,out,n,x); dump(out);
+        }
+        shift(input,new Uint8ClampedArray(buf,39,n),n,.5); dump(input);
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c.contains("float _tv = isnan("));
+    assert!(c.contains("const uint8_t *restrict _tdp_"));
+    assert!(c.contains("(_v + 0x1p52) - 0x1p52"));
+    // Standalone loop fragments have no enclosing module to emit private C helpers.
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let mut fragment = String::new();
+    for id in 0..view.header.num_functions {
+        let fa = ibex_aot::analyze::analyze_function(&view, id).unwrap();
+        for (i, inst) in fa.insts.iter().enumerate() {
+            if let Some(cl) = fa.counted_loops.get(&inst.pc) {
+                ibex_aot::loop_opt::emit_counted_loop(
+                    &mut fragment, &view, &fa.insts, cl, fa.live_in[i],
+                    usize::from(fa.meta.num_regs), false, "standalone", &[],
+                );
+            }
+        }
+    }
+    assert!(fragment.contains("affine typed reads"));
+    assert!(!fragment.contains("standalone_clamp_"));
+    // UBSan uses -O0. Also exercise the real optimized conversions.
+    for sanitizer in [false, true] {
+        check_stepped(&ibc, "affine-stores", sanitizer);
+    }
+    let copy = compile_js(
+        "function alpha(src, dst, n) { for (let i=0; i<n; i++) dst[i] = src[4*i+3]; }",
+    );
+    let c = ibex_aot::emit_c_module(&copy).unwrap();
+    assert!(c.contains("affine typed reads"));
+    assert!(!c.contains("float _tv = isnan("));
+    assert!(!c.contains("const uint8_t *restrict _tdp_"));
+}

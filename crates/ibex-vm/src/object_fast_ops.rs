@@ -523,7 +523,7 @@ pub(crate) fn try_fast_tag_arguments_obj(
     arr_val: Value,
     len: usize,
 ) -> Result<Option<Value>, Value> {
-    if len > 8 {
+    if len > 16 {
         return Ok(None);
     }
     let cached_sh = vm.shapes.args_shapes[len];

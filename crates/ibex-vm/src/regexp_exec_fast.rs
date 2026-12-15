@@ -250,6 +250,18 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<Option<usize>, RegExpError>, usize) {
+        self.end_at_budgeted_with_scratch(input, start_index, step_budget, scratch, false)
+    }
+
+    // @ref LLP 0003#2 — discarded exec results still need the exact DFA span and charge.
+    pub(crate) fn end_at_budgeted_with_scratch(
+        &self,
+        input: RegExpInput<'_>,
+        start_index: usize,
+        step_budget: usize,
+        scratch: &mut ExecScratch,
+        exact: bool,
+    ) -> (Result<Option<usize>, RegExpError>, usize) {
         let mut steps_left = step_budget;
         match self.try_fast_prefix_budgeted(input, start_index, &mut steps_left) {
             Ok(Some(fast)) => {
@@ -261,7 +273,7 @@ impl CompiledRegExp {
             Err(e) => return (Err(e), step_budget.saturating_sub(steps_left)),
             Ok(None) => {}
         }
-        if let Some(r) = crate::regexp_dfa::try_dfa_test_latin1(self, input, start_index, step_budget) { return r; }
+        if let Some(r) = crate::regexp_dfa::try_dfa_test_latin1(self, input, start_index, step_budget, exact) { return r; }
         scratch.prepare(self.num_captures * 2, self.num_progress_slots);
         let res = match self.exec_next_into(input, start_index, scratch, &mut steps_left) {
             Ok(true) => Ok(Some(scratch.caps[1])),
@@ -319,6 +331,13 @@ impl CompiledRegExp {
             }
         }
         if let Some(r) = crate::regexp_dfa::try_dfa_exec_all_latin1(self, input, global, step_budget) { return r; }
+        if let RegExpInput::Latin1(bytes) = input
+            && global
+            && self.flags & FLAG_Y == 0
+            && let Some(result) = self.collect_words(bytes, step_budget)
+        {
+            return result;
+        }
         let len = input.len();
         let unicode = (self.flags & FLAG_U) != 0;
         let stride = self.num_captures * 2;
@@ -352,6 +371,54 @@ impl CompiledRegExp {
             }),
             step_budget.saturating_sub(steps_left),
         )
+    }
+
+    // @ref LLP 0003#2 — a maximal word run starting at the first word byte
+    // satisfies either boundary assertion. No shorter match is ever tried.
+    fn collect_words(
+        &self,
+        bytes: &[u8],
+        budget: usize,
+    ) -> Option<(Result<FlatMatches, RegExpError>, usize)> {
+        use Op::*;
+        let [Save(0), body @ .., Save(1), Match] = self.ops.as_slice() else {
+            return None;
+        };
+        // Require the same exact word mask as exec_next_into. Separators
+        // advance the search there without visiting any instructions.
+        if !matches!(
+            body,
+            [WordBoundary(false), GreedyWord(false, 1)]
+                | [GreedyWord(false, 1), WordBoundary(false)]
+                | [WordBoundary(false), GreedyWord(false, 1), WordBoundary(false)]
+        ) || !matches!(self.fast_matcher.latin1_first_byte_mask(), Some((_, false)))
+            || budget < bytes.len()
+        {
+            return None;
+        }
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_WORD_SCAN").is_some()) {
+            return None;
+        }
+        let mut caps = Vec::new();
+        let mut i = 0;
+        let mut left = budget.checked_sub(1)?; // final unsuccessful search
+        while i < bytes.len() {
+            if !is_word(u16::from(bytes[i])) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_word(u16::from(bytes[i])) {
+                i += 1;
+            }
+            if charge_steps(&mut left, 1 + self.ops.len() + (i - start)).is_err() {
+                return Some((Err(RegExpError::BudgetExceeded), budget));
+            }
+            caps.extend([start, i]);
+        }
+        Some((Ok(FlatMatches { num_captures: 1, caps }), budget - left))
     }
 
     /// Search for the next match at or after `start_index`, writing captures into `scratch.caps`.
@@ -501,6 +568,25 @@ impl CompiledRegExp {
         }
 
         let fbm = if matches!(input, RegExpInput::Latin1(_)) { self.fast_matcher.latin1_first_byte_mask() } else { None };
+        if !sticky
+            && !self.anchored_start
+            && !self.has_first_ascii_mask
+            && fbm.is_none()
+            && self.flags & crate::regexp::FLAG_M == 0
+            && !(unicode && matches!(input, RegExpInput::Utf16(_)))
+            && let Some(result) = self.try_suffix(input, pos, scratch, steps_left)
+        {
+            return result;
+        }
+        if !sticky
+            && !self.anchored_start
+            && self.flags & (FLAG_I | FLAG_U | crate::regexp::FLAG_M) == 0
+            && fbm.is_none()
+            && len - pos > 16
+            && let Some(hit) = self.delimited_literal(input, pos, scratch, steps_left)
+        {
+            return hit;
+        }
         while pos <= max_start {
             if let (Some((mask, bail)), RegExpInput::Latin1(bytes)) = (fbm, input) {
                 if pos >= len { break; }
@@ -533,6 +619,103 @@ impl CompiledRegExp {
         Ok(false)
     }
 
+    // @ref LLP 0003#2 — after position zero, the start assertion fails.
+    // Charge the failed delimiter or literal directly without writing captures.
+    fn delimited_literal(
+        &self,
+        input: RegExpInput<'_>,
+        mut pos: usize,
+        scratch: &mut ExecScratch,
+        steps: &mut usize,
+    ) -> Option<Result<bool, RegExpError>> {
+        use Op::*;
+        // Save, split, failed assertion, class, literal. An explicit group
+        // saves one more position on each side of the class.
+        let (cid, lit, class_cost, literal_cost) = match self.ops.as_slice() {
+            [Save(0), Split(2, 4), AnchorStart, Jump(5), Class(c), lit, ..] => (*c, lit, 4, 5),
+            [Save(0), Save(_), Split(3, 5), AnchorStart, Jump(6), Class(c), Save(_), lit, ..] => {
+                (*c, lit, 5, 7)
+            }
+            _ => return None,
+        };
+        let first = match lit {
+            Lit(c) => *c,
+            LitBytes(bytes) => u16::from(*bytes.first()?),
+            _ => return None,
+        };
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_DELIMITER_SCAN").is_some()) {
+            return None;
+        }
+        let class = &self.classes[cid as usize];
+        let len = input.len();
+        while pos < len {
+            let unit = input.unit(pos);
+            if self.has_first_ascii_mask && unit < 128 && !self.first_ascii_allows(unit as u8) {
+                pos += 1;
+                continue;
+            }
+            let result = if pos != 0 && !class.matches(unit, false) {
+                charge_steps(steps, class_cost).map(|_| false)
+            } else if pos != 0 && (pos + 1 == len || input.unit(pos + 1) != first) {
+                charge_steps(steps, literal_cost).map(|_| false)
+            } else {
+                self.try_at(input, pos, scratch, steps)
+            };
+            if !matches!(result, Ok(false)) {
+                return Some(result);
+            }
+            pos += 1;
+        }
+        Some(if self.has_first_ascii_mask {
+            Ok(false)
+        } else {
+            self.try_at(input, pos, scratch, steps)
+        })
+    }
+
+    // @ref LLP 0003#2 — meter all failed starts in a run together.
+    fn try_suffix(
+        &self,
+        input: RegExpInput<'_>,
+        pos: usize,
+        scratch: &mut ExecScratch,
+        steps_left: &mut usize,
+    ) -> Option<Result<bool, RegExpError>> {
+        let [head @ .., atom, Op::AnchorEnd, Op::Save(1), Op::Match] = self.ops.as_slice() else {
+            return None;
+        };
+        // At nonzero starts, an absolute start assertion in the first
+        // alternative must fail. Its body and captures are unreachable.
+        let prefix = match head {
+            [Op::Save(0)] => 1,
+            [Op::Save(0), Op::Split(2, other), Op::AnchorStart, ..]
+                if pos > 0 && *other == head.len() =>
+            {
+                3
+            }
+            _ => return None,
+        };
+        let hit = match atom {
+            Op::GreedySpace(neg, 0) => {
+                suffix(input, pos, prefix, steps_left, |u| is_space(u) != *neg)
+            }
+            Op::GreedyWord(neg, 0) => {
+                suffix(input, pos, prefix, steps_left, |u| is_word(u) != *neg)
+            }
+            Op::GreedyDigit(neg, 0) => {
+                suffix(input, pos, prefix, steps_left, |u| is_digit(u) != *neg)
+            }
+            _ => return None,
+        };
+        Some(hit.map(|start| {
+            scratch.reset();
+            scratch.caps[0] = start;
+            scratch.caps[1] = input.len();
+            true
+        }))
+    }
+
     #[inline]
     fn try_at(
         &self,
@@ -542,6 +725,23 @@ impl CompiledRegExp {
         steps_left: &mut usize,
     ) -> Result<bool, RegExpError> {
         scratch.reset();
+        if self.num_captures >= 4
+            && start_sp == 0
+            && self.flags & FLAG_I == 0
+            && self.ops.len() <= 128
+            && input.len() <= 256
+            && self.ops.len() + input.len() <= *steps_left
+            && let RegExpInput::Latin1(b) = input
+        {
+            static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_FIRST_PATH").is_some()) {
+                if let Some(cost) = self.first_path(b, scratch) {
+                    *steps_left -= cost;
+                    return Ok(true);
+                }
+                scratch.reset();
+            }
+        }
         if self.exec_ops(&self.ops, input, start_sp, false, scratch, steps_left)? {
             if scratch.caps[0] == UNSET {
                 scratch.caps[0] = start_sp;
@@ -552,6 +752,73 @@ impl CompiledRegExp {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    // @ref LLP 0003#2 — try a bounded greedy path with no backtrack snapshots.
+    // Forward edges visit each instruction and consume each byte at most once.
+    fn first_path(&self, b: &[u8], scratch: &mut ExecScratch) -> Option<usize> {
+        let mut sp = 0;
+        let mut pc = 0;
+        let mut used = 0;
+        let input = RegExpInput::Latin1(b);
+        loop {
+            let op = &self.ops[pc];
+            pc += 1;
+            used += 1;
+            match *op {
+                Op::Match => return Some(used),
+                Op::Save(slot) => scratch.caps[slot as usize] = sp,
+                Op::MarkProgress(slot) => scratch.prog[slot as usize] = sp,
+                Op::CheckProgress(slot) if scratch.prog[slot as usize] != sp => {}
+                Op::ClearCaptures(lo, hi) => scratch.caps[lo as usize * 2..hi as usize * 2 + 2].fill(UNSET),
+                Op::Lit(u) if u == u16::from(*b.get(sp)?) => sp += 1,
+                Op::LitBytes(ref lit) if b[sp..].starts_with(lit) => sp += lit.len(),
+                Op::Jump(to) if to >= pc => pc = to,
+                Op::Split(first, second) if first == pc && second >= pc => {
+                    let mut probe = first;
+                    while probe - first < 4
+                        && matches!(
+                            self.ops[probe],
+                            Op::Save(_) | Op::ClearCaptures(_, _) | Op::MarkProgress(_)
+                        )
+                    {
+                        probe += 1;
+                    }
+                    if second > probe
+                        && let Op::Lit(u) = self.ops[probe]
+                        && b.get(sp).is_none_or(|&byte| u16::from(byte) != u)
+                    {
+                        used += probe - first + 1;
+                        pc = second;
+                    }
+                }
+                Op::GreedyClass(cid, min) | Op::PossessiveClass(cid, min) => {
+                    let end = self.scan_class_run(cid, input, sp, false);
+                    if end - sp < min {
+                        return None;
+                    }
+                    used += end - sp;
+                    sp = end;
+                }
+                Op::GreedyWord(false, min) | Op::GreedyDigit(false, min) => {
+                    let start = sp;
+                    if matches!(op, Op::GreedyWord(..)) {
+                        while sp < b.len() && is_word(u16::from(b[sp])) {
+                            sp += 1;
+                        }
+                    } else {
+                        while sp < b.len() && b[sp].is_ascii_digit() {
+                            sp += 1;
+                        }
+                    }
+                    if sp - start < min {
+                        return None;
+                    }
+                    used += sp - start;
+                }
+                _ => return None,
+            }
         }
     }
 
@@ -653,4 +920,196 @@ impl CompiledRegExp {
         (sp, count, min_sp)
     }
 
+}
+
+// At a failed start the greedy op and end assertion cost two instructions,
+// plus a scan step and a retried assertion for each matching unit. For k
+// matching units followed by a mismatch, charge k+1 starts and k*(k+1)
+// scan/retry steps. The final run succeeds on the first end assertion.
+fn suffix(
+    input: RegExpInput<'_>,
+    mut start: usize,
+    prefix: usize,
+    steps_left: &mut usize,
+    accept: impl Fn(u16) -> bool,
+) -> Result<usize, RegExpError> {
+    let len = input.len();
+    loop {
+        let mut end = start;
+        while end < len && accept(input.unit(end)) {
+            end += 1;
+            if end - start > *steps_left {
+                *steps_left = 0;
+                return Err(RegExpError::BudgetExceeded);
+            }
+        }
+        let k = end - start;
+        if end == len {
+            charge_steps(steps_left, prefix + 4 + k)?;
+            return Ok(start);
+        }
+        let Some(cost) = (k + 1).checked_mul(prefix + 2 + k) else {
+            *steps_left = 0;
+            return Err(RegExpError::BudgetExceeded);
+        };
+        charge_steps(steps_left, cost)?;
+        start = end + 1;
+    }
+}
+
+#[test]
+fn suffix_scan_preserves_every_backtracking_tick_and_capture() {
+    use crate::regexp::compile_regexp;
+    let wide: Vec<u8> = "q𐐀\u{3000}1a\n2\t"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let inputs = [
+        RegExpInput::Latin1(b"a  b421_   "),
+        RegExpInput::Latin1(b"0a_!!55"),
+        RegExpInput::Utf16(&wide),
+    ];
+    for pattern in [
+        r"^\s*|\s*$",
+        r"^(q)|\D*$",
+        r"\w*$",
+        r"\W*$",
+        r"\d*$",
+        r"\S*$",
+    ] {
+        let re = compile_regexp(pattern, 0).unwrap();
+        let mut state = ExecScratch::new(2 * re.num_captures, re.num_progress_slots);
+        for input in inputs {
+            for start in 1..=input.len() {
+                let mut left = 1000;
+                let matched = (start..=input.len())
+                    .any(|p| re.try_at(input, p, &mut state, &mut left).unwrap());
+                assert!(matched);
+                let captures = state.caps.clone();
+                let cost = 1000 - left;
+                for budget in 0..=cost + 1 {
+                    let mut remaining = budget;
+                    let result = re
+                        .try_suffix(input, start, &mut state, &mut remaining)
+                        .unwrap();
+                    if budget < cost {
+                        assert!(matches!(result, Err(RegExpError::BudgetExceeded)));
+                        assert_eq!(remaining, 0);
+                    } else {
+                        assert!(result.unwrap());
+                        assert_eq!(remaining, budget - cost);
+                        assert_eq!(state.caps, captures);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn forward_trials_match_backtracking_captures_and_budget_boundaries() {
+    use crate::regexp::compile_regexp;
+    for (source, text, fast) in [
+        (r"(\w+):([^;]*)(;(\d+))?", "a:key;42", true),
+        (r"(\w+):([^;]*)(;(\d+))?", "a:key", true),
+        (r"(a|b)(c)(d)", "bcd", true),
+        (r"(a+)(a)(b)", "aaab", false),
+        (r"((a)?b)+(c)", "babc", false),
+    ] {
+        let c = compile_regexp(source, 0).unwrap();
+        let mut s = ExecScratch::new(2 * c.num_captures, c.num_progress_slots);
+        let b = text.as_bytes();
+        let input = RegExpInput::Latin1(b);
+        let mut remain = 1024;
+        assert!(c.exec_ops(&c.ops, input, 0, false, &mut s, &mut remain).unwrap());
+        let expected = s.caps.clone();
+        let cost = 1024 - remain;
+        s.reset();
+        assert_eq!(c.first_path(b, &mut s), fast.then_some(cost), "{source}");
+        for budget in 0..=cost + 128 {
+            let mut left = budget;
+            let res = c.try_at(input, 0, &mut s, &mut left);
+            if budget < cost {
+                assert!(matches!(res, Err(RegExpError::BudgetExceeded)));
+                assert_eq!(left, 0);
+            } else {
+                assert!(res.unwrap());
+                assert_eq!(left, budget - cost);
+                assert_eq!(s.caps, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn global_word_runs_match_individual_searches_including_the_final_miss() {
+    for source in [r"\b\w+\b", r"\w+\b", r"\b\w+"] {
+        let c = crate::regexp::compile_regexp(source, crate::regexp::FLAG_G).unwrap();
+        for bytes in [b"".as_slice(), b"a", b"\xe9abc 42_!z", b"7...alpha beta.", b"___a0"] {
+            let input = RegExpInput::Latin1(bytes);
+            let mut s = ExecScratch::new(2, 0);
+            let mut pos = 0;
+            let mut left = 1024;
+            let mut caps = Vec::new();
+            while c.exec_next_into(input, pos, &mut s, &mut left).unwrap() {
+                caps.extend_from_slice(&s.caps);
+                pos = s.caps[1];
+            }
+            let cost = 1024 - left;
+            for budget in 0..=cost + 1 {
+                let (res, used) = c.exec_all_flat_budgeted(input, true, budget);
+                assert_eq!(used, cost.min(budget), "{source} {bytes:?}");
+                if budget < cost {
+                    assert!(matches!(res, Err(RegExpError::BudgetExceeded)));
+                } else {
+                    assert_eq!(res.unwrap().caps, caps);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn delimited_literals_match_scalar_failures_and_restore_the_group() {
+    let wide: Vec<u8> = "abc😀xx#abcX12345678,abc42"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for source in [r"(^|[^#])abc(\d+)", r"(?:^|[,;])a", r"(^|[^,])x(y)?"] {
+        let c = crate::regexp::compile_regexp(source, 0).unwrap();
+        let mut s = ExecScratch::new(2 * c.num_captures, c.num_progress_slots);
+        for input in [
+            RegExpInput::Latin1(b"abc42.....#abc4..#abc..,abc5"),
+            RegExpInput::Latin1(b"no matches in this sentence"),
+            RegExpInput::Utf16(&wide),
+        ] {
+            for start in [0, 1, 3] {
+                let mut left = 1024;
+                let found = (start..=input.len()).any(|pos| {
+                    if c.has_first_ascii_mask && (pos == input.len() || {
+                        let u = input.unit(pos);
+                        u < 128 && !c.first_ascii_allows(u as u8)
+                    }) {
+                        return false;
+                    }
+                    c.try_at(input, pos, &mut s, &mut left).unwrap()
+                });
+                let expected = s.caps.clone();
+                let cost = 1024 - left + 1;
+                for budget in 0..=cost + 1 {
+                    let mut remain = budget;
+                    let result = c.exec_next_into(input, start, &mut s, &mut remain);
+                    assert_eq!(remain, budget.saturating_sub(cost));
+                    if budget < cost {
+                        assert!(matches!(result, Err(RegExpError::BudgetExceeded)));
+                    } else {
+                        assert_eq!(result.unwrap(), found);
+                        if found {
+                            assert_eq!(s.caps, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

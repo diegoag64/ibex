@@ -21,6 +21,7 @@ pub fn alloc_match_props_obj(
         let (s2, _) = vm.shapes.transition_add(s1, a_inp, PROP_DEFAULT).unwrap();
         let (s3, _) = vm.shapes.transition_add(s2, a_grp, PROP_DEFAULT).unwrap();
         vm.match_props_shape = s3;
+        vm.state.match_props_shape = s3;
         s3
     };
     let saved = vm.push_root(Value::from_string(input_str));
@@ -72,6 +73,26 @@ pub fn resolve_regexp_lit_cached(
     p_ptr: HeapPtr32,
     f_ptr: HeapPtr32,
 ) -> Result<Option<(u32, u32)>, Value> {
+    // Raw-pointer callers cannot reload their arguments after a collection.
+    resolve_literal(vm, p_ptr, f_ptr, None)
+}
+
+/// @ref LLP 0003#2 — a cache miss can relocate the pattern, flags and optional input.
+pub(crate) fn resolve_regexp_args(
+    vm: &mut Vm,
+    args: &mut [Value],
+) -> Result<Option<(u32, u32)>, Value> {
+    let pattern = args[0].as_ptr().unwrap();
+    let flags = args[1].as_ptr().unwrap_or(HeapPtr32::NULL);
+    resolve_literal(vm, pattern, flags, Some(args))
+}
+
+fn resolve_literal(
+    vm: &mut Vm,
+    p_ptr: HeapPtr32,
+    f_ptr: HeapPtr32,
+    live: Option<&mut [Value]>,
+) -> Result<Option<(u32, u32)>, Value> {
     let gc_gen = vm.heap.minor_gcs + vm.heap.major_gcs;
     if vm.regexp_lit_cache_gc != gc_gen {
         vm.regexp_lit_cache.fill((0, 0, 0, 0));
@@ -105,9 +126,11 @@ pub fn resolve_regexp_lit_cached(
         .map_err(|e| vm.make_syntax_error(&e))?;
     vm.state.regexp_fast = vm.regexps.fast_table.as_ptr();
     vm.state.num_regexp_fast = vm.regexps.fast_table.len() as u32;
-    vm.sync_kernel_aux_bytes()
+    vm.sync_regexp_aux_bytes(live)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
-    vm.regexp_lit_cache[idx] = (pr, fr, compiled_id, flags);
+    if vm.heap.minor_gcs + vm.heap.major_gcs == gc_gen {
+        vm.regexp_lit_cache[idx] = (pr, fr, compiled_id, flags);
+    }
     Ok(Some((compiled_id, flags)))
 }
 
@@ -136,7 +159,8 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     };
     if !test_ok || !pat.is_string() || !(flg.is_undefined() || flg.is_string()) {
         let saved = vm.push_root(inp);
-        let re = crate::regexp_js::builtin_regexp_ctor(vm, &[pat, flg])?;
+        let re = crate::regexp_js::builtin_regexp_ctor(vm, &[pat, flg])
+            .inspect_err(|_| vm.pop_roots(saved))?;
         let r_re = vm.push_root(re);
         let a_test = vm.roots.atoms.intern("test");
         let test_fn = get_prop_by_atom(vm, re, a_test);
@@ -154,13 +178,8 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         vm.pop_roots(saved);
         return crate::regexp_js::builtin_regexp_test(vm, re, &[inp_live]);
     }
-    let p_ptr = pat.as_ptr().unwrap();
-    let f_ptr = if flg.is_string() {
-        flg.as_ptr().unwrap()
-    } else {
-        HeapPtr32::NULL
-    };
-    let Some((compiled_id, re_flags)) = resolve_regexp_lit_cached(vm, p_ptr, f_ptr)? else {
+    let mut live = [pat, flg, inp];
+    let Some((compiled_id, re_flags)) = resolve_regexp_args(vm, &mut live)? else {
         let saved = vm.push_root(inp);
         let re = crate::regexp_js::builtin_regexp_ctor(vm, &[pat, flg])
             .inspect_err(|_| vm.pop_roots(saved))?;
@@ -168,8 +187,10 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         vm.pop_roots(saved);
         return crate::regexp_js::builtin_regexp_test(vm, re, &[inp_live]);
     };
+    let p_ptr = live[0].as_ptr().unwrap();
+    let f_ptr = live[1].as_ptr().unwrap_or(HeapPtr32::NULL);
     crate::object_fast::record_regexp_ctor_cache(vm, p_ptr, f_ptr, p_ptr, compiled_id, re_flags);
-    let str_ptr = inp.as_ptr().unwrap();
+    let str_ptr = live[2].as_ptr().unwrap();
     let avail = vm.available_fuel();
     if avail == u64::MAX
         && (re_flags & (crate::regexp::FLAG_G | crate::regexp::FLAG_Y)) == 0
@@ -464,8 +485,16 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
         }
     }
 
-    // Fallback: general ECMAScript iterable protocol.
+    // Warm C-side caches for `Map` / `Set` / generator spread before general ES262 fallback.
+    if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
+        crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+    }
     let src_live = vm.root_at(saved + 1);
+    if src_live.is_object()
+        && let Some(sp) = src_live.as_ptr()
+    {
+        crate::compact_slow::cache_self_iterator_shape(vm, sp);
+    }
     let items = match crate::collections::collect_iterable(vm, src_live) {
         Ok(v) => v,
         Err(e) => {

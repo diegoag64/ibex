@@ -454,3 +454,34 @@ console.log([jsonOk, dateOk, regexpOk, taOk].join(","));
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
 }
+
+#[test]
+fn aot_await_callbacks_preserve_microtask_order() {
+    let dir = TempDir::new("await_fifo");
+    let src = r#"
+async function mixed() {
+  const events = [];
+  await 0;
+  queueMicrotask(() => events.push("queued"));
+  await 0;
+  events.push("awaited");
+  queueMicrotask(() => console.log(events.join(",")));
+}
+mixed();
+"#;
+    let ibc = compile_source(src, &CompileOptions { is_script: true, ..Default::default() }).unwrap();
+    let bin = dir.path().join("await_fifo");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let out = Command::new(&bin).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "queued,awaited");
+}

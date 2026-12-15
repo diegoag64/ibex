@@ -92,7 +92,7 @@ pub fn hash_probe(
         let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
         (c.entries, c.hash_table, c.header.aux(), c.pad)
     };
-    if aux != 0 || ht.is_null() || entries.is_null() || (pad != 0 && pad != vm.shapes.proto_epoch) {
+    if aux != 0 || ht.is_null() || entries.is_null() || (pad != 0 && pad != vm.state.obj_hash_epoch) {
         return None;
     }
     let hash = hash_collection_key(vm, key)?;
@@ -176,7 +176,7 @@ pub fn hash_delete_key(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> Option<us
         let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
         (c.entries, c.hash_table, c.header.aux(), c.pad)
     };
-    if aux != 0 || ht.is_null() || entries.is_null() || (pad != 0 && pad != vm.shapes.proto_epoch) {
+    if aux != 0 || ht.is_null() || entries.is_null() || (pad != 0 && pad != vm.state.obj_hash_epoch) {
         return None;
     }
     let hash = hash_collection_key(vm, key)?;
@@ -259,7 +259,7 @@ pub fn try_hashed_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value, stride: us
     let (ht_active, stale) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
         let active = c.header.aux() == 0 && !c.hash_table.is_null();
-        let st = c.pad != 0 && c.pad != vm.shapes.proto_epoch;
+        let st = c.pad != 0 && c.pad != vm.state.obj_hash_epoch;
         (active, st)
     };
     if stale {
@@ -308,7 +308,7 @@ pub fn hash_insert_after_append(
     if aux != 0 {
         return Ok(());
     }
-    if pad != 0 && pad != vm.shapes.proto_epoch {
+    if pad != 0 && pad != vm.state.obj_hash_epoch {
         unsafe {
             let c = vm.heap.ptr_to_raw(col_ptr) as *mut CollectionCell;
             (*c).hash_table = HeapPtr32::NULL;
@@ -364,11 +364,11 @@ pub fn hash_insert_after_append(
                 if let Some(p) = key.as_ptr()
                     && vm.heap.is_nursery(p)
                 {
-                    vm.has_nursery_pic_holders.set(true);
+                    vm.state.nursery_epoch_refs = 1;
                 }
                 unsafe {
                     (*(vm.heap.ptr_to_raw(col_ptr) as *mut CollectionCell)).pad =
-                        vm.shapes.proto_epoch;
+                        vm.state.obj_hash_epoch;
                 }
             }
             return Ok(());
@@ -386,7 +386,7 @@ pub fn map_get_refresh(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> Option<Va
         let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
         (c.header.extra, c.pad, c.hash_table.is_null())
     };
-    if (pad != 0 && pad != vm.shapes.proto_epoch) || (ht_null && live_count >= HASH_ENABLE_THRESHOLD)
+    if (pad != 0 && pad != vm.state.obj_hash_epoch) || (ht_null && live_count >= HASH_ENABLE_THRESHOLD)
     {
         let (col_live, key_live) = refresh_table_rooted(vm, col_ptr, key, 2);
         return crate::collections::map_get(vm, col_live, key_live);
@@ -401,7 +401,7 @@ pub fn set_has_refresh(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
         let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
         (c.header.extra, c.pad, c.hash_table.is_null())
     };
-    if (pad != 0 && pad != vm.shapes.proto_epoch) || (ht_null && live_count >= HASH_ENABLE_THRESHOLD)
+    if (pad != 0 && pad != vm.state.obj_hash_epoch) || (ht_null && live_count >= HASH_ENABLE_THRESHOLD)
     {
         let (col_live, key_live) = refresh_table_rooted(vm, col_ptr, key, 1);
         return crate::collections::set_has(vm, col_live, key_live);
@@ -418,7 +418,7 @@ fn refresh_table_rooted(
 ) -> (HeapPtr32, Value) {
     let live_count = unsafe {
         let c = vm.heap.ptr_to_raw(col_ptr) as *mut CollectionCell;
-        if (*c).pad != 0 && (*c).pad != vm.shapes.proto_epoch {
+        if (*c).pad != 0 && (*c).pad != vm.state.obj_hash_epoch {
             (*c).hash_table = HeapPtr32::NULL;
             (*c).pad = 0;
         }
@@ -483,7 +483,7 @@ fn rebuild_hash_table(
                 if let Some(p) = k.as_ptr()
                     && vm.heap.is_nursery(p)
                 {
-                    vm.has_nursery_pic_holders.set(true);
+                    vm.state.nursery_epoch_refs = 1;
                 }
             }
             let Some(h) = hash_collection_key(vm, k) else {
@@ -520,7 +520,7 @@ fn rebuild_hash_table(
         i += stride;
     }
 
-    let stamp = if has_obj_key { vm.shapes.proto_epoch } else { 0 };
+    let stamp = if has_obj_key { vm.state.obj_hash_epoch } else { 0 };
     unsafe {
         (*(ht_raw as *mut SmallValueArrayCell)).pad = used;
         let c = vm.heap.ptr_to_raw(col_live) as *mut CollectionCell;

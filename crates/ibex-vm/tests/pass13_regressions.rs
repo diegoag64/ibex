@@ -301,6 +301,31 @@ fn a4_regexp_split_respects_deleted_species_and_reparented_regexp_ctor() {
 }
 
 #[test]
+fn a4_regexp_split_guards_do_not_invoke_getters_or_bypass_overrides() {
+    let out = run_js_with_cfg(
+        r#"
+        const re = /[,;]+/;
+        "a,b".split(re);
+        const split = RegExp.prototype[Symbol.split];
+        RegExp.prototype[Symbol.split] = () => "custom";
+        print("a,b".split(re));
+        RegExp.prototype[Symbol.split] = split;
+        let calls = 0;
+        Object.defineProperty(RegExp, Symbol.species, {
+            get() { calls++; return RegExp; },
+        });
+        print("a,b".split(re).join("|"));
+        print(calls);
+        "#,
+        VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        },
+    );
+    assert_eq!(out, "custom\na|b\n1");
+}
+
+#[test]
 fn dict_global_ic_invalidation_on_delete_and_readonly() {
     let mut src = String::new();
     // Push globalThis past DICT_PROPERTY_THRESHOLD (256) into dictionary shape.

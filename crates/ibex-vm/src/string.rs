@@ -592,28 +592,6 @@ pub fn format_js_f64(n: f64, buf: &mut F64FmtBuffer) -> &str {
     buf.format(n)
 }
 
-/// Write ECMA-262 `Number::toString(n, 10)` into a caller-owned 32-byte buffer,
-/// returning the ASCII byte length (`1..=25`), or `0` if `out` is null.
-///
-/// # Safety
-/// If non-null, `out` must be valid for writes of 32 bytes.
-///
-/// @ref LLP 0008#12-targeted-rust-native-optimizations — C bridge for shared ECMA-262 f64 formatter
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_format_f64(n: f64, out: *mut u8) -> u32 {
-    if out.is_null() {
-        return 0;
-    }
-    let mut buf = F64FmtBuffer::new();
-    let bytes = format_js_f64(n, &mut buf).as_bytes();
-    let len = bytes.len();
-    if len == 0 || len > 32 {
-        return 0;
-    }
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, len) };
-    len as u32
-}
-
 /// Format an `f64` following ECMAScript `Number::toString(x, 10)` rules (ECMA-262 §6.1.6.1.20).
 pub fn js_f64_to_string(n: f64) -> String {
     let mut buf = F64FmtBuffer::new();
@@ -1292,6 +1270,41 @@ mod tests {
     use crate::vm::{Vm, VmConfig};
 
     #[test]
+    fn external_concat_reserves_prefix_space_and_keeps_old_tips() {
+        use crate::string_ops::string_concat_values as concat;
+
+        for stress in [false, true] {
+            for ch in ["a", "界"] {
+                let mut vm = Vm::new(VmConfig::default()).unwrap();
+                vm.heap.gc_stress = stress;
+                vm.state.gc_stress = u32::from(stress);
+                let body = ch.repeat(20_000);
+                let prefix = vm.alloc_str(":").unwrap();
+                let start = vm.push_root(Value::from_string(prefix));
+                let payload = vm.alloc_str(&body).unwrap();
+                let lhs = vm.root_at(start);
+                let base = concat(&mut vm, lhs, Value::from_string(payload)).unwrap();
+                let saved = vm.push_root(base);
+                let spare = vm.state.str_append_cap - vm.state.str_append_used;
+                assert!((64..128).contains(&spare));
+                let suffix = vm.alloc_str(&"x".repeat(63)).unwrap();
+                let lhs = vm.root_at(saved);
+                let added = concat(&mut vm, lhs, Value::from_string(suffix)).unwrap();
+                let current = vm.push_root(added);
+                let lhs = vm.root_at(saved);
+                let branch = concat(&mut vm, lhs, lhs).unwrap();
+                assert_eq!(vm.format_value(branch), format!(":{body}:{body}"));
+                assert_eq!(vm.format_value(vm.root_at(saved)), format!(":{body}"));
+                assert_eq!(
+                    vm.format_value(vm.root_at(current)),
+                    format!(":{body}{}", "x".repeat(63))
+                );
+                vm.pop_roots(start);
+            }
+        }
+    }
+
+    #[test]
     fn simd_string_index_of_all_encodings() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         let hay_ascii = vm
@@ -1342,21 +1355,6 @@ mod tests {
 
     #[test]
     fn ecmascript_number_to_string_formatting_and_keys() {
-        assert_eq!(unsafe { ibex_format_f64(1.25, core::ptr::null_mut()) }, 0);
-        let mut cbuf = [0xAAu8; 32];
-        let mut rbuf = F64FmtBuffer::new();
-        for edge in [
-            0.0f64, f64::from_bits(1), f64::MIN_POSITIVE, 1e-6, 1.0,
-            2_147_483_648.0, 1e15, 9_007_199_254_740_991.0, 1e21, f64::MAX, f64::INFINITY,
-        ] {
-            for bits in edge.to_bits().saturating_sub(2)..=edge.to_bits().saturating_add(2) {
-                for n in [f64::from_bits(bits), -f64::from_bits(bits)] {
-                    let len = unsafe { ibex_format_f64(n, cbuf.as_mut_ptr()) } as usize;
-                    let expected = format_js_f64(n, &mut rbuf);
-                    assert!(len > 0 && len <= 25 && &cbuf[..len] == expected.as_bytes());
-                }
-            }
-        }
         for (n, want) in [
             (1e21, "1e+21"), (-1e21, "-1e+21"), (1e20, "100000000000000000000"),
             (-1e20, "-100000000000000000000"), (9.999_999_999_999_999e20, "999999999999999900000"),
@@ -1435,7 +1433,7 @@ mod tests {
             let res = vm.run_module(ibc.clone()).unwrap();
             assert_eq!(res.as_bool(), Some(true), "gc_stress={gc_stress}");
         }
-        // Exhaust the nursery via the non-i32 C fast path and retain 25-byte strings across minor GCs.
+        // Retain the longest fixed-point spelling across minor collections.
         let gc_js = r#"
             const kept = [], v = -0.0000010000000000000002;
             for (let i = 0; i < 60000; i++) {

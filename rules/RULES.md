@@ -56,7 +56,7 @@ Tighten to absolute millisecond ceilings once the reference benchmark suite land
   and taking something off. **[review]**
 - **Delete; don't deprecate.** No compat shims or migration paths before 1.0. **[review]**
 - **Nothing is compiled, transpiled, or generated at runtime that could be built ahead of
-  time.** **[check]**
+  time.** The opt-in JIT may specialize verified bytecode using live feedback on supported hosts (LLP 0029). **[check]**
 - **A spec needs an implementer and a date, or it isn't written.** Specifying what you are
   about to build is transcription. Specifying what nobody is assigned to build is how a
   corpus reaches millions of words. **[review]**

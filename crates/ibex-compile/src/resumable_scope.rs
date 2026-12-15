@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 
 use oxc_ast::{AstKind, ast::*};
+use oxc_span::GetSpan;
 use oxc_semantic::SymbolId;
 
 use crate::{
@@ -90,22 +91,53 @@ impl<'a> Analysis<'a> {
                     needs_spill_set.insert(owner);
                 }
                 AstKind::YieldExpression(_) | AstKind::AwaitExpression(_) => {
-                    let parent = nodes.parent_node(node.id());
-                    let simple_parent = match parent.kind() {
-                        AstKind::ExpressionStatement(_) | AstKind::ReturnStatement(_) => true,
-                        AstKind::VariableDeclarator(d) => {
-                            matches!(d.id, BindingPattern::BindingIdentifier(_))
+                    // Walk through transparent non-spilling wrappers (parentheses, short-circuit
+                    // logical RHS, conditional consequent/alternate, sequence elements) up to the
+                    // enclosing statement/assignment/declarator.
+                    let mut cur_id = node.id();
+                    let mut parent = nodes.parent_node(cur_id);
+                    let mut simple_parent = false;
+                    loop {
+                        let cur_span = nodes.get_node(cur_id).kind().span();
+                        match parent.kind() {
+                            AstKind::ParenthesizedExpression(_) => {
+                                cur_id = parent.id();
+                                parent = nodes.parent_node(cur_id);
+                            }
+                            AstKind::LogicalExpression(l) if l.right.span() == cur_span => {
+                                cur_id = parent.id();
+                                parent = nodes.parent_node(cur_id);
+                            }
+                            AstKind::ConditionalExpression(c)
+                                if c.consequent.span() == cur_span || c.alternate.span() == cur_span =>
+                            {
+                                cur_id = parent.id();
+                                parent = nodes.parent_node(cur_id);
+                            }
+                            AstKind::SequenceExpression(_) => {
+                                cur_id = parent.id();
+                                parent = nodes.parent_node(cur_id);
+                            }
+                            AstKind::ExpressionStatement(_) | AstKind::ReturnStatement(_) => {
+                                simple_parent = true;
+                                break;
+                            }
+                            AstKind::VariableDeclarator(d) => {
+                                simple_parent = matches!(d.id, BindingPattern::BindingIdentifier(_));
+                                break;
+                            }
+                            AstKind::AssignmentExpression(a) => {
+                                simple_parent = a.operator.as_str() == "="
+                                    && matches!(a.left, AssignmentTarget::AssignmentTargetIdentifier(_))
+                                    && matches!(
+                                        nodes.parent_kind(parent.id()),
+                                        AstKind::ExpressionStatement(_)
+                                    );
+                                break;
+                            }
+                            _ => break,
                         }
-                        AstKind::AssignmentExpression(a) => {
-                            a.operator.as_str() == "="
-                                && matches!(a.left, AssignmentTarget::AssignmentTargetIdentifier(_))
-                                && matches!(
-                                    nodes.parent_kind(parent.id()),
-                                    AstKind::ExpressionStatement(_)
-                                )
-                        }
-                        _ => false,
-                    };
+                    }
                     if !simple_parent {
                         needs_spill_set.insert(owner);
                     }

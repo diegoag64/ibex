@@ -1,7 +1,7 @@
 //! Compile-time RegExp AST analysis and zero-backtrack ASCII fast matchers.
 //!
 //! Populates both:
-//! - `RegExpFastEntry` (24-byte C/Rust table for `RegExp.prototype.test`/`exec` and
+//! - `RegExpFastEntry` (32-byte C/Rust table for `RegExp.prototype.test`/`exec` and
 //!   `RegExpLitTest` when fuel is unlimited), and
 //! - `FastMatcher` (attached to `CompiledRegExp` for fast `exec`/`test`/`replace`/`split`
 //!   even with `/g`, `/y`, `/u`, or bounded fuel).

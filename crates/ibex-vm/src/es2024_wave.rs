@@ -299,7 +299,7 @@ fn builtin_number_to_exponential(vm: &mut Vm, this: Value, arg0: Value) -> Resul
             }
             format_exponential_fixed(x, f as usize)
         }
-        None => format_exponential_auto(x),
+        None => ibex_value::js_f64_to_exponential(x),
     };
     let p = vm.alloc_str(&out).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(p))
@@ -359,43 +359,6 @@ fn format_exponential_fixed(x: f64, digits: usize) -> String {
     } else {
         out.push_str(&format!("e{exp}"));
     }
-    out
-}
-
-fn format_exponential_auto(x: f64) -> String {
-    if x == 0.0 {
-        return "0e+0".to_string();
-    }
-    let sign = if x < 0.0 { "-" } else { "" };
-    let mut buf = F64FmtBuffer::new();
-    let s = format_js_f64(x.abs(), &mut buf);
-    if s.contains('e') {
-        return format!("{sign}{s}");
-    }
-    let mut digs_buf = [0u8; 24];
-    let (digs, exp): (&str, i32) = if let Some(frac) = s.strip_prefix("0.") {
-        let lz = frac.bytes().take_while(|&b| b == b'0').count();
-        (&frac[lz..], -((lz + 1) as i32))
-    } else if let Some(dot) = s.find('.') {
-        let mut len = 0usize;
-        for b in s.bytes() {
-            if b != b'.' {
-                digs_buf[len] = b;
-                len += 1;
-            }
-        }
-        (core::str::from_utf8(&digs_buf[..len]).expect("ASCII"), (dot - 1) as i32)
-    } else {
-        (s.trim_end_matches('0'), (s.len() - 1) as i32)
-    };
-    let mut out = String::with_capacity(28);
-    out.push_str(sign);
-    out.push(digs.as_bytes()[0] as char);
-    if digs.len() > 1 {
-        out.push('.');
-        out.push_str(&digs[1..]);
-    }
-    let _ = core::fmt::write(&mut out, format_args!("e{}{exp}", if exp >= 0 { "+" } else { "" }));
     out
 }
 

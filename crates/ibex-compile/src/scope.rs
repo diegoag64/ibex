@@ -41,6 +41,7 @@ pub(crate) struct AsyncHelpers {
     pub run: u16,
     pub executor: u16,
     pub step: u16,
+    #[allow(dead_code)]
     pub fulfilled: u16,
     pub rejected: u16,
 }
@@ -50,6 +51,7 @@ pub(crate) struct AsyncGenHelpers {
     pub next: u16,
     pub ret: u16,
     pub throw: u16,
+    #[allow(dead_code)]
     pub run: u16,
     pub executor: u16,
     pub step: u16,
@@ -281,7 +283,7 @@ impl<'a> Unit<'a> {
             Self::IterSelf => Some((0, 0)),
             Self::GenReturn | Self::GenThrow => Some((1, 1)),
             Self::AsyncRun => Some((1, 0)),
-            Self::AsyncExecutor => Some((2, 1)),
+            Self::AsyncExecutor => Some((2, 2)),
             Self::AsyncStep => Some((2, 5)),
             Self::AsyncFulfilled | Self::AsyncRejected => Some((1, 1)),
             Self::AsyncGenNext | Self::AsyncGenReturn | Self::AsyncGenThrow => Some((1, 1)),
@@ -340,6 +342,10 @@ pub(crate) struct Analysis<'a> {
     pub synth_cells: FxHashSet<SynthId>,
     pub synth_upvalues: Vec<Vec<SynthId>>,
     pub fns_using_arguments: FxHashSet<u16>,
+    /// Functions whose `arguments` binding is never escaped, never mutated, never captured by an
+    /// inner function, and only read via `arguments.length` or numeric `arguments[idx]` (e.g.
+    /// React `$createElement`). Safe to keep as a raw `NewRestArray` and skip `TagArgumentsObj(502)`.
+    pub fns_raw_arguments: FxHashSet<u16>,
     pub fn_arguments_target: FxHashMap<u16, u16>,
     pub resumable: FxHashMap<u16, ResumableInfo>,
     pub resumable_boxed_lets: FxHashSet<SymbolId>,
@@ -518,6 +524,7 @@ impl<'a> Analysis<'a> {
             synth_cells: FxHashSet::default(),
             synth_upvalues: vec![Vec::new(); functions.len()],
             fns_using_arguments: FxHashSet::default(),
+            fns_raw_arguments: FxHashSet::default(),
             fn_arguments_target: FxHashMap::default(),
             resumable: FxHashMap::default(),
             resumable_boxed_lets: FxHashSet::default(),
@@ -866,7 +873,14 @@ impl<'a> Analysis<'a> {
         // call-result and length facts through accumulators.
         result.numeric = opt::number_locals(&result, &nodes);
         result.facts = Facts::new(&result, &nodes);
+        if !result.facts.captured_numbers.is_empty() {
+            result.captured.retain(|s| !result.facts.captured_numbers.contains_key(s));
+            for captures in &mut result.upvalues {
+                captures.retain(|s| !result.facts.captured_numbers.contains_key(s));
+            }
+        }
         result.numeric = opt::number_locals(&result, &nodes);
+        result.finalize_raw_arguments(&nodes);
         result.finalize_resumables();
         result.finalize_frame_spills();
         let (inline_leaves, immutable_upvalues) =
@@ -965,45 +979,6 @@ impl<'a> Analysis<'a> {
 
     pub fn is_synth_cell(&self, synth: SynthId) -> bool {
         self.synth_cells.contains(&synth)
-    }
-
-    fn analyze_arguments(&mut self, nodes: &oxc_semantic::AstNodes<'a>) -> Result<()> {
-        let mut arg_refs = Vec::<(u16, u16)>::new(); // (ref_fn, target_non_arrow_fn)
-        for node in nodes.iter() {
-            let AstKind::IdentifierReference(id) = node.kind() else {
-                continue;
-            };
-            if id.name != "arguments" || self.symbol(id).is_some() {
-                continue;
-            }
-            let Some(fn_scope) = self.scoping.scope_ancestors(node.scope_id()).find(|&s| {
-                self.scoping.scope_flags(s).is_function() && !self.scoping.scope_flags(s).is_arrow()
-            }) else {
-                continue;
-            };
-            let Some(&target_fn) = self.function_ids.get(&fn_scope) else {
-                continue;
-            };
-            let ref_fn = self.owner(node.scope_id());
-            arg_refs.push((ref_fn, target_fn));
-        }
-        if arg_refs.is_empty() {
-            return Ok(());
-        }
-        // Capture `arguments` directly from `CallFrame` (`NewRestArray` + `FUNC_FLAG_NEEDS_ARGC`).
-        for (ref_fn, target_fn) in arg_refs {
-            self.fns_using_arguments.insert(target_fn);
-            self.fn_arguments_target.insert(ref_fn, target_fn);
-            let synth = SynthId::FnArguments(target_fn);
-            if !self.synth_owners.contains_key(&synth) {
-                self.add_synth(synth, target_fn, false);
-            }
-            if ref_fn != target_fn {
-                self.synth_cells.insert(synth);
-                self.capture_synth(ref_fn, synth);
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn effective_parent_function(&self, id: u16) -> Option<u16> {

@@ -86,19 +86,69 @@ impl Vm {
     /// On OOM, latches `oom_latched` and `DISPATCH_OOM` so execution fails closed while remaining
     /// in-place recoverable across `RealmTemplate` resets (`LLP 0014.001`).
     pub fn sync_kernel_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
+        self.try_sync_kernel_aux_bytes().inspect_err(|_| {
+            self.heap.latch_oom();
+            self.state.status = DISPATCH_OOM;
+        })
+    }
+
+    fn try_sync_kernel_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
         let current = self.kernel_aux_bytes_estimate();
         if current > self.kernel_aux_charged_bytes {
             let delta = current - self.kernel_aux_charged_bytes;
-            if let Err(e) = self.heap.charge_aux(delta) {
-                self.heap.latch_oom();
-                self.state.status = DISPATCH_OOM;
-                return Err(e);
-            }
+            self.heap.charge_aux(delta)?;
             self.kernel_aux_charged_bytes = current;
         } else if current < self.kernel_aux_charged_bytes {
             let diff = self.kernel_aux_charged_bytes - current;
             self.heap.release_aux(diff);
             self.kernel_aux_charged_bytes = current;
+        }
+        Ok(())
+    }
+
+    /// @ref LLP 0003#2 — only RegExp compilation has supplied all live arguments here.
+    pub(crate) fn sync_regexp_aux_bytes(&mut self, live: Option<&mut [Value]>) -> Result<(), OutOfMemory> {
+        let previous = self.kernel_aux_charged_bytes;
+        if self.try_sync_kernel_aux_bytes().is_ok() {
+            // A literal test can return to inline allocation without allocating a cell.
+            if self.kernel_aux_charged_bytes > previous {
+                self.clamp_nursery_to_heap_limit();
+            }
+            return Ok(());
+        }
+        match live {
+            Some(args) => self.collect_for_regexp_cache(args),
+            None => self.sync_kernel_aux_bytes(),
+        }
+    }
+
+    #[cold]
+    fn collect_for_regexp_cache(&mut self, live: &mut [Value]) -> Result<(), OutOfMemory> {
+        // Growing the handle vector would itself need to charge the pending cache.
+        let handles = &self.roots.handles;
+        if self.memory_exhausted() || handles.capacity() - handles.len() < live.len() {
+            return self.sync_kernel_aux_bytes();
+        }
+        let mut scope = self.root_scope();
+        let args = scope.root_slice(live);
+        let vm = scope.vm();
+        vm.sync_heap_from_state();
+        let (minor, major) = (vm.heap.minor_gcs, vm.heap.major_gcs);
+        if vm.heap.collect_major(&mut vm.roots).is_err() {
+            vm.state.nursery_ptr = vm.heap.nursery_ptr;
+            vm.state.nursery_end = vm.heap.nursery_ptr;
+            vm.state.status = DISPATCH_OOM;
+            return Err(OutOfMemory);
+        }
+        // Major collection reconciles the complete auxiliary charge, including
+        // callback compaction. A second failure is terminal.
+        vm.after_gc_caches(minor, major);
+        vm.sync_state_from_heap();
+        if vm.memory_exhausted() {
+            return Err(OutOfMemory);
+        }
+        for (i, slot) in live.iter_mut().enumerate() {
+            *slot = scope.slice_get(args, i);
         }
         Ok(())
     }
@@ -129,18 +179,19 @@ impl Vm {
             return Ok(());
         }
         self.state.c_microtasks_len = 0;
-        let mut staged = [crate::abi::CMicrotaskJob::default(); 64];
-        staged[..len].copy_from_slice(&self.roots.c_microtasks[..len]);
-        for slot in &mut self.roots.c_microtasks[..len] {
-            *slot = crate::abi::CMicrotaskJob::default();
-        }
-        for job in &staged[..len] {
-            self.enqueue_microtask_raw(MicrotaskJob {
+        // Raw enqueue only grows the Rust deque and charges the heap. It
+        // cannot enter JS, collect or append to the staging buffer.
+        for i in 0..len {
+            let job = core::mem::take(&mut self.roots.c_microtasks[i]);
+            if let Err(e) = self.enqueue_microtask_raw(MicrotaskJob {
                 callback: job.callback,
                 arg: job.arg,
-                child: ibex_value::HeapPtr32::NULL,
+                child: job.child,
                 is_reject: false,
-            })?;
+            }) {
+                self.roots.c_microtasks[i + 1..len].fill(crate::abi::CMicrotaskJob::default());
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -249,6 +300,8 @@ impl Vm {
         let vm_nn = core::ptr::NonNull::from(&mut *self);
         unsafe {
             let state_ptr = (*vm_nn.as_ptr()).state.as_ptr();
+            // @ref LLP 0031.020#revised-ownership-boundary — host entry and reentry
+            (*state_ptr).record_box_floor = 0;
             (*state_ptr).vm_ptr = vm_nn.as_ptr().cast();
             crate::vm::ibex_dispatch_enter(state_ptr, ip, regs, cage, ics, budget)
         }
@@ -268,8 +321,52 @@ impl Vm {
         let vm_nn = core::ptr::NonNull::from(&mut *self);
         unsafe {
             let state_ptr = (*vm_nn.as_ptr()).state.as_ptr();
+            // @ref LLP 0031.020#revised-ownership-boundary — host entry and reentry
+            (*state_ptr).record_box_floor = 0;
             (*state_ptr).vm_ptr = vm_nn.as_ptr().cast();
             aot(state_ptr, frame_ptr, out_ret)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_jobs_preserve_order_and_release_slots_even_on_oom() {
+        let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+        vm.enqueue_microtask(MicrotaskJob {
+            callback: Value::UNDEFINED,
+            arg: Value::from_f64(0.0),
+            child: ibex_value::HeapPtr32::NULL,
+            is_reject: false,
+        })
+        .unwrap();
+        for (i, slot) in vm.roots.c_microtasks.iter_mut().enumerate() {
+            slot.arg = Value::from_f64((i + 1) as f64);
+        }
+        let count = vm.roots.c_microtasks.len();
+        vm.state.c_microtasks_len = count as u32;
+        vm.flush_c_microtasks().unwrap();
+        assert_eq!(vm.state.c_microtasks_len, 0);
+        assert_eq!(vm.roots.microtasks.len(), count + 1);
+        for (i, job) in vm.roots.microtasks.iter().enumerate() {
+            assert_eq!(job.arg, Value::from_f64(i as f64));
+        }
+        for slot in &mut vm.roots.c_microtasks[..3] {
+            slot.callback = Value::TRUE;
+            slot.arg = Value::FALSE;
+        }
+        vm.state.c_microtasks_len = 3;
+        vm.heap.latch_oom();
+        assert!(vm.flush_c_microtasks().is_err());
+        assert_eq!(vm.state.c_microtasks_len, 0);
+        assert_eq!(vm.roots.microtasks.len(), count + 1);
+        assert!(vm.roots.c_microtasks.iter().all(|slot| {
+            slot.callback == Value::UNDEFINED
+                && slot.arg == Value::UNDEFINED
+                && slot.child.is_null()
+        }));
     }
 }

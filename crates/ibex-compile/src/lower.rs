@@ -794,6 +794,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.get_id(dst, obj, name)?;
             return Ok(());
         }
+        if let Some(&n) = symbol.and_then(|s| self.analysis.facts.captured_numbers.get(&s)) {
+            return self.number(dst, n);
+        }
         if let Some(reg) = symbol.and_then(|s| self.bindings.get(&s).copied()) {
             self.mov(dst, reg);
             return Ok(());

@@ -438,9 +438,30 @@ pub fn builtin_object_create(
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
     })?;
-    if proto.is_null() && vm.state.null_proto_shape_id == 0 {
-        vm.state.null_proto_shape_id =
-            unsafe { (*(vm.heap.ptr_to_raw(obj) as *const ibex_heap::ObjectCell)).header.extra };
+    if proto.is_null() {
+        if vm.state.null_proto_shape_id == 0 {
+            vm.state.null_proto_shape_id =
+                unsafe { (*(vm.heap.ptr_to_raw(obj) as *const ibex_heap::ObjectCell)).header.extra };
+        }
+    } else if props_val.is_undefined() {
+        let (root_sh, live_proto) = unsafe {
+            let oc = &*(vm.heap.ptr_to_raw(obj) as *const ibex_heap::ObjectCell);
+            (oc.header.extra, oc.proto)
+        };
+        if !live_proto.is_null() && root_sh != 0 {
+            let pkind = unsafe {
+                (*(vm.heap.ptr_to_raw(live_proto) as *const ibex_heap::CellHeader)).kind()
+            };
+            if pkind == Some(ibex_heap::CellKind::Object) {
+                crate::pic_cache::record_by_val_get_raw(
+                    vm,
+                    0xFFFF_FFFA,
+                    live_proto.raw(),
+                    root_sh,
+                    vm.shapes.proto_epoch,
+                );
+            }
+        }
     }
     let r_obj = vm.push_root(Value::from_object(obj));
     let pv = vm.root_at(saved);
@@ -849,7 +870,7 @@ pub fn dispatch_es2024(
             let a_args = scope.vm().roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
             let op_p = scope.get_ptr(h_obj);
             let _ = put_own_prop_unchecked(scope.vm(), op_p, a_args, Value::TRUE);
-            if len <= 8 && scope.vm_ref().shapes.args_shapes[len] == 0 {
+            if len <= 16 && scope.vm_ref().shapes.args_shapes[len] == 0 {
                 let op_p = scope.get_ptr(h_obj);
                 let final_sh = unsafe {
                     (*(scope.vm_ref().heap.ptr_to_raw(op_p) as *const ibex_heap::ObjectCell))

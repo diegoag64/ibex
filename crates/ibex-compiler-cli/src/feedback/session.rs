@@ -437,7 +437,7 @@ pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEv
                 uncoded_cli_failures += 1;
             }
             let entry = open_streak.entry(key).or_insert_with(|| {
-                (0, line.epoch, line.epoch, BTreeSet::new(), line.id.clone())
+                (0usize, line.epoch, line.epoch, BTreeSet::new(), line.id.clone())
             });
             entry.0 += 1;
             entry.2 = line.epoch;

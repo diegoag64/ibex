@@ -522,7 +522,7 @@ impl Row {
         }
     }
 
-    fn update(&self, out: &mut String) {
+    fn update(&self, out: &mut String, reuse: bool) {
         for k in 0..self.fields.len() {
             let _ = writeln!(
                 out,
@@ -536,42 +536,66 @@ impl Row {
             );
         }
         out.push_str(&self.body);
+        if reuse {
+            // @ref LLP 0031.020#revised-ownership-boundary — decide for the entire
+            // row before changing a payload. This path never needs nursery space.
+            let ready = self
+                .stores
+                .iter()
+                .map(|k| format!(
+                    "(aot_private_number(_sv{k}, _box_floor, _box_bytes) || pack_sv_noalloc(f64_to_u64(_field{k}), &_sv{k}))"
+                ))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            let _ = writeln!(out, "            if ({ready}) {{");
+            for k in &self.stores {
+                let _ = writeln!(
+                    out,
+                    "                if ((_sv{k} & STAG_MASK) == STAG_SMI) memcpy(_ptr{k}, &_sv{k}, 4);
+                else aot_update_number(cage, _sv{k}, _field{k});"
+                );
+            }
+            out.push_str("            } else {\n");
+        }
         let _ = writeln!(
             out,
-            "            uint32_t _saved = vm->nursery_ptr;
-            if (_saved > vm->nursery_end ||
-                vm->nursery_end - _saved < {}u * SIZE_BOXED_DOUBLE_CELL) break;",
+            "                uint32_t _saved = vm->nursery_ptr;
+                if (_saved > vm->nursery_end ||
+                    vm->nursery_end - _saved < {}u * SIZE_BOXED_DOUBLE_CELL) break;",
             self.stores.len()
         );
         for k in &self.stores {
             let _ = writeln!(
                 out,
-                "            if (!try_pack_sv_fast(vm, cage, f64_to_u64(_field{k}), &_sv{k})) {{
-                vm->nursery_ptr = _saved;
-                break;
-            }}"
+                "                if (!try_pack_sv_fast(vm, cage, f64_to_u64(_field{k}), &_sv{k})) {{
+                    vm->nursery_ptr = _saved;
+                    break;
+                }}"
             );
         }
         // A barrier for an old, unremembered receiver can truncate the nursery.
         // Leave that first double/double update to scalar code, in allocation order.
         if self.stores.len() > 1 {
             out.push_str(
-                "            if (vm->nursery_ptr - _saved > SIZE_BOXED_DOUBLE_CELL &&
-                (_row - vm->nursery_start) >= vm->nursery_size && !(_meta & FLAG_REMEMBERED)) {
-                vm->nursery_ptr = _saved;
-                break;
-            }
+                "                if (vm->nursery_ptr - _saved > SIZE_BOXED_DOUBLE_CELL &&
+                    (_row - vm->nursery_start) >= vm->nursery_size && !(_meta & FLAG_REMEMBERED)) {
+                    vm->nursery_ptr = _saved;
+                    break;
+                }
 ",
             );
         }
         for k in &self.stores {
-            let _ = writeln!(out, "            memcpy(_ptr{k}, &_sv{k}, 4);");
+            let _ = writeln!(out, "                memcpy(_ptr{k}, &_sv{k}, 4);");
         }
         out.push_str(
-            "            if (vm->nursery_ptr != _saved)
-                check_write_barrier(vm, cage, _row, _saved | STAG_BOXED_DOUBLE);
+            "                if (vm->nursery_ptr != _saved)
+                    check_write_barrier(vm, cage, _row, _saved | STAG_BOXED_DOUBLE);
 ",
         );
+        if reuse {
+            out.push_str("            }\n");
+        }
     }
 }
 
@@ -656,8 +680,25 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
     }
     row.guards(&mut out);
     declare(&mut out, row.defs.union(row.inputs), row.inputs);
+    // Only fresh number boxes are allocated by this loop. A changed bump
+    // pointer between chunks invalidates the whole previous range.
     out.push_str(
-        "        for (; _i < _limit; ++_i) {
+        // @ref LLP 0031.020#revised-ownership-boundary — compiled caches rely on immutable box payloads.
+        "        const int _keep_boxes = !vm->jit_stubs;
+        uint32_t _box_floor = _keep_boxes ? vm->record_box_floor : 0u;
+        if (!_box_floor || _box_floor < vm->nursery_start || _box_floor > vm->nursery_ptr ||
+            vm->record_box_end != vm->nursery_ptr) _box_floor = vm->nursery_ptr;
+        uint32_t _box_bytes = vm->nursery_ptr - _box_floor;
+        if (__builtin_expect(_box_bytes == 0u, 1)) {
+",
+    );
+    // Keep the original loop for the first pass and integer-only workloads.
+    for reuse in [false, true] {
+        if reuse {
+            out.push_str("        } else {\n");
+        }
+        out.push_str(
+            "        for (; _i < _limit; ++_i) {
             uint32_t _row = rd_u32(cage + _storage + OFF_SVA_SLOTS + (size_t)_i * 4u);
             if (!_row || (_row & STAG_MASK) != STAG_OBJECT) break;
             uint8_t *_record = cage + _row;
@@ -665,15 +706,20 @@ fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
             if ((_meta & (255u | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO)) != CELL_OBJECT ||
                 rd_u32(_record + OFF_HDR_EXTRA) != _shape || (_meta >> 16) <= _last) break;
 ",
-    );
-    row.update(&mut out);
-    for r in carried.iter() {
-        let _ = writeln!(out, "            r{r} = f64_to_u64(_d{r});");
+        );
+        row.update(&mut out, reuse);
+        for r in carried.iter() {
+            let _ = writeln!(out, "            r{r} = f64_to_u64(_d{r});");
+        }
+        out.push_str("            --budget;\n        }\n");
     }
+    // The only possible Rust call within this chunk is the leaf write
+    // barrier. It cannot collect, reenter JS or duplicate any raw slots.
     let _ = writeln!(
         out,
-        "            --budget;
-        }}
+        "        }}
+        vm->record_box_floor = _keep_boxes ? _box_floor : 0u;
+        vm->record_box_end = vm->nursery_ptr;
         r{index} = f64_to_u64((double)_i);
     }} while (0);"
     );

@@ -1096,16 +1096,27 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
 
 /// ES2024 §20.1.3.6 `Object.prototype.toString()`.
 pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    crate::es2024_wave2::ensure_obj_to_str_fast_cache(vm);
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    crate::es2024_wave2::ensure_obj_to_str_fast_cache(scope.vm());
+    let this_val = scope.get(h_this);
     if this_val.is_undefined() {
-        let p = vm.get_atom_str_cell(vm.obj_to_str_atoms[0]).map_err(|_| vm.make_range_error("oom"))?;
+        let atom = scope.vm_ref().obj_to_str_atoms[0];
+        let p = scope
+            .vm()
+            .get_atom_str_cell(atom)
+            .map_err(|_| scope.vm().make_range_error("oom"))?;
         return Ok(Value::from_string(p));
     }
     if this_val.is_null() {
-        let p = vm.get_atom_str_cell(vm.obj_to_str_atoms[1]).map_err(|_| vm.make_range_error("oom"))?;
+        let atom = scope.vm_ref().obj_to_str_atoms[1];
+        let p = scope
+            .vm()
+            .get_atom_str_cell(atom)
+            .map_err(|_| scope.vm().make_range_error("oom"))?;
         return Ok(Value::from_string(p));
     }
-    if vm.state.to_string_tag_clean_epoch == vm.shapes.proto_epoch {
+    if scope.vm_ref().state.to_string_tag_clean_epoch == scope.vm_ref().shapes.proto_epoch {
         let fast_idx = if this_val.is_bool() {
             Some(2)
         } else if this_val.is_number() {
@@ -1116,11 +1127,14 @@ pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Va
             None
         };
         if let Some(i) = fast_idx {
-            let p = vm.get_atom_str_cell(vm.obj_to_str_atoms[i]).map_err(|_| vm.make_range_error("oom"))?;
+            let atom = scope.vm_ref().obj_to_str_atoms[i];
+            let p = scope
+                .vm()
+                .get_atom_str_cell(atom)
+                .map_err(|_| scope.vm().make_range_error("oom"))?;
             return Ok(Value::from_string(p));
         }
     }
-    let mut scope = vm.root_scope();
     let obj = to_object(scope.vm(), this_val)?;
     let h_obj = scope.root(obj);
     let is_arr = is_array_es2024(scope.vm(), obj)?;

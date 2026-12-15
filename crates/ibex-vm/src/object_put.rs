@@ -60,17 +60,26 @@ pub fn put_prop_with_ic(
                 }
                 write_own_slot(vm, ptr, desc.slot, val)
                     .map_err(|_| vm.make_range_error("out of memory"))?;
-                if (is_proto
-                    && (ptr == vm.roots.intrinsics.array_proto
-                        || vm.roots.atoms.symbol_for_atom(atom).is_some()
-                        || matches!(
-                            vm.roots.atoms.get_str(atom),
-                            "next" | "return" | "then" | "constructor" | "valueOf" | "toString" | "exec" | "test"
-                        )))
+                if is_proto
                     || vm.roots.atoms.symbol_for_atom(atom) == Some(crate::symbol::SYM_SPECIES)
                 {
-                    vm.shapes.bump_proto_epoch();
-                    vm.sync_epoch_and_caches();
+                    // Any own-slot mutation on a prototype object (`is_proto`) MUST invalidate
+                    // `proto_mutation_epoch` (so JIT `GuardProtoEpoch` on e.g. `String.prototype.charCodeAt`
+                    // deopts immediately!); keep `proto_epoch` bump for array/builtin/symbol hot hooks too.
+                    vm.shapes.proto_mutation_epoch = vm.shapes.proto_mutation_epoch.wrapping_add(1);
+                    vm.state.proto_mutation_epoch = vm.shapes.proto_mutation_epoch;
+                    if (is_proto
+                        && (ptr == vm.roots.intrinsics.array_proto
+                            || vm.roots.atoms.symbol_for_atom(atom).is_some()
+                            || matches!(
+                                vm.roots.atoms.get_str(atom),
+                                "next" | "return" | "then" | "constructor" | "valueOf" | "toString" | "exec" | "test"
+                            )))
+                        || vm.roots.atoms.symbol_for_atom(atom) == Some(crate::symbol::SYM_SPECIES)
+                    {
+                        vm.shapes.bump_proto_epoch();
+                        vm.sync_epoch_and_caches();
+                    }
                 }
                 return Ok(());
             }
@@ -222,7 +231,9 @@ pub fn put_prop_with_ic(
             let inline_cap = hdr.aux() as u32;
             let is_proto = vm.shapes.is_proto(shape_id);
             if !vm.shapes.is_dict(shape_id)
-                && let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT)
+                && let Some((new_shape, slot)) = vm.shapes.transition_add_for_receiver(
+                shape_id, atom, PROP_DEFAULT, ptr == vm.roots.intrinsics.global_obj,
+            )
             {
                 let saved = vm.push_root(receiver);
                 write_own_slot(vm, ptr, slot, val)
@@ -330,8 +341,53 @@ pub fn put_prop_with_ic(
             if !crate::descriptor::is_object_extensible(vm, ptr) {
                 return Err(vm.make_type_error("Cannot add property, object is not extensible"));
             }
-            put_own_prop_unchecked(vm, ptr, atom, val)
-                .map_err(|_| vm.make_range_error("out of memory"))
+            let was_null_props = props.is_null();
+            let epoch_before = vm.shapes.proto_epoch;
+            let mut scope = vm.root_scope();
+            let h_arr = scope.root(receiver);
+            put_own_prop_unchecked(scope.vm(), ptr, atom, val)
+                .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+            if was_null_props
+                && let Some(p) = pic
+                && scope.vm_ref().shapes.proto_epoch == epoch_before
+                && atom != scope.vm_ref().wk.proto_key
+            {
+                let arr_live = scope.get_ptr(h_arr);
+                let (arr_proto, arr_props, arr_meta) = unsafe {
+                    let a = &*(scope.vm_ref().heap.ptr_to_raw(arr_live) as *const ArrayCell);
+                    (a.proto, a.props, a.header.meta)
+                };
+                if !arr_props.is_null()
+                    && arr_proto == scope.vm_ref().roots.intrinsics.array_proto
+                    && (arr_meta & ibex_heap::FLAG_CELL_IS_PROTO) == 0
+                {
+                    let phdr = unsafe {
+                        *(scope.vm_ref().heap.ptr_to_raw(arr_props) as *const CellHeader)
+                    };
+                    let psh = phdr.extra;
+                    if phdr.kind() == Some(CellKind::Object)
+                        && phdr.aux() == 4
+                        && !scope.vm_ref().shapes.is_dict(psh)
+                        && let Some(desc) = scope.vm_ref().shapes.lookup(psh, atom)
+                        && desc.slot == 0
+                        && (desc.attrs & PROP_ACCESSOR) == 0
+                    {
+                        insert_pic(
+                            p,
+                            PicEntry {
+                                shape_id: crate::abi::SYNTH_SHAPE_ARRAY,
+                                aux_u32: psh,
+                                slot: 0,
+                                kind_epoch: PicEntry::pack_kind_epoch(
+                                    crate::abi::PIC_ARRAY_ADD_PROP,
+                                    scope.vm_ref().shapes.proto_epoch,
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(())
         }
         Some(CellKind::NativeFn) => {
             if hdr.is_frozen_cell() {

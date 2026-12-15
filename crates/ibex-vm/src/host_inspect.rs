@@ -424,7 +424,10 @@ mod tests {
         );
 
         // Live PromiseCell with forged STAG_BOXED_DOUBLE pointing at an interior offset returns None.
+        let container_root = vm.push_root(Value::from_string(container));
         let bad_pr = vm.alloc_gc(core::mem::size_of::<PromiseCell>()).unwrap();
+        let container = vm.root_at(container_root).as_ptr().unwrap();
+        vm.pop_roots(container_root);
         unsafe {
             let pr = vm.heap.ptr_to_raw(bad_pr) as *mut PromiseCell;
             *pr = PromiseCell {
@@ -438,9 +441,12 @@ mod tests {
         assert_eq!(vm.promise_status(Value::from_object(bad_pr)), None);
 
         // Stale pointer after GC evacuation and poisoned heap fail closed.
-        let unrooted = run_script(&mut vm, "new Promise(() => {})");
         let rooted = run_script(&mut vm, "Promise.resolve(9)");
         let root_h = vm.pin_host_root(rooted, 0);
+        // Allocate last. Compiling and running a second script can promote the
+        // previous result under GC stress, outside the following minor collection.
+        let unrooted = Value::from_object(crate::promise::alloc_promise(&mut vm).unwrap());
+        assert_eq!(vm.promise_status(unrooted), Some(PromiseStatus::Pending));
         vm.collect_minor().unwrap();
         assert_eq!(vm.promise_status(unrooted), None);
         let survived = vm.read_host_root(&root_h).unwrap();

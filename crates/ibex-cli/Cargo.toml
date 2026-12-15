@@ -16,12 +16,14 @@ intl = ["ibex-vm/intl"]
 web-core = ["dep:ibex-web-core"]
 web = ["web-core", "ibex-web-core/web-fetch"]
 shared-memory = ["ibex-vm/shared-memory", "dep:ibex-shared-mem"]
+jit = ["ibex-heap/jit", "ibex-vm/jit", "dep:ibex-ssa"]
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }
 ibex-vm = { path = "../ibex-vm" }
+ibex-ssa = { path = "../ibex-ssa", features = ["jit"], optional = true }
 ibex-compile = { path = "../ibex-compile", optional = true }
 ibex-inspect = { path = "../ibex-inspect", optional = true }
 ibex-web-core = { path = "../ibex-web-core", optional = true }

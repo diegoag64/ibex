@@ -582,6 +582,7 @@ dependencies = [
  "ibex-heap",
  "ibex-inspect",
  "ibex-shared-mem",
+ "ibex-ssa",
  "ibex-value",
  "ibex-vm",
  "ibex-web-core",
@@ -611,6 +612,7 @@ dependencies = [
  "ibex-aot",
  "ibex-bc",
  "ibex-compile",
+ "ibex-ssa",
  "ibex-ts",
  "ibex-value",
  "ibex-vm",
@@ -700,6 +702,18 @@ dependencies = [
 name = "ibex-shared-mem"
 version = "0.1.0"
 dependencies = [
+ "ibex-compile",
+ "ibex-heap",
+ "ibex-value",
+ "ibex-vm",
+]
+
+[[package]]
+name = "ibex-ssa"
+version = "0.1.0"
+dependencies = [
+ "ibex-aot",
+ "ibex-bc",
  "ibex-compile",
  "ibex-heap",
  "ibex-value",

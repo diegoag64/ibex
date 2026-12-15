@@ -1,1 +1,0 @@
-../0025-coding-harness-benchmark.rfc.md

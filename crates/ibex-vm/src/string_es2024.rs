@@ -9,6 +9,45 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind};
 use ibex_value::Value;
 
+/// @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — one-byte separator and payload
+pub(crate) fn split_latin1_byte(vm: &mut Vm, subject: Value, separator: Value) -> Option<Result<Value, Value>> {
+    use crate::array::{alloc_array, array_push};
+    use ibex_heap::ElementsKind;
+    let delimiter = {
+        let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, separator.as_ptr()?) };
+        if wide || raw.len() != 1 {
+            return None;
+        }
+        raw[0]
+    };
+    let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, subject.as_ptr()?) };
+    if wide {
+        return None;
+    }
+    // Allocating the result and its substrings may move either input.
+    let bytes = raw.to_owned();
+    Some((|| {
+        let mut scope = vm.root_scope();
+        let arr = alloc_array(scope.vm(), 4, ElementsKind::PackedValues)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let result = scope.root(Value::from_object(arr));
+        let mut rest = bytes.as_slice();
+        loop {
+            let end = crate::simd::find_byte_simd(rest, delimiter);
+            let piece = &rest[..end.unwrap_or(rest.len())];
+            let ptr = scope.vm()
+                .alloc_ascii_fast(piece)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let arr = scope.get_ptr(result);
+            array_push(scope.vm(), arr, Value::from_string(ptr))
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let Some(end) = end else { break };
+            rest = &rest[end + 1..];
+        }
+        Ok(scope.get(result))
+    })())
+}
+
 /// Exact ES2024 `WhiteSpace | LineTerminator` predicate (differs from Rust `char::is_whitespace`,
 /// e.g. U+FEFF BOM IS JS whitespace while U+0085 NEL is NOT).
 #[inline]

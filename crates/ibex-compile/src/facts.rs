@@ -21,6 +21,7 @@ pub(crate) struct PlainDataShape {
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
     pub by_value: FxHashSet<SymbolId>,
+    pub captured_numbers: FxHashMap<SymbolId, f64>,
     pub arrow_this: Vec<bool>,
     pub inline: FxHashMap<SymbolId, u16>,
     pub inline_owner: FxHashMap<SymbolId, Option<u16>>,
@@ -339,10 +340,57 @@ impl<'a> Facts<'a> {
             }
         }
         facts.immutable_captures(analysis, nodes, &declarations);
+        facts.literal_prefixes(analysis, &declarations);
         facts.array_facts(analysis, nodes, &declarations);
         facts.plain_object_facts(analysis, nodes, &declarations);
         facts.wrapped_callables(analysis, nodes, &declarations);
         facts
+    }
+
+    // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — numeric captures.
+    // No calls, default argument evaluation or other user code can observe
+    // these local initializers out of order. A nested function declaration
+    // can be hoisted, but it cannot have been called yet.
+    fn literal_prefixes(
+        &mut self,
+        analysis: &Analysis<'a>,
+        declarations: &FxHashMap<SymbolId, usize>,
+    ) {
+        for (fid, &unit) in analysis.functions.iter().enumerate() {
+            let Unit::Function(f) = unit else { continue };
+            if f.generator
+                || f.r#async
+                || f.params.rest.is_some()
+                || f.params.items.iter().any(|p| {
+                    p.initializer.is_some()
+                        || !matches!(p.pattern, BindingPattern::BindingIdentifier(_))
+                })
+            {
+                continue;
+            }
+            let Some(body) = &f.body else { continue };
+            'prefix: for stmt in &body.statements {
+                let Statement::VariableDeclaration(vd) = stmt else { break };
+                if vd.declare || vd.kind != VariableDeclarationKind::Var {
+                    break;
+                }
+                for d in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else { break 'prefix };
+                    let Some(Expression::NumericLiteral(n)) = &d.init else { break 'prefix };
+                    let Some(sym) = id.symbol_id.get() else { break 'prefix };
+                    if id.name != "arguments"
+                        && analysis.captured.contains(&sym)
+                        && analysis.owners.get(&sym) == Some(&(fid as u16))
+                        && declarations.get(&sym) == Some(&1)
+                        && analysis.scoping.symbol_redeclarations(sym).is_empty()
+                        && analysis.writes[&sym].is_empty()
+                        && !analysis.needs_tdz(sym)
+                    {
+                        self.captured_numbers.insert(sym, n.value);
+                    }
+                }
+            }
+        }
     }
 
     fn immutable_captures(

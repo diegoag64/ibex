@@ -9,6 +9,7 @@ default = ["laser-vm-simd"]
 intl = ["dep:ibex-intl"]
 web-apis = []
 shared-memory = ["ibex-heap/shared-memory"]
+jit = ["ibex-heap/jit"]
 laser-arith-dispatch = []
 laser-vm-simd = []
 

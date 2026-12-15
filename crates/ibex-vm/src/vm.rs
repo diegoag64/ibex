@@ -152,27 +152,16 @@ pub struct VmRoots {
     pub(crate) live_object_shapes: Vec<u64>,
     /// True iff `live_object_shapes` corresponds to a committed major GC awaiting dict-shape sweep.
     pub(crate) live_object_shapes_committed: bool,
+    /// Dedicated GC-traced temporary root stack for compiled SSA/JIT frames (`LLP 0029` §3.1).
+    pub jit_root_stack: Box<[Value]>,
+    /// Active live prefix of `jit_root_stack` synced from `VmState::jit_root_sp` before GC
+    /// (`LLP 0032.000` §2.4).
+    pub jit_root_active_len: usize,
+    /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
+    pub jit_handles: Vec<HeapPtr32>,
 }
 
 include!("vm_config.rs");
-
-unsafe extern "C" {
-    pub(crate) fn ibex_dispatch_enter(
-        state: *mut VmState,
-        ip: *const u8,
-        regs: *mut u64,
-        cage: *mut u8,
-        ics: *mut Pic4,
-        budget: u32,
-    ) -> i32;
-    fn ibex_vm_laser_arith_dispatch_active() -> u32;
-}
-
-/// Returns true iff `dispatch.c` was compiled with `IBEX_LASER_ARITH_DISPATCH=1`
-/// (Laser A3 inline arithmetic/bitwise/comparison/`IncDec`/`IncAndJLessN8` handlers).
-pub fn laser_arith_dispatch_active() -> bool {
-    unsafe { ibex_vm_laser_arith_dispatch_active() != 0 }
-}
 
 pub struct Vm {
     pub heap: Heap,
@@ -251,6 +240,7 @@ pub struct Vm {
     pub(crate) regexp_lit_cache: Box<[(u32, u32, u32, u32); 64]>,
     pub(crate) regexp_lit_cache_gc: u64,
     pub(crate) last_template_id: u64,
+    pub(crate) regexp_trial: Option<crate::subsystems::RegExpTrial>,
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
     pub(crate) external_natives: Vec<crate::host::ExternalNativeEntry>,
     pub(crate) join: crate::array_generic::JoinState,
@@ -279,6 +269,21 @@ pub struct Vm {
     /// Per-VM opaque storage for descriptor-driven native SEAM C leaves (`LLP 0020.027 §3.2`).
     /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
     pub host_seam_registry: Option<Box<dyn core::any::Any>>,
+    /// Opt-in runtime JIT compile callback (`0 B` when `jit` feature is disabled, `LLP 0029` §3.5).
+    #[cfg(feature = "jit")]
+    pub jit_compile_hook: Option<crate::jit_rt::JitCompileHook>,
+    /// Opt-in selective loop-header OSR compile callback (`LLP 0032.003` §2.3, `0 B` when `jit` disabled).
+    #[cfg(feature = "jit")]
+    pub jit_osr_hook: Option<crate::jit_rt::JitOsrHook>,
+    /// Opt-in runtime JIT lifecycle hook (called at turn boundaries & `reset_from_template` when `jit_depth == 0`).
+    #[cfg(feature = "jit")]
+    pub jit_lifecycle_hook: Option<crate::jit_rt::JitLifecycleHook>,
+    /// Opaque per-VM runtime JIT engine slab owner (`crates/ibex-ssa` `JitEngine`, `0 B` when `jit` disabled).
+    #[cfg(feature = "jit")]
+    pub jit_engine_state: Option<Box<dyn core::any::Any>>,
+    /// Default hotness threshold applied to newly loaded modules when runtime JIT is enabled.
+    #[cfg(feature = "jit")]
+    pub jit_hotness_threshold: u16,
 }
 
 impl Vm {
@@ -293,8 +298,12 @@ impl Vm {
         cfg: VmConfig,
         subsystems: crate::subsystems::SubsystemHooks,
     ) -> Result<Self, VmError> {
-        let heap = Heap::new_with_hardened_va(cfg.max_heap_bytes, cfg.hardened_va_cage)
+        let heap = cfg.new_heap()
             .map_err(|e| VmError::Internal(e.to_owned()))?;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        if cfg.prefer_huge_pages {
+            heap.prefer_huge_pages();
+        }
         // @ref LLP 0021.005#3-settled-design-option-4a — demand-zeroed reg_stack, frames & VmCaches slab
         // SAFETY: `Value(0)` (+0.0) and `CallFrame::zeroed()` are all-zero bit patterns.
         let mut reg_stack: Box<[Value]> =
@@ -318,7 +327,6 @@ impl Vm {
         let mut c_microtasks = Box::new([crate::abi::CMicrotaskJob::default(); 64]);
         let c_mt_cap = if heap.max_heap_bytes >= 256 * 1024 { 64 } else { 0 };
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
-        let ascii_chars_ptr = ascii_chars.as_ptr();
 
         let state = StateBox::new(VmState {
             vm_ptr: core::ptr::null_mut(),
@@ -326,7 +334,9 @@ impl Vm {
             nursery_ptr,
             nursery_start,
             nursery_end,
-            nursery_size: nursery_end - nursery_start,
+            // @ref LLP 0029#3.5 — barriers classify live pointers over the full
+            // reservation. The synchronized nursery_end bounds allocations.
+            nursery_size: heap.old_start_for(false) - nursery_start,
             fp: frames.as_mut_ptr(),
             frames_base: frames.as_mut_ptr(),
             frames_end: unsafe { frames.as_mut_ptr().add(frames.len()) },
@@ -367,7 +377,7 @@ impl Vm {
             num_arr_tmpls: 0,
             aot_depth: 0,
             cur_module_id: 0,
-            ascii_chars: ascii_chars_ptr,
+            ascii_chars: ascii_chars.as_ptr(),
             map_proto: HeapPtr32::NULL,
             set_proto: HeapPtr32::NULL,
             regexp_proto: HeapPtr32::NULL,
@@ -406,7 +416,7 @@ impl Vm {
             proxy_get_shapes: [0; 4], proxy_get_slots: [0; 4],
             for_in_cache: caches.for_in_cache.as_mut_ptr(), for_in_clean_epoch: 0,
             args_cache_epoch: 0, args_iter_sv: 0, args_callee_sv: 0,
-            args_shapes: [0; 9], set_proto_shape: 0,
+            args_shapes: [0; 17], set_proto_shape: 0,
             str_append_base: core::ptr::null_mut(), str_append_ext_id: u32::MAX, str_append_ept_handle: 0,
             str_append_used: 0, str_append_cap: 0,
             assign_cache: caches.assign_cache.as_mut_ptr(),
@@ -419,12 +429,78 @@ impl Vm {
             uint8_array_proto: HeapPtr32::NULL,
             int32_array_proto: HeapPtr32::NULL,
             float64_array_proto: HeapPtr32::NULL,
-            string_split_clean_epoch: 0, regexp_split_valid_epoch: 0,
+            string_split_clean_epoch: 0,
+            proto_mutation_epoch: 1,
+            match_props_shape: 0,
+            obj_hash_epoch: 1,
+            regexp_split_valid_epoch: 0,
+            record_box_floor: 0,
+            record_box_end: 0,
+            jit_root_sp: core::ptr::null_mut(),
+            jit_root_end: core::ptr::null_mut(),
+            jit_helpers: crate::jit_rt::jit_helper_table(),
+            jit_stubs: core::ptr::null(),
+            #[cfg(feature = "jit")]
+            jit_fns: core::ptr::null_mut(),
+            #[cfg(feature = "jit")]
+            jit_hotness: core::ptr::null_mut(),
+            #[cfg(feature = "jit")]
+            jit_depth: 0,
+            #[cfg(feature = "jit")]
+            map_key_slot: 0,
+            #[cfg(feature = "jit")]
+            jit_loops: core::ptr::null_mut(),
+            concat_keys: [0; 2], concat_results: [0; 2],
+            #[cfg(feature = "jit")]
+            forward_cache: crate::abi::ForwardCache::new(),
+            #[cfg(feature = "jit")]
+            method_hints: [[0; 4]; 4],
+            #[cfg(feature = "jit")]
+            mixed_recipe: crate::abi::MixedRecipe::new(heap.max_heap_bytes),
+            #[cfg(feature = "jit")]
+            append_path: crate::abi::AppendPath::default(),
+            #[cfg(feature = "jit")]
+            wide_captures: u32::from(std::env::var_os("IBEX_JIT_NO_WIDE_CAPTURES").is_none()),
+            #[cfg(feature = "jit")]
+            no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            numeric_powers: Default::default(),
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            forward_proof_generation: 1,
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            forward_proofs: [crate::abi::ForwardProof::default(); 32],
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            parent_methods: [crate::abi::ParentMethods::default(); 8],
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            use_parent_links: u32::from(std::env::var_os("IBEX_JIT_NO_PARENT_LINKS").is_none()),
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            parent_links: [crate::abi::ParentLink::default(); 16],
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            normalized_fields: [crate::abi::NormalizedFields::default(); 16],
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            forward_layout_keys: [0; 32],
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            forward_layout_keys_used: 0,
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            forward_layout_keys_enabled: std::env::var_os("IBEX_JIT_NO_LIVE_KEY").is_none(),
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            shared_frames: std::env::var_os("IBEX_JIT_NO_SHARED_FRAMES").is_none(),
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            capture_chains: std::env::var_os("IBEX_JIT_NO_CAPTURE_CHAINS").is_none(),
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            pair_proof: crate::abi::PairProof::default(),
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            step_proof: crate::abi::StepProof::default(),
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            parent_entries: [core::ptr::null(); 16],
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            parent_warm: [0; 16],
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            train_parent: None,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
         atoms.set_limit(heap.max_heap_bytes);
-        let wk = WellKnownAtoms::default();
 
         Ok(Self {
             heap,
@@ -463,9 +539,12 @@ impl Vm {
                 template_cache_bytes: 0,
                 live_object_shapes: Vec::new(),
                 live_object_shapes_committed: false,
+                jit_root_stack: Box::default(),
+                jit_root_active_len: 0,
+                jit_handles: Vec::new(),
             },
             shapes: ShapeTable::empty_for_init(),
-            wk,
+            wk: WellKnownAtoms::default(),
             regexps: RegExpCache::default(),
             symbols: SymbolTable::default(),
             state,
@@ -532,6 +611,7 @@ impl Vm {
             regexp_lit_cache: Box::new([(0, 0, 0, 0); 64]),
             regexp_lit_cache_gc: u64::MAX,
             last_template_id: 0,
+            regexp_trial: None,
             regexp_scratch: None,
             external_natives: cfg
                 .external_natives
@@ -559,6 +639,16 @@ impl Vm {
             ephemeral_pic_dirty: false,
             subsystems,
             host_seam_registry: None,
+            #[cfg(feature = "jit")]
+            jit_compile_hook: None,
+            #[cfg(feature = "jit")]
+            jit_osr_hook: None,
+            #[cfg(feature = "jit")]
+            jit_lifecycle_hook: None,
+            #[cfg(feature = "jit")]
+            jit_engine_state: None,
+            #[cfg(feature = "jit")]
+            jit_hotness_threshold: 16,
         })
     }
 
@@ -755,6 +845,8 @@ impl Vm {
 
     #[inline(always)]
     pub fn sync_heap_from_state(&mut self) {
+        // Invalidate before collection, including unsuccessful allocation paths.
+        self.state.invalidate_weak_offsets();
         crate::pic_cache::flush_str_append_tip(self);
         self.heap.nursery_ptr = self.state.nursery_ptr;
         if self.state.fp >= self.state.frames_base {
@@ -764,28 +856,23 @@ impl Vm {
                 self.roots.active_frames = (depth + 1).min(self.roots.frames.len());
             }
         }
-    }
-
-    /// Update only `proto_epoch` and invalidate `ByVal` caches without touching `nursery_ptr`
-    /// (prevents non-allocating epoch bumps like `Object.freeze` from rewinding C's bump cursor!).
-    #[inline(always)]
-    pub fn sync_epoch_and_caches(&mut self) {
-        if self.state.proto_epoch != self.shapes.proto_epoch {
-            self.clear_dirty_caches();
-            if (self.state.proto_epoch >> 24) != (self.shapes.proto_epoch >> 24) {
-                self.invalidate_all_pics();
-            }
-            self.state.iter_protos = [
-                self.roots.intrinsics.array_iter_proto,
-                self.roots.intrinsics.map_iter_proto,
-                self.roots.intrinsics.set_iter_proto,
-            ];
-            self.state.proto_epoch = self.shapes.proto_epoch;
+        // @ref LLP 0032.000#24-active-prefix-jit_root_stack-gc-scan-cratesibex-vmsrcvm_configrs425-vmrs776 — sync live jit_root_stack watermark
+        self.roots.jit_root_active_len = if !self.state.jit_root_sp.is_null()
+            && !self.roots.jit_root_stack.is_empty()
+        {
+            let base = self.roots.jit_root_stack.as_ptr() as usize;
+            let sp = self.state.jit_root_sp as usize;
+            sp.saturating_sub(base) / core::mem::size_of::<Value>()
+        } else {
+            0
         }
+        .min(self.roots.jit_root_stack.len());
     }
 
     #[inline(always)]
     pub fn sync_state_from_heap(&mut self) {
+        // @ref LLP 0024.002#2.1 — discard weak nursery offsets before reusing a cage.
+        self.state.invalidate_weak_offsets();
         self.state.nursery_ptr = self.heap.nursery_ptr;
         if self.heap.is_poisoned() || self.heap.remembered_overflow {
             self.state.nursery_end = self.heap.nursery_ptr;
@@ -834,6 +921,7 @@ impl Vm {
         self.state.num_regexp_fast = self.regexps.fast_table.len() as u32;
         self.state.iter_obj_shape = self.iter_obj_shape;
         self.state.iter_result_shape = self.iter_result_shape;
+        self.state.match_props_shape = self.match_props_shape;
         if self.obj_to_str_atoms[0] != 0 {
             for i in 0..8 {
                 let a = self.obj_to_str_atoms[i] as usize;
@@ -868,41 +956,6 @@ impl Vm {
         }
     }
 
-    /// Invalidate cached entries for an in-place mutated dictionary shape `shape_id` without
-    /// bumping `proto_epoch` (preserving unrelated PICs and `RealmTemplate` O(Δ) rewind).
-    #[inline]
-    pub(crate) fn invalidate_dict_caches_for_shape(&mut self, shape_id: u32) {
-        let dirty = self.caches_dirty;
-        if (dirty & 1) != 0 {
-            for e in &mut self.caches.by_val_get {
-                if e.shape_id == shape_id {
-                    *e = crate::abi::ByValEntry::default();
-                }
-            }
-        }
-        if (dirty & 2) != 0 {
-            for e in &mut self.caches.by_val_put {
-                if e.shape_id == shape_id {
-                    *e = crate::abi::ByValEntry::default();
-                }
-            }
-        }
-        if (dirty & 4) != 0 {
-            for e in &mut self.caches.mega_get {
-                if e.shape_id == shape_id {
-                    *e = crate::abi::MegaGetEntry::default();
-                }
-            }
-        }
-        if (dirty & 16) != 0 {
-            for e in &mut self.caches.mega_put {
-                if e.shape_id == shape_id {
-                    *e = crate::abi::MegaGetEntry::default();
-                }
-            }
-        }
-    }
-
     /// Charge dictionary-shape growth to `Heap::aux_bytes` without triggering GC (safe from
     /// contexts holding unrooted pointers) and clamp `state.nursery_end` when headroom drops or
     /// live dictionary shapes hit the proactive major-GC reclamation threshold.
@@ -918,6 +971,11 @@ impl Vm {
             self.state.nursery_end = self.state.nursery_ptr;
             return;
         }
+        self.clamp_nursery_to_heap_limit();
+    }
+
+    #[inline]
+    pub(crate) fn clamp_nursery_to_heap_limit(&mut self) {
         let rem = self
             .heap
             .max_heap_bytes
@@ -969,10 +1027,26 @@ impl Vm {
     ///
     /// @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — post-GC cache reconciliation
     #[inline]
+    pub(crate) fn bump_obj_hash_epoch(&mut self) {
+        let next = self.state.obj_hash_epoch.wrapping_add(1);
+        self.state.obj_hash_epoch = if next == 0 { 1 } else { next };
+    }
+
+    // @ref LLP 0007.024#2.1 — the RegExp prototype check holds no heap
+    // pointers. A collection moves objects but does not mutate prototypes.
+    // Preserve only a check that was current immediately before collection.
+    fn bump_gc_proto_epoch(&mut self) {
+        let checked = self.state.regexp_replace_valid_epoch == self.shapes.proto_epoch;
+        self.shapes.bump_gc_proto_epoch();
+        self.state.regexp_replace_valid_epoch = if checked { self.shapes.proto_epoch } else { 0 };
+    }
+
+    #[inline]
     pub(crate) fn after_gc_caches(&mut self, prev_minor: u64, prev_major: u64) {
         if self.heap.major_gcs != prev_major {
             self.reclaim_dead_dict_shapes_after_major();
-            self.shapes.bump_proto_epoch();
+            self.bump_gc_proto_epoch();
+            self.bump_obj_hash_epoch();
             self.has_nursery_pic_holders.set(false);
             self.state.nursery_epoch_refs = 0;
             self.last_major_live_callbacks = self.roots.bound_callbacks.len();
@@ -980,10 +1054,15 @@ impl Vm {
             // aux bytes back to `Heap` so long-lived realms stay strictly inside `max_heap_bytes`.
             let _ = self.sync_kernel_aux_bytes();
         } else if self.heap.minor_gcs != prev_minor {
-            if self.has_nursery_pic_holders.get() || self.state.nursery_epoch_refs != 0 {
-                self.shapes.bump_proto_epoch();
-                self.has_nursery_pic_holders.set(false);
+            // Decouple object-key Map/Set/WeakMap nursery invalidation from `proto_epoch` so
+            // minor GCs preserve `Pic4`, `by_val_get`/`put`, `mega_get`/`put`, `for_in_cache`, etc.
+            if self.state.nursery_epoch_refs != 0 {
+                self.bump_obj_hash_epoch();
                 self.state.nursery_epoch_refs = 0;
+            }
+            if self.has_nursery_pic_holders.get() {
+                self.bump_gc_proto_epoch();
+                self.has_nursery_pic_holders.set(false);
             } else {
                 crate::fast_paths_w18::sweep_nursery_caches_after_minor_gc(self);
             }
@@ -1356,7 +1435,7 @@ impl Vm {
             .collect_major_clearing_weak_refs(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
         self.reclaim_dead_dict_shapes_after_major();
-        self.shapes.bump_proto_epoch();
+        self.bump_gc_proto_epoch();
         self.last_major_live_callbacks = self.roots.bound_callbacks.len();
         let _ = self.sync_kernel_aux_bytes();
         self.sync_state_from_heap();
@@ -1388,38 +1467,6 @@ impl Vm {
     pub fn run_verified_module(&mut self, module: &crate::VerifiedModule) -> Result<Value, VmError> {
         self.run_module_once(|vm| vm.run_verified_module_stepped(module))
     }
-
-    // @ref LLP 0031.017#review-and-revision — keep interrupt diagnostics, reject traversal debt
-    // and discard the continuation when the caller has no way to resume.
-    pub(crate) fn run_module_once(
-        &mut self,
-        run: impl FnOnce(&mut Self) -> Result<RunOutcome, VmError>,
-    ) -> Result<Value, VmError> {
-        let previous = core::mem::replace(&mut self.runtime_charge, crate::fuel::RuntimeCharge::OneShot);
-        let outcome = run(self);
-        self.runtime_charge = previous;
-        match outcome? {
-            RunOutcome::Completed(v) => Ok(v),
-            RunOutcome::OutOfFuel => {
-                if self.last_stop_context.is_none() {
-                    let reason = if self.last_pause_reason
-                        == Some(crate::interrupt::PauseReason::Interrupt)
-                    {
-                        crate::diagnostics::StopReason::Interrupted
-                    } else {
-                        crate::diagnostics::StopReason::OutOfFuel
-                    };
-                    self.record_stop_context(reason);
-                }
-                // Non-resumable `run_module`: abandon paused continuation so `active_frames` returns to 0
-                // and subsequent `reset_from_template` / `checkpoint` / `eval` calls see a clean VM.
-                self.clear_all_microtasks();
-                self.clear_paused_turn();
-                Err(VmError::BudgetExceeded)
-            }
-        }
-    }
-
 }
 
 #[path = "vm_exec.rs"]

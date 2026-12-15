@@ -5,133 +5,9 @@
 //! @ref LLP 0001#33-object-model-hidden-classes-and-inline-caches — shape transition tree
 //! @ref LLP 0001#5-capability-security-invariants-phase-1 — immutable_prototype & frozen shapes
 
-use core::hash::{BuildHasher, Hasher};
-use std::collections::HashMap;
-
-/// Fast non-cryptographic FxHash for integer/pre-hashed internal tables (`ShapeTable`, `RegExpCache`).
-#[derive(Copy, Clone, Default, Debug)]
-pub struct FxBuildHasher;
-
-pub struct FxHasher(u64);
-
-impl BuildHasher for FxBuildHasher {
-    type Hasher = FxHasher;
-    #[inline(always)]
-    fn build_hasher(&self) -> FxHasher {
-        FxHasher(0)
-    }
-}
-
-impl Hasher for FxHasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
-    }
-    #[inline(always)]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-
-/// Per-table randomized fast hasher for untrusted JS string keys (`AtomTable`).
-/// Avoids SipHash-1-3 overhead on short property identifiers while drawing a fresh
-/// 128-bit per-table seed from `RandomState` to resist offline HashDoS collisions.
-#[derive(Copy, Clone, Debug)]
-pub struct SeededAtomBuildHasher {
-    pub(crate) k0: u64,
-    pub(crate) k1: u64,
-}
-
-impl SeededAtomBuildHasher {
-    pub fn new() -> Self {
-        let rs = std::collections::hash_map::RandomState::new();
-        let mut h0 = rs.build_hasher();
-        h0.write_u64(0x9e37_79b9_7f4a_7c15);
-        let k0 = h0.finish();
-        let mut h1 = rs.build_hasher();
-        h1.write_u64(0xbf58_476d_1ce4_e5b9);
-        let k1 = h1.finish() | 1;
-        Self { k0, k1 }
-    }
-}
-
-impl Default for SeededAtomBuildHasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub struct SeededAtomHasher {
-    state: u64,
-    k1: u64,
-}
-
-impl BuildHasher for SeededAtomBuildHasher {
-    type Hasher = SeededAtomHasher;
-    #[inline(always)]
-    fn build_hasher(&self) -> SeededAtomHasher {
-        SeededAtomHasher { state: self.k0, k1: self.k1 }
-    }
-}
-
-impl Hasher for SeededAtomHasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        let mut h = self.state;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^ (h >> 33)
-    }
-
-    #[inline(always)]
-    fn write(&mut self, mut bytes: &[u8]) {
-        const MUL: u64 = 0x517c_c1b7_2722_0a95;
-        let mut h = self.state ^ (bytes.len() as u64).wrapping_mul(self.k1);
-        while bytes.len() >= 8 {
-            let word = u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
-            h = (h.rotate_left(5) ^ word.wrapping_mul(self.k1)).wrapping_mul(MUL);
-            bytes = &bytes[8..];
-        }
-        if !bytes.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in bytes.iter().enumerate() {
-                tail |= (b as u64) << (i * 8);
-            }
-            h = (h.rotate_left(5) ^ tail.wrapping_mul(self.k1)).wrapping_mul(MUL);
-        }
-        self.state = h;
-    }
-
-    #[inline(always)]
-    fn write_u32(&mut self, i: u32) {
-        self.state = (self.state.rotate_left(5) ^ (i as u64).wrapping_mul(self.k1))
-            .wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.state = (self.state.rotate_left(5) ^ i.wrapping_mul(self.k1))
-            .wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-pub type SeededAtomHashMap<K, V> = HashMap<K, V, SeededAtomBuildHasher>;
+#[path = "shape_hash.rs"]
+mod hash;
+pub use hash::*;
 
 pub const SHAPE_FLAG_IMMUTABLE_PROTO: u16 = 1 << 0;
 pub const SHAPE_FLAG_FROZEN: u16 = 1 << 1;
@@ -146,6 +22,7 @@ pub const SHAPE_FLAG_HAS_NON_CONFIG: u16 = 1 << 8;
 pub const SHAPE_FLAG_RECLAIMED: u16 = 1 << 9;
 
 pub const DICT_PROPERTY_THRESHOLD: u32 = 256;
+const GLOBAL_DECLARATION_LIMIT: u32 = 1024;
 
 /// Property attributes (writable / enumerable / configurable / accessor).
 pub const PROP_WRITABLE: u8 = 1 << 0;
@@ -303,15 +180,18 @@ pub struct Shape {
 #[derive(Clone)]
 pub struct ShapeTable {
     pub(crate) shapes: Vec<Shape>,
-    /// Monotonic epoch bumped whenever any prototype object is mutated.
     pub proto_epoch: u32,
+    /// Bumped strictly on prototype/global mutations, never on GC (@ref LLP 0029#34-epoch-split--moving-pic4-prototype-holder-soundness — GC-invariant proto epoch).
+    pub proto_mutation_epoch: u32,
+    /// Bumped on `rewind_to` / `sweep_dead_dict_shapes` so shape IDs never alias compiled code.
+    pub shape_generation: u64,
     /// Cached frozen empty shape ID (created lazily on first empty intrinsic freeze).
     pub(crate) frozen_empty_shape: u32,
     /// Memoized `(base_shape, extra_flags, clear_attr_mask) -> derived_shape` transitions
     /// (prevents shape explosion when `Object.freeze`/`Object.seal` runs on many objects).
     pub(crate) integrity_transitions: FxHashMap<(u32, u16, u8), u32>,
-    /// Cached unmapped `arguments` object shapes for arities `0..=8` (lazily populated).
-    pub(crate) args_shapes: [u32; 9],
+    /// Cached unmapped `arguments` object shapes for arities `0..=16` (lazily populated).
+    pub(crate) args_shapes: [u32; 17],
     /// Monotonic epoch bumped on any shape creation or mutation (for O(1) RealmTemplate reset check).
     pub(crate) mutation_epoch: u64,
     /// Approximate heap bytes owned by Rust-side `ShapeTable` storage (`shapes` + `prop_map`s).
@@ -369,9 +249,11 @@ impl ShapeTable {
         Self {
             shapes,
             proto_epoch,
+            proto_mutation_epoch: 1,
+            shape_generation: 1,
             frozen_empty_shape,
             integrity_transitions: FxHashMap::default(),
-            args_shapes: [0; 9],
+            args_shapes: [0; 17],
             mutation_epoch: 0,
             approx_bytes,
             charged_bytes: 0,
@@ -451,6 +333,7 @@ impl ShapeTable {
         self.promise_comb_clean = (u32::MAX, false, 0, 0, 0, 0);
         self.free_dict_shapes.clear();
         self.live_dict_shapes = tmpl.live_dict_shapes;
+        self.shape_generation = self.shape_generation.wrapping_add(1);
     }
 
     pub fn new() -> Self {
@@ -484,9 +367,11 @@ impl ShapeTable {
         Self {
             shapes,
             proto_epoch: 1,
+            proto_mutation_epoch: 1,
+            shape_generation: 1,
             frozen_empty_shape: 0,
             integrity_transitions: FxHashMap::default(),
-            args_shapes: [0; 9],
+            args_shapes: [0; 17],
             mutation_epoch: 0,
             approx_bytes: 0,
             charged_bytes: 0,
@@ -670,14 +555,16 @@ impl ShapeTable {
 
     #[inline]
     pub fn bump_proto_epoch(&mut self) -> u32 {
+        let next = self.proto_mutation_epoch.wrapping_add(1);
+        self.proto_mutation_epoch = if next == 0 { 1 } else { next };
+        self.bump_gc_proto_epoch()
+    }
+
+    #[inline]
+    pub fn bump_gc_proto_epoch(&mut self) -> u32 {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let next = self.proto_epoch.wrapping_add(1);
-        // Never allow low 24 bits to be 0 (or full u32 to be 0) so cleared PIC entries never match.
-        self.proto_epoch = if (next & 0x00ff_ffff) == 0 {
-            next.wrapping_add(1)
-        } else {
-            next
-        };
+        self.proto_epoch = if (next & 0x00ff_ffff) == 0 { next.wrapping_add(1) } else { next };
         self.proto_epoch
     }
 
@@ -739,16 +626,27 @@ impl ShapeTable {
     /// Transition from `parent_id` by adding property `key` with `attrs`.
     /// Returns `(new_shape_id, assigned_slot)` or `None` if exceeding dictionary threshold.
     pub fn transition_add(&mut self, parent_id: u32, key: u32, attrs: u8) -> Option<(u32, u32)> {
-        // Check existing transition edge first.
+        self.transition_add_for_receiver(parent_id, key, attrs, false)
+    }
+
+    // @ref LLP 0007.017#2.3 — the realm has a single global object. Keep
+    // stable slots for larger script namespaces while limiting other objects.
+    pub(crate) fn transition_add_for_receiver(
+        &mut self, parent_id: u32, key: u32, attrs: u8, global: bool,
+    ) -> Option<(u32, u32)> {
+        let parent_count = self.shapes[parent_id as usize].prop_count;
+        let declared = attrs == (PROP_WRITABLE | PROP_ENUMERABLE);
+        let extended = global && (declared || parent_count > DICT_PROPERTY_THRESHOLD);
+        let limit = if extended { GLOBAL_DECLARATION_LIMIT } else { DICT_PROPERTY_THRESHOLD };
+        if parent_count >= limit {
+            return None;
+        }
+        // Enforce the limit even when another receiver already created this edge.
         for &(k, a, child) in self.shapes[parent_id as usize].transitions.as_slice() {
             if k == key && a == attrs {
                 let slot = self.shapes[child as usize].slot;
                 return Some((child, slot));
             }
-        }
-        let parent_count = self.shapes[parent_id as usize].prop_count;
-        if parent_count >= DICT_PROPERTY_THRESHOLD {
-            return None;
         }
         let mut parent_flags = self.shapes[parent_id as usize].flags;
         if (attrs & PROP_ACCESSOR) != 0 {
@@ -1416,6 +1314,7 @@ impl ShapeTable {
             return 0;
         }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.shape_generation = self.shape_generation.wrapping_add(1);
         while self.shapes.len() > start
             && (self.shapes.last().unwrap().flags & SHAPE_FLAG_RECLAIMED) != 0
         {

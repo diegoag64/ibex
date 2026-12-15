@@ -60,17 +60,32 @@ fn generate_isa_header() -> String {
 fn main() {
     println!("cargo:rerun-if-changed=src/dispatch.c");
     println!("cargo:rerun-if-changed=src/dispatch_native.c");
+    println!("cargo:rerun-if-changed=src/dispatch_native_regexp.h");
+    println!("cargo:rerun-if-changed=src/dispatch_compact.inc.c");
+    println!("cargo:rerun-if-changed=src/dispatch_ctor_inline.h");
+    println!("cargo:rerun-if-changed=src/dispatch_mega.h");
+    println!("cargo:rerun-if-changed=src/dispatch_assign.h");
     println!("cargo:rerun-if-changed=src/dispatch_coll.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_extra.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w16.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w18.c");
+    println!("cargo:rerun-if-changed=src/dispatch_array_hof.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w21.c");
+    println!("cargo:rerun-if-changed=src/dispatch_fast_w22.c");
+    println!("cargo:rerun-if-changed=src/dispatch_fast_w23.c");
+    println!("cargo:rerun-if-changed=src/dispatch_fast_w25.c");
+    println!("cargo:rerun-if-changed=src/dispatch_fast_w26.c");
     println!("cargo:rerun-if-changed=src/dispatch_aot_helpers.c");
+    println!("cargo:rerun-if-changed=src/dispatch_parent_entry.h");
     println!("cargo:rerun-if-changed=src/dispatch_arith.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_obj.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_call.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_shared.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
+    println!("cargo:rerun-if-changed=src/dispatch_jit_cache.h");
+    println!("cargo:rerun-if-changed=src/dispatch_direct.h");
+    println!("cargo:rerun-if-changed=src/dispatch_initializer.h");
+    println!("cargo:rerun-if-changed=src/dispatch_parent.h");
     println!("cargo:rerun-if-changed=src/dispatch_cell_layout.h");
     println!("cargo:rerun-if-changed=src/dispatch_fast_inline.h");
     println!("cargo:rerun-if-changed=src/dispatch_shared_mem.h");
@@ -194,6 +209,10 @@ fn main() {
             // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
             build.define("IBEX_SHARED_MEMORY", "1");
         }
+        if env::var_os("CARGO_FEATURE_JIT").is_some() {
+            // @ref LLP 0029#35-realistic-compilation-cap--strict-0-b-feature-gate — opt-in runtime JIT hooks
+            build.define("IBEX_JIT", "1");
+        }
         let laser_arith = env::var_os("CARGO_FEATURE_LASER_ARITH_DISPATCH").is_some()
             || env::var("IBEX_LASER_ARITH_DISPATCH")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -217,33 +236,55 @@ fn main() {
         }
     };
 
-    if is_size_profile {
-        let mut core_build = base.clone();
-        core_build.file("src/dispatch.c");
-        configure_common(&mut core_build, "-O3");
-        core_build.compile("ibex_dispatch");
-
-        let mut helpers_build = base.clone();
-        helpers_build.file("src/dispatch_native.c");
-        helpers_build.file("src/dispatch_coll.c");
-        helpers_build.file("src/dispatch_fast_extra.c");
-        helpers_build.file("src/dispatch_fast_w16.c");
-        helpers_build.file("src/dispatch_fast_w18.c");
-        helpers_build.file("src/dispatch_fast_w21.c");
-        helpers_build.file("src/dispatch_aot_helpers.c");
-        configure_common(&mut helpers_build, "-Os");
-        helpers_build.compile("ibex_dispatch_helpers");
-    } else {
-        let mut build = base.clone();
-        build.file("src/dispatch.c");
+    let add_helpers = |build: &mut cc::Build| {
         build.file("src/dispatch_native.c");
         build.file("src/dispatch_coll.c");
         build.file("src/dispatch_fast_extra.c");
         build.file("src/dispatch_fast_w16.c");
         build.file("src/dispatch_fast_w18.c");
         build.file("src/dispatch_fast_w21.c");
+        build.file("src/dispatch_fast_w22.c");
+        build.file("src/dispatch_fast_w23.c");
+        build.file("src/dispatch_fast_w25.c");
+        build.file("src/dispatch_fast_w26.c");
         build.file("src/dispatch_aot_helpers.c");
-        configure_common(&mut build, "-O3");
+    };
+    let mut build = base.clone();
+    build.file("src/dispatch.c");
+    configure_common(&mut build, "-O3");
+    if is_size_profile {
+        build.compile("ibex_dispatch");
+        let mut helpers = base.clone();
+        add_helpers(&mut helpers);
+        configure_common(&mut helpers, "-Os");
+        helpers.compile("ibex_dispatch_helpers");
+    } else {
+        // @ref LLP 0001#3.4 — align destinations with no fallthrough edge
+        // in the computed-goto dispatch unit only. Preserve helper layout.
+        println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_ALIGN");
+        println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_DUP");
+        const ALIGN: &str = "-mllvm=-align-all-nofallthru-blocks=6";
+        if compiler.is_like_clang()
+            && target_arch == "x86_64"
+            && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+            && env::var("PROFILE").as_deref() == Ok("release")
+            && env::var_os("CARGO_FEATURE_JIT").is_some()
+            && env::var_os("IBEX_JIT_NO_DISPATCH_ALIGN").is_none()
+            && build.is_flag_supported(ALIGN).unwrap_or(false)
+        {
+            build.flag(ALIGN);
+            // @ref LLP 0001#3.4 — let more handlers end in their own
+            // indirect jump so the predictor can distinguish their successors.
+            if env::var_os("IBEX_JIT_NO_DISPATCH_DUP").is_none() {
+                build.flag_if_supported("-mllvm=-tail-dup-indirect-size=32");
+            }
+            let mut helpers = base.clone();
+            add_helpers(&mut helpers);
+            configure_common(&mut helpers, "-O3");
+            build.objects(helpers.compile_intermediates());
+        } else {
+            add_helpers(&mut build);
+        }
         build.compile("ibex_dispatch");
     }
 

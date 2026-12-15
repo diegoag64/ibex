@@ -19,6 +19,10 @@ pub struct Cage {
     len: usize,
     reserved_va_len: usize,
     hardened_va: bool,
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    skip_hints: std::cell::Cell<u8>,
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    populated_end: std::cell::Cell<u32>,
 }
 
 impl Cage {
@@ -70,6 +74,10 @@ impl Cage {
                     len,
                     reserved_va_len: HARDENED_VA_RESERVATION_BYTES,
                     hardened_va: true,
+                    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+                    skip_hints: Default::default(),
+                    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+                    populated_end: Default::default(),
                 });
             }
             // SAFETY: Anonymous private mapping; OS lazily commits physical pages on touch.
@@ -91,6 +99,10 @@ impl Cage {
                 len,
                 reserved_va_len: len,
                 hardened_va: false,
+                #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+                skip_hints: Default::default(),
+                #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+                populated_end: Default::default(),
             })
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -149,6 +161,8 @@ impl Cage {
         if page_end > page_start && page_end <= self.len {
             #[cfg(all(windows, target_arch = "x86_64"))]
             windows::discard(self, page_start, page_end - page_start);
+            #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+            self.populated_end.set(0);
             #[cfg(target_vendor = "apple")]
             let advice = libc::MADV_FREE_REUSABLE;
             #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -167,6 +181,173 @@ impl Cage {
 
     #[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
     pub fn advise_dontneed(&self, _start_off: usize, _len: usize) {}
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Cage {
+    pub(super) const BATCH: u32 = 128 * 1024;
+
+    /// @ref LLP 0029#3.5 — batch ordinary page faults during sustained promotion.
+    #[cold]
+    pub(super) fn prefault_batch(&self, next: u32, old_start: u32, limit: u32, left: usize) {
+        let start = next & !(Self::BATCH - 1);
+        // Keep short heaps and the initial huge-page range demand paged.
+        if start < old_start.saturating_add(Self::HUGE_PAGE as u32)
+            || left < Self::BATCH as usize
+            || start.checked_add(Self::BATCH).is_none_or(|end| end > limit || end as usize > self.len())
+        {
+            return;
+        }
+        #[cfg(feature = "jit")]
+        if self.batch_covered(start) {
+            return;
+        }
+        static DELAY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let delay = DELAY.get_or_init(|| {
+            if std::env::var_os("IBEX_GC_NO_EARLY_HINT").is_some() {
+                16 * 1024 * 1024
+            } else {
+                Self::HUGE_PAGE as u32
+            }
+        });
+        let page = self.promotion_page(start, old_start.saturating_add(*delay), limit, left);
+        #[cfg(feature = "jit")]
+        let page = page.filter(|_| self.hint_due());
+        if let Some(page) = page {
+            // SAFETY: this full aligned page lies inside the same old space.
+            // Hint before the first write. The ordinary batch also works on
+            // systems that ignore the hint or cannot supply large pages.
+            unsafe {
+                libc::madvise(
+                    self.base_ptr().add(page).cast(),
+                    Self::HUGE_PAGE,
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+        }
+        // SAFETY: the aligned batch is wholly inside active old space. Populate
+        // changes neither protection nor contents. Ignore unsupported advice.
+        let _result = unsafe {
+            libc::madvise(
+                self.base_ptr().add(start as usize).cast(),
+                Self::BATCH as usize,
+                libc::MADV_POPULATE_WRITE,
+            )
+        };
+        #[cfg(feature = "jit")]
+        if _result == 0 && let Some(page) = page {
+            self.sample_promotion_page(page);
+        }
+    }
+
+    // @ref LLP 0029#3.5 — only suppress optional advice. Normal stores
+    // still fault in any missing pages, even if a residency sample goes stale.
+    #[cfg(feature = "jit")]
+    fn sample_promotion_page(&self, page: usize) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !ENABLED.get_or_init(|| std::env::var_os("IBEX_GC_NO_PAGE_BACKOFF").is_none()) {
+            return;
+        }
+        let end = page + Self::HUGE_PAGE;
+        let mut status = 0u8;
+        // SAFETY: promotion_page checked the full aligned extent. Query one
+        // byte on its last 4 KiB page, which needs exactly one result byte.
+        let rc = unsafe {
+            libc::mincore(self.base_ptr().add(end - 4096).cast(), 1, &mut status)
+        };
+        if rc == 0 {
+            self.record_tail(end as u32, status & 1 != 0);
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn record_tail(&self, end: u32, resident: bool) {
+        if resident {
+            self.populated_end.set(end);
+        } else {
+            // Retry after 64 eligible pages, even if collections intervened.
+            self.skip_hints.set(64);
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn hint_due(&self) -> bool {
+        let skip = self.skip_hints.get();
+        if skip == 0 {
+            return true;
+        }
+        self.skip_hints.set(skip - 1);
+        false
+    }
+
+    #[cfg(feature = "jit")]
+    fn batch_covered(&self, start: u32) -> bool {
+        // A batch straddling the next virtual page must still get its hint.
+        let remaining = self.populated_end.get().saturating_sub(start);
+        (Self::BATCH..Self::HUGE_PAGE as u32).contains(&remaining)
+    }
+
+    const HUGE_PAGE: usize = 2 * 1024 * 1024;
+
+    // @ref LLP 0029#3.5 — only advise the first batch of each large page
+    // after sustained promotion. The cage base need only be 4 KiB aligned.
+    fn promotion_page(&self, start: u32, first_batch: u32, limit: u32, left: usize) -> Option<usize> {
+        if start < first_batch {
+            return None;
+        }
+        let addr = self.base_ptr() as usize + start as usize;
+        let delta = addr.wrapping_neg() & (Self::HUGE_PAGE - 1);
+        if delta >= Self::BATCH as usize || left < delta + Self::HUGE_PAGE {
+            return None;
+        }
+        let page = start as usize + delta;
+        (page + Self::HUGE_PAGE <= self.len.min(limit as usize)).then_some(page)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn promotion_page_respects_alignment_budget_and_space_boundaries() {
+    let cage = Cage::reserve(64 * 1024 * 1024).unwrap();
+    let base = cage.base_ptr() as usize;
+    let first = 2 * Cage::HUGE_PAGE;
+    let page = (base + first).next_multiple_of(Cage::HUGE_PAGE) - base;
+    let start = page as u32 & !(Cage::BATCH - 1);
+    let limit = (page + Cage::HUGE_PAGE) as u32;
+    let left = (limit - start) as usize;
+    assert_eq!(cage.promotion_page(start, first as u32, limit, left), Some(page));
+    assert_eq!(cage.promotion_page(start, start, limit, left), Some(page));
+    assert_eq!(cage.promotion_page(start, start + 1, limit, left), None);
+    assert_eq!(cage.promotion_page(start, 16 * 1024 * 1024, limit, left), None);
+    assert_eq!(cage.promotion_page(start, 0, limit - 1, left), None);
+    assert_eq!(cage.promotion_page(start, 0, limit, left - 1), None);
+    assert_eq!(cage.promotion_page(start + Cage::BATCH, 0, u32::MAX, left), None);
+    assert_eq!(cage.promotion_page(start + 64 * 1024 * 1024, 0, u32::MAX, left), None);
+}
+
+#[cfg(all(test, feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn promotion_retries_and_only_skips_whole_interior_batches() {
+    let cage = Cage::reserve(64 * 1024 * 1024).unwrap();
+    let page = Cage::HUGE_PAGE as u32;
+    let end = page * 2 + 4096;
+    assert!(!cage.batch_covered(0));
+    assert!(cage.hint_due());
+    cage.record_tail(end, false);
+    for _ in 0..64 {
+        assert!(!cage.batch_covered(page + Cage::BATCH));
+        assert!(!cage.hint_due());
+    }
+    assert!(cage.hint_due());
+    cage.record_tail(end, true);
+    assert!(!cage.batch_covered(page));
+    assert!(cage.batch_covered(page + Cage::BATCH));
+    assert!(cage.batch_covered(page * 2 - Cage::BATCH));
+    assert!(!cage.batch_covered(page * 2));
+    assert!(!cage.batch_covered(page * 2 + Cage::BATCH));
+    assert!(cage.hint_due());
+    cage.advise_dontneed(page as usize, page as usize);
+    assert!(!cage.batch_covered(page + Cage::BATCH));
 }
 
 impl Drop for Cage {

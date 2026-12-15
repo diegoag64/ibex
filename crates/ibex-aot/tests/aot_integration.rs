@@ -413,6 +413,8 @@ fn aot_register_verification_rejects_mismatches() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     vm.load_module(ibc).unwrap();
 
+    // ABI 8 puts the private number bounds at different VM offsets.
+    assert!(vm.register_aot_functions(hash, 8, &vec![None; nf]).is_err());
     // Wrong ABI version rejected.
     assert!(
         vm.register_aot_functions(hash, IBEX_AOT_ABI_VERSION + 1, &vec![None; nf])

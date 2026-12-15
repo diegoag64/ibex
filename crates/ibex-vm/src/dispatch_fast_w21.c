@@ -35,6 +35,17 @@ extern int ibex_try_bound_fn_fast(
     const uint64_t *call_args, uint32_t call_argc,
     CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
 );
+extern int ibex_try_push_proxy_apply_frame(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v,
+    const uint64_t *call_args, uint32_t call_argc,
+    CallFrame **out_nxt, const uint8_t **out_code
+);
+extern int ibex_try_coll_foreach_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip,
+    uint32_t nbid, uint64_t col_v, const uint64_t *args, uint32_t argc,
+    uint32_t *io_budget, uint64_t *out_res
+);
 extern void ibex_slow_throw_proxy_set_falsy(VmState *vm) IBEX_COLD;
 extern int32_t ibex_slow_check_proxy_set_invariants(VmState *vm, uint64_t target, uint64_t key, uint64_t val) IBEX_COLD;
 extern double ibex_slow_to_number_raw(VmState *vm, uint64_t val_raw) IBEX_COLD;
@@ -295,6 +306,33 @@ static inline int sort_call_cmp(
         rc = cfm->aot_fn(vm, cfp, &rv);
         vm->aot_depth--;
         budget = vm->fuel_budget_left;
+#ifdef IBEX_JIT
+    } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+        IbexAotFn jf = vm->jit_fns[fn_id];
+        if (jf == NULL && vm->jit_hotness != NULL) {
+            uint16_t hc = vm->jit_hotness[fn_id];
+            if (hc != 0xffffu && --vm->jit_hotness[fn_id] == 0u) {
+                vm->fp = hfp;
+                vm->cur_ip = ret_ip;
+                vm->fuel_budget_left = budget;
+                jf = ibex_slow_jit_compile(vm, fn_id);
+                cage = vm->cage_base;
+                budget = vm->fuel_budget_left;
+                vm->fp = cfp;
+            }
+        }
+        if (jf != NULL) {
+            vm->jit_depth++;
+            vm->fuel_budget_left = budget;
+            rc = jf(vm, cfp, &rv);
+            vm->jit_depth--;
+            budget = vm->fuel_budget_left;
+        } else {
+            rc = ibex_dispatch_enter(vm, cfm->code, cregs, cage, cfm->ics, budget);
+            rv = vm->return_val;
+            budget = vm->fuel_budget_left;
+        }
+#endif
     } else {
         rc = ibex_dispatch_enter(vm, cfm->code, cregs, cage, cfm->ics, budget);
         rv = vm->return_val;
@@ -503,7 +541,15 @@ int ibex_try_array_sort_fast(
 
     uint32_t cmp_off = (uint32_t)cmp_v;
     uint64_t cl_hdr; memcpy(&cl_hdr, cage + cmp_off, 8);
-    if (__builtin_expect((uint8_t)cl_hdr != CELL_CLOSURE, 0)) return 0;
+    uint8_t ckind = (uint8_t)cl_hdr;
+    if (alen <= 1u) {
+        if (ckind == CELL_CLOSURE || ckind == CELL_NATIVE_FN) {
+            *out_res = arr_v;
+            return 1;
+        }
+        return 0;
+    }
+    if (__builtin_expect(ckind != CELL_CLOSURE, 0)) return 0;
     uint32_t cl_mod; memcpy(&cl_mod, cage + cmp_off + 20, 4);
     if (__builtin_expect(cl_mod != vm->cur_module_id, 0)) return 0;
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
@@ -512,15 +558,15 @@ int ibex_try_array_sort_fast(
     if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || cfm->code == NULL
         || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
-    if (alen <= 1u) {
-        *out_res = arr_v;
-        return 1;
-    }
-
     uint32_t st_off; memcpy(&st_off, ao + 12, 4);
     if (__builtin_expect(st_off == 0u, 0)) return 0;
     uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
     if (__builtin_expect(alen > st_len, 0)) return 0;
+
+    /* Zero-bytecode specialized C sort for `(a, b) => a - b` and `(a, b) => a.p - b.p`. */
+    if (ibex_try_array_sort_specialized_fast(vm, cage, cfm, ek, alen, st_off, arr_v, out_res)) {
+        return 1;
+    }
 
     /* Pre-scan for holes or `undefined` (ES2024 sorts undefineds to end without calling cmp). */
     if (ek == 0u) {
@@ -748,11 +794,18 @@ uint64_t ibex_aot_call_native_or_hof(
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
-            if (__builtin_expect(vm->fuel_remaining_u64 == UINT64_MAX && (
+            if (__builtin_expect(nbid == BID_PROMISE_RESOLVE_DIRECT && vm->fuel_remaining_u64 == UINT64_MAX, 0)) {
+                uint32_t p_off; memcpy(&p_off, nf + OFF_NF_BOUND_CAP, 4);
+                uint64_t pres = ETAG_UNDEFINED;
+                if (__builtin_expect(p_off != 0u && ibex_try_bound_promise_resolve_fast(vm, cage, p_off, args, argc, &pres) == 2, 1)) {
+                    return pres;
+                }
+            }
+            if (__builtin_expect(
                 ((nbid == BID_FUNCTION_CALL || nbid == BID_FUNCTION_APPLY) && (this_val & PTAG_MASK) == PTAG_OBJECT)
                 || (nbid == BID_REFLECT_APPLY && argc == 3u
                     && (args[0] & PTAG_MASK) == PTAG_OBJECT && (args[2] & PTAG_MASK) == PTAG_OBJECT)
-                || nbid == BID_BOUND_CALLBACK), 1)) {
+                || (vm->fuel_remaining_u64 == UINT64_MAX && nbid == BID_BOUND_CALLBACK), 1)) {
                 CallFrame *caller_fp = vm->fp;
                 const uint8_t *ret_ip = vm->cur_ip;
                 CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
@@ -766,7 +819,9 @@ uint64_t ibex_aot_call_native_or_hof(
                     fk = ibex_try_fn_call_fast(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, ftgt, fargs, fargc, nbid != BID_FUNCTION_CALL, &fnxt, &fcode, &fres);
                 }
                 if (fk == 2) return fres;
-                if (fk == 1) {
+                /* @ref LLP 0004#settled-decisions-post-blind-panel — only enter a forwarded JS frame with unlimited fuel.
+                 * This helper has neither the caller's post-call PC nor its destination register. */
+                if (fk == 1 && vm->fuel_remaining_u64 == UINT64_MAX) {
                     FuncExecMeta *ffm = &vm->funcs[fnxt->fn_id];
                     uint32_t budget = vm->fuel_budget_left;
                     if (__builtin_expect(--budget == 0u, 0)) {
@@ -786,6 +841,25 @@ uint64_t ibex_aot_call_native_or_hof(
                         vm->aot_depth++;
                         cst = ffm->aot_fn(vm, fnxt, &fres);
                         vm->aot_depth--;
+#ifdef IBEX_JIT
+                    } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+                        IbexAotFn jf = vm->jit_fns[fnxt->fn_id];
+                        if (jf == NULL && vm->jit_hotness != NULL) {
+                            uint16_t hc = vm->jit_hotness[fnxt->fn_id];
+                            if (hc != 0xffffu && --vm->jit_hotness[fnxt->fn_id] == 0u) {
+                                vm->fp = caller_fp; vm->cur_ip = ret_ip;
+                                jf = ibex_slow_jit_compile(vm, fnxt->fn_id);
+                                vm->fp = fnxt;
+                            }
+                        }
+                        if (jf != NULL) {
+                            vm->jit_depth++;
+                            cst = jf(vm, fnxt, &fres);
+                            vm->jit_depth--;
+                        } else {
+                            cst = ibex_aot_dispatch_interpreted(vm, fnxt, fnxt->fn_id, &fres);
+                        }
+#endif
                     } else {
                         cst = ibex_aot_dispatch_interpreted(vm, fnxt, fnxt->fn_id, &fres);
                     }
@@ -798,15 +872,69 @@ uint64_t ibex_aot_call_native_or_hof(
                     return fres;
                 }
             }
-            if (ibex_is_array_hof(nbid) || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
+            if (ibex_is_array_hof(nbid) || nbid == BID_ARRAY_FIND_LAST || nbid == BID_ARRAY_FLAT_MAP || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
                 int k = (nbid == BID_ARRAY_SORT)
                     ? ibex_try_array_sort_fast(vm, cage, vm->fp, vm->cur_ip, this_val, args, argc, &budget, &out_res)
-                    : ibex_try_array_hof_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res);
+                    : ((nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH)
+                        ? ibex_try_coll_foreach_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res)
+                        : ((nbid == BID_ARRAY_FLAT_MAP)
+                            ? ibex_try_array_flat_map_fast(vm, cage, vm->fp, vm->cur_ip, this_val, args, argc, &budget, &out_res)
+                            : ibex_try_array_hof_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res)));
                 vm->fuel_budget_left = budget;
                 if (k == 1) return out_res;
                 if (k == 2) return ETAG_UNDEFINED;
+            }
+        } else if (((uint32_t)nhdr & 0xffu) == CELL_PROXY && vm->fuel_remaining_u64 == UINT64_MAX) {
+            CallFrame *caller_fp = vm->fp;
+            const uint8_t *ret_ip = vm->cur_ip;
+            CallFrame *pnxt = NULL; const uint8_t *pcode = NULL; uint64_t pres = ETAG_UNDEFINED;
+            if (ibex_try_push_proxy_apply_frame(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, callee, this_val, args, argc, &pnxt, &pcode)) {
+                FuncExecMeta *pfm = &vm->funcs[pnxt->fn_id];
+                uint32_t budget = vm->fuel_budget_left;
+                if (__builtin_expect(--budget == 0u, 0)) {
+                    vm->fp = pnxt; vm->cur_ip = pcode;
+                    budget = ibex_slow_budget(vm);
+                    if (__builtin_expect(budget == 0u, 0)) {
+                        vm->fp = caller_fp; vm->fuel_budget_left = 0u;
+                        return ETAG_UNDEFINED;
+                    }
+                }
+                vm->fp = pnxt; vm->fuel_budget_left = budget;
+                int32_t cst;
+                if (__builtin_expect(pfm->aot_fn != NULL, 0)) {
+                    vm->aot_depth++;
+                    cst = pfm->aot_fn(vm, pnxt, &pres);
+                    vm->aot_depth--;
+#ifdef IBEX_JIT
+                } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+                    IbexAotFn jf = vm->jit_fns[pnxt->fn_id];
+                    if (jf == NULL && vm->jit_hotness != NULL) {
+                        uint16_t hc = vm->jit_hotness[pnxt->fn_id];
+                        if (hc != 0xffffu && --vm->jit_hotness[pnxt->fn_id] == 0u) {
+                            vm->fp = caller_fp; vm->cur_ip = ret_ip;
+                            jf = ibex_slow_jit_compile(vm, pnxt->fn_id);
+                            vm->fp = pnxt;
+                        }
+                    }
+                    if (jf != NULL) {
+                        vm->jit_depth++;
+                        cst = jf(vm, pnxt, &pres);
+                        vm->jit_depth--;
+                    } else {
+                        cst = ibex_aot_dispatch_interpreted(vm, pnxt, pnxt->fn_id, &pres);
+                    }
+#endif
+                } else {
+                    cst = ibex_aot_dispatch_interpreted(vm, pnxt, pnxt->fn_id, &pres);
+                }
+                vm->fp = caller_fp; vm->cur_ip = ret_ip;
+                if (__builtin_expect(cst != DISPATCH_OK, 0)) {
+                    vm->status = cst;
+                    return ETAG_UNDEFINED;
+                }
+                return pres;
             }
         }
     }
@@ -852,7 +980,7 @@ int ibex_try_iter_next_raw(
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
         uint32_t st_off, props; memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
-        if ((ameta & 0xffu) != CELL_ARRAY || props != 0u || (ameta >> 16) > 1u) return 0;
+        if ((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || props != 0u || (ameta >> 16) > 2u) return 0;
         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
         if (idx >= alen) {
             isl[2] = (256u << 3) | STAG_SMI; isl[0] = SV_UNDEFINED;
@@ -874,7 +1002,49 @@ int ibex_try_iter_next_raw(
         isl[1] = ((idx + 1u) << 3) | STAG_SMI;
         return 1;
     }
-    if (kind_raw == 4 || kind_raw == 5 || kind_raw == 6 || kind_raw == 7) {
+    if (kind_raw == 4) {
+        /* Dedicated Map.keys() hot path (MiniSearch `createPath`/`fuzzySearch`, zero stride shifts/div). */
+        uint32_t tgt_sv = isl[0];
+        if (__builtin_expect((tgt_sv & 7u) != STAG_OBJECT, 0)) return 0;
+        const uint8_t *col = cage + (tgt_sv & ~7u);
+        uint32_t cmeta; memcpy(&cmeta, col, 4);
+        if (__builtin_expect((cmeta & 0xffu) != CELL_MAP, 0)) return 0;
+        uint32_t ent_off, cur_ep;
+        memcpy(&ent_off, col + 12, 4);
+        memcpy(&cur_ep, col + 20, 4);
+        cur_ep &= 0x0fffffffu;
+        uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
+        uint32_t it_ep = ((isl[3] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[3] >> 3) : 0u;
+        if (__builtin_expect(cur_ep != it_ep, 0)) { idx = 0u; it_ep = cur_ep; }
+        if (__builtin_expect(ent_off != 0u, 1)) {
+            const uint8_t *ent = cage + ent_off;
+            uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
+            if (__builtin_expect(elen > ecap, 0)) return 0;
+            const uint32_t *eslots = (const uint32_t *)(ent + 16);
+            uint32_t skips = 0u;
+            if (idx <= (elen >> 1)) {
+                uint32_t i = idx << 1;
+                while (i + 2u <= elen) {
+                    uint32_t sv = eslots[i];
+                    if (__builtin_expect(sv != SV_EMPTY, 1)) {
+                        *out_val = unpack_sv(cage, sv);
+#ifdef IBEX_JIT
+                        /* @ref LLP 0032.003#2.3 — no pointer or value survives the step */
+                        vm->map_key_slot = i;
+#endif
+                        isl[1] = (((i >> 1) + 1u) << 3) | STAG_SMI;
+                        isl[3] = (it_ep << 3) | STAG_SMI;
+                        return 1;
+                    }
+                    i += 2u;
+                    if (++skips > 64u) return 0;
+                }
+            }
+        }
+        isl[2] = ((4u | 256u) << 3) | STAG_SMI;
+        return 2;
+    }
+    if (kind_raw == 5 || kind_raw == 6 || kind_raw == 7) {
         uint32_t tgt_sv = isl[0];
         if ((tgt_sv & 7u) != STAG_OBJECT) return 0;
         if (kind_raw == 6 && vm->nursery_ptr + 48u > vm->nursery_end) return 0;
@@ -952,14 +1122,43 @@ int ibex_try_iter_open_fast(
     uint64_t hdr;
     memcpy(&hdr, obj, 8);
     uint32_t kind = (uint32_t)hdr & 0xffu;
-    if (__builtin_expect(kind == CELL_OBJECT && (uint32_t)(hdr >> 32) == vm->iter_obj_shape, 1)) {
-        /* Case A: built-in iterator pass-through (ObjectCell.proto at +12). */
-        uint32_t proto;
-        memcpy(&proto, obj + 12, 4);
-        if (__builtin_expect(proto != 0u
-            && (proto == vm->iter_protos[0] || proto == vm->iter_protos[1] || proto == vm->iter_protos[2]), 1)) {
-            *out_iter = src;
-            return 1;
+    if (__builtin_expect(kind == CELL_OBJECT, 1)) {
+        uint32_t sh = (uint32_t)(hdr >> 32);
+        if (__builtin_expect(sh == vm->iter_obj_shape, 1)) {
+            /* Case A: built-in iterator pass-through (ObjectCell.proto at +12). */
+            uint32_t proto;
+            memcpy(&proto, obj + 12, 4);
+            if (__builtin_expect(proto != 0u
+                && (proto == vm->iter_protos[0] || proto == vm->iter_protos[1] || proto == vm->iter_protos[2]), 1)) {
+                *out_iter = src;
+                return 1;
+            }
+            return 0;
+        }
+        /* Case A2: generator / custom iterator with inherited `ReturnThis` (`slot_kind == ~0u`) or cached own `iter_self`. */
+        const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, sh, 0xfffffff8u);
+        if (__builtin_expect(be != NULL, 1)) {
+            if (be->slot_kind == 0xffffffffu) {
+                uint32_t oproto;
+                memcpy(&oproto, obj + 12, 4);
+                if (__builtin_expect(oproto == be->new_shape_id && oproto != 0u, 1)) {
+                    *out_iter = src;
+                    return 1;
+                }
+                return 0;
+            }
+            uint64_t fn_v;
+            if (inline_read_own_slot(cage, obj, (uint32_t)hdr >> 16, be->slot_kind, &fn_v)
+                && (fn_v & PTAG_MASK) == PTAG_OBJECT) {
+                const uint8_t *cl = cage + (uint32_t)fn_v;
+                uint64_t cw0; memcpy(&cw0, cl, 8);
+                uint32_t cmod; memcpy(&cmod, cl + OFF_CL_MOD_ID, 4);
+                if ((uint8_t)cw0 == CELL_CLOSURE
+                    && (((cmod << 16) | ((uint32_t)(cw0 >> 32) & 0xffffu)) == be->new_shape_id)) {
+                    *out_iter = src;
+                    return 1;
+                }
+            }
         }
         return 0;
     }
@@ -974,11 +1173,25 @@ int ibex_try_iter_open_fast(
         uint32_t proto, props;
         memcpy(&proto, obj + 8, 4);
         memcpy(&props, obj + 16, 4);
-        if (props == 0u && proto == vm->map_proto && vm->iter_protos[1] != 0u) {
-            ikind = 6u;
-            iproto = vm->iter_protos[1];
-            memcpy(&ep, obj + 20, 4);
-            ep &= 0x0fffffffu;
+        if (props == 0u && vm->iter_protos[1] != 0u) {
+            int proto_ok = (proto == vm->map_proto);
+            if (!proto_ok && proto != 0u) {
+                /* 1-level Map subclass (e.g. `class AccumulatorMap extends Map`): check `proto->proto == map_proto`
+                 * and that `proto` has no own `[Symbol.iterator]` cached in `by_val_get` as PIC_ABSENT! */
+                const uint8_t *po = cage + proto;
+                uint64_t phdr; memcpy(&phdr, po, 8);
+                uint32_t pproto; memcpy(&pproto, po + 12, 4);
+                if (((uint32_t)phdr & 0xffu) == CELL_OBJECT && pproto == vm->map_proto) {
+                    const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, (uint32_t)(phdr >> 32), 0xfffffffcu);
+                    if (be != NULL && (be->slot_kind >> 24) == PIC_ABSENT) proto_ok = 1;
+                }
+            }
+            if (proto_ok) {
+                ikind = 6u;
+                iproto = vm->iter_protos[1];
+                memcpy(&ep, obj + 20, 4);
+                ep &= 0x0fffffffu;
+            }
         }
     } else if (kind == CELL_SET) {
         uint32_t proto, props;
@@ -1065,15 +1278,15 @@ int ibex_rt_instanceof_fast(
     uint32_t rproto, rprops;
     memcpy(&rproto, ro + 8, 4);
     memcpy(&rprops, ro + 16, 4);
-    if (rproto != vm->function_proto || rprops == 0u) return 0;
+    if (rproto == 0u || rprops == 0u) return 0;
     const uint8_t *po = cage + rprops;
     uint64_t ph0; memcpy(&ph0, po, 8);
     uint32_t pmeta = (uint32_t)ph0, psh = (uint32_t)(ph0 >> 32);
     if ((pmeta & 0xffu) != CELL_OBJECT || psh == 0u) return 0;
-    const InstanceOfEntry *e = &vm->instanceof_cache[(psh * 2654435761u) & 15u];
+    const InstanceOfEntry *e = &vm->instanceof_cache[(psh * 2654435761u) & 63u];
     if (__builtin_expect(
             e->rhs_props_shape != psh || e->proto_epoch != vm->proto_epoch
-                || (uint32_t)e->proto_slot >= (pmeta >> 16),
+                || e->rhs_proto != rproto,
             0)) {
         return 0;
     }
@@ -1082,7 +1295,17 @@ int ibex_rt_instanceof_fast(
         *out_res = 0u;
         return 1;
     }
-    uint32_t psv; memcpy(&psv, po + 16 + (size_t)e->proto_slot * 4u, 4);
+    uint32_t psl = (uint32_t)e->proto_slot, picap = pmeta >> 16, psv;
+    if (__builtin_expect(psl < picap, 1)) {
+        memcpy(&psv, po + 16 + (size_t)psl * 4u, 4);
+    } else {
+        uint32_t ov_off; memcpy(&ov_off, po + 8, 4);
+        if (ov_off == 0u) return 0;
+        uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+        uint32_t oidx = psl - picap;
+        if (oidx >= ov_len) return 0;
+        memcpy(&psv, cage + ov_off + 16 + (size_t)oidx * 4u, 4);
+    }
     if (__builtin_expect((psv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
     uint32_t target_proto = psv & ~7u;
     const uint8_t *lo = cage + (uint32_t)lhs;
@@ -1090,6 +1313,10 @@ int ibex_rt_instanceof_fast(
     uint32_t lk = lmeta & 0xffu, cur;
     if (lk == CELL_OBJECT) {
         memcpy(&cur, lo + 12, 4);
+    } else if (lk == CELL_TYPED_ARRAY) {
+        memcpy(&cur, lo + OFF_TA_PROTO, 4);
+    } else if (lk == CELL_ARRAY_BUFFER) {
+        memcpy(&cur, lo + OFF_AB_PROTO, 4);
     } else if (lk == CELL_ARRAY || lk == CELL_PROMISE || lk == CELL_MAP || lk == CELL_SET
                || lk == CELL_WEAKMAP || lk == CELL_REGEXP || lk == CELL_CLOSURE
                || lk == CELL_NATIVE_FN) {

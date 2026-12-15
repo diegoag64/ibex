@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(all(feature = "jit", unix, target_arch = "x86_64"))]
+const FIRST_OSR_SLICE: u32 = 1024;
+
 impl Vm {
     /// Invoke any callable JS `Value` via `[[Call]]` (rejecting class constructors).
     #[inline]
@@ -129,7 +132,13 @@ impl Vm {
                     Err(self.make_type_error("Class constructor cannot be invoked without 'new'"))
                 } else {
                     let live_this = self.root_at(saved + 1);
-                    self.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                    if matches!(bid, BuiltinId::FunctionApply | BuiltinId::ReflectApply) {
+                        self.continue_apply(|vm| {
+                            vm.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                        })
+                    } else {
+                        self.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                    }
                 }
             }
             Some(CellKind::Proxy) => {
@@ -192,6 +201,11 @@ impl Vm {
             let fm = &m.funcs[fn_id as usize];
             (fm.num_regs as usize, fm.ics, fm.aot_fn)
         };
+        #[cfg(feature = "jit")]
+        let jit_fn = self
+            .modules
+            .get(mod_id as usize)
+            .and_then(|m| m.jit_fns.get(fn_id as usize).copied().flatten());
 
         self.sync_heap_from_state();
 
@@ -268,6 +282,18 @@ impl Vm {
         }
         self.sync_state_from_heap();
 
+        // @ref LLP 0032.003#2.3 — a second Rust crossing can interrupt
+        // the caller's short first OSR sample. Remember only its distance
+        // to the poll. The consumed part is settled here as usual.
+        #[cfg(all(feature = "jit", unix, target_arch = "x86_64"))]
+        let previous_sample = if prev_active > 0
+            && self.state.fuel_slice_granted <= FIRST_OSR_SLICE
+            && self.state.fuel_remaining_u64 == u64::MAX
+        {
+            self.state.fuel_budget_left.min(self.state.fuel_slice_granted)
+        } else {
+            0
+        };
         if prev_active > 0 {
             self.settle_fuel_slice();
             self.nested_rust_depth += 1;
@@ -275,6 +301,20 @@ impl Vm {
         let prev_allow_pause = self.allow_pause_active;
         self.allow_pause_active = allow_pause && prev_active == 0;
         let mut budget = self.take_fuel_slice();
+        // @ref LLP 0032.003#2.3 — give a cold reentrant invocation one early
+        // loop sample. Keep finite grants and all later refills unchanged.
+        #[cfg(all(feature = "jit", unix, target_arch = "x86_64"))]
+        if prev_active > 0
+            && budget > FIRST_OSR_SLICE
+            && self.state.fuel_remaining_u64 == u64::MAX
+            && self.jit_osr_hook.is_some()
+            && aot_fn.is_none()
+            && jit_fn.is_none()
+        {
+            budget = FIRST_OSR_SLICE;
+            self.state.fuel_slice_granted = budget;
+            self.state.fuel_budget_left = budget;
+        }
         if budget == 0 && self.nested_rust_depth > 0 {
             budget = self.take_overdraw_slice();
         }
@@ -321,6 +361,31 @@ impl Vm {
         }
 
         let cage_ptr = self.state.cage_base;
+        #[cfg(feature = "jit")]
+        let jit_entry = if aot_fn.is_none()
+            && self.state.jit_depth < crate::abi::AOT_MAX_DEPTH
+        {
+            if jit_fn.is_some() {
+                jit_fn
+            } else if self.jit_compile_hook.is_some()
+                && let Some(m) = self.modules.get_mut(mod_id as usize)
+                && let Some(hc) = m.jit_hotness.get_mut(fn_id as usize)
+                && *hc != u16::MAX
+            {
+                *hc = hc.saturating_sub(1);
+                if *hc == 0 {
+                    unsafe { crate::jit_rt::ibex_slow_jit_compile(self.state.as_ptr(), fn_id) }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "jit"))]
+        let jit_entry: Option<crate::abi::IbexAotFn> = None;
         let status = if let Some(aot) = aot_fn {
             if self.state.aot_depth >= crate::abi::AOT_MAX_DEPTH {
                 let err = self.make_range_error("Maximum call stack size exceeded");
@@ -337,9 +402,76 @@ impl Vm {
                 }
                 st
             }
+        } else if let Some(jf) = jit_entry {
+            #[cfg(feature = "jit")]
+            {
+                // SAFETY: this is the current verified function and its frame is active.
+                unsafe { self.run_jit_frame(jf) }
+            }
+            #[cfg(not(feature = "jit"))]
+            {
+                let _ = jf;
+                unreachable!()
+            }
         } else {
             unsafe { self.enter_c_dispatch(code_ptr, regs_ptr, cage_ptr, ics_ptr, budget) }
         };
+        let result = self.finish_entry(
+            status,
+            allow_pause,
+            prev_allow_pause,
+            prev_active,
+            prev_entry_fp,
+            prev_fp,
+            prev_cur_ip,
+            prev_mod,
+            root_depth_before,
+        )?;
+        #[cfg(all(feature = "jit", unix, target_arch = "x86_64"))]
+        if previous_sample > 0
+            && self.state.fuel_remaining_u64 == u64::MAX
+            && self.state.fuel_slice_granted == DEFAULT_FUEL_SLICE
+            && self.jit_osr_hook.is_some()
+            && matches!(result, RunOutcome::Completed(_))
+        {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_RESUME_SAMPLE").is_none()) {
+                self.state.fuel_slice_granted = previous_sample;
+                self.state.fuel_budget_left = previous_sample;
+            }
+        }
+        Ok(result)
+    }
+
+    /// # Safety
+    /// The active frame must belong to this live entry and have a fuel slice.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) unsafe fn run_jit_frame(&mut self, entry: crate::abi::IbexAotFn) -> i32 {
+        self.state.jit_depth += 1;
+        let mut ret = Value::UNDEFINED.raw();
+        let status = unsafe { self.enter_aot_fn(entry, self.state.fp, &mut ret) };
+        self.state.jit_depth -= 1;
+        if status == DISPATCH_OK {
+            self.state.return_val = Value(ret);
+        }
+        status
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_entry(
+        &mut self,
+        status: i32,
+        allow_pause: bool,
+        prev_allow_pause: bool,
+        prev_active: usize,
+        prev_entry_fp: *mut CallFrame,
+        prev_fp: *mut CallFrame,
+        prev_cur_ip: *const u8,
+        prev_mod: u32,
+        root_depth_before: usize,
+    ) -> Result<RunOutcome, VmError> {
         self.allow_pause_active = prev_allow_pause;
         self.settle_fuel_slice();
         self.sync_heap_from_state();
@@ -389,6 +521,13 @@ impl Vm {
         self.state.entry_fp = prev_entry_fp;
         self.state.fp = prev_fp;
         self.state.cur_ip = prev_cur_ip;
+        #[cfg(feature = "jit")]
+        if prev_active == 0 && self.state.jit_depth == 0
+            && let Some(mut hook) = self.jit_lifecycle_hook.take()
+        {
+            hook(self, false);
+            self.jit_lifecycle_hook = Some(hook);
+        }
         if self.active_module != prev_mod {
             self.activate_module(prev_mod);
         }

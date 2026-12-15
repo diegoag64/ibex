@@ -1,14 +1,14 @@
 //! Structured statements become labeled control flow; abrupt completion crosses finally pads.
 
+mod switch;
+
 use ibex_bc::Opcode;
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
 
 use crate::{
     CompileError, Result,
-    ir::Label,
     lower::{Abrupt, Control, Finally, Lower},
-    resumable::expr_suspends,
     scope::{ModuleExport, SynthId},
 };
 
@@ -193,15 +193,53 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — private data fields cannot intercept a read or write.
+    // After a successful assignment to this.#x its result is the field value,
+    // including the short-circuit path of a logical assignment.
+    fn returns_assigned_field(&self, expr: &Expression<'a>, ret: &ReturnStatement<'a>) -> bool {
+        let Expression::AssignmentExpression(assign) = expr.without_parentheses() else {
+            return false;
+        };
+        let AssignmentTarget::PrivateFieldExpression(target) = &assign.left else {
+            return false;
+        };
+        let Some(Expression::PrivateFieldExpression(read)) = &ret.argument else {
+            return false;
+        };
+        if !matches!(target.object, Expression::ThisExpression(_))
+            || !matches!(read.object, Expression::ThisExpression(_))
+        {
+            return false;
+        }
+        let refs = &self.analysis.private_refs;
+        let (class, index) = refs[&target.span.start];
+        let field = &self.analysis.classes[class as usize].privates[index as usize];
+        refs[&read.span.start] == (class, index)
+            && !field.is_static
+            && field.kind == crate::scope::PrivateKind::Field
+    }
+
     pub fn statements_non_hoisted(&mut self, statements: &[Statement<'a>]) -> Result<()> {
         let mark = self.mark();
-        for statement in statements {
+        let mut rest = statements.iter();
+        while let Some(statement) = rest.next() {
             let is_deferred_fn = matches!(statement, Statement::FunctionDeclaration(f) if f.body.is_some()
                 && f.scope_id
                     .get()
                     .and_then(|s| self.analysis.function_ids.get(&s))
                     .is_some_and(|fid| self.analysis.deferred_fn_decls.contains(fid)));
-            if hoisted_function(statement).is_none() || is_deferred_fn {
+            if let Statement::ExpressionStatement(expr) = statement
+                && let Some(Statement::ReturnStatement(ret)) = rest.as_slice().first()
+                && self.id != 0
+                && !self.is_resumable()
+                && self.returns_assigned_field(&expr.expression, ret)
+            {
+                let value = self.expr(&expr.expression)?;
+                let prev = self.ir.set_span(Some(ret.span.start));
+                self.abrupt(Abrupt::Return, Some(value))?;
+                self.ir.set_span(prev);
+                rest.next();
+            } else if hoisted_function(statement).is_none() || is_deferred_fn {
                 self.stmt(statement)?;
             }
             self.release(mark);
@@ -619,152 +657,6 @@ impl<'a> Lower<'_, '_, 'a> {
             }
         }
         Ok(())
-    }
-
-    fn switch(&mut self, statement: &SwitchStatement<'a>) -> Result<()> {
-        if let Some(scope) = statement.scope_id.get() {
-            self.enter_scope(scope)?;
-        }
-        let discriminant = self.expr(&statement.discriminant)?;
-        self.reset_completion();
-        let spill_mark = self.spill_mark();
-        let disc_slot = if self.is_resumable()
-            && statement
-                .cases
-                .iter()
-                .any(|c| c.test.as_ref().is_some_and(expr_suspends))
-        {
-            Some(self.spill(discriminant)?)
-        } else {
-            None
-        };
-        let mark = self.mark();
-        let end = self.ir.label();
-        let labels = statement
-            .cases
-            .iter()
-            .map(|_| self.ir.label())
-            .collect::<Vec<_>>();
-        let mut default = end;
-        let mut int_cases: Option<Vec<(i32, Label)>> =
-            if disc_slot.is_none() && statement.cases.len() >= 6 {
-                Some(Vec::with_capacity(statement.cases.len()))
-            } else {
-                None
-            };
-        if let Some(ref mut ic) = int_cases {
-            let mut seen = std::collections::HashSet::with_capacity(statement.cases.len());
-            for (case, &label) in statement.cases.iter().zip(&labels) {
-                if let Some(test) = &case.test {
-                    if let Some(n) = self.numeric_constant(test)
-                        && n.is_finite()
-                        && n.fract() == 0.0
-                        && n >= (i32::MIN as f64)
-                        && n <= (i32::MAX as f64)
-                    {
-                        let iv = n as i32; // normalizes -0.0 to 0, matching ES2024 `===`
-                        if seen.insert(iv) {
-                            ic.push((iv, label));
-                        }
-                    } else {
-                        int_cases = None;
-                        break;
-                    }
-                } else {
-                    default = label;
-                }
-            }
-        }
-        if let Some(mut sorted) = int_cases
-            && sorted.len() >= 6
-        {
-            sorted.sort_by_key(|&(v, _)| v);
-            // Sound ES2024 guard: non-numbers and NaN jump straight to `default` without
-            // invoking `ToPrimitive`/`valueOf` or matching numeric coercions like `"5"`.
-            let ty = self.alloc()?;
-            let num_s = self.alloc()?;
-            self.emit(Opcode::TypeOf, &[ty, discriminant]);
-            self.string(num_s, "number");
-            self.ir.branch(Opcode::JStrictNeq, &[ty, num_s], default);
-            self.ir.branch(Opcode::JStrictNeq, &[discriminant, discriminant], default);
-            self.release(mark);
-            self.emit_switch_bsearch(discriminant, &sorted, default, mark)?;
-        } else {
-            default = end;
-            for (case, &label) in statement.cases.iter().zip(&labels) {
-                if let Some(test) = &case.test {
-                    let disc = if let Some(slot) = disc_slot {
-                        let r = self.alloc()?;
-                        self.load_spill(r, slot)?;
-                        r
-                    } else {
-                        discriminant
-                    };
-                    if let Some(imm) = crate::loops::i8_const_expr(test) {
-                        self.ir.branch(Opcode::JStrictEqI8, &[disc, imm as u8], label);
-                    } else {
-                        let test = self.expr(test)?;
-                        self.ir.branch(Opcode::JStrictEq, &[disc, test], label);
-                    }
-                    self.release(mark);
-                } else {
-                    default = label;
-                }
-            }
-            self.ir.jump(default);
-        }
-        self.release_spill(spill_mark);
-        let names = std::mem::take(&mut self.pending_labels);
-        let depth = self.finalizers.len();
-        self.controls.push(Control {
-            labels: names,
-            break_to: end,
-            continue_to: None,
-            break_finally_depth: depth,
-            continue_finally_depth: depth,
-            unlabeled_break: true,
-        });
-        for (case, label) in statement.cases.iter().zip(labels) {
-            self.ir.bind(label);
-            self.statements_with_type_shadows(&case.consequent)?;
-        }
-        self.controls.pop();
-        self.ir.bind(end);
-        Ok(())
-    }
-
-    fn emit_switch_bsearch(
-        &mut self,
-        disc: u8,
-        cases: &[(i32, Label)],
-        default: Label,
-        mark: u16,
-    ) -> Result<()> {
-        if cases.len() <= 3 {
-            for &(val, lbl) in cases {
-                if let Ok(imm) = i8::try_from(val) {
-                    self.ir.branch(Opcode::JStrictEqI8, &[disc, imm as u8], lbl);
-                } else {
-                    let c = self.alloc()?;
-                    self.number(c, val as f64)?;
-                    self.ir.branch(Opcode::JStrictEq, &[disc, c], lbl);
-                }
-                self.release(mark);
-            }
-            self.ir.jump(default);
-            return Ok(());
-        }
-        let mid = cases.len() / 2;
-        let (mid_val, mid_lbl) = cases[mid];
-        let pivot = self.alloc()?;
-        self.number(pivot, mid_val as f64)?;
-        self.ir.branch(Opcode::JStrictEq, &[disc, pivot], mid_lbl);
-        let left_lbl = self.ir.label();
-        self.ir.branch(Opcode::JLessN, &[disc, pivot], left_lbl);
-        self.release(mark);
-        self.emit_switch_bsearch(disc, &cases[mid + 1..], default, mark)?;
-        self.ir.bind(left_lbl);
-        self.emit_switch_bsearch(disc, &cases[..mid], default, mark)
     }
 
     fn try_statement(&mut self, statement: &TryStatement<'a>) -> Result<()> {
