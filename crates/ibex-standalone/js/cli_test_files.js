@@ -12,6 +12,14 @@ export function init(host, handle) {
     return match ? new RegExp(match[1],match[2]) : new RegExp(value);
   }
   const patterns = list => list == null ? [] : (Array.isArray(list) ? list : [list]).map(pattern);
+  ctx.beginTestSetup = () => {
+    const setup = ctx.testSetup = {};
+    return () => {
+      if (ctx.testSetup !== setup) return;
+      delete ctx.testSetup;
+      setup.resume?.();
+    };
+  };
   ctx.testOptions = () => {
     if (!proc.send || !proc.env.IBEX_TEST_OPTIONS) return {};
     const opts = JSON.parse(proc.env.IBEX_TEST_OPTIONS);
@@ -21,7 +29,7 @@ export function init(host, handle) {
   function reporter(format, stream) {
     const start = now();
     const tap = format === "tap";
-    const counts = {tests:0,failed:0,passed:0,cancelled:0,skipped:0,todo:0,topLevel:0,suites:0};
+    const counts = {__proto__:null,tests:0,failed:0,passed:0,cancelled:0,skipped:0,todo:0,topLevel:0,suites:0};
     let serial = 0, success = true, ended = false;
     const write = str => { if (format) proc.stdout.write(str + "\n"); };
     function send(type,data) {
@@ -156,21 +164,51 @@ export function init(host, handle) {
     return Array.from(entries).sort();
   }
 
-  function run(options = {}, format) {
+  function run(options = {}, format, setup) {
     if (ctx.testOptions().child) throw new Error("Cannot run tests recursively in a test process");
+    const {isolation = "process"} = options;
+    if (isolation !== "none" && isolation !== "process")
+      throw Object.assign(new TypeError("Invalid test isolation"),{code:"ERR_INVALID_ARG_VALUE"});
     const path = modules["node:path"];
-    const cwd = path.resolve(options.cwd || proc.cwd());
-    const files = discover(cwd,options.files);
-    const stream = new modules["node:stream"].Readable({objectMode:true,read() {}});
-    const output = reporter(format,stream);
     const limit = options.concurrency === false ? 1 :
       typeof options.concurrency === "number" ? options.concurrency : Math.max(1,modules["node:os"].availableParallelism()-1);
     if (!Number.isInteger(limit) || limit < 1)
       throw Object.assign(new RangeError("Invalid test concurrency"),{code:"ERR_OUT_OF_RANGE"});
     if (options.timeout != null && !(options.timeout >= 0 && options.timeout <= 2147483647))
       throw Object.assign(new RangeError("Invalid test timeout"),{code:"ERR_OUT_OF_RANGE"});
-    const shared = {only:options.only, timeout:options.timeout,
-      match:patterns(options.testNamePatterns).map(String),skip:patterns(options.testSkipPatterns).map(String)};
+    const stream = new modules["node:stream"].Readable({objectMode:true,read() {}});
+    const selected = () => setup && proc.argv.length > 1 ? proc.argv.slice(1) : options.files;
+    const match = patterns(options.testNamePatterns), skip = patterns(options.testSkipPatterns);
+    const config = {only:options.only,timeout:options.timeout,match,skip};
+    if (isolation === "none") {
+      if (options.env != null)
+        throw Object.assign(new TypeError("options.env is not supported with isolation='none'"),{code:"ERR_INVALID_ARG_VALUE"});
+      if (!ctx.loadTestFile)
+        throw Object.assign(new Error("In-process tests require a native source file"),{code:"ERR_NOT_IMPLEMENTED"});
+      // @ref LLP 0019.003#46-test-runner — start setup inside the new
+      // registration scope, so preloaded hooks apply to all files.
+      config.workerId = 1;
+      proc.env.NODE_TEST_WORKER_ID = "1";
+      void modules["node:test"];
+      const output = reporter(format,stream);
+      async function prepare() {
+        await setup?.(true);
+        const cwd = path.resolve(options.cwd || proc.cwd());
+        const files = selected();
+        if (!setup && Array.isArray(files)) return files.map(file=>path.resolve(cwd,file));
+        return discover(cwd,files);
+      }
+      proc.nextTick(() => {
+        const task = ctx.collectTests(config,output,prepare)
+          .then(()=>output.end(),err=>stream.destroy(err));
+        if (format) handle.watchEntry(task);
+      });
+      return stream;
+    }
+    const cwd = path.resolve(options.cwd || proc.cwd());
+    const files = discover(cwd,selected());
+    const output = reporter(format,stream);
+    const shared = {...config,match:match.map(String),skip:skip.map(String)};
     let cursor = 0;
     async function worker(workerId) {
       while (cursor < files.length) {
@@ -178,7 +216,7 @@ export function init(host, handle) {
         const name = path.relative(cwd,file);
         const start = now();
         const env = {...proc.env,...options.env,NODE_TEST_CONTEXT:"child-v8",
-          IBEX_TEST_OPTIONS:JSON.stringify({...shared,workerId})};
+          NODE_TEST_WORKER_ID:String(workerId),IBEX_TEST_OPTIONS:JSON.stringify({...shared,workerId})};
         await new Promise(resolve => {
           let child, error, received = 0, failed = false;
           function finish(code,signal) {
@@ -219,15 +257,13 @@ export function init(host, handle) {
   }
   ctx.runTests = options => run(options);
 
-  ctx.testCLI = args => {
-    const files = [], execArgv = [], testNamePatterns = [], testSkipPatterns = [];
+  ctx.testCLI = (args,execArgv,setup) => {
+    const testNamePatterns = [], testSkipPatterns = [];
     const options = {execArgv,testNamePatterns,testSkipPatterns};
     let format = "spec";
     try {
       for (let i = 0; i < args.length; i++) {
         const arg = args[i];
-        if (arg === "--") { files.push(...args.slice(i+1)); break; }
-        if (!arg.startsWith("-")) { files.push(arg); continue; }
         const eq = arg.indexOf("=");
         const name = eq < 0 ? arg : arg.slice(0,eq);
         function value() {
@@ -237,26 +273,39 @@ export function init(host, handle) {
         }
         if (name === "--test-name-pattern") testNamePatterns.push(value());
         else if (name === "--test-skip-pattern") testSkipPatterns.push(value());
-        else if (name === "--test-concurrency") options.concurrency = Number(value());
+        else if (name === "--test-concurrency") {
+          const limit = Number(value());
+          options.concurrency = limit === 0 ? undefined : limit;
+        }
         else if (name === "--test-timeout") options.timeout = Number(value());
+        else if (name === "--test-isolation") options.isolation = value();
         else if (name === "--test-reporter") format = value();
         else if (arg === "--test-only") options.only = true;
-        else if (name === "--env-file" || name === "--env-file-if-exists" ||
-                 name === "--loader" || name === "--experimental-loader") {
-          if (eq < 0) execArgv.push(arg,value());
-          else execArgv.push(arg);
-        } else if (name === "-r" || name === "--require" || name === "--import" ||
-                 name === "--conditions" || name === "-C") execArgv.push(name,value());
-        else if (arg === "--enable-source-maps" || arg === "--no-enable-source-maps" ||
-                 arg === "--experimental-import-meta-resolve" || arg === "--no-warnings" || arg === "--pending-deprecation" ||
-                 ctx.requireModuleFlag(arg) !== undefined || arg.startsWith("--unhandled-rejections=")) execArgv.push(arg);
-        else if (arg === "--unhandled-rejections") execArgv.push(arg,value());
         else throw Error("unsupported test option " + arg);
       }
       if (format !== "spec" && format !== "tap") throw Error("unsupported test reporter " + format);
-      if (files.length) options.files = files;
-      run(options,format).on("error",err => { console.error(err); proc.exitCode = 1; }).resume();
+      if (options.isolation && !["none","process"].includes(options.isolation)) {
+        console.error("ibex: invalid value for --test-isolation");
+        proc.exitCode = 9;
+        return;
+      }
     } catch (e) {
+      console.error("ibex: " + e.message);
+      proc.exitCode = 2;
+      return;
+    }
+    let finish;
+    if (options.isolation !== "none") {
+      finish = ctx.beginTestSetup();
+      try { setup(false); }
+      catch (err) { finish(); throw err; }
+    }
+    try {
+      const stream = run(options,format,setup);
+      if (finish) stream.once("end",finish).once("close",finish);
+      stream.on("error",err => { console.error(err); proc.exitCode = 1; }).resume();
+    } catch (e) {
+      finish?.();
       console.error("ibex: " + e.message);
       proc.exitCode = 2;
     }

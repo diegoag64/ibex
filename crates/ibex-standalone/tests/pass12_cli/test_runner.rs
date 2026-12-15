@@ -434,3 +434,254 @@ setTimeout(() => {
     .unwrap();
     contains(&run(&dir, &["bindings.cjs"], 0), &["independent clocks"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn coordinator_preloads_before_discovery_and_waits_for_the_last_child() {
+    let dir = TempDir::new("test_preload_parent");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    write(".env", "IBEX_TEST_MARKER=fromFile\n");
+    write(
+        "prepare.cjs",
+        r#"
+const assert = require('node:assert/strict');
+const {after} = require('node:test');
+assert.ok(module.isPreloading);
+assert.equal(process.env.IBEX_TEST_MARKER,'fromFile');
+assert.equal(globalThis.once,undefined);
+globalThis.once = true;
+if (!process.env.NODE_TEST_CONTEXT) {
+  assert.deepEqual(process.argv.slice(1),['placeholder']);
+  assert.deepEqual(process.execArgv,['--test-concurrency=1','-r','./prepare.cjs','--test',
+    '--require=./prepare.cjs','--env-file=.env','--import','./setup.mjs']);
+  process.env.PARENT_PID = String(process.pid);
+  process.argv.splice(1,1,'suite.cjs');
+  console.log('parent setup');
+  after(()=>console.log('parent teardown'));
+} else {
+  assert.equal(process.ppid,Number(process.env.PARENT_PID));
+  assert.ok(!process.execArgv.includes('--test'));
+  console.log('child setup');
+  after(()=>console.log('child teardown'));
+}
+"#,
+    );
+    write(
+        "setup.mjs",
+        r#"
+import assert from 'node:assert/strict';
+assert.ok(process.env.NODE_TEST_CONTEXT);
+await new Promise(resolve=>setImmediate(resolve));
+globalThis.imported = true;
+console.log('child import');
+"#,
+    );
+    write(
+        "suite.cjs",
+        r#"
+require('node:test')('registered', t => {
+  t.assert.ok(globalThis.once && globalThis.imported);
+  t.assert.equal(t.workerId,1);
+  t.assert.equal(process.env.NODE_TEST_WORKER_ID,'1');
+  console.log('test body');
+});
+"#,
+    );
+    let output = run(
+        &dir,
+        &[
+            "--test-concurrency=1",
+            "-r",
+            "./prepare.cjs",
+            "--test",
+            "--require=./prepare.cjs",
+            "--env-file=.env",
+            "--import",
+            "./setup.mjs",
+            "--",
+            "placeholder",
+        ],
+        0,
+    );
+    let events: Vec<_> = output
+        .lines()
+        .filter(|line| {
+            line.starts_with("parent ") || line.starts_with("child ") || *line == "test body"
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "parent setup",
+            "child setup",
+            "child import",
+            "test body",
+            "child teardown",
+            "parent teardown"
+        ],
+        "{output}"
+    );
+    write("broken.cjs", "throw Error('parent setup failed')");
+    let output = run(&dir, &["--test", "-r", "./broken.cjs", "suite.cjs"], 1);
+    assert!(
+        output.contains("parent setup failed") && !output.contains("registered"),
+        "{output}"
+    );
+}
+
+#[test]
+fn shared_runner_collects_all_suites_before_filtering_and_teardown() {
+    let dir = TempDir::new("test_shared");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "pre.mjs",
+        r#"
+import {before, beforeEach, after} from 'node:test';
+await new Promise(resolve=>setImmediate(resolve));
+globalThis.order = [];
+before(()=>order.push('pre'));
+beforeEach(t=>order.push(t.name));
+after(()=>console.log(order.join(',')));
+"#,
+    );
+    write(
+        "a.cjs",
+        r#"
+const {before,suite,test} = require('node:test');
+before(()=>order.push('a'));
+suite('outer',async()=>{
+  order.push('suite');
+  await new Promise(resolve=>setImmediate(resolve));
+  suite('nested',()=>{
+    test('target', t=>{
+      t.assert.equal(t.filePath,__filename);
+      t.assert.equal(t.workerId,1);
+      t.assert.equal(process.env.NODE_TEST_WORKER_ID,'1');
+      t.assert.equal(globalThis.pid,process.pid);
+      order.push('body');
+    });
+  });
+});
+test('omit',()=>{throw Error('not selected')});
+"#,
+    );
+    write(
+        "b.mjs",
+        r#"
+import {beforeEach,after} from 'node:test';
+globalThis.pid = process.pid;
+order.push('b');
+beforeEach(()=>order.push('both'));
+after(()=>console.log('finished'));
+"#,
+    );
+    let output = run(
+        &dir,
+        &[
+            "--test",
+            "--test-isolation=none",
+            "--test-name-pattern=target",
+            "--import=./pre.mjs",
+            "--test-reporter=tap",
+            "b.mjs",
+            "a.cjs",
+        ],
+        0,
+    );
+    contains(
+        &output,
+        &[
+            "pre,a,suite,b,target,both,body\nfinished\n",
+            "# tests 1\n",
+            "# suites 2\n",
+            "# pass 1\n",
+        ],
+    );
+    assert!(!output.contains("omit"), "{output}");
+    let output = run(&dir, &["--test", "--test-isolation=invalid"], 9);
+    assert!(output.contains("invalid value for --test-isolation"));
+}
+
+#[test]
+fn concurrent_programmatic_runs_attribute_exceptions_and_release_listeners() {
+    let dir = TempDir::new("test_shared_streams");
+    fs::create_dir(dir.path().join("cases")).unwrap();
+    for name in ["first", "second"] {
+        fs::write(
+            dir.path().join(format!("cases/{name}.cjs")),
+            r#"
+const name = require('node:path').basename(__filename,'.cjs');
+globalThis.saved(name,()=>new Promise(resolve=>{
+  setTimeout(()=>{ throw Error(name+' failed') },1);
+  setTimeout(resolve,10);
+}));
+"#,
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.path().join("driver.mjs"),
+        r#"
+import test,{run} from 'node:test';
+import assert from 'node:assert/strict';
+assert.throws(()=>run({files:[],isolation:'invalid'}),{code:'ERR_INVALID_ARG_VALUE'});
+assert.throws(()=>run({files:[],isolation:'none',env:{}}),{code:'ERR_INVALID_ARG_VALUE'});
+const listeners = ()=>['beforeExit','uncaughtException'].map(name=>process.listenerCount(name));
+const original = listeners();
+globalThis.saved = test;
+await Promise.all(['first','second'].map(async name=>{
+  const events = [];
+  for await (const {type,data} of run({cwd:'cases',files:[name+'.cjs'],isolation:'none'})) {
+    if (type==='test:fail') events.push([data.name,data.details.error.message]);
+    if (type==='test:summary') events.push([data.success,data.counts.failed]);
+  }
+  assert.deepEqual(events, [[name,name+' failed'],[false,1]]);
+}));
+assert.deepEqual(listeners(),original);
+console.log('finished');
+"#,
+    )
+    .unwrap();
+    assert_eq!(run(&dir, &["driver.mjs"], 0), "finished\n");
+}
+
+#[cfg(all(unix, feature = "workers"))]
+#[test]
+fn test_loader_aliases_and_files_of_top_level_assertions() {
+    let dir = TempDir::new("test_loader_alias");
+    fs::write(
+        dir.path().join("hook.mjs"),
+        r#"
+import {appendFileSync} from 'node:fs';
+export function initialize() { appendFileSync('calls','x'); }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("check.cjs"),
+        "require('node:assert/strict').equal(process.env.NODE_TEST_WORKER_ID,'1')",
+    )
+    .unwrap();
+    let calls = dir.path().join("calls");
+    for (isolation, loader, expected) in [
+        ("process", "--loader=./hook.mjs", "xx"),
+        ("process", "--experimental-loader=./hook.mjs", "x"),
+        ("none", "--loader=./hook.mjs", ""),
+    ] {
+        fs::write(&calls, "").unwrap();
+        let output = run(
+            &dir,
+            &[
+                "--no-warnings",
+                "--test",
+                "--test-isolation",
+                isolation,
+                loader,
+                "check.cjs",
+            ],
+            0,
+        );
+        contains(&output, &["✔ check.cjs", "ℹ tests 1\n", "ℹ pass 1\n"]);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), expected, "{output}");
+    }
+}

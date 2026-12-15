@@ -62,9 +62,6 @@ fn main() {
         let start = compile_source("globalThis.__ibex_link_source.start();", &CompileOptions::default())
             .expect("compile the source preload entry");
         fs::write(out_dir.join("cli_start.ibc"), start).expect("write source preload entry");
-        let tests = compile_source("globalThis.__ibex_cli_handle._ctx.testCLI(process.argv.slice(2));", &CompileOptions::default())
-            .expect("compile the test runner entry");
-        fs::write(out_dir.join("cli_test_start.ibc"), tests).expect("write test runner entry");
         compile_shim(&out_dir, "js/cli_eval.js", "cli_eval.ibc");
     }
     if env::var_os("CARGO_FEATURE_WASM").is_some() {

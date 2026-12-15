@@ -60,6 +60,7 @@ Run Options:
   --test-name-pattern <re>   Select tests by name with --test
   --test-reporter <format>   Print spec or tap results with --test
   --test-concurrency <n>     Limit concurrent test files with --test
+  --test-isolation <mode>    Run files in separate processes (process) or together (none)
   -r, --require <module>     Require before running native source (repeatable)
   -C, --conditions <name>    Add a package export condition (repeatable)
   --import <module>          Import after all requires and before the entry (repeatable)
@@ -134,6 +135,7 @@ struct RunOpts {
     run_args: Vec<String>,
     preloads: Vec<String>,
     exec_argv: Vec<String>,
+    test_opts: Vec<String>,
     format: ModuleFormat,
     implicit_stdin: bool,
     profile: StubProfile,
@@ -184,14 +186,6 @@ enum CliCommand {
     Run(Box<RunOpts>),
     Build(Box<BuildOpts>),
     Stubs(Vec<String>),
-}
-
-fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
-    if let Some((src, mount)) = raw.split_once('=') {
-        (PathBuf::from(src), Some(mount.to_string()))
-    } else {
-        (PathBuf::from(raw), None)
-    }
 }
 
 fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
@@ -253,8 +247,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         let arg = args[i].as_str();
         let start = i;
         let before = preloads.len();
-        // A file or '-' ends option parsing. An eval option can precede other flags.
-        if source.is_some() && (!matches!(source, Some(RunSource::Eval { .. }))
+        // A file or '-' ends option parsing. Test and eval flags can precede other flags.
+        if source.is_some() && (!matches!(source, Some(RunSource::Eval { .. } | RunSource::Tests))
             || !arg.starts_with('-') || matches!(arg, "-" | "--")) {
             if arg == "--" {
                 run_args.extend(args[i + 1..].iter().cloned());
@@ -267,17 +261,14 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-V" | "--version" => return Ok(CliCommand::Version),
             "-v" => return Ok(CliCommand::NodeVersion),
-            // @ref LLP 0019.003#46-test-runner — the precompiled entry
-            // passes source flags through to each isolated test process.
+            // @ref LLP 0019.003#46-test-runner — keep the parent's exact
+            // flags separate from the runtime flags inherited by children.
             "--test" => {
-                if source.is_some() {
+                if matches!(source, Some(RunSource::Eval { .. })) {
                     return Err("--test cannot be combined with --eval".into());
                 }
                 source = Some(RunSource::Tests);
-                run_args.append(&mut test_opts);
-                run_args.append(&mut preloads);
-                run_args.extend_from_slice(&args[i + 1..]);
-                break;
+                exec_argv.push(arg.to_owned());
             }
             flag if flag.starts_with("--test-") => {
                 test_opts.push(flag.to_owned());
@@ -287,6 +278,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                         .ok_or_else(|| format!("{flag} requires an argument"))?;
                     test_opts.push(value.clone());
                 }
+                exec_argv.extend_from_slice(&args[start..=i]);
             }
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve"
             | "--no-warnings" | "--pending-deprecation" => preloads.push(arg.to_owned()),
@@ -331,6 +323,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                 };
                 if flag == "--input-type" {
                     format = parse_input_type(value)?;
+                } else if matches!(source, Some(RunSource::Tests)) {
+                    return Err("--test cannot be combined with --eval".into());
                 } else {
                     print |= !matches!(flag, "-e" | "--eval");
                     source = Some(RunSource::Eval {
@@ -390,7 +384,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         i += 1;
     }
 
-    if let Some(flag) = test_opts.first() {
+    if !matches!(source, Some(RunSource::Tests)) && let Some(flag) = test_opts.first() {
         return Err(format!("{flag} requires --test"));
     }
     let implicit_stdin = source.is_none() && !std::io::stdin().is_terminal();
@@ -406,6 +400,7 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         run_args,
         preloads,
         exec_argv,
+        test_opts,
         format,
         implicit_stdin,
         profile,
@@ -710,15 +705,14 @@ fn report_vm_error(vm: &Vm, err: &VmError) {
 
 fn execute_run(opts: RunOpts) -> i32 {
     let mut command = None;
-    let mut source_entry = None;
+    let mut source_entry: Option<&Path> = None;
     let mut source_files = Vec::new();
     let js_entry;
     let (ibc_bytes, required_profile, script_label) = match opts.source {
-        RunSource::Tests => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_start.ibc")).to_vec(),
-            StubProfile::Cli,
-            "--test".to_owned(),
-        ),
+        RunSource::Tests => {
+            source_entry = Some(Path::new("."));
+            (loader_start(), StubProfile::Cli, "--test".to_owned())
+        }
         // @ref LLP 0019.003#6-source-loader — a resolve hook may supply
         // a virtual entry. Keep regular files on the bytecode-sniffing path.
         RunSource::File(ref path) if virtual_entry(path, &opts) => {
@@ -870,7 +864,7 @@ fn execute_run(opts: RunOpts) -> i32 {
         .unwrap_or_else(|_| "ibex".to_owned());
     let mut argv = Vec::with_capacity(opts.run_args.len() + 2);
     argv.push(exe_argv0);
-    if !inline && !opts.implicit_stdin {
+    if !inline && !opts.implicit_stdin && !matches!(opts.source, RunSource::Tests) {
         argv.push(script_label);
     }
     argv.extend(opts.run_args);
@@ -925,9 +919,14 @@ fn execute_run(opts: RunOpts) -> i32 {
         return EXIT_RUNTIME_ERROR;
     }
     if let Some(path) = source_entry {
-        if let Err(e) = ibex_standalone::cli_host::install_source_loader_with_preloads(
-            &mut vm, path, &opts.preloads,
-        ) {
+        let result = if matches!(opts.source, RunSource::Tests) {
+            ibex_standalone::cli_host::install_test_loader(
+                &mut vm, &opts.preloads, &opts.exec_argv, &opts.test_opts,
+            )
+        } else {
+            ibex_standalone::cli_host::install_source_loader_with_preloads(&mut vm, path, &opts.preloads)
+        };
+        if let Err(e) = result {
             eprintln!("ibex: failed to install source loader: {e}");
             return EXIT_RUNTIME_ERROR;
         }

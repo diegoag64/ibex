@@ -2,6 +2,14 @@
 
 use super::*;
 
+pub(super) fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
+    if let Some((src, mount)) = raw.split_once('=') {
+        (PathBuf::from(src), Some(mount.to_string()))
+    } else {
+        (PathBuf::from(raw), None)
+    }
+}
+
 pub(super) const FILE_HEAP_BYTES: usize = 256 * 1024 * 1024;
 
 pub(super) fn heap_flag(flag: &str) -> bool {

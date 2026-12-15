@@ -50,7 +50,7 @@ mod wasm;
 #[cfg(feature = "net")]
 mod tcp_ops;
 #[cfg(feature = "builder")]
-pub use source_loader::{install_command_loader, install_source_loader, install_source_loader_with_preloads};
+pub use source_loader::{install_command_loader, install_source_loader, install_source_loader_with_preloads, install_test_loader};
 #[cfg(feature = "sqlite")]
 pub mod sqlite_ops;
 #[cfg(feature = "net")]

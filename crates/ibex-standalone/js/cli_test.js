@@ -12,15 +12,52 @@ export function init(host, handle) {
 // Runner deadlines must keep running while the application clock is stopped.
 const {setTimeout,clearTimeout} = globalThis;
 function createTests(ctx) {
+  // @ref LLP 0019.003#46-test-runner — keep one public module identity.
+  // Each run in this process owns its registration tree, including calls
+  // made through references saved before the run began.
+  const {AsyncLocalStorage} = ctx.modules["node:async_hooks"];
+  const runs = new AsyncLocalStorage();
+  const assertions = new Map();
+  // A timer can throw while another stream also has active tests.
+  // Dispatch through the submitting run before looking up its test.
+  let listeners = 0;
+  const onError = err => runner().onError(err);
+  function listen() {
+    if (++listeners === 1) ctx.proc.on("uncaughtException",onError);
+  }
+  const direct = createRunner(ctx,ctx.testOptions(),assertions,listen);
+  const runner = () => runs.getStore() ?? direct;
+  ctx.collectTests = (config,output,prepare) => {
+    const local = createRunner(ctx,config,assertions,listen,output);
+    listen();
+    return runs.run(local,()=>local.collect(prepare)).finally(()=>{
+      if (--listeners === 0) ctx.proc.removeListener("uncaughtException",onError);
+    });
+  };
+  function entry(suite) {
+    const make = opts => (...args) => runner().register(suite,opts,args);
+    const fn = make({});
+    for (const key of ["skip","todo","only","expectFailure"]) fn[key] = make({[key]:true});
+    return fn;
+  }
+  const test = entry(false), describe = entry(true);
+  for (const key of ["before","beforeEach","afterEach","after"])
+    test[key] = (fn,opts) => runner().hook(key,fn,opts);
+  return Object.assign(test,{test,it:test,describe,suite:describe,run:ctx.runTests,
+    getTestContext:() => runner().context(),mock:ctx.mockTracker(),
+    assert:{register(name,fn) { runner().assertion(name,fn); }}
+  });
+}
+
+function createRunner(ctx,config,customAssertions,listen,output) {
   const {modules,proc} = ctx;
   const {AsyncLocalStorage} = modules["node:async_hooks"];
   const store = new AsyncLocalStorage();
-  const customAssertions = new Map();
   const active = new Set();
-  const config = ctx.testOptions();
   const hooks = () => ({before:[],beforeEach:[],afterEach:[],after:[]});
   const root = {name:"<root>",fullName:"<root>",hooks:hooks(),children:[],limit:1,depth:-1};
-  const file = proc.argv[1];
+  let file = proc.argv[1];
+  const pending = [];
   const now = () => modules["node:perf_hooks"].performance.now();
   const current = () => store.getStore() ?? root;
   const failure = (type, message) => Object.assign(new Error(message), {code:"ERR_TEST_FAILURE",failureType:type});
@@ -86,7 +123,7 @@ function createTests(ctx) {
     constructor(node) { this.#node = node; }
     get name() { return stateOf(this).name; }
     get fullName() { return stateOf(this).fullName; }
-    get filePath() { return file; }
+    get filePath() { return stateOf(this).file; }
     get signal() { return stateOf(this).controller.signal; }
     get passed() { return stateOf(this).passed; }
     get attempt() { return 0; }
@@ -170,6 +207,7 @@ function createTests(ctx) {
     node.interrupt.promise.catch(() => {});
   }
   setup(root,true);
+  root.file = file;
 
   // Suite declarations collect tests eagerly. Hooks run in the registering
   // scope, but receive the current test's context as their argument.
@@ -199,7 +237,11 @@ function createTests(ctx) {
     if (kind === "before" && node.running && !node.suite) {
       const result = invoke(node,node,fn);
       if (result?.then) node.setupTasks.push(Promise.resolve(result).catch(e => recordError(node,e,"hookFailed")));
-    } else node.hooks[kind].push({fn,options});
+    } else {
+      const index = node.hooks[kind].push({fn,options}) - 1;
+      if (node === root && kind === "before")
+        pending.push(runHooks(root,root,kind,false,index));
+    }
     schedule();
   }
   async function runHooks(scope,target,kind,cleanup = false,from = 0) {
@@ -334,33 +376,41 @@ function createTests(ctx) {
   }
 
   function result(node) {
-    const {name,suite,skip,todo,cancelled,duration,messages,tags,error} = node;
+    const {name,suite,skip,todo,cancelled,duration,messages,tags,error,file} = node;
     return {name,suite,skip,todo,cancelled,duration,messages,tags,file,
       expectFailure:node.options.expectFailure,
       error:error && {message:error.message,stack:error.stack,code:error.code,failureType:error.failureType},
       children:node.children.filter(c => !c.hidden).map(result)};
   }
-  let scheduled = false, started = false, afterIndex = 0, emitted = 0;
-  let report;
+  let scheduled = false, afterIndex = 0, emitted = 0;
+  let report = output;
+  function onIdle() {
+    // A promise by itself is not a live handle.
+    for (const node of active) cancel(node,"Promise resolution is still pending but the event loop has already resolved");
+    if (scheduled && !active.size) cancel(root,"test hook never settled");
+  }
+  function onError(err) {
+    const node = current();
+    if (!active.has(node)) throw err;
+    recordError(node,err,"uncaughtException");
+    node.interrupt.reject(err);
+  }
   function schedule() {
+    if (output) return;
+    // A preload can install hooks before any file registers a test.
+    // Root teardown must wait for the entry or the last test child.
+    if (ctx.testSetup && !root.children.length) {
+      ctx.testSetup.resume = schedule;
+      return;
+    }
     if (!report) {
       report = ctx.testReport();
-      proc.on("beforeExit", () => {
-        // A promise by itself is not a live handle. Never report an
-        // abandoned test as a successful zero-test run.
-        for (const node of active) cancel(node,"Promise resolution is still pending but the event loop has already resolved");
-        if (scheduled && !active.size) cancel(root,"test hook never settled");
-      });
+      proc.on("beforeExit",onIdle);
       proc.on("exit", () => {
         if (scheduled || active.size) proc.exitCode = 1;
         report.end();
       });
-      proc.on("uncaughtException", err => {
-        const node = current();
-        if (!active.has(node)) throw err;
-        recordError(node,err,"uncaughtException");
-        node.interrupt.reject(err);
-      });
+      listen();
     }
     if (scheduled) return;
     scheduled = true;
@@ -370,16 +420,23 @@ function createTests(ctx) {
     });
   }
   async function drain() {
-    if (!started) {
-      started = true;
-      await runHooks(root,root,"before");
-    }
+    const first = emitted;
+    // Async suite declarations can register further suites. Finish the
+    // whole tree before applying name filters or running test bodies.
+    for (const task of pending) await task;
+    pending.length = 0;
+    const setupError = root.error;
     while (emitted < root.children.length) {
       const child = root.children[emitted++];
-      if (root.error) cancel(child,root.error,"hookFailed");
+      if (setupError) {
+        child.hidden = !selected(child);
+        recordError(child,setupError,"hookFailed");
+        child.finished = true;
+        child.done.resolve();
+        continue;
+      }
       enqueue(child);
       await child.done.promise;
-      if (!child.hidden) report.add(result(child));
     }
     if (afterIndex < root.hooks.after.length) {
       const from = afterIndex;
@@ -388,7 +445,14 @@ function createTests(ctx) {
     }
     scheduled = false;
     if (emitted < root.children.length || afterIndex < root.hooks.after.length) schedule();
-    if (root.error) { proc.exitCode = 1; console.error(root.error.stack || root.error.message); }
+    for (let i = first; i < emitted; i++) {
+      const child = root.children[i];
+      if (!child.hidden) report.add(result(child));
+    }
+    if (root.error && (!setupError || !root.children.length)) {
+      if (output) report.add({name:root.name,file,error:root.error});
+      else { proc.exitCode = 1; console.error(root.error.stack || root.error.message); }
+    }
   }
 
   function register(parent,suite,overrides,args) {
@@ -403,6 +467,7 @@ function createTests(ctx) {
     const fullName = parent === root ? name : parent.fullName + " > " + name;
     const limit = opts.concurrency === true ? Infinity : opts.concurrency === false ? 1 : opts.concurrency ?? parent.limit;
     const node = {name,fullName,fn:fn || (()=>{}),options:opts,suite,parent,limit,depth:parent.depth+1,
+      file:parent === root ? file : parent.file,
       children:[],hooks:hooks(),setupTasks:[],done:Promise.withResolvers(),
       tags:[...(parent.tags || []),...(opts.tags || [])],timeout:opts.timeout ?? parent.timeout ?? config.timeout,
       only:opts.only,skip:opts.skip,todo:opts.todo,plan:opts.plan};
@@ -413,6 +478,7 @@ function createTests(ctx) {
       try {
         const value = store.run(node, () => node.fn.call(node.context,node.context));
         if (value?.then) node.build = Promise.resolve(value).catch(e => recordError(node,e));
+        if (output && node.build) pending.push(node.build);
       } catch (e) { recordError(node,e); }
     }
     if (parent === root) schedule();
@@ -423,21 +489,37 @@ function createTests(ctx) {
     return node.done.promise;
   }
 
-  function entry(suite) {
-    const make = opts => (...args) => register(current(),suite,opts,args);
-    const fn = make({});
-    for (const key of ["skip","todo","only","expectFailure"]) fn[key] = make({[key]:true});
-    return fn;
+  async function collect(prepare) {
+    scheduled = true;
+    proc.on("beforeExit",onIdle);
+    try {
+      const files = await prepare();
+      for (const [index,path] of files.entries()) {
+        file = path;
+        const before = root.children.length;
+        const name = modules["node:path"].relative(proc.cwd(),path);
+        try { await ctx.loadTestFile(path,index === 0); }
+        catch (error) {
+          register(root,false,{},[name,()=>{throw error;}]);
+          continue;
+        }
+        // A file of top-level assertions is itself a test.
+        if (root.children.length === before) register(root,false,{},[name]);
+      }
+      await drain();
+    } finally {
+      proc.removeListener("beforeExit",onIdle);
+    }
   }
-  const test = entry(false), describe = entry(true);
-  for (const key of Object.keys(root.hooks)) test[key] = (fn,opts) => hook(current(),key,fn,opts);
-  return Object.assign(test,{test,it:test,describe,suite:describe,run:ctx.runTests,
-    getTestContext:() => store.getStore()?.context,
-    mock:ctx.mockTracker(),
-    assert:{register(name,fn) {
+  return {
+    collect,onError,
+    register:(suite,opts,args) => register(current(),suite,opts,args),
+    hook:(key,fn,opts) => hook(current(),key,fn,opts),
+    context:() => store.getStore()?.context,
+    assertion(name,fn) {
       if (typeof name !== "string") throw typeError("name","string",name);
       if (typeof fn !== "function") throw typeError("fn","function",fn);
       customAssertions.set(name,fn);
-    }}
-  });
+    }
+  };
 }

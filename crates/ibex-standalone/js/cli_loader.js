@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval) {
+export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions) {
   const {URL} = globalThis;
   const handle = globalThis.__ibex_cli_handle;
   const ctx = handle._ctx;
@@ -501,10 +501,11 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   };
   handle.runtimeFlags(flags, ctx.loaderPort ? proc.execArgv : inherited);
   const heapMiB = startup.heapMiB;
-  if (command) {
-    proc.execArgv = command.execArgv;
-    proc._eval = command.source;
-    ctx.forkExecArgv = () => proc.execArgv === command.execArgv ? inherited : proc.execArgv;
+  if (command || testArgv) {
+    const explicit = testArgv ?? command.execArgv;
+    proc.execArgv = explicit;
+    if (command) proc._eval = command.source;
+    ctx.forkExecArgv = () => proc.execArgv === explicit ? inherited : proc.execArgv;
   }
   const requireModule = startup.requireModule;
   proc.features = Object.freeze({...proc.features,require_module:requireModule});
@@ -569,6 +570,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function start({requires, loaders, imports}, evaluate, isESM, virtual = false) {
     const dir = proc.cwd();
     importedMain = imports.length > 0 || loaders.length > 0;
+    const finish = importedMain && proc.env.NODE_TEST_CONTEXT === "child-v8"
+      ? ctx.beginTestSetup() : undefined;
     const require = runRequires(requires, dir);
     if (!virtual && !importedMain && !ctx.hookImport &&
         (Module.runMain !== executeUserEntryPoint || hasEntryLoader(entry)))
@@ -594,7 +597,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       return evaluate();
     }
     // An asynchronous failure must stop startup even with live handles.
-    return runImports().catch(err => proc.nextTick(() => { throw err; }));
+    const result = runImports().catch(err => proc.nextTick(() => { throw err; }));
+    return finish ? result.finally(finish) : result;
   }
 
   function link(paths, initializers, mods, asyncFlags, hints) {
@@ -746,9 +750,38 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     };
   }
 
+  // @ref LLP 0019.003#46-test-runner — reuse the application's module
+  // cache. A CLI run without isolation can have a CommonJS main file.
+  if (!command) ctx.loadTestFile = (file,first) => {
+    if (first && !main) entry = file;
+    if (!ctx.hookImport && hasEntryLoader(file)) {
+      requireFile(file,null);
+      return;
+    }
+    return link.importFile(ctx.pathToFileURL(proc.cwd() + "/").href,ctx.pathToFileURL(file).href);
+  };
   link.start = () => {
     const flags = startup;
     startup = undefined;
+    // @ref LLP 0019.003#46-test-runner — Node prepends the effective
+    // loaders to child flags. Only exact spellings are suppressed, so
+    // --loader and --experimental-loader= can initialize differently.
+    if (testOptions) {
+      const normalized = (flags?.loaders ?? []).map(spec=>"--experimental-loader="+spec);
+      const seen = new Set(normalized);
+      const childArgs = normalized.concat(inherited.filter(arg=>!seen.has(arg)));
+      async function preloadImports(dir, specs) {
+        const base = ctx.pathToFileURL(dir + "/").href;
+        for (const spec of specs) await link.importFile(base,spec);
+      }
+      ctx.testCLI(testOptions,childArgs,shared => {
+        const dir = proc.cwd();
+        if (flags?.requires.length) runRequires(flags.requires,dir);
+        // The shared runner executes imports but never starts CLI loaders.
+        if (shared && flags?.imports.length) return preloadImports(dir,flags.imports);
+      });
+      return;
+    }
     if (workerEntry || command) {
       const {source, forcedModule} = workerEntry || command;
       workerEntry = undefined;

@@ -86,7 +86,24 @@ pub fn install_source_loader_with_preloads(
 }
 
 pub(super) fn install(vm: &mut Vm, entry: &Path, preloads: &[String]) -> Result<bool, VmError> {
-    install_inner(vm, entry, preloads, false)
+    install_inner(vm, entry, preloads, Entry::File)
+}
+
+enum Entry<'a> {
+    File,
+    Command,
+    Tests { exec_argv: &'a [String], options: &'a [String] },
+}
+
+/// @ref LLP 0019.003#46-test-runner — the coordinator loads trusted
+/// preload files from the launch directory before discovering tests.
+pub fn install_test_loader(
+    vm: &mut Vm,
+    preloads: &[String],
+    exec_argv: &[String],
+    options: &[String],
+) -> Result<(), VmError> {
+    install_inner(vm, Path::new("."), preloads, Entry::Tests { exec_argv, options }).map(|_| ())
 }
 
 /// @ref LLP 0019.003#6-source-loader — command text belongs to the launch
@@ -113,10 +130,11 @@ pub fn install_command_loader(
         });
     vm.pop_roots(root);
     result?;
-    install_inner(vm, Path::new("."), preloads, true).map(|_| ())
+    install_inner(vm, Path::new("."), preloads, Entry::Command).map(|_| ())
 }
 
-fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) -> Result<bool, VmError> {
+fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>) -> Result<bool, VmError> {
+    let command = matches!(kind, Entry::Command);
     let entry = entry.canonicalize().or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound
             && (!preloads.is_empty() || std::env::var_os("NODE_OPTIONS").is_some())
@@ -166,6 +184,18 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) 
     #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
     let addon = Value::UNDEFINED;
     let addon_root = vm.push_root(addon);
+    let test = if let Entry::Tests { exec_argv, options } = kind {
+        let mut save = |items| {
+            let value = super::alloc_str_array(vm, items).map_err(|_| {
+                vm.pop_roots(root);
+                VmError::OutOfMemory
+            })?;
+            Ok::<_, VmError>(vm.push_root(value))
+        };
+        Some((save(exec_argv)?, save(options)?))
+    } else {
+        None
+    };
     let eval = if command {
         Value::UNDEFINED
     } else {
@@ -175,6 +205,8 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], command: bool) 
     let args = [
         vm.root_at(root), vm.root_at(file_root), vm.root_at(addon_root), vm.root_at(flags_root),
         vm.root_at(info_root), eval,
+        test.map_or(Value::UNDEFINED, |(i, _)| vm.root_at(i)),
+        test.map_or(Value::UNDEFINED, |(_, i)| vm.root_at(i)),
     ];
     let result = run_shim_init(
         vm,
