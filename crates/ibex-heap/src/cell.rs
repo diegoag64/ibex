@@ -230,6 +230,7 @@ pub struct ObjectCell {
 pub struct SmallValueArrayCell {
     pub header: CellHeader, // extra = cap
     pub len: u32,
+    // Holey JS arrays count boxed overwrites here. u32::MAX disables promotion.
     pub pad: u32,
     // followed by `cap` `SmallValue` entries
 }

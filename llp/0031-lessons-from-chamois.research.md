@@ -1,0 +1,135 @@
+# LLP 0031: Lessons from Chamois for numeric JavaScript on Ibex
+
+**Type:** Research
+**Status:** Implemented (2026-12-14)
+**Systems:** VM, AOT, JSON, Benchmarks
+**Author:** Codex
+**Implementer:** Codex
+**Date:** 2026-12-14
+**Related:** LLP 0000, LLP 0001, LLP 0004, LLP 0008, LLP 0021.001, LLP 0026, LLP 0030
+
+## Question
+
+Which differences in [Chamois](https://github.com/tsapeta/chamois/tree/de271d8ed3cd11787fb831ade5429f872c61540a0ff12a8d1e6414d5158df10d) would improve real Exact3 workloads per byte of added code? The baseline is Ibex `a4d78d0`. Both engines run register bytecode without a JIT and can lower selected functions to native C11. Chamois pairs Swift and JS, including React Native. Our primary interface is Rust and Contract. [LLP 0008](0008-chamois-inspired-fast-paths.rfc.md) already delivered nursery JSON allocation and read-only array reductions. This investigation covers newer mechanisms across the runtime, compiler and measurement tools.
+
+## Outcome
+
+Keep the bounded representation transition and the captured-limit AOT specialization. The important interaction is that the hottest sweep can use an unboxed loop only once both operands are dense numeric buffers. Changing just the compiler left the original program near baseline. This is a win for numerical JS on Linux. The canonical applications did not contain that hot loop. See the [measurements](#release-results) for the evidence and the adverse case.
+
+## Evidence and limits
+
+The [M5 Pro table](https://github.com/tsapeta/chamois/blob/de271d8ed3cd11787fb831ade5429f872c61540a0ff12a8d1e6414d5158df10d/README.md#L245-L255) gives Chamois and Ibex 8,417 and 7,516 interpreted, 15,843 and 9,610 AOT. NavierStokes (38,655 / 8,643) and Crypto (21,922 / 8,108) contribute 62% of the AOT log score ratio, computed as their summed log ratios divided by the sum over eight suites. The other six still give Chamois a 1.29× geometric mean. The table omits the exact Ibex revision. These are leads for profiling. Our website uses a different machine and build.
+
+### Array layout
+
+We ran a controlled variant of [V8 v7 NavierStokes](https://github.com/v8/v8/blob/3.29.81/benchmarks/navier-stokes.js#L361-L373) on a Ryzen 5 PRO 6650H, Linux x86-64, Rust release without LTO, GCC 15.3. In one compiled module, select either `new Array(size)` or `new Array()` at all six allocations in reset. Both then execute the original zero-fill loop. Use the standard 128² setup with 20 solver iterations. Start a fresh VM per arm, warm up two updates, then time six updates. Alternate order across 13 pairs on one CPU. Read all six backing kinds and compare the 101,400 final doubles bit for bit outside the timer.
+
+| Storage after eight updates | Interpreter ms/update | AOT ms/update |
+|---|---:|---:|
+| Pre-sized, HoleyValues | 43.72 | 30.06 |
+| Grown, PackedDouble | 36.95 | 19.14 |
+
+All final bits matched. Medians exclude setup. Growth, capacity and GC history differ too. Treat this as an estimate of the opportunity. Automatic conversion has its own costs. [Chamois](https://github.com/tsapeta/chamois/blob/de271d8ed3cd11787fb831ade5429f872c61540a0ff12a8d1e6414d5158df10d/Sources/ChamoisVM/JSVM.swift#L3994-L4058) checks density and numeric contents before changing representation. Test promotion on the original pre-sized code including conversion, memory and failed scans. Preserve holes, NaNs and signed zero. Avoid repeated full scans and changes to observable fuel or failure behavior.
+
+### Compiler coverage
+
+On those [V8 sources](https://github.com/v8/v8/tree/3.29.81/benchmarks), `ibex3c file.js --script --aot-report` marks nine functions in NavierStokes including addFields, lin_solve and project, plus Crypto's am3, as `loop_unspecialized`. A reduced `x[i] += dt * s[i]` loop misses when the bound lives in a captured mutable cell. Copying that bound into a local selects `typed_numeric`. The source rewrite changes semantics if the cell can change. [ArrayLoopOpt](https://github.com/tsapeta/chamois/blob/de271d8ed3cd11787fb831ade5429f872c61540a0ff12a8d1e6414d5158df10d/Sources/ChamoisAOT/ArrayLoopOpt.swift#L108-L175) recognizes more loop shapes, including descending integer loops, with precise exits. Its fast version excludes fuel limits. Try a narrow extension of our own guards and resume paths. Verify a changed bound, aliasing and mid-loop exits. Investigate descending loops separately if they can reuse this machinery.
+
+### Cold initialization
+
+[Chamois](https://github.com/tsapeta/chamois/blob/de271d8ed3cd11787fb831ade5429f872c61540a0ff12a8d1e6414d5158df10d/Sources/ChamoisVM/JSVM.swift#L2709-L2729) defers private inline caches until a fourth call or a loop backedge in mapped code. Ibex already verifies lazily, but allocates at least one 64-byte Pic4 on first invocation. Our TSX dashboard allocated 607 records across 51 functions by completion, including six zero-site functions. These counts put a ceiling on the potential savings. They do not establish any benefit from another branch on the call path.
+
+### JSON prediction
+
+[Chamois](https://github.com/tsapeta/chamois/blob/de271d8ed3cd11787fb831ade5429f872c61540a0ff12a8d1e6414d5158df10d/Sources/CChamoisABI/JSON.c#L1410-L1412) indexes a 1,024-entry key predictor by shape XOR depth times 67. In both Ibex 64-entry predictors, mixing depth with 67 changed median Rust parse time by −3.0% on the 4,096-row J3 payload, +23.7% on the 24-item W5 API payload and +2.9% on flattened J3. Using 16 gave −2.9%, −3.5%, +3.6%. Twenty alternating pairs per comparison, round trips checked. The signs disagree across payloads. Stop here until profiles identify a specific expensive collision.
+
+## Matched Hermes baseline
+
+On the same Linux host, shipping Rust release profile, Clang 18, Hermes 1.0.0 HBC 99, `node bench/run.mjs --cpu 4 --samples 7 --engines hermes,ibex3,ibex3-aot` gave these medians in ms. The harness includes launch overhead for boot.
+
+| Work | Hermes | Ibex | Ibex AOT |
+|---|---:|---:|---:|
+| Empty boot | 9.98 | 5.46 | 4.82 |
+| 512 strings | 7.35 | 5.36 | 5.07 |
+| 1,400 strings | 7.04 | 5.74 | 5.87 |
+| J3 JSON | 4.33 | 2.90 | 2.86 |
+| 16 MiB byte sum | 520 | 145.15 | 12.07 |
+| Counted bit sum | 5.67 | 7.13 | 0.01 |
+
+The dashboard bundled once with esbuild then lowered with Babel for both engines took 33 ms on Hermes and 30 ms interpreted on Ibex (11 alternating runs, CPU 8, matching 3,258 patches and 79,050 HTML bytes). The canonical pre-sized arrays in J1 and J4 hold objects. The dashboard does not request a pre-sized numeric array. Neither makes a case for changing ordinary object allocation. Treat these as regression controls. The counted-loop interpreter deficit above remains a separate problem.
+
+### Isolating the numeric gap
+
+Time from before setup through update eight in fresh processes. Preserve the original solver including its zero-fill loop. The controls change just the six constructor expressions to `new Array(size).fill(null)` (packed values) or `new Array(size).fill(0)` (packed doubles). Compare all six arrays after timing via JSON decoded to 101,400 little-endian doubles. This finite-data check loses the sign of zero, covered separately by semantic tests. Nine alternating runs, CPU 8, same release profile.
+
+| Total ms | Hermes | Ibex | Ibex AOT |
+|---|---:|---:|---:|
+| Original | 280 | 367.51 | 293.61 |
+| Packed values | — | 368.15 | 293.22 |
+| Packed doubles | — | 282.39 | 185.41 |
+
+Removing holes alone buys little. Ibex has no holey double kind. Adding one would touch every reader, snapshot and collector to maintain a new distinction between NaNs and absent properties. Prefer a bounded proof on the existing layout. Only ordinary JS arrays qualify. Typed and externally borrowed backing stores stay outside the transition.
+
+On an instrumented copy, inclusive time in `lin_solve` was 273/369 ms interpreted and 222/294 ms AOT (five medians). The two pressure solves perform 655,360 inner iterations per update. The hot header loads a cell, compares with `<=`, branches and uses `IncDec` for several indices. The copy loops in both solves use strict comparisons. `addFields` and `queryUI` use simpler captured limits and account for about 11 ms combined AOT. `set_bnd` and parts of `project` also load cells inside arithmetic, `advect` branches inside its body, `addPoints` calls user methods and `reset` initializes six arrays. Crypto's `am3` counts down with integer arithmetic. No inference that one optimization covers all these misses.
+
+## Scope after the first blind review
+
+[Astra](reviews/0031-lessons-from-chamois.astra.md), [Fable](reviews/0031-lessons-from-chamois.fable.md) and [Opus in Neon's seat](reviews/0031-lessons-from-chamois.opus.md) agreed on matching Hermes, isolating array encoding, profiling loops and stopping predictor tuning. Fable and Opus are one family. Astra preferred waiting for experiments before the RFCs. The requested sequence instead uses short experimental RFCs with withdrawal criteria. Fable and Opus proposed holey doubles, ruled out above. Opus's Swift toolchain concern only applies to building from source here. The Linux Chamois 0.3.0 binary worked locally, but another permanent comparator would not measure the target.
+
+- Test dense numeric storage and the hot captured-limit loop, separately and together. Keep a practical time-series workload independent of the solver. Require at least 10% less total time on the solver for each change in its intended tier, above paired A/A noise. For the loop, measure the marginal effect after arrays as well as on the existing packed representation. Require a second positive result outside the solver.
+- Reject reproducible losses above 5% on any canonical workload or dashboard after a paired recheck against noise. Reject more than 8 KiB extra runtime text or 32 KiB extra generated text per test app. Require result parity, fuel parity and safe heap behavior. Record negative results.
+- Close JSON pending evidence of costly predictor collisions on independent payloads. Close cold cache deferral pending evidence of a boot bottleneck. Even eliminating all six unused minimum records saves only 384 bytes. Do not add a third comparator, dispatch policy, or global ranking. Local Linux measurements cannot establish mobile parity. Leave runtime fusion, host callbacks, TypeScript wire hints and tail dispatch closed under LLP 0008, LLP 0021.001 and LLP 0030.001.
+
+## Decision before implementation
+
+On pass two [Astra](reviews/0031-lessons-from-chamois.p2.astra.md) supported both experiments with marginal gates. [Fable](reviews/0031-lessons-from-chamois.p2.fable.md) wanted a source-level ceiling before the loop RFC. [Opus for Neon](reviews/0031-lessons-from-chamois.p2.opus.md) supported a conditional loop experiment. The three agreed on joint budgets and independent workloads. Checking the individual concerns found that the canonical counted loop actually uses an unrolled `IncAndJLessN8`, so changing captured limits cannot fix it. No arm64 runner here. This decision concerns the measured Linux build only.
+
+**Source control requested by Fable.** In `lin_solve`, capturing width in a local alone leaves the loop unspecialized. A second diagnostic rewrite replaces the pressure sweep with a zero-based counted loop over `width | 0`, computes each index from its row base plus counter and a local stride of one, and preserves the arithmetic order. This selects the existing typed emitter. Eight alternating AOT runs, medians in ms, all outputs identical.
+
+| Layout | Original | Local limit | Rewritten sweep |
+|---|---:|---:|---:|
+| Pre-sized | 292.59 | 281.31 | 329.39 |
+| Packed double control | 184.98 | 183.85 | 93.28 |
+
+The rewrite loses on the original layout. Only test the second mechanism after testing the first. Both RFCs go to review before implementation as requested. The changes borrow Chamois's proof of numeric storage and broader recognition of counted loops. No Swift dependency or source translation.
+
+### Experiment contract
+
+Use `a4d78d0`, release, Clang 18, CPU 8. Use identical sources, alternate order each round, check outputs after timing, at least eight pairs per arm. Report median times and compare median paired time ratios. A/A with the same binaries in two directories gave 1.2% or less difference on solver medians, and under 1% on the second workloads. Require a second win over 5% and above A/A. The canonical control used eight pairs of the harness artifacts, including process launch for boot. Its largest paired median deviation was 4.32%. Recheck any apparent regression over 5% or loss of Hermes parity. Reject reproducible worsening beyond measured noise on cases already slower than Hermes. Treat internal timers below 20 µs as resolution-limited.
+
+1. [LLP 0031.000](0031.000-dense-numeric-promotion.rfc.md) must save 10% in each tier on unchanged NavierStokes and recover at least 70% of the packed-double control gain. Test [fft.js 4.0.4](https://www.npmjs.com/package/fft.js/v/4.0.4), unmodified source in a CommonJS shim. It creates two pre-sized complex arrays with indexed zero fill. Include construction, 4,096 points, interleaved components `(k % 71) * 0.3125`, 24 forward/inverse pairs, then compare all components. Also check a chart interpolation with pre-sized arrays.
+2. [LLP 0031.001](0031.001-captured-limits-in-numeric-loops.rfc.md) must save another 10% in AOT against the array winner. Test separately on the original VM and on a streaming chart with already packed arrays, described in the RFC. Withdraw if the array change fails or the marginal result fails. Never accept a pair solely for its combined gain.
+
+Apply the regression and text budgets above to the combination too. Allow one prototype and one tuning revision per mechanism, under the repository’s three-round fix limit. Report Hermes ratios separately from the investment thresholds.
+
+### Matched comparison with Chamois
+
+On Linux the [0.3.0 release](https://github.com/tsapeta/chamois/releases/tag/v0.3.0) ran without a Swift installation. Verify the x64 archive against SHA256SUMS, prebuild with `chamois compile nav.js -o nav.chbc` and `chamois build nav.js --aot -o nav`. With the same setup, eight alternating samples, the five medians were 276 ms Hermes, 272.5 ms Chamois, 69 ms Chamois AOT, 364.89 ms baseline Ibex and 290.79 ms Ibex AOT. All five yielded the same SHA-256 of the decoded finite field values, `b9b239ca20ca3d76b6897ec7051ff7c672c5e99414c5ced5f7f88d7cf68ca328`. This answers how much headroom there is locally. Chamois can use different execution guarantees. No rank beyond this particular test follows.
+
+## Sub-RFC panel
+
+[Astra](reviews/0031-lessons-from-chamois.rfcs.astra.md), [Fable](reviews/0031-lessons-from-chamois.rfcs.fable.md) and [Opus for Neon](reviews/0031-lessons-from-chamois.rfcs.opus.md) supported a bounded promotion prototype. They required an alias audit, repeated mixed stores, hard heap limits and independent evidence. Fable correctly identified fft.js's write-once trig table. Do not broaden promotion to it or packed values without future overwrites to pay back the copy. Test the actual repeatedly written output buffers. Require no repeatable >5% slowdown on normal fills and repeated late misses. For the deliberately clustered conversion plus immediate demotion report both absolute latency and memory. Treat repeatable cycling or new failures in the pressure matrix as blockers.
+
+Astra supported a conditional loop prototype, Fable wanted a closer ceiling first, and Opus favored holding without another unmodified user. The census in 0031.001 found none beyond the solver. Judge this as a narrow optimization with no claim of broad adoption. Require the marginal gate, chart result, neutral failed entries and a small extension to existing code. An independent copy of the loop emitter would cost more to review and throw away than the guarded experiment itself. Use the actual prototype to measure the ceiling with all guards. There is no change of design direction requiring another RFC pass.
+
+## Release results
+
+We built the compiler, VM and AOT runtime together with Rust 1.99.1 and Clang 18. Use `cargo build --locked --release -p ibex-compiler-cli -p ibex-cli -p ibex-aot-rt` at each revision. Run `ibex3c work.js -o work.ibc` with `ibex3 work.ibc` and `ibex3c work.js --aot -o work` with its matching runtime archive. Pin the processes to CPU 8. For the solver, omit the benchmark registration and expose a getter for `[dens, dens_prev, u, u_prev, v, v_prev]`. The timed section calls `setupNavierStokes()` once and `runNavierStokes()` eight times. The getter and JSON output run afterward. Use the same sources in all engines. The chart is [in the loop RFC](0031.001-captured-limits-in-numeric-loops.rfc.md#independent-check). The [dashboard](../bench/apps/sloppy-react-dashboard.tsx) uses its own elapsed timer.
+
+In 12 alternating rounds of the 21 canonical workloads, the geometric mean of paired median time ratios moved +0.16% interpreted and −0.84% AOT, excluding three sub-20-µs AOT rows. No individual slowdown reached 5%. A separate 48-pair recheck of J4 schema and J1 two-shape gave −0.37% and +0.36% interpreted, −5.12% and −1.68% AOT. Treat the suite as neutral. The release interpreter grew by 1,200 bytes of text. Executable text grew by 14,848 bytes for NavierStokes, 2,160 for FFT and the dashboard, and 1,264 for the streaming chart (`size`, GNU format).
+
+For the target workloads, 12 alternating rounds on the same CPU. Times are medians in milliseconds. Percentages are medians of paired changes in elapsed time.
+
+| Work | Interpreter before → after | Change | AOT before → after | Change |
+|---|---:|---:|---:|---:|
+| NavierStokes, setup and eight updates | 366.35 → 288.92 | −21.6% | 290.63 → 86.72 | −70.2% |
+| fft.js, setup and 24 round trips | 78.75 → 63.01 | −20.2% | 59.48 → 36.48 | −38.7% |
+| Fixed chart, pre-sized arrays | 21.82 → 15.81 | −27.8% | 21.02 → 12.97 | −38.0% |
+| Streaming chart, already packed | 15.47 → 15.48 | 0.0% | 11.68 → 1.68 | −85.6% |
+| TSX dashboard | 30 → 30 | 0.0% | 28 → 28 | 0.0% |
+
+In these rounds the same solver took 277 ms on Hermes, 272 ms on Chamois and 69 ms on Chamois AOT. Ibex was 1.04× Hermes interpreted and 0.31× Hermes AOT. Both tiers still trailed Chamois on this solver. Each engine produced the same field digest. The [four-way comparison](0031.001-captured-limits-in-numeric-loops.rfc.md#assessment) explains why the combined AOT benefit exceeds either part. Promotion alone recovered over 80% of the packed control's elapsed-time gain in both tiers. The separate FFT improvement supports promotion even without compiler assistance. The compiler's case depends on the pressure sweep and the synthetic chart. No evidence here predicts the frequency of that loop in apps.
+
+The [adverse case](0031.000-dense-numeric-promotion.rfc.md#assessment) costs about 4 ms when eight maximum-size arrays immediately switch to strings. Repeated integer overwrites also cost about 5% more interpreted. Keep the bounded transition for repeatedly overwritten numeric data given the independent time and memory savings. Leave the threshold and maximum length alone until real workloads show a need to move them.
+
+The seven numeric and stress cases emitted identical bytecode and agreed on output and fuel across both revisions and tiers with 10,000-unit AOT steps. At one-unit steps the solver and FFT also matched exactly, spending 7,160,006 and 600,422 units. For a [pre-existing exception in stepped Array.fill](../issues/20261215-small-aot-fuel-steps-can-stall.md), the [loop RFC](0031.001-captured-limits-in-numeric-loops.rfc.md#assessment) separates initialization from the loop under test.

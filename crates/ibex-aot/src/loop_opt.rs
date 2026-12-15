@@ -2,10 +2,42 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — sound fuel-chunked hot-loop specialization
 
-use crate::analyze::{CountedLoop, DecodedOp, Inst, RegSet};
+use crate::analyze::{CountedLoop, DecodedOp, Inst, RegSet, TopTest};
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+
+// @ref LLP 0031.001#recognition-and-exits — keep the captured cell live across the backedge.
+fn top_test(full: &[Inst]) -> Option<(TopTest, u8, u8)> {
+    use DecodedOp::*;
+    let (source, rb) = match full[0].op {
+        GetLength { dst, obj } => (obj, dst),
+        LoadCell { dst, cell } => (cell, dst),
+        _ => return None,
+    };
+    let (ra, limit, body, predicate) = match (full[1].op, full[2].op) {
+        (JLess { a, b, target } | JLessN { a, b, target }, _) => (a, b, target, None),
+        (Le { dst, a, b }, JTrue { cond, target }) if dst == cond => (a, b, target, Some(dst)),
+        _ => return None,
+    };
+    if limit != rb || ra == rb || source == ra || source == rb
+        || predicate.is_some_and(|p| [source, ra, rb].contains(&p))
+    {
+        return None;
+    }
+    let test = match full[0].op {
+        GetLength { .. } if predicate.is_none() => TopTest::Length(source),
+        LoadCell { .. } => TopTest::Cell { source, predicate },
+        _ => return None,
+    };
+    let last = full.last()?.op;
+    let unit = match last {
+        AddI8N { dst, src, imm: 1 } => dst == ra && src == ra,
+        IncDec { dst, old, delta: 1 } => dst == ra && old == ra && matches!(test, TopTest::Cell { .. }),
+        _ => false,
+    };
+    (unit && full.get(test.header_len())?.pc == body).then_some((test, ra, rb))
+}
 
 /// Scan a function's decoded instructions for single-block counted loops ending in `IncAndJLessN`
 /// that can be safely specialized into fuel-chunked vectorized or unboxed native C loops.
@@ -20,38 +52,23 @@ pub fn detect_counted_loops(
     }
 
     for (inc_idx, inst) in insts.iter().enumerate() {
-        // Pattern 1b: top-tested `for (let i = 0; i < obj.length; i++) acc += obj[i]` loop:
-        //   GetLength rb, obj
-        //   JLess/JLessN ra, rb, -> body_pc
-        //   Jmp/Jmp32 -> exit_pc
-        //   body_pc: GetByVal elem, obj, ra
-        //   Add/AddN acc, acc, elem
-        //   AddI8N ra, ra, 1
-        //   Jmp/Jmp32 -> loop_top
+        // Top-tested array length or captured numeric bound.
         if let DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } = inst.op
             && target < inst.pc
             && let Some(&top_idx) = pc_to_idx.get(&target)
             && inc_idx >= top_idx + 5
         {
             let full = &insts[top_idx..inc_idx];
-            if let DecodedOp::GetLength { dst: rb, obj: len_obj } = full[0].op
-                && let DecodedOp::JLess { a: ra, b: rb2, target: body_pc }
-                | DecodedOp::JLessN { a: ra, b: rb2, target: body_pc } = full[1].op
-                && rb2 == rb
-                && body_pc == full[3].pc
+            if let Some((test, ra, rb)) = top_test(full)
                 && let DecodedOp::Jmp { target: exit_pc } | DecodedOp::Jmp32 { target: exit_pc } =
-                    full[2].op
+                    full[test.header_len() - 1].op
                 && pc_to_idx.contains_key(&exit_pc)
-                && let DecodedOp::AddI8N { dst: ra3, src: ra4, imm: 1 } = full[full.len() - 1].op
-                && ra3 == ra
-                && ra4 == ra
-                && ra != rb
-                && len_obj != ra
-                && len_obj != rb
-                && label_pcs.range((target + 1)..=inst.pc).all(|&p| p == body_pc)
+                && exit_pc > inst.pc
+                && label_pcs.range((target + 1)..=inst.pc).all(|&p| p == full[test.header_len()].pc)
             {
-                let inner = &full[3..full.len() - 1];
-                if inner.len() == 2
+                let inner = &full[test.header_len()..full.len() - 1];
+                if let TopTest::Length(len_obj) = test
+                    && inner.len() == 2
                     && let DecodedOp::GetByVal { dst: elem, obj: obj2, key: ra2 } = inner[0].op
                     && obj2 == len_obj
                     && ra2 == ra
@@ -89,8 +106,8 @@ pub fn detect_counted_loops(
                     ra,
                     rb,
                     true,
-                    false,
-                    Some(len_obj),
+                    test.predicate().is_some(),
+                    Some(test),
                 ) {
                     label_pcs.insert(exit_pc);
                     for bi in inner {
@@ -504,7 +521,7 @@ fn analyze_typed_numeric_loop(
     rb: u8,
     inc_at_backedge: bool,
     is_le: bool,
-    top_tested_len_obj: Option<u8>,
+    top_test: Option<TopTest>,
 ) -> Option<CountedLoop> {
     if body.is_empty() || body.len() > 64 {
         return None;
@@ -525,7 +542,7 @@ fn analyze_typed_numeric_loop(
             _ => {}
         }
     }
-    if let Some(len_obj) = top_tested_len_obj {
+    if let Some(TopTest::Length(len_obj)) = top_test {
         arr_map.entry(len_obj).or_insert(false);
     }
     if arr_map.is_empty() || arr_map.len() > 4 || arr_map.contains_key(&ra) || arr_map.contains_key(&rb) {
@@ -564,9 +581,9 @@ fn analyze_typed_numeric_loop(
                     && !arr_map.contains_key(&r_m)
                     && !arr_map.contains_key(&r_fn)
                     && r_m != ra
-                    && (top_tested_len_obj.is_some() || r_m != rb)
+                    && (top_test.is_some() || r_m != rb)
                     && r_fn != ra
-                    && (top_tested_len_obj.is_some() || r_fn != rb)
+                    && (top_test.is_some() || r_fn != rb)
                 {
                     pending_math.insert(r_fn, (u16::from(ic_g), u16::from(ic_p), atom_p));
                     idx += 2;
@@ -613,7 +630,11 @@ fn analyze_typed_numeric_loop(
                     return None;
                 }
             }
-            DecodedOp::Mov { dst, src } => {
+            DecodedOp::IncDec { dst, old: src, delta: 1 }
+            | DecodedOp::Mov { dst, src } => {
+                if matches!(inst.op, DecodedOp::IncDec { .. }) && !matches!(top_test, Some(TopTest::Cell { .. })) {
+                    return None;
+                }
                 if !note_read(src, &arr_map, &written, &mut live_in, &mut all_nums)
                     || !note_write(dst, &arr_map, &mut written, &mut all_nums)
                 {
@@ -672,11 +693,20 @@ fn analyze_typed_numeric_loop(
         return None;
     }
 
-    if top_tested_len_obj.is_some() && live_in.contains(&rb) {
+    // No user code or mutation of the protected header registers. The compiler
+    // may recycle a header temporary after defining it inside the body.
+    if let Some(TopTest::Cell { source, predicate }) = top_test
+        && (!math_calls.is_empty() || written.contains(&ra)
+            || all_nums.contains(&source) || arr_map.contains_key(&source)
+            || predicate.is_some_and(|p| live_in.contains(&p) || arr_map.contains_key(&p)))
+    {
+        return None;
+    }
+    if top_test.is_some() && live_in.contains(&rb) {
         return None;
     }
     live_in.insert(ra);
-    if top_tested_len_obj.is_none() {
+    if top_test.is_none() {
         live_in.insert(rb);
         all_nums.insert(rb);
     }
@@ -693,7 +723,7 @@ fn analyze_typed_numeric_loop(
         rb,
         inc_at_backedge,
         is_le,
-        top_tested_len_obj,
+        top_test,
         arr_regs: arr_map.into_iter().collect(),
         live_in_nums: live_in.into_iter().collect(),
         written_nums: written.into_iter().collect(),

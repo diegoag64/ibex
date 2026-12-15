@@ -632,14 +632,17 @@ IBEX_ALWAYS_INLINE int inline_short_ascii_concat(
     return ibex_try_add_str_fast(vm, cage, a, b, out_val);
 }
 
+int ibex_sample_array_store(VmState *vm, uint8_t *cage, uint8_t *obj, uint32_t st, uint32_t idx, uint64_t vv);
+
 /* Shared fast path for ArrayCell PutByVal on SmallValueArray storage (ek == 1 or ek == 2, idx < len).
  * Caller already checked: (meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u and st_off != 0u.
  * For ek == 2 (HoleyValues), overwriting an existing non-hole slot is always safe; filling a hole
  * or advancing sv_len up to idx + 1 within sv_cap is gated on clean Array.prototype epoch + proto. */
-static inline int inline_arr_sv_put_fast(
-    VmState *vm,
-    uint8_t *cage,
-    const uint8_t *obj,
+#ifndef IBEX_ARRAY_STORE_INLINE
+#define IBEX_ARRAY_STORE_INLINE static inline
+#endif
+IBEX_ARRAY_STORE_INLINE int inline_arr_sv_put_fast(
+    VmState *vm, uint8_t *cage, uint8_t *obj,
     uint16_t ek,
     uint32_t st_off,
     uint32_t idx,
@@ -658,6 +661,9 @@ static inline int inline_arr_sv_put_fast(
             uint32_t cur;
             memcpy(&cur, sva + 16 + (size_t)idx * 4u, 4);
             present = (cur != SV_EMPTY);
+            /* Sample only existing slots. A successful store may replace storage. */
+            if (__builtin_expect((idx & 31u) == 31u && present && vv < FIRST_TAG_BITS, 0))
+                return ibex_sample_array_store(vm, cage, obj, st_off, idx, vv);
         }
         if (!present) {
             if (__builtin_expect(vm->array_push_clean_epoch != vm->proto_epoch, 0)) return 0;

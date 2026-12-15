@@ -12,7 +12,7 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — GNU C11 AOT codegen
 //! @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — liveness-filtered safepoint spills
 
-use crate::analyze::{DecodedOp, FuncAnalysis, RegSet};
+use crate::analyze::{CountedLoop, DecodedOp, FuncAnalysis, RegSet, TopTest};
 use crate::dataview_opt::{
     DataViewOptPlan, emit_dv_decls, emit_dv_entry_reset, emit_dv_header_guard,
     emit_dv_hoisted_call_fast, emit_dv_invalidate, emit_dv_preheader, plan_dataview_opt,
@@ -383,6 +383,18 @@ pub fn emit_function(
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
         emit_ta_preheader(out, &ctx.ta_plan, inst_idx);
+        // @ref LLP 0031.001#recognition-and-exits — a failed guard stays on the
+        // generic backedge. OSR also resumes at the original cell load.
+        let counted = fa.counted_loops.get(&pc);
+        let captured = matches!(counted, Some(CountedLoop::TypedNumericLoop {
+            top_test: Some(TopTest::Cell { .. }), ..
+        }));
+        let emit_loop = |out: &mut String, cl| {
+            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves);
+        };
+        if let Some(cl) = counted && captured {
+            emit_loop(out, cl);
+        }
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
@@ -390,8 +402,8 @@ pub fn emit_function(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
-        if let Some(cl) = fa.counted_loops.get(&pc) {
-            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves);
+        if let Some(cl) = counted && !captured {
+            emit_loop(out, cl);
         }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
     }
