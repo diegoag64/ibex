@@ -72,6 +72,23 @@ fn async_values_arrows_and_rejected_awaits() {
             "7",
         ),
         (
+            r#"async function benchMain() {
+                const log = [];
+                async function run(i) {
+                    log.push(i);
+                    if (i === 0) return;
+                    try {
+                        await i;
+                        if (i === 2) await Promise.reject(i);
+                        log.push(i + 10);
+                    } catch (e) { log.push(e + 20); }
+                }
+                await Promise.all([run(0), run(1), run(2)]);
+                return log.join(",");
+            }"#,
+            "0,1,2,11,22",
+        ),
+        (
             "let x=0;async function f(){try{return await Promise.resolve(4);}finally{x=3;}}async function benchMain(){return (await f())+x;}",
             "7",
         ),
