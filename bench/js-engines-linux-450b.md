@@ -1,12 +1,24 @@
 # JavaScript engines on the 450b
 
-At `8c7c7ccd`, the portable JIT-less release delivered **54.0% more throughput** than the original interpreter on 13 applications. At the same revision, the default JIT delivered **47.6% more throughput** than the ordinary interpreter. [450b measurements](#packed-json-fields-across-the-held-out-applications)
+At `85282876`, the default JIT delivered **48.6% more throughput** than the ordinary interpreter across 13 applications. The portable JIT-less release delivered **54.0% more throughput** than the original interpreter. [450b measurements](#earlier-jit-entry-across-the-held-out-applications)
 
 December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
 
 The integrated JIT delivered **1.007× (0.991–1.025)** the throughput of main at the start of the run across the 17 workloads. It achieved **0.958× (0.915–0.999)** main’s score on standalone V8-v7 RayTrace.
 
 The eight-round follow-up included the Linux heap change that landed during the shootout. At main `ea7f7dde`, the JIT delivered **1.33×** interpreter throughput across all 17 workloads and 1.47× on the original 13 applications. Merging the RayTrace branch with that revision (`f21025df`) gave **0.999× (0.997–1.002)** that main revision’s JIT throughput on the 17 workloads and **1.012× (0.976–1.040)** its RayTrace score across eight additional rotations pinned to CPU 1, the original branch’s RayTrace setting. [Linux heap change](https://github.com/expo/ibex/commit/ea7f7dde74d46ac4cd4b86bc2de24141abddfb29)
+
+## Earlier JIT entry across the held-out applications
+
+Commit `85282876` probes for compiled entry sooner in a hot function with an exception handler. The ordinary interpreter and compiler have identical source inputs to `8c7c7ccd`. We timed both freshly built JIT configurations and the same interpreter in 12 paired rounds, with both hardware threads on the selected core at least 95% idle before each round.
+
+| Throughput comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| Default JIT / ordinary interpreter | 1.486× (1.480–1.490) | 1.348× (1.345–1.351) |
+| BOLT JIT / ordinary interpreter | 1.504× (1.496–1.510) | 1.373× (1.368–1.377) |
+| BOLT JIT / default JIT | 1.012× (1.008–1.016) | 1.018× (1.016–1.020) |
+
+The BOLT and default JITs returned checksum 2,321 in all 48 fixed-work RayTrace processes. BOLT / default throughput was 1.008× (1.000–1.016) by process CPU time and 1.008× (1.000–1.016) by wall time. All 612 application and library launches matched their expected outputs. [Timings and executable hashes](results-js-engines-linux-450b-followup.json)
 
 ## Packed JSON fields across the held-out applications
 
