@@ -1,3 +1,17 @@
+/* @ref LLP 0001#8 — only a local, callable closure can use the regular
+ * frame entry for Function.prototype.call. Keep other targets on their own path. */
+IBEX_ALWAYS_INLINE uint32_t forwarded_closure_id(const VmState *vm, uint64_t target) {
+    if ((target & PTAG_MASK) != PTAG_OBJECT) return UINT32_MAX;
+    const uint8_t *cl = vm->cage_base + (uint32_t)target;
+    if (*cl != CELL_CLOSURE) return UINT32_MAX;
+    uint32_t mod, id;
+    memcpy(&mod, cl + OFF_CL_MOD_ID, 4);
+    memcpy(&id, cl + 4, 4);
+    if (mod != vm->cur_module_id || id >= vm->num_funcs
+        || (vm->funcs[id].flags & FUNC_FLAG_CLASS_CTOR)) return UINT32_MAX;
+    return id;
+}
+
 /* @ref LLP 0007.019#2.2 — the constructor needs the live prototype offset.
  * The compressed object tag is zero, so the slot already holds the offset. */
 IBEX_ALWAYS_INLINE int ctor_proto_offset(
