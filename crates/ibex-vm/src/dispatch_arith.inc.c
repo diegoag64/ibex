@@ -6,7 +6,8 @@
  */
 
     OP_LABEL(OP_MOV, mov) {
-#if defined(IBEX_JIT) && defined(__linux__) && defined(__x86_64__)
+#if (defined(IBEX_JIT) && defined(__linux__) && defined(__x86_64__)) || \
+    (!defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
         /* @ref LLP 0001#3.4 — the inner bound lets Clang unroll four moves.
          * Each move can read the register just written by its predecessor. */
         do {

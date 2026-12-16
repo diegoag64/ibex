@@ -108,6 +108,43 @@ The six performance and super cores averaged 100.0% idle in the two-second sampl
 
 The four added workloads exercise Marked 4.3.0, Mustache 4.2.0, js-yaml 3.14.1 and pako 1.0.11. The application bodies, fixture hashes, verified output sequences, per-launch wall and CPU measurements, and run order are identified in the measurement record. [All measurements](results-js-engines-m6.json)
 
+## JIT-less interpreter follow-up on three M6 minis
+
+The macOS arm64 interpreter now groups consecutive register moves. Across the 13 original applications, the full profile-guided release gained **0.6–0.9%** over individually dispatched moves and **42.6–43.0%** over the original interpreter on three M6 minis. Each cell gives the geometric mean of in-process throughput and a paired 95% interval across 24 rounds. All 13 apps were excluded from profile training. The source and build experiments used Clang 23 and fixed Rust objects. We checked the move change with fresh Cargo release builds as well. The ordinary builds used Apple Clang. [Raw timings, CPU samples, profiles and source patches](results-jitless-m6-dispatch.json)
+
+| Throughput comparison | M6 D | M6 E | M6 F |
+| --- | ---: | ---: | ---: |
+| Grouped moves / individual moves, ordinary release | 0.998× (0.991–1.007) | 0.999× (0.992–1.007) | 1.005× (0.996–1.015) |
+| Grouped moves / individual moves, ordinary repeat | 1.002× (0.999–1.006) | 1.002× (1.001–1.004) | 1.003× (1.001–1.005) |
+| Grouped moves / individual moves, profile-guided | 1.004× (0.997–1.012) | 1.009× (1.002–1.015) | 1.007× (1.000–1.014) |
+| Grouped moves / individual moves, independent repeat | 1.006× (1.004–1.007) | 1.007× (1.005–1.009) | 1.004× (1.001–1.006) |
+| Individual moves / original interpreter, repeat | 1.419× (1.416–1.421) | 1.419× (1.416–1.421) | 1.416× (1.409–1.421) |
+| Grouped moves / original interpreter, repeat | 1.427× (1.424–1.429) | 1.429× (1.427–1.431) | 1.421× (1.413–1.426) |
+| Grouped moves / individual moves, full Cargo rebuilds | 1.007× (1.004–1.009) | 1.006× (1.004–1.008) | 1.009× (1.006–1.012) |
+| Fully rebuilt grouped moves / original interpreter | 1.426× (1.423–1.429) | 1.430× (1.428–1.433) | 1.428× (1.425–1.432) |
+
+The profile-guided repeat ran the original interpreter at `e4126815` with its original bytecode. Both current executables used the shipping compiler's identical bytecode. Every process checked the full output sequence, checksum and iteration count. The initial studies measured CPU idle and thermal conditions before each round. The repeat studies measured idle before and after each complete run. The full Cargo rebuilds used the same Rust profile and separate frontend C profiles. LLVM discarded six Rust functions’ profile counts after reporting control-flow hash mismatches in each release build.
+
+A separate diagnostic counted 17,175,854 transfers from one register move to another across the 13 apps, including 4,370,034 in GraphQL and 3,012,039 in React DOM. In the independent repeat, grouping moves improved GraphQL by 1.7% on mini D, 1.8% on mini E and 1.9% on mini F. A targeted VM test jumps to each interior position in a chain of dependent moves under a one-unit fuel grant.
+
+### Typed-array, property and build comparisons
+
+| Throughput comparison | M6 D | M6 E | M6 F |
+| --- | ---: | ---: | ---: |
+| Typed-array bounds in elements | 0.997× (0.991–1.003) | 0.998× (0.990–1.006) | 1.000× (0.994–1.007) |
+| Typed-array bounds using the absolute byte offset | 0.994× (0.987–1.001) | 1.000× (0.994–1.008) | 0.995× (0.986–1.004) |
+| Small literal load after a typed-array read | 0.997× (0.990–1.005) | 1.001× (0.995–1.008) | 0.998× (0.989–1.006) |
+| Continue cached field reads through the preceding result | 0.993× (0.986–1.001) | 0.991× (0.984–1.000) | 0.996× (0.987–1.004) |
+| Continue cached field reads through the same receiver | 0.992× (0.985–0.998) | 0.993× (0.986–1.001) | 0.996× (0.988–1.003) |
+| Apple linker with 545 profile-ranked symbols | 1.001× (0.991–1.011) | 0.997× (0.990–1.003) | 0.997× (0.987–1.007) |
+| LLVM Mach-O linker | 1.006× (0.997–1.015) | 0.997× (0.990–1.002) | 1.001× (0.993–1.009) |
+| Clang IR-level instrumentation | 0.994× (0.986–1.002) | 0.988× (0.980–0.996) | 0.993× (0.985–1.002) |
+| ExtTSP basic-block placement in the dispatcher | 1.002× (0.994–1.009) | 0.999× (0.992–1.007) | 0.998× (0.989–1.007) |
+
+The release keeps the existing typed-array bounds checks, property-read handlers and profile-guided layout. The private typed-array read path ran 25,987,153 times across MiniSearch, Delaunay/RBush and the protocols workload. The other ten apps recorded zero. All four source variants in the bounds and dispatch comparisons matched Node on 598 typed-array results, including offset views, resizing, detached buffers and floating-point edge cases. The link and compiler comparisons used identical Rust objects. The Apple linker control with the macOS 26.5 SDK reproduced the code section of the shipping SDK build. Clang IR training and frontend training used the same 26 inputs and 32 processes each.
+
+Across all nine studies, the three minis completed 24,648 validated timed processes. The archive includes per-application timings and a separate opcode-transition profile. [Complete measurement archive](results-jitless-m6-dispatch.json)
+
 ## Earlier interpreter and AOT measurements
 
 The original interpreter matrix used Ibex b6e30538 and shorter batches. Fourteen workloads passed all seven interpreters. A separate paired run compared current and original Ibex over the 13 project applications. AOT was measured on the three JSON-heavy project applications.
