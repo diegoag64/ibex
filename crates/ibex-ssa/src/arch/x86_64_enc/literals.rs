@@ -9,6 +9,20 @@ impl X64Asm<'_> {
         self.shared_literal(bits)
     }
 
+    // @ref LLP 0032.002#2.4 — OR can read a shared tag directly. The
+    // caller supplies a dead scratch register for the two-instruction form.
+    pub(in crate::arch) fn or_literal(&mut self, dst: Gpr, bits: u64, scratch: Gpr) {
+        debug_assert_ne!(dst, scratch);
+        if let Some(label) = self.literal(bits)
+            && std::env::var_os("IBEX_JIT_NO_LITERAL_OR").is_none()
+        {
+            self.rip_operand(0x0b, dst, label);
+        } else {
+            self.mov_ri64(scratch, bits);
+            self.or_rr(dst, scratch);
+        }
+    }
+
     fn shared_literal(&mut self, bits: u64) -> Option<Label> {
         let literals = self.buf.x86_literals.as_ref()?;
         if self.buf.active != super::super::Section::Hot {

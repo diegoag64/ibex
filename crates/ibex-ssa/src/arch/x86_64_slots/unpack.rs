@@ -40,8 +40,7 @@ fn root_field_tags(a: &mut X64Asm<'_>, done: crate::arch::Label) {
     let other = a.buf.new_label();
     a.test32_ri(SCR0, SV_TAG_MASK);
     a.jcc(Cc::Ne, not_object);
-    a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-    a.or_rr(SCR0, SCR1);
+    a.or_literal(SCR0, VAL_PTAG_OBJECT, SCR1);
     a.jmp(done);
     a.buf.bind(not_object);
     // Among the seven nonzero tags, only the Smi has both low bits clear.
