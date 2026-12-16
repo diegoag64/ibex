@@ -295,6 +295,69 @@ fn async_values_arrows_and_rejected_awaits() {
 }
 
 #[test]
+fn for_await_distinguishes_step_failures_and_resumes_pending_actions_after_close() {
+    check(
+        r#"async function run(mode) {
+            let i = 0, closed = 0;
+            const it = {
+                [Symbol.asyncIterator]() { return this; },
+                next() {
+                    if (++i === 1) return {value: 1};
+                    if (mode === 0) return {done: true};
+                    if (mode === 1) return Promise.reject(2);
+                    if (mode === 2) return {get value() { throw 3; }};
+                    return {value: 4};
+                },
+                async return() {
+                    await 0;
+                    closed++;
+                    if (mode >= 4) throw 6;
+                    return {done: true};
+                }
+            };
+            async function take() {
+                for await (const x of it) {
+                    if (x === 1) continue;
+                    if (mode === 4) throw 5;
+                    if (mode === 5) break;
+                    return x;
+                }
+                return 1;
+            }
+            let result;
+            try { result = await take(); } catch (e) { result = e; }
+            return result * 10 + closed;
+        }
+        async function benchMain() {
+            const results = [];
+            for (let i = 0; i < 6; i++) results.push(await run(i));
+            return results.join(',');
+        }"#,
+        "10,20,30,41,51,61",
+    );
+}
+
+#[test]
+fn for_await_closes_a_sync_iterator_on_rejected_values_only_while_open() {
+    check(
+        r#"async function benchMain() {
+            let closed = 0, total = 0;
+            for (const done of [false, true]) {
+                const it = {
+                    [Symbol.iterator]() { return this; },
+                    next() { return {done, value: Promise.reject(3)}; },
+                    return() { closed++; return {done: true}; }
+                };
+                try { for await (const x of it) total += x; }
+                catch (e) { total += e; }
+            }
+            return total * 10 + closed;
+        }"#,
+        "61",
+    );
+}
+
+#[test]
 fn for_of_protocol_close_and_iteration_bindings() {
     for (source, expected) in [
         (

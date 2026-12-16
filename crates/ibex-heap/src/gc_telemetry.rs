@@ -187,6 +187,23 @@ pub(crate) unsafe fn scan_cell_pointers_with<V: SlotVisitor>(
     })
 }
 
+/// @ref LLP 0028.001#2.2 — all object scans must preserve promotion order.
+///
+/// # Safety
+/// `p` must point to a live, writable object with `cap` inline slots.
+#[inline(always)]
+pub(crate) unsafe fn scan_object_slots(p: *mut u8, cap: u16, v: &mut impl SlotVisitor) {
+    let obj = p.cast::<ObjectCell>();
+    unsafe {
+        v.visit_ptr(&mut (*obj).overflow);
+        v.visit_ptr(&mut (*obj).proto);
+        let slots = core::slice::from_raw_parts_mut(obj.add(1).cast::<SmallValue>(), cap as usize);
+        for slot in slots {
+            v.visit_small_value(slot);
+        }
+    }
+}
+
 /// Evacuation may skip integer groups. Only snapshot relocation includes surviving
 /// weak entries, which ordinary collection defers to the ephemeron pass.
 ///
@@ -203,19 +220,7 @@ pub(crate) unsafe fn scan_cell_slots<const EVAC: bool, const INCLUDE_WEAK_ENTRIE
     let _ = FLAG_MARKED;
     match hdr.kind().expect("valid cell kind") {
         CellKind::Object => {
-            let obj = unsafe { &mut *(p as *mut ObjectCell) };
-            v.visit_ptr(&mut obj.overflow);
-            v.visit_ptr(&mut obj.proto);
-            let cap = hdr.aux() as usize;
-            let slots = unsafe {
-                core::slice::from_raw_parts_mut(
-                    p.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue,
-                    cap,
-                )
-            };
-            for s in slots {
-                v.visit_small_value(s);
-            }
+            unsafe { scan_object_slots(p, hdr.aux(), v) };
             return Some(crate::cell::object_size(hdr.aux()));
         }
         CellKind::SmallValueArray | CellKind::DictStorage => {

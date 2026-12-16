@@ -65,12 +65,11 @@ fn engine(vm: &mut Vm) -> &mut JitEngine {
         .downcast_mut()
         .unwrap()
 }
-fn training_entry(vm: &mut Vm) -> IbexAotFn {
+fn training_entry(vm: &mut Vm, deferred_predicate: bool) -> IbexAotFn {
     let e = vm.jit_engine_state.as_deref_mut().unwrap().downcast_mut().unwrap();
     let (code, layout) = code();
-    let f = publish(e, &mut vm.heap, 0, code, layout).unwrap();
+    let f = publish(e, &mut vm.heap, 0, code, layout, deferred_predicate).unwrap();
     let t = e.training.live.last().unwrap();
-    t.remaining.set(4);
     t.recipe.borrow_mut().as_mut().unwrap().identity = false;
     vm.modules[0].jit_fns[1] = Some(f);
     f
@@ -92,10 +91,29 @@ fn counts(vm: &mut Vm) -> Vec<u32> {
 }
 
 #[test]
+fn deferred_predicate_counts_the_late_arm_before_republication() {
+    let mut vm = fixture();
+    let entry = training_entry(&mut vm, true);
+    let extended = std::env::var_os("IBEX_JIT_NO_DEFERRED_PROFILE").is_none();
+    let n = if extended { 40 } else { 4 };
+    for i in 0..n {
+        let (input, output) = if i < 4 { (3, 5) } else { (7, 6) };
+        assert_eq!(native(&mut vm, entry, input), output);
+        assert_eq!(vm.modules[0].jit_fns[1].unwrap() as usize, entry as usize);
+    }
+    assert_eq!(counts(&mut vm), [n, n, 4, n - 4, n]);
+    assert_eq!(native(&mut vm, entry, 7), 6);
+    let installed = vm.modules[0].jit_fns[1].unwrap();
+    assert_ne!(installed as usize, entry as usize);
+    assert_eq!(native(&mut vm, installed, 3), 5);
+    assert_eq!(counts(&mut vm), [n, n, 4, n - 4, n]);
+}
+
+#[test]
 fn training_republication_preserves_flags_and_both_code_budget_outcomes() {
     for limited in [false, true] {
         let mut vm = fixture();
-        let p = training_entry(&mut vm);
+        let p = training_entry(&mut vm, false);
         for (input, output) in [(7, 6), (3, 5), (7, 6), (3, 5)] {
             assert_eq!(native(&mut vm, p, input), output);
         }
@@ -144,7 +162,7 @@ fn training_republication_resumes_stale_entries_at_pc_zero_with_exact_fuel() {
         let mut vm = fixture();
         let reference = via(&mut vm);
         assert_eq!(reference.0, Value::from_f64(703.));
-        let p = training_entry(&mut vm);
+        let p = training_entry(&mut vm, false);
         vm.collect_minor().unwrap();
         SAVED.set(Some(p));
         FORWARDS.set(0);
@@ -190,7 +208,7 @@ fn training_republication_resumes_stale_entries_at_pc_zero_with_exact_fuel() {
 #[test]
 fn training_uses_the_live_vm_generation_and_active_module_before_counting() {
     let mut vm = fixture();
-    training_entry(&mut vm);
+    training_entry(&mut vm, false);
     vm.state.vm_ptr = (&mut vm as *mut Vm).cast();
     let mut frame = unsafe { core::mem::zeroed::<CallFrame>() };
     frame.fn_id = 1;

@@ -242,11 +242,15 @@ pub(super) fn compile(
             a.and32_ri(SCR1, SV_TAG_MASK);
             a.cmp32_ri(SCR1, SV_TAG_BOXED_DOUBLE as i32);
             a.jcc(Cc::E, miss);
-            a.mov_rm32(SCR1, REGS, offset(cell));
-            a.mov_mr32_sib(R_CAGE, SCR1, 1, UPVAL_OFF_VALUE as i32, SCR0);
-            // Unpacking cannot miss or collect. Keep both the guest
-            // destination and the mirror current before another exit.
-            call_vm_stub(a, JitStubId::UnpackSv, SCR1);
+            // Keep the tag in SCR1 through the write. Neither expansion
+            // can miss or collect before the guest value and mirror agree.
+            a.mov_rm32(SCR2, REGS, offset(cell));
+            a.mov_mr32_sib(R_CAGE, SCR2, 1, UPVAL_OFF_VALUE as i32, SCR0);
+            if std::env::var_os("IBEX_JIT_NO_CELL_EXPAND").is_none() {
+                cell_index::expand(a, true);
+            } else {
+                call_vm_stub(a, JitStubId::UnpackSv, SCR1);
+            }
             a.mov_mr64(REGS, offset(dst), SCR0);
             if let Some(slot) = scratch(cell) {
                 a.mov_mr64(Gpr::Rsp, slot, SCR0);
@@ -262,8 +266,14 @@ pub(super) fn compile(
                 if fresh.contains(cell) {
                     let slot = scratch(cell)?;
                     if compare
-                        && let Some(end) =
-                            cell_index::compare_fresh(&mut a, body, &labels, i, slot, miss)
+                        && let Some(end) = cell_index::compare_fresh(
+                            &mut a,
+                            body,
+                            &labels,
+                            i,
+                            cell_index::FreshValue::Mirror(slot),
+                            miss,
+                        )
                     {
                         next = end;
                         continue;
@@ -277,6 +287,19 @@ pub(super) fn compile(
             Op::StoreCell { cell, val } if fresh.contains(cell) => {
                 a.mov_rm64(SCR0, REGS, offset(val));
                 if let Some(slot) = scratch(cell) {
+                    if compare
+                        && let Some(end) = cell_index::compare_fresh(
+                            &mut a,
+                            body,
+                            &labels,
+                            i + 1,
+                            cell_index::FreshValue::Store { cell, slot },
+                            miss,
+                        )
+                    {
+                        next = end;
+                        continue;
+                    }
                     a.mov_mr64(Gpr::Rsp, slot, SCR0);
                 }
                 cell_index::pack_store(&mut a, miss);

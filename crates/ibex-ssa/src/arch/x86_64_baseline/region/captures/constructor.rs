@@ -132,7 +132,8 @@ fn captured_selector_rechecks_constructor_and_resumes_getters_once() {
             print(pick(b, 6), pick(new Box(), 7)()[4]);
             Box = orig;
             print(pick(b, 8)()[4]);
-            for (let item of [b, null, 0.25, -0, true, "key", Symbol("s")]) {
+            for (let item of [-268435456, 268435455, b, values, {}, -1, null, undefined,
+                              false, 0.25, -0, 268435456, -268435457, true, "key", Symbol("s")]) {
                 values[1] = item;
                 if (!Object.is(pick(b, 0)()[2], item)) throw 2;
             }
@@ -190,5 +191,9 @@ fn captured_selector_rechecks_constructor_and_resumes_getters_once() {
     if std::env::var_os("IBEX_JIT_NO_CAPTURE_INDEX").is_none() {
         assert!(super::DIRECT_INDEX.get());
         assert_eq!(super::STORED.get() & 2 != 0, stored);
+        assert_eq!(
+            super::STORED.get() & 8 != 0,
+            stored && std::env::var_os("IBEX_JIT_NO_CELL_EXPAND").is_none()
+        );
     }
 }

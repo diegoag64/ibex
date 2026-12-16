@@ -15,7 +15,7 @@ use scalars::Scalars;
 #[derive(Clone, Debug)]
 pub(crate) struct Flag {
     pub(in super::super) first: ValId,
-    target: u32,
+    pub(crate) target: u32,
     receiver: (u32, u32, u16),
     exit: usize,
     fresh: Site,
@@ -484,7 +484,7 @@ pub(in super::super) fn scan_factory(
     let entry = h.blocks.first()?;
     if h.entry_bc_pc != 0
         || !entry.preds.is_empty()
-        || e.uses_ta_cache
+        || e.ta_cache.reserved()
         || std::env::var_os("IBEX_JIT_NO_SCAN_FACTORY").is_some()
     {
         return None;
@@ -704,8 +704,15 @@ impl Flag {
             self.first_method(e, obj, miss, receiver_checked);
         }
         let mut a = X64Asm::new(&mut e.buf);
-        guard_record_budget(&mut a, self.fresh, charge, 5, miss);
-        guard_record_space(&mut a, 128 + 112, miss);
+        // @ref LLP 0032.002#2.4 — no allocation, debit or poll separates
+        // the two predicates. Commit only the steps that actually finish.
+        let count = if scan.as_ref().is_some_and(|s| s.reserve_pair) {
+            2
+        } else {
+            1
+        };
+        guard_record_budget(&mut a, self.fresh, count * charge, 5, miss);
+        guard_record_space(&mut a, count * (128 + 112), miss);
         a.guard_record_calls(2, miss);
         let Kind::Forwarded(plan) = self.project.site.kind else {
             unreachable!()
@@ -713,9 +720,7 @@ impl Flag {
         let Inputs::Arithmetic(arithmetic) = plan.inputs else {
             unreachable!()
         };
-        a.mov_rm64(SCR2, R_VM, VM_OFF_JIT_FNS as i32);
-        a.test_rr(SCR2, SCR2);
-        a.jcc(Cc::E, miss);
+        a.load_record_entries(SCR2, miss);
         for id in [self.target, arithmetic.id, self.project.method.1] {
             a.test_entry(SCR0, SCR2, id);
             a.jcc(Cc::E, miss);

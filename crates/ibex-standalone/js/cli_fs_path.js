@@ -588,13 +588,29 @@ export function init(host, handle, windowsPaths) {
   function packEnvPairs(envObj) {
     if (!envObj || typeof envObj !== "object") return null;
     const out = [];
-    for (const k of Object.keys(envObj)) {
+    const keys = Object.keys(envObj);
+    const seen = getOsInfo().platform === "win32" ? new Set() : null;
+    const unicode = [];
+    if (seen) keys.sort();
+    for (const k of keys) {
+      if (seen) {
+        // Full Unicode uppercasing merges distinct Windows names such as sharp S and SS.
+        if (/^[\x00-\x7f]*$/.test(k)) {
+          const name = k.toUpperCase();
+          if (seen.has(name)) continue;
+          seen.add(name);
+        } else {
+          if (unicode.some(name => host.envNamesEqual(name, k))) continue;
+          unicode.push(k);
+        }
+      }
       if (envObj[k] !== undefined) { out.push(k); out.push(String(envObj[k])); }
     }
     return out;
   }
 
   function spawnSync(cmd, args = [], opts = {}) {
+    if (args && typeof args === "object" && !Array.isArray(args)) opts = args;
     const argv = Array.isArray(args) ? args.map(String) : [];
     const cwd = opts && opts.cwd ? String(opts.cwd) : "";
     const inherit = opts && opts.stdio === "inherit";
@@ -629,6 +645,7 @@ export function init(host, handle, windowsPaths) {
   }
 
   function spawn(cmd, args = [], opts = {}) {
+    if (args && typeof args === "object" && !Array.isArray(args)) opts = args;
     const argv = Array.isArray(args) ? args.map(String) : [];
     const cwd = opts && opts.cwd ? String(opts.cwd) : "";
     const inherit = opts && opts.stdio === "inherit";

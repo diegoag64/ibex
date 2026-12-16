@@ -8,6 +8,7 @@
 
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
 mod cursor;
+mod float;
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
 mod arg_layout;
 use super::{CodeBuf, CompiledCode, Label, Section, TargetArch};
@@ -61,7 +62,7 @@ pub(super) struct X64Emitter<'a> {
     pub(super) val_inst_deopt_uses: Vec<u32>,
     pub(super) val_term_uses: Vec<u32>,
     #[cfg(feature = "jit")] pub(super) field_uses: Vec<u32>,
-    pub(super) uses_ta_cache: bool,
+    pub(super) ta_cache: super::x86_64_stubs::TaCache,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] pub(super) local_visit: Option<super::x86_64_dv::paired::leaf::Entries>,
     #[cfg(feature = "jit")] pub(super) direct_call_stub: Option<Label>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] pub(super) walk_entry: Option<super::x86_64_update::predicate::Entry>,
@@ -79,6 +80,7 @@ pub(super) struct X64Emitter<'a> {
     last_store: Option<(ValId, Gpr, (usize, usize))>,
     #[cfg(feature = "jit")] pub(super) packed_uses: Vec<u32>,
     forward_loads: bool,
+    direct_float: bool,
     pub(super) boxes_first: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] pub(super) early_update: Option<(ValId, Label)>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] pub(super) forwarded_result: Option<(ValId, Label)>,
@@ -89,9 +91,9 @@ pub(super) fn for_body<'a>(hir: &'a HirFunction, lir: &'a LirFunction, capture: 
     let mut buf = CodeBuf::for_x86_64(lir, capture);
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as i32) + (lir.num_fp_stack as i32);
-    let uses_ta_cache = super::x86_64_stubs::needs_ta_cache(hir, lir);
+    let ta_cache = super::x86_64_stubs::ta_cache_plan(hir, lir);
     // Exits record the exact spill base when the 96-byte typed array cache is omitted.
-    let (spill_base_off, fixed_locals) = if uses_ta_cache { (OFF_SPILL_BASE, 216) } else { (-160, 120) };
+    let (spill_base_off, fixed_locals) = if ta_cache.reserved() { (OFF_SPILL_BASE, 216) } else { (-160, 120) };
     let frame_bytes = ((fixed_locals + total_spills * 8 + 15) & !15) + 8;
     let (mut val_inst_deopt_uses, val_term_uses) = hir.value_use_counts();
     for &(_, v) in hir.deopts.iter().flat_map(|d| &d.reg_map) {
@@ -116,7 +118,7 @@ pub(super) fn for_body<'a>(hir: &'a HirFunction, lir: &'a LirFunction, capture: 
         val_term_uses,
         #[cfg(feature = "jit")] field_uses: Vec::new(),
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] argument_layout: None,
-        uses_ta_cache,
+        ta_cache,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] local_visit: None,
         #[cfg(feature = "jit")] direct_call_stub: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] walk_entry: None,
@@ -136,6 +138,7 @@ pub(super) fn for_body<'a>(hir: &'a HirFunction, lir: &'a LirFunction, capture: 
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] unit_resume: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] carry_read: None,
         #[cfg(feature = "jit")] packed_uses: X64Emitter::packed_uses(hir),
+        direct_float: std::env::var_os("IBEX_JIT_NO_DIRECT_FLOAT").is_none(),
         forward_loads: std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_none(),
     }
 }
@@ -237,12 +240,7 @@ impl<'a> X64Emitter<'a> {
         a.add_ri32(SCR0, (fn_id as i32) * (SIZE_FUNC_EXEC_META as i32));
         a.mov_mr64(Gpr::Rbp, OFF_FM_PTR, SCR0);
 
-        if self.uses_ta_cache {
-            a.xor32_rr(SCR1, SCR1);
-            for k in 0..4 {
-                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
-            }
-        }
+        self.ta_cache.invalidate(&mut a);
 
         if nroots > 0 {
             a.mov_rm64(R_ROOTS, R_VM, VM_OFF_JIT_ROOT_SP as i32);
@@ -555,11 +553,8 @@ impl<'a> X64Emitter<'a> {
         a.mov_rm64(Gpr::R11, Gpr::R11, ((id as usize) * 8) as i32);
         a.call_leaf(Gpr::R11, id == JitHelperId::TryAddStrFast);
         a.mov_rm64(R_CAGE, R_VM, VM_OFF_CAGE_BASE as i32);
-        if self.uses_ta_cache && !matches!(id, JitHelperId::SlowBudget) {
-            a.xor32_rr(Gpr::R11, Gpr::R11);
-            for k in 0..4 {
-                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, Gpr::R11);
-            }
+        if !matches!(id, JitHelperId::SlowBudget) {
+            self.ta_cache.invalidate(&mut a);
         }
     }
 
@@ -832,14 +827,7 @@ impl<'a> X64Emitter<'a> {
                 X64Asm::new(&mut self.buf).mov_ri64(SCR0, *bits);
                 self.store_gp(dst, SCR0);
             }
-            HirOp::ConstF64(bits) => {
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_ri64(SCR0, *bits);
-                    a.movq_xmm_gpr(F_SCR0, SCR0);
-                }
-                self.store_fp(dst, F_SCR0);
-            }
+            HirOp::ConstF64(bits) => self.emit_float_constant(dst, *bits),
             HirOp::ConstI32(k) => {
                 X64Asm::new(&mut self.buf).mov_ri32(SCR0, *k);
                 self.store_gp(dst, SCR0);
@@ -965,11 +953,10 @@ impl<'a> X64Emitter<'a> {
                     X64Asm::new(&mut self.buf).mov_ri64(SCR0, bits);
                     self.store_gp(dst, SCR0);
                 } else {
-                    self.load_fp(F_SCR0, *val);
+                    self.float_bits(*val);
                     let ok = self.buf.new_label();
                     {
                         let mut a = X64Asm::new(&mut self.buf);
-                        a.movq_gpr_xmm(SCR0, F_SCR0);
                         a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
                         a.cmp_rr(SCR0, SCR1);
                         a.jcc(Cc::B, ok);
@@ -1246,33 +1233,13 @@ impl<'a> X64Emitter<'a> {
             HirOp::StoreObjOverflowSlot { obj, ov_slot, val, deopt } => {
                 self.emit_store_obj_overflow_slot(*obj, *ov_slot, *val, *deopt);
             }
-            HirOp::F64Neg(v) => {
-                self.load_fp(F_SCR0, *v);
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.movq_gpr_xmm(SCR0, F_SCR0);
-                    a.mov_ri64(SCR1, 1u64 << 63);
-                    // 64-bit xor sign bit
-                    a.buf.emit_bytes(&[0x4C, 0x31, 0xD8]); // xor rax, r11
-                    a.movq_xmm_gpr(F_SCR0, SCR0);
-                }
-                self.store_fp(dst, F_SCR0);
-            }
+            HirOp::F64Neg(v) => self.emit_float_sign(dst, *v, true),
+            HirOp::F64Abs(v) => self.emit_float_sign(dst, *v, false),
             HirOp::F64Sqrt(v) => {
-                self.load_fp(F_SCR0, *v);
-                X64Asm::new(&mut self.buf).sqrtsd(F_SCR0, F_SCR0);
-                self.store_fp(dst, F_SCR0);
-            }
-            HirOp::F64Abs(v) => {
-                self.load_fp(F_SCR0, *v);
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.movq_gpr_xmm(SCR0, F_SCR0);
-                    a.mov_ri64(SCR1, 0x7FFF_FFFF_FFFF_FFFF);
-                    a.and_rr(SCR0, SCR1);
-                    a.movq_xmm_gpr(F_SCR0, SCR0);
-                }
-                self.store_fp(dst, F_SCR0);
+                let reg = self.float_target(dst, F_SCR0);
+                self.load_fp(reg, *v);
+                X64Asm::new(&mut self.buf).sqrtsd(reg, reg);
+                self.store_fp(dst, reg);
             }
             HirOp::F64Floor(v) => {
                 self.emit_f64_floor(dst, *v);

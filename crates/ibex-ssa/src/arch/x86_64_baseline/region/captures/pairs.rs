@@ -366,23 +366,11 @@ impl<'a> Pair<'a> {
 fn reload_cell(a: &mut X64Asm<'_>, cell: u8) {
     #[cfg(test)]
     PACKED.set(PACKED.get() | 4);
-    let other = a.buf.new_label();
-    let done = a.buf.new_label();
     a.mov_rm32(SCR0, REGS, offset(cell));
     a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, UPVAL_OFF_VALUE as i32);
     a.mov32_rr(SCR1, SCR0);
     a.and32_ri(SCR1, SV_TAG_MASK);
-    a.cmp32_ri(SCR1, SV_TAG_SMI as i32);
-    a.jcc(Cc::Ne, other);
-    a.sar32_imm(SCR0, 3);
-    a.cvtsi2sd_r32(F_SCR0, SCR0);
-    a.movq_gpr_xmm(SCR0, F_SCR0);
-    a.buf.bind(done);
-    a.buf.set_section(Section::Far);
-    a.buf.bind(other);
-    call_vm_stub(a, JitStubId::UnpackSv, SCR1);
-    a.jmp(done);
-    a.buf.set_section(Section::Hot);
+    cell_index::expand(a, false);
 }
 
 pub(super) fn pack(a: &mut X64Asm<'_>, fail: Label) {

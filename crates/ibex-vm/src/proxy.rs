@@ -433,6 +433,26 @@ pub fn proxy_apply(
     this_arg: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    match begin_proxy_apply(vm, proxy_ptr, this_arg, args)? {
+        ProxyApply::Done(v) => Ok(v),
+        ProxyApply::Trap([trap, handler, target, this, list]) => vm.call_value(trap, handler, &[target, this, list]),
+    }
+}
+
+pub(crate) enum ProxyApply {
+    /// There is no trap. This is the result of calling the target.
+    Done(Value),
+    /// `[trap, handler, target, thisArgument, argumentsList]`, not yet called.
+    Trap([Value; 5]),
+}
+
+/// The part of `[[Call]]` before the trap runs, including the observable trap lookup.
+pub(crate) fn begin_proxy_apply(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    this_arg: Value,
+    args: &[Value],
+) -> Result<ProxyApply, Value> {
     if !is_callable(vm, Value::from_object(proxy_ptr)) {
         return Err(vm.make_type_error("value is not a function"));
     }
@@ -451,7 +471,7 @@ pub fn proxy_apply(
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         let res = scope.vm().call_value(tv, th, live_args.as_slice());
         live_args.release(&mut scope.vm().heap);
-        return res;
+        return res.map(ProxyApply::Done);
     };
     let h_trap = scope.root(trap);
     let hv_cache = scope.get(h_h);
@@ -497,7 +517,7 @@ pub fn proxy_apply(
     let tv = scope.get(h_t);
     let th = scope.get(h_this);
     let av = scope.get(h_arr);
-    scope.vm().call_value(tr, hv, &[tv, th, av])
+    Ok(ProxyApply::Trap([tr, hv, tv, th, av]))
 }
 
 /// ES2024 §10.5.13 `[[Construct]](argumentsList, newTarget)`

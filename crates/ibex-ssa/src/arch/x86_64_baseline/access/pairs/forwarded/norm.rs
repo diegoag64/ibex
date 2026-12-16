@@ -525,9 +525,7 @@ impl Unit {
             a.jcc(Cc::Ne, miss);
         }
         a.guard_record_calls(2, miss);
-        a.mov_rm64(SCR2, R_VM, VM_OFF_JIT_FNS as i32);
-        a.test_rr(SCR2, SCR2);
-        a.jcc(Cc::E, miss);
+        a.load_record_entries(SCR2, miss);
         for id in [self.arithmetic.id, methods.calls[0].1, methods.calls[1].1] {
             a.test_entry(SCR0, SCR2, id);
             a.jcc(Cc::E, miss);

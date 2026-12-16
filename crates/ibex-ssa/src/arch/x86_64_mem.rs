@@ -835,7 +835,8 @@ impl<'a> X64Emitter<'a> {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] self.try_product_read(obj, key, lbl_done);
-        if self.uses_ta_cache {
+        if self.ta_cache.reserved() {
+            self.ta_cache.before_read(&mut X64Asm::new(&mut self.buf));
             self.load_gp(SCR0, obj);
             self.load_gp(SCR1, key);
             self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::GetByVal, Gpr::Rdi);
@@ -852,13 +853,7 @@ impl<'a> X64Emitter<'a> {
         self.emit_proxy_get_exit(deopt);
         self.load_gp(SCR2, key);
         self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::GetByValSlow, SCR1);
-        if self.uses_ta_cache {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.xor32_rr(SCR1, SCR1);
-            for k in 0..4 {
-                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
-            }
-        }
+        self.ta_cache.invalidate(&mut X64Asm::new(&mut self.buf));
         self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
@@ -887,13 +882,7 @@ impl<'a> X64Emitter<'a> {
         self.load_gp(SCR2, key);
         self.load_gp(SCR3, val);
         self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::PutByValSlow, SCR1);
-        if self.uses_ta_cache {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.xor32_rr(SCR1, SCR1);
-            for k in 0..4 {
-                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
-            }
-        }
+        self.ta_cache.invalidate(&mut X64Asm::new(&mut self.buf));
         self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
@@ -1095,13 +1084,7 @@ impl<'a> X64Emitter<'a> {
             a.mov_ri32(Gpr::Rdx, packed_dst as i32);
         }
         self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::GetByIdSlow, SCR1);
-        if self.uses_ta_cache {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.xor32_rr(SCR1, SCR1);
-            for k in 0..4 {
-                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
-            }
-        }
+        self.ta_cache.invalidate(&mut X64Asm::new(&mut self.buf));
         if let Some((dst_bc_reg, bc_pc, _)) = getter_meta {
             self.emit_check_vm_status_after_helper_ex(deopt, Some(dst_bc_reg), Some(bc_pc), Some(lbl_done));
         } else {

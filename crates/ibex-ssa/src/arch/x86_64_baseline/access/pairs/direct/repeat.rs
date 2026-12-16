@@ -18,7 +18,7 @@ pub(super) fn select(vm: &Vm, module: u32, h: &HirFunction, l: &LirFunction) -> 
         || h.has_exc_handlers
         || !h.blocks.first()?.preds.is_empty()
         || l.num_root_slots > 16
-        || crate::arch::x86_64_stubs::needs_ta_cache(h, l)
+        || crate::arch::x86_64_stubs::ta_cache_plan(h, l).reserved()
     {
         return None;
     }

@@ -8,12 +8,19 @@ use ibex_vm::jit_rt::JitStubId;
 
 #[test]
 fn root_field_decodes_every_tag_and_only_falls_back_for_the_other_six() {
+    check_root_field(false);
+    check_root_field(true);
+}
+
+fn check_root_field(shared: bool) {
     let mut jit = JitEngine::new(Default::default());
     let stubs = build_x86_64_shared_stubs();
     let code = jit.publish_code(&stubs.bytes).unwrap() as *const u8;
     let unpack = code.wrapping_add(stubs.offsets[JitStubId::UnpackSv as usize]);
 
     let mut buf = CodeBuf::new();
+    buf.x86_literals = shared.then(Vec::new);
+    buf.nearby_jumps = true;
     let done = buf.new_label();
     let mut a = X64Asm::new(&mut buf);
     a.push(R_CAGE);
@@ -28,6 +35,11 @@ fn root_field_decodes_every_tag_and_only_falls_back_for_the_other_six() {
     a.ret();
 
     let (bytes, _) = buf.finish().unwrap();
+    // OR RAX, [RIP + disp32] must still reach the tag after branch shortening.
+    assert_eq!(
+        bytes.windows(3).any(|w| w == [0x48, 0x0b, 0x05]),
+        shared && std::env::var_os("IBEX_JIT_NO_LITERAL_OR").is_none()
+    );
     let entry = jit.publish_code(&bytes).unwrap();
     type Decode = unsafe extern "C" fn(u32, *const u64, &mut u32, *const u8) -> u64;
     // SAFETY: the fragment consumes the four SysV arguments above, restores
@@ -52,6 +64,7 @@ fn root_field_decodes_every_tag_and_only_falls_back_for_the_other_six() {
     for value in [
         SmallValue::from_object(ptr),
         SmallValue::from_object(HeapPtr32::new(64)),
+        SmallValue::from_object(HeapPtr32::new(0xffff_fff8)),
         SmallValue::from_string(ptr),
         SmallValue::from_bigint(ptr),
         SmallValue::from_cell(ptr),
