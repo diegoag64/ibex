@@ -28,6 +28,22 @@ fn eval_str(src: &str) -> String {
 }
 
 #[test]
+fn string_trim_aliases_share_the_canonical_functions() {
+    let result = eval_str(
+        r#"
+        const p = String.prototype;
+        return p.trimLeft === p.trimStart && p.trimRight === p.trimEnd
+            && p.trimLeft.name === "trimStart" && p.trimRight.name === "trimEnd"
+            && !Object.getOwnPropertyDescriptor(p, "trimLeft").enumerable
+            && !Object.getOwnPropertyDescriptor(p, "trimRight").enumerable
+            && "  item\n".trimLeft() === "item\n"
+            && "  item\n".trimRight() === "  item";
+        "#,
+    );
+    assert_eq!(result, "true");
+}
+
+#[test]
 fn truthiness_of_immediates_and_neighboring_tags() {
     let result = eval_str(
         r#"
