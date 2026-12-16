@@ -120,8 +120,22 @@ fn purge_allocator_pages() {
     }
 }
 
+fn reset_event_loop(vm: &mut Vm, install_signals: bool) {
+    EVENT_LOOP.with(|el| el.borrow_mut().reset());
+    let intr = vm.interrupt_handle().cloned().unwrap_or_else(|| {
+        let h = ibex_vm::InterruptHandle::new();
+        vm.set_interrupt_handle(Some(h.clone()));
+        h
+    });
+    if install_signals && !cfg!(windows) {
+        attach_signal_bridge(EVENT_LOOP.with(|el| el.borrow().sender()), intr);
+    }
+}
+
 /// Handle returned by [`install_cli_host`] or [`attach_restored_cli_host`].
 pub struct CliHostHandle {
+    #[cfg(windows)]
+    _signals: Option<windows_console::SignalBridge>,
     root_idx: usize,
     #[cfg_attr(not(feature = "net"), allow(dead_code))]
     http_server_root_idx: Option<usize>,
@@ -140,8 +154,17 @@ impl Drop for CliHostHandle {
 }
 
 impl CliHostHandle {
-    fn new(root_idx: usize, http_server_root_idx: Option<usize>) -> Self {
+    fn new(root_idx: usize, http_server_root_idx: Option<usize>, _install_signals: bool) -> Self {
         Self {
+            #[cfg(windows)]
+            _signals: if _install_signals {
+                EVENT_LOOP.with(|el| {
+                    let el = el.borrow();
+                    el.console.attach_signals(el.sender())
+                })
+            } else {
+                None
+            },
             root_idx,
             http_server_root_idx,
             idle_since: Cell::new(None),
@@ -423,19 +446,7 @@ fn attach_restored_cli_host_inner(
     CLI_ARGV.with(|cell| *cell.borrow_mut() = argv);
     START_INSTANT.with(|cell| *cell.borrow_mut() = Some(Instant::now()));
     EXPLICIT_EXIT.with(|cell| *cell.borrow_mut() = None);
-    let tx = EVENT_LOOP.with(|el| {
-        let mut el = el.borrow_mut();
-        el.reset();
-        el.sender()
-    });
-    let intr = vm.interrupt_handle().cloned().unwrap_or_else(|| {
-        let h = ibex_vm::InterruptHandle::new();
-        vm.set_interrupt_handle(Some(h.clone()));
-        h
-    });
-    if install_signals {
-        attach_signal_bridge(tx, intr);
-    }
+    reset_event_loop(vm, install_signals);
     if let Some(sink) = output_sink {
         vm.host_env.console = Some(HostConsole::new(move |level, msg| {
             let is_err = matches!(level, ConsoleLevel::Warn | ConsoleLevel::Error);
@@ -476,7 +487,11 @@ fn attach_restored_cli_host_inner(
     vm.call_value(refresh_fn, Value::UNDEFINED, &[])
         .map_err(|exc| VmError::Thrown(vm.format_value(exc)))?;
     vm.sync_state_from_heap();
-    Ok(CliHostHandle::new(root_idx, http_server_root_idx))
+    Ok(CliHostHandle::new(
+        root_idx,
+        http_server_root_idx,
+        install_signals,
+    ))
 }
 
 fn inflate_shim_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
@@ -671,12 +686,14 @@ fn install_cli_host_inner(
     lockdown: bool,
     mode: InstallMode,
 ) -> Result<CliHostHandle, VmError> {
+    // Snapshot evaluation never pumps the event loop. Restore rebinds the listeners.
+    let capturing = cfg!(windows) && matches!(mode, InstallMode::Snapshot { .. });
     let (embedded, windows_paths) = match mode {
         InstallMode::Native => (None, cfg!(windows)),
         InstallMode::Embedded(config) => (Some(config), cfg!(windows)),
         InstallMode::Snapshot { windows_paths } => (None, windows_paths),
     };
-    let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
+    let install_signals = !capturing && embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
     EMBEDDED_CONFIG.with(|cell| *cell.borrow_mut() = embedded);
@@ -690,19 +707,7 @@ fn install_cli_host_inner(
     CLI_ARGV.with(|cell| *cell.borrow_mut() = argv);
     START_INSTANT.with(|cell| *cell.borrow_mut() = Some(Instant::now()));
     EXPLICIT_EXIT.with(|cell| *cell.borrow_mut() = None);
-    let tx = EVENT_LOOP.with(|el| {
-        let mut el = el.borrow_mut();
-        el.reset();
-        el.sender()
-    });
-    let intr = vm.interrupt_handle().cloned().unwrap_or_else(|| {
-        let h = ibex_vm::InterruptHandle::new();
-        vm.set_interrupt_handle(Some(h.clone()));
-        h
-    });
-    if install_signals {
-        attach_signal_bridge(tx, intr);
-    }
+    reset_event_loop(vm, install_signals);
     if let Some(sink) = output_sink {
         vm.host_env.console = Some(HostConsole::new(move |level, msg| {
             let is_err = matches!(level, ConsoleLevel::Warn | ConsoleLevel::Error);
@@ -914,7 +919,11 @@ fn install_cli_host_inner(
         install_tui_global(vm, mod_id)?;
     }
     vm.sync_state_from_heap();
-    Ok(CliHostHandle::new(root_idx, http_server_root_idx))
+    Ok(CliHostHandle::new(
+        root_idx,
+        http_server_root_idx,
+        install_signals,
+    ))
 }
 
 fn dispatch_cli_host(

@@ -3,9 +3,9 @@ use super::event_loop::HostEvent;
 use std::cell::Cell;
 use std::io;
 use std::os::windows::io::AsRawHandle;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED};
@@ -22,7 +22,76 @@ use windows_sys::Win32::System::IO::CancelSynchronousIo;
 const INACTIVE: u64 = u64::MAX;
 static EXIT_MODE: AtomicU64 = AtomicU64::new(INACTIVE);
 
-unsafe extern "system" fn restore_on_control(_: u32) -> i32 {
+// Raw input and signal delivery share a callback but have independent lifetimes.
+// Never hold the routing lock while calling SetConsoleCtrlHandler.
+struct ControlHandler;
+static USERS: Mutex<usize> = Mutex::new(0);
+
+impl ControlHandler {
+    fn acquire() -> Option<Self> {
+        let mut users = USERS.lock().unwrap();
+        if *users == 0 && unsafe { SetConsoleCtrlHandler(Some(on_control), 1) } == 0 {
+            return None;
+        }
+        *users += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for ControlHandler {
+    fn drop(&mut self) {
+        let mut users = USERS.lock().unwrap();
+        *users -= 1;
+        if *users == 0 {
+            unsafe { SetConsoleCtrlHandler(Some(on_control), 0) };
+        }
+    }
+}
+
+#[derive(Default)]
+struct Watches {
+    interrupt: AtomicBool,
+    ctrl_break: AtomicBool,
+}
+
+static ROUTES: Mutex<Vec<(Arc<Watches>, Sender<HostEvent>)>> = Mutex::new(Vec::new());
+
+pub(super) struct SignalBridge {
+    watches: Arc<Watches>,
+    _handler: ControlHandler,
+}
+
+impl Drop for SignalBridge {
+    fn drop(&mut self) {
+        ROUTES
+            .lock()
+            .unwrap()
+            .retain(|(watches, _)| !Arc::ptr_eq(watches, &self.watches));
+    }
+}
+
+fn deliver(event: u32) -> bool {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    let Ok(routes) = ROUTES.lock() else {
+        return false;
+    };
+    let Some((watches, tx)) = routes.last() else {
+        return false;
+    };
+    let name = match event {
+        CTRL_C_EVENT if watches.interrupt.load(Ordering::Acquire) => "SIGINT",
+        CTRL_BREAK_EVENT if watches.ctrl_break.load(Ordering::Acquire) => "SIGBREAK",
+        _ => return false,
+    };
+    tx.send(HostEvent::Signal(name)).is_ok()
+}
+
+// @ref LLP 0019#102-implemented--measured-results-2026-12-06-macos-arm64 — console control delivery
+// Queue watched events before restoring raw mode. Only the VM thread runs JS.
+unsafe extern "system" fn on_control(event: u32) -> i32 {
+    if deliver(event) {
+        return 1;
+    }
     let mode = EXIT_MODE.load(Ordering::Acquire);
     if mode != INACTIVE {
         unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode as u32) };
@@ -173,7 +242,8 @@ fn read_console(tx: Sender<HostEvent>, commands: Receiver<ReadCommand>, reading:
 #[derive(Default)]
 pub(super) struct Console {
     saved_mode: Option<u32>,
-    handler: bool,
+    raw_handler: Option<ControlHandler>,
+    watches: Arc<Watches>,
     reader: Option<Reader>,
     watch: Cell<Option<ResizeWatch>>,
 }
@@ -197,6 +267,24 @@ pub(super) fn size() -> Option<(u16, u16)> {
 }
 
 impl Console {
+    pub fn attach_signals(&self, tx: Sender<HostEvent>) -> Option<SignalBridge> {
+        let handler = ControlHandler::acquire()?;
+        ROUTES.lock().unwrap().push((self.watches.clone(), tx));
+        Some(SignalBridge {
+            watches: self.watches.clone(),
+            _handler: handler,
+        })
+    }
+
+    pub fn watch_signal(&self, name: &str, active: bool) {
+        match name {
+            "SIGINT" => self.watches.interrupt.store(active, Ordering::Release),
+            "SIGBREAK" => self.watches.ctrl_break.store(active, Ordering::Release),
+            "SIGWINCH" => self.watch_resize(active),
+            _ => {}
+        }
+    }
+
     pub fn start_reader(&mut self, tx: &Sender<HostEvent>) -> bool {
         let mut mode = 0;
         if unsafe { GetConsoleMode(io::stdin().as_raw_handle(), &mut mode) } == 0 {
@@ -242,11 +330,11 @@ impl Console {
                 {
                     return false;
                 }
-                if unsafe { SetConsoleCtrlHandler(Some(restore_on_control), 1) } == 0 {
+                self.raw_handler = ControlHandler::acquire();
+                if self.raw_handler.is_none() {
                     EXIT_MODE.store(INACTIVE, Ordering::Release);
                     return false;
                 }
-                self.handler = true;
             }
             let mode = original & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
             // Older consoles may reject virtual terminal key sequences.
@@ -260,10 +348,9 @@ impl Console {
         {
             self.saved_mode = None;
         }
-        if self.saved_mode.is_none() && self.handler {
-            unsafe { SetConsoleCtrlHandler(Some(restore_on_control), 0) };
+        if self.saved_mode.is_none() && self.raw_handler.is_some() {
             EXIT_MODE.store(INACTIVE, Ordering::Release);
-            self.handler = false;
+            self.raw_handler = None;
         }
         // An outstanding ReadConsoleW keeps the line discipline it began with.
         if let Some(reader) = &self.reader {
