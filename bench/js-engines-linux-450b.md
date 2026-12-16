@@ -8,6 +8,18 @@ The integrated JIT delivered **1.007× (0.991–1.025)** the throughput of main 
 
 The eight-round follow-up included the Linux heap change that landed during the shootout. At main `ea7f7dde`, the JIT delivered **1.33×** interpreter throughput across all 17 workloads and 1.47× on the original 13 applications. Merging the RayTrace branch with that revision (`f21025df`) gave **0.999× (0.997–1.002)** that main revision’s JIT throughput on the 17 workloads and **1.012× (0.976–1.040)** its RayTrace score across eight additional rotations pinned to CPU 1, the original branch’s RayTrace setting. [Linux heap change](https://github.com/expo/ibex/commit/ea7f7dde74d46ac4cd4b86bc2de24141abddfb29)
 
+## JIT throughput over the portable JIT-less release
+
+The 450b ran the default JIT, the BOLT JIT and the PGO + BOLT JIT-less release in the same 12 rounds. These executables match the archived release hashes. Main at `9f523645` has the same Linux interpreter and JIT dispatcher inputs as the timed revisions. Every application used each launch order twice, on a core with both SMT siblings at least 95% idle before the round.
+
+| Throughput comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| Default JIT / portable JIT-less | 1.434× (1.424–1.442) | 1.291× (1.283–1.298) |
+| BOLT JIT / portable JIT-less | 1.450× (1.443–1.456) | 1.310× (1.305–1.314) |
+| BOLT JIT / default JIT | 1.011× (1.008–1.014) | 1.015× (1.010–1.019) |
+
+All 612 processes passed their sequence, checksum and iteration-count checks. The intervals resample paired rounds. [Per-workload throughput, timings and executable hashes](results-js-engines-linux-450b-followup.json)
+
 ## Earlier JIT entry across the held-out applications
 
 Commit `85282876` probes for compiled entry sooner in a hot function with an exception handler. The ordinary interpreter and compiler have identical source inputs to `8c7c7ccd`. The later macOS arm64 change in `60dbafd7` produced identical preprocessed dispatchers for the 450b interpreter and JIT. We timed both freshly built JIT configurations and the same interpreter in 12 paired rounds, with both hardware threads on the selected core at least 95% idle before each round.
