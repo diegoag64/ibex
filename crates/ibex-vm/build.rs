@@ -290,6 +290,20 @@ fn main() {
             configure_common(&mut helpers, "-O3");
             build.objects(helpers.compile_intermediates());
         } else {
+            // @ref LLP 0001#3.4 — keep indirect dispatch sites distinct on Apple Silicon.
+            const KEEP_TAILS: &str = "-mllvm=-enable-tail-merge=false";
+            const DUP_INDIRECT: &str = "-mllvm=-tail-dup-indirect-size=32";
+            if compiler.is_like_clang()
+                && target_triple == "aarch64-apple-darwin"
+                && opt_level == "3"
+                && env::var_os("CARGO_FEATURE_JIT").is_none()
+                && pgo_gen.is_none()
+                && pgo_use.is_none()
+                && build.is_flag_supported(KEEP_TAILS).unwrap_or(false)
+                && build.is_flag_supported(DUP_INDIRECT).unwrap_or(false)
+            {
+                build.flag(KEEP_TAILS).flag(DUP_INDIRECT);
+            }
             add_helpers(&mut build);
         }
         build.compile("ibex_dispatch");

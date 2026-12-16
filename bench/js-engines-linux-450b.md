@@ -58,6 +58,44 @@ A clean rebuild through `scripts/build-pgo.sh --bolt` delivered **1.478× (1.460
 
 The 450b PGO series used 14 rounds. The three assigned threads and their SMT siblings met the 90% pre-round idle criterion in 0 of those rounds. The independent rebuild run selected CPU 3 by sampling available cores before timing. Its two sibling threads met that criterion in 2 of eight rounds. The M6 series used 24 rounds. Each application and each round received equal weight. The 95% intervals resample complete rounds. [Individual process measurements, build hashes and host observations](results-js-engines-linux-450b-followup.json)
 
+### JIT-less interpreter dispatch on Apple Silicon
+
+The macOS arm64 JIT-less release can keep more indirect dispatch branches at distinct addresses by disabling tail merging and raising LLVM’s indirect tail-duplication limit to 32 instructions. We timed the release built through Cargo against the previous release from the same compiler. The three M6 minis used 24 paired rounds per comparison and the M1 Max used 16. Every process checked the full application output sequence. Both new Mac binaries passed 83 conformance cases, 107 Test262-core cases, five real-library tests and the 83-case GC-stress run.
+
+| Host | C compiler | Throughput vs. previous release, 13 apps | Throughput vs. original `e4126815` |
+| --- | --- | ---: | ---: |
+| M6 F | Apple Clang 21.0.0 | 1.011× (1.009–1.014) | 1.376× (1.372–1.379) |
+| M6 D | Apple Clang 21.0.0 | 1.008× (0.999–1.016) | 1.369× (1.354–1.384) |
+| M6 F | Homebrew Clang 23.1.6 | 1.019× (1.013–1.024) | 1.404× (1.400–1.409) |
+| M1 Max | Apple Clang 21.0.0 | 1.007× (0.981–1.031) | — |
+| M1 Max | Homebrew Clang 23.1.6 | 1.012× (0.985–1.038) | — |
+
+On mini D, changing only the compiler flags for `dispatch.c` gave 1.015× (1.005–1.025) relative to a control whose machine code matched the ordinary LLVM release. The M1 Max intervals include both a gain and a loss. Mini F confirmed 1.016× (1.014–1.019). On mini E, applying the flags to all C units via `CFLAGS` gave 1.014× (1.006–1.023) with Apple Clang and 1.016× (1.009–1.024) with Homebrew Clang.
+
+Homebrew Clang with C and Rust profile-guided optimization measured 1.391× (1.388–1.394) against the original on mini F. Applying the two dispatch flags to `dispatch.c` in each PGO stage yielded **1.418× (1.412–1.422)** against the original and 1.020× (1.015–1.023) against the otherwise identical PGO configuration. Both builds used 26 canonical training workloads and held out all 13 timed applications. LLVM reported profile mismatches in six slow-path functions. An independent trial explicitly added four training fixtures (Marked, Mustache, YAML and Pako), increasing each training phase from 32 to 36 processes. It measured 1.003× (0.994–1.012) against canonical training.
+
+To reproduce the dispatch-only PGO configuration at source revision `5e25929f`, run the following from the repository root on macOS with Homebrew LLVM.
+
+```sh
+llvm_bin="$(brew --prefix llvm)/bin"
+driver_dir="$(mktemp -d)"
+cat > "$driver_dir/clang" <<'SH'
+#!/bin/sh
+for input do
+    case "$input" in
+        */dispatch.c|dispatch.c)
+            exec "$IBEX_CLANG" "$@" -mllvm=-enable-tail-merge=false -mllvm=-tail-dup-indirect-size=32 ;;
+    esac
+done
+exec "$IBEX_CLANG" "$@"
+SH
+chmod +x "$driver_dir/clang"
+CC="$driver_dir/clang" IBEX_CLANG="$llvm_bin/clang" CLANG_PROFDATA="$llvm_bin/llvm-profdata" \
+    IBEX_PGO_REAL_APPS=0 ./scripts/build-pgo.sh
+```
+
+Full and thin cross-language LTO measured 0.996× (0.987–1.005) and 1.002× (0.994–1.012) against the ordinary LLVM build on mini D. On the Linux EPYC, the same configurations measured 0.959× (0.957–0.960) and 0.940× (0.938–0.942) against the ordinary release. Two JSON serializer trials also ran on mini F. Combining ASCII and escape scanning measured 0.998× (0.996–1.001), and specializing short decimal copies measured 1.000× (0.997–1.002). The raw series include the other dispatch flags, workload checks, compiler settings and host observations. [Paired measurements and binary hashes](results-js-engines-linux-450b-followup.json)
+
 ### Finding the delimiter before RegExp suffix replacement
 
 For a short string replacement with a literal delimiter and a repeated character class at the end, Ibex searches for the delimiter first. A miss returns the original string. A hit bounds the backwards scan for the leftmost match. The original baseline was `e4126815`. Each cell gives a throughput ratio with its paired 95% interval over complete rounds. Every timed application produced its expected output sequence. [Runtime change](https://github.com/expo/ibex/commit/e1ced10a6c14ca49aa5a16c090ed865f5a03ec8d)
