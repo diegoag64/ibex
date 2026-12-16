@@ -89,10 +89,22 @@ pub(crate) struct FramePlan {
     pub spilled_direct_upvals: Vec<bool>,
 }
 
-pub(crate) fn fn_num_params(unit: Unit<'_>, is_module: bool) -> usize {
+impl Analysis<'_> {
+    pub(crate) fn has_import_parameter(&self) -> bool {
+        self.synth_owners.contains_key(&SynthId::ScriptImport)
+    }
+
+    // Module tables and script import callbacks occupy the same entry
+    // register in their respective kinds of program. Neither needs a local.
+    fn entry_parameter(&self, synth: SynthId, id: usize) -> bool {
+        id == 0 && (synth == SynthId::ScriptImport || (synth == SynthId::ModulesArray && self.is_module))
+    }
+}
+
+pub(crate) fn fn_num_params(unit: Unit<'_>, analysis: &Analysis<'_>) -> usize {
     if matches!(unit, Unit::ResumableDriver(_)) {
         2
-    } else if matches!(unit, Unit::Script(_)) && is_module {
+    } else if matches!(unit, Unit::Script(_)) && (analysis.is_module || analysis.has_import_parameter()) {
         1
     } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
         0
@@ -251,6 +263,7 @@ fn synth_must_stay_in_reg(synth: SynthId) -> bool {
     matches!(
         synth,
         SynthId::ModulesArray
+            | SynthId::ScriptImport
             | SynthId::ImportMeta
             | SynthId::ResumableSpill(_)
             | SynthId::ResumableThis(_)
@@ -341,7 +354,7 @@ impl<'a> Analysis<'a> {
                     _ => {}
                 }
             }
-            let num_params = fn_num_params(unit, self.is_module);
+            let num_params = fn_num_params(unit, self);
             let mut direct_param_syms = FxHashSet::default();
             if let Some(params) = unit.params() {
                 for param in &params.items {
@@ -358,7 +371,7 @@ impl<'a> Analysis<'a> {
             let base_regs = num_params + usize::from(has_raw_args) + usize::from(has_rest);
             let owned_synth_regs = owned_synths_by[id]
                 .iter()
-                .filter(|&&s| !(s == SynthId::ModulesArray && self.is_module && id == 0))
+                .filter(|&&s| !self.entry_parameter(s, id))
                 .count();
             let owned_sym_regs: usize = owned_by[id]
                 .iter()
@@ -384,7 +397,7 @@ impl<'a> Analysis<'a> {
                 .iter()
                 .filter(|&&s| {
                     synth_must_stay_in_reg(s)
-                        && !(s == SynthId::ModulesArray && self.is_module && id == 0)
+                        && !self.entry_parameter(s, id)
                 })
                 .count();
             let mandatory_direct = layout
@@ -735,7 +748,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.frame_spill.array_reg = Some(spill_reg);
         }
         for &synth in owned_synths {
-            if synth == SynthId::ModulesArray && analysis.is_module && id == 0 {
+            if analysis.entry_parameter(synth, id as usize) {
                 self.synth_locals.insert(synth, 0);
             } else if plan.is_some_and(|p| p.spilled_owned_synths.contains(&synth)) {
                 debug_assert!(!analysis.is_synth_cell(synth) || self.is_synth_array_boxed(synth));

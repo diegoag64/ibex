@@ -113,7 +113,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let num_params = if let Some((p, _)) = unit.fixed_signature() {
             p as usize
         } else {
-            crate::spill::fn_num_params(unit, analysis.is_module)
+            crate::spill::fn_num_params(unit, analysis)
         };
         if num_params > 255 {
             return Err(CompileError::new("more than 255 incoming parameters"));
@@ -294,7 +294,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             if matches!(
                 synth,
-                SynthId::ModulesArray
+                SynthId::ModulesArray | SynthId::ScriptImport
                     | SynthId::ResumableSpill(_)
                     | SynthId::ResumableThis(_)
                     | SynthId::AsyncRawParam(_, _)

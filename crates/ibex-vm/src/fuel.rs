@@ -374,13 +374,14 @@ impl Vm {
     /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution or while draining
     /// microtasks; call `resume_with_fuel(extra)` to continue cleanly until `Completed`.
     pub fn run_module_stepped(&mut self, ibc_bytes: Vec<u8>) -> Result<RunOutcome, VmError> {
-        self.run_module_stepped_with(ibc_bytes, true, |_| {})
+        self.run_module_stepped_with(ibc_bytes, true, None, |_| {})
     }
 
     pub(crate) fn run_module_stepped_with(
         &mut self,
         ibc_bytes: Vec<u8>,
         checkpoint: bool,
+        entry_argument: Option<usize>,
         init: impl FnOnce(&mut crate::modules_rt::LoadedModule),
     ) -> Result<RunOutcome, VmError> {
         self.sync_heap_from_state();
@@ -424,6 +425,7 @@ impl Vm {
         }
         let closure_val = Value::from_object(cl_ptr);
         let this_val = Value::from_object(self.roots.intrinsics.global_obj);
+        let argument = entry_argument.map(|root| self.root_at(root));
         let outcome = self
             .enter_closure_inner(
                 mod_id,
@@ -431,7 +433,7 @@ impl Vm {
                 code_ptr,
                 closure_val,
                 this_val,
-                &[],
+                argument.as_slice(),
                 !reentrant,
             )
             .map_err(|e| self.report_thrown(e));

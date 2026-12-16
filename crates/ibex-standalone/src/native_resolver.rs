@@ -676,7 +676,7 @@ impl StandaloneResolver {
             let source_vm = matches!(norm.as_str(), "node:vm" | "node:repl")
                 && self.source_loader().is_some();
             if !source_vm && !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
-                if can_defer && req.import_kind == ImportKind::CjsRequire {
+                if can_defer {
                     return Err(ResolveError::deferred_load(format!(
                         "unsupported Node built-in {norm}"
                     )));

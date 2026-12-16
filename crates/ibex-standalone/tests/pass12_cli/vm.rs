@@ -1149,3 +1149,85 @@ console.log("ok");
         false,
     );
 }
+
+// @ref LLP 0019.003#63-script-contexts — loader choice follows a script
+// into delayed calls. Indirect eval uses the context's own choice.
+#[test]
+fn vm_imports_bind_to_the_script_and_resolve_in_the_main_loader() {
+    check("dynamic.mjs", r#"
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import fs from 'node:fs';
+import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+const warnings = [];
+process.emitWarning = (message,type) => warnings.push([message,type]);
+const dynamic = vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER;
+assert.equal(typeof dynamic, 'symbol');
+const dir = fs.mkdtempSync(path.resolve("vm-"));
+const file = path.join(dir, "plugin.mjs");
+const filename = path.join(dir, "entry.cjs");
+const opts = {filename, importModuleDynamically:dynamic};
+const box = vm.createContext({}, {importModuleDynamically:dynamic});
+try {
+  const request = new vm.Script('specifier => import(specifier)', opts);
+  const denied = new vm.Script('specifier => import(specifier)').runInContext(box);
+  const load = request.runInContext(box);
+  const main = request.runInThisContext();
+  const fn = vm.compileFunction('return async () => (await import(name)).answer', ['name'],
+    {...opts,parsingContext:box});
+  const later = fn('./plugin.mjs');
+  await assert.rejects(load('./plugin.mjs'),{code:'ERR_MODULE_NOT_FOUND'});
+  fs.writeFileSync(file,'export const answer = 42; export const obj = {};');
+  const first = await main('./plugin.mjs');
+  assert.equal(await later(),42);
+  assert.equal(await load('./plugin.mjs'),first);
+  assert.equal(await load('node:fs'),await import('node:fs'));
+  assert.equal(await vm.runInContext('Promise.resolve("import(\'node:fs\')").then(eval)',box),await import('node:fs'));
+  await assert.rejects(denied('node:fs'),{code:'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING'});
+  await assert.rejects(vm.compileFunction('return import("node:fs")')(),
+    {name:'TypeError',code:'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING'});
+  await assert.rejects(vm.runInThisContext('import("node:fs")',{importModuleDynamically(){throw Error("called")}}),
+    {name:'TypeError',code:'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG'});
+  assert.throws(()=>new vm.Script('0',{importModuleDynamically:null}),{code:'ERR_INVALID_ARG_TYPE'});
+  assert.equal(vm.runInContext('typeof require + ":" + typeof __ibex_link_source',box),'undefined:undefined');
+  assert.deepEqual(Object.keys(box),[]);
+  fs.unlinkSync(file);
+  const other = new vm.Script('import("./plugin.mjs")',{...opts,filename:pathToFileURL(filename).href+"?new"});
+  await assert.rejects(other.runInThisContext(),{code:'ERR_MODULE_NOT_FOUND'});
+  assert.equal(await main('./plugin.mjs'),first);
+  assert.equal(await load('./plugin.mjs'),first);
+  assert.equal(warnings.length,1);
+  assert.equal(warnings[0][1],"ExperimentalWarning");
+  assert.match(warnings[0][0],/USE_MAIN_CONTEXT_DEFAULT_LOADER/);
+  console.log('ok');
+} finally {
+  fs.rmSync(dir,{recursive:true,force:true});
+}
+"#, true);
+}
+
+// @ref LLP 0019.003#6-source-loader — reusing a static request after
+// unlink must not resolve a different request to the same missing file.
+#[test]
+fn static_imports_seed_only_their_own_dynamic_resolution() {
+    let dir = TempDir::new("static_imports");
+    std::fs::write(dir.path().join("static-dep.mjs"), "export default 42").unwrap();
+    std::fs::write(dir.path().join("data.json"), r#"{"ok":true}"#).unwrap();
+    std::fs::write(dir.path().join("main.mjs"), r#"
+import * as plugin from './static-dep.mjs';
+import data from './data.json' with {type:'json'};
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+fs.unlinkSync(new URL('./static-dep.mjs',import.meta.url));
+fs.unlinkSync(new URL('./data.json',import.meta.url));
+const json = './data.json';
+assert.equal((await import(json,{with:{type:'json'}})).default,data);
+await assert.rejects(import(json),{code:'ERR_MODULE_NOT_FOUND'});
+const name = process.argv[2];
+assert.equal(await import(name), plugin);
+await assert.rejects(import('././static-dep.mjs'),{code:'ERR_MODULE_NOT_FOUND'});
+console.log('ok');
+"#).unwrap();
+    assert_eq!(super::run_node_fixture(&dir, "main.mjs", &["./static-dep.mjs"]), "ok\n");
+}

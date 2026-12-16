@@ -405,7 +405,7 @@ export function init() {
       const ports = movedPorts.map((port,i) => [ids[i],encode(port)]);
       return request([refs.get(control),"post",ports,fields]);
     }
-    return {encode,invoke,receive,changes,update,globalReference,preview,complete,createPort,packet,post,
+    return {encode,decode,invoke,receive,changes,update,globalReference,preview,complete,createPort,packet,post,
       remote:value => refs.has(value)};
   }
 }

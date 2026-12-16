@@ -15,6 +15,7 @@ export function init(host,connect,createRepl) {
   };
   const constants = Object.freeze(Object.assign(Object.create(null), {
     DONT_CONTEXTIFY:Symbol("vm_context_no_contextify"),
+    USE_MAIN_CONTEXT_DEFAULT_LOADER:Symbol("vm_dynamic_import_main_context_default"),
   }));
   function fail(code,message,C = TypeError) { throw Object.assign(new C(message),{code}); }
   function options(value,filename = false) {
@@ -35,6 +36,37 @@ export function init(host,connect,createRepl) {
       fail("ERR_OUT_OF_RANGE","Invalid options."+key,RangeError);
     return value;
   }
+  // @ref LLP 0019.003#63-script-contexts — preserve the loader and
+  // referrer of the creating script independently of the target global.
+  const link = globalThis.__ibex_link_source;
+  let warned = false;
+  async function missingImport(spec) {
+    `${spec}`;
+    fail("ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING","A dynamic import callback was not specified.");
+  }
+  async function missingFlag(spec) {
+    `${spec}`;
+    fail("ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG",
+      "A dynamic import callback was invoked without --experimental-vm-modules");
+  }
+  function importer(o,file = "") {
+    const load = o.importModuleDynamically;
+    if (load === undefined) return missingImport;
+    if (typeof load === "function") return missingFlag;
+    if (load !== constants.USE_MAIN_CONTEXT_DEFAULT_LOADER)
+      throw ctx.argumentTypeError("options.importModuleDynamically","function",load);
+    return async (spec,opts) => {
+      const name = `${spec}`;
+      if (!warned) {
+        warned = true;
+        ctx.proc.emitWarning("vm.USE_MAIN_CONTEXT_DEFAULT_LOADER is an experimental feature and might change at any time",
+          "ExperimentalWarning");
+      }
+      const url = file.startsWith("file:") ? file : ctx.pathToFileURL(
+        ctx.modules["node:path"].isAbsolute(file) ? file : ctx.proc.cwd()+"/").href;
+      return link.importFile(url,name,opts);
+    };
+  }
   // @ref LLP 0019.003#63-script-contexts — collect magic comments from
   // the parser and keep the original filename private to the compiled code.
   function compile(code,o,params) {
@@ -45,8 +77,10 @@ export function init(host,connect,createRepl) {
     if (cached !== undefined && !ArrayBuffer.isView(cached))
       throw ctx.argumentTypeError("options.cachedData","an instance of Buffer, TypedArray, or DataView",cached);
     option(o,"produceCachedData","boolean");
+    const load = importer(o,file);
     const meta = Object.create(null);
     meta.bytes = host(script ? 1 : 4,code,file,line,column,meta,params);
+    if (meta.usesImport) meta.load = load;
     if (meta.sourceURL !== undefined) meta.filename = file;
     if (cached !== undefined) meta.cachedDataRejected = true;
     return meta;
@@ -70,6 +104,7 @@ export function init(host,connect,createRepl) {
     if (direct) sandbox = {};
     if (isContext(sandbox)) return sandbox;
     const {codeGeneration,microtaskMode} = options(opts);
+    const evalImport = importer(opts);
     option(opts,"name","string");
     option(opts,"origin","string");
     if (codeGeneration !== undefined) {
@@ -91,9 +126,11 @@ export function init(host,connect,createRepl) {
       values.update(changes);
       return serialize(values.invoke(operation));
     }
-    function run(bytes,ms,operation) {
-      const input = serialize([values.changes(),operation]);
+    let evalLoader = values.encode(evalImport);
+    function run(bytes,ms,operation,load) {
+      const input = serialize([values.changes(),operation,load && values.encode(load),evalLoader]);
       const output = host(3,sandbox,bytes,input,ms,strings,dispatch,afterEvaluate,wasm);
+      evalLoader = undefined;
       // A thenable can enqueue work long after its script returned, for
       // example when a timer calls a resolver from the other context.
       if (!afterEvaluate && !queued && output[output.length-1]) {
@@ -114,12 +151,12 @@ export function init(host,connect,createRepl) {
     return context;
   }
 
-  function transfer(sandbox,bytes,ms) {
+  function transfer(sandbox,meta,ms) {
     const run = contexts.get(sandbox);
     if (!run) fail("ERR_INVALID_ARG_TYPE",!sandbox || typeof sandbox !== "object" ?
       'The "contextifiedObject" argument must be of type object' :
       'The "contextifiedObject" argument must be an vm.Context');
-    return run(bytes,ms);
+    return run(meta.bytes,ms,undefined,meta.load);
   }
 
   class Script {
@@ -131,10 +168,10 @@ export function init(host,connect,createRepl) {
       if (meta.cachedDataRejected) this.cachedDataRejected = true;
     }
     runInThisContext(opts) {
-      return host(2,this.#compiled.bytes,timeout(options(opts)),this.#compiled.filename);
+      return host(2,this.#compiled.bytes,timeout(options(opts)),this.#compiled.filename,this.#compiled.load);
     }
     runInContext(sandbox,opts) {
-      return transfer(sandbox,this.#compiled.bytes,timeout(options(opts)));
+      return transfer(sandbox,this.#compiled,timeout(options(opts)));
     }
     runInNewContext(sandbox,opts) {
       if (typeof this?.runInContext !== "function") throw new TypeError("this.runInContext is not a function");
@@ -155,7 +192,7 @@ export function init(host,connect,createRepl) {
     const o = options(opts);
     if (o.contextExtensions?.length) fail("ERR_NOT_IMPLEMENTED","Unsupported context extensions",Error);
     const meta = compile(code,o,params.join(","));
-    const fn = o.parsingContext === undefined ? host(2,meta.bytes,0,meta.filename) : transfer(o.parsingContext,meta.bytes,0);
+    const fn = o.parsingContext === undefined ? host(2,meta.bytes,0,meta.filename,meta.load) : transfer(o.parsingContext,meta,0);
     if (meta.cachedDataRejected) fn.cachedDataRejected = true;
     return fn;
   }
@@ -175,4 +212,5 @@ export function init(host,connect,createRepl) {
   });
   ctx.modules = globalThis.__ibex_node_modules = Object.freeze(modules);
   Module.builtinModules = Object.freeze([...Module.builtinModules,"vm","repl"].sort());
+  return missingImport;
 }

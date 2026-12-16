@@ -96,11 +96,21 @@ export function init(codec,rpc,connect,strings,inspect,kindOf,clone) {
     const response = rpc(serialize([values.changes(),operation]));
     return values.receive(deserialize(response));
   },inspect,kindOf,ports);
+  // An indirect eval belongs to the realm. A script may have chosen a
+  // different callback, and its closures must retain that choice.
+  function importer(ref) {
+    const load = values.decode(ref);
+    return async (spec,opts) => load(`${spec}`,opts);
+  }
+  let evalImport;
   return function bridge(op,data,thrown) {
+    if (op === 2) return evalImport;
     if (op === 1)
       return serialize([thrown,values.encode(data),thrown ? data?.code : undefined,values.changes()]);
-    const [changes,operation] = deserialize(data);
+    const [changes,operation,scriptLoader,evalLoader] = deserialize(data);
+    evalImport ??= importer(evalLoader);
     values.update(changes);
     if (operation) return serialize(values.invoke(operation));
+    if (scriptLoader) return importer(scriptLoader);
   };
 }

@@ -440,6 +440,18 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   let evaluating;
   const namespaces = new Map();
   const imports = new Map();
+  const importResolutions = new Map();
+  const jsonResolutions = new Map();
+  function resolutionCache(attrs) {
+    const keys = attrs && Object.keys(attrs);
+    if (!keys?.length) return importResolutions;
+    if (keys.length === 1 && keys[0] === "type" && attrs.type === "json") return jsonResolutions;
+  }
+  function rememberImport(cache,base,spec,path) {
+    let resolved = cache.get(base);
+    if (!resolved) cache.set(base,resolved = new Map());
+    resolved.set(spec,path);
+  }
   const immediate = globalThis.setImmediate;
   const nextTurn = () => new Promise(resolve => immediate(resolve));
 
@@ -900,7 +912,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     return finish ? result.finally(finish) : result;
   }
 
-  function link(paths, initializers, mods, asyncFlags, hints) {
+  function link(paths, initializers, mods, asyncFlags, hints, resolutions) {
     const count = paths.length;
     const original = mods[count];
     const root = request;
@@ -917,6 +929,16 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       for (let id = 0; id < count; id++) {
         if (paths[id]?.startsWith("/__ibex_hooks/") && paths[id].endsWith(".mjs"))
           paths[id] = ctx.commonJSPath(paths[id]);
+      }
+    }
+    if (resolutions && !ctx.hookImport) {
+      for (let i = 0; i < resolutions.length; i += 3) {
+        const base = paths[resolutions[i]], file = paths[resolutions[i+2]];
+        if (!base?.startsWith("file:") || !file) continue;
+        const path = file.startsWith("/") ? file :
+          file.startsWith("file:") && !/[?#]/.test(file) ? fileURLToPath(file) : undefined;
+        if (path) rememberImport(path.endsWith(".json") ? jsonResolutions : importResolutions,
+          ctx.originalModuleURL(base),resolutions[i+1],path);
       }
     }
     for (const row of hints) {
@@ -1183,7 +1205,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   async function importCheckpoint() { await undefined; }
   link.deferImport = (loader, id, base, spec, options) => importCheckpoint().then(() => {
     if (ctx.hookImport) return ctx.hookImport(base, spec, options);
-    if (options !== undefined || spec.endsWith(".json"))
+    // A precompiled initializer alone cannot establish that a new
+    // request still resolves after the filesystem changes.
+    if (options !== undefined || spec.endsWith(".json") || relative(spec) ||
+        spec.startsWith("/") || spec.startsWith("file:"))
       return link.importFile(base, spec, options);
     return loader(id);
   });
@@ -1199,26 +1224,33 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       return ctx.importURL(base, spec, options);
     base = ctx.originalModuleURL(base);
     const builtin = lookup(spec);
+    const attrs = options?.with;
     const filename = fileURLToPath(base);
     const dir = filename.endsWith("/") ? filename : pathDirname(filename);
     let path;
     if (builtin !== undefined) path = spec.startsWith("node:") ? spec : "node:" + spec;
     else {
-      // @ref LLP 0019.003#6-source-loader — an evaluated module survives
-      // unlink. Only exact paths can bypass a fresh package resolution.
-      const request = spec.startsWith("file:") ? fileURLToPath(spec) : spec;
-      const file = relative(request) ? pathResolve(dir,request) : request;
-      path = file.startsWith("/") && (esm.get(file)?.started || imports.has(file))
-        ? file : load(dir,request,true);
+      // @ref LLP 0019.003#6-source-loader — resolution belongs to a
+      // referrer and request. Evaluation belongs to the resolved file.
+      // A miss can become a hit after creation. Only the original request
+      // keeps working after unlink.
+      const cache = resolutionCache(attrs);
+      path = cache?.get(base)?.get(spec);
+      if (!path) {
+        const request = spec.startsWith("file:") ? fileURLToPath(spec) : spec;
+        path = load(dir,request,true);
+        if (cache && path) rememberImport(cache,base,spec,path);
+      }
     }
     if (!path) {
+      if (path === undefined && spec.startsWith("node:"))
+        throw Object.assign(new Error("No such built-in module: " + spec),{code:"ERR_UNKNOWN_BUILTIN_MODULE"});
       const err = new Error("Cannot find module '" + spec + "' imported from " + base);
-      err.code = path === null ? "ERR_NOT_IMPLEMENTED"
-        : spec.startsWith("node:") ? "ERR_UNKNOWN_BUILTIN_MODULE" : "ERR_MODULE_NOT_FOUND";
+      err.code = path === null ? "ERR_NOT_IMPLEMENTED" : "ERR_MODULE_NOT_FOUND";
       throw err;
     }
     if (!typescript && ctx.isTypeScriptFile(path)) throw ctx.unknownExtension(path);
-    ctx.validateImportAttributes(path.endsWith(".json"), options?.with);
+    ctx.validateImportAttributes(path.endsWith(".json"), attrs);
     if (imports.has(path)) return imports.get(path);
     const result = importResolved(path, builtin);
     imports.set(path, result);

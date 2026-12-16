@@ -216,14 +216,20 @@ pub(super) fn enable_eval(vm: &mut Vm) {
     // realm's global scope. Direct calls receive their bindings separately.
     vm.allow_eval = true;
     vm.eval_compiler = Some(|vm, source| {
-        let bytes = ibex_compile::compile_vm_script(source, "<eval>", &mut Default::default())
+        let mut origin = ibex_compile::ScriptOrigin { import_parameter: true, ..Default::default() };
+        let bytes = ibex_compile::compile_vm_script(source, "<eval>", &mut origin)
             .map_err(|e| vm.make_syntax_error(&e.message))?;
-        run_generated(vm, bytes)
+        let load = if origin.import_parameter {
+            super::script_context::eval_import(vm)?
+        } else {
+            Value::UNDEFINED
+        };
+        run_generated(vm, bytes, load)
     });
 }
 
-fn run_generated(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value> {
-    vm.run_module(bytes).map_err(|e| match e {
+fn run_generated(vm: &mut Vm, bytes: Vec<u8>, load: Value) -> Result<Value, Value> {
+    vm.run_script(bytes, true, load).map_err(|e| match e {
         VmError::Thrown(_) => vm.roots.pending_exception,
         VmError::BudgetExceeded => {
             vm.state.status = ibex_vm::abi::DISPATCH_BUDGET;
@@ -319,7 +325,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             &source, &bindings, strict.as_bool() == Some(true), &file,
             crate::native_resolver::SOURCE_LOADER,
         ).map_err(|e| vm.make_syntax_error(&e.message))?;
-        return run_generated(vm, bytes);
+        return run_generated(vm, bytes, Value::UNDEFINED);
     }
     if op == 3 {
         let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;

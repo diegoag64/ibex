@@ -314,6 +314,9 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
 /// applying it to the line table seen by a user stack formatter.
 #[derive(Default)]
 pub struct ScriptOrigin {
+    /// @ref LLP 0019.003#63-script-contexts — request a private import
+    /// function as the entry argument. Cleared if the source needs none.
+    pub import_parameter: bool,
     pub line_offset: i32,
     pub column_offset: i32,
     pub source_url: Option<String>,
@@ -551,7 +554,8 @@ fn compile_with_report(
                 None
             }
         });
-    let mut analysis = scope::Analysis::new_with_module(
+    let mut analysis = scope::Analysis::new_with_imports(
+        origin.as_ref().is_some_and(|o| o.import_parameter),
         &program,
         semantic.semantic,
         None,
@@ -563,12 +567,13 @@ fn compile_with_report(
         if origin.is_none() {
             analysis.fn_names.insert(1, "anonymous".into());
         }
-        analysis.source_loader = f.loader;
-        if let Some(hook) = f.loader {
+        analysis.source_loader = f.loader.filter(|_| !analysis.has_import_parameter());
+        if let Some(hook) = analysis.source_loader {
             analysis.add_atoms([hook, "importFile"]);
         }
     }
     if let Some(origin) = origin {
+        origin.import_parameter = analysis.has_import_parameter();
         let directive = |key: &str| {
             program.comments.iter().rev().find_map(|comment| {
                 let span = comment.span;

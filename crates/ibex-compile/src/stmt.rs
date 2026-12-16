@@ -1330,11 +1330,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::Call2, &[dst, loader, importer, spec_reg]);
             }
             self.ir.jump(done);
+        } else if self.analysis.has_import_parameter() {
+            self.call_script_import(dst, spec_reg, ie.options.as_ref())?;
+            self.ir.jump(done);
         } else {
-            self.throw_error(
-                "TypeError",
-                "dynamic runtime module loading is disabled in capability-safe mode",
-            )?;
+            self.throw_error("TypeError", "dynamic runtime module loading is disabled in capability-safe mode")?;
         }
         self.ir.bind(try_end);
 

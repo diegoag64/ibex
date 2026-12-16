@@ -53,12 +53,24 @@ pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
         )
     })();
     vm.pop_roots(root);
-    result.map(|_| ())
+    let missing = vm.pin_host_root(result?, 0);
+    NativeState::ensure(vm).map_err(|_| VmError::OutOfMemory)?.contexts.missing_import = Some(missing);
+    Ok(())
+}
+
+// @ref LLP 0019.003#63-script-contexts — indirect eval runs in the
+// current realm. The main file host has no default for an indirect eval.
+pub(super) fn eval_import(vm: &mut Vm) -> Result<Value, Value> {
+    if let Some(root) = NativeState::get(vm).and_then(|s| s.contexts.missing_import.as_ref()) {
+        return vm.read_host_root(root).ok_or_else(|| vm.make_type_error("Missing import callback"));
+    }
+    Link::call(vm, 2., Value::UNDEFINED, false).map_err(|e| throw_io(vm, &e.to_string()))
 }
 
 #[derive(Default)]
 pub(super) struct Contexts {
     entries: Vec<(HostRoot, Rc<Context>)>,
+    missing_import: Option<HostRoot>,
     pub(super) filenames: std::collections::HashMap<u32, String>,
     allocations: usize,
     link: Option<Box<Link>>,
@@ -411,11 +423,8 @@ impl Link {
         let args = alloc_u8_array(vm, input).map_err(|_| VmError::OutOfMemory)?;
         let response = Self::call(vm, 0., args, false)?;
         let response = if let Some(bytes) = program {
-            let result = if Self::get(vm).after_evaluate {
-                vm.run_module(bytes)
-            } else {
-                vm.run_script_in_turn(bytes)
-            };
+            let checkpoint = Self::get(vm).after_evaluate;
+            let result = vm.run_script(bytes, checkpoint, response);
             let (value, thrown) = match result {
                 Ok(value) => (value, false),
                 Err(VmError::Thrown(_)) => (vm.roots.pending_exception, true),
@@ -498,6 +507,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             let src = to_string_val(vm, arg(1))?;
             let file = to_string_val(vm, arg(2))?;
             let mut origin = ibex_compile::ScriptOrigin {
+                import_parameter: true,
                 line_offset: arg(3).as_f64().unwrap_or_default() as i32,
                 column_offset: arg(4).as_f64().unwrap_or_default() as i32,
                 ..Default::default()
@@ -516,6 +526,9 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
             let root = vm.push_root(arg(5));
             let result = (|| {
+                if origin.import_parameter {
+                    super::set_prop(vm, root, "usesImport", Value::TRUE)?;
+                }
                 for (key, url) in [("sourceURL", origin.source_url), ("sourceMapURL", origin.source_map_url)] {
                     if let Some(url) = url {
                         let value = super::alloc_str_val(vm, &url)?;
@@ -538,8 +551,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
                 let file = to_string_val(vm, arg(3))?;
                 NativeState::ensure(vm)?.contexts.filenames.insert(id, file);
             }
-            let result =
-                run_timed(vm, ms, |vm| vm.run_module(code));
+            let result = run_timed(vm, ms, |vm| vm.run_script(code, true, arg(4)));
             if vm.modules.len() == id as usize && let Some(state) = NativeState::get_mut(vm) {
                 state.contexts.filenames.remove(&id);
             }

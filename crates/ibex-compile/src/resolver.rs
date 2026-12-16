@@ -204,7 +204,7 @@ pub trait ModuleResolver {
     ) -> std::result::Result<ResolvedModule, ResolveError>;
 }
 
-fn static_import<'a, 'b>(stmt: &'b Statement<'a>) -> Option<(&'b StringLiteral<'a>, ImportKind)> {
+pub(crate) fn static_import<'a, 'b>(stmt: &'b Statement<'a>) -> Option<(&'b StringLiteral<'a>, ImportKind)> {
     match stmt {
         Statement::ImportDeclaration(d) if !d.import_kind.is_type() => {
             let kind = if is_asset_with_clause(d.with_clause.as_deref()) {
@@ -1072,6 +1072,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         let has_cjs = live_nodes.iter().any(|n| n.format == ModuleFormat::Cjs);
         // Collect names while the semantic trees are still available.
         // No second parse and no metadata in closed graphs.
+        let resolutions = registration.map(|_| crate::modules_bundle::import_resolutions(&live_nodes));
         let hints = if registration.is_some() && has_cjs {
             live_nodes.iter().map(crate::cjs::export_hints).collect()
         } else {
@@ -1210,7 +1211,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            crate::modules_bundle::SourceFiles { hook, paths, hints }
+            crate::modules_bundle::SourceFiles { hook, paths, hints, resolutions: resolutions.unwrap() }
         });
         let bootstrap = build_bundle_entry(
             &mut module,

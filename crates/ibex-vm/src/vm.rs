@@ -1384,12 +1384,22 @@ impl Vm {
         self.finish_module(result)
     }
 
-    /// @ref LLP 0019.003#63-script-contexts — run a script within the
-    /// host's current turn. The host must subsequently drain pending jobs.
+    /// @ref LLP 0019.003#63-script-contexts — the entry argument is
+    /// private to this script and its closures. Root it across loading
+    /// and verification. The host drains jobs if checkpoint is false.
     #[cfg(feature = "host-source-text")]
-    pub fn run_script_in_turn(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
-        let result = self.run_module_stepped_with(ibc_bytes, false, |_| {})?;
-        self.finish_module(result)
+    pub fn run_script(
+        &mut self,
+        ibc_bytes: Vec<u8>,
+        checkpoint: bool,
+        argument: Value,
+    ) -> Result<Value, VmError> {
+        let root = (!argument.is_undefined()).then(|| self.push_root(argument));
+        let result = self.run_module_stepped_with(ibc_bytes, checkpoint, root, |_| {});
+        if let Some(root) = root {
+            self.pop_roots(root);
+        }
+        self.finish_module(result?)
     }
 
     /// @ref LLP 0019.003#6-source-loader — attach original text before the entry runs,
@@ -1400,7 +1410,7 @@ impl Vm {
         ibc_bytes: Vec<u8>,
         files: Vec<crate::modules_rt::FunctionSourceFile>,
     ) -> Result<Value, VmError> {
-        let result = self.run_module_stepped_with(ibc_bytes, true, |m| m.source_files = files)?;
+        let result = self.run_module_stepped_with(ibc_bytes, true, None, |m| m.source_files = files)?;
         self.finish_module(result)
     }
 

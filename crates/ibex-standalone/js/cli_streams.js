@@ -8,7 +8,7 @@ export function init(host, handle, web) {
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — let adapters
   // wrap Headers methods without changing the originals used by Fetch.
   const CoreHeaders = globalThis.Headers;
-  if (CoreHeaders && Object.isFrozen(CoreHeaders)) {
+  if (web && CoreHeaders && Object.isFrozen(CoreHeaders)) {
     class Headers extends CoreHeaders {
       static [Symbol.hasInstance](value) {
         // Include headers returned by Request and Response, even through

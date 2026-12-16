@@ -224,6 +224,8 @@ pub(crate) enum SynthId {
     HomeObject(u32),
     /// Multi-file module namespace array `[ns_0, ..., ns_{M-1}, run_dep, import_lazy]` passed to `mod_init_m`.
     ModulesArray,
+    /// Private callback supplied to an unwrapped script entry.
+    ScriptImport,
     /// Cell holding anonymous `export default <expr>` value in a multi-file module.
     ModuleDefault,
     /// TDZ initialized-flag cell for `ModuleDefault` (false until `export default` evaluates).
@@ -390,6 +392,14 @@ impl<'a> Analysis<'a> {
     }
 
     pub fn new_with_module(
+        program: &'a Program<'a>, semantic: Semantic<'a>, module_plan: Option<ModulePlan>,
+        fallback_url: String, dynamic_function: bool,
+    ) -> Result<Self> {
+        Self::new_with_imports(false, program, semantic, module_plan, fallback_url, dynamic_function)
+    }
+
+    pub fn new_with_imports(
+        import_parameter: bool,
         program: &'a Program<'a>,
         semantic: Semantic<'a>,
         module_plan: Option<ModulePlan>,
@@ -823,6 +833,10 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 AstKind::ImportExpression(_) => {
+                    if import_parameter {
+                        result.add_synth(SynthId::ScriptImport, 0, false);
+                        result.capture_synth(result.owner(node.scope_id()), SynthId::ScriptImport);
+                    }
                     result
                         .atoms
                         .extend(["Promise", "reject", "TypeError"].map(str::to_string));

@@ -221,7 +221,7 @@ pub(crate) fn build_bundle_entry(
     // @ref LLP 0019.003#6-source-loader — the standalone loader owns require.cache.
     // Capture its runner in both static dependencies and lazy imports. Preserve the
     // original state machine for ESM, including rejected promises.
-    if let Some(SourceFiles { hook, paths, hints }) = host_files {
+    if let Some(SourceFiles { hook, paths, hints, resolutions }) = host_files {
         // Pass the transitive TLA flags so synchronous require can reject
         // before calling a single initializer. Closed graphs keep their ABI.
         let files = call_base + 2;
@@ -266,7 +266,24 @@ pub(crate) fn build_bundle_entry(
             }
             ir.emit(Opcode::ArrayPush, &[rows, row]);
         }
-        ir.emit(Opcode::Call, &[run_dep, call_base, 5]);
+        // @ref LLP 0019.003#6-source-loader — the scratch row register
+        // can carry static request triples to the loader when needed.
+        let argc = if resolutions.is_empty() {
+            5
+        } else {
+            ir.emit(Opcode::NewArray, &[row, 0, 0]);
+            for (from, request, to) in resolutions {
+                emit_int(&mut ir, module, pools, tmp, from)?;
+                ir.emit(Opcode::ArrayPush, &[row, tmp]);
+                let [a, b, c, d] = module.intern_string(&request).to_le_bytes();
+                ir.emit(Opcode::LoadStr, &[tmp, a, b, c, d]);
+                ir.emit(Opcode::ArrayPush, &[row, tmp]);
+                emit_int(&mut ir, module, pools, tmp, to)?;
+                ir.emit(Opcode::ArrayPush, &[row, tmp]);
+            }
+            6
+        };
+        ir.emit(Opcode::Call, &[run_dep, call_base, argc]);
         max_regs = u16::from(call_base) + 8;
         emit_int(&mut ir, module, pools, tmp, m)?;
         ir.emit(Opcode::PutByVal, &[mods_arr, tmp, run_dep]);
@@ -343,6 +360,32 @@ pub(crate) struct SourceFiles<'a> {
     pub hook: &'a str,
     pub paths: Vec<Option<String>>,
     pub hints: Vec<Vec<crate::cjs::ExportHint>>,
+    pub resolutions: Vec<(usize, String, usize)>,
+}
+
+// Only a module containing import() can request a static dependency
+// again at runtime. Preserve the original spelling and remapped IDs.
+pub(crate) fn import_resolutions(nodes: &[crate::resolver::Node<'_>]) -> Vec<(usize, String, usize)> {
+    let mut edges = Vec::new();
+    for (from, node) in nodes.iter().enumerate() {
+        if node.dependencies.is_empty() {
+            continue;
+        }
+        let (Some(program), Some(semantic)) = (node.program, node.semantic.as_ref()) else {
+            continue;
+        };
+        if !semantic.nodes().iter().any(|n| matches!(n.kind(), oxc_ast::AstKind::ImportExpression(_))) {
+            continue;
+        }
+        for stmt in &program.body {
+            if let Some((lit, _)) = crate::resolver::static_import(stmt)
+                && let Some(&to) = node.dependencies.get(&lit.span.start)
+            {
+                edges.push((from, lit.value.display().to_string(), to));
+            }
+        }
+    }
+    edges
 }
 
 /// Emit `<mod_run_dep>(id)` with explicit 4-state evaluation machine:
