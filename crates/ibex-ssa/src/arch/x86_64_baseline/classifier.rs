@@ -66,12 +66,16 @@ struct Access {
     initialized: bool,
 }
 
+struct Helper {
+    function: usize,
+    regs: u16,
+}
+
 struct Test {
     reads: Vec<Access>,
-    function: usize,
+    helper: Option<Helper>,
     key: usize,
     target: u32,
-    regs: u16,
     atom: u16,
     ic: u8,
     cc: Cc,
@@ -81,44 +85,46 @@ struct Test {
 enum Input {
     Unknown,
     Arg,
+    Capture(u8),
     Read(usize),
 }
 
 // All reads in the wrapper must be pure, even those feeding arguments
 // the eventual predicate ignores. Only the successful TDZ check can skip
 // a throw. The leaf is verified independently of the sampled call target.
-fn test(
-    vm: &Vm,
-    module: u32,
-    closure: Value,
-    captures: Captures,
-    code: &[DecodedInst],
-) -> Option<Test> {
+fn test(vm: &Vm, module: u32, id: u32, closure: Value, code: &[DecodedInst]) -> Option<Test> {
     use Op::*;
-    let [prefix @ .., call, ret] = code else {
-        return None;
-    };
-    let Call3 {
-        dst,
-        callee,
-        a0,
-        a1,
-        a2,
-    } = call.op
-    else {
-        return None;
-    };
-    if ret.op != Ret(dst) {
-        return None;
-    }
+    let end = code
+        .iter()
+        .position(|d| matches!(d.op, Call3 { .. } | GetById { .. } | JNullish { .. }))?;
+    let (prefix, body) = code.split_at(end);
     let mut regs = [Input::Unknown; 256];
     regs[0] = Input::Arg;
     let mut reads: Vec<Access> = Vec::new();
     let mut i = 0;
+    // Inlining can remove the capture of the helper, leaving gaps in
+    // both the register sequence and the indices of the live captures.
+    while let Some(d) = prefix.get(i) {
+        let (dst, start, count) = match d.op {
+            GetUpval { dst, idx } => (dst, idx, 1),
+            GetUpvals { dst, start, count } => (dst, start, count),
+            _ => break,
+        };
+        for j in 0..count {
+            let slot = &mut regs[dst.checked_add(j)? as usize];
+            if !matches!(slot, Input::Unknown) {
+                return None;
+            }
+            *slot = Input::Capture(start.checked_add(j)?);
+        }
+        i += 1;
+    }
     while let Some(d) = prefix.get(i) {
         i += 1;
         let (dst, input) = match d.op {
-            Mov { dst, src } if captures.index(src).is_none() => (dst, regs[src as usize]),
+            Mov { dst, src } if !matches!(regs[src as usize], Input::Capture(_)) => {
+                (dst, regs[src as usize])
+            }
             JTrue { cond, target }
                 if matches!(prefix.get(i)?.op, ThrowError { .. })
                     && code.get(i + 1)?.pc == target =>
@@ -137,41 +143,75 @@ fn test(
                     GetByIdx { dst, obj, idx } => (dst, obj, Read::Element(idx)),
                     _ => return None,
                 };
+                let Input::Capture(slot) = regs[src as usize] else {
+                    return None;
+                };
                 reads.push(Access {
-                    capture: Capture {
-                        slot: captures.index(src)?,
-                        read,
-                    },
+                    capture: Capture { slot, read },
                     initialized: false,
                 });
                 (dst, Input::Read(reads.len() - 1))
             }
         };
-        if captures.index(dst).is_some() {
+        if matches!(regs[dst as usize], Input::Capture(_)) {
             return None;
         }
         regs[dst as usize] = input;
     }
-    let Input::Read(function) = regs[callee as usize] else {
+    // @ref LLP 0032.002#2.4 — an inlined test owns its field cache and
+    // reads the wrapper's registers directly. Only a real call has a helper.
+    let mut helper = None;
+    let mut target = id;
+    let (receiver, expected, atom, ic, cc) = if let [call, ret] = body {
+        let Call3 {
+            dst,
+            callee,
+            a0,
+            a1,
+            a2,
+        } = call.op
+        else {
+            return None;
+        };
+        if ret.op != Ret(dst) {
+            return None;
+        }
+        let Input::Read(function) = regs[callee as usize] else {
+            return None;
+        };
+        let child = reads[function].capture.sample(vm, module, closure)?;
+        target = forward::closure(vm, module, child)?.header.extra;
+        let (count, leaf) = verified_leaf(vm, module, target)?;
+        helper = Some(Helper {
+            function,
+            regs: count.max(3),
+        });
+        let (obj, key, atom, ic, cc) = leaf::identity_read(&leaf)?;
+        let args = [a0, a1, a2];
+        (
+            *args.get(obj as usize)?,
+            *args.get(key as usize)?,
+            atom,
+            ic,
+            cc,
+        )
+    } else {
+        if std::env::var_os("IBEX_JIT_NO_INLINE_PREDICATE").is_some() {
+            return None;
+        }
+        leaf::identity_read(body)?
+    };
+    let Input::Arg = regs[receiver as usize] else {
         return None;
     };
-    let child = reads[function].capture.sample(vm, module, closure)?;
-    let target = forward::closure(vm, module, child)?.header.extra;
-    let (regs_count, body) = verified_leaf(vm, module, target)?;
-    let (receiver, expected, atom, ic, cc) = leaf::identity_read(&body)?;
-    let args = [a0, a1, a2];
-    let Input::Arg = regs[*args.get(receiver as usize)? as usize] else {
-        return None;
-    };
-    let Input::Read(key) = regs[*args.get(expected as usize)? as usize] else {
+    let Input::Read(key) = regs[expected as usize] else {
         return None;
     };
     Some(Test {
         reads,
-        function,
+        helper,
         key,
         target,
-        regs: regs_count.max(3),
         atom,
         ic,
         cc,
@@ -254,8 +294,9 @@ fn predicate(vm: &Vm, module: u32, closure: Value, nested: bool) -> Option<Predi
         return None;
     }
     let (get, rest) = code.split_first()?;
-    let captures = Captures::parse(get.op)?;
-    let body = if unary(rest, 0, captures, 1).is_some() {
+    let body = if let Some(captures) = Captures::parse(get.op)
+        && unary(rest, 0, captures, 1).is_some()
+    {
         if nested {
             return None;
         }
@@ -285,7 +326,7 @@ fn predicate(vm: &Vm, module: u32, closure: Value, nested: bool) -> Option<Predi
         }
         Body::Any(children)
     } else {
-        Body::Field(test(vm, module, closure, captures, rest)?)
+        Body::Field(test(vm, module, id, closure, &code)?)
     };
     Some(Predicate { id, regs, body })
 }
@@ -294,7 +335,7 @@ impl Predicate {
     fn slots(&self) -> i32 {
         i32::from(self.regs)
             + match &self.body {
-                Body::Field(t) => i32::from(t.regs),
+                Body::Field(t) => t.helper.as_ref().map_or(0, |h| i32::from(h.regs)),
                 Body::Any(items) => items
                     .iter()
                     .map(|(_, x)| x.slots())
@@ -304,18 +345,21 @@ impl Predicate {
     }
 
     // SCR0 returns 0 or 1. SCR2 carries the number of skipped calls.
-    // The Any arm contains only field wrappers. Each rejected choice
-    // consumed both the wrapper call and its leaf call.
-    fn emit(&self, out: &mut Output<'_>, fun: (Gpr, i32), ticks: i32) -> Option<()> {
+    // Return the cost of reaching the end. Earlier true arms jump out
+    // with their own count in SCR2, even in a mix of one- and two-call tests.
+    fn emit(&self, out: &mut Output<'_>, fun: (Gpr, i32), mut ticks: i32) -> Option<i32> {
         match &self.body {
-            Body::Field(t) => out.field(t, fun, ticks + 1)?,
+            Body::Field(t) => {
+                ticks += i32::from(t.helper.is_some());
+                out.field(t, fun, ticks)?;
+            }
             Body::Any(items) => {
                 let done = out.a.buf.new_label();
                 for (i, (capture, child)) in items.iter().enumerate() {
                     out.capture(fun, *capture);
                     out.closure(child.id);
                     out.a.mov_mr32(Gpr::Rsp, CHILD, SCR0);
-                    child.emit(out, (Gpr::Rsp, CHILD), ticks + 1 + 2 * i as i32)?;
+                    ticks = child.emit(out, (Gpr::Rsp, CHILD), ticks + 1)?;
                     if i + 1 != items.len() {
                         out.a.test32_rr(SCR0, SCR0);
                         out.a.jcc(Cc::Ne, done);
@@ -324,7 +368,7 @@ impl Predicate {
                 out.a.buf.bind(done);
             }
         }
-        Some(())
+        Some(ticks)
     }
 }
 
@@ -384,7 +428,7 @@ impl Output<'_> {
                 self.a.cmp32_ri(SCR0, SmallValue::TRUE.0 as i32);
                 self.a.jcc(Cc::Ne, self.miss);
             }
-            if i == t.function {
+            if t.helper.as_ref().is_some_and(|h| i == h.function) {
                 self.closure(t.target);
             }
             if i == t.key {
@@ -718,4 +762,44 @@ fn captured_disjunction_commits_only_completed_predicates() {
             assert!(PREFIX.get());
         }
     }
+}
+
+#[test]
+fn mixed_predicate_arms_charge_only_remaining_calls() {
+    // When the first arm of any() is false, its inlined comparison
+    // costs one call and the second arm still calls a separate helper.
+    let src = r#"
+        let check=(v,k,t)=>v?.kind===k;
+        function make(tags) {
+            function same(v,k,t){return v?.kind===k;}
+            const test=same;
+            function isA(x){return check(x,tags[0],Token);}
+            function isB(x){return test(x,tags[1],Token);}
+            function isC(x){return check(x,tags[2],Token);}
+            class Token {}
+            function any(x){return isB(x)||isC(x);}
+            class Reader {
+                read(x,y) {
+                    if (y instanceof Error) throw y;
+                    if (isA(x)) return 1;
+                    if (y==null) return 4;
+                    if (any(x)) return 2;
+                    return 3;
+                }
+            }
+            return {reader:new Reader(),any};
+        }
+        const tags=[Symbol("a"),Symbol("b"),Symbol("c")];
+        const f=make(tags);
+        for(let i=0;i<32;i++){
+            const row={kind:tags[i%4]};
+            print(f.any(row),f.reader.read(row,0));
+        }
+        let log=0;
+        const row={get kind(){if(++log===2)throw 33;return 0;}};
+        try{f.any(row);}catch(e){print(e,log);}
+        check=(v,k,t)=>{print("changed");return true;};
+        print(f.any({kind:0}), f.reader.read({kind:0},0));
+    "#;
+    region::tests::compare_refill(src, Some(false), 2, 0);
 }
