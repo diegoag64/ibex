@@ -148,6 +148,7 @@ Because `ibex-heap` stores every in-cage pointer as a relocatable 32-bit byte of
 
 All five RFC subsystems are implemented, benchmarked, and hardened:
 
+- String case conversion maps each run of Unicode scalars together so contextual mappings such as Greek final sigma see their neighbors. An isolated UTF-16 surrogate ends a run and retains its original code unit. This also applies to strings returned by receiver coercion.
 - **GC cells (`ibex-heap` + `ibex-vm`):** `BigInt` (`bigint.rs`), `Promise` + microtask FIFO with fuel charging (`promise.rs`), `Map`/`Set`/`WeakMap`/`WeakSet` with ephemeron fixpoint in minor & major GC including Symbol keys (`collections.rs`, `gc.rs`), `Proxy`/`Reflect` (`proxy.rs`), and `RegExp` (`regexp.rs`, `regexp_exec.rs`, `regexp_js.rs`).
 - **Pure-Rust UTF-16/Latin-1 `RegExp` engine:** Full UTF-16 & Latin-1 fast paths (multiline `^`, literal prefix scan, `PossessiveClass`/`PossessiveDot`, `exec_all_flat`, zero-copy UTF-16 replacement), accelerating `j6-marked` from `8.27 ms` to **`0.69 ms`** (**3.87× faster than Hermes**, beating Bun).
 - **Optional link-by-use `eval` (`--features eval`):** Verified cleanly compiling with `cargo check -p ibex-cli --features eval`; default stripped `ibex3` binary links zero compiler bytes (**0.87 MiB**).

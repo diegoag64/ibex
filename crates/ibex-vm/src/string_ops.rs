@@ -1020,9 +1020,7 @@ pub fn string_to_lower(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
             }
         }
     }
-    let s = crate::coerce::to_string_val(vm, this_val)?.to_lowercase();
-    let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
-    Ok(Value::from_string(sp))
+    crate::string_es2024::map_string_case(vm, this_val, str::to_lowercase)
 }
 
 /// Fast `String.prototype.toUpperCase()` with zero-alloc unchanged return and direct nursery write.
@@ -1076,9 +1074,7 @@ pub fn string_to_upper(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
             }
         }
     }
-    let s = crate::coerce::to_string_val(vm, this_val)?.to_uppercase();
-    let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
-    Ok(Value::from_string(sp))
+    crate::string_es2024::map_string_case(vm, this_val, str::to_uppercase)
 }
 
 #[inline(always)]

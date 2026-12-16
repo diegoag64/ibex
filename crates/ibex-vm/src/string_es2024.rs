@@ -221,6 +221,50 @@ pub fn value_to_utf16_units(vm: &mut Vm, v: Value) -> Result<Vec<u16>, Value> {
     Ok(s.encode_utf16().collect())
 }
 
+/// @ref LLP 0003#7 — preserve isolated surrogates between runs of Unicode case mapping.
+pub(crate) fn map_string_case(
+    vm: &mut Vm,
+    receiver: Value,
+    map: fn(&str) -> String,
+) -> Result<Value, Value> {
+    let prim = crate::coerce::to_primitive(vm, receiver, crate::coerce::PrimHint::String)?;
+    if prim.is_string() {
+        // Only Rust-owned buffers are mutated while the heap payload is borrowed.
+        let (raw, wide, _, _) =
+            unsafe { crate::string::string_parts(&vm.heap, prim.as_ptr().unwrap()) };
+        if wide {
+            let units = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes);
+            let mut run = String::new();
+            let mut output = Vec::new();
+            for decoded in char::decode_utf16(units) {
+                match decoded {
+                    Ok(ch) => run.push(ch),
+                    Err(surrogate) => {
+                        output.extend(map(&run).encode_utf16());
+                        output.push(surrogate.unpaired_surrogate());
+                        run.clear();
+                    }
+                }
+            }
+            let tail = map(&run);
+            if output.is_empty() {
+                let ptr = vm.alloc_str(&tail).map_err(|_| vm.make_range_error("oom"))?;
+                return Ok(Value::from_string(ptr));
+            }
+            output.extend(tail.encode_utf16());
+            return alloc_utf16_units(vm, &output).map(Value::from_string);
+        }
+    }
+    let text = map(&to_string_val(vm, prim)?);
+    let ptr = vm.alloc_str(&text).map_err(|_| vm.make_range_error("oom"))?;
+    Ok(Value::from_string(ptr))
+}
+
 /// ES2024 §22.1.2.2 `String.fromCodePoint(...codePoints)` with fallible `ToNumber`.
 pub fn builtin_string_from_code_point(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let mut scope = vm.root_scope();

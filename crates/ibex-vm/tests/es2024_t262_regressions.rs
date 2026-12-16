@@ -44,6 +44,26 @@ fn string_trim_aliases_share_the_canonical_functions() {
 }
 
 #[test]
+fn string_case_mapping_preserves_isolated_surrogates_and_context() {
+    let result = eval_str(
+        r#"
+        const hi = String.fromCharCode(0xd800), lo = String.fromCharCode(0xdc00);
+        const src = lo + "𐐀ΟΣ" + hi + "ß" + hi;
+        let calls = 0;
+        const boxed = { [Symbol.toPrimitive](hint) {
+            if (hint !== "string") throw Error(hint);
+            calls++;
+            return src;
+        } };
+        return String.prototype.toLowerCase.call(boxed) === lo + "𐐨ος" + hi + "ß" + hi
+            && src.toUpperCase() === lo + "𐐀ΟΣ" + hi + "SS" + hi
+            && calls === 1;
+        "#,
+    );
+    assert_eq!(result, "true");
+}
+
+#[test]
 fn truthiness_of_immediates_and_neighboring_tags() {
     let result = eval_str(
         r#"
