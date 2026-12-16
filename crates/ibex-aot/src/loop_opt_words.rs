@@ -5,6 +5,9 @@ use super::{Bound, Loop};
 use crate::analyze::{DecodedOp::*, RegSet};
 use std::fmt::Write;
 
+#[path = "loop_opt_product.rs"]
+mod product;
+
 // Reserve headroom for sums and for a carried result on the next iteration.
 const ELEMENT_MAX: u64 = (1 << 28) - 1;
 const CARRY_MAX: u64 = (1 << 30) - 1;
@@ -173,8 +176,14 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
         .ok()?;
     }
     // Delay pure arithmetic until every load has passed its guard.
-    out.push_str(&arithmetic);
-    if max[val as usize]? > ELEMENT_MAX {
+    let stored_max = max[val as usize]?;
+    for r in saved.iter() {
+        if max[r as usize]? > CARRY_MAX {
+            return None;
+        }
+    }
+    out.push_str(&product::fuse(plan, inputs, saved, &loads).unwrap_or(arithmetic));
+    if stored_max > ELEMENT_MAX {
         writeln!(
             out,
             "                if (_kind{obj} && _u{val} > {ELEMENT_MAX}u) break;"
@@ -193,9 +202,6 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
     )
     .ok()?;
     for r in saved.iter() {
-        if max[r as usize]? > CARRY_MAX {
-            return None;
-        }
         // On a miss the original chunk continues at _i. Its addresses use
         // _key + _i and the proof excluded cursor-dependent arithmetic.
         writeln!(out, "                _d{r} = _last{r} = (double)_u{r};").ok()?;
