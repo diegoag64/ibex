@@ -55,7 +55,7 @@ struct CachedProp {
 
 impl CachedProp {
     // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — comma-prefixed, padded JSON field names
-    #[inline]
+    #[inline(always)]
     fn write_prefix(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool) {
         let skip = usize::from(first);
         let start = self.prefix_off + skip;
@@ -667,12 +667,29 @@ pub(super) fn write_escaped_latin1(out: &mut Vec<u8>, raw: &[u8]) {
     out.push(b'"');
 }
 
-#[inline(always)]
+// @ref LLP 0007.011#2.1 — overlapping loads cover a short string without
+// reading padding. A borrow can affect a later byte only after a rejection.
+#[inline]
+fn short_plain_ascii(raw: &[u8]) -> bool {
+    if (4..=8).contains(&raw.len()) {
+        let head = u32::from_ne_bytes(raw[..4].try_into().unwrap());
+        let tail = u32::from_ne_bytes(raw[raw.len() - 4..].try_into().unwrap());
+        let word = u64::from(head) | (u64::from(tail) << 32);
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let reject = word | word.wrapping_sub(0x20 * ONES)
+            | (word ^ (0x22 * ONES)).wrapping_sub(ONES)
+            | (word ^ (0x5c * ONES)).wrapping_sub(ONES);
+        return reject & (0x80 * ONES) == 0;
+    }
+    raw.len() <= 16 && raw.iter().all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
+}
+
+#[inline]
 pub(super) fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_ascii: &mut bool) {
     let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
     if !is_tb {
         // Avoid separate ASCII and escape scans for short, plain strings.
-        if raw.len() <= 16 && raw.iter().all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\') {
+        if short_plain_ascii(raw) {
             out.reserve(raw.len() + 2);
             out.push(b'"');
             out.extend_from_slice(raw);
@@ -690,7 +707,7 @@ pub(super) fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_
 }
 
 #[inline(always)]
-pub(super) fn read_data_slot_direct(vm: &Vm, obj_ptr: HeapPtr32, slot: u32) -> Value {
+fn read_data_slot(vm: &Vm, obj_ptr: HeapPtr32, slot: u32) -> SmallValue {
     let base = vm.heap.cage_base();
     let raw = unsafe { base.add(obj_ptr.raw() as usize) };
     let obj = unsafe { &*(raw as *const ObjectCell) };
@@ -704,16 +721,12 @@ pub(super) fn read_data_slot_direct(vm: &Vm, obj_ptr: HeapPtr32, slot: u32) -> V
         if idx < ov.len as usize {
             unsafe { *(ov_raw.add(16 + idx * 4) as *const SmallValue) }
         } else {
-            return Value::UNDEFINED;
+            return SmallValue::UNDEFINED;
         }
     } else {
-        return Value::UNDEFINED;
+        return SmallValue::UNDEFINED;
     };
-    if sv == SmallValue::EMPTY {
-        Value::UNDEFINED
-    } else {
-        vm.unpack_small_value(sv)
-    }
+    if sv == SmallValue::EMPTY { SmallValue::UNDEFINED } else { sv }
 }
 
 #[inline]
@@ -827,6 +840,54 @@ use json_stringify_obj::{stringify_object_fast, stringify_prop_general};
 mod tests {
     use super::*;
     use crate::vm::VmConfig;
+
+    #[test]
+    fn short_plain_ascii_checks_every_byte_including_overlap() {
+        let mut bytes = [b' '; 17];
+        for len in 1..=bytes.len() {
+            for pos in 0..len {
+                for b in 0..=u8::MAX {
+                    bytes[pos] = b;
+                    let expected = len <= 16 && (0x20..=0x7f).contains(&b) && !matches!(b, b'"' | b'\\');
+                    assert_eq!(short_plain_ascii(&bytes[..len]), expected, "{len} {pos} {b}");
+                }
+                bytes[pos] = b' ';
+            }
+        }
+    }
+
+    #[test]
+    fn plain_walk_writes_packed_fields_across_inline_and_overflow_slots() {
+        let source = r#"
+            const obj = {skip: undefined};
+            obj.sym = Symbol();
+            obj.lo = -268435456;
+            obj.hi = 268435455;
+            obj.f = 0.125;
+            obj.zero = -0;
+            obj.nan = NaN;
+            obj.inf = -Infinity;
+            obj.t = true;
+            obj.b = false;
+            obj.n = null;
+            obj.str = "é\n";
+            obj.inner = {a: 1};
+            globalThis.tree = obj;
+        "#;
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+        let atom = vm.roots.atoms.intern("toJSON");
+        let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+        let mut out = vec![];
+        let mut parents = [HeapPtr32::NULL; 32];
+        let val = vm.get_global("tree");
+        assert!(json_stringify_obj::write_plain(&vm, val, &mut out, &mut ctx, &mut parents, 0));
+        assert!(!ctx.all_ascii);
+        assert_eq!(String::from_utf8(out).unwrap(), concat!(
+            r#"{"lo":-268435456,"hi":268435455,"f":0.125,"zero":0,"nan":null,"inf":null,"#,
+            r#""t":true,"b":false,"n":null,"str":"é\n","inner":{"a":1}}"#,
+        ));
+    }
 
     #[test]
     fn plain_walk_accepts_shared_children_and_detects_ancestors() {

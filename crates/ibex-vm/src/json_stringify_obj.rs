@@ -1,6 +1,7 @@
 //! Object, array, and general replacer/pretty-print traversal for `JSON.stringify`.
 
 use super::*;
+use ibex_value::{STAG_BOXED_DOUBLE, STAG_OBJECT, STAG_SMI, STAG_STRING, STAG_SYM_OR_CAP};
 
 // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — plain data traversal
 // The shared VM borrow excludes guest calls and collections. Track only
@@ -60,13 +61,26 @@ fn write_plain_container(
             let mut first = true;
             for i in 0..usize::from(count) {
                 let prop = ctx.entries[start as usize + i];
-                let v = read_data_slot_direct(vm, ptr, prop.slot);
-                if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
+                // @ref LLP 0007.011#2.1 — the read-only walk can dispatch
+                // directly on the heap tag, including for overflow slots.
+                let sv = read_data_slot(vm, ptr, prop.slot);
+                if sv == SmallValue::UNDEFINED || sv.tag() == STAG_SYM_OR_CAP {
                     continue;
                 }
                 prop.write_prefix(&ctx.key_bytes, out, first);
-                if !write_plain(vm, v, out, ctx, parents, depth + 1) {
-                    return false;
+                match sv.tag() {
+                    STAG_OBJECT => {
+                        if !write_plain_container(vm, sv.as_ptr().unwrap(), out, ctx, parents, depth + 1) {
+                            return false;
+                        }
+                    }
+                    STAG_STRING => write_string_fast(vm, sv.as_ptr().unwrap(), out, &mut ctx.all_ascii),
+                    STAG_SMI => write_i64(out, i64::from(sv.as_smi().unwrap())),
+                    STAG_BOXED_DOUBLE => write_number_fast(out, vm.unpack_small_value(sv).as_f64_unchecked()),
+                    _ if sv == SmallValue::NULL => out.extend_from_slice(b"null"),
+                    _ if sv == SmallValue::TRUE => out.extend_from_slice(b"true"),
+                    _ if sv == SmallValue::FALSE => out.extend_from_slice(b"false"),
+                    _ => return false,
                 }
                 first = false;
             }
@@ -278,7 +292,7 @@ pub(super) fn stringify_object_fast(
                                     .extra
                             };
                             let v = if live_shape == shape_id {
-                                read_data_slot_direct(scope.vm_ref(), cur_p, prop.slot)
+                                scope.vm_ref().unpack_small_value(read_data_slot(scope.vm_ref(), cur_p, prop.slot))
                             } else {
                                 crate::object::get_prop_result(scope.vm(), cur_v, prop.atom, None)?
                             };
