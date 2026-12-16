@@ -1,6 +1,6 @@
 # JavaScript engines on the 450b
 
-At `c6404dc4`, the portable profile-guided JIT-less release gained **51.2%** over the original interpreter across 13 applications. The JIT delivered **46.8%** more throughput than the current ordinary interpreter. [Latest 450b comparison](#collection-iterators-and-direct-bindings)
+At `c6404dc4`, the portable profile-guided JIT-less release gained **51.2%** over the original interpreter across 13 applications. At `16f45863`, the JIT delivered **45.4%** more throughput than the ordinary interpreter on those applications. [Latest 450b JIT comparison](#prepared-capture-chains-on-the-450b)
 
 December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
 
@@ -282,6 +282,17 @@ All five matched intervals in the final comparison include 1.00×. On mini E, Mi
 A separate coverage run counted executions of the interpreter paths. The numeric minimum/maximum paths ran 3,621,265 times in MiniSearch and zero times in seven of the 13 applications. Typed arrays accounted for 17,047,665 of 19,311,984 indexed reads in Delaunay/RBush (88.3%), 7,708,260 of 13,530,738 in MiniSearch (57.0%) and 1,231,228 of 3,142,811 in the protocol workload (39.2%). MiniSearch and the protocol workload used byte-sized elements. Delaunay also exercised 32-bit integer and 64-bit floating-point reads. Each count includes setup, warmup and the timed loop.
 
 The archive includes individual application timings, function hashes from the profiles, bytecode hashes, the experimental patches and the first runs using the shipping profile. Every one of the 16,224 timed processes checked its output sequence. [Measurements and experimental source changes](results-js-engines-linux-450b-followup.json)
+
+#### Prepared capture chains on the 450b
+
+The x86-64 JIT at `16f45863` reuses one native activation across prepared calls and reorders AVX2 lanes when expanding captured values. We compared it with the JIT and ordinary interpreter at `c6404dc4` on the same 17 compiled inputs. Their SHA-256 hashes matched the published compiler outputs. Every mode validated the full expected output sequence, iteration count and checksum on each launch. [JIT source change](https://github.com/expo/ibex/commit/16f4586372bae2d3a838ee059884fb2783eab78f)
+
+| Latest JIT throughput relative to | 13 held-out applications | All 17 workloads |
+| --- | ---: | ---: |
+| Ordinary interpreter | 1.454× (1.440–1.463) | 1.332× (1.320–1.342) |
+| Previous JIT | 1.003× (0.996–1.008) | 1.004× (0.998–1.008) |
+
+Each cell gives the geometric mean and its paired 95% bootstrap interval across 12 rounds. All 612 timed processes ran on CPU 0. That CPU and its SMT sibling were both at least 90% idle before 5 of the 12 rounds. [Round timings, binary hashes and CPU observations](results-js-engines-linux-450b-followup.json)
 
 ### Compiler and post-link training on the same 13 applications
 
