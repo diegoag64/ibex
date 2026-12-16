@@ -177,3 +177,55 @@ fn forward_keeps_late_then_lookup_and_fuel() {
         assert_eq!(run(true), run(false));
     }
 }
+
+#[test]
+fn warming_jobs_preserve_compilation_and_retry_positions() {
+    use crate::vm::VmConfig;
+    use std::{cell::RefCell, rc::Rc};
+
+    let src = r#"
+        async function relay(x) { return await x; }
+        async function run() {
+            let sum = 0;
+            for (let i = 1; i <= 38; ++i) {
+                globalThis.iteration = i;
+                sum += await relay(i);
+            }
+            globalThis.answer = sum;
+        }
+        run();
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let run = |fuel_budget| {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let probes = Rc::new(RefCell::new(Vec::new()));
+        let log = probes.clone();
+        vm.jit_hotness_threshold = 5;
+        vm.jit_compile_hook = Some(Box::new(move |vm, module, id| {
+            let iteration = vm.get_global("iteration").as_f64().unwrap() as u32;
+            log.borrow_mut().push((id, iteration));
+            // Every probe asks for another sample. No callback ever retires.
+            vm.modules[module as usize].jit_hotness[id as usize] = 7;
+            None
+        }));
+        HITS.set(0);
+        let result = vm.run_module_stepped(code.clone()).unwrap();
+        assert!(matches!(result, RunOutcome::Completed(_)));
+        assert_eq!(vm.get_global("answer").as_f64(), Some(741.0));
+        let enabled = fuel_budget == u64::MAX
+            && !vm.heap.gc_stress
+            && std::env::var_os("IBEX_JIT_NO_STAGED").is_none()
+            && std::env::var_os("IBEX_JIT_NO_JOB_RESOLVE").is_none()
+            && std::env::var_os("IBEX_JIT_NO_JOB_WARMUP").is_none();
+        assert_eq!(HITS.get() > 0, enabled);
+        let probes = probes.take();
+        assert!(probes.iter().any(|&(_, i)| i == 12));
+        (probes, vm.fuel_spent())
+    };
+    // Finite fuel always uses ordinary entry, including during warmup.
+    assert_eq!(run(u64::MAX), run(1_000_000));
+}
