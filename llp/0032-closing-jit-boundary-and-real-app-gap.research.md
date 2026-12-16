@@ -275,6 +275,8 @@ The panel (4/5 seats: Fable, Astra, Opus, Grok) flagged that `<300 ms` across al
   - `ibex-ssa` E2E verification suite expanded to **10/10** tests (covering `NewCell`, `DefineOwn`, allowlisted `CallBuiltin`, `argc=9`, `rc==2` getters, `PIC_PROTO_GETTER` + mutation, 2-way polymorphic callbacks + 3rd fallback, mixed-`inline_cap` same-shape `GetById`, and nested-frame same-frame OSR return/throw/mid-deopt under `IBEX_GC_STRESS=1`, `verify_always=true`, `clobber_dead=true`, and `--step-fuel 7/13`).
 
 ### 8.2 Interleaved `N = 5` 10-App Scoreboard & Next-Stage Decision Gate
+**Engine selection (2026-12-16).** The application runner uses its launching Node executable by default. Set `NODE_BIN` and `BUN_BIN` to select specific releases. The runner resolves relative paths before changing directories, then queries both versions using the same commands and working directory as the timed children. The console and JSON report show those versions.
+
 Interleaved `N = 5` median on Linux `x86_64` (release `--features jit`, `/tmp/notdz_*.ibc`; Bun 1.4.5 `297–299 ms`, Node 24 `367–370 ms`):
 - **Pre-`0032` baseline (`e5c239e`):** `624 ms` INT / `564 ms` JIT (`648.2 ms` wall vs Bun `472.4 ms`, Node `749.8 ms`).
 - **Post-`0032.000`–`0032.004`:** `614–627 ms` INT / **`550–561 ms` JIT** (`633–648 ms` wall — beating Node 24's `736 ms` wall by **~90–100 ms**, with `search-etl-minisearch` **106 → 68 ms** [`-38 ms`], `spatial-delaunay-rbush` **66 → 41 ms** [`-25 ms`], `protocols-msgpack-xml-csv` **83 → 75 ms** [`-8 ms`], `css-linter-postcss` **44 → 43 ms** [`-1 ms`]).
