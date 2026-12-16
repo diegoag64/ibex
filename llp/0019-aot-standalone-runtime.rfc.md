@@ -303,8 +303,9 @@ Verbatim reviews in `llp/reviews/0019-node-api-and-net-stack.{neon,fable,astra,o
    - `ibex-stub-sqlite`: **3.95 MiB** stripped (`web-fetch,zlib,crypto,net,sqlite`); `FLAG_SQLITE` fail-closed check in `ibex-stub`.
 3. **Opt-In `--aot` Native C11 CLI Tier (`LLP 0019` Phase 2):**
    - Added opt-in staticlib runtime `crates/ibex-standalone-aot-rt` (`libibex_standalone_aot_rt.a`) anchoring `ibex_standalone_aot_main` + `ibex_slow_*` symbols.
-   - `ibex-build --aot <entry.ts> -o <bin>` lowers `.ibc` via `ibex_aot::emit_c_module_with_options` -> Clang `-O3` -> dead-stripped native Mach-O/ELF binary.
-   - Measured on CPU-bound sieve+fib CLI: `ibex-build --aot` **55.0 ms** wall-clock (**1.42× faster** than `ibex` interp `78.3 ms`, beating `node` `67.8 ms`; **3.28 MiB** binary).
-4. **Cross-Target CI Stub Release Workflow (`.github/workflows/standalone-stubs.yml`) & `ibex-build stubs pull|list`:**
-   - Builds, tests, clippy-lints, smoke-tests (zero-`bun` + `--aot`), and archives `ibex-stub-{cli,crypto,net,sqlite}`, `libibex_standalone_aot_rt.a`, `ibex-build`, and `SHA256SUMS.txt` across `macos-arm64`, `linux-x64`, and `linux-arm64` (publishing GitHub Releases on `standalone-v*` tags).
-   - `ibex-build stubs pull <target|host>` downloads the release archive, verifies `SHA256SUMS.txt` via SHA-256, and installs into `~/.ibex/stubs/<target>/` for one-command cross-packaging (`ibex-build app.ts --target linux-x64 -o app`).
+   - `ibex build --aot <entry.ts> -o <bin>` lowers `.ibc` via `ibex_aot::emit_c_module_with_options` -> Clang `-O3` -> dead-stripped native Mach-O/ELF binary.
+   - Measured on CPU-bound sieve+fib CLI: `ibex build --aot` **55.0 ms** wall-clock (**1.42× faster** than `ibex` interp `78.3 ms`, beating `node` `67.8 ms`; **3.28 MiB** binary).
+4. **Cross-Target CI Stub Release Workflow (`.github/workflows/standalone-stubs.yml`) & `ibex stubs pull|list`:**
+   - The Windows x64 job runs the standalone tests and Clippy with `net,sqlite`, including real control events in private consoles. It packages the CLI and four bytecode stubs without AOT libraries, checks the archive, and verifies the published tag on a fresh runner (LLP 0022 §2).
+   - Builds, tests, clippy-lints, smoke-tests (zero-`bun` + `--aot`), and archives `ibex-stub-{cli,crypto,net,sqlite}`, `libibex_standalone_aot_rt.a`, `ibex`, and `SHA256SUMS.txt` across `macos-arm64`, `linux-x64`, and `linux-arm64` (publishing GitHub Releases on `standalone-v*` tags).
+   - `ibex stubs pull <target|host>` downloads the release archive, verifies `SHA256SUMS.txt` via SHA-256, and installs into `~/.ibex/stubs/<target>/` for one-command cross-packaging (`ibex build app.ts --target linux-x64 -o app`).
