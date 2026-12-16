@@ -44,10 +44,47 @@ pub(super) fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
+const RECORD_SLOTS: u16 = 8;
+
 #[derive(Clone, Copy)]
 enum RecordField<'a> {
     Text(&'a [u8]),
     Immediate(SmallValue),
+}
+
+// @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — bounded native entry
+pub(crate) fn try_inline_record(vm: &mut Vm, input: Value) -> Option<Value> {
+    // At most eight text fields share the input's payload budget. Charge a
+    // header plus a full alignment unit per field, and one existing root slot.
+    const LIMIT: usize = 256;
+    const MAX_BYTES: usize = ibex_heap::object_size(RECORD_SLOTS)
+        + RECORD_SLOTS as usize * ibex_heap::string_inline_size(1) + LIMIT;
+    if !input.is_string() || !vm.can_nursery_bump()
+        || vm.preempt_check.is_some() || vm.deadline.is_some() || vm.timed_out
+        || vm.interrupt_handle.is_some() || vm.interrupted_abort
+        || vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) < MAX_BYTES as u32
+        || vm.roots.handles.len() == vm.roots.handles.capacity()
+    {
+        return None;
+    }
+    let ptr = input.as_ptr()?;
+    let header = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if header.kind() != Some(CellKind::StringInline) || header.flags() & ibex_heap::FLAG_TWO_BYTE != 0 {
+        return None;
+    }
+    let (raw, _, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+    if raw.len() > LIMIT || raw.first() != Some(&b'{') || !crate::simd::is_ascii_simd(raw) {
+        return None;
+    }
+    // End the heap borrow before entering the shared scalar allocator.
+    let mut buffer = [0u8; LIMIT];
+    let bytes = &mut buffer[..raw.len()];
+    bytes.copy_from_slice(raw);
+    // An allocation failure is terminal. Never replay a committed parse.
+    Some(try_scalar_record(vm, bytes)?.unwrap_or_else(|_| {
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        Value::UNDEFINED
+    }))
 }
 
 // The predictor contains only successful, unique own-data transitions from the general
@@ -55,7 +92,7 @@ enum RecordField<'a> {
 // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — predict short scalar records
 pub(super) fn try_scalar_record(vm: &mut Vm, bytes: &[u8]) -> Option<Result<Value, Value>> {
     let mut rest = bytes.strip_prefix(b"{")?;
-    let mut fields = [RecordField::Immediate(SmallValue::EMPTY); 8];
+    let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
     let mut shape = vm.shapes.root_shape_id();
     for (slot, field) in fields.iter_mut().enumerate() {
         let key = &vm.caches.json_pred[shape as usize & 63];
@@ -109,7 +146,7 @@ pub(super) fn try_scalar_record(vm: &mut Vm, bytes: &[u8]) -> Option<Result<Valu
 }
 
 fn alloc_scalar_record(vm: &mut Vm, shape: u32, fields: &[RecordField<'_>]) -> Result<Value, ibex_heap::OutOfMemory> {
-    let object = alloc_object_nursery_json(vm, vm.roots.intrinsics.object_proto, 8)?;
+    let object = alloc_object_nursery_json(vm, vm.roots.intrinsics.object_proto, RECORD_SLOTS)?;
     let mut scope = vm.root_scope();
     let handle = scope.root(Value::from_object(object));
     for (slot, field) in fields.iter().enumerate() {
@@ -431,6 +468,79 @@ pub(crate) fn write_i64(out: &mut Vec<u8>, n: i64) {
 mod tests {
     use super::*;
     use crate::vm::VmConfig;
+
+    #[test]
+    fn inline_record_declines_before_allocating() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let text = r#"{"k":"abc","n":7,"ok":true,"x":null}"#;
+        json_parse(&mut vm, text).unwrap();
+        let input = Value::from_string(vm.alloc_str(text).unwrap());
+        let start = vm.state.nursery_ptr;
+        let end = vm.state.nursery_end;
+        vm.state.nursery_end = start + ibex_heap::object_size(8) as u32;
+        assert!(try_inline_record(&mut vm, input).is_none());
+        vm.state.nursery_end = end;
+        vm.heap.gc_stress = true;
+        assert!(try_inline_record(&mut vm, input).is_none());
+        vm.heap.gc_stress = false;
+        assert_eq!(vm.state.nursery_ptr, start);
+        let result = try_inline_record(&mut vm, input).unwrap();
+        assert_eq!(vm.heap.nursery_ptr, vm.state.nursery_ptr);
+        let out = json_stringify(&mut vm, result).unwrap();
+        assert_eq!(vm.format_value(out), text);
+        for miss in [r#"{"k":"é"}"#, r#"{"k":"\t"}"#, r#"{"k":"abc","n":01}"#, r#"{"k":"abc"}!"#] {
+            let input = Value::from_string(vm.alloc_str(miss).unwrap());
+            let pos = vm.state.nursery_ptr;
+            assert!(try_inline_record(&mut vm, input).is_none());
+            assert_eq!(vm.state.nursery_ptr, pos);
+            assert_eq!(vm.heap.nursery_ptr, pos);
+        }
+    }
+
+    #[test]
+    fn native_parse_preserves_hooks_revivers_and_fuel() {
+        let bytes = ibex_compile::compile_source(
+            r#"
+            const text = '{"a":7}';
+            const parse = JSON.parse;
+            let sum = parse(text).a + parse(text).a;
+            sum += parse(text, (key, v) => key === "a" ? v + 1 : v).a;
+            sum += parse({toString() { return text; }}).a;
+            try { parse(text + "!"); } catch (e) { if (e instanceof SyntaxError) sum++; }
+            globalThis.result = sum;
+            "#,
+            &Default::default(),
+        ).unwrap();
+        thread_local! { static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+        let run = |poll, replace| {
+            let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+            vm.heap.gc_stress = false;
+            vm.state.gc_stress = 0;
+            let (hooks, _) = vm.json_trial.unwrap();
+            HITS.set(0);
+            vm.json_trial = Some((hooks, |vm, input| {
+                let result = try_inline_record(vm, input)?;
+                HITS.set(HITS.get() + 1);
+                Some(result)
+            }));
+            if poll {
+                vm.set_preempt_check(Some(Box::new(|| false)));
+            }
+            if replace {
+                static COPY: std::sync::OnceLock<crate::subsystems::JsonHooks> = std::sync::OnceLock::new();
+                vm.subsystems.json = Some(COPY.get_or_init(|| *hooks));
+            }
+            vm.run_module(bytes.clone()).unwrap();
+            assert_eq!(vm.get_global("result").as_f64(), Some(30.0));
+            assert_eq!(HITS.get(), usize::from(!poll && !replace));
+            vm.fuel_spent()
+        };
+        let fuel = run(false, false);
+        assert_eq!(fuel, run(true, false));
+        assert_eq!(fuel, run(false, true));
+    }
 
     #[test]
     fn json_parse_number_fast_path_matches_ieee754_exact() {
