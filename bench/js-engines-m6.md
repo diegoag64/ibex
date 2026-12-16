@@ -2,7 +2,7 @@
 
 December 16, 2026. Seven engines ran 13 project applications and four additional library workloads. Five engines also ran with their native JIT enabled. All scored timings passed an output check on every iteration.
 
-The current JIT-less Ibex release delivers **43.2–43.3% more throughput** than the original interpreter on the 13 applications across three M6 minis. [Latest release comparison](#iterator-getter-and-json-experiments)
+The current JIT-less Ibex release delivers **43.6–43.9% more throughput** than the original interpreter on the 13 applications across three M6 minis. [Latest release comparison](#string-comparison-closure-captures-and-register-frames)
 
 ## Interpreter and JIT throughput
 
@@ -182,6 +182,28 @@ The macOS arm64 interpreter now inlines the existing iterator step and recognize
 The JSON allocation experiment sped up access-log processing by 1.4–2.5% with a suite gain below 0.3%. The combined array guard shortened 9 of 17 bytecode fixtures and slowed the suite on every mini. Mixing four additional library profiles into training at three different weights gave inconsistent results. These three changes remain experimental.
 
 The nine studies include 29,952 verified timed processes. The combined candidate passed all 83 conformance cases both normally and under GC stress, 107 Test262-core cases and five real-library tests. The getter tests cover paused fuel, receivers, holes, indexed properties and thrown exceptions. [Raw timings, profiles, source changes and checks](results-jitless-m6-iterators.json)
+
+### String comparison, closure captures and register frames
+
+We measured short-string comparison, JSON writing, closure capture decoding, iterator and property access, compiler instruction scheduling and register allocation. The three minis ran 39,312 timed application processes across these experiments. Each process checked the complete answer sequence. Each entry gives candidate throughput divided by its control across 13 applications, with a paired 95% interval. The capture release comparison uses the geometric mean of two byte-identical controls.
+
+| Comparison | Mini D | Mini E | Mini F |
+| --- | ---: | ---: | ---: |
+| Short-string fast paths, repeat | 1.002× (1.000–1.004) | 1.002× (1.000–1.005) | 1.000× (0.998–1.003) |
+| Disable the pre-RA instruction scheduler, repeat | 1.001× (0.999–1.003) | 0.999× (0.996–1.002) | 0.999× (0.995–1.002) |
+| Flat JSON records | 0.997× (0.995–0.999) | 0.996× (0.993–0.999) | 0.993× (0.989–0.996) |
+| Map.values cursor fast path | 1.002× (1.000–1.004) | 1.001× (0.999–1.004) | 1.002× (0.998–1.007) |
+| More aggressive frame compaction | 1.001× (0.999–1.003) | 1.003× (1.001–1.006) | 1.001× (0.997–1.004) |
+| Four captures, matched Rust objects | 1.003× (1.001–1.005) | 1.002× (0.998–1.005) | 1.002× (1.000–1.004) |
+| Four captures, exact-source profile-guided release | 1.001× (0.999–1.003) | 1.003× (1.001–1.005) | 1.002× (1.000–1.005) |
+| Four captures, ordinary release | 1.000× (0.998–1.002) | 0.999× (0.997–1.002) | 0.998× (0.996–1.001) |
+| Four captures, full release / original interpreter | 1.436× (1.427–1.443) | 1.439× (1.432–1.443) | 1.439× (1.436–1.441) |
+
+A compile-time tag assertion invalidated one function's C profile in the first rebuild. We regenerated the canonical profile from the exact final source before the release comparison. The capture counter found 8.59 million four-slot groups containing only objects or cells and another 2.10 million groups also containing small integers. The full release's PostCSS throughput changed by 2.2–2.9% across the three minis. A nine-capture probe checked object identity, symbols, signed and boxed numbers, mixed captures and a partial tail. The candidate and control agreed on results, exception status and fuel usage in ordinary and GC-stress runs.
+
+Hono performed 1.95 million Map.values steps and reached a property read immediately after 1.88 million successful iterator steps. Direct dispatch to the property read slowed suite throughput on all three minis. The combined compiler experiment changed the bytecode for all 17 fixtures and increased the median CPU cost of compiling the full corpus by 2.4% over eight paired rounds. [Timings, profiles, source changes and output checks](results-jitless-m6-strings-captures.json)
+
+The macOS arm64 JIT-less interpreter now expands validated groups of four object, cell and small-integer captures together. The 13-app interval for mini D included equal throughput. All three ordinary-release intervals also included equal throughput. On the 450b the Linux interpreter and JIT both produced identical dispatcher inputs before and after the Mac change.
 
 ## Earlier interpreter and AOT measurements
 

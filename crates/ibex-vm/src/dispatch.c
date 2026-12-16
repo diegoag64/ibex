@@ -14,6 +14,9 @@
 #if defined(IBEX_JIT) && defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include <arm_neon.h>
+#endif
 #include "dispatch_abi.h"
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"

@@ -193,6 +193,34 @@
         uint64_t *dst = regs + ip[1];
         uint32_t count = ip[3];
         uint32_t i = 0;
+#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0001#3.1 — expand four compact captures before publishing registers. */
+        _Static_assert(STAG_OBJECT == 0u && STAG_CELL == 5u && STAG_SMI == 4u &&
+                       (PTAG_OBJECT | ((uint64_t)STAG_CELL << 48)) == PTAG_CELL,
+                       "vector capture tags must match unpack_sv");
+        for (; i + 4u <= count; i += 4u) {
+            uint32x4_t values;
+            memcpy(&values, src + (size_t)i * 4u, sizeof(values));
+            uint32x4_t tags = vandq_u32(values, vdupq_n_u32(STAG_MASK));
+            uint32x4_t pointers = vorrq_u32(vceqq_u32(tags, vdupq_n_u32(STAG_OBJECT)), vceqq_u32(tags, vdupq_n_u32(STAG_CELL)));
+
+            uint32x4_t low = veorq_u32(values, tags);
+            uint32x4_t high = vorrq_u32(vshlq_n_u32(tags, 16), vdupq_n_u32((uint32_t)(PTAG_OBJECT >> 32)));
+            uint64x2_t left = vreinterpretq_u64_u32(vzip1q_u32(low, high));
+            uint64x2_t right = vreinterpretq_u64_u32(vzip2q_u32(low, high));
+            if (vminvq_u32(pointers) == 0u) {
+                uint32x4_t smi = vceqq_u32(tags, vdupq_n_u32(STAG_SMI));
+                if (vminvq_u32(vorrq_u32(pointers, smi)) == 0u) break;
+                int32x4_t integers = vshrq_n_s32(vreinterpretq_s32_u32(values), 3);
+                uint64x2_t first_numbers = vreinterpretq_u64_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(integers))));
+                uint64x2_t last_numbers = vreinterpretq_u64_f64(vcvtq_f64_s64(vmovl_high_s32(integers)));
+                left = vbslq_u64(vreinterpretq_u64_u32(vzip1q_u32(smi, smi)), first_numbers, left);
+                right = vbslq_u64(vreinterpretq_u64_u32(vzip2q_u32(smi, smi)), last_numbers, right);
+            }
+            memcpy(dst + i, &left, sizeof(left));
+            memcpy(dst + i + 2u, &right, sizeof(right));
+        }
+#endif
 #if defined(IBEX_JIT) && defined(__SSE2__)
         /* Hot lexical environments often contain just object and cell pointers.
          * Their register tags differ by one bit of the compact tag. Reject
