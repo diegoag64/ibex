@@ -247,6 +247,74 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
     }
 
     let body = &fa.insts[start..end];
+    let inc_at_backedge = matches!(
+        bound,
+        Bound::BottomRegister {
+            inc_at_backedge: true,
+            ..
+        }
+    );
+    let AccessPlan {
+        mut inputs,
+        written,
+        arrays,
+        written_arrays,
+        accesses,
+    } = analyze_accesses(
+        body,
+        fa.meta.num_regs,
+        (!matches!(bound, Bound::Countdown)).then_some(counter),
+        inc_at_backedge,
+    )?;
+    let changed = written.union(temps);
+    match bound {
+        Bound::Countdown => {
+            if inputs.contains(counter) || written.contains(counter) || arrays.contains(counter) {
+                return None;
+            }
+        }
+        Bound::TopRegister { limit, .. } | Bound::BottomRegister { limit, .. } => {
+            if changed.contains(limit) || arrays.contains(limit) || arrays.contains(counter) {
+                return None;
+            }
+            inputs.insert(limit);
+        }
+    }
+    inputs.insert(counter);
+
+    let exit_inst_idx = match bound {
+        Bound::TopRegister { .. } => None,
+        Bound::BottomRegister { .. } => Some(end + 1),
+        Bound::Countdown => Some(top + 5),
+    };
+
+    Some(Loop {
+        body,
+        exit_inst_idx,
+        counter,
+        bound,
+        inputs,
+        written,
+        arrays,
+        written_arrays,
+        accesses,
+    })
+}
+
+struct AccessPlan {
+    inputs: RegSet,
+    written: RegSet,
+    arrays: RegSet,
+    written_arrays: RegSet,
+    accesses: BTreeMap<usize, (u8, u8, i32)>,
+}
+
+fn analyze_accesses(
+    body: &[Inst],
+    num_regs: u16,
+    counter: Option<u8>,
+    inc_at_backedge: bool,
+) -> Option<AccessPlan> {
     let mut arrays = RegSet::EMPTY;
     let mut written_arrays = RegSet::EMPTY;
     let mut required_objects = RegSet::EMPTY;
@@ -257,7 +325,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
     let mut origins = BTreeMap::new();
 
     for inst in body {
-        let (mut uses, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        let (mut uses, defs) = op_use_def(inst.op, num_regs);
         let origin = |r: u8| origins.get(&r).copied().unwrap_or(Origin::Reg(r, 0));
         let derived = match inst.op {
             // Compound indexed assignments check the receiver and coerce the
@@ -355,15 +423,8 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
         written.union_with(defs);
     }
 
-    let inc_at_backedge = matches!(
-        bound,
-        Bound::BottomRegister {
-            inc_at_backedge: true,
-            ..
-        }
-    );
     let is_unit_cursor = |r: u8| -> bool {
-        if inc_at_backedge && r == counter {
+        if inc_at_backedge && Some(r) == counter {
             !written.contains(r)
         } else {
             origins.get(&r) == Some(&Origin::Reg(r, 1))
@@ -372,7 +433,8 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
 
     // A raw copy offers no evidence of numeric elements. Even one failed
     // probe per call is expensive for short object or string transfers.
-    if arrays.is_empty()
+    if counter.is_some_and(|r| !is_unit_cursor(r))
+        || arrays.is_empty()
         || (!written_arrays.is_empty() && !computed_store)
         || !required_objects.difference(arrays).is_empty()
         || !arrays.intersect(inputs.union(written)).is_empty()
@@ -381,37 +443,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
         return None;
     }
 
-    let changed = written.union(temps);
-    match bound {
-        Bound::Countdown => {
-            if inputs.contains(counter) || written.contains(counter) || arrays.contains(counter) {
-                return None;
-            }
-        }
-        Bound::TopRegister { limit, .. } | Bound::BottomRegister { limit, .. } => {
-            if changed.contains(limit)
-                || arrays.contains(limit)
-                || arrays.contains(counter)
-                || !is_unit_cursor(counter)
-            {
-                return None;
-            }
-            inputs.insert(limit);
-        }
-    }
-    inputs.insert(counter);
-
-    let exit_inst_idx = match bound {
-        Bound::TopRegister { .. } => None,
-        Bound::BottomRegister { .. } => Some(end + 1),
-        Bound::Countdown => Some(top + 5),
-    };
-
-    Some(Loop {
-        body,
-        exit_inst_idx,
-        counter,
-        bound,
+    Some(AccessPlan {
         inputs,
         written,
         arrays,
@@ -576,12 +608,69 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
         emit_array_guard(out, r, plan.written_arrays.contains(r), checked);
     }
 
-    let mut cursors = RegSet::EMPTY;
+    let mut cursors = emit_ranges(out, n, &plan.accesses);
     if !matches!(plan.bound, Bound::Countdown) {
         cursors.insert(n);
     }
+
+    // Reconstruct exact unit-stride cursors from the completed iteration count
+    // rather than carrying floating-point recurrences across bailout boundaries.
+    let saved = carried.difference(cursors);
+    for r in saved.iter() {
+        let _ = writeln!(out, "        double _last{r};");
+    }
+    out.push_str("        uint32_t _i = 0u;\n");
+    if checked {
+        // Keep bailouts out of the dense double loop so the C compiler can
+        // vectorize non-overlapping arrays while preserving alias order.
+        out.push_str("        if (1");
+        for r in plan.arrays.iter() {
+            let _ = write!(out, " && !_kind{r}");
+        }
+        out.push_str(") {\n");
+        emit_chunk(
+            out,
+            ctx.view,
+            plan.body,
+            saved,
+            false,
+            inc_at_backedge.then_some(n),
+        );
+        out.push_str("        } else\n");
+    }
+    emit_chunk(
+        out,
+        ctx.view,
+        plan.body,
+        saved,
+        checked,
+        inc_at_backedge.then_some(n),
+    );
+
+    // Commit only completed iterations and fall through to the original header.
+    let _ = writeln!(
+        out,
+        "        if (!_i) break; _aff_miss_{top} = (_i != _count); budget -= _i;"
+    );
+    if matches!(plan.bound, Bound::Countdown) {
+        let _ = writeln!(out, "        r{n} = f64_to_u64(_d{n} - (double)_i);");
+    }
+    for r in carried.intersect(cursors).iter() {
+        let _ = writeln!(
+            out,
+            "        r{r} = f64_to_u64(u64_to_f64(r{r}) + (double)_i);"
+        );
+    }
+    for r in saved.iter() {
+        let _ = writeln!(out, "        r{r} = f64_to_u64(_last{r});");
+    }
+    out.push_str("    } while (0);\n");
+}
+
+fn emit_ranges(out: &mut String, n: u8, accesses: &BTreeMap<usize, (u8, u8, i32)>) -> RegSet {
+    let mut cursors = RegSet::EMPTY;
     let mut ranges: BTreeMap<(u8, u8), (i32, i32)> = BTreeMap::new();
-    for &(obj, base, offset) in plan.accesses.values() {
+    for &(obj, base, offset) in accesses.values() {
         cursors.insert(base);
         ranges
             .entry((obj, base))
@@ -605,64 +694,70 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
             "        if (!(_d{base} + (double)({lo}LL) >= 0.0 && _d{base} + (double)({hi}LL) + (double)_count <= (double)_len{obj})) break;"
         );
     }
-    for (&at, &(_, base, offset)) in &plan.accesses {
+    for (&at, &(_, base, offset)) in accesses {
         let _ = writeln!(
             out,
             "        size_t _key{at} = (size_t)(_d{base} + (double)({offset}LL));"
         );
     }
+    cursors
+}
 
-    // Reconstruct exact unit-stride cursors from the completed iteration count
-    // rather than carrying floating-point recurrences across bailout boundaries.
-    let saved = carried.difference(cursors);
-    for r in saved.iter() {
-        let _ = writeln!(out, "        double _last{r};");
-    }
-    out.push_str("        uint32_t _i = 0u;\n");
-    if checked {
-        // Keep bailouts out of the dense double loop so the C compiler can
-        // vectorize non-overlapping arrays while preserving alias order.
-        out.push_str("        if (1");
-        for r in plan.arrays.iter() {
-            let _ = write!(out, " && !_kind{r}");
-        }
-        out.push_str(") {\n");
-        emit_chunk(out, ctx.view, plan, saved, false, inc_at_backedge);
-        out.push_str("        } else\n");
-    }
-    emit_chunk(out, ctx.view, plan, saved, checked, inc_at_backedge);
-
-    // Commit only completed iterations and fall through to the original header.
+// @ref LLP 0031.001#unit-stride-prefixes — reuse the packed guards and scalar tail.
+pub(crate) fn emit_captured_prefix(
+    out: &mut String,
+    view: &ibex_bc::ModuleView<'_>,
+    body: &[Inst],
+    n: u8,
+    inclusive: bool,
+) {
+    let Some(plan) = analyze_accesses(body, 256, Some(n), true) else {
+        return;
+    };
+    out.push_str("            do { /* captured cursor ranges */\n");
     let _ = writeln!(
         out,
-        "        if (!_i) break; _aff_miss_{top} = (_i != _count); budget -= _i;"
+        "        if (!((r{n} >> 63) == 0u && _d_tlim <= 2147483647.0 && (double)(uint32_t)_d{n} == _d{n} && (double)(uint32_t)_d_tlim == _d_tlim)) break;"
     );
-    if matches!(plan.bound, Bound::Countdown) {
-        let _ = writeln!(out, "        r{n} = f64_to_u64(_d{n} - (double)_i);");
-    }
-    for r in carried.intersect(cursors).iter() {
+    // The enclosing guard proves start <= limit. Leave one iteration and
+    // one fuel unit to the scalar loop, including all live-out handling.
+    let tail = u8::from(!inclusive);
+    let _ = writeln!(
+        out,
+        "        uint32_t _count = (uint32_t)_d_tlim - (uint32_t)_d{n} - {tail}u;"
+    );
+    out.push_str(
+        "        if (budget <= 1u || !_count) break; if (_count >= budget) _count = budget - 1u;\n",
+    );
+    for r in plan.arrays.iter() {
+        let _ = writeln!(out, "        uint32_t _len{r} = _tlen_{r};");
         let _ = writeln!(
             out,
-            "        r{r} = f64_to_u64(u64_to_f64(r{r}) + (double)_i);"
+            "        {}uint8_t *_data{r} = _tdp_{r};",
+            if plan.written_arrays.contains(r) {
+                ""
+            } else {
+                "const "
+            }
         );
     }
-    for r in saved.iter() {
-        let _ = writeln!(out, "        r{r} = f64_to_u64(_last{r});");
-    }
-    out.push_str("    } while (0);\n");
+    emit_ranges(out, n, &plan.accesses);
+    out.push_str("        uint32_t _i = 0u;\n");
+    emit_chunk(out, view, body, RegSet::EMPTY, false, Some(n));
+    out.push_str("        budget -= _count; _it_done = 1u;\n            } while (0);\n");
 }
 
 fn emit_chunk(
     out: &mut String,
     view: &ibex_bc::ModuleView<'_>,
-    plan: &Loop<'_>,
+    body: &[Inst],
     saved: RegSet,
     checked: bool,
-    inc_at_backedge: bool,
+    increment: Option<u8>,
 ) {
     // Use __builtin_memcpy so fortified Darwin libc macros do not inhibit vectorization.
     out.push_str("        for (; _i < _count; ++_i) {\n");
-    for inst in plan.body {
+    for inst in body {
         let at = inst.pc;
         match inst.op {
             GetByVal { obj, dst, .. } => {
@@ -717,8 +812,7 @@ fn emit_chunk(
             _ => emit_unboxed_body(out, view, std::slice::from_ref(inst), None, "            "),
         }
     }
-    if inc_at_backedge {
-        let n = plan.counter;
+    if let Some(n) = increment {
         let _ = writeln!(out, "            _d{n} += 1.0;");
     }
     for r in saved.iter() {
