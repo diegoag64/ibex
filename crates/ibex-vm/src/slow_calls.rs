@@ -385,6 +385,76 @@ unsafe fn rooted_native(
     }
 }
 
+/// Begin a Proxy call that missed the trap cache. Returns 1 with
+/// `[trap, handler, target, thisArgument, argumentsList]` in `out` when the dispatcher must push
+/// the trap's frame. Otherwise the call is over and `out[0]` is its result.
+///
+/// @ref LLP 0001#8 — the trap frame keeps the resolved trap and its arguments across a pause
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_begin_proxy_apply(
+    state: *mut VmState,
+    proxy_raw: u64,
+    this_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    out: *mut u64,
+) -> i32 {
+    use crate::proxy::ProxyApply;
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    vm.slow_call_cnt += 1;
+    let args = if argc == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, argc as usize) }
+    };
+    let proxy = Value(proxy_raw).as_ptr().unwrap();
+    let res = match crate::proxy::begin_proxy_apply(vm, proxy, Value(this_raw), args) {
+        // The lookup can swallow a refused or throwing guest call. Do not enter the trap then.
+        Ok(ProxyApply::Trap(_)) if vm.end_turn_if_spent() || vm.state.status != DISPATCH_OK => Ok(Value::UNDEFINED),
+        Ok(ProxyApply::Trap(call)) => {
+            let mut scope = vm.root_scope();
+            let roots = call.map(|v| scope.root(v));
+            let ready = trap_frame_fits(scope.vm(), call[0]);
+            let call = roots.map(|h| scope.get(h));
+            if ready {
+                unsafe { core::ptr::copy_nonoverlapping(call.as_ptr() as *const u64, out, 5) };
+                return 1;
+            }
+            let [trap, handler, target, this, list] = call;
+            scope.vm().call_value(trap, handler, &[target, this, list])
+        }
+        Ok(ProxyApply::Done(v)) => Ok(v),
+        Err(exc) => Err(exc),
+    };
+    unsafe { *out = crate::slow::settle_slow_call(vm, res) };
+    2
+}
+
+/// Whether the dispatcher can enter `trap` as an ordinary call from the current frame.
+fn trap_frame_fits(vm: &mut Vm, trap: Value) -> bool {
+    let Some(ptr) = trap.as_ptr().filter(|_| trap.is_object()) else {
+        return false;
+    };
+    let cell = vm.heap.ptr_to_raw(ptr);
+    if unsafe { (*(cell as *const CellHeader)).kind() } != Some(CellKind::Closure) {
+        return false;
+    }
+    let (fn_id, mod_id) = unsafe {
+        let cl = &*(cell as *const ClosureCell);
+        (cl.header.extra, cl.module_id)
+    };
+    if mod_id != vm.state.cur_module_id || vm.ensure_verified_in(mod_id, fn_id).is_err() {
+        return false;
+    }
+    let fm = &vm.modules[mod_id as usize].funcs[fn_id as usize];
+    let (fp, num_regs) = (vm.state.fp, usize::from(fm.num_regs.max(3)));
+    (fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0 && unsafe {
+        fp.add(1) < vm.state.frames_end
+            && vm.state.reg_stack_end.offset_from((*fp).regs.add(usize::from((*fp).num_regs))) >= num_regs as isize
+    }
+}
+
 /// Estimate inline slot capacity for a constructor by counting distinct `PutById` property
 /// atoms written to `this` (from `LoadThis` and `Mov` aliases) in its bytecode.
 /// Returns `0` when no direct `this.<prop> = ...` stores exist; otherwise an even cap in `2..=32`.

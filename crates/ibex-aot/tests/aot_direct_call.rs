@@ -7,6 +7,8 @@
 
 #[path = "aot_direct_call/closure_guard.rs"]
 mod closure_guard;
+#[path = "aot_direct_call/proxy_calls.rs"]
+mod proxy_calls;
 #[path = "aot_direct_call/records.rs"]
 mod records;
 
