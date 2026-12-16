@@ -3,6 +3,7 @@
 use super::*;
 mod batch;
 mod cell_index;
+mod cell_read;
 mod closure;
 mod constructor;
 mod fields;
@@ -280,7 +281,7 @@ pub(super) fn compile(
                     }
                     a.mov_rm64(SCR0, Gpr::Rsp, slot);
                 } else {
-                    read_cell(&mut a, REGS, cell, miss);
+                    cell_read::emit(&mut a, cell, miss);
                 }
                 dst
             }

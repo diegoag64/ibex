@@ -165,7 +165,7 @@ impl<'a> Pair<'a> {
                     if handoff && self.fresh.contains(cell) {
                         reload_cell(a, cell);
                     } else {
-                        read_cell(a, REGS, cell, fail);
+                        cell_read::emit(a, cell, fail);
                     }
                     a.mov_mr64(REGS, offset(dst), SCR0);
                 }
