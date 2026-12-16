@@ -335,13 +335,13 @@ pub(super) fn fresh_cells(
         return None;
     }
     use crate::arch::x86_64_alloc::fresh::{init_cell, reserve_cells};
-    reserve_cells(a, count, miss);
+    let wide = reserve_cells(a, count, miss);
     for (i, d) in code[..count].iter().enumerate() {
         let Op::NewCell { dst, .. } = d.op else {
             return None;
         };
         fresh.insert(dst);
-        init_cell(a, i);
+        init_cell(a, i, wide);
         a.mov_mr64(REGS, offset(dst), SCR3);
     }
     a.mov_ri64(SCR0, VAL_ETAG_UNDEFINED);

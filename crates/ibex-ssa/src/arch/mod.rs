@@ -174,6 +174,8 @@ pub struct CodeBuf {
     checked_chain_nulls: bool,
     x86_literals: Option<Vec<(u64, Label)>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+    x86_empty_cell: Option<Label>,
+    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     memory_tags: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     tag_slot: Option<((usize, usize), x86_64_enc::Gpr, i32)>,
@@ -239,6 +241,8 @@ impl CodeBuf {
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             checked_chain_nulls: false,
             x86_literals: None,
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            x86_empty_cell: None,
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             memory_tags: false,
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -390,6 +394,15 @@ impl CodeBuf {
                 self.bind(label);
                 self.emit_u64(bits);
             }
+        }
+        // @ref LLP 0032.003#2.3 — share one complete, pointer-free cell per body.
+        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        if let Some(label) = self.x86_empty_cell {
+            self.set_section(Section::Far);
+            self.far.resize(self.far.len().next_multiple_of(16), 0);
+            self.bind(label);
+            self.emit_u64(u64::from(crate::abi::CELL_UPVAL_CELL));
+            self.emit_u64(u64::from(crate::abi::SV_UNDEFINED_BITS));
         }
         // Pad hot section to 16-byte alignment with NOP / 0x00.
         while (self.hot.len() & 15) != 0 {

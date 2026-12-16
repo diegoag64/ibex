@@ -57,6 +57,20 @@ impl X64Asm<'_> {
         Some(label)
     }
 
+    // @ref LLP 0032.003#2.3 — MOVDQU reads the cell after final code layout.
+    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+    pub(in crate::arch) fn load_empty_cell(&mut self, dst: Xmm) {
+        let label = self.buf.x86_empty_cell.unwrap_or_else(|| {
+            let label = self.buf.new_label();
+            self.buf.x86_empty_cell = Some(label);
+            label
+        });
+        self.buf.emit_u8(0xf3);
+        self.rex(false, dst as u8, 0, 0);
+        self.buf.emit_bytes(&[0x0f, 0x6f]);
+        self.emit_modrm_rip(dst as u8, label);
+    }
+
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     /// Broadcast the eight-byte shared literal into both halves of an XMM register (SSE3).
     pub(in crate::arch) fn try_movddup_literal(&mut self, dst: Xmm, bits: u64) -> bool {

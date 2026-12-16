@@ -193,67 +193,6 @@ impl X64Asm<'_> {
     }
 }
 
-// @ref LLP 0032.002#2.2 — SCR1 points at the callee registers. The unused
-// range [SCR0, rdi) contains four to eight slots on this path. Its first
-// and last four slots cover it exactly, even when the stores overlap.
-#[cfg(feature = "jit")]
-pub(super) fn fill_short_frame(a: &mut X64Asm<'_>, done: Label) {
-    if std::env::var_os("IBEX_JIT_NO_SHORT_FILL").is_some() {
-        return;
-    }
-    let other = a.buf.new_label();
-    a.lea(SCR2, SCR0, 4);
-    a.cmp32_rr(Gpr::Rdi, SCR2);
-    a.jcc(Cc::B, other);
-    a.lea(SCR2, SCR0, 8);
-    a.cmp32_rr(Gpr::Rdi, SCR2);
-    a.jcc(Cc::A, other);
-    for i in [0, 16] {
-        a.movdqu_mr_sib(SCR1, SCR0, 8, i, F_SCR0);
-        a.movdqu_mr_sib(SCR1, Gpr::Rdi, 8, i - 32, F_SCR0);
-    }
-    a.jmp(done);
-    a.buf.bind(other);
-}
-
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
-#[test]
-fn short_frame_fill_keeps_arguments_and_next_frame_intact() {
-    // Reuse the normal code publisher and ABI. The first two words
-    // of the buffer describe the range. The rest holds canaries.
-    let mut buf = CodeBuf::new();
-    let done = buf.new_label();
-    let mut a = X64Asm::new(&mut buf);
-    a.mov_rm32(SCR0, Gpr::Rdx, 0);
-    a.mov_rm32(Gpr::Rdi, Gpr::Rdx, 8);
-    a.lea(SCR1, Gpr::Rdx, 16);
-    a.mov_ri64(SCR3, VAL_ETAG_UNDEFINED);
-    a.movq_xmm_gpr(F_SCR0, SCR3);
-    a.punpcklqdq(F_SCR0, F_SCR0);
-    fill_short_frame(&mut a, done);
-    a.buf.bind(done);
-    a.xor32_rr(SCR0, SCR0);
-    a.ret();
-    let mut engine = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
-    let entry = engine.publish_code(&buf.finish().unwrap().0).unwrap();
-    let enabled = std::env::var_os("IBEX_JIT_NO_SHORT_FILL").is_none();
-    for argc in 0..=8 {
-        for regs in argc..=96 {
-            let mut words = [42u64; 100];
-            words[0] = argc as u64;
-            words[1] = regs as u64;
-            let mut expected = words;
-            if enabled && (4..=8).contains(&(regs - argc)) {
-                expected[2 + argc..2 + regs].fill(VAL_ETAG_UNDEFINED);
-            }
-            // SAFETY: this leaf only accesses words through argument three.
-            // Neither VM pointer is read and the engine owns the executable page.
-            unsafe { entry(std::ptr::null_mut(), std::ptr::null_mut(), words.as_mut_ptr()) };
-            assert_eq!(words, expected, "argc={argc} regs={regs}");
-        }
-    }
-}
-
 impl<'a> X64Emitter<'a> {
     // @ref LLP 0032.001#2.3 — compare a single-use immediate in place and let
     // the false arm fall through. Never skip edge moves or a fuel check.
