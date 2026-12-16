@@ -804,3 +804,145 @@ export function initialize() { appendFileSync('calls','x'); }
         assert_eq!(fs::read_to_string(&calls).unwrap(), expected, "{output}");
     }
 }
+
+// @ref LLP 0019.003#46-test-runner — one execution feeds all outputs.
+// A reporter can flush asynchronously after the final summary.
+#[test]
+fn test_reporters_share_one_run_and_finish_their_destinations() {
+    let dir = TempDir::new("ci_reporters");
+    let root = dir.path();
+    fs::write(root.join("ci.mjs"), r#"
+import {test,describe,it} from "node:test";
+import {appendFileSync} from "node:fs";
+appendFileSync("runs","x");
+describe("checks & <more>",()=>{
+  it("ok", t=>t.diagnostic("note -- here"));
+  it.skip("later",()=>{});
+  it.todo("planned",()=>{});
+  it("bad",()=>{throw Error("bad <&>\nnext")});
+});
+test("plain",()=>{});
+"#).unwrap();
+    fs::write(root.join("custom.mjs"), r#"
+export default async function* report(events) {
+  for await (const {type,data} of events) {
+    if (type==="test:fail") yield data.name+"\n";
+    if (type==="test:summary" && !data.file) yield "fail "+data.counts.failed+"\n";
+  }
+  await new Promise(resolve=>setImmediate(resolve));
+  yield "done\n";
+}
+"#).unwrap();
+    let stdout = run(&dir, &[
+        "--test", "--test-reporter=dot", "--test-reporter-destination=stdout",
+        "--test-reporter", "junit", "--test-reporter-destination", "results.xml",
+        "--test-reporter=./custom.mjs", "--test-reporter-destination=custom.log", "ci.mjs",
+    ], 1);
+    contains(&stdout, &["...XX.\n", "Failed tests:", "✖ bad", "✖ checks"]);
+    assert!(!stdout.contains("testsuites"));
+    assert_eq!(fs::read_to_string(root.join("runs")).unwrap(), "x");
+    let xml = fs::read_to_string(root.join("results.xml")).unwrap();
+    contains(&xml, &[
+        "<testsuite name=\"checks &amp; &lt;more>\"", "tests=\"4\" failures=\"1\" skipped=\"2\"",
+        "<skipped type=\"todo\"", "<failure type=\"testCodeFailure\"",
+        "message=\"bad &lt;&amp;>&#10;next\"", "<!-- note - - here -->", "<!-- tests 5 -->",
+    ]);
+    assert!(xml.ends_with("</testsuites>\n"));
+    let events = fs::read_to_string(root.join("custom.log")).unwrap();
+    assert_eq!(events, "bad\nchecks & <more>\nfail 1\ndone\n");
+    let bad = run(&dir, &["--test", "--test-reporter=dot", "--test-reporter=tap", "ci.mjs"], 1);
+    contains(&bad,&["must match", "--test-reporter-destination"]);
+    assert_eq!(fs::read_to_string(root.join("runs")).unwrap(), "x");
+    assert_eq!(run(&dir,&["--test-force-exit","--test-reporter=junit",
+        "--test-reporter-destination=direct.xml","ci.mjs"],1),"");
+    assert!(fs::read_to_string(root.join("direct.xml")).unwrap().ends_with("</testsuites>\n"));
+}
+
+#[test]
+fn test_reporter_generators_and_transform_factories_compose() {
+    let dir = TempDir::new("compose_reporters");
+    fs::write(dir.path().join("pass.cjs"), "require('node:test')('works',()=>{})").unwrap();
+    fs::write(dir.path().join("run.mjs"), r#"
+import assert from 'node:assert/strict';
+import {createRequire,isBuiltin,builtinModules} from 'node:module';
+import {run} from 'node:test';
+import reports,{dot,junit,tap,lcov,spec} from 'node:test/reporters';
+import {Readable,Transform} from 'node:stream';
+assert.equal(reports,createRequire(import.meta.url)('node:test/reporters'));
+assert.equal(reports,process.getBuiltinModule('node:test/reporters'));
+assert.equal(reports,(await import('node:test/reporters')).default);
+assert.equal(reports.spec,spec);
+assert(isBuiltin('node:test/reporters') && !isBuiltin('test/reporters'));
+assert(builtinModules.includes('node:test/reporters'));
+assert.equal(process.getBuiltinModule('test/reporters'),undefined);
+const source = () => run({files:['pass.cjs']});
+assert.deepEqual(await source().compose(dot).toArray(),['.','\n']);
+assert.match((await source().compose(junit).toArray()).join(''),/<testcase name="works"/);
+const chunks = await source().compose(tap).toArray();
+assert.equal(chunks.length,13);
+assert.equal(chunks[2],"ok 1 - works\n");
+for (const reporter of [spec,new spec(),spec()]) {
+  assert.match((await source().compose(reporter).toArray()).join(''),/✔ works .*ℹ tests 1/s);
+}
+const coverage = {type:"test:coverage",data:{summary:{workingDirectory:"/app",files:[{
+  path:"/app/source.js",functions:[{line:1,count:2}],branches:[{line:2,count:0}],
+  lines:[{line:2,count:0},{line:1,count:2}],totalFunctionCount:1,coveredFunctionCount:1,
+  totalBranchCount:1,coveredBranchCount:0,totalLineCount:2,coveredLineCount:1
+}]}}};
+assert.equal((await Readable.from([coverage]).compose(lcov).toArray()).join(''),
+  "TN:\nSF:source.js\nFN:1,anonymous_0\nFNDA:2,anonymous_0\nFNF:1\nFNH:1\nBRDA:2,0,0,0\nBRF:1\nBRH:0\nDA:1,2\nDA:2,0\nLH:1\nLF:2\nend_of_record\n");
+const factory = ()=>new Transform({objectMode:true,transform(v,e,cb){cb(null,2*v)}});
+assert.deepEqual(await Readable.from([1,2]).compose(factory).toArray(),[2,4]);
+console.log("ok");
+"#).unwrap();
+    assert_eq!(run(&dir,&["run.mjs"],0), "ok\n");
+}
+
+// @ref LLP 0019.003#46-test-runner — choose the shard before drawing
+// a random order. The coordinator reports in that order even when
+// another file finishes first.
+#[test]
+fn test_shards_replay_order_and_cancel_pending_children() {
+    let dir = TempDir::new("test_shards");
+    for name in ["a","b","c","d","e"] {
+        fs::write(dir.path().join(format!("{name}.cjs")), format!(
+            "require('node:test')('{name}',async()=>{{ if ('{name}'==='a') await new Promise(r=>setTimeout(r,40)); }});"
+        )).unwrap();
+    }
+    let output = run(&dir, &["--test","--test-reporter=tap","--test-shard=2/3","*.cjs"],0);
+    contains(&output,&["ok 1 - b\n","ok 2 - e\n","# tests 2\n"]);
+    fs::write(dir.path().join("driver.mjs"),r#"
+import {run} from 'node:test';
+import assert from 'node:assert/strict';
+const methods = [];
+async function names(options) {
+  const result = [];
+  for await (const {type,data} of run(options)) {
+    if (type === 'test:pass') result.push(data.name);
+    if (type === 'test:fail') throw data.details.error;
+  }
+  return result.join('');
+}
+const files = Array.from("abcde", n=>n+".cjs");
+assert.equal(await names({files,shard:{index:1,total:2},async setup(stream) {
+  await Promise.resolve();
+  stream.on("test:pass",data=>methods.push(data.name));
+}}),'ace');
+assert.equal(methods.join(''),'ace');
+assert.equal(await names({files:["b.cjs","a.cjs","b.cjs"]}),'bab');
+assert.equal(await names({globPatterns:["*.cjs"],randomSeed:12345}),'ebcda');
+assert.throws(()=>run({shard:{index:3,total:2}}),{code:"ERR_OUT_OF_RANGE"});
+assert.throws(()=>run({randomSeed:1.5}),{code:"ERR_OUT_OF_RANGE"});
+console.log('ok');
+"#).unwrap();
+    assert_eq!(run(&dir,&["driver.mjs"],0),"ok\n");
+    fs::write(dir.path().join("timeout.cjs"),r#"
+require('node:test')('parent',{timeout:15,concurrency:1},t=>{
+  t.test('running',()=>new Promise(resolve=>setTimeout(resolve,75)));
+  t.test('queued',()=>console.log('unexpected call'));
+});
+"#).unwrap();
+    let timeout = run(&dir,&["--test","--test-reporter=tap","timeout.cjs"],1);
+    contains(&timeout,&["not ok 2 - queued","cancelledByParent","# cancelled 3","# fail 0"]);
+    assert!(!timeout.contains("unexpected call"),"{timeout}");
+}

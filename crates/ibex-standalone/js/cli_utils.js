@@ -1349,7 +1349,7 @@ export function init(host, handle, listenerAccess, comparisons) {
 
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — discovery sees only installed modules.
   function isBuiltin(id) {
-    if (typeof id !== "string" || id === "sqlite" || id === "test") return false;
+    if (typeof id !== "string" || id === "sqlite" || id === "test" || id === "test/reporters") return false;
     return Object.hasOwn(handle._ctx.modules, id.startsWith("node:") ? id : "node:" + id);
   }
 
@@ -1485,5 +1485,5 @@ export function init(host, handle, listenerAccess, comparisons) {
   }
   Object.freeze(modules);
   Module.builtinModules = Object.freeze(Object.keys(modules)
-    .map((key) => key === "node:sqlite" || key === "node:test" ? key : key.slice(5)).sort());
+    .map((key) => key === "node:sqlite" || key === "node:test" || key === "node:test/reporters" ? key : key.slice(5)).sort());
 }

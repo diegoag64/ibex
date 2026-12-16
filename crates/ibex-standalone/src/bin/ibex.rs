@@ -57,8 +57,10 @@ Run Options:
   --test [files...]          Run tests in isolated Ibex processes (default: discover)
   --test-update-snapshots    Write snapshots instead of comparing them
   --test-name-pattern <re>   Select tests by name with --test
-  --test-reporter <format>   Print spec or tap results with --test
+  --test-reporter <name>     Use spec, tap, dot, junit, lcov or a reporter module
+  --test-reporter-destination <path>  Write that report to stdout, stderr or a file
   --test-concurrency <n>     Limit concurrent test files with --test
+  --test-shard <index/total> Run one shard of the selected files with --test
   --test-isolation <mode>    Run files in separate processes (process) or together (none)
   -r, --require <module>     Require before running native source (repeatable)
   -C, --conditions <name>    Add a package export condition (repeatable)
@@ -285,13 +287,8 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             }
             "--test-update-snapshots" => preloads.push(arg.to_owned()),
             flag if flag.starts_with("--test-") => {
-                test_opts.push(flag.to_owned());
-                if !flag.contains('=') && flag != "--test-only" {
-                    i += 1;
-                    let value = args.get(i).filter(|v| !v.is_empty() && !v.starts_with("--"))
-                        .ok_or_else(|| format!("{flag} requires an argument"))?;
-                    test_opts.push(value.clone());
-                }
+                i = test_option_end(args, start)?;
+                test_opts.extend_from_slice(&args[start..=i]);
                 exec_argv.extend_from_slice(&args[start..=i]);
             }
             "--enable-source-maps" | "--no-enable-source-maps" | "--experimental-import-meta-resolve" => preloads.push(arg.to_owned()),
@@ -395,8 +392,9 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
         i += 1;
     }
 
-    if !matches!(source, Some(RunSource::Tests)) && let Some(flag) = test_opts.first() {
-        return Err(format!("{flag} requires --test"));
+    if !matches!(source, Some(RunSource::Tests)) && !test_opts.is_empty() {
+        direct_test_flags(&test_opts)?;
+        preloads.extend_from_slice(&test_opts);
     }
     let implicit_stdin = source.is_none() && !std::io::stdin().is_terminal();
     if implicit_stdin {

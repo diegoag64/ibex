@@ -248,6 +248,9 @@ export function init(host, handle, web) {
         close(err);
       };
       const result = body(source(),{signal:controller.signal});
+      // @ref LLP 0019.003#47-node-and-web-streams — a factory may
+      // return its own writable end. Pipe into it, never the unused iterator.
+      if (result instanceof Duplex) return result;
       if (result?.[Symbol.asyncIterator] || result?.[Symbol.iterator])
         return joinStreams(Readable.from(result),input,drained.promise,cancel);
       if (typeof result?.then !== "function")

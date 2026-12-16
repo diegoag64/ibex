@@ -408,6 +408,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:repl", &["start","writer","REPLServer","REPL_MODE_SLOPPY","REPL_MODE_STRICT","Recoverable","isValidSyntax"]),
     ("node:sqlite", &["DatabaseSync","StatementSync"]),
     ("node:test", &["test","it","describe","suite","skip","todo","only","expectFailure","before","after","beforeEach","afterEach","getTestContext","assert","mock","snapshot","run"]),
+    ("node:test/reporters", &["dot","junit","spec","tap","lcov"]),
     ("node:stream", &["promises","finished","pipeline","compose","duplexPair","destroy","Stream","Readable","Writable","Duplex","Transform","PassThrough","getDefaultHighWaterMark","setDefaultHighWaterMark","isDisturbed","isReadable","isWritable","isErrored","isDestroyed","addAbortSignal"]),
     ("node:stream/consumers", &["arrayBuffer","blob","buffer","bytes","json","text"]),
     ("node:stream/promises", &["pipeline","finished"]),

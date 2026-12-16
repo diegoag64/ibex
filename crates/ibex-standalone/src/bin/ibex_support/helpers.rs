@@ -12,6 +12,31 @@ pub(super) fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
 
 pub(super) const FILE_HEAP_BYTES: usize = 256 * 1024 * 1024;
 
+// @ref LLP 0019.003#46-test-runner — reporter selection also
+// applies when a file registers tests without the CLI coordinator.
+pub(super) fn test_option_end(args: &[String], start: usize) -> Result<usize, String> {
+    let flag = &args[start];
+    if flag.contains('=') || matches!(flag.as_str(), "--test-only" | "--test-randomize" | "--test-force-exit") {
+        return Ok(start);
+    }
+    args.get(start + 1).filter(|v| !v.is_empty() && !v.starts_with("--"))
+        .map(|_| start + 1).ok_or_else(|| format!("{flag} requires an argument"))
+}
+
+pub(super) fn direct_test_flags(args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        if !matches!(args[i].split('=').next(), Some(
+            "--test-reporter" | "--test-reporter-destination" | "--test-force-exit" |
+            "--test-randomize" | "--test-random-seed" | "--test-only"
+        )) {
+            return Err(format!("{} requires --test", args[i]));
+        }
+        i = test_option_end(args, i)? + 1;
+    }
+    Ok(())
+}
+
 pub(super) fn heap_flag(flag: &str) -> bool {
     matches!(flag.split('=').next(), Some("--max-old-space-size" | "--max_old_space_size"))
 }

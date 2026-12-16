@@ -563,7 +563,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // any user code can change process.execArgv. Workers can override the list.
   function parsePreloads(flags, environment = false, workerOverride = false) {
     const requires = [], loaders = [], imports = [], conditions = [], files = [];
-    let heapMiB = 0;
+    let heapMiB = 0, reports;
     let preserveSymlinks = proc.env.NODE_PRESERVE_SYMLINKS === "1";
     let preserveMain = proc.env.NODE_PRESERVE_SYMLINKS_MAIN === "1";
     let sourceMaps = false, requireModule = true, typescript = true, updateSnapshots = false;
@@ -600,6 +600,19 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       }
       const eq = flag.indexOf("=");
       const name = eq < 0 ? flag : flag.slice(0, eq);
+      if (name === "--test-force-exit" || name === "--test-only" || name === "--test-randomize") {
+        reports ??= {names:[],paths:[]};
+        reports[name === "--test-force-exit" ? "forceExit" : name === "--test-only" ? "only" : "randomize"] = true;
+        continue;
+      }
+      if (name === "--test-reporter" || name === "--test-reporter-destination" || name === "--test-random-seed") {
+        const value = eq < 0 ? flags[++i] : flag.slice(eq+1);
+        if (!value) throw new Error(name+" requires an argument");
+        reports ??= {names:[],paths:[]};
+        if (name === "--test-random-seed") reports.randomSeed = Number(value);
+        else (name === "--test-reporter" ? reports.names : reports.paths).push(value);
+        continue;
+      }
       if (!workerOverride && (name === "--max-old-space-size" || name === "--max_old_space_size")) {
         const value = flag.slice(eq + 1);
         if (!/^\d+$/.test(value) || Number(value) >= 2 ** 64) throw new Error("bad option: " + flag);
@@ -634,7 +647,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       else requires.push(spec);
     }
     return {requires, loaders, imports, conditions, sourceMaps, requireModule, typescript, files,
-      heapMiB, updateSnapshots, preserveSymlinks, preserveMain};
+      heapMiB, reports, updateSnapshots, preserveSymlinks, preserveMain};
   }
 
   // @ref LLP 0019.003#6-source-loader — split NODE_OPTIONS before
@@ -743,6 +756,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   };
   handle.runtimeFlags(flags, ctx.loaderPort ? proc.execArgv : inherited);
   ctx.updateSnapshots = startup.updateSnapshots;
+  if (startup.reports) ctx.directReports = {...startup.reports,load:loadReporter};
   const heapMiB = startup.heapMiB;
   if (command || testArgv) {
     const explicit = testArgv ?? command.execArgv;
@@ -1082,6 +1096,9 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     }
     return link.importFile(ctx.pathToFileURL(proc.cwd() + "/").href,ctx.pathToFileURL(file).href);
   };
+  function loadReporter(spec) {
+    return link.importFile(ctx.pathToFileURL(proc.cwd()+"/").href,spec);
+  }
   link.start = () => {
     const flags = startup;
     startup = undefined;
@@ -1096,12 +1113,12 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         const base = ctx.pathToFileURL(dir + "/").href;
         for (const spec of specs) await link.importFile(base,spec);
       }
-      ctx.testCLI(testOptions,childArgs,shared => {
+      handle.watchEntry(ctx.testCLI(testOptions,childArgs,shared => {
         const dir = proc.cwd();
         if (flags?.requires.length) runRequires(flags.requires,dir);
         // The shared runner executes imports but never starts CLI loaders.
         if (shared && flags?.imports.length) return preloadImports(dir,flags.imports);
-      });
+      },loadReporter));
       return;
     }
     if (workerEntry || command) {

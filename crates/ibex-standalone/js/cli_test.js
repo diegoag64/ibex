@@ -28,15 +28,16 @@ function createTests(ctx) {
   const onError = err => runner().onError(err);
   function listen() {
     if (++listeners === 1) ctx.proc.on("uncaughtException",onError);
+    return () => {
+      if (--listeners === 0) ctx.proc.removeListener("uncaughtException",onError);
+    };
   }
   const direct = createRunner(ctx,ctx.testOptions(),assertions,settings,listen);
   const runner = () => runs.getStore() ?? direct;
   ctx.collectTests = (config,output,prepare) => {
     const local = createRunner(ctx,config,assertions,settings,listen,output);
-    listen();
-    return runs.run(local,()=>local.collect(prepare)).finally(()=>{
-      if (--listeners === 0) ctx.proc.removeListener("uncaughtException",onError);
-    });
+    const release = listen();
+    return runs.run(local,()=>local.collect(prepare)).finally(release);
   };
   function entry(suite) {
     const make = opts => (...args) => runner().register(suite,opts,args);
@@ -98,7 +99,14 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
     recordError(node,reason,kind);
     node.interrupt.reject(node.error);
     node.controller.abort(node.error);
-    for (const child of node.children) if (child.running) cancel(child,reason);
+    // A timeout can fire after the body returned, while it is
+    // waiting for a running child. Never start the queued children.
+    node.queue.length = 0;
+    for (const child of node.children) {
+      if (child.finished) continue;
+      cancel(child,"test did not finish before its parent and was cancelled");
+      if (!child.running) child.done.resolve();
+    }
   }
   function count(node) {
     node.actual++;
@@ -209,6 +217,8 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
     node.error = null;
     node.actual = 0;
     node.queue = [];
+    node.draw = ctx.testDraw(config.seed);
+    node.started = 0;
     node.busy = 0;
     node.interrupt = Promise.withResolvers();
     // A cancellation between callbacks should be observed by the next step.
@@ -304,7 +314,8 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
 
   function pump(parent) {
     while (parent.queue.length && parent.busy < parent.limit) {
-      const child = parent.queue.shift();
+      const child = parent.draw ? parent.queue.splice(parent.draw(parent.queue.length),1)[0] : parent.queue.shift();
+      child.order = parent.started++;
       parent.busy++;
       execute(child).catch(e => recordError(child,e)).then(() => {
         child.finished = true;
@@ -316,7 +327,9 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
   }
   function enqueue(node) {
     node.parent.queue.push(node);
-    pump(node.parent);
+    // A randomized draw includes siblings declared in the same turn.
+    if (node.parent.draw && node.parent !== root) Promise.resolve().then(()=>pump(node.parent));
+    else pump(node.parent);
   }
   async function execute(node) {
     if (!selected(node)) { node.hidden = true; return; }
@@ -385,10 +398,12 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
 
   function result(node) {
     const {name,suite,skip,todo,cancelled,duration,messages,tags,error,file} = node;
+    const children = node.children.filter(c => !c.hidden);
+    if (node.draw) children.sort((a,b)=>(a.order ?? Infinity)-(b.order ?? Infinity));
     return {name,suite,skip,todo,cancelled,duration,messages,tags,file,
       expectFailure:node.options.expectFailure,
       error:error && {message:error.message,stack:error.stack,code:error.code,failureType:error.failureType},
-      children:node.children.filter(c => !c.hidden).map(result)};
+      children:children.map(result)};
   }
   let scheduled = false, afterIndex = 0, emitted = 0;
   let report = output;
@@ -396,6 +411,9 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
     // A promise by itself is not a live handle.
     for (const node of active) cancel(node,"Promise resolution is still pending but the event loop has already resolved");
     if (scheduled && !active.size) cancel(root,"test hook never settled");
+    // Explicit reporters may still have an asynchronous flush. Give
+    // their streams EOF while this host can still run promise jobs.
+    if (ctx.directReports && !scheduled && !active.size) report.end();
   }
   function onError(err) {
     const node = current();
@@ -412,13 +430,15 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
       return;
     }
     if (!report) {
-      report = ctx.testReport();
+      report = ctx.testReport(config);
+      const release = listen();
       proc.on("beforeExit",onIdle);
       proc.on("exit", () => {
+        proc.removeListener("beforeExit",onIdle);
+        release();
         if (scheduled || active.size) proc.exitCode = 1;
         report.end();
       });
-      listen();
     }
     if (scheduled) return;
     scheduled = true;
@@ -433,6 +453,10 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
     // whole tree before applying name filters or running test bodies.
     for (const task of pending) await task;
     pending.length = 0;
+    if (root.draw && root.children.length > emitted) {
+      const waiting = root.children.splice(emitted);
+      for (const node of ctx.testOrder(waiting,root.draw)) root.children.push(node);
+    }
     const setupError = root.error;
     while (emitted < root.children.length) {
       const child = root.children[emitted++];
@@ -462,6 +486,10 @@ function createRunner(ctx,config,customAssertions,settings,listen,output) {
     if (root.error && (!setupError || !root.children.length)) {
       if (output) report.add({name:root.name,file,error:root.error});
       else { proc.exitCode = 1; console.error(root.error.stack || root.error.message); }
+    }
+    if (config.forceExit && !output && !scheduled) {
+      await report.end();
+      proc.exit(proc.exitCode ?? 0);
     }
   }
 
