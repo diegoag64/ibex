@@ -141,6 +141,7 @@ pub(super) fn publish(
     module: u32,
     c: CompiledCode,
     plan: Plan,
+    deferred_predicate: bool,
 ) -> Option<IbexAotFn> {
     let blocks = plan.offsets().count();
     // Bound the retained original, relocation plan and writable counts alongside
@@ -162,12 +163,20 @@ pub(super) fn publish(
     {
         return e.publish_with_heap(heap, &c.bytes);
     }
+    // @ref LLP 0029#3.3 — the entry guard of a deferred factory initially
+    // sends every predicate to the fallback. Give it a bounded warmup window.
+    let samples =
+        if deferred_predicate && std::env::var_os("IBEX_JIT_NO_DEFERRED_PROFILE").is_none() {
+            40
+        } else {
+            4
+        };
     let t = Box::pin(Ticket {
         _pin: PhantomPinned,
         module,
         function: c.fn_id,
         generation: e.shape_generation,
-        remaining: Cell::new(4),
+        remaining: Cell::new(samples),
         current: Cell::new(0),
         body: Cell::new(0),
         counts: (0..blocks).map(|_| Cell::new(0)).collect(),

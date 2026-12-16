@@ -234,8 +234,7 @@ impl X64Emitter<'_> {
         const { assert!(SV_TAG_OBJECT == 0) }
         a.test32_ri(SCR0, SV_TAG_MASK);
         a.jcc(Cc::Ne, unpack);
-        a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-        a.or_rr(SCR0, SCR1);
+        a.or_literal(SCR0, VAL_PTAG_OBJECT, SCR1);
         self.store_gp(load.val, SCR0);
         self.buf.set_section(Section::Far);
         self.buf.bind(unpack);
@@ -308,8 +307,7 @@ impl X64Emitter<'_> {
             const { assert!(SV_TAG_OBJECT == 0) }
             a.test32_ri(SCR0, SV_TAG_MASK);
             a.jcc(Cc::Ne, fallback);
-            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-            a.or_rr(SCR0, SCR1);
+            a.or_literal(SCR0, VAL_PTAG_OBJECT, SCR1);
         } else {
             a.mov32_rr(SCR1, SCR0);
             a.and32_ri(SCR1, SV_TAG_MASK);
@@ -341,8 +339,7 @@ impl X64Emitter<'_> {
             let other = a.buf.new_label();
             a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::Ne, other);
-            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-            a.or_rr(SCR0, SCR1);
+            a.or_literal(SCR0, VAL_PTAG_OBJECT, SCR1);
             a.jmp(done);
             a.buf.bind(other);
         }

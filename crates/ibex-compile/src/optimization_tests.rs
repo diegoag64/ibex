@@ -911,10 +911,18 @@ fn async_steps_take_the_raw_value_and_only_read_the_resume_cell() {
     let bytes = compile(source);
     assert!(!opcodes(&bytes).iter().any(|&op| canonical_op(op) == Opcode::NewObjectWithBuffer));
     let bytes = compile(&format!("{source} async function* items(){{yield await copy(1);}}"));
-    for name in ["<async_step>", "<async_gen_step>"] {
-        let step = code(&bytes, name);
-        assert!(count(&step, Opcode::LoadCell) > 0);
-        assert_eq!(count(&step, Opcode::GetById), 0);
+    let step = code(&bytes, "<async_step>");
+    assert!(count(&step, Opcode::LoadCell) > 0);
+    assert_eq!(count(&step, Opcode::GetById), 0);
+    let step = code(&bytes, "<async_gen_step>");
+    assert!(count(&step, Opcode::LoadCell) > 0);
+    // Named reads may only inspect the private request record, never the driver result.
+    assert_eq!(Opcode::from_u8(step[0]), Some(Opcode::GetUpvals));
+    let request = step[1];
+    for (pc, op) in instructions(&step) {
+        if canonical_op(op) == Opcode::GetById {
+            assert_eq!(step[pc + 2], request);
+        }
     }
 }
 
@@ -932,11 +940,42 @@ fn async_generator_dispatches_wide_await_and_yield_states() {
 #[test]
 fn async_generator_uses_fixed_indices_for_the_request_queue() {
     let bytes = compile("async function* values(){yield 1;}");
+    let executor = code(&bytes, "<async_gen_executor>");
     let step = code(&bytes, "<async_gen_step>");
     assert!(count(&step, Opcode::GetByIdx) > 0);
-    assert!(count(&step, Opcode::PutByIdx) > 0);
-    assert_eq!(count(&step, Opcode::GetByVal), 0);
-    assert_eq!(count(&step, Opcode::PutByVal), 0);
+    assert_eq!(count(&executor, Opcode::PutByIdx), 1); // link the previous tail
+    for helper in [step, executor] {
+        assert!(count(&helper, Opcode::GetById) > 0);
+        assert!(count(&helper, Opcode::PutById) > 0);
+        assert_eq!(count(&helper, Opcode::GetByVal), 0);
+        assert_eq!(count(&helper, Opcode::PutByVal), 0);
+    }
+}
+
+#[test]
+fn async_generator_reloads_the_driver_on_await_failure_and_queue_promotion() {
+    let bytes = compile(
+        r#"
+        async function* values(p) {
+            try { await p; } catch (e) { yield await (e + 1); }
+            yield* [Promise.resolve(9)];
+        }
+        async function benchMain() {
+            const p = Promise.resolve(0), it = values(p);
+            let queued;
+            Object.defineProperty(p, "constructor", {
+                get() { queued = it.next(); throw 7; }
+            });
+            const first = await it.next();
+            const second = await queued;
+            return [first.value, second.value, (await it.next()).done].join(',');
+        }
+    "#,
+    );
+    let step = code(&bytes, "<async_gen_step>");
+    assert_eq!(count(&step, Opcode::GetUpvals), 1);
+    assert_eq!(count(&step, Opcode::GetUpval), 0);
+    crate::es2024_tests::check_bytes(&bytes, "8,9,true");
 }
 
 #[test]

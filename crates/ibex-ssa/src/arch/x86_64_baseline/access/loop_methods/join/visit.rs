@@ -205,7 +205,7 @@ impl Site {
             || filter.list.slot == finish.last
             || filter.omitted != finish.field
             || plan.body.predicted > 128
-            || e.uses_ta_cache
+            || e.ta_cache.reserved()
             || site.epoch != method.method.epoch
             || !m.jit_despec_pcs.get(target as usize)?.is_empty()
         {

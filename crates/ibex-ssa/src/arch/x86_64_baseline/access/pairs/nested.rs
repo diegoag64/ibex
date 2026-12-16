@@ -90,7 +90,7 @@ impl X64Emitter<'_> {
         if self.forwarded_result.is_some()
             || self.lir.loop_methods.is_empty()
             || h.has_exc_handlers
-            || self.uses_ta_cache
+            || self.ta_cache.reserved()
             || h.guarded_method_update
             || std::env::var_os("IBEX_JIT_NO_FIRST_OBJECT").is_some()
             || std::env::var_os("IBEX_JIT_NO_FRESH_APPEND").is_some()

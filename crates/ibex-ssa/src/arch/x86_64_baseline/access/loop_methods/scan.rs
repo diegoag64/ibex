@@ -336,7 +336,7 @@ impl X64Emitter<'_> {
 
     pub(in crate::arch) fn try_short_scan(&mut self, bi: usize) {
         if self.lir.loop_methods.is_empty()
-            || self.uses_ta_cache
+            || self.ta_cache.reserved()
             || self.hir.has_exc_handlers
             || std::env::var_os("IBEX_JIT_NO_SHORT_SCAN").is_some()
         {
@@ -701,7 +701,7 @@ impl<'a> X64Emitter<'a> {
         use Gpr::Rbx;
         if self.lir.loop_methods.is_empty()
             || self.hir.has_exc_handlers
-            || self.uses_ta_cache
+            || self.ta_cache.reserved()
             || self.hir.blocks[bi].params.len() != 1
             || std::env::var_os("IBEX_JIT_NO_FILTER_RUN").is_some()
         {

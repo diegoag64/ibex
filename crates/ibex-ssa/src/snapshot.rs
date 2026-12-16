@@ -123,6 +123,30 @@ pub struct FeedbackSnapshot {
 }
 
 impl FeedbackSnapshot {
+    // @ref LLP 0032.002#2.4 — a cold branch can still describe the global
+    // object before a property was added. Keep the VM's live caches intact.
+    #[cfg(feature = "jit")]
+    pub(crate) fn discard_stale_global_reads(&mut self, vm: &Vm, body: &[ibex_bc::decode::DecodedInst]) {
+        let global = vm.state.global_obj;
+        if global.is_null() || std::env::var_os("IBEX_JIT_NO_GLOBAL_REFRESH").is_some() {
+            return;
+        }
+        // SAFETY: the live global is rooted throughout compilation.
+        let header = unsafe { &*vm.heap.ptr_to_raw(global).cast::<ibex_heap::CellHeader>() };
+        if header.kind() != Some(ibex_heap::CellKind::Object) {
+            return;
+        }
+        for inst in body {
+            if let ibex_bc::decode::DecodedOp::GetGlobalById { ic, .. } = inst.op
+                && let Some(IcHint::MonoOwnInline { shape_id, .. } | IcHint::MonoOwnOverflow { shape_id, .. })
+                    = self.ic_hints.get(&ic)
+                && *shape_id != header.extra
+            {
+                self.ic_hints.remove(&ic);
+            }
+        }
+    }
+
     // @ref LLP 0032.002#2.4 — a shape can span several inline capacities.
     fn record_capacity(&mut self, pic: &Pic4) {
         let entry = pic.entries[0];
@@ -1119,6 +1143,42 @@ pub(crate) fn classify_live_pic(
         }
     }
     None
+}
+
+#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[test]
+fn cold_global_read_survives_the_only_recompile() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::VmConfig;
+
+    let src = r#"
+        function read(both) {
+            let n = common;
+            if (both) n += rare;
+            return (n + 1) * 2;
+        }
+        globalThis.common = 2;
+        globalThis.rare = 7;
+        for (let i=0; i<32; ++i) if (read(true) !== 20) throw 1;
+        globalThis.later = 17;
+        for (let i=0; i<32; ++i) if (read(false) !== 6) throw 2;
+        for (let i=0; i<32; ++i) if (read(true) !== 20) throw 3;
+    "#;
+    let bc = compile_source(src, &CompileOptions { is_script: true, ..Default::default() }).unwrap();
+    let run = |jit| {
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+        if jit {
+            crate::driver_jit::install_runtime_jit(&mut vm, crate::CompileConfig::default(), 4);
+        }
+        vm.run_module(bc.clone()).unwrap();
+        if jit && std::env::var_os("IBEX_JIT_NO_GLOBAL_REFRESH").is_none() {
+            let m = &vm.modules[0];
+            assert_eq!(m.jit_evictions[1], 1);
+            assert!(m.jit_fns[1].is_some());
+        }
+        vm.fuel_spent()
+    };
+    assert_eq!(run(true), run(false));
 }
 
 #[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]

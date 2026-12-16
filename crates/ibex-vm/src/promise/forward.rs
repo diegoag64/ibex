@@ -15,8 +15,10 @@ const FORWARD: &[u8] = &[
     Opcode::RetUndef as u8,
 ];
 
+pub(super) const RETURN_PC: usize = FORWARD.len() - 1;
+
 #[inline]
-fn target(vm: &Vm, id: u32, callback: Value) -> Option<u32> {
+pub(super) fn target(vm: &Vm, id: u32, callback: Value) -> Option<HeapPtr32> {
     let m = vm.current_module()?;
     let meta = m.func_metas.get(id as usize)?;
     if meta.flags != (FUNC_FLAG_NON_CONSTRUCTOR | FUNC_FLAG_NO_PROTOTYPE)
@@ -52,16 +54,29 @@ fn target(vm: &Vm, id: u32, callback: Value) -> Option<u32> {
         return None;
     }
     let promise = unsafe { (*raw.cast::<NativeFnCell>()).bound_cap };
-    (promise != 0).then_some(promise)
+    (promise != 0).then_some(HeapPtr32::new(promise))
+}
+
+// @ref LLP 0032.002#2.4 — leave old targets and promise adoption for
+// the prepared frame. They can need a write barrier or a reaction array.
+// Once attempted, a miss goes straight to the original bytecode.
+#[inline]
+pub(super) fn try_reuse(vm: &mut Vm, resolver: &mut Option<HeapPtr32>, arg: Value) -> bool {
+    let Some(promise) = resolver.take_if(|p| vm.heap.is_nursery(*p) && !is_promise(vm, arg)) else {
+        return false;
+    };
+    let resolved = resolve(vm, promise, arg);
+    #[cfg(test)]
+    if resolved {
+        REUSED.set(REUSED.get() + 1);
+    }
+    resolved
 }
 
 #[inline]
-pub(super) fn resolve(vm: &mut Vm, id: u32, job: &MicrotaskJob) -> bool {
-    let Some(promise) = target(vm, id, job.callback) else {
-        return false;
-    };
+pub(super) fn resolve(vm: &mut Vm, promise: HeapPtr32, arg: Value) -> bool {
     // Boxing a number can advance the nursery before a queue-capacity miss.
-    if job.arg.is_number() && SmallValue::try_pack_inline(job.arg).is_err() {
+    if arg.is_number() && SmallValue::try_pack_inline(arg).is_err() {
         return false;
     }
     let mut result = 0;
@@ -71,8 +86,8 @@ pub(super) fn resolve(vm: &mut Vm, id: u32, job: &MicrotaskJob) -> bool {
         crate::jit_rt::ibex_try_bound_promise_resolve_fast(
             vm.state.as_ptr(),
             vm.state.cage_base,
-            promise,
-            &job.arg.raw(),
+            promise.raw(),
+            &arg.raw(),
             1,
             &mut result,
         )
@@ -85,12 +100,12 @@ pub(super) fn resolve(vm: &mut Vm, id: u32, job: &MicrotaskJob) -> bool {
     HITS.set(HITS.get() + 1);
     vm.state.record_box_floor = 0;
     vm.state.return_val = Value::UNDEFINED;
-    vm.state.cur_ip = vm.state.cur_ip.wrapping_add(FORWARD.len() - 1);
     true
 }
 
 #[cfg(test)]
 thread_local! {
+    static REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -113,6 +128,12 @@ fn forward_keeps_late_then_lookup_and_fuel() {
             Promise.resolve(2).then(x => { order = order*10 + x; });
             await pending;
             globalThis.order = order;
+            // More reactions than fit in the staging queue force a retry.
+            let count = 0;
+            const many = forward(3);
+            for (let i=0; i<70; ++i) many.then(v => { count += v; });
+            await many;
+            globalThis.received = count;
             globalThis.answer = sum + hits;
         }
         run();
@@ -130,6 +151,7 @@ fn forward_keeps_late_then_lookup_and_fuel() {
                 vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
             }
             HITS.set(0);
+            REUSED.set(0);
             let mut result = vm.run_module_stepped(code.clone()).unwrap();
             let mut stops = Vec::new();
             while matches!(result, RunOutcome::OutOfFuel) {
@@ -139,14 +161,71 @@ fn forward_keeps_late_then_lookup_and_fuel() {
             assert!(matches!(result, RunOutcome::Completed(_)));
             assert_eq!(vm.get_global("answer").as_f64(), Some(104.5));
             assert_eq!(vm.get_global("order").as_f64(), Some(21.0));
+            assert_eq!(vm.get_global("received").as_f64(), Some(210.0));
             let enabled = jit
                 && step == u64::MAX
                 && !vm.heap.gc_stress
                 && std::env::var_os("IBEX_JIT_NO_STAGED").is_none()
                 && std::env::var_os("IBEX_JIT_NO_JOB_RESOLVE").is_none();
             assert_eq!(HITS.get() > 0, enabled);
+            let reuse = enabled
+                && std::env::var_os("IBEX_JIT_NO_HANDOFF").is_none()
+                && std::env::var_os("IBEX_JIT_NO_JOB_REUSE").is_none();
+            assert_eq!(REUSED.get() > 0, reuse);
             (stops, vm.fuel_spent())
         };
         assert_eq!(run(true), run(false));
     }
+}
+
+#[test]
+fn warming_jobs_preserve_compilation_and_retry_positions() {
+    use crate::vm::VmConfig;
+    use std::{cell::RefCell, rc::Rc};
+
+    let src = r#"
+        async function relay(x) { return await x; }
+        async function run() {
+            let sum = 0;
+            for (let i = 1; i <= 38; ++i) {
+                globalThis.iteration = i;
+                sum += await relay(i);
+            }
+            globalThis.answer = sum;
+        }
+        run();
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let run = |fuel_budget| {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let probes = Rc::new(RefCell::new(Vec::new()));
+        let log = probes.clone();
+        vm.jit_hotness_threshold = 5;
+        vm.jit_compile_hook = Some(Box::new(move |vm, module, id| {
+            let iteration = vm.get_global("iteration").as_f64().unwrap() as u32;
+            log.borrow_mut().push((id, iteration));
+            // Every probe asks for another sample. No callback ever retires.
+            vm.modules[module as usize].jit_hotness[id as usize] = 7;
+            None
+        }));
+        HITS.set(0);
+        let result = vm.run_module_stepped(code.clone()).unwrap();
+        assert!(matches!(result, RunOutcome::Completed(_)));
+        assert_eq!(vm.get_global("answer").as_f64(), Some(741.0));
+        let enabled = fuel_budget == u64::MAX
+            && !vm.heap.gc_stress
+            && std::env::var_os("IBEX_JIT_NO_STAGED").is_none()
+            && std::env::var_os("IBEX_JIT_NO_JOB_RESOLVE").is_none()
+            && std::env::var_os("IBEX_JIT_NO_JOB_WARMUP").is_none();
+        assert_eq!(HITS.get() > 0, enabled);
+        let probes = probes.take();
+        assert!(probes.iter().any(|&(_, i)| i == 12));
+        (probes, vm.fuel_spent())
+    };
+    // Finite fuel always uses ordinary entry, including during warmup.
+    assert_eq!(run(u64::MAX), run(1_000_000));
 }

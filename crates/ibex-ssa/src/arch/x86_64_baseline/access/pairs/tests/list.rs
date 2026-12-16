@@ -144,6 +144,46 @@ fn sibling_copy() -> String {
 }
 
 #[test]
+fn global_growth_keeps_cold_helper_reads_usable() {
+    let source = sibling_copy();
+    // Warm both helper arms, then leave the nonempty one cold while the
+    // visitor recompiles. Its constructor and recursive reads are stale.
+    let suffix = r#"
+        let links = root.tail.tail;
+        root.tail.tail = null;
+        globalThis.later = 17;
+        visits = 0;
+        for (let i=0; i<32; ++i) {
+            if (visit(root).tail.tail !== null || visits !== 2*i+2) throw 2;
+        }
+        root.tail.tail = links;
+        let copy = visit(root).tail.tail;
+        if (copy === links || copy.head === child || copy.head.head !== key ||
+            copy.tail.head.head !== key || visits !== 68) throw 3;
+        let reads = 0;
+        Object.defineProperty(globalThis, "visits", {get(){ ++reads; throw 42 }});
+        try { visit(root); throw 4 } catch (e) { if (e !== 42 || reads !== 1) throw 5 }
+    "#;
+    let features = [
+        "INSTANCE_SLOT",
+        "DIRECT_GLOBAL",
+        "LATE_GLOBAL",
+        "LEAF_COPY",
+        "PAIR_CONSTRUCT",
+        "GLOBAL_STORE",
+        "INIT_DIRECT",
+        "DIRECT_PAIR",
+        "COPY_TAIL",
+        "COPY_LIST",
+        "GLOBAL_REFRESH",
+    ];
+    EMITTED_COPY_LIST.set(false);
+    check(&format!("{source}{suffix}"), 1, &features, |_| {
+        assert!(EMITTED_COPY_LIST.replace(false));
+    });
+}
+
+#[test]
 fn copied_prefix_rechecks_the_helper_and_keeps_the_first_visit() {
     use crate::arch::x86_64_dv::paired::EMITTED_COPY_PREFIX;
     let source = sibling_copy();

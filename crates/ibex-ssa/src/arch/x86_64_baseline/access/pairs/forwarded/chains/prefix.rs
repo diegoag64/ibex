@@ -359,7 +359,7 @@ impl X64Emitter<'_> {
         };
         let h = self.hir;
         if h.has_exc_handlers
-            || self.uses_ta_cache
+            || self.ta_cache.reserved()
             || self.lir.predicate.is_some()
             || std::env::var_os("IBEX_JIT_NO_SIBLING_PAIR").is_some()
         {

@@ -79,7 +79,7 @@ pub struct ChildControl {
     #[cfg(unix)]
     pub reaped: Arc<Mutex<bool>>,
     #[cfg(not(unix))]
-    pub child: Arc<Mutex<Option<Child>>>,
+    pub child: Arc<Mutex<Child>>,
 }
 
 pub struct EventLoop {

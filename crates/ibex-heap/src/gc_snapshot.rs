@@ -60,7 +60,7 @@ impl Heap {
         status: &mut u8,
     ) -> bool {
         use crate::cell::{
-            ArrayCell, BoxedDoubleCell, ObjectCell, double_array_size, object_size, sv_array_size,
+            ArrayCell, BoxedDoubleCell, double_array_size, object_size, sv_array_size,
         };
         let compact = !IS_MAJOR && self.compact_scan_enabled();
         let records = compact && gc_compact::record_scan_enabled();
@@ -88,24 +88,13 @@ impl Heap {
             }
             match hdr.kind().expect("valid cell kind") {
                 CellKind::Object => {
-                    let cap = hdr.aux() as usize;
-                    let sz = object_size(cap as u16) as u32;
+                    let cap = hdr.aux();
+                    let sz = object_size(cap) as u32;
                     if IS_MAJOR {
                         let ctx = major.as_mut().expect("major GC ctx");
                         record_live_shape(ctx.seen_shapes, hdr.extra, ctx.roots);
                     }
-                    unsafe {
-                        let obj = &mut *(p as *mut ObjectCell);
-                        evac.visit_ptr(&mut obj.overflow);
-                        evac.visit_ptr(&mut obj.proto);
-                        let slots = core::slice::from_raw_parts_mut(
-                            p.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue,
-                            cap,
-                        );
-                        for s in slots {
-                            evac.visit_small_value(s);
-                        }
-                    }
+                    unsafe { crate::gc_telemetry::scan_object_slots(p, cap, &mut evac) };
                     *scan = off + sz;
                 }
                 CellKind::Array => {

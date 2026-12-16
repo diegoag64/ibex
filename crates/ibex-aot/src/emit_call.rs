@@ -939,10 +939,11 @@ pub(super) fn emit_call(
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");
     let _ = write!(out, "          ");
     ctx.spill(out, live_in, pc);
+    let site = call_site(pc, len, dst, usize::from(argc));
     let _ = writeln!(out, " SAVE_BUDGET();");
-    let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, fp->regs[{this_r}u], &fp->regs[{base}u + 2u], {argc}u);");
-    let _ = write!(out, "          budget = vm->fuel_budget_left; ");
-    ctx.check_slow(out, inst_idx, pc, live_after);
+    let _ = writeln!(out, "          uint64_t _cret = ETAG_UNDEFINED; int32_t _cst = ibex_aot_call_fallback(vm, fp, _cv, fp->regs[{this_r}u], &fp->regs[{base}u + 2u], {site}, &_cret);");
+    let _ = write!(out, "          ");
+    ctx.check_call(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " r{dst} = _cret;");
     let _ = writeln!(out, "      }} }}");
 }
@@ -1103,16 +1104,17 @@ pub(super) fn emit_direct_call(
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");
     let _ = write!(out, "          ");
     ctx.spill(out, live_in, pc);
+    let site = call_site(pc, len, dst, argc);
     let _ = writeln!(out, " SAVE_BUDGET();");
     if argc == 0 {
-        let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, NULL, 0u);");
+        let _ = writeln!(out, "          uint64_t _cret = ETAG_UNDEFINED; int32_t _cst = ibex_aot_call_fallback(vm, fp, _cv, _tv, NULL, {site}, &_cret);");
     } else {
         let vals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         let _ = writeln!(out, "          uint64_t _ab[{argc}] = {{ {} }};", vals.join(", "));
-        let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, _ab, {argc}u);");
+        let _ = writeln!(out, "          uint64_t _cret = ETAG_UNDEFINED; int32_t _cst = ibex_aot_call_fallback(vm, fp, _cv, _tv, _ab, {site}, &_cret);");
     }
-    let _ = write!(out, "          budget = vm->fuel_budget_left; ");
-    ctx.check_slow(out, inst_idx, pc, live_after);
+    let _ = write!(out, "          ");
+    ctx.check_call(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " r{dst} = _cret;");
     let _ = writeln!(out, "      }} }}");
 }

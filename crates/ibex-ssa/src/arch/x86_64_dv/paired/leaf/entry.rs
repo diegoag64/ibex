@@ -35,7 +35,7 @@ impl X64Emitter<'_> {
     pub(in crate::arch) fn visitor_address(&mut self) -> Option<Label> {
         let p = self.lir.leaf_copy.as_ref()?;
         p.list?.frame?;
-        if self.uses_ta_cache
+        if self.ta_cache.reserved()
             || self.hir.fn_id != p.id
             || p.global.slot < p.count?
             || self.lir.num_root_slots != p.roots

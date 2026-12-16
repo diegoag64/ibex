@@ -483,11 +483,9 @@ impl Records {
         if !constructed {
             a.mov_rm64(SCR3, R_VM, VM_OFF_JIT_HOTNESS as i32);
         }
-        a.test_rr(SCR2, SCR2);
-        a.jcc(Cc::E, miss);
+        a.check_record_table(SCR2, miss);
         if !constructed {
-            a.test_rr(SCR3, SCR3);
-            a.jcc(Cc::E, miss);
+            a.check_record_table(SCR3, miss);
         }
         for step in &self.steps {
             a.test_entry(SCR0, SCR2, step.id);

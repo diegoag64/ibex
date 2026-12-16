@@ -332,9 +332,7 @@ impl Initial {
         guard_record_budget(&mut a, self.frame, self.ticks, 5, miss);
         guard_record_space(&mut a, 128, miss);
         a.guard_record_calls(2, miss);
-        a.mov_rm64(SCR2, R_VM, VM_OFF_JIT_FNS as i32);
-        a.test_rr(SCR2, SCR2);
-        a.jcc(Cc::E, miss);
+        a.load_record_entries(SCR2, miss);
         for id in std::iter::once(self.callee.id).chain(self.steps.iter().filter_map(|s| {
             if let Step::Method(_, m) = s {
                 Some(m.id)

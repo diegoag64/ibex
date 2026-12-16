@@ -35,12 +35,6 @@ extern int ibex_try_bound_fn_fast(
     const uint64_t *call_args, uint32_t call_argc,
     CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
 );
-extern int ibex_try_push_proxy_apply_frame(
-    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
-    const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v,
-    const uint64_t *call_args, uint32_t call_argc,
-    CallFrame **out_nxt, const uint8_t **out_code
-);
 extern int ibex_try_coll_foreach_fast(
     VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip,
     uint32_t nbid, uint64_t col_v, const uint64_t *args, uint32_t argc,
@@ -885,56 +879,6 @@ uint64_t ibex_aot_call_native_or_hof(
                 vm->fuel_budget_left = budget;
                 if (k == 1) return out_res;
                 if (k == 2) return ETAG_UNDEFINED;
-            }
-        } else if (((uint32_t)nhdr & 0xffu) == CELL_PROXY && vm->fuel_remaining_u64 == UINT64_MAX) {
-            CallFrame *caller_fp = vm->fp;
-            const uint8_t *ret_ip = vm->cur_ip;
-            CallFrame *pnxt = NULL; const uint8_t *pcode = NULL; uint64_t pres = ETAG_UNDEFINED;
-            if (ibex_try_push_proxy_apply_frame(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, callee, this_val, args, argc, &pnxt, &pcode)) {
-                FuncExecMeta *pfm = &vm->funcs[pnxt->fn_id];
-                uint32_t budget = vm->fuel_budget_left;
-                if (__builtin_expect(--budget == 0u, 0)) {
-                    vm->fp = pnxt; vm->cur_ip = pcode;
-                    budget = ibex_slow_budget(vm);
-                    if (__builtin_expect(budget == 0u, 0)) {
-                        vm->fp = caller_fp; vm->fuel_budget_left = 0u;
-                        return ETAG_UNDEFINED;
-                    }
-                }
-                vm->fp = pnxt; vm->fuel_budget_left = budget;
-                int32_t cst;
-                if (__builtin_expect(pfm->aot_fn != NULL, 0)) {
-                    vm->aot_depth++;
-                    cst = pfm->aot_fn(vm, pnxt, &pres);
-                    vm->aot_depth--;
-#ifdef IBEX_JIT
-                } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
-                    IbexAotFn jf = vm->jit_fns[pnxt->fn_id];
-                    if (jf == NULL && vm->jit_hotness != NULL) {
-                        uint16_t hc = vm->jit_hotness[pnxt->fn_id];
-                        if (hc != 0xffffu && --vm->jit_hotness[pnxt->fn_id] == 0u) {
-                            vm->fp = caller_fp; vm->cur_ip = ret_ip;
-                            jf = ibex_slow_jit_compile(vm, pnxt->fn_id);
-                            vm->fp = pnxt;
-                        }
-                    }
-                    if (jf != NULL) {
-                        vm->jit_depth++;
-                        cst = jf(vm, pnxt, &pres);
-                        vm->jit_depth--;
-                    } else {
-                        cst = ibex_aot_dispatch_interpreted(vm, pnxt, pnxt->fn_id, &pres);
-                    }
-#endif
-                } else {
-                    cst = ibex_aot_dispatch_interpreted(vm, pnxt, pnxt->fn_id, &pres);
-                }
-                vm->fp = caller_fp; vm->cur_ip = ret_ip;
-                if (__builtin_expect(cst != DISPATCH_OK, 0)) {
-                    vm->status = cst;
-                    return ETAG_UNDEFINED;
-                }
-                return pres;
             }
         }
     }
