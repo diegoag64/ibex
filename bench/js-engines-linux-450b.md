@@ -1,12 +1,46 @@
 # JavaScript engines on the 450b
 
-At `0bba72a4`, the JIT delivered **45.8%** more throughput than the same-revision ordinary interpreter across 13 applications. The portable profile-guided JIT-less release at `c6404dc4` gained **51.2%** over the original interpreter on those applications. [Current-main 450b comparison](#current-main-jit-on-the-450b)
+At `e3f48642`, the JIT delivered **47.1%** more throughput than the ordinary interpreter across 13 applications. The portable profile-guided JIT-less release at `c6404dc4` gained **51.2%** over the original interpreter on those applications. [Latest 450b comparison](#jit-throughput-after-the-map-and-set-change)
 
 December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
 
 The integrated JIT delivered **1.007× (0.991–1.025)** the throughput of main at the start of the run across the 17 workloads. It achieved **0.958× (0.915–0.999)** main’s score on standalone V8-v7 RayTrace.
 
 The eight-round follow-up included the Linux heap change that landed during the shootout. At main `ea7f7dde`, the JIT delivered **1.33×** interpreter throughput across all 17 workloads and 1.47× on the original 13 applications. Merging the RayTrace branch with that revision (`f21025df`) gave **0.999× (0.997–1.002)** that main revision’s JIT throughput on the 17 workloads and **1.012× (0.976–1.040)** its RayTrace score across eight additional rotations pinned to CPU 1, the original branch’s RayTrace setting. [Linux heap change](https://github.com/expo/ibex/commit/ea7f7dde74d46ac4cd4b86bc2de24141abddfb29)
+
+## JIT throughput after the Map and Set change
+
+We rebuilt `665bb7f2`, which includes the packed-key Map and Set changes, and compared its ordinary interpreter and default JIT against the earlier `0bba72a4` JIT in the same 12 rounds. The current compiler produced byte-for-byte identical inputs for all 17 workloads. All 612 application and library launches validated the full output sequence, checksum and iteration count. Each cell gives a throughput ratio and its paired 95% interval.
+
+| Comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| Latest JIT / latest interpreter | 1.478× (1.474–1.481) | 1.349× (1.345–1.351) |
+| Latest JIT / earlier JIT | 1.002× (1.000–1.003) | 1.002× (1.000–1.003) |
+
+The 450b selected logical CPU 2 from the physical core with the quietest initial samples. Both hardware threads were at least 90% idle before 11 of 12 rounds. A separate fixed-work RayTrace run compared the same two JIT binaries in 24 pairs. Each process checked the scene checksum of 2,321. Latest / earlier JIT throughput was 1.015× (0.998–1.036) by process CPU time and 1.015× (0.998–1.035) by elapsed time. [Binary hashes, timings and idle samples](results-js-engines-linux-450b-followup.json)
+
+### AVX2 JIT follow-up
+
+Main advanced to `e3f48642` during the Map and Set run. Its only runtime change is in the x86-64 JIT emitter. We compared its release binary against the parent JIT and the same interpreter on all 17 workloads. The executable matched the SHA-256 in the AVX2 commit. Each application and library passed all 12 rounds in all three modes. [AVX2 change and targeted EarleyBoyer measurements](https://github.com/expo/ibex/commit/e3f486424b83a4a5e3a490e22545b6f244f7455b)
+
+| Comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| AVX2 JIT / interpreter | 1.471× (1.463–1.477) | 1.341× (1.335–1.345) |
+| AVX2 JIT / parent JIT | 0.994× (0.992–0.996) | 0.994× (0.993–0.996) |
+
+Both hardware threads on the selected core were at least 90% idle before 9 of 12 application rounds. On fixed-work RayTrace the JIT delivered 1.005× (0.987–1.026) of its parent's throughput by process CPU time and 1.004× (0.985–1.025) by elapsed time. All 48 RayTrace processes returned the scene checksum of 2,321. [Application timings, RayTrace pairs and binary hashes](results-js-engines-linux-450b-followup.json)
+
+We repeated all 17 workloads with the parent JIT and two invocations of the current binary. One invocation set `IBEX_JIT_NO_WALK_AVX2=1`. Each engine ordering ran twice for every workload. All 612 outputs matched.
+
+| Repeat comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| AVX2 enabled / disabled in the same binary | 1.001× (0.999–1.003) | 1.000× (0.999–1.002) |
+| Current JIT / parent JIT | 0.995× (0.993–0.997) | 0.995× (0.993–0.997) |
+| Current JIT with AVX2 disabled / parent JIT | 0.994× (0.992–0.996) | 0.995× (0.993–0.996) |
+
+The same-binary interval includes equal application throughput with the AVX2 path enabled or disabled. The current executable also trailed its parent in this repeat. [Paired timings and executable hashes](results-js-engines-linux-450b-followup.json)
+
+The subsequent macOS arm64 interpreter change in `2439fc9e` passed a 450b comparison of the affected C translation units. The preprocessed tokens matched in both Linux interpreter and JIT configurations. [M6 results and Linux verification](js-engines-m6.md#iterator-getter-and-json-experiments)
 
 ## Follow-up on the UTF-16 fixes and the RayTrace merge
 
