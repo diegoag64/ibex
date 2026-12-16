@@ -474,3 +474,21 @@ fn string_split_rechecks_primitive_separator_method_after_prototype_changes() {
     let out = vm.get_global("__out");
     assert_eq!(unsafe { heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) }, "2,513,3,1536,2,513");
 }
+
+#[test]
+fn numeric_strings_trim_ecmascript_whitespace() {
+    let src = r#"
+        const invalid = String.fromCharCode(0x85);
+        const bom = String.fromCharCode(0xFEFF);
+        let rejected = 0;
+        for (const text of [invalid, invalid + "12", "12" + invalid]) {
+            if (!Number.isNaN(Number(text)) || !Number.isNaN(+text)) throw "number";
+            try { BigInt(text); } catch (e) { if (e instanceof SyntaxError) rejected++; }
+            if (0n == text || 12n == text) throw "equality";
+        }
+        if (rejected !== 3 || Number(bom + "12" + bom) !== 12 ||
+            BigInt(bom + "12" + bom) !== 12n || !(12n == bom + "12" + bom)) throw "trim";
+        return "ok";
+    "#;
+    assert_eq!(eval_str(src), "ok");
+}

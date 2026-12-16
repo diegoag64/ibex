@@ -503,7 +503,7 @@ impl BigIntVal {
     }
 
     pub fn parse_str(raw: &str) -> Result<Self, String> {
-        let s = raw.trim();
+        let s = raw.trim_matches(crate::string_es2024::is_js_ws);
         if s.is_empty() {
             return Ok(Self::zero());
         }

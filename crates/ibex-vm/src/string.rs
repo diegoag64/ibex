@@ -599,8 +599,9 @@ pub fn js_f64_to_string(n: f64) -> String {
 }
 
 /// Parse a string into a JS `f64` (`ToNumber(string)`).
+/// @ref LLP 0007.018#2.3 — trim the ECMAScript numeric whitespace set.
 pub fn js_str_to_f64(s: &str) -> f64 {
-    let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let trimmed = s.trim_matches(crate::string_es2024::is_js_ws);
     if trimmed.is_empty() {
         return 0.0;
     }
