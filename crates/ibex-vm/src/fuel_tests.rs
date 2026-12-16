@@ -600,6 +600,128 @@ fn constructor_entry_cost_is_independent_of_allocation_path() {
     }
 }
 
+#[test]
+fn proxy_call_cost_is_independent_of_trap_cache() {
+    let code = ibex_compile::compile_source(
+        r#"
+        let hits = 0;
+        const target = x => x;
+        const cached = new Proxy(target, { apply(f, self, args) { ++hits; return f(args[0]); } });
+        const getter = new Proxy(target, {
+            get apply() { ++hits; return (f, self, args) => f(args[0]); }
+        });
+        const own = { get method() { ++hits; return bare; } };
+        const bare = new Proxy(target, {});
+        const regexp = /a/;
+        regexp.probe = new Proxy(RegExp.prototype.test, {});
+        globalThis.host = new Proxy(target, { apply: () => 3 });
+        let sum = 0;
+        for (let i = 0; i < 10; ++i) sum += cached(i) + getter(i) + own.method(i);
+        globalThis.answer = sum + hits + Number(regexp.probe("a"));
+        "#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    // 20 traps, 20 calls made by them, one match and 9 loop backedges.
+    const TICKS: u64 = 50;
+    for stress in [false, true] {
+        for step in [1, 2, 7, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut pauses = 0;
+            while matches!(result, RunOutcome::OutOfFuel) {
+                pauses += 1;
+                assert!(pauses <= TICKS, "stress={stress} step={step}");
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            // Every getter runs once per call, so a pause repeats no guest code.
+            assert_eq!(vm.get_global("answer").as_f64(), Some(166.0));
+            assert_eq!(vm.fuel_spent(), TICKS, "stress={stress} step={step}");
+            // A host call has no call instruction to pay for.
+            vm.set_fuel_budget(1);
+            let proxy = vm.get_global("host");
+            let result = vm.call_value_stepped(proxy, Value::UNDEFINED, &[]);
+            assert!(matches!(result, Ok(RunOutcome::Completed(v)) if v.as_f64() == Some(3.0)), "{result:?}");
+        }
+    }
+}
+
+#[test]
+fn proxy_over_an_expensive_native_pauses_like_a_direct_call() {
+    let spent = ["regexp.test", "regexp.probe"].map(|call| {
+        let code = ibex_compile::compile_source(
+            &r#"
+            const regexp = /(a+)+b/;
+            regexp.probe = new Proxy(RegExp.prototype.test, {});
+            let n = 0;
+            for (let i = 0; i < 900; ++i) n += i;
+            globalThis.answer = n + Number(CALL("aaaaaaa!"));
+            "#
+            .replace("CALL", call),
+            &ibex_compile::CompileOptions::default(),
+        )
+        .unwrap();
+        // The match fits in one grant, but not in what the loop leaves of the first.
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 3_300,
+            nested_overdraw_cap: 0,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(vm.run_module_stepped(code), Ok(RunOutcome::OutOfFuel)), "{call}");
+        assert!(matches!(vm.resume_with_fuel(3_300), Ok(RunOutcome::Completed(_))), "{call}");
+        assert_eq!(vm.get_global("answer").as_f64(), Some(404_550.0));
+        vm.fuel_spent()
+    });
+    assert_eq!(spent[1], spent[0]);
+}
+
+#[test]
+fn proxy_trap_is_not_entered_after_its_lookup_failed() {
+    // Reading `apply` through the inner Proxy checks the target's descriptor, whose getter runs BODY.
+    let run = |body: &str, step| {
+        let code = ibex_compile::compile_source(
+            &r#"
+            const trap = () => { ++globalThis.hits; };
+            // Warm the caches, so an entered trap counts itself before any slow path can stop it.
+            for (let i = 0; i < 5; ++i) { globalThis.hits = 0; trap(); }
+            globalThis.hits = 0;
+            const target = new Proxy(Object.defineProperty({}, "apply", { value: trap }), {
+                getOwnPropertyDescriptor() {
+                    return { value: trap, writable: false, enumerable: false, get configurable() { BODY } };
+                }
+            });
+            const proxy = new Proxy(x => x, new Proxy(target, { get: () => trap }));
+            try { proxy(1); } catch (e) { globalThis.answer = e; }
+            "#
+            .replace("BODY", body),
+            &ibex_compile::CompileOptions::default(),
+        )
+        .unwrap();
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: step,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let mut result = vm.run_module_stepped(code);
+        while matches!(result, Ok(RunOutcome::OutOfFuel)) {
+            result = vm.resume_with_fuel(step);
+        }
+        assert_eq!(vm.get_global("hits").as_f64(), Some(0.0), "{body} step={step}");
+        (result, vm.get_global("answer").as_f64())
+    };
+    for step in [1, 3, u64::MAX] {
+        assert_eq!(run("throw 7;", step).1, Some(7.0), "step={step}");
+    }
+    assert!(matches!(run("for (;;);", 50).0, Err(VmError::BudgetExceeded)));
+}
+
 /// Build bytecode for:
 /// `globalThis.done = 0; queueMicrotask(() => { globalThis.done = 1 }); queueMicrotask(() => { globalThis.done = 2 });`
 fn build_two_microtasks_module() -> Vec<u8> {

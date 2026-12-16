@@ -1194,7 +1194,7 @@ const _: () = {
 #[cfg(test)]
 fn add_strings(vm: &mut Vm, a: Value, b: Value) -> Option<Value> {
     let mut out = 0;
-    // SAFETY: operands are live string values in this VM. The helper
+    // SAFETY: operands are live strings or numbers in this VM. The helper
     // bumps the nursery directly and cannot collect or enter guest code.
     let hit =
         unsafe { ibex_try_add_str_fast(vm.state.as_ptr(), vm.state.cage_base, a.0, b.0, &mut out) };
@@ -1220,6 +1220,34 @@ fn short_concat_copies_every_nonempty_split_up_to_64_bytes() {
             assert_eq!(vm.format_value(result), format!("{x}{y}"));
         }
         vm.pop_roots(root);
+    }
+}
+
+#[test]
+fn integer_concat_writes_full_pairs_in_both_orders() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    // alloc_str uses UTF-16 for non-ASCII input. Exercise both representations.
+    let wide = Value::from_string(vm.alloc_str("café").unwrap());
+    assert!(add_strings(&mut vm, wide, Value::from_f64(100.0)).is_none());
+    for (text, bytes) in [("", b"".as_slice()), ("café", b"caf\xe9".as_slice())] {
+        let s = Value::from_string(vm.alloc_ascii(bytes).unwrap());
+        for i in [i32::MIN, -10001, -100, -1, 0, 9, 10, 99, 100, 999, 1000, i32::MAX]
+            .into_iter()
+            .chain(10000..10100)
+        {
+            let number = Value::from_f64(if i == 0 { -0.0 } else { f64::from(i) });
+            let right = add_strings(&mut vm, s, number).unwrap();
+            assert_eq!(vm.format_value(right), format!("{text}{i}"));
+            let left = add_strings(&mut vm, number, s).unwrap();
+            assert_eq!(vm.format_value(left), format!("{i}{text}"));
+        }
+        let cursor = vm.state.nursery_ptr;
+        for n in [1.5, f64::NAN, f64::INFINITY, 2147483648.0, -2147483649.0] {
+            assert!(add_strings(&mut vm, s, Value::from_f64(n)).is_none());
+        }
+        assert_eq!(vm.state.nursery_ptr, cursor);
     }
 }
 

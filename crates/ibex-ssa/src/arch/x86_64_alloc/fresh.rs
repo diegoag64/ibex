@@ -146,7 +146,11 @@ impl X64Emitter<'_> {
 // @ref LLP 0032.003#2.3 — the baseline and SSA emitters reserve the same
 // contiguous cells. No call or exit is possible between reservation and fill.
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-pub(in crate::arch) fn reserve_cells(a: &mut X64Asm<'_>, count: usize, miss: crate::arch::Label) {
+pub(in crate::arch) fn reserve_cells(
+    a: &mut X64Asm<'_>,
+    count: usize,
+    miss: crate::arch::Label,
+) -> bool {
     const SIZE: i32 = size_of::<ibex_heap::UpvalCell>() as i32;
     a.movzx_rm8(SCR0, R_VM, VM_OFF_GC_STRESS as i32);
     a.test32_rr(SCR0, SCR0);
@@ -157,19 +161,32 @@ pub(in crate::arch) fn reserve_cells(a: &mut X64Asm<'_>, count: usize, miss: cra
     a.cmp_rr(SCR1, SCR2);
     a.jcc(Cc::A, miss);
     a.mov_mr32(R_VM, VM_OFF_NURSERY_PTR as i32, SCR1);
-    a.mov_ri32(SCR1, CELL_UPVAL_CELL as i32);
-    a.mov_ri32(SCR2, SV_UNDEFINED_BITS as i32);
+    // @ref LLP 0032.003#2.3 — only pointer destinations are assigned
+    // between fills. F_SCR0 keeps both words, including the zero padding.
+    const _: () = assert!(size_of::<ibex_heap::UpvalCell>() == 16 && UPVAL_OFF_VALUE == 8);
+    let wide = count >= 2 && std::env::var_os("IBEX_JIT_NO_WIDE_CELLS").is_none();
+    if wide {
+        a.load_empty_cell(F_SCR0);
+    } else {
+        a.mov_ri32(SCR1, CELL_UPVAL_CELL as i32);
+        a.mov_ri32(SCR2, SV_UNDEFINED_BITS as i32);
+    }
     a.mov_ri64(SCR3, VAL_PTAG_CELL);
     a.or_rr(SCR3, SCR0);
+    wide
 }
 
 // SCR0 is the first offset. SCR3 advances one tagged reference per cell.
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-pub(in crate::arch) fn init_cell(a: &mut X64Asm<'_>, i: usize) {
+pub(in crate::arch) fn init_cell(a: &mut X64Asm<'_>, i: usize, wide: bool) {
     const SIZE: i32 = size_of::<ibex_heap::UpvalCell>() as i32;
     let off = SIZE * i as i32;
-    a.mov_mr64_sib(R_CAGE, SCR0, 1, off, SCR1);
-    a.mov_mr64_sib(R_CAGE, SCR0, 1, off + UPVAL_OFF_VALUE as i32, SCR2);
+    if wide {
+        a.movdqu_mr_sib(R_CAGE, SCR0, 1, off, F_SCR0);
+    } else {
+        a.mov_mr64_sib(R_CAGE, SCR0, 1, off, SCR1);
+        a.mov_mr64_sib(R_CAGE, SCR0, 1, off + UPVAL_OFF_VALUE as i32, SCR2);
+    }
     if i != 0 {
         a.add_ri32(SCR3, SIZE);
     }
@@ -205,9 +222,9 @@ impl X64Emitter<'_> {
         CELL_BATCH.set(CELL_BATCH.get().max(n));
         let miss = self.buf.new_label();
         let done = self.buf.new_label();
-        reserve_cells(&mut X64Asm::new(&mut self.buf), n, miss);
+        let wide = reserve_cells(&mut X64Asm::new(&mut self.buf), n, miss);
         for (i, c) in ids[..n].iter().map(inst).enumerate() {
-            init_cell(&mut X64Asm::new(&mut self.buf), i);
+            init_cell(&mut X64Asm::new(&mut self.buf), i, wide);
             self.store_gp(c.val, SCR3);
         }
         X64Asm::new(&mut self.buf).jmp(done);
@@ -222,4 +239,36 @@ impl X64Emitter<'_> {
         self.buf.bind(done);
         Some(n)
     }
+}
+
+#[cfg(all(test, unix, feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn empty_cell_literal_preserves_padding_and_neighboring_words() {
+    let mut buf = crate::arch::CodeBuf::new();
+    let mut a = X64Asm::new(&mut buf);
+    a.push(R_CAGE);
+    a.mov_rr(R_CAGE, Gpr::Rdx);
+    a.mov_ri32(SCR0, 8);
+    a.xor32_rr(SCR3, SCR3);
+    for i in 0..8 {
+        if i % 4 == 0 {
+            a.load_empty_cell(F_SCR0);
+        }
+        init_cell(&mut a, i, true);
+    }
+    a.pop(R_CAGE);
+    a.xor32_rr(SCR0, SCR0);
+    a.ret();
+    let mut engine = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let entry = engine.publish_code(&buf.finish().unwrap().0).unwrap();
+    let mut words = [u64::MAX; 18];
+    let mut expected = words;
+    for cell in expected[1..17].as_chunks_mut::<2>().0 {
+        cell[0] = u64::from(CELL_UPVAL_CELL);
+        cell[1] = u64::from(SV_UNDEFINED_BITS);
+    }
+    // SAFETY: the published leaf uses only the third argument, with space
+    // for the eight cells and a canary on either side. The engine owns it.
+    unsafe { entry(std::ptr::null_mut(), std::ptr::null_mut(), words.as_mut_ptr()) };
+    assert_eq!(words, expected);
 }

@@ -749,6 +749,7 @@ fn install_cli_host_inner(
     let mut ops: Vec<(&str, u16)> = vec![
         ("getArgv", proc_ops::OP_GET_ARGV),
         ("getEnvPairs", proc_ops::OP_GET_ENV_PAIRS),
+        ("envNamesEqual", proc_ops::OP_ENV_NAMES_EQUAL),
         ("cwd", proc_ops::OP_CWD),
         ("chdir", proc_ops::OP_CHDIR),
         ("exit", proc_ops::OP_EXIT),
@@ -918,7 +919,7 @@ fn dispatch_cli_host(
     op: u16,
 ) -> Result<Value, Value> {
     match op {
-        1..=9 | 22..=24 | 29..=39 | 45..=46 | 48 => proc_ops::dispatch_proc(vm, args, op),
+        1..=9 | 22..=24 | 29..=39 | 45..=46 | 48..=49 => proc_ops::dispatch_proc(vm, args, op),
         10..=21 | 25..=28 | 40..=44 | 47 => fs_ops::dispatch_fs(vm, args, op),
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),

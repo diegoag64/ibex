@@ -222,6 +222,55 @@ pub(super) fn read_overflow(a: &mut X64Asm<'_>, slot: Label, miss: Label) {
 
 #[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
 #[test]
+fn terminal_index_defers_only_a_single_probe_and_preserves_fuel() {
+    use crate::arch::x86_64_vm_stubs::tests::check_stepped;
+    let src = r#"
+        function read(a, k) {
+            if (k < 0) {
+                let v=2;
+                for (let i=0; i<3; ++i) v+=i*i;
+                return v;
+            }
+            return a[k];
+        }
+        function pair(a, k) { return a[k] + a[k+1]; }
+        function sum(a, n) {
+            let v=0;
+            for (let i=0; i<n; ++i) v+=a[i];
+            return v;
+        }
+        // Warm on an object so a packed-double guard cannot replace the read.
+        const a={0:3,1:4}, b=new Uint8Array([5,6]);
+        let total=0;
+        for (let i=0; i<10; ++i) total+=read(a,0)+read(b,1)+read(a,-1);
+        let calls=0;
+        const obj={ get 0(){ ++calls; return 13; } };
+        globalThis.result=total+read(obj,0)+read([9],0)+pair(a,0)+sum(b,2);
+        globalThis.count=calls;
+    "#;
+    check_stepped(src, true, 1.0, 200.0, Some("read"), |vm| {
+        let module = &vm.modules[0];
+        let view = module.view();
+        for name in ["read", "pair", "sum"] {
+            let id = module
+                .func_metas
+                .iter()
+                .position(|f| view.string_to_rust(f.name_str).as_deref() == Some(name))
+                .unwrap() as u32;
+            let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, 0, id);
+            let mut cfg = crate::CompileConfig::default();
+            cfg.build.skip_profitability = true;
+            let (hir, lir, _) = crate::compile_with_vm(&view, id, &snap, cfg, Some((vm, 0))).unwrap();
+            let plan = ta_cache_plan(&hir, &lir);
+            assert!(plan.reserved(), "{name}");
+            let enabled = std::env::var_os("IBEX_JIT_NO_DEFER_TA").is_none();
+            assert_eq!(plan == TaCache::OnRead, enabled && name == "read", "{name}");
+        }
+    });
+}
+
+#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[test]
 fn indexed_reads_preserve_keys_elements_and_fuel() {
     let source = r#"
         "use strict";

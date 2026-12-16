@@ -186,7 +186,7 @@ pub(crate) fn select(
     if !args.is_empty()
         || read.val != *callee
         || !matches!(global.op, HirOp::LoadGlobal)
-        || e.uses_ta_cache
+        || e.ta_cache.reserved()
         || lir.caller_mask(construct.val).0 != 0
     {
         return None;

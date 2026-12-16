@@ -73,6 +73,7 @@ pub(in super::super) fn feedback(
 ) -> Option<FeedbackSnapshot> {
     let m = vm.modules.get(module as usize)?;
     let mut snap = FeedbackSnapshot::capture_live(vm, module, id);
+    snap.discard_stale_global_reads(vm, ops);
     snap.overflow_caps
         .entry(global.shape)
         .or_insert(u32::from(global.cap));

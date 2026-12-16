@@ -84,6 +84,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"],
 # Optional `+sqlite` feature: Node 22 `node:sqlite` (`DatabaseSync`) via bundled SQLite
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_Threading"] }
+
 [build-dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ibex-compile = { path = "../ibex-compile" }

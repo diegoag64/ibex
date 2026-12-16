@@ -41,6 +41,7 @@ pub const OP_CHILD_KILL: u16 = 39;
 pub const OP_SIGNAL_WATCH: u16 = 45;
 pub const OP_STDIN_SET_RAW_MODE: u16 = 46;
 pub const OP_TUI_INVALIDATE: u16 = 48;
+pub const OP_ENV_NAMES_EQUAL: u16 = 49;
 
 #[cfg(unix)]
 static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
@@ -80,11 +81,74 @@ fn read_js_string_array(vm: &mut Vm, val: Value) -> Result<Vec<String>, Value> {
     Ok(out)
 }
 
+#[cfg(not(unix))]
+fn wait_for_child(child: &Mutex<std::process::Child>) -> Option<i32> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+        // Release the lock before waiting so child.kill() can interrupt inherited stdio.
+        // The waiter retains the Child through its Arc and no caller replaces it.
+        let handle = child.lock().unwrap().as_raw_handle();
+        if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {
+            return None;
+        }
+    }
+    child.lock().unwrap().wait().ok()?.code()
+}
+
+fn child_command(cmd: &str, args: &[String], cwd: &str, env_pairs: Option<Vec<String>>) -> Command {
+    let mut command = Command::new(cmd);
+    command.args(args);
+    if !cwd.is_empty() {
+        command.current_dir(cwd);
+    }
+    if let Some(pairs) = env_pairs {
+        let (pairs, _) = pairs.as_chunks::<2>();
+        command.env_clear();
+        #[cfg(windows)]
+        // Windows keeps the first spelling inserted. Preserve the key seen by JS children.
+        if !pairs
+            .iter()
+            .any(|[key, _]| key.eq_ignore_ascii_case("SystemRoot"))
+            && let Some(root) = env::var_os("SystemRoot")
+        {
+            command.env("SystemRoot", root);
+        }
+        for [key, value] in pairs {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
 pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_GET_ARGV => {
             let argv = CLI_ARGV.with(|c| c.borrow().clone());
             alloc_str_array(vm, &argv)
+        }
+        OP_ENV_NAMES_EQUAL => {
+            let [a, b, ..] = args else {
+                return Ok(Value::from_bool(false));
+            };
+            let a = to_string_val(vm, *a)?;
+            let b = to_string_val(vm, *b)?;
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+                let a: Vec<_> = a.encode_utf16().collect();
+                let b: Vec<_> = b.encode_utf16().collect();
+                // Both buffers live through the call and lengths count UTF-16 units.
+                let order = unsafe {
+                    CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                };
+                Ok(Value::from_bool(order == CSTR_EQUAL))
+            }
+            #[cfg(not(windows))]
+            Ok(Value::from_bool(a == b))
         }
         OP_GET_ENV_PAIRS => {
             let mut pairs = Vec::new();
@@ -307,19 +371,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 _ => None,
             };
 
-            let mut command = Command::new(&cmd);
-            command.args(&cmd_args);
-            if !cwd.is_empty() {
-                command.current_dir(&cwd);
-            }
-            if let Some(pairs) = env_pairs {
-                command.env_clear();
-                for pair in pairs.chunks(2) {
-                    if pair.len() == 2 {
-                        command.env(&pair[0], &pair[1]);
-                    }
-                }
-            }
+            let mut command = child_command(&cmd, &cmd_args, &cwd, env_pairs);
             if inherit {
                 command
                     .stdin(Stdio::inherit())
@@ -457,19 +509,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 _ => None,
             };
 
-            let mut command = Command::new(&cmd);
-            command.args(&cmd_args);
-            if !cwd.is_empty() {
-                command.current_dir(&cwd);
-            }
-            if let Some(pairs) = env_pairs {
-                command.env_clear();
-                for pair in pairs.chunks(2) {
-                    if pair.len() == 2 {
-                        command.env(&pair[0], &pair[1]);
-                    }
-                }
-            }
+            let mut command = child_command(&cmd, &cmd_args, &cwd, env_pairs);
             if inherit {
                 command
                     .stdin(Stdio::inherit())
@@ -496,7 +536,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     #[cfg(unix)]
                     let reaped = Arc::new(Mutex::new(false));
                     #[cfg(not(unix))]
-                    let child_arc = Arc::new(Mutex::new(Some(child)));
+                    let child_arc = Arc::new(Mutex::new(child));
                     EVENT_LOOP.with(|el| {
                         el.borrow_mut().children.insert(
                             id,
@@ -651,13 +691,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                             if let Some(h) = t_err {
                                 let _ = h.join();
                             }
-                            let code = child_arc
-                                .lock()
-                                .unwrap()
-                                .as_mut()
-                                .and_then(|c| c.wait().ok())
-                                .and_then(|s| s.code())
-                                .unwrap_or(-1);
+                            let code = wait_for_child(&child_arc).unwrap_or(-1);
                             let _ = tx.send(HostEvent::ChildExit(id, code));
                         });
                     }
@@ -717,9 +751,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     }
                     #[cfg(not(unix))]
                     {
-                        if let Some(ref mut ch) = *ctrl.child.lock().unwrap() {
-                            return ch.kill().is_ok();
-                        }
+                        return ctrl.child.lock().unwrap().kill().is_ok();
                     }
                 }
                 false

@@ -26,6 +26,7 @@ pub(super) struct Pair {
 
 pub(super) struct Scan {
     shortcut: Option<Shortcut>,
+    pub(super) reserve_pair: bool,
     owner: ValId,
     slot: ObjectSlot,
     pub(super) excluded: ValId,
@@ -264,6 +265,9 @@ impl Scan {
             }),
         });
         Some(Scan {
+            // With a shortcut, each test includes its own backedge.
+            reserve_pair: shortcut.is_some()
+                && std::env::var_os("IBEX_JIT_NO_SCAN_RESERVE").is_none(),
             shortcut,
             owner,
             slot: ObjectSlot { shape, slot },
@@ -298,14 +302,16 @@ impl Scan {
         miss: Label,
         excluded: Label,
     ) {
-        let mut a = X64Asm::new(&mut e.buf);
-        a.cmp32_mi(
-            R_VM,
-            VM_OFF_FUEL_BUDGET_LEFT as i32,
-            2 * ticks + 1 + i32::from(self.shortcut.is_some()),
-        );
-        a.jcc(Cc::Be, miss);
-        guard_record_space(&mut a, 2 * (128 + 112), miss);
+        if !self.reserve_pair {
+            let mut a = X64Asm::new(&mut e.buf);
+            a.cmp32_mi(
+                R_VM,
+                VM_OFF_FUEL_BUDGET_LEFT as i32,
+                2 * ticks + 1 + i32::from(self.shortcut.is_some()),
+            );
+            a.jcc(Cc::Be, miss);
+            guard_record_space(&mut a, 2 * (128 + 112), miss);
+        }
         e.load_gp(SCR3, self.index);
         if self.resume.is_some() {
             let mut a = X64Asm::new(&mut e.buf);

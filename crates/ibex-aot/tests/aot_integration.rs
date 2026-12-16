@@ -994,6 +994,93 @@ fn aot_array_index_destructuring_does_not_poison_synth_pic() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "undefined:42|undefined:99|proto:42|g0:42:1");
 }
 
+// @ref LLP 0004#tiled-numeric-stencils — ordered neighbours and complete row backedges.
+#[test]
+fn aot_tiled_stencil_preserves_neighbours_and_fuel() {
+    let dir = TempDir::new("stencil");
+    let src = r#"
+        function sweep(x, rhs, w, h, stride, scale, weight) {
+            for (var y = 1; y <= h; y++) {
+                var north = (y-1)*stride;
+                var pos = y*stride;
+                var south = (y+1)*stride;
+                var left = x[pos];
+                ++pos;
+                for (var i = 1; i <= w; i++)
+                    left = x[pos] = (rhs[pos] - weight * (left + x[++pos] - x[++north] + x[++south])) * scale;
+            }
+        }
+        function check(w, h, stride, alias, short, scale) {
+            var n = (h + 2) * stride - short;
+            var a = [], b = [];
+            for (var p = 0; p < n; ++p) {
+                a[p] = (p * 19 % 67) - 17.25;
+                b[p] = (p * 11 % 29) + 0.125;
+            }
+            sweep(a, alias ? a : b, w, h, stride, scale, w === 9 ? 1 : 0.5);
+            if (w === 128) print(a[stride+1],a[8*stride+w],a[h*stride+w]);
+            else print(a.join(','));
+        }
+        // Sweep across slice boundaries and a partial tail.
+        check(128, 37, 130, false, 0, 0.125);
+        check(9, 19, 12, false, 0, 0.25);
+        check(7, 14, 9, false, 0, 0.125);
+        check(7, 16, 9, true, 0, 0.125);
+        check(5, 11, 5, false, 0, 0.25);
+        check(5, 8, 7, false, 2, 0.25);
+        check(6, 8, 8, false, 0, -0);
+        check(6, 8, 8, false, 0, 0/0);
+        check(3, 10, 5, false, 0, "0.5");
+        check(0, 12, 4, false, 0, 1);
+        check(2.5, 9, 6, false, 0, 0.125);
+        check(3, 8.5, 6, false, 0, 0.125);
+        // Distinct views can overlap even when their first addresses differ.
+        var backing = new Float64Array(101);
+        for (var j = 0; j < 101; ++j) backing[j] = j + 0.125;
+        sweep(backing.subarray(0,100), backing.subarray(1), 8, 8, 10, 0.25, 0.5);
+        print(backing.join());
+        var holey = [], dst = [], reads = 0;
+        for (var j = 0; j < 100; ++j) { holey[j] = j + 0.125; dst[j] = j + 0.25; }
+        delete holey[27];
+        var proto = Object.create(Array.prototype);
+        Object.defineProperty(proto, '27', { get() { ++reads; return dst[16]; } });
+        Object.setPrototypeOf(holey, proto);
+        sweep(dst, holey, 8, 8, 10, 0.25, 0.5);
+        print(reads, dst.join());
+    "#;
+    let ibc = compile_js(src);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("tiled numeric stencil"));
+    for (from, to) in [
+        ("(y-1)*stride", "(y-1)*stride + 1"), // diagonal dependency
+        ("left = x[pos] =", "x[pos] ="),     // stale left neighbour
+        ("x[++south]", "x[south]"),         // stationary cursor
+        ("rhs[pos]", "rhs[pos] + reads++"), // observable side effect
+        ("++pos;", "++pos; print(pos);"),
+    ] {
+        let rejected = compile_js(&src.replace(from, to));
+        assert!(!ibex_aot::emit_c_module(&rejected).unwrap().contains("tiled numeric stencil"), "{to}");
+    }
+    let (expected, fuel) = run_interpreted(&ibc);
+    let bin = dir.path().join("stencil").with_extension(EXE_EXTENSION);
+    compile_aot_binary(&ibc, &bin, &CompileAotOptions {
+        rt_lib_path: Some(ensure_aot_rt_lib()),
+        ubsan: true,
+        ..Default::default()
+    }).unwrap();
+    for step in [None, Some("83"), Some("3"), Some("1"), Some("1033")] {
+        let mut cmd = Command::new(&bin);
+        if let Some(step) = step {
+            cmd.args(["--step-fuel", step]).env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.arg("--print-fuel").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(parse_fuel_from_stderr(&stderr).0, fuel);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
+}
+
 // @ref LLP 0031.001#recognition-and-exits — aliased writes, changed bounds and mid-body exits.
 #[test]
 fn captured_limit_loops_preserve_results_and_fuel() {
@@ -1035,10 +1122,42 @@ fn captured_limit_loops_preserve_results_and_fuel() {
         for (let i = 0; i < 128; ++i) b[i] = i + 0.25;
         bound = 128;
         print(scale(b), b[0], b[127]);
+
+        function rows(out, src, height, pitch) {
+            for (var y = 0; y < height; ++y) {
+                var j = y * pitch, u = j + pitch;
+                for (var x = 0; x < bound; ++x) {
+                    out[j] = src[j] + src[j + 1] * 0.25;
+                    src[u] = out[j] - src[u];
+                    ++j;
+                    ++u;
+                }
+            }
+            return [x, j, u].join();
+        }
+        function counter(a, i) {
+            for (; i < bound; ++i) a[i] = 1 / i;
+        }
+        bound = 4;
+        counter(b, -0);
+        print(b[0], b[3]);
+        const c = [0.25, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5];
+        print(rows(c, c, 2, 4), c.join());
+        c[1] = NaN;
+        // The last scalar iteration stores out[j] before src[u] misses.
+        // Replaying the store would change the aliased result.
+        print(rows(c, c, 1, 9), c.join());
+        print(sweep(b, b, -1), b[-1], sweep(b, b, 0.5), b[0.5]);
+        delete c[2];
+        print(rows(b, c, 1, 4), b.slice(0, 4).join(), c.join());
     "#);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
     let report = ibex_aot::analyze_module_report(&ibc).unwrap();
-    for (name, expected) in [("sweep", true), ("scale", true), ("change", false)] {
+    for (name, expected) in [("sweep", true), ("scale", true), ("rows", true), ("counter", true), ("change", false)] {
         let f = report.functions.iter().find(|f| f.name == name).unwrap();
+        let signature = format!("_fn_{}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{", f.fn_id);
+        let body = c.split_once(&signature).unwrap().1.split("\n}").next().unwrap();
+        assert_eq!(body.contains("captured cursor ranges"), expected, "{name}");
         assert_eq!(f.counted_loops.iter().any(|l| l.kind == "typed_numeric"), expected, "{name}");
     }
 

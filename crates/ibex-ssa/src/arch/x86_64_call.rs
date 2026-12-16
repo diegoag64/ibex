@@ -2,6 +2,8 @@
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
 pub(super) mod power;
 mod construct;
+#[cfg(feature = "jit")]
+mod frame;
 mod property;
 mod suffix;
 
@@ -325,50 +327,9 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::B, lbl_copy_loop);
             a.buf.bind(lbl_copy_done);
 
-            // Fill `nr[argc .. fregs]` with `ETAG_UNDEFINED` using 128-bit `movdqu` pairs + exact
-            // 8-byte odd-tail store (`LLP 0032.002` §2.2.2, Astra Pass 2 #2 — zero uninitialized slots!).
-            a.mov_rm64(SCR2, Gpr::Rsp, 0); // SCR2 = nxt
-            a.mov_rm32(Gpr::Rdi, SCR2, FP_OFF_NUM_REGS as i32); // Gpr::Rdi = fregs
-            a.mov_ri64(SCR3, VAL_ETAG_UNDEFINED);
-            let lbl_fill_done = a.buf.new_label();
-            let lbl_fill_16 = a.buf.new_label();
-            let lbl_fill_tail = a.buf.new_label();
-            a.cmp32_rr(Gpr::Rdi, SCR0);
-            a.jcc(Cc::Be, lbl_fill_done);
-            a.movq_xmm_gpr(F_SCR0, SCR3);
-            a.punpcklqdq(F_SCR0, F_SCR0); // F_SCR0 = [ETAG_UNDEFINED, ETAG_UNDEFINED]
-            super::x86_64_stubs::fill_short_frame(&mut a, lbl_fill_done);
-            // @ref LLP 0032.002#2.2 — initialize exactly the unused callee registers
-            // Step backwards eight slots at a time until fewer than eight
-            // remain. The existing pair and odd tail handle that remainder.
-            if std::env::var_os("IBEX_JIT_NO_WIDE_FILL").is_none() {
-                let fill_eight = a.buf.new_label();
-                a.lea(SCR2, SCR0, 8);
-                a.cmp32_rr(Gpr::Rdi, SCR2);
-                a.jcc(Cc::B, lbl_fill_16);
-                a.buf.bind(fill_eight);
-                a.sub_ri32(Gpr::Rdi, 8);
-                for i in [0, 16, 32, 48] {
-                    a.movdqu_mr_sib(SCR1, Gpr::Rdi, 8, i, F_SCR0);
-                }
-                a.cmp32_rr(Gpr::Rdi, SCR2);
-                a.jcc(Cc::Ae, fill_eight);
-                a.cmp32_rr(Gpr::Rdi, SCR0);
-                a.jcc(Cc::E, lbl_fill_done);
-            }
-            a.buf.bind(lbl_fill_16);
-            a.lea(SCR2, SCR0, 2); // argc + 2 (uses SCR2 as scratch; reloaded right below)
-            a.cmp32_rr(Gpr::Rdi, SCR2);
-            a.jcc(Cc::B, lbl_fill_tail);
-            a.sub_ri32(Gpr::Rdi, 2);
-            a.movdqu_mr_sib(SCR1, Gpr::Rdi, 8, 0, F_SCR0);
-            a.cmp32_rr(Gpr::Rdi, SCR0);
-            a.jcc(Cc::A, lbl_fill_16);
-            a.jmp(lbl_fill_done);
-            a.buf.bind(lbl_fill_tail);
-            a.sub_ri32(Gpr::Rdi, 1);
-            a.mov_mr64_sib(SCR1, Gpr::Rdi, 8, 0, SCR3);
-            a.buf.bind(lbl_fill_done);
+            a.mov_rm64(SCR2, Gpr::Rsp, 0); // nxt
+            a.mov_rm32(Gpr::Rdi, SCR2, FP_OFF_NUM_REGS as i32);
+            frame::fill(&mut a);
             a.mov_rm64(SCR2, Gpr::Rsp, 0); // reload nxt (`SCR2`)!
 
             // Populate `nxt` (`SCR2`):
@@ -641,13 +602,7 @@ impl<'a> X64Emitter<'a> {
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_rm64(R_CAGE, R_VM, VM_OFF_CAGE_BASE as i32);
-            // Invalidate per-frame TypedArray cache ONLY if this function actually uses it!
-            if self.uses_ta_cache {
-                a.xor32_rr(Gpr::R11, Gpr::R11);
-                for k in 0..4 {
-                    a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, Gpr::R11);
-                }
-            }
+            self.ta_cache.invalidate(&mut a);
         }
         self.emit_restore_caller_regs(mask.0, mask.1);
         {
@@ -719,13 +674,7 @@ impl<'a> X64Emitter<'a> {
                 a.mov_ri32(Gpr::Rdi, packed_pc as i32);
             }
             self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::CallSlow, SCR1);
-            if self.uses_ta_cache {
-                let mut a = X64Asm::new(&mut self.buf);
-                a.xor32_rr(SCR1, SCR1);
-                for k in 0..4 {
-                    a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, SCR1);
-                }
-            }
+            self.ta_cache.invalidate(&mut X64Asm::new(&mut self.buf));
             #[cfg(feature = "jit")]
             {
                 X64Asm::new(&mut self.buf).jmp(lbl_after_call);

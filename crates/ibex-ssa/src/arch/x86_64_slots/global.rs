@@ -153,8 +153,7 @@ fn guard_capacity(
     debug_assert_ne!(temp, base);
     debug_assert_ne!(temp, index);
     let expected = (u64::from(shape) << 32) | (u64::from(u16::MAX) << 16) | u64::from(CELL_OBJECT);
-    a.mov_ri64(temp, expected);
-    a.xor_rm64_sib(temp, base, index, 0);
+    a.header_xor(temp, base, index, expected);
     // In descending significance the rotated bytes hold the kind difference,
     // shape difference, complemented capacity and flags. The unsigned bound
     // accepts every flag combination and every capacity at or above cap.
@@ -238,8 +237,7 @@ fn small_header(a: &mut X64Asm<'_>, regs: [Gpr; 3], shape: u32, other: Label) {
     debug_assert_ne!(temp, base);
     debug_assert_ne!(temp, object);
     let expected = (u64::from(shape) << 32) | (4 << 16) | u64::from(CELL_OBJECT);
-    a.mov_ri64(temp, expected);
-    a.xor_rm64_sib(temp, base, object, 0);
+    a.header_xor(temp, base, object, expected);
     a.test64_ri(temp, !(0xff00 | (8 << 16)));
     a.jcc(Cc::Ne, other);
 }
@@ -257,8 +255,7 @@ pub(in crate::arch) fn guard(
     miss: Label,
 ) {
     let expected = (u64::from(shape) << 32) | (u64::from(cap) << 16) | u64::from(CELL_OBJECT);
-    a.mov_ri64(temp, expected);
-    a.xor_rm64_sib(temp, cage, object, 0);
+    a.header_xor(temp, cage, object, expected);
     a.test64_ri(temp, !0xff00);
     a.jcc(Cc::Ne, miss);
 }
@@ -608,8 +605,11 @@ fn check_all_capacities(
     use Gpr::{Rax, Rdi, Rsi};
 
     let mut jit = JitEngine::new(Default::default());
-    for &(shape, minimum) in cases {
+    for (&(shape, minimum), literals) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
         let mut buf = CodeBuf::new();
+        if literals {
+            buf.x86_literals = Some(Vec::new());
+        }
         let miss = buf.new_label();
         let mut a = X64Asm::new(&mut buf);
         guard(&mut a, [Rdi, Rsi, Rax], shape, minimum, miss, miss);

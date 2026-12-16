@@ -264,6 +264,9 @@ pub(crate) fn emit_typed_numeric_loop(
     }
 
     let _ = writeln!(out, "            uint32_t _it_done = 0u;");
+    if captured {
+        crate::loop_opt::affine::emit_captured_prefix(out, view, body, ra, is_le);
+    }
     let _ = writeln!(out, "            for (;;) {{");
     let mut written_so_far = BTreeSet::new();
     let mut active_math: BTreeMap<u8, usize> = BTreeMap::new();

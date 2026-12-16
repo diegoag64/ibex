@@ -482,6 +482,14 @@ IBEX_ALWAYS_INLINE int inline_latin1_concat_le64(
     return 1;
 }
 
+/* @ref LLP 0024.002#2.1 — write two decimal places at a time, including
+ * the leading zero of every non-leading pair. */
+static const char decimal_pairs[] =
+    "00010203040506070809101112131415161718192021222324"
+    "25262728293031323334353637383940414243444546474849"
+    "50515253545556575859606162636465666768697071727374"
+    "75767778798081828384858687888990919293949596979899";
+
 /* Shared out-of-line C fast path for OP_ADD string concatenation (1B/2B str+str and str+i32/i32+str). */
 int ibex_try_add_str_fast(
     VmState *vm,
@@ -618,15 +626,18 @@ int ibex_try_add_str_fast(
                 uint32_t ms; memcpy(&ms, ps, 4);
                 const uint8_t *sd; uint32_t us, bs;
                 if ((ms & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ps, ms, &sd, &us, &bs) && us <= 1000u) {
-                    char nbuf[12];
-                    uint32_t pos = 12u;
-                    uint32_t n = (iv < 0) ? (uint32_t)(-(int64_t)iv) : (uint32_t)iv;
-                    do { nbuf[--pos] = (char)('0' + (n % 10u)); n /= 10u; } while (n != 0u);
-                    if (iv < 0) nbuf[--pos] = '-';
-                    uint32_t nlen = 12u - pos;
+                    /* Count before allocating so either operand order can write
+                     * directly into the result. Widen before negating INT32_MIN. */
+                    uint32_t n = iv < 0 ? (uint32_t)(-(int64_t)iv) : (uint32_t)iv;
+                    uint32_t digits = 1u;
+                    uint32_t t = n;
+                    while (t >= 100u) { t /= 100u; digits += 2u; }
+                    digits += (t >= 10u);
+                    uint32_t nlen = digits + (iv < 0);
                     uint32_t tot = us + nlen;
                     uint32_t sz = (16u + tot + 7u) & ~7u;
-                    if (__builtin_expect(vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
+                    if (__builtin_expect(vm->nursery_ptr <= vm->nursery_end &&
+                                         sz <= vm->nursery_end - vm->nursery_ptr, 1)) {
                         uint32_t off = vm->nursery_ptr;
                         vm->nursery_ptr = off + sz;
                         uint8_t *dst = cage + off;
@@ -635,13 +646,18 @@ int ibex_try_add_str_fast(
                         memcpy(dst, &hdr0, 8);
                         memcpy(dst + 8, &hdr1, 8);
                         uint8_t *out = dst + 16;
-                        if (a_str) {
-                            if (us > 0u) memcpy(out, sd, us);
-                            memcpy(out + us, nbuf + pos, nlen);
-                        } else {
-                            memcpy(out, nbuf + pos, nlen);
-                            if (us > 0u) memcpy(out + nlen, sd, us);
+                        uint8_t *text = a_str ? out : out + nlen;
+                        uint8_t *num = a_str ? out + us : out;
+                        if (us > 0u) memcpy(text, sd, us);
+                        uint8_t *end = num + nlen;
+                        while (n >= 100u) {
+                            end -= 2;
+                            memcpy(end, decimal_pairs + (n % 100u) * 2u, 2);
+                            n /= 100u;
                         }
+                        if (n < 10u) end[-1] = '0' + n;
+                        else memcpy(end - 2, decimal_pairs + n * 2u, 2);
+                        if (iv < 0) num[0] = '-';
                         *out_val = PTAG_STRING | (uint64_t)off;
                         return 1;
                     }
