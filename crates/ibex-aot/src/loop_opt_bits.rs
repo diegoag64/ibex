@@ -4,7 +4,7 @@ use crate::analyze::{DecodedOp, Inst, RegSet};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-/// @ref LLP 0031.012#recognition-and-exits — every consumer sees only the low 32 bits.
+/// @ref LLP 0031.012#exact-word-arithmetic — only low bits escape each chunk.
 /// No carried definitions are allowed. The scalar tail defines observable live-outs.
 pub(super) fn bitwise_cases(body: &[Inst], counter: u8, live_in: &BTreeSet<u8>) -> Option<String> {
     use DecodedOp::*;
@@ -25,9 +25,13 @@ pub(super) fn bitwise_cases(body: &[Inst], counter: u8, live_in: &BTreeSet<u8>) 
     let mut temps = RegSet::EMPTY;
     let mut masks = RegSet::EMPTY;
     let mut loaded = false;
-    let mut bitwise = false;
+    let mut transformed = false;
+    // |Number| < 2^width before reduction modulo 2^32. Invariants may be
+    // fractional or nonfinite, so only bitwise operators can consume them.
+    let mut widths = [0u8; 256];
     let mut code = String::new();
     for inst in ops {
+        let mut width = 32;
         let dst = match inst.op {
             GetByVal { dst, obj, key } if key == counter => {
                 loaded = true;
@@ -38,22 +42,23 @@ pub(super) fn bitwise_cases(body: &[Inst], counter: u8, live_in: &BTreeSet<u8>) 
                 .ok()?;
                 dst
             }
-            BitAnd { dst, a, b } | BitOr { dst, a, b } | BitXor { dst, a, b } => {
-                for r in [a, b] {
-                    if !temps.contains(r) {
-                        if r == counter || !live_in.contains(&r) {
-                            return None;
-                        }
-                        masks.insert(r);
-                    }
+            Add { dst, a, b } | AddN { dst, a, b } | Sub { dst, a, b } | SubN { dst, a, b } => {
+                let (x, y) = (widths[a as usize], widths[b as usize]);
+                if x == 0 || y == 0 || x.max(y) >= 53 {
+                    return None;
                 }
-                let op = match inst.op {
-                    BitAnd { .. } => '&',
-                    BitOr { .. } => '|',
-                    _ => '^',
+                width = x.max(y) + 1;
+                let op = if matches!(inst.op, Add { .. } | AddN { .. }) {
+                    '+'
+                } else {
+                    '-'
                 };
-                bitwise = true;
                 writeln!(code, "        _bits{dst} = _bits{a} {op} _bits{b};").ok()?;
+                transformed = true;
+                dst
+            }
+            LoadZero(dst) => {
+                writeln!(code, "        _bits{dst} = 0u;").ok()?;
                 dst
             }
             LoadI32 { dst, imm } => {
@@ -64,14 +69,56 @@ pub(super) fn bitwise_cases(body: &[Inst], counter: u8, live_in: &BTreeSet<u8>) 
                 writeln!(code, "        _bits{dst} = {}u;", imm as u32).ok()?;
                 dst
             }
-            _ => return None,
+            _ => {
+                let mut operand = |r| {
+                    if !temps.contains(r) {
+                        if r == counter || !live_in.contains(&r) {
+                            return None;
+                        }
+                        masks.insert(r);
+                    }
+                    Some(format!("_bits{r}"))
+                };
+                let (dst, expr) = match inst.op {
+                    BitAnd { dst, a, b } => (dst, format!("{} & {}", operand(a)?, operand(b)?)),
+                    BitOr { dst, a, b } => (dst, format!("{} | {}", operand(a)?, operand(b)?)),
+                    BitXor { dst, a, b } => (dst, format!("{} ^ {}", operand(a)?, operand(b)?)),
+                    BitNot { dst, src } => (dst, format!("~{}", operand(src)?)),
+                    BitAndI8N { dst, src, imm } => {
+                        (dst, format!("{} & {}u", operand(src)?, imm as u32))
+                    }
+                    BitAndU16N { dst, src, imm } => (dst, format!("{} & {imm}u", operand(src)?)),
+                    Shl { dst, a, b } => {
+                        (dst, format!("{} << ({} & 31u)", operand(a)?, operand(b)?))
+                    }
+                    Shr { dst, a, b } => (
+                        dst,
+                        format!("(int32_t){} >> ({} & 31u)", operand(a)?, operand(b)?),
+                    ),
+                    UShr { dst, a, b } => {
+                        (dst, format!("{} >> ({} & 31u)", operand(a)?, operand(b)?))
+                    }
+                    ShlI8 { dst, src, imm } => (dst, format!("{} << {}u", operand(src)?, imm & 31)),
+                    ShrI8 { dst, src, imm } => {
+                        (dst, format!("(int32_t){} >> {}u", operand(src)?, imm & 31))
+                    }
+                    UShrI8 { dst, src, imm } => {
+                        (dst, format!("{} >> {}u", operand(src)?, imm & 31))
+                    }
+                    _ => return None,
+                };
+                writeln!(code, "        _bits{dst} = {expr};").ok()?;
+                transformed = true;
+                dst
+            }
         };
         if live_in.contains(&dst) {
             return None;
         }
         temps.insert(dst);
+        widths[dst as usize] = width;
     }
-    if !loaded || !bitwise || !temps.contains(val) {
+    if !loaded || !transformed || !temps.contains(val) {
         return None;
     }
 
