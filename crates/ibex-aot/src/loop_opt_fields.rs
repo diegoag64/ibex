@@ -118,6 +118,7 @@ pub(super) fn plan(fa: &FuncAnalysis, top: usize) -> Option<Chunk> {
     Some(Chunk {
         pc,
         kind: "property_loop",
+        action: None,
         code,
         misses,
     })

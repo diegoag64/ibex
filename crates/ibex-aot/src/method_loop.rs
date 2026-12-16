@@ -4,7 +4,7 @@
 //! to the original code.
 //! @ref LLP 0004#settled-decisions-post-blind-panel — no safepoints or partially committed iterations
 
-use super::{Context, FuncAnalysis, distinct_sites, eligible};
+use super::{Action, Chunk, Context, FuncAnalysis, distinct_sites, eligible};
 use crate::analyze::DecodedOp::*;
 use std::fmt::Write;
 
@@ -196,7 +196,7 @@ fn preserves_view(fa: &FuncAnalysis) -> bool {
     })
 }
 
-pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
+pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
     let code = &ctx.fa.insts[top..];
     if code.len() < 7 {
         return None;
@@ -309,7 +309,7 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
     let mut calls = String::new();
     let prefix = ctx.prefix;
     let cost = len.len() + get.len() + 1;
-    let mut count = 0;
+    let mut targets = Vec::new();
     for &id in candidates(ctx, action) {
         let Some(fa) = &ctx.module.analyses[id as usize] else {
             continue;
@@ -327,8 +327,8 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
         if !ctx.module.dispatch_leaf_set.contains(&id) || !preserves_view(fa) {
             continue;
         }
-        count += 1;
-        if count > 6 {
+        targets.push(id);
+        if targets.len() > 6 {
             return None;
         }
         calls.push_str("        if (!_wrapped) do {\n");
@@ -337,7 +337,7 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
           _wrapped = {prefix}_fast_leaf_{id}(vm, cage, (uint32_t)_cp_cv, vm->funcs[{id}u].ics, _cp_ov, ETAG_UNDEFINED, ETAG_UNDEFINED, ETAG_UNDEFINED, &_unused);
         }} while (0);");
     }
-    if count == 0 {
+    if targets.is_empty() {
         return None;
     }
     let mut out = String::new();
@@ -369,5 +369,14 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
         }}
         if (_i != _start) r{index} = f64_to_u64((double)_i);
     }} while (0);");
-    Some(out)
+    Some(Chunk {
+        pc: code[0].pc,
+        kind: "collection_methods",
+        code: out,
+        misses: Vec::new(),
+        action: Some(Action {
+            pc: code[4].pc,
+            targets,
+        }),
+    })
 }

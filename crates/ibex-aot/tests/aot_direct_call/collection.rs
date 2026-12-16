@@ -18,6 +18,13 @@ fn collection_methods_respect_aliases_rebinding_and_fuel() {
         group.scan();
         group.scan();
         print(a.sum);
+        var saved = a.visit;
+        a.visit = function different() { this.sum += 7; };
+        group.scan();
+        print(a.sum);
+        a.visit = saved;
+        group.scan();
+        print(a.sum);
         var b = {visit:function replace() { group.items = [a]; }};
         group.items[3] = b;
         group.scan();
@@ -68,6 +75,13 @@ fn delegated_collection_methods_require_both_paths_and_compiled_targets() {
         var b = new Batch(), r = new Row();
         for (var i = 0; i < 13; i++) b.rows.data.push(r);
         b.walk();
+        b.walk();
+        print(r.n);
+        var original = Row.prototype.visit;
+        Row.prototype.visit = function changed() { this.n += 5; };
+        b.walk();
+        print(r.n);
+        Row.prototype.visit = original;
         b.walk();
         print(r.n);
         b.rows.count = function() { return 1; };

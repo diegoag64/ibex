@@ -1336,6 +1336,25 @@ pub(super) fn emit_call_prop(
     out.push('\n');
     let _ = writeln!(out, "      }}");
 
+    // @ref LLP 0031.018#indexed-collection-methods — sample the first ordinary
+    // action once. This hint never replaces a lookup in the next iteration.
+    for chunk in ctx.chunks {
+        let Some(action) = &chunk.action else { continue };
+        if action.pc != pc { continue; }
+        let top = chunk.pc;
+        let _ = writeln!(out, "      if (__builtin_expect(_view_{top} == 0u, 0)) {{
+          _view_{top} = 2u;
+          if ((_cp_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cp_cv] == CELL_CLOSURE &&
+              rd_u32(cage + (uint32_t)_cp_cv + OFF_CL_MOD_ID) == vm->cur_module_id) {{
+              switch (rd_u32(cage + (uint32_t)_cp_cv + OFF_HDR_EXTRA)) {{");
+        for id in &action.targets {
+            let _ = writeln!(out, "              case {id}u:");
+        }
+        let _ = writeln!(out, "                  _view_{top} = 1u; break;
+              }}
+          }}
+      }}");
+    }
     emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
     let _ = writeln!(out, "    }}");
     if atom_raw == Some(b"charCodeAt") && argc == 1 {
