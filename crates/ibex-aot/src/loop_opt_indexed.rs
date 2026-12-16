@@ -35,7 +35,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<IndexedLoop<'_>> {
     if code.get(exit + 1)?.pc != start {
         return None;
     }
-    // Bound the search and the amount of duplicated code.
+    // The access mask has one bit per instruction. Bound code growth too.
     let end = code
         .iter()
         .take(81)
@@ -148,6 +148,66 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<IndexedLoop<'_>> {
     })
 }
 
+// A leading ++pos is executed once on every body path. Its temporary
+// and the assigned register can both index several different arrays.
+// @ref LLP 0004#indexed-array-loops — guard before the first effect
+struct Cursor {
+    reg: u8,
+    dst: u8,
+    arrays: RegSet,
+    accesses: u128,
+}
+
+fn shared_cursor(plan: &IndexedLoop<'_>, nregs: u16, live: RegSet) -> Option<Cursor> {
+    let first = plan.exit_jump + 1;
+    let (reg, dst) = match plan.body.get(first)?.op {
+        AddI8N { dst, src, imm: 1 }
+        | IncDec {
+            dst,
+            old: src,
+            delta: 1,
+        } => (src, dst),
+        _ => return None,
+    };
+    if !live.contains(reg) {
+        return None;
+    }
+    let assignment = first + usize::from(dst != reg);
+    if dst != reg
+        && !matches!(plan.body.get(assignment)?.op, Mov { dst: d, src: s } if d == reg && s == dst)
+    {
+        return None;
+    }
+    let mut aliases = RegSet::EMPTY;
+    aliases.insert(reg);
+    aliases.insert(dst);
+    let mut arrays = RegSet::EMPTY;
+    let mut accesses = 0u128;
+    for (i, inst) in plan.body.iter().enumerate() {
+        let defs = op_use_def(inst.op, nregs).1;
+        if defs.contains(reg) && i != assignment {
+            return None;
+        }
+        if i <= assignment {
+            continue;
+        }
+        if let GetByVal { obj, key, .. } | PutByVal { obj, key, .. } = inst.op
+            && aliases.contains(key)
+        {
+            arrays.insert(obj);
+            accesses |= 1u128 << i;
+        }
+        // Even conditional definitions invalidate the alias.
+        aliases = aliases.difference(defs);
+    }
+    (accesses.count_ones() >= 2).then_some(Cursor {
+        reg,
+        dst,
+        arrays,
+        accesses,
+    })
+}
+
 pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
     let plan = detect(ctx.fa, top)?;
     let mut code = String::new();
@@ -179,12 +239,37 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
     for r in plan.arrays.iter() {
         crate::loop_opt::affine::emit_array_guard(out, r, r == plan.output, false);
     }
+    let cursor = shared_cursor(&plan, ctx.fa.meta.num_regs, live);
+    if let Some(c) = &cursor {
+        let r = c.reg;
+        // Test the actual JS sum, so an initial -1 is valid. The minimum
+        // length is at most UINT32_MAX and bounds every subsequent increment.
+        let _ = writeln!(
+            out,
+            "        double _first = _d{r} + 1.0; uint32_t _next = (uint32_t)js_to_i32(_first); if ((double)_next != _first) break;"
+        );
+        out.push_str("        uint32_t _limit = UINT32_MAX;\n");
+        for a in c.arrays.iter() {
+            let _ = writeln!(out, "        if (_len{a} < _limit) _limit = _len{a};");
+        }
+    }
+
     // Leave the last unit to the ordinary backedge for precise suspension.
     out.push_str("        while (budget > 1u) {\n");
     for (i, inst) in plan.body.iter().enumerate() {
         let pc = inst.pc;
         if i > 0 && ctx.fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "        ix_{top}_{pc}: ;");
+        }
+        if let Some(c) = &cursor
+            && i == plan.exit_jump + 1
+        {
+            let _ = writeln!(
+                out,
+                "            if (_next >= _limit) break; uint32_t _pos = _next++; _d{} = (double)_pos;",
+                c.dst
+            );
+            continue;
         }
         match inst.op {
             Jmp { .. } | Jmp32 { .. } if i == plan.exit_jump => {
@@ -223,12 +308,19 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
                 let _ = writeln!(out, "            _d{dst} = _cell{cell};");
             }
             GetByVal { obj, key, .. } | PutByVal { obj, key, .. } => {
-                // ToUint32 is defined for all doubles. The round trip rejects
-                // wrapped, non-finite and fractional keys, but accepts -0.
-                let _ = writeln!(
-                    out,
-                    "            {{ uint32_t idx = (uint32_t)js_to_i32(_d{key}); if ((double)idx != _d{key} || idx >= _len{obj}) break;"
-                );
+                if cursor
+                    .as_ref()
+                    .is_some_and(|c| c.accesses & (1u128 << i) != 0)
+                {
+                    out.push_str("            { uint32_t idx = _pos;\n");
+                } else {
+                    // ToUint32 is defined for all doubles. The round trip rejects
+                    // wrapped, non-finite and fractional keys, but accepts -0.
+                    let _ = writeln!(
+                        out,
+                        "            {{ uint32_t idx = (uint32_t)js_to_i32(_d{key}); if ((double)idx != _d{key} || idx >= _len{obj}) break;"
+                    );
+                }
                 let slot = format!("_data{obj} + (size_t)idx * 8u");
                 if let GetByVal { dst, .. } = inst.op {
                     let _ = writeln!(out, "              memcpy(&_d{dst}, {slot}, 8); }}");
