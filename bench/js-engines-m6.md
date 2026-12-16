@@ -2,7 +2,7 @@
 
 December 16, 2026. Seven engines ran 13 project applications and four additional library workloads. Five engines also ran with their native JIT enabled. All scored timings passed an output check on every iteration.
 
-The JIT-less Ibex release at `3156ce02` delivers **43.9–44.6% more throughput** than the original interpreter on the 13 applications across three M6 minis. [Latest release comparison](#release-including-the-short-record-json-parser)
+The JIT-less Ibex release at `90696803` delivers **47.7–48.1% more throughput** than the original interpreter on 13 applications across three M6 minis. [Latest release comparison](#plain-json-serialization-and-fresh-rust-profiles)
 
 ## Interpreter and JIT throughput
 
@@ -216,6 +216,26 @@ The 450b JSON parser change landed during the capture trial. We built the combin
 | Vector captures alone | 1.003× (0.998–1.007) | 1.006× (1.003–1.008) | 1.006× (1.002–1.010) |
 
 The combined binary passed 83 conformance cases in both ordinary and GC-stress modes, 107 active Test262 cases and all five library suites. [Application timings, build hashes and checks](results-jitless-m6-strings-captures.json)
+
+### Plain JSON serialization and fresh Rust profiles
+
+We rebuilt the interpreter at `90696803` with the plain JSON graph serializer, keeping the previous Clang profile. The canonical Rust training ran 26 workloads. Four separate runs exercised Marked, Mustache, js-yaml and Pako. All 13 timed applications were held out of training. Each mini ran 24 paired rounds per study. Intervals are paired 95% bootstrap intervals for throughput.
+
+| Comparison on 13 apps | Mini D | Mini E | Mini F |
+| --- | ---: | ---: | ---: |
+| New serializer / previous release | 1.012× (1.010–1.014) | 1.013× (1.011–1.017) | 1.011× (1.008–1.014) |
+| Fresh canonical / previous Rust profile | 1.011× (1.008–1.014) | 1.011× (1.009–1.014) | 1.012× (1.007–1.015) |
+| Fresh canonical / original, repeat | 1.481× (1.477–1.485) | 1.478× (1.473–1.483) | 1.477× (1.473–1.480) |
+| 1:4 Rust profile / original, repeat | 1.481× (1.477–1.484) | 1.483× (1.477–1.487) | 1.475× (1.468–1.480) |
+| 1:4 Rust profile / fresh canonical, repeat | 1.000× (0.997–1.002) | 1.003× (1.001–1.005) | 0.999× (0.996–1.002) |
+
+The serializer alone increased position-feed throughput by 13.4–14.5% across the three minis. Refreshing the canonical Rust profile on that implementation added 7.4–8.8% on position feed.
+
+We selected the 1:4 canonical-to-library profile from the weight trial and repeated it against canonical training and the original `e4126815` interpreter. The repeat interleaved two identical copies of the selected executable. The release uses the canonical Rust profile. The packaged interpreter passed 83 conformance checks in both ordinary and GC-stress modes, all five library suites and 107 active Test262 cases. The release package contains the compiler, interpreter and both build profiles. The Apple Silicon build uses Homebrew Clang 23.1.6, the two dispatcher-only flags and Rust 1.99.1. [Build command and flags](js-engines-linux-450b.md#jit-less-interpreter-dispatch-on-apple-silicon)
+
+In the earlier trials, reordering 544 functions by profile counts, code density or direct call edges gave suite changes below 0.4%. Sharing checks across successive field reads slowed the suite on all three hosts. Initializing closure captures during frame entry also slowed it. The instrumented interpreter counted 49.9 million successful inline field reads, including 4.0 million followed by another read on the same receiver. A short-decimal writer improved position-feed serialization on the preceding runtime. On a separate array test, its two variants sped up four-place decimals by 41–44% and slowed arbitrary binary64 serialization by 3–4%. The release retains the general number formatter.
+
+The studies recorded 35,568 checked application launches. [Timings, source patches, checks, training weights and build hashes](results-jitless-m6-profiles.json)
 
 ## Earlier interpreter and AOT measurements
 

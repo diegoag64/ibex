@@ -1,6 +1,6 @@
 # JavaScript engines on the 450b
 
-At `90696803`, the default JIT delivered **46.1% more throughput** than its ordinary interpreter across 13 applications. The portable profile-guided JIT-less release at `c6404dc4` gained **51.2%** over the original interpreter on those applications. [Latest 450b comparison](#after-the-plain-json-serializer-merge)
+At `90696803`, the default JIT delivered **46.1% more throughput** than its ordinary interpreter across 13 applications. The portable JIT-less release at the same revision delivered **53.6% more throughput** than the original interpreter at `e4126815`. [Latest 450b comparison](#after-the-plain-json-serializer-merge)
 
 December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
 
@@ -65,6 +65,12 @@ We rebuilt all three configurations at `90696803`, with the shared-borrow plain 
 | BOLT JIT / default JIT | 1.012× (1.010–1.014) | 1.017× (1.015–1.019) |
 
 On fixed-work RayTrace, BOLT / default JIT was 1.007× (0.992–1.027) by process CPU time and 1.008× (0.993–1.027) by elapsed time. All 48 runs returned checksum 2,321. [Paired timings, 95% intervals and executable hashes](results-js-engines-linux-450b-followup.json)
+
+#### Portable JIT-less release with the plain JSON serializer
+
+The portable release at `90696803` delivered **1.536× (1.524–1.548)** the throughput of the original interpreter and **1.029× (1.023–1.033)** the throughput of the ordinary release at the same revision. The ordinary release alone delivered 1.493× (1.484–1.503) the original throughput.
+
+In the eight rounds where both hardware threads were at least 90% idle before timing, optimized throughput was 1.529× (1.514–1.540) the original. A second 12-round series selected a core whose two threads were each at least 95% idle in both samples before every round. The portable release delivered **1.542× (1.536–1.550)** the original throughput. All 936 launches across the two series passed. The Clang and Rust profiles included 26 canonical workloads and four library fixtures. BOLT used the four libraries. All 13 measured applications were held out of training. [Paired measurements, individual applications and build hashes](results-js-engines-linux-450b-followup.json)
 
 #### After the short-record JSON parser merge
 
