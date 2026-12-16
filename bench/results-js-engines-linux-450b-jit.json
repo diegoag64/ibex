@@ -7207,5 +7207,849 @@
         "fasterRounds": 20
       }
     }
+  },
+  "jitBolt": {
+    "meta": {
+      "date": "2026-12-16",
+      "host": "450b",
+      "cpu": "AMD Ryzen 5 3600",
+      "platform": "Linux x86-64",
+      "ibex": "fe05d3772d0d41ab5a183a0b24c98624b390da50",
+      "build": "IBEX3C_BIN=$PWD/target/release/ibex3c ./scripts/build-pgo.sh --jit-bolt",
+      "node": "v26.15.0",
+      "v8": "14.6.202.34-node.58",
+      "bun": "1.4.5",
+      "sha256": {
+        "node": "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6",
+        "bun": "f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083",
+        "queue.ibc": "bbe08dea99d23e335ee244f98abe21474ab01e57a3233ac13f0b15752dc20468",
+        "suite.js": "752dcf15dbdf94a018d32162215c1d827a34769ca3522d4cde56048be9a004f1",
+        "real-apps.mjs": "6421af539ca433cb8e4cd24865ab510aa06a7d95b9878c0a7760e1b6a8395a05",
+        "run.mjs": "6766b08b85a92ce48460b0739ee53ad2f3f60d2b9a0485421f643cfa9cebd91e",
+        "mini-react-runtime.tsx": "a545a4aac6bb33e6e915dffdd7a37925116c094decd2ee46117aaf382ef44bdc",
+        "sloppy-react-dashboard.tsx": "49a3cfd5d15f1af75b96633bc50e046116d4ba83afae1a1882d6580632e761f3",
+        "exact3-shop-page.js": "fb7845b102001b4a52259ccc82ac5230fd335d988a0e8d97516b97008cfb9bce",
+        "server-access-log.js": "034639dab5f0d145ece7627bbf34aae33d9c46faa322eb7baa58bc4816c7072b",
+        "server-position-feed.js": "e22093a07e30a93b7e530315fb70a4158882833de0bc29f993345b5f2a826307",
+        "ibex3": "eecc666d476d013b916c7dcda73a3c409118aacb48975c599459ed709eb145e5",
+        "ibex3c": "d8369c4839dd841c402d3c82d97fe051c71fdf06411d26848787950f9ef974b9"
+      },
+      "compilerBuild": "cargo build --locked --offline --release -j3 -p ibex-compiler-cli --bin ibex3c",
+      "compilerTools": "Clang 18, Rust 1.99.1, LLVM BOLT 18",
+      "standardBytes": 9614880,
+      "optimizedBytes": 16893360
+    },
+    "v8v7": {
+      "revision": "cd697a038d173b960e8a1b3c8867fb2b19cd80bf",
+      "sourcesSha256": {
+        "run.js": "11ef403ccc064bccf8230542510fdf2fce0bf09379e05badf5e01663b3d2a576",
+        "base.js": "ac383759c3cbf5f3a499ade526a4e296f7925733d8c3889b6d5840ce6867ff51",
+        "richards.js": "d86eac4108343a54ba6e10621a77b46f82f554c3b0a46e8fb4032d5cf65a2a11",
+        "deltablue.js": "ca04067f896887da902efd7117cfb49ecc36fcad937922edca65a5de9d9fc96e",
+        "crypto.js": "d8b885eadc8be11c28f79543876beaa85bd70c71cfd5265c020005f43b59f48a",
+        "raytrace.js": "d52183ca324cdb88d9ee3e78326433fe2ca28d6436f0a6c3ec013ab67cb798eb",
+        "earley-boyer.js": "7bfa888839dee0939798d0f5da251f0ecb30fc5ea2ee52747b4adc5b0386e6ad",
+        "regexp.js": "f04a1b4817e5d687363e99d941cc78de9b29b722b46cc034d877f59a269bdfdf",
+        "splay.js": "1f875cec579d03af40d256ceaeb6823f3ef16c883652650ca51d183472a8185d",
+        "navier-stokes.js": "ce241465ffeee77b5c4f7119f522aa971fe1fe92c3aed76f7514ea43e07fec84",
+        "suite.js": "752dcf15dbdf94a018d32162215c1d827a34769ca3522d4cde56048be9a004f1"
+      },
+      "ibexArgs": [
+        "--jit",
+        "--no-lockdown",
+        "--max-heap-mb",
+        "512",
+        "queue.ibc"
+      ],
+      "peerArgs": [
+        "-e",
+        "globalThis.print=console.log; require(\"node:vm\").runInThisContext(require(\"node:fs\").readFileSync(\"suite.js\",\"utf8\"),{filename:\"suite.js\"})"
+      ],
+      "concurrent": {
+        "cpuGroups": [
+          [0, 3, 6, 9],
+          [1, 4, 7, 10],
+          [2, 5, 8, 11]
+        ],
+        "rounds": [
+          {
+            "start": "2026-12-16T22:33:44.751730+01:00",
+            "enginesByGroup": [
+              "ibex",
+              "bun",
+              "node"
+            ],
+            "wallSeconds": {
+              "ibex": 20.081720609217882,
+              "bun": 20.173021350055933,
+              "node": 20.24390421062708
+            },
+            "startLoad": 2.07080078125,
+            "endLoad": 2.8095703125
+          },
+          {
+            "start": "2026-12-16T22:34:05.006763+01:00",
+            "enginesByGroup": [
+              "bun",
+              "node",
+              "ibex"
+            ],
+            "wallSeconds": {
+              "ibex": 20.07862999290228,
+              "bun": 20.181318622082472,
+              "node": 20.222269352525473
+            },
+            "startLoad": 2.8095703125,
+            "endLoad": 3.31982421875
+          },
+          {
+            "start": "2026-12-16T22:34:25.240225+01:00",
+            "enginesByGroup": [
+              "node",
+              "ibex",
+              "bun"
+            ],
+            "wallSeconds": {
+              "ibex": 20.077744904905558,
+              "bun": 20.168538119643927,
+              "node": 20.21911396831274
+            },
+            "startLoad": 3.31982421875,
+            "endLoad": 3.896484375
+          },
+          {
+            "start": "2026-12-16T22:34:45.470249+01:00",
+            "enginesByGroup": [
+              "node",
+              "bun",
+              "ibex"
+            ],
+            "wallSeconds": {
+              "bun": 20.173159644007683,
+              "node": 20.24416095763445,
+              "ibex": 20.44586068019271
+            },
+            "startLoad": 3.896484375,
+            "endLoad": 3.71484375
+          },
+          {
+            "start": "2026-12-16T22:35:05.926938+01:00",
+            "enginesByGroup": [
+              "ibex",
+              "node",
+              "bun"
+            ],
+            "wallSeconds": {
+              "ibex": 20.083120740950108,
+              "bun": 20.18596462905407,
+              "node": 20.23730083182454
+            },
+            "startLoad": 3.71484375,
+            "endLoad": 4.0478515625
+          },
+          {
+            "start": "2026-12-16T22:35:26.175163+01:00",
+            "enginesByGroup": [
+              "bun",
+              "ibex",
+              "node"
+            ],
+            "wallSeconds": {
+              "ibex": 20.08628385514021,
+              "node": 20.19753048941493,
+              "bun": 20.228116810321808
+            },
+            "startLoad": 4.0478515625,
+            "endLoad": 3.97265625
+          }
+        ],
+        "scores": {
+          "Richards": {
+            "ibex": [51647, 51626, 51746, 51774, 51700, 51580],
+            "bun": [46916, 45158, 46376, 44029, 47068, 46133],
+            "node": [33646, 38525, 38232, 33314, 34190, 34345]
+          },
+          "DeltaBlue": {
+            "ibex": [94126, 94919, 94430, 94502, 94562, 95157],
+            "bun": [56055, 55367, 60458, 61027, 59030, 56372],
+            "node": [90397, 91084, 89378, 89603, 87150, 86158]
+          },
+          "Crypto": {
+            "ibex": [56932, 57671, 57636, 57497, 57589, 57709],
+            "bun": [51376, 52088, 52082, 51257, 51120, 51608],
+            "node": [46222, 46772, 47163, 46898, 46824, 46624]
+          },
+          "RayTrace": {
+            "ibex": [74443, 72371, 74369, 74147, 74813, 74591],
+            "bun": [91981, 108704, 107890, 105670, 94793, 92499],
+            "node": [93313, 98197, 101304, 100047, 97531, 91019]
+          },
+          "EarleyBoyer": {
+            "ibex": [52725, 51932, 51419, 51030, 53227, 52729],
+            "bun": [58079, 62910, 64015, 60590, 57534, 58996],
+            "node": [67729, 72335, 70209, 68694, 70579, 65796]
+          },
+          "RegExp": {
+            "ibex": [17400, 17439, 17491, 17512, 17512, 17456],
+            "bun": [14714, 16226, 16274, 14050, 16017, 14866],
+            "node": [10001, 10032, 10022, 9527, 9991, 10001]
+          },
+          "Splay": {
+            "ibex": [38415, 37298, 36695, 34723, 36948, 39768],
+            "bun": [19753, 18824, 20512, 21294, 20673, 20081],
+            "node": [12171, 36101, 12321, 38073, 12195, 12272]
+          },
+          "NavierStokes": {
+            "ibex": [67455, 67603, 67603, 66647, 67374, 67670],
+            "bun": [42167, 42020, 42020, 41510, 41913, 41997],
+            "node": [47541, 47245, 47191, 46653, 47245, 47292]
+          }
+        }
+      },
+      "sequential": {
+        "runs": [
+          {
+            "start": "2026-12-16T22:35:50.356951+01:00",
+            "cpus": [0, 3, 6, 9],
+            "engine": "node",
+            "wallSeconds": 20.23,
+            "startLoad": 3.734375
+          },
+          {
+            "start": "2026-12-16T22:36:10.583765+01:00",
+            "cpus": [0, 3, 6, 9],
+            "engine": "ibex",
+            "wallSeconds": 20.1,
+            "startLoad": 3.41357421875
+          },
+          {
+            "start": "2026-12-16T22:36:30.687304+01:00",
+            "cpus": [0, 3, 6, 9],
+            "engine": "bun",
+            "wallSeconds": 20.19,
+            "startLoad": 2.95068359375
+          },
+          {
+            "start": "2026-12-16T22:36:50.882491+01:00",
+            "cpus": [1, 4, 7, 10],
+            "engine": "ibex",
+            "wallSeconds": 20.21,
+            "startLoad": 2.4697265625
+          },
+          {
+            "start": "2026-12-16T22:37:11.093103+01:00",
+            "cpus": [1, 4, 7, 10],
+            "engine": "bun",
+            "wallSeconds": 20.18,
+            "startLoad": 2.119140625
+          },
+          {
+            "start": "2026-12-16T22:37:31.274290+01:00",
+            "cpus": [1, 4, 7, 10],
+            "engine": "node",
+            "wallSeconds": 20.2,
+            "startLoad": 3.08740234375
+          },
+          {
+            "start": "2026-12-16T22:37:51.474661+01:00",
+            "cpus": [2, 5, 8, 11],
+            "engine": "bun",
+            "wallSeconds": 20.27,
+            "startLoad": 4.07080078125
+          },
+          {
+            "start": "2026-12-16T22:38:11.742301+01:00",
+            "cpus": [2, 5, 8, 11],
+            "engine": "node",
+            "wallSeconds": 20.23,
+            "startLoad": 3.958984375
+          },
+          {
+            "start": "2026-12-16T22:38:31.973909+01:00",
+            "cpus": [2, 5, 8, 11],
+            "engine": "ibex",
+            "wallSeconds": 20.1,
+            "startLoad": 3.6748046875
+          }
+        ],
+        "scores": {
+          "Richards": {
+            "ibex": [50965, 52907, 52028],
+            "bun": [48117, 45984, 24775],
+            "node": [36262, 32608, 36933]
+          },
+          "DeltaBlue": {
+            "ibex": [97227, 95144, 96565],
+            "bun": [63282, 65695, 52174],
+            "node": [85854, 84691, 89028]
+          },
+          "Crypto": {
+            "ibex": [58662, 57048, 58056],
+            "bun": [53512, 53453, 51848],
+            "node": [47539, 46548, 47034]
+          },
+          "RayTrace": {
+            "ibex": [76145, 75997, 73999],
+            "bun": [114698, 72963, 104856],
+            "node": [102784, 97235, 99973]
+          },
+          "EarleyBoyer": {
+            "ibex": [55248, 53744, 53212],
+            "bun": [71004, 39350, 64437],
+            "node": [71315, 70024, 70618]
+          },
+          "RegExp": {
+            "ibex": [17764, 17893, 17582],
+            "bun": [15954, 10494, 14623],
+            "node": [10323, 9819, 10303]
+          },
+          "Splay": {
+            "ibex": [46474, 37796, 36019],
+            "bun": [26036, 21065, 22386],
+            "node": [13122, 36231, 40900]
+          },
+          "NavierStokes": {
+            "ibex": [69006, 69154, 66483],
+            "bun": [42802, 42146, 41849],
+            "node": [48082, 46894, 47441]
+          }
+        }
+      }
+    },
+    "realApps": {
+      "commands": [
+        "node bench/real-apps.mjs --bun --jit --samples 48 --no-detail"
+      ],
+      "completed": [
+        "2026-12-16T21:33:26.525Z"
+      ],
+      "samples": 48,
+      "bytecodeSha256": {
+        "async-sse-pipeline.ibc": "968cba97cd0a1dd9472d1d2f9ba26a1d9e9b7a836c212f02501cde87acfd5a60",
+        "css-linter-postcss.ibc": "b1fe5bb2f9fa44441b511aa08876c431f487c1c0f377a2cbe90e7d221ede5210",
+        "edge-api-hono.ibc": "a88fdaa30861ebc24c8324aa972d3a62e28a1372f490b4c2fa56bd3dacb22c62",
+        "graphql-engine.ibc": "d25de45fade59ee956d66ec9b09b4d03103d000dead99d33636e16520c44075d",
+        "prettier-format-js.ibc": "b3bef8d36cff3294317b1a579b83916967bc19fe3359c55a3f68ce383d656747",
+        "protocols-msgpack-xml-csv.ibc": "ccff66b8f10c4f5f655f689b0c5c7ab32aa724b51c44603390f3b56820373ecd",
+        "react-dom-ssr.ibc": "52055ab037699430b0dd6aed3921ef3884f14ee9652dbe4280a689ec5b3d488c",
+        "react-tsx-native.ibc": "46d8e23124691ce6b50c50a23743ea64232f14100b8471c4a2c2ad3425ac8cfb",
+        "search-etl-minisearch.ibc": "067c98ad5dd70c4f41948c9d255ebdc1b1e1541c69687898aa08d1a9975a7354",
+        "spatial-delaunay-rbush.ibc": "b16f68b643e450cfa938b69c56d5afa2f9ce285fb4218d199433cb1b4a29b431"
+      },
+      "results": [
+        {
+          "name": "react-tsx-native",
+          "ok": true,
+          "nodeMs": 30,
+          "nodeWallMs": 62.88202350000029,
+          "ibexMs": 22,
+          "ibexWallMs": 28.339749000000324,
+          "jitMs": 14,
+          "jitWallMs": 21.4588379999999,
+          "bunMs": 13,
+          "bunWallMs": 26.71833400000014,
+          "check": "patches=3258 html=79050 snap=205 tick=25"
+        },
+        {
+          "name": "react-dom-ssr",
+          "ok": true,
+          "nodeMs": 40,
+          "nodeWallMs": 82.85421449999922,
+          "ibexMs": 63,
+          "ibexWallMs": 74.02873999999883,
+          "jitMs": 39,
+          "jitWallMs": 50.77120250000007,
+          "bunMs": 31,
+          "bunWallMs": 55.240726499999255,
+          "check": "ssr=127286 static=273841 tick=25"
+        },
+        {
+          "name": "edge-api-hono",
+          "ok": true,
+          "nodeMs": 13,
+          "nodeWallMs": 44.85186100000101,
+          "ibexMs": 10,
+          "ibexWallMs": 16.52450449999924,
+          "jitMs": 9,
+          "jitWallMs": 16.248946499999875,
+          "bunMs": 9,
+          "bunWallMs": 21.315318499999194,
+          "check": "ok=300 err=60 bytes=136355 db=140"
+        },
+        {
+          "name": "graphql-engine",
+          "ok": true,
+          "nodeMs": 51,
+          "nodeWallMs": 103.37116649999916,
+          "ibexMs": 68,
+          "ibexWallMs": 81.54595350000272,
+          "jitMs": 48,
+          "jitWallMs": 62.722743499998614,
+          "bunMs": 46,
+          "bunWallMs": 74.90790399999969,
+          "check": "nodes=684 err=0 bytes=216600"
+        },
+        {
+          "name": "search-etl-minisearch",
+          "ok": true,
+          "nodeMs": 56.5,
+          "nodeWallMs": 94.40250950000336,
+          "ibexMs": 114,
+          "ibexWallMs": 121.41635850000239,
+          "jitMs": 46,
+          "jitWallMs": 54.32110150000153,
+          "bunMs": 42,
+          "bunWallMs": 58.990381999999954,
+          "check": "hits=19800 bytes=66756 facets=data=60,infra=30,lang=60,security=120,web=90"
+        },
+        {
+          "name": "css-linter-postcss",
+          "ok": true,
+          "nodeMs": 31,
+          "nodeWallMs": 67.8444070000005,
+          "ibexMs": 49,
+          "ibexWallMs": 57.46266249999826,
+          "jitMs": 32,
+          "jitWallMs": 40.74597299999732,
+          "bunMs": 22,
+          "bunWallMs": 38.41450099999929,
+          "check": "len=104428 imp=108 vend=150 hex=628 dup=0 unused=3"
+        },
+        {
+          "name": "prettier-format-js",
+          "ok": true,
+          "nodeMs": 98,
+          "nodeWallMs": 157.5961285000012,
+          "ibexMs": 180,
+          "ibexWallMs": 197.38072749999992,
+          "jitMs": 120,
+          "jitWallMs": 138.37989700000617,
+          "bunMs": 99.5,
+          "bunWallMs": 136.1890790000034,
+          "check": "len=17270 lines=705 head=export async function handle_0(r"
+        },
+        {
+          "name": "async-sse-pipeline",
+          "ok": true,
+          "nodeMs": 9.5,
+          "nodeWallMs": 45.48364249999577,
+          "ibexMs": 11,
+          "ibexWallMs": 17.77762050000456,
+          "jitMs": 9,
+          "jitWallMs": 17.125668500004394,
+          "bunMs": 6,
+          "bunWallMs": 19.239706499996828,
+          "check": "streams=16 text=20040 tc=256 ok=256 chk=899424"
+        },
+        {
+          "name": "protocols-msgpack-xml-csv",
+          "ok": true,
+          "nodeMs": 58,
+          "nodeWallMs": 96.65905850000127,
+          "ibexMs": 105,
+          "ibexWallMs": 114.84489200000098,
+          "jitMs": 55,
+          "jitWallMs": 65.35666499999934,
+          "bunMs": 38,
+          "bunWallMs": 57.08317249999527,
+          "check": "mp=262356/18000 xml=350/51373/90655 csv=350/90655"
+        },
+        {
+          "name": "spatial-delaunay-rbush",
+          "ok": true,
+          "nodeMs": 34,
+          "nodeWallMs": 66.91873900000064,
+          "ibexMs": 62,
+          "ibexWallMs": 67.889185,
+          "jitMs": 28,
+          "jitWallMs": 34.176822000001266,
+          "bunMs": 22,
+          "bunWallMs": 34.96966899999825,
+          "check": "tri=8976 hull=22 near=1346504 verts=6896 hits=11025"
+        }
+      ]
+    },
+    "additionalApps": {
+      "command": "node bench/run.mjs --apps --engines ibex3-jit,bun,node --samples 36",
+      "samples": 36,
+      "results": {
+        "exact3-shop-page": {
+          "kind": "exec",
+          "expected": "1834000098",
+          "warmup": 2,
+          "innerRuns": 8,
+          "engines": {
+            "ibex3-jit": {
+              "ms": 0.619,
+              "wall_ms": 11.334,
+              "rss_kib": 11008,
+              "artifact_bytes": 2480
+            },
+            "bun": {
+              "ms": 0.46,
+              "wall_ms": 16.495,
+              "rss_kib": 37760,
+              "artifact_bytes": 2669
+            },
+            "node": {
+              "ms": 0.742,
+              "wall_ms": 39.747,
+              "rss_kib": 54628,
+              "artifact_bytes": 2669
+            }
+          }
+        },
+        "server-access-log": {
+          "kind": "exec",
+          "expected": "306537848",
+          "warmup": 2,
+          "innerRuns": 8,
+          "engines": {
+            "ibex3-jit": {
+              "ms": 1.204,
+              "wall_ms": 21.102,
+              "rss_kib": 12160,
+              "artifact_bytes": 1734
+            },
+            "bun": {
+              "ms": 1.212,
+              "wall_ms": 26.2,
+              "rss_kib": 41856,
+              "artifact_bytes": 1790
+            },
+            "node": {
+              "ms": 1.98,
+              "wall_ms": 58.156,
+              "rss_kib": 62308,
+              "artifact_bytes": 1790
+            }
+          }
+        },
+        "server-position-feed": {
+          "kind": "exec",
+          "expected": "-994722320",
+          "warmup": 2,
+          "innerRuns": 8,
+          "engines": {
+            "ibex3-jit": {
+              "ms": 2.498,
+              "wall_ms": 33.278,
+              "rss_kib": 13056,
+              "artifact_bytes": 1561
+            },
+            "bun": {
+              "ms": 1.961,
+              "wall_ms": 33.668,
+              "rss_kib": 45120,
+              "artifact_bytes": 1632
+            },
+            "node": {
+              "ms": 1.722,
+              "wall_ms": 55.078,
+              "rss_kib": 62586,
+              "artifact_bytes": 1632
+            }
+          }
+        }
+      }
+    },
+    "method": "Each group ran the BOLT executable and two identical release controls at the same revision, one fresh process per workload per build. Each worker shuffled workloads and executable order and rotated over 36 file copies. CPU is user plus system time. Execution uses each application's own timer. Sum the workloads in a group before comparing totals. Use --jit throughout, also --no-lockdown --max-heap-mb 512 for fixed V8-v7 work. Check fuel for each run and answers for all applications.",
+    "profiles": "All used the same 26 canonical workloads and 32 training runs. The first run used a relink of the ordinary build with relocations and an external JIT wrapper. The verified and current runs used --jit-bolt. The first run shared CPU 2 with another job, subsequent runs excluded it. The current build supplied the pinned compiler used for the peer comparison.",
+    "values": [
+      "median percent change vs mean of both controls",
+      "lower 95% bound",
+      "upper 95% bound",
+      "groups with lower time"
+    ],
+    "bootstrap": "2500 resamples of complete groups with replacement, seed 13798. Each interval covers one comparison.",
+    "paired": {
+      "first": {
+        "source": "e3f486424b83a4a5e3a490e22545b6f244f7455b",
+        "controlSha256": "8d7b15a9dd4245adabb1428a3cc2bb4efe9423be394470e1861acde2a181abad",
+        "optimizedSha256": "7a46a7aed49cf6f2ff7c3131366e5f85be55d3c9496eb3fa2169dc14c511b8bb",
+        "orderSeedBase": 193544,
+        "appsCpu": {
+          "cpus": [0, 1, 2],
+          "groups": 126,
+          "sum": [-0.74, -0.91, -0.61, 106],
+          "async-sse-pipeline": [-3.66, -4.0, -3.1, 118],
+          "css-linter-postcss": [-0.55, -0.89, -0.28, 87],
+          "edge-api-hono": [-2.84, -3.15, -2.5, 116],
+          "graphql-engine": [-0.6, -0.86, -0.4, 95],
+          "prettier-format-js": [-0.49, -0.66, -0.3, 86],
+          "protocols-msgpack-xml-csv": [-0.84, -1.03, -0.61, 97],
+          "react-dom-ssr": [-0.84, -1.08, -0.53, 86],
+          "react-tsx-native": [-1.28, -1.55, -1.09, 112],
+          "search-etl-minisearch": [-0.57, -0.85, -0.3, 92],
+          "spatial-delaunay-rbush": [-0.88, -1.0, -0.69, 103]
+        },
+        "appsExecution": {
+          "cpus": [0, 1, 2],
+          "groups": 126,
+          "sum": [-0.57, -0.7, -0.35, 86],
+          "async-sse-pipeline": [-5.26, -5.26, -1.69, 74],
+          "css-linter-postcss": [0.0, -1.45, 0.0, 55],
+          "edge-api-hono": [0.0, -5.26, 0.0, 61],
+          "graphql-engine": [-0.98, -0.99, 0.0, 66],
+          "prettier-format-js": [-0.39, -0.41, 0.0, 72],
+          "protocols-msgpack-xml-csv": [-0.85, -0.87, -0.85, 79],
+          "react-dom-ssr": [0.0, -1.19, 0.0, 53],
+          "react-tsx-native": [0.0, 0.0, 0.0, 34],
+          "search-etl-minisearch": [-0.99, -1.02, 0.0, 65],
+          "spatial-delaunay-rbush": [0.0, 0.0, 0.0, 42]
+        },
+        "fixedCpu": {
+          "cpus": [3, 4, 5],
+          "groups": 30,
+          "sum": [0.16, -1.13, 0.45, 14],
+          "fixed-crypto": [-0.7, -1.5, 0.52, 20],
+          "fixed-deltablue": [-0.07, -0.47, 0.69, 17],
+          "fixed-eb": [-0.45, -1.47, 1.2, 17],
+          "fixed-navier-stokes": [-0.08, -0.4, 0.2, 16],
+          "fixed-ray": [-0.14, -0.74, 1.71, 17],
+          "fixed-regexp": [-2.67, -3.18, -2.21, 30],
+          "fixed-richards": [-0.06, -0.47, 0.27, 17],
+          "fixed-splay": [-0.01, -0.72, 0.46, 15]
+        }
+      },
+      "verified": {
+        "source": "e3f486424b83a4a5e3a490e22545b6f244f7455b",
+        "controlSha256": "8d7b15a9dd4245adabb1428a3cc2bb4efe9423be394470e1861acde2a181abad",
+        "optimizedSha256": "248420cc51ace02d638d0142dd94984835a119b5d248a1ce4ae4518474067371",
+        "orderSeedBase": 922985,
+        "appsCpu": {
+          "cpus": [0, 1, 3],
+          "groups": 192,
+          "sum": [-0.73, -0.89, -0.63, 171],
+          "async-sse-pipeline": [-3.42, -3.69, -3.22, 184],
+          "css-linter-postcss": [-0.43, -0.63, -0.23, 123],
+          "edge-api-hono": [-2.31, -2.6, -2.09, 182],
+          "graphql-engine": [-0.36, -0.52, -0.16, 121],
+          "prettier-format-js": [-0.76, -0.9, -0.54, 145],
+          "protocols-msgpack-xml-csv": [-0.59, -0.74, -0.43, 134],
+          "react-dom-ssr": [-1.06, -1.25, -0.89, 160],
+          "react-tsx-native": [-1.26, -1.46, -1.08, 169],
+          "search-etl-minisearch": [-0.7, -0.94, -0.47, 141],
+          "spatial-delaunay-rbush": [-0.58, -0.82, -0.35, 132]
+        },
+        "appsExecution": {
+          "cpus": [0, 1, 3],
+          "groups": 192,
+          "sum": [-0.7, -0.83, -0.54, 139],
+          "async-sse-pipeline": [0.0, 0.0, 0.0, 70],
+          "css-linter-postcss": [0.0, 0.0, 0.0, 76],
+          "edge-api-hono": [0.0, -5.26, 0.0, 93],
+          "graphql-engine": [0.0, 0.0, 0.0, 75],
+          "prettier-format-js": [-0.79, -0.79, -0.4, 134],
+          "protocols-msgpack-xml-csv": [-0.85, -0.87, -0.84, 113],
+          "react-dom-ssr": [-1.2, -1.23, 0.0, 104],
+          "react-tsx-native": [0.0, 0.0, 0.0, 81],
+          "search-etl-minisearch": [-1.03, -1.03, -0.99, 111],
+          "spatial-delaunay-rbush": [0.0, -1.69, 0.0, 88]
+        },
+        "fixedCpu": {
+          "cpus": [4, 5],
+          "groups": 28,
+          "sum": [-0.79, -1.43, -0.51, 23],
+          "fixed-crypto": [-0.86, -2.41, -0.34, 21],
+          "fixed-deltablue": [-0.49, -0.65, -0.13, 20],
+          "fixed-eb": [-0.34, -1.19, -0.14, 22],
+          "fixed-navier-stokes": [-0.03, -0.25, 0.15, 14],
+          "fixed-ray": [-0.89, -1.46, 0.01, 18],
+          "fixed-regexp": [-4.26, -4.53, -4.13, 28],
+          "fixed-richards": [-0.13, -0.33, 0.13, 16],
+          "fixed-splay": [-0.41, -1.01, 0.59, 15]
+        }
+      },
+      "current": {
+        "source": "a6a3b191fc836d3e3ba23a476d2ab67135a07d66",
+        "controlSha256": "8d7b15a9dd4245adabb1428a3cc2bb4efe9423be394470e1861acde2a181abad",
+        "optimizedSha256": "eecc666d476d013b916c7dcda73a3c409118aacb48975c599459ed709eb145e5",
+        "orderSeedBase": 791723,
+        "appsCpu": {
+          "cpus": [0, 1, 3],
+          "groups": 126,
+          "sum": [-0.89, -1.0, -0.77, 116],
+          "async-sse-pipeline": [-3.64, -3.89, -3.34, 123],
+          "css-linter-postcss": [-0.72, -0.88, -0.42, 86],
+          "edge-api-hono": [-2.54, -2.9, -2.24, 122],
+          "graphql-engine": [-0.54, -0.72, -0.4, 93],
+          "prettier-format-js": [-0.69, -0.93, -0.55, 95],
+          "protocols-msgpack-xml-csv": [-0.29, -0.53, -0.08, 79],
+          "react-dom-ssr": [-1.38, -1.58, -1.13, 113],
+          "react-tsx-native": [-1.19, -1.57, -0.98, 104],
+          "search-etl-minisearch": [-0.74, -1.03, -0.49, 96],
+          "spatial-delaunay-rbush": [-0.79, -0.97, -0.69, 103]
+        },
+        "appsExecution": {
+          "cpus": [0, 1, 3],
+          "groups": 126,
+          "sum": [-0.72, -0.84, -0.48, 102],
+          "async-sse-pipeline": [0.0, -5.26, 0.0, 53],
+          "css-linter-postcss": [0.0, -1.43, 0.0, 54],
+          "edge-api-hono": [0.0, -2.38, 0.0, 52],
+          "graphql-engine": [0.0, -0.98, 0.0, 55],
+          "prettier-format-js": [-0.78, -0.79, -0.39, 79],
+          "protocols-msgpack-xml-csv": [-0.42, -0.87, 0.0, 63],
+          "react-dom-ssr": [-1.23, -1.23, -1.22, 80],
+          "react-tsx-native": [0.0, 0.0, 0.0, 43],
+          "search-etl-minisearch": [-1.03, -1.03, 0.0, 67],
+          "spatial-delaunay-rbush": [0.0, -1.75, 0.0, 57]
+        },
+        "fixedCpu": {
+          "cpus": [4, 5],
+          "groups": 20,
+          "sum": [-0.9, -1.56, -0.42, 15],
+          "fixed-crypto": [-0.69, -1.28, 0.16, 13],
+          "fixed-deltablue": [0.12, -0.31, 0.97, 9],
+          "fixed-eb": [-0.01, -1.26, 1.01, 10],
+          "fixed-navier-stokes": [-0.27, -0.47, -0.05, 15],
+          "fixed-ray": [-1.11, -1.83, 0.13, 14],
+          "fixed-regexp": [-4.53, -5.21, -3.91, 20],
+          "fixed-richards": [-0.39, -1.61, -0.11, 16],
+          "fixed-splay": [-0.32, -0.93, 0.21, 13]
+        }
+      }
+    },
+    "honoRepeat": {
+      "start": "2026-12-16T22:38:56.527551+01:00",
+      "bundleSha256": "3303f6a2998a9fa51e2aa078bc4428bb865f7bc85bad8a0bdcbb8c06ab4cd179",
+      "ibcSha256": "a88fdaa30861ebc24c8324aa972d3a62e28a1372f490b4c2fa56bd3dacb22c62",
+      "order": [
+        "node",
+        "plain",
+        "jit",
+        "bun"
+      ],
+      "samples": 240,
+      "end": "2026-12-16T22:39:18.798738+01:00",
+      "counts": {
+        "node": {
+          "9": 7,
+          "10": 16,
+          "12": 69,
+          "13": 138,
+          "14": 9,
+          "15": 1
+        },
+        "plain": {
+          "9": 6,
+          "10": 199,
+          "11": 33,
+          "13": 2
+        },
+        "jit": {
+          "8": 16,
+          "9": 122,
+          "10": 96,
+          "11": 5,
+          "12": 1
+        },
+        "bun": {
+          "8": 60,
+          "9": 151,
+          "10": 17,
+          "11": 11,
+          "13": 1
+        }
+      },
+      "medians": {
+        "node": 13.0,
+        "plain": 10.0,
+        "jit": 9.0,
+        "bun": 9.0
+      },
+      "jitAgainstBun": {
+        "faster": 31,
+        "equal": 91,
+        "slower": 118
+      },
+      "winsBoth": 31,
+      "method": "Use the same Hono bytecode and bundle as the 48-sample run. Rotate the first process by one position in each group and compare whole-millisecond execution times. No CPU pinning."
+    },
+    "accessLogRepeat": {
+      "samplesPerEnginePerRun": 36,
+      "command": "node bench/run.mjs --apps --filter server-access-log --samples 36 --engines <order>",
+      "runs": [
+        {
+          "start": "2026-12-16T21:39:24.140Z",
+          "order": [
+            "ibex3-jit",
+            "bun",
+            "node"
+          ],
+          "medians": {
+            "ibex3-jit": 1.228,
+            "bun": 1.221,
+            "node": 1.991
+          }
+        },
+        {
+          "start": "2026-12-16T21:39:27.911Z",
+          "order": [
+            "ibex3-jit",
+            "node",
+            "bun"
+          ],
+          "medians": {
+            "ibex3-jit": 1.214,
+            "bun": 1.209,
+            "node": 1.957
+          }
+        },
+        {
+          "start": "2026-12-16T21:39:31.571Z",
+          "order": [
+            "bun",
+            "ibex3-jit",
+            "node"
+          ],
+          "medians": {
+            "ibex3-jit": 1.223,
+            "bun": 1.217,
+            "node": 1.964
+          }
+        },
+        {
+          "start": "2026-12-16T21:39:35.300Z",
+          "order": [
+            "bun",
+            "node",
+            "ibex3-jit"
+          ],
+          "medians": {
+            "ibex3-jit": 1.213,
+            "bun": 1.209,
+            "node": 1.964
+          }
+        },
+        {
+          "start": "2026-12-16T21:39:39.013Z",
+          "order": [
+            "node",
+            "ibex3-jit",
+            "bun"
+          ],
+          "medians": {
+            "ibex3-jit": 1.216,
+            "bun": 1.219,
+            "node": 1.96
+          }
+        },
+        {
+          "start": "2026-12-16T21:39:42.721Z",
+          "order": [
+            "node",
+            "bun",
+            "ibex3-jit"
+          ],
+          "medians": {
+            "ibex3-jit": 1.216,
+            "bun": 1.213,
+            "node": 1.96
+          }
+        }
+      ]
+    }
   }
 }

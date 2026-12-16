@@ -435,6 +435,69 @@ The final three rows use the [additional application runner](run.mjs) with 36 pr
 | server-access-log | 1.244 / 1.211 / 1.965 | 21.51 / 25.97 / 59.04 |
 | server-position-feed | 2.840 / 1.958 / 1.729 | 36.62 / 33.66 / 54.88 |
 
+### Post-link optimization for the Linux JIT on 450b
+
+We ran [`scripts/build-pgo.sh --jit-bolt`](../llp/0023-dfa-regexp-instanceof-pgo-feedback-and-build-pgo.research.md#51-kept-build-time-pgo-upgrades-benchpgo-trainmjs-scriptsbuild-pgosh) with LLVM BOLT 18, Rust 1.99.1 and Clang 18. We set `IBEX3C_BIN` to the same compiler we used for the measured bytecode. The 32 training runs excluded V8-v7 and all 13 measured applications. The ordinary release was byte-identical across `e3f48642` and `a6a3b191`. A fresh profile can change BOLT’s output. The final executable grew from 9.17 to 16.11 MiB. Keep its ELF sections and pass `--jit` at launch.
+
+Each group compared the optimized executable with two identical copies of the ordinary JIT on the same core. We shuffled process order, rotated 36 copies of each build and checked fuel and application answers. Values are median percentage changes in summed process CPU time against the mean of the controls. Parentheses give 95% bootstrap intervals over complete groups. Negative values favor BOLT.
+
+| Build | Ten applications | Groups | Eight fixed V8-v7 workloads | Groups |
+| --- | ---: | ---: | ---: | ---: |
+| Initial relink at `e3f48642` | −0.74% (−0.91 to −0.61) | 126 | +0.16% (−1.13 to +0.45) | 30 |
+| Clean build at `e3f48642` | −0.73% (−0.89 to −0.63) | 192 | −0.79% (−1.43 to −0.51) | 28 |
+| Final build with the pinned compiler | −0.89% (−1.00 to −0.77) | 126 | −0.90% (−1.56 to −0.42) | 20 |
+
+The first run shared CPU 2 with another job. We excluded that core from the next two comparisons. On the final build, the largest CPU reductions were 4.53% on RegExp, 3.64% on the async pipeline and 2.54% on Hono. RayTrace changed by −1.11% (−1.83 to +0.13) and EarleyBoyer by −0.01% (−1.26 to +1.01). Summing the applications’ own timers within each group gave −0.72% (−0.84 to −0.48).
+
+On [fe05d377](https://github.com/expo/ibex/commit/fe05d3772d0d41ab5a183a0b24c98624b390da50), the BOLT build of Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **6 of 8** V8-v7 medians with simultaneous runs and **6 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
+
+We used the same [driver](v8-v7.mjs), precompiled bytecode, runtime flags and six simultaneous and three sequential assignments as the ordinary release comparison above. The shared host can introduce noise in both arrangements.
+
+Higher scores are better. The two score columns give medians in **Ibex / Bun / Node** order. The win columns count rounds where Ibex beat both peers.
+
+| V8-v7 | Simultaneous | Wins | Sequential | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 51,673.5 / 46,254.5 / 34,267.5 | 6/6 | 52,028 / 45,984 / 36,262 | 3/3 |
+| DeltaBlue | 94,532 / 57,701 / 89,490.5 | 6/6 | 96,565 / 63,282 / 85,854 | 3/3 |
+| Crypto | 57,612.5 / 51,492 / 46,798 | 6/6 | 58,056 / 53,453 / 47,034 | 3/3 |
+| RayTrace | 74,406 / 100,231.5 / 97,864 | 0/6 | 75,997 / 104,856 / 99,973 | 0/3 |
+| EarleyBoyer | 52,328.5 / 59,793 / 69,451.5 | 0/6 | 53,744 / 64,437 / 70,618 | 0/3 |
+| RegExp | 17,473.5 / 15,441.5 / 10,001 | 6/6 | 17,764 / 14,623 / 10,303 | 3/3 |
+| Splay | 37,123 / 20,296.5 / 12,296.5 | 5/6 | 37,796 / 22,386 / 36,231 | 2/3 |
+| NavierStokes | 67,529 / 42,008.5 / 47,245 | 6/6 | 69,006 / 42,146 / 47,441 | 3/3 |
+
+Ibex won seven of nine Splay rounds. It trailed the faster peer on RayTrace and EarleyBoyer in all nine rounds.
+
+The [application runner](real-apps.mjs) rotated 48 fresh processes per engine and application with normal CPU scheduling. All answers matched. Ibex beat both peers on **0 of 10** execution medians and **7 of 10** wall medians. Ibex beat Node on eight execution medians. Bun led on eight, Node led on Prettier, and Ibex tied Bun on Hono. Wall time includes startup. Ibex loads precompiled bytecode. Node and Bun load JavaScript. These timings exclude bundling and bytecode compilation.
+
+The final three rows use the [additional application runner](run.mjs) with 36 processes per engine per application. Execution is per iteration. Wall time covers two warmups and eight timed iterations in a single process. Every answer matched. Ibex led both peers on 1 of 3 execution medians. All times are medians in milliseconds, again in **Ibex / Bun / Node** order. Lower is better.
+
+| Application | Execution (ms) | Process wall (ms) |
+| --- | ---: | ---: |
+| react-tsx-native | 14.0 / 13.0 / 30.0 | 21.5 / 26.7 / 62.9 |
+| react-dom-ssr | 39.0 / 31.0 / 40.0 | 50.8 / 55.2 / 82.9 |
+| edge-api-hono | 9.0 / 9.0 / 13.0 | 16.2 / 21.3 / 44.9 |
+| graphql-engine | 48.0 / 46.0 / 51.0 | 62.7 / 74.9 / 103.4 |
+| search-etl-minisearch | 46.0 / 42.0 / 56.5 | 54.3 / 59.0 / 94.4 |
+| css-linter-postcss | 32.0 / 22.0 / 31.0 | 40.7 / 38.4 / 67.8 |
+| prettier-format-js | 120.0 / 99.5 / 98.0 | 138.4 / 136.2 / 157.6 |
+| async-sse-pipeline | 9.0 / 6.0 / 9.5 | 17.1 / 19.2 / 45.5 |
+| protocols-msgpack-xml-csv | 55.0 / 38.0 / 58.0 | 65.4 / 57.1 / 96.7 |
+| spatial-delaunay-rbush | 28.0 / 22.0 / 34.0 | 34.2 / 35.0 / 66.9 |
+| exact3-shop-page | 0.619 / 0.460 / 0.742 | 11.33 / 16.50 / 39.75 |
+| server-access-log | 1.204 / 1.212 / 1.980 | 21.10 / 26.20 / 58.16 |
+| server-position-feed | 2.498 / 1.961 / 1.722 | 33.28 / 33.67 / 55.08 |
+
+**Hono.** The app reports whole milliseconds. In 240 additional rounds with the same inputs and engine rotation, Ibex JIT ran faster than Bun in 31, tied in 91 and ran slower in 118. Execution medians were 9 / 9 / 13 ms.
+
+**Server access log.** We repeated the test six times with 36 processes per engine per run. Each run started with a different permutation of the three engines and rotated that order between samples. Ibex had the fastest median in only one repeat. The 0.008 ms lead in the initial run did not hold up. Values are execution medians in milliseconds per iteration.
+
+| Engine | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Run 6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ibex JIT | 1.228 | 1.214 | 1.223 | 1.213 | 1.216 | 1.216 |
+| Bun | 1.221 | 1.209 | 1.217 | 1.209 | 1.219 | 1.213 |
+| Node | 1.991 | 1.957 | 1.964 | 1.964 | 1.960 | 1.960 |
+
 ### Earlier startup measurements on the 450b
 
 The [startup change at 925b31fd](../llp/0032.009-jit-measurements-from-stage53.research.md#41-when-the-jit-rarely-produces-native-code-at-startup-2026-12-16) delays further compilation on Unix x86-64 if the JIT has produced fewer than two native entries or regions after 16 attempts. Hono used **2.82% less process CPU time** in 165 paired groups against two copies of the previous release (95% interval −3.03% to −2.58%). Hono’s median execution time rounded to 10 ms for all three binaries. Neither the ten applications nor the eight fixed V8-v7 cases showed a clear change in total CPU time.
