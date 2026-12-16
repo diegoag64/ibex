@@ -315,3 +315,82 @@ fn dense_word_stores_stop_before_holes_and_unencodable_results() {
     assert!(words.contains("<< 3) | STAG_SMI"));
     check_stepped(&ibc, "dense-word-stores", true);
 }
+
+#[test]
+fn split_products_keep_exact_carries_and_resume_before_a_miss() {
+    let ibc = compile_js(
+        r#"
+        function scale(a,b,i,j,n,k,c) {
+            while (--n >= 0) {
+                let x = a[i++];
+                let p = (x & 4095) * k + c;
+                c = (p >>> 12) + (x >> 12) * k;
+                b[j++] = p & 4095;
+            }
+            return [i,j,n,c,b.join(",")].join("/");
+        }
+        function accumulate(a,b,i,j,n,l,h,c) {
+            while (--n >= 0) {
+                let lo = a[i] & 16383, hi = a[i++] >>> 14;
+                let mid = lo * h + hi * l;
+                let p = lo * l + ((mid & 16383) << 14) + b[j] + c;
+                c = (p >> 28) + (mid >>> 14) + hi * h;
+                b[j++] = p & 268435455;
+            }
+            return [i,j,c,b.join(",")].join("/");
+        }
+        let digits = [268435455,268435454,1,7,9,13];
+        print(accumulate(digits,digits,0,1,5,16383,16383,1073741823));
+        // The joined value approaches 2^61. A double would lose low bits.
+        function wide(a,i,n,c) {
+            while (--n >= 0) {
+                let x = a[i];
+                let p = x + c;
+                c = (p >> 31) + x * 2 + x * 2;
+                a[i++] = p & 2147483647;
+            }
+            return [i,c,a.join(",")].join("/");
+        }
+        for (let x of [268435455,268435456,-0,-1,0.5,NaN,Infinity]) {
+            for (let k of [8191,8192,-1,-0,1.25]) {
+                let a = new Float64Array([268435455,4096,x,7,9,13]);
+                let b = [0,1,2,3,4,5];
+                print(scale(a,b,0,0,6,k,1073741823));
+                print(scale(a,a,1,0,5,k,7));
+                print(scale(b,b,0,1,5,k,1073741824));
+            }
+        }
+        print(wide(new Float64Array([268435455,1,7]),0,3,2));
+        print(wide([3,268435455,1,7],0,4,0));
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(c.matches("uint64_t _joined").count(), 3);
+    check_stepped(&ibc, "split-product", true);
+}
+
+#[test]
+fn split_products_require_exact_quotient_cancellation() {
+    for (shift, high, mask) in [
+        (11, "x >> 12", 4095),
+        (12, "x >> 13", 4095),
+        (12, "x >> 12", 4094),
+        (12, "b[j] >> 12", 4095),
+    ] {
+        let ibc = compile_js(&format!(
+            "function scale(a,b,i,j,n,k,c) {{
+                while (--n >= 0) {{
+                    let x = a[i++];
+                    let p = (x & 4095) * k + c;
+                    c = (p >>> {shift}) + ({high}) * k;
+                    b[j++] = p & {mask};
+                }}
+                return c;
+            }}
+            print(scale([1,2],[3,4],0,0,2,3,4));"
+        ));
+        let c = ibex_aot::emit_c_module(&ibc).unwrap();
+        assert!(c.contains("bounded integer arithmetic"));
+        assert!(!c.contains("_joined"));
+    }
+}
