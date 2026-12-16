@@ -1017,9 +1017,10 @@ static int32_t capture_chain(VmState *vm, CallFrame *fp, const uint8_t *ip) {
         else dst[i] = unpack_sv(vm->cage_base, v);
     }
     // @ref LLP 0032.003#2.3 — the region owns each child debit. Follow
-    // a transfer from its published frame without charging or reading it again.
+    // a transfer from its published frame. On continue, slot already
+    // names the child entry just checked against its resume PC.
+    struct JitLoop *slot = &vm->jit_loops[fp->fn_id];
     for (;;) {
-        struct JitLoop *slot = &vm->jit_loops[fp->fn_id];
         uint64_t result;
         ++vm->jit_depth;
         int32_t status = slot->entry(vm, fp, &result);
