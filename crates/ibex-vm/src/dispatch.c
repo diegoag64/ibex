@@ -1035,8 +1035,428 @@ int32_t ibex_dispatch_enter(
 #endif
 #ifndef IBEX_PORTABLE_SWITCH
     /* @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — generated dispatch table */
-    static void *const jt[256] = IBEX_DISPATCH_TABLE_INIT;
+    static void *const fallback[256] = IBEX_DISPATCH_TABLE_INIT;
+    static void *const jt[256] = { 
+    [0 ... 255] = &&L_bad, 
+    [OP_RET] = &&L_ret, 
+    [OP_RET_UNDEF] = &&L_ret_undef, 
+    [OP_MOV] = &&fast_MOV, 
+    [OP_LOAD_UNDEF] = &&fast_LOAD_UNDEF, 
+    [OP_LOAD_NULL] = &&fast_LOAD_NULL, 
+    [OP_LOAD_TRUE] = &&fast_LOAD_TRUE, 
+    [OP_LOAD_FALSE] = &&fast_LOAD_FALSE, 
+    [OP_LOAD_ZERO] = &&fast_LOAD_ZERO, 
+    [OP_LOAD_I8] = &&fast_LOAD_I8, 
+    [OP_LOAD_I32] = &&fast_LOAD_I32, 
+    [OP_LOAD_CONST_F64] = &&fast_LOAD_CONST_F64, 
+    [OP_LOAD_STR] = &&L_load_str, 
+    [OP_LOAD_GLOBAL] = &&fast_LOAD_GLOBAL, 
+    [OP_LOAD_THIS] = &&fast_LOAD_THIS, 
+    [OP_ADD] = &&fast_ADD, 
+    [OP_ADD_N] = &&fast_ADD_N, 
+    [OP_SUB] = &&fast_SUB, 
+    [OP_SUB_N] = &&fast_SUB_N, 
+    [OP_MUL] = &&fast_MUL, 
+    [OP_MUL_N] = &&fast_MUL_N, 
+    [OP_DIV] = &&fast_DIV, 
+    [OP_DIV_N] = &&fast_DIV_N, 
+    [OP_MOD] = &&L_mod, 
+    [OP_NEG] = &&fast_NEG, 
+    [OP_BIT_AND] = &&L_bit_and, 
+    [OP_BIT_OR] = &&L_bit_or, 
+    [OP_BIT_XOR] = &&L_bit_xor, 
+    [OP_BIT_NOT] = &&L_bit_not, 
+    [OP_SHL] = &&L_shl, 
+    [OP_SHR] = &&L_shr, 
+    [OP_USHR] = &&L_ushr, 
+    [OP_NOT] = &&L_not_op, 
+    [OP_TYPEOF] = &&L_typeof_op, 
+    [OP_ADD_I8_N] = &&fast_ADD_I8_N, 
+    [OP_BIT_AND_I8_N] = &&fast_BIT_AND_I8_N, 
+    [OP_EQ] = &&L_eq, 
+    [OP_NEQ] = &&L_neq, 
+    [OP_STRICT_EQ] = &&L_strict_eq, 
+    [OP_STRICT_NEQ] = &&L_strict_neq, 
+    [OP_LT] = &&L_lt, 
+    [OP_LE] = &&L_le, 
+    [OP_GT] = &&L_gt, 
+    [OP_GE] = &&L_ge, 
+    [OP_JMP] = &&fast_JMP, 
+    [OP_JMP32] = &&L_jmp32, 
+    [OP_JTRUE] = &&fast_JTRUE, 
+    [OP_JFALSE] = &&fast_JFALSE, 
+    [OP_JLESS] = &&fast_JLESS, 
+    [OP_JLESS_N] = &&fast_JLESS_N, 
+    [OP_JLE_N] = &&fast_JLE_N, 
+    [OP_JSTRICT_EQ] = &&fast_JSTRICT_EQ, 
+    [OP_JSTRICT_NEQ] = &&fast_JSTRICT_NEQ, 
+    [OP_INC_AND_JLESS_N] = &&fast_INC_AND_JLESS_N, 
+    [OP_NEW_OBJECT] = &&L_new_object, 
+    [OP_NEW_OBJECT_WITH_BUFFER] = &&L_new_object_buf, 
+    [OP_GET_BY_ID] = &&fast_GET_BY_ID, 
+    [OP_PUT_BY_ID] = &&L_put_by_id, 
+    [OP_GET_GLOBAL_BY_ID] = &&L_get_global_by_id, 
+    [OP_PUT_GLOBAL_BY_ID] = &&L_put_global_by_id, 
+    [OP_GET_BY_VAL] = &&fast_GET_BY_VAL, 
+    [OP_PUT_BY_VAL] = &&L_put_by_val, 
+    [OP_NEW_ARRAY] = &&L_new_array, 
+    [OP_NEW_ARRAY_WITH_BUFFER] = &&L_new_array_buf, 
+    [OP_ARRAY_PUSH] = &&L_array_push, 
+    [OP_GET_LENGTH] = &&fast_GET_LENGTH, 
+    [OP_PUT_OWN_BY_SLOT] = &&L_put_own_slot, 
+    [OP_NEW_OBJECT_WITH_PROTO] = &&L_new_object_proto, 
+    [OP_DELETE_BY_ID] = &&L_delete_by_id, 
+    [OP_DELETE_BY_VAL] = &&L_delete_by_val, 
+    [OP_NEW_CLOSURE] = &&L_new_closure, 
+    [OP_SET_CLOSURE_UPVAL] = &&L_set_closure_upval, 
+    [OP_GET_UPVAL] = &&L_get_upval, 
+    [OP_NEW_CELL] = &&L_new_cell, 
+    [OP_LOAD_CELL] = &&fast_LOAD_CELL, 
+    [OP_STORE_CELL] = &&L_store_cell, 
+    [OP_CALL] = &&L_call, 
+    [OP_CONSTRUCT] = &&L_construct, 
+    [OP_CALL_BUILTIN] = &&L_call_builtin, 
+    [OP_NEW_CLOSURE1] = &&L_new_closure1, 
+    [OP_CALL0] = &&L_call0, 
+    [OP_CALL1] = &&L_call1, 
+    [OP_CALL2] = &&L_call2, 
+    [OP_CALL3] = &&L_call3, 
+    [OP_CALL_PROP0] = &&L_call_prop0, 
+    [OP_NEW_REST_ARRAY] = &&L_new_rest_array, 
+    [OP_THROW] = &&L_throw_op, 
+    [OP_INSTANCE_OF] = &&L_instanceof_op, 
+    [OP_IN] = &&L_in_op, 
+    [OP_SHL_I8] = &&fast_SHL_I8, 
+    [OP_SHR_I8] = &&fast_SHR_I8, 
+    [OP_USHR_I8] = &&fast_USHR_I8, 
+    [OP_BIT_AND_U16_N] = &&L_bit_and_u16_n, 
+    [OP_JSTRICT_EQ_I8] = &&fast_JSTRICT_EQ_I8, 
+    [OP_JSTRICT_NEQ_I8] = &&fast_JSTRICT_NEQ_I8, 
+    [OP_CALL_PROP1] = &&L_call_prop1, 
+    [OP_CALL_PROP2] = &&L_call_prop2, 
+    [OP_LOAD_ONE] = &&fast_LOAD_ONE, 
+    [OP_LOAD_I16] = &&fast_LOAD_I16, 
+    [OP_LOAD_STR8] = &&fast_LOAD_STR8, 
+    [OP_LOAD_STR16] = &&fast_LOAD_STR16, 
+    [OP_JMP8] = &&fast_JMP8, 
+    [OP_JTRUE8] = &&fast_JTRUE8, 
+    [OP_JFALSE8] = &&fast_JFALSE8, 
+    [OP_JLESS8] = &&fast_JLESS8, 
+    [OP_JLESS_N8] = &&fast_JLESS_N8, 
+    [OP_JLE_N8] = &&fast_JLE_N8, 
+    [OP_JSTRICT_EQ8] = &&fast_JSTRICT_EQ8, 
+    [OP_JSTRICT_NEQ8] = &&fast_JSTRICT_NEQ8, 
+    [OP_INC_AND_JLESS_N8] = &&fast_INC_AND_JLESS_N8, 
+    [OP_JSTRICT_EQ_I8_8] = &&fast_JSTRICT_EQ_I8_8, 
+    [OP_JSTRICT_NEQ_I8_8] = &&fast_JSTRICT_NEQ_I8_8, 
+    [OP_GET_BY_ID8] = &&fast_GET_BY_ID8, 
+    [OP_PUT_BY_ID8] = &&L_put_by_id8, 
+    [OP_GET_GLOBAL_BY_ID8] = &&L_get_global_by_id8, 
+    [OP_PUT_GLOBAL_BY_ID8] = &&L_put_global_by_id8, 
+    [OP_CALL_PROP0_8] = &&L_call_prop0_8, 
+    [OP_CALL_PROP1_8] = &&L_call_prop1_8, 
+    [OP_CALL_PROP2_8] = &&L_call_prop2_8, 
+    [OP_NEW_OBJECT_WITH_BUFFER8] = &&L_new_object_buf8, 
+    [OP_NEW_ARRAY_WITH_BUFFER8] = &&L_new_array_buf8, 
+    [OP_NEW_ARRAY8] = &&L_new_array8, 
+    [OP_NEW_CLOSURE0] = &&L_new_closure0, 
+    [OP_NEW_CLOSURE0_8] = &&L_new_closure0_8, 
+    [OP_NEW_CLOSURE8] = &&L_new_closure8, 
+    [OP_NEW_CLOSURE1_8] = &&L_new_closure1_8, 
+    [OP_GET_UPVALS] = &&L_get_upvals, 
+    [OP_JTYPEOF] = &&L_jtypeof, 
+    [OP_JTYPEOF8] = &&L_jtypeof8, 
+    [OP_THROW_ERROR] = &&L_throw_error, 
+    [OP_THROW_ERROR8] = &&L_throw_error8, 
+    [OP_ITER_OPEN] = &&L_iter_open, 
+    [OP_ITER_NEXT] = &&L_iter_next, 
+    [OP_ITER_NEXT8] = &&L_iter_next8, 
+    [OP_ITER_CLOSE] = &&L_iter_close, 
+    [OP_REQUIRE_OBJECT] = &&L_require_object, 
+    [OP_GET_BY_IDX] = &&L_get_by_idx, 
+    [OP_GET_BY_IDX16] = &&L_get_by_idx16, 
+    [OP_PUT_BY_IDX] = &&L_put_by_idx, 
+    [OP_PUT_BY_IDX16] = &&L_put_by_idx16, 
+    [OP_JNULLISH] = &&fast_JNULLISH, 
+    [OP_JNULLISH8] = &&fast_JNULLISH8, 
+    [OP_JNOT_NULLISH] = &&fast_JNOT_NULLISH, 
+    [OP_JNOT_NULLISH8] = &&fast_JNOT_NULLISH8, 
+    [OP_CALL_THIS0] = &&L_call_this0, 
+    [OP_CALL_THIS1] = &&L_call_this1, 
+    [OP_CALL_THIS2] = &&L_call_this2, 
+    [OP_DEFINE_OWN] = &&L_define_own, 
+    [OP_INC_DEC] = &&L_inc_dec, 
+};
     goto *jt[*ip];
+#define ADVANCE(op) NEXT_AT(ip+OP_LEN_##op)
+#define TAKE(delta,tick) do { if(tick){if(budget<=1u) goto stop;--budget;}NEXT_AT(ip+(delta)); } while(0)
+fast_MOV: {
+regs[ip[1]] = regs[ip[2]];
+ ADVANCE(MOV);
+}
+fast_LOAD_ONE: {
+regs[ip[1]] = UINT64_C(0x3ff0000000000000);
+ ADVANCE(LOAD_ONE);
+}
+fast_LOAD_ZERO: {
+regs[ip[1]] = 0;
+ ADVANCE(LOAD_ZERO);
+}
+fast_LOAD_NULL: {
+regs[ip[1]] = ETAG_NULL;
+ ADVANCE(LOAD_NULL);
+}
+fast_LOAD_UNDEF: {
+regs[ip[1]] = ETAG_UNDEFINED;
+ ADVANCE(LOAD_UNDEF);
+}
+fast_LOAD_TRUE: {
+regs[ip[1]] = ETAG_TRUE;
+ ADVANCE(LOAD_TRUE);
+}
+fast_LOAD_FALSE: {
+regs[ip[1]] = ETAG_FALSE;
+ ADVANCE(LOAD_FALSE);
+}
+fast_LOAD_THIS: {
+regs[ip[1]] = fp->this_val;
+ ADVANCE(LOAD_THIS);
+}
+fast_LOAD_GLOBAL: {
+regs[ip[1]] = PTAG_OBJECT | vm->global_obj;
+ ADVANCE(LOAD_GLOBAL);
+}
+fast_LOAD_I8: {
+regs[ip[1]] = f64_to_u64((double)(int8_t)ip[2]);
+ ADVANCE(LOAD_I8);
+}
+fast_LOAD_I16: {
+regs[ip[1]] = f64_to_u64((double)rd_i16(ip+2));
+ ADVANCE(LOAD_I16);
+}
+fast_LOAD_I32: {
+regs[ip[1]] = f64_to_u64((double)rd_i32(ip+2));
+ ADVANCE(LOAD_I32);
+}
+fast_LOAD_CONST_F64: {
+regs[ip[1]] = f64_to_u64(vm->consts[rd_u16(ip+2)]);
+ ADVANCE(LOAD_CONST_F64);
+}
+fast_LOAD_STR8: {
+uint32_t s=vm->mod_strings[ip[2]]; if (!s) goto stop; regs[ip[1]]=PTAG_STRING | s;
+ ADVANCE(LOAD_STR8);
+}
+fast_LOAD_STR16: {
+uint32_t s=vm->mod_strings[rd_u16(ip+2)]; if (!s) goto stop; regs[ip[1]]=PTAG_STRING | s;
+ ADVANCE(LOAD_STR16);
+}
+fast_ADD: {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) goto stop; regs[ip[1]]=f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+ ADVANCE(ADD);
+}
+fast_ADD_N: {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) goto stop; regs[ip[1]]=f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+ ADVANCE(ADD_N);
+}
+fast_SUB: {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) goto stop; regs[ip[1]]=f64_to_u64(u64_to_f64(a) - u64_to_f64(b));
+ ADVANCE(SUB);
+}
+fast_SUB_N: {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) goto stop; regs[ip[1]]=f64_to_u64(u64_to_f64(a) - u64_to_f64(b));
+ ADVANCE(SUB_N);
+}
+fast_MUL: {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) goto stop; regs[ip[1]]=f64_to_u64(u64_to_f64(a) * u64_to_f64(b));
+ ADVANCE(MUL);
+}
+fast_MUL_N: {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) goto stop; regs[ip[1]]=f64_to_u64(u64_to_f64(a) * u64_to_f64(b));
+ ADVANCE(MUL_N);
+}
+fast_DIV: {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) goto stop; regs[ip[1]]=f64_to_u64(u64_to_f64(a) / u64_to_f64(b));
+ ADVANCE(DIV);
+}
+fast_DIV_N: {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) goto stop; regs[ip[1]]=f64_to_u64(u64_to_f64(a) / u64_to_f64(b));
+ ADVANCE(DIV_N);
+}
+fast_NEG: {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) goto stop; double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64(-x);
+ ADVANCE(NEG);
+}
+fast_ADD_I8_N: {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) goto stop; double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64(x+(double)(int8_t)ip[3]);
+ ADVANCE(ADD_I8_N);
+}
+fast_BIT_AND_I8_N: {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) goto stop; double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64((double)(js_to_i32(x) & (int32_t)(int8_t)ip[3]));
+ ADVANCE(BIT_AND_I8_N);
+}
+fast_SHL_I8: {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) goto stop; double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(x) << (ip[3]&31u)));
+ ADVANCE(SHL_I8);
+}
+fast_SHR_I8: {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) goto stop; double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64((double)(js_to_i32(x) >> (ip[3]&31u)));
+ ADVANCE(SHR_I8);
+}
+fast_USHR_I8: {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) goto stop; double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64((double)((uint32_t)js_to_i32(x) >> (ip[3]&31u)));
+ ADVANCE(USHR_I8);
+}
+fast_JMP8: {
+int delta=(int8_t)ip[1]; TAKE(delta,delta<=0);
+}
+fast_JLESS8: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) goto stop; if (u64_to_f64(a)<u64_to_f64(b)) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JLESS8);
+}
+fast_JLESS_N8: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) goto stop; if (u64_to_f64(a)<u64_to_f64(b)) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JLESS_N8);
+}
+fast_JLE_N8: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) goto stop; if (u64_to_f64(a)<=u64_to_f64(b)) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JLE_N8);
+}
+fast_JSTRICT_EQ8: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; unsigned equal;
+    if ((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) equal=u64_to_f64(a)==u64_to_f64(b);
+    else if (a==b) equal=1u;
+    else if ((a&PTAG_MASK)==(b&PTAG_MASK) && ((a&PTAG_MASK)==PTAG_STRING || (a&PTAG_MASK)==PTAG_BIGINT)) goto stop;
+    else equal=0u; if (equal) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JSTRICT_EQ8);
+}
+fast_JSTRICT_NEQ8: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; unsigned equal;
+    if ((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) equal=u64_to_f64(a)==u64_to_f64(b);
+    else if (a==b) equal=1u;
+    else if ((a&PTAG_MASK)==(b&PTAG_MASK) && ((a&PTAG_MASK)==PTAG_STRING || (a&PTAG_MASK)==PTAG_BIGINT)) goto stop;
+    else equal=0u; if (!equal) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JSTRICT_NEQ8);
+}
+fast_JTRUE8: {
+uint64_t value=regs[ip[1]]; if ((value&PTAG_MASK)==PTAG_BIGINT) goto stop; int v=inline_truthy(vm,cage,value); if (v) {int delta=(int8_t)ip[2]; TAKE(delta,delta<=0);}
+ ADVANCE(JTRUE8);
+}
+fast_JFALSE8: {
+uint64_t value=regs[ip[1]]; if ((value&PTAG_MASK)==PTAG_BIGINT) goto stop; int v=inline_truthy(vm,cage,value); if (!v) {int delta=(int8_t)ip[2]; TAKE(delta,delta<=0);}
+ ADVANCE(JFALSE8);
+}
+fast_JNULLISH8: {
+uint64_t value=regs[ip[1]]; int v=value==ETAG_NULL || value==ETAG_UNDEFINED; if (v) {int delta=(int8_t)ip[2]; TAKE(delta,delta<=0);}
+ ADVANCE(JNULLISH8);
+}
+fast_JNOT_NULLISH8: {
+uint64_t value=regs[ip[1]]; int v=value==ETAG_NULL || value==ETAG_UNDEFINED; if (!v) {int delta=(int8_t)ip[2]; TAKE(delta,delta<=0);}
+ ADVANCE(JNOT_NULLISH8);
+}
+fast_JSTRICT_EQ_I8_8: {
+uint64_t a=regs[ip[1]]; if ((a<FIRST_TAG_BITS && u64_to_f64(a)==(double)(int8_t)ip[2])) { int delta=(int8_t)ip[3]; TAKE(delta,delta<=0); }
+ ADVANCE(JSTRICT_EQ_I8_8);
+}
+fast_JSTRICT_NEQ_I8_8: {
+uint64_t a=regs[ip[1]]; if (!(a<FIRST_TAG_BITS && u64_to_f64(a)==(double)(int8_t)ip[2])) { int delta=(int8_t)ip[3]; TAKE(delta,delta<=0); }
+ ADVANCE(JSTRICT_NEQ_I8_8);
+}
+fast_INC_AND_JLESS_N8: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) || budget<=1u) goto stop; double x=u64_to_f64(a)+1.0; regs[ip[1]]=f64_to_u64(x); if(x<u64_to_f64(b)) {int delta=(int8_t)ip[3]; TAKE(delta,1);}
+ ADVANCE(INC_AND_JLESS_N8);
+}
+fast_JMP: {
+int delta=rd_i16(ip+1); TAKE(delta,delta<=0);
+}
+fast_JLESS: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) goto stop; if (u64_to_f64(a)<u64_to_f64(b)) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JLESS);
+}
+fast_JLESS_N: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) goto stop; if (u64_to_f64(a)<u64_to_f64(b)) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JLESS_N);
+}
+fast_JLE_N: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) goto stop; if (u64_to_f64(a)<=u64_to_f64(b)) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JLE_N);
+}
+fast_JSTRICT_EQ: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; unsigned equal;
+    if ((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) equal=u64_to_f64(a)==u64_to_f64(b);
+    else if (a==b) equal=1u;
+    else if ((a&PTAG_MASK)==(b&PTAG_MASK) && ((a&PTAG_MASK)==PTAG_STRING || (a&PTAG_MASK)==PTAG_BIGINT)) goto stop;
+    else equal=0u; if (equal) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JSTRICT_EQ);
+}
+fast_JSTRICT_NEQ: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; unsigned equal;
+    if ((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) equal=u64_to_f64(a)==u64_to_f64(b);
+    else if (a==b) equal=1u;
+    else if ((a&PTAG_MASK)==(b&PTAG_MASK) && ((a&PTAG_MASK)==PTAG_STRING || (a&PTAG_MASK)==PTAG_BIGINT)) goto stop;
+    else equal=0u; if (!equal) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JSTRICT_NEQ);
+}
+fast_JTRUE: {
+uint64_t value=regs[ip[1]]; if ((value&PTAG_MASK)==PTAG_BIGINT) goto stop; int v=inline_truthy(vm,cage,value); if (v) {int delta=rd_i16(ip+2); TAKE(delta,delta<=0);}
+ ADVANCE(JTRUE);
+}
+fast_JFALSE: {
+uint64_t value=regs[ip[1]]; if ((value&PTAG_MASK)==PTAG_BIGINT) goto stop; int v=inline_truthy(vm,cage,value); if (!v) {int delta=rd_i16(ip+2); TAKE(delta,delta<=0);}
+ ADVANCE(JFALSE);
+}
+fast_JNULLISH: {
+uint64_t value=regs[ip[1]]; int v=value==ETAG_NULL || value==ETAG_UNDEFINED; if (v) {int delta=rd_i16(ip+2); TAKE(delta,delta<=0);}
+ ADVANCE(JNULLISH);
+}
+fast_JNOT_NULLISH: {
+uint64_t value=regs[ip[1]]; int v=value==ETAG_NULL || value==ETAG_UNDEFINED; if (!v) {int delta=rd_i16(ip+2); TAKE(delta,delta<=0);}
+ ADVANCE(JNOT_NULLISH);
+}
+fast_JSTRICT_EQ_I8: {
+uint64_t a=regs[ip[1]]; if ((a<FIRST_TAG_BITS && u64_to_f64(a)==(double)(int8_t)ip[2])) { int delta=rd_i16(ip+3); TAKE(delta,delta<=0); }
+ ADVANCE(JSTRICT_EQ_I8);
+}
+fast_JSTRICT_NEQ_I8: {
+uint64_t a=regs[ip[1]]; if (!(a<FIRST_TAG_BITS && u64_to_f64(a)==(double)(int8_t)ip[2])) { int delta=rd_i16(ip+3); TAKE(delta,delta<=0); }
+ ADVANCE(JSTRICT_NEQ_I8);
+}
+fast_INC_AND_JLESS_N: {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) || budget<=1u) goto stop; double x=u64_to_f64(a)+1.0; regs[ip[1]]=f64_to_u64(x); if(x<u64_to_f64(b)) {int delta=rd_i16(ip+3); TAKE(delta,1);}
+ ADVANCE(INC_AND_JLESS_N);
+}
+fast_LOAD_CELL: {
+uint32_t slot; memcpy(&slot,cage+(uint32_t)regs[ip[2]]+OFF_UPVAL_VALUE,4); regs[ip[1]]=unpack_sv(cage,slot);
+ ADVANCE(LOAD_CELL);
+}
+fast_GET_BY_ID8: {
+uint64_t value=regs[ip[2]]; if ((value&PTAG_MASK)!=PTAG_OBJECT) goto stop; uint8_t *slot=own_inline_slot(cage+(uint32_t)value,ics+ip[4]); if (!slot) goto stop; uint32_t sv; memcpy(&sv,slot,4); if (sv==SV_EMPTY) goto stop; regs[ip[1]]=unpack_sv(cage,sv);
+ ADVANCE(GET_BY_ID8);
+}
+fast_GET_BY_ID: {
+uint64_t value=regs[ip[2]]; if ((value&PTAG_MASK)!=PTAG_OBJECT) goto stop; uint8_t *slot=own_inline_slot(cage+(uint32_t)value,ics+ip[5]); if (!slot) goto stop; uint32_t sv; memcpy(&sv,slot,4); if (sv==SV_EMPTY) goto stop; regs[ip[1]]=unpack_sv(cage,sv);
+ ADVANCE(GET_BY_ID);
+}
+fast_GET_LENGTH: {
+uint64_t v=regs[ip[2]]; uint32_t len; if ((v&PTAG_MASK)==PTAG_STRING) memcpy(&len,cage+(uint32_t)v+4,4); else if ((v&PTAG_MASK)==PTAG_OBJECT && cage[(uint32_t)v]==CELL_ARRAY) memcpy(&len,cage+(uint32_t)v+4,4); else goto stop; regs[ip[1]]=f64_to_u64((double)len);
+ ADVANCE(GET_LENGTH);
+}
+fast_GET_BY_VAL: {
+uint64_t v=regs[ip[2]],k=regs[ip[3]]; uint32_t i;
+   if ((v&PTAG_MASK)!=PTAG_OBJECT || k>=UINT64_C(0x41e0000000000000) || !decode_nonnegative_index(u64_to_f64(k),&i)) goto stop;
+   uint8_t *obj=cage+(uint32_t)v; uint64_t h; memcpy(&h,obj,8);
+   uint32_t meta=(uint32_t)h; if(i>=(uint32_t)(h>>32)) goto stop;
+   if((uint8_t)meta==CELL_ARRAY) {
+     uint32_t storage;memcpy(&storage,obj+12,4);if(!storage) goto stop;
+     uint8_t *st=cage+storage;uint32_t len;memcpy(&len,st+8,4);if(i>=len) goto stop;
+     if ((meta>>16)==0u) {double x;memcpy(&x,st+16+(size_t)i*8,8);regs[ip[1]]=f64_to_u64(x);}
+     else {uint32_t sv;memcpy(&sv,st+16+(size_t)i*4,4);if(sv==SV_EMPTY) goto stop;regs[ip[1]]=unpack_sv(cage,sv);}
+   } else if((uint8_t)meta==CELL_TYPED_ARRAY) {uint64_t val;if(!inline_ta_get(vm,cage,obj,meta,i,&val)) goto stop;regs[ip[1]]=val;}
+   else goto stop;
+ ADVANCE(GET_BY_VAL);
+}
+#undef TAKE
+#undef ADVANCE
+stop: goto *fallback[*ip];
 #else
     dispatch_top:
     for (;;) {
