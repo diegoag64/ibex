@@ -1,6 +1,8 @@
 //! @ref LLP 0019.003#63-script-contexts — an independent heap and globals
-//! per context. Only owned byte strings cross between the two VMs.
+//! per context. Only owned messages cross between the two VMs.
 use super::{alloc_u8_array, extract_bytes, run_shim_init, native_state::NativeState, throw_io};
+use super::proc_ops::{ExpressionFinder, Site, capture};
+use std::ops::Range;
 use ibex_value::Value;
 use ibex_vm::{
     HostRoot, Vm, VmConfig, VmError, alloc_external_native_fn, coerce::to_string_val,
@@ -38,6 +40,7 @@ pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
     let host = alloc_external_native_fn(vm, "script", id, 0).map_err(|_| VmError::OutOfMemory)?;
     let root = vm.push_root(Value::from_object(host));
     let result = (|| {
+        let values_id = vm.modules.len() as u32;
         let bridge = values(vm)?;
         let bridge = vm.push_root(bridge);
         let repl = run_shim_init(
@@ -45,6 +48,9 @@ pub(super) fn install(vm: &mut Vm) -> Result<(), VmError> {
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_repl.ibc")),
             &[],
         )?;
+        let bridge_id = vm.modules.len() as u32;
+        NativeState::ensure(vm).map_err(|_| VmError::OutOfMemory)?.contexts.shims =
+            Some((values_id, bridge_id));
         let args = [vm.root_at(root), vm.root_at(bridge), repl];
         run_shim_init(
             vm,
@@ -74,9 +80,38 @@ pub(super) struct Contexts {
     pub(super) filenames: std::collections::HashMap<u32, String>,
     allocations: usize,
     link: Option<Box<Link>>,
+    shims: Option<(u32, u32)>,
+    callbacks: Vec<Callback>,
+}
+
+// @ref LLP 0019.003#63-script-contexts — remember frame boundaries,
+// not JS values. Ordinary calls do not walk either stack.
+struct Callback {
+    depth: usize,
+    span: Range<usize>,
+    context: Rc<Context>,
 }
 
 impl Contexts {
+    pub(super) fn is_bridge(&self, id: u32, function: &str) -> bool {
+        self.shims.is_some_and(|(values, bridge)| {
+            id == values || (id == bridge &&
+                !matches!(function, "runInContext" | "runInNewContext" | "compileFunction"))
+        })
+    }
+
+    pub(super) fn append_callback(&self, depth: usize, sites: &mut Vec<Site>, count: usize) {
+        let Some(call) = self.callbacks.iter().rev().find(|c| c.depth == depth) else {
+            return;
+        };
+        let ctx = &call.context;
+        if ctx.send.send(Request::Frames(call.span.clone(), count - sites.len())).is_ok()
+            && let Ok(Response::Frames(extra)) = ctx.receive.recv()
+        {
+            sites.extend(extra);
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -108,13 +143,17 @@ pub(super) fn sweep(vm: &mut Vm) {
 // context on its own stack and pass owned messages, never a borrowed Vm
 // pointer. Only contexts actually used by a script start a thread.
 enum Request {
-    Run(Option<Vec<u8>>, Vec<u8>, u64),
+    Run(Option<Vec<u8>>, Vec<u8>, u64, Option<String>),
+    Frames(Range<usize>, usize),
+    Parent(Vec<Site>),
     Return(Option<Vec<u8>>),
     Stop,
 }
 enum Response {
     Result(Result<Vec<u8>, VmError>),
-    Callback(Vec<u8>),
+    Callback(Vec<u8>, Range<usize>),
+    Frames(Vec<Site>),
+    Parent(usize),
     Timeout,
 }
 
@@ -122,6 +161,7 @@ struct Link {
     bridge: HostRoot,
     language: HostRoot,
     last_major: Cell<u64>,
+    base: Cell<Option<usize>>,
     after_evaluate: bool,
     send: Sender<Response>,
     receive: Receiver<Request>,
@@ -142,7 +182,41 @@ impl Drop for Context {
     }
 }
 
+// A script can call the host, which can call a script again. The
+// host interleaves its frames with the suspended script ranges. An
+// inner trace asks the host for the rest only after its own segment.
+pub(super) fn capture_stack(
+    vm: &Vm,
+    end: usize,
+    count: usize,
+    expression: Option<ExpressionFinder>,
+) -> Vec<Site> {
+    let link = NativeState::get(vm).and_then(|s| s.contexts.link.as_deref());
+    let base = link.and_then(|l| l.base.get());
+    let mut sites = capture(vm, base.unwrap_or(0)..end, count, expression);
+    if let (Some(link), Some(start)) = (link, base)
+        && end >= start && sites.len() < count
+        && link.send.send(Response::Parent(count - sites.len())).is_ok()
+        && let Some(Request::Parent(extra)) = Link::receive(vm)
+    {
+        sites.extend(extra);
+    }
+    sites
+}
+
 impl Link {
+    // The parent can ask about an earlier activation of this same
+    // context while resolving a nested trace. Answer without executing
+    // JavaScript or asking the parent for any further frames.
+    fn receive(vm: &Vm) -> Option<Request> {
+        let link = Self::get(vm);
+        loop {
+            let request = link.receive.recv().ok()?;
+            let Request::Frames(span, count) = request else { return Some(request) };
+            link.send.send(Response::Frames(capture(vm, span, count, None))).ok()?;
+        }
+    }
+
     fn get(vm: &Vm) -> &Self {
         NativeState::get(vm).unwrap().contexts.link.as_deref().unwrap()
     }
@@ -151,16 +225,18 @@ impl Link {
     // created here. Service the nested request on this very same stack.
     fn serve(vm: &mut Vm, outer: bool) -> Option<Vec<u8>> {
         loop {
-            match Self::get(vm).receive.recv().ok()? {
-                Request::Stop => return None,
+            match Self::receive(vm)? {
+                Request::Stop | Request::Parent(_) | Request::Frames(..) => return None,
                 Request::Return(bytes) => return bytes,
-                Request::Run(code, input, ms) => {
+                Request::Run(code, input, ms, file) => {
+                    let base = Self::get(vm).base.replace(Some(vm.live_stack_depth()));
                     let result = run_timed(vm, ms, |vm| {
                         if outer {
                             Self::checkpoint(vm)?;
                         }
-                        Self::evaluate(vm, code, input)
+                        Self::evaluate(vm, code, input, file)
                     });
+                    Self::get(vm).base.set(base);
                     let response = result.map_or(Response::Timeout, Response::Result);
                     Self::get(vm).send.send(response).ok()?;
                 }
@@ -170,7 +246,9 @@ impl Link {
 }
 fn callback(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
     let input = extract_bytes(vm, args[0])?;
-    if Link::get(vm).send.send(Response::Callback(input)).is_ok()
+    let link = Link::get(vm);
+    let span = link.base.get().unwrap_or(0)..vm.live_stack_depth();
+    if link.send.send(Response::Callback(input, span)).is_ok()
         && let Some(output) = Link::serve(vm, false)
     {
         return alloc_u8_array(vm, output);
@@ -194,7 +272,9 @@ impl Context {
                     }
                 };
                 let mut state = Box::<NativeState>::default();
+                state.contexts.shims = Some(realm.shims);
                 state.contexts.link = Some(Box::new(Link {
+                    base: Cell::new(None),
                     send: responses,
                     receive: requests,
                     bridge: realm.bridge,
@@ -214,39 +294,49 @@ impl Context {
     }
 
     fn run(
-        &self,
+        self: &Rc<Self>,
         vm: &mut Vm,
-        code: Option<Vec<u8>>,
-        input: Vec<u8>,
+        request: Request,
         ms: u64,
         callback: usize,
     ) -> Result<Value, Value> {
         self.send
-            .send(Request::Run(code, input, ms))
+            .send(request)
             .map_err(|_| throw_io(vm, "Script context has stopped"))?;
         loop {
             match self.receive.recv() {
                 Ok(Response::Result(Ok(bytes))) => return alloc_u8_array(vm, bytes),
                 Ok(Response::Result(Err(e))) => return Err(throw_io(vm, &e.to_string())),
                 Ok(Response::Timeout) => return Err(timeout_error(vm, ms)),
-                Ok(Response::Callback(bytes)) => {
+                Ok(Response::Parent(count)) => {
+                    let sites = capture(vm, 0..vm.live_stack_depth(), count, None);
+                    self.send.send(Request::Parent(sites))
+                        .map_err(|_| throw_io(vm, "Script context has stopped"))?;
+                }
+                Ok(Response::Callback(bytes, span)) => {
+                    let depth = vm.live_stack_depth();
+                    NativeState::get_mut(vm).unwrap().contexts.callbacks.push(Callback {
+                        context: self.clone(), depth, span,
+                    });
                     let response = alloc_u8_array(vm, bytes)
                         .and_then(|arr| {
                             vm.call_value(vm.root_at(callback), Value::UNDEFINED, &[arr])
                         })
                         .and_then(|v| extract_bytes(vm, v))
                         .ok();
+                    NativeState::get_mut(vm).unwrap().contexts.callbacks.pop();
                     self.send
                         .send(Request::Return(response))
                         .map_err(|_| throw_io(vm, "Script context has stopped"))?;
                 }
-                Err(_) => return Err(throw_io(vm, "Script context has stopped")),
+                Err(_) | Ok(Response::Frames(_)) => return Err(throw_io(vm, "Script context has stopped")),
             }
         }
     }
 }
 
 struct Realm {
+    shims: (u32, u32),
     vm: Box<Vm>,
     bridge: HostRoot,
     language: HostRoot,
@@ -256,6 +346,15 @@ struct Realm {
 // its owning realm. Only the bounded, inert formatter is available here.
 fn inspect(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value> {
     super::proc_ops::dispatch_proc(vm, args, super::proc_ops::OP_INSPECT)
+}
+
+// Only the two Error helpers are available in this VM.
+fn errors(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    use super::proc_ops::{OP_CALL_SITES, OP_NATIVE_ERROR, dispatch_proc};
+    match op {
+        OP_CALL_SITES | OP_NATIVE_ERROR => dispatch_proc(vm, args, op),
+        _ => Err(vm.make_type_error("Unknown error operation")),
+    }
 }
 
 impl Realm {
@@ -276,11 +375,20 @@ impl Realm {
         super::wasm::install_with_policy(&mut vm, wasm)?;
         #[cfg(not(feature = "wasm"))]
         let _ = wasm;
+        let id = register_named_external_native(&mut vm, "ibex-standalone/context-stack", errors);
+        let check = alloc_external_native_fn(&mut vm, "isError", id, super::proc_ops::OP_NATIVE_ERROR)
+            .map_err(|_| VmError::OutOfMemory)?;
         run_shim_init(
             &mut vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_intrinsics.ibc")),
-            &[],
+            &[Value::from_object(check)],
         )?;
+        let trace = alloc_external_native_fn(&mut vm, "callSites", id, super::proc_ops::OP_CALL_SITES)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let capture = run_shim_init(
+            &mut vm, super::CLI_STACK_IBC, &[Value::from_object(trace), Value::NULL],
+        )?;
+        ibex_vm::stack_trace::install_error_capture(&mut vm, capture)?;
         let language = run_shim_init(
             &mut vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_language.ibc")),
@@ -311,6 +419,7 @@ impl Realm {
             &[buffers],
         )?;
         let root = vm.push_root(codec);
+        let values_id = vm.modules.len() as u32;
         let refs = values(&mut vm)?;
         let refs = vm.push_root(refs);
         // @ref LLP 0019.003#63-script-contexts — reuse the message
@@ -346,6 +455,7 @@ impl Realm {
             Value::from_object(check),
             vm.root_at(clone),
         ];
+        let shims = (values_id, vm.modules.len() as u32);
         let bridge = run_shim_init(
             &mut vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_realm.ibc")),
@@ -353,7 +463,7 @@ impl Realm {
         )?;
         vm.pop_roots(root);
         let bridge = vm.pin_host_root(bridge, 0);
-        Ok(Self { vm, bridge, language })
+        Ok(Self { vm, bridge, language, shims })
     }
 }
 
@@ -420,12 +530,19 @@ impl Link {
         .map_err(|e| VmError::Thrown(vm.format_value(e)))
     }
 
-    fn evaluate(vm: &mut Vm, program: Option<Vec<u8>>, input: Vec<u8>) -> Result<Vec<u8>, VmError> {
+    fn evaluate(vm: &mut Vm, program: Option<Vec<u8>>, input: Vec<u8>, file: Option<String>) -> Result<Vec<u8>, VmError> {
         let args = alloc_u8_array(vm, input).map_err(|_| VmError::OutOfMemory)?;
         let response = Self::call(vm, 0., args, false)?;
         let response = if let Some(bytes) = program {
             let checkpoint = Self::get(vm).after_evaluate;
+            let id = vm.modules.len() as u32;
+            if let Some(file) = file {
+                NativeState::get_mut(vm).unwrap().contexts.filenames.insert(id, file);
+            }
             let result = vm.run_script(bytes, checkpoint, response);
+            if vm.modules.len() == id as usize {
+                NativeState::get_mut(vm).unwrap().contexts.filenames.remove(&id);
+            }
             let (value, thrown) = match result {
                 Ok(value) => (value, false),
                 Err(VmError::Thrown(_)) => (vm.roots.pending_exception, true),
@@ -567,6 +684,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
                 .then(|| extract_bytes(vm, arg(2)))
                 .transpose()?;
             let input = extract_bytes(vm, arg(3))?;
+            let file = arg(9).is_string().then(|| to_string_val(vm, arg(9))).transpose()?;
             let callback = vm.push_root(arg(6));
             let result = (|| {
                 let context = Context::get(vm, arg(1), arg(5).as_bool() == Some(true),
@@ -576,7 +694,8 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
                     return Err(vm.make_range_error("Maximum script context depth exceeded"));
                 }
                 context.depth.set(depth + 1);
-                let result = context.run(vm, code, input, millis(4), callback);
+                let ms = millis(4);
+                let result = context.run(vm, Request::Run(code, input, ms, file), ms, callback);
                 context.depth.set(depth);
                 result
             })();

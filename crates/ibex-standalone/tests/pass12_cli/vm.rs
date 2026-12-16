@@ -1478,3 +1478,10 @@ assert.equal(run(40), 42);
 console.log("ok");
 "#, false);
 }
+
+// @ref LLP 0019.003#63-script-contexts — re-enter the same context,
+// capture from either side, then read the stack after returning.
+#[test]
+fn stack_traces_cross_script_callbacks() {
+    check("stack.cjs", include_str!("../fixtures/context-stack.cjs"), true);
+}

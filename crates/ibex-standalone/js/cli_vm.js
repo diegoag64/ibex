@@ -127,9 +127,9 @@ export function init(host,connect,createRepl) {
       return serialize(values.invoke(operation));
     }
     let evalLoader = values.encode(evalImport);
-    function run(bytes,ms,operation,load) {
+    function run(bytes,ms,operation,load,file) {
       const input = serialize([values.changes(),operation,load && values.encode(load),evalLoader]);
-      const output = host(3,sandbox,bytes,input,ms,strings,dispatch,afterEvaluate,wasm);
+      const output = host(3,sandbox,bytes,input,ms,strings,dispatch,afterEvaluate,wasm,file);
       evalLoader = undefined;
       // A thenable can enqueue work long after its script returned, for
       // example when a timer calls a resolver from the other context.
@@ -156,7 +156,7 @@ export function init(host,connect,createRepl) {
     if (!run) fail("ERR_INVALID_ARG_TYPE",!sandbox || typeof sandbox !== "object" ?
       'The "contextifiedObject" argument must be of type object' :
       'The "contextifiedObject" argument must be an vm.Context');
-    return run(meta.bytes,ms,undefined,meta.load);
+    return run(meta.bytes,ms,undefined,meta.load,meta.filename);
   }
 
   class Script {

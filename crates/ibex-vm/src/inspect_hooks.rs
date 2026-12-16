@@ -231,9 +231,10 @@ impl Vm {
         }
     }
 
-    /// Capture the active JS call stack (outermost -> innermost) into `out` without allocating strings.
-    pub fn capture_raw_stack(&self, out: &mut Vec<RawFrame>) {
-        out.clear();
+    /// @ref LLP 0019.003#63-script-contexts — index captured frames by
+    /// the live frame pointer. The last GC root count can lag a native
+    /// call. Reading the depth must not synchronize the nursery cursor.
+    pub fn live_stack_depth(&self) -> usize {
         if self.roots.active_frames == 0
             || self.state.fp.is_null()
             || self.state.frames_base.is_null()
@@ -241,9 +242,18 @@ impl Vm {
             || self.state.fp >= self.state.frames_end
             || self.modules.is_empty()
         {
+            return 0;
+        }
+        let bytes = self.state.fp as usize - self.state.frames_base as usize;
+        1 + bytes / std::mem::size_of::<crate::abi::CallFrame>()
+    }
+
+    /// Capture the active JS call stack (outermost -> innermost) into `out` without allocating strings.
+    pub fn capture_raw_stack(&self, out: &mut Vec<RawFrame>) {
+        out.clear();
+        if self.live_stack_depth() == 0 {
             return;
         }
-
         let mut cur_fp = self.state.fp;
         let mut frame_ip = self.state.cur_ip;
         let mut is_innermost = true;

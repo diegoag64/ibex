@@ -1,13 +1,17 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — collect immutable frame
 // information at capture time and run the application's formatter on first read.
 export function init(callSites, webcrypto, ...constructors) {
-  installQuotaError(webcrypto);
+  // @ref LLP 0019.003#63-script-contexts — the script VM has its
+  // own formatter and no CLI global or web error constructors.
+  const inner = webcrypto === null;
+  if (!inner) installQuotaError(webcrypto);
+  function context() { return inner ? undefined : globalThis.__ibex_cli_handle?._ctx; }
   if (Object.isFrozen(Error)) return;
   const define = Object.defineProperty;
   const apply = Reflect.apply;
   const errorString = Error.prototype.toString;
   const errorCtor = Error;
-  const source = constructors[0];
+  const source = inner ? errorCtor : constructors[0];
   const descriptorOf = Object.getOwnPropertyDescriptor;
   let formatter = ErrorPrepareStackTrace;
   let limit = 10;
@@ -46,7 +50,7 @@ export function init(callSites, webcrypto, ...constructors) {
     let str = apply(errorString, error, []);
     // @ref LLP 0019.003#3-built-in-identity-and-discovery — leave generated
     // positions intact for application-provided formatters and their caches.
-    const map = globalThis.__ibex_cli_handle?._ctx?.mapStackFrame;
+    const map = context()?.mapStackFrame;
     for (const site of sites) {
       const frame = map?.(site._frame);
       str += "\n    at " + (frame ? new CallSite(frame) : site);
@@ -76,38 +80,44 @@ export function init(callSites, webcrypto, ...constructors) {
           cached = apply(prepare, source || errorCtor, [target, sites]);
           frames = null;
           if (typeof cached === "string")
-            globalThis.__ibex_cli_handle?._ctx?.formattedStacks?.set(descriptor.get,cached);
+            context()?.formattedStacks?.set(descriptor.get,cached);
           return cached;
         } finally { formatting = wasFormatting; }
       },
       set(value) {
         cached = value;
         frames = null;
-        globalThis.__ibex_cli_handle?._ctx?.formattedStacks?.delete(descriptor.get);
+        context()?.formattedStacks?.delete(descriptor.get);
       },
     };
     define(target,"stack",descriptor);
   }
-  define(errorCtor, "stackTraceLimit", {
-    configurable:true, get() { return limit; }, set(n) { limit = n; },
-  });
-  define(errorCtor, "prepareStackTrace", {
-    configurable:true, get() { return formatter; }, set(fn) { formatter = fn; },
-  });
-  // @ref LLP 0019.003#3-built-in-identity-and-discovery — framework
-  // formatters install this alongside prepareStackTrace. Keep the slot
-  // private to this realm while leaving the prototype itself frozen.
-  const custom = Symbol.for("nodejs.util.inspect.custom");
-  const proto = errorCtor.prototype;
-  let inspect;
-  define(proto, custom, {
-    configurable:true,
-    get() { return inspect; },
-    set(value) {
-      if (this === proto) inspect = value;
-      else define(this,custom,{value,writable:true,configurable:true,enumerable:true});
-    }
-  });
+  if (inner) {
+    define(errorCtor, "stackTraceLimit", {
+      configurable:true, writable:true, enumerable:true, value:limit,
+    });
+  } else {
+    define(errorCtor, "stackTraceLimit", {
+      configurable:true, get() { return limit; }, set(n) { limit = n; },
+    });
+    define(errorCtor, "prepareStackTrace", {
+      configurable:true, get() { return formatter; }, set(fn) { formatter = fn; },
+    });
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — framework
+    // formatters install this alongside prepareStackTrace. Keep the slot
+    // private to this realm while leaving the prototype itself frozen.
+    const custom = Symbol.for("nodejs.util.inspect.custom");
+    const proto = errorCtor.prototype;
+    let inspect;
+    define(proto, custom, {
+      configurable:true,
+      get() { return inspect; },
+      set(value) {
+        if (this === proto) inspect = value;
+        else define(this,custom,{value,writable:true,configurable:true,enumerable:true});
+      }
+    });
+  }
   define(errorCtor, "captureStackTrace", {
     value:captureStackTrace, configurable:true, writable:true, enumerable:false,
   });
