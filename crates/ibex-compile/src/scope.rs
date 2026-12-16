@@ -149,8 +149,9 @@ pub(crate) struct ModulePlan {
     pub dynamic_imports: HashMap<u32, usize>,
     /// True if this module has top-level `await` or transitively imports an async module.
     pub is_async: bool,
-    /// True if this module is lowered as strict CommonJS (`ModuleFormat::Cjs`).
     pub is_cjs: bool,
+    /// @ref LLP 0019.003#6-source-loader — source files have a CommonJS argument list.
+    pub cjs_wrapper: bool,
     pub source_loader: Option<&'static str>,
     pub packaged_location: Option<(&'static str, String)>,
     /// When true, freeze CJS `module.exports` and `module` on export bridge completion.
@@ -417,6 +418,7 @@ impl<'a> Analysis<'a> {
             dynamic_imports: module_dynamic_imports,
             is_async: plan_is_async,
             is_cjs,
+            cjs_wrapper,
             source_loader,
             packaged_location,
             freeze_cjs_exports,
@@ -846,7 +848,7 @@ impl<'a> Analysis<'a> {
         }
         result.analyze_module_bindings(&nodes, raw_exports);
         result.analyze_classes(&nodes)?;
-        result.analyze_arguments(&nodes)?;
+        result.analyze_arguments(&nodes, cjs_wrapper);
         if result.functions.len() > u16::MAX as usize + 1 {
             return Err(CompileError::new("more than 65536 functions"));
         }
@@ -979,7 +981,7 @@ impl<'a> Analysis<'a> {
         self.synth_cells.contains(&synth)
     }
 
-    fn analyze_arguments(&mut self, nodes: &oxc_semantic::AstNodes<'a>) -> Result<()> {
+    fn analyze_arguments(&mut self, nodes: &oxc_semantic::AstNodes<'a>, wrapped: bool) {
         let mut arg_refs = Vec::<(u16, u16)>::new(); // (ref_fn, target_non_arrow_fn)
         for node in nodes.iter() {
             let AstKind::IdentifierReference(id) = node.kind() else {
@@ -989,7 +991,8 @@ impl<'a> Analysis<'a> {
                 continue;
             }
             let Some(fn_scope) = self.scoping.scope_ancestors(node.scope_id()).find(|&s| {
-                self.scoping.scope_flags(s).is_function() && !self.scoping.scope_flags(s).is_arrow()
+                let flags = self.scoping.scope_flags(s);
+                (wrapped && s == self.scoping.root_scope_id()) || (flags.is_function() && !flags.is_arrow())
             }) else {
                 continue;
             };
@@ -999,10 +1002,6 @@ impl<'a> Analysis<'a> {
             let ref_fn = self.owner(node.scope_id());
             arg_refs.push((ref_fn, target_fn));
         }
-        if arg_refs.is_empty() {
-            return Ok(());
-        }
-        // Capture `arguments` directly from `CallFrame` (`NewRestArray` + `FUNC_FLAG_NEEDS_ARGC`).
         for (ref_fn, target_fn) in arg_refs {
             self.fns_using_arguments.insert(target_fn);
             self.fn_arguments_target.insert(ref_fn, target_fn);
@@ -1015,7 +1014,6 @@ impl<'a> Analysis<'a> {
                 self.capture_synth(ref_fn, synth);
             }
         }
-        Ok(())
     }
 
     pub(crate) fn effective_parent_function(&self, id: u16) -> Option<u16> {

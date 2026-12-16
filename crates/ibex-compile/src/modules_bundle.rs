@@ -197,8 +197,12 @@ pub(crate) fn build_bundle_entry(
         ir.emit(Opcode::ArrayPush, &[import_promises, tmp]);
         ir.emit(Opcode::ArrayPush, &[errors, tmp]);
 
-        // is_async_arr[i] = is_async[idx]
-        if is_async[idx] {
+        // @ref LLP 0019.003#6-source-loader — both async cases are truthy
+        // for the evaluator. The source host needs to distinguish an await
+        // in this file from one in a static dependency for diagnostics.
+        if host_files.as_ref().is_some_and(|files| files.own_tla[idx]) {
+            ir.emit(Opcode::LoadI8, &[tmp, 2]);
+        } else if is_async[idx] {
             ir.emit(Opcode::LoadTrue, &[tmp]);
         } else {
             ir.emit(Opcode::LoadFalse, &[tmp]);
@@ -221,7 +225,7 @@ pub(crate) fn build_bundle_entry(
     // @ref LLP 0019.003#6-source-loader — the standalone loader owns require.cache.
     // Capture its runner in both static dependencies and lazy imports. Preserve the
     // original state machine for ESM, including rejected promises.
-    if let Some(SourceFiles { hook, paths, hints, resolutions }) = host_files {
+    if let Some(SourceFiles { hook, paths, hints, resolutions, .. }) = host_files {
         // Pass the transitive TLA flags so synchronous require can reject
         // before calling a single initializer. Closed graphs keep their ABI.
         let files = call_base + 2;
@@ -359,6 +363,7 @@ pub(crate) fn build_bundle_entry(
 pub(crate) struct SourceFiles<'a> {
     pub hook: &'a str,
     pub paths: Vec<Option<String>>,
+    pub own_tla: Vec<bool>,
     pub hints: Vec<Vec<crate::cjs::ExportHint>>,
     pub resolutions: Vec<(usize, String, usize)>,
 }

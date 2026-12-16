@@ -931,6 +931,43 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     return finish ? result.finally(finish) : result;
   }
 
+  // @ref LLP 0019.003#6-source-loader — decorate references only when
+  // evaluation fails. A catch inside the file sees the original VM error.
+  // Keep the cached thrown object and never replace it with a diagnostic.
+  const isError = Error.isError;
+  function explainReference(error, url, ownAwait) {
+    try {
+      if (!isError(error) || !(error instanceof ReferenceError)) return;
+      const message = Object.getOwnPropertyDescriptor(error, "message")?.value;
+      if (typeof message !== "string") return;
+      const match = /^(require|exports|module|__filename|__dirname) is not defined$/.exec(message);
+      if (!match) return;
+      const name = match[1];
+      if (ownAwait) {
+        const advice = name === "require" ? "replace require() with import." :
+          name.startsWith("__") ? "use import.meta." + name.slice(2) + " instead." :
+          "use export instead of module.exports/exports.";
+        error.message = "Cannot determine intended module format because both '" + name +
+          "' and top-level await are present. If the code is intended to be CommonJS, " +
+          "wrap await in an async function. If the code is intended to be an ES module, " + advice;
+        error.code = "ERR_AMBIGUOUS_MODULE_SYNTAX";
+        return;
+      }
+      error.message = message + " in ES module scope" +
+        (name === "require" ? ", you can use import instead" : "");
+      const source = ctx.originalModuleURL(url);
+      if (!source.startsWith("file:")) return;
+      const file = fileURLToPath(source);
+      if (!file.endsWith(".js")) return;
+      const owner = ctx.packageScope(pathDirname(file));
+      if (owner?.config.type === "module")
+        error.message += "\nThis file is being treated as an ES module because it has a '.js' file extension and '" +
+          owner.path + "' contains \"type\": \"module\". To treat it as a CommonJS script, rename it to use the '.cjs' file extension.";
+    } catch {
+      // A frozen exception or an unreadable manifest must not mask the throw.
+    }
+  }
+
   function link(paths, initializers, mods, asyncFlags, hints, resolutions) {
     const count = paths.length;
     const original = mods[count];
@@ -998,8 +1035,20 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
             record.caller = ctx.moduleParents.get(required)?.filename;
             record.evaluating = true;
             evaluating = record;
-            try { return original(id); }
-            finally {
+            try {
+              const result = original(id);
+              // Observe the original promise once without adding another
+              // wait to every static import. A truthy flag means async,
+              // 2 marks an await in this file rather than a dependency.
+              if (!previous && record.async && !record.observed) {
+                record.observed = true;
+                result.then(undefined, error => explainReference(error, path, record.async === 2));
+              }
+              return result;
+            } catch (error) {
+              if (!previous || required) explainReference(error, path, record.async === 2);
+              throw error;
+            } finally {
               evaluating = previous;
               record.evaluating = false;
               record.group = record.caller = undefined;
@@ -1350,6 +1399,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // @ref LLP 0019.003#6-source-loader — evaluate all arguments exactly
   // once. Only a direct call to the original intrinsic sees local bindings.
   const originalEval = globalThis.eval;
+  link.globalArguments = optional => {
+    if (!optional && !("arguments" in globalThis)) throw new ReferenceError("arguments is not defined");
+    return globalThis.arguments;
+  };
   link.directEval = (callee, args, receiver, strict, scope, file, parent) => {
     if (!compileEval || callee !== originalEval) return Reflect.apply(callee, undefined, args);
     if (typeof args[0] !== "string") return args[0];

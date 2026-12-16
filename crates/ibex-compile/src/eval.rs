@@ -45,8 +45,9 @@ pub(crate) fn lift<'a>(
     loader: &str,
     ty: SourceType,
     limits: &CompileLimits,
+    wrapped: bool,
 ) -> Option<(String, Original<'a>)> {
-    let (code, edits) = lift_calls(source, loader, ty, limits, None)?;
+    let (code, edits) = lift_calls(source, loader, ty, limits, wrapped, None)?;
     Some((code, Original { text: source, edits }))
 }
 
@@ -55,6 +56,7 @@ fn lift_calls(
     loader: &str,
     ty: SourceType,
     limits: &CompileLimits,
+    wrapped: bool,
     enclosing: Option<(&str, bool)>,
 ) -> Option<(String, Vec<Edit>)> {
     if !source.contains("eval") {
@@ -81,6 +83,7 @@ fn lift_calls(
     let cjs = enclosing.is_none()
         && (ty.is_script()
             || (ty.is_unambiguous()
+                && (!wrapped || crate::cjs::wrapper_conflict(&built.semantic).is_none())
                 && !parsed.module_record.has_module_syntax
                 && !crate::modules::has_top_level_await(&built.semantic)));
     let scope = built.semantic.scoping();
@@ -124,10 +127,8 @@ fn lift_calls(
         let strict = enclosing.map_or(!cjs, |(_, strict)| strict)
             || scope.scope_flags(node.scope_id()).is_strict_mode();
         let mut tail = format!("],this,{strict},{{");
-        if names.remove("arguments") || arguments {
+        if names.remove("arguments") || arguments || (cjs && wrapped) {
             tail.push_str("arguments:()=>arguments,");
-        } else if cjs {
-            tail.push_str("arguments:()=>[exports,require,module,__filename,__dirname],");
         }
         for name in names {
             let value = if name == "v" { "w" } else { "v" };
@@ -221,6 +222,7 @@ pub fn compile_direct_eval(
         loader,
         SourceType::script(),
         &limits,
+        false,
         Some((&env, strict)),
     );
     let source = nested.as_ref().map_or(source, |(text, _)| text.as_str());
@@ -261,7 +263,7 @@ pub fn compile_direct_eval(
             continue;
         };
         let name = id.name.as_str();
-        if !names.contains(name)
+        if (name != "arguments" && !names.contains(name))
             || id
                 .reference_id
                 .get()
@@ -269,6 +271,10 @@ pub fn compile_direct_eval(
         {
             continue;
         }
+        let parent = sem
+            .nodes()
+            .ancestor_kinds(node.id())
+            .find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_)));
         let mut access = format!("{env}[0].{name}");
         if name == "arguments" {
             if scope.scope_ancestors(node.scope_id()).any(|parent| {
@@ -277,12 +283,16 @@ pub fn compile_direct_eval(
             }) {
                 continue;
             }
-            access.push_str("()");
+            if names.contains(name) {
+                access.push_str("()");
+            } else {
+                // An ES module has no arguments binding. Do not let the
+                // generated function supply its private argument list.
+                let optional = matches!(parent, Some(AstKind::UnaryExpression(u))
+                    if u.operator == UnaryOperator::Typeof);
+                access = format!("{env}[2].globalArguments({optional})");
+            }
         }
-        let parent = sem
-            .nodes()
-            .ancestor_kinds(node.id())
-            .find(|kind| !matches!(kind, AstKind::ParenthesizedExpression(_)));
         let replace = binding_access(id, parent, access);
         expanded += replace.len().saturating_sub(id.span.size() as usize);
         if expanded > limits.max_source_bytes {

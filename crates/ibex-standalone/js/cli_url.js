@@ -250,6 +250,7 @@ export function init(host, handle, files) {
         dir = parent;
       }
     }
+    ctx.packageScope = scope;
     function fromPackage(spec, parent) {
       const scoped = spec.startsWith("@");
       const slash = spec.indexOf("/");

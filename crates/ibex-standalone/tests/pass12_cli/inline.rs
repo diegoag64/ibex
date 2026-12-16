@@ -1211,3 +1211,98 @@ console.log('ok');
 "#).unwrap();
     assert_eq!(run(&dir, &["--no-warnings", "--no-strip-types", "hook.mjs"], None), "ok\n");
 }
+
+// @ref LLP 0019.003#6-source-loader — lexical declarations conflict with
+// the parameters of a file wrapper, but commands run without that wrapper.
+#[test]
+fn commonjs_wrapper_scope_and_detection() {
+    let dir = TempDir::new("wrapper-scope");
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    write("empty.mjs", "");
+    let command = "let require, exports, module, __filename, __dirname; console.log(typeof this, typeof arguments)";
+    assert_eq!(run(&dir, &["-e", command], None), "object undefined\n");
+    assert_eq!(run(&dir, &[], Some(command)), "object undefined\n");
+    assert_eq!(run(&dir, &["--import", "./empty.mjs", "-e", command], None), "object undefined\n");
+    write("capture.js", r#"
+"use strict";
+const assert = require("node:assert/strict");
+const top = arguments;
+assert.equal(top.length,5);
+assert(require("node:util").types.isArgumentsObject(top));
+for (const [i, value] of [exports,require,module,__filename,__dirname].entries())
+  assert.equal(top[i],value);
+assert.equal(top[0],this);
+assert.equal(eval("arguments"),top);
+assert.equal((()=>eval("arguments"))(),top);
+assert.equal((function(){return (()=>arguments[0])()})(42),42);
+{ const module = true; assert(module); }
+module.exports = {top, read:()=>()=>arguments};
+"#);
+    for (i, decl) in ["const {x:require} = {}", "let exports", "class module {}",
+                      "let __filename", "const __dirname = 1"].iter().enumerate() {
+        write(&format!("auto{i}.js"), &format!(r#"
+{decl};
+if (this !== undefined || typeof arguments !== 'undefined' || eval('typeof (arguments)') !== 'undefined')
+  throw new Error('unexpected wrapper');
+try {{ eval('arguments'); throw new Error('unexpected eval arguments'); }}
+catch (e) {{ if (!(e instanceof ReferenceError)) throw e; }}
+globalThis.count++;
+"#));
+    }
+    write("main.cjs", r#"
+const assert = require("node:assert/strict");
+const first = require("./capture.js");
+delete require.cache[require.resolve("./capture.js")];
+const second = require("./capture.js");
+assert.notEqual(first.top,second.top);
+for (const copy of [first,second]) {
+  assert.equal(copy.top,copy.read()());
+  assert.equal(copy.top[2].exports,copy);
+}
+globalThis.count = 0;
+for (let i=0;i<5;i++) require("./auto"+i+".js");
+console.log(count);
+"#);
+    let out = Command::new(ibex_bin()).current_dir(dir.path()).arg("main.cjs")
+        .env("IBEX_GC_STRESS", "1").output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"5\n");
+}
+
+// @ref LLP 0019.003#6-source-loader — catch errors at the ES module
+// evaluation boundary and reuse the original exception across loaders.
+#[test]
+fn commonjs_wrapper_errors_cross_module_boundaries() {
+    let dir = TempDir::new("wrapper-errors");
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    write("bad.js", "exports.x = 1; const require = () => {};");
+    write("bad.cjs", "let require;");
+    write("wait.mjs", "await 1;");
+    write("parent.mjs", "import './wait.mjs'; require;");
+    write("mixed.mjs", "await 1; __dirname;");
+    write("inner.mjs", "try { exports; } catch (e) { globalThis.inner = e.message; }");
+    fs::create_dir(dir.path().join("lib")).unwrap();
+    write("lib/package.json", r#"{"type":"module"}"#);
+    write("lib/mixed.js", "module.exports = 42;");
+    write("main.cjs", r#"
+const assert = require("node:assert/strict");
+const load = name => require("./" + name);
+assert.throws(()=>load("bad.cjs"), {name:"SyntaxError",message:"Identifier 'require' has already been declared"});
+let first;
+try { load("bad.js"); } catch (e) { first = e; }
+assert(first instanceof ReferenceError);
+assert.equal(first.message,"exports is not defined in ES module scope");
+assert.throws(()=>load("bad.js"),e=>e === first);
+(async()=>{
+  await assert.rejects(import("./bad.js"),e=>e === first);
+  await import("./inner.mjs");
+  assert.equal(globalThis.inner,"exports is not defined");
+  await assert.rejects(import("./parent.mjs"),{message:"require is not defined in ES module scope, you can use import instead"});
+  await assert.rejects(import("./mixed.mjs"),{name:"ReferenceError",code:"ERR_AMBIGUOUS_MODULE_SYNTAX"});
+  await assert.rejects(import("./lib/mixed.js?version=1"),/use the '\.cjs' file extension/);
+  await assert.rejects(import("data:text/javascript,throw%2042"),e=>e===42);
+  console.log("ok");
+})().catch(e=>{console.error(e);process.exitCode=1});
+"#);
+    assert_eq!(run(&dir, &["main.cjs"], None), "ok\n");
+}

@@ -27,7 +27,10 @@ impl<'a> Lower<'_, '_, 'a> {
     /// parameters. Every subsequent indexed read must hit an own element even
     /// when Array.prototype has numeric properties.
     pub(crate) fn prepare_parameters(&mut self, unit: Unit<'a>) -> Result<()> {
-        self.init_fn_arguments(unit)?;
+        // The source CommonJS initializer builds its arguments from the module record.
+        if !matches!(unit, Unit::Script(_)) {
+            self.init_fn_arguments(unit)?;
+        }
         if !unit.wide_params() {
             return Ok(());
         }

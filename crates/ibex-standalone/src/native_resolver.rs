@@ -91,6 +91,7 @@ pub(crate) enum GraphMode {
 /// settled, the compiler can follow these edges without entering the VM.
 #[derive(Default)]
 pub(crate) struct HookGraph {
+    pub inline: Option<String>,
     pub modules: HashMap<String, (ModuleFormat, String, bool)>,
     pub edges: HashMap<String, HashMap<u32, String>>,
 }
@@ -444,6 +445,13 @@ fn classify_module_format(path: &Path, module_type: Option<ModuleType>, source: 
 pub(crate) const SOURCE_LOADER: &str = "__ibex_link_source";
 
 impl ModuleResolver for StandaloneResolver {
+    fn commonjs_wrapper(&self, id: &str) -> bool {
+        if let GraphMode::Hooks(graph) = &self.mode {
+            return graph.inline.as_deref() != Some(id);
+        }
+        self.inline_entry.as_ref().is_none_or(|(entry, _)| entry != id)
+    }
+
     fn typescript_syntax(&self, id: &str) -> Option<bool> {
         match &self.mode {
             GraphMode::Hooks(graph) => graph.modules.get(id).map(|row| row.2),

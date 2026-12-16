@@ -281,7 +281,15 @@ fn hook_graph(vm: &mut Vm, value: Value) -> Result<HookGraph, Value> {
             let offset = offset.map_err(|_| throw_io(vm, "Invalid module specifier offset"))?;
             graph.edges.entry(id).or_default().insert(offset, target);
         } else {
-            let format = match kind.as_str() {
+            // A worker or command with preloads has an unwrapped entry,
+            // even though the loader handles its dependencies as files.
+            let kind = if let Some(format) = kind.strip_prefix("inline-") {
+                graph.inline = Some(id.clone());
+                format
+            } else {
+                &kind
+            };
+            let format = match kind {
                 "commonjs" | "commonjs-typescript" => ModuleFormat::Cjs,
                 "module" | "module-typescript" => ModuleFormat::Esm,
                 "json" => ModuleFormat::Json,
@@ -516,8 +524,8 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         compile_graph(Path::new(&path), true, IbxLinkMode::Js, false, mode, cache).map_err(|e| {
             if let Some(d) = e.diagnostics.iter().find(|d| d.code.starts_with("ERR_")) {
                 module_error(vm, &d.code, &e.message)
-            } else if e.diagnostics.iter().any(|d| d.code == "E_SYNTAX") {
-                vm.make_syntax_error(&e.message)
+            } else if let Some(d) = e.diagnostics.iter().find(|d| d.code == "E_SYNTAX") {
+                vm.make_syntax_error(&d.message)
             } else {
                 throw_io(vm, &e.message)
             }

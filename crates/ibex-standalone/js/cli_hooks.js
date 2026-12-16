@@ -391,7 +391,7 @@ export function init(inspectModule, stripTypes) {
   // Keep traversal iterative so synchronous require(ESM) needs no event turn.
   function graph() {
     const rows = [], seen = new Set(), pending = [];
-    function add(url, {source,format,delegated}, edge, id = identity(url,format)) {
+    function add(url, {source,format,delegated,inline}, edge, id = identity(url,format)) {
       if (edge) for (const offset of edge.offsets) rows.push("edge",edge.id,offset,id);
       if (seen.has(id) || format === "builtin") return id;
       seen.add(id);
@@ -399,7 +399,7 @@ export function init(inspectModule, stripTypes) {
       // requires into the worker. A null source delegates to the file loader.
       if (worker && format === "commonjs" && !delegated) asyncRequires.add(id);
       const custom = delegated && ctx.hasCustomLoader(id);
-      rows.push(format,id,custom ? "" : source);
+      rows.push(inline ? "inline-" + format : format,id,custom ? "" : source);
       if (!["module","module-typescript","detect","detect-typescript"].includes(format)) return id;
       const resolved = new Map(), children = [];
       const requests = inspectModule(id,source);
@@ -459,7 +459,7 @@ export function init(inspectModule, stripTypes) {
     originals.set(file, label);
     const mode = forcedModule ? "module" : "detect";
     const format = proc.features.typescript && forcedModule !== "module" ? mode + "-typescript" : mode;
-    return compile({url:label}, {}, {source,format});
+    return compile({url:label}, {}, {source,format,inline:true});
   };
   async function importWithHooks(base,spec,options,main = false) {
     const attrs = options?.with || {};

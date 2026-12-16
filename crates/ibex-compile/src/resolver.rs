@@ -132,6 +132,9 @@ pub trait ModuleResolver {
         None
     }
 
+    /// @ref LLP 0019.003#6-source-loader — command text has no wrapper parameters.
+    fn commonjs_wrapper(&self, _id: &str) -> bool { false }
+
     /// Optional hook for relocatable closed graphs. It takes an entry-relative
     /// path (empty for the entry) and either fills a CommonJS record supplied
     /// as a second argument or returns an import.meta object. No loader access.
@@ -594,6 +597,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         let detect = resolved.format == ModuleFormat::Unambiguous;
         let is_cjs = resolved.format == ModuleFormat::Cjs;
+        let wrapped = (is_cjs || detect) && resolver.commonjs_wrapper(&resolved.id);
         let ty = if is_cjs {
             let base = SourceType::from_path(&resolved.id).unwrap_or_else(|_| SourceType::cjs());
             let base = base.with_script(true);
@@ -648,7 +652,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             && self.opts.admit_policy.is_none()
             && self.opts.package_policy.is_none()
             && let Some((rewritten, input)) = crate::eval::lift(
-                source, loader, ty.with_unambiguous(detect), &self.opts.limits,
+                source, loader, ty.with_unambiguous(detect), &self.opts.limits, wrapped,
             )
         {
             (self.allocator.alloc_str(&rewritten) as &str, Some(input))
@@ -741,26 +745,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
 
         let own_tla = !is_cjs && crate::modules::has_top_level_await(&built.semantic);
-        // @ref LLP 0019.003#3-built-in-identity-and-discovery — reuse the original parse.
-        // Dynamic import is valid in CommonJS. Static imports, exports and TLA require ESM.
-        let is_cjs = is_cjs || (detect && !parsed.module_record.has_module_syntax && !own_tla);
-
-        if detect
-            && !is_cjs
-            && built.semantic.nodes().iter().any(|node| {
-                matches!(node.kind(), AstKind::ReturnStatement(_))
-                    && !built
-                        .semantic
-                        .scoping()
-                        .scope_ancestors(node.scope_id())
-                        .any(|s| built.semantic.scoping().scope_flags(s).is_function())
-            })
-        {
-            return Err(CompileError::new(format!(
-                "{}: return outside function in ES module",
-                resolved.id
-            )));
-        }
+        let is_cjs = crate::cjs::classify(
+            &built.semantic, &resolved, source, wrapped, parsed.module_record.has_module_syntax || own_tla,
+        )?;
 
         // Pre-allocate node slot BEFORE recursing so CJS circular `require()` resolves to our id!
         let my_id = self.nodes.len();
@@ -1108,6 +1095,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     &live_exports,
                 )?;
                 plan.source_loader = registration;
+                plan.cjs_wrapper = plan.is_cjs && registration.is_some()
+                    && resolver.as_deref().unwrap().commonjs_wrapper(&live_nodes[id].id);
                 plan.packaged_location = resolver
                     .as_deref()
                     .and_then(|r| r.packaged_location(&live_nodes[id].id));
@@ -1211,7 +1200,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            crate::modules_bundle::SourceFiles { hook, paths, hints, resolutions: resolutions.unwrap() }
+            let own_tla = live_nodes.iter().map(|n| n.has_own_tla).collect();
+            crate::modules_bundle::SourceFiles { hook, paths, own_tla, hints, resolutions: resolutions.unwrap() }
         });
         let bootstrap = build_bundle_entry(
             &mut module,

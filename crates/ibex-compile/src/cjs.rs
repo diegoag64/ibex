@@ -20,6 +20,57 @@ use crate::{
     scope::{CjsDepKind, SynthId},
 };
 
+// @ref LLP 0019.003#6-source-loader — the CommonJS wrapper binds five
+// parameters. Only a lexical declaration in the file scope conflicts.
+// var, functions, nested bindings and erased TypeScript names are legal.
+pub(crate) fn wrapper_conflict(semantic: &Semantic<'_>) -> Option<(&'static str, u32)> {
+    let scope = semantic.scoping();
+    ["exports", "require", "module", "__filename", "__dirname"]
+        .into_iter()
+        .filter_map(|name| {
+            let id = scope.get_root_binding(name.into())?;
+            let flags = scope.symbol_flags(id);
+            (flags.is_block_scoped() && !flags.is_ambient()).then(|| (name, scope.symbol_span(id).start))
+        })
+        .min_by_key(|&(_, start)| start)
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — reuse the original
+// parse. A dynamic import on its own does not select an ES module.
+pub(crate) fn classify(
+    semantic: &Semantic<'_>,
+    resolved: &crate::ResolvedModule,
+    source: &str,
+    wrapped: bool,
+    module_syntax: bool,
+) -> Result<bool> {
+    let conflict = wrapped.then(|| wrapper_conflict(semantic)).flatten();
+    match resolved.format {
+        crate::ModuleFormat::Cjs => {
+            if let Some((name, pos)) = conflict {
+                return Err(crate::resolver::import_syntax_error(
+                    &resolved.id, source, pos, format!("Identifier '{name}' has already been declared"),
+                ));
+            }
+            Ok(true)
+        }
+        crate::ModuleFormat::Unambiguous if !module_syntax && conflict.is_none() => Ok(true),
+        crate::ModuleFormat::Unambiguous => {
+            let scopes = semantic.scoping();
+            if let Some(node) = semantic.nodes().iter().find(|node| {
+                matches!(node.kind(), AstKind::ReturnStatement(_))
+                    && !scopes.scope_ancestors(node.scope_id()).any(|s| scopes.scope_flags(s).is_function())
+            }) {
+                return Err(crate::resolver::import_syntax_error(
+                    &resolved.id, source, node.kind().span().start, "Illegal return statement".into(),
+                ));
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(crate) struct RequireSite {
     pub span: Span,
     pub specifier: String,
@@ -240,6 +291,23 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit_packaged_location(exp_obj, Some(mod_obj))?;
         self.get_id(exp_obj, mod_obj, "exports")?;
         self.store_synth(SynthId::CjsExports, exp_obj)?;
+        // @ref LLP 0019.003#6-source-loader — the implementation receives
+        // a private graph table. Only expose the five wrapper parameters.
+        if self.analysis.fns_using_arguments.contains(&self.id) {
+            let args = self.alloc()?;
+            let value = self.alloc()?;
+            self.emit(Opcode::NewArray, &[args, 5, 0]);
+            self.emit(Opcode::ArrayPush, &[args, exp_obj]);
+            self.get_id(value, mod_obj, "require")?;
+            self.emit(Opcode::ArrayPush, &[args, value]);
+            self.emit(Opcode::ArrayPush, &[args, mod_obj]);
+            for name in ["filename", "path"] {
+                self.get_id(value, mod_obj, name)?;
+                self.emit(Opcode::ArrayPush, &[args, value]);
+            }
+            self.call_builtin(args, 502, &[args])?;
+            self.store_synth(SynthId::FnArguments(self.id), args)?;
+        }
         self.release(mark);
         Ok(())
     }
