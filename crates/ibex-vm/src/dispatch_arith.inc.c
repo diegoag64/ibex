@@ -5,7 +5,23 @@
  * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — arithmetic/control slice
  */
 
-    OP_LABEL(OP_MOV, mov) { regs[ip[1]] = regs[ip[2]]; NEXT_AT(ip + OP_LEN_MOV); }
+    OP_LABEL(OP_MOV, mov) {
+#if defined(IBEX_JIT) && defined(__linux__) && defined(__x86_64__)
+        /* @ref LLP 0001#3.4 — the inner bound lets Clang unroll four moves.
+         * Each move can read the register just written by its predecessor. */
+        do {
+            for (unsigned count = 0; count < 4; ++count) {
+                regs[ip[1]] = regs[ip[2]];
+                ip += OP_LEN_MOV;
+                if (*ip != OP_MOV) break;
+            }
+        } while (*ip == OP_MOV);
+        NEXT_AT(ip);
+#else
+        regs[ip[1]] = regs[ip[2]];
+        NEXT_AT(ip + OP_LEN_MOV);
+#endif
+    }
     OP_LABEL(OP_LOAD_UNDEF, load_undef) { regs[ip[1]] = ETAG_UNDEFINED; NEXT_AT(ip + OP_LEN_LOAD_UNDEF); }
     OP_LABEL(OP_LOAD_NULL, load_null) { regs[ip[1]] = ETAG_NULL; NEXT_AT(ip + OP_LEN_LOAD_NULL); }
     OP_LABEL(OP_LOAD_TRUE, load_true) { regs[ip[1]] = ETAG_TRUE; NEXT_AT(ip + OP_LEN_LOAD_TRUE); }

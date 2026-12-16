@@ -2,6 +2,44 @@ use super::*;
 use crate::vm::VmConfig;
 use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 
+#[test]
+fn adjacent_moves_read_prior_writes_and_allow_an_interior_jump_target() {
+    // @ref LLP 0001#3.4 — entering a run in the middle must preserve earlier registers.
+    for skip in 0_u8..=9 {
+        let mut m = ModuleBuilder::new();
+        let name_str = m.intern_string("main");
+        let mut code = Emitter::new();
+        for r in 0..=9 {
+            code.emit_u8_i32(Opcode::LoadI32, r, 30 + i32::from(r));
+        }
+        let offset = Opcode::Jmp8.byte_len() + usize::from(skip) * Opcode::Mov.byte_len();
+        code.emit_u8(Opcode::Jmp8, u8::try_from(offset).unwrap());
+        for dst in 1..=9 {
+            code.emit_u8_u8(Opcode::Mov, dst, dst - 1);
+        }
+        code.emit_u8(Opcode::Ret, 9);
+        let entry = m.add_function(FuncBuild {
+            name_str,
+            num_regs: 10,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: code.finish(),
+            handlers: vec![],
+        });
+        m.set_entry(u32::from(entry));
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 1,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let value = vm.run_module(m.finish()).unwrap();
+        assert_eq!(value.as_f64(), Some(30.0 + f64::from(skip)));
+        assert_eq!(vm.fuel_spent(), 0);
+    }
+}
+
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
 #[test]
 fn shared_closure_entry_keeps_arguments_receivers_and_pauses() {
