@@ -98,3 +98,70 @@ fn proxy_over_an_expensive_native_resumes_like_a_direct_call() {
     assert_eq!(runs[0], runs[1]);
     assert!(runs[0][0].2 < runs[0][1].2, "the match must pause and retry: {runs:?}");
 }
+
+// @ref LLP 0001#8 — each forwarded closure has a charged, resumable entry.
+#[test]
+fn cold_and_warm_call_entries_preserve_the_caller() {
+    let ibc = compile_ts(r#"
+        function Parent(x) { console.log("enter"); this.x = x; }
+        Parent.prototype.read = function () { return this.x; };
+        function Child(x) { Child.alias.call(this, x); }
+        Child.alias = Parent;
+        Child.prototype = Parent.prototype;
+        function get() { return new Child(3).read(); }
+        console.log(get(), get());
+    "#);
+    let dir = TempDir::new("forwarded_call");
+    let bin = compile_native(&dir, &ibc);
+    // Each get enters get, Child, Parent and read. The final unit pauses at entry.
+    let finished = ("enter\nenter\n3 3".to_owned(), true, Some(8));
+    for gc in [false, true] {
+        assert_eq!(interpret(&ibc, None, gc), finished);
+        assert_eq!(run_native(&bin, &[], gc), finished);
+        for grant in 1..=9 {
+            let expected = interpret(&ibc, Some(grant), gc);
+            // Slow constructors can finish nested work before reporting exhaustion.
+            // Compare the effects under the same allocation policy.
+            assert_eq!(expected.1, grant > 8, "grant={grant} gc={gc}");
+            assert_eq!(run_native(&bin, &["--fuel", &grant.to_string()], gc), expected, "grant={grant} gc={gc}");
+        }
+        for step in ["1", "2", "7"] {
+            assert_eq!(run_native(&bin, &["--step-fuel", step], gc), finished, "step={step} gc={gc}");
+        }
+    }
+}
+
+#[test]
+fn forwarded_call_past_the_native_helper_depth_limit_still_costs_one_tick() {
+    let ibc = compile_ts(r#"
+        function value() { return 1; }
+        function deep(n) {
+            if (n === 0) return value.call(null);
+            return deep(n - 1) + 1;
+        }
+        console.log(deep(70));
+    "#);
+    let dir = TempDir::new("deep_call");
+    let bin = compile_native(&dir, &ibc);
+    // 71 recursive entries and one forwarded call, beyond the helper cutoff of 64.
+    let finished = ("71".to_owned(), true, Some(72));
+    assert_eq!(interpret(&ibc, None, false), finished);
+    assert_eq!(run_native(&bin, &[], false), finished);
+    assert_eq!(run_native(&bin, &["--fuel", "73"], false), finished);
+}
+
+#[test]
+fn forwarded_entry_stops_before_the_first_effect() {
+    let ibc = compile_ts(r#"
+        function f(x) { console.log("entered"); return x; }
+        console.log(f.call(null, 42));
+    "#);
+    let dir = TempDir::new("call_effect");
+    let bin = compile_native(&dir, &ibc);
+    let stopped = (String::new(), false, None);
+    let finished = ("entered\n42".to_owned(), true, Some(1));
+    assert_eq!(interpret(&ibc, Some(1), false), stopped);
+    assert_eq!(run_native(&bin, &["--fuel", "1"], false), stopped);
+    assert_eq!(run_native(&bin, &["--fuel", "2"], false), finished);
+    assert_eq!(run_native(&bin, &["--step-fuel", "1"], true), finished);
+}

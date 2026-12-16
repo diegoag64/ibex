@@ -21,6 +21,21 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
         uint64_t cw0;
         memcpy(&cw0, cl, 8);
         uint32_t kind = (uint32_t)cw0 & 0xffu;
+        // @ref LLP 0004#settled-decisions-post-blind-panel — preserve the actual call
+        // continuation and charge entry even past the generic forwarder’s depth limit.
+        if (kind == CELL_NATIVE_FN && (cw0 >> 32) == BID_FUNCTION_CALL
+            && forwarded_closure_id(vm, tv) != UINT32_MAX) {
+            cv = tv;
+            cl = cage + (uint32_t)cv;
+            memcpy(&cw0, cl, 8);
+            kind = CELL_CLOSURE;
+            tv = argc ? (reg_args ? a0 : args[0]) : ETAG_UNDEFINED;
+            if (argc) {
+                --argc;
+                if (reg_args) a0 = a1;
+                else ++args;
+            }
+        }
         if (__builtin_expect(kind == CELL_CLOSURE, 1)) {
             uint32_t cl_mod;
             memcpy(&cl_mod, cl + 20, 4);
@@ -404,12 +419,17 @@ int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, ui
         cv, tv, ETAG_UNDEFINED, ETAG_UNDEFINED, args, AOT_SITE_X(site), AOT_SITE_DST(site), 0, 0, out_ret);
 }
 
-/* The last resort of an inline call site, which already tried closures and native leaves. Only a
- * Proxy needs the site, to push its trap's frame. */
+/* The last resort of an inline call site, which already tried closures and native leaves. A Proxy trap
+ * or a forwarded .call needs the site to push a resumable frame. */
 int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
     const uint64_t *args, uint64_t site, uint64_t *out_ret) {
-    if ((cv & PTAG_MASK) == PTAG_OBJECT && vm->cage_base[(uint32_t)cv] == CELL_PROXY)
-        return ibex_aot_compact_call_noleaf(vm, fp, cv, tv, args, site, out_ret);
+    if ((cv & PTAG_MASK) == PTAG_OBJECT) {
+        uint64_t header;
+        memcpy(&header, vm->cage_base + (uint32_t)cv, 8);
+        if ((uint8_t)header == CELL_PROXY || ((uint8_t)header == CELL_NATIVE_FN
+            && (header >> 32) == BID_FUNCTION_CALL && forwarded_closure_id(vm, tv) != UINT32_MAX))
+            return ibex_aot_compact_call_noleaf(vm, fp, cv, tv, args, site, out_ret);
+    }
     *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, args, AOT_SITE_X(site));
     return vm->status;
 }
