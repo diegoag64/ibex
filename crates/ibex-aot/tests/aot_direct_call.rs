@@ -710,6 +710,7 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
         unique_fn_by_name: &Default::default(),
         unique_ctor_by_name: &Default::default(),
         upval_fn_hints: &Default::default(),
+        word_calls: &[],
         num_leaves: &[],
         numeric_twins: &[],
         selective_mode: false,
