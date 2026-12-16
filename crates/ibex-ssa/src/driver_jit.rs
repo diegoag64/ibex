@@ -23,6 +23,8 @@ const SLAB_GRANULARITY: usize = 64 * 1024;
 
 #[cfg(unix)]
 mod os_mem;
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub(crate) use os_mem::same_publication_span;
 
 #[cfg(unix)]
 mod slabs;
@@ -165,7 +167,6 @@ impl JitEngine {
         #[cfg(all(unix, target_arch = "x86_64"))]
         self.paired.reclaim();
     }
-
 
 }
 

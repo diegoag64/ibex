@@ -23,37 +23,45 @@ pub(crate) struct Project {
 // snapshot can observe them even without a direct use. Check the actual
 // consumers of each map because several guards can share a snapshot.
 pub(super) fn private(h: &HirFunction, region: &[&HirInst], hidden: &[ValId]) -> bool {
+    // @ref LLP 0032.002#2.4 — filter repeated membership checks while
+    // retaining exact SSA identities for colliding bits.
+    let bit = |v: ValId| 1u64.rotate_left(v.0);
+    let (region_mask, hidden_mask) = if std::env::var_os("IBEX_JIT_NO_PRIVATE_USE_INDEX").is_some()
+    {
+        (u64::MAX, u64::MAX)
+    } else {
+        (
+            region.iter().fold(0, |mask, inst| mask | bit(inst.val)),
+            hidden.iter().fold(0, |mask, &v| mask | bit(v)),
+        )
+    };
+    let region = |v| region_mask & bit(v) != 0 && region.iter().any(|i| i.val == v);
+    let hidden = |v| hidden_mask & bit(v) != 0 && hidden.contains(&v);
     let needs = |id: u32| {
         h.deopts[id as usize]
             .reg_map
             .iter()
-            .any(|(_, v)| hidden.contains(v))
+            .any(|(_, v)| hidden(*v))
     };
     for inst in h.insts.iter().filter(|i| !i.dead) {
-        if region.iter().any(|i| i.val == inst.val) {
+        if region(inst.val) {
             continue;
         }
         let mut used = false;
-        inst.op.for_each_use(|v| used |= hidden.contains(&v));
+        inst.op.for_each_use(|v| used |= hidden(v));
         if used || crate::rules_phi::inst_deopt_id(&inst.op).is_some_and(needs) {
             return false;
         }
     }
     h.blocks.iter().all(|b| match &b.term {
-        Terminator::Return(v) => !hidden.contains(v),
-        Terminator::Jump { args, .. } => !args.iter().any(|v| hidden.contains(v)),
+        Terminator::Return(v) => !hidden(*v),
+        Terminator::Jump { args, .. } => !args.iter().any(|v| hidden(*v)),
         Terminator::Branch {
             cond,
             then_args,
             else_args,
             ..
-        } => {
-            !hidden.contains(cond)
-                && !then_args
-                    .iter()
-                    .chain(else_args)
-                    .any(|v| hidden.contains(v))
-        }
+        } => !hidden(*cond) && !then_args.iter().chain(else_args).any(|v| hidden(*v)),
         Terminator::Deopt { deopt } => !needs(*deopt),
     })
 }
@@ -370,4 +378,43 @@ impl Project {
             }
         }
     }
+}
+
+#[test]
+fn private_region_checks_external_operands_and_each_consumer_of_a_shared_snapshot() {
+    use crate::hir::{DeoptState, ValueType};
+
+    let mut h = HirFunction::new(0, 2, 0);
+    let bb = h.new_block(0);
+    let number = ValueType::UNBOXED_F64;
+    let input = h.emit(bb, 0, number, HirOp::ConstF64(1.0f64.to_bits()));
+    let value = h.emit(bb, 0, number, HirOp::F64Neg(input));
+    let deopt = h.add_deopt(DeoptState {
+        bc_pc: 0,
+        reg_map: vec![(1, value)],
+    });
+    let poll = |target_pc| HirOp::FuelCheck { target_pc, deopt };
+    let inside = h.emit(bb, 1, ValueType::ANY_TAGGED, poll(1));
+    for _ in 0..62 {
+        h.emit(bb, 1, number, HirOp::ConstF64(0));
+    }
+    let other = h.emit(bb, 1, number, HirOp::ConstF64(0));
+    let outside = h.emit(bb, 2, ValueType::ANY_TAGGED, poll(2));
+    assert_eq!(other.0, value.0 + 64);
+    assert_eq!(outside.0, inside.0 + 64);
+    h.emit(bb, 2, number, HirOp::F64Neg(other));
+    h.blocks[bb.0 as usize].term = Terminator::Return(input);
+    let can_hide = |h: &HirFunction| private(h, &[h.inst(value), h.inst(inside)], &[value]);
+
+    assert!(!can_hide(&h));
+    let outside_inst = h.val_to_inst[outside.0 as usize];
+    h.insts[outside_inst.0 as usize].dead = true;
+    assert!(can_hide(&h));
+    h.blocks[bb.0 as usize].term = Terminator::Deopt { deopt };
+    assert!(!can_hide(&h));
+    h.blocks[bb.0 as usize].term = Terminator::Return(value);
+    assert!(!can_hide(&h));
+    h.blocks[bb.0 as usize].term = Terminator::Return(input);
+    h.emit(bb, 2, number, HirOp::F64Neg(value));
+    assert!(!can_hide(&h));
 }

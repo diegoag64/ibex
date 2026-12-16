@@ -3,6 +3,8 @@
 //! outcomes, local calls, recovery entries and literals before publication.
 use std::cmp::Reverse;
 
+const BLOCK_STRIDE: usize = 16;
+
 pub(crate) const MIN_HOT: usize = 8 * 1024;
 pub(crate) const MAX_CODE: usize = 512 * 1024;
 
@@ -195,28 +197,75 @@ impl Plan {
         self.blocks.iter().map(|b| b.start)
     }
 
-    fn block(&self, offset: usize) -> Option<usize> {
-        if offset >= self.hot {
-            None
-        } else {
-            self.blocks.binary_search_by_key(&offset, |b| b.start).ok()
+    // @ref LLP 0029#3.3 — resolve repeated original offsets within one small bucket.
+    fn block_index(&self, enabled: bool) -> Vec<u32> {
+        // The extra table is temporary and bounded to eight bytes per block.
+        if !enabled
+            || self.hot > MAX_CODE
+            || self.blocks.len() < 64
+            || self.hot.div_ceil(BLOCK_STRIDE) > 2 * self.blocks.len()
+        {
+            return Vec::new();
         }
+        let mut block = 0;
+        (0..self.hot)
+            .step_by(BLOCK_STRIDE)
+            .map(|p| {
+                while block + 1 < self.blocks.len() && self.blocks[block + 1].start <= p {
+                    block += 1;
+                }
+                // Every block covers at least one byte, and hot is bounded by MAX_CODE.
+                block as u32
+            })
+            .collect()
+    }
+
+    fn containing(&self, offset: usize, index: &[u32]) -> Option<usize> {
+        if offset >= self.hot {
+            return None;
+        }
+        if index.is_empty() {
+            return self
+                .blocks
+                .partition_point(|b| b.start <= offset)
+                .checked_sub(1);
+        }
+        let mut block = index[offset / BLOCK_STRIDE] as usize;
+        while block + 1 < self.blocks.len() && self.blocks[block + 1].start <= offset {
+            block += 1;
+        }
+        Some(block)
+    }
+
+    fn block(&self, offset: usize, index: &[u32]) -> Option<usize> {
+        if offset >= self.hot {
+            return None;
+        }
+        if index.is_empty() {
+            return self.blocks.binary_search_by_key(&offset, |b| b.start).ok();
+        }
+        let block = self.containing(offset, index)?;
+        (self.blocks[block].start == offset).then_some(block)
     }
 
     // Reconstruct edge traffic from entry counters. Exact observations on a
     // single-predecessor successor determine both arms of a conditional.
-    fn order(&self, counts: &[u32]) -> Option<Vec<usize>> {
+    fn order(&self, counts: &[u32], index: &[u32], sort_weights: bool) -> Option<Vec<usize>> {
         let block_count = self.blocks.len();
         if counts.len() != block_count {
             return None;
         }
+        // A stable weight sort benefits from recurring frequencies. Probe at
+        // most 64 bytes of counters before choosing it over the tuple sort.
+        let sample = &counts[..block_count.min(16)];
+        let sort_weights = sort_weights && sample.windows(2).any(|pair| pair[0] == pair[1]);
         let mut predecessors = vec![0usize; block_count];
         let mut destinations = Vec::with_capacity(block_count);
         // Cold branches and local calls can enter a hot block without going
         // through a hot predecessor. The function entry is also public.
         predecessors[0] = 1;
         for &(_, target) in &self.relative {
-            if let Some(block) = self.block(target) {
+            if let Some(block) = self.block(target, index) {
                 predecessors[block] += 1;
             }
         }
@@ -225,7 +274,7 @@ impl Plan {
                 .then_some(i + 1)
                 .filter(|&successor| successor < block_count);
             let jump = match b.ending {
-                End::Conditional(_, d) | End::Jump(d) => self.block(d),
+                End::Conditional(_, d) | End::Jump(d) => self.block(d, index),
                 _ => None,
             };
             for next in [fall, jump].into_iter().flatten() {
@@ -236,6 +285,9 @@ impl Plan {
         let mut edges = Vec::new();
         for (i, &(fall, jump)) in destinations.iter().enumerate() {
             let visits = counts[i];
+            if sort_weights && visits == 0 {
+                continue;
+            }
             let fall_count = match (self.blocks[i].ending, fall, jump) {
                 (End::Conditional(..), Some(fallthrough), _) if predecessors[fallthrough] == 1 => {
                     visits.min(counts[fallthrough])
@@ -247,7 +299,14 @@ impl Plan {
                 (_, Some(_), _) => visits,
                 _ => 0,
             };
-            for (target, weight) in [(fall, fall_count), (jump, visits - fall_count)] {
+            let jump_count = visits - fall_count;
+            let mut successors = [(fall, fall_count), (jump, jump_count)];
+            // @ref LLP 0029#3.3 — sources arrive in order. Visit equal-weight
+            // successors by destination before the stable sort by weight.
+            if sort_weights && fall_count == jump_count && jump < fall {
+                successors.swap(0, 1);
+            }
+            for (target, weight) in successors {
                 if let Some(target) = target
                     && weight > 0
                 {
@@ -255,7 +314,11 @@ impl Plan {
                 }
             }
         }
-        edges.sort_unstable();
+        if sort_weights {
+            edges.sort_by_key(|edge| edge.0);
+        } else {
+            edges.sort_unstable();
+        }
         let mut head = (0..block_count).collect::<Vec<_>>();
         let mut tail = head.clone();
         let mut next = vec![None; block_count];
@@ -275,8 +338,15 @@ impl Plan {
             head[last] = first;
         }
         let mut groups = Vec::new();
+        let mut cold = Vec::new();
         for (i, &h) in head.iter().enumerate() {
             if i != h {
+                continue;
+            }
+            // Zero-weight singleton groups follow every positive density
+            // in their original index order. The public entry stays first.
+            if sort_weights && i != 0 && counts[i] == 0 && next[i].is_none() {
+                cold.push(i);
                 continue;
             }
             let mut size = 0u64;
@@ -307,13 +377,20 @@ impl Plan {
                 p = next[i];
             }
         }
+        order.extend(cold);
         (order.len() == block_count && order.first() == Some(&0)).then_some(order)
     }
 
     // Prefer long contiguous paths over improving the unlikely side of a guard.
     pub(crate) fn place(&self, bytes: &[u8], counts: &[u32]) -> Option<Vec<u8>> {
-        let order = self.order(counts)?;
-        self.encode(bytes, &order)
+        let index = self.block_index(std::env::var_os("IBEX_JIT_NO_LAYOUT_INDEX").is_none());
+        self.place_with(bytes, counts, &index)
+    }
+
+    fn place_with(&self, bytes: &[u8], counts: &[u32], index: &[u32]) -> Option<Vec<u8>> {
+        let sort_weights = std::env::var_os("IBEX_JIT_NO_WEIGHT_SORT").is_none();
+        let order = self.order(counts, index, sort_weights)?;
+        self.encode(bytes, &order, index)
     }
 
     // Keep the original order in the short-lived counting image. Wide branches
@@ -323,6 +400,17 @@ impl Plan {
         bytes: &[u8],
         size: impl Fn(usize) -> usize,
         mark: impl Fn(usize, &mut Vec<u8>),
+    ) -> Option<Vec<u8>> {
+        let index = self.block_index(std::env::var_os("IBEX_JIT_NO_LAYOUT_INDEX").is_none());
+        self.mark_with(bytes, size, mark, &index)
+    }
+
+    fn mark_with(
+        &self,
+        bytes: &[u8],
+        size: impl Fn(usize) -> usize,
+        mark: impl Fn(usize, &mut Vec<u8>),
+        index: &[u32],
     ) -> Option<Vec<u8>> {
         let mut offsets = Vec::with_capacity(self.blocks.len());
         let mut total = 0usize;
@@ -342,10 +430,7 @@ impl Plan {
             if p >= self.hot {
                 return Some(hot_end + p - self.hot);
             }
-            let i = self
-                .blocks
-                .partition_point(|b| b.start <= p)
-                .checked_sub(1)?;
+            let i = self.containing(p, index)?;
             let b = self.blocks[i];
             if p == b.start && !operand {
                 return Some(offsets[i]);
@@ -393,11 +478,11 @@ struct Branch {
     short: bool,
 }
 impl Branch {
-    fn new(cc: Option<u8>, target: usize, plan: &Plan) -> Self {
+    fn new(cc: Option<u8>, target: usize, plan: &Plan, index: &[u32]) -> Self {
         Self {
             cc,
             target,
-            local: plan.block(target),
+            local: plan.block(target, index),
             short: false,
         }
     }
@@ -418,7 +503,7 @@ struct Span {
 }
 
 impl Plan {
-    fn spans(&self, order: &[usize]) -> Vec<Span> {
+    fn spans(&self, order: &[usize], index: &[u32]) -> Vec<Span> {
         let mut spans = Vec::with_capacity(order.len());
         for (pos, &i) in order.iter().enumerate() {
             let b = self.blocks[i];
@@ -429,17 +514,19 @@ impl Plan {
             let mut branches = [None, None];
             match b.ending {
                 End::Conditional(cc, d) if d == following => {
-                    branches[0] = Some(Branch::new(Some(cc ^ 1), b.end, self))
+                    branches[0] = Some(Branch::new(Some(cc ^ 1), b.end, self, index))
                 }
                 End::Conditional(cc, d) => {
-                    branches[0] = Some(Branch::new(Some(cc), d, self));
+                    branches[0] = Some(Branch::new(Some(cc), d, self, index));
                     if b.end != following {
-                        branches[1] = Some(Branch::new(None, b.end, self));
+                        branches[1] = Some(Branch::new(None, b.end, self, index));
                     }
                 }
-                End::Jump(d) if d != following => branches[0] = Some(Branch::new(None, d, self)),
+                End::Jump(d) if d != following => {
+                    branches[0] = Some(Branch::new(None, d, self, index))
+                }
                 End::Fall if b.end != following => {
-                    branches[0] = Some(Branch::new(None, b.end, self))
+                    branches[0] = Some(Branch::new(None, b.end, self, index))
                 }
                 _ => {}
             }
@@ -462,12 +549,12 @@ impl Plan {
         total
     }
 
-    fn encode(&self, bytes: &[u8], order: &[usize]) -> Option<Vec<u8>> {
-        let mut spans = self.spans(order);
+    fn encode(&self, bytes: &[u8], order: &[usize], index: &[u32]) -> Option<Vec<u8>> {
+        let mut spans = self.spans(order, index);
         let mut offsets = vec![0usize; order.len()];
         // Each shorter branch reduces all distances within the hot section.
-        loop {
-            self.positions(&spans, &mut offsets);
+        let total = loop {
+            let total = self.positions(&spans, &mut offsets);
             let mut changed = false;
             for s in &mut spans {
                 let b = self.blocks[s.block];
@@ -488,18 +575,16 @@ impl Plan {
                 }
             }
             if !changed {
-                break;
+                break total;
             }
-        }
-        let hot_end = self.positions(&spans, &mut offsets).next_multiple_of(16);
+        };
+        // The last pass changed no branch width. Its offsets are already final.
+        let hot_end = total.next_multiple_of(16);
         let address = |p: usize| -> Option<usize> {
             if p >= self.hot {
                 return Some(hot_end + p - self.hot);
             }
-            let i = self
-                .blocks
-                .partition_point(|b| b.start <= p)
-                .checked_sub(1)?;
+            let i = self.containing(p, index)?;
             let b = self.blocks[i];
             (p <= b.copy_end).then_some(offsets[i] + p - b.start)
         };
@@ -541,5 +626,7 @@ impl Plan {
     }
 }
 
+#[cfg(test)]
+mod lookup_tests;
 #[cfg(test)]
 mod tests;
