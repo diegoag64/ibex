@@ -56,6 +56,21 @@ fn page_span(bytes: usize, page_size: usize) -> Option<usize> {
     bytes.max(1).checked_next_multiple_of(page_size)
 }
 
+// @ref LLP 0029#3.3 — spread entry points across cache lines without
+// changing the pages owned by each image. Sub-line bodies would all
+// land on the same last line, so leave those at the page boundary.
+fn entry_offset(bytes: usize, span: usize) -> usize {
+    const LINE: usize = 64;
+    if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && bytes >= LINE
+        && std::env::var_os("IBEX_JIT_NO_ENTRY_OFFSET").is_none()
+    {
+        (span - bytes) & !(LINE - 1)
+    } else {
+        0
+    }
+}
+
 impl ExecSlab {
     pub fn allocation_size(min_cap: usize) -> Option<usize> {
         page_span(min_cap.max(super::SLAB_GRANULARITY), host_page_size()?)
@@ -103,7 +118,11 @@ impl ExecSlab {
         if self.used.checked_add(need)? > self.len {
             return None;
         }
-        let dst = unsafe { self.ptr.add(self.used) };
+        let offset = entry_offset(code.len(), need);
+        // SAFETY: this fresh page range fits the slab and the offset is
+        // bounded by its trailing space. Move code and literals together.
+        let start = unsafe { self.ptr.add(self.used) };
+        let dst = unsafe { start.add(offset) };
         #[cfg(target_os = "macos")]
         unsafe {
             pthread_jit_write_protect_np(0);
@@ -114,7 +133,7 @@ impl ExecSlab {
         #[cfg(not(target_os = "macos"))]
         unsafe {
             core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-            if mprotect(dst as *mut c_void, need, PROT_READ | PROT_EXEC) != 0 {
+            if mprotect(start as *mut c_void, need, PROT_READ | PROT_EXEC) != 0 {
                 return None;
             }
         }
@@ -151,6 +170,43 @@ mod tests {
         let page = host_page_size().unwrap();
         assert_eq!(ExecSlab::allocation_size(usize::MAX), None);
         assert!(ExecSlab::allocation_size(1).unwrap().is_multiple_of(page));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn shifted_entries_reach_their_own_literals_across_page_boundaries() {
+        let page = host_page_size().unwrap();
+        let mut slab = ExecSlab::alloc_empty(12 * page).unwrap();
+        let mut published = Vec::new();
+        let mut used = 0;
+        for len in [63, 64, 65, page - 64, page - 1, page, page + 1, 2 * page] {
+            // mov eax, [rip + displacement]; ret. The last four bytes
+            // distinguish this image from its neighbors.
+            let mut code = vec![0x90; len];
+            code[..2].copy_from_slice(&[0x8b, 0x05]);
+            code[2..6].copy_from_slice(&((len - 10) as i32).to_le_bytes());
+            code[6] = 0xc3;
+            code[len - 4..].copy_from_slice(&(len as u32).to_le_bytes());
+            let entry = slab.try_publish_pages(&code).unwrap();
+            let start = slab.ptr as usize + used;
+            used += len.next_multiple_of(page);
+            let end = slab.ptr as usize + used;
+            assert_eq!(slab.used, used);
+            assert!((entry as usize).is_multiple_of(64));
+            assert!(start <= entry as usize && entry as usize + len <= end);
+            if len < 64 || std::env::var_os("IBEX_JIT_NO_ENTRY_OFFSET").is_some() {
+                assert_eq!(entry as usize, start);
+            } else {
+                assert!(end - (entry as usize + len) < 64);
+            }
+            published.push((entry, len));
+        }
+        for (entry, len) in published {
+            // SAFETY: the live slab owns these leaf functions, which read
+            // no arguments and return their embedded u32 in EAX.
+            let read: unsafe extern "C" fn() -> u32 = unsafe { core::mem::transmute(entry) };
+            assert_eq!(unsafe { read() }, len as u32);
+        }
     }
 
     #[test]
