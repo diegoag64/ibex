@@ -2,7 +2,7 @@
 
 December 16, 2026. Seven engines ran 13 project applications and four additional library workloads. Five engines also ran with their native JIT enabled. All scored timings passed an output check on every iteration.
 
-The current JIT-less Ibex release delivers **43.6–43.9% more throughput** than the original interpreter on the 13 applications across three M6 minis. [Latest release comparison](#string-comparison-closure-captures-and-register-frames)
+The JIT-less Ibex release at `3156ce02` delivers **43.9–44.6% more throughput** than the original interpreter on the 13 applications across three M6 minis. [Latest release comparison](#release-including-the-short-record-json-parser)
 
 ## Interpreter and JIT throughput
 
@@ -204,6 +204,18 @@ A compile-time tag assertion invalidated one function's C profile in the first r
 Hono performed 1.95 million Map.values steps and reached a property read immediately after 1.88 million successful iterator steps. Direct dispatch to the property read slowed suite throughput on all three minis. The combined compiler experiment changed the bytecode for all 17 fixtures and increased the median CPU cost of compiling the full corpus by 2.4% over eight paired rounds. [Timings, profiles, source changes and output checks](results-jitless-m6-strings-captures.json)
 
 The macOS arm64 JIT-less interpreter now expands validated groups of four object, cell and small-integer captures together. The 13-app interval for mini D included equal throughput. All three ordinary-release intervals also included equal throughput. On the 450b the Linux interpreter and JIT both produced identical dispatcher inputs before and after the Mac change.
+
+#### Release including the short-record JSON parser
+
+The 450b JSON parser change landed during the capture trial. We built the combined revision (`3156ce02`) and the JSON-only revision (`097012bb`) and compared them with the previously timed capture release and original interpreter. All 3,744 launches passed. Ratios cover the same 13 applications with 24 paired rounds per mini.
+
+| Combined release relative to | Mini D | Mini E | Mini F |
+| --- | ---: | ---: | ---: |
+| Original interpreter | 1.439× (1.431–1.445) | 1.446× (1.443–1.448) | 1.444× (1.442–1.446) |
+| JSON parser alone | 1.002× (0.999–1.005) | 1.003× (1.000–1.005) | 1.006× (1.003–1.009) |
+| Vector captures alone | 1.003× (0.998–1.007) | 1.006× (1.003–1.008) | 1.006× (1.002–1.010) |
+
+The combined binary passed 83 conformance cases in both ordinary and GC-stress modes, 107 active Test262 cases and all five library suites. [Application timings, build hashes and checks](results-jitless-m6-strings-captures.json)
 
 ## Earlier interpreter and AOT measurements
 
