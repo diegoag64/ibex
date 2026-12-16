@@ -2,6 +2,7 @@
 
 export function init(host, handle) {
   const {Date, ReadableStream, URL} = globalThis;
+  const dateNow = Date.now;
   const { Buffer, EventEmitter, normEnc, modules, getOsInfo } = handle._ctx;
 
   // @ref LLP 0019.003#31-paths — both dialects are lexical on every host.
@@ -892,7 +893,7 @@ export function init(host, handle) {
   function timestamp(value) {
     if (value instanceof Date) return value.getTime() / 1000;
     if (typeof value === "string" && !Number.isNaN(Number(value))) return Number(value);
-    if (typeof value === "number" && Number.isFinite(value)) return value < 0 ? Date.now() / 1000 : value;
+    if (typeof value === "number" && Number.isFinite(value)) return value < 0 ? dateNow() / 1000 : value;
     throw invalidType("time","an instance of Date or an Time in seconds");
   }
   fsMod._toUnixTimestamp = timestamp;

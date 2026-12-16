@@ -2,6 +2,7 @@
 // Restore descriptors in reverse order, including stacked and inherited methods.
 export function init(host) {
   const NativeDate = Date;
+  let datePrototype;
   let ctx, signalTimeout = AbortSignal.timeout;
   // Select the clock privately. AbortSignal itself stays frozen in lockdown.
   Object.defineProperty(AbortSignal,"timeout",{configurable:true,get:() => signalTimeout});
@@ -95,7 +96,7 @@ export function init(host) {
       if (!new.target) return new NativeDate(clock.now).toString();
       return Reflect.construct(NativeDate,args.length ? args : [clock.now],new.target);
     }
-    Date.prototype = NativeDate.prototype;
+    Date.prototype = datePrototype;
     Object.defineProperties(Date,{
       length:{value:7,configurable:true},
       now:{value:() => clock.now,configurable:true,writable:true},
@@ -330,6 +331,8 @@ export function init(host) {
   }
   host.installMocks = context => {
     ctx = context;
+    // Keep instanceof working across a clock swap in a source realm.
+    datePrototype = Date.prototype;
     signalTimeout = timeoutFor(ctx.modules["node:timers"].setTimeout,false);
     ctx.mockTracker = () => new MockTracker();
   };

@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — install language
 // methods before lockdown in the CLI and in standalone script contexts.
-export function init(isNativeError) {
+export function init(isNativeError, source) {
   if (isNativeError && Object.isExtensible(Error) && Error.isError === undefined) {
     const methods = {isError(value) { return isNativeError(value); }};
     Object.defineProperty(Error,"isError",{value:methods.isError,writable:true,configurable:true});
@@ -27,6 +27,37 @@ export function init(isNativeError) {
     };
     Object.defineProperty(RegExp,"escape",{value:methods.escape,writable:true,configurable:true});
   }
+  installArrayFromAsync();
+  if (source) return sourceBindings();
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — renderers and
+// test clocks instrument reads of time and randomness in their own realm.
+function sourceBindings() {
+  const NativeDate = globalThis.Date;
+  function Date(...args) {
+    if (!new.target) return NativeDate();
+    return Reflect.construct(NativeDate,args,new.target);
+  }
+  const props = Object.getOwnPropertyDescriptors(NativeDate);
+  // Keep the native prototype in the chain for clocks and host APIs
+  // which already captured it. Reflective tools also need own methods.
+  const methods = Object.getOwnPropertyDescriptors(NativeDate.prototype);
+  methods.constructor.value = Date;
+  props.prototype.value = Object.create(NativeDate.prototype,methods);
+  Object.defineProperties(Date,props);
+
+  // Other math methods are also used by the host shims. Leave their
+  // descriptors protected while allowing a recorder to wrap random.
+  const math = Object.getOwnPropertyDescriptors(Math);
+  for (const key of Reflect.ownKeys(math)) {
+    if (key !== "random") math[key].writable = math[key].configurable = false;
+  }
+  const crypto = typeof Crypto === "function" ? Object.create(Crypto.prototype) : undefined;
+  return {Date, Math:Object.create(Object.prototype,math), crypto};
+}
+
+function installArrayFromAsync() {
   // @ref LLP 0019.003#47-node-and-web-streams — install before the CLI freezes Array.
   if (!Object.isExtensible(Array) || Array.fromAsync !== undefined) return;
   const object = v => v !== null && (typeof v === "object" || typeof v === "function");

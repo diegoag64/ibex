@@ -776,20 +776,22 @@ impl Inspector<'_> {
             (obj.header.extra, obj.proto)
         };
 
-        // Date objects (inertly read internal timestamp slot `\0@date_ms`).
-        if !proto.is_null()
-            && proto == self.vm.roots.intrinsics.date_proto
-            && let Some(ms_atom) = self.vm.roots.atoms.lookup_internal("\0@date_ms")
-            && let Some(ms_val) = read_data_prop_inert(self.vm, v, ms_atom)
-            && let Some(ms) = ms_val.as_f64()
-        {
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — dates from
+        // a source realm or subclass need not use the intrinsic prototype.
+        if let Some(ms) = crate::date::read_own_date_ms(self.vm, v) {
             let text = self
                 .vm
                 .subsystems
                 .date
                 .and_then(|h| (h.format_iso)(ms))
                 .unwrap_or_else(|| "Invalid Date".into());
-            return self.paint(MAGENTA, &text);
+            let name = self.object_tag_prefix(proto);
+            let stamp = self.paint(MAGENTA, &text);
+            return if name.is_empty() || name == "Date" {
+                stamp
+            } else {
+                format!("{name} {stamp}")
+            };
         }
 
         // Error objects: prefer inert `.stack` when present.
@@ -919,7 +921,20 @@ impl Inspector<'_> {
             let cptr = ctor.as_ptr().unwrap();
             let chdr = unsafe { *(self.vm.heap.ptr_to_raw(cptr) as *const CellHeader) };
             let name = match chdr.kind() {
-                Some(CellKind::Closure) => self.closure_name(cptr),
+                Some(CellKind::Closure) => {
+                    // Clock wrappers can copy Date's name onto a function
+                    // with a different source name. Never invoke a getter.
+                    let props = crate::object_es2024::aux_props_of(self.vm, cptr);
+                    if !props.is_null()
+                        && let Some(atom) = self.vm.roots.atoms.lookup("name")
+                        && let Some(v) = read_data_prop_inert(self.vm, Value::from_object(props), atom)
+                        && v.is_string()
+                    {
+                        unsafe { heap_string_to_rust(&self.vm.heap, v.as_ptr().unwrap()) }
+                    } else {
+                        self.closure_name(cptr)
+                    }
+                }
                 Some(CellKind::NativeFn) => {
                     let np = unsafe {
                         (*(self.vm.heap.ptr_to_raw(cptr) as *const NativeFnCell)).name_str

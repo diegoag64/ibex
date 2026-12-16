@@ -1,6 +1,8 @@
 // @ref LLP 0019.003#5-http-server — shared by the HTTP/1 client and server.
 // Only the standalone network profile installs the HTTP message constructors.
 export function init(host, handle) {
+  // Keep automatic HTTP dates independent of application clock hooks.
+  const utcString = globalThis.Date.prototype.toUTCString;
   const ctx = handle._ctx;
   const {Date} = globalThis;
   const {EventEmitter, Readable, Writable, Buffer, modules, proc} = ctx;
@@ -742,7 +744,7 @@ export function init(host, handle) {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
       const pairs = this._headerPairs(this._server?._uniqueHeaders);
-      if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", new Date().toUTCString()]);
+      if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", utcString.call(new Date())]);
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
       const implicit = this._hasBody && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding");
       const knownLength = implicit && !this._removedLength && this._endBytes !== undefined && !this.hasHeader("trailer");

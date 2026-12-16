@@ -1386,7 +1386,7 @@ fn node_stack_formatter_and_frame_exclusion() {
 const original = Error.prepareStackTrace;
 assert.equal(typeof original, "function");
 assert.equal(Error.stackTraceLimit, 10);
-assert(Object.isFrozen(Error));
+assert([Error,Date,Date.prototype,Math].every(value => Object.isFrozen(value)));
 assert.throws(() => { Error.captureStackTrace = () => {}; }, TypeError);
 Error.stackTraceLimit = 2;
 function inner() {

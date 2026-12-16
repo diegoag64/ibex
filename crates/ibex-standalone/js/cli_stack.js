@@ -1,7 +1,7 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — collect immutable frame
 // information at capture time and run the application's formatter on first read.
-export function init(callSites, ...constructors) {
-  installQuotaError();
+export function init(callSites, webcrypto, ...constructors) {
+  installQuotaError(webcrypto);
   if (Object.isFrozen(Error)) return;
   const define = Object.defineProperty;
   const apply = Reflect.apply;
@@ -141,7 +141,7 @@ function installSourceErrors(constructors) {
 
 // @ref LLP 0019.003#32-binary-data — specialize the Web Crypto quota
 // exception before lockdown. A DOMException with the same name stays plain.
-function installQuotaError() {
+function installQuotaError(webcrypto) {
   const details = new WeakMap();
   function read(options, key) {
     if (options == null || !(key in options)) return null;
@@ -173,13 +173,25 @@ function installQuotaError() {
   Object.defineProperty(globalThis, "QuotaExceededError", {value:QuotaExceededError, writable:true, configurable:true});
   if (typeof Crypto !== "function") return;
   const provider = globalThis.crypto, original = Crypto.prototype.getRandomValues;
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — only this VM's
+  // public receiver delegates to the private, branded Web Crypto object.
+  if (webcrypto) {
+    const proto = Crypto.prototype;
+    const uuid = proto.randomUUID, subtle = Object.getOwnPropertyDescriptor(proto,"subtle").get;
+    const methods = {
+      randomUUID() { return uuid.call(this === webcrypto ? provider : this); },
+      get subtle() { return subtle.call(this === webcrypto ? provider : this); },
+    };
+    Object.defineProperty(proto,"randomUUID",{value:methods.randomUUID});
+    Object.defineProperty(proto,"subtle",{get:Object.getOwnPropertyDescriptor(methods,"subtle").get});
+  }
   const methods = {
     getRandomValues(typedArray) {
-      if (this !== provider)
+      if (this !== provider && !(webcrypto && this === webcrypto))
         throw Object.assign(new TypeError('Value of "this" must be of type Crypto'), {code:"ERR_INVALID_THIS"});
       if (!arguments.length)
         throw Object.assign(new TypeError("Failed to execute 'getRandomValues' on 'Crypto': 1 argument required, but only 0 present."), {code:"ERR_MISSING_ARGS"});
-      try { return original.call(this, typedArray); }
+      try { return original.call(provider, typedArray); }
       catch (err) {
         if (err instanceof DOMException && err.name === "QuotaExceededError")
           throw new QuotaExceededError("The requested length exceeds 65,536 bytes");

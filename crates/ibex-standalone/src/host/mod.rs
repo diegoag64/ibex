@@ -893,10 +893,6 @@ fn install_cli_host_inner(
     // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
     if standalone {
         strings::install(vm, mod_id)?;
-        let is_error = alloc_external_native_fn(vm, "isError", mod_id, proc_ops::OP_NATIVE_ERROR)
-            .map_err(|_| VmError::OutOfMemory)?;
-        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intrinsics.ibc")),
-            &[Value::from_object(is_error)])?;
         #[cfg(feature = "intl")]
         {
             let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
@@ -928,15 +924,15 @@ fn install_cli_host_inner(
         let mocks = include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_mock.ibc"));
         run_shim_init(vm, mocks, &[vm.root_at(r_b)]).inspect_err(|_| vm.pop_roots(r_b))?;
     }
-    let errors = if standalone {
-        proc_ops::install_stack(vm, mod_id, source && lockdown).inspect_err(|_| vm.pop_roots(r_b))?
+    let bindings = if standalone {
+        proc_ops::install_intrinsics(vm, mod_id, source && lockdown).inspect_err(|_| vm.pop_roots(r_b))?
     } else {
         Vec::new()
     };
     if lockdown {
         ibex_web_core::lockdown_web_core(vm);
-        // Preserve the immutable global bindings in the source profile.
-        for (name, root) in errors {
+        // Publish only after the originals have been hardened.
+        for (name, root) in bindings {
             let atom = vm.roots.atoms.intern(name);
             let global = vm.roots.intrinsics.global_obj;
             let attrs = ibex_vm::shape::PROP_FROZEN_HIDDEN;

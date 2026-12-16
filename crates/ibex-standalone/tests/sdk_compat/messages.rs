@@ -134,6 +134,58 @@ if (!parentPort) {
     );
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — keep instrumentation
+// local to one source VM, including the node:crypto and global alias.
+#[cfg(all(feature = "workers", feature = "crypto"))]
+#[test]
+fn source_clock_and_random_hooks_are_private_to_each_worker() {
+    check_source(
+        "clock-worker.mjs",
+        r#"import assert from "node:assert/strict";
+import {Worker,isMainThread,parentPort} from "node:worker_threads";
+import {webcrypto,subtle} from "node:crypto";
+assert.equal(crypto,webcrypto);
+assert.equal(subtle,crypto.subtle);
+assert(crypto instanceof Crypto);
+const receiver = Object.create(Crypto.prototype);
+assert.throws(() => receiver.randomUUID(), TypeError);
+assert.throws(() => receiver.getRandomValues(new Uint8Array(3)), TypeError);
+assert.throws(() => receiver.subtle, TypeError);
+if (isMainThread) {
+  const fill = crypto.getRandomValues;
+  const uuid = crypto.randomUUID;
+  let reads = 0;
+  crypto.getRandomValues = function(view) { reads++; return fill.call(this,view); };
+  crypto.randomUUID = function() { reads++; return uuid.call(this); };
+  const a = new Uint8Array(4);
+  assert.equal(webcrypto.getRandomValues(a),a);
+  assert.equal(webcrypto.randomUUID().length,36);
+  Math.random = () => 2;
+  Date.now = () => 0;
+  const w = new Worker(new URL(import.meta.url));
+  const stamp = await new Promise((resolve,reject) => {
+    w.once("error",reject);
+    w.once("message",resolve);
+  });
+  assert(stamp instanceof Date);
+  assert.equal(stamp.getTime(),123);
+  assert.equal(reads,2);
+  delete crypto.getRandomValues;
+  delete crypto.randomUUID;
+  assert.equal(crypto.getRandomValues,fill);
+  assert.equal(crypto.randomUUID,uuid);
+  console.log("isolated");
+} else {
+  assert(Math.random() < 1);
+  assert(Date.now() > 0);
+  assert.equal(Object.hasOwn(crypto,"getRandomValues"),false);
+  assert.equal(Object.hasOwn(crypto,"randomUUID"),false);
+  parentPort.postMessage(new Date(123));
+}"#,
+        "isolated\n",
+    );
+}
+
 #[cfg(feature = "workers")]
 #[test]
 fn worker_startup_and_exit_errors_reach_the_parent_in_order() {

@@ -3,7 +3,7 @@
 export function init(host, handle) {
   const {EventEmitter, iterateEvents, modules, proc} = handle._ctx;
   const argumentTypeError = (...args) => handle._ctx.argumentTypeError(...args);
-  const {Date} = globalThis;
+  const now = Date.now;
   const invalid = name => Object.assign(new TypeError("Invalid " + name), {code:"ERR_INVALID_ARG_VALUE"});
   const range = (name, description, n) => Object.assign(new RangeError(
     'The value of "' + name + '" is out of range. It must be ' + description + '. Received ' + n
@@ -80,8 +80,8 @@ export function init(host, handle) {
     get columns() { return this.output?.columns || Infinity; }
     _readLines(text) {
       if (!text || this.closed) return;
-      let start = this._cr !== null && text[0] === "\n" && Date.now() - this._cr <= this.crlfDelay ? 1 : 0;
-      this._cr = text.endsWith("\r") ? Date.now() : null;
+      let start = this._cr !== null && text[0] === "\n" && now() - this._cr <= this.crlfDelay ? 1 : 0;
+      this._cr = text.endsWith("\r") ? now() : null;
       // Keep the scan local so a line listener can synchronously write again.
       const boundaries = /\r\n|[\r\n\u2028\u2029]/g;
       boundaries.lastIndex = start;
@@ -299,9 +299,9 @@ export function init(host, handle) {
       const {line, cursor} = this;
       const repeat = this._tab;
       this._tab = name === "tab";
-      const skip = this._cr !== null && Date.now() - this._cr <= this.crlfDelay;
+      const skip = this._cr !== null && now() - this._cr <= this.crlfDelay;
       this._cr = null;
-      if (name === "return") { this._cr = Date.now(); return this._accept(); }
+      if (name === "return") { this._cr = now(); return this._accept(); }
       if (name === "enter") { if (!skip) this._accept(); return; }
       if (ctrl && name === "c") { if (!this.emit("SIGINT")) this.close(); return; }
       if (ctrl && name === "d" && !line) return this.close();

@@ -13,17 +13,36 @@ use std::io::{self, IsTerminal, Read, Write};
 #[cfg(unix)]
 use std::sync::Mutex;
 
-/// @ref LLP 0019.003#3-built-in-identity-and-discovery — use the same
-/// native entry points for application-owned error constructors. Keep them
-/// rooted with the other bootstrap values until the host publishes them.
-pub(super) fn install_stack(
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — root the
+/// application's objects alongside the other bootstrap values until
+/// the host freezes the originals. Keep the native error entry points.
+pub(super) fn install_intrinsics(
     vm: &mut Vm,
     module: u16,
-    source_errors: bool,
+    source: bool,
 ) -> Result<Vec<(&'static str, usize)>, VmError> {
     use ibex_vm::builtin_ids::BuiltinId;
-    let mut errors = Vec::new();
-    if source_errors && !vm.locked_down {
+    let source = source && !vm.locked_down;
+    let is_error = ibex_vm::alloc_external_native_fn(vm, "isError", module, OP_NATIVE_ERROR)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let exposed = super::run_shim_init(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_intrinsics.ibc")),
+        &[Value::from_object(is_error), Value::from_bool(source)],
+    )?;
+    let mut bindings = Vec::new();
+    if source {
+        let root = vm.push_root(exposed);
+        for name in ["Date", "Math", "crypto"] {
+            let atom = vm.roots.atoms.intern(name);
+            let value = get_prop_by_atom(vm, vm.root_at(root), atom);
+            if value.is_object() {
+                bindings.push((name, vm.push_root(value)));
+            }
+        }
+    }
+    let first_error = bindings.len();
+    if source {
         for (name, id) in [
             ("Error", BuiltinId::ErrorCtor),
             ("TypeError", BuiltinId::TypeErrorCtor),
@@ -36,18 +55,20 @@ pub(super) fn install_stack(
         ] {
             let ctor = ibex_vm::object::alloc_native_fn(vm, id as u32, name, 0)
                 .map_err(|_| VmError::OutOfMemory)?;
-            errors.push((name, vm.push_root(Value::from_object(ctor))));
+            bindings.push((name, vm.push_root(Value::from_object(ctor))));
         }
     }
     let sites = ibex_vm::alloc_external_native_fn(vm, "callSites", module, OP_CALL_SITES)
         .map_err(|_| VmError::OutOfMemory)?;
-    let mut args = vec![Value::from_object(sites)];
-    args.extend(errors.iter().map(|&(_, index)| vm.root_at(index)));
+    let crypto = bindings.iter().find(|(name, _)| *name == "crypto")
+        .map_or(Value::UNDEFINED, |&(_, index)| vm.root_at(index));
+    let mut args = vec![Value::from_object(sites), crypto];
+    args.extend(bindings[first_error..].iter().map(|&(_, index)| vm.root_at(index)));
     let capture = super::run_shim_init(vm, super::CLI_STACK_IBC, &args)?;
     if capture.is_object() {
         ibex_vm::stack_trace::install_error_capture(vm, capture)?;
     }
-    Ok(errors)
+    Ok(bindings)
 }
 
 impl super::CliHostHandle {

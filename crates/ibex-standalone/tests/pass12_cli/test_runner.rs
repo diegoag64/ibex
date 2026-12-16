@@ -514,6 +514,65 @@ test('restored', async () => {
     );
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — renderers copy the
+// constructor descriptors before replacing the global and prototype link.
+#[test]
+fn source_recorders_observe_only_ambient_clock_reads() {
+    let dir = TempDir::new("clock_trace");
+    fs::write(dir.path().join("record.cjs"), r#"
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const {inspect,types} = require("node:util");
+const {mock} = require("node:test");
+const Saved = Date;
+const calls = [];
+const props = Object.getOwnPropertyDescriptors(Saved);
+props.now.value = () => { calls.push("now"); return 42; };
+function Clock(...args) {
+  if (!new.target) { calls.push("call"); return Saved(); }
+  if (!args.length) calls.push("construct");
+  return Reflect.construct(Saved,args,new.target);
+}
+Object.defineProperties(Clock,props);
+Object.defineProperty(Saved.prototype,"constructor",{value:Clock});
+globalThis.Date = Clock;
+const random = Math.random;
+Math.random = () => { calls.push("random"); return 0.25; };
+assert.equal(Date.now(),42);
+assert.equal(typeof Date(),"string");
+assert(types.isDate(new Date()));
+assert.equal(Math.random(),0.25);
+assert.equal(Date.parse("1970-01-01T00:00:00.123Z"),123);
+assert.equal(Date.UTC(1970,0,1),0);
+const value = new Date(123);
+assert.equal(value.constructor,Clock);
+assert.equal(inspect(value),"1970-01-01T00:00:00.123Z");
+class Stamp extends Date {}
+assert.equal(inspect(new Stamp(123)),"Stamp 1970-01-01T00:00:00.123Z");
+let reads = 0;
+Object.defineProperty(Stamp,"name",{get(){ reads++; return "unexpected"; }});
+inspect(new Stamp(123));
+assert.equal(reads,0);
+for (const d of [value,structuredClone(value),fs.statSync(__filename).mtime]) {
+  assert(d instanceof Date && d instanceof Saved);
+  assert.equal(Object.getPrototypeOf(d),Saved.prototype);
+  assert(types.isDate(d));
+}
+assert.deepEqual(calls,["now","call","construct","random"]);
+globalThis.Date = Saved;
+Saved.prototype.constructor = Saved;
+Math.random = random;
+mock.timers.enable({now:value,apis:["Date"]});
+assert(new Date() instanceof Saved);
+assert.equal(new Date().getTime(),123);
+mock.timers.reset();
+assert.equal(Date,Saved);
+console.log("clock");
+"#).unwrap();
+    assert_eq!(run(&dir, &["record.cjs"], 0), "clock\n");
+}
+
 #[test]
 fn standalone_clocks_can_be_replaced_without_thawing_intrinsics() {
     let dir = TempDir::new("test_clock_bindings");
@@ -527,7 +586,15 @@ if (typeof Intl === 'object') original.Intl = Intl;
 for (const [key,value] of Object.entries(original)) {
   const desc = Object.getOwnPropertyDescriptor(globalThis,key);
   assert.equal(desc.configurable,true);
-  if (key !== 'performance') assert.equal(Object.isFrozen(value),true);
+  if (key === 'Date') {
+    // The source constructor has a private native base. Keep the
+    // lockdown assertion on both the base and its prototype.
+    const base = Object.getPrototypeOf(value.prototype);
+    assert.equal(Object.isFrozen(base),true);
+    assert.equal(Object.isFrozen(base.constructor),true);
+    assert.equal(base.constructor.name,"Date");
+    assert.notEqual(base.constructor,value);
+  } else if (key !== 'performance') assert.equal(Object.isFrozen(value),true);
   const replacement = {};
   globalThis[key] = replacement;
   assert.equal(globalThis[key],replacement);
@@ -535,7 +602,7 @@ for (const [key,value] of Object.entries(original)) {
   globalThis[key] = value;
 }
 assert.equal(Object.isFrozen(AbortSignal),true);
-assert.equal(Object.isFrozen(Date.prototype),true);
+assert.equal(Object.isFrozen(Date.prototype),false);
 assert.equal(Object.isFrozen(Promise),true);
 const {mock} = require('node:test');
 mock.timers.enable({apis:['setTimeout']});

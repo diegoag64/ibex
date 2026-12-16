@@ -1,6 +1,8 @@
 // @ref LLP 0019.003#53-http2-client — one JS duplex per independent protocol stream.
 export function init(host, handle) {
-  const {URL} = globalThis;
+  // Keep automatic HTTP dates independent of application clock hooks.
+  const utcString = globalThis.Date.prototype.toUTCString;
+  const {URL, Date} = globalThis;
   const {modules, proc, EventEmitter, Buffer, Writable, bindContext, tlsForSession} = handle._ctx;
   const {Duplex} = modules["node:stream"];
   const http = modules["node:http"];
@@ -641,7 +643,7 @@ export function init(host, handle) {
       const {pairs,sent} = outgoingHeaders(headers,true);
       sent[":status"] = status;
       if (options.sendDate !== false && sent.date === undefined) {
-        sent.date = new Date().toUTCString();
+        sent.date = utcString.call(new Date());
         pairs.push("date",sent.date);
       }
       const end = !!options.endStream || this.headRequest || status === 204 || status === 205 || status === 304;
