@@ -1480,7 +1480,7 @@ function httpCommon(WireParser,headers,Buffer,error,maxHeaderSize) {
     resume() { this.#decoder.paused = false; }
     remove() { if (this.#decoder) this.#decoder.state = "done"; }
     free() { this.#decoder = undefined; }
-    close() { this.free(); }
+    close() { this.#decoder = undefined; }
   }
   Object.assign(HTTPParser,{REQUEST:1,RESPONSE:2,kOnMessageBegin:0,kOnHeaders:1,kOnHeadersComplete:2,
     kOnBody:3,kOnMessageComplete:4,kOnExecute:5,kOnTimeout:6,kLenientNone:0});

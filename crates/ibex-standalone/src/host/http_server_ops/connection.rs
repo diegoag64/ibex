@@ -144,6 +144,8 @@ pub(super) struct State {
     id: u64,
     committed: bool,
     read_ahead: Option<Instant>,
+    upload_eof: bool,
+    release_reader: bool,
 }
 
 impl State {
@@ -156,6 +158,8 @@ impl State {
             id: 0,
             committed: false,
             read_ahead: None,
+            upload_eof: false,
+            release_reader: false,
         }
     }
     fn idle(self) -> bool {
@@ -227,7 +231,37 @@ impl HttpConnection {
         Exchange(self.clone(), id)
     }
 
-    pub(super) fn received(&self, id: u64) {
+    // @ref LLP 0019.003#5-http-server — the connection can finish reading
+    // before the upload task sees Hyper's final frame. Publish peer EOF
+    // after that frame, or let the reader report a short body.
+    pub(super) fn defer_upload_eof(&self) -> bool {
+        self.state.send_if_modified(|s| {
+            if s.phase != Phase::Upload {
+                return false;
+            }
+            s.upload_eof = true;
+            true
+        })
+    }
+
+    pub(super) async fn upload_eof(&self, id: u64) {
+        let mut events = self.state.subscribe();
+        let _ = events.wait_for(|s| s.id == id && s.upload_eof).await;
+    }
+
+    // Only a detached upload can outlive its Hyper service future.
+    // Its reader has already requested another frame on this connection.
+    pub(super) fn release_reader(&self, id: u64) -> bool {
+        self.state.send_if_modified(|s| {
+            if s.id != id || !s.committed || !s.upload_eof || s.phase != Phase::Upload {
+                return false;
+            }
+            s.release_reader = true;
+            true
+        })
+    }
+
+    pub(super) fn received(&self, id: u64, tx: &std::sync::mpsc::Sender<HostEvent>) {
         if let Some(replay) = &self.replay {
             replay.received();
         }
@@ -236,6 +270,9 @@ impl HttpConnection {
                 return false;
             }
             s.phase = Phase::Responding;
+            if s.upload_eof {
+                let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::PeerEnd { id: self.id }));
+            }
             true
         });
     }
@@ -260,6 +297,9 @@ impl HttpConnection {
             // headers that the application already committed.
             if (state.draining && state.active == 0) || (stopping && state.idle()) {
                 return Action::Drain;
+            }
+            if state.release_reader {
+                return Action::ReleaseReader;
             }
             let deadline = limits.deadline(state);
             tokio::select! {
@@ -324,6 +364,7 @@ impl AsyncRead for Tracked {
         if pipe.stopped() || pipe.awaiting_close() {
             return Poll::Pending;
         }
+        std::task::ready!(pipe.poll_admission(cx));
         let mut reader = input::Reader {
             io: &mut this.io, input: &mut this.input, bytes_read: &this.connection.bytes_read,
         };
@@ -417,6 +458,7 @@ impl AsyncWrite for Tracked {
 }
 
 enum Action {
+    ReleaseReader,
     Exhausted,
     Drain,
     Close,
@@ -671,6 +713,19 @@ impl Listener {
                             .splice(..0, parts.read_buf.iter().copied());
                     }
                     continue;
+                }
+                Action::ReleaseReader => {
+                    // @ref LLP 0019.003#5-http-server — Hyper may still
+                    // hold the body sender while waiting for a new head.
+                    // Release it before closing the socket. The detached
+                    // reader must deliver decoded trailers or report abort.
+                    let _transport = conn.into_parts();
+                    let mut changes = c.state.subscribe();
+                    tokio::select! {
+                        _ = changes.wait_for(|s| s.phase != Phase::Upload) => (),
+                        _ = c.close.notified() => (),
+                        _ = &mut stopped => (),
+                    }
                 }
                 Action::Drain => {
                     Pin::new(&mut conn).graceful_shutdown();

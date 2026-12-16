@@ -153,6 +153,15 @@ export function init(host, handle) {
     }
   }
 
+  // @ref LLP 0019.003#5-http-server — a pipelined request may have
+  // replaced this one while an earlier response waited for output.
+  function clearIncoming() {
+    const parser = this.socket?.parser;
+    if (parser?.incoming !== this) return;
+    if (this.readableEnded) parser.incoming = null;
+    else this.once("end", clearIncoming);
+  }
+
   function initIncoming(socket) {
     this.socket = socket;
     this.method = this.statusCode = this.statusMessage = null;
@@ -586,7 +595,10 @@ export function init(host, handle) {
       if (this._server && finished.hasSubscribers) finished.publish({
         request:this.req, response:this, server:this._server, socket:this.req.socket,
       });
-      if (this._id !== undefined) this.socket = null;
+      if (this._id !== undefined) {
+        this.socket = null;
+        clearIncoming.call(this.req);
+      }
       this.emit("finish");
     }
     destroy(err) {
@@ -822,6 +834,9 @@ export function init(host, handle) {
       // Give an already resumed upload its first read before publishing an
       // early response. A paused reader remains in control of its demand.
       if (!this.req.complete && this.req.readableFlowing) this.req.read(0);
+      else if (this._endBytes !== undefined && this.req._uploadId !== undefined &&
+          !this.req.complete && !this.req._consuming && !this.req.headers.expect &&
+          this.req.readableHighWaterMark > 0) this.req._requestRead();
       this.socket?._touch();
       if (this._lastAllowed) this._transport._exhausted = true;
       // The first end() can commit a short prefix before the implicit

@@ -403,6 +403,24 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     const id = socket?._connectionId;
     return id && connections.get(id) === socket && !socket.destroyed ? id : 0;
   };
+  // @ref LLP 0019.003#5-http-server — Hyper owns wire framing. The
+  // socket's HTTPParser identifies the currently active request until
+  // its response finishes and the request reader has consumed EOF.
+  function releaseParser(socket) {
+    socket.off("close", parserClosed);
+    const parser = socket.parser;
+    socket.parser = null;
+    if (!parser) return;
+    parser.remove();
+    parser.incoming = parser.socket = null;
+    parser.free();
+  }
+  function parserClosed() {
+    // A close event can be emitted inside a pipelined request handler.
+    // Decline any further requests already queued by the driver.
+    this._httpClosed = true;
+    releaseParser(this);
+  }
   function pendingReply(socket) {
     return (socket._response && !socket._response.writableEnded) ||
       socket._following?.some(res => !res.writableEnded);
@@ -620,7 +638,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     connections.delete(id);
     socket.off("timeout",socket._httpTimeout);
     finishReading(socket);
-    socket.parser = null;
+    releaseParser(socket);
     ctx.bindUpgradedSocket(socket,tcp,() => {
       if (socket.destroyed) return;
       // An adopted socket may have several separately unshifted chunks.
@@ -1037,6 +1055,16 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           }
           connections.set(cid, socket);
           if (replay) replay(cid);
+          const Parser = !endpoints[7] && modules["node:_http_common"]?.HTTPParser;
+          if (Parser) {
+            const parser = socket.parser = new Parser();
+            parser.initialize(Parser.REQUEST, socket, size);
+            parser.socket = socket;
+            parser.incoming = null;
+            parser.maxHeaderPairs = count * 2;
+            parser.joinDuplicateHeaders = this.joinDuplicateHeaders;
+            socket.once("close", parserClosed);
+          }
           if (!incoming) this.emit("connection", socket);
           if (serverSocket.hasSubscribers) serverSocket.publish({socket});
           const h2 = endpoints[7];
@@ -1049,7 +1077,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         };
         const request = (id, method, url, pairs, body, state, done, cid, minor) => {
           const socket = connections.get(cid);
-          if (cid && (!socket || socket.destroyed)) {
+          if (cid && (!socket || socket.destroyed || socket._httpClosed)) {
             host.httpSrvRespAbort(id);
             done();
             return;
@@ -1063,6 +1091,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
             socket._httpPrefixLengths = undefined;
           }
           const req = new this._IncomingMessage(socket || null);
+          if (socket?.parser) socket.parser.incoming = req;
           req.httpVersionMajor = 1;
           req.httpVersionMinor = minor;
           req.httpVersion = "1." + minor;
@@ -1133,7 +1162,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
               socket.off("timeout", socket._httpTimeout);
               socket._httpTimeout = null;
               socket.allowHalfOpen = true;
-              socket.parser = null;
+              releaseParser(socket);
               req.upgrade = true;
               upgrading.set(cid, socket);
               if (state.upload) {

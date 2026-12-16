@@ -186,6 +186,7 @@ pub(super) struct Pipeline {
     enabled: bool,
     rejected: bool,
     peer_ended: bool,
+    ordinary_upload: bool,
     prefix: Prefix,
     limits: HeaderLimits,
     head: HeadBudget,
@@ -312,12 +313,15 @@ impl TrailerCapture {
     }
 }
 
-fn eligible(req: &Request) -> bool {
+fn ordinary(req: &Request) -> bool {
     req.version() == http::Version::HTTP_11
-        && hyper::body::Body::is_end_stream(req.body())
         && req.method() != http::Method::CONNECT
         && !req.headers().contains_key(http::header::UPGRADE)
         && !req.headers().contains_key(http::header::EXPECT)
+}
+
+fn eligible(req: &Request) -> bool {
+    ordinary(req) && hyper::body::Body::is_end_stream(req.body())
 }
 
 fn closing<T>(req: &hyper::Request<T>) -> bool {
@@ -353,6 +357,7 @@ impl Pipeline {
             enabled: true,
             rejected: false,
             peer_ended: false,
+            ordinary_upload: false,
             prefix: Prefix::default(),
             limits,
             head: HeadBudget::default(),
@@ -412,6 +417,7 @@ impl Pipeline {
             req.extensions_mut().insert(capture.clone());
             capture
         });
+        state.ordinary_upload = state.body_left != Some(0) && ordinary(&req);
         state.enabled &= eligible(&req);
         state.waiting = state.enabled && !closing(&req);
         // Only Hyper can establish that the suffix starts another head.
@@ -470,7 +476,7 @@ impl Pipeline {
             state.writer.begin(information);
             reply
         } else {
-            let signal = if state.waiting {
+            let signal = if state.waiting || state.ordinary_upload {
                 let (tx, rx) = oneshot::channel();
                 state.admitted = Some(rx);
                 Some(tx)
@@ -525,10 +531,22 @@ impl Pipeline {
     // has seen the request or after the last response has drained. Order
     // it behind admitted heads and keep their bytes for Hyper replay.
     pub(super) fn end_input(&mut self) -> bool {
-        if !self.enabled
-            || !self.observed.is_empty()
-            || (!self.holding() && !self.connection.upload_complete())
+        // A client may append blank lines after a fixed-length body.
+        // Hyper has already seen them. They do not start a new request.
+        if !self.observed.is_empty()
+            && !(self.ordinary_upload && self.observed.chunks(2).all(|line| line == b"\r\n"))
         {
+            return false;
+        }
+        if self.ordinary_upload {
+            if self.connection.defer_upload_eof() {
+                self.peer_ended = true;
+                return true;
+            }
+            if !self.connection.upload_complete() {
+                return false;
+            }
+        } else if !self.enabled || (!self.holding() && !self.connection.upload_complete()) {
             return false;
         }
         let event = HttpServerEvent::PeerEnd {
@@ -536,6 +554,19 @@ impl Pipeline {
         };
         self.peer_ended = self.tx.send(HostEvent::HttpServer(event)).is_ok();
         self.peer_ended
+    }
+
+    // Hyper may read the entire body before it first polls the service.
+    // Register the exchange before reading past the head, so a peer FIN
+    // after a small upload cannot cancel the undispatched request.
+    pub(super) fn poll_admission(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(admitted) = self.admitted.as_mut() {
+            if ready!(Pin::new(admitted).poll(cx)).is_err() {
+                return Poll::Pending;
+            }
+            self.admitted = None;
+        }
+        Poll::Ready(())
     }
 
     pub(super) fn read(
@@ -549,12 +580,6 @@ impl Pipeline {
         // registers a fresh reader wakeup for any remaining buffered heads.
         if self.peer_ended {
             return Poll::Pending;
-        }
-        if let Some(admitted) = self.admitted.as_mut() {
-            if ready!(Pin::new(admitted).poll(cx)).is_err() {
-                return Poll::Pending;
-            }
-            self.admitted = None;
         }
         loop {
             if let Some(last) = self.queue.back_mut()

@@ -421,3 +421,71 @@ server.listen(0,"127.0.0.1",function download() {
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — the peer waits for the response
+// before finishing its upload and half-closing the connection.
+#[test]
+fn server_parser_survives_early_replies_until_upload_end() {
+    check_http_client(
+        "parser_lifetime.cjs",
+        r#"const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const {once} = require('node:events');
+const guard = setTimeout(() => { throw Error('stalled connection'); },10000);
+const parsers = new WeakMap();
+let freed = 0, ended = 0, closed = 0, cleared = 0;
+const server = http.createServer((req,res) => {
+  const parser = req.socket.parser;
+  assert.equal(parser,parsers.get(req.socket));
+  assert.equal(parser.incoming,req);
+  req.on('aborted',() => assert.fail('complete upload aborted'));
+  req.on('end',() => {
+    ended++;
+    assert.equal(req.complete,true);
+    assert.equal(parser.incoming,req);
+    assert.equal(req.trailers.ack,req.url === '/fixed' ? undefined : 'ok');
+    process.nextTick(() => { assert.equal(parser.incoming,null); cleared++; });
+  });
+  res.end('accepted');
+});
+server.on('connection',socket => {
+  const parser = socket.parser;
+  assert.equal(parser.socket,socket);
+  assert.equal(parser.incoming,null);
+  parsers.set(socket,parser);
+  const free = parser.free;
+  parser.free = function() {
+    freed++;
+    assert.equal(this.socket,null);
+    assert.equal(this.incoming,null);
+    this.free = free;
+    return free.call(this);
+  };
+  socket.on('close',() => { assert.equal(socket.parser,null); closed++; });
+});
+server.listen(0,'127.0.0.1',async () => {
+  for (const fixed of [true,false]) {
+    const peer = net.connect(server.address().port,'127.0.0.1');
+    const done = once(peer,'close');
+    let reply = '';
+    const body = fixed ? 'Content-Length: 11\r\n\r\nhello' :
+      'Transfer-Encoding: chunked\r\n\r\nb\r\nhello';
+    peer.write('POST /'+(fixed?'fixed':'trailers')+' HTTP/1.1\r\nHost: localhost\r\n'+body);
+    peer.setEncoding('latin1');
+    peer.on('data',data => { reply += data; });
+    await once(peer,'data');
+    peer.end(fixed?' world\r\n':' world\r\n0\r\nAck: ok\r\n\r\n');
+    await done;
+    assert(reply.endsWith('accepted'));
+  }
+  server.close(() => {
+    clearTimeout(guard);
+    assert.deepEqual([freed,ended,closed,cleared],[2,2,2,2]);
+    console.log('ok');
+  });
+});
+"#,
+        "ok\n",
+    );
+}

@@ -1452,3 +1452,39 @@ server.listen(0,'127.0.0.1',()=>{
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — a short POST and the peer's write
+// shutdown can both be waiting before the first request is dispatched.
+#[test]
+fn complete_post_before_dispatch_can_reply_after_reading() {
+    check_http_client(
+        "one-read.cjs",
+        r#"const assert = require("node:assert/strict");
+const http = require("node:http"), net = require("node:net");
+const guard = setTimeout(() => { throw Error("missing reply"); },8000);
+const server = http.createServer((req,res) => {
+  let body = "";
+  req.setEncoding("utf8");
+  req.on("data",piece => body += piece);
+  req.on("end",() => {
+    assert.equal(body,"all at once");
+    assert.equal(req.complete,true);
+    assert.equal(req.aborted,false);
+    process.nextTick(() => res.end("received"));
+  });
+});
+server.listen(0,"127.0.0.1",() => {
+  const peer = net.connect(server.address().port,"127.0.0.1");
+  let reply = "";
+  peer.setEncoding("latin1");
+  peer.on("data",data => reply += data);
+  peer.on("end",() => {
+    assert(reply.endsWith("\r\n\r\nreceived"));
+    server.close(() => { clearTimeout(guard); console.log("ok"); });
+  });
+  peer.end("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nall at once");
+});
+"#,
+        "ok\n",
+    );
+}

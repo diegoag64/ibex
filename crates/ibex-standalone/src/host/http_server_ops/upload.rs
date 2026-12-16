@@ -104,6 +104,47 @@ pub(super) async fn collect(
     .await
 }
 
+// @ref LLP 0019.003#5-http-server — distinguish a complete upload
+// followed by a half-close from a body still waiting for more bytes.
+async fn next_frame(
+    body: &mut Incoming,
+    conn: &HttpConnection,
+    id: u64,
+    chunked: bool,
+) -> Result<Option<hyper::body::Frame<Bytes>>, StatusCode> {
+    use futures_util::FutureExt;
+    // Hyper can be reading the next head while the previous body
+    // channel remains open. Trust its decoded Content-Length.
+    if hyper::body::Body::is_end_stream(body) {
+        return Ok(None);
+    }
+    let next = body.frame();
+    tokio::pin!(next);
+    let frame = tokio::select! {
+        biased;
+        frame = &mut next => frame,
+        _ = conn.upload_eof(id) => {
+            // Catch a frame queued between the two polls.
+            if let Some(last) = next.as_mut().now_or_never() {
+                last
+            } else if chunked && conn.release_reader(id) {
+                // Hyper 1.13 can retain validated trailers behind the
+                // sender's shutdown error after an early response.
+                // Require a real trailer frame from Hyper in that case.
+                let last = match next.await {
+                    Some(Err(e)) if e.is_incomplete_message() => body.frame().now_or_never().flatten(),
+                    other => other,
+                };
+                let trailers = last.and_then(Result::ok).filter(|f| f.is_trailers());
+                return trailers.map(Some).ok_or(StatusCode::BAD_REQUEST);
+            } else {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        },
+    };
+    frame.transpose().map_err(|_| StatusCode::BAD_REQUEST)
+}
+
 impl Source {
     async fn pump(
         mut self,
@@ -111,6 +152,7 @@ impl Source {
         mut body: Incoming,
         id: u64,
         tx: Sender<HostEvent>,
+        conn: Arc<HttpConnection>,
     ) -> Result<(), StatusCode> {
         let send = |part| {
             tx.send(HostEvent::HttpServer(HttpServerEvent::Upload { id, part }))
@@ -119,10 +161,11 @@ impl Source {
         let cfg = &active.config;
         let read = async {
             while self.demand.recv().await.is_some() {
-                let Some(frame) = body.frame().await else {
+                let frame = next_frame(&mut body, &conn, id, self.capture.is_some()).await?;
+                let Some(frame) = frame else {
                     return send(Part::End(Vec::new()));
                 };
-                match frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() {
+                match frame.into_data() {
                     Ok(data) => {
                         let permit = reserve(cfg, data.len().div_ceil(BODY_BUDGET_UNIT)).await?;
                         send(Part::Data(data, permit))?;
@@ -154,9 +197,14 @@ impl Source {
         };
         tokio::select! {
             biased;
-            _ = &mut self.cancel => Ok(()),
-            result = read => result,
+            _ = &mut self.cancel => (),
+            result = read => result?,
         }
+        // A completed response may have released the other reference.
+        // Publish the end before dropping the last exchange guard.
+        conn.received(id, &tx);
+        drop(active);
+        Ok(())
     }
 
     pub(super) async fn respond(
@@ -169,12 +217,11 @@ impl Source {
         conn: Arc<HttpConnection>,
     ) -> Result<Result<OutboundResponse, oneshot::error::RecvError>, StatusCode> {
         let chunked = self.capture.is_some();
-        let mut pump = Box::pin(self.pump(active, incoming, id, tx.clone()));
+        let mut pump = Box::pin(self.pump(active, incoming, id, tx.clone(), conn.clone()));
         tokio::select! {
             biased;
             result = &mut pump => {
                 result?;
-                conn.received(id);
                 Ok(response.await)
             }
             head = &mut response => {
@@ -187,8 +234,6 @@ impl Source {
                         if pump.await.is_err() {
                             let _ = tx.send(HostEvent::HttpServer(HttpServerEvent::ClientClosed { req_id: id }));
                             conn.close.notify_one();
-                        } else {
-                            conn.received(id);
                         }
                     });
                     // Let Hyper deliver any buffered final frame while
