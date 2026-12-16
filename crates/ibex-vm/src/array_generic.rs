@@ -650,9 +650,9 @@ fn join_counted(vm: &mut Vm, this_val: Value, arg0: Value, locale: bool) -> Resu
     let len = to_length(scope.vm(), this_val)?;
     let a0 = scope.get(h_arg0);
     let sep = if a0.is_undefined() {
-        ",".to_owned()
+        vec![u16::from(b',')]
     } else {
-        crate::coerce::to_string_val(scope.vm(), a0)?
+        crate::string_es2024::value_to_utf16_units(scope.vm(), a0)?
     };
     let receiver = scope.get(h_this);
     let vm = scope.vm();
@@ -675,12 +675,11 @@ fn join_elements(
     vm: &mut Vm,
     r_this: usize,
     len: u64,
-    sep: &str,
+    sep: &[u16],
     locale: bool,
     units: &mut usize,
 ) -> Result<Value, Value> {
-    let sep_units = sep.encode_utf16().count();
-    let mut out = String::new();
+    let mut out = Vec::new();
     for i in 0..len {
         charge_loop_fuel(vm, i)?;
         let v = elem_get(vm, vm.root_at(r_this), i)?;
@@ -706,17 +705,18 @@ fn join_elements(
             Some(p) => unsafe { crate::string::string_parts(&vm.heap, p).2 as usize },
             None => text.encode_utf16().count(),
         };
-        let sep_here = if i > 0 { sep_units } else { 0 };
+        let sep_here = if i > 0 { sep.len() } else { 0 };
         join_reserve(vm, units, sep_here + piece_units)?;
         if i > 0 {
-            out.push_str(sep);
+            out.extend_from_slice(sep);
         }
         match heap {
-            Some(p) => unsafe { crate::string::push_heap_string(&mut out, &vm.heap, p) },
-            None => out.push_str(&text),
+            Some(p) => crate::string_es2024::append_utf16_units(vm, Value::from_string(p), &mut out)?,
+            None => out.extend(text.encode_utf16()),
         }
     }
-    let sp = vm.alloc_str(&out).map_err(|_| join_heap_full(vm))?;
+    // @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — joins count and copy JavaScript code units.
+    let sp = crate::string_es2024::alloc_utf16_units(vm, &out).map_err(|_| join_heap_full(vm))?;
     Ok(Value::from_string(sp))
 }
 

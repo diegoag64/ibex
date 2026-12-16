@@ -44,6 +44,19 @@ fn string_trim_aliases_share_the_canonical_functions() {
 }
 
 #[test]
+fn array_join_preserves_code_units_in_elements_and_separators() {
+    let result = eval_str(r#"
+        const hi = "\ud800", lo = "\udfff";
+        const sep = {toString() { return lo; }};
+        const array = [hi, null, {toString() { return lo; }}];
+        const locale = [{toLocaleString() { return hi; }}, lo].toLocaleString();
+        return [array.join(sep) === hi + lo + lo + lo, locale === hi + "," + lo,
+                Array.prototype.join.call({0: hi, 2: lo, length: 3}, lo) === hi + lo + lo + lo].join("|");
+    "#);
+    assert_eq!(result, "true|true|true");
+}
+
+#[test]
 fn regexp_replace_uses_code_unit_offsets_and_preserves_replacer_strings() {
     let result = eval_str(r#"
         const src = "\ud800😀\udfff";
