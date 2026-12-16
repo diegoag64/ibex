@@ -452,15 +452,13 @@ impl CliHostHandle {
             // A tick can still attach a catch. After each batch of reports
             // give ticks and reactions the same opportunity before timers.
             let reported = vm.drain_rejection_events(|vm, promise, reason, context| {
-                let args = [
-                    promise,
-                    Value::from_bool(reason.is_none()),
-                    reason.unwrap_or(Value::UNDEFINED),
-                    context,
-                ];
+                let handled = Value::from_bool(reason.is_none());
+                let args = [promise, handled, reason.unwrap_or(Value::UNDEFINED), context];
                 self.call_hook(vm, "onRejection", &args)
             })?;
             if !reported {
+                #[cfg(feature = "builder")]
+                vm.finish_gc_job();
                 return Ok(());
             }
             self.call_hook(vm, "drainTicks", &[])?;

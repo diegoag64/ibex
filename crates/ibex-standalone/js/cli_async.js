@@ -568,7 +568,7 @@ function installRejections(handle) {
 function environmentFlags() {
   const names = new Set([
     "-r","--require","--import","--loader","--experimental-loader","-C","--conditions",
-    "--experimental-import-meta-resolve","--experimental-strip-types","--max-old-space-size",
+    "--experimental-import-meta-resolve","--experimental-strip-types","--max-old-space-size","--expose-gc",
     "--unhandled-rejections","--disable-warning","--redirect-warnings","--trace-require-module",
     "--report-dir","--report-directory","--report-filename",
   ]);

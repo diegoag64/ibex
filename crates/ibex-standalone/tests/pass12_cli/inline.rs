@@ -1306,3 +1306,82 @@ assert.throws(()=>load("bad.js"),e=>e === first);
 "#);
     assert_eq!(run(&dir, &["main.cjs"], None), "ok\n");
 }
+
+// @ref LLP 0019.003#48-standalone-finalizers — a synchronous collection
+// must retain both new and dereferenced objects through the job.
+#[test]
+fn explicit_gc_is_opt_in_and_keeps_targets_through_microtasks() {
+    let dir = TempDir::new("gc_jobs");
+    assert_eq!(run(&dir, &["-p", "typeof gc"], None), "undefined\n");
+    assert_eq!(run(&dir, &["--expose_gc", "-p", "typeof gc"], None), "function\n");
+    fs::write(dir.path().join("gc.env"), "NODE_OPTIONS=--expose-gc\n").unwrap();
+    let env = "--env-file=gc.env";
+    assert_eq!(run(&dir, &[env, "--no-expose-gc", "-p", "typeof gc"], None), "undefined\n");
+    fs::write(dir.path().join("keep.cjs"), r#"
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const {PerformanceObserver,performance,constants} = require("node:perf_hooks");
+const desc = Object.getOwnPropertyDescriptor(globalThis,"gc");
+assert.deepEqual([gc.name,gc.length,desc.writable,desc.enumerable,desc.configurable],["gc",0,true,true,false]);
+assert(Object.hasOwn(gc,"prototype"));
+assert(process.allowedNodeEnvironmentFlags.has("--expose_gc"));
+const keys = [];
+gc(new Proxy({},{get(_,key) { keys.push(key); }}));
+assert.deepEqual(keys,["type","execution","flavor"]);
+assert.throws(() => gc({get execution() { throw new Error("read"); }}),/read/);
+const entries = [];
+const obs = new PerformanceObserver(list => entries.push(...list.getEntriesByType("gc")));
+obs.observe({entryTypes:["gc"]});
+const ref = new WeakRef({n:42}), later = new WeakRef({n:17});
+assert.equal(gc({type:"minor"}),undefined);
+gc();
+assert.equal(ref.deref().n,42);
+const sandbox = vm.createContext();
+const run = code => vm.runInContext(code,sandbox);
+run("globalThis.ref = new WeakRef({n:13})");
+process.nextTick(() => { gc(); assert.equal(ref.deref().n,42); });
+Promise.resolve().then(() => {
+  gc();
+  assert.equal(ref.deref().n,42);
+  assert.equal(run("gc();ref.deref().n"),13);
+});
+setImmediate(async () => {
+  assert.equal(later.deref().n,17);
+  gc();
+  assert.equal(ref.deref(),undefined);
+  assert.equal(later.deref().n,17);
+  assert.equal(run("gc();ref.deref()"),undefined);
+  const p = gc({execution:"async"});
+  assert(p instanceof Promise);
+  assert.equal(await p,undefined);
+  assert.equal(later.deref(),undefined);
+  assert.equal(await run("gc({execution:'async'}).then(()=>42)"),42);
+  assert(entries.some(e => e.detail.kind === constants.NODE_PERFORMANCE_GC_MAJOR &&
+    e.detail.flags === constants.NODE_PERFORMANCE_GC_FLAGS_FORCED));
+  assert(entries.some(e => e.detail.kind === constants.NODE_PERFORMANCE_GC_MINOR));
+  assert.equal(performance.getEntriesByType("gc").length,0);
+  obs.disconnect();
+  console.log("ok");
+});
+"#).unwrap();
+    assert_eq!(run(&dir, &[env, "keep.cjs"], None), "ok\n");
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn workers_inherit_the_process_gc_flag_even_with_empty_exec_argv() {
+    let dir = TempDir::new("gc_threads");
+    fs::write(dir.path().join("workers.cjs"), r#"
+const assert = require("node:assert/strict");
+const {Worker} = require("node:worker_threads");
+const code = "gc();require('node:worker_threads').parentPort.postMessage(typeof gc)";
+globalThis.gc = undefined;
+process.execArgv.length = 0;
+assert.throws(() => new Worker(code,{eval:true,execArgv:["--expose-gc"]}),{code:"ERR_WORKER_INVALID_EXEC_ARGV"});
+new Worker(code,{eval:true,execArgv:[]}).on("message",type => {
+  assert.equal(type,"function");
+  console.log("inherited");
+});
+"#).unwrap();
+    assert_eq!(run(&dir, &["--expose-gc", "workers.cjs"], None), "inherited\n");
+}

@@ -525,6 +525,8 @@ impl Vm {
                 frames: _frames_reused,
                 active_frames,
                 handles,
+                #[cfg(feature = "host-source-text")]
+                explicit_gc,
                 intrinsics: _intrinsics_restored,
                 atoms: _atoms_restored,
                 mod_strings: _mod_strings_restored,
@@ -561,6 +563,8 @@ impl Vm {
             } = roots;
 
             *active_frames = 0;
+            #[cfg(feature = "host-source-text")]
+            { *explicit_gc = None; }
             handles.clear();
             if handles.capacity() > 256 {
                 handles.shrink_to(64);

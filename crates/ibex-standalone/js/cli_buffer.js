@@ -376,7 +376,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
         for (const b of slice) out += String.fromCharCode(b & 127);
         return out;
       }
-      return _td.decode(slice);
+      return _td.decode(decoderBytes(slice));
     }
     equals(other) {
       checkBytes(other,"otherBuffer");
@@ -612,6 +612,13 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
   const viewTag = Object.getOwnPropertyDescriptor(typedArray,Symbol.toStringTag).get;
   const viewLength = Object.getOwnPropertyDescriptor(typedArray,"length").get;
+  const viewBuffer = Object.getOwnPropertyDescriptor(typedArray,"buffer").get;
+  // @ref LLP 0019.003#32-binary-data — the decoder borrows ordinary
+  // bytes. Copy just this view with atomic reads for shared storage.
+  function decoderBytes(view) {
+    return SharedArrayBuffer && viewBuffer.call(view) instanceof SharedArrayBuffer
+      ? new Uint8Array(view) : view;
+  }
   function received(value) {
     const type = typeof value;
     if (value == null) return String(value);
@@ -772,7 +779,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     const from = textEncoding(fromEncoding), to = textEncoding(toEncoding);
     let text;
     if (from === "utf8") {
-      try { text = (to === "utf16le" ? _tdFatal : _td).decode(source); }
+      try { text = (to === "utf16le" ? _tdFatal : _td).decode(decoderBytes(source)); }
       catch { conversionError("U_INVALID_CHAR_FOUND",10); }
     } else if (from === "utf16le") {
       text = decodeUtf16le(source);
@@ -807,7 +814,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   function isUtf8(input) {
     const bytes = inputBytes(input);
-    try { _tdFatal.decode(bytes); return true; } catch { return false; }
+    try { _tdFatal.decode(decoderBytes(bytes)); return true; } catch { return false; }
   }
   function isAscii(input) {
     const bytes = inputBytes(input);

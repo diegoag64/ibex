@@ -397,7 +397,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:path", PATH_EXPORTS),
     ("node:path/posix", PATH_EXPORTS),
     ("node:path/win32", PATH_EXPORTS),
-    ("node:perf_hooks", &["performance","Performance","createHistogram","monitorEventLoopDelay","PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver","PerformanceObserverEntryList","PerformanceResourceTiming"]),
+    ("node:perf_hooks", &["constants","performance","Performance","createHistogram","monitorEventLoopDelay","PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver","PerformanceObserverEntryList","PerformanceResourceTiming"]),
     ("node:process", &["domain","addUncaughtExceptionCaptureCallback","setUncaughtExceptionCaptureCallback",
         "hasUncaughtExceptionCaptureCallback","report","cpuUsage","threadCpuUsage","resourceUsage","constrainedMemory","availableMemory","kill","ref","unref",
         "allowedNodeEnvironmentFlags","setSourceMapsEnabled","sourceMapsEnabled","_kill","_events","_eventsCount","_maxListeners",

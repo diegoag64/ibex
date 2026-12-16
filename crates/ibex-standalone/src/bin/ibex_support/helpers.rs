@@ -88,6 +88,8 @@ fn symlink_switch(flag: &str) -> bool {
 
 pub(super) fn source_switch(flag: &str) -> bool {
     warning_switch(flag) || report_switch(flag) || symlink_switch(flag)
+        || matches!(flag, "--expose-gc" | "--expose_gc" | "--no-expose-gc" | "--no-expose_gc"
+            | "--no_expose_gc" | "--no_expose-gc" | "--noexpose-gc" | "--noexpose_gc")
         || require_module_flag(flag).is_some() || strip_types_flag(flag).is_some()
 }
 

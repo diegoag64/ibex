@@ -105,6 +105,8 @@ pub struct VmRoots {
     pub frames: Box<[CallFrame]>,
     pub active_frames: usize,
     pub handles: Vec<Value>,
+    #[cfg(feature = "host-source-text")]
+    pub(crate) explicit_gc: Option<crate::weakref::ExplicitGc>,
     pub intrinsics: Intrinsics,
     pub atoms: AtomTable,
     pub mod_strings: Vec<Vec<HeapPtr32>>,
@@ -434,6 +436,8 @@ impl Vm {
                 frames,
                 active_frames: 0,
                 handles: Vec::with_capacity(64),
+                #[cfg(feature = "host-source-text")]
+                explicit_gc: None,
                 intrinsics: Intrinsics::default(),
                 atoms,
                 mod_strings: Vec::new(),

@@ -161,6 +161,8 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
             .map_err(|_| { vm.pop_roots(root); VmError::OutOfMemory })?)
     };
     let eval = vm.push_root(eval);
+    let collect = gc_binding(vm).inspect_err(|_| vm.pop_roots(root))?;
+    let collect = vm.push_root(collect);
     let cache = alloc_external_native_fn(vm, "compileCache", module, 6)
         .map_err(|_| { vm.pop_roots(root); VmError::OutOfMemory })?;
     let args = [
@@ -168,7 +170,7 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         vm.root_at(info_root), vm.root_at(eval),
         test.map_or(Value::UNDEFINED, |(i, _)| vm.root_at(i)),
         test.map_or(Value::UNDEFINED, |(_, i)| vm.root_at(i)),
-        vm.root_at(sites), Value::from_object(cache),
+        vm.root_at(sites), Value::from_object(cache), vm.root_at(collect),
     ];
     let result = run_shim_init(
         vm,
@@ -372,6 +374,20 @@ pub(super) fn flush_compile_cache(vm: &mut Vm) {
     if let Some(cache) = NativeState::get_mut(vm).and_then(|s| s.compile_cache.as_mut()) {
         cache.flush();
     }
+}
+
+// @ref LLP 0019.003#48-standalone-finalizers — only source loaders
+// and their script contexts can install the explicit GC entry point.
+pub(super) fn gc_binding(vm: &mut Vm) -> Result<Value, VmError> {
+    let module = register_named_external_native(vm, "ibex-standalone/collect", |vm, _, args, _| {
+        match args.first().and_then(|v| v.as_bool()) {
+            None => vm.begin_gc_job(0),
+            Some(minor) => vm.collect_for_js(minor).map_err(|_| Value::UNDEFINED)?,
+        }
+        Ok(Value::UNDEFINED)
+    });
+    alloc_external_native_fn(vm, "collect", module, 0)
+        .map(Value::from_object).map_err(|_| VmError::OutOfMemory)
 }
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {

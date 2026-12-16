@@ -86,11 +86,11 @@ Run Options:
   --report-exclude-network   Omit network interfaces from reports
   --pending-deprecation      Include pending deprecation warnings in dependencies
   --env-file=FILE            Load environment defaults before preloads (repeatable)
+  --expose-gc                Make gc() available to source programs
   --max-old-space-size=MiB   Set the source VM heap budget within its address space
   --env-file-if-exists=FILE  Continue if the environment file is missing
   --unhandled-rejections=MODE  throw (default), strict, warn, warn-with-error-code or none
-  --experimental-import-meta-resolve
-                             Accept a parent URL in import.meta.resolve
+  --experimental-import-meta-resolve  Accept a parent URL in import.meta.resolve
   --[no-]require-module      Allow synchronous require of ES modules (default on)
   --[no-]strip-types         Enable built-in TypeScript support (default on)
   --preserve-symlinks        Keep linked paths for dependencies

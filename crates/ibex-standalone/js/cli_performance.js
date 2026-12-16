@@ -12,7 +12,7 @@ export function init(lockdown,host) {
   const token = {};
   const marks = new Map();
   const observers = new Set();
-  const types = Object.freeze(["dns","mark","measure","resource"]);
+  const types = Object.freeze(["dns","gc","mark","measure","resource"]);
   const clone = globalThis.structuredClone;
   const nodeTiming = Object.freeze({nodeStart:0,bootstrapComplete:clock.now()});
   let entries = [], secondary = [], resourceLimit = 250, resourceCount = 0;
@@ -112,30 +112,45 @@ export function init(lockdown,host) {
     _enqueue(entry) {
       if (!this._types.has(entry.entryType)) return;
       this._pending.push(entry);
-      if (this._scheduled) return;
-      this._scheduled = true;
-      setImmediate(() => {
-        this._scheduled = false;
+      if (this._scheduled) {
+        if (entry.entryType !== "gc") this._scheduled.ref();
+        return;
+      }
+      this._scheduled = setImmediate(() => {
+        this._scheduled = undefined;
         const list = select(this.takeRecords());
         if (list.length) this._callback(new PerformanceObserverEntryList(token,list),this,{droppedEntriesCount:0});
       });
+      if (entry.entryType === "gc") this._scheduled.unref();
     }
   }
   for (const cls of [PerformanceEntry,PerformanceMark,PerformanceMeasure,PerformanceResourceTiming,
     PerformanceObserver,PerformanceObserverEntryList]) tagged(cls);
 
-  // @ref LLP 0019.003#49-performance-timeline — DNS entries go
-  // directly to observers. Never retain DNS answers in the timeline.
-  host.dnsTiming = () => {
+  // @ref LLP 0019.003#49-performance-timeline — DNS and explicit GC
+  // entries go directly to observers without growing the timeline.
+  host.dnsTiming = () => startTiming("dns");
+  host.gcTiming = () => startTiming("gc");
+  function startTiming(entryType) {
     if (!observers.size) return;
     const startTime = clock.now();
     return (name,detail) => {
       const entry = new PerformanceEntry(token,{
-        name,entryType:"dns",startTime,duration:clock.now()-startTime,detail,
+        name,entryType,startTime,duration:clock.now()-startTime,detail,
       });
       for (const observer of observers) observer._enqueue(entry);
     };
-  };
+  }
+  host.gcConstants = Object.freeze({
+    NODE_PERFORMANCE_GC_MAJOR:4, NODE_PERFORMANCE_GC_MINOR:1,
+    NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP:2, NODE_PERFORMANCE_GC_INCREMENTAL:8,
+    NODE_PERFORMANCE_GC_WEAKCB:16, NODE_PERFORMANCE_GC_FLAGS_NO:0,
+    NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED:2, NODE_PERFORMANCE_GC_FLAGS_FORCED:4,
+    NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING:8,
+    NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE:16,
+    NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY:32,
+    NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE:64,
+  });
   function record(entry) {
     for (const observer of observers) observer._enqueue(entry);
     if (entry.entryType === "resource") {

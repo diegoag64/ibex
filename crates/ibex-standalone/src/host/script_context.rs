@@ -143,7 +143,7 @@ pub(super) fn sweep(vm: &mut Vm) {
 // context on its own stack and pass owned messages, never a borrowed Vm
 // pointer. Only contexts actually used by a script start a thread.
 enum Request {
-    Run(Option<Vec<u8>>, Vec<u8>, u64, Option<String>),
+    Run(Option<Vec<u8>>, Vec<u8>, u64, Option<String>, Option<u64>),
     Frames(Range<usize>, usize),
     Parent(Vec<Site>),
     Return(Option<Vec<u8>>),
@@ -228,7 +228,11 @@ impl Link {
             match Self::receive(vm)? {
                 Request::Stop | Request::Parent(_) | Request::Frames(..) => return None,
                 Request::Return(bytes) => return bytes,
-                Request::Run(code, input, ms, file) => {
+                Request::Run(code, input, ms, file, job) => {
+                    // Calls into the same context in one outer job share kept objects.
+                    if let Some(job) = job {
+                        vm.begin_gc_job(job);
+                    }
                     let base = Self::get(vm).base.replace(Some(vm.live_stack_depth()));
                     let result = run_timed(vm, ms, |vm| {
                         if outer {
@@ -257,14 +261,14 @@ fn callback(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
 }
 
 impl Context {
-    fn spawn(zone: Option<ibex_vm::host::HostTimeZone>, strings: bool, after_evaluate: bool, wasm: bool) -> Result<Self, std::io::Error> {
+    fn spawn(zone: Option<ibex_vm::host::HostTimeZone>, strings: bool, after_evaluate: bool, wasm: bool, expose_gc: bool) -> Result<Self, std::io::Error> {
         let (send, requests) = mpsc::channel();
         let (responses, receive) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("ibex-context".into())
             .stack_size(16 << 20)
             .spawn(move || {
-                let mut realm = match Realm::new(zone, strings, wasm) {
+                let mut realm = match Realm::new(zone, strings, wasm, expose_gc) {
                     Ok(realm) => realm,
                     Err(e) => {
                         let _ = responses.send(Response::Result(Err(e)));
@@ -358,7 +362,7 @@ fn errors(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value
 }
 
 impl Realm {
-    fn new(zone: Option<ibex_vm::host::HostTimeZone>, strings: bool, wasm: bool) -> Result<Self, VmError> {
+    fn new(zone: Option<ibex_vm::host::HostTimeZone>, strings: bool, wasm: bool, expose_gc: bool) -> Result<Self, VmError> {
         let mut vm = Box::new(Vm::new(VmConfig {
             lockdown: false,
             ..VmConfig::default()
@@ -389,10 +393,11 @@ impl Realm {
             &mut vm, super::CLI_STACK_IBC, &[Value::from_object(trace), Value::NULL],
         )?;
         ibex_vm::stack_trace::install_error_capture(&mut vm, capture)?;
+        let collect = if expose_gc { super::source_loader::gc_binding(&mut vm)? } else { Value::UNDEFINED };
         let language = run_shim_init(
             &mut vm,
             include_bytes!(concat!(env!("OUT_DIR"), "/cli_language.ibc")),
-            &[],
+            &[collect],
         )?;
         let language = vm.pin_host_root(language, 0);
         if strings {
@@ -454,6 +459,7 @@ impl Realm {
             vm.root_at(writer),
             Value::from_object(check),
             vm.root_at(clone),
+            vm.read_host_root(&language).unwrap(),
         ];
         let shims = (values_id, vm.modules.len() as u32);
         let bridge = run_shim_init(
@@ -484,7 +490,9 @@ impl Context {
         if NativeState::ensure(vm)?.contexts.entries.len() >= 128 {
             return Err(vm.make_range_error("Too many live script contexts"));
         }
-        let realm = Rc::new(Self::spawn(vm.host_env.time_zone.clone(), strings, after_evaluate, wasm).map_err(|e| throw_io(vm, &e.to_string()))?);
+        let realm = Rc::new(Self::spawn(
+            vm.host_env.time_zone.clone(), strings, after_evaluate, wasm, vm.explicit_gc_job().is_some(),
+        ).map_err(|e| throw_io(vm, &e.to_string()))?);
         let weak = vm.alloc_weak_ref(owner)?;
         let root = vm.pin_host_root(weak, 0);
         let state = &mut NativeState::get_mut(vm).unwrap().contexts;
@@ -695,7 +703,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
                 }
                 context.depth.set(depth + 1);
                 let ms = millis(4);
-                let result = context.run(vm, Request::Run(code, input, ms, file), ms, callback);
+                let result = context.run(vm, Request::Run(code, input, ms, file, vm.explicit_gc_job()), ms, callback);
                 context.depth.set(depth);
                 result
             })();

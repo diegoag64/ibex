@@ -371,6 +371,12 @@ impl RootVisitor for VmRoots {
         for h in &mut self.handles {
             v.visit_value(h);
         }
+        #[cfg(feature = "host-source-text")]
+        if let Some(gc) = &mut self.explicit_gc {
+            for target in &mut gc.kept {
+                v.visit_value(target);
+            }
+        }
         // 3. Realm intrinsics.
         self.intrinsics.visit(v);
         // 4. Cached atom string cells and single-char ASCII string singletons.

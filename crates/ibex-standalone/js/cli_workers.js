@@ -258,7 +258,7 @@ export function init(host, handle) {
       this._port = port1;
       this.threadName = options.name ?? "WorkerThread";
       const initial = {parentPort:port2,io:io?.port2,stdin:!!options.stdin,workerData:options.workerData,environment,execArgv,internal,entry,
-        env,defaults,argv,name:this.threadName,loaderFlags:internal ? handle._ctx.loaderFlags : undefined};
+        env,defaults,exposeGC:handle._ctx.exposeGC,argv,name:this.threadName,loaderFlags:internal ? handle._ctx.loaderFlags : undefined};
       // Subscribe before the new thread can queue a message followed by exit.
       port1.on("message",value => this.emit("message",value));
       port1.on("messageerror",err => this.emit("messageerror",err));
@@ -341,6 +341,7 @@ export function init(host, handle) {
       Object.assign(localEnv,initial.env);
     }
     handle._ctx.envDefaults = initial.defaults;
+    handle._ctx.exposeGC = initial.exposeGC;
     proc.execArgv = initial.execArgv;
     if (initial.entry) {
       handle._ctx.workerEntry = initial.entry;

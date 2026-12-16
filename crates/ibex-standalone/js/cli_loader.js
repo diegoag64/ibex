@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions, assertionSites, nativeCache) {
+export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions, assertionSites, nativeCache, collect) {
   const {URL} = globalThis;
   const handle = globalThis.__ibex_cli_handle;
   const ctx = handle._ctx;
@@ -568,7 +568,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // any user code can change process.execArgv. Workers can override the list.
   function parsePreloads(flags, environment = false, workerOverride = false) {
     const requires = [], loaders = [], imports = [], conditions = [], files = [];
-    let heapMiB = 0, reports;
+    let heapMiB = 0, reports, exposeGC = false;
     let preserveSymlinks = proc.env.NODE_PRESERVE_SYMLINKS === "1";
     let preserveMain = proc.env.NODE_PRESERVE_SYMLINKS_MAIN === "1";
     let sourceMaps = false, requireModule = true, typescript = true, updateSnapshots = false;
@@ -579,6 +579,13 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         if (end >= i) { i = end; continue; }
       }
       if (flag === "--experimental-import-meta-resolve") continue;
+      if (!workerOverride && (flag.endsWith("-gc") || flag.endsWith("_gc"))) {
+        const name = flag.replaceAll("_","-");
+        if (name === "--expose-gc" || name === "--no-expose-gc" || (!environment && name === "--noexpose-gc")) {
+          exposeGC = name === "--expose-gc";
+          continue;
+        }
+      }
       if (flag === "--preserve-symlinks" || flag === "--no-preserve-symlinks") {
         preserveSymlinks = flag === "--preserve-symlinks";
         continue;
@@ -652,7 +659,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       else requires.push(spec);
     }
     return {requires, loaders, imports, conditions, sourceMaps, requireModule, typescript, files,
-      heapMiB, reports, updateSnapshots, preserveSymlinks, preserveMain};
+      heapMiB, reports, exposeGC, updateSnapshots, preserveSymlinks, preserveMain};
   }
 
   // @ref LLP 0019.003#6-source-loader — split NODE_OPTIONS before
@@ -760,6 +767,11 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     return {execArgv:result,defaults:parsed.files.length ? ctx.envDefaults : undefined};
   };
   handle.runtimeFlags(flags, ctx.loaderPort ? proc.execArgv : inherited);
+  if (!worker) ctx.exposeGC = startup.exposeGC;
+  if (ctx.exposeGC) {
+    collect();
+    ctx.installGC(collect,setImmediate);
+  }
   ctx.updateSnapshots = startup.updateSnapshots;
   if (startup.reports) ctx.directReports = {...startup.reports,load:loadReporter};
   const heapMiB = startup.heapMiB;

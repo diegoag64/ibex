@@ -1317,7 +1317,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     if (!Number.isSafeInteger(resolution) || resolution < 1) histogramRange("options.resolution");
     return new ELDHistogram(resolution);
   }
-  const perfHooks = { monitorEventLoopDelay, createHistogram: options => new RecordableHistogram(options), performance: globalThis.performance, Performance: globalThis.Performance };
+  const perfHooks = { constants:host.gcConstants, monitorEventLoopDelay, createHistogram: options => new RecordableHistogram(options), performance: globalThis.performance, Performance: globalThis.Performance };
   for (const key of ["PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver",
     "PerformanceObserverEntryList","PerformanceResourceTiming"]) {
     if (globalThis[key]) perfHooks[key] = globalThis[key];

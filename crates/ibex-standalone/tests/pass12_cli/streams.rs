@@ -128,6 +128,7 @@ fn structured_clone_worker_marks_and_queued_ports() {
     check(
         r#"
 import assert from "node:assert/strict";
+import {isUtf8,transcode} from "node:buffer";
 import {MessageChannel,receiveMessageOnPort,markAsUncloneable,markAsUntransferable} from "node:worker_threads";
 const {port1:a,port2:b} = new MessageChannel();
 a.postMessage("pending");
@@ -144,6 +145,14 @@ assert.notEqual(mem,shared);
 assert.equal(v.buffer,mem);
 v[0] = 7;
 assert.equal(new Int32Array(shared)[0],7);
+const bytes = Buffer.from(mem,2,4);
+bytes.write("hé!");
+assert.equal(bytes.toString(),"hé!");
+assert.equal(bytes.toString("utf8",1,3),"é");
+assert.equal(transcode(bytes,"utf8","utf16le").toString("utf16le"),"hé!");
+assert(isUtf8(bytes));
+new Uint8Array(shared)[2] = 255;
+assert(!isUtf8(bytes));
 const blob = new Blob(["bytes"]);
 p.postMessage({blob,again:blob});
 const h = receiveMessageOnPort(a).message;

@@ -1,7 +1,7 @@
 // @ref LLP 0019.003#63-script-contexts — native source files alone install
 // this module. Never evaluate a script by passing it to the host's eval.
 export function init(host,connect,createRepl) {
-  const {queueMicrotask,ArrayBuffer} = globalThis;
+  const {queueMicrotask,ArrayBuffer,setImmediate} = globalThis;
   const ctx = globalThis.__ibex_cli_handle._ctx;
   ctx.contextReference = connect.reference;
   ctx.walkContextGraph = connect.walk;
@@ -127,10 +127,11 @@ export function init(host,connect,createRepl) {
       return serialize(values.invoke(operation));
     }
     let evalLoader = values.encode(evalImport);
+    let scheduleGC = ctx.exposeGC ? values.encode(fn => { setImmediate(fn); }) : undefined;
     function run(bytes,ms,operation,load,file) {
-      const input = serialize([values.changes(),operation,load && values.encode(load),evalLoader]);
+      const input = serialize([values.changes(),operation,load && values.encode(load),evalLoader,scheduleGC]);
       const output = host(3,sandbox,bytes,input,ms,strings,dispatch,afterEvaluate,wasm,file);
-      evalLoader = undefined;
+      evalLoader = scheduleGC = undefined;
       // A thenable can enqueue work long after its script returned, for
       // example when a timer calls a resolver from the other context.
       if (!afterEvaluate && !queued && output[output.length-1]) {

@@ -38,10 +38,42 @@ export function init(host, handle = {}) {
   }
 
   if (!handle._ctx || handle._ctx.standalone) {
+    if (handle._ctx) handle._ctx.installGC = (collect,schedule) => installGC(collect,schedule,host.gcTiming);
+    else if (host) installGC(host,fn => handle.scheduleGC(fn));
     installSuppressedError();
     installFinalizers(handle, handle._ctx?.proc.nextTick ?? queueMicrotask);
   }
   return handle;
+}
+
+// @ref LLP 0019.003#48-standalone-finalizers — the legacy one-argument
+// form requests a minor collection unless an option is recognized.
+function installGC(collect,schedule,timing) {
+  const {Promise} = globalThis;
+  function gc() {
+    const value = arguments[0];
+    let minor = arguments.length !== 0, async = false, last = false;
+    if (value && (typeof value === "object" || typeof value === "function")) {
+      const {type,execution,flavor} = value;
+      if (type === "major-snapshot") throw Object.assign(
+        new Error("V8 heap snapshots are unavailable"),{code:"ERR_NOT_IMPLEMENTED"});
+      async = execution === "async";
+      last = flavor === "last-resort";
+      if (type === "major" || type === "minor" || async || execution === "sync" || last || flavor === "regular")
+        minor = type === "minor";
+    }
+    function perform() {
+      const report = timing?.();
+      collect(minor);
+      report?.("gc",{kind:minor ? 1 : 4,flags:last && !minor ? 16 : 4});
+    }
+    if (async) return new Promise((resolve,reject) => schedule(() => {
+      try { perform(); resolve(); } catch (error) { reject(error); }
+    }));
+    perform();
+  }
+  void gc.prototype; // Materialize the ordinary function's own prototype before reflection.
+  Object.defineProperty(globalThis,"gc",{value:gc,enumerable:true,writable:true,configurable:false});
 }
 
 // @ref LLP 0019.003#43-async-context — cleanup errors retain the original

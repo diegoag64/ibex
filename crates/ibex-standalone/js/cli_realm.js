@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#63-script-contexts — this side runs in a fresh VM.
 // The parent supplies only serialized data. No CLI modules enter this realm.
-export function init(codec,rpc,connect,strings,inspect,kindOf,clone) {
+export function init(codec,rpc,connect,strings,inspect,kindOf,clone,language) {
   const {DOMException,Error,TypeError,Object,ArrayBuffer} = globalThis;
   const detach = ArrayBuffer.prototype.transfer;
   const controls = new WeakMap(), owned = new WeakMap();
@@ -107,7 +107,8 @@ export function init(codec,rpc,connect,strings,inspect,kindOf,clone) {
     if (op === 2) return evalImport;
     if (op === 1)
       return serialize([thrown,values.encode(data),thrown ? data?.code : undefined,values.changes()]);
-    const [changes,operation,scriptLoader,evalLoader] = deserialize(data);
+    const [changes,operation,scriptLoader,evalLoader,scheduleGC] = deserialize(data);
+    if (scheduleGC) language.scheduleGC = values.decode(scheduleGC);
     evalImport ??= importer(evalLoader);
     values.update(changes);
     if (operation) return serialize(values.invoke(operation));
