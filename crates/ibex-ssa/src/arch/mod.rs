@@ -132,6 +132,7 @@ pub struct CodeBuf {
     fixups: Vec<Fixup>,
     bound_count: usize,
     short_guards: bool,
+    walk_guards: bool,
     nearby_jumps: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     layout_stops: Option<Vec<usize>>,
@@ -202,6 +203,7 @@ impl CodeBuf {
             fixups: Vec::with_capacity(32),
             bound_count: 0,
             short_guards: false,
+            walk_guards: false,
             nearby_jumps: false,
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             layout_stops: None,

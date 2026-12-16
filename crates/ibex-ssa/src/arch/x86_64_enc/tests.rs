@@ -225,6 +225,55 @@ fn short_guards_require_the_same_condition_exit_and_section() {
 }
 
 #[test]
+fn walk_guards_share_only_equality_exits_within_32_bytes() {
+    for (enabled, cc, padding, shared) in [
+        (true, Cc::E, 24, true),
+        (true, Cc::Ne, 24, true),
+        (true, Cc::Ne, 25, false),
+        (true, Cc::Be, 0, false),
+        (false, Cc::E, 0, false),
+    ] {
+        let mut buf = CodeBuf::new();
+        buf.walk_guards = enabled;
+        buf.nearby_jumps = true;
+        let miss = buf.new_label();
+        let mut a = X64Asm::new(&mut buf);
+        a.jcc(cc, miss);
+        a.buf.hot.resize(6 + padding, 0x90);
+        a.jcc(cc, miss);
+        let last = a.buf.hot.len();
+        // A shared branch must never become the next branch's target.
+        a.jcc(cc, miss);
+        a.buf.set_section(crate::arch::Section::Far);
+        a.buf.bind(miss);
+        a.buf.emit_u8(0xc3);
+        let (code, _) = buf.finish().unwrap();
+        let at = 6 + padding;
+        if shared {
+            assert_eq!(&code[at..last], &[0x70 | cc as u8, 0xe0]);
+            assert_eq!(&code[last..last + 2], &[0x0f, 0x80 | cc as u8]);
+        } else {
+            assert_eq!(last - at, 6);
+        }
+    }
+}
+
+#[test]
+fn shortening_a_walk_guard_keeps_the_shared_branch_on_its_opcode() {
+    let mut buf = CodeBuf::new();
+    buf.walk_guards = true;
+    buf.nearby_jumps = true;
+    let miss = buf.new_label();
+    let mut a = X64Asm::new(&mut buf);
+    a.jcc(Cc::Ne, miss);
+    a.jmp(miss);
+    a.jcc(Cc::Ne, miss);
+    a.buf.bind(miss);
+    let (code, _) = buf.finish().unwrap();
+    assert_eq!(&code[..6], &[0x75, 4, 0xeb, 2, 0x75, 0xfa]);
+}
+
+#[test]
 fn short_guards_reach_exactly_128_bytes_back_and_skip_cold_fixups() {
     for (padding, expected) in [(120, vec![0x77, 0x80]), (121, vec![0x0f, 0x87, 0, 0, 0, 0])] {
         let mut buf = CodeBuf::new();
