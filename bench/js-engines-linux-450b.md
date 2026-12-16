@@ -58,6 +58,12 @@ A clean rebuild through `scripts/build-pgo.sh --bolt` delivered **1.478× (1.460
 
 The 450b PGO series used 14 rounds. The three assigned threads and their SMT siblings met the 90% pre-round idle criterion in 0 of those rounds. The independent rebuild run selected CPU 3 by sampling available cores before timing. Its two sibling threads met that criterion in 2 of eight rounds. The M6 series used 24 rounds. Each application and each round received equal weight. The 95% intervals resample complete rounds. [Individual process measurements, build hashes and host observations](results-js-engines-linux-450b-followup.json)
 
+### Inline object captures in the Linux JIT
+
+At `1233701e` the JIT delivered **1.477× (1.459–1.497)** its JIT-less interpreter’s throughput on the 13 applications and 1.339× (1.325–1.352) on all 17 workloads. The direct comparison with parent `391f0d39` gave **1.003× (0.995–1.012)** on the 13 applications. The ordinary JIT-less build delivered **1.414× (1.403–1.423)** the original `e4126815` interpreter’s throughput. The two revisions built byte-identical JIT-less interpreters. Both current modes passed all 17 workloads in every round. All three assigned CPU threads and their SMT siblings met the 90% pre-round idle criterion in 2 of eight rounds. [Linux object-capture change](https://github.com/expo/ibex/commit/1233701e8ad28170189d81f1f3207512dd06cfb5)
+
+On V8-v7 RayTrace, the current JIT scored 1.027× (0.956–1.161) relative to the parent and 1.000× (0.937–1.101) relative to the complete historical RayTrace merge. Each of the nine rotations ran on CPU 5 and checked the benchmark’s scene checksum. [Measurements and executable hashes](results-js-engines-linux-450b-followup.json)
+
 ### V8-v7 and application results against Bun and Node
 
 On [1233701e](https://github.com/expo/ibex/commit/1233701e8ad28170189d81f1f3207512dd06cfb5), Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **6 of 8** V8-v7 medians with simultaneous runs and **4 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
