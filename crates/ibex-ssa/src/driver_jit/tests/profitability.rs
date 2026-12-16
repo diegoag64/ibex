@@ -1,6 +1,82 @@
 use super::*;
 
 #[test]
+fn cold_start_delays_once_and_preserves_partial_counts() {
+    let startup = std::env::var_os("IBEX_JIT_NO_STARTUP_BACKOFF").is_none();
+    let broad = std::env::var_os("IBEX_JIT_NO_BROAD_BACKOFF").is_none();
+    let tail = std::env::var_os("IBEX_JIT_NO_LONG_TAIL").is_none();
+    let after_64 = if broad { 511 } else { 31 };
+    for (adaptive, early, probes, dormant, expected) in [
+        (true, 0, 8, 0, 511),
+        (true, 1, 9, 0, 31),
+        (false, 0, 8, 0, 31),
+        (true, 1, 15, 0, 31),
+        (true, 1, 16, 0, 511),
+        (false, 1, 16, 0, 31),
+        (true, 2, 16, 0, 31),
+        (true, 2, 63, 0, 31),
+        (true, 2, 64, 0, after_64),
+        (false, 2, 64, 0, 31),
+        (true, 0, 65, 0, 511),
+        (true, 1, 64, 64, 511),
+        (true, 2, 64, 64, if broad && tail { 1023 } else { after_64 }),
+        (true, 0, 8, 64, 511),
+        (false, 2, 64, 64, 31),
+    ] {
+        let mut src = String::from(
+            "globalThis.later = function later(x,a,b,c,d) { return x * 7 + 3; }; later(1);
+             globalThis.tiny = function (x) { return x + 1; }; tiny(1);",
+        );
+        for i in 0..early {
+            src.push_str(&format!("function early{i}(x) {{ return x * 3 + 2; }}"));
+            src.push_str(&format!("early{i}(1);").repeat(32));
+        }
+        for i in early..probes {
+            src.push_str(&format!("function c{i}() {{}}"));
+            src.push_str(&format!("c{i}();").repeat(32));
+        }
+        for i in 0..dormant {
+            src.push_str(&format!("function d{i}() {{}}"));
+        }
+        let mut vm = new_vm();
+        if adaptive {
+            install_adaptive_runtime_jit(&mut vm, CompileConfig::default());
+        } else {
+            install_runtime_jit(&mut vm, CompileConfig::default(), 32);
+        }
+        vm.run_module(compile_source(&src, &CompileOptions::default()).unwrap())
+            .unwrap();
+        let published = runtime_jit_stats(&vm).unwrap().0;
+        assert_eq!(published, early);
+        let wait = if startup { expected } else { 31 };
+        let module = &vm.modules[0];
+        let counters = &module.jit_hotness;
+        let tiny = if wait == 1023 { 1023 } else { 31 };
+        let small_wait = |n| {
+            module.funcs.iter().zip(counters.iter()).any(|(f, &w)| f.num_regs <= 4 && w == n)
+        };
+        assert!(small_wait(tiny));
+        if dormant > 0 {
+            assert!(small_wait(tiny + 1));
+        }
+        let later_id = module.func_metas.iter()
+            .position(|meta| module.view().string_to_rust(meta.name_str).as_deref() == Some("later"))
+            .unwrap();
+        assert_eq!(counters[later_id], wait, "adaptive={adaptive} early={early} probes={probes}");
+        assert!(counters.iter().filter(|&&n| n == u16::MAX).count() >= 8);
+        for _ in 0..wait {
+            assert_eq!(runtime_jit_stats(&vm).unwrap().0, published);
+            let later = vm.get_global("later");
+            let out = vm
+                .call_value(later, Value::UNDEFINED, &[Value::from_f64(3.0)])
+                .unwrap();
+            assert_eq!(out, Value::from_f64(24.0));
+        }
+        assert_eq!(runtime_jit_stats(&vm).unwrap().0, published + 1);
+    }
+}
+
+#[test]
 fn feedback_delays_are_bounded_and_unique_until_retirement() {
     let mut engine = JitEngine::new(CompileConfig::default());
     let limit = if std::env::var_os("IBEX_JIT_NO_MORE_FEEDBACK").is_none() {
