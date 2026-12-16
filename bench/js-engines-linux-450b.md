@@ -10,7 +10,7 @@ The eight-round follow-up included the Linux heap change that landed during the 
 
 ## Earlier JIT entry across the held-out applications
 
-Commit `85282876` probes for compiled entry sooner in a hot function with an exception handler. The ordinary interpreter and compiler have identical source inputs to `8c7c7ccd`. We timed both freshly built JIT configurations and the same interpreter in 12 paired rounds, with both hardware threads on the selected core at least 95% idle before each round.
+Commit `85282876` probes for compiled entry sooner in a hot function with an exception handler. The ordinary interpreter and compiler have identical source inputs to `8c7c7ccd`. The later macOS arm64 change in `60dbafd7` produced identical preprocessed dispatchers for the 450b interpreter and JIT. We timed both freshly built JIT configurations and the same interpreter in 12 paired rounds, with both hardware threads on the selected core at least 95% idle before each round.
 
 | Throughput comparison | 13 applications | All 17 workloads |
 | --- | ---: | ---: |

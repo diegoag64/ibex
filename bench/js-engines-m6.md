@@ -2,7 +2,7 @@
 
 December 16, 2026. Seven engines ran 13 project applications and four additional library workloads. Five engines also ran with their native JIT enabled. All scored timings passed an output check on every iteration.
 
-The JIT-less Ibex release at `90696803` delivers **47.7–48.1% more throughput** than the original interpreter on 13 applications across three M6 minis. [Latest release comparison](#plain-json-serialization-and-fresh-rust-profiles)
+The JIT-less Ibex release at `60dbafd7` delivers **48.6–49.0% more throughput** than the original interpreter on 13 applications across three M6 minis. [Release comparison](#packed-json-fields-on-the-m6)
 
 ## Interpreter and JIT throughput
 
@@ -275,3 +275,39 @@ The AOT comparison used the three JSON-heavy applications. Executables were comp
 | exact3-shop-page | 0.163 | 0.138 | 0.954 | 0.940 |
 | server-access-log | 0.351 | 0.360 | 0.867 | 0.836 |
 | server-position-feed | 0.931 | 0.889 | 1.147 | 1.032 |
+
+## Packed JSON fields on the M6
+
+The packed JSON field reader at `8c7c7ccd` ran with a fresh canonical Rust profile and the previous Clang profile. The original interpreter at `e4126815` used bytecode from its own compiler. Each mini ran 24 paired rounds with all 13 timed applications excluded from training. Each cell shows the equal-weight geometric mean throughput ratio and its 95% paired interval.
+
+| Comparison | Mini D | Mini E | Mini F |
+| --- | ---: | ---: | ---: |
+| Packed JSON fields (`8c7c7ccd`) / original | 1.480× (1.477–1.484) | 1.482× (1.479–1.485) | 1.480× (1.477–1.483) |
+| Packed JSON fields / previous release | 1.000× (0.997–1.002) | 1.004× (1.001–1.007) | 1.000× (0.999–1.002) |
+| Shared property lookup / packed JSON release | 1.005× (1.003–1.007) | 1.004× (1.002–1.006) | 1.005× (1.003–1.007) |
+| Short byte comparisons / packed JSON release | 1.002× (1.000–1.004) | 1.004× (1.002–1.007) | 1.003× (1.001–1.005) |
+| Short byte and collection key comparisons / packed JSON release | 1.001× (0.999–1.003) | 1.004× (1.001–1.006) | 1.003× (1.000–1.006) |
+| Property helper register convention / packed JSON release | 0.997× (0.995–1.000) | 0.997× (0.993–1.000) | 0.995× (0.991–0.998) |
+| String and collection helper convention / packed JSON release | 0.998× (0.996–1.001) | 0.997× (0.993–1.000) | 0.997× (0.995–0.999) |
+| Combined helper convention / packed JSON release | 0.991× (0.987–0.994) | 0.993× (0.990–0.995) | 0.991× (0.988–0.994) |
+| Additional Clang training / packed JSON release | 1.005× (1.002–1.008) | 1.006× (1.003–1.010) | 1.003× (1.000–1.005) |
+| Additional Rust training / packed JSON release | 1.001× (1.000–1.003) | 1.003× (1.002–1.005) | 1.001× (0.999–1.004) |
+| Additional Clang and Rust training / packed JSON release | 1.005× (1.003–1.007) | 1.006× (1.003–1.008) | 1.005× (1.002–1.008) |
+| Additional Clang and Rust training / original in repeat | 1.485× (1.481–1.488) | 1.489× (1.486–1.493) | 1.486× (1.484–1.489) |
+| Additional Clang and Rust training / packed release in repeat | 1.004× (1.001–1.007) | 1.005× (1.003–1.007) | 1.003× (1.000–1.005) |
+| Fresh canonical C training / packed release | 1.000× (0.996–1.005) | 1.000× (0.999–1.002) | 1.000× (0.998–1.002) |
+| Shared property lookup / ordinary release | 1.000× (0.999–1.002) | 1.002× (1.000–1.003) | 0.998× (0.995–1.001) |
+| Shared property lookup / matched fresh C training | 1.004× (1.003–1.006) | 1.006× (1.003–1.009) | 1.004× (1.001–1.006) |
+| Released shared lookup (`60dbafd7`) / original | 1.490× (1.487–1.493) | 1.488× (1.480–1.494) | 1.486× (1.481–1.489) |
+| Shared lookup with additional training / original | 1.491× (1.486–1.495) | 1.488× (1.479–1.495) | 1.491× (1.486–1.495) |
+| Shared lookup with additional training / current lookup with additional training | 1.001× (0.998–1.003) | 1.002× (0.998–1.005) | 1.004× (1.001–1.006) |
+
+The packed JSON release and the final shared-lookup release each passed 83 conformance cases under both ordinary and stress collection, five library suites and all 107 active Test262 cases. The string and shared lookup trials trained a fresh Clang profile for each full Cargo build. A separate study used the Darwin arm64 preserve_most calling convention for selected C helpers. Additional profile inputs exercised fflate, big.js, jsdiff and Day.js, with all four outputs checked against Node.
+
+On the previous runtime, predicting frequent instruction pairs reduced throughput by 0.2–1.9% across the three machines. Changing LLVM block placement, memoizing formatted JSON numbers, and sharing closure-entry initialization also failed to improve the aggregate. Routing short property reads through the shared lookup gained 0.2–0.4% and prompted the new-runtime repeat above.
+
+The `60dbafd7` release uses the shared four-way property lookup and canonical profiles. A rebuild from the landed source matched the timed executable byte for byte. Training Clang and Rust on the four additional libraries increased the interpreter from 3,417,792 to 3,995,840 bytes. In the direct comparison between the two shared-lookup builds, additional training gave +0.08% on D, −0.02% on E and +0.35% on F. Only F’s interval excluded equal performance. The final 24 rounds per host included the original interpreter and its own bytecode.
+
+The GC trials varied the default 4 MiB nursery. With the default 64 MiB heap cap, the 8 and 16 MiB requests both use an 8 MiB nursery. Across the 13 applications on an M1 Max, an 8 MiB nursery saved a median of nine minor collections per process and raised peak resident memory by 3.1 MiB.
+
+All 47,736 timed processes passed their checksum, iteration-count and output-sequence checks. [Measurements, source changes, counters and build identities](results-jitless-m6-packed-fields.json)
