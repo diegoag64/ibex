@@ -296,9 +296,7 @@ impl Project {
             a.cmp32_mi(R_VM, VM_OFF_PROTO_MUTATION_EPOCH as i32, epoch as i32);
             a.jcc(Cc::Ne, miss);
         }
-        a.mov_rm64(SCR2, R_VM, VM_OFF_JIT_FNS as i32);
-        a.test_rr(SCR2, SCR2);
-        a.jcc(Cc::E, miss);
+        a.load_record_entries(SCR2, miss);
         for id in [arithmetic.id, self.method.1] {
             a.test_entry(SCR0, SCR2, id);
             a.jcc(Cc::E, miss);

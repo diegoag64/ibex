@@ -303,9 +303,7 @@ impl Whole {
             a.jcc(Cc::Ne, miss);
             crate::arch::x86_64_call::guard_method_closure(&mut a, id, miss);
         }
-        a.mov_rm64(SCR2, R_VM, VM_OFF_JIT_FNS as i32);
-        a.test_rr(SCR2, SCR2);
-        a.jcc(Cc::E, miss);
+        a.load_record_entries(SCR2, miss);
         for (id, _) in self.methods {
             a.test_entry(SCR0, SCR2, id);
             a.jcc(Cc::E, miss);

@@ -379,8 +379,7 @@ impl Wrapper {
         }
         a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_FNS as i32);
         if previous.is_none() {
-            a.test_rr(SCR0, SCR0);
-            a.jcc(Cc::E, miss);
+            a.check_record_table(SCR0, miss);
         }
         for id in [layout.id, self.target] {
             if previous.is_some_and(|p| p.layout.id == id) {
@@ -391,8 +390,7 @@ impl Wrapper {
         }
         a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HOTNESS as i32);
         if previous.is_none() {
-            a.test_rr(SCR0, SCR0);
-            a.jcc(Cc::E, miss);
+            a.check_record_table(SCR0, miss);
         }
         a.test_hotness(SCR1, SCR0, self.target);
         a.jcc(Cc::Ne, miss);
@@ -705,6 +703,7 @@ impl X64Asm<'_> {
                 && std::env::var_os("IBEX_JIT_NO_RECORD_DEPTH").is_none()
             {
                 self.guard_record_context(miss);
+                self.guard_record_tables(miss);
             }
         }
     }

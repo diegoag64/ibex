@@ -147,6 +147,8 @@ pub struct CodeBuf {
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     record_module_zero: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+    record_tables: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     factory_checks: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     direct_function_headers: bool,
@@ -214,6 +216,8 @@ impl CodeBuf {
             record_bounds: false,
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             record_module_zero: false,
+            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            record_tables: false,
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             factory_checks: false,
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
