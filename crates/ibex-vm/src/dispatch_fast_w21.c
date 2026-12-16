@@ -1003,39 +1003,39 @@ int ibex_try_iter_next_raw(
         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
         uint32_t it_ep = ((isl[3] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[3] >> 3) : 0u;
         if (cur_ep != it_ep) { idx = 0u; it_ep = cur_ep; }
-        uint32_t stride = (kind_raw == 7) ? 1u : 2u;
+        /* @ref LLP 0032.004#2.2 — keep the cursor in logical entries. */
+        const uint32_t entry_shift = kind_raw != 7;
         if (ent_off != 0u) {
             const uint8_t *ent = cage + ent_off;
             uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
             if (elen > ecap) return 0;
             const uint32_t *eslots = (const uint32_t *)(ent + 16);
             uint32_t skips = 0u;
-            if (idx <= elen / stride) {
-                for (uint32_t i = idx * stride; i + stride <= elen; i += stride) {
-                    if (eslots[i] != SV_EMPTY) {
-                        if (kind_raw == 6) {
-                            uint32_t sv_off = vm->nursery_ptr, ar_off = sv_off + 24u;
-                            vm->nursery_ptr = ar_off + 24u;
-                            uint8_t *sva = cage + sv_off, *ar = cage + ar_off;
-                            uint64_t sh0 = (uint64_t)CELL_SV_ARRAY | (2ull << 32), sh1 = 2ull;
-                            uint64_t sh2 = (uint64_t)eslots[i] | ((uint64_t)eslots[i + 1u] << 32);
-                            memcpy(sva, &sh0, 8); memcpy(sva + 8, &sh1, 8); memcpy(sva + 16, &sh2, 8);
-                            uint64_t ah0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | (2ull << 32);
-                            uint64_t ah1 = (uint64_t)vm->array_proto | ((uint64_t)sv_off << 32);
-                            uint64_t ah2 = ((uint64_t)vm->empty_shape_id) << 32;
-                            memcpy(ar, &ah0, 8); memcpy(ar + 8, &ah1, 8); memcpy(ar + 16, &ah2, 8);
-                            *out_val = PTAG_OBJECT | (uint64_t)ar_off;
-                        } else {
-                            uint32_t sv = (kind_raw == 5) ? eslots[i + 1u] : eslots[i];
-                            *out_val = unpack_sv(cage, sv);
-                        }
-                        uint32_t ni = i / stride + 1u;
-                        isl[1] = (ni << 3) | STAG_SMI;
-                        isl[3] = (it_ep << 3) | STAG_SMI;
-                        return 1;
+            const uint32_t entry_count = elen >> entry_shift;
+            for (; idx < entry_count; ++idx) {
+                uint32_t i = idx << entry_shift;
+                if (eslots[i] != SV_EMPTY) {
+                    if (kind_raw == 6) {
+                        uint32_t sv_off = vm->nursery_ptr, ar_off = sv_off + 24u;
+                        vm->nursery_ptr = ar_off + 24u;
+                        uint8_t *sva = cage + sv_off, *ar = cage + ar_off;
+                        uint64_t sh0 = (uint64_t)CELL_SV_ARRAY | (2ull << 32), sh1 = 2ull;
+                        uint64_t sh2 = (uint64_t)eslots[i] | ((uint64_t)eslots[i + 1u] << 32);
+                        memcpy(sva, &sh0, 8); memcpy(sva + 8, &sh1, 8); memcpy(sva + 16, &sh2, 8);
+                        uint64_t ah0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | (2ull << 32);
+                        uint64_t ah1 = (uint64_t)vm->array_proto | ((uint64_t)sv_off << 32);
+                        uint64_t ah2 = ((uint64_t)vm->empty_shape_id) << 32;
+                        memcpy(ar, &ah0, 8); memcpy(ar + 8, &ah1, 8); memcpy(ar + 16, &ah2, 8);
+                        *out_val = PTAG_OBJECT | (uint64_t)ar_off;
+                    } else {
+                        uint32_t sv = (kind_raw == 5) ? eslots[i + 1u] : eslots[i];
+                        *out_val = unpack_sv(cage, sv);
                     }
-                    if (++skips > 64u) return 0;
+                    isl[1] = ((idx + 1u) << 3) | STAG_SMI;
+                    isl[3] = (it_ep << 3) | STAG_SMI;
+                    return 1;
                 }
+                if (++skips > 64u) return 0;
             }
         }
         isl[2] = ((uint32_t)(kind_raw | 256) << 3) | STAG_SMI;
