@@ -1151,6 +1151,9 @@ impl Heap {
             (self.old_b_start, self.old_a_start)
         };
         let prev_old_ptr = self.old_ptr;
+        let release_end = prev_old_ptr;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        let release_end = self.cage.finish_promotion(from_start, release_end);
         self.old_in_b = !self.old_in_b;
         self.old_ptr = to_start;
         self.old_limit = to_start + self.old_space_size;
@@ -1441,8 +1444,8 @@ impl Heap {
             self.poison_range(self.nursery_start, old_nursery_ptr);
             self.nursery_hwm = self.nursery_start;
         } else {
-            if prev_old_ptr > from_start {
-                self.cage.release_old(from_start, prev_old_ptr);
+            if release_end > from_start {
+                self.cage.advise_dontneed(from_start as usize, (release_end - from_start) as usize);
             }
             let nursery_len = self
                 .nursery_hwm

@@ -10,6 +10,7 @@ const CHUNK: u32 = 1024 * 1024;
 pub(super) struct Worker {
     active: Option<Box<Task>>,
     disabled: bool,
+    resume: bool,
 }
 
 struct Task {
@@ -57,6 +58,15 @@ impl Worker {
 }
 
 impl Cage {
+    /// @ref LLP 0029#3.5 — drain the source queue before evacuation. The
+    /// destination can start a new queue without losing the source tail.
+    pub(crate) fn finish_promotion(&self, start: u32, end: u32) -> u32 {
+        let mut worker = self.worker.borrow_mut();
+        let tail = worker.finish().filter(|&(origin, _)| origin == start);
+        worker.resume = tail.is_some();
+        tail.map_or(end, |(_, until)| end.max(until))
+    }
+
     pub(super) fn request_pages(
         &self,
         old_start: u32,
@@ -70,6 +80,9 @@ impl Cage {
             return false;
         }
         if worker.active.is_none() {
+            if !worker.resume && start.saturating_sub(old_start) < 32 * CHUNK {
+                return false;
+            }
             if limit.saturating_sub(start) < CHUNK || left < CHUNK as usize {
                 return false;
             }
@@ -142,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn population_preserves_writes_and_release_retires_the_worker() {
+    fn population_preserves_writes_and_flip_includes_the_queued_tail() {
         let cage = Cage::reserve(4 * CHUNK as usize).unwrap();
         let size = CHUNK as usize;
         for origin in [0, 2 * CHUNK] {
@@ -163,9 +176,27 @@ mod tests {
 
             cage.worker.borrow_mut().active = Some(Task::start(origin).unwrap());
             assert!(cage.request_pages(origin, origin, origin + CHUNK, size));
-            cage.release_old(origin, origin + 4096);
+            assert_eq!(cage.finish_promotion(origin, origin + 4096), origin + CHUNK);
             assert!(cage.worker.borrow().active.is_none());
+            assert!(cage.worker.borrow().resume);
+            assert_eq!(unsafe { (first.read(), last.read()) }, (11, 12));
         }
+    }
+
+    #[test]
+    fn early_restart_requires_a_worker_in_the_previous_semispace() {
+        let cage = Cage::reserve(8 * CHUNK as usize).unwrap();
+        let size = CHUNK as usize;
+        assert!(!cage.request_pages(0, 2 * CHUNK, 4 * CHUNK, size));
+        cage.worker.borrow_mut().active = Some(Task::start(4 * CHUNK).unwrap());
+        assert!(cage.request_pages(4 * CHUNK, 6 * CHUNK, 8 * CHUNK, size));
+        assert_eq!(cage.finish_promotion(0, CHUNK), CHUNK);
+        assert!(!cage.worker.borrow().resume);
+        cage.worker.borrow_mut().active = Some(Task::start(0).unwrap());
+        assert_eq!(cage.finish_promotion(0, 4 * CHUNK), 4 * CHUNK);
+        assert!(cage.worker.borrow().resume);
+        assert_eq!(cage.finish_promotion(4 * CHUNK, 5 * CHUNK), 5 * CHUNK);
+        assert!(!cage.worker.borrow().resume);
     }
 
     #[test]
