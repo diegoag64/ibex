@@ -249,6 +249,104 @@ export function init(host, handle) {
     return false;
   }
 
+  // @ref LLP 0019.003#5-http-server — preserve the fast path when the
+  // application leaves socket.write alone. A wrapper delegates each part
+  // to the HTTP socket. Only bytes it actually forwards enter the body.
+  const directWrites = new WeakSet();
+  let forwarding;
+  function forwardWrite(socket, data, encoding, callback) {
+    const call = forwarding;
+    if (!call || call.socket !== socket)
+      throw error("ERR_NOT_IMPLEMENTED", "Raw writes on HTTP sockets are unsupported");
+    if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
+    const bytes = bodyBytes(data,encoding || undefined);
+    if (call.used + bytes.length > call.limit)
+      throw error("ERR_HTTP_CONTENT_LENGTH_MISMATCH", "HTTP socket wrapper expanded a framed write");
+    if (bytes.length) call.parts.push(bytes);
+    call.used += bytes.length;
+    if (typeof callback === "function" && callback !== noop) call.callbacks.push(callback);
+    socket.bytesWritten += bytes.length;
+    if (socket.writableCorked) socket.writableLength += bytes.length;
+    if (call.used + call.pending >= socket.writableHighWaterMark) socket.writableNeedDrain = true;
+    return !socket.writableNeedDrain;
+  }
+  function noop() {}
+  function ordered(callbacks) {
+    if (callbacks.length < 2) return callbacks[0];
+    return err => { for (const callback of callbacks) callback(err); };
+  }
+  // Hyper still owns framing. Validate at known offsets, never by looking
+  // for delimiters inside the payload. A wrapper can replace body bytes
+  // without changing the advertised content length or chunk boundaries.
+  function writeWrapped(res, item, write) {
+    try {
+      forwardFrame(res,item,write);
+    } catch (err) {
+      // An incomplete frame cannot be followed by a fresh response.
+      // Release the pending channel even if the wrapper threw on EOF.
+      res._finishing = false;
+      res.destroy();
+      throw err;
+    }
+  }
+  function forwardFrame(res, item, write) {
+    const socket = res.socket;
+    const previous = forwarding;
+    if (previous?.socket === socket)
+      throw error("ERR_NOT_IMPLEMENTED","Reentrant HTTP socket writes are unsupported");
+    const call = {socket,parts:[],callbacks:[],limit:item.size,used:0,pending:socket.writableLength};
+    const body = item.bytes;
+    const info = item.information;
+    let prefix = item.head || "", suffix = "";
+    const chunked = res.chunkedEncoding && body?.length;
+    if (info) {
+      prefix = "HTTP/1.1 " + info.status + " " + info.reason + "\r\n" +
+        info.pairs.map(([name,value]) => name + ": " + value + "\r\n").join("") + "\r\n";
+    } else if (chunked) {
+      prefix += body.length.toString(16) + "\r\n";
+      suffix = "\r\n";
+    }
+    forwarding = call;
+    const cork = !info && (item.ending || body?.length && !socket.writableCorked && !item.segments);
+    try {
+      if (cork) socket.cork();
+      const callback = item.callback || noop;
+      let ready;
+      if (info || item.last || !body?.length) {
+        ready = write.call(socket,prefix,info ? "ascii" : "latin1",callback);
+      } else if (chunked) {
+        write.call(socket,prefix.slice(0,-2),"latin1",null);
+        write.call(socket,Buffer.from("\r\n"),null,null);
+        if (item.segments) {
+          for (const part of item.segments) write.call(socket,part.data,part.encoding,null);
+        } else write.call(socket,item.data,item.encoding,null);
+        ready = write.call(socket,Buffer.from("\r\n"),null,callback);
+      } else {
+        const enc = item.encoding;
+        if (prefix && typeof item.data === "string" && (!enc || enc === "latin1" || enc === "utf8") &&
+            (enc === "latin1" || !/[^\x00-\x7f]/.test(prefix))) {
+          ready = write.call(socket,prefix + item.data,enc,callback);
+        } else {
+          if (prefix) write.call(socket,prefix,"latin1",null);
+          ready = write.call(socket,item.data,enc,callback);
+        }
+      }
+      if (ready === false && !res.writableEnded) res.writableNeedDrain = true;
+    } finally {
+      forwarding = previous;
+      if (cork) socket.uncork();
+    }
+    if (call.used !== item.size)
+      throw error("ERR_HTTP_CONTENT_LENGTH_MISMATCH","HTTP socket wrapper did not forward a complete write");
+    const frame = call.parts.length === 1 && Buffer.isBuffer(call.parts[0]) ?
+      call.parts[0] : Buffer.concat(call.parts,call.used);
+    const end = frame.length - suffix.length;
+    if (frame.toString("latin1",0,prefix.length) !== prefix || frame.toString("latin1",end) !== suffix)
+      throw error("ERR_NOT_IMPLEMENTED","HTTP socket wrapper changed the response framing");
+    if (body?.length) item.bytes = frame.subarray(prefix.length,end);
+    item.callback = ordered(call.callbacks);
+  }
+
   const bodyLength = Symbol("bodyLength");
   function initOutgoing(msg) {
     Object.defineProperty(msg,"writable",{value:true, writable:true, configurable:true, enumerable:true});
@@ -362,7 +460,10 @@ export function init(host, handle) {
       if (!this.writableCorked) return;
       this.writableCorked--;
       this.socket?.uncork?.();
-      if (!this.writableCorked) this._flushOutput();
+      if (!this.writableCorked) {
+        this._flushChunk();
+        this._flushOutput();
+      }
     }
     flushHeaders() {
       if (this.destroyed || this.writableEnded) return;
@@ -373,17 +474,47 @@ export function init(host, handle) {
         this._output(Buffer.alloc(0));
     }
     write(chunk, encoding, callback) {
-      if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
-      const bytes = bodyBytes(chunk, encoding);
+      if (typeof encoding === "function") { callback = encoding; encoding = null; }
+      const bytes = bodyBytes(chunk, encoding || undefined);
       if (this.writableEnded || this.destroyed) return writeError(this, callback);
       if (this.strictContentLength) this._countBody(bytes.length, false);
-      return this._writeBody(bytes, callback);
+      return this._writeBody(bytes, callback, chunk, encoding);
     }
-    _writeBody(bytes, callback) {
+    _writeBody(bytes, callback, data, encoding, ending) {
       if (!this.headersSent) this._implicitHeader();
       if (!this._hasBody && this._rejectBody)
         throw error("ERR_HTTP_BODY_NOT_ALLOWED","Adding content for this request method or response status is not allowed.");
-      return this._output(this._hasBody ? bytes : Buffer.alloc(0), callback);
+      // Once the first chunk has carried the head, an explicit cork
+      // groups later data under one size line. Retain the original
+      // arguments for socket wrappers and the callbacks in write order.
+      if (this.chunkedEncoding && this.writableCorked && this._headerQueued && bytes.length) {
+        const group = this._chunkGroup ??= {parts:[],callbacks:[],length:0};
+        if (this.outputSize + bytes.length > 4194304 ||
+            group.parts.length + this._queue.length - this._nextWrite >= (this._blocked ? 1024 : 65536))
+          return this._overflow();
+        group.parts.push({bytes,data,encoding});
+        if (callback) group.callbacks.push(callback);
+        group.length += bytes.length;
+        this.outputSize += bytes.length;
+        this.writableLength += bytes.length;
+        if (this.writableLength >= this.writableHighWaterMark) this.writableNeedDrain = true;
+        return !this.writableNeedDrain;
+      }
+      return this._output(this._hasBody ? bytes : Buffer.alloc(0), callback, undefined, data, encoding, undefined, ending);
+    }
+    _overflow() {
+      this.destroy();
+      throw error("ERR_STREAM_BUFFER_FULL", "Wait for drain before writing more data");
+    }
+    _flushChunk() {
+      const group = this._chunkGroup;
+      if (!group) return;
+      this._chunkGroup = undefined;
+      this.writableLength -= group.length;
+      this.outputSize -= group.length;
+      const bytes = group.parts.length === 1 ? group.parts[0].bytes :
+        Buffer.concat(group.parts.map(part => part.bytes),group.length);
+      this._output(bytes,ordered(group.callbacks),undefined,bytes,undefined,group.parts);
     }
     // @ref LLP 0019.003#5-http-server — count bytes until the transport
     // accepts them. A full native channel can also stall a small write.
@@ -392,7 +523,8 @@ export function init(host, handle) {
       if (this._transport._response === this) this._transport.bytesWritten += size;
       else this._waitingBytes = (this._waitingBytes || 0) + size;
     }
-    _output(bytes, callback, information) {
+    _output(bytes, callback, information, data, encoding, segments, ending) {
+      const head = !information && !this._headerQueued && this._header;
       let size = information ? information.size : bytes.length;
       if (!information) {
         if (size && this.chunkedEncoding) size += size.toString(16).length + 4;
@@ -400,6 +532,16 @@ export function init(host, handle) {
         this._headerQueued = true;
       }
       const item = {bytes, callback, size, information};
+      const write = this._transport?.write;
+      const wrapped = write && !directWrites.has(write);
+      if (wrapped) {
+        Object.assign(item,{head,data,encoding,segments,ending});
+        if (this.socket) writeWrapped(this,item,write);
+        else {
+          this._awaitSocket = true;
+          item.awaitWrite = true;
+        }
+      }
       this.writableLength += size;
       if (this.writableLength >= this.writableHighWaterMark) this.writableNeedDrain = true;
       // A callback for the pending reservation can enqueue another
@@ -417,26 +559,24 @@ export function init(host, handle) {
           this._flushOutput();
         });
       }
-      if (queued || this.writableCorked || this._blocked || (this._id === undefined && !this.socket)) {
+      if (queued || this.writableCorked || this._blocked || this._awaitSocket || (this._id === undefined && !this.socket)) {
         // @ref LLP 0019.003#5-http-server — a burst can fill the channel
         // before the first acknowledgement. Bound each batch by bytes and
         // entries, preserving callback and informational response boundaries.
         const tail = this._queue[this._queue.length - 1];
-        const batch = this._blocked && queued && this._id !== undefined && this._headerSent &&
+        const batch = !wrapped && this._blocked && queued && this._id !== undefined && this._headerSent &&
           !callback && !information && bytes.length && !tail.callback && !tail.information &&
           tail.bytes.length && tail.size + size <= 65536 && (tail.parts?.length ?? 1) < 64;
-        if (this.outputSize + size > 4194304 || (!batch && queued >= (this._blocked ? 1024 : 65536))) {
-          this.destroy();
-          throw error("ERR_STREAM_BUFFER_FULL", "Wait for drain before writing more data");
-        }
+        if (this.outputSize + size > 4194304 || (!batch && queued >= (this._blocked ? 1024 : 65536)))
+          return this._overflow();
         if (batch) {
           (tail.parts ??= [tail.bytes]).push(bytes);
           tail.size += size;
         } else this._queue.push(item);
         this.outputSize += size;
-        this._chargeSocket(size);
+        if (!wrapped) this._chargeSocket(size);
       } else {
-        this._chargeSocket(size);
+        if (!wrapped) this._chargeSocket(size);
         this._dispatch(item);
       }
       return !this.writableNeedDrain && !this.destroyed;
@@ -487,6 +627,11 @@ export function init(host, handle) {
       else this._maybeDrain();
     }
     _maybeDrain() {
+      const socket = this.socket;
+      if (socket?._response === this && !this.writableLength && socket.writableNeedDrain) {
+        socket.writableNeedDrain = false;
+        socket.emit("drain");
+      }
       if (!this.destroyed && !this.writableEnded && !this._blocked &&
           this.writableNeedDrain && !this.writableLength && this._nextWrite === this._queue.length) {
         this.writableNeedDrain = false;
@@ -494,11 +639,16 @@ export function init(host, handle) {
       }
     }
     _flushOutput() {
-      if (this._id === undefined && !this.socket) return;
+      if (this._awaitSocket || (this._id === undefined && !this.socket)) return;
       while (!this._blocked && !this.writableCorked && !this.destroyed && this._nextWrite < this._queue.length) {
         const item = this._queue[this._nextWrite];
         this._queue[this._nextWrite++] = null;
         this.outputSize -= item.size;
+        if (item.awaitWrite) {
+          const write = this.socket.write;
+          if (directWrites.has(write)) this._chargeSocket(item.size);
+          else writeWrapped(this,item,write);
+        }
         this._dispatch(item);
       }
       if (this._nextWrite === this._queue.length) this._nextWrite = this._queue.length = 0;
@@ -552,7 +702,7 @@ export function init(host, handle) {
       if (this.strictContentLength && bytes) this._countBody(bytes.length, true);
       if (callback) this._endCallbacks.push(callback);
       if (!this._headerQueued) this._endBytes = bytes?.length ?? 0;
-      if (bytes) this._writeBody(bytes);
+      if (bytes) this._writeBody(bytes,undefined,chunk,encoding ?? null,true);
       else if (!this._headerQueued) this.flushHeaders();
       if (this.strictContentLength) this._countBody(0, true);
       if (this.destroyed) return this;
@@ -564,9 +714,18 @@ export function init(host, handle) {
     }
     _finish() {
       if (this._id !== undefined) {
-        if (this.chunkedEncoding) this._chargeSocket(5 + this._trailerBlock().length);
+        const tail = this.chunkedEncoding ? "0\r\n" + this._trailerBlock() + "\r\n" : "";
+        const write = this.socket?.write;
+        let finishWrite;
+        if (write && !directWrites.has(write) && (tail || this._endBytes !== 0 && this._hasBody)) {
+          const item = {head:tail,size:tail.length,last:true};
+          writeWrapped(this,item,write);
+          finishWrite = item.callback;
+        } else if (tail) this._chargeSocket(tail.length);
         host.httpSrvRespEnd(this._id, this.chunkedEncoding ? this._trailerPairs : undefined);
         if (this._corkedHead) this._releaseHead(false);
+        if (finishWrite) proc.nextTick(finishWrite);
+        this.writableNeedDrain = false;
         // All reservations have completed. A write callback can still
         // be queued for the next tick, but no bytes are outstanding.
         this.writableLength = 0;
@@ -605,6 +764,7 @@ export function init(host, handle) {
       if (this.destroyed) return this;
       this.destroyed = true;
       this.errored = err;
+      this._chunkGroup = undefined;
       this._nextWrite = this._queue.length = this.outputSize = this.writableLength = 0;
       if (this._corkedHead) this._releaseHead(false);
       if (this._id !== undefined) {
@@ -891,6 +1051,6 @@ export function init(host, handle) {
 
   ctx.httpMessages = {
     METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
-    IncomingMessage, OutgoingMessage, ServerResponse,
+    IncomingMessage, OutgoingMessage, ServerResponse, directWrites, forwardWrite,
   };
 }

@@ -1488,3 +1488,10 @@ server.listen(0,"127.0.0.1",() => {
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — compare middleware bytes with the TCP peer.
+#[test]
+fn corked_response_socket_writes() {
+    check_http_client("writes.cjs", include_str!("../fixtures/http-cork.cjs"), "ok\n");
+    check_http_client("failed.cjs", include_str!("../fixtures/http-cork-failure.cjs"), "ok\n");
+}

@@ -376,7 +376,7 @@ export function init(host, handle) {
 function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   const {EventEmitter, Buffer, modules, proc} = ctx;
   const {METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
-    IncomingMessage, ServerResponse, OutgoingMessage} = ctx.httpMessages;
+    IncomingMessage, ServerResponse, OutgoingMessage, directWrites, forwardWrite} = ctx.httpMessages;
   const {uniqueHeaders,headerCount} = ctx.httpHeaders;
   const {channel, tracingChannel} = modules["node:diagnostics_channel"];
   const serverListen = tracingChannel("net.server.listen");
@@ -530,7 +530,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       this._upload = upload;
       if (this._response) (this._following ??= []).push(response);
       else {
-        this._response = response;
+        this._response = this._httpMessage = response;
         response.socket = this;
       }
     }
@@ -540,15 +540,22 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         if (index >= 0) this._following.splice(index,1);
         return;
       }
-      this._response = null;
+      this._response = this._httpMessage = null;
+      this.writableNeedDrain = false;
+      this.writableLength = 0;
       while (this._following?.length && !this.destroyed) {
-        const next = this._response = this._following.shift();
+        const next = this._response = this._httpMessage = this._following.shift();
         next.socket = this;
         this.bytesWritten += next._waitingBytes || 0;
         next.emit("socket",this);
+        if (next._awaitSocket) {
+          next._awaitSocket = false;
+          next._flushOutput();
+          return;
+        }
         if (!next._finishPending) return;
         next._complete();
-        this._response = null;
+        this._response = this._httpMessage = null;
       }
       const {keepAliveTimeout: ms, keepAliveTimeoutBuffer: buffer} = this.server;
       if (Number.isFinite(ms) && ms > 0)
@@ -563,7 +570,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     connect() { throw error("ERR_SOCKET_ALREADY_BOUND", "HTTP socket is already connected"); }
     write(...args) {
       if (this._id) return super.write(...args);
-      throw error("ERR_NOT_IMPLEMENTED", "Raw writes on HTTP sockets are unsupported");
+      return forwardWrite(this,...args);
     }
     end(chunk, encoding, callback) {
       if (this._id) return super.end(chunk, encoding, callback);
@@ -584,6 +591,10 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       host.httpSrvCloseConnection(this._connectionId, false, true);
       return this;
     }
+    uncork() {
+      super.uncork();
+      if (this._connectionId && !this.writableCorked) this.writableLength = 0;
+    }
     _pull() { if (this._id && !this._connectionId) super._pull(); }
     _flush() { if (this._id) super._flush(); }
     _options(delay, keepAlive) {
@@ -601,6 +612,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
   };
   const HttpSocket = httpSocket(ctx.SocketImpl || EventEmitter);
+  directWrites.add(HttpSocket.prototype.write);
 
   // @ref LLP 0019.003#5-http-server — a parser error ends HTTP ownership.
   // A clientError listener can still write a reply on the original socket.
@@ -1299,6 +1311,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       getProtocol() { return this.destroyed ? null : this._version; }
     }
+    directWrites.add(SecureSocket.prototype.write);
     return class Server extends ServerImpl {
       constructor(options = {}, listener) {
         if (typeof options === "function") { listener = options; options = {}; }
