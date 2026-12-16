@@ -431,6 +431,7 @@ pub(super) fn emit_function_inner(
     for chunk in &chunks {
         let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
     }
+    let misses: BTreeSet<_> = chunks.iter().flat_map(|c| c.misses.iter().copied()).collect();
     let mut next_chunk = chunks.iter().peekable();
     let mut run_end = 0;
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
@@ -474,8 +475,28 @@ pub(super) fn emit_function_inner(
         }
         if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {
             let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
+            if !chunk.misses.is_empty() {
+                // An interior exit can skip a header producer in ordinary code.
+                for slot in 0..ctx.cse.num_slots {
+                    let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
+                }
+                // Direct exits also bypass the jump-site resets for adjacent loops.
+                for id in 0..ctx.glicm_plan.loops.len() {
+                    let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
+                }
+                for id in 0..ctx.ta_plan.loops.len() {
+                    let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
+                }
+                for id in 0..ctx.dv_plan.loops.len() {
+                    let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
+                }
+            }
+            let _ = writeln!(out, "        --_tries_{pc};");
             out.push_str(&chunk.code);
-            let _ = writeln!(out, "        _tries_{pc} = budget == _before ? _tries_{pc} - 1u : 2u; }}");
+            let _ = writeln!(out, "        if (budget != _before) _tries_{pc} = 2u; }}");
+        }
+        if misses.contains(&pc) {
+            let _ = writeln!(out, "ordinary_{pc}: ;");
         }
         if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
             continue;

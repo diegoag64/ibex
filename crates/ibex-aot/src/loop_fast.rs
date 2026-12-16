@@ -5,6 +5,8 @@ use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
 use crate::loop_opt::emit_unboxed_body;
 #[path = "record_loop.rs"]
 mod record_loop;
+#[path = "loop_opt_fields.rs"]
+mod fields;
 use record_loop::emit_rows;
 use std::fmt::Write;
 
@@ -19,6 +21,7 @@ pub(crate) struct Chunk {
     pub pc: usize,
     pub kind: &'static str,
     pub code: String,
+    pub misses: Vec<usize>,
 }
 
 // Keep reporting and emission on exactly the same eligibility rules and expansion cap.
@@ -40,13 +43,14 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
             }
             let top = *fa.pc_to_idx.get(&pc)?;
             let (kind, code) = match fa.insts.get(top)?.op {
+                GetById { .. } => return fields::plan(fa, top),
                 GetGlobalById { .. } => ("numeric_call_chain", emit_chain(&ctx, top)?),
                 GetLength { .. } | GetByVal { .. } => {
                     ("numeric_record_loop", emit_rows(&ctx, top)?)
                 }
                 _ => return None,
             };
-            Some(Chunk { pc, kind, code })
+            Some(Chunk { pc, kind, code, misses: Vec::new() })
         })
         .take(2)
         .collect()

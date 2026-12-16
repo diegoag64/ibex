@@ -135,3 +135,16 @@ Implemented in `crates/ibex-aot`, `crates/ibex-aot-rt`, `crates/ibex-vm/src/aot_
 - **Verification:** `IBEX3_AOT=1` **39/39** differential conformance vs Node, `IBEX3_AOT=1 IBEX3_AOT_UBSAN=1` **39/39** pass with zero C UB, 6/6 integration tests (`aot_integration.rs`) including `--step-fuel 300` OSR parity across mixed AOT/interpreted stacks and `IBEX_GC_STRESS=1`.
 - **Performance (local x86-64):** `j7-u8-16m` **11.25 ms** (**8.66×** faster than `ibex3` interpreter, **1.77×** faster than Node V8), `m-loop` **0.80 ms** (**5.51×**), `m-call0` **3.21 ms** (**3.58×**), `m-call3` **4.36 ms** (**2.97×**), `j5-gen` **0.66 ms** (**2.36×**), `j1-4shape` **1.30 ms** (**1.39×**); standalone stripped binaries **925–1,077 KiB**.
 - **First-use field unpack in `fast_leaf` (2026-12-14):** `emit_fl_pic_load` specializes `SmallValue` unpacking from the first straight-line consumer in the same basic block (`first_field_use`, stopping at labels, unrelated branches, returns, and overwrites). For specialized numeric and object-receiver consumers, `emit_fl_pic_load` keeps a straight-line monomorphic `entries[0]` own-inline fast path and shares secondary PIC lookup (entries 1–3, overflow, prototype) via inline `aot_fl_pic_probe_sv` / `aot_read_own_sv` in `dispatch_aot_inline.h` (returning raw `SmallValue` or `SV_EMPTY` on miss, which the tag guards reject directly into `FL_BAIL()`). Safety invariant: specialized unpacking produces the exact same `Value` as `unpack_sv` or calls `FL_BAIL()`, the consumer lists only include ops whose fast-leaf emitters unconditionally bail on non-object receivers or non-numeric operands (`>= FIRST_TAG_BITS`), and `aot_fl_pic_probe_sv` is only called behind those tag guards (never passed directly to `unpack_sv`). Object-receiver consumers (`GetById`, `GetByVal`, `GetByIdx`, `PutById` receiver) guard `STAG_OBJECT`; speculatively numeric consumers unpack `STAG_SMI` and `STAG_BOXED_DOUBLE` (`OFF_BD_VALUE`) inline via `f64_to_u64`. Generic consumers use 4 direct inline `PIC_OWN_INLINE` arms with `unpack_sv` plus an inline fallback loop rather than sharing `aot_fl_pic_probe_sv` or outlining secondary probes to a `noinline` helper: outlining `entries[1..3]` regressed 4-shape polymorphic generic leaves by ~+9%, and even a cold `noinline` call or unrolled generic probe introduced extra callee-saved `x27`/`x28` spills costing +6–9% on monomorphic generic leaves. Getters, absent properties (on specialized loads), unsupported PIC kinds, shape misses, and stale `proto_epoch` bail with zero observable side effects.
+
+### Property loops
+
+For call-free traversals with repeated named accesses and writes, select one
+shape at entry and resolve each inline slot once. Only a store cache proves
+writability. Check the receiver, shape, flags and capacity at every access.
+Keep values in the ordinary register locals and reload fields after writes
+because receivers may alias. Use the ordinary store barrier.
+
+A failed guard resumes ordinary AOT at the failing instruction. Earlier
+writes remain committed. Clear cached receiver headers before entering the
+copy, since a miss may skip their producers. Debit each completed backedge
+and leave the final fuel unit to ordinary code for pause and refill.
