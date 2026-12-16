@@ -1,4 +1,5 @@
-//! @ref LLP 0032.002#2.4 — verified callbacks sharing a top-level entry.
+//! @ref LLP 0007.021#2.5 — verified promise callbacks sharing a top-level entry.
+//! @ref LLP 0032.002#2.4 — preserve JIT entry and callback warmup across handoffs.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -10,6 +11,24 @@ pub(super) struct Options {
     warmup: bool,
 }
 
+#[cfg(not(feature = "jit"))]
+pub(super) fn select(vm: &Vm, allow_pause: bool) -> Option<Options> {
+    if !allow_pause
+        || vm.state.fuel_remaining_u64 != u64::MAX
+        || (vm.state.c_microtasks_len == 0 && vm.roots.microtasks.is_empty())
+    {
+        return None;
+    }
+    Some(Options {
+        handoff: true,
+        renew: true,
+        forward: true,
+        reuse: true,
+        warmup: false,
+    })
+}
+
+#[cfg(feature = "jit")]
 pub(super) fn select(vm: &Vm, allow_pause: bool) -> Option<Options> {
     if !allow_pause
         || vm.jit_compile_hook.is_none()
@@ -41,13 +60,14 @@ struct VerifiedJob {
     ics: *mut crate::abi::Pic4,
     nregs: u16,
     jit: Option<crate::abi::IbexAotFn>,
+    #[cfg(feature = "jit")]
     count_down: bool,
 }
 
 // Both callers pass a constant frame state. Inline the hot handoff so
 // the validator can reuse its guards and return the frame fields in registers.
 #[inline(always)]
-fn next_verified_job(vm: &Vm, in_frame: bool, warmup: bool) -> Option<VerifiedJob> {
+fn next_verified_job(vm: &Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJob> {
     let job = vm.roots.microtasks.front()?;
     if !job.child.is_null()
         || !job.callback.is_object()
@@ -92,16 +112,22 @@ fn next_verified_job(vm: &Vm, in_frame: bool, warmup: bool) -> Option<VerifiedJo
     {
         return None;
     }
-    let jit = m.jit_fns[i];
-    if vm.state.jit_depth != 0 {
-        return None;
-    }
-    // @ref LLP 0032.002#2.4 — leave the call that can compile or rearm
-    // the counter to ordinary entry, with its own frame and live arguments.
-    let count_down = jit.is_none() && m.jit_hotness[i] != u16::MAX;
-    if count_down && (!warmup || m.jit_hotness[i] <= 1 || vm.jit_compile_hook.is_none()) {
-        return None;
-    }
+    #[cfg(feature = "jit")]
+    let (jit, count_down) = {
+        let jit = m.jit_fns[i];
+        if vm.state.jit_depth != 0 {
+            return None;
+        }
+        // @ref LLP 0032.002#2.4 — leave the call that can compile or rearm
+        // the counter to ordinary entry, with its own frame and live arguments.
+        let count_down = jit.is_none() && m.jit_hotness[i] != u16::MAX;
+        if count_down && (!_warmup || m.jit_hotness[i] <= 1 || vm.jit_compile_hook.is_none()) {
+            return None;
+        }
+        (jit, count_down)
+    };
+    #[cfg(not(feature = "jit"))]
+    let jit = None;
     Some(VerifiedJob {
         fn_id,
         mod_id,
@@ -109,6 +135,7 @@ fn next_verified_job(vm: &Vm, in_frame: bool, warmup: bool) -> Option<VerifiedJo
         ics,
         nregs,
         jit,
+        #[cfg(feature = "jit")]
         count_down,
     })
 }
@@ -162,6 +189,7 @@ pub(super) fn drain_verified_jobs(
         let mod_id = next.mod_id;
         vm.sync_heap_from_state();
         vm.sync_state_from_heap();
+        vm.state.vm_ptr = (vm as *mut Vm).cast();
         vm.charge_fuel(1)?;
         let mut job = vm.roots.microtasks.pop_front().unwrap();
         let mut scope = vm.root_scope();
@@ -191,11 +219,13 @@ pub(super) fn drain_verified_jobs(
                 code,
                 ics,
                 jit,
+                #[cfg(feature = "jit")]
                 count_down,
                 ..
             } = next;
             // Only a charged, dequeued job counts. No guest code ran since
             // validation, and even a direct resolution consumes this call.
+            #[cfg(feature = "jit")]
             if count_down {
                 vm.modules[mod_id as usize].jit_hotness[fn_id as usize] -= 1;
             }
@@ -239,8 +269,12 @@ pub(super) fn drain_verified_jobs(
                 let cage = vm.state.cage_base;
                 // Same-module verified code and ICs. The frame and both live values
                 // are rooted before the single active C entry (LLP 0015 §4.2).
-                if let Some(entry) = jit {
-                    unsafe { vm.run_jit_frame(entry) }
+                #[cfg(feature = "jit")]
+                let native_result = jit.map(|entry| unsafe { vm.run_jit_frame(entry) });
+                #[cfg(not(feature = "jit"))]
+                let native_result = None;
+                if let Some(status) = native_result {
+                    status
                 } else if resolver.is_some_and(|p| forward::resolve(vm, p, job.arg)) {
                     vm.state.cur_ip = code.wrapping_add(forward::RETURN_PC);
                     DISPATCH_OK

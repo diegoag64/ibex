@@ -931,7 +931,6 @@ unsafe extern "C" {
         key: u64,
         val: u64,
     ) -> i32;
-    #[cfg(feature = "jit")]
     pub(crate) fn ibex_try_bound_promise_resolve_fast(
         vm: *mut VmState,
         cage: *mut u8,
