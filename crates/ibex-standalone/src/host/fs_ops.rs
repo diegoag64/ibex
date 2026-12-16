@@ -86,6 +86,54 @@ fn collect_readdir(
     Ok(())
 }
 
+#[cfg(windows)]
+fn create_junction(target: &str, link: &str) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    if target.contains('\0') || link.contains('\0') || link.is_empty() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let link = std::path::absolute(link)?;
+    let parent = link.parent().ok_or(io::ErrorKind::AlreadyExists)?;
+    let target = std::path::absolute(parent.join(target))?;
+
+    // junction::create can leave a directory behind on failure. Build inside
+    // our own temporary directory on the same volume, then publish once.
+    let staging = tempfile::tempdir_in(parent)?;
+    let ready = staging.path().join("link");
+    junction::create(target, &ready)?;
+    // Unlike std::fs, MoveFileExW needs explicit extended paths at MAX_PATH.
+    // Both inputs are absolute and normalized before we add the prefix.
+    fn wide(path: &Path) -> Vec<u16> {
+        use std::path::{Component, Prefix};
+        let units: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        if units.len() > 260
+            && let Some(Component::Prefix(prefix)) = path.components().next()
+        {
+            match prefix.kind() {
+                Prefix::Disk(_) => return r"\\?\".encode_utf16().chain(units).collect(),
+                Prefix::UNC(..) => {
+                    return r"\\?\UNC\"
+                        .encode_utf16()
+                        .chain(units.into_iter().skip(2))
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        units
+    }
+    let from = wide(&ready);
+    let to = wide(&link);
+    // SAFETY: both NUL-terminated buffers live through the call. Zero flags
+    // prevent replacement even if another caller just created the destination.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // readPath appends the expanded disk name only for drive-relative inputs.
 fn disk_path(vm: &mut Vm, args: &[Value], index: usize, original: String) -> Result<String, Value> {
     match args.get(index) {
@@ -468,15 +516,33 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let _ = (path, mode);
             Ok(Value::UNDEFINED)
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         OP_FS_SYMLINK => {
             let target = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let link = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            std::os::unix::fs::symlink(&target, &link)
-                .map_err(|e| throw_errno(vm, &e, "symlink", Some(&link)))?;
+            #[cfg(unix)]
+            let result = std::os::unix::fs::symlink(&target, &link);
+            // @ref LLP 0019#4-compatibility-scope--explicit-non-goals — Windows link types
+            #[cfg(windows)]
+            let result = {
+                use std::os::windows::fs::{symlink_dir, symlink_file};
+                let kind = args
+                    .get(2)
+                    .copied()
+                    .map(|v| to_string_val(vm, v))
+                    .transpose()?;
+                let parent = Path::new(&link).parent().unwrap_or(Path::new(""));
+                match kind.as_deref().unwrap_or("") {
+                    "junction" => create_junction(&target, &link),
+                    "dir" => symlink_dir(&target, &link),
+                    "" if parent.join(&target).is_dir() => symlink_dir(&target, &link),
+                    _ => symlink_file(&target, &link),
+                }
+            };
+            result.map_err(|e| throw_errno(vm, &e, "symlink", Some(&link)))?;
             Ok(Value::UNDEFINED)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         OP_FS_SYMLINK => Err(throw_io(vm, "symlink not supported on this platform")),
         OP_FS_READLINK => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
