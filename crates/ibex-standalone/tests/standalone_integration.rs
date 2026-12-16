@@ -118,6 +118,9 @@ try {{
     assert_eq!(released.0, "read");
 }
 
+#[path = "standalone_integration/process_env.rs"]
+mod process_env;
+
 #[test]
 fn windows_file_urls_resolve_from_the_drive_or_share_root() {
     // Load the actual shim in Ibex with a Windows cwd, including on Unix CI.
