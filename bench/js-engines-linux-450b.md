@@ -652,6 +652,61 @@ We also repeated the access log because the ordinary build had a small regressio
 | Bun | 1.212 | 1.207 | 1.213 | 1.211 | 1.214 | 1.216 |
 | Node | 1.973 | 1.957 | 1.959 | 1.955 | 1.957 | 1.968 |
 
+### Reading packed JSON fields on the 450b
+
+The ordinary JIT spent **12.94% less time** per position-feed iteration across 108 paired groups (95% interval for the reduction, 12.83% to 13.14%). The JSON writer now reads packed fields directly and checks several bytes of a short string at once. RegExp used 0.47% more CPU and React DOM server rendering used 0.54% more. Neither the ten applications nor the eight fixed V8-v7 cases showed a clear change in total CPU time. [LLP 0032.009 §46](../llp/0032.009-jit-measurements-from-stage53.research.md#46-reading-packed-json-fields-on-the-450b-2026-12-16) gives the paired measurements.
+
+For comparisons with Bun and Node we used the opt-in BOLT release. Its 32 training runs used 26 canonical workloads and excluded the timed applications and V8-v7 cases.
+
+On [8c7c7ccd](https://github.com/expo/ibex/commit/8c7c7ccd44a1359578023b6a0d051b092422dab0), the BOLT build of Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **6 of 8** V8-v7 medians with simultaneous runs and **6 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
+
+We kept the [V8-v7 driver](v8-v7.mjs), bytecode and runtime flags from the preceding comparison. Each of six simultaneous rounds assigned each engine a separate pair of physical cores. We then ran three more rounds with one engine at a time.
+
+Higher scores are better. The two score columns give medians in **Ibex / Bun / Node** order. The win columns count rounds where Ibex beat both peers.
+
+| V8-v7 | Simultaneous | Wins | Sequential | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 51,724.5 / 44,581 / 37,409.5 | 6/6 | 52,854 / 45,448 / 35,549 | 3/3 |
+| DeltaBlue | 95,147 / 56,947.5 / 89,107 | 6/6 | 97,227 / 64,359 / 87,348 | 3/3 |
+| Crypto | 58,284 / 52,001.5 / 46,834 | 6/6 | 58,780 / 52,873 / 47,905 | 3/3 |
+| RayTrace | 72,371 / 102,636 / 98,641 | 0/6 | 76,071 / 110,702 / 103,746 | 0/3 |
+| EarleyBoyer | 51,875 / 63,798 / 68,725 | 0/6 | 54,823 / 70,674 / 70,595 | 0/3 |
+| RegExp | 16,766 / 15,569 / 9,901 | 6/6 | 17,183 / 16,423 / 10,525 | 3/3 |
+| Splay | 38,455.5 / 19,993.5 / 12,398 | 5/6 | 45,773 / 25,710 / 12,982 | 3/3 |
+| NavierStokes | 67,414.5 / 41,934 / 47,218 | 6/6 | 68,412 / 42,845 / 48,282 | 3/3 |
+
+Ibex won all nine rounds on Richards, DeltaBlue, Crypto, RegExp and NavierStokes. It finished third in all nine on RayTrace and EarleyBoyer. Ibex won eight rounds on Splay, where Node’s score ranged from 11,632 to 41,479. We kept every round.
+
+The [application runner](real-apps.mjs) rotated 48 fresh processes per engine and application with normal CPU scheduling. All answers matched. Ibex beat both peers on **0 of 10** execution medians and **7 of 10** wall medians. On execution time Ibex beat Node on seven applications, tied it on two and lost on Prettier. Ibex tied Bun on Hono at 9 ms. Bun led on the other nine.
+
+Wall time includes startup. Ibex loads precompiled bytecode. Node and Bun load JavaScript. These timings exclude bundling and bytecode compilation.
+
+The final three rows use the [additional application runner](run.mjs) with 36 processes per engine per application. Execution is per iteration. Wall time covers two warmups and eight timed iterations in a single process. Every answer matched. Ibex led on the access log, Bun led on the shop page and Node led on the position feed. All times are medians in milliseconds, again in **Ibex / Bun / Node** order. Lower is better.
+
+| Application | Execution (ms) | Process wall (ms) |
+| --- | ---: | ---: |
+| react-tsx-native | 14.0 / 13.0 / 30.0 | 21.6 / 26.6 / 62.6 |
+| react-dom-ssr | 39.0 / 31.0 / 40.0 | 51.1 / 55.2 / 83.1 |
+| edge-api-hono | 9.0 / 9.0 / 13.0 | 16.1 / 21.6 / 45.0 |
+| graphql-engine | 48.0 / 46.0 / 51.0 | 62.6 / 75.1 / 102.3 |
+| search-etl-minisearch | 47.0 / 42.0 / 56.0 | 55.6 / 58.2 / 94.5 |
+| css-linter-postcss | 32.0 / 22.0 / 32.0 | 40.6 / 38.0 / 68.6 |
+| prettier-format-js | 120.0 / 98.5 / 99.0 | 138.5 / 135.5 / 158.4 |
+| async-sse-pipeline | 9.0 / 6.0 / 9.0 | 16.4 / 19.2 / 45.1 |
+| protocols-msgpack-xml-csv | 55.0 / 38.0 / 58.0 | 65.5 / 57.1 / 97.0 |
+| spatial-delaunay-rbush | 28.0 / 22.0 / 34.0 | 34.3 / 34.7 / 67.8 |
+| exact3-shop-page | 0.633 / 0.453 / 0.742 | 12.40 / 16.66 / 40.79 |
+| server-access-log | 1.167 / 1.211 / 1.975 | 20.20 / 25.89 / 58.84 |
+| server-position-feed | 2.030 / 1.963 / 1.685 | 28.02 / 33.35 / 54.53 |
+
+We repeated the vehicle position feed with 36 processes per engine per run. Each run started with a different permutation of the three engines and rotated that order between samples. The Ibex median fell from 2.225–2.230 ms in the [preceding comparison](#serializing-plain-json-on-the-450b) to 2.025–2.030 ms here. In these six runs Ibex still took 3.2–3.7% longer than Bun and 18.2–19.9% longer than Node. Values below are milliseconds per iteration.
+
+| Engine | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Run 6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ibex JIT | 2.028 | 2.026 | 2.025 | 2.027 | 2.029 | 2.030 |
+| Bun | 1.959 | 1.958 | 1.962 | 1.955 | 1.956 | 1.962 |
+| Node | 1.713 | 1.690 | 1.701 | 1.695 | 1.717 | 1.718 |
+
 ### Earlier startup measurements on the 450b
 
 The [startup change at 925b31fd](../llp/0032.009-jit-measurements-from-stage53.research.md#41-when-the-jit-rarely-produces-native-code-at-startup-2026-12-16) delays further compilation on Unix x86-64 if the JIT has produced fewer than two native entries or regions after 16 attempts. Hono used **2.82% less process CPU time** in 165 paired groups against two copies of the previous release (95% interval −3.03% to −2.58%). Hono’s median execution time rounded to 10 ms for all three binaries. Neither the ten applications nor the eight fixed V8-v7 cases showed a clear change in total CPU time.
