@@ -56,6 +56,39 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "native-buffers")]
+    #[test]
+    fn native_buffer_expires_without_taking_ownership_of_the_bytes() {
+        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+        let mut bytes = [7u8; 64];
+        let len = bytes.len();
+        let ptr = bytes.as_mut_ptr();
+        for young in [true, false] {
+            // SAFETY: the stack storage outlives each registration and is
+            // accessed exclusively via the registered pointer until swept.
+            let (id, handle, token) =
+                unsafe { heap.alloc_native_buffer_gc(ptr, len, &mut roots) }.unwrap();
+            assert_eq!(heap.external_bytes, len);
+            assert!(heap.take_external(id).is_none());
+            let data = &mut heap.externals[id as usize].data;
+            assert!(data.as_slice().is_none());
+            assert!(data.as_ept_ptr().is_none());
+            assert_eq!(heap.ept.resolve_buffer_rw(handle), Some((ptr, len)));
+            assert_eq!(token.strong_count(), 1);
+            if young {
+                heap.register_young_external(id);
+                heap.collect_minor(&mut roots).unwrap();
+            } else {
+                heap.collect_major(&mut roots).unwrap();
+            }
+            assert!(heap.ept.resolve_buffer_rw(handle).is_none());
+            assert_eq!(token.strong_count(), 0);
+            assert_eq!(heap.external_bytes, 0);
+        }
+        assert_eq!(bytes, [7u8; 64]);
+    }
+
     #[test]
     fn nursery_alloc_minor_and_major_gc_preserve_live_graph() {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();

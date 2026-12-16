@@ -13,7 +13,7 @@ builder = [
     "dep:ibex-ts", "dep:oxc_resolver", "dep:serde_json", "dep:data-url",
     "dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_ast_visit", "dep:oxc_parser", "dep:oxc_span",
 ]
-node-api = ["builder", "ibex-vm/host-native-state"]
+node-api = ["builder", "ibex-vm/host-native-state", "ibex-vm/native-buffers"]
 wasm = ["ibex-vm/host-native-state", "dep:wasmi", "dep:wasmparser"]
 intl = ["ibex-vm/intl", "dep:icu_collator", "dep:icu_locale"]
 web-fetch = ["ibex-web-core/web-fetch"]

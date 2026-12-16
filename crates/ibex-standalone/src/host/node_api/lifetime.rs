@@ -156,12 +156,58 @@ enum Kind {
     Finalizer,
 }
 
+enum Target {
+    Object(HostRoot),
+    // Views retain their backing store even after the original Buffer dies.
+    Buffer(std::sync::Weak<usize>),
+}
+
+impl Target {
+    fn object(&self, vm: &Vm) -> Option<Value> {
+        match self {
+            Self::Object(root) => weak_target(vm, root),
+            Self::Buffer(_) => None,
+        }
+    }
+
+    fn dead(&self, vm: &Vm) -> bool {
+        match self {
+            Self::Object(root) => weak_target(vm, root).is_none(),
+            Self::Buffer(token) => token.strong_count() == 0,
+        }
+    }
+
+    fn unpin(self, vm: &mut Vm) {
+        if let Self::Object(root) = self {
+            vm.unpin_host_root(root);
+        }
+    }
+}
+
 struct Binding {
-    weak: HostRoot,
+    target: Target,
     kind: Kind,
     data: Raw,
     finalize: Option<Finalize>,
     hint: Raw,
+}
+
+pub(super) fn track_buffer(
+    f: &Frame<'_>,
+    token: std::sync::Weak<usize>,
+    data: Raw,
+    finalize: Option<Finalize>,
+    hint: Raw,
+) {
+    if finalize.is_some() {
+        f.env.lifetime.bindings.borrow_mut().push(Binding {
+            target: Target::Buffer(token),
+            kind: Kind::Finalizer,
+            data,
+            finalize,
+            hint,
+        });
+    }
 }
 
 fn find(f: &Frame<'_>, value: Value, kind: Kind) -> Option<usize> {
@@ -171,7 +217,7 @@ fn find(f: &Frame<'_>, value: Value, kind: Kind) -> Option<usize> {
         .bindings
         .borrow()
         .iter()
-        .position(|b| b.kind == kind && weak_target(vm, &b.weak) == Some(value))
+        .position(|b| b.kind == kind && b.target.object(vm) == Some(value))
 }
 
 pub(super) fn is_external(f: &Frame<'_>, value: Value) -> bool {
@@ -191,7 +237,7 @@ pub(in crate::host) fn owns_external(vm: &Vm, value: Value) -> bool {
             .bindings
             .borrow()
             .iter()
-            .any(|b| b.kind == Kind::External && weak_target(vm, &b.weak) == Some(value))
+            .any(|b| b.kind == Kind::External && b.target.object(vm) == Some(value))
     })
 }
 
@@ -319,7 +365,7 @@ fn bind(
         }
     }
     f.env.lifetime.bindings.borrow_mut().push(Binding {
-        weak,
+        target: Target::Object(weak),
         kind,
         data,
         finalize,
@@ -409,7 +455,7 @@ fn unwrap(env: *const Env, obj: Raw, out: *mut Raw, kind: Kind, remove: bool) ->
             unsafe { out.write(bindings[i].data) }
         }
         if remove {
-            f.scope.vm().unpin_host_root(bindings.swap_remove(i).weak);
+            bindings.swap_remove(i).target.unpin(f.scope.vm());
         }
         OK
     })
@@ -480,10 +526,10 @@ pub(in crate::host) fn sweep(vm: &mut Vm) -> Result<(), VmError> {
                 .bindings
                 .borrow()
                 .iter()
-                .position(|b| weak_target(vm, &b.weak).is_none());
+                .position(|b| b.target.dead(vm));
             let Some(i) = dead else { break };
             let b = env.lifetime.bindings.borrow_mut().swap_remove(i);
-            vm.unpin_host_root(b.weak);
+            b.target.unpin(vm);
             if let Some(finalize) = b.finalize {
                 invoke(
                     vm,

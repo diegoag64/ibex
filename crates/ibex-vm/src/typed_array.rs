@@ -111,16 +111,54 @@ pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapP
     let h_ab = scope.root(Value::from_object(ptr));
     let (ext_id, ept_handle) = scope.vm().alloc_external_gc(data, EPT_KIND_BUFFER)?;
     let live_ptr = scope.get_ptr(h_ab);
+    attach_array_buffer(scope.vm(), live_ptr, ext_id, ept_handle, byte_len);
+    Ok(live_ptr)
+}
+
+/// Expose an addon's storage without ever adopting it as a Rust allocation.
+///
+/// # Safety
+/// On success the caller must keep the initialized range valid and writable
+/// for exclusive VM use until the returned weak token expires or VM shutdown.
+///
+/// @ref LLP 0019.003#61-native-addons — native buffer ownership
+#[cfg(feature = "native-buffers")]
+pub unsafe fn alloc_native_array_buffer(
+    vm: &mut Vm,
+    ptr: *mut u8,
+    len: usize,
+) -> Result<(HeapPtr32, std::sync::Weak<usize>), OutOfMemory> {
+    let ab = alloc_empty_ab_cell(vm)?;
+    let mut scope = vm.root_scope();
+    let root = scope.root(Value::from_object(ab));
+    let v = scope.vm();
+    v.sync_heap_from_state();
+    let (minor, major) = (v.heap.minor_gcs, v.heap.major_gcs);
+    let res = unsafe { v.heap.alloc_native_buffer_gc(ptr, len, &mut v.roots) };
+    v.after_gc_caches(minor, major);
+    v.sync_state_from_heap();
+    let (id, handle, token) = res?;
+    let live = scope.get_ptr(root);
+    attach_array_buffer(scope.vm(), live, id, handle, len);
+    Ok((live, token))
+}
+
+fn attach_array_buffer(
+    vm: &mut Vm,
+    live_ptr: HeapPtr32,
+    ext_id: u32,
+    ept_handle: u32,
+    byte_len: usize,
+) {
     unsafe {
-        let ab = scope.vm_ref().heap.ptr_to_raw(live_ptr) as *mut ArrayBufferCell;
+        let ab = vm.heap.ptr_to_raw(live_ptr) as *mut ArrayBufferCell;
         (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, byte_len as u32);
         (*ab).ext_id = ext_id;
         (*ab).ept_handle = ept_handle;
     }
-    if scope.vm_ref().heap.is_nursery(live_ptr) {
-        scope.vm().heap.register_young_external(ext_id);
+    if vm.heap.is_nursery(live_ptr) {
+        vm.heap.register_young_external(ext_id);
     }
-    Ok(live_ptr)
 }
 
 /// Allocate a read-only `ArrayBufferCell` backed by a host-shared `Arc<[u8]>` in O(1) zero-copy.

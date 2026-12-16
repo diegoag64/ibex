@@ -297,3 +297,177 @@ console.log('ok');
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(out.stdout, b"ok\n");
 }
+
+// @ref LLP 0019.003#61-native-addons — pointer identity, stored offsets and buffer ownership.
+#[test]
+fn addon_binary_views_and_finalizers() {
+    let dir = std::env::temp_dir().join(format!("ibex-addon-binary-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("binary.c"),
+        r#"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef void* H;
+typedef void (*Final)(H,H,H);
+extern int napi_create_function(H,const char*,size_t,H(*)(H,H),H,H*);
+extern int napi_get_cb_info(H,H,size_t*,H*,H*,H*);
+extern int napi_get_value_int32(H,H,int*);
+extern int napi_coerce_to_number(H,H,H*);
+extern int napi_set_instance_data(H,H,Final,H);
+extern int napi_create_external_buffer(H,size_t,H,Final,H,H*);
+extern int napi_create_external_arraybuffer(H,H,size_t,Final,H,H*);
+extern int napi_create_arraybuffer(H,size_t,H*,H*);
+extern int napi_get_arraybuffer_info(H,H,H*,size_t*);
+extern int napi_is_arraybuffer(H,H,bool*);
+extern int napi_is_detached_arraybuffer(H,H,bool*);
+extern int napi_detach_arraybuffer(H,H);
+extern int node_api_is_sharedarraybuffer(H,H,bool*);
+extern int napi_create_typedarray(H,int,size_t,H,size_t,H*);
+extern int napi_get_typedarray_info(H,H,int*,size_t*,H*,H*,size_t*);
+extern int napi_create_dataview(H,size_t,H,size_t,H*);
+extern int napi_get_dataview_info(H,H,size_t*,H*,H*,size_t*);
+extern int napi_is_dataview(H,H,bool*);
+extern int napi_is_buffer(H,H,bool*);
+extern int napi_get_buffer_info(H,H,H*,size_t*);
+extern int node_api_create_buffer_from_arraybuffer(H,H,size_t,size_t,H*);
+
+static unsigned char *live[2];
+static int released;
+static void release(H env,H data,H hint) {
+  unsigned char **slot=hint;
+  assert(data && *slot==data);
+  *slot=NULL;
+  ++released;
+  free(data);
+}
+static void done(H env,H data,H hint) {
+  assert(released==2 && !live[0] && !live[1]);
+}
+static H probe(H env,H info) {
+  H args[2],out=NULL,p,ab;
+  size_t n=2,len,off;
+  int op,kind;
+  bool flag;
+  assert(!napi_get_cb_info(env,info,&n,args,NULL,NULL));
+  assert(n==2 && !napi_get_value_int32(env,args[0],&op));
+  H v=args[1];
+  if(op==0 || op==1) {
+    live[op]=calloc(16,1);
+    live[op][2]=33;
+    if(op==0) assert(!napi_create_external_buffer(env,16,live[0],release,&live[0],&out));
+    else assert(!napi_create_external_arraybuffer(env,live[1],16,release,&live[1],&out));
+  } else if(op==2) {
+    assert(!napi_is_arraybuffer(env,v,&flag) && flag);
+    assert(!napi_get_arraybuffer_info(env,v,&p,&len) && p==live[1] && len==16);
+    assert(!napi_create_typedarray(env,4,3,v,2,&out));
+    assert(!napi_get_typedarray_info(env,out,&kind,&len,&p,&ab,&off));
+    assert(kind==4 && len==3 && off==2 && p==live[1]+2);
+    assert(!napi_get_buffer_info(env,out,&p,&len) && p==live[1]+2 && len==6);
+  } else if(op==3) {
+    assert(!napi_create_dataview(env,4,v,2,&out));
+    assert(!napi_is_dataview(env,out,&flag) && flag);
+    assert(!napi_is_buffer(env,out,&flag) && flag);
+    assert(!napi_get_dataview_info(env,out,&len,&p,&ab,&off));
+    assert(len==4 && off==2 && p==live[1]+2);
+    assert(!napi_get_buffer_info(env,out,&p,&len) && p==live[1]+2 && len==4);
+    live[1][2]=49;
+  } else if(op==4) {
+    assert(!napi_get_buffer_info(env,v,&p,&len) && live[0] && p==live[0]+2 && len==3);
+    assert(live[0][2]==91);
+    live[0][2]=92;
+    return v;
+  } else if(op==5) {
+    assert(!node_api_create_buffer_from_arraybuffer(env,v,2,3,&out));
+  } else if(op==6) {
+    assert(!napi_detach_arraybuffer(env,v));
+    assert(!napi_is_detached_arraybuffer(env,v,&flag) && flag);
+    assert(!napi_get_arraybuffer_info(env,v,&p,&len) && !p && !len);
+    return v;
+  } else if(op==7) {
+    assert(!napi_create_arraybuffer(env,0,&p,&out) && !p);
+    assert(!napi_is_detached_arraybuffer(env,out,&flag) && !flag);
+  } else if(op==8) {
+    assert(!node_api_is_sharedarraybuffer(env,v,&flag));
+    if(flag) assert(napi_detach_arraybuffer(env,v)==19);
+    assert(!napi_get_arraybuffer_info(env,v,NULL,&len) && len==8);
+    assert(napi_get_arraybuffer_info(env,v,&p,&len)==1);
+    assert(!napi_create_typedarray(env,1,3,v,2,&out));
+    assert(!napi_get_typedarray_info(env,out,&kind,&len,NULL,&ab,&off));
+    assert(kind==1 && len==3 && off==2);
+    assert(napi_get_buffer_info(env,out,&p,&len)==1);
+  } else if(op==9) {
+    assert(napi_create_typedarray(env,7,1,v,3,&out)==9);
+  } else if(op==10) {
+    assert(napi_create_typedarray(env,4,SIZE_MAX,v,0,&out)==9);
+  } else if(op==11) {
+    assert(napi_create_dataview(env,1,v,SIZE_MAX,&out)==10);
+  } else if(op==12) {
+    assert(!node_api_create_buffer_from_arraybuffer(env,v,0,SIZE_MAX,&out));
+  } else {
+    if(napi_coerce_to_number(env,v,&out)) return NULL;
+  }
+  return out;
+}
+H napi_register_module_v1(H env,H exports) {
+  H fn;
+  assert(!napi_set_instance_data(env,&released,done,NULL));
+  assert(!napi_create_function(env,"probe",5,probe,NULL,&fn));
+  return fn;
+}"#,
+    )
+    .unwrap();
+    build_addon(&dir, "binary.c", "binary.node");
+    fs::write(
+        dir.join("main.cjs"),
+        r#"
+const assert = require('node:assert/strict');
+const probe = require('./binary.node');
+const alias = probe(0, null).subarray(2,5);
+assert.equal(alias[0],33);
+alias[0] = 91;
+const ab = probe(1, null);
+const a = probe(2, ab), v = probe(3, ab), b = probe(5, ab);
+assert(a instanceof Uint16Array && a.buffer === ab && a.byteOffset === 2);
+assert(v instanceof DataView && v.buffer === ab && v.byteOffset === 2);
+assert(Buffer.isBuffer(b) && b.buffer === ab && b.byteOffset === 2);
+assert.equal(b[0],49);
+v.setUint16(0,0x1234,true);
+assert.equal(a[0],0x1234);
+assert.equal(b[0],0x34);
+assert.equal(probe(7,null).byteLength,0);
+const resizable = new ArrayBuffer(8,{maxByteLength:16});
+assert.equal(probe(8,resizable).buffer,resizable);
+if (typeof SharedArrayBuffer === 'function') {
+  const shared = new SharedArrayBuffer(8);
+  assert.equal(probe(8,shared).buffer,shared);
+}
+for (const [i,code] of ['ERR_NAPI_INVALID_TYPEDARRAY_ALIGNMENT','ERR_NAPI_INVALID_TYPEDARRAY_LENGTH',
+                         'ERR_NAPI_INVALID_DATAVIEW_ARGS','ERR_OUT_OF_RANGE'].entries()) {
+  assert.throws(() => probe(9+i, ab), {name:'RangeError', code});
+}
+probe(6,ab);
+assert.equal(a.length,0);
+assert.equal(b.byteLength,0);
+assert.throws(() => v.getUint8(0),TypeError);
+assert.equal(probe(13,{valueOf(){return '42'}}),42);
+assert.throws(() => probe(13,{valueOf(){throw Error('coercion')}}),/coercion/);
+setImmediate(() => {
+  assert.equal(probe(4,alias)[0],92);
+  console.log('ok');
+});
+"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&dir)
+        .env("IBEX_GC_STRESS", "1")
+        .arg("main.cjs")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"ok\n");
+}

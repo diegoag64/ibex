@@ -388,6 +388,18 @@ fn unary(env: *const Env, value: Raw, out: *mut Raw, op: BuiltinId) -> Status {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn napi_coerce_to_number(env: *const Env, value: Raw, out: *mut Raw) -> Status {
+    with_frame(env, |f| {
+        let Some(v) = f.get(value) else { return INVALID };
+        if out.is_null() {
+            return INVALID;
+        }
+        let result = ibex_vm::coerce::to_number(f.scope.vm(), v).map(Value::from_f64);
+        f.finish(result, out)
+    })
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn napi_coerce_to_bool(env: *const Env, value: Raw, out: *mut Raw) -> Status {
     unary(env, value, out, BuiltinId::BooleanCtor)
 }
@@ -506,7 +518,7 @@ unsafe extern "C" fn napi_create_range_error(
     error(env, code, msg, out, Vm::make_range_error)
 }
 
-fn predicate(env: *const Env, value: Raw, out: *mut bool, check: fn(&Vm, Value) -> bool) -> Status {
+pub(super) fn predicate(env: *const Env, value: Raw, out: *mut bool, check: fn(&Vm, Value) -> bool) -> Status {
     with_frame(env, |f| {
         if out.is_null() {
             return INVALID;
@@ -538,11 +550,6 @@ unsafe extern "C" fn napi_is_error(env: *const Env, value: Raw, out: *mut bool) 
         }
         false
     })
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_is_buffer(env: *const Env, value: Raw, out: *mut bool) -> Status {
-    predicate(env, value, out, |vm, v| buffer(vm, v).is_some())
 }
 
 #[unsafe(no_mangle)]
@@ -848,153 +855,4 @@ unsafe extern "C" fn napi_has_element(
     out: *mut bool,
 ) -> Status {
     has_key(env, object, &index.to_string(), out)
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_is_typedarray(env: *const Env, value: Raw, out: *mut bool) -> Status {
-    predicate(env, value, out, |vm, v| {
-        v.is_object()
-            && unsafe {
-                (*vm.heap.ptr_to_raw(v.as_ptr().unwrap()).cast::<CellHeader>()).kind()
-                    == Some(CellKind::TypedArray)
-            }
-    })
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_get_typedarray_info(
-    env: *const Env,
-    value: Raw,
-    kind: *mut i32,
-    len: *mut usize,
-    data: *mut Raw,
-    backing: *mut Raw,
-    offset: *mut usize,
-) -> Status {
-    with_frame(env, |f| {
-        let Some(v) = f.get(value) else {
-            return INVALID;
-        };
-        let vm = f.scope.vm_ref();
-        let Some(view) = typed_array(vm, v) else {
-            return INVALID;
-        };
-        let ab = view.buffer;
-        unsafe {
-            if !data.is_null() {
-                let Some((start, _)) = buffer(vm, v) else {
-                    return INVALID;
-                };
-                data.write(start.cast());
-            }
-            if !kind.is_null() {
-                // Only the first two type tags differ between Ibex and N-API.
-                kind.write(match view.header.aux() {
-                    0 => 1,
-                    1 => 0,
-                    n => i32::from(n),
-                });
-            }
-            if !len.is_null() {
-                len.write(view.header.extra as usize);
-            }
-            if !offset.is_null() {
-                offset.write(view.byte_offset as usize);
-            }
-            if !backing.is_null() {
-                backing.write(f.local(Value::from_object(ab)));
-            }
-        }
-        OK
-    })
-}
-
-fn create_buffer(
-    env: *const Env,
-    len: usize,
-    source: Option<Raw>,
-    data: *mut Raw,
-    out: *mut Raw,
-) -> Status {
-    with_frame(env, |f| {
-        if out.is_null()
-            || len > u32::MAX as usize
-            || (len != 0 && source.is_some_and(|p| p.is_null()))
-        {
-            return INVALID;
-        }
-        let vm = f.scope.vm();
-        let ctor = vm.get_global("Buffer");
-        let key = vm.roots.atoms.intern("prototype");
-        let proto = match get_prop_result(vm, ctor, key, None) {
-            Ok(v) if v.is_object() => f.scope.root(v),
-            Ok(_) => return FAILED,
-            Err(e) => return f.finish(Err(e), ptr::null_mut()),
-        };
-        let Ok(ptr) = ibex_vm::typed_array::alloc_typed_array(
-            f.scope.vm(),
-            ibex_heap::TypedArrayKind::Uint8,
-            len,
-        ) else {
-            return FAILED;
-        };
-        let array = f.scope.root(Value::from_object(ptr));
-        let proto = f.scope.get_ptr(proto);
-        if let Err(e) = ibex_vm::object::set_prototype_of(f.scope.vm(), ptr, proto) {
-            return f.finish(Err(e), ptr::null_mut());
-        }
-        let array = f.scope.get(array);
-        let Some((start, size)) = buffer(f.scope.vm_ref(), array) else {
-            return FAILED;
-        };
-        if size != len {
-            return FAILED;
-        }
-        unsafe {
-            if let Some(src) = source
-                && len != 0
-            {
-                ptr::copy_nonoverlapping(src.cast::<u8>(), start, len);
-            }
-            if !data.is_null() {
-                data.write(start.cast());
-            }
-        }
-        f.finish(Ok(array), out)
-    })
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_create_buffer(
-    env: *const Env,
-    len: usize,
-    data: *mut Raw,
-    out: *mut Raw,
-) -> Status {
-    create_buffer(env, len, None, data, out)
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_create_buffer_copy(
-    env: *const Env,
-    len: usize,
-    source: Raw,
-    data: *mut Raw,
-    out: *mut Raw,
-) -> Status {
-    create_buffer(env, len, Some(source), data, out)
-}
-
-// The writable backing store requires ownership by the heap. Leave ownership
-// with the addon so it can take Node-API's explicit create_buffer_copy path.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_create_external_buffer(
-    env: *const Env,
-    _len: usize,
-    _data: Raw,
-    _finalize: Option<Finalize>,
-    _hint: Raw,
-    _out: *mut Raw,
-) -> Status {
-    with_frame(env, |_| 22) // napi_no_external_buffers_allowed
 }

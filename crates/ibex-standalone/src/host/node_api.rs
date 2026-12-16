@@ -4,13 +4,12 @@
 //! and must use the environment on its owning JS thread. No guest value is a code address.
 //! Keep libraries loaded until their callbacks and environments have been dropped.
 use super::{alloc_str_val, set_prop, throw_io};
-use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_AB_RESIZABLE, TypedArrayCell};
+use ibex_heap::{CellHeader, CellKind};
 use ibex_value::Value;
 use ibex_vm::{
     Handle, RootScope, Vm, alloc_external_native_fn,
     object::{get_prop_result, put_prop_with_ic, to_int32},
     register_external_native,
-    typed_array::is_typed_array_detached,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -21,6 +20,7 @@ use std::{
     rc::Rc,
 };
 
+mod buffers;
 mod lifetime;
 mod objects;
 mod threadsafe;
@@ -214,6 +214,8 @@ impl Env {
             13 => c"Invalid handle scope usage".as_ptr(),
             15 => c"Thread-safe function queue is full".as_ptr(),
             16 => c"Thread-safe function is closing".as_ptr(),
+            19 => c"An arraybuffer was expected".as_ptr(),
+            20 => c"A detachable arraybuffer was expected".as_ptr(),
             22 => c"External buffers are not allowed".as_ptr(),
             _ => c"Unknown failure".as_ptr(),
         };
@@ -595,63 +597,6 @@ unsafe extern "C" fn napi_get_boolean(env: *const Env, value: bool, out: *mut Ra
         return INVALID;
     }
     with_frame(env, |frame| frame.finish(Ok(Value::from_bool(value)), out))
-}
-
-// @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — never lend mutable access to shared bytes.
-fn typed_array(vm: &Vm, value: Value) -> Option<&TypedArrayCell> {
-    if !value.is_object() {
-        return None;
-    }
-    let raw = vm.heap.ptr_to_raw(value.as_ptr()?);
-    if unsafe { (*raw.cast::<CellHeader>()).kind() } != Some(CellKind::TypedArray) {
-        return None;
-    }
-    let array = unsafe { &*raw.cast::<TypedArrayCell>() };
-    if is_typed_array_detached(vm, array) || array.buffer.is_null() {
-        return None;
-    }
-    let ab = unsafe { &*vm.heap.ptr_to_raw(array.buffer).cast::<ArrayBufferCell>() };
-    if ab.header.flags() & FLAG_AB_RESIZABLE != 0 {
-        return None;
-    }
-    Some(array)
-}
-
-fn buffer(vm: &Vm, value: Value) -> Option<(*mut u8, usize)> {
-    let array = typed_array(vm, value)?;
-    // The view stays rooted in Frame. The fixed backing allocation lives outside
-    // the moving heap. Resolve the original pointer so overlapping views alias.
-    let (base, size) = vm.heap.ept.resolve_buffer_rw(array.ept_handle)?;
-    let offset = array.byte_offset as usize;
-    let len = array.byte_len as usize;
-    if offset.checked_add(len)? > size {
-        return None;
-    }
-    Some((base.wrapping_add(offset), len))
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_get_buffer_info(
-    env: *const Env,
-    value: Raw,
-    data: *mut Raw,
-    len: *mut usize,
-) -> Status {
-    with_frame(env, |frame| {
-        let Some(v) = frame.get(value) else {
-            return INVALID;
-        };
-        let Some((start, size)) = buffer(frame.scope.vm_ref(), v) else {
-            return INVALID;
-        };
-        if !data.is_null() {
-            unsafe { data.write(start.cast()) };
-        }
-        if !len.is_null() {
-            unsafe { len.write(size) };
-        }
-        OK
-    })
 }
 
 // NAPI_AUTO_LENGTH terminates on a zero code unit. With explicit lengths
