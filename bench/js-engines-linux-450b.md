@@ -38,6 +38,26 @@ The complete merge scored 1.069× current main on CPU 1. Two low main scores dro
 
 On the original 13 applications, the interpreter on `4150d4ac` delivered **1.422× (1.412–1.432)** the throughput of the original `e4126815` interpreter. Each executable used bytecode built by its matching compiler. The JIT was disabled in both builds. The same revisions measured **1.333× (1.322–1.344)** across 20 paired rounds on the M6 mini.
 
+### Linux register moves and build-time profiling
+
+At `391f0d39` the 450b JIT delivered **1.492× (1.483–1.498)** its own interpreter’s throughput across the 13 applications and 1.354× (1.349–1.358) across all 17 workloads. Its interpreter delivered **1.410× (1.408–1.412)** the original `e4126815` interpreter’s throughput over eight rounds. All 13 applications passed in every round for every build. All three assigned CPU threads and their SMT siblings were at least 90% idle before 5 of the eight rounds. Restricting the calculation to those five rounds gave 1.494× for the JIT over the interpreter and 1.410× for the interpreter over the original. [Linux register-move change](https://github.com/expo/ibex/commit/391f0d3901d033fd5d787b234bef842bada05707)
+
+A separate ten-round comparison measured the new JIT at **1.000× (0.996–1.004)** relative to its immediate parent `3cf3dae2` across the 13 applications and 0.999× (0.995–1.002) across all 17. Both revisions used release binaries with distinct SHA-256 hashes.
+
+The build-time profile-guided optimization (PGO) trial used the repository’s canonical trainer plus Marked, Mustache, YAML and Pako. All 13 timed application fixtures were held out of training. The BOLT-only trial trained on the four libraries and measured **1.029× (1.023–1.036)** relative to its input executable. The combined build applied BOLT to the PGO binary. The timed binary retained its symbols. A separately stripped copy failed the correctness check on all 17 workloads. These builds ran the interpreter with JIT support disabled.
+
+| JIT-less build on the 13 applications | Relative to the ordinary release at the same revision | Relative to the original release |
+| --- | ---: | ---: |
+| Linux PGO | 1.027× (1.016–1.039) | 1.441× (1.419–1.458) |
+| Linux PGO plus BOLT | 1.060× (1.049–1.072) | 1.487× (1.472–1.506) |
+| M6 PGO | 1.003× (0.993–1.012) | 1.345× (1.330–1.360) |
+
+On a second Linux host, an AMD EPYC 9454, the same PGO plus BOLT executable delivered 1.023× (1.019–1.027) relative to stock and 1.475× (1.469–1.481) relative to the original across 12 rounds. All 13 applications passed.
+
+A clean rebuild through `scripts/build-pgo.sh --bolt` delivered **1.478× (1.460–1.497)** the original interpreter’s throughput on the 450b, or 1.041× (1.033–1.049) relative to the ordinary release at `391f0d39`. This independent eight-round run used the four library inputs in the order Marked, Mustache, YAML, Pako and disabled automatic training on cached applications (`IBEX_PGO_REAL_APPS=0`). The build writes a JIT-less `target/pgo-release/ibex3-bolt` executable. [Build instructions](../scripts/build-pgo.sh)
+
+The 450b PGO series used 14 rounds. The three assigned threads and their SMT siblings met the 90% pre-round idle criterion in 0 of those rounds. The independent rebuild run selected CPU 3 by sampling available cores before timing. Its two sibling threads met that criterion in 2 of eight rounds. The M6 series used 24 rounds. Each application and each round received equal weight. The 95% intervals resample complete rounds. [Individual process measurements, build hashes and host observations](results-js-engines-linux-450b-followup.json)
+
 ## Seven-engine comparison
 
 Relative throughput uses the 15 workloads that passed in every engine, with JIT-less V8 at 1.00×. The JIT gain column uses every workload that passed in both modes of that engine. Higher is faster. [Raw measurements and build hashes](results-js-engines-linux-450b.json)

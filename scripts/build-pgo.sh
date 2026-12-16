@@ -10,6 +10,8 @@
 #
 # Usage:
 #   ./scripts/build-pgo.sh
+#   ./scripts/build-pgo.sh --bolt path/to/training-fixture.ibc ...
+#   Linux x86-64 BOLT output: target/pgo-release/ibex3-bolt (keep the ELF sections).
 #
 # Optional env vars:
 #   CC                      Clang binary (default: clang)
@@ -22,6 +24,29 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BOLT_INPUTS=()
+if [[ $# -gt 0 ]]; then
+  if [[ "$1" != --bolt || $# -lt 2 ]]; then
+    echo "usage: $0 [--bolt training-file.ibc ...]" >&2
+    exit 2
+  fi
+  shift
+  for input in "$@"; do
+    [[ "$input" == /* ]] || input="$PWD/$input"
+    [[ -f "$input" ]] || { echo "missing training bytecode: $input" >&2; exit 2; }
+    BOLT_INPUTS+=("$input")
+  done
+  if [[ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]]; then
+    echo "the BOLT build targets Linux x86-64" >&2
+    exit 2
+  fi
+  BOLT_BIN="${LLVM_BOLT:-llvm-bolt}"
+  MERGE_BIN="${MERGE_FDATA:-merge-fdata}"
+  command -v "$BOLT_BIN" >/dev/null && command -v "$MERGE_BIN" >/dev/null || {
+    echo "set LLVM_BOLT and MERGE_FDATA to the installed LLVM BOLT tools" >&2
+    exit 2
+  }
+fi
 cd "$ROOT"
 
 PGO_DATA="$ROOT/target/pgo-data"
@@ -66,6 +91,9 @@ fi
 
 REAL_APPS_DIR="${IBEX_PGO_REAL_APPS_DIR:-$HOME/.cache/ibex3-real-apps/work}"
 TRAIN_EXTRA_ARGS=()
+for input in ${BOLT_INPUTS[@]+"${BOLT_INPUTS[@]}"}; do
+  TRAIN_EXTRA_ARGS+=(--train-ibc "$input")
+done
 if [[ "${IBEX_PGO_REAL_APPS:-auto}" != "0" && -d "$REAL_APPS_DIR" ]]; then
   shopt -s nullglob
   REAL_APP_IBCS=("$REAL_APPS_DIR"/*.ibc)
@@ -82,7 +110,7 @@ echo "    c-profdata:     $C_PROFDATA_BIN"
 echo "    rustc:          $(rustc --version)"
 echo "    rust-profdata:  $R_PROFDATA_BIN"
 echo "    pgo-data dir:   $PGO_DATA"
-if [[ ${#TRAIN_EXTRA_ARGS[@]} -gt 0 ]]; then
+if [[ -n "${REAL_APP_IBCS[0]:-}" ]]; then
   echo "    real-apps dir:  $REAL_APPS_DIR (${#REAL_APP_IBCS[@]} .ibc files)"
 fi
 
@@ -168,16 +196,17 @@ fi
 echo "    merged ${#RUST_RAW_FILES[@]} Rust profile(s) -> $PGO_DATA/rust.profdata"
 
 echo "==> [3/4] Building final PGO release ibex3 + libibex_aot_rt.a (Clang PGO + Rust PGO + fat LTO)..."
+PGO_FLAGS="-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0"
 CC="$CLANG_BIN" \
 IBEX_PGO_USE="$PGO_DATA/c.profdata" \
-RUSTFLAGS="-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0" \
+RUSTFLAGS="$PGO_FLAGS" \
   cargo build --release -p ibex-cli -p ibex-aot-rt --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
 cp "$TARGET_BIN" "$OUT_BIN"
 chmod +x "$OUT_BIN"
 cp "$PGO_BUILD/$RUST_HOST/release/libibex_aot_rt.a" "$OUT_DIR/libibex_aot_rt.a"
 
-echo "==> [4/4] Done!"
+echo "==> [4/4] PGO release artifacts"
 PGO_BYTES="$(wc -c < "$OUT_BIN" | tr -d ' ')"
 PGO_MIB="$(awk "BEGIN { printf \"%.2f\", $PGO_BYTES / (1024 * 1024) }")"
 echo "    PGO binary:      $OUT_BIN"
@@ -192,4 +221,26 @@ if [[ -f "$STD_BIN" ]]; then
   DELTA_PCT="$(awk "BEGIN { printf \"%+.2f%%\", (($PGO_BYTES - $STD_BYTES) * 100.0) / $STD_BYTES }")"
   echo "    Standard size:   $STD_BYTES bytes ($STD_MIB MiB, stripped)"
   echo "    Size delta:      $DELTA_BYTES bytes ($DELTA_PCT)"
+fi
+
+# @ref LLP 0023#51-kept-build-time-pgo-upgrades-benchpgo-trainmjs-scriptsbuild-pgosh — optional post-link layout
+if [[ -n "${BOLT_INPUTS[0]:-}" ]]; then
+  echo "==> Building the BOLT interpreter from ${#BOLT_INPUTS[@]} training inputs"
+  bolt_dir="$(mktemp -d "$PGO_DATA/bolt.XXXXXX")"
+  trap 'rm -rf "$bolt_dir"' EXIT
+  CC="$CLANG_BIN" IBEX_PGO_USE="$PGO_DATA/c.profdata" CARGO_PROFILE_RELEASE_STRIP=none \
+    RUSTFLAGS="$PGO_FLAGS -C link-arg=-Wl,--emit-relocs" \
+    cargo build --locked --release -p ibex-cli --target "$RUST_HOST" --target-dir "$PGO_BUILD"
+
+  "$BOLT_BIN" "$TARGET_BIN" -instrument -instrumentation-file="$bolt_dir/profile" \
+    -instrumentation-file-append-pid -runtime-instrumentation-lib=libbolt_rt_instr.a \
+    -o "$bolt_dir/instrumented"
+  for input in "${BOLT_INPUTS[@]}"; do "$bolt_dir/instrumented" "$input" >/dev/null; done
+  "$MERGE_BIN" "$bolt_dir"/profile.* >"$bolt_dir/merged.fdata"
+  [[ -s "$bolt_dir/merged.fdata" ]]
+  "$BOLT_BIN" "$TARGET_BIN" -data="$bolt_dir/merged.fdata" -reorder-blocks=ext-tsp \
+    -reorder-functions=hfsort+ -split-functions -split-all-cold -split-eh -o "$bolt_dir/ibex3"
+  for input in "${BOLT_INPUTS[@]}"; do "$bolt_dir/ibex3" "$input" >/dev/null; done
+  mv "$bolt_dir/ibex3" "$OUT_DIR/ibex3-bolt"
+  echo "    BOLT interpreter: $OUT_DIR/ibex3-bolt"
 fi

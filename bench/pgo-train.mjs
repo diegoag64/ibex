@@ -8,7 +8,7 @@
  * instrumented `ibex3` binary.
  *
  * Usage:
- *   node bench/pgo-train.mjs --bin <ibex3> [--compiler <ibex3c>] [--cache-dir <dir>] [--real-apps] [--real-apps-dir <dir>]
+ *   node bench/pgo-train.mjs --bin <ibex3> [--compiler <ibex3c>] [--cache-dir <dir>] [--real-apps] [--real-apps-dir <dir>] [--train-ibc <file>]
  */
 
 import { spawnSync } from 'node:child_process';
@@ -23,9 +23,10 @@ function parseArgs(argv) {
     bin: process.env.IBEX3_BIN || resolve('target/release/ibex3'),
     compiler: process.env.IBEX3C_BIN || resolve('target/release/ibex3c'),
     cacheDir: null,
-    realAppsDir: process.env.IBEX_PGO_REAL_APPS_DIR
+    realAppsDir: process.env.IBEX_PGO_REAL_APPS !== '0' && process.env.IBEX_PGO_REAL_APPS_DIR
       ? resolve(process.env.IBEX_PGO_REAL_APPS_DIR)
       : null,
+    trainingFiles: [],
     quiet: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -33,6 +34,7 @@ function parseArgs(argv) {
     if (a === '--bin') opts.bin = resolve(argv[++i]);
     else if (a === '--compiler') opts.compiler = resolve(argv[++i]);
     else if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
+    else if (a === '--train-ibc') opts.trainingFiles.push(resolve(argv[++i]));
     else if (a === '--real-apps') {
       opts.realAppsDir = opts.realAppsDir || join(homedir(), '.cache', 'ibex3-real-apps', 'work');
     } else if (a === '--real-apps-dir') {
@@ -511,6 +513,7 @@ export function runTraining({
   compiler,
   cacheDir = null,
   realAppsDir = null,
+  trainingFiles = [],
   workloads = null,
   quiet = false,
 }) {
@@ -566,6 +569,7 @@ export function runTraining({
         runsExecuted++;
       }
     }
+    const bytecode = new Set(trainingFiles);
     if (realAppsDir && existsSync(realAppsDir)) {
       const realAppNames = [
         'react-tsx-native',
@@ -581,16 +585,15 @@ export function runTraining({
       ];
       for (const appName of realAppNames) {
         const appIbc = join(realAppsDir, `${appName}.ibc`);
-        if (!existsSync(appIbc)) continue;
-        const r = spawnSync(bin, [appIbc], {
-          encoding: 'utf8',
-          maxBuffer: 16 * 1024 * 1024,
-        });
-        if (r.status !== 0) {
-          throw new Error(`ibex3 failed on real-app ${appName} (exit ${r.status}): ${r.stderr}`);
-        }
-        runsExecuted++;
+        if (existsSync(appIbc)) bytecode.add(appIbc);
       }
+    }
+    for (const file of bytecode) {
+      const r = spawnSync(bin, [file], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      if (r.status !== 0) {
+        throw new Error(`ibex3 failed on ${file}: ${r.error || r.stderr || r.signal || r.status}`);
+      }
+      runsExecuted++;
     }
   } finally {
     if (ownsCache) {
