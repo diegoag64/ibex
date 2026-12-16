@@ -21,6 +21,8 @@ mod os_ops;
 mod workers;
 #[cfg(feature = "workers")]
 pub use workers::install_source_host;
+#[cfg(all(feature = "builder", not(feature = "workers")))]
+pub use source_loader::install_source_host;
 pub(crate) mod constants;
 #[cfg(feature = "crypto")]
 pub mod crypto_ops;
@@ -675,14 +677,7 @@ pub fn install_cli_host(
     enable_web_fetch: bool,
     lockdown: bool,
 ) -> Result<CliHostHandle, VmError> {
-    install_cli_host_with_net_profile(
-        vm,
-        argv,
-        enable_web_fetch,
-        cfg!(feature = "crypto"),
-        cfg!(feature = "net") && enable_web_fetch,
-        lockdown,
-    )
+    install_cli_host_with_profile(vm, argv, enable_web_fetch, cfg!(feature = "crypto"), lockdown)
 }
 
 /// Install the compiled-in features of the local runner with optional crypto.
@@ -693,17 +688,12 @@ pub fn install_cli_host_with_profile(
     enable_crypto: bool,
     lockdown: bool,
 ) -> Result<CliHostHandle, VmError> {
-    install_cli_host_with_net_profile(
-        vm,
-        argv,
-        enable_web_fetch,
-        enable_crypto,
-        cfg!(feature = "net") && enable_web_fetch,
-        lockdown,
-    )
+    let net = cfg!(feature = "net") && enable_web_fetch;
+    install_cli_host_with_net_profile(vm, argv, enable_web_fetch, enable_crypto, net, lockdown)
 }
 
 struct HostFeatures {
+    source: bool,
     crypto: bool,
     net: bool,
     sqlite: bool,
@@ -719,6 +709,7 @@ pub fn install_snapshot_host(
 ) -> Result<CliHostHandle, VmError> {
     use crate::bundler::StubProfile;
     let features = HostFeatures {
+        source: false,
         crypto: matches!(
             profile,
             StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
@@ -745,6 +736,7 @@ pub fn install_cli_host_with_net_profile(
         HostFeatures {
             crypto: enable_crypto,
             net: enable_net,
+            source: false,
             sqlite: cfg!(feature = "sqlite"),
         },
         lockdown,
@@ -769,6 +761,7 @@ pub fn install_cli_host_embedded(
         HostFeatures {
             crypto: enable_crypto,
             net: cfg!(feature = "net") && enable_web_fetch,
+            source: false,
             sqlite: cfg!(feature = "sqlite"),
         },
         lockdown,
@@ -818,6 +811,7 @@ fn install_cli_host_inner(
     embedded: Option<EmbeddedHostConfig>,
 ) -> Result<CliHostHandle, VmError> {
     let HostFeatures {
+        source,
         crypto: enable_crypto,
         net: enable_net,
         sqlite: enable_sqlite,
@@ -910,12 +904,6 @@ fn install_cli_host_inner(
             run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")),
                 &[Value::from_object(collate), Value::from_bool(lockdown)])?;
         }
-        let sites = alloc_external_native_fn(vm, "callSites", mod_id, proc_ops::OP_CALL_SITES)
-            .map_err(|_| VmError::OutOfMemory)?;
-        let capture = run_shim_init(vm, CLI_STACK_IBC, &[Value::from_object(sites)])?;
-        if capture.is_object() {
-            ibex_vm::stack_trace::install_error_capture(vm, capture)?;
-        }
     }
     #[cfg(feature = "web-fetch")]
     if standalone && enable_web_fetch {
@@ -940,8 +928,21 @@ fn install_cli_host_inner(
         let mocks = include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_mock.ibc"));
         run_shim_init(vm, mocks, &[vm.root_at(r_b)]).inspect_err(|_| vm.pop_roots(r_b))?;
     }
+    let errors = if standalone {
+        proc_ops::install_stack(vm, mod_id, source && lockdown).inspect_err(|_| vm.pop_roots(r_b))?
+    } else {
+        Vec::new()
+    };
     if lockdown {
         ibex_web_core::lockdown_web_core(vm);
+        // Preserve the immutable global bindings in the source profile.
+        for (name, root) in errors {
+            let atom = vm.roots.atoms.intern(name);
+            let global = vm.roots.intrinsics.global_obj;
+            let attrs = ibex_vm::shape::PROP_FROZEN_HIDDEN;
+            ibex_vm::object::put_own_prop_with_attrs(vm, global, atom, vm.root_at(root), attrs)
+                .map_err(|_| VmError::OutOfMemory).inspect_err(|_| vm.pop_roots(r_b))?;
+        }
         // @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters
         // and fake clocks can replace selected standalone bindings. Keep
         // original objects, prototypes and embedded bindings frozen.

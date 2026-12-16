@@ -1,7 +1,7 @@
 //! @ref LLP 0019.003#45-worker-threads — one trusted source VM and event loop per OS thread.
 
 use super::{
-    CLI_ARGV, CliHostHandle, EVENT_LOOP, HostEvent, alloc_str_val, install_cli_host_with_profile,
+    CLI_ARGV, CliHostHandle, EVENT_LOOP, HostEvent, alloc_str_val,
     run_shim_init, throw_io,
 };
 use crate::bundler::{BundlerMode, compile_for_run};
@@ -228,7 +228,7 @@ impl Profile {
                 ..SharedMemPolicy::default()
             },
         )?;
-        let handle = install_cli_host_with_profile(vm, argv, self.web, self.crypto, self.lockdown)?;
+        let handle = super::source_loader::install_source_host(vm, argv, self.web, self.crypto, self.lockdown)?;
         #[cfg(feature = "wasm")]
         if is_worker() {
             super::wasm::install(vm)?;

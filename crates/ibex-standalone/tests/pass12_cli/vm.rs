@@ -1231,3 +1231,156 @@ console.log('ok');
 "#).unwrap();
     assert_eq!(super::run_node_fixture(&dir, "main.mjs", &["./static-dep.mjs"]), "ok\n");
 }
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — source constructor metadata.
+#[test]
+fn native_error_identity_and_source_constructor_extensions() {
+    check("identity.cjs", r#"
+"use strict";
+const assert = require('node:assert/strict');
+const key = Symbol.for("example.errors");
+const registry = Object.freeze({id:1});
+Object.defineProperty(Error,key,{value:registry});
+assert.equal(require("node:vm").runInThisContext('Error[Symbol.for("example.errors")]'), registry);
+const cause = new Error("origin");
+for (const C of [Error,TypeError,RangeError,SyntaxError,URIError,ReferenceError,EvalError,AggregateError]) {
+  const args = C === AggregateError ? [[cause],"job",{cause}] : ["job",{cause}];
+  assert.equal(C[key],registry);
+  assert.equal(C.prototype.constructor,C);
+  if (C !== Error) assert.equal(Object.getPrototypeOf(C),Error);
+  class AppError extends C {}
+  for (const e of [new C(...args), C(...args), new AppError(...args)]) {
+    assert(Error.isError(e));
+    assert(e instanceof Error && e instanceof C);
+    assert.equal(e.cause,cause);
+    assert.equal(e.message,"job");
+    assert.equal(e.constructor,e instanceof AppError ? AppError : C);
+    if (C === AggregateError) assert.equal(e.errors[0],cause);
+    assert.equal(typeof e.stack,"string");
+  }
+  const derived = Object.create(C.prototype);
+  derived.constructor = AppError;
+  assert.equal(derived.constructor,AppError);
+}
+let thrown;
+try { null.invalid(); } catch (err) { thrown = err; }
+assert(thrown instanceof TypeError && thrown instanceof Error);
+assert.equal(thrown.constructor,TypeError);
+assert.equal(thrown.constructor[key],registry);
+assert.equal((new Error()).constructor[key],registry);
+assert.equal(Object.getOwnPropertyDescriptor(Error,key).enumerable,false);
+// Source constructor metadata leaves prototypes and global bindings locked.
+for (const C of [Error,TypeError,RangeError,SyntaxError,URIError,ReferenceError,EvalError,AggregateError]) {
+  assert(Object.isFrozen(C.prototype));
+  const desc = Object.getOwnPropertyDescriptor(globalThis,C.name);
+  assert(!desc.configurable && !desc.writable && desc.value === C);
+  assert.throws(() => { C.prototype.constructor = class {}; }, TypeError);
+}
+assert(Object.isFrozen(Function.prototype));
+assert(Object.isFrozen(Object));
+console.log("ok");
+"#, true);
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — stack limits and formatting.
+#[test]
+fn error_stack_hooks_are_replaceable_data_properties_in_source() {
+    check("format.cjs", r#"
+"use strict";
+const assert = require('node:assert/strict');
+const old = Object.getOwnPropertyDescriptor(Error,"prepareStackTrace");
+const limit = Object.getOwnPropertyDescriptor(Error,"stackTraceLimit");
+assert.deepEqual(limit,{value:10,writable:true,enumerable:true,configurable:true});
+class ValidationError extends Error {}
+ValidationError.stackTraceLimit = 6;
+assert.equal(Error.stackTraceLimit,10);
+let reads = 0;
+Object.defineProperty(Error,"stackTraceLimit",{get(){ reads++; return 1; },configurable:true});
+assert.equal(typeof Error("hidden").stack, "undefined");
+assert.equal(reads,0);
+Object.defineProperty(Error,"stackTraceLimit",{...limit,value:1});
+function task() { return new ValidationError("broken"); }
+const failure = task();
+Object.defineProperty(Error,"prepareStackTrace",{configurable:true,value:function(error,frames) {
+  assert.equal(this,Error);
+  assert.equal(error,failure);
+  return [frames.length,frames[0].getFunctionName()];
+}});
+const stack = failure.stack;
+assert.deepEqual(stack,[1,"task"]);
+Object.defineProperty(Error,"prepareStackTrace",old);
+assert.equal(failure.stack,stack);
+assert.equal(typeof new Error("ok").stack,"string");
+delete Error.stackTraceLimit;
+assert.equal(new Error().stack,undefined);
+Object.defineProperty(Error,"stackTraceLimit",limit);
+console.log("ok");
+"#, true);
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — subclasses and aggregate errors.
+#[test]
+fn super_frames_are_hidden_only_for_the_error_under_construction() {
+    check("chain.cjs", r#"
+"use strict";
+const assert = require('node:assert/strict');
+let formatted = 0;
+Error.prepareStackTrace = (error,frames) => {
+  formatted++;
+  assert.equal(error.constructor.prototype,Object.getPrototypeOf(error));
+  return frames.slice(0,2).map(frame=>frame.getFunctionName());
+};
+class Base extends Error {
+  constructor() {
+    super("base");
+    this.nested = new Error("nested");
+    this.target = {};
+    Error.captureStackTrace(this.target);
+  }
+}
+class Forward extends Base {}
+class Many extends AggregateError {}
+function build() {
+  return [new Forward(),new Many([1,2],"bad")];
+}
+const [failure,many] = build();
+assert.equal(formatted,0);
+assert.equal(failure.stack[0],"build");
+assert.deepEqual(failure.nested.stack,["Base","Forward"]);
+assert.deepEqual(failure.target.stack,["Base","Forward"]);
+assert.equal(many.stack[0],"build");
+assert.deepEqual(many.errors,[1,2]);
+assert.equal(formatted,4);
+Promise.any([Promise.reject("first"), Promise.reject("second")]).catch(err => {
+  assert.equal(err.constructor,AggregateError);
+  assert.deepEqual(err.errors,["first","second"]);
+  assert(Array.isArray(err.stack));
+  assert.equal(formatted,5);
+  console.log("ok");
+});
+"#, true);
+}
+
+#[cfg(feature = "workers")]
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — per-worker ownership.
+#[test]
+fn source_workers_isolate_error_registries() {
+    check("worker.cjs", r#"
+"use strict";
+const {Worker,isMainThread,parentPort} = require("node:worker_threads");
+const assert = require("node:assert/strict");
+const key = Symbol.for("app.error.types");
+assert(!Object.hasOwn(Error,key));
+Object.defineProperty(Error,key,{value:isMainThread ? "main" : "worker"});
+if (isMainThread) {
+  const worker = new Worker(__filename);
+  worker.once("message",msg => {
+    assert.equal(msg,"worker");
+    assert.equal(TypeError[key],"main");
+    console.log("ok");
+  });
+} else {
+  parentPort.postMessage(new TypeError().constructor[key]);
+}
+"#, true);
+}

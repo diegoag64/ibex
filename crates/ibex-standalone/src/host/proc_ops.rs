@@ -13,6 +13,43 @@ use std::io::{self, IsTerminal, Read, Write};
 #[cfg(unix)]
 use std::sync::Mutex;
 
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — use the same
+/// native entry points for application-owned error constructors. Keep them
+/// rooted with the other bootstrap values until the host publishes them.
+pub(super) fn install_stack(
+    vm: &mut Vm,
+    module: u16,
+    source_errors: bool,
+) -> Result<Vec<(&'static str, usize)>, VmError> {
+    use ibex_vm::builtin_ids::BuiltinId;
+    let mut errors = Vec::new();
+    if source_errors && !vm.locked_down {
+        for (name, id) in [
+            ("Error", BuiltinId::ErrorCtor),
+            ("TypeError", BuiltinId::TypeErrorCtor),
+            ("RangeError", BuiltinId::RangeErrorCtor),
+            ("ReferenceError", BuiltinId::ReferenceErrorCtor),
+            ("SyntaxError", BuiltinId::SyntaxErrorCtor),
+            ("EvalError", BuiltinId::EvalErrorCtor),
+            ("URIError", BuiltinId::URIErrorCtor),
+            ("AggregateError", BuiltinId::AggregateErrorCtor),
+        ] {
+            let ctor = ibex_vm::object::alloc_native_fn(vm, id as u32, name, 0)
+                .map_err(|_| VmError::OutOfMemory)?;
+            errors.push((name, vm.push_root(Value::from_object(ctor))));
+        }
+    }
+    let sites = ibex_vm::alloc_external_native_fn(vm, "callSites", module, OP_CALL_SITES)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let mut args = vec![Value::from_object(sites)];
+    args.extend(errors.iter().map(|&(_, index)| vm.root_at(index)));
+    let capture = super::run_shim_init(vm, super::CLI_STACK_IBC, &args)?;
+    if capture.is_object() {
+        ibex_vm::stack_trace::install_error_capture(vm, capture)?;
+    }
+    Ok(errors)
+}
+
 impl super::CliHostHandle {
     /// @ref LLP 0019.003#4-scheduling — handle failures only at the outer
     /// entry boundary. Nested require/import callers own their exceptions.

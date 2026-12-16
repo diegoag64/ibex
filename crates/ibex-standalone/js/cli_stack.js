@@ -1,12 +1,14 @@
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — collect immutable frame
 // information at capture time and run the application's formatter on first read.
-export function init(callSites) {
+export function init(callSites, ...constructors) {
   installQuotaError();
   if (Object.isFrozen(Error)) return;
   const define = Object.defineProperty;
   const apply = Reflect.apply;
   const errorString = Error.prototype.toString;
   const errorCtor = Error;
+  const source = constructors[0];
+  const descriptorOf = Object.getOwnPropertyDescriptor;
   let formatter = ErrorPrepareStackTrace;
   let limit = 10;
   let formatting = false;
@@ -56,7 +58,10 @@ export function init(callSites) {
     if (!target || (typeof target !== "object" && typeof target !== "function"))
       throw new TypeError("invalid_argument");
     const skip = typeof constructorOpt === "function" ? constructorOpt : undefined;
-    let frames = typeof limit === "number" ? callSites(limit, skip, true) : null;
+    // Read only a data property at capture. A limit getter must not run
+    // application code during native error construction.
+    const depth = source ? descriptorOf(source,"stackTraceLimit")?.value : limit;
+    let frames = typeof depth === "number" ? callSites(depth, skip, true) : null;
     let cached;
     const descriptor = {
       configurable:true, enumerable:false,
@@ -66,8 +71,9 @@ export function init(callSites) {
         const wasFormatting = formatting;
         formatting = true;
         try {
-          const prepare = !wasFormatting && typeof formatter === "function" ? formatter : ErrorPrepareStackTrace;
-          cached = apply(prepare, errorCtor, [target, sites]);
+          const hook = !wasFormatting && (source ? source.prepareStackTrace : formatter);
+          const prepare = typeof hook === "function" ? hook : ErrorPrepareStackTrace;
+          cached = apply(prepare, source || errorCtor, [target, sites]);
           frames = null;
           if (typeof cached === "string")
             globalThis.__ibex_cli_handle?._ctx?.formattedStacks?.set(descriptor.get,cached);
@@ -105,7 +111,32 @@ export function init(callSites) {
   define(errorCtor, "captureStackTrace", {
     value:captureStackTrace, configurable:true, writable:true, enumerable:false,
   });
+  if (constructors.length) installSourceErrors(constructors);
   return captureStackTrace;
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — source libraries
+// attach static metadata to Error. Use the original prototypes so native
+// exceptions and instances from user code have the same identity.
+function installSourceErrors(constructors) {
+  const base = constructors[0];
+  const define = Object.defineProperty;
+  for (const ctor of constructors) {
+    const proto = globalThis[ctor.name].prototype;
+    define(ctor,"prototype",{value:proto});
+    if (ctor !== base) Object.setPrototypeOf(ctor,base);
+    // A frozen prototype must still allow assignment on derived objects.
+    define(proto,"constructor",{
+      get() { return ctor; },
+      set(value) {
+        if (this === proto) throw new TypeError("Cannot assign to read only property 'constructor'");
+        define(this,"constructor",{value,writable:true,configurable:true,enumerable:true});
+      },
+    });
+  }
+  for (const key of ["captureStackTrace","isError","stackTraceLimit","prepareStackTrace"]) {
+    define(base,key,{value:Error[key],writable:true,configurable:true,enumerable:key === "stackTraceLimit"});
+  }
 }
 
 // @ref LLP 0019.003#32-binary-data — specialize the Web Crypto quota

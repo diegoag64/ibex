@@ -12,6 +12,24 @@ use ibex_vm::coerce::to_string_val;
 use ibex_vm::{Vm, VmError, alloc_external_native_fn, register_named_external_native};
 use std::path::Path;
 
+/// @ref LLP 0019.003#6-source-loader — source programs and their workers
+/// share a host profile distinct from closed bytecode and snapshots.
+pub fn install_source_host(
+    vm: &mut Vm,
+    argv: Vec<String>,
+    web: bool,
+    crypto: bool,
+    lockdown: bool,
+) -> Result<super::CliHostHandle, VmError> {
+    let features = super::HostFeatures {
+        source: true,
+        crypto,
+        net: cfg!(feature = "net") && web,
+        sqlite: cfg!(feature = "sqlite"),
+    };
+    super::install_cli_host_inner(vm, argv, web, features, lockdown, None)
+}
+
 /// Install only for a trusted source file, after installing the normal CLI host.
 pub fn install_source_loader(vm: &mut Vm, entry: &Path) -> Result<(), VmError> {
     install_source_loader_with_preloads(vm, entry, &[])

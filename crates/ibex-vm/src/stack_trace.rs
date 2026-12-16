@@ -47,7 +47,14 @@ pub(crate) fn capture_error(vm: &mut Vm, target: Value) -> Result<bool, Value> {
     if capture.is_undefined() {
         return Ok(false);
     }
-    vm.call_value(capture, Value::UNDEFINED, &[target])?;
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — super()
+    // reserves new.target for the next JS frame. The native Error
+    // constructor has no frame of its own. Hide the chain through the
+    // original constructor only while that reservation is still pending.
+    let skip = vm.construct_targets.last()
+        .filter(|&&(fp, _)| fp == vm.state.fp.wrapping_add(1) as usize)
+        .map_or(Value::UNDEFINED, |&(_, root)| vm.root_at(root));
+    vm.call_value(capture, Value::UNDEFINED, &[target, skip])?;
     Ok(true)
 }
 

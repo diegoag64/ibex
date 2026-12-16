@@ -995,6 +995,11 @@ fn builtin_aggregate_error(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
     }
     def_non_enum_data(vm, vm.root_at(r_obj), "errors", vm.root_at(r_arr))
         .inspect_err(|_| vm.pop_roots(r_errs))?;
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — aggregate
+    // errors use the same lazy formatter once their reasons are rooted.
+    #[cfg(feature = "host-error-stack")]
+    crate::stack_trace::capture_error(vm, vm.root_at(r_obj))
+        .inspect_err(|_| vm.pop_roots(r_errs))?;
     let out = vm.root_at(r_obj);
     vm.pop_roots(r_errs);
     Ok(out)
