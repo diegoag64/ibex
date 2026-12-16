@@ -358,7 +358,7 @@ The eight fixed V8-v7 workloads showed no clear CPU change in 20 rounds (interva
 
 ### V8-v7 and application results against Bun and Node
 
-On [925b31fd](https://github.com/expo/ibex/commit/925b31fd48877d7ffbf851cbc3864db82386f240), Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **6 of 8** V8-v7 medians with simultaneous runs and **6 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
+On [476dec2f](https://github.com/expo/ibex/commit/476dec2fe3c3792e53a181c64dd269fe36749811), Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **5 of 8** V8-v7 medians with simultaneous runs and **6 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
 
 We assembled the pinned classic script in [driver order](v8-v7.mjs). Ibex ran precompiled bytecode with `--jit --no-lockdown --max-heap-mb 512`. Both peers ran the same source with `node:vm`. In six simultaneous rounds we assigned each engine two physical cores with both hardware threads, rotating through all six assignments. In three sequential rounds all engines used the same two cores in each round. Each ran first, second and third once. The shared host can introduce noise in both arrangements.
 
@@ -366,38 +366,44 @@ Higher scores are better. The two score columns give medians in **Ibex / Bun / N
 
 | V8-v7 | Simultaneous | Wins | Sequential | Wins |
 | --- | ---: | ---: | ---: | ---: |
-| Richards | 51,232 / 44,447 / 37,028 | 6/6 | 52,649 / 46,800 / 38,052 | 3/3 |
-| DeltaBlue | 93,411.5 / 58,875 / 88,528.5 | 6/6 | 96,314 / 64,544 / 89,854 | 3/3 |
-| Crypto | 57,841.5 / 51,734 / 46,847 | 6/6 | 59,285 / 53,349 / 47,960 | 3/3 |
-| RayTrace | 74,147 / 103,709 / 98,530 | 0/6 | 75,405 / 110,998 / 104,264 | 0/3 |
-| EarleyBoyer | 52,278.5 / 61,858.5 / 68,848 | 0/6 | 55,560 / 70,073 / 70,360 | 0/3 |
-| RegExp | 16,811.5 / 15,667.5 / 10,027 | 6/6 | 17,200 / 16,398 / 10,504 | 3/3 |
-| Splay | 39,058.5 / 20,420.5 / 12,260 | 6/6 | 45,301 / 25,662 / 13,307 | 3/3 |
-| NavierStokes | 67,448 / 41,849 / 47,167.5 | 6/6 | 68,116 / 42,993 / 48,182 | 3/3 |
+| Richards | 51,509 / 44,168 / 38,394.5 | 6/6 | 52,402 / 46,994 / 35,955 | 3/3 |
+| DeltaBlue | 94,357 / 58,746 / 89,143.5 | 6/6 | 96,248 / 63,797 / 89,306 | 2/3 |
+| Crypto | 57,884 / 51,312.5 / 47,001 | 6/6 | 59,012 / 53,305 / 47,921 | 3/3 |
+| RayTrace | 72,593 / 105,004 / 97,568 | 0/6 | 75,701 / 110,628 / 101,896 | 0/3 |
+| EarleyBoyer | 51,270.5 / 63,106 / 69,498 | 0/6 | 54,857 / 70,308 / 70,055 | 0/3 |
+| RegExp | 16,914 / 15,531 / 9,900 | 6/6 | 17,330 / 16,332 / 10,484 | 3/3 |
+| Splay | 36,137 / 20,916 / 37,404 | 2/6 | 41,324 / 25,458 / 12,905 | 2/3 |
+| NavierStokes | 67,522 / 41,892.5 / 47,218 | 6/6 | 68,264 / 42,802 / 48,230 | 3/3 |
 
-Ibex won the same six workloads in every round. RayTrace and EarleyBoyer trailed both peers in all nine rounds.
+RayTrace and EarleyBoyer trailed both peers in all nine rounds. Ibex won eight rounds on DeltaBlue and four on Splay. Node’s Splay scores varied widely. In the simultaneous runs it scored 12,135 and 12,362 in two rounds and 36,907–39,189 in the other four.
 
-The [startup change](../llp/0032.009-jit-measurements-from-stage53.research.md#41-when-the-jit-rarely-produces-native-code-at-startup-2026-12-16) delays further compilation on Unix x86-64 if the JIT has produced fewer than two native entries or regions after 16 attempts. Hono used **2.82% less process CPU time** in 165 paired groups against two copies of the previous release (95% interval −3.03% to −2.58%). Hono’s median execution time rounded to 10 ms for all three binaries. Neither the ten applications nor the eight fixed V8-v7 cases showed a clear change in total CPU time.
+The [collection change](../llp/0032.009-jit-measurements-from-stage53.research.md#422-collection-keys) compares packed numeric and string keys in Map and Set lookups. Over 384 paired groups the release used **0.25% less CPU on MiniSearch** (95% interval −0.38% to −0.09%). In a separate comparison over 210 groups the sum for all ten applications changed by +0.04% (−0.07% to +0.19%).
 
-The [ten applications](real-apps.mjs) used 48 fresh processes per engine per application with normal CPU scheduling. We rotated engine order and checked each answer. Ibex beat both peers on **0 of 10** execution medians and **7 of 10** wall medians. Against Node, Ibex had 7 wins and 1 tie on execution time. Bun led on all ten. Prettier, the protocols workload and PostCSS accounted for 49.5 ms of the 74.5 ms difference between the sums of Ibex and Bun execution medians. Wall time includes startup. Ibex loads precompiled bytecode. Node and Bun load JavaScript. These timings exclude bundling and bytecode compilation.
+We also compared the new Ibex release with two identical copies of its parent on fixed amounts of work. Across 30 groups the CPU time changes were −0.08% for Splay (95% interval −0.97% to +0.38%), −0.24% for RayTrace (−1.28% to +0.65%) and +0.42% for EarleyBoyer (+0.02% to +0.73%). These intervals are per workload, without correction for multiple comparisons.
+
+The [ten applications](real-apps.mjs) used 48 fresh processes per engine per application with normal CPU scheduling. We rotated engine order and checked each answer. Ibex beat both peers on **0 of 10** execution medians and **7 of 10** wall medians. Ibex beat Node on eight execution medians. Bun led on nine and tied Ibex on Hono. Prettier, the protocols workload and PostCSS accounted for 48 ms of the 72 ms difference between the sums of Ibex and Bun execution medians. Wall time includes startup. Ibex loads precompiled bytecode. Node and Bun load JavaScript. These timings exclude bundling and bytecode compilation.
 
 The final three rows use the [additional application runner](run.mjs) with 36 processes per engine per application. Execution is per iteration. Wall time covers two warmups and eight timed iterations in a single process. Every answer matched. Ibex trailed at least one peer on each execution median. All times are medians in milliseconds, again in **Ibex / Bun / Node** order. Lower is better.
 
 | Application | Execution (ms) | Process wall (ms) |
 | --- | ---: | ---: |
-| react-tsx-native | 14.0 / 13.0 / 30.0 | 21.8 / 26.4 / 62.3 |
-| react-dom-ssr | 39.0 / 31.0 / 40.0 | 51.3 / 55.4 / 82.7 |
-| edge-api-hono | 10.0 / 9.0 / 13.0 | 16.7 / 21.5 / 44.7 |
-| graphql-engine | 48.0 / 46.0 / 50.5 | 63.1 / 77.1 / 102.7 |
-| search-etl-minisearch | 46.0 / 42.0 / 57.0 | 54.7 / 59.1 / 94.7 |
-| css-linter-postcss | 32.0 / 22.0 / 31.0 | 40.8 / 38.1 / 68.0 |
-| prettier-format-js | 120.0 / 97.5 / 98.0 | 138.8 / 134.2 / 156.8 |
-| async-sse-pipeline | 9.0 / 6.0 / 9.0 | 17.3 / 19.1 / 45.3 |
-| protocols-msgpack-xml-csv | 55.0 / 38.0 / 57.0 | 65.5 / 57.3 / 96.5 |
-| spatial-delaunay-rbush | 28.0 / 22.0 / 34.0 | 34.4 / 34.7 / 67.4 |
-| exact3-shop-page | 0.624 / 0.447 / 0.759 | 12.47 / 16.72 / 40.92 |
-| server-access-log | 1.245 / 1.214 / 1.974 | 21.49 / 25.91 / 58.69 |
-| server-position-feed | 2.840 / 1.955 / 1.717 | 36.53 / 33.36 / 55.04 |
+| react-tsx-native | 14.0 / 13.0 / 30.0 | 21.5 / 26.7 / 63.3 |
+| react-dom-ssr | 39.0 / 31.0 / 40.0 | 50.9 / 55.5 / 82.5 |
+| edge-api-hono | 9.0 / 9.0 / 13.0 | 16.2 / 21.4 / 45.1 |
+| graphql-engine | 48.0 / 46.0 / 51.0 | 62.7 / 74.6 / 102.1 |
+| search-etl-minisearch | 46.0 / 42.0 / 58.0 | 54.6 / 58.2 / 94.9 |
+| css-linter-postcss | 32.0 / 22.0 / 31.0 | 40.6 / 38.1 / 68.2 |
+| prettier-format-js | 120.0 / 98.5 / 99.0 | 138.8 / 135.4 / 157.9 |
+| async-sse-pipeline | 9.0 / 6.0 / 10.0 | 17.2 / 18.7 / 45.5 |
+| protocols-msgpack-xml-csv | 54.5 / 38.0 / 57.0 | 65.2 / 57.0 / 96.0 |
+| spatial-delaunay-rbush | 28.0 / 22.0 / 34.0 | 34.0 / 34.9 / 67.8 |
+| exact3-shop-page | 0.624 / 0.455 / 0.754 | 12.05 / 16.53 / 40.50 |
+| server-access-log | 1.244 / 1.211 / 1.965 | 21.51 / 25.97 / 59.04 |
+| server-position-feed | 2.840 / 1.958 / 1.729 | 36.62 / 33.66 / 54.88 |
+
+### Earlier startup measurements on the 450b
+
+The [startup change at 925b31fd](../llp/0032.009-jit-measurements-from-stage53.research.md#41-when-the-jit-rarely-produces-native-code-at-startup-2026-12-16) delays further compilation on Unix x86-64 if the JIT has produced fewer than two native entries or regions after 16 attempts. Hono used **2.82% less process CPU time** in 165 paired groups against two copies of the previous release (95% interval −3.03% to −2.58%). Hono’s median execution time rounded to 10 ms for all three binaries. Neither the ten applications nor the eight fixed V8-v7 cases showed a clear change in total CPU time.
 
 ## Seven-engine comparison
 
