@@ -842,6 +842,9 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_COLLECTION => {
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
             if args.get(1) == Some(&Value::TRUE) {
+                if let Some(it) = ibex_web_core::url_api::copy_query_iterator(vm, value)? {
+                    return Ok(it);
+                }
                 return ibex_vm::iter_ops::copy_collection_iterator(vm, value)
                     .map(|v| v.unwrap_or(Value::UNDEFINED))
                     .map_err(|_| throw_io(vm, "Cannot preview collection iterator"));

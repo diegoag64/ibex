@@ -35,7 +35,11 @@ fn is_c0_or_space(c: char) -> bool {
 
 // @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — zero-alloc Cow strip_tab_newline & fast-skip percent encoding
 fn strip_tab_newline(s: &str) -> std::borrow::Cow<'_, str> {
-    let trimmed = s.trim_matches(is_c0_or_space);
+    strip_component_controls(s.trim_matches(is_c0_or_space))
+}
+
+// @ref LLP 0019.003#31-paths — spaces in component assignments are data.
+fn strip_component_controls(trimmed: &str) -> std::borrow::Cow<'_, str> {
     if !trimmed.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
         return std::borrow::Cow::Borrowed(trimmed);
     }
@@ -816,14 +820,14 @@ impl ParsedUrl {
         if self.opaque_path.is_some() {
             return;
         }
-        let cleaned = strip_tab_newline(val);
+        let cleaned = strip_component_controls(val);
         self.path.clear();
         let trimmed = cleaned.strip_prefix('/').unwrap_or(&cleaned);
         push_path_segments(&mut self.path, trimmed, &self.scheme);
     }
 
     pub fn set_search(&mut self, val: &str) {
-        let cleaned = strip_tab_newline(val);
+        let cleaned = strip_component_controls(val);
         if cleaned.is_empty() {
             self.query = None;
             return;
@@ -837,7 +841,7 @@ impl ParsedUrl {
     }
 
     pub fn set_hash(&mut self, val: &str) {
-        let cleaned = strip_tab_newline(val);
+        let cleaned = strip_component_controls(val);
         if cleaned.is_empty() {
             self.fragment = None;
             return;
@@ -953,7 +957,7 @@ fn percent_decode_cow(s: &str) -> std::borrow::Cow<'_, str> {
     })
 }
 
-fn form_decode_cow(s: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn form_decode_cow(s: &str) -> std::borrow::Cow<'_, str> {
     let bytes = s.as_bytes();
     if !bytes.iter().any(|&b| b == b'+' || b == b'%') {
         return std::borrow::Cow::Borrowed(s);

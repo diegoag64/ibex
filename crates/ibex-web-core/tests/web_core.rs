@@ -642,3 +642,33 @@ fn text_decoder_stream_and_text_encoder_stream_roundtrip_and_multibyte_splits() 
         ]
     );
 }
+
+// @ref LLP 0019.003#31-paths — change the query during iteration in a bare Web Core VM.
+#[test]
+fn query_iteration_tracks_edits_by_index() {
+    let out = run_web_js(r#"
+        const url = new URL("https://example.org/?a=1&&b=2&c=3");
+        const params = url.searchParams;
+        const seen = [];
+        params.forEach((value, key, list) => {
+            seen.push(key + "=" + value);
+            if (key === "a") {
+                list.delete(key);
+                list.append("d", "a b");
+            }
+        });
+        console.log(seen.join(","), url.search);
+        const entries = params.values();
+        console.log(entries.next().value);
+        url.href = "https://example.org/??a=2&z=last";
+        console.log(params.get("?a"), entries.next().value, entries.next().done);
+        params.set("tail", "!");
+        console.log(entries.next().value, url.search);
+    "#);
+    assert_eq!(out, [
+        "a=1,c=3,d=a b ?b=2&c=3&d=a+b",
+        "2",
+        "2 last true",
+        "! ?%3Fa=2&z=last&tail=%21",
+    ]);
+}

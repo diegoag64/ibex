@@ -82,6 +82,7 @@ Standalone crate (zero `ibex-vm`, `ibex-heap`, TLS, HTTP, or `std::fs` deps) wit
 
 1. **Tier 1 — `core` (`install(vm)` -> `PROFILE_WEB_CORE`):**
    - Existing: `DOMException`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL`/`URLSearchParams`.
+   - Use an AOT helper in the private core slot to convert records and iterable pairs for `URLSearchParams`. Native code owns form encoding and live query iteration. Keep the iterator position and query in traced slots. The standalone host can request an independent cursor for inspection. See [LLP 0019.003 §3.1](./0019.003-node-compatibility.rfc.md#31-paths).
    - Retain the original `URL`, `URLSearchParams` and `DOMException` prototypes in the traced core slot. A standalone adapter can replace the public binding while native construction keeps the original brand. The optional `text-encodings` feature adds legacy and UTF-16 web decoders to the base UTF-8 path. See [LLP 0019.003 §3.2](./0019.003-node-compatibility.rfc.md#32-binary-data).
    - New/Refactored (AOT `.ibc` JS classes + thin per-VM Rust natives):
      - `Event`, `CustomEvent extends Event`, `EventTarget`: full DOM §2 compliance (`isTrusted` cleared on public `dispatchEvent`, set via private host dispatch; `capture`/`once`/`passive`/`signal`; duplicate suppression; dynamic `handleEvent`; snapshot dispatch; `stopImmediatePropagation`; `InvalidStateError` on re-entry/empty type; `detail` defaults to `null`; `Event.timeStamp` from `vm.perf_now_ms()`).

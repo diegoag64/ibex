@@ -299,15 +299,7 @@ fn codec_error(vm: &mut Vm, message: &str, code: &str) -> Value {
     } else {
         vm.make_type_error(message)
     };
-    let mut scope = vm.root_scope();
-    let root = scope.root(error);
-    if let Ok(value) = scope.vm().alloc_ascii(code.as_bytes()) {
-        let key = scope.vm().roots.atoms.intern("code");
-        if let Some(ptr) = scope.get(root).as_ptr() {
-            let _ = put_own_prop_unchecked(scope.vm(), ptr, key, Value::from_string(value));
-        }
-    }
-    scope.get(root)
+    crate::with_error_code(vm, error, code)
 }
 
 fn malformed(vm: &mut Vm, encoding: &str) -> Value {

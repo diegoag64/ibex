@@ -822,3 +822,9 @@ console.log('ok');
 "#).unwrap();
     assert_eq!(run_node_fixture(&dir, "view.cjs", &[]), "ok\n");
 }
+
+// @ref LLP 0019.003#31-paths — inspecting a live query keeps the iterator position.
+#[test]
+fn live_query_and_iterator_inspection() {
+    check_both(include_str!("../fixtures/url-query.mjs"));
+}

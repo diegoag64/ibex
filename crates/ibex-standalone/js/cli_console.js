@@ -19,6 +19,7 @@ export function init(standalone, collectionKind) {
   }
   if (Object.isFrozen(console)) return;
   if (standalone && Object.getOwnPropertyDescriptor(globalThis,"console")?.configurable) {
+    installURLInspectors(collectionKind);
     installConsole(collectionKind);
     return;
   }
@@ -284,4 +285,58 @@ function renderTable(data,properties,util,options,collectionKind) {
   const rule = (a,b,c) => a + widths.map(w=>"─".repeat(w+2)).join(b) + c;
   const line = row => "│ " + row.map((s,i)=>s + " ".repeat(widths[i]-width(s))).join(" │ ") + " │";
   return [rule("┌","┬","┐"),line(headers),rule("├","┼","┤"),...rows.map(line),rule("└","┴","┘")].join("\n");
+}
+
+// @ref LLP 0019.003#31-paths — preview a separate cursor so logging a
+// request does not advance its query iterator. Only read native URL fields.
+function installURLInspectors(collectionKind) {
+  const custom = Symbol.for("nodejs.util.inspect.custom");
+  const entries = URLSearchParams.prototype.entries;
+  const cursor = Object.getPrototypeOf(new URLSearchParams().entries());
+  const next = cursor.next;
+  function install(proto, fn) {
+    Object.defineProperty(fn,"name",{value:"[nodejs.util.inspect.custom]"});
+    Object.defineProperty(proto,custom,{value:fn,configurable:true,writable:true});
+  }
+  function preview(iterator, pairs, depth, options, inspect) {
+    if (depth < 0) return "[Object]";
+    const label = pairs ? "URLSearchParams" : "URLSearchParams Iterator";
+    const opts = {...options,depth:depth == null ? depth : depth-1};
+    const items = [];
+    let length = label.length + 4;
+    for (;;) {
+      const {value,done} = next.call(iterator);
+      if (done) break;
+      if (length > 32768 || items.length === 2048) { items.push("..."); break; }
+      const text = pairs ? inspect(value[0],opts)+" => "+inspect(value[1],opts) : inspect(value,opts);
+      length += text.length + (items.length ? 2 : 0);
+      items.push(text);
+    }
+    if (!items.length && pairs) return label+" {}";
+    const space = length > (options?.breakLength ?? 80) ? "\n  " : " ";
+    return label+" {"+space+items.join(","+space)+" }";
+  }
+  const names = ["href","origin","protocol","username","password","host","hostname",
+                 "port","pathname","search","searchParams","hash"];
+  const getters = names.map(name => Object.getOwnPropertyDescriptor(URL.prototype,name).get);
+  const methods = {
+    params(depth,options,inspect) {
+      return preview(entries.call(this),true,depth,options,inspect);
+    },
+    iterator(depth,options,inspect) {
+      const copy = collectionKind(this,true);
+      if (!copy) throw Object.assign(new TypeError('Value of "this" must be of type URLSearchParamsIterator'),
+        {code:"ERR_INVALID_THIS"});
+      return preview(copy,false,depth,options,inspect);
+    },
+    url(depth,options,inspect) {
+      if (depth < 0) return "URL {}";
+      const opts = {...options,depth:depth == null ? depth : depth-1};
+      const fields = names.map((name,i) => name+": "+inspect(getters[i].call(this),opts));
+      return "URL {\n  "+fields.join(",\n  ")+"\n}";
+    },
+  };
+  install(URLSearchParams.prototype,methods.params);
+  install(cursor,methods.iterator);
+  install(URL.prototype,methods.url);
 }

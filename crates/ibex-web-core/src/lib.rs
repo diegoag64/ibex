@@ -162,6 +162,18 @@ fn dispatch_web_core(
     }
 }
 
+fn with_error_code(vm: &mut Vm, error: Value, code: &str) -> Value {
+    let mut scope = vm.root_scope();
+    let root = scope.root(error);
+    if let Ok(value) = scope.vm().alloc_ascii(code.as_bytes()) {
+        let key = scope.vm().roots.atoms.intern("code");
+        if let Some(ptr) = scope.get(root).as_ptr() {
+            let _ = put_own_prop_unchecked(scope.vm(), ptr, key, Value::from_string(value));
+        }
+    }
+    scope.get(root)
+}
+
 pub(crate) fn def_val(
     vm: &mut Vm,
     target: HeapPtr32,

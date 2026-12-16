@@ -632,6 +632,65 @@ export function init(bridge) {
     get [Symbol.toStringTag]() { return "Performance"; }
   }
 
+  // @ref LLP 0019.003#31-paths — let JS perform observable reads and
+  // conversions in order, including IteratorClose on an invalid pair.
+  // The native form encoder gets a dense list of alternating strings.
+  const ownKeys = Reflect.ownKeys, apply = Reflect.apply;
+  const create = Object.create, push = Array.prototype.push;
+  const descriptor = Object.getOwnPropertyDescriptor, iterator = Symbol.iterator;
+  const wellFormed = String.prototype.toWellFormed;
+  function queryPairs(init) {
+    const pairs = [];
+    const method = init[iterator];
+    if (method == null) {
+      const indices = create(null);
+      for (const key of ownKeys(init)) {
+        if (!descriptor(init,key)?.enumerable) continue;
+        const name = apply(wellFormed,key,[]);
+        let index = indices[name];
+        if (index === undefined) {
+          index = indices[name] = pairs.length + 1;
+          apply(push,pairs,[name]);
+        }
+        pairs[index] = `${init[key]}`;
+      }
+    } else {
+      if (typeof method !== "function") {
+        const err = new TypeErrorCtor("Query pairs must be iterable");
+        err.code = "ERR_ARG_NOT_ITERABLE";
+        throw err;
+      }
+      const invalid = () => {
+        const err = new TypeErrorCtor("Each query pair must be an iterable [name, value] tuple");
+        err.code = "ERR_INVALID_TUPLE";
+        throw err;
+      };
+      // Node checks iterability before for-of obtains the actual method.
+      for (const pair of init) {
+        if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) invalid();
+        const inner = pair[iterator];
+        if (typeof inner !== "function") invalid();
+        let count = 0;
+        for (const value of pair) {
+          if (++count > 2) invalid();
+          apply(push,pairs,[`${value}`]);
+        }
+        if (count !== 2) invalid();
+      }
+    }
+    return pairs;
+  }
+
+  // Native dispatch does not infer required arguments from Web IDL.
+  const params = URLSearchParams.prototype;
+  for (const fn of [URL, URL.parse, URL.canParse, params.delete, params.get,
+                    params.getAll, params.has, params.forEach]) {
+    Object.defineProperty(fn,"length",{value:1});
+  }
+  for (const fn of [params.append, params.set]) {
+    Object.defineProperty(fn,"length",{value:2});
+  }
+
   const performanceInstance = new Performance(INTERNAL_TOKEN);
 
   globalThis.Event = Event;
@@ -647,6 +706,7 @@ export function init(bridge) {
     // independent of a DOM adapter's replacement global bindings.
     URL: URL.prototype,
     URLSearchParams: URLSearchParams.prototype,
+    queryPairs,
     DOMException: DOMException.prototype,
     createAbortSignal,
     abortSignalRun,
