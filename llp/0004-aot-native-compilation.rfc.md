@@ -113,7 +113,7 @@ For a numeric store at the current length of an extensible packed double array, 
 
 ### Indexed array loops
 
-[Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases.
+[Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases. A leading unit increment may share its exact first sum and the minimum effective length across accesses until the corresponding copy is overwritten. Reject other writes to the carried cursor.
 
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.
 
