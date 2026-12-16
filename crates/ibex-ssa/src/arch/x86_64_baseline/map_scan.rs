@@ -716,6 +716,11 @@ fn string_key_filters_resume_at_tombstones_and_accessors() {
         print(find(map,'ab','abc',3), find(map,'none','',8));
         print(1 / find(map,'a','',-0), find(map,'a','',NaN));
     "#;
+    let ascii_edges = r#"
+        const edges = new Map([['A',1],['\x00zero',2],['\x7flast',3],['é',4]]);
+        print(find(edges,'\x00','',8), find(edges,'z\x7f','',7));
+        print(find(edges,'é','',8), find(edges,'a','',8));
+    "#;
     let objects = r#"
         print(find(new Map([['bad',1],['',2],['abc',null]]),'abc','',3));
         print(find(new Map([['t',1],['é',null]]),'é','',2));
@@ -763,6 +768,7 @@ fn string_key_filters_resume_at_tombstones_and_accessors() {
     };
     for step in [1, 7, 17, u64::MAX] {
         compare(values, step);
+        compare(ascii_edges, step);
         compare(objects, step);
         compare(methods, step);
     }

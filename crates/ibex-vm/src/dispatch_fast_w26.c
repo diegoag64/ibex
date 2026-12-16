@@ -679,16 +679,18 @@ int ibex_try_str_starts_ends_with_fast(
 #ifdef IBEX_JIT
 /* @ref LLP 0032.003#2.3 — batch the string rejects of a Map.keys() filter.
  * Entry and fallback are at IterNext with the done flag set. A hit advances
- * to the matching arm, all other exits stop before advancing the next key. */
-IBEX_ALWAYS_INLINE int jit_cached_byte(const VmState *vm, const uint8_t *cage,
-                                       uint32_t off, uint32_t index, uint64_t *out) {
+ * to the matching arm, all other exits stop before advancing the next key.
+ * Cached characters are all strings. Compare their cage offsets during the
+ * scan and add the common tag only when publishing the final registers. */
+IBEX_ALWAYS_INLINE int jit_cached_offset(const VmState *vm, const uint8_t *cage,
+                                         uint32_t off, uint32_t index, uint32_t *out) {
     const uint8_t *s = cage + off;
     uint64_t header;
     memcpy(&header, s, 8);
     if ((header & (0xff | FLAG_TWO_BYTE)) != CELL_STRING_INLINE || index >= (header >> 32)) return 0;
     uint32_t code = s[OFF_STR_INLINE_DATA + index];
     if (code >= 128u || !vm->ascii_chars[code]) return 0;
-    *out = PTAG_STRING | vm->ascii_chars[code];
+    *out = vm->ascii_chars[code];
     return 1;
 }
 
@@ -714,9 +716,9 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
         if (len) return 0;
     }
     double d = u64_to_f64(key);
-    uint64_t wanted;
+    uint32_t wanted;
     if (!(d >= 0.0 && d <= 2147483647.0) || (double)(uint32_t)d != d ||
-        !jit_cached_byte(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
+        !jit_cached_offset(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
     uint64_t nhdr, ihdr;
     uint8_t *it = cage + (uint32_t)iv;
     memcpy(&nhdr, cage + (uint32_t)nv, 8);
@@ -743,19 +745,19 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
     uint32_t cursor = sl[1] >> 3;
     uint32_t budget = vm->fuel_budget_left;
     uint32_t last = 0;
-    uint64_t value = 0;
+    uint32_t value = 0;
     /* The body has no calls or safepoints and cannot read its own outputs.
      * Publish the last completed step once. Leave the next key, including
      * any preceding tombstones, to the raw iterator if it needs dispatch. */
     while (cursor < (len >> 1) && budget > 1u) {
         uint32_t i = cursor;
-        while (slots[i * 2u] == SV_EMPTY) {
+        while (__builtin_expect(slots[i * 2u] == SV_EMPTY, 0)) {
             if (++i - cursor > 64u || i >= (len >> 1)) goto finish;
         }
         uint32_t sv = slots[i * 2u];
-        uint64_t candidate;
+        uint32_t candidate;
         if (i >= 0x0fffffffu || (sv & STAG_MASK) != STAG_STRING ||
-            !jit_cached_byte(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
+            !jit_cached_offset(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
         cursor = i + 1u;
         last = sv;
         value = candidate;
@@ -768,8 +770,8 @@ finish:
     vm->fuel_budget_left = budget;
     regs[dst] = PTAG_STRING | (last & ~STAG_MASK);
     regs[copy] = regs[dst];
-    regs[left] = wanted;
-    regs[right] = value;
+    regs[left] = PTAG_STRING | wanted;
+    regs[right] = PTAG_STRING | value;
     if (value != wanted) return 0;
     regs[done] = ETAG_FALSE;
     vm->map_key_slot = (cursor - 1u) * 2u;
