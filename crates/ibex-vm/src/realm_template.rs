@@ -6,7 +6,7 @@
 //!
 //! @ref LLP 0006.001#3-native-lockdown--fast-pooled-realmtemplate-reset-replacing-preludejs-shims--per-call-mmap — pooled RealmTemplate reset
 
-use crate::abi::{ArrTmplEntry, ByValEntry, DISPATCH_OK, FuncExecMeta, IbexAotFn, ObjTmplEntry, Pic4};
+use crate::abi::{ArrTmplEntry, DISPATCH_OK, FuncExecMeta, IbexAotFn, ObjTmplEntry, Pic4};
 use crate::builtins::BuiltinId;
 use crate::cap_table::{CapCallback, CapSlot, CapTable};
 use crate::collections::SymbolTable;

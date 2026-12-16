@@ -669,41 +669,8 @@ impl Vm {
             *start_instant = std::time::Instant::now();
             *system_origin_ms = None;
             *last_perf_now_ms = 0.0;
-            // @ref LLP 0007.003#23-dirty-tracked-cache-clearing-on-reset — clear only touched cache tables
-            let dirty = *caches_dirty;
-            if dirty != 0 {
-                if (dirty & 1) != 0 {
-                    caches.by_val_get.fill(ByValEntry::default());
-                }
-                if (dirty & 2) != 0 {
-                    caches.by_val_put.fill(ByValEntry::default());
-                }
-                if (dirty & 4) != 0 {
-                    caches.mega_get.fill(crate::abi::MegaGetEntry::default());
-                }
-                if (dirty & 8) != 0 {
-                    caches.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
-                }
-                if (dirty & 16) != 0 {
-                    caches.mega_put.fill(crate::abi::MegaGetEntry::default());
-                }
-                if (dirty & 32) != 0 {
-                    caches.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
-                }
-                if (dirty & 128) != 0 {
-                    caches.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
-                }
-                if (dirty & 256) != 0 {
-                    caches.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
-                }
-                if (dirty & 512) != 0 { caches.rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
-                if (dirty & 1024) != 0 { caches.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
-                if (dirty & 2048) != 0 { caches.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
-                if (dirty & 4096) != 0 { caches.json_pred.fill(crate::abi::JsonKeyPredEntry::default()); }
-                if dirty & (1 | 2 | 4 | 16) != 0 {
-                    caches.lookup_blocks.fill(0);
-                }
-                *caches_dirty = 0;
+            if *caches_dirty != 0 {
+                caches.clear_dirty_tables(core::mem::take(caches_dirty));
             }
             has_nursery_pic_holders.set(false);
             *obj_to_str_atoms = [0; 8];
@@ -868,46 +835,133 @@ impl Vm {
     /// Clear only the dynamic caches dirtied since the last clear (`LLP 0007.003` §2.3).
     #[inline]
     pub(crate) fn clear_dirty_caches(&mut self) {
-        let dirty = self.caches_dirty;
+        let dirty = core::mem::take(&mut self.caches_dirty);
         if dirty != 0 {
-            if (dirty & 1) != 0 {
-                self.caches.by_val_get.fill(ByValEntry::default());
-            }
-            if (dirty & 2) != 0 {
-                self.caches.by_val_put.fill(ByValEntry::default());
-            }
-            if (dirty & 4) != 0 {
-                self.caches.mega_get.fill(crate::abi::MegaGetEntry::default());
-            }
-            if (dirty & 8) != 0 {
-                self.caches.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
-            }
-            if (dirty & 16) != 0 {
-                self.caches.mega_put.fill(crate::abi::MegaGetEntry::default());
-            }
-            if (dirty & 32) != 0 {
-                self.caches.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
-            }
-            if (dirty & 64) != 0 {
+            self.caches.clear_dirty_tables(dirty);
+            if dirty & 64 != 0 {
                 self.state.proxy_get_shapes = [0; 4];
                 self.state.proxy_set_shapes = [0; 4];
             }
-            if (dirty & 128) != 0 {
-                self.caches.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
-            }
-            if (dirty & 256) != 0 {
-                self.caches.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
-            }
-            if (dirty & 512) != 0 { self.caches.rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
-            if (dirty & 1024) != 0 { self.caches.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
-            if (dirty & 2048) != 0 { self.caches.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
-            if (dirty & 4096) != 0 { self.caches.json_pred.fill(crate::abi::JsonKeyPredEntry::default()); }
-            if dirty & (1 | 2 | 4 | 16) != 0 {
-                self.caches.lookup_blocks.fill(0);
-            }
-            self.caches_dirty = 0;
         }
         self.has_nursery_pic_holders.set(false);
         self.state.nursery_epoch_refs = 0;
+    }
+}
+
+impl crate::abi::VmCaches {
+    // @ref LLP 0007.003#2.3 — reset and prototype invalidation share the same dirty tables.
+    fn clear_dirty_tables(&mut self, dirty: u16) {
+        if dirty & (1 | 2 | 4 | 16) != 0 {
+            self.clear_lookups(dirty);
+        }
+        if dirty & 8 != 0 {
+            self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+        }
+        if dirty & 32 != 0 {
+            self.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
+        }
+        if dirty & 128 != 0 {
+            self.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
+        }
+        if dirty & 256 != 0 {
+            self.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
+        }
+        if dirty & 512 != 0 {
+            self.rest_cache.fill(crate::abi::ObjectRestEntry::default());
+        }
+        if dirty & 1024 != 0 {
+            self.gen_proto_cache.fill(crate::abi::GenProtoEntry::default());
+        }
+        if dirty & 2048 != 0 {
+            self.instanceof_cache.fill(crate::abi::InstanceOfEntry::default());
+        }
+        if dirty & 4096 != 0 {
+            self.json_pred.fill(crate::abi::JsonKeyPredEntry::default());
+        }
+    }
+
+    // @ref LLP 0007.017#2.3 — each shape bucket records the tables and
+    // 64-entry blocks written. Collisions can only add blocks to clear.
+    fn clear_lookups(&mut self, dirty: u16) {
+        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let full = *FULL.get_or_init(|| std::env::var_os("IBEX_NO_SPARSE_CACHE_CLEAR").is_some());
+        let blocks = |table: u16| {
+            if full {
+                return u64::MAX;
+            }
+            let bit = u128::from(table) << 96;
+            self.lookup_blocks
+                .iter()
+                .filter(|&&m| m & bit != 0)
+                .fold(0u64, |set, &m| set | m as u64)
+        };
+        if dirty & 1 != 0 {
+            // Both banks use the same block number, including evicted ways.
+            let written = blocks(1);
+            let (first, second) = self.by_val_get.split_at_mut(4096);
+            clear_blocks(first, written);
+            clear_blocks(second, written);
+        }
+        if dirty & 2 != 0 {
+            clear_blocks(&mut self.by_val_put, blocks(2));
+        }
+        if dirty & 4 != 0 {
+            clear_blocks(&mut self.mega_get, blocks(4));
+        }
+        if dirty & 16 != 0 {
+            // A shared shape bucket can also name blocks beyond this shorter table.
+            clear_blocks(&mut self.mega_put, blocks(16) & 0xffff);
+        }
+        self.lookup_blocks.fill(0);
+    }
+}
+
+fn clear_blocks<T: Copy + Default>(bank: &mut [T], mut blocks: u64) {
+    if blocks.count_ones() as usize * 64 >= bank.len() / 2 {
+        bank.fill(T::default());
+        return;
+    }
+    while blocks != 0 {
+        let start = blocks.trailing_zeros() as usize * 64;
+        bank[start..start + 64].fill(T::default());
+        blocks &= blocks - 1;
+    }
+}
+
+#[test]
+fn epoch_and_template_reset_clear_sparse_and_dense_lookups() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    let template = vm.capture_realm_template().unwrap();
+    vm.clear_dirty_caches();
+    for reset in [false, true] {
+        for blocks in [1, 15, 31, 32, 64] {
+            // Cover the last pair of every block, with colliding shape IDs.
+            for block in (64 - blocks)..64 {
+                let base = block * 64 + 62;
+                vm.note_lookup_write(1, 23, base);
+                vm.note_lookup_write(2, 151, base);
+                vm.note_lookup_write(4, 127, base);
+                for i in [base, base + 1] {
+                    vm.caches.by_val_get[i].shape_id = 23;
+                    vm.caches.by_val_get[4096 + i].shape_id = 23;
+                    vm.caches.by_val_put[i].shape_id = 151;
+                    vm.caches.mega_get[i].shape_id = 127;
+                }
+            }
+            vm.note_lookup_write(16, 255, 1023);
+            vm.caches.mega_put[1023].shape_id = 255;
+            if reset {
+                vm.reset_from_template(&template).unwrap();
+            } else {
+                vm.shapes.bump_proto_epoch();
+                vm.sync_epoch_and_caches();
+            }
+            assert!(vm.caches.by_val_get.iter().all(|e| e.shape_id == 0));
+            assert!(vm.caches.by_val_put.iter().all(|e| e.shape_id == 0));
+            assert!(vm.caches.mega_get.iter().all(|e| e.shape_id == 0));
+            assert!(vm.caches.mega_put.iter().all(|e| e.shape_id == 0));
+            assert_eq!(vm.caches.lookup_blocks, [0; 128]);
+            assert_eq!(vm.caches_dirty, 0);
+        }
     }
 }
