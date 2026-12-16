@@ -211,7 +211,7 @@ pub enum Event {
 pub struct Channel {
     socket: UnixStream,
     advanced: bool,
-    file: super::fs_ops::ChannelFile,
+    file: super::fs_ops::SocketFile,
     // @ref LLP 0019.003#44-child-processes — retain the source until the
     // other process has acknowledged this handle, even after a short write.
     outgoing: std::collections::VecDeque<OwnedFd>,
@@ -343,7 +343,7 @@ impl Channel {
         events: Sender<HostEvent>,
     ) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
-        let file = super::fs_ops::ChannelFile::attach(inherited, &socket)?;
+        let file = super::fs_ops::SocketFile::attach(inherited, &socket)?;
         let mut reader = BufReader::new(rights::Reader {
             socket: socket.try_clone()?,
             handles: Default::default(),

@@ -151,10 +151,10 @@ pub fn reset_fd_table() {
 }
 
 // @ref LLP 0019.003#41-file-io — process.channel.fd is a public
-// descriptor. Reserve its number while the channel is live.
-// Keeping a second reference prevents net.Socket from adopting the IPC reader.
+// descriptor. Keep a second reference while an IPC reader or listener
+// owns a socket. Another adoption must not detach it from its driver.
 #[cfg(unix)]
-pub(super) struct ChannelFile {
+pub(super) struct SocketFile {
     pub(super) id: i32,
     file: Arc<Descriptor>,
 }
@@ -169,7 +169,51 @@ fn next_fd(table: &mut (i32, HashMap<i32, Arc<Descriptor>>)) -> i32 {
 }
 
 #[cfg(unix)]
-impl ChannelFile {
+impl SocketFile {
+    // @ref LLP 0019.003#51-duplex-tcp — validate before taking ownership.
+    // Keep the original visible to fstat and explicit child stdio until close.
+    // A failed adoption leaves files and in-flight reads alone.
+    #[cfg(feature = "net")]
+    pub(super) fn claim_stream(
+        id: i32,
+        backlog: Option<i32>,
+    ) -> io::Result<(socket2::Socket, Self)> {
+        let invalid = || io::Error::from_raw_os_error(libc::EINVAL);
+        FD_TABLE.with_borrow(|table| {
+            let file = table.1.get(&id).ok_or_else(invalid)?;
+            let Descriptor::Disk(source) = &**file else {
+                return Err(invalid());
+            };
+            let socket = socket2::SockRef::from(source);
+            if Arc::strong_count(file) != 1 || socket.r#type().ok() != Some(socket2::Type::STREAM) {
+                return Err(invalid());
+            }
+            let stream = socket.try_clone()?;
+            if let Some(backlog) = backlog {
+                let local = stream.local_addr()?;
+                if !(local.as_socket().is_some_and(|a| a.port() != 0) || local.as_pathname().is_some())
+                    || stream.peer_addr().is_ok()
+                {
+                    return Err(invalid());
+                }
+                stream.listen(backlog)?;
+            } else {
+                let peer = stream.peer_addr()?;
+                if !peer.is_unix() && peer.as_socket().is_none() {
+                    return Err(invalid());
+                }
+            }
+            stream.set_nonblocking(true)?;
+            Ok((
+                stream,
+                Self {
+                    id,
+                    file: file.clone(),
+                },
+            ))
+        })
+    }
+
     pub(super) fn attach(
         inherited: Option<i32>,
         socket: &std::os::unix::net::UnixStream,
@@ -188,7 +232,7 @@ impl ChannelFile {
 }
 
 #[cfg(unix)]
-impl Drop for ChannelFile {
+impl Drop for SocketFile {
     fn drop(&mut self) {
         // The file table can already be gone during thread teardown.
         let _ = FD_TABLE.try_with(|table| {
@@ -212,30 +256,6 @@ pub(super) fn child_fd(id: i32) -> io::Result<std::os::fd::OwnedFd> {
             _ => Err(io::Error::from_raw_os_error(libc::EBADF)),
         }),
     }
-}
-
-// Validate first. A failed adoption leaves files and in-flight reads alone.
-#[cfg(all(unix, feature = "net"))]
-pub(super) fn take_pipe(id: i32) -> Option<std::os::unix::net::UnixStream> {
-    use std::os::fd::OwnedFd;
-    FD_TABLE.with_borrow_mut(|table| {
-        let entry = table.1.get(&id)?;
-        let Descriptor::Disk(file) = &**entry else {
-            return None;
-        };
-        let socket = socket2::SockRef::from(file);
-        if Arc::strong_count(entry) != 1
-            || socket.r#type().ok()? != socket2::Type::STREAM
-            || !socket.peer_addr().ok()?.is_unix()
-        {
-            return None;
-        }
-        socket.set_nonblocking(true).ok()?;
-        let Descriptor::Disk(file) = Arc::into_inner(table.1.remove(&id)?)? else {
-            return None;
-        };
-        Some(OwnedFd::from(file).into())
-    })
 }
 
 fn stat_fields<'a>(

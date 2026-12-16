@@ -28,7 +28,7 @@ impl Budgets {
 pub(super) struct Binding {
     pub source: Source,
     pub addr: Option<SocketAddr>,
-    pub path: Option<Box<SocketPath>>,
+    pub guard: Option<Box<SocketGuard>>,
 }
 
 pub(super) fn bind(
@@ -42,7 +42,8 @@ pub(super) fn bind(
     let cluster = number(21) as i64;
     let socket = number(22) as u64;
     let path = args.get(11).filter(|v| v.is_string());
-    if (cluster != 0 || socket != 0 || path.is_some())
+    let fd = args.get(30).and_then(|v| v.as_f64());
+    if (cluster != 0 || socket != 0 || path.is_some() || fd.is_some())
         && (!node || super::super::EMBEDDED_CONFIG.with(|c| c.borrow().is_some()))
     {
         return Err(throw_io(
@@ -51,7 +52,7 @@ pub(super) fn bind(
         ));
     }
     #[cfg(not(unix))]
-    if cluster != 0 || socket != 0 {
+    if cluster != 0 || socket != 0 || fd.is_some() {
         return Err(throw_io(vm, "Socket transfer requires Unix IPC"));
     }
     #[cfg(unix)]
@@ -74,7 +75,7 @@ pub(super) fn bind(
         return Ok(Binding {
             source: Source::Socket(socket, bytes),
             addr: endpoint.as_socket(),
-            path: None,
+            guard: None,
         });
     }
     #[cfg(unix)]
@@ -92,10 +93,22 @@ pub(super) fn bind(
         return Ok(Binding {
             source: Source::Listener(listener),
             addr,
-            path: None,
+            guard: None,
         });
     }
     let backlog = args.get(12).and_then(|v| v.as_f64()).unwrap_or(511.) as i32;
+    #[cfg(unix)]
+    if let Some(fd) = fd {
+        // @ref LLP 0019.003#5-http-server — base the Host policy on the
+        // inherited listener's real endpoint, even if options include a host.
+        let (listener, addr, guard) = tcp_ops::inherited_listener(fd as i32, backlog)
+            .map_err(|e| tcp_ops::error_value(vm, "listen", &e))?;
+        return Ok(Binding {
+            source: Source::Listener(listener),
+            addr,
+            guard: Some(guard),
+        });
+    }
     if let Some(v) = path {
         let path = to_string_val(vm, *v)?;
         let (listener, guard) = tcp_ops::bind_path(&path, backlog, number(13) as u32)
@@ -103,7 +116,7 @@ pub(super) fn bind(
         return Ok(Binding {
             source: Source::Listener(listener),
             addr: None,
-            path: Some(guard),
+            guard: Some(guard),
         });
     }
     let host = if hostname.eq_ignore_ascii_case("localhost") {
@@ -143,7 +156,7 @@ pub(super) fn bind(
     Ok(Binding {
         source: Source::Listener(BoundListener::Tcp(listener)),
         addr: Some(bound),
-        path: None,
+        guard: None,
     })
 }
 

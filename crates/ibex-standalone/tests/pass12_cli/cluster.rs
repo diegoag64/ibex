@@ -752,6 +752,122 @@ if (process.argv[2] === "worker") {
 
 #[cfg(feature = "net")]
 #[test]
+fn inherited_listener_and_connected_stream_outlive_the_parent_handles() {
+    run(
+        "inherited.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const {spawn} = require("node:child_process");
+const {once} = require("node:events");
+const net = require("node:net");
+const http = require("node:http");
+const fs = require("node:fs");
+const fd = 5;
+const guard = setTimeout(() => process.exit(9), 10000);
+function released() {
+  assert.throws(() => fs.fstatSync(fd), {code:"EBADF"});
+  clearTimeout(guard);
+  process.disconnect();
+}
+if (process.argv[2] === "http") {
+  const server = http.createServer((req,res) => res.end(req.method + req.url));
+  server.listen({fd}, () => {
+    assert.deepEqual(server.address(), JSON.parse(process.argv[3]));
+    assert.ok(fs.fstatSync(fd).isSocket());
+    process.send("ready");
+  });
+  process.once("message", () => server.close(released));
+} else if (process.argv[2] === "tcp") {
+  const socket = new net.Socket({fd});
+  assert.equal(socket.remoteAddress, "127.0.0.1");
+  assert.equal(socket.localPort, +process.argv[3]);
+  assert.ok(fs.fstatSync(fd).isSocket());
+  socket.on("connect", () => assert.fail("already connected"));
+  socket.on("close", released);
+  socket.pipe(socket);
+  process.send("ready");
+} else (async () => {
+  const host = "127.0.0.1";
+  for (const mode of ["http","tcp"]) {
+    const front = net.createServer({pauseOnConnect:true});
+    front.listen(0,host);
+    await once(front,"listening");
+    const address = front.address();
+    const {port} = address;
+    const client = mode === "tcp" && net.connect(port,host);
+    const socket = client && (await once(front,"connection"))[0];
+    const child = spawn(process.execPath,[__filename,mode,JSON.stringify(client ? port : address)],{
+      stdio:["ignore","inherit","inherit","ipc","ignore",socket || front._handle],
+    });
+    const exit = once(child,"close");
+    front.close();
+    if (socket) socket.destroy();
+    const [message] = await once(child,"message");
+    assert.equal(message,"ready");
+    if (client) {
+      const chunks = [];
+      client.on("data",c => chunks.push(c));
+      const bytes = Buffer.alloc(131073,0x93);
+      client.end(bytes);
+      await once(client,"end");
+      assert.ok(Buffer.concat(chunks).equals(bytes));
+    } else {
+      const [res] = await once(http.get({host,port,path:"/check",agent:false}),"response");
+      assert.equal(res.statusCode,200);
+      let text = "";
+      res.on("data",chunk => text+=chunk);
+      await once(res,"end");
+      assert.equal(text,"GET/check");
+      child.send("stop");
+    }
+    assert.deepEqual(await exit,[0,null]);
+  }
+  clearTimeout(guard);
+  console.log("inherited");
+})().catch(e => {console.error(e);process.exit(1)});
+"#,
+        "inherited\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn invalid_listen_descriptors_fail_asynchronously_and_leave_files_open() {
+    run(
+        "badfd.cjs",
+        r#"
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const net = require("node:net");
+const file = fs.openSync(__filename,"r");
+let pending = 0;
+let synchronous = true;
+for (const fd of [file, 0x7fffffff, file + 0.5]) {
+  const server = net.createServer();
+  pending++;
+  assert.equal(server.listen({fd}),server);
+  server.once("listening", () => assert.fail("unexpected listener"));
+  server.once("error", err => {
+    assert.equal(synchronous,false);
+    assert.equal(err.code,"EINVAL");
+    assert.equal(err.syscall,"listen");
+    assert.equal(err.address,null);
+    assert.equal(server.listening,false);
+    if (!--pending) {
+      assert.ok(fs.fstatSync(file).isFile());
+      fs.closeSync(file);
+      console.log("rejected");
+    }
+  });
+}
+synchronous = false;
+"#,
+        "rejected\n",
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
 fn spawn_redirects_version_to_live_socket() {
     run(
         "socketstdio.cjs",

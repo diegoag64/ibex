@@ -21,8 +21,8 @@ use tokio::net::{TcpSocket, TcpStream, lookup_host};
 
 mod listener;
 #[cfg(unix)]
-pub(super) use listener::cluster_listener;
-pub(super) use listener::{BoundListener, SocketPath, bind_path};
+pub(super) use listener::{cluster_listener, inherited_listener};
+pub(super) use listener::{BoundListener, SocketGuard, bind_path};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 pub(super) const LISTEN: u16 = 82;
@@ -89,7 +89,7 @@ struct Handle {
     cancel: Option<oneshot::Sender<()>>,
     requests: Option<mpsc::Sender<Request>>,
     stream: Option<Transport>,
-    path: Option<Box<SocketPath>>,
+    guard: Option<Box<SocketGuard>>,
     #[cfg(unix)]
     shared: Option<std::os::fd::OwnedFd>,
 }
@@ -136,7 +136,7 @@ impl Task {
     fn register(
         requests: Option<mpsc::Sender<Request>>,
         stream: Option<Transport>,
-        path: Option<Box<SocketPath>>,
+        guard: Option<Box<SocketGuard>>,
     ) -> Self {
         let (stop, cancel) = oneshot::channel();
         EVENT_LOOP.with(|el| {
@@ -155,7 +155,7 @@ impl Task {
                     cancel: Some(stop),
                     requests,
                     stream,
-                    path,
+                    guard,
                     #[cfg(unix)]
                     shared: None,
                 },
@@ -256,7 +256,7 @@ fn bind(
 
 fn listen(
     listener: BoundListener,
-    guard: Option<Box<SocketPath>>,
+    guard: Option<Box<SocketGuard>>,
     shared_only: bool,
 ) -> io::Result<u64> {
     // Retain an exportable endpoint while Tokio owns the accept loop.
@@ -837,10 +837,21 @@ pub(super) fn import_handle(
         }
         return Ok(info);
     }
+    adopt_stream(vm, socket, local.as_socket(), None)
+}
+
+#[cfg(unix)]
+fn adopt_stream(
+    vm: &mut Vm,
+    socket: Socket,
+    local: Option<SocketAddr>,
+    guard: Option<Box<SocketGuard>>,
+) -> Result<Value, Value> {
+    let fail = |vm: &mut Vm, e: io::Error| error_value(vm, "open", &e);
     let remote = socket.peer_addr().map_err(|e| fail(vm, e))?;
     let copy = socket.try_clone().map_err(|e| fail(vm, e))?;
     let (requests, rx) = mpsc::channel(2);
-    let task = Task::register(Some(requests), None, None);
+    let task = Task::register(Some(requests), None, guard);
     let id = task.id;
     EVENT_LOOP
         .with_borrow_mut(|el| el.tcp.entries.get_mut(&id).unwrap().shared = Some(copy.into()));
@@ -850,7 +861,7 @@ pub(super) fn import_handle(
         post(&tx, id, Notice::Adopted(stream.clone()))?;
         transfer(tx, id, stream, rx).await
     });
-    addresses(vm, id, local.as_socket(), remote.as_socket())
+    addresses(vm, id, local, remote.as_socket())
 }
 
 fn accepted(stream: Transport, slot: OwnedSemaphorePermit) -> u64 {
@@ -1033,11 +1044,16 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
     let id = number(0) as u64;
     match op {
         #[cfg(unix)]
-        ADOPT => Ok(
-            super::fs_ops::take_pipe(id as i32).map_or(Value::UNDEFINED, |socket| {
-                Value::from_f64(pipe(socket) as f64)
-            }),
-        ),
+        ADOPT => {
+            let Ok((socket, file)) = super::fs_ops::SocketFile::claim_stream(id as i32, None) else {
+                return Ok(Value::UNDEFINED);
+            };
+            let addr = socket
+                .local_addr()
+                .map_err(|e| error_value(vm, "getsockname", &e))?;
+            let guard = Box::new(SocketGuard::Descriptor { _file: file });
+            adopt_stream(vm, socket, addr.as_socket(), Some(guard))
+        }
         LISTEN => {
             let acceptor = if boolean(8) {
                 let alpn = protocols(vm, arg(11))?;
@@ -1048,7 +1064,16 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let host = to_string_val(vm, arg(0))?;
             let backlog = number(2) as i32;
             let cluster = number(6) as i64;
-            let (listener, addr, guard) = if cluster != 0 {
+            let (listener, addr, guard) = if arg(13).is_number() {
+                #[cfg(unix)]
+                {
+                    let (listener, addr, guard) = inherited_listener(number(13) as i32, backlog)
+                        .map_err(|e| error_value(vm, "listen", &e))?;
+                    (listener, addr, Some(guard))
+                }
+                #[cfg(not(unix))]
+                return Err(throw_io(vm, "Inherited listeners require Unix"));
+            } else if cluster != 0 {
                 #[cfg(unix)]
                 {
                     let listener =
@@ -1198,7 +1223,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     }
                     #[cfg(unix)]
                     handle.shared.take();
-                    handle.path.take();
+                    handle.guard.take();
                     if let Some(Transport::Tcp(stream)) = handle.stream.take()
                         && boolean(1)
                     {

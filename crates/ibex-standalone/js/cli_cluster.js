@@ -166,7 +166,7 @@ export function init(host, handle) {
       function join(worker, id) {
         const member = {worker, id};
         members.set(worker, member);
-        if (bound) reply(member);
+        if (bound !== undefined) reply(member);
       }
       function leave(worker, id) {
         const m = members.get(worker);
@@ -285,7 +285,7 @@ export function init(host, handle) {
     ctx.clusterListen = (server, transport, options, ready) => {
       if (options.path) options.path = modules["node:path"].resolve(options.path);
       // The Nth listen(0) in each worker denotes the same service.
-      const base = JSON.stringify([options.udp, options.path ?? options.host, options.port, !!options.ipv6Only]);
+      const base = JSON.stringify([options.udp, options.path ?? options.host, options.port, !!options.ipv6Only, options.fd]);
       let slots = indexes.get(base);
       if (!slots) indexes.set(base, slots = new Set());
       let index = 0;
@@ -320,11 +320,11 @@ export function init(host, handle) {
         // callback may already have closed or replaced this binding.
         if (!servers.has(id) || (options.udp && server._closed)) return;
         const local = server.address();
-        const address = options.path ?? local.address;
-        const addressType = options.udp || (options.path ? -1 : modules["node:net"].isIP(address));
+        const address = options.path ?? local?.address;
+        const addressType = options.udp || (options.path || !local ? -1 : modules["node:net"].isIP(address));
         worker.state = "listening";
         capacity(false);
-        send(proc,"listening",{address, addressType, port:options.path ? -1 : local.port});
+        send(proc,"listening",{address, addressType, port:options.path ? -1 : local?.port, fd:options.fd});
       }
       server.once("close", release);
       server.once("listening", bound);

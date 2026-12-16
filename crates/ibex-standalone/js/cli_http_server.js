@@ -296,6 +296,7 @@ export function init(host, handle) {
       onConnection && handle._ctx.httpHeaders.methods.join(" "),
       onConnection && options.ipv6Only,
       onConnection && options.reusePort,
+      onConnection && options.fd,
     );
     const serverId = bound.id;
     const boundHost = bound.hostname;
@@ -1169,7 +1170,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
         const {headersTimeout,requestTimeout,connectionsCheckingInterval,noDelay,keepAlive,keepAliveInitialDelay} = this;
         const head = incoming?.readableLength ?
           Buffer.concat(incoming.readableBuffer.map(chunk => Buffer.from(chunk))) : undefined;
-        active = listen({port, hostname, clusterToken, incoming, head, h2:ctx.h2Servers.get(this),
+        active = listen({port, hostname, clusterToken, incoming, head, fd:opts.fd, h2:ctx.h2Servers.get(this),
           backlog, ipv6Only, reusePort,
           headersTimeout, requestTimeout, connectionsCheckingInterval,
           noDelay,keepAlive,keepAliveInitialDelay,requireHostHeader:this.requireHostHeader},
@@ -1220,6 +1221,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       if (this._socketPath) return this._socketPath;
       if (!this.listening) return null;
       const { hostname, port } = this._server;
+      if (hostname === undefined) return null;
       return { address: hostname, family: hostname.includes(":") ? "IPv6" : "IPv4", port };
     }
     [Symbol.asyncDispose]() { return ctx.disposeServer(this); }

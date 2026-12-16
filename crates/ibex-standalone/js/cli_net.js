@@ -185,11 +185,7 @@ export function init(host, handle) {
   const dns = host.dnsLookup ? installDns() : null;
   function options(args) {
     const first = args[0];
-    if (first && typeof first === "object") {
-      if (first.fd !== undefined && first.fd >= 0)
-        throw error("ERR_NOT_IMPLEMENTED", "Cannot adopt an existing descriptor");
-      return first;
-    }
+    if (first && typeof first === "object") return first;
     if (typeof first === "string" && !(Number(first) >= 0))
       return {path:first, backlog:args[1]};
     const host = typeof args[1] === "string" ? args[1] : undefined;
@@ -269,23 +265,27 @@ export function init(host, handle) {
       throw error("ERR_SERVER_ALREADY_LISTEN", "Listen method has been called more than once without closing.");
     const cb = callback(args);
     const opts = options(args);
+    // @ref LLP 0019.003#51-duplex-tcp — a descriptor selects the endpoint.
+    // Never coerce a fractional or oversized value into a different file.
+    const fd = opts.fd;
+    const inherited = typeof fd === "number" && fd >= 0;
     if (serverListen.asyncStart.hasSubscribers) serverListen.asyncStart.publish({server, options:opts});
     if (opts.handle != null)
       throw error("ERR_NOT_IMPLEMENTED", "Cannot adopt an existing listener");
     const missing = !("port" in opts) && !("path" in opts);
-    if (missing || (!("port" in opts) && (typeof opts.path !== "string" || !opts.path)) ||
-        (opts.port != null && !["number","string"].includes(typeof opts.port))) {
+    if (!inherited && (missing || (!("port" in opts) && (typeof opts.path !== "string" || !opts.path)) ||
+        (opts.port != null && !["number","string"].includes(typeof opts.port)))) {
       const detail = missing ? 'must have the property "port" or "path"' : "is invalid";
       throw error("ERR_INVALID_ARG_VALUE", "The argument 'options' " + detail +
         ". Received " + modules["node:util"].inspect(opts), TypeError);
     }
     const signal = opts.signal;
     checkSignal(signal);
-    const pipe = opts.port == null && opts.path != null ? pipeOptions(opts) : null;
+    const pipe = !inherited && opts.port == null && opts.path != null ? pipeOptions(opts) : null;
     if (pipe && !host.tcpListen)
       throw error("ERR_NOT_IMPLEMENTED", "Local sockets require standalone networking");
-    const port = portNumber(opts.port ?? 0);
-    let hostname = pipe?.path ?? opts.host ?? "";
+    const port = inherited ? 0 : portNumber(opts.port ?? 0);
+    let hostname = inherited ? "" : pipe?.path ?? opts.host ?? "";
     if (typeof hostname !== "string") throw error("ERR_INVALID_ARG_TYPE", "Invalid hostname", TypeError);
     if (hostname.includes("\0")) throw error("ERR_INVALID_ARG_VALUE", "Invalid hostname", TypeError);
     const lookup = !pipe && !!hostname;
@@ -301,15 +301,22 @@ export function init(host, handle) {
     if (cb) server.once("listening", cb);
     function ready(err, binding) {
       if (listeners.get(server) !== state) return;
+      // An inherited Unix listener has no public address. The primary
+      // still selected a pipe driver, without transferring a socket name.
       const local = binding?.address;
       server._listen({port:local?.port ?? port, hostname:local?.address ?? hostname,
-        backlog, ipv6Only, reusePort, pipe, clusterToken:binding?.token}, err);
+        backlog, ipv6Only, reusePort, clusterToken:binding?.token,
+        pipe:binding?.address === null ? {path:""} : pipe,
+        fd:inherited && !binding ? fd : undefined}, err);
     }
     function start() {
       if (listeners.get(server) !== state) return;
+      if (inherited && (!Number.isInteger(fd) || fd > 0x7fffffff))
+        return ready(Object.assign(error("EINVAL","listen EINVAL: invalid argument"), {errno:-22,syscall:"listen"}));
       if (!shared) return ready();
       // Only the socket options cross IPC. Cancellation belongs to this worker.
-      const bind = pipe ? {path:pipe.path, readableAll:!!(pipe.mode & 0o444), writableAll:!!(pipe.mode & 0o222)}
+      const bind = inherited ? {fd} : pipe
+        ? {path:pipe.path, readableAll:!!(pipe.mode & 0o444), writableAll:!!(pipe.mode & 0o222)}
         : {host:hostname, port, ipv6Only};
       handle._ctx.clusterListen(server, transport, {...bind, backlog}, ready);
     }
@@ -317,9 +324,12 @@ export function init(host, handle) {
     else start();
     return server;
   }
-  function listenError(server, err, {pipe, hostname, port}) {
+  function listenError(server, err, {pipe, hostname, port, fd}) {
     stopListening(server, true);
-    if (pipe && err.syscall === "listen") err = pipeError(err, pipe.path);
+    if (fd !== undefined) {
+      err.address = null;
+      if (err.code === "EINVAL") err.message = "listen EINVAL: invalid argument";
+    } else if (pipe && err.syscall === "listen") err = pipeError(err, pipe.path);
     else if (!pipe) {
       err.address = hostname || "0.0.0.0";
       if (port) err.port = port;
@@ -411,9 +421,10 @@ export function init(host, handle) {
         if (typeof fd !== "number") throw error("ERR_INVALID_ARG_TYPE", "fd must be a number", TypeError);
         if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff)
           throw error("ERR_OUT_OF_RANGE", "fd is out of range", RangeError);
-        const id = host.tcpAdopt?.(fd);
-        if (!id) throw error("ERR_INVALID_FD_TYPE", "Unsupported fd type: UNKNOWN", TypeError);
-        bindHandle(this, id);
+        const info = host.tcpAdopt?.(fd);
+        if (!info) throw error("ERR_INVALID_FD_TYPE", "Unsupported fd type: UNKNOWN", TypeError);
+        bindHandle(this, info.id);
+        this._open(info, true);
         if (opts.readable === false) {
           this.readable = false;
           this.readableEnded = this._ended = this._eof = true;
@@ -468,6 +479,8 @@ export function init(host, handle) {
       if (this._handle || this.connecting) throw error("ERR_SOCKET_ALREADY_BOUND", "Socket is already connected");
       const cb = callback(args);
       const opts = options(args);
+      if (opts.fd !== undefined && opts.fd >= 0)
+        throw error("ERR_NOT_IMPLEMENTED", "Cannot connect an existing descriptor");
       if (clientSocket.hasSubscribers) clientSocket.publish({socket:this});
       // A local socket can carry HTTP options including a host and port.
       // Never resolve that host or select a TCP address as a fallback.
@@ -1001,11 +1014,11 @@ export function init(host, handle) {
         if (failure) throw failure;
         const tls = handle._ctx.tlsServers?.get(this);
         info = host.tcpListen(hostname, port, backlog, ipv6Only, !!pipe, pipe?.mode,
-          clusterToken, handle._ctx.sharedListeners?.has(this), !!tls, tls?.cert, tls?.key, tls?.alpn, reusePort);
+          clusterToken, handle._ctx.sharedListeners?.has(this), !!tls, tls?.cert, tls?.key, tls?.alpn, reusePort, opts.fd);
       } catch (err) {
         return listenError(this, err, opts);
       }
-      return this._bound(info, pipe?.path, port);
+      return this._bound(info, pipe?.path, opts.fd === undefined ? port : info.port);
     }
     _bound(info, path, port) {
       bindHandle(this, info.id);
@@ -1013,9 +1026,10 @@ export function init(host, handle) {
       serverHandles.set(this._handle,this);
       this.listening = true;
       this._closing = false;
-      this._address = path ?? local(info);
+      this._address = path || (info.address === undefined ? null : local(info));
       if (serverListen.asyncEnd.hasSubscribers) serverListen.asyncEnd.publish({server:this});
-      this._connectionKey = path ? "-1:" + path + ":-1" : this._address.family.slice(-1) + ":" + info.address + ":" + port;
+      this._connectionKey = path ? "-1:" + path + ":-1" :
+        this._address && this._address.family.slice(-1) + ":" + info.address + ":" + port;
       proc.nextTick(() => { if (this.listening && info.id === this._id) this.emit("listening"); });
       return this;
     }

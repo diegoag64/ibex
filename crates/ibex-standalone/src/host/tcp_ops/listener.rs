@@ -124,12 +124,38 @@ pub(in crate::host) fn cluster_listener(id: i64) -> io::Result<BoundListener> {
     })
 }
 
+// Both resources belong to the VM thread. A listener passed by descriptor
+// never acquires the creator's right to unlink the socket name.
+pub(in crate::host) enum SocketGuard {
+    #[cfg(unix)]
+    Path { _path: SocketPath },
+    #[cfg(unix)]
+    Descriptor { _file: super::super::fs_ops::SocketFile },
+}
+
+#[cfg(unix)]
+pub(in crate::host) fn inherited_listener(
+    fd: i32,
+    backlog: i32,
+) -> io::Result<(BoundListener, Option<std::net::SocketAddr>, Box<SocketGuard>)> {
+    let (socket, file) = super::super::fs_ops::SocketFile::claim_stream(fd, Some(backlog))?;
+    let addr = socket.local_addr()?.as_socket();
+    let listener = if addr.is_some() {
+        BoundListener::Tcp(socket.into())
+    } else {
+        BoundListener::Unix(socket.into())
+    };
+    Ok((
+        listener,
+        addr,
+        Box::new(SocketGuard::Descriptor { _file: file }),
+    ))
+}
+
+#[cfg(unix)]
 pub(in crate::host) struct SocketPath {
-    #[cfg(unix)]
     name: std::path::PathBuf,
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ino: u64,
 }
 
@@ -152,7 +178,7 @@ pub(in crate::host) fn bind_path(
     path: &str,
     backlog: i32,
     mode: u32,
-) -> io::Result<(BoundListener, Box<SocketPath>)> {
+) -> io::Result<(BoundListener, Box<SocketGuard>)> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixListener;
     if path.is_empty() || path.contains('\0') {
@@ -166,11 +192,11 @@ pub(in crate::host) fn bind_path(
     if !meta.file_type().is_socket() {
         return Err(io::ErrorKind::AddrInUse.into());
     }
-    let guard = Box::new(SocketPath {
+    let guard = SocketPath {
         name,
         dev: meta.dev(),
         ino: meta.ino(),
-    });
+    };
     if mode != 0 {
         let name = std::ffi::CString::new(guard.name.as_os_str().as_bytes())?;
         let bits = (meta.mode() & 0o777) | (mode & 0o666);
@@ -190,7 +216,10 @@ pub(in crate::host) fn bind_path(
     }
     listener.set_nonblocking(true)?;
     socket2::SockRef::from(&listener).listen(backlog)?;
-    Ok((BoundListener::Unix(listener), guard))
+    Ok((
+        BoundListener::Unix(listener),
+        Box::new(SocketGuard::Path { _path: guard }),
+    ))
 }
 
 #[cfg(not(unix))]
@@ -198,6 +227,6 @@ pub(in crate::host) fn bind_path(
     _: &str,
     _: i32,
     _: u32,
-) -> io::Result<(BoundListener, Box<SocketPath>)> {
+) -> io::Result<(BoundListener, Box<SocketGuard>)> {
     Err(io::ErrorKind::Unsupported.into())
 }

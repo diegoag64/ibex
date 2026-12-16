@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot};
-use super::tcp_ops::{self, BoundListener, HttpIo, SocketPath, Upgrade};
+use super::tcp_ops::{self, BoundListener, HttpIo, SocketGuard, Upgrade};
 
 mod connection;
 pub(super) mod input;
@@ -152,7 +152,7 @@ pub struct HttpServerControl {
     pub refed: bool,
     shutdown_tx: Option<oneshot::Sender<bool>>,
     stop_promise: Option<HostPromise>,
-    path: Option<Box<SocketPath>>,
+    guard: Option<Box<SocketGuard>>,
     capacity: usize,
     slots: Arc<Semaphore>,
 }
@@ -160,7 +160,7 @@ pub struct HttpServerControl {
 impl HttpServerControl {
     pub fn trigger_shutdown(&mut self, force: bool) {
         if let Some(tx) = self.shutdown_tx.take() {
-            self.path.take();
+            self.guard.take();
             let _ = tx.send(force);
         }
     }
@@ -1045,7 +1045,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 read_opt_string_vec(vm, args.get(6).copied().unwrap_or(Value::NULL))?;
 
             let node_http = args.get(7).and_then(|v| v.as_bool()).unwrap_or(false);
-            let source::Binding { source, addr: bound_addr, path } =
+            let source::Binding { source, addr: bound_addr, guard } =
                 source::bind(vm, args, node_http, &hostname, port)?;
             let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed);
             let capacity = max_conns.clamp(1, 1024);
@@ -1059,7 +1059,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                         refed: true,
                         shutdown_tx: Some(shutdown_tx),
                         stop_promise: None,
-                        path,
+                        guard,
                         capacity,
                         slots: slots.clone(),
                     },

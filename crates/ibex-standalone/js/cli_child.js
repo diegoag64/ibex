@@ -86,6 +86,13 @@ export function init(host, handle, validators) {
         routes.push(String(fd),"socket:" + entry._id);
         continue;
       }
+      // @ref LLP 0019.003#44-child-processes — duplicate a live listener
+      // before the parent can close it. Never pass an OS number through JS.
+      const server = handle._ctx.netTransfer?.serverHandles.get(entry);
+      if (host.ipc && server?.listening && entry === server._handle) {
+        routes.push(String(fd), "socket:" + server._id);
+        continue;
+      }
       const childStream = typeof entry === "object" && childStreams.get(entry);
       if (childStream && host.ipc) {
         if (entry.destroyed) throw fsError("ERR_INVALID_ARG_VALUE", "Cannot redirect a closed pipe");
