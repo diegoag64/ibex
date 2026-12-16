@@ -1,5 +1,7 @@
 # JavaScript engines on the 450b
 
+At `c6404dc4`, the portable profile-guided JIT-less release gained **51.2%** over the original interpreter across 13 applications. The JIT delivered **46.8%** more throughput than the current ordinary interpreter. [Latest 450b comparison](#collection-iterators-and-direct-bindings)
+
 December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
 
 The integrated JIT delivered **1.007× (0.991–1.025)** the throughput of main at the start of the run across the 17 workloads. It achieved **0.958× (0.915–0.999)** main’s score on standalone V8-v7 RayTrace.
@@ -211,6 +213,25 @@ All timed application processes matched their expected output sequence. The assi
 GitHub main subsequently changed number formatting in JIT sessions. We rebuilt that revision and compared it with the previous JIT and the ordinary interpreter using the same released compiler bytecode. The latest JIT delivered **1.465× (1.458–1.475)** the interpreter’s throughput across the 13 applications and 1.337× (1.331–1.346) across all 17 workloads. Relative to the previous JIT, it delivered 1.009× (1.005–1.015) and 1.011× (1.007–1.016), respectively. All 612 timed processes checked every iteration. CPU 4 and its SMT sibling were both at least 90% idle before 10 of the 12 rounds. [JIT change](https://github.com/expo/ibex/commit/01999208c4efe24955628a4e1e10e0abae4db7f2)
 
 On the same fixed-work RayTrace run, the new JIT delivered 0.983× (0.962–1.002) the previous JIT’s throughput and 0.975× (0.946–1.005) the archived merge’s throughput by process CPU time. All 108 launches validated the scene checksum. [Per-process timings and binary hashes](results-js-engines-linux-450b-followup.json)
+
+#### Collection iterators and direct bindings
+
+The ordinary interpreter now advances `Map.values()`, `Map.entries()` and `Set.values()` by logical entry index. For a simple local binding in a protocol-only loop, the compiler writes the yielded value directly into that register. On Hono, the iterator change alone delivered 1.009× (1.003–1.016) on the 450b and 1.009× (1.006–1.013) on M6 mini D. With both changes, Hono measured 1.013× (1.008–1.017) on mini D. [Iterator change](https://github.com/expo/ibex/commit/15bcf4c2) · [Compiler change](https://github.com/expo/ibex/commit/c6404dc4e93b44fdc4e842efb285e6c8778e35a4)
+
+We rebuilt a portable JIT-less binary with fresh Clang, Rust and BOLT profiles and timed it against the original interpreter at `e4126815` and the previous portable optimized release. Each cell is throughput across the same 13 held-out applications with a paired 95% interval. The 450b and EPYC ran the same executables in 16 rounds each. Rebuilding the published runtime source with the collected profiles reproduced the pre-BOLT ELF byte for byte. The published Linux and macOS compilers reproduced all 17 bytecode inputs. The pinned CPU and its sibling were both at least 90% idle before 10 rounds on the 450b and 16 on the EPYC. [Raw timings, input hashes and CPU samples](results-js-engines-linux-450b-followup.json)
+
+| Comparison | 450b Ryzen 5 3600 | EPYC 9454 |
+| --- | ---: | ---: |
+| Fresh portable PGO + BOLT / original interpreter | 1.512× (1.503–1.524) | 1.515× (1.512–1.517) |
+| Fresh portable PGO + BOLT / previous portable PGO + BOLT | 1.008× (1.004–1.014) | 1.005× (1.004–1.007) |
+
+In the 10 quiet 450b rounds, the fresh build delivered 1.504× (1.501–1.506) the original throughput. All thirteen applications improved on both hosts. On the 450b the per-application ratios ranged from 1.10× for Delaunay/RBush to 3.86× for the async SSE pipeline. Three applications individually exceeded 1.50×. Against the preceding optimized binary, server access-log processing on the 450b measured 0.990× (0.985–0.996), while MiniSearch on the EPYC measured 0.985× (0.977–0.993).
+
+On the 450b, the current JIT delivered **1.468× (1.457–1.477)** the ordinary interpreter’s throughput on the 13 applications and 1.341× (1.332–1.351) across all 17 inputs. Relative to the previous JIT on its own bytecode, the 13-application ratio was 1.005× (0.997–1.015). All 612 timed processes validated every measured iteration.
+
+An experimental compiler wrote directly to local bindings in both arms of general array-or-iterator loops. Its bytecode sped up the previous JIT-less PGO build on the 450b by 1.006× (1.003–1.011), but MiniSearch lost throughput on the EPYC JIT, at 0.875× (0.867–0.885) of the prior compiler. The shipped compiler keeps the existing layout for these loops. Its 17 inputs changed only for Hono and GraphQL. Across all 13 applications, the shipped changes measured 1.002× (1.000–1.003) on the EPYC JIT and 1.002× (0.999–1.004) on the ordinary M6 D interpreter relative to their parents.
+
+On M6 mini E, the portable Clang 23 PGO build at the parent revision measured 1.421× (1.419–1.423) relative to the original. Setting both C and Rust to `apple-m5`, the target reported by Clang 23 for the M6, measured 1.000× (0.998–1.001) relative to portable using the same profiles. On the EPYC, enabling BOLT indirect-call promotion gave 1.001× (0.998–1.003) against its control. Putting hot code on huge pages gave 1.001× (0.998–1.003). [Raw timings, input hashes and CPU samples](results-js-engines-linux-450b-followup.json)
 
 ### Compiler and post-link training on the same 13 applications
 
