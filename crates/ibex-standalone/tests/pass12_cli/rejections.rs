@@ -2,6 +2,50 @@
 //! runner. The identity checks also cover moves while listeners allocate.
 use super::{Command, TempDir, ibex_bin};
 
+#[test]
+fn fatal_exit_status_changes_do_not_hide_the_diagnostic() {
+    let dir = TempDir::new("fatal_exit");
+    let entry = dir.path().join("exit.cjs");
+    let exe = dir.path().join("exit");
+    std::fs::write(&entry, r#"
+const mode = process.env.IBEX_EXIT_TEST;
+process.exitCode = 17;
+process.on("uncaughtExceptionMonitor",() => console.log("monitor"));
+process.on("exit",code => {
+  console.log("exit",code);
+  if (mode === "before") process.exitCode = 0;
+  if (mode === "entry" || mode === "tick") process.exitCode = 51;
+});
+function fail() { throw new Error("original failure"); }
+if (mode === "entry") fail();
+if (mode === "tick") process.nextTick(fail);
+if (mode === "timer") setTimeout(fail,1);
+if (mode === "before") process.once("beforeExit",fail);
+"#).unwrap();
+    let build = Command::new(ibex_bin())
+        .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
+        .arg(&entry)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let mut source = Command::new(ibex_bin());
+    source.arg(&entry);
+    for mut command in [source, Command::new(&exe)] {
+        for (mode, status) in [("before", 0), ("entry", 51), ("tick", 51), ("timer", 1)] {
+            let out = command
+                .env("IBEX_EXIT_TEST", mode)
+                .env("IBEX_GC_STRESS", "1")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(status), "{mode}: {out:?}");
+            assert_eq!(out.stdout, b"monitor\nexit 1\n");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("original failure"), "{out:?}");
+        }
+    }
+}
+
 // @ref LLP 0019.003#6-source-loader — apply report options before user code.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]

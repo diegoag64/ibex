@@ -51,6 +51,15 @@ pub(super) fn install_stack(
 }
 
 impl super::CliHostHandle {
+    /// @ref LLP 0019.003#4-scheduling — read after printing the exception.
+    /// Only a fatal exit listener can override the failure default. A
+    /// process.exitCode set before the throw does not suppress failure.
+    pub fn failure_exit_code(&self, vm: &mut Vm) -> i32 {
+        let handle = vm.root_at(self.root_idx);
+        let atom = vm.roots.atoms.intern("failureCode");
+        get_prop_by_atom(vm, handle, atom).as_f64().unwrap_or(1.0) as i32
+    }
+
     /// @ref LLP 0019.003#4-scheduling — handle failures only at the outer
     /// entry boundary. Nested require/import callers own their exceptions.
     pub fn finish_entry(

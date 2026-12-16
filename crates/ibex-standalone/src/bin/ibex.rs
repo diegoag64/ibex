@@ -950,7 +950,7 @@ fn execute_run(opts: RunOpts) -> i32 {
                 let rep = vm.inspect_thrown(reason);
                 eprintln!("Uncaught (in promise): {}", rep.format_with_stack());
                 restore_tty_on_exit();
-                return EXIT_RUNTIME_ERROR;
+                return handle.failure_exit_code(&mut vm);
             }
 
         }
@@ -959,14 +959,13 @@ fn execute_run(opts: RunOpts) -> i32 {
                 restore_tty_on_exit();
                 return code;
             }
-            let exit_code = if matches!(e, VmError::Verify(_)) {
-                EXIT_USAGE_OR_IO
-            } else {
-                EXIT_RUNTIME_ERROR
-            };
             report_vm_error(&vm, &e);
             restore_tty_on_exit();
-            return exit_code;
+            return if matches!(e, VmError::Verify(_)) {
+                EXIT_USAGE_OR_IO
+            } else {
+                handle.failure_exit_code(&mut vm)
+            };
         }
     }
 
@@ -977,7 +976,7 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
         report_vm_error(&vm, &e);
         restore_tty_on_exit();
-        return EXIT_RUNTIME_ERROR;
+        return handle.failure_exit_code(&mut vm);
     }
 
     let (unhandled, _) = vm.take_unhandled_rejections();

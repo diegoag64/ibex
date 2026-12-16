@@ -13,6 +13,67 @@ export function init(host, handle) {
   const spawn = host.bind(undefined,SPAWN);
   let environment = new Map();
 
+  // @ref LLP 0019.003#45-worker-threads — a fatal exception carries
+  // diagnostics that structuredClone intentionally omits. Keep the
+  // descriptor protocol confined to the worker's private channel.
+  function describeError(error) {
+    const seen = new Set(), chain = [];
+    while (error instanceof Error && !seen.has(error)) {
+      seen.add(error);
+      let type, cause;
+      const levels = new Set(), descriptors = new Map(), fields = new Map();
+      for (let p = error; p && p !== Object.prototype && !levels.has(p); p = Object.getPrototypeOf(p)) {
+        levels.add(p);
+      }
+      // Preserve inherited key order but evaluate only the final getter.
+      for (const p of [...levels].reverse()) {
+        const builtin = Object.keys(errors).find(name => p === errors[name].prototype);
+        if (builtin) type = builtin;
+        for (const key of Object.getOwnPropertyNames(p)) {
+          if (key === "constructor" || (key === "stack" && p === Error.prototype)) continue;
+          const desc = Object.getOwnPropertyDescriptor(p,key);
+          if (!desc) continue;
+          // Node's inherited data fields do not carry VM lockdown flags.
+          if (builtin && (key === "name" || key === "message")) desc.writable = desc.configurable = true;
+          descriptors.set(key,desc);
+        }
+      }
+      for (const [key,desc] of descriptors) {
+        let value;
+        // A throwing formatter or getter must not hide the original error.
+        try { value = "value" in desc ? desc.value : error[key]; }
+        catch { continue; }
+        if (typeof value === "function" || typeof value === "symbol") continue;
+        if (key === "cause" && value instanceof Error) {
+          cause = value;
+          value = undefined;
+        }
+        fields.set(key,{value,enumerable:desc.enumerable,configurable:desc.configurable,
+          writable:!!desc.writable});
+      }
+      chain.push([type || "Error",fields]);
+      error = cause;
+    }
+    return chain;
+  }
+
+  function restoreError(chain) {
+    let cause;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const [type,fields] = chain[i];
+      const value = Object.create(errors[type].prototype);
+      for (const [key,desc] of fields) {
+        if (key === "cause" && cause) desc.value = cause;
+        Object.defineProperty(value,key,desc);
+      }
+      // The VM has an inherited empty stack string. Node reports no
+      // trace if a stack getter failed, and never captures a parent frame.
+      if (!fields.has("stack")) Object.defineProperty(value,"stack",{value:undefined,configurable:true});
+      cause = value;
+    }
+    return cause;
+  }
+
   // @ref LLP 0019.003#45-worker-threads — keep stdio off the user's port.
   // Small writes (including exit handlers) leave the isolate synchronously.
   // At a full window, wait for the reader before accepting the next write.
@@ -74,11 +135,13 @@ export function init(host, handle) {
       done?.();
     }
     function deliver(message) {
-      const [fd,data,full,code] = message;
-      if (fd === -1) {
-        owner._failure = {value:full ? Symbol.for(data) : data,code};
+      if (message[0] === -1) {
+        const [,data,kind,code] = message;
+        const value = kind === "error" ? restoreError(data) : kind === "symbol" ? Symbol.for(data) : data;
+        owner._failure = {value,code};
         return;
       }
+      const [fd,data,full] = message;
       if (message.length === 1) return resume(fd);
       const stream = readers[fd];
       if (data === null) {
@@ -101,7 +164,13 @@ export function init(host, handle) {
       owner.stderr = writer(2);
       handle._ctx.workerFailure = (err,code) => {
         const key = typeof err === "symbol" ? Symbol.keyFor(err) : undefined;
-        try { port.postMessage([-1,key === undefined ? err : key,key !== undefined,code]); }
+        try {
+          if (err instanceof Error) {
+            port.postMessage([-1,describeError(err),"error",code]);
+            return;
+          }
+        } catch { /* A custom property may contain an uncloneable value. */ }
+        try { port.postMessage([-1,key ?? err,key === undefined ? "value" : "symbol",code]); }
         catch { /* Fall back to the host's exception summary. */ }
       };
       return;

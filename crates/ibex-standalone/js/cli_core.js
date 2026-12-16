@@ -1339,7 +1339,9 @@ export function init(host, standalone, buffers, createEvents) {
   // @ref LLP 0019.003#4-scheduling — let the next event run after a handled
   // exception. Keep the original throw when no uncaughtException handler exists.
   function reportUncaught(err, origin) {
-    if (!standalone) return false;
+    // A fatal tick can unwind through the entry checkpoint. Its exit
+    // listeners already ran. Do not dispatch or reset the status twice.
+    if (!standalone || exiting) return false;
     try {
       proc.emit("uncaughtExceptionMonitor", err, origin);
       if (handle._ctx.captureException?.(err)) return true;
@@ -1352,7 +1354,13 @@ export function init(host, standalone, buffers, createEvents) {
     handle._ctx.reportException?.(err);
     proc.exitCode = 1;
     try { onExit(1); }
-    finally { handle._ctx.workerFailure?.(err,getExitCode()); }
+    finally {
+      // An exit listener can replace status 1, including with zero.
+      // Leave the thrown value intact for the host's error report.
+      const code = proc.exitCode == null ? 1 : getExitCode();
+      handle.failureCode = code;
+      handle._ctx.workerFailure?.(err,code);
+    }
     return false;
   }
   function uncaught(err, origin = "uncaughtException") {
@@ -1381,7 +1389,8 @@ export function init(host, standalone, buffers, createEvents) {
   }
   const handle = {
     onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
-    onChildEvent:turn(onChildEvent), onSignal:turn(onSignal), onBeforeExit, onExit,
+    onChildEvent:turn(onChildEvent), onSignal:turn(onSignal),
+    onBeforeExit:turn(onBeforeExit), onExit, failureCode:1,
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,

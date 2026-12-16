@@ -36,7 +36,7 @@ fn finish_cli_turn(vm: &mut Vm, handle: &CliHostHandle) -> i32 {
             return code;
         }
         report_error(vm, &e);
-        return 1;
+        return handle.failure_exit_code(vm);
     }
 
     let (unhandled, _) = vm.take_unhandled_rejections();
@@ -91,7 +91,7 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, flags: u32, packaged: bool) ->
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);
                 eprintln!("Uncaught (in promise): {}", rep.format_with_stack());
-                return 1;
+                return handle.failure_exit_code(&mut vm);
             }
         }
         Err(e) => {
@@ -99,7 +99,7 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, flags: u32, packaged: bool) ->
                 return code;
             }
             report_error(&vm, &e);
-            return 1;
+            return handle.failure_exit_code(&mut vm);
         }
     }
 
@@ -134,7 +134,7 @@ fn run_snapshot(snap_bytes: &[u8], argv: Vec<String>) -> i32 {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);
                 eprintln!("Uncaught (in promise): {}", rep.format_with_stack());
-                return 1;
+                return handle.failure_exit_code(&mut vm);
             }
         }
         Err(e) => {
@@ -142,7 +142,7 @@ fn run_snapshot(snap_bytes: &[u8], argv: Vec<String>) -> i32 {
                 return code;
             }
             report_error(&vm, &e);
-            return 1;
+            return handle.failure_exit_code(&mut vm);
         }
     }
 

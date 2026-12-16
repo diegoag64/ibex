@@ -169,6 +169,69 @@ for (const status of [0,98]) {
   assert.equal(failure.message,"after 1");
   assert.equal(final,status);
 }
+const [idle,status] = await collect(`
+  const err = new Error("idle");
+  process.once("beforeExit",() => { throw err; });
+  process.once("exit",code => { err.code = "EXIT_" + code; });
+`,{eval:true});
+assert.equal(idle.message,"idle");
+assert.equal(idle.code,"EXIT_1");
+assert.equal(status,1);
+console.log("reported");"#,
+        "reported\n",
+    );
+}
+
+// @ref LLP 0019.003#45-worker-threads — retain the original failure even
+// when another exception prevents formatting its stack.
+#[cfg(feature = "workers")]
+#[test]
+fn uncaught_worker_error_preserves_fields_and_file_cause() {
+    check_source(
+        "worker-cause.mjs",
+        r#"import {Worker,isMainThread,workerData} from "node:worker_threads";
+import {statSync} from "node:fs";
+import assert from "node:assert/strict";
+
+if (!isMainThread) {
+  let cause;
+  try { statSync("./missing-worker-entry"); }
+  catch (e) { cause = e; }
+  const err = new TypeError("task failed",{cause});
+  err.code = "E_TASK";
+  err.name = "TaskError";
+  Object.defineProperty(err,"status",{value:503});
+  Object.defineProperty(err,"extra",{get(){ return {attempt:2}; }});
+  Object.defineProperty(err,"bad",{get(){ throw Error("getter"); }});
+  if (workerData === "format") Error.prepareStackTrace = () => { throw Error("format"); };
+  if (workerData === "stack") Object.defineProperty(err,"stack",{get(){throw Error("stack");}});
+  if (workerData === "custom") err.stack = "worker trace";
+  throw err;
+}
+
+for (const kind of ["format","stack","custom"]) {
+  const [err,exit] = await new Promise(resolve => {
+    const w = new Worker(new URL(import.meta.url),{workerData:kind});
+    let failure;
+    w.on("error",e => { failure = e; });
+    w.once("exit",code => resolve([failure,code]));
+  });
+  assert.equal(exit,1);
+  assert(err instanceof TypeError);
+  assert.equal(err.name,"TaskError");
+  assert.equal(err.message,"task failed");
+  assert.equal(err.code,"E_TASK");
+  assert.deepEqual(Object.keys(err),["name","code"]);
+  assert.equal(err.status,503);
+  assert.equal(Object.getOwnPropertyDescriptor(err,"status").writable,false);
+  assert.equal(err.extra.attempt,2);
+  assert.equal("bad" in err,false);
+  assert.equal(err.stack,kind === "custom" ? "worker trace" : undefined);
+  assert(err.cause instanceof Error);
+  assert.equal(err.cause.code,"ENOENT");
+  assert.equal(err.cause.path,"./missing-worker-entry");
+  assert.equal(err.cause.syscall,"stat");
+}
 console.log("reported");"#,
         "reported\n",
     );

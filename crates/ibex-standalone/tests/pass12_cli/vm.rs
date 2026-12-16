@@ -14,6 +14,37 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#6-source-loader — match strict writes without
+// allowing changes to the intrinsic or to frozen application data.
+#[test]
+fn sloppy_assignments_shadow_frozen_intrinsics_on_mutable_instances() {
+    check("shadow.cjs", r#"
+const assert = require("node:assert/strict");
+const err = new TypeError();
+err.name = "TaskError";
+assert.equal(err.name,"TaskError");
+assert.equal(Object.hasOwn(err,"name"),true);
+const derived = Object.create(Error.prototype);
+assert.equal(Reflect.set(derived,"message","owned"),true);
+assert.equal(derived.message,"owned");
+assert.equal(Reflect.set(Error.prototype,"message","overwritten"),false);
+assert.equal(Error.prototype.message,"");
+assert.equal(Reflect.set(derived,"name","bad",Error.prototype),false);
+assert.equal(Reflect.set(Object.preventExtensions(new Error()),"name","bad"),false);
+assert.equal(Reflect.set(Object.freeze(err),"name","bad"),false);
+assert.equal(err.name,"TaskError");
+const locked = Object.create(Object.freeze({name:"locked"}));
+locked.name = "bad";
+assert.equal(Reflect.set(locked,"name","bad"),false);
+assert.equal(locked.name,"locked");
+const setter = Object.create({set name(value){this.received = value;}});
+setter.name = "received";
+assert.equal(setter.received,"received");
+assert.equal(Object.hasOwn(setter,"name"),false);
+console.log("ok");
+"#, true);
+}
+
 // @ref LLP 0019.003#63-script-contexts — inherited getters on a class
 // instance and on the window use different receivers.
 #[test]
