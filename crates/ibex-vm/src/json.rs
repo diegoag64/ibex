@@ -1050,5 +1050,5 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
 
 #[path = "json_helpers.rs"]
 mod json_helpers;
-pub(crate) use json_helpers::{scan_json_string_ascii, write_escaped_ascii, write_i64};
+pub(crate) use json_helpers::{scan_json_string_ascii, try_inline_record, write_escaped_ascii, write_i64};
 use json_helpers::*;
