@@ -1471,3 +1471,16 @@ try {
         false,
     );
 }
+
+// @ref LLP 0019.003#4-scheduling — reachability follows active observers.
+#[test]
+fn abort_signal_lifetimes() {
+    check(include_str!("../fixtures/abort-lifetime.mjs"), &["--expose-gc"], false);
+}
+
+// @ref LLP 0019.003#45-worker-threads — cancellation can arrive after worker startup.
+#[cfg(feature = "workers")]
+#[test]
+fn abort_signal_in_worker_data() {
+    check(include_str!("../fixtures/abort-worker.mjs"), &[], true);
+}

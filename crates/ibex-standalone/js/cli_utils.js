@@ -456,7 +456,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     handle._ctx.applyStartupEnv = entries => { applyEnv(entries); configureDebug(); };
   }
   const utilMod = {
-    callbackify, aborted, parseEnv,
+    callbackify, aborted, parseEnv, ...handle._ctx.signalTransfers,
     getSystemErrorName, debuglog, debug:debuglog,
     getCallSites,
     format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate,

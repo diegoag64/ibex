@@ -423,7 +423,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:tty", &["isatty","ReadStream","WriteStream"]),
     ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions",
         "domainToASCII","domainToUnicode","fileURLToPath","fileURLToPathBuffer","pathToFileURL"]),
-    ("node:util", &["parseEnv","getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
+    ("node:util", &["parseEnv","getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","transferableAbortController","transferableAbortSignal","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &[
         "isArgumentsObject","isAsyncFunction","isGeneratorFunction","isGeneratorObject","isExternal",
         "isBoxedPrimitive","isBooleanObject","isNumberObject","isStringObject","isSymbolObject","isBigIntObject",

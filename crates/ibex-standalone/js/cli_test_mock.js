@@ -1,6 +1,8 @@
 // @ref LLP 0019.003#46-test-runner — each context owns its patches.
 // Restore descriptors in reverse order, including stacked and inherited methods.
-export function init(host) {
+export function init(host, listenerAccess) {
+  listenerAccess.installNodeEvents();
+  let releaseDeadline;
   const NativeDate = Date;
   let datePrototype;
   let ctx, signalTimeout = AbortSignal.timeout;
@@ -107,15 +109,19 @@ export function init(host) {
     });
     return Date;
   }
+  function deadline(deliver, mock) {
+    return () => deliver(mock ? undefined :
+      new DOMException("The operation was aborted due to timeout","TimeoutError"));
+  }
   function timeoutFor(schedule, mock) {
     return function timeout(delay) {
       if (typeof delay !== "number") throw invalid('The "delay" argument must be of type number');
       if (!Number.isInteger(delay) || delay < 0 || delay > 0xffffffff)
         throw Object.assign(new RangeError("Invalid timeout"),{code:"ERR_OUT_OF_RANGE"});
-      const controller = new AbortController();
-      schedule(() => controller.abort(mock ? undefined :
-        new DOMException("The operation was aborted due to timeout","TimeoutError")),delay).unref();
-      return controller.signal;
+      const {signal,deliver} = listenerAccess.follow();
+      const timer = schedule(deadline(deliver,mock),delay).unref();
+      releaseDeadline.register(signal,new WeakRef(timer));
+      return signal;
     };
   }
 
@@ -331,6 +337,7 @@ export function init(host) {
   }
   host.installMocks = context => {
     ctx = context;
+    releaseDeadline = new FinalizationRegistry(weak => weak.deref()?.[Symbol.dispose]());
     // Keep instanceof working across a clock swap in a source realm.
     datePrototype = Date.prototype;
     signalTimeout = timeoutFor(ctx.modules["node:timers"].setTimeout,false);

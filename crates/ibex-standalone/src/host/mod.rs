@@ -922,7 +922,8 @@ fn install_cli_host_inner(
         // @ref LLP 0019.003#46-test-runner — install the private clock
         // selector before lockdown freezes AbortSignal.
         let mocks = include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_mock.ibc"));
-        run_shim_init(vm, mocks, &[vm.root_at(r_b)]).inspect_err(|_| vm.pop_roots(r_b))?;
+        let args = [vm.root_at(r_b), ibex_web_core::event_listener_access(vm)];
+        run_shim_init(vm, mocks, &args).inspect_err(|_| vm.pop_roots(r_b))?;
     }
     let bindings = if standalone {
         proc_ops::install_intrinsics(vm, mod_id, source && lockdown).inspect_err(|_| vm.pop_roots(r_b))?

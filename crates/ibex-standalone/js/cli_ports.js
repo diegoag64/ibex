@@ -311,7 +311,7 @@ export function init(ops, handle, listenerAccess) {
     release(port);
   }
   const {pack, decode, transferList, untransferable, uncloneable, errors} = handle._ctx.attachPorts({
-    MessagePort, owned, move, unwrap, create: id => new Port(id), channel: () => new MessageChannel(),
+    listenerAccess, MessagePort, owned, move, unwrap, create: id => new Port(id), channel: () => new MessageChannel(),
   });
   delete handle._ctx.attachPorts;
   function MessageChannel() {

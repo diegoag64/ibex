@@ -828,3 +828,9 @@ console.log('ok');
 fn live_query_and_iterator_inspection() {
     check_both(include_str!("../fixtures/url-query.mjs"));
 }
+
+// @ref LLP 0019.003#45-worker-threads — signal inspection and message channels in both hosts.
+#[test]
+fn abort_signal_transfer_and_inspection() {
+    check_both(include_str!("../fixtures/abort-transfer.mjs"));
+}

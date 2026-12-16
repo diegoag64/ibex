@@ -21,6 +21,74 @@ export function init(host, handle, web) {
   function cloneError(message) { return new DOMException(message, "DataCloneError"); }
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
+  // @ref LLP 0019.003#45-worker-threads — marking is local to a
+  // realm. A live transfer subscribes once without detaching the source.
+  const marked = new WeakSet();
+  const Controller = globalThis.AbortController;
+  const aborted = handle && Object.getOwnPropertyDescriptor(AbortSignal.prototype,"aborted").get;
+  const reason = handle && Object.getOwnPropertyDescriptor(AbortSignal.prototype,"reason").get;
+  const remove = handle && EventTarget.prototype.removeEventListener;
+  const cleanup = handle && new FinalizationRegistry(weak => weak.deref()?.close());
+  ctx.signalTransfers = {
+    transferableAbortController() {
+      const controller = new Controller();
+      marked.add(controller.signal);
+      return controller;
+    },
+    transferableAbortSignal(signal) {
+      try { aborted.call(signal); }
+      catch {
+        throw Object.assign(new TypeError('The "signal" argument must be an instance of AbortSignal'),
+          {code:"ERR_INVALID_ARG_TYPE"});
+      }
+      marked.add(signal);
+      return signal;
+    },
+  };
+  function relay(port, weak) {
+    function send() {
+      const signal = weak.deref();
+      try { if (signal) port.postMessage(reason.call(signal)); }
+      finally { port.close(); }
+    }
+    port.once("close",() => {
+      cleanup.unregister(port);
+      const signal = weak.deref();
+      if (signal) remove.call(signal,"abort",send);
+    });
+    port.unref();
+    return send;
+  }
+  function forward(signal, port) {
+    const send = relay(port,new WeakRef(signal));
+    cleanup.register(signal,new WeakRef(port),port);
+    // A later getter in the packet may have aborted an earlier signal.
+    if (aborted.call(signal)) send();
+    else ports.listenerAccess.watchAbort(signal,send);
+  }
+  function receive(port, deliver) {
+    port.once("message",value => {
+      try { deliver(value); } finally { port.close(); }
+    });
+    port.once("close",() => cleanup.unregister(port));
+    port.unref();
+  }
+  function bridgeSignal(signal,local,ids,movedPorts,links) {
+    const {port1,port2} = ports.channel();
+    if (local) {
+      forward(signal,port1);
+      return port2;
+    }
+    const id = ports.owned.get(port2);
+    ids.push(id);
+    movedPorts.push(port2);
+    links.push(success => {
+      if (success) forward(signal,port1);
+      else { port1.close(); port2.close(); }
+    });
+    return id;
+  }
+
   function transferList(value) {
     if (value == null) return;
     const options = typeof value === "object" && value[Symbol.iterator] === undefined;
@@ -195,10 +263,10 @@ export function init(host, handle, web) {
   const UNDEFINED=0, NULL=1, BOOL=2, NUMBER=3, TEXT=4, BIG=5, BACK=6,
     ARRAY=7, RECORD=8, MAP=9, SET=10, DATE=11, REGEXP=12, ERROR=13, BINARY=14, VIEW=15, PORT=16,
     EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21, ADDRESS=22, BLOCK_LIST=23, WASM=24, READABLE=25, WRITABLE=26, TRANSFORM=27,
-    HANDLE=28, QUOTA=29;
+    HANDLE=28, QUOTA=29, SETTLED_SIGNAL=30, LIVE_SIGNAL=31;
   function pack(value, transfer, local, source, includePorts) {
     const fields = [], ids = [], buffers = [], movedPorts = [], fileMoves = [];
-    const files = new Map();
+    const files = new Map(), signals = new Map();
     const seen = new Map(), moved = new Set(), streams = new Map(), ends = new Set();
     for (const entry of transfer || []) {
       const item = ports.unwrap(entry);
@@ -220,7 +288,7 @@ export function init(host, handle, web) {
       } else if (item instanceof ArrayBuffer) {
         checkBuffer(item);
         buffers.push(item);
-      } else {
+      } else if (!marked.has(item)) {
         const parts = streamEnds(item);
         if (!parts) throw cloneError("Found invalid object in transferList");
         for (const end of parts) {
@@ -253,7 +321,16 @@ export function init(host, handle, web) {
         throw cloneError("Value could not be cloned");
       if (seen.has(x)) return fields.push(BACK, seen.get(x));
       seen.set(x, seen.size);
-      if (fileHandles.has(x)) {
+      if (marked.has(x)) {
+        if (!moved.has(x)) throw cloneError("Object that needs transfer was found in message but not listed in transferList");
+        if (aborted.call(x)) {
+          fields.push(SETTLED_SIGNAL);
+          encode(reason.call(x));
+        } else {
+          signals.set(x,fields.length + 1);
+          fields.push(LIVE_SIGNAL,0);
+        }
+      } else if (fileHandles.has(x)) {
         if (!files.has(x)) throw cloneError("Object that needs transfer was found in message but not listed in transferList");
         files.set(x, fields.length + 1);
         fields.push(HANDLE, 0);
@@ -350,6 +427,8 @@ export function init(host, handle, web) {
       else if (slot >= 0) fields[slot] = fd;
     }
     const links = [];
+    for (const [signal,slot] of signals)
+      fields[slot] = bridgeSignal(signal,local,ids,movedPorts,links);
     if (local) {
       for (const b of buffers) {
         const copy = detach.call(b);
@@ -379,11 +458,11 @@ export function init(host, handle, web) {
   const errors = {Error, TypeError, RangeError, ReferenceError, SyntaxError, URIError, EvalError};
   function decode(fields, transfers, endpoints) {
     let i = 0;
-    const refs = [], streamPorts = [];
-    function endpoint(readable) {
+    const refs = [], implicitPorts = [];
+    function endpoint() {
       const port = ports.create(fields[i++]);
-      streamPorts.push(port);
-      return streamLink(port,readable);
+      implicitPorts.push(port);
+      return port;
     }
     function read() {
       const tag = fields[i++];
@@ -406,9 +485,20 @@ export function init(host, handle, web) {
       if (endpoints && tag > EXCEPTION && tag !== BOX)
         throw cloneError("Message needs a host object");
       if (tag === BINARY || tag === STREAM) out = fields[i++];
+      else if (tag === LIVE_SIGNAL || tag === SETTLED_SIGNAL) {
+        const {signal,deliver} = ports.listenerAccess.follow();
+        marked.add(signal);
+        refs[index] = out = signal;
+        if (tag === SETTLED_SIGNAL) deliver(read());
+        else {
+          const port = typeof fields[i] === "number" ? endpoint() : fields[i++];
+          cleanup.register(signal,new WeakRef(port),port);
+          receive(port,deliver);
+        }
+      }
       else if (tag === HANDLE) out = fileHandles.receive(fields[i++]);
-      else if (tag === READABLE || tag === WRITABLE) out = endpoint(tag === READABLE);
-      else if (tag === TRANSFORM) out = web.joinTransform(endpoint(true),endpoint(false));
+      else if (tag === READABLE || tag === WRITABLE) out = streamLink(endpoint(),tag === READABLE);
+      else if (tag === TRANSFORM) out = web.joinTransform(streamLink(endpoint(),true),streamLink(endpoint(),false));
       else if (tag === WASM) {
         const wasm = ctx.wasmClone, token = fields[i++];
         out = wasm.modules.has(token) ? wasm.copy(token) : wasm.receive(token);
@@ -465,8 +555,8 @@ export function init(host, handle, web) {
     const value = read();
     if (transfers) {
       while (i < fields.length) transfers.push(read());
-      // Node lists explicit ports before the stream endpoints.
-      for (const port of streamPorts) transfers.push(port);
+      // Node lists explicit ports before internal endpoints.
+      for (const port of implicitPorts) transfers.push(port);
     }
     return value;
   }

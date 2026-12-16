@@ -19,7 +19,7 @@ export function init(standalone, collectionKind) {
   }
   if (Object.isFrozen(console)) return;
   if (standalone && Object.getOwnPropertyDescriptor(globalThis,"console")?.configurable) {
-    installURLInspectors(collectionKind);
+    installWebInspectors(collectionKind);
     installConsole(collectionKind);
     return;
   }
@@ -289,7 +289,7 @@ function renderTable(data,properties,util,options,collectionKind) {
 
 // @ref LLP 0019.003#31-paths — preview a separate cursor so logging a
 // request does not advance its query iterator. Only read native URL fields.
-function installURLInspectors(collectionKind) {
+function installWebInspectors(collectionKind) {
   const custom = Symbol.for("nodejs.util.inspect.custom");
   const entries = URLSearchParams.prototype.entries;
   const cursor = Object.getPrototypeOf(new URLSearchParams().entries());
@@ -298,6 +298,22 @@ function installURLInspectors(collectionKind) {
     Object.defineProperty(fn,"name",{value:"[nodejs.util.inspect.custom]"});
     Object.defineProperty(proto,custom,{value:fn,configurable:true,writable:true});
   }
+  const readSignal = Object.getOwnPropertyDescriptor(AbortController.prototype,"signal").get;
+  const readAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype,"aborted").get;
+  function signalText(signal, options) {
+    const value = readAborted.call(signal);
+    return "AbortSignal { aborted: "+options.stylize(String(value),"boolean")+" }";
+  }
+  install(AbortSignal.prototype, function(depth,options) {
+    if (depth < 0) return "[AbortSignal]";
+    return depth === 0 ? "AbortSignal [Object]" : signalText(this,options);
+  });
+  install(AbortController.prototype, function(depth,options) {
+    if (depth < 0) return "AbortController {}";
+    if (depth === 0) return "AbortController [Object]";
+    const signal = depth === 1 ? "[AbortSignal]" : signalText(readSignal.call(this),options);
+    return "AbortController { signal: "+signal+" }";
+  });
   function preview(iterator, pairs, depth, options, inspect) {
     if (depth < 0) return "[Object]";
     const label = pairs ? "URLSearchParams" : "URLSearchParams Iterator";

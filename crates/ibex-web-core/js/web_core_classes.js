@@ -19,6 +19,7 @@ export function init(bridge) {
   let eventIsImmediateStopped;
   let eventIsDefaultPrevented;
   let eventMakeTrusted;
+  let installNodeEvents, nodeEvents = false;
 
   class Event {
     static NONE = 0;
@@ -42,6 +43,15 @@ export function init(bridge) {
     #inPassiveListener = false;
 
     static {
+      // @ref LLP 0019.003#4-scheduling — Node shares the accessor on
+      // the prototype. Keep the own Web IDL property in embedded realms.
+      installNodeEvents = () => {
+        const getter = { get isTrusted() { return this.#isTrusted; } };
+        Object.defineProperty(Event.prototype, "isTrusted", {
+          get: Object.getOwnPropertyDescriptor(getter, "isTrusted").get, enumerable: true,
+        });
+        nodeEvents = true;
+      };
       eventStartDispatch = (ev, target, trusted) => {
         if (!(#type in ev)) {
           throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
@@ -90,7 +100,7 @@ export function init(bridge) {
       this.#composed = eventInitDict ? Boolean(eventInitDict.composed) : false;
       this.#timeStamp = bridge.perfNow();
       // WHATWG DOM §2.2 [LegacyUnforgeable] own non-configurable getter for `isTrusted`.
-      Object.defineProperty(this, "isTrusted", {
+      if (!nodeEvents) Object.defineProperty(this, "isTrusted", {
         get: () => this.#isTrusted,
         enumerable: true,
         configurable: false,
@@ -164,6 +174,7 @@ export function init(bridge) {
     get [Symbol.toStringTag]() { return "CustomEvent"; }
   }
 
+  let updateSignalWatch, hasAbortListeners;
   let signalCheckBrand;
   let signalIsAborted;
   let signalReason;
@@ -242,7 +253,9 @@ export function init(bridge) {
       // @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — the standalone
       // host needs copies of callbacks, never the private listener records or trusted dispatch.
       const add = EventTarget.prototype.addEventListener;
+      hasAbortListeners = target => target.#listeners.get("abort")?.length > 0;
       listenerAccess = {
+        installNodeEvents,
         messageEventClass,
         // @ref LLP 0019.003#4-scheduling — the standalone installer
         // supplies this policy. Embedded dispatch ignores return values.
@@ -273,12 +286,12 @@ export function init(bridge) {
       if (objectIsFrozen(this)) {
         throw new TypeErrorCtor("Cannot addEventListener on a frozen EventTarget");
       }
+      const opts = parseListenerOptions(options);
       if (callback === null || callback === undefined) return;
       if (typeof callback !== "function" && typeof callback !== "object") {
         throw new TypeError("Failed to execute 'addEventListener' on 'EventTarget': callback must be a function or object.");
       }
       const typeStr = String(type);
-      const opts = parseListenerOptions(options);
       if (opts.signal !== undefined) {
         signalCheckBrand(opts.signal);
         if (signalIsAborted(opts.signal)) return;
@@ -311,11 +324,13 @@ export function init(bridge) {
           entry.abortRemover = null;
           const idx = list.indexOf(entry);
           if (idx >= 0) list.splice(idx, 1);
+          if (typeStr === "abort") updateSignalWatch(this);
         };
         entry.abortRemover = remover;
         signalAddInternalHook(opts.signal, remover);
       }
       list.push(entry);
+      if (typeStr === "abort") updateSignalWatch(this);
     }
 
     removeEventListener(type, callback, options = undefined) {
@@ -340,6 +355,7 @@ export function init(bridge) {
             e.abortRemover = null;
           }
           list.splice(i, 1);
+          if (typeStr === "abort") updateSignalWatch(this);
           break;
         }
       }
@@ -368,6 +384,7 @@ export function init(bridge) {
               }
               const idx = list.indexOf(entry);
               if (idx >= 0) list.splice(idx, 1);
+              if (typeStr === "abort") updateSignalWatch(this);
             }
             eventSetPassive(event, entry.passive);
             const cb = entry.callback;
@@ -422,10 +439,51 @@ export function init(bridge) {
     #reason = undefined;
     #onabort = null;
     #onabortWrapper = null;
-    #dependents = [];
+    #dependents;
+    #nextPrune = 16;
+    #sources;
+    #key;
+    #producer;
+    #observed = false;
     #internalHooks = [];
 
+    static #source(ref) { return #id in ref ? ref : ref.deref(); }
+
     static {
+      // @ref LLP 0019.003#4-scheduling — a timer or message channel
+      // holds only the state. Keep its signal alive for direct observers
+      // and observed composites, until the last observer goes away.
+      function delivery(state) {
+        return reason => {
+          const sig = state.weak.deref();
+          if (sig) abortSignalRun(sig, reason);
+        };
+      }
+      listenerAccess.follow = () => {
+        const signal = createAbortSignal(false, undefined);
+        const state = signal.#producer = {weak: new WeakRef(signal), active: null, count: 0};
+        return {signal, deliver: delivery(state)};
+      };
+      function watchProducer(source, observed) {
+        const state = source.#producer;
+        if (!state) return;
+        state.count += observed ? 1 : -1;
+        state.active = state.count ? source : null;
+      }
+      updateSignalWatch = sig => {
+        if (!(#id in sig) || sig.#aborted) return;
+        const observed = hasAbortListeners(sig) || sig.#internalHooks.length > 0;
+        if (sig.#observed === observed) return;
+        sig.#observed = observed;
+        watchProducer(sig, observed);
+        if (!sig.#sources) return;
+        for (const ref of sig.#sources) {
+          const root = AbortSignal.#source(ref);
+          if (!root) continue;
+          root.#dependents.set(sig.#key, observed ? sig : undefined);
+          watchProducer(root, observed);
+        }
+      };
       signalCheckBrand = (sig) => {
         if (sig === null || sig === undefined || typeof sig !== "object" || !(#id in sig)) {
           throw new TypeError("Expected an AbortSignal");
@@ -435,10 +493,12 @@ export function init(bridge) {
       signalReason = (sig) => sig.#reason;
       signalAddInternalHook = (sig, fn) => {
         sig.#internalHooks.push(fn);
+        updateSignalWatch(sig);
       };
       signalRemoveInternalHook = (sig, fn) => {
         const idx = sig.#internalHooks.indexOf(fn);
         if (idx >= 0) sig.#internalHooks.splice(idx, 1);
+        updateSignalWatch(sig);
       };
       createAbortSignal = (aborted, reason) => {
         return new AbortSignal(INTERNAL_TOKEN, aborted, reason);
@@ -448,20 +508,29 @@ export function init(bridge) {
       abortSignalRun = (rootSig, reason) => {
         if (rootSig.#aborted) return;
         const resolved = reason === undefined ? bridge.makeAbortError() : reason;
-        const affected = [];
-        const stack = [rootSig];
-        while (stack.length > 0) {
-          const cur = stack.shift();
-          if (cur.#aborted) continue;
+        const affected = [rootSig];
+        for (let i = 0; i < affected.length; i++) {
+          const cur = affected[i];
           cur.#aborted = true;
           cur.#reason = resolved;
           bridge.stampSignal(cur, cur.#id, true);
-          affected.push(cur);
-          const deps = cur.#dependents;
-          cur.#dependents = [];
-          for (let i = 0; i < deps.length; i++) {
-            const dep = deps[i].deref();
-            if (dep !== undefined && !dep.#aborted) stack.push(dep);
+          if (cur.#producer) cur.#producer.active = null;
+          cur.#producer = undefined;
+          if (cur.#dependents) {
+            for (const key of cur.#dependents.keys()) {
+              const dep = key.deref();
+              if (dep && !dep.#aborted) affected.push(dep);
+            }
+            cur.#dependents = undefined;
+          }
+          if (cur.#sources) {
+            for (const ref of cur.#sources) {
+              const source = AbortSignal.#source(ref);
+              if (!source || source.#aborted) continue;
+              source.#dependents.delete(cur.#key);
+              if (cur.#observed) watchProducer(source, false);
+            }
+            cur.#sources = undefined;
           }
         }
         // 1. Fire per-VM Rust host cancellation hooks & EventTarget signal removals.
@@ -484,7 +553,7 @@ export function init(bridge) {
 
     constructor(token, aborted, reason) {
       if (token !== INTERNAL_TOKEN) {
-        throw new TypeError("Illegal constructor: AbortSignal cannot be constructed directly");
+        throw Object.assign(new TypeErrorCtor("Illegal constructor"), {code: "ERR_ILLEGAL_CONSTRUCTOR"});
       }
       super();
       this.#id = nextSignalId++;
@@ -557,30 +626,47 @@ export function init(bridge) {
     }
 
     static any(signals) {
-      if (__ibex_argc() < 1) {
-        throw new TypeError("Failed to execute 'any' on 'AbortSignal': 1 argument required.");
+      function invalid(message) {
+        return Object.assign(new TypeErrorCtor(message), {code: "ERR_INVALID_ARG_TYPE"});
       }
-      const list = Array.from(signals);
-      for (let i = 0; i < list.length; i++) {
-        signalCheckBrand(list[i]);
+      const iterator = signals != null && (typeof signals === "object" || typeof signals === "function")
+        && signals[Symbol.iterator];
+      if (typeof iterator !== "function") throw invalid("signals cannot be converted to sequence.");
+      const list = [];
+      for (const sig of { [Symbol.iterator]() { return iterator.call(signals); } }) {
+        if (sig === null || typeof sig !== "object" || !(#id in sig))
+          throw invalid("signals[" + list.length + "] is not of type AbortSignal.");
+        list.push(sig);
       }
-      for (let i = 0; i < list.length; i++) {
-        if (list[i].#aborted) {
-          return createAbortSignal(true, list[i].#reason);
+      // Validate the entire sequence before choosing the first settled reason.
+      for (const sig of list) {
+        if (sig.#aborted) return createAbortSignal(true, sig.#reason);
+      }
+      // Flatten to unique roots in creation order. Intermediate composites
+      // may be collected without interrupting propagation to descendants.
+      const roots = new Set();
+      for (const sig of list) {
+        if (!sig.#sources) roots.add(sig);
+        else for (const ref of sig.#sources) {
+          const source = AbortSignal.#source(ref);
+          if (source) roots.add(source);
         }
       }
       const out = createAbortSignal(false, undefined);
-      for (let i = 0; i < list.length; i++) {
-        const deps = list[i].#dependents;
-        // Prune dead WeakRefs opportunistically so long-lived controllers never leak.
-        if (deps.length >= 16) {
-          let w = 0;
-          for (let j = 0; j < deps.length; j++) {
-            if (deps[j].deref() !== undefined) deps[w++] = deps[j];
+      out.#sources = [];
+      out.#key = new WeakRef(out);
+      for (const root of roots) {
+        const deps = root.#dependents ??= new Map();
+        if (deps.size >= root.#nextPrune) {
+          for (const key of deps.keys()) {
+            if (key.deref() === undefined) deps.delete(key);
           }
-          deps.length = w;
+          root.#nextPrune = 16 + deps.size * 2;
         }
-        deps.push(new WeakRef(out));
+        deps.set(out.#key, undefined);
+        // A live composite must keep inline producers reachable, even
+        // when callers poll aborted instead of registering an observer.
+        out.#sources.push(root.#producer ? root : new WeakRef(root));
       }
       return out;
     }

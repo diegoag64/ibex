@@ -161,6 +161,35 @@ fn url_and_search_params_exact3_and_live_sync() {
     );
 }
 
+// @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core —
+// nested compositions share the mark-before-dispatch guarantee.
+#[test]
+fn abort_composition_preserves_web_event_descriptors_and_order() {
+    let out = run_web_js(
+        r#"
+        const event = new Event("abort");
+        const own = Object.getOwnPropertyDescriptor(event, "isTrusted");
+        console.log(own.enumerable, own.configurable, event.isTrusted);
+        const controller = new AbortController();
+        const other = new AbortController();
+        const first = AbortSignal.any(new Set([controller.signal]));
+        const nested = AbortSignal.any([first, other.signal, controller.signal]);
+        const last = AbortSignal.any([controller.signal]);
+        const log = [];
+        controller.signal.onabort = () => {
+            log.push(nested.reason);
+            other.abort("late");
+        };
+        first.onabort = () => log.push("first");
+        nested.onabort = e => log.push(e.isTrusted, e.target.reason);
+        last.onabort = () => log.push("last");
+        controller.abort("initial");
+        console.log(log.join("|"));
+        "#,
+    );
+    assert_eq!(out, ["true false false", "initial|first|true|initial|last"]);
+}
+
 #[test]
 fn abort_controller_signal_any_and_rust_host_hooks() {
     let ibc = compile_source(
