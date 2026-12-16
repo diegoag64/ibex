@@ -8,7 +8,11 @@ description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-s
 [features]
 default = ["builder", "web-fetch", "zlib", "crypto", "workers"]
 workers = ["builder", "dep:ibex-shared-mem"]
-builder = ["ibex-vm/host-source-text", "ibex-vm/host-native-state", "dep:ibex-compile", "dep:ibex-aot", "dep:ibex-ts", "dep:oxc_resolver", "dep:serde_json", "dep:data-url"]
+builder = [
+    "ibex-vm/host-source-text", "ibex-vm/host-native-state", "dep:ibex-compile", "dep:ibex-aot",
+    "dep:ibex-ts", "dep:oxc_resolver", "dep:serde_json", "dep:data-url",
+    "dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_ast_visit", "dep:oxc_parser", "dep:oxc_span",
+]
 node-api = ["builder", "ibex-vm/host-native-state"]
 wasm = ["ibex-vm/host-native-state", "dep:wasmi", "dep:wasmparser"]
 intl = ["ibex-vm/intl", "dep:icu_collator", "dep:icu_locale"]
@@ -84,6 +88,12 @@ ibex-web-core = { path = "../ibex-web-core", features = ["compressed-shims", "te
 ibex-web-data = { path = "../ibex-web-data", optional = true }
 libc = "0.2"
 notify = "9.0"
+# Use the compiler’s existing parser for node:module.stripTypeScriptTypes.
+oxc_allocator = { version = "0.158", optional = true }
+oxc_ast = { version = "0.158", optional = true }
+oxc_ast_visit = { version = "0.158", optional = true }
+oxc_parser = { version = "0.158", optional = true }
+oxc_span = { version = "0.158", optional = true }
 oxc_resolver = { version = "11", optional = true }
 serde_json = { version = "1", optional = true }
 data-url = { version = "0.3.2", optional = true }

@@ -1,5 +1,7 @@
 //! @ref LLP 0019.003#6-source-loader — the compiler stays out of stubs and embedded hosts.
 
+mod strip_types;
+
 use super::{alloc_str_val, native_state::NativeState, run_shim_init, throw_io};
 use crate::native_resolver::compile_cache::CompileCache;
 use crate::native_resolver::{
@@ -179,7 +181,10 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     let result = result.and_then(|startup| {
         let inspect = alloc_external_native_fn(vm, "inspectModule", module, 3)
             .map_err(|_| VmError::OutOfMemory)?;
-        let args = [Value::from_object(inspect)];
+        let inspect = vm.push_root(Value::from_object(inspect));
+        let strip = alloc_external_native_fn(vm, "stripTypeScriptTypes", module, 7)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let args = [vm.root_at(inspect), Value::from_object(strip)];
         run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_hooks.ibc")), &args)
             .map(|_| startup)
     });
@@ -272,10 +277,11 @@ fn hook_graph(vm: &mut Vm, value: Value) -> Result<HookGraph, Value> {
 }
 
 fn module_error(vm: &mut Vm, code: &str, message: &str) -> Value {
-    let err = if code.starts_with("ERR_IMPORT_ATTRIBUTE_") || code == "ERR_UNKNOWN_FILE_EXTENSION" {
-        vm.make_type_error(message)
-    } else {
-        throw_io(vm, message)
+    let err = match code {
+        "ERR_INVALID_TYPESCRIPT_SYNTAX" | "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX" => vm.make_syntax_error(message),
+        "ERR_UNKNOWN_FILE_EXTENSION" => vm.make_type_error(message),
+        _ if code.starts_with("ERR_IMPORT_ATTRIBUTE_") => vm.make_type_error(message),
+        _ => throw_io(vm, message),
     };
     let root = vm.push_root(err);
     if let Ok(code) = alloc_str_val(vm, code) {
@@ -293,6 +299,12 @@ pub(super) fn flush_compile_cache(vm: &mut Vm) {
 }
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    if op == 7 {
+        let source = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+        let text = strip_types::strip(&source)
+            .map_err(|e| module_error(vm, e.code, &e.message))?;
+        return alloc_str_val(vm, &text);
+    }
     if op == 6 {
         let Some(&root) = args.first() else {
             flush_compile_cache(vm);

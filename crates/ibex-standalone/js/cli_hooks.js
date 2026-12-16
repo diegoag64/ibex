@@ -1,6 +1,6 @@
 // @ref LLP 0019.003#6-source-loader — trusted file runs only. Synchronous
 // hooks run in the caller's realm. Asynchronous hooks live in a private worker.
-export function init(inspectModule) {
+export function init(inspectModule, stripTypes) {
   const {URL} = globalThis;
   const ctx = globalThis.__ibex_cli_handle._ctx;
   const {modules, proc, Buffer, pathResolve, pathDirname, pathToFileURL, fileURLToPath} = ctx;
@@ -10,6 +10,30 @@ export function init(inspectModule) {
   const loaderPort = ctx.loaderPort;
   const baseURL = () => pathToFileURL(pathResolve(proc.cwd(), "index.js")).href;
   const failure = (code, message) => Object.assign(new Error(message), {code});
+
+  // @ref LLP 0019.003#6-source-loader — stripping text is independent of
+  // automatic TypeScript loading. It neither evaluates nor resolves imports.
+  let warnedStrip = false;
+  Module.stripTypeScriptTypes = function stripTypeScriptTypes(code, options = {}) {
+    if (!warnedStrip) {
+      warnedStrip = true;
+      proc.emitWarning("stripTypeScriptTypes is an experimental feature and might change at any time",
+        "ExperimentalWarning",stripTypeScriptTypes);
+    }
+    if (typeof code !== "string") throw ctx.argumentTypeError("code","string",code);
+    if (options === null || typeof options !== "object" || Array.isArray(options))
+      throw ctx.argumentTypeError("options","object",options);
+    const {sourceMap=false,sourceUrl="",mode="strip"} = options;
+    function invalid(key, expected, value) {
+      throw Object.assign(new TypeError("The property 'options."+key+"' must be one of: "+
+        expected+". Received "+modules["node:util"].inspect(value)), {code:"ERR_INVALID_ARG_VALUE"});
+    }
+    if (mode !== "strip") invalid("mode","'strip'",mode);
+    if (typeof sourceUrl !== "string") throw ctx.argumentTypeError("options.sourceUrl","string",sourceUrl);
+    if (sourceMap !== false) invalid("sourceMap","false, undefined",sourceMap);
+    const text = stripTypes(code);
+    return sourceUrl ? text+"\n\n//# sourceURL="+sourceUrl : text;
+  };
 
   ctx.inModulePackage = file => inspectModule(file) === "module";
   ctx.isTypeScriptFile = file => /\.(?:[cm]?ts|tsx)$/.test(file);

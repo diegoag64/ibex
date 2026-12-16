@@ -1118,3 +1118,96 @@ if (isMainThread) {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"true 1\n0 undefined\n");
 }
+
+// @ref LLP 0019.003#6-source-loader — compare the returned text, including
+// semicolons that keep a following statement or class member independent.
+#[test]
+fn strip_types_preserves_positions_and_rejects_runtime_transforms() {
+    let dir = TempDir::new("strip-source");
+    fs::write(dir.path().join("check.mjs"), r#"
+import assert from 'node:assert/strict';
+import Module, {createRequire, stripTypeScriptTypes as strip} from 'node:module';
+assert.equal(typeof strip,'function');
+assert.equal(strip,createRequire(import.meta.url)('module').stripTypeScriptTypes);
+assert.equal(strip,Module.stripTypeScriptTypes);
+assert.equal(strip,(await import('node:module')).stripTypeScriptTypes);
+const warnings = [];
+process.on('warning', w => warnings.push([w.name,w.message]));
+assert.equal(strip('const x: number = 1;', {mode:'strip',sourceUrl:'source.ts'}),
+  'const x         = 1;\n\n//# sourceURL=source.ts');
+assert.equal(strip('function f<T>(this: T, x?: T): T { return x! as T; }'),
+  'function f   (         x    )    { return x      ; }');
+assert.equal(strip('import { type Foo, foo } from "pkg";\nexport type {Foo};\nexport {foo};'),
+  'import {           foo } from "pkg";\n                  \nexport {foo};');
+assert.equal(strip('let x: "ñ€🦊" = "a";'), 'let x   \u00a0\u2002 \ufeff  = "a";');
+assert.equal(strip('const f = (x: number):\n number => x + 1;'),
+  'const f = (x          \n      ) => x + 1;');
+assert.equal(strip('const a=1\ntype A = number;\n[2].map(x => x)'),
+  'const a=1\n;               \n[2].map(x => x)');
+assert.equal(strip('type A=1;\ntype B=2;\n(function(){})()'),
+  '        ;\n         \n(function(){})()');
+assert.equal(strip('class F { private async *items<T>(x:T) { yield x!; } }'),
+  'class F { ;       async *items   (x  ) { yield x ; } }');
+assert.equal(strip('export abstract class Foo<T> implements Bar { protected readonly x!: T; }'),
+  'export          class Foo                   {                    x    ; }');
+const plain = '// literal as T\nconst msg = "ok: type"; const pattern = /as T!/g;';
+assert.equal(strip(plain),plain);
+for (const args of [[false],['',null],['',[]],['',{sourceUrl:2}]])
+  assert.throws(()=>strip(...args),{code:'ERR_INVALID_ARG_TYPE'});
+for (const options of [{mode:'transform'},{sourceMap:true}])
+  assert.throws(()=>strip('',options),{code:'ERR_INVALID_ARG_VALUE'});
+for (const text of ['enum A { B }','class C {constructor(public x: number){}}',
+    'namespace A { export const x = 1 }','import F = require("f");','export = 1;','const n = <T>x;'])
+  assert.throws(()=>strip(text),{name:'SyntaxError',code:'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX'});
+assert.throws(()=>strip('const x: number = ;'),{name:'SyntaxError',code:'ERR_INVALID_TYPESCRIPT_SYNTAX'});
+await new Promise(resolve=>setImmediate(resolve));
+assert.deepEqual(warnings,[['ExperimentalWarning',
+  'stripTypeScriptTypes is an experimental feature and might change at any time']]);
+console.log('ok');
+"#).unwrap();
+    assert_eq!(run(&dir, &["--no-warnings", "check.mjs"], None), "ok\n");
+    // The source host applies its own compiler limits before lowering.
+    let depth = r#"
+const {stripTypeScriptTypes: strip} = require('module');
+require('assert').throws(() => strip('1' + '+1'.repeat(300)), {code:'ERR_INVALID_TYPESCRIPT_SYNTAX'});
+console.log(strip('42'));
+"#;
+    assert_eq!(run(&dir, &["--no-warnings", "-e", depth], None), "42\n");
+    let code = "require('module').stripTypeScriptTypes('let x: T=1;')";
+    assert_eq!(run(&dir, &["--no-warnings", "-p", code], None), "let x   =1;\n");
+}
+
+#[test]
+fn hook_can_strip_imports_when_automatic_typescript_is_disabled() {
+    let dir = TempDir::new("hook-strip-disabled");
+    fs::write(dir.path().join("items.ts"), r#"
+export interface Item {value: number}
+export function sum<T extends Item>(xs: T[]): number {
+  return xs.reduce((s: number, item: T) => s + item.value, 0);
+}
+"#).unwrap();
+    fs::write(dir.path().join("calc.ts"), r#"
+import {sum, type Item} from './items.ts';
+const items: Item[] = [{value:6},{value:36}] satisfies Item[];
+export const answer = sum(items);
+"#).unwrap();
+    fs::write(dir.path().join("hook.mjs"), r#"
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
+assert.equal(process.features.typescript,false);
+const loaded = [];
+const reg = registerHooks({ load(url, context, next) {
+  if (!url.endsWith('.ts')) return next(url,context);
+  loaded.push(url);
+  const source = stripTypeScriptTypes(readFileSync(new URL(url),'utf8'),{sourceUrl:url});
+  return {format:'module',source,shortCircuit:true};
+}});
+const {answer} = await import('./calc.ts');
+assert.equal(answer,42);
+assert.equal(loaded.length,2);
+reg.deregister();
+console.log('ok');
+"#).unwrap();
+    assert_eq!(run(&dir, &["--no-warnings", "--no-strip-types", "hook.mjs"], None), "ok\n");
+}

@@ -486,7 +486,7 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool, source_loader: bool) -> St
                 }
             }
             "node:module" => {
-                exports.extend(["registerHooks", "constants", "enableCompileCache",
+                exports.extend(["registerHooks", "stripTypeScriptTypes", "constants", "enableCompileCache",
                     "getCompileCacheDir", "flushCompileCache"]);
                 if cfg!(feature = "workers") {
                     exports.push("register");
