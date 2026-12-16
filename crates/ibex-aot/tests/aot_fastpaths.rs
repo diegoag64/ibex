@@ -1269,6 +1269,7 @@ fn check_stepped(ibc: &[u8], name: &str, ubsan: bool) {
     for (step, stress) in [
         (None, false),
         (Some("1"), false),
+        (Some("3"), true),
         (Some("17"), false),
         (Some("17"), true),
     ] {
@@ -1379,4 +1380,42 @@ fn numeric_indexed_append_respects_integrity_and_inherited_setters() {
         if (b.length !== 4 || b.saved !== 9) throw 4;
     "#);
     check_stepped(&ibc, "numeric-append-guards", true);
+}
+
+#[test]
+fn indexed_loops_replay_only_uncommitted_iterations() {
+    let ibc = compile_js(r#"
+function indirect(a,b,p,n) {
+  for (let i=1;i<=n;++i) {
+    let v=b[++p];
+    if (v<0) v=0;
+    a[p]=a[v]+a[p];
+  }
+  return p+"|"+a.join(",");
+}
+for (const key of [NaN,-0,0.25,Infinity,4294967296,1]) {
+  print(indirect(new Float64Array([1,2,3,4]),new Float64Array([1,0,key,2]),-1,4));
+}
+// Packed doubles, aliased storage and a short input must retain scalar semantics.
+print(indirect([1.25,2.25,3.25,4.25],[0,0,1,0],-1,4));
+let alias = new Float64Array([1,0,2,1]);
+print(indirect(alias,alias,-1,4));
+print(indirect(new Float64Array(4),new Float64Array([0,1,2]),-1,4));
+// A fallible read after a write precludes replay, even when its result is dead.
+function afterStore(a,b,n) {
+  for (let i=1;i<=n;++i) {
+    let v=a[i];
+    if (v<0) v=0;
+    a[i]=v+1;
+    v=b[i];
+  }
+  return a.join(",");
+}
+let reads = 0;
+const b = {get 1() { ++reads; return 0; }};
+print(afterStore(new Float64Array([1,2,3]),b,2), reads);
+"#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches("/* indexed array loop */").count(), 1);
+    check_stepped(&ibc, "indexed", true);
 }
