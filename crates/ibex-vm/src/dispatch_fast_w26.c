@@ -340,6 +340,15 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
     return 1;
 }
 
+/* @ref LLP 0032.004#2.2 — SameValueZero for a numeric search key.
+ * Small integers cannot be NaN. Only a boxed double needs the NaN test. */
+IBEX_ALWAYS_INLINE int coll_number_eq(const uint8_t *cage, uint32_t sv, double key) {
+    if ((sv & STAG_MASK) == STAG_SMI) return (double)((int32_t)sv >> 3) == key;
+    if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE) return 0;
+    double d = u64_to_f64(unpack_sv(cage, sv));
+    return key == d || (key != key && d != d);
+}
+
 /* Lean 6-arg fast-path lookup for `Map.get(211)` / `Map.has(213)` / `Set.has(222)`.
  * Passing `(bid << 16) | slow_argc` packs 7 logical args into 6 register args so
  * `ibex_try_call_native_fast` emits a zero-frame tail-call `jmp` (zero stack arg)! */
@@ -379,6 +388,8 @@ int ibex_try_coll_lookup_fast(
     const uint32_t *eslots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
     uint32_t stride = (bid == BID_SET_HAS) ? 1u : 2u;
     if (__builtin_expect((kv & PTAG_MASK) == PTAG_STRING, 1)) {
+        /* Keep the packed identity check in the probe loop even when
+         * the compiler outlines the string contents comparison. */
         uint32_t koff = (uint32_t)kv;
         uint8_t *ks = cage + koff;
         uint32_t kmeta; memcpy(&kmeta, ks, 4);
@@ -410,7 +421,9 @@ int ibex_try_coll_lookup_fast(
                         uint32_t eidx = (uint32_t)((int32_t)b >> 3);
                         uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
                         if (e_ok) {
-                            int eq = str_key_eq_1b(vm, cage, eslots[eidx], koff, kd, klen, &fallback);
+                            uint32_t sv = eslots[eidx];
+                            int eq = sv == (koff | STAG_STRING) ||
+                                str_key_eq_1b(vm, cage, sv, koff, kd, klen, &fallback);
                             if (fallback) break;
                             if (eq) {
                                 *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
@@ -428,7 +441,9 @@ int ibex_try_coll_lookup_fast(
         } else if (elen <= 16u) {
             int fallback = 0;
             for (uint32_t _i = 0u; _i + stride <= elen; _i += stride) {
-                int eq = str_key_eq_1b(vm, cage, eslots[_i], koff, kd, klen, &fallback);
+                uint32_t sv = eslots[_i];
+                int eq = sv == (koff | STAG_STRING) ||
+                    str_key_eq_1b(vm, cage, sv, koff, kd, klen, &fallback);
                 if (fallback) break;
                 if (eq) {
                     *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
@@ -475,16 +490,9 @@ int ibex_try_coll_lookup_fast(
                         uint32_t eidx = (uint32_t)((int32_t)b >> 3);
                         uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
                         if (e_ok) {
-                            uint32_t sv_k = eslots[eidx];
-                            if (sv_k != SV_EMPTY) {
-                                uint64_t ev = unpack_sv(cage, sv_k);
-                                if (ev < FIRST_TAG_BITS) {
-                                    double ed = u64_to_f64(ev);
-                                    if (k_nan ? (ed != ed) : (ed == kd)) {
-                                        *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
-                                        return 1;
-                                    }
-                                }
+                            if (coll_number_eq(cage, eslots[eidx], kd)) {
+                                *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
+                                return 1;
                             }
                         }
                     }
@@ -495,16 +503,9 @@ int ibex_try_coll_lookup_fast(
             }
         } else if (elen <= 16u) {
             for (uint32_t _i = 0u; _i + stride <= elen; _i += stride) {
-                uint32_t sv_k = eslots[_i];
-                if (sv_k != SV_EMPTY) {
-                    uint64_t ev = unpack_sv(cage, sv_k);
-                    if (ev < FIRST_TAG_BITS) {
-                        double ed = u64_to_f64(ev);
-                        if (k_nan ? (ed != ed) : (ed == kd)) {
-                            *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
-                            return 1;
-                        }
-                    }
+                if (coll_number_eq(cage, eslots[_i], kd)) {
+                    *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
+                    return 1;
                 }
             }
             *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
