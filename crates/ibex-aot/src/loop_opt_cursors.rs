@@ -452,7 +452,7 @@ fn analyze_accesses(
     })
 }
 
-fn emit_array_guard(out: &mut String, r: u8, is_written: bool, checked: bool) {
+pub(crate) fn emit_array_guard(out: &mut String, r: u8, is_written: bool, checked: bool) {
     let ptr_ty = if is_written {
         "uint8_t *"
     } else {
