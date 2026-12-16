@@ -9,6 +9,8 @@ mod record_loop;
 mod fields;
 #[path = "loop_opt_indexed.rs"]
 mod indexed;
+#[path = "method_copy.rs"]
+mod method_copy;
 #[path = "method_loop.rs"]
 mod method_loop;
 use record_loop::emit_rows;

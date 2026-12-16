@@ -309,6 +309,7 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
     let mut calls = String::new();
     let prefix = ctx.prefix;
     let cost = len.len() + get.len() + 1;
+    let mut copy = None;
     let mut count = 0;
     for &id in candidates(ctx, action) {
         let Some(fa) = &ctx.module.analyses[id as usize] else {
@@ -324,6 +325,9 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
         {
             continue;
         }
+        if copy.is_none() {
+            copy = super::method_copy::emit(ctx, fa, ic, cost);
+        }
         if !ctx.module.dispatch_leaf_set.contains(&id) || !preserves_view(fa) {
             continue;
         }
@@ -337,9 +341,10 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
           _wrapped = {prefix}_fast_leaf_{id}(vm, cage, (uint32_t)_cp_cv, vm->funcs[{id}u].ics, _cp_ov, ETAG_UNDEFINED, ETAG_UNDEFINED, ETAG_UNDEFINED, &_unused);
         }} while (0);");
     }
-    if count == 0 {
+    if count == 0 && copy.is_none() {
         return None;
     }
+    let copy = copy.unwrap_or_default();
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -359,7 +364,7 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
         if (_len > rd_u32(cage + _st + OFF_SVA_LEN)) break;
         uint32_t _i = (uint32_t)_start;
         for (; _i < _len && budget > {cost}u + 1u; ++_i) {{
-            uint32_t _sv = rd_u32(cage + _st + OFF_SVA_SLOTS + (size_t)_i * 4u);
+{copy}            uint32_t _sv = rd_u32(cage + _st + OFF_SVA_SLOTS + (size_t)_i * 4u);
             if (!_sv || (_sv & STAG_MASK) != STAG_OBJECT) break;
             uint64_t _cp_ov = PTAG_OBJECT | (uint64_t)_sv, _cp_cv;
             if (!aot_get_callee(vm, cage, _cp_ov, {action}u, &ics[{ic}u], &_cp_cv)) break;
