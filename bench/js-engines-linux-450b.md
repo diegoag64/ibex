@@ -510,6 +510,59 @@ The final three rows use the [additional application runner](run.mjs) with 36 pr
 | Bun | 1.221 | 1.209 | 1.217 | 1.209 | 1.219 | 1.213 |
 | Node | 1.991 | 1.957 | 1.964 | 1.964 | 1.960 | 1.960 |
 
+### Short JSON records on the 450b
+
+The paired measurements in [LLP 0032.009 §44](../llp/0032.009-jit-measurements-from-stage53.research.md#44-short-json-records-at-native-call-entry-2026-12-16) use the ordinary JIT. For the peer comparison we ran the opt-in BOLT release. Training used the same 26 canonical workloads as the preceding run.
+
+On [097012bb](https://github.com/expo/ibex/commit/097012bbcdd86a25135bd6619e0b265977efefaa), the BOLT build of Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **5 of 8** V8-v7 medians with simultaneous runs and **5 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
+
+We kept the [V8-v7 driver](v8-v7.mjs), bytecode and runtime flags from the preceding comparison. Each of six simultaneous rounds assigned each engine a separate pair of physical cores. We then ran three more rounds with one engine at a time.
+
+Higher scores are better. The two score columns give medians in **Ibex / Bun / Node** order. The win columns count rounds where Ibex beat both peers.
+
+| V8-v7 | Simultaneous | Wins | Sequential | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 50,979.5 / 43,938.5 / 36,209 | 6/6 | 52,053 / 46,196 / 36,276 | 3/3 |
+| DeltaBlue | 93,441.5 / 56,220.5 / 88,085.5 | 6/6 | 95,633 / 62,878 / 91,349 | 2/3 |
+| Crypto | 57,692 / 50,973.5 / 46,149.5 | 6/6 | 58,703 / 52,033 / 47,172 | 3/3 |
+| RayTrace | 70,854 / 95,570 / 95,126 | 0/6 | 75,553 / 109,444 / 102,192 | 0/3 |
+| EarleyBoyer | 51,159.5 / 56,805.5 / 66,843.5 | 0/6 | 53,805 / 69,163 / 70,244 | 0/3 |
+| RegExp | 16,547 / 14,501.5 / 9,789.5 | 6/6 | 16,984 / 16,124 / 10,424 | 3/3 |
+| Splay | 36,074 / 20,080.5 / 36,471 | 3/6 | 38,928 / 25,466 / 39,776 | 2/3 |
+| NavierStokes | 66,969.5 / 41,670.5 / 46,848 | 5/6 | 67,819 / 42,442 / 47,340 | 3/3 |
+
+Ibex trailed both peers in all nine RayTrace and EarleyBoyer rounds. Splay changed leaders across runs. Node's median was 1.1% higher with simultaneous runs and 2.2% higher with sequential runs. Ibex won five of nine individual Splay rounds. Its fixed-work CPU change against the parent was +0.10% (95% interval −0.32% to +0.69%). The two comparisons measure different quantities.
+
+The [application runner](real-apps.mjs) rotated 48 fresh processes per engine and application with normal CPU scheduling. All answers matched. Ibex beat both peers on **0 of 10** execution medians and **7 of 10** wall medians. Against Node, Ibex had 8 wins and 0 ties on execution time. Bun led on 8 of 10. Wall time includes startup. Ibex loads precompiled bytecode. Node and Bun load JavaScript. These timings exclude bundling and bytecode compilation.
+
+The final three rows use the [additional application runner](run.mjs) with 36 processes per engine per application. Execution is per iteration. Wall time covers two warmups and eight timed iterations in a single process. Every answer matched. Ibex led both peers on 1 of 3 execution medians. All times are medians in milliseconds, again in **Ibex / Bun / Node** order. Lower is better.
+
+| Application | Execution (ms) | Process wall (ms) |
+| --- | ---: | ---: |
+| react-tsx-native | 14.0 / 13.0 / 30.0 | 21.8 / 26.7 / 63.0 |
+| react-dom-ssr | 39.0 / 31.0 / 40.0 | 51.1 / 55.5 / 82.3 |
+| edge-api-hono | 9.0 / 9.0 / 13.0 | 15.8 / 21.4 / 45.2 |
+| graphql-engine | 48.0 / 46.0 / 51.0 | 62.7 / 75.0 / 103.1 |
+| search-etl-minisearch | 46.0 / 42.0 / 57.0 | 54.5 / 58.2 / 95.2 |
+| css-linter-postcss | 32.0 / 22.0 / 31.0 | 41.0 / 38.1 / 67.8 |
+| prettier-format-js | 120.0 / 99.0 / 98.0 | 138.6 / 136.3 / 158.5 |
+| async-sse-pipeline | 9.0 / 6.0 / 10.0 | 16.9 / 19.1 / 45.2 |
+| protocols-msgpack-xml-csv | 55.0 / 38.0 / 57.0 | 65.5 / 56.6 / 97.2 |
+| spatial-delaunay-rbush | 28.0 / 22.0 / 34.0 | 34.1 / 34.8 / 66.7 |
+| exact3-shop-page | 0.624 / 0.453 / 0.764 | 11.52 / 16.43 / 40.99 |
+| server-access-log | 1.165 / 1.215 / 1.996 | 20.26 / 25.93 / 59.01 |
+| server-position-feed | 2.573 / 2.058 / 1.806 | 32.67 / 34.23 / 55.91 |
+
+On the access log, Ibex had the lowest median in one of six repeats in the preceding study. Here it took 3.1–5.0% less execution time than Bun and 40.5–41.4% less than Node across the six repeats. We used 36 processes per engine per run. Each run started with a different permutation of the three engines and rotated that order between samples. Ibex had the fastest median in 6 of six runs. Values below are milliseconds per iteration.
+
+| Engine | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Run 6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ibex JIT | 1.210 | 1.203 | 1.206 | 1.195 | 1.204 | 1.209 |
+| Bun | 1.261 | 1.254 | 1.270 | 1.233 | 1.245 | 1.250 |
+| Node | 2.058 | 2.041 | 2.059 | 2.007 | 2.037 | 2.038 |
+
+While these runs were in progress, [3156ce02](https://github.com/expo/ibex/commit/3156ce02b3bb45cdf139f1452e2d2f2cfa47336a) brought in the macOS arm64 capture change. We compiled the affected dispatcher with Clang 18 on the 450b before and after the merge. The Linux object files matched byte for byte with the JIT enabled and disabled.
+
 ### Earlier startup measurements on the 450b
 
 The [startup change at 925b31fd](../llp/0032.009-jit-measurements-from-stage53.research.md#41-when-the-jit-rarely-produces-native-code-at-startup-2026-12-16) delays further compilation on Unix x86-64 if the JIT has produced fewer than two native entries or regions after 16 attempts. Hono used **2.82% less process CPU time** in 165 paired groups against two copies of the previous release (95% interval −3.03% to −2.58%). Hono’s median execution time rounded to 10 ms for all three binaries. Neither the ten applications nor the eight fixed V8-v7 cases showed a clear change in total CPU time.
