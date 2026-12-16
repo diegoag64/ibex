@@ -1253,7 +1253,7 @@ fn builtin_function_has_instance(vm: &mut Vm, this: Value, v: Value) -> Result<V
     let p_val = get_prop_result(vm, ctor, vm.wk.prototype, None).inspect_err(|_| vm.pop_roots(r_v))?;
     if !p_val.is_object() {
         vm.pop_roots(r_v);
-        return Err(vm.make_type_error("Function has non-object prototype in instanceof check"));
+        return Err(crate::object_es2024::invalid_instanceof_prototype(vm, p_val));
     }
     let r_target = vm.push_root(p_val);
     let mut cur = vm.root_at(r_v);

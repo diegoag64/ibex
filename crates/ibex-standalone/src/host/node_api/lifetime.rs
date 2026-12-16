@@ -195,6 +195,100 @@ pub(in crate::host) fn owns_external(vm: &Vm, value: Value) -> bool {
     })
 }
 
+// @ref LLP 0019.003#61-native-addons — one private WeakMap per VM keeps
+// tags visible to every addon without adding properties or retaining keys.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TypeTag {
+    lower: u64,
+    upper: u64,
+}
+
+impl TypeTag {
+    fn number(self) -> ibex_vm::bigint::BigIntVal {
+        if self.upper == 0 {
+            return ibex_vm::bigint::BigIntVal::from_u64(self.lower);
+        }
+        let mut limbs = vec![self.lower as u32, (self.lower >> 32) as u32, self.upper as u32];
+        if self.upper >> 32 != 0 {
+            limbs.push((self.upper >> 32) as u32);
+        }
+        ibex_vm::bigint::BigIntVal { neg: false, limbs }
+    }
+}
+
+fn tags(vm: &Vm) -> Option<ibex_value::HeapPtr32> {
+    let host = crate::host::native_state::NativeState::get(vm)?.addons.as_ref()?;
+    vm.read_host_root(host.type_tags.as_ref()?)?.as_ptr()
+}
+
+fn tag_object(env: *const Env, obj: Raw, tag: *const TypeTag, check: Option<*mut bool>) -> Status {
+    use ibex_vm::{bigint, collections};
+    with_frame(env, |f| {
+        let (Some(value), Some(tag)) = (f.get(obj), unsafe { tag.as_ref() }.copied()) else {
+            return INVALID;
+        };
+        if value.is_undefined() || value.is_null() {
+            let err = f.scope.vm().make_type_error("Cannot convert undefined or null to object");
+            return f.finish(Err(err), ptr::null_mut());
+        }
+        // Boxing other primitives produces a fresh, unobservable target.
+        let vm = f.scope.vm_ref();
+        let table = tags(vm);
+        let stored = table.and_then(|t| collections::map_get(vm, t, value));
+        if let Some(out) = check {
+            let matches = stored.is_some_and(|n| {
+                n.is_bigint() && bigint::read_bigint(vm, n.as_ptr().unwrap()) == tag.number()
+            });
+            unsafe { out.write(matches) };
+            return OK;
+        }
+        if stored.is_some() {
+            return INVALID;
+        }
+        if !value.is_object() {
+            return OK;
+        }
+        if table.is_none() {
+            let vm = f.scope.vm();
+            let Ok(ptr) = collections::alloc_collection(vm, CellKind::WeakMap, ibex_value::HeapPtr32::NULL) else {
+                return FAILED;
+            };
+            let root = vm.pin_host_root(Value::from_object(ptr), 0);
+            host(vm).unwrap().type_tags = Some(root);
+        }
+        // Either allocation can move both the table and the object.
+        let Ok(number) = bigint::alloc_bigint(f.scope.vm(), &tag.number()) else {
+            return FAILED;
+        };
+        let key = f.get(obj).unwrap();
+        let vm = f.scope.vm();
+        let Some(table) = tags(vm) else { return FAILED };
+        match collections::map_set(vm, table, key, number, true) {
+            Ok(()) => OK,
+            Err(_) => FAILED,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_type_tag_object(env: *const Env, obj: Raw, tag: *const TypeTag) -> Status {
+    tag_object(env, obj, tag, None)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_check_object_type_tag(
+    env: *const Env,
+    obj: Raw,
+    tag: *const TypeTag,
+    out: *mut bool,
+) -> Status {
+    if out.is_null() {
+        return INVALID;
+    }
+    tag_object(env, obj, tag, Some(out))
+}
+
 // A napi_wrap result and its binding have independent lifetimes. The caller
 // can remove the wrap or delete the reference without invalidating the other.
 fn bind(

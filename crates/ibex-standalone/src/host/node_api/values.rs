@@ -636,6 +636,47 @@ unsafe extern "C" fn napi_coerce_to_object(env: *const Env, value: Raw, out: *mu
     })
 }
 
+// @ref LLP 0019.003#61-native-addons — Node requires a function even
+// when a non-callable object defines its own Symbol.hasInstance.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_instanceof(
+    env: *const Env,
+    value: Raw,
+    constructor: Raw,
+    out: *mut bool,
+) -> Status {
+    with_frame(env, |f| {
+        let (Some(lhs), Some(rhs)) = (f.get(value), f.get(constructor)) else {
+            return INVALID;
+        };
+        if out.is_null() {
+            return INVALID;
+        }
+        if rhs.is_undefined() || rhs.is_null() {
+            let err = f.scope.vm().make_type_error("Cannot convert undefined or null to object");
+            f.finish(Err(err), ptr::null_mut());
+            return OBJECT;
+        }
+        if !ibex_vm::proxy::is_callable(f.scope.vm_ref(), rhs) {
+            let err = f.scope.vm().make_type_error("Constructor must be a function");
+            if raise(f, err, Some("ERR_NAPI_CONS_FUNCTION")) != OK {
+                return FAILED;
+            }
+            return 5; // napi_function_expected
+        }
+        match ibex_vm::object_es2024::es2024_instanceof(f.scope.vm(), lhs, rhs) {
+            Ok(result) => {
+                unsafe { out.write(result) };
+                OK
+            }
+            Err(err) => {
+                f.finish(Err(err), ptr::null_mut());
+                FAILED
+            }
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_strict_equals(
     env: *const Env,
@@ -745,18 +786,56 @@ unsafe extern "C" fn napi_has_property(
     if out.is_null() {
         return INVALID;
     }
-    with_key(
-        env,
-        object,
-        key,
-        |f, obj, atom| match ibex_vm::object_es2024::has_prop_result(f.scope.vm(), obj, atom) {
-            Ok(has) => {
-                unsafe { out.write(has) };
-                OK
-            }
-            Err(e) => f.finish(Err(e), ptr::null_mut()),
-        },
-    )
+    with_key(env, object, key, |f, obj, atom| has_property(f, obj, atom, out))
+}
+
+fn has_property(f: &mut Frame<'_>, obj: Value, atom: u32, out: *mut bool) -> Status {
+    match ibex_vm::object_es2024::has_prop_result(f.scope.vm(), obj, atom) {
+        Ok(has) => {
+            unsafe { out.write(has) };
+            OK
+        }
+        Err(e) => f.finish(Err(e), ptr::null_mut()),
+    }
+}
+
+fn has_key(env: *const Env, object: Raw, key: &str, out: *mut bool) -> Status {
+    if out.is_null() {
+        return INVALID;
+    }
+    with_frame(env, |f| {
+        let Some(value) = f.get(object) else { return INVALID };
+        let atom = f.scope.vm().roots.atoms.intern(key);
+        match ibex_vm::es2024_ops::to_object(f.scope.vm(), value) {
+            Ok(obj) => has_property(f, obj, atom, out),
+            Err(err) => f.finish(Err(err), ptr::null_mut()),
+        }
+    })
+}
+
+// @ref LLP 0019.003#61-native-addons — a native option check can see
+// inherited fields and proxy traps without invoking an accessor.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_has_named_property(
+    env: *const Env,
+    object: Raw,
+    name: *const c_char,
+    out: *mut bool,
+) -> Status {
+    let Some(key) = utf8(name, usize::MAX) else {
+        return INVALID;
+    };
+    has_key(env, object, &key, out)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_has_element(
+    env: *const Env,
+    object: Raw,
+    index: u32,
+    out: *mut bool,
+) -> Status {
+    has_key(env, object, &index.to_string(), out)
 }
 
 #[unsafe(no_mangle)]

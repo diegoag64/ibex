@@ -132,6 +132,7 @@ pub(super) struct Host {
     callbacks: HashMap<usize, threadsafe::CallbackQueue>,
     functions: Vec<Function>,
     environments: Vec<Rc<Env>>,
+    type_tags: Option<ibex_vm::HostRoot>,
     libraries: HashMap<PathBuf, Library>,
 }
 
@@ -865,30 +866,33 @@ fn throw_error(
         return INVALID;
     };
     with_frame(env, |frame| {
-        let vm = frame.scope.vm();
         let error = if type_error {
-            vm.make_type_error(&message)
+            frame.scope.vm().make_type_error(&message)
         } else {
-            throw_io(vm, &message)
+            throw_io(frame.scope.vm(), &message)
         };
-        if !error.is_object() {
+        raise(frame, error, utf8(code, usize::MAX).as_deref())
+    })
+}
+
+fn raise(frame: &mut Frame<'_>, error: Value, code: Option<&str>) -> Status {
+    if !error.is_object() {
+        return FAILED;
+    }
+    let h = frame.scope.root(error);
+    if let Some(code) = code {
+        let Ok(value) = alloc_str_val(frame.scope.vm(), code) else {
+            return FAILED;
+        };
+        let object = frame.scope.get(h);
+        let vm = frame.scope.vm();
+        let atom = vm.roots.atoms.intern("code");
+        if put_prop_with_ic(vm, object, atom, value, None).is_err() {
             return FAILED;
         }
-        let h = frame.scope.root(error);
-        if let Some(code) = utf8(code, usize::MAX) {
-            let Ok(value) = alloc_str_val(frame.scope.vm(), &code) else {
-                return FAILED;
-            };
-            let object = frame.scope.get(h);
-            let vm = frame.scope.vm();
-            let atom = vm.roots.atoms.intern("code");
-            if put_prop_with_ic(vm, object, atom, value, None).is_err() {
-                return FAILED;
-            }
-        }
-        frame.exception = Some(h);
-        OK
-    })
+    }
+    frame.exception = Some(h);
+    OK
 }
 
 #[unsafe(no_mangle)]

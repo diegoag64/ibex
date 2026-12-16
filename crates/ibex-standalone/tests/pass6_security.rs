@@ -8,14 +8,11 @@
 //! - `vfs::EmbeddedVfs::decode_bundle` rejects `file_count > MAX_VFS_FILES`
 //! - `stubs_fetch::verify_sha256_manifest` rejects symlinks and path traversal entries
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
+use flate2::{Compression, write::GzEncoder};
 use ibex_compile::{CompileOptions, compile_source};
-use ibex_standalone::cli_host::install_cli_host;
-use ibex_standalone::vfs::EmbeddedVfs;
+use ibex_standalone::{cli_host::install_cli_host, vfs::EmbeddedVfs};
 use ibex_vm::{Vm, VmConfig};
-use std::fs;
-use std::io::Write;
+use std::{fs, io::Write};
 
 fn run_cli_js(src: &str) -> String {
     let ibc = compile_source(
@@ -272,6 +269,35 @@ fn pass6_stubs_manifest_rejects_symlink_targets() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+// openpty has no atomic close-on-exec option. Keep the snapshot child
+// from inheriting a terminal between openpty and setting FD_CLOEXEC.
+#[cfg(unix)]
+static PTY_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn open_test_pty(mut size: Option<libc::winsize>) -> (fs::File, fs::File) {
+    use std::os::fd::FromRawFd;
+    let _guard = PTY_SETUP.lock().unwrap();
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: Both descriptor slots and the optional size outlive openpty.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            size.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: Each new descriptor has one owner, including on failure below.
+    let pair = unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+    for fd in [master, slave] {
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+    }
+    pair
+}
+
 #[cfg(unix)]
 #[test]
 fn pass8_standalone_child_kill_spawnsync_pipes_and_tty_restore() {
@@ -331,19 +357,9 @@ globalThis.__p6_out = [
     .expect("compile raw_throw failed");
     fs::write(&ibc_path, ibc).unwrap();
 
-    let mut master_fd: libc::c_int = -1;
-    let mut slave_fd: libc::c_int = -1;
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(rc, 0, "openpty failed");
-
+    use std::os::fd::AsRawFd;
+    let (_master, slave) = open_test_pty(None);
+    let slave_fd = slave.as_raw_fd();
     let mut before: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut before) }, 0);
     before.c_lflag |= libc::ECHO | libc::ICANON;
@@ -353,11 +369,9 @@ globalThis.__p6_out = [
     );
 
     let stub_bin = env!("CARGO_BIN_EXE_ibex-stub");
-    let slave_for_stdin =
-        unsafe { <Stdio as std::os::unix::io::FromRawFd>::from_raw_fd(libc::dup(slave_fd)) };
     let status = Command::new(stub_bin)
         .arg(&ibc_path)
-        .stdin(slave_for_stdin)
+        .stdin(slave.try_clone().unwrap())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -366,10 +380,6 @@ globalThis.__p6_out = [
 
     let mut after: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut after) }, 0);
-    unsafe {
-        libc::close(slave_fd);
-        libc::close(master_fd);
-    }
     let _ = fs::remove_dir_all(&tmp);
     assert_ne!(
         after.c_lflag & libc::ECHO,
@@ -516,6 +526,7 @@ if (!globalThis.__ibex_snapshotting) main();
 "#,
     )
     .unwrap();
+    let guard = PTY_SETUP.lock().unwrap();
     let build = Command::new(binary)
         .args([
             "build",
@@ -532,6 +543,7 @@ if (!globalThis.__ibex_snapshotting) main();
         .arg(&exe)
         .output()
         .unwrap();
+    drop(guard);
     assert!(build.status.success(), "{build:?}");
     let mut source = Command::new(binary);
     source.arg(&file);
@@ -953,6 +965,10 @@ stream.once("end", () => {
     );
     assert_eq!(out, "file0,file1 IBEX!");
 }
+
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+#[path = "pass6_security/brands.rs"]
+mod brands;
 
 #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
 fn build_addon(dir: &std::path::Path, source: &str, output: &str) {
@@ -1447,29 +1463,14 @@ process.nextTick(() => {globalThis.__p6_out = [...checks, callbacks, out.join(""
 #[cfg(all(unix, feature = "builder"))]
 #[test]
 fn terminal_streams_follow_the_attached_descriptors() {
-    use std::os::fd::FromRawFd;
     use std::process::Command;
 
-    let (mut master, mut slave) = (-1, -1);
-    let mut size = libc::winsize {
+    let (_master, slave) = open_test_pty(Some(libc::winsize {
         ws_row: 39,
         ws_col: 113,
         ws_xpixel: 0,
         ws_ypixel: 0,
-    };
-    // SAFETY: Both fd slots and the window size remain live through openpty.
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    };
-    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-    // SAFETY: Each successful openpty descriptor has exactly one owner.
-    let (_master, slave) = unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+    }));
     let output = Command::new(env!("CARGO_BIN_EXE_ibex"))
         .stdin(slave.try_clone().unwrap())
         .stdout(slave)
