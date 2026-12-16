@@ -13,6 +13,9 @@ use crate::loop_opt::emit_unboxed_body;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+#[path = "loop_opt_words.rs"]
+mod words;
+
 #[derive(Clone, Copy)]
 enum Bound {
     TopRegister {
@@ -621,6 +624,7 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
     }
     out.push_str("        uint32_t _i = 0u;\n");
     if checked {
+        words::emit(out, plan, cursors, saved);
         // Keep bailouts out of the dense double loop so the C compiler can
         // vectorize non-overlapping arrays while preserving alias order.
         out.push_str("        if (1");

@@ -243,3 +243,131 @@ fn typed_word_arithmetic_matches_interpreter_across_chunk_exits() {
     assert_eq!(c.matches("bitwise typed transform").count(), 12);
     check_stepped(&ibc, "typed-words", true);
 }
+
+#[test]
+fn dense_word_loops_restore_the_last_completed_iteration() {
+    let ibc = compile_js(
+        r#"
+        function mix(a,b,i,j,n,k,c) {
+            while (--n >= 0) {
+                let p = (a[i++] & 4095) * k + b[j] + c;
+                c = p >>> 12;
+                b[j++] = p & 4095;
+            }
+            return [i,j,n,c,b.join(",")].join("/");
+        }
+        // Exactly INT32_MAX is safe even for signed right shift.
+        function edge(a,i,n) {
+            while (--n >= 0) {
+                let x = (a[i] & 1) * 2147483647;
+                a[i++] = x >> 31;
+            }
+            return a.join(",");
+        }
+        let out = [];
+        for (let x of [0,268435455,268435456,-1,-0,1.5,NaN,Infinity]) {
+            for (let k of [65535,65536,-1,1.25]) {
+                let a = [4095,3,7,9,13,19];
+                let b = [1,2,x,4,5,6];
+                out.push(mix(a,b,0,0,6,k,1073741823));
+            }
+        }
+        let a = [4095,3,7,9,13,19];
+        out.push(mix(a,a,0,1,5,2017,4));
+        out.push(mix(a,a,1,0,5,2017,1073741824));
+        out.push(edge(a,0,6));
+        // A guaranteed double backing. A miss in the second read must not
+        // advance either cursor or overwrite the carry for that iteration.
+        for (let bad of [0,1,3,5]) {
+            let b = new Float64Array([1,2,3,4,5,6]);
+            b[bad] = -100000.5;
+            out.push(mix(a,b,0,0,6,9,0));
+        }
+        print(out.join("|"));
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(c.matches("bounded integer arithmetic").count(), 2);
+    check_stepped(&ibc, "dense-words", true);
+}
+
+#[test]
+fn dense_word_loops_reject_overflow_and_non_inductive_carries() {
+    for expr in [
+        "((a[i] & 3) * 1073741824) >> 31",
+        "(((a[i] & 1) * 2) << 30) >> 31",
+        "((a[i] & 1) * 3 >> 1) + c",
+        "((a[i] & 1) * 3 >> 1) + i",
+    ] {
+        let ibc = compile_js(&format!(
+            "function f(a,i,n,c) {{ while (--n >= 0) {{ c = {expr}; a[i++] = c; }} return c; }}
+             print(f([3,1,2],0,3,1073741823));"
+        ));
+        let c = ibex_aot::emit_c_module(&ibc).unwrap();
+        assert!(c.contains("unit-stride affine array loop"), "{expr}");
+        assert!(!c.contains("bounded integer arithmetic"), "{expr}");
+    }
+}
+
+#[test]
+fn dense_word_loops_do_not_narrow_the_trip_limit() {
+    let ibc = compile_js(
+        r#"
+        function scale(a,i,n,k,c) {
+            n = n | 0;
+            for (let t = 0; t < n; t++) {
+                let p = (a[i] & 4095) * k + c;
+                c = p >>> 12;
+                a[i++] = p & 4095;
+            }
+            return [i,c,a[0],a[1],a[n-1]].join(",");
+        }
+        let d = new Float64Array(65537);
+        d[0] = 4095; d[1] = -9; d[65536] = 5;
+        print(scale(d,0,d.length,17,7));
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let chunk = c.split_once("bounded integer arithmetic").unwrap().1;
+    let guards = chunk.split_once("for (; _i < _count;").unwrap().0;
+    assert_eq!(guards.matches("65535.0").count(), 1);
+    check_stepped(&ibc, "dense-word-limit", true);
+}
+
+#[test]
+fn dense_word_stores_stop_before_holes_and_unencodable_results() {
+    let ibc = compile_js(
+        r#"
+        function scale(a,b,i,j,n,c) {
+            while (--n >= 0) {
+                let p = (a[i++] & 16383) * 32768 + c;
+                c = p >>> 15;
+                b[j++] = p;
+            }
+            return [i,j,c,b.join(",")].join("/");
+        }
+        let hits = 0;
+        let proto = Object.create(Array.prototype);
+        Object.defineProperty(proto, 3, {
+            set(v) { hits += v; },
+            get() { return 73; }
+        });
+        for (let x of [3,8192,-1,1.5,undefined]) {
+            let a = new Array(6), b = new Array(6);
+            for (let i=0; i<6; i++) { a[i] = i+1; b[i] = 0; }
+            a[2] = x;
+            print(scale(a,b,0,0,6,9));
+            delete b[3];
+            Object.setPrototypeOf(b,proto);
+            print(scale(a,b,0,0,6,9),hits);
+            print(scale(a,a,0,1,5,7));
+        }
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let chunk = c.split_once("bounded integer arithmetic").unwrap().1;
+    let words = chunk.split_once("} while (0);").unwrap().0;
+    assert!(words.contains("old == SV_EMPTY"));
+    assert!(words.contains("<< 3) | STAG_SMI"));
+    check_stepped(&ibc, "dense-word-stores", true);
+}
