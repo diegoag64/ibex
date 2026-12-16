@@ -626,6 +626,13 @@ impl<'a> X64Asm<'a> {
         self.buf.emit_u8(imm);
     }
 
+    // BTC r64, 63 toggles the sign. BTR r64, 63 clears it.
+    pub(super) fn float_sign(&mut self, dst: Gpr, toggle: bool) {
+        self.rex(true, 0, 0, self.gpr_code(dst));
+        let op = if toggle { 0xf8 } else { 0xf0 };
+        self.buf.emit_bytes(&[0x0f, 0xba, op | self.gpr_lo(dst), 63]);
+    }
+
     pub fn ror_imm(&mut self, dst: Gpr, imm: u8) {
         self.rex(true, 0, 0, self.gpr_code(dst));
         self.buf.emit_u8(0xC1);
@@ -1156,7 +1163,7 @@ impl<'a> X64Asm<'a> {
 
     // CVTSI2SD preserves the upper lane. Our scalar values never use
     // it, so break the dependency on the previous iteration's result.
-    fn clear_xmm(&mut self, dst: Xmm) {
+    pub(super) fn clear_xmm(&mut self, dst: Xmm) {
         self.rex(false, dst as u8, 0, dst as u8);
         self.buf.emit_bytes(&[0x0F, 0x57]); // xorps dst, dst
         self.buf.emit_u8(0xC0 | (((dst as u8) & 7) << 3) | ((dst as u8) & 7));

@@ -213,6 +213,16 @@ pub(super) fn sample(vm: &Vm, module: u32, h: &HirFunction, ins: &[InstId]) -> O
     })
 }
 
+impl X64Emitter<'_> {
+    // @ref LLP 0032.002#2.4 — both projections have passed all guards.
+    // The scratch slots are private until the inlined arithmetic finishes.
+    pub(in super::super) fn load_projected_float(&mut self, dst: ValId, offset: i32) {
+        let reg = self.float_target(dst, self.buf.record_fp[0]);
+        X64Asm::new(&mut self.buf).movsd_rm(reg, Gpr::Rbp, offset);
+        self.store_fp(dst, reg);
+    }
+}
+
 impl Project {
     pub(super) fn emit(
         self,
@@ -220,7 +230,6 @@ impl Project {
         first: &HirInst,
         rest: &[InstId],
     ) -> Result<Option<usize>, String> {
-        let [fp0, _] = e.buf.record_fp;
         let HirOp::Call {
             callee, ref args, ..
         } = first.op
@@ -256,12 +265,7 @@ impl Project {
             match inst.op {
                 HirOp::LoadObjSlotF64 { obj, slot, .. } => {
                     let offset = if obj == self.other { 40 } else { 16 };
-                    X64Asm::new(&mut e.buf).movsd_rm(
-                        fp0,
-                        Gpr::Rbp,
-                        OFF_TMP_OUT - offset - 8 * i32::from(slot),
-                    );
-                    e.store_fp(inst.val, fp0);
+                    e.load_projected_float(inst.val, OFF_TMP_OUT - offset - 8 * i32::from(slot));
                 }
                 HirOp::F64Bin { .. } => e.emit_inst(inst)?,
                 _ => {}

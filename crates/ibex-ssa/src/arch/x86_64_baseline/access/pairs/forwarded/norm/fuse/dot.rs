@@ -291,12 +291,7 @@ impl Projection<'_> {
             match inst.op {
                 HirOp::LoadObjSlotF64 { obj, slot, .. } => {
                     let offset = if obj == self.other { 40 } else { 16 };
-                    X64Asm::new(&mut e.buf).movsd_rm(
-                        fp0,
-                        Gpr::Rbp,
-                        OFF_TMP_OUT - offset - 8 * i32::from(slot),
-                    );
-                    e.store_fp(inst.val, fp0);
+                    e.load_projected_float(inst.val, OFF_TMP_OUT - offset - 8 * i32::from(slot));
                 }
                 HirOp::F64Bin { .. } => e.emit_inst(inst)?,
                 _ => {}
