@@ -9,6 +9,8 @@ mod record_loop;
 mod fields;
 #[path = "loop_opt_indexed.rs"]
 mod indexed;
+#[path = "method_loop.rs"]
+mod method_loop;
 use record_loop::emit_rows;
 use std::fmt::Write;
 
@@ -49,6 +51,7 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
                 LoadCell { .. } | JLess { .. } | JLessN { .. } | Le { .. } | Lt { .. }
                 | Ge { .. } | Gt { .. } => ("indexed_array", indexed::emit(&ctx, top)?),
                 _ if !cached => return None,
+                CallProp0 { .. } => ("collection_methods", method_loop::emit(&ctx, top)?),
                 GetById { .. } => return fields::plan(fa, top),
                 GetGlobalById { .. } => ("numeric_call_chain", emit_chain(&ctx, top)?),
                 GetLength { .. } | GetByVal { .. } => {
