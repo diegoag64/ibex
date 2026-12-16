@@ -6,6 +6,38 @@ The integrated JIT delivered **1.007× (0.991–1.025)** the throughput of main 
 
 The eight-round follow-up included the Linux heap change that landed during the shootout. At main `ea7f7dde`, the JIT delivered **1.33×** interpreter throughput across all 17 workloads and 1.47× on the original 13 applications. Merging the RayTrace branch with that revision (`f21025df`) gave **0.999× (0.997–1.002)** that main revision’s JIT throughput on the 17 workloads and **1.012× (0.976–1.040)** its RayTrace score across eight additional rotations pinned to CPU 1, the original branch’s RayTrace setting. [Linux heap change](https://github.com/expo/ibex/commit/ea7f7dde74d46ac4cd4b86bc2de24141abddfb29)
 
+## Follow-up on the UTF-16 fixes and the RayTrace merge
+
+We rebuilt the interpreter, JIT and compiler for GitHub main after the RegExp replacement fix (`2b721af4`) and again after the array-join fix (`5dcd2304`). The second series paired that main revision with the archived RayTrace changes merged onto it (`76051de2`). Each series also included `ea7f7dde` as a simultaneous control. Every mode passed all 17 workload signatures, including every measured iteration. [Raw timings, CPU observations, build hashes and paired intervals](results-js-engines-linux-450b-followup.json)
+
+Each entry is a throughput ratio and its paired 95% bootstrap interval across eight rounds. Higher is faster.
+
+| Comparison | All 17 workloads | Original 13 applications |
+| --- | ---: | ---: |
+| RegExp-fix main JIT / its interpreter | 1.295× (1.255–1.326) | 1.432× (1.383–1.470) |
+| Array-join-fix main JIT / its interpreter | 1.337× (1.322–1.351) | 1.473× (1.456–1.490) |
+| Array-join-fix main interpreter / earlier main interpreter | 0.995× (0.985–1.007) | 1.000× (0.988–1.016) |
+| Array-join-fix main JIT / earlier main JIT | 0.994× (0.984–1.004) | 0.997× (0.987–1.008) |
+| RayTrace merge JIT / array-join-fix main JIT | 1.014× (1.003–1.024) | 1.010× (1.002–1.018) |
+
+The merged JIT’s standalone RayTrace score relative to `5dcd2304` was **1.027× (1.013–1.045)** over eight rotations on CPU 1. The app runs used CPUs 1, 3 and 5. All three assigned threads and their SMT siblings were at least 90% idle before 1 of eight RegExp-fix rounds and 1 of eight array-join-fix rounds. The intervals describe round-to-round variation on this shared builder.
+
+### Selectively recovered x86-64 JIT changes
+
+Main subsequently incorporated the guarded predicate and JIT planner optimizations from the historical branch. We paired that revision (`4150d4ac`) with its parent and the complete RayTrace merge for another eight rounds. The commit also records a targeted test where the direct field predicate consumed 37.2% less CPU. [Recovered JIT changes and targeted measurements](https://github.com/expo/ibex/commit/4150d4ac500139078d4b0f7275f8f8fd58805110)
+
+| Comparison | All 17 workloads | Original 13 applications |
+| --- | ---: | ---: |
+| New main JIT / its interpreter | 1.338× (1.332–1.345) | 1.474× (1.465–1.483) |
+| New main JIT / parent JIT | 1.009× (0.999–1.021) | 1.009× (0.996–1.023) |
+| New main JIT / full RayTrace merge JIT | 0.996× (0.986–1.004) | 0.997× (0.984–1.008) |
+
+On standalone RayTrace, `4150d4ac` scored **0.950× (0.884–1.005)** relative to its parent and **0.936× (0.872–0.987)** relative to the full merge. All four current and candidate modes passed every workload in every round. Main generated native code on 13 of the 17 workloads at the default threshold. The three assigned hardware threads and their three siblings met the same pre-round idle criterion in 4 of eight rounds.
+
+The complete merge scored 1.069× current main on CPU 1. Two low main scores drove much of the difference, and the median paired ratio was 1.019×. In a separate 12-pair rotation on CPU 5, the merge scored **1.012× (0.990–1.033)** current main, with a paired median of 1.018×. Each render checked the benchmark’s scene checksum.
+
+On the original 13 applications, the interpreter on `4150d4ac` delivered **1.422× (1.412–1.432)** the throughput of the original `e4126815` interpreter. Each executable used bytecode built by its matching compiler. The JIT was disabled in both builds. The same revisions measured **1.333× (1.322–1.344)** across 20 paired rounds on the M6 mini.
+
 ## Seven-engine comparison
 
 Relative throughput uses the 15 workloads that passed in every engine, with JIT-less V8 at 1.00×. The JIT gain column uses every workload that passed in both modes of that engine. Higher is faster. [Raw measurements and build hashes](results-js-engines-linux-450b.json)
