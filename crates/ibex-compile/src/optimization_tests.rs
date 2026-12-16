@@ -1087,3 +1087,32 @@ fn branches_and_capture_ranges_invalidate_register_values() {
     crate::opt::dedupe_register_writes(&mut ir);
     assert!(!ir.instructions.iter().any(|inst| matches!(inst, Instruction::Bytes(b) if b.is_empty())));
 }
+
+#[test]
+fn inline_alias_after_initialization_preserves_early_reads_and_arguments() {
+    let bytes = compile(
+        "function outer() {
+            function same(o, k) { return o?.kind === k; }
+            var alias = same;
+            function later(o) { return alias(o, 3); }
+            return later({kind: 3});
+        } function benchMain() { return outer(); }",
+    );
+    assert_eq!(count(&code(&bytes, "later"), Opcode::Call2), 0);
+    assert!(count(&code(&bytes, "later"), Opcode::GetById) > 0);
+    let bytes = compile(
+        "function benchMain(){ function f(o,k){return o?.kind === k;}
+         function early(){return alias(null,undefined);}
+         let n=0;
+         try { early(); } catch(e) { if(e instanceof TypeError) n++; }
+         var alias=f;
+         if(early()) n+=2;
+         var stable=f;
+         let o={get kind(){n*=2;return 1;}};
+         if(stable(o,1,n+=3)) n+=1;
+         var change=f;
+         change=()=>false;
+         return n+(change(null,undefined)?100:0); }",
+    );
+    crate::es2024_tests::check_bytes(&bytes, "13");
+}
