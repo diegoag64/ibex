@@ -1266,7 +1266,12 @@ fn check_stepped(ibc: &[u8], name: &str, ubsan: bool) {
         },
     )
     .unwrap();
-    for (step, stress) in [(None, false), (Some("1"), false), (Some("17"), true)] {
+    for (step, stress) in [
+        (None, false),
+        (Some("1"), false),
+        (Some("17"), false),
+        (Some("17"), true),
+    ] {
         let mut cmd = Command::new(&bin);
         if let Some(grant) = step {
             cmd.args(["--step-fuel", grant]);

@@ -55,6 +55,7 @@ pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize,
 pub(crate) mod loop_fast;
 
 pub struct ModuleCallHints<'a> {
+    pub word_calls: &'a [(u32, u16, u16)],
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,

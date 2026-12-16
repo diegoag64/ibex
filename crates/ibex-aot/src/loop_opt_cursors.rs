@@ -15,6 +15,8 @@ use std::fmt::Write;
 
 #[path = "loop_opt_words.rs"]
 mod words;
+#[path = "loop_opt_word_call.rs"]
+pub(crate) mod word_call;
 
 #[derive(Clone, Copy)]
 enum Bound {

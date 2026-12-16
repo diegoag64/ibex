@@ -15,7 +15,7 @@ const CARRY_MAX: u64 = (1 << 30) - 1;
 // Try successively narrower invariant inputs. A bound for the carried
 // values must be inductive. Index registers are intentionally unknown:
 // the enclosing loop already proved the addresses and recovers cursors.
-pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: RegSet) {
+pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: RegSet) -> bool {
     if !plan
         .body
         .iter()
@@ -25,7 +25,7 @@ pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: Re
             .iter()
             .any(|i| matches!(i.op, Mul { .. } | MulN { .. }))
     {
-        return;
+        return false;
     }
     let mut inputs = plan.inputs.difference(cursors);
     inputs.remove(plan.counter);
@@ -43,9 +43,10 @@ pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: Re
     for bits in (min_bits..=16).rev() {
         if let Some(code) = generate(plan, inputs, saved, (1 << bits) - 1) {
             out.push_str(&code);
-            return;
+            return true;
         }
     }
+    false
 }
 
 fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Option<String> {

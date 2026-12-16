@@ -450,3 +450,87 @@ fn split_products_require_exact_quotient_cancellation() {
         assert!(!c.contains("_joined"));
     }
 }
+
+#[test]
+fn frame_free_countdown_resumes_after_the_last_store() {
+    let ibc = compile_js(
+        r#"
+        function scale(a,b,i,j,n,k,c) {
+            while (--n >= 0) {
+                let x = a[i++];
+                let p = (x & 4095) * k + b[j] + c;
+                c = (p >>> 12) + (x >> 12) * k;
+                b[j++] = p & 4095;
+            }
+            return c;
+        }
+        function other(a,b,i,j,n,k,c) { return -1; }
+        function run(f,a,b,n) {
+            try { print(f(a,b,0,1,n,7,3), b.join(",")); }
+            catch (e) { print(e, b.join(",")); }
+        }
+        let seed=7123;
+        for (let t=0;t<80;t++) {
+            let a=new Array(9), b=new Array(9);
+            for (let i=0;i<9;i++) {
+                seed=(seed*16807)%2147483647;
+                a[i]=seed&65535; b[i]=i;
+            }
+            if (t%3===0) a[t%8]=-1;
+            if (t%5===0) delete b[t%8+1];
+            run(t%11===0?other:scale,a,t%2?a:b,t%9);
+        }
+        function transform(i,k,b,j,c,n) {
+            let a=this.values, out=b.values;
+            let factor=k&4095;
+            while (--n >= 0) {
+                let x=a[i++];
+                let p=(x&4095)*factor + out[j] + c;
+                c=(p>>>12)+(x>>12)*factor;
+                out[j++]=p&4095;
+            }
+            return c;
+        }
+        let src={values:[1,2,-3,4],transform};
+        let dst={values:[0,1,2,3]};
+        for (let t=0;t<3;t++) print(src.transform(0,7,dst,0,3,4),dst.values.join(","));
+        let hits=0;
+        let accessor={get values(){ hits++; return dst.values; }};
+        print(src.transform(0,7,accessor,0,3,4),hits);
+        let bad = {valueOf(){ throw "conversion"; }};
+        run(scale,[5,6,bad,8],[0,1,2,3,4],4);
+        run(scale,new Float64Array([1,2,3.5,4]),[0,1,2,3,4],4);
+        run(scale,[5,6,7,8],Object.freeze([0,1,2,3,4]),4);
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let helpers = c
+        .lines()
+        .filter(|line| line.starts_with("static inline") && line.contains("_word_call_"));
+    assert_eq!(helpers.count(), 2);
+    assert!(c.contains("if (_word == 1)"));
+    check_stepped(&ibc, "word-call", true);
+}
+
+#[test]
+fn countdown_prefix_cannot_snapshot_a_carried_argument() {
+    let ibc = compile_js(
+        r#"
+        function scale(a,b,i,j,n,k,c) {
+            let x = c & 4095;
+            while (--n >= 0) {
+                let p = (a[i++] & 4095) * x + c;
+                c = p >>> 12;
+                b[j++] = p & 4095;
+            }
+            return c;
+        }
+        print(scale([1,2],[3,4],0,0,2,3,4));
+        "#,
+    );
+    assert!(
+        !ibex_aot::emit_c_module(&ibc)
+            .unwrap()
+            .contains("_word_call_")
+    );
+}

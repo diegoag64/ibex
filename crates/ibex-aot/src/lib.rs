@@ -489,7 +489,9 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     }
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
+    let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.analyses, prefix);
     let call_hints = emit::ModuleCallHints {
+        word_calls: &word_calls,
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         dispatch_ctor_set: &prep.dispatch_ctor_set,
@@ -875,6 +877,7 @@ fn compile_aot_sharded(
             fast_leaf::emit_fast_leaf_helper(&mut hdr, &prep.view, fa, prefix);
         }
     }
+    let word_calls = loop_opt::affine::word_call::helpers(&mut hdr, &prep.analyses, prefix);
     std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
         .map_err(|e| format!("failed to write shared shard header: {e}"))?;
 
@@ -932,6 +935,7 @@ fn compile_aot_sharded(
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
+        word_calls: &word_calls,
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         dispatch_ctor_set: &prep.dispatch_ctor_set,
