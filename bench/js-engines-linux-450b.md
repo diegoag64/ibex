@@ -58,6 +58,25 @@ A clean rebuild through `scripts/build-pgo.sh --bolt` delivered **1.478× (1.460
 
 The 450b PGO series used 14 rounds. The three assigned threads and their SMT siblings met the 90% pre-round idle criterion in 0 of those rounds. The independent rebuild run selected CPU 3 by sampling available cores before timing. Its two sibling threads met that criterion in 2 of eight rounds. The M6 series used 24 rounds. Each application and each round received equal weight. The 95% intervals resample complete rounds. [Individual process measurements, build hashes and host observations](results-js-engines-linux-450b-followup.json)
 
+### Finding the delimiter before RegExp suffix replacement
+
+For a short string replacement with a literal delimiter and a repeated character class at the end, Ibex searches for the delimiter first. A miss returns the original string. A hit bounds the backwards scan for the leftmost match. The original baseline was `e4126815`. Each cell gives a throughput ratio with its paired 95% interval over complete rounds. Every timed application produced its expected output sequence. [Runtime change](https://github.com/expo/ibex/commit/e1ced10a6c14ca49aa5a16c090ed865f5a03ec8d)
+
+| Host and build | Rounds | New / original, 13 apps | New / parent, 13 apps | New / parent, access log |
+| --- | ---: | ---: | ---: | ---: |
+| 450b Ryzen 5 3600, PGO + BOLT | 16 | 1.502× (1.494–1.509) | 1.001× (0.998–1.004) | 1.017× (1.008–1.025) |
+| EPYC 9454, same PGO + BOLT builds | 16 | 1.501× (1.498–1.503) | 1.004× (1.002–1.006) | 1.031× (1.024–1.038) |
+| EPYC 9454, ordinary release | 16 | 1.468× (1.465–1.471) | 0.998× (0.996–1.000) | 1.009× (0.997–1.023) |
+| Apple M6 mini F, ordinary release | 24 | 1.361× (1.357–1.365) | 1.000× (0.998–1.002) | 1.031× (1.024–1.038) |
+
+On the 450b, the optimized parent measured 1.500× (1.490–1.509) against the original. All three assigned threads and their SMT siblings were at least 90% idle before 5 of the 16 rounds. The new build measured 1.502× (1.500–1.504) against the original in those rounds. The full 450b estimate was 1.50207×. The EPYC runner used CPU 17, with CPU 65 as its SMT sibling.
+
+On a second M6 mini, D, the same ordinary release binaries measured 1.000× (0.988–1.012) across the suite and 0.964× (0.879–1.027) on access-log in 24 rounds. Mini F supplied the independent, direct comparison to the original baseline in the table.
+
+With Homebrew Clang 23.1.6 compiling the C components, the parent on mini E measured 1.020× (1.012–1.027) against Apple Clang 21.0.0. On mini F the new revision built with Homebrew Clang measured 1.016× (1.014–1.018) against the same revision built with Apple Clang, and 1.377× (1.373–1.380) against the original Apple Clang release. Both series used 24 rounds. Build this configuration with `CC="$(brew --prefix llvm)/bin/clang" cargo build --locked --release -p ibex-cli --no-default-features`.
+
+At the same source revision, the 450b JIT delivered **1.446× (1.435–1.458)** the throughput of its ordinary JIT-less release on the 13 applications and 1.319× (1.310–1.327) on all 17 workloads. Relative to the parent JIT, it delivered 1.004× (0.999–1.010) on the 13 applications. These 12 rounds used the default JIT threshold. [Raw runs, binary hashes and CPU observations](results-js-engines-linux-450b-followup.json)
+
 ### Verified promise callbacks in the JIT-less interpreter
 
 At `3869e33c`, the JIT-less interpreter can run consecutive eligible promise reactions in a single interpreter entry. The baseline is `e4126815`. Each application and round has equal weight. Parentheses give 95% intervals from resampling whole paired rounds. The Linux optimized builds used the same PGO and BOLT recipe, with all 13 timed applications held out of training. [Runtime change](https://github.com/expo/ibex/commit/3869e33cefc0b7810157902f896f8352cf98b227)
