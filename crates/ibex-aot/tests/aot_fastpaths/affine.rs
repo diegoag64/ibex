@@ -187,3 +187,59 @@ fn affine_stores_match_interpreter_bits_across_chunks() {
     assert!(!c.contains("float _tv = isnan("));
     assert!(!c.contains("const uint8_t *restrict _tdp_"));
 }
+
+#[test]
+fn typed_word_arithmetic_matches_interpreter_across_chunk_exits() {
+    let mut source = String::from(
+        r#"
+        const out = [];
+        function run(f) {
+            for (let T of [Int32Array, Uint32Array, Float64Array]) {
+                let a = new T([0, -0, -1, 2147483647, -2147483648, 4294967295, 1, 7, 42]);
+                let b = new T([31, 32, -1, 0, 2147483647, 4294967295, 33, 2, 1]);
+                for (let k of [NaN, -0, Infinity, -3.75, 1e25, 32, 63]) {
+                    let c = new T(a.length);
+                    f(a,b,c,k);
+                    out.push(c.join(","), Object.is(c[0], -0));
+                }
+                f(a,b,a,1);
+                out.push(a.join(","));
+                f(a,b,a.subarray(1),-33);
+                out.push(a.join(","));
+            }
+        }
+        "#,
+    );
+    // Vary both the data and count expressions with a reproducible seed.
+    let mut seed = 0x72a1_u32;
+    for i in 0..9 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let shift = ["<<", ">>", ">>>"][i % 3];
+        let immediate = (seed % 64).to_string();
+        let count = ["k", "b[j]", &immediate][i / 3];
+        let op = if seed & 1 == 0 { "+" } else { "-" };
+        source.push_str(&format!(
+            "function f{i}(a,b,c,k) {{ for(let j=0;j<c.length;j++) c[j]=((a[j]{op}b[j]) {shift} {count}) ^ a[j]; }} run(f{i});\n"
+        ));
+    }
+    let mut add_case = |name: &str, body: &str, expected: bool| {
+        let function = format!("function {name}(a,b,c,k){{for(let j=0;j<c.length;j++){{{body}}}}}");
+        let c = ibex_aot::emit_c_module(&compile_js(&function)).unwrap();
+        assert_eq!(c.contains("bitwise typed transform"), expected, "{name}");
+        source.push_str(&format!("{function} run({name});\n"));
+    };
+    // With two UINT32_MAX inputs the odd addend rounds after 21 doublings.
+    for count in [20, 21] {
+        let body = format!("let x=a[j];{}c[j]=(x+b[j])|0;", "x=x+x;".repeat(count));
+        add_case(&format!("wide{count}"), &body, count == 20);
+    }
+    add_case("fractional", "c[j]=(a[j]+k)|0;", false);
+    add_case("rounded", "c[j]=(a[j]*b[j])>>>0;", false);
+    add_case("sum", "c[j]=a[j]+b[j];", true);
+    add_case("invert", "c[j]=(~a[j]&-2)&65535;", true);
+    source.push_str("print(out.join('|'));");
+    let ibc = compile_js(&source);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(c.matches("bitwise typed transform").count(), 12);
+    check_stepped(&ibc, "typed-words", true);
+}
