@@ -146,6 +146,12 @@ At `1233701e` the JIT delivered **1.477× (1.459–1.497)** its JIT-less interpr
 
 On V8-v7 RayTrace, the current JIT scored 1.027× (0.956–1.161) relative to the parent and 1.000× (0.937–1.101) relative to the complete historical RayTrace merge. Each of the nine rotations ran on CPU 5 and checked the benchmark’s scene checksum. [Measurements and executable hashes](results-js-engines-linux-450b-followup.json)
 
+### Paired 450b results after JIT record-batch renewal
+
+At `a5e6af11`, the JIT delivered **1.443× (1.434–1.452)** the throughput of its ordinary JIT-less release on the 13 real applications and 1.318× (1.311–1.324) across all 17 workloads. Against the JIT at `5e25929f`, the ratios were 0.997× (0.991–1.001) and 1.000× (0.996–1.006), respectively. This change renews an allocation budget in compiled code after sustained heap growth. The rebuilt JIT-less executable matched the previous revision byte for byte. Rebuilding both Linux modes at `df3c2e8c`, which includes the Apple Silicon change, produced the exact executables timed here. [Runtime change](https://github.com/expo/ibex/commit/a5e6af11915742de194a8176a8d8ddbd3441ffa2)
+
+All 612 timed processes returned their expected output sequences. The selected CPU (4) and its sibling (10) were at least 90% idle before 8 of 12 rounds. On standalone V8-v7 RayTrace, the new JIT scored 0.988× (0.932–1.045) relative to `5e25929f` and 0.985× (0.925–1.041) relative to the archived `76051de2` merge. All nine rotations on CPU 1 passed the scene checksum. [Paired measurements and CPU observations](results-js-engines-linux-450b-followup.json)
+
 ### Paired 450b results after x86-64 branch sharing
 
 On the 13 real applications, the JIT at `5e25929f` delivered **1.447× (1.444–1.450)** the throughput of the ordinary JIT-less release. The direct comparison with the previous JIT at `9538062b` was 1.001× (0.999–1.004). Across all 17 workloads the JIT delivered 1.321× (1.318–1.324) relative to its interpreter. All 612 timed processes matched the expected checksum, iteration sequence and count. Each application and each of the 12 rounds received equal weight. Parentheses give 95% intervals from resampling complete rounds. [Runtime change](https://github.com/expo/ibex/commit/5e25929f2df20251659b818fb46f7d1a6af3e4ae)
