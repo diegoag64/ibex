@@ -378,6 +378,17 @@ impl RootVisitor for WithOnePtrRoot<'_> {
         self.inner.visit_roots(visitor);
         visitor.visit_ptr(&mut self.ptr);
     }
+    fn begin_minor_gc(&mut self) {
+        self.inner.begin_minor_gc();
+    }
+    fn on_promoted_native_fn(
+        &mut self, builtin_id: u32, bound_cap: u32, visitor: &mut dyn ibex_heap::SlotVisitor,
+    ) -> bool {
+        self.inner.on_promoted_native_fn(builtin_id, bound_cap, visitor)
+    }
+    fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
+        self.inner.finish_minor_gc()
+    }
     fn begin_major_gc(&mut self) {
         self.inner.begin_major_gc();
     }

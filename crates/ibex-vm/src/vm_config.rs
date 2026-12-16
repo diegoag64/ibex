@@ -404,10 +404,11 @@ impl RootVisitor for VmRoots {
             v.visit_value(&mut job.callback);
             v.visit_value(&mut job.arg);
         }
-        // 9. Bound native callbacks: visited on minor GC to evacuate nursery captures;
-        //    during major GC, tracing and retention are driven strictly by live NativeFnCells!
+        // 9. The minor collector visits new captures when their owners
+        // are promoted. Major collection traces every capture that way.
         if !self.callback_gc.active {
-            for cb in &mut self.bound_callbacks {
+            let prefix = self.bound_callbacks.len() - self.callback_gc.young_count();
+            for cb in &mut self.bound_callbacks[..prefix] {
                 cb.visit_slots(v);
             }
         }
@@ -442,6 +443,40 @@ impl RootVisitor for VmRoots {
         for val in self.template_cache.values_mut() {
             v.visit_value(val);
         }
+    }
+
+    fn begin_minor_gc(&mut self) {
+        self.callback_gc.begin_minor(self.bound_callbacks.len());
+    }
+
+    fn on_promoted_native_fn(
+        &mut self, builtin_id: u32, bound_cap: u32, visitor: &mut dyn SlotVisitor,
+    ) -> bool {
+        self.callback_gc.trace_promoted(&mut self.bound_callbacks, builtin_id, bound_cap, visitor)
+    }
+
+    fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
+        let gc = &mut self.callback_gc;
+        if gc.young_count() == 0 {
+            return (0, Vec::new());
+        }
+        let old_len = self.bound_callbacks.len();
+        let result = gc.compact_young(&mut self.bound_callbacks);
+        if old_len != self.bound_callbacks.len() {
+            gc.begin_shared(
+                &mut self.promise_settled,
+                &mut self.combinator_remaining,
+                &mut self.settled_pins,
+                &mut self.counter_pins,
+            );
+            for cb in &mut self.bound_callbacks {
+                gc.remap_shared(cb);
+            }
+            gc.finish_shared(true, &mut self.promise_settled, &mut self.combinator_remaining);
+            self.bound_preset_bytes =
+                crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
+        }
+        result
     }
 
     fn begin_major_gc(&mut self) {

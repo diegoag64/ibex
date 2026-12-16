@@ -20,7 +20,7 @@ use crate::ept::{
 pub use crate::external::{ExternalBacking, ExternalPayload};
 pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{
-    HeapStats, PauseTelemetry, resolve_weak_refs_after_major, scan_cell_pointers_with,
+    HeapStats, PauseTelemetry, PromotedCallbacks, resolve_weak_refs_after_major, scan_cell_pointers_with,
 };
 use ibex_value::{HeapPtr32, SmallValue};
 use std::time::Instant;
@@ -764,6 +764,7 @@ impl Heap {
         let scan_start = self.old_ptr;
         let mut status = GC_STATUS_OK;
 
+        roots.begin_minor_gc();
         // 1. Evacuate nursery pointers directly referenced by roots.
         {
             let mut evac = MinorEvac {
@@ -773,6 +774,7 @@ impl Heap {
             roots.visit_roots(&mut evac);
         }
 
+        let mut promoted = PromotedCallbacks { roots, owners: Vec::new() };
         // 2. Evacuate nursery pointers referenced by remembered old-gen containers.
         let mut weak_cells: Vec<u32> = Vec::new();
         let remembered = core::mem::take(&mut self.remembered);
@@ -783,7 +785,7 @@ impl Heap {
                 *p
             };
             if status == GC_STATUS_OK {
-                self.scan_minor_cell(old_off, hdr, &mut weak_cells, &mut status);
+                self.scan_minor_cell(old_off, hdr, &mut weak_cells, &mut status, None);
             }
         }
 
@@ -794,7 +796,7 @@ impl Heap {
             let p = unsafe { self.cage.base_ptr().add(scan as usize) };
             let hdr = unsafe { *(p as *const CellHeader) };
             let cell_sz = unsafe { cell_byte_size(p) };
-            self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut status);
+            self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut status, Some(&mut promoted));
             scan += align8(cell_sz) as u32;
         }
 
@@ -888,7 +890,7 @@ impl Heap {
                     let p = unsafe { self.cage.base_ptr().add(scan as usize) };
                     let hdr = unsafe { *(p as *const CellHeader) };
                     let cell_sz = unsafe { cell_byte_size(p) };
-                    if self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut status) {
+                    if self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut status, Some(&mut promoted)) {
                         changed = true;
                     }
                     scan += align8(cell_sz) as u32;
@@ -919,6 +921,7 @@ impl Heap {
             return self.collect_major_inner(roots, false, t0).map(|_| ());
         }
 
+        promoted.finish(self.cage.base_ptr());
         // Sweep unpromoted young external payloads in O(young_externals) reusing the swap buffer
         // (`LLP 0028.001` §2.1): promoted nursery cells had `slot.marked = true` set in
         // `evacuate_cell`; unmarked young slots belong to dead nursery cells.
@@ -982,6 +985,7 @@ impl Heap {
         hdr: CellHeader,
         weak_cells: &mut Vec<u32>,
         status: &mut u8,
+        promoted: Option<&mut PromotedCallbacks<'_>>,
     ) -> bool {
         if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
             if weak_cells.try_reserve(1).is_err() {
@@ -1003,7 +1007,18 @@ impl Heap {
             true
         } else {
             let mut evac = MinorEvac { heap: self, status };
-            unsafe { scan_cell_pointers_with(evac.heap.cage_base(), HeapPtr32::new(off), &mut evac) };
+            let base = evac.heap.cage_base();
+            unsafe { scan_cell_pointers_with(base, HeapPtr32::new(off), &mut evac) };
+            if hdr.kind() == Some(CellKind::NativeFn) && let Some(promoted) = promoted {
+                let cap = unsafe { (*base.add(off as usize).cast::<NativeFnCell>()).bound_cap };
+                if promoted.roots.on_promoted_native_fn(hdr.extra, cap, &mut evac) {
+                    if promoted.owners.try_reserve(1).is_err() {
+                        if *status == GC_STATUS_OK { *status = GC_STATUS_OOM; }
+                        return false;
+                    }
+                    promoted.owners.push(off);
+                }
+            }
             false
         }
     }

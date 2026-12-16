@@ -653,6 +653,9 @@ impl Vm {
     /// Register `cb` and bind it onto an already-allocated `NativeFnCell` with zero intervening allocations.
     pub fn attach_bound_callback(&mut self, nf_ptr: HeapPtr32, cb: BoundCallback) -> u32 {
         let id = self.register_bound_callback(cb);
+        if self.heap.is_nursery(nf_ptr) {
+            self.roots.callback_gc.note_young_owner(id as usize);
+        }
         unsafe {
             let nf = self.heap.ptr_to_raw(nf_ptr) as *mut ibex_heap::NativeFnCell;
             (*nf).bound_cap = id;

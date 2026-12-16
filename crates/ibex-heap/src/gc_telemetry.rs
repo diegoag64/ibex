@@ -41,6 +41,19 @@ pub trait SlotVisitor {
 
 pub trait RootVisitor {
     fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor);
+    /// Only callbacks whose owners are known to be young can be reclaimed
+    /// during promotion. Return true to have the heap patch this function's
+    /// capture index after successful evacuation. Escalation starts a major
+    /// collection with the original indices.
+    fn begin_minor_gc(&mut self) {}
+    fn on_promoted_native_fn(
+        &mut self, _builtin_id: u32, _bound_cap: u32, _visitor: &mut dyn SlotVisitor,
+    ) -> bool {
+        false
+    }
+    fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
+        (0, Vec::new())
+    }
     fn begin_major_gc(&mut self) {}
     fn on_live_native_fn(
         &mut self,
@@ -52,6 +65,27 @@ pub trait RootVisitor {
     fn on_live_host_cap(&mut self, _builtin_id: u32, _slot: u32, _aux: u16) {}
     fn on_live_object_shape(&mut self, _shape_id: u32) {}
     fn finish_major_gc(&mut self, _commit: bool) {}
+}
+
+/// @ref LLP 0005.001#tier-2--heap-reclaimable-native-callback-captures —
+/// defer all index changes until promotion, including the ephemeron pass,
+/// succeeds. On exhaustion a major collection can still see unpromoted
+/// functions using the same old indices as the already promoted ones.
+pub(super) struct PromotedCallbacks<'a> {
+    pub roots: &'a mut dyn RootVisitor,
+    pub owners: Vec<u32>,
+}
+
+impl PromotedCallbacks<'_> {
+    pub fn finish(self, base: *mut u8) {
+        let (start, remap) = self.roots.finish_minor_gc();
+        for off in self.owners {
+            // Only freshly copied NativeFn cells were recorded, once each.
+            // The old generation has not moved since the scan.
+            let nf = unsafe { &mut *base.add(off as usize).cast::<NativeFnCell>() };
+            nf.bound_cap = remap[nf.bound_cap as usize - start];
+        }
+    }
 }
 
 /// Number of fixed log2 microsecond histogram buckets for GC pause telemetry.
