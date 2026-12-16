@@ -23,6 +23,7 @@ mod loop_opt_str;
 mod loop_opt_typed;
 pub mod num_opt;
 pub mod pgo_feedback;
+mod recursive_entry;
 pub mod report;
 pub mod select;
 mod select_measure;

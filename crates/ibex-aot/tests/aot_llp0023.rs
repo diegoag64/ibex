@@ -877,3 +877,91 @@ console.log(out.join("|"));
     assert_eq!(run_aot_bin(&bin, true, false), interp_out);
     assert_eq!(run_aot_bin(&bin, false, true), interp_out);
 }
+
+#[test]
+fn shared_instance_predicate_preserves_effects_and_fuel() {
+    let source = r#"
+function Link(head, next) { this.head = head; this.next = next; }
+function match(a,b) {
+  if (!(b instanceof Link)) return a === b;
+  if (!(a instanceof Link)) return false;
+  if (a.head === b.head) {
+    var p=a.next, q=b.next;
+    while(true) {
+      if(p===null) return q===null;
+      if(q===null) return false;
+      if(match(p.head,q.head)!==false) { p=p.next; q=q.next; }
+      else return false;
+    }
+  } else return false;
+}
+var key={}, left=new Link({},null), right=new Link({},null);
+var x=new Link(key,new Link(left,null)), y=new Link(key,new Link(right,null));
+var n=0, events="";
+for(var i=0;i<96;i++) if(match(x,y)) n++;
+console.log(n,match(x,x),match(y,x));
+var saved=match;
+match=function(){events+="R";return true;};
+console.log(saved(x,y),events);
+match=saved;
+var proto=Link.prototype;
+Link.prototype={};
+console.log(match(x,x),match(x,y));
+Link.prototype=proto;
+Object.setPrototypeOf(right,{});
+console.log(match(x,y));
+Object.setPrototypeOf(right,proto);
+Object.defineProperty(left,"head",{get:function(){events+="A";return key;}});
+Object.defineProperty(right,"head",{get:function(){events+="B";return key;}});
+console.log(match(x,y),events);
+Object.defineProperty(Link,Symbol.hasInstance,{value:function(v){events+="H";return true;}});
+console.log(match(x,y),events);
+ "#;
+    let ibc = compile_source(
+        source,
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let emitted = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(emitted.contains("shared recursive predicate"));
+    let (expected, fuel) = run_interpreted_cfg(&ibc, true, false);
+    assert_eq!(
+        expected,
+        "0 true false\ntrue R\ntrue false\nfalse\ntrue RAB\ntrue RABHHHHAB"
+    );
+
+    let td = TempDir::new("recursive_predicate");
+    let bin = td.path().join("predicate").with_extension(EXE_EXTENSION);
+    compile_aot_binary_with_emit(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+        &EmitOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(run_aot_bin(&bin, true, false), expected);
+    for args in [vec![], vec!["--step-fuel", "23"]] {
+        let out = Command::new(&bin)
+            .arg("--print-fuel")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected);
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .any(|line| line == format!("fuel_spent={fuel}"))
+        );
+    }
+    let limit = Command::new(&bin).args(["--fuel", "50"]).output().unwrap();
+    assert!(!limit.status.success());
+    assert!(String::from_utf8_lossy(&limit.stderr).contains("budget exceeded"));
+}

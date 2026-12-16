@@ -433,6 +433,7 @@ pub(super) fn emit_function_inner(
     }
     let misses: BTreeSet<_> = chunks.iter().flat_map(|c| c.misses.iter().copied()).collect();
     let mut next_chunk = chunks.iter().peekable();
+    let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
