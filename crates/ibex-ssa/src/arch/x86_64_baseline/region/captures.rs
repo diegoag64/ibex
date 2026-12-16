@@ -266,8 +266,14 @@ pub(super) fn compile(
                 if fresh.contains(cell) {
                     let slot = scratch(cell)?;
                     if compare
-                        && let Some(end) =
-                            cell_index::compare_fresh(&mut a, body, &labels, i, slot, miss)
+                        && let Some(end) = cell_index::compare_fresh(
+                            &mut a,
+                            body,
+                            &labels,
+                            i,
+                            cell_index::FreshValue::Mirror(slot),
+                            miss,
+                        )
                     {
                         next = end;
                         continue;
@@ -281,6 +287,19 @@ pub(super) fn compile(
             Op::StoreCell { cell, val } if fresh.contains(cell) => {
                 a.mov_rm64(SCR0, REGS, offset(val));
                 if let Some(slot) = scratch(cell) {
+                    if compare
+                        && let Some(end) = cell_index::compare_fresh(
+                            &mut a,
+                            body,
+                            &labels,
+                            i + 1,
+                            cell_index::FreshValue::Store { cell, slot },
+                            miss,
+                        )
+                    {
+                        next = end;
+                        continue;
+                    }
                     a.mov_mr64(Gpr::Rsp, slot, SCR0);
                 }
                 cell_index::pack_store(&mut a, miss);
