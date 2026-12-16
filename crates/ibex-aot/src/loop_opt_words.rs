@@ -83,11 +83,19 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
                 if first == at {
                     writeln!(
                         out,
-                        "                uint64_t _bits{at};
-                __builtin_memcpy(&_bits{at}, _data{obj} + (_key{at} + _i) * 8u, 8);
-                double _x{at} = u64_to_f64(_bits{at});
-                if (!(_bits{at} <= f64_to_u64({ELEMENT_MAX}.0) && trunc(_x{at}) == _x{at})) break;
-                uint32_t _v{at} = (uint32_t)_x{at};"
+                        "                uint32_t _v{at};
+                if (_kind{obj}) {{
+                    uint32_t sv;
+                    __builtin_memcpy(&sv, _data{obj} + (_key{at} + _i) * 4u, 4);
+                    if ((sv & STAG_MASK) != STAG_SMI || (sv >> 3) > {ELEMENT_MAX}u) break;
+                    _v{at} = sv >> 3;
+                }} else {{
+                    uint64_t _bits{at};
+                    __builtin_memcpy(&_bits{at}, _data{obj} + (_key{at} + _i) * 8u, 8);
+                    double _x{at} = u64_to_f64(_bits{at});
+                    if (!(_bits{at} <= f64_to_u64({ELEMENT_MAX}.0) && trunc(_x{at}) == _x{at})) break;
+                    _v{at} = (uint32_t)_x{at};
+                }}"
                     )
                     .ok()?;
                 }
@@ -150,21 +158,45 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
         max[dst as usize] = Some(upper);
         writeln!(arithmetic, "                _u{dst} = {expr};").ok()?;
     }
-    max[val as usize]?;
+    // Only overwrite existing slots. A hole can invoke an inherited setter.
+    // @ref LLP 0031.000#review-refinements — raw SMI stores cannot promote backing storage.
+    let at = store.pc;
+    if !loads.contains_key(&plan.accesses[&at]) {
+        writeln!(
+            out,
+            "                if (_kind{obj}) {{
+                    uint32_t old;
+                    __builtin_memcpy(&old, _data{obj} + (_key{at} + _i) * 4u, 4);
+                    if (old == SV_EMPTY) break;
+                }}"
+        )
+        .ok()?;
+    }
     // Delay pure arithmetic until every load has passed its guard.
     out.push_str(&arithmetic);
-    let at = store.pc;
+    if max[val as usize]? > ELEMENT_MAX {
+        writeln!(
+            out,
+            "                if (_kind{obj} && _u{val} > {ELEMENT_MAX}u) break;"
+        )
+        .ok()?;
+    }
     writeln!(
         out,
-        "                double value = (double)_u{val};
-                __builtin_memcpy(_data{obj} + (_key{at} + _i) * 8u, &value, 8);"
+        "                if (_kind{obj}) {{
+                    uint32_t sv = (_u{val} << 3) | STAG_SMI;
+                    __builtin_memcpy(_data{obj} + (_key{at} + _i) * 4u, &sv, 4);
+                }} else {{
+                    double value = (double)_u{val};
+                    __builtin_memcpy(_data{obj} + (_key{at} + _i) * 8u, &value, 8);
+                }}"
     )
     .ok()?;
     for r in saved.iter() {
         if max[r as usize]? > CARRY_MAX {
             return None;
         }
-        // On a miss the double loop continues at _i. Its addresses use
+        // On a miss the original chunk continues at _i. Its addresses use
         // _key + _i and the proof excluded cursor-dependent arithmetic.
         writeln!(out, "                _d{r} = _last{r} = (double)_u{r};").ok()?;
     }

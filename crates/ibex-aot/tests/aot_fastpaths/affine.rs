@@ -277,3 +277,41 @@ fn dense_word_loops_do_not_narrow_the_trip_limit() {
     assert_eq!(guards.matches("65535.0").count(), 1);
     check_stepped(&ibc, "dense-word-limit", true);
 }
+
+#[test]
+fn dense_word_stores_stop_before_holes_and_unencodable_results() {
+    let ibc = compile_js(
+        r#"
+        function scale(a,b,i,j,n,c) {
+            while (--n >= 0) {
+                let p = (a[i++] & 16383) * 32768 + c;
+                c = p >>> 15;
+                b[j++] = p;
+            }
+            return [i,j,c,b.join(",")].join("/");
+        }
+        let hits = 0;
+        let proto = Object.create(Array.prototype);
+        Object.defineProperty(proto, 3, {
+            set(v) { hits += v; },
+            get() { return 73; }
+        });
+        for (let x of [3,8192,-1,1.5,undefined]) {
+            let a = new Array(6), b = new Array(6);
+            for (let i=0; i<6; i++) { a[i] = i+1; b[i] = 0; }
+            a[2] = x;
+            print(scale(a,b,0,0,6,9));
+            delete b[3];
+            Object.setPrototypeOf(b,proto);
+            print(scale(a,b,0,0,6,9),hits);
+            print(scale(a,a,0,1,5,7));
+        }
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let chunk = c.split_once("bounded integer arithmetic").unwrap().1;
+    let words = chunk.split_once("} while (0);").unwrap().0;
+    assert!(words.contains("old == SV_EMPTY"));
+    assert!(words.contains("<< 3) | STAG_SMI"));
+    check_stepped(&ibc, "dense-word-stores", true);
+}

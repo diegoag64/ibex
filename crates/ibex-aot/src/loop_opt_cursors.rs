@@ -623,6 +623,7 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
     }
     out.push_str("        uint32_t _i = 0u;\n");
     if checked {
+        words::emit(out, plan, cursors, saved);
         // Keep bailouts out of the dense double loop so the C compiler can
         // vectorize non-overlapping arrays while preserving alias order.
         out.push_str("        if (1");
@@ -630,7 +631,6 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
             let _ = write!(out, " && !_kind{r}");
         }
         out.push_str(") {\n");
-        words::emit(out, plan, cursors, saved);
         emit_chunk(out, ctx.view, plan, saved, false, inc_at_backedge);
         out.push_str("        } else\n");
     }
