@@ -422,8 +422,16 @@ export function init(host, handle, windowsPaths) {
   function realpathSync(path) { return readPath(host.fsRealpath, path); }
   function renameSync(oldPath, newPath) { host.fsRename(toPathStr(oldPath), toPathStr(newPath)); }
   function copyFileSync(src, dest) { host.fsCopyFile(toPathStr(src), toPathStr(dest)); }
-  function accessSync(path) { readPath(host.fsAccess, path); }
-  function chmodSync(path, mode) { host.fsChmod(toPathStr(path), Number(mode) | 0); }
+  function accessSync(path, mode = 0) { readPath(host.fsAccess, path, mode | 0); }
+  function chmodSync(path, mode) {
+    if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0xffffffff) {
+      const e = new TypeError("Expected an unsigned integer or an octal mode string");
+      e.code = typeof mode === "number" ? "ERR_OUT_OF_RANGE" : "ERR_INVALID_ARG_TYPE";
+      throw e;
+    }
+    host.fsChmod(toPathStr(path), mode);
+  }
   function symlinkSync(target, path) { host.fsSymlink(toPathStr(target), toPathStr(path)); }
   function readlinkSync(path) { return host.fsReadlink(toPathStr(path)); }
   function openSync(path, flags = "r") { return host.fsOpen(toPathStr(path), String(flags)); }

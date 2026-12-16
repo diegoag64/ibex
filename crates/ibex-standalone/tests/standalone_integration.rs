@@ -156,6 +156,10 @@ globalThis.__test_out = "ok";
 }
 
 #[cfg(windows)]
+#[path = "standalone_integration/windows_permissions.rs"]
+mod windows_permissions;
+
+#[cfg(windows)]
 #[path = "standalone_integration/child_process.rs"]
 mod child_process;
 

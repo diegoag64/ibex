@@ -86,6 +86,108 @@ fn collect_readdir(
     Ok(())
 }
 
+// @ref LLP 0019#4-compatibility-scope--explicit-non-goals — Windows mode bits
+fn disk_stat(vm: &mut Vm, meta: fs::Metadata) -> Result<Value, Value> {
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.mode() as f64
+    };
+    #[cfg(windows)]
+    let mode = {
+        let kind = if meta.is_symlink() {
+            0o120000
+        } else if meta.is_dir() {
+            0o040000
+        } else {
+            0o100000
+        };
+        let access = if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        };
+        (kind | access) as f64
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mode = if meta.is_dir() {
+        0o40755 as f64
+    } else {
+        0o100644 as f64
+    };
+
+    let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
+        .map_err(|_| throw_io(vm, "OOM"))?;
+    let r_o = vm.push_root(Value::from_object(obj));
+    let set_res = (|| -> Result<(), Value> {
+        set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
+        set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
+        set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
+        set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
+        set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
+        set_prop(
+            vm,
+            r_o,
+            "isSymlink",
+            Value::from_bool(meta.file_type().is_symlink()),
+        )
+    })();
+    let out = vm.root_at(r_o);
+    vm.pop_roots(r_o);
+    set_res?;
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn windows_chmod(path: &str, mode: u32) -> io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        SetFileInformationByHandle,
+    };
+    // Follow links once and update the same handle, including for directories.
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let attrs = file.metadata()?.file_attributes();
+    let mut flags = attrs & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_READONLY);
+    if mode & 0o200 == 0 {
+        flags |= FILE_ATTRIBUTE_READONLY;
+    }
+    // Zero means "leave unchanged". Clearing the last attribute needs NORMAL.
+    let info = FILE_BASIC_INFO {
+        FileAttributes: if flags == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            flags
+        },
+        ..Default::default()
+    };
+    // SAFETY: the live handle has FILE_WRITE_ATTRIBUTES and the buffer matches
+    // FileBasicInfo. The zero timestamps leave all file times unchanged.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // readPath appends the expanded disk name only for drive-relative inputs.
 fn disk_path(vm: &mut Vm, args: &[Value], index: usize, original: String) -> Result<String, Value> {
     match args.get(index) {
@@ -220,44 +322,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 fs::metadata(&path)
             }
             .map_err(|e| throw_errno(vm, &e, if lstat { "lstat" } else { "stat" }, Some(&path)))?;
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::MetadataExt;
-                meta.mode() as f64
-            };
-            #[cfg(not(unix))]
-            let mode = if meta.is_dir() {
-                0o40755 as f64
-            } else {
-                0o100644 as f64
-            };
-
-            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
-                .map_err(|_| throw_io(vm, "OOM"))?;
-            let r_o = vm.push_root(Value::from_object(obj));
-            let set_res = (|| -> Result<(), Value> {
-                set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
-                set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
-                set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
-                set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
-                set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
-                set_prop(
-                    vm,
-                    r_o,
-                    "isSymlink",
-                    Value::from_bool(meta.file_type().is_symlink()),
-                )
-            })();
-            let out = vm.root_at(r_o);
-            vm.pop_roots(r_o);
-            set_res?;
-            Ok(out)
+            disk_stat(vm, meta)
         }
         OP_FS_READDIR => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
@@ -451,8 +516,23 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             if EMBEDDED_VFS.with(|v| v.borrow().exists(&path)) {
                 return Ok(Value::UNDEFINED);
             }
-            let path = disk_path(vm, args, 1, path)?;
-            fs::metadata(&path).map_err(|e| throw_errno(vm, &e, "access", Some(&path)))?;
+            let path = disk_path(vm, args, 2, path)?;
+            let meta =
+                fs::metadata(&path).map_err(|e| throw_errno(vm, &e, "access", Some(&path)))?;
+            #[cfg(windows)]
+            if args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as u32 & 2 != 0
+                && !meta.is_dir()
+                && meta.permissions().readonly()
+            {
+                return Err(throw_errno(
+                    vm,
+                    &io::ErrorKind::PermissionDenied.into(),
+                    "access",
+                    Some(&path),
+                ));
+            }
+            #[cfg(not(windows))]
+            let _ = meta;
             Ok(Value::UNDEFINED)
         }
         OP_FS_CHMOD => {
@@ -464,7 +544,9 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 fs::set_permissions(&path, fs::Permissions::from_mode(mode))
                     .map_err(|e| throw_errno(vm, &e, "chmod", Some(&path)))?;
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            windows_chmod(&path, mode).map_err(|e| throw_errno(vm, &e, "chmod", Some(&path)))?;
+            #[cfg(not(any(unix, windows)))]
             let _ = (path, mode);
             Ok(Value::UNDEFINED)
         }
@@ -621,34 +703,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     f.metadata()
                 })
                 .map_err(|e| throw_errno(vm, &e, "fstat", None))?;
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::MetadataExt;
-                meta.mode() as f64
-            };
-            #[cfg(not(unix))]
-            let mode = 0o100644 as f64;
-            let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
-                .map_err(|_| throw_io(vm, "OOM"))?;
-            let r_o = vm.push_root(Value::from_object(obj));
-            let set_res = (|| -> Result<(), Value> {
-                set_prop(vm, r_o, "size", Value::from_f64(meta.len() as f64))?;
-                set_prop(vm, r_o, "mode", Value::from_f64(mode))?;
-                set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
-                set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
-                set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
-                set_prop(vm, r_o, "isSymlink", Value::FALSE)
-            })();
-            let out = vm.root_at(r_o);
-            vm.pop_roots(r_o);
-            set_res?;
-            Ok(out)
+            disk_stat(vm, meta)
         }
         _ => Ok(Value::UNDEFINED),
     }
