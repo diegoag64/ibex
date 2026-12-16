@@ -1,6 +1,6 @@
 # JavaScript engines on the 450b
 
-At `3156ce02`, the default JIT delivered **46.5% more throughput** than its ordinary interpreter across 13 applications. The portable profile-guided JIT-less release at `c6404dc4` gained **51.2%** over the original interpreter on those applications. [Latest 450b comparison](#after-the-short-record-json-parser-merge)
+At `90696803`, the default JIT delivered **46.1% more throughput** than its ordinary interpreter across 13 applications. The portable profile-guided JIT-less release at `c6404dc4` gained **51.2%** over the original interpreter on those applications. [Latest 450b comparison](#after-the-plain-json-serializer-merge)
 
 December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
 
@@ -53,6 +53,18 @@ We rebuilt the compiler, ordinary interpreter, default JIT and opt-in BOLT JIT f
 | BOLT JIT / default JIT | 1.025× (1.023–1.027) | 1.028× (1.026–1.030) |
 
 Both threads of the selected core were at least 90% idle before 10 of 12 rounds. Fixed-work RayTrace returned the expected checksum in all 48 processes. Across 24 pairs, BOLT / default JIT throughput was 1.002× (0.983–1.022) by process CPU time and 1.001× (0.983–1.021) by elapsed time. The separate ten-application comparison used a different BOLT profile and summed process CPU time. [Binary hashes and paired timings](results-js-engines-linux-450b-followup.json) · [Ten-application CPU study](#post-link-optimization-for-the-linux-jit-on-450b)
+
+#### After the plain JSON serializer merge
+
+We rebuilt all three configurations at `90696803`, with the shared-borrow plain JSON serializer. The new compiler reproduced all 17 bytecode fixtures. Each of the 612 workload launches passed the full output and iteration checks. Twelve rounds covered all six engine orders twice per workload. Both hardware threads on the selected core were at least 90% idle before 12 rounds.
+
+| Comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| Default JIT / interpreter | 1.461× (1.458–1.463) | 1.329× (1.327–1.331) |
+| BOLT JIT / interpreter | 1.478× (1.477–1.480) | 1.352× (1.350–1.354) |
+| BOLT JIT / default JIT | 1.012× (1.010–1.014) | 1.017× (1.015–1.019) |
+
+On fixed-work RayTrace, BOLT / default JIT was 1.007× (0.992–1.027) by process CPU time and 1.008× (0.993–1.027) by elapsed time. All 48 runs returned checksum 2,321. [Paired timings, 95% intervals and executable hashes](results-js-engines-linux-450b-followup.json)
 
 #### After the short-record JSON parser merge
 
