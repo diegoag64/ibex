@@ -156,7 +156,7 @@ On standalone V8-v7 RayTrace, the latest JIT scored 1.008× (0.978–1.038) rela
 
 ### V8-v7 and application results against Bun and Node
 
-On [5e25929f](https://github.com/expo/ibex/commit/5e25929f2df20251659b818fb46f7d1a6af3e4ae), Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **5 of 8** V8-v7 medians with simultaneous runs and **6 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
+On [a5e6af11](https://github.com/expo/ibex/commit/a5e6af11915742de194a8176a8d8ddbd3441ffa2), Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **6 of 8** V8-v7 medians with simultaneous runs and **5 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
 
 We assembled the pinned classic script in [driver order](v8-v7.mjs). Ibex ran precompiled bytecode with `--jit --no-lockdown --max-heap-mb 512`. Both peers ran the same source with `node:vm`. In six simultaneous rounds we assigned each engine two physical cores with both hardware threads, rotating through all six assignments. In three sequential rounds all engines used the same two cores in each round. Each ran first, second and third once. The shared host can introduce noise in both arrangements.
 
@@ -164,40 +164,42 @@ Higher scores are better. The two score columns give medians in **Ibex / Bun / N
 
 | V8-v7 | Simultaneous | Wins | Sequential | Wins |
 | --- | ---: | ---: | ---: | ---: |
-| Richards | 51,384 / 44,465 / 32,725 | 6/6 | 51,986 / 44,011 / 36,153 | 3/3 |
-| DeltaBlue | 93,269.5 / 60,369 / 86,766.5 | 6/6 | 95,805 / 59,460 / 92,737 | 2/3 |
-| Crypto | 57,636.5 / 51,396.5 / 46,975 | 6/6 | 59,308 / 53,205 / 47,374 | 3/3 |
-| RayTrace | 73,185 / 102,414 / 97,938 | 0/6 | 74,813 / 109,888 / 103,080 | 0/3 |
-| EarleyBoyer | 52,239 / 62,206.5 / 69,253.5 | 0/6 | 55,358 / 70,783 / 70,872 | 0/3 |
-| RegExp | 16,274.5 / 14,895.5 / 10,001.5 | 6/6 | 16,745 / 16,514 / 10,183 | 3/3 |
-| Splay | 35,920 / 20,771 / 37,795.5 | 4/6 | 41,797 / 26,020 / 40,037 | 3/3 |
-| NavierStokes | 67,265.5 / 41,892.5 / 47,218 | 6/6 | 68,344 / 42,802 / 48,182 | 3/3 |
+| Richards | 51,251.5 / 45,096.5 / 35,997.5 | 6/6 | 51,894 / 44,639 / 37,953 | 3/3 |
+| DeltaBlue | 92,932 / 54,974 / 86,691 | 5/6 | 95,997 / 60,987 / 90,628 | 3/3 |
+| Crypto | 58,237.5 / 51,555 / 46,633 | 6/6 | 59,124 / 52,744 / 47,360 | 3/3 |
+| RayTrace | 73,888 / 100,749.5 / 96,902 | 0/6 | 76,219 / 110,554 / 101,970 | 0/3 |
+| EarleyBoyer | 52,558.5 / 61,723 / 68,218.5 | 0/6 | 54,534 / 69,812 / 70,169 | 0/3 |
+| RegExp | 16,704 / 15,372 / 9,869.5 | 6/6 | 17,183 / 16,124 / 10,385 | 3/3 |
+| Splay | 38,790 / 20,371.5 / 22,283.5 | 5/6 | 38,904 / 25,547 / 40,558 | 1/3 |
+| NavierStokes | 67,306 / 41,966.5 / 47,245 | 6/6 | 67,751 / 42,845 / 47,393 | 3/3 |
 
-Ibex beat both peers on Richards in all nine rounds. The JIT now shortens nearby branches that test equality and share an exit in a loop that follows object links.
+Ibex beat both peers on Splay in six of nine full runs. Node scored between 12,281 and 38,162 in simultaneous rounds and led in two of the three sequential rounds. On RayTrace and EarleyBoyer, Ibex trailed at least one peer in every round and both peers on the medians.
 
-We isolated the change with 2,000 Richards iterations per process. Each run used 104,262,006 fuel. Median CPU time fell from 170.58 ms on [the parent build](https://github.com/expo/ibex/commit/9538062bdf2a52b01404671da8741eecd672cefc) to 147.28 ms. The median paired reduction was 13.68% across 54 pairs. In 72 more pairs using a single executable, enabling branch sharing reduced CPU time by 13.67%. Each pair ran on the same core, and we alternated which build or setting ran first. [Paired CPU times and fixed workload](results-js-engines-linux-450b-jit.json)
+The JIT now checks whether the heap keeps growing across collections before it renews a budget for allocating records directly in old space. If the growth test fails, subsequent batches go back through the nursery.
 
-Ibex trailed both peers on RayTrace and EarleyBoyer in all nine rounds. On Splay, Ibex won all three sequential rounds and four of six simultaneous rounds. Node had the higher simultaneous median. Node’s simultaneous scores ranged from 11,757 to 38,350. [Previous comparison at 1233701e](https://github.com/expo/ibex/blob/7ca4724f39c922fa57bd207bb793cac89a9e5ee8/bench/js-engines-linux-450b.md#v8-v7-and-application-results-against-bun-and-node)
+We compared this change with [its parent](https://github.com/expo/ibex/commit/464081d32b9862ca5e912004fb62e0396f8ca849) and with the same executable running with renewal disabled. Each of 24 rounds rotated all three configurations. For 7,200 calls to `SplayRun` with setup and teardown, each process used 67,440,374 fuel and verified the final keys. Minor collections fell from 92 to 68 and major collections held at two. Relative to the parent, the median paired reduction was 3.54% in elapsed time and 2.34% in CPU time. Median peak RSS changed from 561,930 to 562,040 KiB.
 
-The [ten applications](real-apps.mjs) used 48 fresh processes per engine per application. The runner rotated engine order and checked each answer. Ibex beat both peers on **0 of 10** execution medians and **7 of 10** wall medians. Ibex beat Node on six execution medians and tied on three. Bun led on all ten. Wall time includes startup. Ibex loads precompiled bytecode. Node and Bun load JavaScript. These timings exclude bundling and bytecode compilation.
+In a separate timed Splay comparison, the median paired score rose 2.84% against the parent (16 of 24 wins) and 1.83% against the disabled setting (17 of 24). The timed estimate against the parent is uncertain. Its 95% bootstrap interval spans −0.71% to +5.13%. The fixed and timed runs shared the machine on separate pairs of cores. [Per-process results](results-js-engines-linux-450b-jit.json) and [previous comparison including the Richards change](https://github.com/expo/ibex/blob/16f7f2952e34f21b5bc8e7261423fcc222b7cd51/bench/js-engines-linux-450b.md#v8-v7-and-application-results-against-bun-and-node)
+
+The [ten applications](real-apps.mjs) used 48 fresh processes per engine per application. The runner rotated engine order and checked each answer. Ibex beat both peers on **0 of 10** execution medians and **7 of 10** wall medians. Ibex beat Node on seven execution medians and tied on one. Bun led on all ten. Wall time includes startup. Ibex loads precompiled bytecode. Node and Bun load JavaScript. These timings exclude bundling and bytecode compilation.
 
 The final three rows use the [additional application runner](run.mjs) with 36 processes per engine per application. Execution is per iteration. Wall time covers two warmups and eight timed iterations in a single process. Every answer matched. Ibex trailed at least one peer on all three execution medians. All times are medians in milliseconds, again in **Ibex / Bun / Node** order. Lower is better.
 
 | Application | Execution (ms) | Process wall (ms) |
 | --- | ---: | ---: |
-| react-tsx-native | 14.0 / 13.0 / 30.0 | 21.7 / 26.6 / 63.4 |
-| react-dom-ssr | 40.0 / 31.0 / 40.0 | 51.7 / 55.4 / 83.2 |
-| edge-api-hono | 10.0 / 9.0 / 13.0 | 17.2 / 21.0 / 45.6 |
-| graphql-engine | 48.0 / 46.0 / 51.0 | 63.1 / 75.9 / 102.9 |
-| search-etl-minisearch | 47.0 / 42.0 / 57.0 | 55.1 / 58.4 / 94.7 |
-| css-linter-postcss | 32.0 / 22.0 / 32.0 | 40.8 / 38.3 / 68.7 |
-| prettier-format-js | 122.0 / 99.0 / 99.0 | 140.7 / 137.1 / 158.3 |
-| async-sse-pipeline | 9.0 / 6.0 / 9.0 | 17.8 / 19.1 / 45.8 |
-| protocols-msgpack-xml-csv | 55.0 / 38.0 / 58.0 | 65.9 / 57.7 / 98.0 |
-| spatial-delaunay-rbush | 28.0 / 22.0 / 34.0 | 34.4 / 34.8 / 67.8 |
-| exact3-shop-page | 0.644 / 0.451 / 0.746 | 12.07 / 16.88 / 40.40 |
-| server-access-log | 1.264 / 1.214 / 1.998 | 21.52 / 26.00 / 59.40 |
-| server-position-feed | 3.153 / 1.965 / 1.742 | 39.65 / 33.41 / 54.85 |
+| react-tsx-native | 14.0 / 13.0 / 30.0 | 21.9 / 26.4 / 62.2 |
+| react-dom-ssr | 40.0 / 31.0 / 40.0 | 52.0 / 55.4 / 82.9 |
+| edge-api-hono | 10.0 / 9.0 / 13.0 | 17.0 / 21.0 / 44.6 |
+| graphql-engine | 48.0 / 46.0 / 51.0 | 63.6 / 76.3 / 102.1 |
+| search-etl-minisearch | 47.0 / 42.0 / 57.0 | 56.0 / 58.1 / 94.7 |
+| css-linter-postcss | 32.0 / 22.0 / 31.0 | 41.0 / 38.4 / 68.2 |
+| prettier-format-js | 122.0 / 98.0 / 98.0 | 140.2 / 135.7 / 157.2 |
+| async-sse-pipeline | 9.0 / 6.0 / 10.0 | 17.6 / 18.8 / 45.6 |
+| protocols-msgpack-xml-csv | 55.0 / 38.0 / 57.5 | 66.1 / 57.3 / 96.3 |
+| spatial-delaunay-rbush | 28.0 / 22.0 / 34.0 | 34.5 / 34.9 / 68.3 |
+| exact3-shop-page | 0.648 / 0.448 / 0.745 | 13.06 / 16.29 / 40.24 |
+| server-access-log | 1.291 / 1.210 / 1.973 | 21.82 / 25.89 / 58.71 |
+| server-position-feed | 2.820 / 1.954 / 1.709 | 36.34 / 33.17 / 54.73 |
 
 ## Seven-engine comparison
 
