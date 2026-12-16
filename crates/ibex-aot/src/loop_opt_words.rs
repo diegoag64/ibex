@@ -1,7 +1,7 @@
 //! Nonnegative integer arithmetic in dense affine loops. JS shifts use
 //! signed 32-bit operands, so even the intermediate values must fit.
 //! @ref LLP 0004#settled-decisions-post-blind-panel — exact range proofs and restart before a store
-use super::Loop;
+use super::{Bound, Loop};
 use crate::analyze::{DecodedOp::*, RegSet};
 use std::fmt::Write;
 
@@ -12,7 +12,7 @@ const CARRY_MAX: u64 = (1 << 30) - 1;
 // Try successively narrower invariant inputs. A bound for the carried
 // values must be inductive. Index registers are intentionally unknown:
 // the enclosing loop already proved the addresses and recovers cursors.
-pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: RegSet) -> bool {
+pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: RegSet) {
     if !plan
         .body
         .iter()
@@ -22,10 +22,15 @@ pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: Re
             .iter()
             .any(|i| matches!(i.op, Mul { .. } | MulN { .. }))
     {
-        return false;
+        return;
     }
     let mut inputs = plan.inputs.difference(cursors);
     inputs.remove(plan.counter);
+    // The affine header guards the trip limit. Treat it as unknown in the
+    // body, like the cursors, so it cannot enter the arithmetic proof.
+    if let Bound::TopRegister { limit, .. } | Bound::BottomRegister { limit, .. } = plan.bound {
+        inputs.remove(limit);
+    }
     // If only carried values remain, changing the invariant limit has no effect.
     let min_bits = if inputs.difference(saved).is_empty() {
         16
@@ -35,10 +40,9 @@ pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: Re
     for bits in (min_bits..=16).rev() {
         if let Some(code) = generate(plan, inputs, saved, (1 << bits) - 1) {
             out.push_str(&code);
-            return true;
+            return;
         }
     }
-    false
 }
 
 fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Option<String> {
@@ -155,7 +159,9 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
         if max[r as usize]? > CARRY_MAX {
             return None;
         }
-        writeln!(out, "                _last{r} = (double)_u{r};").ok()?;
+        // On a miss the double loop continues at _i. Its addresses use
+        // _key + _i and the proof excluded cursor-dependent arithmetic.
+        writeln!(out, "                _d{r} = _last{r} = (double)_u{r};").ok()?;
     }
     out.push_str("            }\n        } while (0);\n");
     Some(out)

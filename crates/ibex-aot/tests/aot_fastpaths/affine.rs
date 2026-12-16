@@ -252,3 +252,28 @@ fn dense_word_loops_reject_overflow_and_non_inductive_carries() {
         assert!(!c.contains("bounded integer arithmetic"), "{expr}");
     }
 }
+
+#[test]
+fn dense_word_loops_do_not_narrow_the_trip_limit() {
+    let ibc = compile_js(
+        r#"
+        function scale(a,i,n,k,c) {
+            n = n | 0;
+            for (let t = 0; t < n; t++) {
+                let p = (a[i] & 4095) * k + c;
+                c = p >>> 12;
+                a[i++] = p & 4095;
+            }
+            return [i,c,a[0],a[1],a[n-1]].join(",");
+        }
+        let d = new Float64Array(65537);
+        d[0] = 4095; d[1] = -9; d[65536] = 5;
+        print(scale(d,0,d.length,17,7));
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let chunk = c.split_once("bounded integer arithmetic").unwrap().1;
+    let guards = chunk.split_once("for (; _i < _count;").unwrap().0;
+    assert_eq!(guards.matches("65535.0").count(), 1);
+    check_stepped(&ibc, "dense-word-limit", true);
+}
