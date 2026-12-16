@@ -58,6 +58,25 @@ A clean rebuild through `scripts/build-pgo.sh --bolt` delivered **1.478× (1.460
 
 The 450b PGO series used 14 rounds. The three assigned threads and their SMT siblings met the 90% pre-round idle criterion in 0 of those rounds. The independent rebuild run selected CPU 3 by sampling available cores before timing. Its two sibling threads met that criterion in 2 of eight rounds. The M6 series used 24 rounds. Each application and each round received equal weight. The 95% intervals resample complete rounds. [Individual process measurements, build hashes and host observations](results-js-engines-linux-450b-followup.json)
 
+### Verified promise callbacks in the JIT-less interpreter
+
+At `3869e33c`, the JIT-less interpreter can run consecutive eligible promise reactions in a single interpreter entry. The baseline is `e4126815`. Each application and round has equal weight. Parentheses give 95% intervals from resampling whole paired rounds. The Linux optimized builds used the same PGO and BOLT recipe, with all 13 timed applications held out of training. [Runtime change](https://github.com/expo/ibex/commit/3869e33cefc0b7810157902f896f8352cf98b227)
+
+| Host and build | Applications | Rounds | Throughput vs. original |
+| --- | ---: | ---: | ---: |
+| 450b Ryzen 5 3600, ordinary release | 13 | 8 | 1.448× (1.442–1.454) |
+| 450b Ryzen 5 3600, PGO + BOLT | 13 | 16 | 1.500× (1.490–1.511) |
+| EPYC 9454, same PGO + BOLT binary | 13 | 16 | 1.495× (1.493–1.498) |
+| Apple M6 mini, ordinary release | 13 | 24 | 1.353× (1.338–1.368) |
+
+The full 450b point estimate before rounding was 1.49996×. Its interval spans the 1.50× target. Against the previous optimized build in the same rounds, throughput was 1.018× (1.013–1.024) on the 450b and 1.012× (1.010–1.014) on the EPYC. The ordinary M6 build delivered 1.008× (0.998–1.017) relative to its parent in the three-way run. The async SSE workload measured 1.235× (1.220–1.255) on the 450b and 1.227× (1.198–1.282) on the M6 relative to their respective parents. Earlier two-build trials of the batching change gave 1.030× (1.023–1.039) on the ordinary Linux release and 1.018× (1.006–1.029) on the M6 across all 13 applications.
+
+The JIT at the same revision measured **1.440× (1.430–1.450)** against its ordinary JIT-less interpreter across the 13 applications and 1.317× (1.313–1.322) on all 17 workloads. Relative to the previous JIT at `1233701e`, the 13-application result was 0.997× (0.990–1.007) over eight rounds. On standalone V8-v7 RayTrace the latest JIT scored 0.991× (0.957–1.031) relative to the prior JIT and 0.947× (0.905–0.979) relative to the archived full RayTrace merge. All nine rotations on CPU 5 passed the scene checksum. In a second comparison on CPU 3, selected by sampling both hardware threads on the available cores, the latest JIT scored 0.989× (0.953–1.028) relative to the archived merge over 12 pairs.
+
+We also tested the smaller object literals from the open AOT tuning branch on top of this JIT-less revision. Reserving two inline slots for literals with one or two properties yielded 0.999× (0.988–1.009) across 24 M6 rounds. Both branches already reserve at least four slots in JIT builds. [AOT tuning branch](https://github.com/expo/ibex/pull/77)
+
+All 13 applications matched the expected result at every iteration. The new interpreter and JIT also passed all four additional library workloads. The original baseline failed the Marked preflight. On the 450b, all three assigned threads and their SMT siblings were at least 90% idle before 4 of the 16 optimized rounds and 1 of the eight JIT rounds. The four quiet 450b rounds gave 1.483× (1.472–1.494) for the optimized build versus the original. The EPYC series ran on CPU 14. That thread and its SMT sibling, CPU 62, met the same idle criterion before 15 of 16 rounds. [All measurements, host samples and executable hashes](results-js-engines-linux-450b-followup.json)
+
 ### Inline object captures in the Linux JIT
 
 At `1233701e` the JIT delivered **1.477× (1.459–1.497)** its JIT-less interpreter’s throughput on the 13 applications and 1.339× (1.325–1.352) on all 17 workloads. The direct comparison with parent `391f0d39` gave **1.003× (0.995–1.012)** on the 13 applications. The ordinary JIT-less build delivered **1.414× (1.403–1.423)** the original `e4126815` interpreter’s throughput. The two revisions built byte-identical JIT-less interpreters. Both current modes passed all 17 workloads in every round. All three assigned CPU threads and their SMT siblings met the 90% pre-round idle criterion in 2 of eight rounds. [Linux object-capture change](https://github.com/expo/ibex/commit/1233701e8ad28170189d81f1f3207512dd06cfb5)
