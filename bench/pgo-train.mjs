@@ -8,7 +8,7 @@
  * instrumented `ibex3` binary.
  *
  * Usage:
- *   node bench/pgo-train.mjs --bin <ibex3> [--compiler <ibex3c>] [--cache-dir <dir>] [--real-apps] [--real-apps-dir <dir>] [--train-ibc <file>]
+ *   node bench/pgo-train.mjs --bin <ibex3> [--jit] [--compiler <ibex3c>] [--cache-dir <dir>] [--real-apps] [--real-apps-dir <dir>] [--train-ibc <file>]
  */
 
 import { spawnSync } from 'node:child_process';
@@ -32,6 +32,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--bin') opts.bin = resolve(argv[++i]);
+    else if (a === '--jit') opts.jit = true;
     else if (a === '--compiler') opts.compiler = resolve(argv[++i]);
     else if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
     else if (a === '--train-ibc') opts.trainingFiles.push(resolve(argv[++i]));
@@ -510,6 +511,7 @@ export function ensureTrainingArtifact({ workDir, workload, compiler, compilerHa
 
 export function runTraining({
   bin,
+  jit = false,
   compiler,
   cacheDir = null,
   realAppsDir = null,
@@ -537,6 +539,10 @@ export function runTraining({
     wave22HotPathsWorkload(),
   ];
   const compilerHash = hashFile(compiler);
+  const run = file => spawnSync(bin, jit ? ['--jit', file] : [file], {
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
   const t0 = Date.now();
   let runsExecuted = 0;
   let cacheHits = 0;
@@ -555,10 +561,7 @@ export function runTraining({
 
       const procs = w.kind === 'boot' ? 3 : 1;
       for (let p = 0; p < procs; p++) {
-        const r = spawnSync(bin, [ibcPath], {
-          encoding: 'utf8',
-          maxBuffer: 16 * 1024 * 1024,
-        });
+        const r = run(ibcPath);
         if (r.status !== 0) {
           throw new Error(`ibex3 failed on ${w.id} (exit ${r.status}): ${r.stderr}\n${r.stdout}`);
         }
@@ -589,7 +592,7 @@ export function runTraining({
       }
     }
     for (const file of bytecode) {
-      const r = spawnSync(bin, [file], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      const r = run(file);
       if (r.status !== 0) {
         throw new Error(`ibex3 failed on ${file}: ${r.error || r.stderr || r.signal || r.status}`);
       }

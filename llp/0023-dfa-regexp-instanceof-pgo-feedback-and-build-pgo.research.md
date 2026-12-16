@@ -80,6 +80,10 @@ On Linux x86-64, `scripts/build-pgo.sh --bolt file.ibc ...` also produces `targe
 
 The build preserves the caller’s Rust target flags in the C-instrumented, Rust-instrumented, profile-use and relocatable BOLT builds. On x86-64, setting `RUSTFLAGS=-Ctarget-cpu=znver2` and `CFLAGS=-march=znver2` specializes the interpreter for Zen 2 instructions during both training and deployment.
 
+**Post-link optimization for the JIT (2026-12-16).** On Linux x86-64, `scripts/build-pgo.sh --jit-bolt` builds the ordinary JIT release with symbols and relocations. The compiler profile trials in [LLP 0032 §8.8](0032-closing-jit-boundary-and-real-app-gap.research.md#88-build-time-profiles-on-held-out-applications-2026-12-11) slowed the held-out applications, so this mode applies only LLVM BOLT. It rearranges the native runtime and compiler code in the executable. The JIT still generates guest code at run time.
+
+The script runs the 26 canonical training workloads with `--jit` on both the instrumented and rewritten binaries. It disables cached application training even when `IBEX_PGO_REAL_APPS_DIR` is set. Both runs must return the expected answers. The result is installed separately at `target/pgo-release/ibex3-jit-bolt`. Retain its ELF sections and pass `--jit` to enable the JIT as usual.
+
 ### 5.2 Empirically Rejected on `origin/main` (Not Shipped)
 - **C Unity Build (`OUT_DIR/dispatch_unity.c` across 7 C dispatch files):** On `origin/main` (which now splits C fast paths across 7 files totaling ~8,500 lines), unifying all 7 files into one TU regressed 10-app totals both with PGO (`371 ms` unity vs `367 ms` split, `+1.1%`) and without PGO (`391 ms` unity vs `386 ms` split, `+1.3%`) due to over-inlining into `ibex_dispatch_c`. Reverted `crates/ibex-vm/build.rs` to separate C TUs.
 - **Outlining `NonObjOrOther` ICs in non-compact hot functions:** Previously measured to regress synthetic-cell hot loops (`search-etl-minisearch`); only strictly `Cold` sites are outlined.

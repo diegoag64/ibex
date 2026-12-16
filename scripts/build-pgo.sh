@@ -11,7 +11,9 @@
 # Usage:
 #   ./scripts/build-pgo.sh
 #   ./scripts/build-pgo.sh --bolt path/to/training-fixture.ibc ...
-#   Linux x86-64 BOLT output: target/pgo-release/ibex3-bolt (keep the ELF sections).
+#   ./scripts/build-pgo.sh --jit-bolt   # post-link only, canonical training set
+#   Linux x86-64 BOLT outputs: target/pgo-release/ibex3{-bolt,-jit-bolt}.
+#   Keep the ELF sections. Run the JIT build with --jit.
 #
 # Optional env vars:
 #   CC                      Clang binary (default: clang)
@@ -19,16 +21,17 @@
 #   CLANG_PROFDATA          llvm-profdata matching CC (auto-detected)
 #   RUST_PROFDATA           llvm-profdata matching rustc (auto-detected from rustup sysroot)
 #   IBEX3C_BIN              Path to ibex3c AOT compiler (default: target/release/ibex3c)
-#   IBEX_PGO_REAL_APPS      Set to 0 to skip cached real-app .ibc training (default: auto)
+#   IBEX_PGO_REAL_APPS      Set to 0 to skip cached real-app .ibc training (default: auto, always off for --jit-bolt)
 #   IBEX_PGO_REAL_APPS_DIR  Directory containing cached real-app .ibc files (default: ~/.cache/ibex3-real-apps/work)
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODE="${1:-}"
 BOLT_INPUTS=()
 if [[ $# -gt 0 ]]; then
-  if [[ "$1" != --bolt || $# -lt 2 ]]; then
-    echo "usage: $0 [--bolt training-file.ibc ...]" >&2
+  if ! [[ ($MODE == --bolt && $# -ge 2) || ($MODE == --jit-bolt && $# -eq 1) ]]; then
+    echo "usage: $0 [--bolt training-file.ibc ... | --jit-bolt]" >&2
     exit 2
   fi
   shift
@@ -43,10 +46,10 @@ if [[ $# -gt 0 ]]; then
   fi
   BOLT_BIN="${LLVM_BOLT:-llvm-bolt}"
   MERGE_BIN="${MERGE_FDATA:-merge-fdata}"
-  command -v "$BOLT_BIN" >/dev/null && command -v "$MERGE_BIN" >/dev/null || {
+  if ! command -v "$BOLT_BIN" >/dev/null || ! command -v "$MERGE_BIN" >/dev/null; then
     echo "set LLVM_BOLT and MERGE_FDATA to the installed LLVM BOLT tools" >&2
     exit 2
-  }
+  fi
 fi
 cd "$ROOT"
 
@@ -56,11 +59,50 @@ OUT_DIR="$ROOT/target/pgo-release"
 OUT_BIN="$OUT_DIR/ibex3"
 IBEX3C="${IBEX3C_BIN:-$ROOT/target/release/ibex3c}"
 
-CLANG_BIN="${CC:-clang}"
-RUST_SYSROOT="$(rustc --print sysroot)"
 RUST_HOST="$(rustc -vV | awk '/^host:/ { print $2 }')"
 TARGET_BIN="$PGO_BUILD/$RUST_HOST/release/ibex3"
 
+# @ref LLP 0023#51-kept-build-time-pgo-upgrades-benchpgo-trainmjs-scriptsbuild-pgosh — profile and validate with the same inputs
+run_bolt_inputs() {
+  local input
+  if [[ $MODE == --jit-bolt ]]; then
+    IBEX_PGO_REAL_APPS=0 node "$ROOT/bench/pgo-train.mjs" --jit --bin "$1" \
+      --compiler "$IBEX3C" --cache-dir "$PGO_DATA/ibc"
+  else
+    for input in "${BOLT_INPUTS[@]}"; do "$1" "$input" >/dev/null; done
+  fi
+}
+
+optimize_with_bolt() (
+  bolt_dir="$(mktemp -d "$PGO_DATA/bolt.XXXXXX")"
+  trap 'rm -rf "$bolt_dir"' EXIT
+  "$BOLT_BIN" "$TARGET_BIN" -instrument -instrumentation-file="$bolt_dir/profile" \
+    -instrumentation-file-append-pid -runtime-instrumentation-lib=libbolt_rt_instr.a \
+    -o "$bolt_dir/instrumented"
+  run_bolt_inputs "$bolt_dir/instrumented"
+  "$MERGE_BIN" "$bolt_dir"/profile.* >"$bolt_dir/merged.fdata"
+  [[ -s "$bolt_dir/merged.fdata" ]]
+  "$BOLT_BIN" "$TARGET_BIN" -data="$bolt_dir/merged.fdata" -reorder-blocks=ext-tsp \
+    -reorder-functions=hfsort+ -split-functions -split-all-cold -split-eh -o "$bolt_dir/ibex3"
+  run_bolt_inputs "$bolt_dir/ibex3"
+  mv "$bolt_dir/ibex3" "$1"
+  echo "    BOLT release: $1"
+)
+
+# The JIT uses ordinary release code generation before post-link layout.
+if [[ $MODE == --jit-bolt ]]; then
+  mkdir -p "$PGO_DATA/ibc" "$OUT_DIR"
+  if [[ -z "${IBEX3C_BIN:-}" ]]; then
+    cargo build --locked --release --bin ibex3c --target-dir "$ROOT/target"
+  fi
+  cargo rustc --locked --release --features jit -p ibex-cli --bin ibex3 \
+    --target "$RUST_HOST" --target-dir "$PGO_BUILD" -- -C strip=none -C link-arg=-Wl,--emit-relocs
+  optimize_with_bolt "$OUT_DIR/ibex3-jit-bolt"
+  exit 0
+fi
+
+CLANG_BIN="${CC:-clang}"
+RUST_SYSROOT="$(rustc --print sysroot)"
 if ! command -v "$CLANG_BIN" >/dev/null 2>&1; then
   echo "error: Clang compiler '$CLANG_BIN' not found in PATH" >&2
   exit 1
@@ -224,24 +266,11 @@ if [[ -f "$STD_BIN" ]]; then
   echo "    Size delta:      $DELTA_BYTES bytes ($DELTA_PCT)"
 fi
 
-# @ref LLP 0023#51-kept-build-time-pgo-upgrades-benchpgo-trainmjs-scriptsbuild-pgosh — optional post-link layout
-if [[ -n "${BOLT_INPUTS[0]:-}" ]]; then
+if [[ $MODE == --bolt ]]; then
   echo "==> Building the BOLT interpreter from ${#BOLT_INPUTS[@]} training inputs"
-  bolt_dir="$(mktemp -d "$PGO_DATA/bolt.XXXXXX")"
-  trap 'rm -rf "$bolt_dir"' EXIT
   CC="$CLANG_BIN" IBEX_PGO_USE="$PGO_DATA/c.profdata" CARGO_PROFILE_RELEASE_STRIP=none \
     RUSTFLAGS="$PGO_FLAGS -C link-arg=-Wl,--emit-relocs" \
     cargo build --locked --release -p ibex-cli --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
-  "$BOLT_BIN" "$TARGET_BIN" -instrument -instrumentation-file="$bolt_dir/profile" \
-    -instrumentation-file-append-pid -runtime-instrumentation-lib=libbolt_rt_instr.a \
-    -o "$bolt_dir/instrumented"
-  for input in "${BOLT_INPUTS[@]}"; do "$bolt_dir/instrumented" "$input" >/dev/null; done
-  "$MERGE_BIN" "$bolt_dir"/profile.* >"$bolt_dir/merged.fdata"
-  [[ -s "$bolt_dir/merged.fdata" ]]
-  "$BOLT_BIN" "$TARGET_BIN" -data="$bolt_dir/merged.fdata" -reorder-blocks=ext-tsp \
-    -reorder-functions=hfsort+ -split-functions -split-all-cold -split-eh -o "$bolt_dir/ibex3"
-  for input in "${BOLT_INPUTS[@]}"; do "$bolt_dir/ibex3" "$input" >/dev/null; done
-  mv "$bolt_dir/ibex3" "$OUT_DIR/ibex3-bolt"
-  echo "    BOLT interpreter: $OUT_DIR/ibex3-bolt"
+  optimize_with_bolt "$OUT_DIR/ibex3-bolt"
 fi
