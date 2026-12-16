@@ -194,6 +194,48 @@ fn adaptive_entry_rechecks_sampled_arrays_on_later_calls() {
 }
 
 #[test]
+fn protected_loop_samples_only_advance_adaptive_entry() {
+    let code = compile_source(
+        r#"
+        function scan(n, stop) {
+            let sum = 0;
+            try {
+                for (let i = 0; i < n; ++i) {
+                    if (i === stop) throw i;
+                    sum += i & 3;
+                }
+            } catch (at) { return sum + at; }
+            return sum;
+        }
+        globalThis.answer = scan(40000, -1) + scan(4000, -1) + scan(4000, 20);
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let enabled = std::env::var_os("IBEX_JIT_NO_STARTUP_BACKOFF").is_none()
+        && std::env::var_os("IBEX_JIT_NO_OSR_BACKOFF_RESET").is_none();
+    let run = |adaptive| {
+        let mut vm = new_vm();
+        if adaptive {
+            install_adaptive_runtime_jit(&mut vm, CompileConfig::default());
+        } else {
+            install_runtime_jit(&mut vm, CompileConfig::default(), 32);
+        }
+        vm.run_module(code.clone()).unwrap();
+        assert_eq!(vm.get_global("answer"), Value::from_f64(66050.0));
+        let m = &vm.modules[0];
+        let id = m.func_metas.iter()
+            .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("scan"))
+            .unwrap();
+        assert!(m.func_metas[id].exc_count > 0);
+        assert!(m.jit_osr_fns.iter().any(|&(fid, _, entry)| fid as usize == id && entry.is_none()));
+        assert_eq!(m.jit_fns[id].is_some(), adaptive && enabled);
+        vm.fuel_spent()
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
 fn packed_double_writes_pay_for_calls_after_a_loop() {
     let code = compile_source(
         r#"

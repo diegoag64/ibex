@@ -714,15 +714,15 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
         let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, mod_id, fn_id);
         remember_callbacks(vm, mod_id, fn_id, &snap);
-        // @ref LLP 0032.002#2.4 — a hot loop with several packed arrays can
-        // repay an entry probe on the next call. Preserve the eviction delay.
-        let reset_delay = |vm: &mut Vm, multiple_arrays: bool| {
+        // @ref LLP 0032.002#2.4 — a hot loop can repay an entry probe
+        // on the next call. Preserve the eviction delay.
+        let reset_delay = |vm: &mut Vm, next_call: bool| {
             let id = fn_id as usize;
             if let Some(m) = vm.modules.get_mut(mod_id as usize)
                 && let Some(wait) = m.jit_hotness.get_mut(id)
                 && (2..=512).contains(wait)
             {
-                let limit = if multiple_arrays && m.jit_evictions.get(id) == Some(&0) {
+                let limit = if next_call && m.jit_evictions.get(id) == Some(&0) {
                     1
                 } else {
                     32
@@ -736,8 +736,18 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 .values()
                 .filter(|&&kind| kind == ibex_heap::ElementsKind::PackedDouble as u8)
                 .count();
-            if doubles > 0 {
-                reset_delay(vm, doubles >= 2);
+            // Same-frame OSR declines functions with exception handlers.
+            // Try ordinary entry while still in the initial warmup window.
+            let protected = cfg!(all(unix, target_arch = "x86_64"))
+                && vm.modules.get(mod_id as usize).is_some_and(|m| {
+                    let id = fn_id as usize;
+                    matches!(m.jit_hotness.get(id), Some(2..=31))
+                        && m.func_metas.get(id).is_some_and(|meta| {
+                            meta.exc_count != 0 && meta.code_len <= crate::osr::MAX_OSR_CODE_BYTES
+                        })
+                });
+            if doubles > 0 || protected {
+                reset_delay(vm, doubles >= 2 || protected);
             }
         }
         if filter && env_only_fn.is_none() {
