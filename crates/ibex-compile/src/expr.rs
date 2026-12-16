@@ -572,16 +572,6 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    pub(crate) fn check_strict_delete(&mut self, dst: u8) -> Result<()> {
-        if self.is_strict_mode() {
-            let ok = self.ir.label();
-            self.ir.branch(Opcode::JTrue, &[dst], ok);
-            self.throw_internal_type_error("Cannot delete property")?;
-            self.ir.bind(ok);
-        }
-        Ok(())
-    }
-
     fn unary(&mut self, expression: &UnaryExpression<'a>, dst: u8) -> Result<()> {
         if expression.operator.as_str() == "delete" {
             match crate::ts::unwrap_parens_and_ts(&expression.argument) {
@@ -597,7 +587,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         let obj = self.expr(&e.object)?;
                         let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
                         self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj, |s, key| s.string(key, e.property.name.as_str()))?;
                     }
                 }
                 Expression::ComputedMemberExpression(e) => {
@@ -618,12 +608,12 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.load_spill(obj2, obj_slot)?;
                         self.emit(Opcode::DeleteByVal, &[dst, obj2, key]);
                         self.release_spill(sm);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj2, |s, out| s.mov(out, key))?;
                     } else {
                         let obj = self.expr(&e.object)?;
                         let key = self.expr(&e.expression)?;
                         self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj, |s, out| s.mov(out, key))?;
                     }
                 }
                 Expression::ChainExpression(e) => {

@@ -178,7 +178,7 @@ fn define(f: &mut Frame<'_>, object: Raw, p: &Property) -> Status {
             .get(p.name)
             .is_some_and(|v| v.is_string() || v.is_symbol())
         {
-            return 4;
+            return NAME;
         }
         p.name
     };
@@ -439,7 +439,13 @@ unsafe extern "C" fn napi_coerce_to_string(env: *const Env, value: Raw, out: *mu
     })
 }
 
-fn error(env: *const Env, code: Raw, message: Raw, out: *mut Raw, type_error: bool) -> Status {
+fn error(
+    env: *const Env,
+    code: Raw,
+    message: Raw,
+    out: *mut Raw,
+    create: fn(&mut Vm, &str) -> Value,
+) -> Status {
     with_frame(env, |f| {
         if out.is_null() {
             return INVALID;
@@ -454,11 +460,7 @@ fn error(env: *const Env, code: Raw, message: Raw, out: *mut Raw, type_error: bo
         let Ok(msg) = ibex_vm::coerce::to_string_val(vm, v) else {
             return FAILED;
         };
-        let e = if type_error {
-            vm.make_type_error(&msg)
-        } else {
-            throw_io(vm, &msg)
-        };
+        let e = create(vm, &msg);
         let Some(ptr) = e.as_ptr().filter(|_| e.is_object()) else {
             return FAILED;
         };
@@ -482,7 +484,7 @@ unsafe extern "C" fn napi_create_error(
     msg: Raw,
     out: *mut Raw,
 ) -> Status {
-    error(env, code, msg, out, false)
+    error(env, code, msg, out, throw_io)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_create_type_error(
@@ -491,7 +493,17 @@ unsafe extern "C" fn napi_create_type_error(
     msg: Raw,
     out: *mut Raw,
 ) -> Status {
-    error(env, code, msg, out, true)
+    error(env, code, msg, out, Vm::make_type_error)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_range_error(
+    env: *const Env,
+    code: Raw,
+    msg: Raw,
+    out: *mut Raw,
+) -> Status {
+    error(env, code, msg, out, Vm::make_range_error)
 }
 
 fn predicate(env: *const Env, value: Raw, out: *mut bool, check: fn(&Vm, Value) -> bool) -> Status {
@@ -727,7 +739,7 @@ unsafe extern "C" fn napi_get_property(
     out: *mut Raw,
 ) -> Status {
     if out.is_null() {
-        return INVALID;
+        return with_frame(env, |_| INVALID);
     }
     with_key(env, object, key, |f, obj, atom| {
         let result = get_prop_result(f.scope.vm(), obj, atom, None);
@@ -764,7 +776,7 @@ unsafe extern "C" fn napi_has_own_property(
             return INVALID;
         }
         if !name.is_string() && !name.is_symbol() {
-            return 4; // napi_name_expected
+            return NAME;
         }
         match call_builtin(f.scope.vm(), BuiltinId::ObjectHasOwn, Value::UNDEFINED, &[obj, name], 0) {
             Ok(value) => {
@@ -784,7 +796,7 @@ unsafe extern "C" fn napi_has_property(
     out: *mut bool,
 ) -> Status {
     if out.is_null() {
-        return INVALID;
+        return with_frame(env, |_| INVALID);
     }
     with_key(env, object, key, |f, obj, atom| has_property(f, obj, atom, out))
 }
@@ -801,7 +813,7 @@ fn has_property(f: &mut Frame<'_>, obj: Value, atom: u32, out: *mut bool) -> Sta
 
 fn has_key(env: *const Env, object: Raw, key: &str, out: *mut bool) -> Status {
     if out.is_null() {
-        return INVALID;
+        return with_frame(env, |_| INVALID);
     }
     with_frame(env, |f| {
         let Some(value) = f.get(object) else { return INVALID };
@@ -823,7 +835,7 @@ unsafe extern "C" fn napi_has_named_property(
     out: *mut bool,
 ) -> Status {
     let Some(key) = utf8(name, usize::MAX) else {
-        return INVALID;
+        return with_frame(env, |_| INVALID);
     };
     has_key(env, object, &key, out)
 }

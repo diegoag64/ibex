@@ -61,6 +61,33 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0019.003#61-native-addons — keep the receiver and key
+    // available for a strict delete diagnostic only on the failure branch.
+    pub(crate) fn check_strict_delete(
+        &mut self,
+        dst: u8,
+        object: u8,
+        load_key: impl FnOnce(&mut Self, u8),
+    ) -> Result<()> {
+        if !self.is_strict_mode() {
+            return Ok(());
+        }
+        let ok = self.ir.label();
+        self.ir.branch(Opcode::JTrue, &[dst], ok);
+        let mark = self.mark();
+        if let Ok(base) = self.alloc_n(2) {
+            self.mov(base, object);
+            load_key(self, base + 1);
+            self.call_builtin(dst, BUILTIN_INTERNAL_THROW_TYPE_ERROR, &[base, base + 1])?;
+        } else {
+            // Do not reject a function at the register limit for a diagnostic.
+            self.throw_internal_type_error("Cannot delete property")?;
+        }
+        self.release(mark);
+        self.ir.bind(ok);
+        Ok(())
+    }
+
     /// Throw a genuine internal `TypeError`, completely independent of `globalThis.TypeError`.
     pub(crate) fn throw_internal_type_error(&mut self, msg: &str) -> Result<()> {
         if let Ok(sid) = u16::try_from(self.module.intern_string(msg)) {

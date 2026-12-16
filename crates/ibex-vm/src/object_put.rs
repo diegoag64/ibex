@@ -2,6 +2,14 @@
 
 use super::*;
 
+fn property_label(vm: &Vm, atom: u32) -> String {
+    if let Some(id) = vm.roots.atoms.symbol_for_atom(atom) {
+        vm.symbols.format_symbol(id)
+    } else {
+        vm.roots.atoms.get_str(atom).to_owned()
+    }
+}
+
 /// Set property `atom` on `receiver`, respecting `immutable_prototype` / `frozen` capability invariants
 /// (override-safe on derived objects!) and optionally populating a 4-entry `Pic4`.
 pub fn put_prop_with_ic(
@@ -50,11 +58,11 @@ pub fn put_prop_with_ic(
                     }
                     return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
                 }
-                if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) {
-                    return Err(vm.make_type_error("cannot mutate frozen or immutable intrinsic object"));
-                }
-                if (desc.attrs & PROP_WRITABLE) == 0 {
-                    return Err(vm.make_type_error("cannot assign to read-only property"));
+                if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) || desc.attrs & PROP_WRITABLE == 0 {
+                    let key = property_label(vm, atom);
+                    let target = mutation_target(vm, receiver);
+                    let msg = format!("Cannot assign to read only property '{key}' of object '{target}'");
+                    return Err(vm.make_type_error(&msg));
                 }
                 let inline_cap = hdr.aux() as u32;
                 let is_proto = vm.shapes.is_proto(shape_id);
@@ -214,7 +222,9 @@ pub fn put_prop_with_ic(
             }
 
             if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) || vm.shapes.is_non_extensible(shape_id) {
-                return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+                let key = property_label(vm, atom);
+                let msg = format!("Cannot add property {key}, object is not extensible");
+                return Err(vm.make_type_error(&msg));
             }
             if ptr == vm.roots.intrinsics.array_proto
                 && let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))

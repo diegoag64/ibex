@@ -642,7 +642,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 let [a, b] = self.atom(m.property.name.as_str())?.to_le_bytes();
                 self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
-                self.check_strict_delete(dst)?;
+                self.check_strict_delete(dst, obj, |s, key| s.string(key, m.property.name.as_str()))?;
             }
             ChainElement::ComputedMemberExpression(m) => {
                 let obj = self.alloc()?;
@@ -658,11 +658,12 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.load_spill(obj2, obj_slot)?;
                     self.emit(Opcode::DeleteByVal, &[dst, obj2, key]);
                     self.release_spill(sm);
+                    self.check_strict_delete(dst, obj2, |s, out| s.mov(out, key))?;
                 } else {
                     let key = self.expr(&m.expression)?;
                     self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
+                    self.check_strict_delete(dst, obj, |s, out| s.mov(out, key))?;
                 }
-                self.check_strict_delete(dst)?;
             }
             _ => {
                 self.chain_element(element, dst, skip)?;

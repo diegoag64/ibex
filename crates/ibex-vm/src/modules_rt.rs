@@ -1098,16 +1098,23 @@ pub(crate) fn builtin_call_super_forward(vm: &mut Vm, args: &[Value]) -> Result<
     call_super_impl(vm, base, this_val, &fwd)
 }
 
-/// Builtin 404 (`InternalThrowTypeError(msg)`): throw a genuine `TypeError` without `globalThis.TypeError`.
+/// Builtin 404 throws a genuine `TypeError` without `globalThis.TypeError`.
+/// @ref LLP 0019.003#61-native-addons — the two-operand form reports a failed
+/// strict delete. Never coerce a computed object key for a second time.
 pub(crate) fn builtin_internal_throw_type_error(
     vm: &mut Vm,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let msg = args
-        .first()
-        .copied()
-        .map(|v| vm.format_value(v))
-        .unwrap_or_else(|| "TypeError".to_string());
+    let msg = match args {
+        [obj, key] if !key.is_object() => {
+            let key = vm.format_diagnostic(*key);
+            let label = crate::object::mutation_target(vm, *obj);
+            format!("Cannot delete property '{key}' of {label}")
+        }
+        [_, _] => "Cannot delete property".into(),
+        [message] => vm.format_value(*message),
+        _ => "TypeError".into(),
+    };
     Err(vm.make_type_error(&msg))
 }
 

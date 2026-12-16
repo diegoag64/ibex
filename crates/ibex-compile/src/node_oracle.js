@@ -222,7 +222,12 @@ function executeIbc(blob, widths) {
               case 401:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError('Cannot initialize private fields on a non-object');if(bm.has(t))throw new TypeError('Cannot initialize private fields twice on the same object');const rec=Object.create(null);bm.set(t,rec);r[a]=rec;break;}
               case 402:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function')||!bm.has(t))throw new TypeError('Cannot read private member from an object whose class did not declare it');r[a]=bm.get(t);break;}
               case 403:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError("Right-hand side of 'in' is not an object");r[a]=bm.has(t);break;}
-              case 404:throw new TypeError(String(ba[0]??'TypeError'));
+              case 404:{
+                if(ba.length===1)throw new TypeError(String(ba[0]??'TypeError'));
+                const [obj,key]=ba;
+                if((typeof key==='object'&&key!==null)||typeof key==='function')throw new TypeError('Cannot delete property');
+                throw new TypeError("Cannot delete property '"+String(key)+"' of "+(Array.isArray(obj)?'[object Array]':'#<Object>'));
+              }
               case 406:r[a]=new Uint8Array(Buffer.from(String(ba[0]??''),'hex'));break;
               case 407:{const [s,...ex]=ba,dst={};if(s!=null){const o=Object(s);for(const k of Reflect.ownKeys(o)){if(ex.includes(k))continue;const d=Object.getOwnPropertyDescriptor(o,k);if(d&&d.enumerable)Object.defineProperty(dst,k,{value:o[k],writable:true,enumerable:true,configurable:true});}}r[a]=dst;break;}
               case 408:r[a]=false;break;

@@ -595,7 +595,7 @@ fn llp0015_verus_and_lean_proof_lockstep_parity() {
                 262 => argc == 3,
                 400 => argc == 0,
                 401..=403 => argc == 2,
-                404 => argc == 1,
+                404 => argc == 1 || argc == 2,
                 405 => argc == 2,
                 406 => argc == 1,
                 407 => argc >= 1,

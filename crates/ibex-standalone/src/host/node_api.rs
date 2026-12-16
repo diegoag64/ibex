@@ -22,6 +22,7 @@ use std::{
 };
 
 mod lifetime;
+mod objects;
 mod threadsafe;
 mod values;
 mod work;
@@ -37,6 +38,7 @@ const OK: Status = 0;
 const INVALID: Status = 1;
 const OBJECT: Status = 2;
 const STRING: Status = 3;
+const NAME: Status = 4;
 const NUMBER: Status = 6;
 const FAILED: Status = 9;
 const PENDING: Status = 10;
@@ -203,6 +205,7 @@ impl Env {
             INVALID => c"Invalid argument".as_ptr(),
             OBJECT => c"An object was expected".as_ptr(),
             STRING => c"A string was expected".as_ptr(),
+            NAME => c"A string or symbol was expected".as_ptr(),
             5 => c"A function was expected".as_ptr(),
             NUMBER => c"A number was expected".as_ptr(),
             7 => c"A boolean was expected".as_ptr(),
@@ -543,7 +546,7 @@ unsafe extern "C" fn napi_set_named_property(
     value: Raw,
 ) -> Status {
     let Some(key) = utf8(name, usize::MAX) else {
-        return INVALID;
+        return with_frame(env, |_| INVALID);
     };
     with_frame(env, |frame| {
         let (Some(obj), Some(value)) = (frame.get(object), frame.get(value)) else {
@@ -567,10 +570,10 @@ unsafe extern "C" fn napi_get_named_property(
     out: *mut Raw,
 ) -> Status {
     let Some(key) = utf8(name, usize::MAX) else {
-        return INVALID;
+        return with_frame(env, |_| INVALID);
     };
     if out.is_null() {
-        return INVALID;
+        return with_frame(env, |_| INVALID);
     }
     with_frame(env, |frame| {
         let Some(obj) = frame.get(object) else {
@@ -793,17 +796,28 @@ unsafe extern "C" fn napi_is_exception_pending(env: *const Env, out: *mut bool) 
     })
 }
 
+fn clear_caught_exception(vm: &mut Vm) {
+    if vm.state.status == ibex_vm::abi::DISPATCH_THROW {
+        vm.state.status = ibex_vm::abi::DISPATCH_OK;
+    }
+    vm.state.exception = Value::UNDEFINED;
+    vm.roots.pending_exception = Value::UNDEFINED;
+    vm.clear_diagnostics();
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_get_and_clear_last_exception(env: *const Env, out: *mut Raw) -> Status {
     if out.is_null() {
         return INVALID;
     }
     with_pending(env, |frame| {
-        let error = frame
-            .exception
-            .take()
-            .map(|h| frame.scope.get(h))
-            .unwrap_or(Value::UNDEFINED);
+        let Some(h) = frame.exception.take() else {
+            return frame.finish(Ok(Value::UNDEFINED), out);
+        };
+        // @ref LLP 0019.003#61-native-addons — a caught proxy trap must
+        // not escape through the dispatcher after C consumes its exception.
+        let error = frame.scope.get(h);
+        clear_caught_exception(frame.scope.vm());
         frame.finish(Ok(error), out)
     })
 }
@@ -844,7 +858,7 @@ unsafe extern "C" fn napi_throw_error(
     code: *const c_char,
     message: *const c_char,
 ) -> Status {
-    throw_error(env, code, message, false)
+    throw_error(env, code, message, throw_io)
 }
 
 #[unsafe(no_mangle)]
@@ -853,24 +867,29 @@ unsafe extern "C" fn napi_throw_type_error(
     code: *const c_char,
     message: *const c_char,
 ) -> Status {
-    throw_error(env, code, message, true)
+    throw_error(env, code, message, Vm::make_type_error)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_throw_range_error(
+    env: *const Env,
+    code: *const c_char,
+    message: *const c_char,
+) -> Status {
+    throw_error(env, code, message, Vm::make_range_error)
 }
 
 fn throw_error(
     env: *const Env,
     code: *const c_char,
     message: *const c_char,
-    type_error: bool,
+    create: fn(&mut Vm, &str) -> Value,
 ) -> Status {
     let Some(message) = utf8(message, usize::MAX) else {
         return INVALID;
     };
     with_frame(env, |frame| {
-        let error = if type_error {
-            frame.scope.vm().make_type_error(&message)
-        } else {
-            throw_io(frame.scope.vm(), &message)
-        };
+        let error = create(frame.scope.vm(), &message);
         raise(frame, error, utf8(code, usize::MAX).as_deref())
     })
 }

@@ -450,7 +450,7 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || (bid == 262u16 && argc == 3u8)
     || (bid == 400u16 && argc == 0u8)
     || (401u16 <= bid && bid <= 403u16 && argc == 2u8)
-    || (bid == 404u16 && argc == 1u8)
+    || (bid == 404u16 && (argc == 1u8 || argc == 2u8))
     || (bid == 405u16 && argc == 2u8)
     || (bid == 406u16 && argc == 1u8)
     || (bid == 407u16 && argc >= 1u8)
@@ -512,7 +512,7 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         262 => argc == 3,              // ObjectDefineProp
         400 => argc == 0,              // PrivateBrandNew
         401..=403 => argc == 2,        // PrivateBrandInit / Get / Has
-        404 => argc == 1,              // InternalThrowTypeError
+        404 => argc == 1 || argc == 2,              // InternalThrowTypeError
         405 => argc == 2,              // HostCapResolve
         406 => argc == 1,              // InternalBytesFromHex
         407 => argc >= 1,              // ObjectRest
