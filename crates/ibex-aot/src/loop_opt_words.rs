@@ -1,6 +1,6 @@
 //! Nonnegative integer arithmetic in dense affine loops. JS shifts use
 //! signed 32-bit operands, so even the intermediate values must fit.
-//! @ref LLP 0004#settled-decisions-post-blind-panel — exact range proofs and restart before a store
+//! @ref LLP 0004#implementation-status-2026-12-02 — continue at the first uncommitted iteration
 use super::{Bound, Loop};
 use crate::analyze::{DecodedOp::*, RegSet};
 use std::fmt::Write;
@@ -119,6 +119,11 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
                 };
                 (dst, v + imm as u64, format!("_u{src} + {imm}u"))
             }
+            BitAndI8N { dst, src, imm } if imm >= 0 => (
+                dst,
+                bound(src)?.min(imm as u64),
+                format!("_u{src} & {imm}u"),
+            ),
             BitAndU16N { dst, src, imm } => (
                 dst,
                 bound(src)?.min(u64::from(imm)),
