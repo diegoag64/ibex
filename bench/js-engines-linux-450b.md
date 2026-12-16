@@ -167,6 +167,34 @@ The Zen 2 C and Rust build delivered 0.993× (0.989–0.996) versus the ordinary
 
 In a follow-up with fixed work (64 warmup renders and eight measured renders), every one of 108 processes printed the expected markers and scene checksum of 2,321. Whole-process CPU throughput was 0.993× (0.975–1.012) versus the previous JIT and 0.987× (0.969–1.005) versus the archived RayTrace merge across 36 balanced rotations on CPU 5. [Raw fixed-work results](results-js-engines-linux-450b-followup.json)
 
+### Latest 450b results for iterator methods and the x86-64 JIT
+
+The 450b run pairs the iterator compiler at `f7b93754` with the x86-64 JIT dispatcher from `4a5f1628`. All 13 applications used identical source across modes. Each original interpreter process ran bytecode from its own `e4126815` compiler. Entries are throughput ratios with paired 95% bootstrap intervals. The EPYC JIT run used the preceding dispatcher. [Compiler change](https://github.com/expo/ibex/commit/f7b9375421614cc58b301e791463282307c3dcf0) · [Dispatcher change](https://github.com/expo/ibex/commit/4a5f1628d249e236563fcdab96417bc1d63c1c9d)
+
+| Comparison across 13 applications | 450b Ryzen 5 3600 | EPYC 9454 |
+| --- | ---: | ---: |
+| JIT-less ordinary release / original interpreter | 1.454× (1.449–1.459) | 1.472× (1.470–1.474) |
+| JIT-less PGO + BOLT / original interpreter | 1.496× (1.493–1.499) | 1.503× (1.500–1.505) |
+| JIT / ordinary interpreter on current bytecode | 1.444× (1.436–1.450) | 1.493× (1.489–1.496) |
+| Current compiler / previous compiler, ordinary interpreter | 1.001× (0.997–1.007) | 1.004× (1.002–1.006) |
+| Current compiler / previous compiler, JIT | 1.001× (0.992–1.011) | 1.003× (1.001–1.005) |
+
+The EPYC repeated the comparison in 24 additional rounds with the latest JIT. The ordinary interpreter delivered 1.469× (1.461–1.473) the throughput of the original, and the PGO + BOLT interpreter delivered **1.496× (1.487–1.504)**. The JIT delivered 1.491× (1.487–1.494) the ordinary interpreter’s throughput. CPU 2 and its sibling were at least 90% idle before 22 rounds. A separate compilation used its sibling during part of this series.
+
+Each Linux host then compared three optimized JIT-less builds directly with the original in a separate 12-round rotation. All 13 applications were held out of training. The Zen 2 configuration targeted Zen 2 in C and Rust during PGO, then trained BOLT on four libraries. The expanded portable configuration also trained BOLT on 26 canonical workloads.
+
+| JIT-less build relative to original | 450b | EPYC |
+| --- | ---: | ---: |
+| Portable PGO + BOLT | 1.498× (1.484–1.512) | 1.506× (1.502–1.510) |
+| Portable PGO + expanded BOLT training | 1.495× (1.478–1.509) | 1.507× (1.503–1.512) |
+| Zen 2 PGO + BOLT | 1.493× (1.472–1.508) | 1.521× (1.518–1.524) |
+
+On the 450b, the new dispatcher delivered **0.996× (0.991–1.000)** the prior JIT’s throughput on identical bytecode. This comparison weights each application equally. The separate 228-round dispatcher study below measured a 0.59% reduction in the sum of application CPU times. Fixed-work V8-v7 RayTrace delivered 0.992× (0.974–1.011) relative to the previous JIT and 0.986× (0.971–1.000) relative to the archived RayTrace merge, using process CPU time across 36 rounds. Every render checked the scene checksum of 2,321.
+
+The compiler generates a shorter loop for zero-argument `.values()` and `.entries()` calls. Hono measured **0.999× (0.965–1.027)** on the ordinary 450b interpreter, 1.029× (1.025–1.033) on M6 mini D and 1.027× (1.022–1.031) on mini E. On M6 mini D, the ordinary Apple Clang release delivered 1.381× (1.377–1.388) the original interpreter’s throughput across all 13 applications. On M6 mini F, the Homebrew Clang PGO build with dispatch tail duplication delivered 1.421× (1.418–1.425). An experimental change to `.keys()` loops slowed the EPYC JIT on MiniSearch, so those loops retain their previous layout.
+
+All timed application processes matched their expected output sequence. The assigned CPU and its sibling were at least 90% idle before 9 of 12 rounds on the 450b and 10 of 12 on the EPYC. The macOS comparisons used 24 rounds. [Individual measurements, executable and bytecode hashes, CPU observations and validation results](results-js-engines-linux-450b-followup.json)
+
 ### Compiler and post-link training on the same 13 applications
 
 Each cell compares two builds timed in the same 12 rounds. Every comparison kept all 13 applications out of training. The first two rows add the 26 canonical training workloads (32 runs) to the four library inputs for BOLT. Both sides use the same relocatable executable and fresh BOLT instrumentation. The last two rows change the C compiler and its profile tool from Clang 18.1.3 to 20.1.2, keeping the Rust compiler and LLVM 18 BOLT fixed.
