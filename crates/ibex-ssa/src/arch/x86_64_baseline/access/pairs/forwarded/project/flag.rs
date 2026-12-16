@@ -704,8 +704,15 @@ impl Flag {
             self.first_method(e, obj, miss, receiver_checked);
         }
         let mut a = X64Asm::new(&mut e.buf);
-        guard_record_budget(&mut a, self.fresh, charge, 5, miss);
-        guard_record_space(&mut a, 128 + 112, miss);
+        // @ref LLP 0032.002#2.4 — no allocation, debit or poll separates
+        // the two predicates. Commit only the steps that actually finish.
+        let count = if scan.as_ref().is_some_and(|s| s.reserve_pair) {
+            2
+        } else {
+            1
+        };
+        guard_record_budget(&mut a, self.fresh, count * charge, 5, miss);
+        guard_record_space(&mut a, count * (128 + 112), miss);
         a.guard_record_calls(2, miss);
         let Kind::Forwarded(plan) = self.project.site.kind else {
             unreachable!()

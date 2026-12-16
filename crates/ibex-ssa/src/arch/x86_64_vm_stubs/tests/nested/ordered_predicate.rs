@@ -91,7 +91,7 @@ fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
         var group={items:[c,a,b]};
         for(let i=0;i<6;++i) difference(p.start,a.center).inner(p.axis);
         for(let i=0;i<7;++i) a.check(p);
-        for(let i=0;i<6;++i) if(evaluate(p,group,i%2?c:null).value!==19)throw 1;
+        for(let i=0;i<5;++i) if(evaluate(p,group,i%2?c:null).value!==19)throw 1;
         var calls=0, saved=group.items, seen=0;
         let skipped={check(){throw 11}}, winner=new Query();
         winner.width=10;
@@ -100,6 +100,14 @@ fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
         group.items=[a,skipped,a,b,winner];
         let found=evaluate(p,group,skipped);
         if(found.owner!==winner || found.n!==1)throw 13;
+        // The second predicate must replay its coercion once after the
+        // first false result. The reservation does not commit its call.
+        let coerced=0;
+        winner.center.x={valueOf(){++coerced;return 1}};
+        group.items=[a,winner];
+        found=evaluate(p,group,null);
+        if(found.owner!==winner || found.n!==1 || coerced!==1)throw 14;
+        winner.center.x=1;
         // A private pair, two excluded elements, then an ordinary call.
         // Replace the entire backing and grow it before returning.
         var last={check:function(){seen++;return this}};

@@ -23,6 +23,24 @@ impl X64Asm<'_> {
         }
     }
 
+    // @ref LLP 0032.001#2.1 — keep the indexed load separate from the
+    // XOR when the expected header is already a RIP-relative operand.
+    pub(in crate::arch) fn header_xor(&mut self, dst: Gpr, base: Gpr, index: Gpr, expected: u64) {
+        debug_assert_ne!(dst, base);
+        debug_assert_ne!(dst, index);
+        if u32::try_from(expected).is_err()
+            && i32::try_from(expected as i64).is_err()
+            && let Some(label) = self.literal(expected)
+            && std::env::var_os("IBEX_JIT_NO_HEADER_XOR").is_none()
+        {
+            self.mov_rm64_sib(dst, base, index, 1, 0);
+            self.rip_operand(0x33, dst, label);
+        } else {
+            self.mov_ri64(dst, expected);
+            self.xor_rm64_sib(dst, base, index, 0);
+        }
+    }
+
     fn shared_literal(&mut self, bits: u64) -> Option<Label> {
         let literals = self.buf.x86_literals.as_ref()?;
         if self.buf.active != super::super::Section::Hot {
