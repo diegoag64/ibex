@@ -43,8 +43,18 @@ pub(super) fn bind(
     let socket = number(22) as u64;
     let path = args.get(11).filter(|v| v.is_string());
     let fd = args.get(30).and_then(|v| v.as_f64());
-    if (cluster != 0 || socket != 0 || path.is_some() || fd.is_some())
-        && (!node || super::super::EMBEDDED_CONFIG.with(|c| c.borrow().is_some()))
+    // @ref LLP 0019.003#45-worker-threads — a source worker uses embedded
+    // process settings but can serve an existing socket from its own TCP table.
+    #[cfg(feature = "workers")]
+    let worker_socket = socket != 0
+        && cluster == 0
+        && path.is_none()
+        && fd.is_none()
+        && super::super::workers::is_worker();
+    #[cfg(not(feature = "workers"))]
+    let worker_socket = false;
+    let embedded = !worker_socket && super::super::EMBEDDED_CONFIG.with_borrow(Option::is_some);
+    if (cluster != 0 || socket != 0 || path.is_some() || fd.is_some()) && (!node || embedded)
     {
         return Err(throw_io(
             vm,

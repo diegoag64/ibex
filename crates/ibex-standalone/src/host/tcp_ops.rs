@@ -13,13 +13,16 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener as StdListener, ToSocketAddrs};
 use std::pin::Pin;
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream, lookup_host};
 
 mod listener;
+mod mailbox;
+pub(super) use mailbox::InTransit;
+use mailbox::Mailbox;
 #[cfg(unix)]
 pub(super) use listener::{cluster_listener, inherited_listener};
 pub(super) use listener::{BoundListener, SocketGuard, bind_path};
@@ -54,7 +57,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
 const CHUNK: usize = 64 * 1024;
 const MAX_ACCEPTED: usize = 1024;
 
-pub struct TcpEvent(u64, Notice);
+pub struct TcpEvent(u64);
 
 enum Notice {
     #[cfg(unix)]
@@ -79,6 +82,8 @@ enum Request {
 }
 
 struct Handle {
+    mailbox: Mailbox,
+    movable: bool,
     refed: bool,
     // Idle, paused or read-ended sockets alone do not keep Node running.
     reading: bool,
@@ -128,7 +133,7 @@ impl TcpHandles {
 
 struct Task {
     id: u64,
-    tx: Sender<HostEvent>,
+    tx: Mailbox,
     cancel: oneshot::Receiver<()>,
 }
 
@@ -141,11 +146,13 @@ impl Task {
         let (stop, cancel) = oneshot::channel();
         EVENT_LOOP.with(|el| {
             let mut el = el.borrow_mut();
-            el.tcp.next += 1;
-            let id = el.tcp.next;
+            let id = el.tcp.reserve();
+            let tx = Mailbox::new(id, el.sender());
             el.tcp.entries.insert(
                 id,
                 Handle {
+                    mailbox: tx.clone(),
+                    movable: matches!(stream, Some(Transport::Tcp(_))),
                     refed: true,
                     reading: false,
                     writing: false,
@@ -160,11 +167,7 @@ impl Task {
                     shared: None,
                 },
             );
-            Self {
-                id,
-                tx: el.sender(),
-                cancel,
-            }
+            Self { id, tx, cancel }
         })
     }
 
@@ -172,7 +175,7 @@ impl Task {
     where
         F: Future<Output = io::Result<()>> + Send + 'static,
     {
-        let Self { id, tx, cancel } = self;
+        let Self { tx, cancel, .. } = self;
         net_runtime_spawn(async move {
             tokio::pin!(work);
             let result = tokio::select! {
@@ -189,16 +192,11 @@ impl Task {
                 result = &mut work => result,
             };
             if let Err(e) = result {
-                let _ = tx.send(HostEvent::Tcp(TcpEvent(id, Notice::Error(syscall, e))));
+                let _ = tx.send(Notice::Error(syscall, e));
             }
-            let _ = tx.send(HostEvent::Tcp(TcpEvent(id, Notice::Closed)));
+            let _ = tx.send(Notice::Closed);
         });
     }
-}
-
-fn post(tx: &Sender<HostEvent>, id: u64, notice: Notice) -> io::Result<()> {
-    tx.send(HostEvent::Tcp(TcpEvent(id, notice)))
-        .map_err(|_| io::ErrorKind::Interrupted.into())
 }
 
 // @ref LLP 0019.003#51-duplex-tcp — HTTP and TCP set the same options before binding.
@@ -268,18 +266,24 @@ fn listen(
     };
     let task = Task::register(None, None, guard);
     let id = task.id;
-    #[cfg(unix)]
-    EVENT_LOOP.with_borrow_mut(|el| el.tcp.entries.get_mut(&id).unwrap().shared = shared);
+    EVENT_LOOP.with_borrow_mut(|el| {
+        let h = el.tcp.entries.get_mut(&id).unwrap();
+        h.movable = !shared_only && matches!(listener, BoundListener::Tcp(_));
+        #[cfg(unix)]
+        {
+            h.shared = shared;
+        }
+    });
     if shared_only {
         task.spawn("listen", std::future::pending());
     } else {
-        let future = accept(task.tx.clone(), id, listener);
+        let future = accept(task.tx.clone(), listener);
         task.spawn("accept", future);
     }
     Ok(id)
 }
 
-async fn accept(tx: Sender<HostEvent>, id: u64, listener: BoundListener) -> io::Result<()> {
+async fn accept(tx: Mailbox, listener: BoundListener) -> io::Result<()> {
     let mut listener = listener.register()?;
     let slots = Arc::new(Semaphore::new(MAX_ACCEPTED));
     loop {
@@ -289,7 +293,7 @@ async fn accept(tx: Sender<HostEvent>, id: u64, listener: BoundListener) -> io::
             .await
             .map_err(|_| io::ErrorKind::Interrupted)?;
         let stream = listener.accept().await?;
-        post(&tx, id, Notice::Accept(stream, slot))?;
+        tx.send(Notice::Accept(stream, slot))?;
     }
 }
 
@@ -350,7 +354,7 @@ fn resolve(host: String) -> u64 {
             .map_err(|_| io::ErrorKind::NotFound)?
             .map(|addr| addr.ip().to_string())
             .collect();
-        post(&tx, id, Notice::Resolved(ips))
+        tx.send(Notice::Resolved(ips))
     });
     id
 }
@@ -639,8 +643,7 @@ impl TlsOptions {
 // cancellation-safe single reads and writes, keeping partial progress across
 // calls. Acknowledge only after flushing Rustls' own encrypted buffers.
 async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
-    tx: Sender<HostEvent>,
-    id: u64,
+    tx: Mailbox,
     stream: S,
     mut requests: mpsc::Receiver<Request>,
 ) -> io::Result<()> {
@@ -655,7 +658,7 @@ async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(Request::Read(size)) => incoming.resize(size, 0),
                 Some(Request::Write(bytes)) => {
                     if bytes.is_empty() {
-                        post(&tx, id, Notice::Written)?;
+                        tx.send(Notice::Written)?;
                     } else {
                         pending = bytes;
                         offset = 0;
@@ -668,7 +671,7 @@ async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
                 let n = result?;
                 incoming.truncate(n);
                 let notice = if n == 0 { Notice::End } else { Notice::Data(std::mem::take(&mut incoming)) };
-                post(&tx, id, notice)?;
+                tx.send(notice)?;
             }
             result = async {
                 if finishing {
@@ -679,17 +682,17 @@ async fn transfer<S: AsyncRead + AsyncWrite + Unpin>(
                     writer.write(&pending[offset..]).await.map(Some)
                 }
             }, if finishing || !pending.is_empty() => match result {
-                Ok(Some(0)) => return post(&tx, id, Notice::Error("write", io::ErrorKind::WriteZero.into())),
+                Ok(Some(0)) => return tx.send(Notice::Error("write", io::ErrorKind::WriteZero.into())),
                 Ok(Some(n)) => offset += n,
                 Ok(None) if finishing => {
                     finishing = false;
-                    post(&tx, id, Notice::Finish)?;
+                    tx.send(Notice::Finish)?;
                 }
                 Ok(None) => {
                     pending = Vec::new();
-                    post(&tx, id, Notice::Written)?;
+                    tx.send(Notice::Written)?;
                 }
-                Err(e) => return post(&tx, id, Notice::Error(if finishing { "shutdown" } else { "write" }, e)),
+                Err(e) => return tx.send(Notice::Error(if finishing { "shutdown" } else { "write" }, e)),
             }
         }
     }
@@ -707,7 +710,7 @@ pub(super) fn protocol_pipe() -> (tokio::io::DuplexStream, u64) {
     let (packets, rx) = mpsc::channel(2);
     let wire = Task::register(Some(packets), None, None);
     let (tx, id) = (wire.tx.clone(), wire.id);
-    wire.spawn("read", transfer(tx, id, outer, rx));
+    wire.spawn("read", transfer(tx, outer, rx));
     (inner, id)
 }
 
@@ -727,7 +730,7 @@ fn tls_pair(vm: &mut Vm, tls: TlsEndpoint) -> Result<Value, Value> {
         array_push(vm, pair, Value::from_f64(id as f64))
             .map_err(|_| throw_io(vm, "Cannot store TLS handle"))?;
     }
-    let (tx, id) = (app.tx.clone(), app.id);
+    let tx = app.tx.clone();
     app.spawn("tls", async move {
         let secure = match tls {
             TlsEndpoint::Client(opts) => {
@@ -741,13 +744,9 @@ fn tls_pair(vm: &mut Vm, tls: TlsEndpoint) -> Result<Value, Value> {
             tokio_rustls::TlsStream::Server(s) => s.get_ref().1.server_name(),
             _ => None,
         };
-        post(
-            &tx,
-            id,
-            Notice::Secure(Negotiated::new(secure.get_ref().1, name)),
-        )?;
-        if let Err(e) = transfer(tx.clone(), id, secure, rx).await {
-            post(&tx, id, Notice::Error("read", e))?;
+        tx.send(Notice::Secure(Negotiated::new(secure.get_ref().1, name)))?;
+        if let Err(e) = transfer(tx.clone(), secure, rx).await {
+            tx.send(Notice::Error("read", e))?;
         }
         Ok(())
     });
@@ -765,17 +764,17 @@ fn connect(options: Connect, tls: Option<TlsOptions>, path: Option<String>) -> u
         let result = if let Some(tls) = tls {
             let secure = match tls.handshake(io).await {
                 Ok(conn) => conn,
-                Err(e) => return post(&tx, id, Notice::Error("tls", e)),
+                Err(e) => return tx.send(Notice::Error("tls", e)),
             };
             let info = Negotiated::new(secure.get_ref().1, None);
-            post(&tx, id, Notice::Connected(stream, Some(info)))?;
-            transfer(tx.clone(), id, secure, rx).await
+            tx.send(Notice::Connected(stream, Some(info)))?;
+            transfer(tx.clone(), secure, rx).await
         } else {
-            post(&tx, id, Notice::Connected(stream, None))?;
-            transfer(tx.clone(), id, io, rx).await
+            tx.send(Notice::Connected(stream, None))?;
+            transfer(tx.clone(), io, rx).await
         };
         if let Err(e) = result {
-            post(&tx, id, Notice::Error("read", e))?;
+            tx.send(Notice::Error("read", e))?;
         }
         Ok(())
     });
@@ -793,8 +792,8 @@ pub(super) fn pipe(socket: std::os::unix::net::UnixStream) -> u64 {
     task.spawn("read", async move {
         socket.set_nonblocking(true)?;
         let stream = Transport::Unix(Arc::new(tokio::net::UnixStream::from_std(socket)?));
-        post(&tx, id, Notice::Adopted(stream.clone()))?;
-        transfer(tx, id, stream, rx).await
+        tx.send(Notice::Adopted(stream.clone()))?;
+        transfer(tx, stream, rx).await
     });
     id
 }
@@ -858,8 +857,8 @@ fn adopt_stream(
     let tx = task.tx.clone();
     task.spawn("read", async move {
         let stream = Transport::adopt(socket)?;
-        post(&tx, id, Notice::Adopted(stream.clone()))?;
-        transfer(tx, id, stream, rx).await
+        tx.send(Notice::Adopted(stream.clone()))?;
+        transfer(tx, stream, rx).await
     });
     addresses(vm, id, local, remote.as_socket())
 }
@@ -871,7 +870,7 @@ fn accepted(stream: Transport, slot: OwnedSemaphorePermit) -> u64 {
     let tx = task.tx.clone();
     task.spawn("read", async move {
         let _slot = slot;
-        transfer(tx, id, stream, rx).await
+        transfer(tx, stream, rx).await
     });
     id
 }
@@ -904,8 +903,8 @@ pub(super) fn upgrade() -> (u64, oneshot::Sender<Upgrade>) {
         else {
             return Ok(());
         };
-        post(&tx, id, Notice::Upgrade(stream, head))?;
-        transfer(tx, id, io, rx).await
+        tx.send(Notice::Upgrade(stream, head))?;
+        transfer(tx, io, rx).await
     });
     (id, send)
 }
@@ -1248,7 +1247,11 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
 }
 
 pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Result<(), VmError> {
-    let TcpEvent(id, mut notice) = event;
+    let TcpEvent(id) = event;
+    let Some(mut notice) = EVENT_LOOP.with_borrow(|el| el.tcp.entries.get(&id)?.mailbox.receive())
+    else {
+        return Ok(());
+    };
     let live = EVENT_LOOP.with(|el| {
         let mut el = el.borrow_mut();
         if matches!(notice, Notice::Closed) {
@@ -1279,6 +1282,7 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             EVENT_LOOP.with_borrow_mut(|el| {
                 if let Some(h) = el.tcp.entries.get_mut(&id) {
                     h.shared.take();
+                    h.movable = stream.tcp().is_some();
                     h.stream = Some(stream);
                 }
             });
@@ -1333,6 +1337,7 @@ pub(super) fn deliver(host: &CliHostHandle, vm: &mut Vm, event: TcpEvent) -> Res
             };
             EVENT_LOOP.with(|el| {
                 if let Some(h) = el.borrow_mut().tcp.entries.get_mut(&id) {
+                    h.movable = tls.is_none() && stream.tcp().is_some();
                     h.stream = Some(stream);
                 }
             });

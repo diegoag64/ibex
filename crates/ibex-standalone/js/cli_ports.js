@@ -13,17 +13,18 @@ export function init(ops, handle, listenerAccess) {
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
   function send(target, value, transfer, spawn) {
-    const {fields, ids, buffers, movedPorts, links, files, fileMoves} = pack(value,transfer,false,target,!spawn);
+    const {fields, ids, buffers, movedPorts, links, files, fileMoves, tcp, tcpMoves} = pack(value,transfer,false,target,!spawn);
     let result;
     try {
-      result = spawn ? spawn(target,fields,ids,buffers,fileMoves,value.env === null) :
-        host(POST,target,fields,ids,buffers,fileMoves);
+      result = spawn ? spawn(target,fields,ids,buffers,fileMoves,value.env === null,tcpMoves) :
+        host(POST,target,fields,ids,buffers,fileMoves,false,tcpMoves);
     }
     catch (err) {
       for (const finish of links) finish(false);
       throw err;
     }
     for (const file of files.keys()) handle._ctx.fileHandles.detach(file,false);
+    for (const endpoint of tcp.keys()) handle._ctx.netTransfer.moved(endpoint);
     for (const port of movedPorts) release(port);
     for (const finish of links) finish(true);
     if (!spawn && result === false)

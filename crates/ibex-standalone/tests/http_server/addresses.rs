@@ -489,3 +489,141 @@ server.listen(0,'127.0.0.1',async () => {
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#45-worker-threads — both standalone hosts can move
+// a listening server and a fresh connection without launching a thread.
+#[test]
+fn tcp_transfer_on_a_local_port() {
+    check_http_client(
+        "tcp_transfer.mjs",
+        r#"
+import assert from "node:assert/strict";
+import net from "node:net";
+import {once} from "node:events";
+import {MessageChannel,receiveMessageOnPort} from "node:worker_threads";
+const guard = setTimeout(() => { throw Error("transfer stalled"); }, 8000);
+const host = "127.0.0.1";
+const {port1,port2} = new MessageChannel();
+const server = net.createServer({allowHalfOpen:true,pauseOnConnect:true,noDelay:true,
+  keepAlive:true,keepAliveInitialDelay:3600,highWaterMark:8192});
+const invalid = {code:"ERR_WORKER_HANDLE_NOT_TRANSFERABLE"};
+assert.throws(() => port1.postMessage(server,[server]),invalid);
+server.listen(0,host);
+await once(server,"listening");
+const address = server.address(), bytes = new ArrayBuffer(5);
+assert.throws(() => structuredClone(server),{name:"DataCloneError"});
+assert.throws(() => port1.postMessage({server,bytes,bad(){}},[bytes,server]),{name:"DataCloneError"});
+assert.ok(server.listening);
+assert.equal(bytes.byteLength,5);
+port1.postMessage({server,same:server,bytes},[server,bytes]);
+assert.equal(server.address(),null);
+assert.equal(server.listening,false);
+assert.equal(bytes.byteLength,0);
+
+// Connect before consuming the port message. A dormant inbox owns the listener.
+const client = net.connect(address.port,host);
+await once(client,"connect");
+const {message} = receiveMessageOnPort(port2);
+const moved = message.server;
+assert.equal(moved,message.same);
+assert.equal(message.bytes.byteLength,5);
+assert.deepEqual(moved.address(),address);
+assert.ok(moved.allowHalfOpen && moved.pauseOnConnect && moved.noDelay && moved.keepAlive);
+assert.equal(moved.keepAliveInitialDelay,3);
+assert.equal(moved.highWaterMark,8192);
+const [peer] = await once(moved,"connection");
+assert.ok(peer.isPaused());
+const [copy,alias] = structuredClone([peer,peer],{transfer:[peer]});
+assert.equal(copy,alias);
+assert.ok(copy instanceof net.Socket && copy.allowHalfOpen);
+assert.equal(copy.remotePort,client.localPort);
+assert.ok(peer.destroyed && !peer.writable);
+assert.equal(peer._handle,null);
+const writeError = await new Promise(resolve => peer.write("lost",resolve));
+assert.equal(writeError.code,"ERR_STREAM_DESTROYED");
+const input = once(copy,"data");
+client.write("hello");
+const [data] = await input;
+assert.equal(data.toString(),"hello");
+assert.throws(() => port1.postMessage(copy,[copy]),invalid);
+const reply = once(client,"data");
+copy.end("ok");
+assert.equal((await reply)[0].toString(),"ok");
+client.end();
+await new Promise(resolve => moved.close(resolve));
+port1.close();
+port2.close();
+clearTimeout(guard);
+console.log("ok");
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#45-worker-threads — pass a listener in workerData,
+// then send an accepted connection through two ports before serving it.
+#[cfg(all(feature = "workers", unix))]
+#[test]
+fn tcp_transfer_to_an_http_worker() {
+    use super::{Command, TempDir, ibex_bin};
+    let dir = TempDir::new("http_worker");
+    let path = dir.path().join("worker.mjs");
+    std::fs::write(
+        &path,
+        r#"
+import assert from "node:assert/strict";
+import net from "node:net";
+import http from "node:http";
+import {once} from "node:events";
+import {Worker} from "node:worker_threads";
+const guard = setTimeout(() => { throw Error("worker transfer stalled"); }, 10000);
+const host = "127.0.0.1";
+const front = net.createServer({pauseOnConnect:true});
+front.listen(0,host);
+await once(front,"listening");
+const port = front.address().port;
+const worker = new Worker(`
+  const {parentPort,workerData:front} = require("node:worker_threads");
+  const assert = require("node:assert/strict");
+  const http = require("node:http");
+  const server = http.createServer((req,res) => res.end(req.url));
+  assert.ok(front instanceof require("node:net").Server);
+  front.once("connection",socket => {
+    parentPort.postMessage(socket,[socket]);
+    assert.ok(socket.destroyed);
+    front.close();
+  });
+  parentPort.once("message",socket => {
+    server.emit("connection",socket);
+    parentPort.close();
+  });
+`,{eval:true,workerData:front,transferList:[front]});
+assert.equal(front.listening,false);
+const exit = once(worker,"exit");
+worker.once("message",socket => {
+  assert.ok(socket instanceof net.Socket);
+  worker.postMessage(socket,[socket]);
+  assert.ok(socket.destroyed);
+});
+const response = await new Promise((resolve,reject) => {
+  http.get({host,port,path:"/moved",agent:false},resolve).on("error",reject);
+});
+let body = "";
+response.on("data",chunk => { body += chunk; });
+await once(response,"end");
+assert.equal(body,"/moved");
+assert.equal((await exit)[0],0);
+clearTimeout(guard);
+console.log("ok");
+"#,
+    )
+    .unwrap();
+    let out = Command::new(ibex_bin())
+        .current_dir(dir.path())
+        .env("IBEX_GC_STRESS", "1")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}

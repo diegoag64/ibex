@@ -4,6 +4,7 @@ export function init(host, handle) {
   const { Duplex } = modules["node:stream"];
   const idleSockets = handle._ctx.idleSockets = new WeakMap();
   const tlsParents = new WeakSet();
+  const endpointTypes = new WeakMap(), movedSockets = new WeakSet();
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — share defaults across import spellings.
   let autoFamily = true;
   let attemptTimeout = 500;
@@ -409,6 +410,7 @@ export function init(host, handle) {
       this.allowHalfOpen = !!opts.allowHalfOpen;
       this.readableHighWaterMark = waterMark(opts.highWaterMark ?? opts.readableHighWaterMark);
       this.writableHighWaterMark = waterMark(opts.highWaterMark ?? opts.writableHighWaterMark);
+      endpointTypes.set(this,"Socket");
       this._queuedStream = true;
       this._refed = true;
       this._noDelay = !!opts.noDelay;
@@ -443,6 +445,7 @@ export function init(host, handle) {
       });
     }
     _reset() {
+      movedSockets.delete(this);
       this._id = 0;
       this._handle = null;
       this.connecting = this.destroyed = this.closed = this._hadError = this._writeErrorEmitted = false;
@@ -842,6 +845,10 @@ export function init(host, handle) {
       if (typeof chunk === "string") chunk = Buffer.from(chunk, encoding);
       else if (!ArrayBuffer.isView(chunk)) throw error("ERR_INVALID_ARG_TYPE", "Expected a string or byte array", TypeError);
       else if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      if (movedSockets.has(this)) {
+        if (cb) proc.nextTick(cb,error("ERR_STREAM_DESTROYED","Cannot call write after a stream was destroyed"));
+        return false;
+      }
       if (this.writableEnded || this.destroyed || (!this._handle && !this.connecting)) {
         const err = this.writableEnded ? error("ERR_STREAM_WRITE_AFTER_END", "write after end") :
           error("ERR_SOCKET_CLOSED", "Socket is closed");
@@ -976,7 +983,11 @@ export function init(host, handle) {
       if (typeof opts === "function") { listener = opts; opts = {}; }
       this._opts = opts || {};
       this.blockList = checkList(this._opts.blockList);
-      waterMark(this._opts.highWaterMark);
+      endpointTypes.set(this,"Server");
+      this.highWaterMark = waterMark(this._opts.highWaterMark);
+      this.noDelay = !!this._opts.noDelay;
+      this.keepAlive = !!this._opts.keepAlive;
+      this.keepAliveInitialDelay = keepAliveDelay(this._opts.keepAliveInitialDelay);
       this.allowHalfOpen = !!this._opts.allowHalfOpen;
       this.pauseOnConnect = !!this._opts.pauseOnConnect;
       this.listening = false;
@@ -1120,6 +1131,52 @@ export function init(host, handle) {
   const serverHandles = new WeakMap();
   handle._ctx.netTransfer = {
     serverHandles,
+    // @ref LLP 0019.003#45-worker-threads — only an attached, unused TCP
+    // stream or listening TCP server may move. Never copy the JS wrappers.
+    type(item) { return endpointTypes.get(item); },
+    check(item) {
+      const server = endpointTypes.get(item) === "Server";
+      const live = item._handle && handles.get(item._id)?.target === item;
+      const ctx = handle._ctx;
+      if (live && (server ?
+          item.listening && item._address?.address && !ctx.tlsServers?.has(item) &&
+          !ctx.clusterServers?.has(item) && !ctx.sharedListeners?.has(item) :
+          item.localAddress && item.remoteAddress && !item.encrypted && !tlsParents.has(item) &&
+          !item.destroyed && !item.connecting && !item.bytesRead && !item.bytesWritten &&
+          !item.readableLength && !item.writableLength && item.readableEncoding == null &&
+          !item.writableEnded && !item._eof)) return item._id;
+      throw error("ERR_WORKER_HANDLE_NOT_TRANSFERABLE", (server ? "net.Server" : "net.Socket") +
+        " cannot be transferred in its current state; it must be a freshly created or accepted handle" +
+        " that has not started reading and has no pending writes");
+    },
+    describe(item) {
+      const {allowHalfOpen} = item;
+      if (endpointTypes.get(item) === "Server") {
+        const {address,port} = item._address;
+        const {pauseOnConnect,noDelay,keepAlive,keepAliveInitialDelay,highWaterMark} = item;
+        return {server:true,address,port,options:{allowHalfOpen,pauseOnConnect,noDelay,keepAlive,
+          keepAliveInitialDelay:keepAliveInitialDelay * 1000,highWaterMark}};
+      }
+      return {server:false,address:item.localAddress,port:item.localPort,remoteAddress:item.remoteAddress,
+        remotePort:item.remotePort,options:{allowHalfOpen}};
+    },
+    moved(item,localSlot) {
+      const id = item._id;
+      handles.delete(id);
+      if (localSlot === -1) host.tcpClose(id,false);
+      else if (localSlot !== undefined && !item._refed) host.tcpRef(id,true);
+      item._id = 0;
+      item._handle = null;
+      if (endpointTypes.get(item) === "Server") {
+        stopListening(item,true);
+        item.listening = false;
+        item._address = null;
+      } else {
+        item._reading = false;
+        movedSockets.add(item);
+        item.destroy();
+      }
+    },
     detach(socket) {
       const id = socket._id;
       handles.delete(id);
@@ -1132,9 +1189,9 @@ export function init(host, handle) {
       socket.server = null;
       server?._disconnected(socket);
     },
-    receive(info, listener) {
-      if (listener) return new Server()._bound(info,info.path,info.port);
-      const socket = new Socket();
+    receive(info, listener, options) {
+      if (listener) return new Server(options)._bound(info,info.path,info.port);
+      const socket = new Socket(options);
       bindHandle(socket, info.id);
       socket._open(info,true);
       proc.nextTick(() => socket._pull());

@@ -311,6 +311,8 @@ impl Broadcasts {
         Some(Packet {
             fields: Arc::unwrap_or_clone(fields),
             ports: Vec::new(),
+            #[cfg(feature = "net")]
+            tcp: Vec::new(),
         })
     }
 }
@@ -430,6 +432,8 @@ enum Field {
 pub(super) struct Packet {
     fields: Vec<Field>,
     ports: Vec<Port>,
+    #[cfg(feature = "net")]
+    tcp: Vec<(usize, super::tcp_ops::InTransit)>,
 }
 
 fn item(vm: &mut Vm, array: Value, key: &str) -> Value {
@@ -512,6 +516,27 @@ impl Packet {
             }
             files.push(fd);
         }
+        #[cfg(feature = "net")]
+        let mut moving = Vec::new();
+        #[cfg(feature = "net")]
+        if args.len() > 7 {
+            let list = scope.slice_get(roots, 7);
+            for i in (0..count(scope.vm(), list)).step_by(2) {
+                let list = scope.slice_get(roots, 7);
+                let id = item(scope.vm(), list, &i.to_string()).as_f64().unwrap_or(0.) as u64;
+                let list = scope.slice_get(roots, 7);
+                let slot = item(scope.vm(), list, &(i + 1).to_string())
+                    .as_f64()
+                    .unwrap_or(-2.) as i64;
+                if !state.tcp.movable(id)
+                    || moving.iter().any(|(old, _)| *old == id)
+                    || slot != -1 && !matches!(fields.get(slot as usize), Some(Field::Number(_)))
+                {
+                    return Err(throw_io(scope.vm(), "Invalid TCP transfer"));
+                }
+                moving.push((id, slot));
+            }
+        }
         let buffers = scope.slice_get(roots, 4);
         for i in 0..count(scope.vm(), buffers) {
             let buffers = scope.slice_get(roots, 4);
@@ -531,7 +556,20 @@ impl Packet {
                 port
             })
             .collect();
-        Ok(Self { fields, ports })
+        #[cfg(feature = "net")]
+        let tcp = moving
+            .into_iter()
+            .filter_map(|(id, slot)| {
+                let handle = state.tcp.take(id);
+                (slot >= 0).then_some((slot as usize, handle))
+            })
+            .collect();
+        Ok(Self {
+            fields,
+            ports,
+            #[cfg(feature = "net")]
+            tcp,
+        })
     }
 
     pub(super) fn contains_target(&self, source: u64) -> bool {
@@ -542,6 +580,10 @@ impl Packet {
     // only scalars and owned bytes. Drop the entire packet before publishing
     // any descriptor or endpoint if it needs another host capability.
     fn for_context(&mut self) -> bool {
+        #[cfg(feature = "net")]
+        if !self.tcp.is_empty() {
+            return false;
+        }
         if self.fields.iter().any(|v| !matches!(v, Field::Number(_) | Field::Text(_) | Field::Bytes(_))) {
             return false;
         }
@@ -559,7 +601,19 @@ impl Packet {
             .map_err(|_| throw_io(vm, "Cannot allocate worker message"))?;
         let root = scope.root(Value::from_object(array));
         let mut files = Vec::new();
-        for field in self.fields {
+        let fields = self.fields;
+        #[cfg(feature = "net")]
+        let (fields, tcp) = {
+            let mut fields = fields;
+            let mut tcp = Vec::new();
+            for (slot, handle) in self.tcp {
+                let id = state.tcp.reserve();
+                fields[slot] = Field::Number(id as f64);
+                tcp.push((id, handle));
+            }
+            (fields, tcp)
+        };
+        for field in fields {
             let vm = scope.vm();
             let value = match field {
                 Field::File(file) => {
@@ -593,6 +647,11 @@ impl Packet {
         // Publish descriptors only after all VM allocations succeeded.
         for (id, file) in files {
             fs_ops::install_fd(id, file);
+        }
+        #[cfg(feature = "net")]
+        for (id, handle) in tcp {
+            let sender = state.sender();
+            state.tcp.install(id, handle, sender);
         }
         for port in self.ports {
             port.attach(state);
@@ -702,6 +761,8 @@ fn broadcast_wakes_once_and_never_crosses_independent_hosts() {
             Packet {
                 fields: vec![Field::Number(i as f64)],
                 ports: Vec::new(),
+                #[cfg(feature = "net")]
+                tcp: Vec::new(),
             },
         );
         let packet = child.broadcasts.receive(target).unwrap();

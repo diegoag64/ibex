@@ -263,10 +263,10 @@ export function init(host, handle, web) {
   const UNDEFINED=0, NULL=1, BOOL=2, NUMBER=3, TEXT=4, BIG=5, BACK=6,
     ARRAY=7, RECORD=8, MAP=9, SET=10, DATE=11, REGEXP=12, ERROR=13, BINARY=14, VIEW=15, PORT=16,
     EXCEPTION=17, BLOB=18, FILE=19, STREAM=20, BOX=21, ADDRESS=22, BLOCK_LIST=23, WASM=24, READABLE=25, WRITABLE=26, TRANSFORM=27,
-    HANDLE=28, QUOTA=29, SETTLED_SIGNAL=30, LIVE_SIGNAL=31;
+    HANDLE=28, QUOTA=29, SETTLED_SIGNAL=30, LIVE_SIGNAL=31, TCP_HANDLE=32;
   function pack(value, transfer, local, source, includePorts) {
     const fields = [], ids = [], buffers = [], movedPorts = [], fileMoves = [];
-    const files = new Map(), signals = new Map();
+    const files = new Map(), signals = new Map(), tcp = new Map(), tcpMoves = [];
     const seen = new Map(), moved = new Set(), streams = new Map(), ends = new Set();
     for (const entry of transfer || []) {
       const item = ports.unwrap(entry);
@@ -274,7 +274,7 @@ export function init(host, handle, web) {
       if (host.isProxy(item)) throw cloneError("Found invalid object in transferList");
       const port = ports && item instanceof ports.MessagePort;
       if (moved.has(item)) throw cloneError("Transfer list contains duplicate " +
-        (port ? "MessagePort" : files.has(item) ? "FileHandle" : "ArrayBuffer"));
+        (port ? "MessagePort" : files.has(item) ? "FileHandle" : ctx.netTransfer?.type(item) || "ArrayBuffer"));
       if (untransferable.has(item)) throw cloneError("Cannot transfer object of unsupported type");
       if (port) {
         if (!ports.owned.has(item)) throw cloneError("MessagePort in transfer list is already detached");
@@ -285,6 +285,9 @@ export function init(host, handle, web) {
       } else if (fileHandles.has(item)) {
         fileHandles.transferable(item);
         files.set(item, -1);
+      } else if (ctx.netTransfer?.type(item)) {
+        ctx.netTransfer.check(item);
+        tcp.set(item,-1);
       } else if (item instanceof ArrayBuffer) {
         checkBuffer(item);
         buffers.push(item);
@@ -334,6 +337,12 @@ export function init(host, handle, web) {
         if (!files.has(x)) throw cloneError("Object that needs transfer was found in message but not listed in transferList");
         files.set(x, fields.length + 1);
         fields.push(HANDLE, 0);
+      } else if (ctx.netTransfer?.type(x)) {
+        if (!tcp.has(x)) throw cloneError("Object that needs transfer was found in message but not listed in transferList");
+        ctx.netTransfer.check(x);
+        tcp.set(x,fields.length + 1);
+        fields.push(TCP_HANDLE,0);
+        encode(ctx.netTransfer.describe(x));
       } else if (x instanceof ArrayBuffer || (SharedArrayBuffer && x instanceof SharedArrayBuffer)) {
         if (!handle && !(x instanceof ArrayBuffer)) throw cloneError("Shared memory requires a worker");
         if (x instanceof ArrayBuffer) checkBuffer(x);
@@ -426,6 +435,11 @@ export function init(host, handle, web) {
       if (!local) fileMoves.push(fd,slot);
       else if (slot >= 0) fields[slot] = fd;
     }
+    for (const [item,slot] of tcp) {
+      const id = ctx.netTransfer.check(item);
+      if (!local) tcpMoves.push(id,slot);
+      else if (slot >= 0) fields[slot] = id;
+    }
     const links = [];
     for (const [signal,slot] of signals)
       fields[slot] = bridgeSignal(signal,local,ids,movedPorts,links);
@@ -440,6 +454,7 @@ export function init(host, handle, web) {
       }
       for (const port of movedPorts) ports.move(port,seen.has(port));
       for (const [file,slot] of files) fileHandles.detach(file,slot < 0);
+      for (const [item,slot] of tcp) ctx.netTransfer.moved(item,slot);
     } else {
       for (const [stream,slot] of streams) {
         let index = slot;
@@ -449,7 +464,7 @@ export function init(host, handle, web) {
         }
       }
     }
-    return {fields, ids, buffers, movedPorts, links, files, fileMoves};
+    return {fields, ids, buffers, movedPorts, links, files, fileMoves, tcp, tcpMoves};
   }
 
   const views = {DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
@@ -497,6 +512,11 @@ export function init(host, handle, web) {
         }
       }
       else if (tag === HANDLE) out = fileHandles.receive(fields[i++]);
+      else if (tag === TCP_HANDLE) {
+        const id = fields[i++], info = read();
+        info.id = id;
+        out = ctx.netTransfer.receive(info,info.server,info.options);
+      }
       else if (tag === READABLE || tag === WRITABLE) out = streamLink(endpoint(),tag === READABLE);
       else if (tag === TRANSFORM) out = web.joinTransform(streamLink(endpoint(),true),streamLink(endpoint(),false));
       else if (tag === WASM) {
