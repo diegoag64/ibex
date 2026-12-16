@@ -425,3 +425,148 @@ console.log('ok');
         "ok",
     );
 }
+
+#[test]
+fn capture_callback_precedes_auxiliary_callbacks_and_process_listeners() {
+    check(
+        "capture.cjs",
+        r#"
+const assert = require('node:assert/strict');
+const events = require('node:events');
+const p = require('node:process');
+assert.equal(events.usingDomains, false);
+assert.equal(p.domain, null);
+assert.throws(() => p.setUncaughtExceptionCaptureCallback(undefined), {code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(() => p.addUncaughtExceptionCaptureCallback(null), {code:'ERR_INVALID_ARG_TYPE'});
+const log = [];
+const fail = id => { throw new Error(id); };
+p.on('uncaughtExceptionMonitor',(err,origin) => log.push('monitor-'+err.message+'-'+origin));
+p.on('uncaughtException',err => log.push('fallback-'+err.message));
+p.setUncaughtExceptionCaptureCallback(err => {
+  log.push('primary-'+err.message);
+  p.setUncaughtExceptionCaptureCallback(null);
+});
+assert.throws(() => p.setUncaughtExceptionCaptureCallback(fail),
+  {code:'ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET'});
+p.addUncaughtExceptionCaptureCallback(err => { log.push('old-'+err.message); return false; });
+p.addUncaughtExceptionCaptureCallback(err => {
+  log.push('new-'+err.message);
+  return err.message === 'b';
+});
+assert(p.hasUncaughtExceptionCaptureCallback());
+for (const id of ['a','b','c']) p.nextTick(fail,id);
+p.once('beforeExit',() => {
+  console.log(p.hasUncaughtExceptionCaptureCallback(), log.join(' '));
+});
+"#,
+        &[],
+        &[],
+        0,
+        "false monitor-a-uncaughtException primary-a monitor-b-uncaughtException new-b monitor-c-uncaughtException new-c old-c fallback-c",
+    );
+}
+
+#[test]
+fn domains_isolate_concurrent_file_errors_and_forward_owned_events() {
+    check(
+        "scopes.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import domains, {create, Domain} from 'node:domain';
+import {EventEmitter} from 'node:events';
+import {AsyncLocalStorage, AsyncResource} from 'node:async_hooks';
+import {stat} from 'node:fs';
+import {createRequire} from 'node:module';
+const require = createRequire(import.meta.url);
+assert.equal(domains,require('domain'));
+assert.equal(EventEmitter.usingDomains,true);
+const parent = new Domain(), child = create();
+const emitter = new EventEmitter();
+const log = [];
+child.on('error',err => {
+  log.push([err.message,err.domain === child,err.domainThrown,process.domain === parent].join('/'));
+});
+parent.run(() => child.run(() => {
+  child.add(emitter);
+  const err = new Error('event');
+  assert.equal(emitter.emit('error',err),false);
+  assert.equal(err.domainEmitter,emitter);
+  assert.equal(Object.keys(err).includes('domain'),false);
+  assert.equal(domains.active,child);
+  assert.deepEqual(domains._stack,[parent,child]);
+  assert.equal(new AsyncResource('probe').domain,child);
+  const bound = child.bind(function (n) { return this.value + n; });
+  assert.equal(bound.call({value:5},2),7);
+  const intercepted = child.intercept(n => n+3);
+  assert.equal(intercepted(null,2),5);
+}));
+child.remove(emitter);
+assert.throws(() => emitter.emit('error',new Error('detached')),/detached/);
+const local = new AsyncLocalStorage();
+let count = 0;
+for (let id = 0; id < 8; ++id) {
+  const d = create();
+  d.on('error',err => {
+    if (err.message !== String(id) || err.domain !== d || !err.domainThrown ||
+        local.getStore() !== id || process.domain === d) process.exit(2);
+    if (++count === 8) console.log(log.join(','),count);
+  });
+  local.run(id,() => parent.run(() => d.run(async () => {
+    await 1;
+    assert.deepEqual(domains._stack,[d]);
+    stat('.',(err,info) => {
+      assert.ifError(err);
+      assert(info.isDirectory());
+      assert.equal(process.domain,d);
+      throw new Error(String(id));
+    });
+  })));
+}
+"#,
+        &[],
+        &[],
+        0,
+        "event/true/false/true 8",
+    );
+}
+
+#[test]
+fn nested_domain_handler_failure_reaches_its_parent() {
+    check(
+        "nested.cjs",
+        r#"
+const domain = require('node:domain');
+const outer = domain.create(), inner = domain.create();
+process.on('uncaughtExceptionMonitor',e => console.log(e.message,process.domain === inner));
+outer.on('error',e => console.log('outer',e.message,e.domain === outer));
+inner.on('error',e => {
+  console.log('inner',e.domainThrown,process.domain === outer);
+  throw Error('replacement');
+});
+process.on('beforeExit',() => console.log('empty',domain._stack.length));
+outer.run(() => inner.run(() => { throw Error('original'); }));
+"#,
+        &[],
+        &[],
+        0,
+        "original true\ninner true true\nouter replacement true\nempty 0",
+    );
+}
+
+#[test]
+fn domain_observes_rejection_before_process_without_decorating_the_reason() {
+    check(
+        "reject.cjs",
+        r#"
+const {create} = require('domain');
+const d = create();
+process.on('unhandledRejection',() => process.exit(2));
+d.on('error',err => console.log(err.message, process.domain === d, 'domainThrown' in err));
+d.run(() => Promise.reject(new Error('rejected')));
+"#,
+        &[],
+        &[],
+        0,
+        "rejected false false",
+    );
+}

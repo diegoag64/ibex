@@ -16,12 +16,14 @@ export function init() {
       if (typeof value !== "boolean") throw context().argumentTypeError(name,"boolean",value);
       return value;
     }
-    function EventEmitter(options) {
+    function EventEmitter(options) { EventEmitter.init.call(this,options); }
+    EventEmitter.usingDomains = false;
+    EventEmitter.init = function init(options) {
       if (!Object.hasOwn(this,"_events") || !this._events) initEmitter(this);
       const enabled = options?.captureRejections;
       this[capture] = (enabled != null && captureFlag("options.captureRejections",enabled))
         || EventEmitter.prototype[capture];
-    }
+    };
     function maxListeners(name,n) {
       if (typeof n !== "number") throw context().argumentTypeError(name,"number",n);
       if (!(n >= 0)) throw Object.assign(new RangeError('The value of "' + name +

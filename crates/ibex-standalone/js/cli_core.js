@@ -1340,8 +1340,15 @@ export function init(host, standalone, buffers, createEvents) {
   // exception. Keep the original throw when no uncaughtException handler exists.
   function reportUncaught(err, origin) {
     if (!standalone) return false;
-    proc.emit("uncaughtExceptionMonitor", err, origin);
-    if (proc.emit("uncaughtException", err, origin)) return true;
+    try {
+      proc.emit("uncaughtExceptionMonitor", err, origin);
+      if (handle._ctx.captureException?.(err)) return true;
+      if (proc.emit("uncaughtException", err, origin)) return true;
+    } catch (failure) {
+      // A failed fatal exception handler must never re-enter itself.
+      try { console.error(failure?.stack || failure); }
+      finally { host.exit(7); }
+    }
     handle._ctx.reportException?.(err);
     proc.exitCode = 1;
     try { onExit(1); }

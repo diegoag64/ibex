@@ -683,7 +683,8 @@ export function init(host, handle) {
     function submit(operation, args, cb, resource, convert, owner) {
       if (typeof cb !== "function") throw invalid("callback","function",cb);
       const id = ++sequence;
-      const bound = handle._ctx.captureCallback?.(cb,resource,false,owner) || cb;
+      const callback = handle._ctx.turn(cb);
+      const bound = handle._ctx.captureCallback?.(callback,resource,false,owner) || callback;
       operation(...args,id);
       pending.set(id,{cb:bound,convert,owner});
     }

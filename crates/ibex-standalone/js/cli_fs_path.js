@@ -559,7 +559,8 @@ export function init(host, handle) {
   function submit(op, args, cb, signal) {
     if (signal?.aborted) { proc.nextTick(cb, abortError(signal)); return; }
     const id = ++sequence;
-    const complete = handle._ctx.captureCallback?.(cb,"FSREQCALLBACK") || cb;
+    const callback = handle._ctx.turn(cb);
+    const complete = handle._ctx.captureCallback?.(callback,"FSREQCALLBACK") || callback;
     // Registration can follow submission because only the VM loop delivers replies.
     host.fsAsync(op, id, ...args);
     pending.set(id, signal ? (err, val) => complete(signal.aborted ? abortError(signal) : err, val) : complete);
@@ -981,7 +982,7 @@ export function init(host, handle) {
       try { host.fsWatch(id,0,path,!!opts.recursive); }
       catch (e) { e.filename = path; throw fileError(e); }
       watcher._id = id;
-      watchers.set(id,handle._ctx.captureCallback(dispatch,"FSEVENTWRAP",true));
+      watchers.set(id,handle._ctx.captureCallback(handle._ctx.turn(dispatch),"FSEVENTWRAP",true));
       if (opts.persistent === false) watcher.unref();
       if (opts.signal) watcher._abort = EventEmitter.addAbortListener(opts.signal, () => watcher.close());
       return watcher;

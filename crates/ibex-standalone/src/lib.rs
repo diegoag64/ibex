@@ -43,6 +43,7 @@ pub const SUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:dns",
     #[cfg(unix)]
     "node:dns/promises",
+    "node:domain",
     "node:events",
     "node:fs",
     "node:fs/promises",

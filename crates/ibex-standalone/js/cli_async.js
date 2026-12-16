@@ -54,11 +54,18 @@ export function init(host, handle) {
       enabled = true;
     }
   }
-  function invoke(frame, fn, receiver, args) {
+  function invoke(frame, fn, receiver, args, hostEvent = false) {
     const saved = current;
     if (saved !== frame) activate(frame);
-    try { return Reflect.apply(fn, receiver, args); }
-    finally { if (current !== saved) activate(saved); }
+    try {
+      ctx.resumeDomain?.(saved);
+      return Reflect.apply(fn, receiver, args);
+    } catch (err) {
+      // Network callbacks may have entered a new request domain. Deliver
+      // before restoring the listener's frame or falling back to HTTP 500.
+      if (!hostEvent || !ctx.domainListening?.()) throw err;
+      ctx.uncaught(err);
+    } finally { if (current !== saved) activate(saved); }
   }
   function validate(fn, name = "fn") {
     if (typeof fn !== "function")
@@ -161,6 +168,7 @@ export function init(host, handle) {
       const id = ++nextId;
       const resource = token === wrap ? owner : this;
       this._frame = {id, trigger, resource, stores:current.stores};
+      ctx.linkDomain?.(resource);
       if (hooks.size) notify("init", id, type, trigger, resource);
     }
     asyncId() { return this._frame.id; }
@@ -220,6 +228,7 @@ export function init(host, handle) {
     dispatch.destroy = () => resource.emitDestroy();
     return dispatch;
   };
+  installCapture(ctx,AsyncLocalStorage);
   ctx.restoreContext = () => { if (enabled) activate(current); };
   // @ref LLP 0019.003#43-async-context — pool events run in the context of the pool's creation.
   class EventEmitterAsyncResource extends ctx.EventEmitter {
@@ -243,7 +252,7 @@ export function init(host, handle) {
   ctx.EventEmitter.EventEmitterAsyncResource = EventEmitterAsyncResource;
   ctx.bindContext = fn => {
     const frame = current;
-    return function (...args) { return invoke(frame, fn, this, args); };
+    return function (...args) { return invoke(frame, fn, this, args, true); };
   };
   ctx.modules["node:async_hooks"] = {
     AsyncLocalStorage, AsyncResource, createHook,
@@ -416,7 +425,7 @@ function installRejections(handle) {
     const id = ++nextId;
     ids.set(promise,id);
     if (mode === "strict") fail(reason);
-    const observed = emit(origin,reason,promise);
+    const observed = ctx.rejectInDomain?.(reason) ?? emit(origin,reason,promise);
     if (observed === undefined) return; // The listener itself threw.
     if (mode === "warn") warn(reason,id);
     else if (!observed && mode === "throw") fail(reason);
@@ -502,4 +511,197 @@ function environmentFlags() {
   Object.freeze(proto);
   Object.freeze(NodeEnvironmentFlagsSet);
   return Object.freeze(new NodeEnvironmentFlagsSet());
+}
+
+// @ref LLP 0019.003#4-scheduling — monitors see every exception first.
+// A primary callback consumes it regardless of its return value. Additional
+// callbacks get a chance, newest first, only in the absence of a primary.
+function installCapture(ctx, AsyncLocalStorage) {
+  const {proc,modules} = ctx;
+  let primary = null, report, domains;
+  const callbacks = [];
+  proc.domain = null;
+  proc.hasUncaughtExceptionCaptureCallback = function hasUncaughtExceptionCaptureCallback() {
+    return primary !== null || !!domains?.listening();
+  };
+  proc.setUncaughtExceptionCaptureCallback = function setUncaughtExceptionCaptureCallback(fn) {
+    if (fn !== null && typeof fn !== "function")
+      throw ctx.argumentTypeError("fn","function or null",fn);
+    if (fn !== null && proc.hasUncaughtExceptionCaptureCallback())
+      throw Object.assign(new Error("`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active"),
+        {code:"ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET"});
+    if (primary === fn) return;
+    primary = fn;
+    if (!callbacks.length && proc.report) {
+      if (fn) report = proc.report.reportOnUncaughtException;
+      proc.report.reportOnUncaughtException = fn ? false : report;
+    }
+  };
+  proc.addUncaughtExceptionCaptureCallback = function addUncaughtExceptionCaptureCallback(fn) {
+    if (typeof fn !== "function") throw ctx.argumentTypeError("fn","function",fn);
+    if (!callbacks.length && !primary && proc.report) proc.report.reportOnUncaughtException = false;
+    callbacks.push(fn);
+  };
+  ctx.captureException = err => {
+    if (primary) { primary(err); return true; }
+    if (domains?.capture(err)) return true;
+    for (let i = callbacks.length - 1; i >= 0; --i) {
+      const handle = callbacks[i];
+      if (handle(err)) return true;
+    }
+    return false;
+  };
+  Object.defineProperty(modules,"node:domain",{
+    enumerable:true,
+    get() {
+      domains ??= installDomains(ctx,new AsyncLocalStorage({defaultValue:{stack:[],active:null}}),() => {
+        if (primary) proc.setUncaughtExceptionCaptureCallback(null);
+      });
+      return domains.api;
+    },
+  });
+}
+
+// @ref LLP 0019.003#43-async-context — only the active domain travels
+// with a continuation. Its synchronous parents stay on the calling stack.
+function installDomains(ctx, storage, releasePrimary) {
+  const {proc,EventEmitter} = ctx;
+  const state = () => storage.getStore();
+  const set = (stack,active = stack[stack.length - 1]) => storage.enterWith({stack,active});
+  ctx.resumeDomain = saved => {
+    const {stack,active} = state();
+    if (stack.length > 1) set([active]);
+    // With no domain to enter, retain the idle loop's empty state.
+    if (!active) {
+      const idle = saved.stores.get(storage._key);
+      if (idle && !idle.stack.length && idle.active !== active) storage.enterWith(idle);
+    }
+  };
+  const link = (target,value) => Object.defineProperty(target,"domain",{
+    value, configurable:true, writable:true, enumerable:false,
+  });
+  function annotate(err,owner,thrown) {
+    if (!err || typeof err !== "object" || !Object.isExtensible(err)) return;
+    link(err,owner);
+    err.domainThrown = thrown;
+    return true;
+  }
+  // A synchronous exception must retain its domain until the host decides
+  // whether it escaped user code. Only normal returns unwind here.
+  function call(owner,fn,receiver,args) {
+    owner.enter();
+    const result = Reflect.apply(fn,receiver,args);
+    owner.exit();
+    return result;
+  }
+  class Domain extends EventEmitter {
+    constructor() { super(); this.members = []; }
+    enter() {
+      releasePrimary();
+      set([...state().stack,this]);
+    }
+    exit() {
+      const stack = state().stack, index = stack.lastIndexOf(this);
+      if (index >= 0) set(stack.slice(0,index));
+    }
+    add(member) {
+      if (member.domain === this) return;
+      if (member instanceof Domain) {
+        for (let parent = this; parent; parent = parent.domain) if (parent === member) return;
+      }
+      member.domain?.remove(member);
+      link(member,this);
+      this.members.push(member);
+    }
+    remove(member) {
+      if (member.domain !== this) return;
+      link(member,null);
+      const index = this.members.indexOf(member);
+      if (index >= 0) this.members.splice(index,1);
+    }
+    run(fn,...args) { return call(this,fn,this,args); }
+    bind(fn) {
+      const owner = this;
+      return link(function bound(...args) { return call(owner,fn,this,args); },owner);
+    }
+    intercept(fn) {
+      const owner = this;
+      return function intercepted(err,...args) {
+        if (!(err instanceof Error)) return call(owner,fn,this,args);
+        if (annotate(err,owner,false)) err.domainBound = fn;
+        owner.emit("error",err);
+      };
+    }
+  }
+  function createDomain() { return new Domain(); }
+  const api = {
+    get _stack() { return state().stack; },
+    Domain,createDomain,create:createDomain,
+    get active() { return state().active; },
+    set active(value) { set(state().stack,value); },
+  };
+  Object.defineProperty(proc,"domain",{
+    configurable:true, enumerable:true,
+    get() { return state().active; },
+    set(value) { set(state().stack,value); },
+  });
+
+  // Install event ownership only on first import. Explicit membership
+  // also works for emitters that predate that import.
+  ctx.linkDomain = resource => {
+    const owner = state().active;
+    if (owner && Object.isExtensible(resource)) link(resource,owner);
+  };
+  EventEmitter.usingDomains = true;
+  const init = EventEmitter.init, emit = EventEmitter.prototype.emit;
+  EventEmitter.init = function(options) {
+    link(this,this instanceof Domain ? null : state().active || null);
+    init.call(this,options);
+  };
+  EventEmitter.prototype.emit = function(type,...args) {
+    const owner = this.domain;
+    if (!owner || this === proc) return emit.call(this,type,...args);
+    if (type !== "error" || this._events?.error) return call(owner,emit,this,[type,...args]);
+    const err = args[0] || Object.assign(new Error("Unhandled error."),{code:"ERR_UNHANDLED_ERROR"});
+    if (annotate(err,owner,false)) err.domainEmitter = this;
+    const saved = state();
+    let end = saved.stack.lastIndexOf(owner);
+    while (end > 0 && saved.stack[end-1] === owner) end--;
+    const parents = saved.stack.slice(0,Math.max(end,0));
+    set(parents,parents[parents.length-1] || null);
+    owner.emit("error",err);
+    storage.enterWith(saved);
+    return false;
+  };
+
+  function listening() { return state().stack.some(d => d.listenerCount("error")); }
+  function capture(err) {
+    const stack = state().stack;
+    if (!stack.length) return false;
+    let rethrow = false;
+    for (let i = stack.length - 1; i >= 0; --i) {
+      const owner = stack[i];
+      if (!owner.listenerCount("error")) continue;
+      set(stack.slice(0,i));
+      annotate(err,owner,true);
+      try {
+        owner.emit("error",err);
+        set([],null);
+        return true;
+      } catch (next) { err = next; rethrow = true; }
+    }
+    set([],null);
+    if (rethrow) throw err;
+    return false;
+  }
+  const reject = ctx.turn((owner,reason) => owner.emit("error",reason));
+  ctx.rejectInDomain = reason => {
+    const owner = state().active;
+    if (!owner) return;
+    owner.exit();
+    reject(owner,reason);
+    return true;
+  };
+  ctx.domainListening = listening;
+  return {api,listening,capture};
 }
