@@ -226,7 +226,7 @@ L_run_region:
         goto L_try_jit_region;
     }
 #endif
-    NEXT_AT(ip + sh_rel);
+    if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
 
 L_jtrue_body:
     if (inline_truthy(vm, cage, regs[ip[1]])) {
@@ -237,7 +237,7 @@ L_jtrue_body:
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
 
@@ -246,7 +246,7 @@ L_jfalse_body:
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
 
@@ -256,7 +256,7 @@ L_jnullish_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
 }
@@ -267,7 +267,7 @@ L_jnot_nullish_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
 }
@@ -277,7 +277,7 @@ L_jtypeof_body:
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
 
@@ -297,7 +297,7 @@ L_jless_body: {
                 goto L_try_jit_region;
             }
 #endif
-            NEXT_AT(ip + sh_rel);
+            if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
         }
         NEXT_AT(sh_next);
     }
@@ -305,7 +305,7 @@ L_jless_body: {
     if (cond) {
         int32_t r = (*ip == OP_JLESS8 || *ip == OP_JLESS_N8) ? (int8_t)ip[3] : rd_i16(ip + 3);
         if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + r); }
-        NEXT_AT(ip + r);
+        if (r <= 0) ISLAND_AT(ip + r); NEXT_AT(ip + r);
     }
     NEXT_AT(ip + OP_LENGTHS[*ip]);
 }
@@ -315,7 +315,7 @@ L_jle_n_body: {
     if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
         if (u64_to_f64(a) <= u64_to_f64(b)) {
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
-            NEXT_AT(ip + sh_rel);
+            if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
         }
         NEXT_AT(sh_next);
     }
@@ -323,7 +323,7 @@ L_jle_n_body: {
     if (cond) {
         int32_t r = (*ip == OP_JLE_N8) ? (int8_t)ip[3] : rd_i16(ip + 3);
         if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + r); }
-        NEXT_AT(ip + r);
+        if (r <= 0) ISLAND_AT(ip + r); NEXT_AT(ip + r);
     }
     NEXT_AT(ip + OP_LENGTHS[*ip]);
 }
@@ -339,7 +339,7 @@ L_jstrict_eq_body: {
         if (eq) {
             int32_t r = (*ip == OP_JSTRICT_EQ8) ? (int8_t)ip[3] : rd_i16(ip + 3);
             if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + r); }
-            NEXT_AT(ip + r);
+            if (r <= 0) ISLAND_AT(ip + r); NEXT_AT(ip + r);
         }
         NEXT_AT(ip + OP_LENGTHS[*ip]);
     } else eq = 0u;
@@ -347,7 +347,7 @@ L_jstrict_eq_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
 #ifdef IBEX_JIT
     /* A short strict branch can start a switch with dynamic case values. */
@@ -372,14 +372,14 @@ L_jstrict_neq_body: {
         if (!eq) {
             int32_t r = (*ip == OP_JSTRICT_NEQ8) ? (int8_t)ip[3] : rd_i16(ip + 3);
             if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + r); }
-            NEXT_AT(ip + r);
+            if (r <= 0) ISLAND_AT(ip + r); NEXT_AT(ip + r);
         }
         NEXT_AT(ip + OP_LENGTHS[*ip]);
     } else eq = 0u;
     if (!eq) {
         /* @ref LLP 0032.003#2.3 — the common jump charges the backedge before region entry. */
         if (sh_rel <= 0) goto L_jmp_body;
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
 }
@@ -390,7 +390,7 @@ L_jstrict_eq_i8_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
 }
@@ -401,7 +401,7 @@ L_jstrict_neq_i8_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
 }
@@ -430,7 +430,7 @@ L_inc_and_jless_n_body: {
             if (__builtin_expect(--budget == 0u, 0)) {
                 REFILL_BUDGET_AT(ip + sh_rel);
             }
-            NEXT_AT(ip + sh_rel);
+            if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
         }
         NEXT_AT(sh_next);
     }
@@ -444,7 +444,7 @@ L_inc_and_jless_n_body: {
         if (__builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + r);
         }
-        NEXT_AT(ip + r);
+        if (r <= 0) ISLAND_AT(ip + r); NEXT_AT(ip + r);
     }
     NEXT_AT(ip + OP_LENGTHS[*ip]);
 }
@@ -1203,7 +1203,7 @@ L_iter_next_body: {
         NEXT_AT(sh_next);
     } else if (fk == 2) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
-        NEXT_AT(ip + sh_rel);
+        if (sh_rel <= 0) ISLAND_AT(ip + sh_rel); NEXT_AT(ip + sh_rel);
     }
     uint32_t _tb = budget; int ck = ibex_try_iter_next_closure_fast(vm, cage, fp, sh_next, iter_v, next_v, &_tb, &step_v); budget = _tb;
     cage = vm->cage_base;
@@ -1213,7 +1213,7 @@ L_iter_next_body: {
     } else if (ck == 2) {
         int32_t r = (*ip == OP_ITER_NEXT8) ? (int8_t)ip[4] : rd_i16(ip + 4);
         if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + r); }
-        NEXT_AT(ip + r);
+        if (r <= 0) ISLAND_AT(ip + r); NEXT_AT(ip + r);
     } else if (ck == 3) {
         if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
         return vm->status;
@@ -1224,7 +1224,7 @@ L_iter_next_body: {
     if (done) {
         int32_t r = (*ip == OP_ITER_NEXT8) ? (int8_t)ip[4] : rd_i16(ip + 4);
         if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + r); }
-        NEXT_AT(ip + r);
+        if (r <= 0) ISLAND_AT(ip + r); NEXT_AT(ip + r);
     }
     regs[dst] = step_v;
     NEXT_AT(ip + OP_LENGTHS[*ip]);

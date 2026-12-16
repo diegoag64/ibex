@@ -111,7 +111,7 @@
         fp--;
         regs = pregs;
         ics = pics;
-        NEXT_AT(nip);
+        ISLAND_AT(nip);
     }
 
     OP_LABEL(OP_RET_UNDEF, ret_undef) {
@@ -158,7 +158,7 @@
             }
         }
 #endif
-        NEXT_AT(nip);
+        ISLAND_AT(nip);
     }
 
     OP_LABEL(OP_NEW_CLOSURE, new_closure) { sh_u32 = rd_u16(ip + 2); sh_u8 = ip[4]; sh_next = ip + OP_LEN_NEW_CLOSURE; goto L_new_closure_body; }
