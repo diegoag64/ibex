@@ -406,6 +406,13 @@ impl<'a> X64Asm<'a> {
         self.emit_modrm_sib(1, base, idx, 1, 0);
     }
 
+    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+    pub fn prefetch_w(&mut self, base: Gpr, idx: Gpr, disp: i32) {
+        self.rex(false, 1, self.gpr_code(idx), self.gpr_code(base));
+        self.buf.emit_bytes(&[0x0F, 0x0D]);
+        self.emit_modrm_sib(1, base, idx, 1, disp);
+    }
+
     pub fn mov_rm32_sib(&mut self, dst: Gpr, base: Gpr, idx: Gpr, scale: u8, disp: i32) {
         self.rex(false, self.gpr_code(dst), self.gpr_code(idx), self.gpr_code(base));
         self.buf.emit_u8(0x8B);

@@ -591,6 +591,7 @@ fn shortcut_row(a: &mut X64Asm<'_>, reset: u16, ret: Label, abort: Label) {
 const OLD_KEYS: Xmm = Xmm::Xmm3;
 const OLD_SPANS: Xmm = Xmm::Xmm2;
 const OLD_COSTS: Xmm = Xmm::Xmm6;
+const MIN_SPAN: i32 = 1024;
 const LIMIT: i32 = 4096;
 const TOKEN: Xmm = Xmm::Xmm7;
 const SPAN: Xmm = Xmm::Xmm5;
@@ -644,7 +645,7 @@ fn observe(a: &mut X64Asm<'_>, count: u16, reset: u16, done: Label, depth: Histo
     // Avoid evicting large spans with a small intervening walk.
     a.test32_ri(SCR0, 31);
     a.jcc(Cc::Ne, done);
-    a.cmp32_ri(SCR0, 1024);
+    a.cmp32_ri(SCR0, MIN_SPAN);
     a.jcc(Cc::B, done);
     a.cmp32_ri(SCR0, LIMIT);
     a.jcc(Cc::A, done);
@@ -729,6 +730,14 @@ fn probe(a: &mut X64Asm<'_>, miss: Label) {
     a.mov_rr(SCR1, Rcx);
 }
 
+// @ref LLP 0032.002#2.4 — even the shortest span contains every
+// hinted address. Let the history updates overlap the cache requests.
+fn prefetch_destination(a: &mut X64Asm<'_>) {
+    for offset in (0..MIN_SPAN).step_by(64) {
+        a.prefetch_w(R_CAGE, R10, offset);
+    }
+}
+
 fn repeat_result(a: &mut X64Asm<'_>, reset: u16, publish: Label, depth: History) {
     let miss = a.buf.new_label();
     a.movq_gpr_xmm(SCR1, TOKEN);
@@ -771,6 +780,14 @@ fn repeat_result(a: &mut X64Asm<'_>, reset: u16, publish: Label, depth: History)
     // From here no exit or collection is possible. Shift only object
     // offsets internal to the old span. This includes discarded binding
     // records. Publish new identities even for repeated input aliases.
+    // Check PREFETCHW separately from AVX-512F at emission time.
+    if wide
+        && core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+        && core::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 8) != 0
+        && std::env::var_os("IBEX_JIT_NO_WALK_PREFETCH").is_none()
+    {
+        prefetch_destination(a);
+    }
     if keep {
         shift(a, COST, OLD_COSTS, Rcx, wide);
         a.movq_gpr_xmm(SCR0, F_SCR1);
@@ -1018,6 +1035,31 @@ fn copy_wide(a: &mut X64Asm<'_>) {
 
 #[cfg(test)]
 #[test]
+fn destination_hints_use_the_active_cage_and_stay_in_the_smallest_span() {
+    use crate::arch::CodeBuf;
+
+    // PREFETCHW is nonfaulting, so running the copy alone would not
+    // catch an incorrect remapping of the cage register or displacement.
+    for (local, rbx, rex, sib) in [
+        (false, false, 0x43, 0x16), // [r14 + r10]
+        (true, false, 0x43, 0x14),  // [r12 + r10]
+        (true, true, 0x42, 0x13),   // [rbx + r10]
+    ] {
+        let mut buf = CodeBuf::new();
+        buf.local_vm_base = local;
+        buf.local_cage_rbx = rbx;
+        prefetch_destination(&mut X64Asm::new(&mut buf));
+        let mut expected = vec![rex, 0x0f, 0x0d, 0x0c, sib, rex, 0x0f, 0x0d, 0x4c, sib, 64];
+        for offset in (128..MIN_SPAN).step_by(64) {
+            expected.extend([rex, 0x0f, 0x0d, 0x8c, sib]);
+            expected.extend(offset.to_le_bytes());
+        }
+        assert_eq!(buf.hot, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn wide_relocation_observes_tags_and_exact_span_bounds() {
     use crate::arch::CodeBuf;
     use crate::driver_jit::JitEngine;
@@ -1045,7 +1087,7 @@ fn wide_relocation_observes_tags_and_exact_span_bounds() {
         // The fragment preserves the cage register and returns the fresh top.
         let copy: unsafe extern "C" fn(*mut u32, u32, u32, u32) -> u32 =
             unsafe { core::mem::transmute(entry) };
-        for (len, delta, alignment) in (1024..=LIMIT as u32)
+        for (len, delta, alignment) in (MIN_SPAN as u32..=LIMIT as u32)
             .step_by(32)
             .flat_map(|len| [len, len + 16].into_iter().map(move |delta| (len, delta)))
             .flat_map(|(len, delta)| (0..64).step_by(8).map(move |n| (len, delta, n)))

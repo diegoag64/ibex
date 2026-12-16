@@ -227,6 +227,7 @@ impl Heap {
     pub(super) fn evacuate_cell(&mut self, ptr: HeapPtr32) -> Result<HeapPtr32, OutOfMemory> {
         const ARRAY: usize = core::mem::size_of::<crate::cell::ArrayCell>();
         const RECORD: usize = crate::cell::object_size(4);
+        const FIRST: usize = size_of::<crate::cell::ObjectCell>();
         let src = self.raw_unchecked(ptr);
         let hdr = unsafe { *(src as *const CellHeader) };
         if hdr.is_forwarded() {
@@ -255,6 +256,32 @@ impl Heap {
             return Ok(final_dst);
         }
 
+        // @ref LLP 0028.001#2.2 — preserve locality for a record whose
+        // first field names the boxed number allocated immediately after it.
+        if hdr.kind() == Some(CellKind::Object) && hdr.aux() == 4 {
+            // SAFETY: this ordinary record has four initialized inline slots.
+            let first = unsafe { *src.add(FIRST).cast::<SmallValue>() };
+            if first.tag() == ibex_value::STAG_BOXED_DOUBLE
+                && let Some(number) = first.as_ptr()
+                && number.raw().checked_sub(ptr.raw()) == Some(RECORD as u32)
+                && self.can_promote_number(ptr, number)
+            {
+                // SAFETY: both sources are complete, distinct, unforwarded
+                // nursery cells. Both fit in old space. Each copy installs
+                // its own forwarding address for all subsequent aliases.
+                unsafe {
+                    let dst = self.copy_to_old(src, RECORD)?;
+                    let boxed = self.copy_to_old(
+                        self.raw_unchecked(number),
+                        size_of::<crate::cell::BoxedDoubleCell>(),
+                    )?;
+                    *self.raw_unchecked(dst).add(FIRST).cast::<SmallValue>() =
+                        SmallValue::from_boxed_double(boxed);
+                    return Ok(dst);
+                }
+            }
+        }
+
         let size = match hdr.kind() {
             Some(CellKind::Object) => crate::cell::object_size(hdr.aux()),
             Some(CellKind::Array) => ARRAY,
@@ -271,6 +298,28 @@ impl Heap {
                 _ => self.copy_to_old(src, size),
             }
         }
+    }
+
+    fn can_promote_number(&self, record: HeapPtr32, number: HeapPtr32) -> bool {
+        // Fault injection counts individual evacuation attempts.
+        #[cfg(test)]
+        if self.evac_fault.is_some() {
+            return false;
+        }
+        const BYTES: u32 = size_of::<crate::cell::BoxedDoubleCell>() as u32;
+        if record.raw() < self.nursery_start
+            || self.nursery_ptr.saturating_sub(number.raw()) < BYTES
+            || self.old_limit - self.old_ptr < crate::cell::object_size(4) as u32 + BYTES
+        {
+            return false;
+        }
+        // SAFETY: the tagged slot names the following aligned cell, and
+        // the complete box fits below the nursery allocation watermark.
+        let header = unsafe { *self.raw_unchecked(number).cast::<CellHeader>() };
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !header.is_forwarded()
+            && header.kind() == Some(CellKind::BoxedDouble)
+            && *ENABLED.get_or_init(|| std::env::var_os("IBEX_GC_NO_ADJACENT_NUMBER").is_none())
     }
 
     #[inline(never)]

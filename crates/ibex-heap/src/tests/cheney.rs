@@ -2,6 +2,87 @@
 
 use super::*;
 
+// @ref LLP 0028.001#2.2 — a second root would normally separate the
+// first record from its boxed field. All aliases must move exactly once.
+#[test]
+fn adjacent_number_preserves_aliases_and_partial_minor_recovery() {
+    struct Roots(Vec<HeapPtr32>);
+    impl RootVisitor for Roots {
+        fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
+            for ptr in &mut self.0 {
+                v.visit_ptr(ptr);
+            }
+        }
+    }
+
+    for (box_first, major, fail) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut heap = Heap::new(8 << 20).unwrap();
+        heap.gc_stress = false;
+        let first = heap.try_alloc_nursery(object_size(4)).unwrap();
+        let number = heap.try_alloc_nursery(size_of::<BoxedDoubleCell>()).unwrap();
+        let other = heap.try_alloc_nursery(object_size(4)).unwrap();
+        let value = SmallValue::from_boxed_double(number);
+        // SAFETY: the three disjoint reservations match the layouts
+        // written here. There is no intervening collection.
+        unsafe {
+            heap.ptr_to_raw(number).cast::<BoxedDoubleCell>().write(BoxedDoubleCell {
+                header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0),
+                value: -0.0,
+            });
+            for ptr in [first, other] {
+                let p = heap.ptr_to_raw(ptr).cast::<ObjectCell>();
+                p.write(ObjectCell {
+                    header: CellHeader::new(CellKind::Object, 0, 4, 17),
+                    overflow: HeapPtr32::NULL,
+                    proto: HeapPtr32::NULL,
+                });
+                p.add(1).cast::<[SmallValue; 4]>().write([value; 4]);
+            }
+        }
+        let mut roots = Roots(vec![first, other]);
+        if box_first {
+            roots.0.insert(0, number);
+        }
+        if fail {
+            heap.evac_fault = Some(gc::EvacFault::OnceAfter(1));
+        }
+        heap.gc_stress = true;
+        for use_major in [major, true] {
+            if use_major {
+                heap.collect_major(&mut roots).unwrap();
+            } else {
+                heap.collect_minor(&mut roots).unwrap();
+                assert_eq!(heap.old_in_b, fail);
+            }
+            let i = usize::from(box_first);
+            let fields = |ptr| {
+                // SAFETY: the live record has four inline fields.
+                let p = heap.ptr_to_raw(ptr).cast::<ObjectCell>();
+                unsafe { *p.add(1).cast::<[SmallValue; 4]>() }
+            };
+            let slots = fields(roots.0[i]);
+            let key = slots[0].as_ptr().unwrap();
+            assert_eq!(slots, [SmallValue::from_boxed_double(key); 4]);
+            assert_eq!(slots, fields(roots.0[i + 1]));
+            if box_first {
+                assert_eq!(key, roots.0[0]);
+            } else if !use_major && !fail {
+                let adjacent = key.raw() == roots.0[0].raw() + object_size(4) as u32;
+                assert_eq!(adjacent, std::env::var_os("IBEX_GC_NO_ADJACENT_NUMBER").is_none());
+            }
+            // SAFETY: the live number occupies a complete boxed cell.
+            let cell = unsafe { &*heap.ptr_to_raw(key).cast::<BoxedDoubleCell>() };
+            assert_eq!(cell.header.kind(), Some(CellKind::BoxedDouble));
+            assert_eq!(cell.value.to_bits(), (-0.0f64).to_bits());
+        }
+    }
+}
+
 #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn growth_reserve_keeps_old_geometry_and_hard_cap() {
