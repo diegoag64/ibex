@@ -713,17 +713,31 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
         let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, mod_id, fn_id);
         remember_callbacks(vm, mod_id, fn_id, &snap);
-        // @ref LLP 0032.002#2.4 — these loops can repay an earlier entry probe.
-        let reset_delay = |vm: &mut Vm| {
+        // @ref LLP 0032.002#2.4 — a hot loop with several packed arrays can
+        // repay an entry probe on the next call. Preserve the eviction delay.
+        let reset_delay = |vm: &mut Vm, multiple_arrays: bool| {
+            let id = fn_id as usize;
             if let Some(m) = vm.modules.get_mut(mod_id as usize)
-                && let Some(wait) = m.jit_hotness.get_mut(fn_id as usize)
-                && (33..=512).contains(wait)
+                && let Some(wait) = m.jit_hotness.get_mut(id)
+                && (2..=512).contains(wait)
             {
-                *wait = 32;
+                let limit = if multiple_arrays && m.jit_evictions.get(id) == Some(&0) {
+                    1
+                } else {
+                    32
+                };
+                *wait = (*wait).min(limit);
             }
         };
-        if reset_on_osr && snap.param_packed_arr_kinds.values().any(|&kind| kind == 0) {
-            reset_delay(vm);
+        if reset_on_osr {
+            let doubles = snap
+                .param_packed_arr_kinds
+                .values()
+                .filter(|&&kind| kind == ibex_heap::ElementsKind::PackedDouble as u8)
+                .count();
+            if doubles > 0 {
+                reset_delay(vm, doubles >= 2);
+            }
         }
         if filter && env_only_fn.is_none() {
             let view = vm.modules.get(mod_id as usize)?.view();
@@ -731,7 +745,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             if meta.exc_count == 0 && meta.code_len <= crate::osr::MAX_OSR_CODE_BYTES {
                 let code = ibex_bc::decode::decode_all(view.function_code(&meta)?).ok()?;
                 if reset_on_osr && meta.code_len <= 512 && crate::build_cfg::rebuild::build_loop(&code) {
-                    reset_delay(vm);
+                    reset_delay(vm, false);
                 }
                 if call_heavy(&code, CallProbe::Loop(osr_pc)) {
                     #[cfg(all(unix, target_arch = "x86_64"))]

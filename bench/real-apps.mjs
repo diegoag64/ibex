@@ -14,6 +14,9 @@
  *   9. protocols-msgpack-xml-csv — MessagePack, XML and CSV codecs
  *  10. spatial-delaunay-rbush — Triangulation and spatial indexing
  *
+ * NODE_BIN and BUN_BIN select the comparison engines. By default Node runs
+ * the workloads with the same executable that launched this script.
+ *
  * Usage:
  *   cargo build --release -p ibex-cli --features jit -p ibex-compiler-cli
  *   node bench/real-apps.mjs --jit --bun --samples 7
@@ -23,11 +26,14 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const BUN = process.env.BUN_BIN || 'bun';
+// Resolve explicit paths before child processes switch to the cache directory.
+const executable = cmd => basename(cmd) === cmd ? cmd : resolve(cmd);
+const NODE = executable(process.env.NODE_BIN || (process.versions.bun ? 'node' : process.execPath));
+const BUN = executable(process.env.BUN_BIN || 'bun');
 const IBEX3C = process.env.IBEX3C_BIN || join(ROOT, 'target/release/ibex3c');
 const IBEX3 = process.env.IBEX3_BIN || join(ROOT, 'target/release/ibex3');
 const CACHE = join(homedir(), '.cache', 'ibex3-real-apps');
@@ -1005,7 +1011,7 @@ function runTimed(cmd, cmdArgs, cwd) {
 // @ref LLP 0032#82-interleaved-n--5-10-app-scoreboard--next-stage-decision-gate — rotate fresh processes and keep app and wall time separate
 function measureApp(bundlePath, ibcPath) {
   const engines = [
-    ['node', 'node', [bundlePath]],
+    ['node', NODE, [bundlePath]],
     ['ibex', IBEX3, [ibcPath]],
   ];
   if (runJit) engines.push(['jit', IBEX3, ['--jit', ibcPath]]);
@@ -1040,6 +1046,9 @@ function measureApp(bundlePath, ibcPath) {
 }
 
 const selected = only ? APPS.filter((a) => only.has(a.name)) : APPS;
+const version = cmd => execFileSync(cmd, ['--version'], { cwd: CACHE, encoding: 'utf8' }).trim();
+const versions = { node: version(NODE), bun: version(BUN) };
+console.log(`Node ${versions.node}, Bun ${versions.bun}`);
 console.log(`Running ${selected.length} real-world messy apps (samples=${samples}, jit=${runJit}, aot=${runAot}, bun=${runBun})\n`);
 
 const results = [];
@@ -1158,7 +1167,6 @@ if (runJit && !failures && results.length) {
   }
 }
 if (jsonOut) {
-  const versions = { node: process.version, bun: execFileSync(BUN, ['--version'], { encoding: 'utf8' }).trim() };
   writeFileSync(jsonOut, JSON.stringify({ timestamp: new Date().toISOString(), samples, versions, results }, null, 2));
   console.log(`Wrote JSON report to ${jsonOut}`);
 }

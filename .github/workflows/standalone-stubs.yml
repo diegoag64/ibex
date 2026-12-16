@@ -117,9 +117,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: standalone-stubs-windows-x64
+      - name: Test and lint the Windows standalone runtime
+        shell: bash
+        run: |
+          export PATH="/c/Program Files/LLVM/bin:$PATH"
+          export CC_x86_64_pc_windows_msvc=clang-cl
+          cargo test -p ibex-standalone --features net,sqlite --no-fail-fast
+          cargo clippy -p ibex-standalone --features net,sqlite --all-targets -- -D warnings
       - name: Build Windows archive with clang-cl
         shell: bash
         run: |

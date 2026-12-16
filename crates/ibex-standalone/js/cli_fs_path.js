@@ -432,7 +432,14 @@ export function init(host, handle, windowsPaths) {
     }
     host.fsChmod(toPathStr(path), mode);
   }
-  function symlinkSync(target, path) { host.fsSymlink(toPathStr(target), toPathStr(path)); }
+  function symlinkSync(target, path, type) {
+    if (type != null && type !== "file" && type !== "dir" && type !== "junction") {
+      const e = new TypeError("Expected symlink type file, dir or junction");
+      e.code = "ERR_FS_INVALID_SYMLINK_TYPE";
+      throw e;
+    }
+    host.fsSymlink(toPathStr(target), toPathStr(path), type ?? "");
+  }
   function readlinkSync(path) { return host.fsReadlink(toPathStr(path)); }
   function openSync(path, flags = "r") { return host.fsOpen(toPathStr(path), String(flags)); }
   function readSync(fd, buffer, offset = 0, length = buffer.byteLength - offset, position = null) {
