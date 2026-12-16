@@ -22,6 +22,9 @@ pub(crate) fn link_msvc_runtime(cmd: &mut Command) {
         "-Wl,kernel32.lib,ntdll.lib,userenv.lib,ws2_32.lib,dbghelp.lib",
         // Recursive AOT calls use native frames up to the VM's 4096-frame limit.
         "-Wl,/stack:8388608",
+        // Clang can still pass /defaultlib:libcmt to link.exe despite
+        // -fms-runtime-lib=dll. Match the Rust staticlib's dynamic CRT.
+        "-Wl,/nodefaultlib:libcmt,msvcrt.lib",
         "-fms-runtime-lib=dll",
     ]);
 }
