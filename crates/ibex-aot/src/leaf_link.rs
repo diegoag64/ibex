@@ -286,9 +286,11 @@ fn link_driver_inner(
         .output()
         .map_err(|e| (format!("failed to invoke `{cc}`: {e}"), cached_entry_names.clone()))?;
     if !out.status.success() {
+        // MSVC link.exe reports unresolved symbols on stdout through clang.
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err((
-            format!("`{cc}` failed ({}):\n{stderr}", out.status),
+            format!("`{cc}` failed ({}):\n{stdout}{stderr}", out.status),
             cached_entry_names,
         ));
     }
