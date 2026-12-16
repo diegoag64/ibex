@@ -834,6 +834,346 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
     return 0;
 }
 
+typedef struct {const uint8_t *pc;uint32_t budget;} TailResult;
+struct TailTable;
+typedef TailResult (__attribute__((preserve_none)) *TailOp)(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table);
+struct TailTable {TailOp ops[256];};
+#define RETURN_TO_VM() return (TailResult){ip,budget}
+#define TAIL_NEXT(next_) do {ip=(next_); __attribute__((musttail)) return table->ops[*ip](ip,regs,cage,ics,vm,fp,budget,table);}while(0)
+#define ADVANCE(op) TAIL_NEXT(ip+OP_LEN_##op)
+#define TAKE(rel,tick) do {if(tick){if(budget<=1u) RETURN_TO_VM();--budget;}TAIL_NEXT(ip+(rel));}while(0)
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_UNHANDLED(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+RETURN_TO_VM();
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_MOV(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = regs[ip[2]];
+ ADVANCE(MOV);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_ONE(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = UINT64_C(0x3ff0000000000000);
+ ADVANCE(LOAD_ONE);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_ZERO(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = 0;
+ ADVANCE(LOAD_ZERO);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_NULL(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = ETAG_NULL;
+ ADVANCE(LOAD_NULL);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_UNDEF(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = ETAG_UNDEFINED;
+ ADVANCE(LOAD_UNDEF);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_TRUE(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = ETAG_TRUE;
+ ADVANCE(LOAD_TRUE);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_FALSE(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = ETAG_FALSE;
+ ADVANCE(LOAD_FALSE);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_THIS(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = fp->this_val;
+ ADVANCE(LOAD_THIS);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_GLOBAL(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = PTAG_OBJECT | vm->global_obj;
+ ADVANCE(LOAD_GLOBAL);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_I8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = f64_to_u64((double)(int8_t)ip[2]);
+ ADVANCE(LOAD_I8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_I16(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = f64_to_u64((double)rd_i16(ip+2));
+ ADVANCE(LOAD_I16);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_I32(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = f64_to_u64((double)rd_i32(ip+2));
+ ADVANCE(LOAD_I32);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_CONST_F64(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+regs[ip[1]] = f64_to_u64(vm->consts[rd_u16(ip+2)]);
+ ADVANCE(LOAD_CONST_F64);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_STR8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint32_t s=vm->mod_strings[ip[2]]; if (!s) RETURN_TO_VM(); regs[ip[1]]=PTAG_STRING | s;
+ ADVANCE(LOAD_STR8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_STR16(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint32_t s=vm->mod_strings[rd_u16(ip+2)]; if (!s) RETURN_TO_VM(); regs[ip[1]]=PTAG_STRING | s;
+ ADVANCE(LOAD_STR16);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_ADD(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) RETURN_TO_VM(); regs[ip[1]]=f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+ ADVANCE(ADD);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_ADD_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) RETURN_TO_VM(); regs[ip[1]]=f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+ ADVANCE(ADD_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_SUB(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) RETURN_TO_VM(); regs[ip[1]]=f64_to_u64(u64_to_f64(a) - u64_to_f64(b));
+ ADVANCE(SUB);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_SUB_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) RETURN_TO_VM(); regs[ip[1]]=f64_to_u64(u64_to_f64(a) - u64_to_f64(b));
+ ADVANCE(SUB_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_MUL(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) RETURN_TO_VM(); regs[ip[1]]=f64_to_u64(u64_to_f64(a) * u64_to_f64(b));
+ ADVANCE(MUL);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_MUL_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) RETURN_TO_VM(); regs[ip[1]]=f64_to_u64(u64_to_f64(a) * u64_to_f64(b));
+ ADVANCE(MUL_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_DIV(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) RETURN_TO_VM(); regs[ip[1]]=f64_to_u64(u64_to_f64(a) / u64_to_f64(b));
+ ADVANCE(DIV);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_DIV_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]], b=regs[ip[3]]; if (!((a<FIRST_TAG_BITS) & (b<FIRST_TAG_BITS))) RETURN_TO_VM(); regs[ip[1]]=f64_to_u64(u64_to_f64(a) / u64_to_f64(b));
+ ADVANCE(DIV_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_NEG(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) RETURN_TO_VM(); double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64(-x);
+ ADVANCE(NEG);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_ADD_I8_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) RETURN_TO_VM(); double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64(x+(double)(int8_t)ip[3]);
+ ADVANCE(ADD_I8_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_BIT_AND_I8_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) RETURN_TO_VM(); double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64((double)(js_to_i32(x) & (int32_t)(int8_t)ip[3]));
+ ADVANCE(BIT_AND_I8_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_SHL_I8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) RETURN_TO_VM(); double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(x) << (ip[3]&31u)));
+ ADVANCE(SHL_I8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_SHR_I8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) RETURN_TO_VM(); double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64((double)(js_to_i32(x) >> (ip[3]&31u)));
+ ADVANCE(SHR_I8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_USHR_I8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[2]]; if (a>=FIRST_TAG_BITS) RETURN_TO_VM(); double x=u64_to_f64(a); regs[ip[1]]=f64_to_u64((double)((uint32_t)js_to_i32(x) >> (ip[3]&31u)));
+ ADVANCE(USHR_I8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JMP8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+int delta=(int8_t)ip[1]; TAKE(delta,delta<=0);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JLESS8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) RETURN_TO_VM(); if (u64_to_f64(a)<u64_to_f64(b)) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JLESS8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JLESS_N8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) RETURN_TO_VM(); if (u64_to_f64(a)<u64_to_f64(b)) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JLESS_N8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JLE_N8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) RETURN_TO_VM(); if (u64_to_f64(a)<=u64_to_f64(b)) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JLE_N8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JSTRICT_EQ8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; unsigned equal;
+    if ((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) equal=u64_to_f64(a)==u64_to_f64(b);
+    else if (a==b) equal=1u;
+    else if ((a&PTAG_MASK)==(b&PTAG_MASK) && ((a&PTAG_MASK)==PTAG_STRING || (a&PTAG_MASK)==PTAG_BIGINT)) RETURN_TO_VM();
+    else equal=0u; if (equal) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JSTRICT_EQ8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JSTRICT_NEQ8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; unsigned equal;
+    if ((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) equal=u64_to_f64(a)==u64_to_f64(b);
+    else if (a==b) equal=1u;
+    else if ((a&PTAG_MASK)==(b&PTAG_MASK) && ((a&PTAG_MASK)==PTAG_STRING || (a&PTAG_MASK)==PTAG_BIGINT)) RETURN_TO_VM();
+    else equal=0u; if (!equal) {int delta=(int8_t)ip[3]; TAKE(delta,delta<=0);}
+ ADVANCE(JSTRICT_NEQ8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JTRUE8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[1]]; if ((value&PTAG_MASK)==PTAG_BIGINT) RETURN_TO_VM(); int v=inline_truthy(vm,cage,value); if (v) {int delta=(int8_t)ip[2]; TAKE(delta,delta<=0);}
+ ADVANCE(JTRUE8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JFALSE8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[1]]; if ((value&PTAG_MASK)==PTAG_BIGINT) RETURN_TO_VM(); int v=inline_truthy(vm,cage,value); if (!v) {int delta=(int8_t)ip[2]; TAKE(delta,delta<=0);}
+ ADVANCE(JFALSE8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JNULLISH8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[1]]; int v=value==ETAG_NULL || value==ETAG_UNDEFINED; if (v) {int delta=(int8_t)ip[2]; TAKE(delta,delta<=0);}
+ ADVANCE(JNULLISH8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JNOT_NULLISH8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[1]]; int v=value==ETAG_NULL || value==ETAG_UNDEFINED; if (!v) {int delta=(int8_t)ip[2]; TAKE(delta,delta<=0);}
+ ADVANCE(JNOT_NULLISH8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JSTRICT_EQ_I8_8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]]; if ((a<FIRST_TAG_BITS && u64_to_f64(a)==(double)(int8_t)ip[2])) { int delta=(int8_t)ip[3]; TAKE(delta,delta<=0); }
+ ADVANCE(JSTRICT_EQ_I8_8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JSTRICT_NEQ_I8_8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]]; if (!(a<FIRST_TAG_BITS && u64_to_f64(a)==(double)(int8_t)ip[2])) { int delta=(int8_t)ip[3]; TAKE(delta,delta<=0); }
+ ADVANCE(JSTRICT_NEQ_I8_8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_INC_AND_JLESS_N8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) || budget<=1u) RETURN_TO_VM(); double x=u64_to_f64(a)+1.0; regs[ip[1]]=f64_to_u64(x); if(x<u64_to_f64(b)) {int delta=(int8_t)ip[3]; TAKE(delta,1);}
+ ADVANCE(INC_AND_JLESS_N8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JMP(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+int delta=rd_i16(ip+1); TAKE(delta,delta<=0);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JLESS(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) RETURN_TO_VM(); if (u64_to_f64(a)<u64_to_f64(b)) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JLESS);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JLESS_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) RETURN_TO_VM(); if (u64_to_f64(a)<u64_to_f64(b)) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JLESS_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JLE_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS))) RETURN_TO_VM(); if (u64_to_f64(a)<=u64_to_f64(b)) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JLE_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JSTRICT_EQ(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; unsigned equal;
+    if ((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) equal=u64_to_f64(a)==u64_to_f64(b);
+    else if (a==b) equal=1u;
+    else if ((a&PTAG_MASK)==(b&PTAG_MASK) && ((a&PTAG_MASK)==PTAG_STRING || (a&PTAG_MASK)==PTAG_BIGINT)) RETURN_TO_VM();
+    else equal=0u; if (equal) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JSTRICT_EQ);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JSTRICT_NEQ(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; unsigned equal;
+    if ((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) equal=u64_to_f64(a)==u64_to_f64(b);
+    else if (a==b) equal=1u;
+    else if ((a&PTAG_MASK)==(b&PTAG_MASK) && ((a&PTAG_MASK)==PTAG_STRING || (a&PTAG_MASK)==PTAG_BIGINT)) RETURN_TO_VM();
+    else equal=0u; if (!equal) {int delta=rd_i16(ip+3); TAKE(delta,delta<=0);}
+ ADVANCE(JSTRICT_NEQ);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JTRUE(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[1]]; if ((value&PTAG_MASK)==PTAG_BIGINT) RETURN_TO_VM(); int v=inline_truthy(vm,cage,value); if (v) {int delta=rd_i16(ip+2); TAKE(delta,delta<=0);}
+ ADVANCE(JTRUE);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JFALSE(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[1]]; if ((value&PTAG_MASK)==PTAG_BIGINT) RETURN_TO_VM(); int v=inline_truthy(vm,cage,value); if (!v) {int delta=rd_i16(ip+2); TAKE(delta,delta<=0);}
+ ADVANCE(JFALSE);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JNULLISH(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[1]]; int v=value==ETAG_NULL || value==ETAG_UNDEFINED; if (v) {int delta=rd_i16(ip+2); TAKE(delta,delta<=0);}
+ ADVANCE(JNULLISH);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JNOT_NULLISH(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[1]]; int v=value==ETAG_NULL || value==ETAG_UNDEFINED; if (!v) {int delta=rd_i16(ip+2); TAKE(delta,delta<=0);}
+ ADVANCE(JNOT_NULLISH);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JSTRICT_EQ_I8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]]; if ((a<FIRST_TAG_BITS && u64_to_f64(a)==(double)(int8_t)ip[2])) { int delta=rd_i16(ip+3); TAKE(delta,delta<=0); }
+ ADVANCE(JSTRICT_EQ_I8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_JSTRICT_NEQ_I8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]]; if (!(a<FIRST_TAG_BITS && u64_to_f64(a)==(double)(int8_t)ip[2])) { int delta=rd_i16(ip+3); TAKE(delta,delta<=0); }
+ ADVANCE(JSTRICT_NEQ_I8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_INC_AND_JLESS_N(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t a=regs[ip[1]],b=regs[ip[2]]; if (!((a<FIRST_TAG_BITS)&(b<FIRST_TAG_BITS)) || budget<=1u) RETURN_TO_VM(); double x=u64_to_f64(a)+1.0; regs[ip[1]]=f64_to_u64(x); if(x<u64_to_f64(b)) {int delta=rd_i16(ip+3); TAKE(delta,1);}
+ ADVANCE(INC_AND_JLESS_N);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_LOAD_CELL(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint32_t slot; memcpy(&slot,cage+(uint32_t)regs[ip[2]]+OFF_UPVAL_VALUE,4); regs[ip[1]]=unpack_sv(cage,slot);
+ ADVANCE(LOAD_CELL);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_GET_BY_ID8(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[2]]; if ((value&PTAG_MASK)!=PTAG_OBJECT) RETURN_TO_VM(); uint8_t *slot=own_inline_slot(cage+(uint32_t)value,ics+ip[4]); if (!slot) RETURN_TO_VM(); uint32_t sv; memcpy(&sv,slot,4); if (sv==SV_EMPTY) RETURN_TO_VM(); regs[ip[1]]=unpack_sv(cage,sv);
+ ADVANCE(GET_BY_ID8);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_GET_BY_ID(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t value=regs[ip[2]]; if ((value&PTAG_MASK)!=PTAG_OBJECT) RETURN_TO_VM(); uint8_t *slot=own_inline_slot(cage+(uint32_t)value,ics+ip[5]); if (!slot) RETURN_TO_VM(); uint32_t sv; memcpy(&sv,slot,4); if (sv==SV_EMPTY) RETURN_TO_VM(); regs[ip[1]]=unpack_sv(cage,sv);
+ ADVANCE(GET_BY_ID);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_GET_LENGTH(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t v=regs[ip[2]]; uint32_t len; if ((v&PTAG_MASK)==PTAG_STRING) memcpy(&len,cage+(uint32_t)v+4,4); else if ((v&PTAG_MASK)==PTAG_OBJECT && cage[(uint32_t)v]==CELL_ARRAY) memcpy(&len,cage+(uint32_t)v+4,4); else RETURN_TO_VM(); regs[ip[1]]=f64_to_u64((double)len);
+ ADVANCE(GET_LENGTH);
+}
+static __attribute__((noinline)) __attribute__((preserve_none)) TailResult thread_GET_BY_VAL(const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, VmState *vm, CallFrame *fp, uint32_t budget, const struct TailTable *table) {
+uint64_t v=regs[ip[2]],k=regs[ip[3]]; uint32_t i;
+   if ((v&PTAG_MASK)!=PTAG_OBJECT || k>=UINT64_C(0x41e0000000000000) || !decode_nonnegative_index(u64_to_f64(k),&i)) RETURN_TO_VM();
+   uint8_t *obj=cage+(uint32_t)v; uint64_t h; memcpy(&h,obj,8);
+   uint32_t meta=(uint32_t)h; if(i>=(uint32_t)(h>>32)) RETURN_TO_VM();
+   if((uint8_t)meta==CELL_ARRAY) {
+     uint32_t storage;memcpy(&storage,obj+12,4);if(!storage) RETURN_TO_VM();
+     uint8_t *st=cage+storage;uint32_t len;memcpy(&len,st+8,4);if(i>=len) RETURN_TO_VM();
+     if ((meta>>16)==0u) {double x;memcpy(&x,st+16+(size_t)i*8,8);regs[ip[1]]=f64_to_u64(x);}
+     else {uint32_t sv;memcpy(&sv,st+16+(size_t)i*4,4);if(sv==SV_EMPTY) RETURN_TO_VM();regs[ip[1]]=unpack_sv(cage,sv);}
+   } else if((uint8_t)meta==CELL_TYPED_ARRAY) {uint64_t val;if(!inline_ta_get(vm,cage,obj,meta,i,&val)) RETURN_TO_VM();regs[ip[1]]=val;}
+   else RETURN_TO_VM();
+ ADVANCE(GET_BY_VAL);
+}
+static const struct TailTable tail_table={{[0 ... 255]=thread_UNHANDLED,
+[OP_MOV]=thread_MOV,
+[OP_LOAD_ONE]=thread_LOAD_ONE,
+[OP_LOAD_ZERO]=thread_LOAD_ZERO,
+[OP_LOAD_NULL]=thread_LOAD_NULL,
+[OP_LOAD_UNDEF]=thread_LOAD_UNDEF,
+[OP_LOAD_TRUE]=thread_LOAD_TRUE,
+[OP_LOAD_FALSE]=thread_LOAD_FALSE,
+[OP_LOAD_THIS]=thread_LOAD_THIS,
+[OP_LOAD_GLOBAL]=thread_LOAD_GLOBAL,
+[OP_LOAD_I8]=thread_LOAD_I8,
+[OP_LOAD_I16]=thread_LOAD_I16,
+[OP_LOAD_I32]=thread_LOAD_I32,
+[OP_LOAD_CONST_F64]=thread_LOAD_CONST_F64,
+[OP_LOAD_STR8]=thread_LOAD_STR8,
+[OP_LOAD_STR16]=thread_LOAD_STR16,
+[OP_ADD]=thread_ADD,
+[OP_ADD_N]=thread_ADD_N,
+[OP_SUB]=thread_SUB,
+[OP_SUB_N]=thread_SUB_N,
+[OP_MUL]=thread_MUL,
+[OP_MUL_N]=thread_MUL_N,
+[OP_DIV]=thread_DIV,
+[OP_DIV_N]=thread_DIV_N,
+[OP_NEG]=thread_NEG,
+[OP_ADD_I8_N]=thread_ADD_I8_N,
+[OP_BIT_AND_I8_N]=thread_BIT_AND_I8_N,
+[OP_SHL_I8]=thread_SHL_I8,
+[OP_SHR_I8]=thread_SHR_I8,
+[OP_USHR_I8]=thread_USHR_I8,
+[OP_JMP8]=thread_JMP8,
+[OP_JLESS8]=thread_JLESS8,
+[OP_JLESS_N8]=thread_JLESS_N8,
+[OP_JLE_N8]=thread_JLE_N8,
+[OP_JSTRICT_EQ8]=thread_JSTRICT_EQ8,
+[OP_JSTRICT_NEQ8]=thread_JSTRICT_NEQ8,
+[OP_JTRUE8]=thread_JTRUE8,
+[OP_JFALSE8]=thread_JFALSE8,
+[OP_JNULLISH8]=thread_JNULLISH8,
+[OP_JNOT_NULLISH8]=thread_JNOT_NULLISH8,
+[OP_JSTRICT_EQ_I8_8]=thread_JSTRICT_EQ_I8_8,
+[OP_JSTRICT_NEQ_I8_8]=thread_JSTRICT_NEQ_I8_8,
+[OP_INC_AND_JLESS_N8]=thread_INC_AND_JLESS_N8,
+[OP_JMP]=thread_JMP,
+[OP_JLESS]=thread_JLESS,
+[OP_JLESS_N]=thread_JLESS_N,
+[OP_JLE_N]=thread_JLE_N,
+[OP_JSTRICT_EQ]=thread_JSTRICT_EQ,
+[OP_JSTRICT_NEQ]=thread_JSTRICT_NEQ,
+[OP_JTRUE]=thread_JTRUE,
+[OP_JFALSE]=thread_JFALSE,
+[OP_JNULLISH]=thread_JNULLISH,
+[OP_JNOT_NULLISH]=thread_JNOT_NULLISH,
+[OP_JSTRICT_EQ_I8]=thread_JSTRICT_EQ_I8,
+[OP_JSTRICT_NEQ_I8]=thread_JSTRICT_NEQ_I8,
+[OP_INC_AND_JLESS_N]=thread_INC_AND_JLESS_N,
+[OP_LOAD_CELL]=thread_LOAD_CELL,
+[OP_GET_BY_ID8]=thread_GET_BY_ID8,
+[OP_GET_BY_ID]=thread_GET_BY_ID,
+[OP_GET_LENGTH]=thread_GET_LENGTH,
+[OP_GET_BY_VAL]=thread_GET_BY_VAL}};
+#undef TAKE
+#undef ADVANCE
+#undef TAIL_NEXT
+#undef RETURN_TO_VM
 #if defined(IBEX_USE_CGOTO) && (defined(__clang__) || defined(__GNUC__))
 #  define OP_LABEL(code, name) L_##name:
 #  define NEXT_AT(next_ip) do { ip = (next_ip); goto *jt[*ip]; } while (0)
@@ -1035,8 +1375,160 @@ int32_t ibex_dispatch_enter(
 #endif
 #ifndef IBEX_PORTABLE_SWITCH
     /* @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — generated dispatch table */
-    static void *const jt[256] = IBEX_DISPATCH_TABLE_INIT;
-    goto *jt[*ip];
+    static void *const fallback[256]=IBEX_DISPATCH_TABLE_INIT;
+static void *const jt[256]={ 
+    [0 ... 255] = &&L_bad, 
+    [OP_RET] = &&L_ret, 
+    [OP_RET_UNDEF] = &&L_ret_undef, 
+    [OP_MOV] = &&tail_start, 
+    [OP_LOAD_UNDEF] = &&tail_start, 
+    [OP_LOAD_NULL] = &&tail_start, 
+    [OP_LOAD_TRUE] = &&tail_start, 
+    [OP_LOAD_FALSE] = &&tail_start, 
+    [OP_LOAD_ZERO] = &&tail_start, 
+    [OP_LOAD_I8] = &&tail_start, 
+    [OP_LOAD_I32] = &&tail_start, 
+    [OP_LOAD_CONST_F64] = &&tail_start, 
+    [OP_LOAD_STR] = &&L_load_str, 
+    [OP_LOAD_GLOBAL] = &&tail_start, 
+    [OP_LOAD_THIS] = &&tail_start, 
+    [OP_ADD] = &&tail_start, 
+    [OP_ADD_N] = &&tail_start, 
+    [OP_SUB] = &&tail_start, 
+    [OP_SUB_N] = &&tail_start, 
+    [OP_MUL] = &&tail_start, 
+    [OP_MUL_N] = &&tail_start, 
+    [OP_DIV] = &&tail_start, 
+    [OP_DIV_N] = &&tail_start, 
+    [OP_MOD] = &&L_mod, 
+    [OP_NEG] = &&tail_start, 
+    [OP_BIT_AND] = &&L_bit_and, 
+    [OP_BIT_OR] = &&L_bit_or, 
+    [OP_BIT_XOR] = &&L_bit_xor, 
+    [OP_BIT_NOT] = &&L_bit_not, 
+    [OP_SHL] = &&L_shl, 
+    [OP_SHR] = &&L_shr, 
+    [OP_USHR] = &&L_ushr, 
+    [OP_NOT] = &&L_not_op, 
+    [OP_TYPEOF] = &&L_typeof_op, 
+    [OP_ADD_I8_N] = &&tail_start, 
+    [OP_BIT_AND_I8_N] = &&tail_start, 
+    [OP_EQ] = &&L_eq, 
+    [OP_NEQ] = &&L_neq, 
+    [OP_STRICT_EQ] = &&L_strict_eq, 
+    [OP_STRICT_NEQ] = &&L_strict_neq, 
+    [OP_LT] = &&L_lt, 
+    [OP_LE] = &&L_le, 
+    [OP_GT] = &&L_gt, 
+    [OP_GE] = &&L_ge, 
+    [OP_JMP] = &&tail_start, 
+    [OP_JMP32] = &&L_jmp32, 
+    [OP_JTRUE] = &&tail_start, 
+    [OP_JFALSE] = &&tail_start, 
+    [OP_JLESS] = &&tail_start, 
+    [OP_JLESS_N] = &&tail_start, 
+    [OP_JLE_N] = &&tail_start, 
+    [OP_JSTRICT_EQ] = &&tail_start, 
+    [OP_JSTRICT_NEQ] = &&tail_start, 
+    [OP_INC_AND_JLESS_N] = &&tail_start, 
+    [OP_NEW_OBJECT] = &&L_new_object, 
+    [OP_NEW_OBJECT_WITH_BUFFER] = &&L_new_object_buf, 
+    [OP_GET_BY_ID] = &&tail_start, 
+    [OP_PUT_BY_ID] = &&L_put_by_id, 
+    [OP_GET_GLOBAL_BY_ID] = &&L_get_global_by_id, 
+    [OP_PUT_GLOBAL_BY_ID] = &&L_put_global_by_id, 
+    [OP_GET_BY_VAL] = &&tail_start, 
+    [OP_PUT_BY_VAL] = &&L_put_by_val, 
+    [OP_NEW_ARRAY] = &&L_new_array, 
+    [OP_NEW_ARRAY_WITH_BUFFER] = &&L_new_array_buf, 
+    [OP_ARRAY_PUSH] = &&L_array_push, 
+    [OP_GET_LENGTH] = &&tail_start, 
+    [OP_PUT_OWN_BY_SLOT] = &&L_put_own_slot, 
+    [OP_NEW_OBJECT_WITH_PROTO] = &&L_new_object_proto, 
+    [OP_DELETE_BY_ID] = &&L_delete_by_id, 
+    [OP_DELETE_BY_VAL] = &&L_delete_by_val, 
+    [OP_NEW_CLOSURE] = &&L_new_closure, 
+    [OP_SET_CLOSURE_UPVAL] = &&L_set_closure_upval, 
+    [OP_GET_UPVAL] = &&L_get_upval, 
+    [OP_NEW_CELL] = &&L_new_cell, 
+    [OP_LOAD_CELL] = &&tail_start, 
+    [OP_STORE_CELL] = &&L_store_cell, 
+    [OP_CALL] = &&L_call, 
+    [OP_CONSTRUCT] = &&L_construct, 
+    [OP_CALL_BUILTIN] = &&L_call_builtin, 
+    [OP_NEW_CLOSURE1] = &&L_new_closure1, 
+    [OP_CALL0] = &&L_call0, 
+    [OP_CALL1] = &&L_call1, 
+    [OP_CALL2] = &&L_call2, 
+    [OP_CALL3] = &&L_call3, 
+    [OP_CALL_PROP0] = &&L_call_prop0, 
+    [OP_NEW_REST_ARRAY] = &&L_new_rest_array, 
+    [OP_THROW] = &&L_throw_op, 
+    [OP_INSTANCE_OF] = &&L_instanceof_op, 
+    [OP_IN] = &&L_in_op, 
+    [OP_SHL_I8] = &&tail_start, 
+    [OP_SHR_I8] = &&tail_start, 
+    [OP_USHR_I8] = &&tail_start, 
+    [OP_BIT_AND_U16_N] = &&L_bit_and_u16_n, 
+    [OP_JSTRICT_EQ_I8] = &&tail_start, 
+    [OP_JSTRICT_NEQ_I8] = &&tail_start, 
+    [OP_CALL_PROP1] = &&L_call_prop1, 
+    [OP_CALL_PROP2] = &&L_call_prop2, 
+    [OP_LOAD_ONE] = &&tail_start, 
+    [OP_LOAD_I16] = &&tail_start, 
+    [OP_LOAD_STR8] = &&tail_start, 
+    [OP_LOAD_STR16] = &&tail_start, 
+    [OP_JMP8] = &&tail_start, 
+    [OP_JTRUE8] = &&tail_start, 
+    [OP_JFALSE8] = &&tail_start, 
+    [OP_JLESS8] = &&tail_start, 
+    [OP_JLESS_N8] = &&tail_start, 
+    [OP_JLE_N8] = &&tail_start, 
+    [OP_JSTRICT_EQ8] = &&tail_start, 
+    [OP_JSTRICT_NEQ8] = &&tail_start, 
+    [OP_INC_AND_JLESS_N8] = &&tail_start, 
+    [OP_JSTRICT_EQ_I8_8] = &&tail_start, 
+    [OP_JSTRICT_NEQ_I8_8] = &&tail_start, 
+    [OP_GET_BY_ID8] = &&tail_start, 
+    [OP_PUT_BY_ID8] = &&L_put_by_id8, 
+    [OP_GET_GLOBAL_BY_ID8] = &&L_get_global_by_id8, 
+    [OP_PUT_GLOBAL_BY_ID8] = &&L_put_global_by_id8, 
+    [OP_CALL_PROP0_8] = &&L_call_prop0_8, 
+    [OP_CALL_PROP1_8] = &&L_call_prop1_8, 
+    [OP_CALL_PROP2_8] = &&L_call_prop2_8, 
+    [OP_NEW_OBJECT_WITH_BUFFER8] = &&L_new_object_buf8, 
+    [OP_NEW_ARRAY_WITH_BUFFER8] = &&L_new_array_buf8, 
+    [OP_NEW_ARRAY8] = &&L_new_array8, 
+    [OP_NEW_CLOSURE0] = &&L_new_closure0, 
+    [OP_NEW_CLOSURE0_8] = &&L_new_closure0_8, 
+    [OP_NEW_CLOSURE8] = &&L_new_closure8, 
+    [OP_NEW_CLOSURE1_8] = &&L_new_closure1_8, 
+    [OP_GET_UPVALS] = &&L_get_upvals, 
+    [OP_JTYPEOF] = &&L_jtypeof, 
+    [OP_JTYPEOF8] = &&L_jtypeof8, 
+    [OP_THROW_ERROR] = &&L_throw_error, 
+    [OP_THROW_ERROR8] = &&L_throw_error8, 
+    [OP_ITER_OPEN] = &&L_iter_open, 
+    [OP_ITER_NEXT] = &&L_iter_next, 
+    [OP_ITER_NEXT8] = &&L_iter_next8, 
+    [OP_ITER_CLOSE] = &&L_iter_close, 
+    [OP_REQUIRE_OBJECT] = &&L_require_object, 
+    [OP_GET_BY_IDX] = &&L_get_by_idx, 
+    [OP_GET_BY_IDX16] = &&L_get_by_idx16, 
+    [OP_PUT_BY_IDX] = &&L_put_by_idx, 
+    [OP_PUT_BY_IDX16] = &&L_put_by_idx16, 
+    [OP_JNULLISH] = &&tail_start, 
+    [OP_JNULLISH8] = &&tail_start, 
+    [OP_JNOT_NULLISH] = &&tail_start, 
+    [OP_JNOT_NULLISH8] = &&tail_start, 
+    [OP_CALL_THIS0] = &&L_call_this0, 
+    [OP_CALL_THIS1] = &&L_call_this1, 
+    [OP_CALL_THIS2] = &&L_call_this2, 
+    [OP_DEFINE_OWN] = &&L_define_own, 
+    [OP_INC_DEC] = &&L_inc_dec, 
+};
+goto *jt[*ip];
+tail_start: {TailResult r=tail_table.ops[*ip](ip,regs,cage,ics,vm,fp,budget,&tail_table);ip=r.pc;budget=r.budget;goto *fallback[*ip];}
 #else
     dispatch_top:
     for (;;) {
