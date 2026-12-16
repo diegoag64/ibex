@@ -249,6 +249,7 @@ impl Profile {
 }
 
 struct Parent {
+    zone: Option<ibex_vm::host::HostTimeZone>,
     events: Sender<HostEvent>,
     directory: super::ports::Directory,
 }
@@ -267,6 +268,7 @@ fn run(
         ..VmConfig::default()
     })
     .map_err(|e| e.to_string())?;
+    vm.host_env.time_zone = parent.zone.clone();
     vm.set_interrupt_handle(Some(stop.interrupt.clone()));
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut argv = vec![exe.to_string_lossy().into_owned()];
@@ -320,7 +322,7 @@ fn run(
     Ok(handle.exit_code(&mut vm))
 }
 
-fn launch(state: &mut State, path: PathBuf, packet: Packet, share: bool) -> std::io::Result<u64> {
+fn launch(vm: &Vm, state: &mut State, path: PathBuf, packet: Packet, share: bool) -> std::io::Result<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let stop = Arc::new(Stop::new());
@@ -328,6 +330,7 @@ fn launch(state: &mut State, path: PathBuf, packet: Packet, share: bool) -> std:
     let profile = state.profile;
     let env = if share { state.env.clone() } else { None };
     let parent = EVENT_LOOP.with_borrow(|el| Parent {
+        zone: vm.host_env.time_zone.clone(),
         events: el.sender(),
         directory: el.broadcasts.directory.clone(),
     });
@@ -452,7 +455,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
                 let path = PathBuf::from(to_string_val(vm, args[1])?);
                 let packet = EVENT_LOOP.with_borrow_mut(|el| Packet::encode(vm, el, args, None))?;
                 let share = args.get(6).and_then(|v| v.as_bool()).unwrap_or(false);
-                let id = launch(s, path, packet, share).map_err(|e| throw_io(vm, &e.to_string()))?;
+                let id = launch(vm, s, path, packet, share).map_err(|e| throw_io(vm, &e.to_string()))?;
                 return Ok(Value::from_f64(id as f64));
             }
             INITIAL => {

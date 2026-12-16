@@ -66,6 +66,52 @@ if (isMainThread) {
     );
 }
 
+// @ref LLP 0019.003#45-worker-threads — changing the shared environment
+// updates the clock rules, moving the environment into shared storage does not.
+#[cfg(all(feature = "workers", feature = "intl"))]
+#[test]
+fn local_time_workers_and_script_realms() {
+    check_source(
+        "zones.mjs",
+        r#"import assert from 'node:assert/strict'
+import {createContext, runInContext} from 'node:vm'
+import {Worker, isMainThread, parentPort, SHARE_ENV} from 'node:worker_threads'
+const offset = () => new Date('2026-07-01T04:30Z').getTimezoneOffset()
+if (isMainThread) {
+  process.env.TZ = 'Europe/London'
+  const ctx = createContext({})
+  const read = () => runInContext("new Date('2026-07-01T04:30Z').getTimezoneOffset()", ctx)
+  assert.equal(read(), -60)
+  process.env.TZ = 'America/New_York'
+  assert.equal(read(), 240)
+  const launch = env => new Promise((resolve, reject) => {
+    const worker = new Worker(new URL(import.meta.url), {env})
+    worker.once('error', reject)
+    worker.once('message', resolve)
+    assert.equal(offset(), 240)
+    worker.postMessage('start')
+  })
+  assert.deepEqual(await launch({TZ:'Asia/Kathmandu'}), [240, 240])
+  assert.equal(process.env.TZ, 'America/New_York')
+  assert.deepEqual(await launch(SHARE_ENV), [240, -540])
+  assert.equal(new Intl.DateTimeFormat().resolvedOptions().timeZone, 'Asia/Tokyo')
+  assert.equal(process.env.TZ, 'Asia/Tokyo')
+  delete process.env.TZ
+  process.env.TZ = 'Asia/Kolkata'
+  assert.equal(offset(), -330)
+  console.log('ok')
+} else {
+  parentPort.once('message', () => {
+    const before = offset()
+    process.env.TZ = 'Asia/Tokyo'
+    parentPort.postMessage([before, offset()])
+  })
+}
+"#,
+        "ok\n",
+    );
+}
+
 #[cfg(feature = "workers")]
 #[test]
 fn worker_environment_follows_only_explicit_sharing() {

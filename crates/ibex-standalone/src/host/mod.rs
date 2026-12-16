@@ -45,6 +45,7 @@ pub mod net_ops;
 #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
 mod node_api;
 pub mod proc_ops;
+mod time_zone;
 mod strings;
 #[cfg(feature = "builder")]
 mod source_loader;
@@ -966,6 +967,7 @@ fn install_cli_host_inner(
     let mut ops: Vec<(&str, u16)> = vec![
         ("getArgv", proc_ops::OP_GET_ARGV),
         ("getEnvPairs", proc_ops::OP_GET_ENV_PAIRS),
+        ("setTimeZone", proc_ops::OP_TIME_ZONE),
         ("cwd", proc_ops::OP_CWD),
         ("chdir", proc_ops::OP_CHDIR),
         ("exit", proc_ops::OP_EXIT),
@@ -1266,7 +1268,7 @@ fn dispatch_cli_host(
         1..=9 | 22..=23 | 29..=35 | 45..=46 | 48
         | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK | proc_ops::OP_NATIVE_ERROR
         | proc_ops::OP_IS_PROXY | proc_ops::OP_COLLECTION
-        | proc_ops::OP_VALUE_KIND | proc_ops::OP_IS_EXTERNAL
+        | proc_ops::OP_VALUE_KIND | proc_ops::OP_IS_EXTERNAL | proc_ops::OP_TIME_ZONE
         | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
         | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
             proc_ops::dispatch_proc(vm, args, op)

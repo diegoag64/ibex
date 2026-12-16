@@ -83,10 +83,11 @@ ibex-heap = { path = "../ibex-heap" }
 ibex-shared-mem = { path = "../ibex-shared-mem", optional = true }
 ibex-ts = { path = "../ibex-ts", optional = true }
 ibex-value = { path = "../ibex-value" }
-ibex-vm = { path = "../ibex-vm", features = ["host-error-stack", "host-async-context", "host-clone-record"] }
+ibex-vm = { path = "../ibex-vm", features = ["host-time-zone", "host-error-stack", "host-async-context", "host-clone-record"] }
 ibex-web-core = { path = "../ibex-web-core", features = ["compressed-shims", "text-encodings"] }
 ibex-web-data = { path = "../ibex-web-data", optional = true }
 libc = "0.2"
+jiff = { version = "0.2.46", default-features = false, features = ["tz-system", "tzdb-bundle-always"] }
 notify = "9.0"
 # Use the compiler’s existing parser for node:module.stripTypeScriptTypes.
 oxc_allocator = { version = "0.158", optional = true }

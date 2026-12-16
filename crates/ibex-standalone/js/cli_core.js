@@ -947,12 +947,22 @@ export function init(host, standalone, buffers, createEvents) {
     const name = String(key).split("\0", 1)[0];
     if (name && !name.includes("=")) {
       const text = String(value).split("\0", 1)[0];
+      if (name === "TZ" && standalone) host.setTimeZone(text, !!envHandler.write);
       if (envHandler.write) envHandler.write(name,text);
       else Object.defineProperty(target,name,{value:text,writable:true,configurable:true,enumerable:true});
     }
     return true;
   }
   const envHandler = {__proto__:null, set:putEnv, preventExtensions() { return false; },
+    clearLocal() { for (const key of Object.keys(envObj)) delete envObj[key]; },
+    deleteProperty(target, key) {
+      if (key === "TZ") host.setTimeZone(undefined, !!envHandler.write);
+      if (envHandler.write) {
+        if (typeof key === "string") envHandler.write(key);
+        return true;
+      }
+      return Reflect.deleteProperty(target, key);
+    },
     defineProperty(target, key, descriptor) {
       if (!descriptor.configurable || !descriptor.writable || !descriptor.enumerable || !("value" in descriptor)) {
         const message = "get" in descriptor || "set" in descriptor
@@ -965,13 +975,14 @@ export function init(host, standalone, buffers, createEvents) {
   };
   const environment = standalone ? new Proxy(envObj, envHandler) : envObj;
   function loadEnv() {
-    for (const k of Object.keys(envObj)) delete envObj[k];
+    envHandler.clearLocal();
     const pairs = host.getEnvPairs();
     for (let i = 0; i < pairs.length; i += 2) {
       const key = pairs[i];
       if (key in Object.prototype) putEnv(envObj, key, pairs[i+1]);
       else envObj[key] = pairs[i+1];
     }
+    if (standalone) host.setTimeZone(envObj.TZ);
   }
   loadEnv();
 

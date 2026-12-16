@@ -179,14 +179,14 @@ fn callback(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
 }
 
 impl Context {
-    fn spawn(strings: bool, after_evaluate: bool, wasm: bool) -> Result<Self, std::io::Error> {
+    fn spawn(zone: Option<ibex_vm::host::HostTimeZone>, strings: bool, after_evaluate: bool, wasm: bool) -> Result<Self, std::io::Error> {
         let (send, requests) = mpsc::channel();
         let (responses, receive) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("ibex-context".into())
             .stack_size(16 << 20)
             .spawn(move || {
-                let mut realm = match Realm::new(strings, wasm) {
+                let mut realm = match Realm::new(zone, strings, wasm) {
                     Ok(realm) => realm,
                     Err(e) => {
                         let _ = responses.send(Response::Result(Err(e)));
@@ -259,11 +259,12 @@ fn inspect(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Value
 }
 
 impl Realm {
-    fn new(strings: bool, wasm: bool) -> Result<Self, VmError> {
+    fn new(zone: Option<ibex_vm::host::HostTimeZone>, strings: bool, wasm: bool) -> Result<Self, VmError> {
         let mut vm = Box::new(Vm::new(VmConfig {
             lockdown: false,
             ..VmConfig::default()
         })?);
+        vm.host_env.time_zone = zone;
         // Only install the Web Core codecs used by the private serializer.
         // No file loader, cli host, process, timers or networking.
         ibex_web_core::install(&mut vm)?;
@@ -373,7 +374,7 @@ impl Context {
         if NativeState::ensure(vm)?.contexts.entries.len() >= 128 {
             return Err(vm.make_range_error("Too many live script contexts"));
         }
-        let realm = Rc::new(Self::spawn(strings, after_evaluate, wasm).map_err(|e| throw_io(vm, &e.to_string()))?);
+        let realm = Rc::new(Self::spawn(vm.host_env.time_zone.clone(), strings, after_evaluate, wasm).map_err(|e| throw_io(vm, &e.to_string()))?);
         let weak = vm.alloc_weak_ref(owner)?;
         let root = vm.pin_host_root(weak, 0);
         let state = &mut NativeState::get_mut(vm).unwrap().contexts;

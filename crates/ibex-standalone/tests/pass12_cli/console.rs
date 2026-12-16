@@ -1,6 +1,64 @@
 use super::{Command, TempDir, ibex_bin, run_node_fixture};
 use std::fs;
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — resolve gaps, folds and local fields after normalization.
+#[test]
+fn local_time_calendar() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+process.env.TZ = 'America/Los_Angeles'
+const start = new Date('2024-03-10T01:30')
+assert.equal(start.toISOString(), '2024-03-10T09:30:00.000Z')
+assert.equal(start.getTimezoneOffset(), 480)
+assert.equal(start.setHours(2), Date.parse('2024-03-10T10:30Z'))
+assert.equal(start.getHours(), 3)
+assert.equal(start.getTimezoneOffset(), 420)
+assert.match(start.toString(), /^Sun Mar 10 2024 03:30:00 GMT-0700 \(.+\)$/)
+assert.equal(new Date(2024, 10, 3, 1, 30).toISOString(), '2024-11-03T08:30:00.000Z')
+assert.equal(Date.parse('2024-11-03T01:30'), Date.UTC(2024,10,3,8,30))
+assert.equal(Date.parse('2024-11-03T01:30-08:00'), Date.UTC(2024,10,3,9,30))
+assert.equal(Date.parse('2024-11-03'), Date.UTC(2024,10,3))
+const before = new Date(2024,2,9,12)
+assert.equal(before.setDate(10) - new Date(2024,2,9,12), 23*3600000)
+process.env.TZ = 'Australia/Lord_Howe'
+assert.equal(new Date(2024,9,6,2,15).getMinutes(),45)
+Object.defineProperty(process.env,'TZ',{value:'Asia/Kathmandu',writable:true,enumerable:true,configurable:true})
+assert.equal(start.getTimezoneOffset(), -345)
+assert.equal(start.getMinutes(), 15)
+process.env.TZ = 'Pacific/Apia'
+assert.equal(new Date('2011-12-30T11:45').getDate(), 31)
+process.env.TZ = 'Etc/UTC'
+assert.equal(start.getTimezoneOffset(), 0)
+assert.equal(start.toUTCString(), 'Sun, 10 Mar 2024 10:30:00 GMT')
+delete process.env.TZ
+assert.equal(start.toISOString(), '2024-03-10T10:30:00.000Z')
+console.log('ok')
+"#);
+}
+
+#[cfg(feature = "intl")]
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — an existing formatter keeps its original time zone.
+#[test]
+fn local_time_format() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+process.env.TZ = 'America/New_York'
+const ny = new Intl.DateTimeFormat('en-US')
+const la = new Intl.DateTimeFormat('en-US', {timeZone:'America/Los_Angeles'})
+const winter = new Date('2026-01-01T04:30Z')
+const summer = new Date('2026-07-01T04:30Z')
+process.env.TZ = 'UTC'
+assert.equal(ny.resolvedOptions().timeZone, 'America/New_York')
+assert.equal(ny.format(winter), '12/31/2025')
+assert.equal(ny.format(summer), '7/1/2026')
+assert.equal(la.format(summer), '6/30/2026')
+assert.equal(winter.toLocaleDateString('en-US'), '1/1/2026')
+assert.equal(winter.toLocaleDateString('en-US', {timeZone:'America/New_York'}), '12/31/2025')
+assert.throws(() => new Intl.DateTimeFormat('en-US', {timeZone:'No/Such_Zone'}), RangeError)
+console.log('ok')
+"#);
+}
+
 // @ref LLP 0019.003#6-source-loader — launchers pass bare option names.
 #[test]
 fn environment_flags_have_read_only_membership() {

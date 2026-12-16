@@ -203,16 +203,13 @@ export function init(host, handle) {
       host(ENV_INIT,pairs);
     }
     // The target remains extensible and has no stale own properties.
-    for (const k of keys) delete localEnv[k];
+    // Moving the keys into shared storage leaves the active time zone intact.
+    envHandler.clearLocal();
     const read = k => typeof k === "string" ? host(ENV_GET,k) : undefined;
     Object.assign(envHandler,{
-      write(k,v) { host(ENV_SET,k,v); },
+      write(k,v) { if (v === undefined) host(ENV_SET,k); else host(ENV_SET,k,v); },
       get(target,k,receiver) { return read(k) ?? Reflect.get(target,k,receiver); },
       has(target,k) { return read(k) !== undefined || k in target; },
-      deleteProperty(target,k) {
-        if (typeof k === "string") host(ENV_SET,k);
-        return true;
-      },
       ownKeys() { return host(ENV_KEYS); },
       getOwnPropertyDescriptor(target,k) {
         const value = read(k);

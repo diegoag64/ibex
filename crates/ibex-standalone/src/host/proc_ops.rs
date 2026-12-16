@@ -156,6 +156,7 @@ pub const OP_IS_PROXY: u16 = 147;
 pub const OP_COLLECTION: u16 = 168;
 pub const OP_VALUE_KIND: u16 = 175;
 pub const OP_IS_EXTERNAL: u16 = 176;
+pub const OP_TIME_ZONE: u16 = 178;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 #[cfg(unix)]
@@ -692,6 +693,17 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_GET_ARGV => {
             let argv = CLI_ARGV.with(|c| c.borrow().clone());
             alloc_str_array(vm, &argv)
+        }
+        OP_TIME_ZONE => {
+            // Worker copies of process.env are private. SHARE_ENV writes
+            // reach the process-wide zone, including existing script contexts.
+            #[cfg(feature = "workers")]
+            if super::workers::is_worker() && args.get(1).and_then(|v| v.as_bool()) != Some(true) {
+                return Ok(Value::UNDEFINED);
+            }
+            let name = args.first().filter(|v| v.is_string()).map(|&v| vm.format_value(v));
+            super::time_zone::update(vm, name.as_deref());
+            Ok(Value::UNDEFINED)
         }
         OP_GET_ENV_PAIRS => {
             let mut pairs = Vec::new();
