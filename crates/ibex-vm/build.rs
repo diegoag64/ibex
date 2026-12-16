@@ -265,6 +265,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_ALIGN");
         println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_DUP");
         println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_WEIGHT");
+        println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_TAIL");
         const ALIGN: &str = "-mllvm=-align-all-nofallthru-blocks=6";
         if compiler.is_like_clang()
             && target_arch == "x86_64"
@@ -284,6 +285,11 @@ fn main() {
             // in a mixed workload. Give Clang a milder bias for these hints.
             if env::var_os("IBEX_JIT_NO_DISPATCH_WEIGHT").is_none() {
                 build.flag_if_supported("-mllvm=-likely-branch-weight=9");
+            }
+            // @ref LLP 0001#3.4 — let short shared tails stay with their
+            // handlers. Clang has a separate limit for indirect jumps.
+            if env::var_os("IBEX_JIT_NO_DISPATCH_TAIL").is_none() {
+                build.flag_if_supported("-mllvm=-tail-dup-size=12");
             }
             let mut helpers = base.clone();
             add_helpers(&mut helpers);
