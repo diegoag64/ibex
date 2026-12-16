@@ -27,10 +27,12 @@ mod numbers;
 mod objects;
 mod strings;
 mod threadsafe;
+mod uv;
 mod values;
 mod work;
 
 pub(super) use lifetime::{has_weak_roots, owns_external, sweep};
+pub(super) use uv::pump;
 pub(super) use work::{complete, has_work};
 
 type Raw = *mut c_void;
@@ -136,6 +138,7 @@ impl Drop for Library {
 #[derive(Default)]
 pub(super) struct Host {
     workers: work::Pool,
+    uv: Rc<uv::Runtime>,
     callbacks: HashMap<usize, threadsafe::CallbackQueue>,
     functions: Vec<Function>,
     environments: Vec<Rc<Env>>,
@@ -159,18 +162,13 @@ impl Drop for Host {
             callback.teardown();
         }
         for env in self.environments.iter().rev() {
-            loop {
-                let next = env.cleanup.borrow_mut().pop();
-                let Some((hook, data)) = next else {
-                    break;
-                };
-                unsafe { hook(data) };
-            }
+            uv::cleanup(env);
             lifetime::teardown(env);
             if let Some((data, Some(finalize), hint)) = env.instance.take() {
                 unsafe { finalize(Rc::as_ptr(env), data, hint) };
             }
         }
+        self.uv.close();
     }
 }
 
@@ -187,6 +185,9 @@ struct Function {
 #[derive(Default)]
 struct Env {
     active: Cell<Raw>,
+    uv: Rc<uv::Runtime>,
+    weak: std::rc::Weak<Env>,
+    thread: Option<std::thread::ThreadId>,
     lifetime: lifetime::State,
     contexts: RefCell<HashMap<usize, ibex_vm::HostRoot>>,
     work: RefCell<HashMap<usize, work::Work>>,
@@ -194,7 +195,7 @@ struct Env {
     deferred: RefCell<HashMap<usize, ibex_vm::HostRoot>>,
     next_id: Cell<usize>,
     instance: Cell<Option<(Raw, Option<Finalize>, Raw)>>,
-    cleanup: RefCell<Vec<(Cleanup, Raw)>>,
+    cleanup: RefCell<Vec<uv::Hook>>,
 }
 
 #[repr(C)]
@@ -304,8 +305,14 @@ pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         host.date_prototype = Some(root);
         host.async_bridge = Some(bridge);
     }
-    let env = Rc::<Env>::default();
-    host(scope.vm()).unwrap().environments.push(env.clone());
+    let addons = host(scope.vm()).unwrap();
+    let env = Rc::new_cyclic(|weak| Env {
+        weak: weak.clone(),
+        uv: addons.uv.clone(),
+        thread: Some(std::thread::current().id()),
+        ..Env::default()
+    });
+    addons.environments.push(env.clone());
     let exports = scope.get(exports);
     invoke(
         scope.vm(),
@@ -352,7 +359,21 @@ struct Frame<'vm> {
     callback_scopes: Vec<callbacks::Scope>,
 }
 
-impl Frame<'_> {
+impl<'vm> Frame<'vm> {
+    fn new(vm: &'vm mut Vm, env: &Rc<Env>, argc: usize, data: Raw) -> Self {
+        Self {
+            scope: vm.root_scope(),
+            values: Vec::with_capacity(argc + 2),
+            env: env.clone(),
+            argc,
+            target: None,
+            data,
+            exception: None,
+            scopes: Vec::new(),
+            callback_scopes: Vec::new(),
+        }
+    }
+
     fn local(&mut self, value: Value) -> Raw {
         self.values.push(self.scope.root(value));
         ptr::without_provenance_mut(self.values.len())
@@ -390,17 +411,7 @@ fn invoke(
     data: Raw,
     call: impl FnOnce(*const Env, Raw, Raw) -> Raw,
 ) -> Result<Value, Value> {
-    let mut frame = Frame {
-        scope: vm.root_scope(),
-        values: Vec::with_capacity(args.len() + 2),
-        env: env.clone(),
-        argc: args.len(),
-        target: None,
-        data,
-        exception: None,
-        scopes: Vec::new(),
-        callback_scopes: Vec::new(),
-    };
+    let mut frame = Frame::new(vm, env, args.len(), data);
     let this = frame.local(this);
     for &arg in args {
         frame.local(arg);
@@ -420,6 +431,7 @@ fn invoke(
     }
     let info = ptr::from_mut(&mut frame).cast::<c_void>();
     let previous = env.active.replace(info);
+    env.uv.update_time();
     let result = call(Rc::as_ptr(env), info, this);
     callbacks::unwind(&mut frame);
     env.active.set(previous);
@@ -449,22 +461,23 @@ fn with_frame(env: *const Env, f: impl FnOnce(&mut Frame<'_>) -> Status) -> Stat
 }
 
 // The execute callback receives the original opaque env for ABI identity.
-// Reject attempts to use it on our worker threads before touching any Cell.
+// Reject calls from any other thread before touching a Cell, including
+// libuv workers and threads created by an addon.
 unsafe fn owner<'a>(env: *const Env) -> Option<&'a Env> {
-    if work::on_worker() {
+    if env.is_null() || unsafe { (*env).thread } != Some(std::thread::current().id()) {
         return None;
     }
-    unsafe { env.as_ref() }
+    Some(unsafe { &*env })
 }
 
 fn with_pending(env: *const Env, f: impl FnOnce(&mut Frame<'_>) -> Status) -> Status {
     let Some(env) = (unsafe { owner(env) }) else {
         return INVALID;
     };
-    let Some(frame) = (unsafe { env.active.get().cast::<Frame<'_>>().as_mut() }) else {
-        return INVALID;
-    };
-    env.record(f(frame))
+    if let Some(frame) = unsafe { env.active.get().cast::<Frame<'_>>().as_mut() } {
+        return env.record(f(frame));
+    }
+    uv::with_frame(env, f)
 }
 
 #[unsafe(no_mangle)]
@@ -476,7 +489,8 @@ unsafe extern "C" fn napi_get_cb_info(
     this: *mut Raw,
     data: *mut Raw,
 ) -> Status {
-    if unsafe { owner(env) }.is_none_or(|env| env.active.get() != info)
+    if info.is_null()
+        || unsafe { owner(env) }.is_none_or(|env| env.active.get() != info)
         || (!argv.is_null() && argc.is_null())
     {
         return INVALID;
@@ -957,13 +971,10 @@ unsafe extern "C" fn napi_add_env_cleanup_hook(
         return INVALID;
     };
     let mut hooks = env.cleanup.borrow_mut();
-    if hooks
-        .iter()
-        .any(|&(cb, arg)| std::ptr::fn_addr_eq(cb, hook) && arg == data)
-    {
+    if hooks.iter().any(|h| h.matches(hook, data)) {
         return env.record(INVALID);
     }
-    hooks.push((hook, data));
+    hooks.push(uv::Hook::Sync(hook, data));
     env.record(OK)
 }
 
@@ -977,10 +988,7 @@ unsafe extern "C" fn napi_remove_env_cleanup_hook(
         return INVALID;
     };
     let mut hooks = env.cleanup.borrow_mut();
-    let Some(index) = hooks
-        .iter()
-        .position(|&(cb, arg)| std::ptr::fn_addr_eq(cb, hook) && arg == data)
-    else {
+    let Some(index) = hooks.iter().position(|h| h.matches(hook, data)) else {
         return env.record(INVALID);
     };
     let _ = hooks.remove(index);

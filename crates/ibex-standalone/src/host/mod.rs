@@ -239,10 +239,11 @@ impl CliHostHandle {
                 self.drain_jobs(vm)?;
             }
 
+            #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+            let progressed = node_api::pump(self, vm)? || progressed;
             if progressed {
                 self.idle_since.set(None);
             }
-
             // 4. Exit when no active handles remain
             let mut active = has_active_work(vm);
             if self.sweep_weak_refs(vm, !active)? {
@@ -407,7 +408,6 @@ impl CliHostHandle {
     /// Returns `Ok(true)` if any timer, microtask, or event was processed.
     pub fn pump_once(&self, vm: &mut Vm, wait: Option<Duration>) -> Result<bool, VmError> {
         self.drain_jobs(vm)?;
-
         let mut progressed = false;
         let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
         if !due.is_empty() {
@@ -426,7 +426,8 @@ impl CliHostHandle {
                 self.drain_jobs(vm)?;
             }
         }
-
+        #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+        let mut progressed = node_api::pump(self, vm)? || progressed;
         if !progressed
             && let Some(max_wait) = wait
             && let Some(ev) = EVENT_LOOP.with(|el| el.borrow_mut().wait_next_bounded(max_wait))

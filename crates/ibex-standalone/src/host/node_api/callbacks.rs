@@ -88,7 +88,7 @@ unsafe extern "C" fn napi_async_destroy(env: *const Env, id: Raw) -> Status {
     };
     // Finalizers can also run while the VM is being torn down. The root
     // table dies with the realm and no JS hook may run in that case.
-    if owner.active.get().is_null() {
+    if owner.active.get().is_null() && owner.uv.frame.get().is_null() {
         let removed = owner.contexts.borrow_mut().remove(&id.addr());
         return owner.record(if removed.is_some() { OK } else { INVALID });
     }

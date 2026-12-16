@@ -41,7 +41,10 @@ fn main() {
     // @ref LLP 0019.003#61-native-addons — keep just the C ABI visible to dlopen in the source CLI.
     if env::var_os("CARGO_FEATURE_NODE_API").is_some() {
         let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-        for prefix in ["napi_", "node_api_"] {
+        if os == "macos" {
+            println!("cargo:rustc-link-arg-bin=ibex-stub=-Wl,-unexported_symbol,_uv_*");
+        }
+        for prefix in ["napi_", "node_api_", "uv_"] {
             match os.as_str() {
                 "macos" => println!("cargo:rustc-link-arg-bin=ibex=-Wl,-exported_symbol,_{prefix}*"),
                 "linux" => println!("cargo:rustc-link-arg-bin=ibex=-Wl,--export-dynamic-symbol={prefix}*"),

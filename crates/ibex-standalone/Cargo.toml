@@ -13,7 +13,7 @@ builder = [
     "dep:ibex-ts", "dep:oxc_resolver", "dep:serde_json", "dep:data-url",
     "dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_ast_visit", "dep:oxc_parser", "dep:oxc_span",
 ]
-node-api = ["builder", "ibex-vm/host-native-state", "ibex-vm/native-buffers"]
+node-api = ["builder", "ibex-vm/host-native-state", "ibex-vm/native-buffers", "dep:libuv-sys2"]
 wasm = ["ibex-vm/host-native-state", "dep:wasmi", "dep:wasmparser"]
 intl = ["ibex-vm/intl", "dep:icu_collator", "dep:icu_locale"]
 web-fetch = ["ibex-web-core/web-fetch"]
@@ -149,6 +149,10 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled", 
 # dispatch to Arm SHA instructions in standalone crypto builds.
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"], optional = true }
+
+# @ref LLP 0019.003#61-native-addons — compile the same libuv ABI on both addon hosts.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libuv-sys2 = { version = "=1.52.1", features = ["skip-pkg-config"], optional = true }
 
 [build-dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

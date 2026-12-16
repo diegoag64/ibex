@@ -10,6 +10,11 @@
 //! @ref LLP 0022#21-binary-topology--3-verb-grammar-ibex-ibex3-ibex3c — unified 3-verb CLI grammar
 //! @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — in-process run & shared AOT linker
 
+// @ref LLP 0019.003#61-native-addons — addons may import any public libuv entry point.
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+#[link(name = "uv", kind = "static", modifiers = "+whole-archive")]
+unsafe extern "C" {}
+
 use ibex_aot::{CompileAotOptions, EmitOptions, emit_c_module_with_options, fnv1a64};
 use ibex_compile::{CompileDiagnostic, ModuleFormat};
 use ibex_standalone::bundler::{

@@ -790,3 +790,192 @@ setImmediate(()=>store.run('caller',()=>{
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(out.stdout, b"ok\n");
 }
+
+// @ref LLP 0019.003#61-native-addons — use the public 1.x ABI without system headers.
+#[test]
+fn addon_libuv_inheritance_and_shutdown() {
+    let dir = std::env::temp_dir().join(format!("ibex-libuv-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("probe.c"),
+        r#"
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef void *H;
+enum { UV_TIMER=13, UV_WORK=7 };
+extern size_t uv_handle_size(int);
+extern size_t uv_req_size(int);
+extern H uv_handle_get_data(H);
+extern void uv_handle_set_data(H,H);
+extern H uv_req_get_data(H);
+extern void uv_req_set_data(H,H);
+extern int uv_timer_init(H,H);
+extern int uv_timer_start(H,void(*)(H),uint64_t,uint64_t);
+extern void uv_unref(H);
+extern void uv_close(H,void(*)(H));
+extern int uv_queue_work(H,H,void(*)(H),void(*)(H,int));
+extern void uv_sleep(unsigned);
+extern int napi_get_uv_event_loop(H,H*);
+extern int napi_open_handle_scope(H,H*);
+extern int napi_close_handle_scope(H,H);
+extern int napi_get_new_target(H,H,H*);
+extern int napi_get_cb_info(H,H,size_t*,H*,H*,H*);
+extern int napi_set_named_property(H,H,const char*,H);
+extern int napi_define_class(H,const char*,size_t,H(*)(H,H),H,size_t,H,H*);
+extern int napi_get_value_int32(H,H,int*);
+extern int napi_create_int32(H,int,H*);
+extern int napi_create_promise(H,H*,H*);
+extern int napi_resolve_deferred(H,H,H);
+extern int napi_set_instance_data(H,H,void(*)(H,H,H),H);
+extern int napi_add_async_cleanup_hook(H,void(*)(H,H),H,H*);
+extern int napi_remove_async_cleanup_hook(H);
+typedef struct { H env,loop,idle,hook; pthread_t thread; int closing,done; } State;
+typedef struct { State *state; H deferred; int value; } Task;
+static void resolve(Task *t) {
+  H env=t->state->env, scope, number;
+  assert(pthread_equal(t->state->thread,pthread_self()));
+  assert(!napi_open_handle_scope(env,&scope));
+  assert(!napi_create_int32(env,t->value,&number));
+  assert(!napi_resolve_deferred(env,t->deferred,number));
+  assert(!napi_close_handle_scope(env,scope));
+}
+static void timer(H handle) {
+  Task *t=uv_handle_get_data(handle);
+  resolve(t);
+  free(t);
+  uv_close(handle,free);
+}
+static void work(H req) {
+  Task *t=uv_req_get_data(req);
+  H loop;
+  assert(!pthread_equal(t->state->thread,pthread_self()));
+  assert(napi_get_uv_event_loop(t->state->env,&loop)==1);
+  uv_sleep(60);
+  t->value*=2;
+}
+static void after(H req,int status) {
+  Task *t=uv_req_get_data(req);
+  assert(!status);
+  if(!t->state->closing) resolve(t);
+  t->state->done++;
+  free(t);
+  free(req);
+}
+static H construct(H env,H info) {
+  H self,target,args[2],promise,loop;
+  size_t n=2;
+  State *s;
+  assert(!napi_get_new_target(env,info,&target) && target);
+  assert(!napi_get_cb_info(env,info,&n,args,&self,(H*)&s));
+  assert(!napi_get_uv_event_loop(env,&loop) && loop==s->loop);
+  if(n==2) return args[1];
+  assert(!napi_set_named_property(env,self,"target",target));
+  Task *t=calloc(1,sizeof(*t));
+  t->state=s;
+  assert(n==1 && !napi_get_value_int32(env,args[0],&t->value));
+  assert(!napi_create_promise(env,&t->deferred,&promise));
+  assert(!napi_set_named_property(env,self,"result",promise));
+  if(t->value>0) {
+    H h=calloc(1,uv_handle_size(UV_TIMER));
+    assert(!uv_timer_init(loop,h));
+    uv_handle_set_data(h,t);
+    assert(!uv_timer_start(h,timer,t->value,0));
+  } else {
+    H req=calloc(1,uv_req_size(UV_WORK));
+    uv_req_set_data(req,t);
+    assert(!uv_queue_work(loop,req,work,after));
+  }
+  return self;
+}
+static void unexpected(H h) { abort(); }
+static void removed(H hook,H data) { abort(); }
+static void closed(H handle) {
+  State *s=uv_handle_get_data(handle);
+  assert(s->closing==1);
+  assert(!napi_remove_async_cleanup_hook(s->hook));
+  s->closing++;
+  free(handle);
+}
+static void cleanup(H hook,H data) {
+  State *s=data;
+  s->closing++;
+  s->hook=hook;
+  uv_close(s->idle,closed);
+}
+static void final(H env,H data,H hint) {
+  State *s=data;
+  assert(s->closing==2 && s->done==1);
+  puts("closed");
+  free(s);
+}
+H napi_register_module_v1(H env,H exports) {
+  H ctor,cancel;
+  State *s=calloc(1,sizeof(*s));
+  s->thread=pthread_self();
+  s->env=env;
+  assert(!napi_get_uv_event_loop(env,&s->loop));
+  assert(!napi_set_instance_data(env,s,final,NULL));
+  s->idle=calloc(1,uv_handle_size(UV_TIMER));
+  assert(!uv_timer_init(s->loop,s->idle));
+  uv_handle_set_data(s->idle,s);
+  assert(!uv_timer_start(s->idle,unexpected,30000,0));
+  uv_unref(s->idle);
+  assert(!napi_add_async_cleanup_hook(env,cleanup,s,NULL));
+  assert(!napi_add_async_cleanup_hook(env,removed,s,&cancel));
+  assert(!napi_remove_async_cleanup_hook(cancel));
+  assert(!napi_define_class(env,"Task",4,construct,s,0,NULL,&ctor));
+  return ctor;
+}"#,
+    )
+    .unwrap();
+    build_addon(&dir, "probe.c", "probe.node");
+    fs::copy(dir.join("probe.node"), dir.join("other.node")).unwrap();
+    fs::write(
+        dir.join("main.cjs"),
+        r#"
+const assert = require('node:assert/strict');
+const Task = require('./probe.node');
+class Child extends Task { constructor(n) { super(n); } }
+class Spread extends Task { constructor(...args) { super(...args); } }
+class Forward extends Spread {}
+const a = new Child(-3);
+if (process.argv[2]) throw Error('early exit');
+const Other = require('./other.node');
+const b = new Other(-8);
+assert(a instanceof Child);
+assert.equal(a.target,Child);
+const replacement = {};
+assert.equal(new Forward(1,replacement),replacement);
+assert.equal(Object.getPrototypeOf(replacement),Object.prototype);
+setTimeout(async()=>{
+  const then=Date.now(), task=new Forward(45);
+  assert.equal(task.target,Forward);
+  assert(task instanceof Task);
+  assert.deepEqual(await Promise.all([a.result,b.result,task.result]),[-6,-16,45]);
+  assert(Date.now()-then>=35);
+  console.log('settled');
+},120);
+"#,
+    )
+    .unwrap();
+    for abort in [false, true] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"));
+        cmd.current_dir(&dir).env("IBEX_GC_STRESS", "1").arg("main.cjs");
+        if abort {
+            cmd.arg("stop");
+        }
+        let out = cmd.output().unwrap();
+        if abort {
+            assert!(!out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("early exit"), "{out:?}");
+            assert_eq!(out.stdout, b"closed\n");
+        } else {
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            assert_eq!(out.stdout, b"settled\nclosed\nclosed\n");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -21,13 +21,6 @@ const CANCELLED: u8 = 4;
 const DELIVERED: u8 = 5;
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 
-thread_local! {
-    static WORKER: Cell<bool> = const {Cell::new(false)};
-}
-pub(super) fn on_worker() -> bool {
-    WORKER.get()
-}
-
 pub(super) struct Work {
     execute: Execute,
     complete: Option<Complete>,
@@ -85,7 +78,6 @@ impl Pool {
                 let worker = thread::Builder::new()
                     .name("ibex-addon".into())
                     .spawn(move || {
-                        WORKER.set(true);
                         loop {
                             let next = inbox.lock().unwrap().recv();
                             let Ok(job) = next else { break };
@@ -116,7 +108,9 @@ impl Pool {
 
 pub(in crate::host) fn has_work(vm: &mut Vm) -> bool {
     host(vm).is_some_and(|h| {
-        !h.workers.pending.is_empty() || h.callbacks.values().any(|cb| cb.referenced)
+        h.uv.alive()
+            || !h.workers.pending.is_empty()
+            || h.callbacks.values().any(|cb| cb.referenced)
     })
 }
 

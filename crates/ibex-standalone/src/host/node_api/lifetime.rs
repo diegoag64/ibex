@@ -97,7 +97,7 @@ unsafe extern "C" fn napi_delete_reference(env: *const Env, id: Raw) -> Status {
         return e.record(INVALID);
     };
     // Teardown finalizers may release references after JS is no longer available.
-    if e.active.get().is_null() {
+    if e.active.get().is_null() && e.uv.frame.get().is_null() {
         return e.record(OK);
     }
     with_pending(env, |f| {

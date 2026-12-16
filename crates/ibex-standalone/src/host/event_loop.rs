@@ -110,6 +110,8 @@ pub struct EventLoop {
     pub(super) broadcasts: super::ports::Broadcasts,
     #[cfg(feature = "workers")]
     pub(super) rules: super::ports::SharedRules,
+    #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+    pub(super) uv_deadline: Option<Instant>,
     pub(super) pending_work: usize,
     pub(super) watches: super::fs_watch::Watches,
     active_net_handles: usize,
@@ -186,6 +188,8 @@ impl EventLoop {
             broadcasts: Default::default(),
             #[cfg(feature = "workers")]
             rules: Default::default(),
+            #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+            uv_deadline: None,
             pending_work: 0,
             watches: Default::default(),
             active_net_handles: 0,
@@ -497,6 +501,10 @@ impl EventLoop {
             Some(t) => t.min(max_wait),
             None => max_wait,
         };
+        #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+        let timeout = self.uv_deadline.map_or(timeout, |t| {
+            timeout.min(t.saturating_duration_since(Instant::now()))
+        });
         match self.rx.recv_timeout(timeout) {
             Ok(ev) => Some(ev),
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,

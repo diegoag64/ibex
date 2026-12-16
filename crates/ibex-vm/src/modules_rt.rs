@@ -950,11 +950,13 @@ fn call_super_impl(
         let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const ibex_heap::CellHeader) };
         hdr.kind() == Some(ibex_heap::CellKind::NativeFn)
     });
+    let mut external = false;
     if is_native_base {
         let extra = unsafe {
             (*(vm.heap.ptr_to_raw(base.as_ptr().unwrap()) as *const ibex_heap::CellHeader)).extra
         };
         let bid = crate::builtin_ids::BuiltinId::from_u32(extra);
+        external = bid == crate::builtin_ids::BuiltinId::InvokeExternalNative;
         if matches!(
             bid,
             crate::builtin_ids::BuiltinId::BigIntCtor | crate::builtin_ids::BuiltinId::SymbolCtor
@@ -967,18 +969,18 @@ fn call_super_impl(
         let nt = crate::es2024_ops::resolve_new_target(vm);
         (!nt.is_undefined()).then_some(nt)
     };
-    let pushed_nt = if let Some(nt) = caller_nt {
+    // @ref LLP 0019.003#61-native-addons — external constructors use
+    // the same consumable new.target slot as new and Reflect.construct.
+    // A host that takes it owns the receiver, including any replacement.
+    let saved = vm.construct_targets.len();
+    if let Some(nt) = caller_nt.or_else(|| external.then_some(base)) {
         let r_nt = vm.push_root(nt);
-        let expected_fp = unsafe { vm.state.fp.add(1) as usize };
-        vm.construct_targets.push((expected_fp, r_nt));
-        true
-    } else {
-        false
-    };
-    let ret = vm.construct_closure(base, this_val, call_args);
-    if pushed_nt {
-        vm.construct_targets.pop();
+        let fp = if external { 0 } else { unsafe { vm.state.fp.add(1) as usize } };
+        vm.construct_targets.push((fp, r_nt));
     }
+    let ret = vm.construct_closure(base, this_val, call_args);
+    let handled = external && vm.construct_targets.len() == saved;
+    vm.construct_targets.truncate(saved);
     let ret = ret.inspect_err(|_| {
         vm.pop_roots(r_this);
     })?;
@@ -986,7 +988,7 @@ fn call_super_impl(
     vm.pop_roots(r_this);
     // When subclassing a built-in (`class Sub extends Array/Error/Map/Set/RegExp/Date/TypedArray`),
     // apply `newTarget.prototype` (carried on pre-allocated `this_val`) to the returned exotic object.
-    if is_native_base && ret.is_object() && this_live.is_object() && ret != this_live {
+    if is_native_base && !handled && ret.is_object() && this_live.is_object() && ret != this_live {
         let sub_proto = crate::object::prototype_of(vm, this_live);
         if !sub_proto.is_null() {
             let r_ret = vm.push_root(ret);
