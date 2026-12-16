@@ -54,6 +54,16 @@ fn pass6_standalone_timers_fs_symlink_mkdtemp_crypto_and_zlib_bounds() {
     let sym_link = tmp.join("link_to_victim");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&victim_dir, &sym_link).unwrap();
+    #[cfg(windows)]
+    {
+        // Junctions exercise directory link removal without requiring Developer Mode.
+        let result = std::process::Command::new("cmd.exe")
+            .current_dir(&tmp)
+            .args(["/d", "/c", "mklink", "/J", "link_to_victim", "victim_dir"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
 
     let sample_file = tmp.join("sample.bin");
     fs::write(&sample_file, b"abcd").unwrap();
@@ -118,7 +128,8 @@ try {{ zlib.gunzipSync(bombBytes); }} catch {{ zlibBombThrew = true; }}
 
 globalThis.__p6_out = [
   victimIntact, linkGone, readHugeThrew, readNegPosThrew,
-  privMode === 0o700, pbkdf2HugeThrew, pbkdf2ZeroIterThrew,
+  process.platform === "win32" ? fs.statSync(privDir).isDirectory() : privMode === 0o700,
+  pbkdf2HugeThrew, pbkdf2ZeroIterThrew,
   hkdfHugeThrew, rndNegThrew, zlibBombThrew
 ].join("|");
 "#,
@@ -252,7 +263,7 @@ fn vfs_decode_rejects_malicious_duplicate_and_conflicting_entries() {
 
 #[cfg(feature = "builder")]
 #[test]
-fn pass6_stubs_manifest_rejects_symlink_targets() {
+fn pass6_stubs_manifest_rejects_non_regular_targets() {
     let tmp = std::env::temp_dir().join(format!("ibex-p6-stubs-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
@@ -261,6 +272,12 @@ fn pass6_stubs_manifest_rejects_symlink_targets() {
     let link_file = tmp.join("link.bin");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+    #[cfg(windows)]
+    if let Err(err) = std::os::windows::fs::symlink_file(&real_file, &link_file) {
+        // Without symlink privileges, still verify rejection of a non-regular target.
+        assert_eq!(err.raw_os_error(), Some(1314), "{err}");
+        fs::create_dir(&link_file).unwrap();
+    }
     let sums = tmp.join("SHA256SUMS.txt");
     fs::write(
         &sums,

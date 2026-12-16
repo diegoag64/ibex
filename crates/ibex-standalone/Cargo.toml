@@ -85,7 +85,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"],
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
+junction = { version = "2.1", default-features = false }
+tempfile = { version = "3", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
 
 [build-dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

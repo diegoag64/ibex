@@ -22,6 +22,9 @@ pub(crate) fn link_msvc_runtime(cmd: &mut Command) {
         "-Wl,kernel32.lib,ntdll.lib,userenv.lib,ws2_32.lib,dbghelp.lib",
         // Recursive AOT calls use native frames up to the VM's 4096-frame limit.
         "-Wl,/stack:8388608",
+        // Clang can still pass /defaultlib:libcmt to link.exe despite
+        // -fms-runtime-lib=dll. Match the Rust staticlib's dynamic CRT.
+        "-Wl,/nodefaultlib:libcmt,msvcrt.lib",
         "-fms-runtime-lib=dll",
     ]);
 }
@@ -286,9 +289,11 @@ fn link_driver_inner(
         .output()
         .map_err(|e| (format!("failed to invoke `{cc}`: {e}"), cached_entry_names.clone()))?;
     if !out.status.success() {
+        // MSVC link.exe reports unresolved symbols on stdout through clang.
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err((
-            format!("`{cc}` failed ({}):\n{stderr}", out.status),
+            format!("`{cc}` failed ({}):\n{stdout}{stderr}", out.status),
             cached_entry_names,
         ));
     }

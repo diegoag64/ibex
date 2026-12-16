@@ -70,6 +70,54 @@ fn own_method_argument_mutates_the_next_call_only() {
 }
 
 #[test]
+fn adaptive_entry_rechecks_sampled_arrays_on_later_calls() {
+    let code = compile_source(
+        r#"
+        function scan(a, b, runs) {
+            var sum = 0;
+            for (var i = 0; i < runs; ++i) sum += a[i & 3] * b[(i+1) & 3];
+            return sum;
+        }
+        var a = [0.5, 1.5, 2.5, 3.5], b = [0.25, 1.25, 2.25, 3.25];
+        var result = scan(a, b, 40000);
+        result += scan(b, a, 4000);
+        result += scan(a, a, 4000);
+        var hits = 0;
+        Object.defineProperty(b, "2", {get: function() { ++hits; return 0.125; }});
+        result += scan(a, b, 4000);
+        result += scan([5.5, 6.5, "7", 8.5], a, 4000);
+        globalThis.answer = result;
+        globalThis.reads = hits;
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let enabled = std::env::var_os("IBEX_JIT_NO_STARTUP_BACKOFF").is_none()
+        && std::env::var_os("IBEX_JIT_NO_OSR_BACKOFF_RESET").is_none();
+    let run = |adaptive| {
+        let mut vm = new_vm();
+        if adaptive {
+            install_adaptive_runtime_jit(&mut vm, CompileConfig::default());
+        } else {
+            install_runtime_jit(&mut vm, CompileConfig::default(), 32);
+        }
+        vm.run_module(code.clone()).unwrap();
+        assert_eq!(vm.get_global("answer"), Value::from_f64(221062.5));
+        assert_eq!(vm.get_global("reads"), Value::from_f64(1000.0));
+        let m = &vm.modules[0];
+        let id = m
+            .func_metas
+            .iter()
+            .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("scan"))
+            .unwrap();
+        assert!(m.jit_osr_fns.iter().any(|&(fid, _, _)| fid as usize == id));
+        assert_eq!(m.jit_fns[id].is_some(), adaptive && enabled);
+        vm.fuel_spent()
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
 fn packed_double_writes_pay_for_calls_after_a_loop() {
     let code = compile_source(
         r#"

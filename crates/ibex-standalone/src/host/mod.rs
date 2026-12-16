@@ -967,6 +967,8 @@ pub(crate) fn throw_errno(
         // Win32 ERROR_SHARING_VIOLATION shares its number with POSIX EPIPE.
         #[cfg(windows)]
         _ if err.raw_os_error() == Some(32) => ("EBUSY", -4082),
+        #[cfg(windows)]
+        _ if err.raw_os_error() == Some(1314) => ("EPERM", -4048),
         io::ErrorKind::NotFound => ("ENOENT", -2),
         io::ErrorKind::PermissionDenied => ("EACCES", -13),
         io::ErrorKind::AlreadyExists => ("EEXIST", -17),
