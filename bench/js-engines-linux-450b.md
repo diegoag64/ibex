@@ -249,6 +249,40 @@ On M6 mini F the ordinary build used Apple Clang. The profile-guided build used 
 
 On M6 mini E, the freshly trained release measured 1.419× (1.416–1.423) against the original and 0.999× (0.997–1.000) against the previous portable Clang 23 PGO build. Raising the general tail-duplication limit to 12 in the profiled dispatcher produced 1.000× (0.995–1.004) relative to the same profiles with the ordinary limit on mini F. [Raw timings, binary hashes and round conditions](results-js-engines-linux-450b-followup.json)
 
+#### Loop literals and AArch64 arithmetic
+
+Delaunay/RBush executes repeated integer loads in its inner loops. Keeping the most frequent loop integer in a register shortened its `_step` function from 355 to 319 bytecode bytes and improved Delaunay throughput on both M6 minis. It also changed MiniSearch’s recursive search loop. Its throughput fell to 0.863× (0.860–0.866) on mini E and 0.855× (0.852–0.858) on mini F. All cells below compare throughput with the shipping bytecode in the same executable across the 13 applications. Parentheses give paired 95% intervals.
+
+| Integer loads moved out of loops | JIT-less M6 E | JIT-less 450b | EPYC JIT |
+| --- | ---: | ---: | ---: |
+| Most frequent literal, including zero and one | 0.990× (0.988–0.993) | 1.006× (1.000–1.014) | 0.950× (0.948–0.951) |
+| Three or more loads, excluding zero and one | 1.003× (1.001–1.005) | 1.000× (0.990–1.008) | 0.979× (0.977–0.980) |
+
+Excluding zero and one restored the original MiniSearch bytecode. On M6 E the narrower change measured 1.023× (1.017–1.034) for Delaunay. On the EPYC JIT it measured 0.787× (0.785–0.789) for that workload. The shipping compiler retains the existing loop bytecode.
+
+We also compared three AArch64 runtime changes on unchanged application bytecode. For each candidate and control, we collected new Clang counters for the dispatcher and native-call translation units on the 26 canonical training inputs. All 13 timed applications were held out. The remaining release objects and Rust profile were fixed. Each mini ran 24 shuffled rounds.
+
+| Runtime change / matched control | M6 D | M6 E | M6 F |
+| --- | ---: | ---: | ---: |
+| Exact integer conversion for remainder | 1.002× (0.999–1.005) | 0.999× (0.997–1.002) | 1.002× (1.000–1.005) |
+| Handle literal loads with the following numeric operation | 1.001× (0.999–1.004) | 0.997× (0.994–1.000) | 1.000× (0.997–1.002) |
+| Use AArch64 floating-point minimum and maximum | 1.003× (1.000–1.005) | 1.001× (0.999–1.003) | 1.003× (1.000–1.006) |
+
+On mini E the shipping profile-guided release measured 1.421× (1.418–1.423) against the original interpreter. With fresh profiles for both C translation units, the control measured 1.422× (1.419–1.425). The 818-row arithmetic comparison and the 842-row remainder comparison both matched Node for every freshly trained variant.
+
+The final minimum/maximum build retrained all 12 C translation units on the same 26 inputs. Rust machine code was held fixed. The control reproduced the shipping interpreter’s complete machine-code section. On mini E the candidate reached **1.423× (1.419–1.426)** versus the original. The ordinary and profile-guided Mac builds below each use their own matched compiler and control.
+
+| Minimum/maximum candidate / control | M6 D | M6 E | M6 F |
+| --- | ---: | ---: | ---: |
+| Ordinary Apple Clang release | 1.000× (0.998–1.002) | — | 0.998× (0.994–1.001) |
+| Homebrew Clang 23 with full profiling | 1.000× (0.997–1.002) | 1.001× (0.999–1.003) | 1.001× (0.998–1.003) |
+
+All five matched intervals in the final comparison include 1.00×. On mini E, MiniSearch alone gained 2.3% (95% interval 1.9–2.6%) with full profiling. The three-host comparison supports retaining the shipping arithmetic handlers. Rebuilding the ordinary control also reproduced its machine-code section. On the 450b, preprocessing both modified C files produced identical output for the experimental and shipping source in ordinary and JIT builds.
+
+A separate coverage run counted executions of the interpreter paths. The numeric minimum/maximum paths ran 3,621,265 times in MiniSearch and zero times in seven of the 13 applications. Typed arrays accounted for 17,047,665 of 19,311,984 indexed reads in Delaunay/RBush (88.3%), 7,708,260 of 13,530,738 in MiniSearch (57.0%) and 1,231,228 of 3,142,811 in the protocol workload (39.2%). MiniSearch and the protocol workload used byte-sized elements. Delaunay also exercised 32-bit integer and 64-bit floating-point reads. Each count includes setup, warmup and the timed loop.
+
+The archive includes individual application timings, function hashes from the profiles, bytecode hashes, the experimental patches and the first runs using the shipping profile. Every one of the 16,224 timed processes checked its output sequence. [Measurements and experimental source changes](results-js-engines-linux-450b-followup.json)
+
 ### Compiler and post-link training on the same 13 applications
 
 Each cell compares two builds timed in the same 12 rounds. Every comparison kept all 13 applications out of training. The first two rows add the 26 canonical training workloads (32 runs) to the four library inputs for BOLT. Both sides use the same relocatable executable and fresh BOLT instrumentation. The last two rows change the C compiler and its profile tool from Clang 18.1.3 to 20.1.2, keeping the Rust compiler and LLVM 18 BOLT fixed.
