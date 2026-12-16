@@ -44,6 +44,25 @@ fn string_trim_aliases_share_the_canonical_functions() {
 }
 
 #[test]
+fn regexp_replace_uses_code_unit_offsets_and_preserves_replacer_strings() {
+    let result = eval_str(r#"
+        const src = "\ud800😀\udfff";
+        const seen = [];
+        const out = src.replace(/(.)/g, (whole, capture, i, original) => {
+            if (whole !== capture || original !== src) throw Error("callback arguments");
+            seen.push(i);
+            return { toString() { return capture; } };
+        });
+        const named = src.replace(/(?<c>.)/g, (_, c, i, original, groups) => groups.c);
+        const template = src.replace(/(.)/g, "\udfff$1é");
+        let expected = "";
+        for (let i = 0; i < src.length; i++) expected += "\udfff" + src[i] + "é";
+        return [out === src, named === src, template === expected, seen.join(",")].join("|");
+    "#);
+    assert_eq!(result, "true|true|true|0,1,2,3");
+}
+
+#[test]
 fn string_case_mapping_preserves_isolated_surrogates_and_context() {
     let result = eval_str(
         r#"
