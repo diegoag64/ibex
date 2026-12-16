@@ -21,6 +21,7 @@ use std::{
 };
 
 mod buffers;
+mod callbacks;
 mod lifetime;
 mod numbers;
 mod objects;
@@ -140,6 +141,7 @@ pub(super) struct Host {
     environments: Vec<Rc<Env>>,
     type_tags: Option<ibex_vm::HostRoot>,
     date_prototype: Option<ibex_vm::HostRoot>,
+    async_bridge: Option<ibex_vm::HostRoot>,
     libraries: HashMap<PathBuf, Library>,
 }
 
@@ -186,6 +188,7 @@ struct Function {
 struct Env {
     active: Cell<Raw>,
     lifetime: lifetime::State,
+    contexts: RefCell<HashMap<usize, ibex_vm::HostRoot>>,
     work: RefCell<HashMap<usize, work::Work>>,
     last: Cell<ErrorInfo>,
     deferred: RefCell<HashMap<usize, ibex_vm::HostRoot>>,
@@ -217,6 +220,7 @@ impl Env {
             PENDING => c"An exception is pending".as_ptr(),
             12 => c"escape_handle already called on scope".as_ptr(),
             13 => c"Invalid handle scope usage".as_ptr(),
+            14 => c"Invalid callback scope usage".as_ptr(),
             15 => c"Thread-safe function queue is full".as_ptr(),
             16 => c"Thread-safe function is closing".as_ptr(),
             BIGINT => c"A bigint was expected".as_ptr(),
@@ -254,13 +258,17 @@ fn load_error(vm: &mut Vm, message: &str) -> Value {
 }
 
 pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let [filename, exports, date_prototype, ..] = *args else {
+    let [filename, exports, date_prototype, async_bridge, ..] = *args else {
         return Err(load_error(
             vm,
             "Expected a native module filename and exports",
         ));
     };
-    if !filename.is_string() || !exports.is_object() || !date_prototype.is_object() {
+    if !filename.is_string()
+        || !exports.is_object()
+        || !date_prototype.is_object()
+        || !async_bridge.is_object()
+    {
         return Err(load_error(
             vm,
             "Expected a string filename and an exports object",
@@ -269,6 +277,7 @@ pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
     let exports = scope.root(exports);
     let date_prototype = scope.root(date_prototype);
+    let async_bridge = scope.root(async_bridge);
     let filename = ibex_vm::coerce::to_string_val(scope.vm(), filename)?;
     let path = Path::new(&filename)
         .canonicalize()
@@ -289,7 +298,11 @@ pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     if host(vm).unwrap().date_prototype.is_none() {
         let proto = scope.get(date_prototype);
         let root = scope.vm().pin_host_root(proto, 0);
-        host(scope.vm()).unwrap().date_prototype = Some(root);
+        let bridge = scope.get(async_bridge);
+        let bridge = scope.vm().pin_host_root(bridge, 0);
+        let host = host(scope.vm()).unwrap();
+        host.date_prototype = Some(root);
+        host.async_bridge = Some(bridge);
     }
     let env = Rc::<Env>::default();
     host(scope.vm()).unwrap().environments.push(env.clone());
@@ -336,6 +349,7 @@ struct Frame<'vm> {
     data: Raw,
     exception: Option<Handle<'vm>>,
     scopes: Vec<LocalScope>,
+    callback_scopes: Vec<callbacks::Scope>,
 }
 
 impl Frame<'_> {
@@ -385,6 +399,7 @@ fn invoke(
         data,
         exception: None,
         scopes: Vec::new(),
+        callback_scopes: Vec::new(),
     };
     let this = frame.local(this);
     for &arg in args {
@@ -406,6 +421,7 @@ fn invoke(
     let info = ptr::from_mut(&mut frame).cast::<c_void>();
     let previous = env.active.replace(info);
     let result = call(Rc::as_ptr(env), info, this);
+    callbacks::unwind(&mut frame);
     env.active.set(previous);
     if let Some(err) = frame.exception {
         return Err(frame.scope.get(err));
@@ -756,40 +772,6 @@ fn raise(frame: &mut Frame<'_>, error: Value, code: Option<&str>) -> Status {
     OK
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_call_function(
-    env: *const Env,
-    recv: Raw,
-    func: Raw,
-    argc: usize,
-    argv: *const Raw,
-    out: *mut Raw,
-) -> Status {
-    if argc > 0 && argv.is_null() {
-        return INVALID;
-    }
-    with_frame(env, |frame| {
-        let (Some(this), Some(function)) = (frame.get(recv), frame.get(func)) else {
-            return INVALID;
-        };
-        if !ibex_vm::proxy::is_callable(frame.scope.vm_ref(), function) {
-            return 5;
-        }
-        let mut args = Vec::new();
-        if args.try_reserve_exact(argc).is_err() {
-            return FAILED;
-        }
-        for i in 0..argc {
-            let Some(arg) = frame.get(unsafe { argv.add(i).read() }) else {
-                return INVALID;
-            };
-            args.push(arg);
-        }
-        let result = frame.scope.vm().call_value(function, this, &args);
-        frame.finish(result, out)
-    })
-}
-
 // A child scope owns a suffix of the root stack. Reserve an escape slot in the
 // parent so a moved object stays live after that suffix is released.
 struct LocalScope {
@@ -1063,7 +1045,7 @@ fn native_state_blocks_snapshots_and_drops_on_realm_reset() {
     let path = alloc_str_val(&mut vm, library.to_str().unwrap()).unwrap();
     let exports = Value::from_object(vm.roots.intrinsics.global_obj);
     let date_prototype = Value::from_object(vm.roots.intrinsics.date_proto);
-    load(&mut vm, &[path, exports, date_prototype]).unwrap();
+    load(&mut vm, &[path, exports, date_prototype, exports]).unwrap();
     let env = Rc::downgrade(&host(&mut vm).unwrap().environments[0]);
     assert!(save_snapshot(&mut vm).is_err());
     assert!(vm.capture_realm_template().is_err());

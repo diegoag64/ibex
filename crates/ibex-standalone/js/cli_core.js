@@ -1202,13 +1202,14 @@ export function init(host, standalone, buffers, createEvents) {
       err.code = "ERR_INVALID_ARG_TYPE";
       throw err;
     }
+    if (exiting) return;
     // @ref LLP 0019.003#46-test-runner — report a thrown assertion while
     // the originating async context is still active, as for timers.
-    const callback = turn(fn);
-    ticks.push({ fn:handle._ctx.captureCallback?.(callback,"TickObject") || callback, args });
+    ticks.push({ fn:handle._ctx.captureTick?.(fn,args) || turn(fn), args });
   };
-  function drainTicks() {
-    if (ticks.length === 0) return false;
+  function drainTicks(afterJobs = false) {
+    // Destroy hooks can themselves schedule ticks and microtasks.
+    if (!ticks.length && !(afterJobs && handle._ctx.flushAsyncDestroy?.())) return false;
     while (ticks.length !== 0) {
       const batch = ticks;
       ticks = [];
@@ -1257,6 +1258,11 @@ export function init(host, standalone, buffers, createEvents) {
   }
   function onBeforeExit(code) { proc.emit("beforeExit", code); }
   let exiting = false;
+  Object.defineProperty(proc,"_exiting",{
+    enumerable:true, configurable:true,
+    get() { return exiting; },
+    set(value) { exiting = !!value; },
+  });
   function onExit(code) {
     if (exiting) return;
     exiting = true;

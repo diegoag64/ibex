@@ -445,7 +445,7 @@ impl CliHostHandle {
         self.call_hook(vm, "drainTicks", &[])?;
         loop {
             vm.drain_microtasks()?;
-            if self.invoke_hook(vm, "drainTicks", &[])?.as_bool() == Some(true) {
+            if self.invoke_hook(vm, "drainTicks", &[Value::TRUE])?.as_bool() == Some(true) {
                 continue;
             }
             // A tick can still attach a catch. After each batch of reports

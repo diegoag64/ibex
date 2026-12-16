@@ -207,6 +207,100 @@ export function init(host, handle) {
     }
   }
 
+  // @ref LLP 0019.003#61-native-addons — a native context retains its resource
+  // and creation-time stores. An unscoped callback starts with empty stores.
+  const destroyed = [];
+  const unscoped = resource => ({id:0, trigger:0, resource, stores:new Map()});
+  ctx.nativeAsync = {
+    init(name,resource) {
+      const type = String(name);
+      enable();
+      const frame = {id:++nextId, trigger:current.id, resource:Object(resource), stores:current.stores};
+      if (hooks.size) notify("init",frame.id,type,frame.trigger,frame.resource);
+      return frame;
+    },
+    call(frame,receiver,fn,...args) {
+      enable();
+      receiver = Object(receiver);
+      let owner;
+      try {
+        return invoke(frame || unscoped(receiver), () => {
+          if (frame && hooks.size) notify("before",frame.id);
+          owner = ctx.callbackDomain?.(receiver);
+          owner?.enter();
+          const result = Reflect.apply(fn,receiver,args);
+          owner?.exit();
+          owner = undefined;
+          if (frame && hooks.size) notify("after",frame.id);
+          return result;
+        },undefined,[]);
+      } catch (err) {
+        // invoke restored the caller. Keep the throwing domain visible to
+        // the outer exception boundary, as for a synchronous domain.run.
+        owner?.enter();
+        throw err;
+      }
+    },
+    open(frame) {
+      // Opening a scope uses the resource and IDs alone. Only
+      // napi_make_callback also installs the captured storage map.
+      const previous = current;
+      const {id,trigger,resource} = frame;
+      activate({id,trigger,resource,stores:new Map()});
+      try {
+        if (hooks.size) notify("before",id);
+        return {previous,id};
+      } catch (err) {
+        activate(previous);
+        throw err;
+      }
+    },
+    close({previous,id},failed) {
+      try {
+        if (!failed && hooks.size) notify("after",id);
+      } finally { activate(previous); }
+    },
+    destroy(frame) { deferDestroy(frame.id); },
+  };
+
+  // @ref LLP 0019.003#4-scheduling — deliver destroy hooks after both
+  // queues drain. Retain IDs only, never the callback or its arguments.
+  function deferDestroy(id) {
+    if (hooks.size) destroyed.push(id);
+  }
+  ctx.flushAsyncDestroy = () => {
+    if (!destroyed.length) return false;
+    const ids = destroyed.splice(0);
+    invoke(unscoped({}), () => {
+      for (const id of ids) notify("destroy",id);
+    },undefined,[]);
+    return true;
+  };
+  function captureTask(callback,resource) {
+    return (...args) => {
+      try { return resource.runInAsyncScope(callback,undefined,...args); }
+      finally { deferDestroy(resource.asyncId()); }
+    };
+  }
+  ctx.captureTick = (fn,args) => {
+    if (!enabled) return ctx.turn(fn);
+    const owner = {callback:fn,args:args.length ? args : undefined};
+    return captureTask(ctx.turn(fn),new AsyncResource("TickObject",undefined,wrap,owner));
+  };
+  // A host installed into an already locked VM keeps its frozen binding.
+  if (Object.getOwnPropertyDescriptor(globalThis,"queueMicrotask")?.writable) {
+    const enqueue = globalThis.queueMicrotask;
+    globalThis.queueMicrotask = Object.freeze({
+      queueMicrotask(callback) {
+        validate(callback,"callback");
+        const run = enabled ? captureTask(callback,new AsyncResource("Microtask")) : callback;
+        // Drop the VM reaction value. A microtask leaves its async scope
+        // before reporting an uncaught exception, unlike a next tick.
+        return enqueue(ctx.turn(() => run()));
+      },
+    }.queueMicrotask);
+  }
+
   // @ref LLP 0019.003#43-async-context — synchronous crypto jobs have
   // an identity for hooks, but never enter a callback scope. A hook may
   // keep the job alive, so hold only the ID for later destruction.
@@ -701,6 +795,10 @@ function installDomains(ctx, storage, releasePrimary) {
     owner.exit();
     reject(owner,reason);
     return true;
+  };
+  ctx.callbackDomain = receiver => {
+    const owner = receiver.domain;
+    return owner instanceof Domain ? owner : undefined;
   };
   ctx.domainListening = listening;
   return {api,listening,capture};

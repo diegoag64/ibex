@@ -650,3 +650,143 @@ setImmediate(()=>{
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(out.stdout, b"ok\n");
 }
+
+#[test]
+fn addon_callback_contexts_and_scopes() {
+    let dir = std::env::temp_dir().join(format!("ibex-addon-scope-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("probe.c"),
+        r#"
+#include <assert.h>
+#include <stddef.h>
+typedef void *H;
+extern int napi_create_function(H,const char*,size_t,H(*)(H,H),H,H*);
+extern int napi_get_cb_info(H,H,size_t*,H*,H*,H*);
+extern int napi_get_value_int32(H,H,int*);
+extern int napi_create_int32(H,int,H*);
+extern int napi_async_init(H,H,H,H*);
+extern int napi_async_destroy(H,H);
+extern int napi_make_callback(H,H,H,H,size_t,H*,H*);
+extern int napi_call_function(H,H,H,size_t,H*,H*);
+extern int napi_open_callback_scope(H,H,H,H*);
+extern int napi_close_callback_scope(H,H);
+static H context;
+static H probe(H env,H info) {
+  H args[4],out=NULL,outer,inner;
+  size_t n=4;
+  int op,status;
+  assert(!napi_get_cb_info(env,info,&n,args,NULL,NULL));
+  assert(n>=3 && n<=4 && !napi_get_value_int32(env,args[0],&op));
+  if(op==0) status=napi_async_init(env,args[1],args[2],&context);
+  else if(op==1 || op==2)
+    status=napi_make_callback(env,op==1?NULL:context,args[1],args[2],n-3,args+3,&out);
+  else {
+    assert(!napi_open_callback_scope(env,args[1],context,&outer));
+    assert(!napi_open_callback_scope(env,NULL,context,&inner));
+    assert(napi_close_callback_scope(env,outer)==14);
+    assert(!napi_close_callback_scope(env,inner));
+    status=napi_call_function(env,args[1],args[2],0,NULL,&out);
+    assert(!napi_close_callback_scope(env,outer));
+    if(op==4) {
+      assert(status==10);
+      assert(!napi_async_destroy(env,context));
+    }
+  }
+  if(status==10) return NULL;
+  if(status || !out) assert(!napi_create_int32(env,status,&out));
+  return out;
+}
+H napi_register_module_v1(H env,H exports) {
+  H fn;
+  assert(!napi_create_function(env,"probe",5,probe,NULL,&fn));
+  return fn;
+}"#,
+    )
+    .unwrap();
+    build_addon(&dir, "probe.c", "probe.node");
+    fs::write(
+        dir.join("main.cjs"),
+        r#"
+const assert = require('node:assert/strict');
+const probe = require('./probe.node'), hooks = require('node:async_hooks');
+const store = new hooks.AsyncLocalStorage();
+const owner = {}, recv = {}, failure = Error('identity');
+const events = [], names = new Map(), id = hooks.executionAsyncId;
+const resource = hooks.executionAsyncResource;
+let native;
+const hook = hooks.createHook({
+  init(i,type,parent,r) {
+    if (type==='manual') {
+      assert.equal(r,owner);
+      assert.equal(parent,id());
+      native=i;
+    } else if (parent!==native || !['TickObject','Microtask'].includes(type)) return;
+    names.set(i,type);
+  },
+  before(i) { if (i===native) events.push('before'); },
+  after(i) { if (i===native) events.push('after'); },
+  destroy(i) { if (names.has(i)) events.push('destroy '+names.get(i)); }
+}).enable();
+store.run('created',()=>assert.equal(probe(0,owner,'manual'),0));
+setImmediate(()=>store.run('caller',()=>{
+  function check(expected) {
+    assert.equal(id(),native);
+    assert.equal(resource(),owner);
+    assert.equal(store.getStore(),expected);
+  }
+  function tick(arg) {
+    assert.equal(resource().callback,tick);
+    assert.deepEqual(resource().args,[arg]);
+    assert.equal(hooks.triggerAsyncId(),native);
+    events.push('tick '+arg);
+  }
+  assert.equal(probe(2,recv,function(x) {
+    check('created');
+    assert.equal(this,recv);
+    probe(1,recv,()=>{
+      assert.equal(id(),0);
+      assert.equal(resource(),recv);
+      assert.equal(store.getStore(),undefined);
+    });
+    check('created');
+    process.nextTick(tick,x);
+    queueMicrotask(function(){
+      assert.equal(arguments.length,0);
+      assert(resource() instanceof hooks.AsyncResource);
+      assert.equal(hooks.triggerAsyncId(),native);
+      assert.equal(store.getStore(),'created');
+      events.push('microtask');
+    });
+    return x+1;
+  },41),42);
+  assert.equal(probe(3,recv,()=>{ check(); return 7; }),7);
+  assert.throws(()=>probe(2,recv,()=>{ throw failure; }),e=>e===failure);
+  assert.throws(()=>probe(4,recv,()=>{ check(); throw failure; }),e=>e===failure);
+  assert.equal(probe(2,recv,check),1);
+  assert.equal(store.getStore(),'caller');
+  setImmediate(()=>{
+    hook.disable();
+    assert.deepEqual(events,[
+      'before','after',                  // make_callback
+      'before','before','after','after', // nested scopes
+      'before',                          // throwing make_callback
+      'before','before','after',         // throwing outer scope
+      'tick 41','microtask','destroy manual','destroy TickObject','destroy Microtask',
+    ]);
+    console.log('ok');
+  });
+}));
+"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&dir)
+        .env("IBEX_GC_STRESS", "1")
+        .arg("main.cjs")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"ok\n");
+}
