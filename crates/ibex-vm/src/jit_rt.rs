@@ -232,53 +232,10 @@ pub enum JitHelperId {
 #[cfg(feature = "jit")]
 pub(crate) mod regexp_scan;
 
-/// @ref LLP 0032.003#2.3 — sample only while this module is allocating
-/// in the nursery. Otherwise our own old allocations would bias the sample.
 #[cfg(feature = "jit")]
-#[derive(Default)]
-pub(crate) struct BatchSample {
-    minor: u64,
-    baseline: usize,
-    remaining: usize,
-}
-
+mod batch;
 #[cfg(feature = "jit")]
-impl BatchSample {
-    fn allow(&mut self, heap: &ibex_heap::Heap, total: usize) -> bool {
-        let capacity = (heap.nursery_end - heap.nursery_start) as usize;
-        let used = heap.charged_bytes();
-        // Keep the entire inline nursery allowance valid across the old
-        // reservation, with another nursery's worth of room before a major.
-        if heap.max_heap_bytes.saturating_sub(used) < 2 * capacity + total {
-            *self = Self::default();
-            return false;
-        }
-        if self.remaining < total {
-            // Changes to external and auxiliary storage can also contribute
-            // to this estimate. Bound each run and take a new sample after it.
-            self.remaining = 0;
-            let count = heap.stats().minor_gc_count;
-            if self.baseline != 0 && count == self.minor {
-                return false;
-            }
-            let retained = used - (heap.nursery_ptr - heap.nursery_start) as usize;
-            if self.baseline == 0 || count != self.minor.saturating_add(1)
-                || retained.saturating_sub(self.baseline) < capacity * 3 / 4
-            {
-                self.minor = count;
-                self.baseline = retained.max(1);
-                return false;
-            }
-            self.baseline = 0;
-            self.remaining = (32 * capacity).min(heap.max_heap_bytes / 8);
-            if self.remaining < total {
-                return false;
-            }
-        }
-        self.remaining -= total;
-        true
-    }
-}
+pub(crate) use batch::BatchSample;
 
 /// @ref LLP 0032.003#2.3 — the batch owns all its references except
 /// intrinsic prototypes. Never collect while guest scratch is unpublished.
