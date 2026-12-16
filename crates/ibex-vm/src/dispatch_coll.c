@@ -1021,18 +1021,20 @@ int ibex_try_put_arr_append(
     if (__builtin_expect(aprops != 0u || aproto != vm->array_proto, 0)) return 0;
     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
     uint16_t ek = (uint16_t)(meta >> 16);
-    if (ek == 0u && vv < FIRST_TAG_BITS && st_off != 0u) {
-        uint8_t *da = cage + st_off;
-        uint32_t cap; memcpy(&cap, da + 4, 4);
-        if (len < cap) {
-            double dv = u64_to_f64(vv);
-            uint32_t nl = len + 1u;
-            memcpy(da + 16 + (size_t)len * 8u, &dv, 8);
-            memcpy(da + 8, &nl, 4);
-            memcpy(obj + 4, &nl, 4);
-            return 1;
+    if (ek == 0u && vv < FIRST_TAG_BITS) {
+        if (!st_off || len >= rd_u32(cage + st_off + 4)) {
+            /* @ref LLP 0004#budget-refill-and-backing-storage — only grow when
+             * doubling fits. Above 128 the push helper grows by one slot. */
+            return len <= 128u && ibex_try_array_push_grow_1(
+                vm, cage, arr_off, obj, meta, len, st_off, vv);
         }
-        return 0;
+        uint8_t *da = cage + st_off;
+        double dv = u64_to_f64(vv);
+        uint32_t nl = len + 1u;
+        memcpy(da + 16 + (size_t)len * 8u, &dv, 8);
+        memcpy(da + 8, &nl, 4);
+        memcpy(obj + 4, &nl, 4);
+        return 1;
     }
     if (ek == 0u && len == 0u) {
         uint32_t sv;
