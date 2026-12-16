@@ -703,7 +703,7 @@ fn emit_ranges(out: &mut String, n: u8, accesses: &BTreeMap<usize, (u8, u8, i32)
     cursors
 }
 
-// @ref LLP 0031.001#recognition-and-exits — reuse the packed guards and scalar tail.
+// @ref LLP 0031.001#unit-stride-prefixes — reuse the packed guards and scalar tail.
 pub(crate) fn emit_captured_prefix(
     out: &mut String,
     view: &ibex_bc::ModuleView<'_>,

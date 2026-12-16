@@ -1060,14 +1060,17 @@ fn captured_limit_loops_preserve_results_and_fuel() {
         // The last scalar iteration stores out[j] before src[u] misses.
         // Replaying the store would change the aliased result.
         print(rows(c, c, 1, 9), c.join());
+        print(sweep(b, b, -1), b[-1], sweep(b, b, 0.5), b[0.5]);
         delete c[2];
         print(rows(b, c, 1, 4), b.slice(0, 4).join(), c.join());
     "#);
     let c = ibex_aot::emit_c_module(&ibc).unwrap();
-    assert!(c.contains("captured cursor ranges"));
     let report = ibex_aot::analyze_module_report(&ibc).unwrap();
-    for (name, expected) in [("sweep", true), ("scale", true), ("change", false)] {
+    for (name, expected) in [("sweep", true), ("scale", true), ("rows", true), ("counter", true), ("change", false)] {
         let f = report.functions.iter().find(|f| f.name == name).unwrap();
+        let signature = format!("_fn_{}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{", f.fn_id);
+        let body = c.split_once(&signature).unwrap().1.split("\n}").next().unwrap();
+        assert_eq!(body.contains("captured cursor ranges"), expected, "{name}");
         assert_eq!(f.counted_loops.iter().any(|l| l.kind == "typed_numeric"), expected, "{name}");
     }
 
