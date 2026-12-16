@@ -115,8 +115,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         } else {
             crate::spill::fn_num_params(unit, analysis)
         };
-        if num_params > 255 {
-            return Err(CompileError::new("more than 255 incoming parameters"));
+        if unit.params().is_some_and(|p| p.items.len() > u16::MAX as usize) {
+            return Err(CompileError::new("too many function parameters"));
         }
         let mut result = Self {
             module,
@@ -158,7 +158,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             return Ok(result);
         }
         if let Some(params) = unit.params() {
-            for (index, param) in params.items.iter().enumerate() {
+            for (index, param) in params.items.iter().take(num_params).enumerate() {
                 if let BindingPattern::BindingIdentifier(binding) = &param.pattern
                     && let Some(symbol) = binding.symbol_id.get()
                     && !analysis.is_cell(symbol)
@@ -328,10 +328,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         } else if let Unit::ModuleExportGetter(idx) = unit {
             self.compile_module_export_getter(idx)?;
         } else {
-            self.init_fn_arguments(unit)?;
+            self.prepare_parameters(unit)?;
             if let Some(params) = unit.params() {
                 for (index, param) in params.items.iter().enumerate() {
-                    let input = index as u8;
+                    let input = self.parameter_input(index)?;
                     if let Some(default) = &param.initializer {
                         self.default_value(input, default)?;
                     }
@@ -1359,7 +1359,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit_cell_store(target, dst, self.is_array_boxed(symbol))?;
         }
         self.release(outer_mark);
-        Ok(())
+        self.set_wide_length(dst, unit)
     }
 
     pub fn call_registers(

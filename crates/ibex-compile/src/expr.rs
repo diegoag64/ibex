@@ -1190,7 +1190,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 );
             }
         }
-        if arguments.iter().any(|a| a.as_expression().is_none()) {
+        if self.needs_argument_array(arguments) {
             return self.spread_call(orig_callee, arguments, dst, construct);
         }
         if !construct && !optional && self.inline_call(callee, arguments, dst)? {

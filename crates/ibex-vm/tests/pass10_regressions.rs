@@ -140,6 +140,32 @@ return [r1, r2, r3, s1, s2].join(" :: ");
     assert_eq!(run_js_str(src, true), expected);
 }
 
+#[test]
+fn spread_reads_indexed_accessors_and_rechecks_length() {
+    let src = r#"
+function read(...args) { return [args.length, args[0], args[1], args[299]].join(':'); }
+const counts = [];
+const values = [1, 2];
+Object.defineProperty(values, 0, {
+  get() {
+    counts.push("first");
+    values.length = 300;
+    values[299] = "tail";
+    return 42;
+  }
+});
+const result = read(...values);
+const failure = {};
+Object.defineProperty(values, 1, { get() { throw failure; } });
+let caught = false;
+try { read(...values); } catch(e) { caught = e === failure; }
+return [result, counts.join(','), caught].join('|');
+"#;
+    for stress in [false, true] {
+        assert_eq!(run_js_str(src, stress), "300:42:2:tail|first,first|true");
+    }
+}
+
 // @ref LLP 0019.003#34-array-sorting — overlapping routes depend on comparison direction.
 #[test]
 fn array_sort_comparator_direction_and_insertion_order() {

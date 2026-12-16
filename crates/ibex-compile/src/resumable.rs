@@ -328,7 +328,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         // Capture `arguments` before defaults run.
-        self.init_fn_arguments(unit)?;
+        self.prepare_parameters(unit)?;
         if matches!(unit, Unit::Script(_)) {
             if self.analysis.uses_import_meta {
                 self.init_import_meta()?;
@@ -345,8 +345,9 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(params) = unit.params() {
             if info.kind == ResumableKind::Async && info.defer_params {
                 for index in 0..params.items.len() {
-                    let raw_reg = self.synth_locals[&SynthId::AsyncRawParam(self.id, index as u16)];
-                    self.mov(raw_reg, index as u8);
+                    let input = self.parameter_input(index)?;
+                    self.store_synth(SynthId::AsyncRawParam(self.id, index as u16), input)?;
+                    self.release(mark);
                 }
                 if params.rest.is_some() {
                     let rest_reg = self.synth_locals[&SynthId::AsyncRawRest(self.id)];
@@ -355,7 +356,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             } else {
                 for (index, param) in params.items.iter().enumerate() {
-                    let input = index as u8;
+                    let input = self.parameter_input(index)?;
                     if let Some(default) = &param.initializer {
                         self.default_value(input, default)?;
                     }
@@ -1089,7 +1090,7 @@ impl<'a> Lower<'_, '_, 'a> {
     ) -> Result<()> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
-        let has_spread = arguments.iter().any(|a| a.as_expression().is_none());
+        let use_array = self.needs_argument_array(arguments);
 
         let (callee_slot, recv_slot) = if !construct {
             self.eval_resumable_callee(callee)?
@@ -1117,7 +1118,7 @@ impl<'a> Lower<'_, '_, 'a> {
             arguments,
             dst,
             construct,
-            has_spread,
+            use_array,
         )?;
 
         if optional {
@@ -1138,11 +1139,11 @@ impl<'a> Lower<'_, '_, 'a> {
         arguments: &[Argument<'a>],
         dst: u8,
         construct: bool,
-        has_spread: bool,
+        use_array: bool,
     ) -> Result<()> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
-        if has_spread {
+        if use_array {
             let arr = self.alloc()?;
             self.emit_u16(Opcode::NewArray, arr, 0);
             let arr_slot = self.spill(arr)?;
@@ -1170,16 +1171,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.load_spill(recv_reg, recv_slot)?;
             let arr_reg = self.alloc()?;
             self.load_spill(arr_reg, arr_slot)?;
-            let method = self.alloc()?;
-            if construct {
-                let reflect = self.alloc()?;
-                self.get_global(reflect, "Reflect")?;
-                self.get_id(method, reflect, "construct")?;
-                self.call_registers(dst, method, Some(reflect), &[fn_reg, arr_reg])?;
-            } else {
-                self.get_id(method, fn_reg, "apply")?;
-                self.call_registers(dst, method, Some(fn_reg), &[recv_reg, arr_reg])?;
-            }
+            self.call_with_array(dst, fn_reg, recv_reg, arr_reg, construct)?;
         } else {
             let mut arg_slots = Vec::with_capacity(arguments.len());
             for arg in arguments {

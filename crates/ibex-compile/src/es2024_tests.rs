@@ -242,6 +242,57 @@ fn logical_assignment_evaluates_references_once() {
     );
 }
 
+// @ref LLP 0019.003#35-large-argument-lists — exercise both sides of the call window.
+#[test]
+fn large_calls_preserve_receivers_and_suspension() {
+    let params = (0..300).map(|i| format!("x{i}")).collect::<Vec<_>>().join(",");
+    let args = (0..300).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let source = format!(
+        r#"
+function f({params}, last = x299, ...rest) {{
+  return [this.id, arguments.length, x0, x255, last, rest.length].join('/');
+}}
+f.apply = () => 'wrong';
+const obj = {{id: 7, f}};
+async function deferred({params}, extra = x299 + 1) {{
+  await 0;
+  return x0 + extra;
+}}
+function* gen({params}) {{ yield x256; }}
+async function benchMain() {{
+  const a = obj.f({args}, 6, 9);
+  const b = obj.f?.(...[3]);
+  const c = await deferred({args});
+  const d = gen({args}).next().value;
+  return [a, b, c, d, obj.f(await Promise.resolve(4), ...[2])].join('|');
+}}
+"#
+    );
+    check(&source, "7/302/0/255/6/1|7/1/3///0|300|256|7/2/4///0");
+}
+
+#[test]
+fn large_constructor_and_shadowed_apply() {
+    let args = (0..300).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let source = format!(
+        r#"
+class Base {{
+  constructor(...xs) {{ this.n = xs.length; }}
+  sum(...xs) {{ return this.n + xs[299]; }}
+}}
+class Derived extends Base {{
+  constructor() {{ super({args}); }}
+  run() {{ return super.sum({args}); }}
+}}
+function benchMain() {{
+  Object.defineProperty(Base.prototype.sum, 'apply', {{ get() {{ throw 1; }} }});
+  return new Derived().run() + new Base({args}).n;
+}}
+"#
+    );
+    check(&source, "899");
+}
+
 #[test]
 fn spread_calls_arrays_and_objects() {
     for (source, expected) in [

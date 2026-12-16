@@ -831,7 +831,7 @@ impl<'a> Lower<'_, '_, 'a> {
         if !c.optional && matches!(unwrap_parens_and_ts(&c.callee), Expression::Super(_)) {
             return self.emit_super_call(&c.arguments, dst);
         }
-        let has_spread = c.arguments.iter().any(|a| a.as_expression().is_none());
+        let use_array = self.needs_argument_array(&c.arguments);
         if self.is_resumable() && (expr_suspends(&c.callee) || args_suspend(&c.arguments)) {
             let sm = self.spill_mark();
             let mark = self.mark();
@@ -901,13 +901,13 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.branch_nullish(fn_reg, skip)?;
                 self.release(mark);
             }
-            self.resumable_finish_call(callee_slot, recv_slot, &c.arguments, dst, false, has_spread)?;
+            self.resumable_finish_call(callee_slot, recv_slot, &c.arguments, dst, false, use_array)?;
             self.release_spill(sm);
             return Ok(());
         }
 
         let mark = self.mark();
-        let base = if has_spread {
+        let base = if use_array {
             self.alloc_n(2)?
         } else {
             self.alloc_n(c.arguments.len() + 2)?
@@ -974,24 +974,9 @@ impl<'a> Lower<'_, '_, 'a> {
         if c.optional {
             self.branch_nullish(base, skip)?;
         }
-        if has_spread {
-            let arr = self.alloc()?;
-            self.emit_u16(Opcode::NewArray, arr, 0);
-            for arg in &c.arguments {
-                match arg {
-                    Argument::SpreadElement(s) => {
-                        let v = self.expr(&s.argument)?;
-                        self.append_iterable(arr, v)?;
-                    }
-                    other => {
-                        let v = self.expr(other.to_expression())?;
-                        self.emit(Opcode::ArrayPush, &[arr, v]);
-                    }
-                }
-            }
-            let apply = self.alloc()?;
-            self.get_id(apply, base, "apply")?;
-            self.call_registers(dst, apply, Some(base), &[base + 1, arr])?;
+        if use_array {
+            let arr = self.argument_array(&c.arguments)?;
+            self.call_with_array(dst, base, base + 1, arr, false)?;
         } else {
             for (index, argument) in c.arguments.iter().enumerate() {
                 self.expr_into(argument.to_expression(), base + 2 + index as u8)?;
@@ -1179,8 +1164,8 @@ impl<'a> Lower<'_, '_, 'a> {
         children: &[JSXChild<'a>],
         dst: u8,
     ) -> Result<()> {
-        let has_spread = children.iter().any(|c| matches!(c, JSXChild::Spread(_)));
-        if has_spread {
+        let use_array = children.iter().any(|c| matches!(c, JSXChild::Spread(_)));
+        if use_array {
             let arr = self.alloc()?;
             self.emit_u16(Opcode::NewArray, arr, 0);
             self.emit(Opcode::ArrayPush, &[arr, tag]);

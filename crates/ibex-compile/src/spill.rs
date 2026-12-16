@@ -106,7 +106,7 @@ pub(crate) fn fn_num_params(unit: Unit<'_>, analysis: &Analysis<'_>) -> usize {
         2
     } else if matches!(unit, Unit::Script(_)) && (analysis.is_module || analysis.has_import_parameter()) {
         1
-    } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
+    } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) || unit.wide_params() {
         0
     } else {
         unit.params().map_or(0, |p| p.items.len())
@@ -117,6 +117,7 @@ fn fn_has_raw_args(analysis: &Analysis<'_>, unit: Unit<'_>, id: u16) -> bool {
     (analysis.fns_using_arguments.contains(&id)
         && !matches!(unit, Unit::Script(_) | Unit::ResumableDriver(_)))
         || matches!(unit, Unit::DerivedEmptyConstructor(_))
+        || unit.wide_params()
 }
 
 #[inline]
@@ -267,7 +268,6 @@ fn synth_must_stay_in_reg(synth: SynthId) -> bool {
             | SynthId::ImportMeta
             | SynthId::ResumableSpill(_)
             | SynthId::ResumableThis(_)
-            | SynthId::AsyncRawParam(_, _)
             | SynthId::AsyncRawRest(_)
             | SynthId::DerivedRawThis(_)
             | SynthId::ArrowNewTarget(_)
@@ -357,7 +357,7 @@ impl<'a> Analysis<'a> {
             let num_params = fn_num_params(unit, self);
             let mut direct_param_syms = FxHashSet::default();
             if let Some(params) = unit.params() {
-                for param in &params.items {
+                for param in params.items.iter().take(num_params) {
                     if let BindingPattern::BindingIdentifier(b) = &param.pattern
                         && let Some(sym) = b.symbol_id.get()
                         && !self.is_cell(sym)
@@ -703,7 +703,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let len = self.alloc()?;
                 self.emit(Opcode::GetLength, &[len, reg]);
                 let idx = self.alloc()?;
-                self.number(idx, self.num_params as f64)?;
+                self.number(idx, unit.params().unwrap().items.len() as f64)?;
                 let body = self.ir.label();
                 let end = self.ir.label();
                 self.ir.branch(Opcode::JLess, &[idx, len], body);

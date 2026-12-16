@@ -650,9 +650,20 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         set_throw(scope.vm(), err);
         return Value::UNDEFINED.raw();
     }
-    let res = scope
-        .vm()
-        .dispatch_native(bid, 0, HeapPtr32::NULL, Value::UNDEFINED, live_args, 0);
+    // @ref LLP 0019.003#35-large-argument-lists — the fallback (including
+    // AOT) crosses Rust frames on every recursive call. Stop before the
+    // ordinary VM frame limit exhausts the native stack. Direct C frame
+    // forwarding never increments this counter.
+    const MAX_SPREAD_REENTRY: u32 = if cfg!(debug_assertions) { 32 } else { 64 };
+    let res = if matches!(bid, BuiltinId::ReflectApply | BuiltinId::ReflectConstruct)
+        && scope.vm_ref().nested_rust_depth >= MAX_SPREAD_REENTRY
+    {
+        Err(scope.vm().make_range_error("Maximum call stack size exceeded"))
+    } else {
+        scope
+            .vm()
+            .dispatch_native(bid, 0, HeapPtr32::NULL, Value::UNDEFINED, live_args, 0)
+    };
     if let Some(s) = heap_args {
         s.release(&mut scope.vm().heap);
     }

@@ -14,6 +14,49 @@ fn check(name: &str, script: &str, stress: bool) {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
+// @ref LLP 0019.003#35-large-argument-lists — generated routers capture
+// hundreds of parameters, then invoke the matcher after its factory returns.
+#[test]
+fn compiled_factories_keep_large_parameter_lists() {
+    check("factory.cjs", r#"
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const names = Array.from({length:300}, (_,i) => "p"+i);
+const values = names.map((_,i) => ({i}));
+const body = "return () => [" + names.join(",") + "]";
+for (const fn of [new Function(...names, body), vm.compileFunction(body, names)]) {
+  assert.deepEqual(Object.getOwnPropertyDescriptor(fn, "length"), {
+    value:300, writable:false, enumerable:false, configurable:true
+  });
+  const matched = fn(...values)();
+  assert.equal(matched.length, values.length);
+  for (let i=0; i<matched.length; i++) assert.equal(matched[i], values[i]);
+  assert.equal(fn(1)()[299], undefined);
+  assert.equal(fn.bind(null, 1, 2).length, 298);
+}
+const read = new Function(...names, "x=p299", "...rest",
+  "return [arguments.length, p0, p255, x, rest]");
+assert.equal(read.length, 300);
+assert.deepEqual(read(1), [1, 1, undefined, undefined, []]);
+assert.deepEqual(read(...values, undefined, 4, 5), [303, values[0], values[255], values[299], [4,5]]);
+console.log("ok");
+"#, true);
+}
+
+#[test]
+fn recursive_spread_calls_throw_without_losing_the_caller() {
+    check("recursion.cjs", r#"
+const assert = require("node:assert/strict");
+function recurse(...args) { return recurse(...args); }
+for (const n of [0, 3, 16, 17, 300]) {
+  const args = Array.from({length:n}, (_,i) => i);
+  assert.throws(() => recurse(...args), RangeError);
+  assert.equal(((...values) => values.length)(...args), n);
+}
+console.log("ok");
+"#, false);
+}
+
 // @ref LLP 0019.003#6-source-loader — match strict writes without
 // allowing changes to the intrinsic or to frozen application data.
 #[test]

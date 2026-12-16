@@ -639,23 +639,13 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
 
 /* Exposed for `ibex_aot_call_native_or_hof` so AOT shares `call`/`apply`/`Reflect.apply` forwarding. */
 __attribute__((noinline)) int ibex_try_fn_call_fast(
-    VmState *vm,
-    uint8_t *cage,
-    CallFrame *fp,
-    uint64_t *regs,
-    Pic4 *ics,
-    const uint8_t *ret_ip,
-    uint8_t dst,
-    uint64_t target,
-    const uint64_t *call_args,
-    uint32_t call_argc,
-    int is_apply,
-    CallFrame **out_nxt,
-    const uint8_t **out_code,
-    uint64_t *out_native_res
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, uint64_t target,
+    const uint64_t *call_args, uint32_t call_argc, int is_apply,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
 ) {
     uint64_t new_this = call_argc >= 1u ? call_args[0] : ETAG_UNDEFINED;
-    uint64_t apply_buf[16];
+    uint64_t small[16], *apply_buf = small;
     const uint64_t *new_args = NULL;
     uint32_t new_argc = 0u;
     if (!is_apply) {
@@ -671,7 +661,14 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
             memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
             if (aprops != 0u || (ameta & FLAG_ARRAY_HAS_INDEX_PROPS) != 0u || aproto != vm->array_proto) return 0;
             if (alen > 16u) {
-                return ibex_try_apply_from_char_code_fast(vm, cage, target, call_args[1], out_native_res) ? 2 : 0;
+                if (cage[(uint32_t)target] != CELL_CLOSURE)
+                    return ibex_try_apply_from_char_code_fast(vm, cage, target, call_args[1], out_native_res) ? 2 : 0;
+                /* @ref LLP 0019.003#35-large-argument-lists — unpack into the unused
+                 * next window. Publish it only after validating the full frame.
+                 * Metered calls retain per-argument charging in the slow path. */
+                apply_buf = regs + fp->num_regs;
+                if (vm->fuel_remaining_u64 != UINT64_MAX || alen > UINT16_MAX
+                    || fp + 1 >= vm->frames_end || (size_t)(vm->reg_stack_end - apply_buf) < alen) return 0;
             }
             if (alen > 0u) {
                 if (st_off == 0u) return 0;
@@ -730,7 +727,8 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
         uint16_t nregs = fm->num_regs;
         uint16_t fregs = new_argc > (uint32_t)nregs ? (uint16_t)new_argc : nregs;
         if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
-        for (uint32_t _i = 0; _i < new_argc; _i++) new_regs[_i] = new_args[_i];
+        if (new_args != new_regs)
+            for (uint32_t _i = 0; _i < new_argc; _i++) new_regs[_i] = new_args[_i];
         if (new_argc < nregs) fill_undef_regs(new_regs, new_argc, nregs);
         nxt->saved_ip = ret_ip;
         nxt->saved_regs = regs;

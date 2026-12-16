@@ -213,6 +213,7 @@ function executeIbc(blob, widths) {
               case 98:r[a]=Math.pow(ba[0],ba[1]);break;
               case 170:r[a]=new RegExp(ba[0],ba[1]);break;
               case 180:r[a]=BigInt(ba[0]);break;
+              case 254:r[a]=Reflect.apply(...ba);break;
               case 256:r[a]=Reflect.ownKeys(ba[0]);break;
               case 261:r[a]=Object.setPrototypeOf(ba[0],ba[1]);break;
               case 262:if(ba[1]==='prototype'&&typeof ba[0]==='function'&&ba[2]&&'value'in ba[2]){ba[0].prototype=ba[2].value;r[a]=ba[0];}else{r[a]=Object.defineProperty(ba[0],ba[1],ba[2]);}break;
@@ -231,7 +232,9 @@ function executeIbc(blob, widths) {
               case 413:r[a]=checkDerived(ba[0],Reflect.apply(ba[0],ba[1],ba[2]));break;
               case 414:r[a]=args.length;break;
               case 415:r[a]=checkDerived(ba[0],Reflect.apply(ba[0],ba[1],args));break;
-              case 502:case 503:r[a]=ba[0];break;
+              case 500:r[a]=Reflect.construct(...ba);break;
+              case 502:r[a]=ba[0].slice();break;
+              case 503:r[a]=ba[0];break;
               case 549:r[a]=(ba[0]&&typeof ba[0]==='object')?(typeof ba[0][Symbol.toPrimitive]==='function'?ba[0][Symbol.toPrimitive]('string'):String(ba[0])):ba[0];break;
               case 563:if(typeof ba[0]==='function'){const k=typeof ba[1]==='symbol'?(ba[1].description!==undefined?'['+ba[1].description+']':''):String(ba[1]);const nm=ba[2]?ba[2]+' '+k:k;Object.defineProperty(ba[0],'name',{value:nm,writable:false,enumerable:false,configurable:true});}r[a]=ba[0];break;
               case 550:r[a]=typeof ba[0]==='bigint'?ba[0]+BigInt(ba[1]):Number(ba[0])+ba[1];break;

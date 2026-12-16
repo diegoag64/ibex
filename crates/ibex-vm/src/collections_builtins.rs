@@ -104,8 +104,11 @@ pub fn collect_iterable_with_method(
         let ptr = live.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
+            // @ref LLP 0019.003#35-large-argument-lists — reading an indexed
+            // accessor can throw or change the length before the next step.
             Some(CellKind::Array)
-                if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues)
+                if hdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS == 0
+                    && is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues)
                     && crate::iter_ops::array_iter_next_is_default(vm) =>
             {
                 let len = array_len(vm, ptr);

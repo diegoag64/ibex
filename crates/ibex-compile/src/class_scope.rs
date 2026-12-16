@@ -969,6 +969,16 @@ pub(crate) fn inferred_binding_name<'a>(
     }
 }
 
+pub(crate) fn function_length(params: &FormalParameters<'_>) -> usize {
+    params
+        .items
+        .iter()
+        .take_while(|p| {
+            p.initializer.is_none() && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
+        })
+        .count()
+}
+
 /// Compute `FunctionMeta::flags` (class ctor, argc, async, generator, non-ctor, and ES2024 `.length`).
 pub(crate) fn compute_fn_flags(
     unit: Unit<'_>,
@@ -1013,39 +1023,11 @@ pub(crate) fn compute_fn_flags(
                     fn_flags |= ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
                 }
             }
-            let spec_len = f
-                .params
-                .items
-                .iter()
-                .take_while(|p| {
-                    p.initializer.is_none()
-                        && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
-                })
-                .count()
-                .min(255) as u16;
-            if spec_len != num_params {
-                fn_flags |= ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH
-                    | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
-            }
         }
         Unit::Arrow(f) => {
             fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
             if f.r#async {
                 fn_flags |= ibex_bc::FUNC_FLAG_ASYNC;
-            }
-            let spec_len = f
-                .params
-                .items
-                .iter()
-                .take_while(|p| {
-                    p.initializer.is_none()
-                        && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
-                })
-                .count()
-                .min(255) as u16;
-            if spec_len != num_params {
-                fn_flags |= ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH
-                    | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
             }
         }
         Unit::ResumableDriver(_)
@@ -1067,6 +1049,13 @@ pub(crate) fn compute_fn_flags(
             fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
         }
         _ => {}
+    }
+    if let Some(params) = unit.params()
+        && let Ok(len) = u8::try_from(function_length(params))
+        && u16::from(len) != num_params
+    {
+        fn_flags |= ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH
+            | (u16::from(len) << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
     }
     fn_flags
 }
