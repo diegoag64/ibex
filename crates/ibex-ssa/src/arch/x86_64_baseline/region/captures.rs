@@ -77,7 +77,7 @@ pub(super) fn compile(
     };
     if get.pc == 0
         && matches!(get.op, Op::LoadThis(_))
-        && matches!(undef.op, Op::GetUpvals { .. })
+        && matches!(undef.op, Op::GetUpval { .. } | Op::GetUpvals { .. })
         && ordinary_flags(meta)
     {
         return batch::compile(vm, module, id, meta, code);

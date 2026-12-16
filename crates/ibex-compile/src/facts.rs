@@ -38,7 +38,11 @@ pub(crate) struct Facts<'a> {
 }
 
 impl<'a> Facts<'a> {
-    pub fn new(analysis: &Analysis<'a>, nodes: &AstNodes<'a>) -> Self {
+    pub fn new(
+        analysis: &Analysis<'a>,
+        nodes: &AstNodes<'a>,
+        initialized_aliases: &[(SymbolId, SymbolId)],
+    ) -> Self {
         let mut facts = Self {
             arrow_this: vec![false; analysis.functions.len()],
             inline_stmts: vec![None; analysis.functions.len()],
@@ -337,6 +341,17 @@ impl<'a> Facts<'a> {
                 inline_costs.insert(symbol, cost);
                 facts.inline.insert(symbol, id);
                 facts.inline_owner.entry(symbol).or_insert(None);
+            }
+        }
+        // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — only
+        // propagate the call target when all reads follow the unique alias initializer.
+        for &(alias, source) in initialized_aliases {
+            if let Some(&fid) = facts.inline.get(&source)
+                && facts.inline_owner.get(&source).copied().flatten().is_none()
+                && let Unit::Function(f) = analysis.functions[fid as usize]
+                && f.r#type == FunctionType::FunctionDeclaration
+            {
+                facts.inline.insert(alias, fid);
             }
         }
         facts.immutable_captures(analysis, nodes, &declarations);
@@ -1336,6 +1351,16 @@ fn leaf_cost(
             1 + leaf_cost(&e.left, analysis, params, outer_owner, inline_costs)?
                 + leaf_cost(&e.right, analysis, params, outer_owner, inline_costs)?
         }
+        Expression::ChainExpression(e) => match &e.expression {
+            ChainElement::StaticMemberExpression(m) => {
+                1 + leaf_cost(&m.object, analysis, params, outer_owner, inline_costs)?
+            }
+            ChainElement::ComputedMemberExpression(m) => {
+                1 + leaf_cost(&m.object, analysis, params, outer_owner, inline_costs)?
+                    + leaf_cost(&m.expression, analysis, params, outer_owner, inline_costs)?
+            }
+            _ => return None,
+        },
         Expression::UnaryExpression(e) if e.operator.as_str() != "delete" => {
             1 + leaf_cost(&e.argument, analysis, params, outer_owner, inline_costs)?
         }

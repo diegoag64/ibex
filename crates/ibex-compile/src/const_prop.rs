@@ -208,7 +208,10 @@ impl<'a> Analysis<'a> {
     }
 
     // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — share the iterative reachability proof
-    pub(crate) fn analyze_initialization(&mut self, nodes: &AstNodes<'a>) -> Result<()> {
+    pub(crate) fn analyze_initialization(
+        &mut self,
+        nodes: &AstNodes<'a>,
+    ) -> Result<Vec<(SymbolId, SymbolId)>> {
         // Record locally exported symbols once for fast lookup during lowering & spilling.
         for (exp, _) in &self.module_exports {
             if let ModuleExport::Local { symbol, .. } = exp {
@@ -225,7 +228,8 @@ impl<'a> Analysis<'a> {
                 AstKind::WithStatement(_) => {
                     // Dynamic lookup can reach any hoisted declaration immediately.
                     self.compute_tdz(nodes, &vec![0; self.functions.len()]);
-                    return self.finalize_class_field_captures(nodes);
+                    self.finalize_class_field_captures(nodes)?;
+                    return Ok(Vec::new());
                 }
                 AstKind::IdentifierReference(id) if id.name == "eval" => {
                     let is_direct_call = matches!(
@@ -257,6 +261,7 @@ impl<'a> Analysis<'a> {
         self.finalize_class_field_captures(nodes)?;
 
         // Collect all eligible `const` candidates in Program, FunctionBody, and BlockStatement.
+        let mut initialized_aliases = Vec::new();
         let mut candidates = Vec::<ConstCandidate<'a>>::new();
         for node in nodes.iter() {
             let (owner_fn, block_scope, owner_fn_scope, block_span, stmts, is_program, is_fn_body) =
@@ -306,6 +311,39 @@ impl<'a> Analysis<'a> {
                 };
             if tainted_scopes.contains(&block_scope) || tainted_scopes.contains(&owner_fn_scope) {
                 continue;
+            }
+            if (is_program || is_fn_body) && !self.is_cjs {
+                for stmt in stmts {
+                    let Statement::VariableDeclaration(v) = stmt else { continue };
+                    for decl in &v.declarations {
+                        let BindingPattern::BindingIdentifier(id) = &decl.id else { continue };
+                        let Some(init @ Expression::Identifier(target)) = &decl.init else { continue };
+                        let (Some(alias), Some(source)) = (id.symbol_id.get(), self.symbol(target)) else {
+                            continue;
+                        };
+                        // Script globals can be replaced through the global object.
+                        // Only lexical bindings with one declaration and no writes qualify.
+                        if !self.scoping.symbol_flags(source).is_function()
+                            || [alias, source].into_iter().any(|sym| {
+                                self.owners.get(&sym) != Some(&owner_fn)
+                                    || declarations.get(&sym) != Some(&1)
+                                    || !self.scoping.symbol_redeclarations(sym).is_empty()
+                                    || !self.writes[&sym].is_empty()
+                                    || tainted_scopes.contains(&self.scoping.symbol_scope_id(sym))
+                            })
+                            || self.resumable.contains_key(&owner_fn)
+                        {
+                            continue;
+                        }
+                        let candidate = ConstCandidate {
+                            symbol: alias, init, decl_end: decl.span.end,
+                            owner_fn, block_span, prefix_pure: false,
+                        };
+                        if self.is_candidate_tdz_safe(&candidate, nodes, &field_idx, &parent_fn, &earliest_reach) {
+                            initialized_aliases.push((alias, source));
+                        }
+                    }
+                }
             }
             self.collect_block_candidates(
                 owner_fn,
@@ -375,7 +413,7 @@ impl<'a> Analysis<'a> {
             })
             .collect();
         self.propagate_const_literals(&tdz_safe_candidates);
-        Ok(())
+        Ok(initialized_aliases)
     }
 
     fn propagate_const_literals(&mut self, tdz_safe_candidates: &[ConstCandidate<'a>]) {

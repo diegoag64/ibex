@@ -866,7 +866,7 @@ impl<'a> Analysis<'a> {
                 result.all_refs.entry(sym).or_default().push(Span::new(pos, pos + 1));
             }
         }
-        result.analyze_initialization(&nodes)?;
+        let initialized_aliases = result.analyze_initialization(&nodes)?;
         if !result.tdz.is_empty() || result.has_module_default_synth {
             result.atoms.push("ReferenceError".into());
         }
@@ -875,7 +875,7 @@ impl<'a> Analysis<'a> {
         // Seed index types before proving array accesses, then propagate the richer
         // call-result and length facts through accumulators.
         result.numeric = opt::number_locals(&result, &nodes);
-        result.facts = Facts::new(&result, &nodes);
+        result.facts = Facts::new(&result, &nodes, &initialized_aliases);
         if !result.facts.captured_numbers.is_empty() {
             result.captured.retain(|s| !result.facts.captured_numbers.contains_key(s));
             for captures in &mut result.upvalues {
