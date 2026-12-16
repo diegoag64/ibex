@@ -1197,7 +1197,7 @@ L_iter_next_body: {
     uint8_t dst = ip[1];
     uint64_t iter_v = regs[ip[2]], next_v = regs[ip[3]];
     uint64_t step_v = ETAG_UNDEFINED;
-    int fk = ibex_try_iter_next_raw(vm, cage, iter_v, next_v, &step_v);
+    int fk = ibex_dispatch_iter_next(vm, cage, iter_v, next_v, &step_v);
     if (__builtin_expect(fk == 1, 1)) {
         regs[dst] = step_v;
         NEXT_AT(sh_next);

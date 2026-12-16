@@ -2,6 +2,8 @@
 
 December 16, 2026. Seven engines ran 13 project applications and four additional library workloads. Five engines also ran with their native JIT enabled. All scored timings passed an output check on every iteration.
 
+The current JIT-less Ibex release delivers **43.2–43.3% more throughput** than the original interpreter on the 13 applications across three M6 minis. [Latest release comparison](#iterator-getter-and-json-experiments)
+
 ## Interpreter and JIT throughput
 
 The table uses the same 15 workloads for every speed comparison, with JIT-less V8 at 1.00×. Higher is faster. Coverage counts all 17 workloads. The separate JIT gain column compares each engine with its interpreter on this same shared set.
@@ -157,6 +159,29 @@ A transfer counter recorded 3.17 million short less-than branches falling throug
 | Compiler jump threading | 1.003× (1.001–1.005) | 1.002× (1.000–1.004) | 1.000× (0.998–1.002) |
 
 The dispatcher trials used 24 rounds per machine. The compiler trial used 20 rounds per machine and changed 15 of the 17 compiled fixtures. On an EPYC 9454 Linux JIT, its throughput was 0.991× (0.989–0.993) relative to current bytecode. All 5,824 timed processes matched the expected iteration sequences. The three dispatcher trials and the compiler trial remain experimental. [Timings, bytecode hashes and experimental patches](results-jitless-m6-dispatch.json)
+
+### Iterator, getter and JSON experiments
+
+On mini D, 29% of Hono’s sampled execution time was in the iterator step. Across the 13 apps a separate diagnostic counted 1,254,083 calls to a three-instruction getter that reads a captured array and 236,533 calls to a getter returning its receiver. We tested each shortcut separately, then rebuilt the combined candidate after the Map and Set change at `665bb7f2`. Each cell shows the equal-weight application throughput ratio with its paired 95% interval across 24 rounds.
+
+| Comparison | Mini D | Mini E | Mini F |
+| --- | ---: | ---: | ---: |
+| JSON records in one nursery allocation | 1.000× (0.998–1.001) | 1.003× (1.000–1.006) | 1.003× (1.000–1.005) |
+| Combined packed-array and length guard | 0.991× (0.989–0.993) | 0.992× (0.990–0.994) | 0.992× (0.989–0.995) |
+| Inline iterator step, matched Rust objects | 1.001× (1.000–1.003) | 1.002× (1.000–1.005) | 1.003× (1.001–1.006) |
+| Direct return from two getters, matched Rust objects | 1.002× (1.000–1.005) | 1.004× (1.002–1.006) | 1.003× (1.002–1.005) |
+| Inline iterator step, full release | 1.002× (1.000–1.005) | 1.001× (0.999–1.003) | 1.001× (0.998–1.003) |
+| Iterator and getters, full release before Map change | 1.003× (1.001–1.005) | 1.000× (0.996–1.004) | 1.002× (1.000–1.004) |
+| Iterator and getters / current main, profile-guided | 1.005× (1.002–1.008) | 1.003× (1.001–1.005) | 1.001× (0.998–1.004) |
+| Iterator and getters / current main, ordinary | 1.001× (0.999–1.004) | 1.002× (1.000–1.003) | 0.999× (0.997–1.001) |
+| Current main / original, profile-guided | 1.426× (1.419–1.431) | 1.427× (1.421–1.432) | 1.431× (1.428–1.434) |
+| Iterator and getters / original, profile-guided | 1.433× (1.430–1.436) | 1.432× (1.424–1.437) | 1.433× (1.429–1.436) |
+
+The macOS arm64 interpreter now inlines the existing iterator step and recognizes the two verified getter bodies. On the latest profile-guided builds GraphQL gained 2.1–2.2% and Hono gained 0.5–1.5%. MiniSearch ranged from a 0.2% loss to a 0.9% gain. The original comparator used the runtime and bytecode from `e4126815`. All 13 applications were held out of training.
+
+The JSON allocation experiment sped up access-log processing by 1.4–2.5% with a suite gain below 0.3%. The combined array guard shortened 9 of 17 bytecode fixtures and slowed the suite on every mini. Mixing four additional library profiles into training at three different weights gave inconsistent results. These three changes remain experimental.
+
+The nine studies include 29,952 verified timed processes. The combined candidate passed all 83 conformance cases both normally and under GC stress, 107 Test262-core cases and five real-library tests. The getter tests cover paused fuel, receivers, holes, indexed properties and thrown exceptions. [Raw timings, profiles, source changes and checks](results-jitless-m6-iterators.json)
 
 ## Earlier interpreter and AOT measurements
 

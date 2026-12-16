@@ -890,3 +890,48 @@ fn microtask_fuel_pause_and_resume_never_drops_jobs() {
     assert_eq!(vm0.get_global("done").as_f64(), Some(2.0));
     assert!(vm0.roots.microtasks.is_empty());
 }
+
+#[test]
+fn captured_array_and_receiver_getters_preserve_fuel_and_ordinary_lookup() {
+    let code = ibex_compile::compile_source(
+        r#"
+        function view(array) {
+            return {get cell() { return array[0]; }, get self() { return this; }};
+        }
+        const data = ["first"], parent = view(data), child = Object.create(parent);
+        let sum = 0;
+        for (let i = 0; i < 8; ++i) {
+            data[0] = i % 2 ? "ab" : "z";
+            if (child.self !== child) throw "receiver";
+            sum += child.cell.length;
+        }
+        delete data[0];
+        Object.setPrototypeOf(data, {get 0() { return "fallback"; }});
+        sum += child.cell.length;
+        Object.defineProperty(data, "0", {get() { throw 3; }});
+        try { sum += child.cell; } catch (e) { sum += e; }
+        globalThis.answer = sum;
+        "#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 2, 7, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert_eq!(vm.get_global("answer").as_f64(), Some(23.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
+    }
+}

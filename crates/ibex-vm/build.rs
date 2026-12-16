@@ -82,6 +82,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_obj.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_call.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_shared.inc.c");
+    println!("cargo:rerun-if-changed=src/dispatch_iter_next.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
     println!("cargo:rerun-if-changed=src/dispatch_jit_cache.h");
     println!("cargo:rerun-if-changed=src/dispatch_direct.h");
