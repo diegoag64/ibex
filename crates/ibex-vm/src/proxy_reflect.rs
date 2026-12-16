@@ -110,9 +110,12 @@ pub fn proxy_own_keys_within(
             let non_config =
                 td.is_object() && !desc_prop_bool(iter_scope.vm(), td, "configurable");
             if (non_config || !extensible) && !seen_atoms.contains(&atom) {
-                return Err(iter_scope.vm().make_type_error(
-                    "'ownKeys' on proxy: trap result did not include required target property",
-                ));
+                // The descriptor trap can collect. Reload the rooted key for the diagnostic.
+                let key = iter_scope.get_local(h_kv).value();
+                let name = iter_scope.vm().format_value_inert(key);
+                return Err(iter_scope.vm().make_type_error(&format!(
+                    "'ownKeys' on proxy: trap result did not include '{name}'"
+                )));
             }
         }
         if !extensible {

@@ -100,7 +100,14 @@ pub fn call_expression_at<'a>(
         let AstKind::CallExpression(call) = node.kind() else { continue };
         let offset = crate::debug_info::source_call_position(source, call);
         if index.raw_line_col(offset) == (line, column) {
-            let text = source.get(call.span.start as usize..call.span.end as usize)?;
+            // When the property starts on another line, report the line of
+            // the actual call, starting at the method name.
+            let start = if index.raw_line_col(call.span.start).0 == line {
+                call.span.start
+            } else {
+                offset
+            };
+            let text = source.get(start as usize..call.span.end as usize)?;
             return text.lines().next();
         }
     }

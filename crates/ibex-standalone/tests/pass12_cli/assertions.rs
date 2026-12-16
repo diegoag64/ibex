@@ -4,9 +4,7 @@ use std::fs;
 // @ref LLP 0019.003#33-assertions — modules and compiled applications share comparison semantics.
 #[test]
 fn assertion_modes_and_failures_survive_collection() {
-    let dir = TempDir::new("assertions");
-    let entry = dir.path().join("compare.mjs");
-    fs::write(&entry, r#"
+    check_assertions(r#"
 import assert, { Assert, deepEqual, notDeepEqual, partialDeepStrictEqual } from 'node:assert';
 import strict, { AssertionError, deepEqual as exact } from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
@@ -83,7 +81,78 @@ strict.equal(called,0);
 strict.throws(() => strict.equal(1,2,(a,b) => a+' vs '+b), {message:'1 vs 2\n\n1 !== 2\n'});
 strict.throws(() => assert.match('x',/y/,'expected %s','y'), /expected y/);
 console.log('ok');
-"#).unwrap();
+"#);
+}
+
+#[test]
+fn error_matchers_and_diagnostics_preserve_original_values() {
+    check_assertions(r#"
+import assert, { AssertionError } from 'node:assert/strict';
+import { inspect } from 'node:util';
+
+const disk = Object.assign(new TypeError('disk full'), {code:'EIO', other:'private'});
+const raise = () => { throw disk; };
+const pattern = {code:'ENOENT', message:/disk/};
+function verify(error,operator) {
+  assert(error instanceof AssertionError);
+  assert.equal(error.actual,disk);
+  assert.equal(error.expected,pattern);
+  assert.equal(error.operator,operator);
+  assert.equal(error.generatedMessage,true);
+  assert.equal(error.message,
+    "Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n" +
+    "+   code: 'EIO',\n-   code: 'ENOENT',\n    message: 'disk full'\n  }\n");
+  return true;
+}
+assert.throws(() => assert.throws(raise,pattern), e => verify(e,'throws'));
+await assert.rejects(assert.rejects(Promise.reject(disk),pattern), e => verify(e,'rejects'));
+assert.throws(raise, {message:/full/,code:'EIO'});
+assert.throws(() => assert.throws(raise,{missing:undefined}), AssertionError);
+assert.throws(() => assert.throws(raise,'wrong',undefined), {code:'ERR_INVALID_ARG_TYPE'});
+assert.throws(() => assert.throws(raise,RangeError), {message:/Received "TypeError"/});
+const A = class Identical extends Error {};
+const B = class Identical extends Error {};
+assert.throws(() => assert.throws(() => {throw new A('x');},B), {message:/different prototype/});
+assert.throws(raise,function check(e) { return e === disk && Object.keys(this).length === 0; });
+assert.throws(() => assert.throws(raise,function custom() {return 1;}), {
+  message:'The "custom" validation function is expected to return "true". Received 1\n\nCaught error:\n\nTypeError: disk full'
+});
+assert.throws(() => assert.doesNotThrow(raise,RangeError), e => e === disk);
+await assert.rejects(assert.doesNotReject(Promise.reject(disk),TypeError), {
+  operator:'doesNotReject', message:'Got unwanted rejection.\nActual message: "disk full"'
+});
+const re = /full/g;
+Object.defineProperty(re,'exec',{value() {throw new Error('unexpected exec');}});
+assert.throws(raise,re);
+assert.equal(re.lastIndex,20);
+assert.throws(() => assert.equal(1,2,() => {throw disk;}), {generatedMessage:true,message:/1 !== 2/});
+
+let reads = 0;
+const row = {get id() { reads++; return 123; }};
+assert.throws(() => assert.deepEqual(row,{id:456}), {message:/id: \[Getter: 123\]/});
+// Ibex deliberately reuses the first read when formatting the failure.
+assert.equal(reads,1);
+const cycle = {};
+cycle.self = cycle;
+assert.throws(() => assert.equal(cycle,{}), {message:/<ref \*1> \{\n\+   self: \[Circular \*1\]/});
+assert.throws(() => assert.equal('same here','same there'), {message:/\n {8}\^\n$/});
+const bad = new Proxy([1], {ownKeys() {return [];}});
+assert.throws(() => assert.deepEqual(bad,[1]), {message:"'ownKeys' on proxy: trap result did not include 'length'"});
+const long = 'a'.repeat(512)+'tail';
+const error = new AssertionError({actual:long,expected:"It's a line\n".repeat(15),operator:'strictEqual'});
+assert(inspect(error).includes("actual: 'tail...'"));
+assert(inspect(error).includes('"It\'s a line\\n" +\n    '));
+assert.equal(error.actual,long);
+assert.equal(error.expected.split('\n').length,16);
+assert(!Object.keys(error).includes('name'));
+console.log('ok');
+"#);
+}
+
+fn check_assertions(source: &str) {
+    let dir = TempDir::new("assertions");
+    let entry = dir.path().join("compare.mjs");
+    fs::write(&entry, source).unwrap();
     let exe = dir.path().join("compare");
     let build = Command::new(ibex_bin())
         .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])

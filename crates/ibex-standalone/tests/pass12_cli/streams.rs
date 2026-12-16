@@ -303,6 +303,17 @@ import assert from 'node:assert/strict';
 import EventEmitter, {captureRejectionSymbol,errorMonitor} from 'node:events';
 import {Writable} from 'node:stream';
 const key = Symbol('data');
+const lazy = Object.create(EventEmitter.prototype);
+lazy.setMaxListeners(0);
+for (let i = 0; i < 12; i++) lazy.on('preReady',() => {});
+assert.equal(lazy.getMaxListeners(),0);
+assert.equal(lazy.listenerCount('preReady'),12);
+EventEmitter.init.call(lazy);
+assert.equal(lazy.getMaxListeners(),EventEmitter.defaultMaxListeners);
+lazy.setMaxListeners(23);
+EventEmitter.call(lazy);
+assert.equal(lazy.getMaxListeners(),23);
+assert.equal(lazy.listenerCount('preReady'),12);
 const ee = new EventEmitter({captureRejections:true});
 const trace = [];
 function once(n) { trace.push(n); }

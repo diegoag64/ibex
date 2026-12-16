@@ -10,7 +10,6 @@ export function init() {
     function initEmitter(target) {
       target._events = Object.create(null);
       target._eventsCount = 0;
-      target._maxListeners = undefined;
     }
     function captureFlag(name, value) {
       if (typeof value !== "boolean") throw context().argumentTypeError(name,"boolean",value);
@@ -20,6 +19,9 @@ export function init() {
     EventEmitter.usingDomains = false;
     EventEmitter.init = function init(options) {
       if (!Object.hasOwn(this,"_events") || !this._events) initEmitter(this);
+      // @ref LLP 0019.003#3-built-in-identity-and-discovery — only explicit
+      // initialization resets zero. The first .on() may follow setMaxListeners(0).
+      this._maxListeners = this._maxListeners || undefined;
       const enabled = options?.captureRejections;
       this[capture] = (enabled != null && captureFlag("options.captureRejections",enabled))
         || EventEmitter.prototype[capture];

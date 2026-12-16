@@ -133,6 +133,10 @@ test('errors', t => {
     generatedMessage:true, message:"The expression evaluated to a falsy value:\n\n  ässört.ok('😀'.length === 1)\n"
   });
   t.assert.throws(() => t.assert.ok(1 === 2), /t\.assert\.ok\(1 === 2\)/);
+  t.assert.throws(() => ässört
+    .ok(false), {message:/\n  ok\(false\)\n$/});
+  for (let i = 0; i < 6; i++)
+    t.assert.throws(() => ässört(i > 10), {message:/ässört\(i > 10\)/});
   t.assert.throws(() => ässört(false, ''), {generatedMessage:false, message:''});
 });
 "#,

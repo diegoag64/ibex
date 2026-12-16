@@ -183,6 +183,17 @@ export function init(host, handle) {
       if (typeof hook === "function" && hook !== utilInspect) return hook;
     }
     const {depth,colors,maxArrayLength,maxStringLength,breakLength,numericSeparator} = options;
+    // @ref LLP 0019.003#33-assertions — format each line independently so
+    // error comparisons can align the unchanged parts of a multiline value.
+    if (typeof value === "string" && value.length <= Math.min(maxStringLength ?? Infinity,32768)) {
+      if (options.compact !== true && value.length > Math.max(16,breakLength-level*2-4) && value.includes("\n")) {
+        const lines = value.split("\n");
+        for (let i = 0; i < lines.length-1; i++) lines[i] += "\n";
+        if (lines.at(-1) === "") lines.pop();
+        return bounded(lines.map(line => quote(line,colors)).join(" +\n"+"  ".repeat(level+1)));
+      }
+      if (value.includes("'")) return bounded(quote(value,colors));
+    }
     const detailed = level > 0 || options.showHidden || options.getters || options.sorted ||
       options.compact === false || depth < 0;
     // @ref LLP 0019.003#63-script-contexts — only the owning VM can
@@ -199,6 +210,16 @@ export function init(host, handle) {
     const text = object ? errorText(value,result) : result;
     return colors ? text.replace(/\x1b\[(\d+)m([^\x1b]*)\x1b\[0m/g,
       (_,code,s)=>"\x1b["+code+"m"+s+"\x1b["+(code==="1"?"22":"39")+"m") : text;
+  }
+
+  function quote(value,colors) {
+    let text = host.inspect(value,0,false,0,32768);
+    if (value.includes("'") && text.endsWith("'")) {
+      const mark = !value.includes('"') ? '"' :
+        !value.includes("`") && !value.includes("${") ? "`" : "";
+      if (mark) text = mark + text.slice(1,-1).replace(/\\'/g,"'") + mark;
+    }
+    return colors ? stylize(text,"string") : text;
   }
 
   function inspectGraph(value,options,first) {
@@ -392,7 +413,10 @@ export function init(host, handle) {
       return paint("<"+count+" empty item"+(count === 1 ? "" : "s")+">","undefined");
     }
 
-    const text = render(value,0,first);
+    return bounded(render(value,0,first));
+  }
+
+  function bounded(text) {
     if (text.length <= 8192) return text;
     // Match the VM byte budget even for a large user-supplied hook result.
     let bytes = 0, end = 0, cut = 0;
