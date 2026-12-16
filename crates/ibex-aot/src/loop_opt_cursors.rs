@@ -13,6 +13,9 @@ use crate::loop_opt::emit_unboxed_body;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+#[path = "loop_opt_words.rs"]
+mod words;
+
 #[derive(Clone, Copy)]
 enum Bound {
     TopRegister {
@@ -627,6 +630,11 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
             let _ = write!(out, " && !_kind{r}");
         }
         out.push_str(") {\n");
+        if words::emit(out, plan, cursors, saved) {
+            // A guard miss before the first store can use the double loop.
+            // A committed prefix must first restore cursors and carried values.
+            out.push_str("        if (!_i)\n");
+        }
         emit_chunk(out, ctx.view, plan, saved, false, inc_at_backedge);
         out.push_str("        } else\n");
     }
