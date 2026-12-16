@@ -195,7 +195,6 @@ pub(super) enum Operation {
     Chmod(u32),
     Chown(Option<u32>, Option<u32>, bool),
     Times([f64; 2], bool),
-    Truncate(u64),
     Symlink,
     Readlink,
 }
@@ -396,12 +395,20 @@ impl Operation {
             }
             Self::Mkdtemp => return mkdtemp(path).map(Output::Path),
             Self::Remove(recursive, force) => {
+                *syscall = "lstat";
                 let res = match fs::symlink_metadata(path) {
-                    Ok(meta) if meta.is_dir() && recursive => fs::remove_dir_all(path),
+                    Ok(meta) if meta.is_dir() && recursive => {
+                        *syscall = "rmdir";
+                        fs::remove_dir_all(path)
+                    }
                     Ok(meta) if meta.is_dir() => {
+                        *syscall = "rm";
                         return Err(io::Error::from_raw_os_error(libc::EISDIR));
                     }
-                    Ok(_) => fs::remove_file(path),
+                    Ok(_) => {
+                        *syscall = "unlink";
+                        fs::remove_file(path)
+                    }
                     Err(e) => Err(e),
                 };
                 if let Err(e) = res
@@ -529,7 +536,6 @@ impl Operation {
             }
             #[cfg(not(unix))]
             Self::Times(..) => return Err(io::ErrorKind::Unsupported.into()),
-            Self::Truncate(len) => OpenOptions::new().write(true).open(path)?.set_len(len)?,
             Self::Symlink => {
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(path, dest)?;

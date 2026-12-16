@@ -1030,6 +1030,7 @@ export function init(host, standalone, buffers, createEvents) {
   const stderrStream = new Writable();
   // Legacy Stream.pipe consults this flag before ending its destination.
   stdoutStream._isStdio = stderrStream._isStdio = true;
+  stdoutStream.readable = stderrStream.readable = false;
   stderrStream.fd = 2;
   stderrStream.isTTY = host.isTty(2);
   stderrStream.columns = ttySz.columns;

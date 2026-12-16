@@ -47,13 +47,16 @@ export function init(host, handle, files) {
           throw handle._ctx.argumentTypeError("options.fs." + name, "function", s._fs[name]);
       };
       if (s._opening) requireFn("open");
-      if (s.autoClose) requireFn("close");
-      if (s._flushFile) requireFn("fsync");
       if (!writing) requireFn("read");
       else {
-        if (typeof s._fs.write !== "function") { requireFn("writev"); s._write = null; }
-        if (typeof s._fs.writev !== "function") s._writev = null;
+        // Either writer suffices, but a truthy override must be callable.
+        if (s._fs.write || !s._fs.writev) requireFn("write");
+        else s._write = null;
+        if (s._fs.writev) requireFn("writev");
+        else s._writev = null;
       }
+      if (s.autoClose) requireFn("close");
+      if (writing && opts.flush != null) requireFn("fsync");
     }
     if (s._opening) {
       s.path = toPathStr(path);
@@ -99,36 +102,43 @@ export function init(host, handle, files) {
       restore();
       const pending = s._opening;
       s._opening = false;
-      if (pending && s._afterOpen) s._afterOpen();
-      const delivered = emit.call(this,name,...args);
-      if (pending && name === "open" && !s.destroyed) resumeIO(s,writing);
-      return delivered;
+      if (pending && name === "error") {
+        failOpen(s,args[0]);
+        return true;
+      }
+      try { return emit.call(this,name,...args); }
+      finally { if (pending) opened(s,writing); }
     };
     try { s.open(); }
     catch (err) {
       if (!s._opening) throw err;
       restore();
       s._opening = false;
-      if (s._afterOpen) s._afterOpen(err);
-      else s.destroy(err);
+      failOpen(s,err);
     }
   }
-  function resumeIO(s,writing) {
+  function failOpen(s,err) {
+    if (s._afterOpen) s._afterOpen(err);
+    else if (s.destroyed) handle._ctx.closeStream(s,err);
+    else s.destroy(err);
+  }
+  // @ref LLP 0019.003#41-file-io — even an early destroy observes a
+  // successful open. Finish teardown before starting any queued I/O.
+  function opened(s,writing) {
+    if (s._afterOpen) return s._afterOpen();
+    if (s.destroyed) return handle._ctx.closeStream(s,s.errored);
     if (writing) s._pumpWrites();
     else if (s._reading && !s._inFlight) s._read(s.readableHighWaterMark);
   }
   function open(s, writing) {
     s._fs.open(s.path, s.flags, s.mode, (err, fd) => {
       s._opening = false;
-      if (!err) s.fd = fd;
-      // A stream can expose destroyed before destroy() has run. In that
-      // case start the shared teardown instead of dropping the open fd.
-      if (s._afterOpen) return s._afterOpen(err);
-      if (s.destroyed) return handle._ctx.closeStream(s, err);
-      if (err) return s.destroy(err);
-      s.emit("open", fd);
-      s.emit("ready");
-      resumeIO(s,writing);
+      if (err) return failOpen(s,err);
+      s.fd = fd;
+      try {
+        s.emit("open", fd);
+        s.emit("ready");
+      } finally { opened(s,writing); }
     });
   }
   function closeStream(s, err, done) {
@@ -146,7 +156,7 @@ export function init(host, handle, files) {
       s._fs.close(s.fd, closeErr => done(err || flushErr || closeErr));
       s.fd = null;
     };
-    if (s._flushFile) s._fs.fsync(s.fd, close);
+    if (s.flush) s._fs.fsync(s.fd, close);
     else close();
   }
   function onClose(s, cb) {
@@ -247,7 +257,7 @@ export function init(host, handle, files) {
     Writable.call(this,{highWaterMark:checkInt(opts.highWaterMark ?? 65536,"highWaterMark"),defaultEncoding:checkedEncoding(opts)});
     this.bytesWritten = 0;
     this._waitForWrite = true;
-    this._flushFile = checkFlush(opts.flush);
+    this.flush = checkFlush(opts.flush);
     openStream(this, path, opts, true);
   }
   class WriteStreamImpl extends Writable {
@@ -281,5 +291,120 @@ export function init(host, handle, files) {
   fsMod.WriteStream = fsMod.FileWriteStream = WriteStream;
   fsMod.createReadStream = createReadStream;
   fsMod.createWriteStream = createWriteStream;
+  // @ref LLP 0019.003#41-file-io — the file worker returns a snapshot.
+  // The VM owns the cursor and serializes asynchronous reads and closes.
+  const directories = new WeakMap();
+  function directory(dir) {
+    const state = directories.get(dir);
+    if (!state) throw fsError("ERR_INVALID_THIS",'Value of "this" must be of type Dir');
+    return state;
+  }
+  function stepDir(state,close) {
+    if (!state.entries) throw fsError("ERR_DIR_CLOSED","Directory handle was closed",Error);
+    if (close) state.entries = null;
+    else {
+      if (state.index === state.entries.length) return null;
+      if (state.index === state.end) state.end = Math.min(state.index + state.size,state.entries.length);
+      return state.entries[state.index++];
+    }
+  }
+  function syncDir(dir,close) {
+    const state = directory(dir);
+    if (state.queue) throw fsError("ERR_DIR_CONCURRENT_OPERATION",
+      "Cannot do synchronous work on directory handle with concurrent asynchronous operations",Error);
+    return stepDir(state,close);
+  }
+  function asyncDir(dir,close,cb) {
+    if (cb === undefined) return new Promise((resolve,reject) => {
+      asyncDir(dir,close,(err,value) => err ? reject(err) : resolve(value));
+    });
+    if (typeof cb !== "function") throw handle._ctx.argumentTypeError("callback","function",cb);
+    const state = directory(dir);
+    if (!close && !state.entries) throw fsError("ERR_DIR_CLOSED","Directory handle was closed",Error);
+    enqueueDir(state,close,cb);
+  }
+  function enqueueDir(state,close,cb) {
+    if (state.queue) {
+      state.queue.push({close,cb});
+      return;
+    }
+    if (!state.entries) {
+      proc.nextTick(cb,fsError("ERR_DIR_CLOSED","Directory handle was closed",Error));
+      return;
+    }
+    if (close) {
+      stepDir(state,true);
+      proc.nextTick(cb,null);
+      return;
+    }
+    // Buffered reads reserve their entry immediately. A refill holds the
+    // cursor until completion, including while the callback is running.
+    if (state.index < state.end) {
+      proc.nextTick(cb,null,stepDir(state,false));
+      return;
+    }
+    state.queue = [];
+    proc.nextTick(() => {
+      proc.nextTick(() => {
+        const waiting = state.queue;
+        state.queue = null;
+        for (const item of waiting) enqueueDir(state,item.close,item.cb);
+      });
+      cb(null,stepDir(state,false));
+    });
+  }
+  class Dir {
+    constructor(path,entries,size = 32) {
+      if (entries === undefined) throw fsError("ERR_MISSING_ARGS",'The "handle" argument must be specified');
+      directories.set(this,{path,entries,size,index:0,end:0,queue:null});
+    }
+    get path() { return directory(this).path; }
+    readSync() { return syncDir(this,false); }
+    closeSync() { syncDir(this,true); }
+    read(cb) { return asyncDir(this,false,cb); }
+    close(cb) { return asyncDir(this,true,cb); }
+    [Symbol.asyncIterator]() {
+      const dir = this;
+      let done = false;
+      return {
+        [Symbol.asyncIterator]() { return this; },
+        async next() {
+          if (done) return {done:true};
+          const value = await dir.read();
+          if (value !== null) return {value,done:false};
+          return this.return();
+        },
+        async return() {
+          if (!done && directory(dir).entries) await dir.close();
+          done = true;
+          return {done:true};
+        },
+      };
+    }
+  }
+  if (Symbol.asyncDispose) Dir.prototype[Symbol.asyncDispose] = async function() {
+    if (directory(this).entries) await this.close();
+  };
+  if (Symbol.dispose) Dir.prototype[Symbol.dispose] = function() {
+    if (directory(this).entries) this.closeSync();
+  };
+  function openDirectory(path,opts,cb) {
+    const dir = toPathStr(path);
+    const size = opts?.bufferSize;
+    if (size !== undefined) checkInt(size,"options.bufferSize",0xffffffff,1);
+    const options = {encoding:files.validators.parseEncodingOpt(opts), recursive:opts?.recursive, withFileTypes:true};
+    if (!cb) return new Dir(dir,files.readdir(null,dir,options),size);
+    files.readdir((err,entries) => err ? cb(err) : cb(null,new Dir(dir,entries,size)),dir,options);
+  }
+  fsMod.Dir = Dir;
+  fsMod.opendirSync = (path,opts) => openDirectory(path,opts);
+  fsMod.opendir = (path,opts,cb) => {
+    if (typeof opts === "function") { cb = opts; opts = undefined; }
+    if (typeof cb !== "function") throw handle._ctx.argumentTypeError("callback","function",cb);
+    openDirectory(path,opts,cb);
+  };
+  fsMod.promises.opendir = (path,opts) => new Promise((resolve,reject) => {
+    openDirectory(path,opts,(err,dir) => err ? reject(err) : resolve(dir));
+  });
   return files.validators;
 }

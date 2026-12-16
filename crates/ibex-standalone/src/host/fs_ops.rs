@@ -51,7 +51,6 @@ const LINK: u16 = 111;
 const FSYNC: u16 = 112;
 const FDATASYNC: u16 = 113;
 const FCHMOD: u16 = 114;
-const TRUNCATE: u16 = 115;
 const FTRUNCATE: u16 = 116;
 pub(super) const CHOWN: u16 = 139;
 pub(super) const LCHOWN: u16 = 140;
@@ -97,7 +96,6 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("fsUtimes", UTIMES),
     ("fsLutimes", LUTIMES),
     ("fsFutimes", FUTIMES),
-    ("fsTruncate", TRUNCATE),
     ("fsFtruncate", FTRUNCATE),
 ];
 
@@ -536,6 +534,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
     let flag = |i| arg(i).as_bool().unwrap_or(false);
     let int = |i, fallback: i32| arg(i).as_f64().map_or(fallback, |n| n as i32);
+    let mode = |i, fallback: u32| arg(i).as_f64().map_or(fallback, |n| n as u32);
     // @ref LLP 0019.003#41-file-io — uid_t/gid_t have a full unsigned
     // range. Both -1 and the all-ones value mean leave this field alone.
     let owner = |i| arg(i).as_f64().filter(|n| (0.0..u32::MAX as f64).contains(n)).map(|n| n as u32);
@@ -554,7 +553,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
     let times = || [1, 2].map(|i| arg(i).as_f64().unwrap_or(f64::NAN));
     let text = op == OP_FS_READ_FILE_UTF8;
     let (syscall, action) = match op {
-        OP_FS_OPEN => ("open", Operation::Open(int(1, 0), int(2, 0o666) as u32)),
+        OP_FS_OPEN => ("open", Operation::Open(int(1, 0), mode(2, 0o666))),
         OP_FS_CLOSE_FD => ("close", descriptor(fd, FileOp::Close)),
         OP_FS_FSTAT => ("fstat", descriptor(fd, FileOp::Stat(flag(1)))),
         STATFS => ("statfs", Operation::StatFs(flag(1))),
@@ -577,7 +576,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
             if op == FSYNC { "fsync" } else { "fdatasync" },
             descriptor(fd, FileOp::Sync(op == FDATASYNC)),
         ),
-        FCHMOD => ("fchmod", descriptor(fd, FileOp::Chmod(int(1, 0) as u32))),
+        FCHMOD => ("fchmod", descriptor(fd, FileOp::Chmod(mode(1, 0)))),
         FCHOWN => ("fchown", descriptor(fd, FileOp::Chown(owner(1), owner(2)))),
         FUTIMES => ("futime", descriptor(fd, FileOp::Times(times()))),
         UTIMES => ("utime", Operation::Times(times(), true)),
@@ -587,10 +586,6 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         FTRUNCATE => (
             "ftruncate",
             descriptor(fd, FileOp::Truncate(arg(1).as_f64().unwrap_or(0.0) as u64)),
-        ),
-        TRUNCATE => (
-            "truncate",
-            Operation::Truncate(arg(1).as_f64().unwrap_or(0.0) as u64),
         ),
         OP_FS_READ_FILE | OP_FS_READ_FILE_UTF8 if fd == 0 => {
             let allowed =
@@ -617,7 +612,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
                     };
                 (
                     "open",
-                    Operation::WriteFile(bytes, int(2, default), int(3, 0o666) as u32),
+                    Operation::WriteFile(bytes, int(2, default), mode(3, 0o666)),
                 )
             }
         }
@@ -631,7 +626,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         OP_FS_READDIR => ("scandir", Operation::ReadDir(flag(1), flag(2))),
         OP_FS_EXISTS => ("access", Operation::Exists),
         OP_FS_ACCESS => ("access", Operation::Access(int(1, 0))),
-        OP_FS_MKDIR => ("mkdir", Operation::Mkdir(flag(1), int(2, 0o777) as u32)),
+        OP_FS_MKDIR => ("mkdir", Operation::Mkdir(flag(1), mode(2, 0o777))),
         OP_FS_MKDTEMP => ("mkdtemp", Operation::Mkdtemp),
         OP_FS_RM => ("rm", Operation::Remove(flag(1), flag(2))),
         UNLINK => ("unlink", Operation::Unlink),
@@ -639,7 +634,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         OP_FS_RENAME => ("rename", Operation::Rename),
         OP_FS_REALPATH => ("realpath", Operation::Realpath),
         OP_FS_COPY_FILE => ("copyfile", Operation::Copy(int(2, 0) as u8)),
-        OP_FS_CHMOD => ("chmod", Operation::Chmod(int(1, 0o644) as u32)),
+        OP_FS_CHMOD => ("chmod", Operation::Chmod(mode(1, 0o644))),
         OP_FS_READLINK => ("readlink", Operation::Readlink),
         LINK => ("link", Operation::Link),
         OP_FS_SYMLINK => ("symlink", Operation::Symlink),

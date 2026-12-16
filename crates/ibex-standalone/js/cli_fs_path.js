@@ -395,13 +395,13 @@ export function init(host, handle) {
   Dirent.prototype.isSocket = function () { return false; };
 
   function fileMode(mode) {
-    if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
-    if (!Number.isInteger(mode) || mode < 0 || mode > 0xffffffff) {
-      const err = new TypeError("Invalid file mode");
-      err.code = "ERR_INVALID_ARG_VALUE";
-      throw err;
+    if (typeof mode === "string") {
+      if (!/^[0-7]+$/.test(mode)) throw fsError("ERR_INVALID_ARG_VALUE",
+        "The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received " +
+        modules["node:util"].inspect(mode));
+      mode = parseInt(mode,8);
     }
-    return mode;
+    return checkInt(mode ?? undefined,"mode",0xffffffff) + 0;
   }
   function fileFlags(flags) {
     const c = getFsConstants();
@@ -420,12 +420,9 @@ export function init(host, handle) {
           | (f.includes("x") ? c.O_EXCL : 0) | (f.includes("s") ? c.O_SYNC : 0);
         break;
       default:
-        if (!Number.isInteger(f) || f < -2147483648 || f > 2147483647) {
-          const err = new TypeError("Invalid file open flags");
-          err.code = "ERR_INVALID_ARG_VALUE";
-          throw err;
-        }
-        bits = f;
+        if (typeof f !== "number") throw fsError("ERR_INVALID_ARG_VALUE",
+          "The argument 'flags' is invalid. Received " + modules["node:util"].inspect(f));
+        bits = checkInt(f,"flags",0x7fffffff,-0x80000000);
     }
     return bits;
   }
@@ -437,13 +434,14 @@ export function init(host, handle) {
   }
   const invalidType = (key, type) => fsError("ERR_INVALID_ARG_TYPE", 'The "' + key + '" argument must be ' + type);
   function checkCallback(cb) {
-    if (typeof cb !== "function") throw invalidType("cb", "a function");
+    if (typeof cb !== "function") throw handle._ctx.argumentTypeError("cb","function",cb);
     return cb;
   }
   function checkedEncoding(opts, bufferAllowed = false) {
     const enc = parseEncodingOpt(opts);
     if (enc && !Buffer.isEncoding(enc) && !(enc === "buffer" && bufferAllowed))
-      throw fsError("ERR_INVALID_ARG_VALUE", "Invalid encoding: " + enc);
+      throw fsError("ERR_INVALID_ARG_VALUE","The argument 'encoding' is invalid encoding. Received " +
+        modules["node:util"].inspect(enc));
     return enc;
   }
   function toPathStr(p, key = "path") {
@@ -460,8 +458,10 @@ export function init(host, handle) {
     if (!Number.isInteger(n) || n < min || n > max) {
       const range = !Number.isInteger(n) ? "an integer" : key === "length" ?
         (n < min ? ">= " + min : "<= " + max) : ">= " + min + " && <= " + max;
+      const shown = Math.abs(n) > 0x100000000 && Number.isInteger(n)
+        ? modules["node:util"].inspect(n,{numericSeparator:true}) : n;
       throw fsError("ERR_OUT_OF_RANGE", 'The value of "' + key + '" is out of range. It must be ' +
-        range + '. Received ' + n, RangeError);
+        range + '. Received ' + shown, RangeError);
     }
     return n;
   }
@@ -547,6 +547,14 @@ export function init(host, handle) {
   handle._ctx.fsRequests = pending;
   let sequence = 0;
   function fileError(err) {
+    if (err?.syscall === "rm" && err.code === "EISDIR") {
+      const {path,syscall,code} = err;
+      const errno = modules["node:os"].constants.errno.EISDIR;
+      const info = {path,syscall,code,errno,message:"is a directory"};
+      return Object.assign(fsError("ERR_FS_EISDIR",
+        "Path is a directory: rm returned EISDIR (is a directory) " + path,Error),
+        {name:"SystemError",path,syscall,errno,info});
+    }
     if (err?.code === "ERR_FS_FILE_TOO_LARGE") return fsError(err.code, err.message, RangeError);
     if (err?.dest !== undefined) err.message += " -> '" + err.dest + "'";
     if (err?.message) Object.defineProperty(err, "message", {enumerable:false});
@@ -704,9 +712,12 @@ export function init(host, handle) {
   function write(cb, fd, data, offset, length, pos) {
     let bytes;
     if (typeof data === "string") {
-      if (typeof offset === "string") { length = offset; offset = undefined; }
-      bytes = Buffer.from(data, checkedEncoding(length) || "utf8");
-      pos = offset;
+      const encoding = checkedEncoding(length) || "utf8";
+      if (normEnc(encoding) === "hex" && (data.length & 1))
+        throw fsError("ERR_INVALID_ARG_VALUE","The argument 'encoding' is invalid for data of length " +
+          data.length + ". Received " + modules["node:util"].inspect(encoding));
+      bytes = Buffer.from(data,encoding);
+      pos = typeof offset === "number" ? offset : undefined;
     } else {
       if (offset && typeof offset === "object") {
         length = offset.length;
@@ -751,62 +762,20 @@ export function init(host, handle) {
     });
   }
 
-  // A directory owns a snapshot of the worker's entries. Release them on close or
-  // early exit from for-await, without retaining an OS directory handle in the VM.
-  class Dir {
-    constructor(path, entries) {
-      if (entries === undefined)
-        throw fsError("ERR_MISSING_ARGS", 'The "handle" argument must be specified', TypeError);
-      this.path = path;
-      this._entries = entries;
-      this._index = 0;
-    }
-    _check() {
-      if (!this._entries) throw fsError("ERR_DIR_CLOSED", "Directory handle was closed", Error);
-    }
-    readSync() {
-      this._check();
-      return this._entries[this._index++] ?? null;
-    }
-    closeSync() { this._check(); this._entries = null; }
-    _async(method, cb) {
-      if (cb === undefined) return Promise.resolve().then(() => method.call(this));
-      checkCallback(cb);
-      proc.nextTick(() => {
-        let result;
-        try { result = method.call(this); } catch (err) { return cb(err); }
-        cb(null, result);
-      });
-    }
-    read(cb) { return this._async(this.readSync, cb); }
-    close(cb) { return this._async(this.closeSync, cb); }
-    [Symbol.asyncIterator]() {
-      const dir = this;
-      let done = false;
-      return {
-        [Symbol.asyncIterator]() { return this; },
-        async next() {
-          if (done) return {done:true};
-          const value = await dir.read();
-          if (value !== null) return {value,done:false};
-          return this.return();
-        },
-        async return() {
-          if (!done && dir._entries) dir.closeSync();
-          done = true;
-          return {done:true};
-        },
-      };
-    }
-  }
-  if (Symbol.asyncDispose) Dir.prototype[Symbol.asyncDispose] = async function() { if (this._entries) await this.close(); };
-  if (Symbol.dispose) Dir.prototype[Symbol.dispose] = function() { if (this._entries) this.closeSync(); };
   const fsPromises = { get constants() { return getFsConstants(); } };
+  let warnedExists = false;
   const fsMod = {
     get constants() { return getFsConstants(); },
-    promises:fsPromises, Stats, Dir, Dirent,
+    promises:fsPromises, Stats, Dirent,
     existsSync(path) {
-      try { return host.fsExists(toPathStr(path)); } catch { return false; }
+      try { return host.fsExists(toPathStr(path)); }
+      catch (error) {
+        if (!warnedExists && error.code === "ERR_INVALID_ARG_TYPE") {
+          warnedExists = true;
+          proc.emitWarning("Passing invalid argument types to fs.existsSync is deprecated","DeprecationWarning","DEP0187");
+        }
+        return false;
+      }
     },
     exists(path, cb) {
       checkCallback(cb);
@@ -837,12 +806,6 @@ export function init(host, handle) {
   });
   method("lstat", (cb, path, opts) => stat(true, cb, path, opts));
   method("readdir", readdir);
-  method("opendir", (cb, path, opts) => {
-    const dir = toPathStr(path);
-    const options = {encoding:parseEncodingOpt(opts), recursive:opts?.recursive, withFileTypes:true};
-    if (!cb) return new Dir(dir, readdir(null,dir,options));
-    readdir((err, entries) => err ? cb(err) : cb(null,new Dir(dir,entries)),dir,options);
-  });
   method("mkdir", mkdir);
   let warnedTemplate = false;
   function temporaryPrefix(prefix) {
@@ -870,17 +833,89 @@ export function init(host, handle) {
   fsMod.mkdtempDisposableSync = (prefix, opts) => disposableTemp(prefix, opts, null);
   fsPromises.mkdtempDisposable = (prefix, opts) =>
     new Promise((resolve, reject) => disposableTemp(prefix, opts, (e, v) => e ? reject(e) : resolve(v)));
-  method("rm", (cb, path, opts) => run("fsRm",[toPathStr(path),!!opts?.recursive,!!opts?.force],cb));
-  method("rmdir", (cb, path) => run("fsRmdir",[toPathStr(path)],cb));
+  // @ref LLP 0019.003#41-file-io — only an explicit boolean can
+  // authorize a recursive removal. Check options before submitting I/O.
+  function removalOptions(opts) {
+    if (!opts || typeof opts !== "object" || Array.isArray(opts))
+      throw handle._ctx.argumentTypeError("options","object",opts);
+  }
+  method("rm", (cb, path, opts = {}) => {
+    path = toPathStr(path);
+    removalOptions(opts);
+    const flags = {__proto__:null,...opts};
+    for (const key of ["force","recursive"]) {
+      if (Object.hasOwn(flags,key) && typeof flags[key] !== "boolean")
+        throw handle._ctx.argumentTypeError("options."+key,"boolean",flags[key]);
+    }
+    if (Object.hasOwn(flags,"maxRetries")) checkInt(flags.maxRetries,"options.maxRetries",0xffffffff);
+    if (Object.hasOwn(flags,"retryDelay")) checkInt(flags.retryDelay,"options.retryDelay");
+    return run("fsRm",[path,flags.recursive === true,flags.force === true],cb);
+  });
+  method("rmdir", (cb, path, opts = {}) => {
+    path = toPathStr(path);
+    removalOptions(opts);
+    const value = opts.recursive;
+    if (value !== undefined) throw fsError("ERR_INVALID_ARG_VALUE",
+      "The property 'options.recursive' is no longer supported. Received " + modules["node:util"].inspect(value));
+    return run("fsRmdir",[path],cb);
+  });
   method("unlink", (cb, path) => run("fsUnlink",[toPathStr(path)],cb));
   method("realpath", (cb, path, opts) => run("fsRealpath",[toPathStr(path)],cb,pathEncoding(opts)));
   fsMod.realpathSync.native = fsMod.realpathSync;
   fsMod.realpath.native = fsMod.realpath;
-  method("rename", (cb, from, to) => run("fsRename",[toPathStr(from),toPathStr(to)],cb));
+  method("rename", (cb, from, to) => run("fsRename",[toPathStr(from,"oldPath"),toPathStr(to,"newPath")],cb));
   method("copyFile", (cb, from, to, flags) =>
     run("fsCopyFile",[toPathStr(from,"src"),toPathStr(to,"dest"),checkInt(flags??0,"mode",7)],cb));
   method("access", (cb, path, mode) => run("fsAccess",[toPathStr(path),checkInt(mode??0,"mode",7)],cb));
-  method("chmod", (cb, path, mode) => run("fsChmod",[toPathStr(path),fileMode(mode)],cb));
+  // @ref LLP 0019.003#41-file-io — validate the mode before submitting
+  // the operation. A descriptor operation never follows a renamed path.
+  fsMod.chmodSync = (path,mode) => run("fsChmod",[toPathStr(path),fileMode(mode)]);
+  fsMod.chmod = (path,mode,cb) => run("fsChmod",[toPathStr(path),fileMode(mode)],checkCallback(cb));
+  fsPromises.chmod = (path,mode) => request(fsMod.chmod,[path,mode]);
+  fsMod.fchmodSync = (fd,mode) => {
+    const bits = fileMode(mode);
+    return run("fsFchmod",[fdValue(fd),bits]);
+  };
+  fsMod.fchmod = (fd,mode,cb) => {
+    const bits = fileMode(mode);
+    checkCallback(cb);
+    run("fsFchmod",[fdValue(fd),bits],cb);
+  };
+
+  // A temporary descriptor belongs to the path operation, including on
+  // validation failure after open. Never close the caller's own descriptor.
+  function withFdSync(path,flags,fn,arg) {
+    const fd = fsMod.openSync(path,flags);
+    try { return fn(fd,arg); }
+    finally { fsMod.closeSync(fd); }
+  }
+  function withFd(path,flags,op,arg,cb) {
+    fsMod.open(path,flags,(err,fd) => {
+      if (err) return cb(err);
+      const finish = err => fsMod.close(fd,closeErr => cb(err || closeErr));
+      try { run(op,[fd,arg],finish); }
+      catch (error) { finish(error); }
+    });
+  }
+  async function withHandle(path,flags,method,arg) {
+    const handle = await fsPromises.open(path,flags);
+    try { await handle[method](arg); }
+    finally { await handle.close(); }
+  }
+  if (getOsInfo().platform === "darwin") {
+    const linkFlags = () => getFsConstants().O_WRONLY | getFsConstants().O_SYMLINK;
+    fsMod.lchmodSync = (path,mode) => withFdSync(path,linkFlags(),fsMod.fchmodSync,mode);
+    fsMod.lchmod = (path,mode,cb) => {
+      checkCallback(cb);
+      withFd(path,linkFlags(),"fsFchmod",fileMode(mode),cb);
+    };
+    fsPromises.lchmod = (path,mode) => withHandle(path,linkFlags(),"chmod",mode);
+  } else {
+    fsMod.lchmod = fsMod.lchmodSync = undefined;
+    fsPromises.lchmod = async () => {
+      throw fsError("ERR_METHOD_NOT_IMPLEMENTED","The lchmod() method is not implemented",Error);
+    };
+  }
   // @ref LLP 0019.003#41-file-io — validate ownership before the callback.
   for (const [name,op] of [["chown","fsChown"],["lchown","fsLchown"],["fchown","fsFchown"]]) {
     const target = name === "fchown" ? fdValue : toPathStr;
@@ -905,9 +940,34 @@ export function init(host, handle) {
     if (name !== "futimes") fsPromises[name] = (file,a,m) => request(fn,[file,a,m]);
   }
   method("link", (cb, from, to) => run("fsLink",[toPathStr(from),toPathStr(to)],cb));
-  method("symlink", (cb, from, to) => run("fsSymlink",[toPathStr(from),toPathStr(to)],cb));
+  method("symlink", (cb, from, to, type) => {
+    const args = [toPathStr(from,"target"),toPathStr(to)];
+    if (type != null && !["dir","file","junction"].includes(type))
+      throw fsError("ERR_INVALID_ARG_VALUE",
+        "The argument 'type' must be one of: 'dir', 'file', 'junction', null, undefined. Received " +
+        modules["node:util"].inspect(type));
+    return run("fsSymlink",args,cb);
+  });
   method("readlink", (cb, path, opts) => run("fsReadlink",[toPathStr(path)],cb,pathEncoding(opts)));
-  method("truncate", (cb, path, len) => run("fsTruncate",[toPathStr(path),checkInt(len??0,"len",Number.MAX_SAFE_INTEGER)],cb));
+  function truncateLength(len = 0) {
+    return Math.max(0,checkInt(len,"len",Number.MAX_SAFE_INTEGER,Number.MIN_SAFE_INTEGER));
+  }
+  fsMod.ftruncateSync = (fd,len) => {
+    const size = truncateLength(len);
+    return run("fsFtruncate",[fdValue(fd),size]);
+  };
+  fsMod.ftruncate = (fd,len,cb) => {
+    if (typeof len === "function") { cb = len; len = 0; }
+    const size = truncateLength(len);
+    checkCallback(cb);
+    run("fsFtruncate",[fdValue(fd),size],cb);
+  };
+  fsMod.truncateSync = (path,len) => withFdSync(path,"r+",fsMod.ftruncateSync,len);
+  fsMod.truncate = (path,len,cb) => {
+    if (typeof len === "function") { cb = len; len = 0; }
+    withFd(path,"r+","fsFtruncate",truncateLength(len),checkCallback(cb));
+  };
+  fsPromises.truncate = (path,len) => withHandle(path,"r+","truncate",len);
   method("open", (cb, path, flags, mode) => run("fsOpen",[toPathStr(path),fileFlags(flags),fileMode(mode??0o666)],cb), false);
   method("read", read, false);
   method("write", write, false);
@@ -920,8 +980,6 @@ export function init(host, handle) {
   }, false);
   method("fsync", (cb, fd) => run("fsFsync",[fdValue(fd)],cb), false);
   method("fdatasync", (cb, fd) => run("fsFdatasync",[fdValue(fd)],cb), false);
-  method("fchmod", (cb, fd, mode) => run("fsFchmod",[fdValue(fd),fileMode(mode)],cb), false);
-  method("ftruncate", (cb, fd, len) => run("fsFtruncate",[fdValue(fd),checkInt(len??0,"len",Number.MAX_SAFE_INTEGER)],cb), false);
   if (host.fsWatch) {
     // @ref LLP 0019.003#41-file-io — native subscriptions share an OS monitor.
     // A close can race a queued event, so check the ID again on delivery.
@@ -1140,6 +1198,47 @@ export function init(host, handle) {
       if (discard) host.fsCloseFd(fd);
     },
   };
+  // @ref LLP 0019.003#41-file-io — an options object or null in the
+  // first slot selects the options overload even with trailing arguments.
+  function handleReadArgs(buffer,offset,length,position) {
+    if (!ArrayBuffer.isView(buffer)) {
+      if (buffer != null && (typeof buffer !== "object" || Array.isArray(buffer)))
+        throw handle._ctx.argumentTypeError("options","object",buffer);
+      const opts = buffer ?? {};
+      const target = opts.buffer;
+      buffer = target === undefined ? Buffer.alloc(16384) : target;
+      offset = opts.offset;
+      length = opts.length;
+      position = opts.position;
+    }
+    if (offset && typeof offset === "object") {
+      const opts = offset;
+      offset = opts.offset;
+      length = opts.length;
+      position = opts.position;
+    }
+    return [buffer,offset,length,position];
+  }
+  async function handleOperation(file,name,args) {
+    const state = owners.get(file);
+    if (!state) throw fsError("ERR_INTERNAL_ASSERTION","handle must be an instance of FileHandle",Error);
+    const fd = state.fd;
+    if (fd < 0 || state.closing) {
+      const message = state.moved ? "The FileHandle has been transferred" : "file closed";
+      throw Object.assign(new Error(message), {code:"EBADF",syscall:name});
+    }
+    state.active++;
+    try {
+      if (name === "read") args = handleReadArgs(...args);
+      if (transfers.has(name)) return await transfer(name, true, fd, args);
+      if (name === "ftruncate") args[0] = truncateLength(args[0]);
+      if ((name === "writeFile" || name === "appendFile") && iterableData(args[0]))
+        return await writeIterable(fd,...args);
+      return await request(fsMod[name],[fd,...args]);
+    } finally {
+      if (!--state.active) state.waiting?.();
+    }
+  }
   class FileHandle extends EventEmitter {
     constructor(key, fd) {
       super();
@@ -1147,22 +1246,6 @@ export function init(host, handle) {
       owners.set(this,{__proto__:null, fd, active:0, streams:0});
     }
     get fd() { return owners.get(this).fd; }
-    async _run(name, args) {
-      const state = owners.get(this), fd = state.fd;
-      if (fd < 0 || state.closing) {
-        const message = state.moved ? "The FileHandle has been transferred" : "file closed";
-        throw Object.assign(new Error(message), {code:"EBADF",syscall:name});
-      }
-      state.active++;
-      try {
-        if (transfers.has(name)) return await transfer(name, true, fd, args);
-        if ((name === "writeFile" || name === "appendFile") && iterableData(args[0]))
-          return await writeIterable(fd,...args);
-        return await request(fsMod[name],[fd,...args]);
-      } finally {
-        if (!--state.active) state.waiting?.();
-      }
-    }
     createReadStream(opts) { return fsMod.createReadStream(undefined, {...opts,fd:this}); }
     createWriteStream(opts) { return fsMod.createWriteStream(undefined, {...opts,fd:this}); }
     readableWebStream(options = {}) {
@@ -1183,26 +1266,20 @@ export function init(host, handle) {
     readLines(options) {
       return modules["node:readline"].createInterface({input:this.createReadStream(options), crlfDelay:Infinity});
     }
-    read(...args) {
-      // FileHandle accepts a lone numeric offset. The same callback overload
-      // treats the second argument after fd as a mandatory options object.
-      if (args.length === 2 && (typeof args[1] === "number" || args[1] === undefined))
-        args[1] = {offset:args[1]};
-      return this._run("read", args);
-    }
-    write(...args) { return this._run("write", args); }
-    readv(...args) { return this._run("readv", args); }
-    writev(...args) { return this._run("writev", args); }
-    stat(...args) { return this._run("fstat", args); }
-    truncate(len) { return this._run("ftruncate", [len]); }
-    sync() { return this._run("fsync", []); }
-    datasync() { return this._run("fdatasync", []); }
-    chmod(mode) { return this._run("fchmod", [mode]); }
-    chown(uid,gid) { return this._run("fchown", [uid,gid]); }
-    utimes(atime,mtime) { return this._run("futimes", [atime,mtime]); }
-    readFile(...args) { return this._run("readFile", args); }
-    writeFile(...args) { return this._run("writeFile", args); }
-    appendFile(...args) { return this._run("appendFile", args); }
+    read(...args) { return handleOperation(this,"read",args); }
+    write(...args) { return handleOperation(this,"write", args); }
+    readv(...args) { return handleOperation(this,"readv", args); }
+    writev(...args) { return handleOperation(this,"writev", args); }
+    stat(...args) { return handleOperation(this,"fstat", args); }
+    truncate(len) { return handleOperation(this,"ftruncate", [len]); }
+    sync() { return handleOperation(this,"fsync", []); }
+    datasync() { return handleOperation(this,"fdatasync", []); }
+    chmod(mode) { return handleOperation(this,"fchmod", [mode]); }
+    chown(uid,gid) { return handleOperation(this,"fchown", [uid,gid]); }
+    utimes(atime,mtime) { return handleOperation(this,"futimes", [atime,mtime]); }
+    readFile(...args) { return handleOperation(this,"readFile", args); }
+    writeFile(...args) { return handleOperation(this,"writeFile", args); }
+    appendFile(...args) { return handleOperation(this,"appendFile", args); }
     close() {
       const state = owners.get(this);
       if (state.moved) return Promise.resolve();
@@ -1334,6 +1411,6 @@ export function init(host, handle) {
   handle._ctx.readFileSync = readFileSync;
   return {
     validators:{received, invalidType, fsError, checkInt, toPathStr, parseEncodingOpt, abortError},
-    FileHandle, owners, fdValue, fileFlags, fileMode, checkedEncoding, checkSignal, checkFlush, maxTransfer,
+    readdir, FileHandle, owners, fdValue, fileFlags, fileMode, checkedEncoding, checkSignal, checkFlush, maxTransfer,
   };
 }

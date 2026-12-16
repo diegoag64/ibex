@@ -1492,3 +1492,8 @@ console.log("ok");
         "ok\n"
     );
 }
+
+#[test]
+fn file_operations_and_stream_lifetimes() {
+    run_in_file_hosts("file_lifetime", include_str!("../fixtures/file-lifetime.mjs"));
+}
