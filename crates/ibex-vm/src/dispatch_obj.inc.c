@@ -38,9 +38,10 @@
 
     OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
     OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
-        /* @ref LLP 0030.002#2 — x86-64 JIT builds share the four-way
-         * probe so a getter, overflow or miss never repeats the lookup. */
-#if !defined(IBEX_JIT) || !defined(__x86_64__)
+        /* @ref LLP 0030.002#4 — the x86-64 JIT build and the macOS arm64
+         * interpreter enter the shared four-way probe directly. */
+#if !(defined(IBEX_JIT) && defined(__x86_64__)) && \
+    !(!defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
         uint8_t dst = ip[1], obj_r = ip[2];
         uint64_t ov = regs[obj_r];
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
