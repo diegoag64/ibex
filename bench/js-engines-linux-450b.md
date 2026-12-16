@@ -189,6 +189,17 @@ Each Linux host then compared three optimized JIT-less builds directly with the 
 | Portable PGO + expanded BOLT training | 1.495× (1.478–1.509) | 1.507× (1.503–1.512) |
 | Zen 2 PGO + BOLT | 1.493× (1.472–1.508) | 1.521× (1.518–1.524) |
 
+A fresh Zen 2 build through the repository’s PGO script delivered **1.485× (1.475–1.494)** on the 450b and **1.507× (1.503–1.510)** on the EPYC against the original. Relative to the previously trained Zen 2 executable in the same rounds, the ratios were 0.992× (0.985–1.000) and 0.998× (0.995–1.001), respectively. The build collected new Clang, Rust and BOLT profiles and held out all 13 applications.
+
+To reproduce the CPU target on a compatible Linux x86-64 host, use Clang 18 and LLVM BOLT 18 and pass the four compiled training fixtures in this order. The ordinary build command retains its portable target. [PGO and BOLT build script](../scripts/build-pgo.sh)
+
+```sh
+CC=clang-18 CLANG_PROFDATA=llvm-profdata-18 IBEX_PGO_REAL_APPS=0 \
+CFLAGS=-march=znver2 RUSTFLAGS=-Ctarget-cpu=znver2 \
+  ./scripts/build-pgo.sh --bolt marked-readme.ibc mustache-catalog.ibc \
+    js-yaml-config.ibc pako-roundtrip.ibc
+```
+
 On the 450b, the new dispatcher delivered **0.996× (0.991–1.000)** the prior JIT’s throughput on identical bytecode. This comparison weights each application equally. The separate 228-round dispatcher study below measured a 0.59% reduction in the sum of application CPU times. Fixed-work V8-v7 RayTrace delivered 0.992× (0.974–1.011) relative to the previous JIT and 0.986× (0.971–1.000) relative to the archived RayTrace merge, using process CPU time across 36 rounds. Every render checked the scene checksum of 2,321.
 
 The compiler generates a shorter loop for zero-argument `.values()` and `.entries()` calls. Hono measured **0.999× (0.965–1.027)** on the ordinary 450b interpreter, 1.029× (1.025–1.033) on M6 mini D and 1.027× (1.022–1.031) on mini E. On M6 mini D, the ordinary Apple Clang release delivered 1.381× (1.377–1.388) the original interpreter’s throughput across all 13 applications. On M6 mini F, the Homebrew Clang PGO build with dispatch tail duplication delivered 1.421× (1.418–1.425). An experimental change to `.keys()` loops slowed the EPYC JIT on MiniSearch, so those loops retain their previous layout.

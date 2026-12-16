@@ -15,6 +15,7 @@
 #
 # Optional env vars:
 #   CC                      Clang binary (default: clang)
+#   RUSTFLAGS, CFLAGS       Target flags retained during training and release builds
 #   CLANG_PROFDATA          llvm-profdata matching CC (auto-detected)
 #   RUST_PROFDATA           llvm-profdata matching rustc (auto-detected from rustup sysroot)
 #   IBEX3C_BIN              Path to ibex3c AOT compiler (default: target/release/ibex3c)
@@ -177,7 +178,7 @@ echo "    merged ${#C_RAW_FILES[@]} C profile(s) -> $PGO_DATA/c.profdata"
 
 echo "==> [2/4] Building & training Rust-instrumented ibex3 (all Rust crates)..."
 CC="$CLANG_BIN" \
-RUSTFLAGS="-Cprofile-generate=$PGO_DATA/rust-raw" \
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-generate=$PGO_DATA/rust-raw" \
   cargo build --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
 LLVM_PROFILE_FILE="$PGO_DATA/rust-raw/rust-%p-%m.profraw" \
@@ -196,7 +197,7 @@ fi
 echo "    merged ${#RUST_RAW_FILES[@]} Rust profile(s) -> $PGO_DATA/rust.profdata"
 
 echo "==> [3/4] Building final PGO release ibex3 + libibex_aot_rt.a (Clang PGO + Rust PGO + fat LTO)..."
-PGO_FLAGS="-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0"
+PGO_FLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0"
 CC="$CLANG_BIN" \
 IBEX_PGO_USE="$PGO_DATA/c.profdata" \
 RUSTFLAGS="$PGO_FLAGS" \

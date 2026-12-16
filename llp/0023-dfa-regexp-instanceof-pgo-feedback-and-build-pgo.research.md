@@ -78,6 +78,8 @@ Implemented a zero-JIT offline profile-guided AOT feedback pipeline:
 
 On Linux x86-64, `scripts/build-pgo.sh --bolt file.ibc ...` also produces `target/pgo-release/ibex3-bolt`. It adds the supplied bytecode to the canonical C and Rust training workloads, then runs that bytecode through an instrumented copy of the profile-guided interpreter to train LLVM BOLT. The optimized interpreter retains its ELF sections and symbols. Stripping the rewritten executable with LLVM 18 caused it to exit on every 450b validation fixture. Each supplied input must run successfully on the final binary before it is installed. `LLVM_BOLT` and `MERGE_FDATA` select the installed tools. The [450b report](../bench/js-engines-linux-450b.md) records the held-out application results.
 
+The build preserves the caller’s Rust target flags in the C-instrumented, Rust-instrumented, profile-use and relocatable BOLT builds. On x86-64, setting `RUSTFLAGS=-Ctarget-cpu=znver2` and `CFLAGS=-march=znver2` specializes the interpreter for Zen 2 instructions during both training and deployment.
+
 ### 5.2 Empirically Rejected on `origin/main` (Not Shipped)
 - **C Unity Build (`OUT_DIR/dispatch_unity.c` across 7 C dispatch files):** On `origin/main` (which now splits C fast paths across 7 files totaling ~8,500 lines), unifying all 7 files into one TU regressed 10-app totals both with PGO (`371 ms` unity vs `367 ms` split, `+1.1%`) and without PGO (`391 ms` unity vs `386 ms` split, `+1.3%`) due to over-inlining into `ibex_dispatch_c`. Reverted `crates/ibex-vm/build.rs` to separate C TUs.
 - **Outlining `NonObjOrOther` ICs in non-compact hot functions:** Previously measured to regress synthetic-cell hot loops (`search-etl-minisearch`); only strictly `Cold` sites are outlined.
