@@ -14,7 +14,9 @@ use std::io::{self, Read};
 #[cfg(not(unix))]
 use std::process::Child;
 use std::process::ChildStdin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(windows))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -312,19 +314,19 @@ impl EventLoop {
 
     pub fn set_signal_watch(&mut self, sig: &str, active: bool) {
         #[cfg(windows)]
-        if sig == "SIGWINCH" {
-            self.console.watch_resize(active);
-            return;
+        self.console.watch_signal(sig, active);
+        #[cfg(not(windows))]
+        {
+            let bit = match sig {
+                "SIGINT" => 1usize,
+                "SIGTERM" => 2usize,
+                "SIGWINCH" => 4usize,
+                _ => return,
+            };
+            let prev = SIGNAL_WATCH_MASK.load(Ordering::Relaxed);
+            let next = if active { prev | bit } else { prev & !bit };
+            SIGNAL_WATCH_MASK.store(next, Ordering::Relaxed);
         }
-        let bit = match sig {
-            "SIGINT" => 1usize,
-            "SIGTERM" => 2usize,
-            "SIGWINCH" => 4usize,
-            _ => return,
-        };
-        let prev = SIGNAL_WATCH_MASK.load(Ordering::Relaxed);
-        let next = if active { prev | bit } else { prev & !bit };
-        SIGNAL_WATCH_MASK.store(next, Ordering::Relaxed);
     }
 
     pub fn has_active_work(&self) -> bool {
@@ -417,6 +419,7 @@ impl Default for EventLoop {
 static SIGPIPE_IGNORED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 static SIGNAL_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(not(windows))]
 static SIGNAL_WATCH_MASK: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_TX: Mutex<Option<(Sender<HostEvent>, ibex_vm::InterruptHandle)>> = Mutex::new(None);
 

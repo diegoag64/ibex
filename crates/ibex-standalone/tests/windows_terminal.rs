@@ -27,6 +27,26 @@ fn windows_terminal_console() {
 }
 
 #[test]
+fn windows_terminal_signals() {
+    check_console("windows_terminal_signals");
+}
+
+#[test]
+fn windows_snapshot_cancellation() {
+    check_console("windows_snapshot_cancellation");
+}
+
+#[test]
+fn windows_snapshot_restored_signals() {
+    check_console("windows_snapshot_restored_signals");
+}
+
+#[test]
+fn windows_embedded_signal_teardown() {
+    check_console("windows_embedded_signal_teardown");
+}
+
+#[test]
 fn windows_terminal_ctrl_break() {
     check_console("windows_terminal_ctrl_break");
 }
@@ -69,6 +89,12 @@ fn check_console(case: &str) {
     }
     let mut pid = 0;
     assert_eq!(unsafe { GetConsoleProcessList(&mut pid, 1) }, 1);
+    if case == "windows_embedded_signal_teardown" {
+        return check_embedded_teardown();
+    }
+    if case == "windows_snapshot_cancellation" || case == "windows_snapshot_restored_signals" {
+        return check_snapshot_signals(case == "windows_snapshot_cancellation");
+    }
     let open = |name| {
         fs::OpenOptions::new()
             .read(true)
@@ -97,7 +123,12 @@ fn check_console(case: &str) {
     let run = |src: &str| {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
         Command::new(env!("CARGO_BIN_EXE_ibex"))
-            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            // New process groups start with Ctrl+C disabled.
+            .creation_flags(if case == "windows_terminal_signals" {
+                0
+            } else {
+                CREATE_NEW_PROCESS_GROUP
+            })
             .args(["-e", src])
             .stdin(input.try_clone().unwrap())
             .stdout(output.try_clone().unwrap())
@@ -128,6 +159,53 @@ fn check_console(case: &str) {
         );
         assert_eq!(written, 1);
     };
+    if case == "windows_terminal_signals" {
+        // Ctrl+C can only be broadcast. Protect this private test driver, not its child.
+        unsafe extern "system" fn handled(_: u32) -> i32 {
+            1
+        }
+        // A CI runner may have disabled Ctrl+C for its entire process group.
+        assert_ne!(unsafe { SetConsoleCtrlHandler(None, 0) }, 0);
+        assert_ne!(unsafe { SetConsoleCtrlHandler(Some(handled), 1) }, 0);
+        let mut child = run(r#"
+process.once("SIGINT", sig => {
+  process.stdin.setRawMode(true);
+  process.stderr.write(sig + "\n");
+});
+process.prependOnceListener("SIGBREAK", sig => process.stderr.write(sig + "\n"));
+process.stdin.on("data", b => process.stderr.write(b.toString("hex") + "\n"));
+setTimeout(() => process.exit(42), 5000);
+process.stderr.write("ready\n");
+"#);
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0);
+        assert_eq!(lines.next().transpose().unwrap().as_deref(), Some("SIGINT"));
+        assert_ne!(mode(), original);
+        send(b'C', 3);
+        assert_eq!(lines.next().transpose().unwrap().as_deref(), Some("03"));
+        assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) }, 0);
+        assert_eq!(
+            lines.next().transpose().unwrap().as_deref(),
+            Some("SIGBREAK")
+        );
+        assert_ne!(mode(), original);
+        // The one-shot handler is gone. Restore the mode and let Windows terminate.
+        assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) }, 0);
+        assert_eq!(child.wait().unwrap().code(), Some(0xc000013au32 as i32));
+        assert_eq!(mode(), original);
+        let mut child = run(r#"
+process.on("SIGINT", () => process.exit(43));
+process.removeAllListeners("SIGINT");
+setTimeout(() => process.exit(42), 5000);
+process.stderr.write("ready\n");
+"#);
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0);
+        assert_eq!(child.wait().unwrap().code(), Some(0xc000013au32 as i32));
+        return;
+    }
     if case == "windows_terminal_ctrl_break" {
         let mut child = run(r#"
 process.stdin.setRawMode(true);
@@ -249,4 +327,118 @@ report(process.stdin.isRaw + " " + process.stdout.getWindowSize().join("x"));
         .unwrap();
     assert!(!failed.status.success());
     assert_eq!(mode(), original);
+}
+
+fn check_embedded_teardown() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_standalone::cli_host::{EmbeddedHostConfig, install_cli_host_embedded};
+    use ibex_vm::{Vm, VmConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Console::*;
+
+    static RECEIVED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn parent(_: u32) -> i32 {
+        RECEIVED.store(true, Ordering::Release);
+        1
+    }
+    assert_ne!(unsafe { SetConsoleCtrlHandler(Some(parent), 1) }, 0);
+    {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let config = EmbeddedHostConfig {
+            install_signal_bridge: true,
+            ..Default::default()
+        };
+        let host =
+            install_cli_host_embedded(&mut vm, vec!["ibex".into()], true, true, true, config)
+                .unwrap();
+        let app = compile_source(
+            r#"process.on("SIGBREAK", () => {});"#,
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        vm.run_module(app).unwrap();
+        host.run_until_idle(&mut vm).unwrap();
+    }
+    assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !RECEIVED.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "dropped host intercepted Ctrl+Break"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn check_snapshot_signals(cancel_build: bool) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::Console::*;
+
+    unsafe extern "system" fn handled(_: u32) -> i32 {
+        1
+    }
+    assert_ne!(unsafe { SetConsoleCtrlHandler(None, 0) }, 0);
+    assert_ne!(unsafe { SetConsoleCtrlHandler(Some(handled), 1) }, 0);
+    let dir = std::env::temp_dir().join(format!("ibex-snapshot-signals-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = if cancel_build {
+        r#"
+process.on("SIGINT", () => {});
+process.on("SIGBREAK", () => {});
+process.stderr.write("ready\n");
+const start = Date.now();
+while (Date.now() - start < 3000) {}
+export function main() {}
+"#
+    } else {
+        r#"
+process.once("SIGINT", () => process.exit(21));
+process.once("SIGBREAK", () => process.exit(22));
+export function main() {
+  setTimeout(() => process.exit(42), 5000);
+  process.stderr.write("ready\n");
+}
+"#
+    };
+    fs::write(dir.join("entry.ts"), source).unwrap();
+    let mut build = Command::new(env!("CARGO_BIN_EXE_ibex"));
+    build.current_dir(&dir).args([
+        "build",
+        "entry.ts",
+        "--snapshot",
+        "--bundler",
+        "native",
+        "--stub",
+        env!("CARGO_BIN_EXE_ibex-stub"),
+        "-o",
+        "out.exe",
+    ]);
+    let exe = dir.join("out.exe");
+    if !cancel_build {
+        let output = build.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let mut results = Vec::new();
+    for event in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+        let mut app = Command::new(&exe);
+        let command = if cancel_build { &mut build } else { &mut app };
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        assert_eq!(lines.next().transpose().unwrap().as_deref(), Some("ready"));
+        assert_ne!(unsafe { GenerateConsoleCtrlEvent(event, 0) }, 0);
+        let status = child.wait().unwrap();
+        results.push((status.code(), exe.exists()));
+    }
+    fs::remove_dir_all(dir).unwrap();
+    if cancel_build {
+        assert_eq!(results, [(Some(0xc000013au32 as i32), false); 2]);
+    } else {
+        assert_eq!(results, [(Some(21), true), (Some(22), true)]);
+    }
 }

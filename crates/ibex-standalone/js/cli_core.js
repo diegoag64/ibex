@@ -707,21 +707,24 @@ export function init(host) {
   const origProcPrepend = proc.prependListener.bind(proc);
   const origProcOff = proc.off.bind(proc);
   const origProcRemoveAll = proc.removeAllListeners.bind(proc);
+  function isProcessSignal(type) {
+    return type === "SIGINT" || type === "SIGTERM" || type === "SIGBREAK";
+  }
   proc.on = function (type, fn) {
     origProcOn(type, fn);
-    if (type === "SIGINT" || type === "SIGTERM") host.signalWatch(type, true);
+    if (isProcessSignal(type)) host.signalWatch(type, true);
     else if (type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
   proc.prependListener = function (type, fn) {
     origProcPrepend(type, fn);
-    if (type === "SIGINT" || type === "SIGTERM") host.signalWatch(type, true);
+    if (isProcessSignal(type)) host.signalWatch(type, true);
     else if (type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
   proc.off = function (type, fn) {
     origProcOff(type, fn);
-    if ((type === "SIGINT" || type === "SIGTERM") && proc.listenerCount(type) === 0) host.signalWatch(type, false);
+    if (isProcessSignal(type) && proc.listenerCount(type) === 0) host.signalWatch(type, false);
     else if (type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
@@ -729,6 +732,7 @@ export function init(host) {
     origProcRemoveAll(type);
     if (type === undefined || type === "SIGINT") host.signalWatch("SIGINT", false);
     if (type === undefined || type === "SIGTERM") host.signalWatch("SIGTERM", false);
+    if (type === undefined || type === "SIGBREAK") host.signalWatch("SIGBREAK", false);
     if (type === undefined || type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
@@ -857,6 +861,8 @@ export function init(host) {
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
     stderrStream.isTTY = host.isTty(2); stderrStream.columns = sz.columns; stderrStream.rows = sz.rows;
     if (osInfo.platform === "win32") {
+      if (proc.listenerCount("SIGINT")) host.signalWatch("SIGINT", true);
+      if (proc.listenerCount("SIGBREAK")) host.signalWatch("SIGBREAK", true);
       if (stdinStream.isRaw) stdinStream.setRawMode(true);
       if (stdoutStream.isTTY || stderrStream.isTTY) syncSigwinchWatch();
     }
