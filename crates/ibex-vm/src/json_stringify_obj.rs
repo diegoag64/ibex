@@ -2,6 +2,105 @@
 
 use super::*;
 
+// @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — plain data traversal
+// The shared VM borrow excludes guest calls and collections. Track only
+// ancestors so a repeated reference in a different branch remains legal.
+#[inline(always)]
+pub(super) fn write_plain(
+    vm: &Vm,
+    val: Value,
+    out: &mut Vec<u8>,
+    ctx: &mut FastStringifyCtx,
+    parents: &mut [HeapPtr32; 32],
+    depth: usize,
+) -> bool {
+    if !val.is_object() {
+        return write_json_primitive(vm, val, out, &mut ctx.all_ascii);
+    }
+    write_plain_container(vm, val.as_ptr().unwrap(), out, ctx, parents, depth)
+}
+
+fn write_plain_container(
+    vm: &Vm,
+    ptr: HeapPtr32,
+    out: &mut Vec<u8>,
+    ctx: &mut FastStringifyCtx,
+    parents: &mut [HeapPtr32; 32],
+    depth: usize,
+) -> bool {
+    if depth == parents.len() || parents[..depth].contains(&ptr) {
+        return false;
+    }
+    parents[depth] = ptr;
+    match plain_container(vm, ptr, ctx) {
+        Some(PlainContainer::Array(header)) => {
+            out.push(b'[');
+            if write_packed_doubles(vm, ptr, header, out) {
+                out.push(b']');
+                return true;
+            }
+            for i in 0..header.extra as usize {
+                let Some(v) = crate::array::array_get_dense(vm, ptr, i) else {
+                    return false; // A hole may read an inherited index.
+                };
+                if i != 0 {
+                    out.push(b',');
+                }
+                if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
+                    out.extend_from_slice(b"null");
+                } else if !write_plain(vm, v, out, ctx, parents, depth + 1) {
+                    return false;
+                }
+            }
+            out.push(b']');
+        }
+        Some(PlainContainer::Object(CachedShape::Ready { start, count, all_ascii_keys, .. })) => {
+            out.push(b'{');
+            ctx.all_ascii &= all_ascii_keys;
+            let mut first = true;
+            for i in 0..usize::from(count) {
+                let prop = ctx.entries[start as usize + i];
+                let v = read_data_slot_direct(vm, ptr, prop.slot);
+                if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
+                    continue;
+                }
+                prop.write_prefix(&ctx.key_bytes, out, first);
+                if !write_plain(vm, v, out, ctx, parents, depth + 1) {
+                    return false;
+                }
+                first = false;
+            }
+            out.push(b'}');
+        }
+        _ => return false,
+    }
+    true
+}
+
+// A dense double array cannot invoke indexed getters. Require the complete
+// logical length so that holes still go through ordinary property lookup.
+fn write_packed_doubles(vm: &Vm, ptr: HeapPtr32, hdr: CellHeader, out: &mut Vec<u8>) -> bool {
+    if hdr.aux() != ibex_heap::ElementsKind::PackedDouble as u16 {
+        return false;
+    }
+    let arr = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell) };
+    if !arr.props.is_null() || arr.storage.is_null() {
+        return false;
+    }
+    let data = vm.heap.ptr_to_raw(arr.storage) as *const DoubleArrayCell;
+    if unsafe { (*data).len } < hdr.extra {
+        return false;
+    }
+    let values = unsafe { data.add(1) as *const f64 };
+    for i in 0..hdr.extra as usize {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_number_fast(out, unsafe { *values.add(i) });
+    }
+    true
+}
+
 /// Returns `true` iff every prototype on `arr_ptr`'s prototype chain is an ordinary (non-boxed-string)
 /// `CellKind::Object`, meaning an index absent from `atoms.by_name` cannot exist on any prototype.
 #[inline]
@@ -104,30 +203,7 @@ pub(super) fn stringify_object_fast(
             let res: Result<bool, Value> = (|| {
                 out.push(b'[');
                 let len = hdr.extra as usize;
-                let ek = (hdr.meta >> 16) as u16;
-                let (has_props, storage) = unsafe {
-                    let ac = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell);
-                    (!ac.props.is_null(), ac.storage)
-                };
-                let fast_double = if ek == 0 && !has_props && !storage.is_null() {
-                    let base = scope.vm_ref().heap.cage_base();
-                    let da_len = unsafe {
-                        (*(base.add(storage.raw() as usize) as *const DoubleArrayCell)).len as usize
-                    };
-                    da_len >= len
-                } else {
-                    false
-                };
-                if fast_double {
-                    let base = scope.vm_ref().heap.cage_base();
-                    let data_ptr = unsafe { base.add(storage.raw() as usize + 16) as *const f64 };
-                    for i in 0..len {
-                        if i > 0 {
-                            out.push(b',');
-                        }
-                        write_number_fast(out, unsafe { *data_ptr.add(i) });
-                    }
-                } else {
+                if !write_packed_doubles(scope.vm_ref(), ptr, hdr, out) {
                     for i in 0..len {
                         if i > 0 {
                             out.push(b',');

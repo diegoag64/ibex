@@ -417,7 +417,18 @@ pub fn json_stringify_full(
                 scratch.entries,
                 scratch.visiting,
             );
-            let res = stringify_val_fast(scope.vm(), val_live, KeyArg::Str(""), &mut buf, &mut ctx);
+            let res = if val_live.is_object()
+                && json_stringify_obj::write_plain(
+                    scope.vm_ref(), val_live, &mut buf, &mut ctx, &mut [HeapPtr32::NULL; 32], 0,
+                )
+            {
+                Ok(true)
+            } else {
+                // A failed read-only walk leaves only private bytes and valid shape entries.
+                buf.clear();
+                ctx.all_ascii = true;
+                stringify_val_fast(scope.vm(), val_live, KeyArg::Str(""), &mut buf, &mut ctx)
+            };
             let all_ascii = ctx.all_ascii;
             let key_bytes = ctx.key_bytes;
             let entries = ctx.entries;
@@ -660,7 +671,13 @@ pub(super) fn write_escaped_latin1(out: &mut Vec<u8>, raw: &[u8]) {
 pub(super) fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_ascii: &mut bool) {
     let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
     if !is_tb {
-        if crate::simd::is_ascii_simd(raw) {
+        // Avoid separate ASCII and escape scans for short, plain strings.
+        if raw.len() <= 16 && raw.iter().all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\') {
+            out.reserve(raw.len() + 2);
+            out.push(b'"');
+            out.extend_from_slice(raw);
+            out.push(b'"');
+        } else if crate::simd::is_ascii_simd(raw) {
             write_escaped_ascii(out, raw);
         } else {
             *all_ascii = false;
@@ -720,6 +737,35 @@ fn write_json_primitive(vm: &Vm, val: Value, out: &mut Vec<u8>, all_ascii: &mut 
     false
 }
 
+enum PlainContainer {
+    Array(CellHeader),
+    Object(CachedShape),
+}
+
+// @ref LLP 0008#12-targeted-rust-native-optimizations — both walkers require the same toJSON proof.
+#[inline(always)]
+fn plain_container(vm: &Vm, ptr: HeapPtr32, ctx: &mut FastStringifyCtx) -> Option<PlainContainer> {
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    match hdr.kind()? {
+        CellKind::Object if !ctx.obj_proto_has_to_json => {
+            let proto = unsafe { (*(raw as *const ObjectCell)).proto };
+            if proto != vm.roots.intrinsics.object_proto {
+                return None;
+            }
+            let shape = ctx.get_or_build_shape(vm, hdr.extra);
+            matches!(shape, CachedShape::Ready { has_own_to_json: false, .. })
+                .then_some(PlainContainer::Object(shape))
+        }
+        CellKind::Array if !ctx.arr_proto_has_to_json => {
+            let arr = unsafe { &*(raw as *const ArrayCell) };
+            (arr.proto == vm.roots.intrinsics.array_proto && arr.props.is_null())
+                .then_some(PlainContainer::Array(hdr))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn stringify_val_fast(
     vm: &mut Vm,
     val: Value,
@@ -751,40 +797,11 @@ pub(super) fn stringify_val_fast(
 
     // Prototype-validated fast-skip of `apply_to_json` for plain objects and plain arrays.
     ctx.ensure_proto_fresh(vm);
-    let ptr0 = val.as_ptr().unwrap();
-    let raw0 = vm.heap.ptr_to_raw(ptr0);
-    let hdr0 = unsafe { *(raw0 as *const CellHeader) };
     let mut cached = CachedShape::Unknown;
-    let skip_to_json = match hdr0.kind() {
-        Some(CellKind::Object) => {
-            let proto = unsafe { (*(raw0 as *const ObjectCell)).proto };
-            if proto == vm.roots.intrinsics.object_proto && !ctx.obj_proto_has_to_json {
-                cached = ctx.get_or_build_shape(vm, hdr0.extra);
-                matches!(
-                    cached,
-                    CachedShape::Ready {
-                        has_own_to_json: false,
-                        ..
-                    }
-                )
-            } else {
-                false
-            }
+    let val = if let Some(plain) = plain_container(vm, val.as_ptr().unwrap(), ctx) {
+        if let PlainContainer::Object(shape) = plain {
+            cached = shape;
         }
-        Some(CellKind::Array) => {
-            let arr = unsafe { &*(raw0 as *const ArrayCell) };
-            arr.proto == vm.roots.intrinsics.array_proto
-                && !ctx.arr_proto_has_to_json
-                && arr.props.is_null()
-        }
-        Some(CellKind::Closure | CellKind::NativeFn) => {
-            // Functions still might have a custom toJSON, so do not skip.
-            false
-        }
-        _ => false,
-    };
-
-    let val = if skip_to_json {
         val
     } else {
         let converted = apply_to_json(vm, val, key, ctx.a_to_json)?;
@@ -795,7 +812,6 @@ pub(super) fn stringify_val_fast(
             }
             return Ok(write_json_primitive(vm, converted, out, &mut ctx.all_ascii));
         }
-        cached = CachedShape::Unknown; // A callback may replace the object or change its shape.
         converted
     };
 
@@ -806,3 +822,68 @@ pub(super) fn stringify_val_fast(
 #[path = "json_stringify_obj.rs"]
 mod json_stringify_obj;
 use json_stringify_obj::{stringify_object_fast, stringify_prop_general};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::VmConfig;
+
+    #[test]
+    fn plain_walk_accepts_shared_children_and_detects_ancestors() {
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+        let source = r#"
+            const child = {z: "café", 7: -0, drop: undefined, x: [1.25, NaN, Infinity]};
+            globalThis.tree = [child, child, null, false, undefined];
+            const cycle = {head: child};
+            cycle.tail = cycle;
+            globalThis.looping = cycle;
+        "#;
+        vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+        let atom = vm.roots.atoms.intern("toJSON");
+        let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+        let mut out = vec![];
+        let mut parents = [HeapPtr32::NULL; 32];
+        let val = vm.get_global("tree");
+        assert!(json_stringify_obj::write_plain(&vm, val, &mut out, &mut ctx, &mut parents, 0));
+        assert!(!ctx.all_ascii);
+        let expected = r#"{"7":0,"z":"café","x":[1.25,null,null]}"#;
+        assert_eq!(String::from_utf8(out).unwrap(), format!("[{expected},{expected},null,false,null]"));
+        let cycle = vm.get_global("looping");
+        assert!(!json_stringify_obj::write_plain(&vm, cycle, &mut vec![], &mut ctx, &mut parents, 0));
+        assert!(json_stringify(&mut vm, cycle).is_err());
+    }
+
+    #[test]
+    fn plain_walk_restarts_before_observable_operations() {
+        let source = r#"
+            let calls = 0;
+            const tail = {value: 1};
+            const late = {get x() { calls++; tail.value++; return JSON.stringify([1]); }};
+            const hook = {toJSON(key) { calls++; return key; }};
+            const data = [{a: "é"}, late, tail, hook];
+            globalThis.encoded = JSON.stringify(data);
+            const hole = [1,,3];
+            Object.defineProperty(Array.prototype, "1", {
+                configurable: true, get() { calls++; return 42; }
+            });
+            globalThis.sparse = JSON.stringify(hole);
+            delete Array.prototype[1];
+            Object.prototype.toJSON = function(k) { calls++; return "inherited"; };
+            globalThis.inherited = JSON.stringify({ok:true});
+            delete Object.prototype.toJSON;
+            globalThis.count = calls;
+        "#;
+        let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+        vm.run_module(bytes).unwrap();
+        assert_eq!(vm.get_global("count").as_f64(), Some(4.0));
+        for (name, expected) in [
+            ("encoded", r#"[{"a":"é"},{"x":"[1]"},{"value":2},"3"]"#),
+            ("sparse", "[1,42,3]"),
+            ("inherited", r#""inherited""#),
+        ] {
+            let value = vm.get_global(name);
+            assert_eq!(vm.format_value(value), expected);
+        }
+    }
+}
