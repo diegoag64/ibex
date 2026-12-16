@@ -1196,14 +1196,42 @@ int ibex_try_iter_next_closure_fast(
     return done ? 2 : 1;
 }
 
+extern int32_t ibex_slow_begin_proxy_apply(VmState *vm, uint64_t proxy, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out) IBEX_COLD;
+
+/* Push the frame of `call` = trap, handler, target, thisArgument, argumentsList. */
+static void push_trap_frame(
+    VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst,
+    uint32_t fn_id, const uint64_t call[5], CallFrame **out_nxt, const uint8_t **out_code
+) {
+    const FuncExecMeta *fm = &vm->funcs[fn_id];
+    uint16_t nregs = fm->num_regs;
+    uint16_t fregs = (nregs < 3u) ? 3u : nregs;
+    CallFrame *nxt = fp + 1;
+    uint64_t *new_regs = regs + fp->num_regs;
+    memcpy(new_regs, call + 2, 3u * sizeof *call);
+    if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
+    nxt->saved_ip = ret_ip;
+    nxt->saved_regs = regs;
+    nxt->saved_ics = ics;
+    nxt->regs = new_regs;
+    nxt->closure = call[0];
+    nxt->this_val = call[1];
+    uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+    memcpy(&nxt->fn_id, &fmeta, 8);
+    nxt->argc = 3u;
+    nxt->mod_id = vm->cur_module_id;
+    *out_nxt = nxt;
+    *out_code = fm->code;
+}
+
 /*
  * Pure-C `CELL_PROXY` `[[Call]]` (`apply` trap) frame pusher (`L_call_native_slow` & AOT).
  * Handles callable Proxies whose handler shape has a cached own data `"apply"` closure slot
  * in `vm->by_val_get` under raw sentinel `0xFFFF_FFFB`.
  * Allocates the `argumentsList` PackedValues `ArrayCell` directly in the nursery (0 Rust FFI!).
- * Returns 1 if a frame was pushed to `*out_nxt`/`*out_code`, 0 to bail to `ibex_slow_call_native`.
+ * Returns 1 if a frame was pushed to `*out_nxt`/`*out_code`, 0 to bail without side effects.
  */
-int ibex_try_push_proxy_apply_frame(
+static int try_push_proxy_apply_frame(
     VmState *vm,
     uint8_t *cage,
     CallFrame *fp,
@@ -1294,23 +1322,30 @@ int ibex_try_push_proxy_apply_frame(
     uint64_t aw2 = ((uint64_t)vm->empty_shape_id) << 32;
     memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
 
-    new_regs[0] = PTAG_OBJECT | (uint64_t)target;
-    new_regs[1] = this_v;
-    new_regs[2] = PTAG_OBJECT | (uint64_t)arr_off;
-    if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
+    uint64_t call[5] = { PTAG_OBJECT | (uint64_t)trap_off, PTAG_OBJECT | (uint64_t)handler,
+                         PTAG_OBJECT | (uint64_t)target, this_v, PTAG_OBJECT | (uint64_t)arr_off };
+    push_trap_frame(vm, fp, regs, ics, ret_ip, dst, fn_id, call, out_nxt, out_code);
+    return 1;
+}
 
-    nxt->saved_ip = ret_ip;
-    nxt->saved_regs = regs;
-    nxt->saved_ics = ics;
-    nxt->regs = new_regs;
-    nxt->closure = PTAG_OBJECT | (uint64_t)trap_off;
-    nxt->this_val = PTAG_OBJECT | (uint64_t)handler;
-    uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
-    memcpy(&nxt->fn_id, &fmeta, 8);
-    nxt->argc = 3u;
-    nxt->mod_id = cl_mod;
-    *out_nxt = nxt;
-    *out_code = fm->code;
+/*
+ * Begin a call instruction whose callee is a Proxy. Returns 1 if the `apply` trap's frame was
+ * pushed and 2 if the call is over, with its status in `vm->status` and its result in `*out_res`.
+ * The caller must publish `vm->fp`, `vm->cur_ip` and its fuel first, and reload them afterwards.
+ * @ref LLP 0001#8 — a cached and an uncached trap are entered, charged and resumed alike
+ */
+int ibex_begin_proxy_call(
+    VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst,
+    uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_res
+) {
+    if (try_push_proxy_apply_frame(vm, vm->cage_base, fp, regs, ics, ret_ip, dst, proxy_v, this_v, call_args, call_argc, out_nxt, out_code)) return 1;
+    uint64_t call[5];
+    if (ibex_slow_begin_proxy_apply(vm, proxy_v, this_v, call_args, call_argc, call) != 1) {
+        *out_res = call[0];
+        return 2;
+    }
+    push_trap_frame(vm, fp, regs, ics, ret_ip, dst, rd_u32(vm->cage_base + (uint32_t)call[0] + 4), call, out_nxt, out_code);
     return 1;
 }
 

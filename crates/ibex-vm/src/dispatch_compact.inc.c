@@ -112,6 +112,19 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
             } else if (nbid != BID_INVOKE_EXTERNAL_NATIVE && argc <= 3u) {
                 if (ibex_try_call_native_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
             }
+        } else if (kind == CELL_PROXY) {
+            uint64_t ab[2] = { a0, a1 };
+            CallFrame *nxt = NULL;
+            const uint8_t *code = NULL;
+            vm->fp = fp;
+            vm->cur_ip = fm->code + pc;
+            if (ibex_begin_proxy_call(vm, fp, fp->regs, fm->ics, fm->code + post_pc, dst, cv, tv,
+                                      reg_args ? ab : args, argc, &nxt, &code, out_ret) == 2) return vm->status;
+            if (__builtin_expect(vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {
+                (void)ibex_slow_stack_overflow(vm);
+                return DISPATCH_THROW;
+            }
+            return aot_enter_compact_frame(vm, fp, fm, pc, nxt, &vm->funcs[nxt->fn_id], out_ret);
         }
     }
     uint64_t ab[2] = { a0, a1 };
@@ -389,6 +402,16 @@ int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, ui
     uint32_t pc = AOT_SITE_PC(site);
     return aot_compact_call_finish(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
         cv, tv, ETAG_UNDEFINED, ETAG_UNDEFINED, args, AOT_SITE_X(site), AOT_SITE_DST(site), 0, 0, out_ret);
+}
+
+/* The last resort of an inline call site, which already tried closures and native leaves. Only a
+ * Proxy needs the site, to push its trap's frame. */
+int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
+    const uint64_t *args, uint64_t site, uint64_t *out_ret) {
+    if ((cv & PTAG_MASK) == PTAG_OBJECT && vm->cage_base[(uint32_t)cv] == CELL_PROXY)
+        return ibex_aot_compact_call_noleaf(vm, fp, cv, tv, args, site, out_ret);
+    *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, args, AOT_SITE_X(site));
+    return vm->status;
 }
 
 int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,

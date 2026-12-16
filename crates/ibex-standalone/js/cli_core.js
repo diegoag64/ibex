@@ -536,25 +536,80 @@ export function init(host) {
   };
 
   // --- process (with live streaming stdin, real TTY size, refreshed osInfo) ---
-  const envObj = {};
   let osInfo = host.osInfo();
 
-  // Windows drive directories are readable as process.env["=C:"] but must
-  // stay out of the environment enumerated for child processes.
-  function setDriveDirectory(key, value) {
-    Object.defineProperty(envObj, key, { value, writable: true, configurable: true, enumerable: false });
-  }
-  function loadEnv() {
-    for (const k of Object.getOwnPropertyNames(envObj)) delete envObj[k];
-    const pairs = host.getEnvPairs();
-    for (let i = 0; i < pairs.length; i += 2) {
-      const key = pairs[i];
-      if (osInfo.platform === "win32" && /^=[a-z]:$/i.test(key)) {
-        setDriveDirectory(key.toUpperCase(), pairs[i + 1]);
-      } else {
-        envObj[key] = pairs[i + 1];
+  // A snapshot can retain references to process.env across a change of platform.
+  // Keep the proxy stable and rebuild the spelling index from the runtime host.
+  const envValues = {};
+  let envNames;
+  let envChanged;
+  // JS uppercasing can merge distinct Windows names (for example sharp S and SS).
+  const asciiName = /^[\x00-\x7f]*$/;
+  function envKey(key) {
+    if (!envNames || typeof key !== "string") return key;
+    if (asciiName.test(key)) return envNames.get(key.toUpperCase()) ?? key;
+    if (Object.hasOwn(envValues, key)) return key;
+    for (const name of Object.getOwnPropertyNames(envValues)) {
+      if (name.length === key.length && !asciiName.test(name) && host.envNamesEqual(name, key)) {
+        return name;
       }
     }
+    return key;
+  }
+
+  function putEnv(key, value) {
+    const name = envKey(key);
+    // Windows drive directories such as "=C:" are hidden from child env lists.
+    const enumerable = !envNames || !name.startsWith("=");
+    Object.defineProperty(envValues, name, {
+      value, writable: true, enumerable, configurable: true,
+    });
+    if (envNames && asciiName.test(name)) envNames.set(name.toUpperCase(), name);
+  }
+
+  function setEnv(key, value) {
+    if (typeof key === "symbol" || typeof value === "symbol") {
+      throw new TypeError("Cannot convert a Symbol value to a string");
+    }
+    // Invalid names must not poison the environment passed to the next child.
+    if (!key || key.includes("=") || key.includes("\0")) return true;
+    const text = String(value);
+    const end = text.indexOf("\0");
+    putEnv(key, end < 0 ? text : text.slice(0, end));
+    envChanged = true;
+    return true;
+  }
+
+  const envObj = new Proxy(envValues, {
+    get(target, key) { return target[envKey(key)]; },
+    has(target, key) { return envKey(key) in target; },
+    getOwnPropertyDescriptor(target, key) {
+      return Object.getOwnPropertyDescriptor(target, envKey(key));
+    },
+    set(target, key, value) {
+      return setEnv(key, value);
+    },
+    defineProperty(target, key, desc) {
+      if (!desc.writable || !desc.enumerable || !desc.configurable || !("value" in desc)) {
+        throw new TypeError("process.env requires a writable, enumerable, configurable data property");
+      }
+      return setEnv(key, desc.value);
+    },
+    deleteProperty(target, key) {
+      const name = envKey(key);
+      if (!delete target[name]) return false;
+      if (envNames && typeof key === "string" && asciiName.test(key)) envNames.delete(key.toUpperCase());
+      envChanged = true;
+      return true;
+    },
+  });
+
+  function loadEnv() {
+    for (const k of Object.getOwnPropertyNames(envValues)) delete envValues[k];
+    envNames = osInfo.platform === "win32" ? new Map() : null;
+    const pairs = host.getEnvPairs();
+    for (let i = 0; i < pairs.length; i += 2) putEnv(pairs[i], pairs[i + 1]);
+    envChanged = false;
   }
   loadEnv();
 
@@ -590,16 +645,25 @@ export function init(host) {
   stdinStream.unref = function () { if (stdinRefed) { stdinRefed = false; host.stdinSetRef(false); } return this; };
   stdinStream.isRaw = false;
   stdinStream.setRawMode = function (mode) {
-    this.isRaw = !!host.stdinSetRawMode(!!mode);
+    this.isRaw = osInfo.platform === "win32" && globalThis.__ibex_snapshotting
+      ? !!mode : !!host.stdinSetRawMode(!!mode);
     return this;
   };
 
+  function windowSize(stream) {
+    if (osInfo.platform === "win32") {
+      const sz = host.ttySize();
+      stream.columns = sz.columns;
+      stream.rows = sz.rows;
+    }
+    return [stream.columns, stream.rows];
+  }
   const ttySz = host.ttySize();
   const stdoutStream = new Writable();
   stdoutStream.isTTY = host.isTty(1);
   stdoutStream.columns = ttySz.columns;
   stdoutStream.rows = ttySz.rows;
-  stdoutStream.getWindowSize = () => [stdoutStream.columns, stdoutStream.rows];
+  stdoutStream.getWindowSize = () => windowSize(stdoutStream);
   stdoutStream.write = function (chunk, enc, cb) {
     const bytes = typeof chunk === "string" ? toUtf8Bytes(chunk) : Buffer.from(chunk);
     host.stdoutWrite(bytes);
@@ -612,7 +676,7 @@ export function init(host) {
   stderrStream.isTTY = host.isTty(2);
   stderrStream.columns = ttySz.columns;
   stderrStream.rows = ttySz.rows;
-  stderrStream.getWindowSize = () => [stderrStream.columns, stderrStream.rows];
+  stderrStream.getWindowSize = () => windowSize(stderrStream);
   stderrStream.write = function (chunk, enc, cb) {
     const bytes = typeof chunk === "string" ? toUtf8Bytes(chunk) : Buffer.from(chunk);
     host.stderrWrite(bytes);
@@ -695,7 +759,7 @@ export function init(host) {
     host.chdir(expandDrivePath(String(dir)));
     if (osInfo.platform !== "win32") return;
     const cwd = host.cwd();
-    if (/^[a-z]:/i.test(cwd)) setDriveDirectory("=" + cwd.slice(0, 2).toUpperCase(), cwd);
+    if (/^[a-z]:/i.test(cwd)) putEnv("=" + cwd.slice(0, 2).toUpperCase(), cwd);
   };
   proc.uptime = () => host.hrTimeNs() / 1e9;
   proc.memoryUsage = () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
@@ -778,6 +842,7 @@ export function init(host) {
   function refreshRuntime() {
     osInfo = host.osInfo();
     loadEnv();
+    proc.env = envObj;
     proc.argv = host.getArgv();
     proc.argv0 = proc.argv[0] || "ibex";
     proc.execPath = proc.argv[0] || "ibex";
@@ -791,6 +856,10 @@ export function init(host) {
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
     stderrStream.isTTY = host.isTty(2); stderrStream.columns = sz.columns; stderrStream.rows = sz.rows;
+    if (osInfo.platform === "win32") {
+      if (stdinStream.isRaw) stdinStream.setRawMode(true);
+      if (stdoutStream.isTTY || stderrStream.isTTY) syncSigwinchWatch();
+    }
     stdinStarted = false;
     stdinRefed = false;
     stdinStream._ended = false;
@@ -824,7 +893,14 @@ export function init(host) {
   const handle = {
     onTimer, onStdinChunk, onStdinEof, onChildEvent, onSignal, onBeforeExit, onExit,
     refreshRuntime, getExitCode,
-    _ctx: { Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, getOsInfo: () => osInfo, expandDrivePath, activeChildren, modules },
+    _ctx: {
+      Buffer, EventEmitter, Stream, Readable, Writable, proc, normEnc, expandDrivePath, activeChildren, modules,
+      getOsInfo: () => osInfo,
+      changedEnv() {
+        if (proc.env !== envObj) return proc.env;
+        return envChanged ? envValues : null;
+      },
+    },
   };
   globalThis.__ibex_cli_handle = handle;
   return handle;

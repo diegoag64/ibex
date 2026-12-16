@@ -210,12 +210,12 @@ impl Heap {
         }
     }
 
-    // SAFETY: scan is the next four-slot record in the Cheney queue.
+    // @ref LLP 0028.001#2.2 — read-ahead already checked RECORD_META.
+    // The queued object keeps its layout while its children move.
     #[inline(never)]
-    unsafe fn mixed_record(&mut self, scan: u32, status: &mut u8) {
-        let base = self.cage_base();
+    unsafe fn mixed_record(&mut self, p: *mut u8, status: &mut u8) {
         let mut evac = MinorEvac::new(self, status);
-        unsafe { scan_cell_pointers_with(base, HeapPtr32::new(scan), &mut evac) };
+        unsafe { crate::gc_telemetry::scan_object_slots(p, 4, &mut evac) };
     }
 
     #[inline(never)]
@@ -300,11 +300,13 @@ impl Heap {
             let ptr = unsafe { base.add(scan as usize).cast::<ObjectCell>() };
             let obj = unsafe { &*ptr };
             let [a, b, c, d] = unsafe { &mut *ptr.add(1).cast::<[SmallValue; 4]>() };
-            // Both trailing offsets are below the nursery if their union is.
-            if !obj.overflow.is_null() || self.is_nursery(obj.proto) || (c.0 | d.0) >= start {
+            // @ref LLP 0028.001#2.2 — clearing the tag cannot cross an
+            // aligned nursery bound. An in-range immediate just takes the visitor.
+            let young_tail = (c.0.wrapping_sub(start) < size) | (d.0.wrapping_sub(start) < size);
+            if !obj.overflow.is_null() || self.is_nursery(obj.proto) || young_tail {
                 self.old_ptr = top;
                 if BATCH {
-                    unsafe { self.mixed_record(scan, status) };
+                    unsafe { self.mixed_record(ptr.cast(), status) };
                 } else {
                     let mut evac = MinorEvac::new(self, status);
                     unsafe { scan_cell_pointers_with(base, HeapPtr32::new(scan), &mut evac) };
@@ -558,6 +560,51 @@ mod tests {
             let child = heap.ptr_to_raw(ptr).cast::<ObjectCell>();
             assert_eq!(unsafe { (*child).header.extra }, id);
         }
+    }
+
+    #[test]
+    fn record_scan_distinguishes_old_and_young_trailing_slots() {
+        let mut heap = Heap::new(8 << 20).unwrap();
+        heap.gc_stress = false;
+        let young = record(&mut heap, [SmallValue::NULL; 4], 1);
+        let anchor = record(&mut heap, [SmallValue::NULL; 4], 2);
+        let old = SmallValue::from_object(heap.evacuate_cell(anchor).unwrap());
+        let edge = SmallValue::from_object(young);
+        let int = SmallValue::from_smi((young.raw() / 8) as i32).unwrap();
+        let roots = [[edge, old, old, old], [old, old, int, edge], [old, old, edge, old]]
+            .map(|slots| record(&mut heap, slots, 3))
+            .map(|p| heap.evacuate_cell(p).unwrap());
+        let moved = SmallValue::from_object(HeapPtr32::new(heap.old_ptr));
+        let mut status = GC_STATUS_OK;
+        // SAFETY: the three promoted parents are consecutive four-slot records.
+        let end = unsafe { heap.scan_records(roots[0].raw(), &mut status) };
+        assert_eq!((status, end), (GC_STATUS_OK, moved.0 + object_size(4) as u32));
+        let slots = roots.map(|p| unsafe {
+            *heap.ptr_to_raw(p).cast::<ObjectCell>().add(1).cast::<[SmallValue; 4]>()
+        });
+        assert_eq!(slots[0], [moved, old, old, old]);
+        assert_eq!(slots[1], [old, old, int, moved]);
+        assert_eq!(slots[2], [old, old, moved, old]);
+    }
+
+    #[test]
+    fn mixed_record_oom_stops_before_a_forwarded_tail_alias() {
+        let mut heap = Heap::new(8 << 20).unwrap();
+        heap.gc_stress = false;
+        let [a, b] = [1, 2].map(|id| record(&mut heap, [SmallValue::NULL; 4], id));
+        let root = record(&mut heap, [a, a, b, a].map(SmallValue::from_object), 3);
+        let dst = heap.evacuate_cell(root).unwrap();
+        let copy = heap.old_ptr;
+        heap.old_limit = copy + object_size(4) as u32;
+        let mut status = GC_STATUS_OK;
+        // SAFETY: dst is the first promoted four-slot object in the queue.
+        let stop = unsafe { heap.scan_records(dst.raw(), &mut status) };
+        assert_eq!((stop, status), (dst.raw(), GC_STATUS_OOM));
+        assert_eq!(heap.old_ptr, heap.old_limit);
+        let obj = heap.ptr_to_raw(dst).cast::<ObjectCell>();
+        let slots = unsafe { *obj.add(1).cast::<[SmallValue; 4]>() };
+        // Slot two cannot be promoted. Even the alias after it must stay untouched.
+        assert_eq!(slots.map(|v| v.0), [copy, copy, b.raw(), a.raw()]);
     }
 
     #[test]

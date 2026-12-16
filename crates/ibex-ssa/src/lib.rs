@@ -148,6 +148,7 @@ fn compile_with_layout(
         let mut lir = lir;
         if let Some((vm, module)) = _live {
             lir.memory_tags = std::env::var_os("IBEX_JIT_NO_MEMORY_TAGS").is_none();
+            lir.defer_ta_cache = std::env::var_os("IBEX_JIT_NO_DEFER_TA").is_none();
             lir.fractional_remainder = hir.insts.iter().any(|i| {
                 !i.dead && matches!(i.op, hir::HirOp::F64Bin { op: hir::NumBinOp::Mod, .. })
             }) && std::env::var_os("IBEX_JIT_NO_FRACTIONAL_REMAINDER").is_none();

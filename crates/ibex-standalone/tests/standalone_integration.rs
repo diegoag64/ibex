@@ -118,6 +118,9 @@ try {{
     assert_eq!(released.0, "read");
 }
 
+#[path = "standalone_integration/process_env.rs"]
+mod process_env;
+
 #[test]
 fn windows_file_urls_resolve_from_the_drive_or_share_root() {
     // Load the actual shim in Ibex with a Windows cwd, including on Unix CI.
@@ -151,6 +154,10 @@ globalThis.__test_out = "ok";
     assert_eq!(code, 0);
     assert_eq!(out, "ok");
 }
+
+#[cfg(windows)]
+#[path = "standalone_integration/child_process.rs"]
+mod child_process;
 
 #[test]
 fn snapshot_binds_path_imports_for_the_target() {
@@ -420,7 +427,7 @@ const rlLines = [];
 const rl = readline.createInterface({{ input: Readable.from(["first\nsecond\nthird"]) }});
 rl.on("line", (l) => rlLines.push(l));
 
-const child = cp.spawn("cat", []);
+const child = cp.spawn({ibex:?}, ["-e", "import fs from 'node:fs'; process.stdout.write(fs.readFileSync(0));"]);
 let childOut = "";
 child.stdout.setEncoding("utf8");
 child.stdout.on("data", (d) => {{ childOut += d; }});
@@ -457,6 +464,7 @@ Promise.all([
   fs.rmSync(dir, {{ recursive: true, force: true }});
 }});
 "#,
+        ibex = env!("CARGO_BIN_EXE_ibex"),
         missing_path = sample.to_string_lossy(),
         tmp_prefix = tmp.join("sub-").to_string_lossy(),
     );

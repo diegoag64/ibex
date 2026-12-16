@@ -3,6 +3,7 @@ use super::*;
 
 #[cfg(test)]
 thread_local! {
+    static SIGN_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
@@ -146,17 +147,24 @@ pub(super) fn false_target(
     Some(labels[body.binary_search_by_key(&target, |d| d.pc).ok()?])
 }
 
-// @ref LLP 0032.003#2.3 — the first load can be a loop header. Read its
-// current mirror on every visit and replay from the load on a type miss.
+pub(super) enum FreshValue {
+    Mirror(i32),
+    // SCR0 holds the source register. The cell and mirror are untouched.
+    Store { cell: u8, slot: i32 },
+}
+
+// @ref LLP 0032.003#2.3 — a store may supply the initial comparison.
+// A separate entry at the load always reads the current mirror. Return
+// the first instruction still needing code, including such a load.
 pub(super) fn compare_fresh(
     a: &mut X64Asm<'_>,
     body: &[DecodedInst],
     labels: &[Label],
     i: usize,
-    slot: i32,
+    source: FreshValue,
     miss: Label,
 ) -> Option<usize> {
-    let Op::LoadCell { dst, .. } = body[i].op else {
+    let Op::LoadCell { dst, cell } = body.get(i)?.op else {
         return None;
     };
     let zero = matches!(body.get(i + 1)?.op, Op::LoadZero(_));
@@ -182,6 +190,45 @@ pub(super) fn compare_fresh(
         return None;
     }
     let target = false_target(body, labels, j, dst)?;
+    let slot = match source {
+        FreshValue::Mirror(slot) => slot,
+        FreshValue::Store { cell: saved, slot } => {
+            if !zero
+                || saved != cell
+                || j + 2 >= body.len()
+                || std::env::var_os("IBEX_JIT_NO_PACKED_HANDOFF").is_some()
+                || std::env::var_os("IBEX_JIT_NO_STORE_SIGN").is_some()
+            {
+                return None;
+            }
+            // @ref LLP 0032.001#2.3 — only exact signed 29-bit values
+            // survive the round trip, so the packed sign is sufficient.
+            // Miss at the store before changing the cell or its mirror.
+            #[cfg(test)]
+            {
+                SIGN_STORE.set(true);
+                EMITTED.set(EMITTED.get() | 8 | 16);
+            }
+            a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
+            a.cmp_rr(SCR0, SCR1);
+            a.jcc(Cc::Ae, miss);
+            crate::arch::x86_64_vm_stubs::pack_number(a, SCR3, miss);
+            a.mov_mr64(Gpr::Rsp, slot, SCR0);
+            a.mov_rm32(SCR1, REGS, offset(cell));
+            a.mov_mr32_sib(R_CAGE, SCR1, 1, UPVAL_OFF_VALUE as i32, SCR3);
+            a.xor32_rr(SCR0, SCR0);
+            a.mov_mr64(REGS, offset(y), SCR0);
+            a.test32_rr(SCR3, SCR3);
+            branch_compare(a, dst, target, Cc::L);
+            if body.iter().any(|d| d.op.jump_target() == Some(body[i].pc)) {
+                // A backedge reloads the current mirror. Only the initial
+                // store can skip the ordinary comparison.
+                a.jmp(labels[j + 2]);
+                return Some(i);
+            }
+            return Some(j + 2);
+        }
+    };
     #[cfg(test)]
     EMITTED.set(EMITTED.get() | if zero { 16 } else { 32 });
     a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
@@ -222,26 +269,30 @@ pub(super) fn compare(
 fn finish_compare(a: &mut X64Asm<'_>, dst: u8, target: Option<Label>) {
     a.ucomisd(F_SCR0, F_SCR1);
     if let Some(target) = target {
-        #[cfg(test)]
-        EMITTED.set(EMITTED.get() | 2);
-        // CF also covers unordered comparisons. Both successors may
-        // need the boolean for a later operation or for recovery.
-        let fail = a.buf.new_label();
-        a.jcc(Cc::B, fail);
-        a.mov_ri64(SCR0, VAL_ETAG_TRUE);
-        a.mov_mr64(REGS, offset(dst), SCR0);
-        a.buf.set_section(Section::Far);
-        a.buf.bind(fail);
-        a.mov_ri64(SCR0, VAL_ETAG_FALSE);
-        a.mov_mr64(REGS, offset(dst), SCR0);
-        a.jmp(target);
-        a.buf.set_section(Section::Hot);
+        // CF also covers unordered comparisons.
+        branch_compare(a, dst, target, Cc::B);
     } else {
         a.setcc(Cc::Ae, SCR0);
         a.mov_ri64(SCR1, VAL_ETAG_FALSE);
         a.or_rr(SCR0, SCR1);
         a.mov_mr64(REGS, offset(dst), SCR0);
     }
+}
+
+// Both successors can observe the boolean, including on recovery.
+fn branch_compare(a: &mut X64Asm<'_>, dst: u8, target: Label, condition: Cc) {
+    #[cfg(test)]
+    EMITTED.set(EMITTED.get() | 2);
+    let fail = a.buf.new_label();
+    a.jcc(condition, fail);
+    a.mov_ri64(SCR0, VAL_ETAG_TRUE);
+    a.mov_mr64(REGS, offset(dst), SCR0);
+    a.buf.set_section(Section::Far);
+    a.buf.bind(fail);
+    a.mov_ri64(SCR0, VAL_ETAG_FALSE);
+    a.mov_mr64(REGS, offset(dst), SCR0);
+    a.jmp(target);
+    a.buf.set_section(Section::Hot);
 }
 
 #[cfg(test)]
@@ -310,4 +361,68 @@ fn captured_offsets_keep_guest_keys_and_both_comparison_results() {
             3 | (u8::from(store) << 2) | (u8::from(packed) << 3) | if compare { 48 } else { 0 }
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stored_sign_keeps_loop_reloads_and_observable_coercions() {
+    SIGN_STORE.set(false);
+    super::super::tests::compare_refill(
+        r#"
+        function bind(items, weight, context) {
+          return function scan(index, extra) {
+            var next, value;
+            while (true) {
+              if (index >= 0) {
+                if (index >= weight) {
+                  index = items[index];
+                  continue;
+                }
+                value = items[0];
+              } else value = items[1];
+              next = function(x, y) {
+                return [value, index, next, x, y, context];
+              };
+              return next(value, extra, extra, extra, extra);
+            }
+          };
+        }
+        const items = ["positive","negative",1,-1,3];
+        const scan = bind(items, 2, {});
+        const saved = scan(2,7)[2];
+        for (let i=0; i<24; i++) {
+          const r = scan(i%6-1,i);
+          print(r[0],r[1],r[2]===saved);
+        }
+        const plain = bind(items,Infinity,{});
+        for (const v of [-268435456,268435455,-268435457,268435456,0,-0,NaN,-Infinity,0.5,-0.5,"2"]) {
+          const r = plain(v,0);
+          print(r[0],Object.is(r[1],v));
+        }
+        let hits = 0;
+        const obj = {valueOf(){++hits;return -5}};
+        items[2] = obj;
+        print(scan(2,3)[1]===obj,scan(obj,3)[1]===obj,hits);
+        items[2] = -0;
+        print(1/scan(2,3)[1]);
+        try {scan({valueOf(){++hits;throw 5}},1)} catch(e) {print(e,hits)}
+        print(saved(0,0)[1]);
+        "#,
+        None,
+        2,
+        0,
+    );
+    let enabled = [
+        "IBEX_JIT_NO_BASELINE",
+        "IBEX_JIT_NO_REGIONS",
+        "IBEX_JIT_NO_POP_CELLS",
+        "IBEX_JIT_NO_CELL_INDEX",
+        "IBEX_JIT_NO_CAPTURE_REGION",
+        "IBEX_JIT_NO_PACKED_HANDOFF",
+        "IBEX_JIT_NO_CELL_COMPARE",
+        "IBEX_JIT_NO_STORE_SIGN",
+    ]
+    .iter()
+    .all(|flag| std::env::var_os(flag).is_none());
+    assert_eq!(SIGN_STORE.get(), enabled);
 }

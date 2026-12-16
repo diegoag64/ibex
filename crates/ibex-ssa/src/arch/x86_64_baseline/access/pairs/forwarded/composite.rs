@@ -407,8 +407,7 @@ impl Composite {
         a.mov_rm64(SCR2, R_VM, VM_OFF_JIT_FNS as i32);
         a.mov_rm64(SCR3, R_VM, VM_OFF_JIT_HOTNESS as i32);
         for reg in [SCR2, SCR3] {
-            a.test_rr(reg, reg);
-            a.jcc(Cc::E, miss);
+            a.check_record_table(reg, miss);
         }
         let [left, right] = self.leaves;
         let ids = [self.id, left.method.id, right.method.id, self.join.id];

@@ -17,6 +17,7 @@ mod leaf_link;
 mod literal;
 pub mod loop_opt;
 pub mod loop_opt_call;
+mod loop_opt_grid;
 pub mod loop_opt_int;
 mod loop_opt_str;
 mod loop_opt_typed;
