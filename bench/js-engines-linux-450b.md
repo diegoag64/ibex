@@ -206,6 +206,12 @@ The compiler generates a shorter loop for zero-argument `.values()` and `.entrie
 
 All timed application processes matched their expected output sequence. The assigned CPU and its sibling were at least 90% idle before 9 of 12 rounds on the 450b and 10 of 12 on the EPYC. The macOS comparisons used 24 rounds. [Individual measurements, executable and bytecode hashes, CPU observations and validation results](results-js-engines-linux-450b-followup.json)
 
+#### Follow-up with the JIT number formatter
+
+GitHub main subsequently changed number formatting in JIT sessions. We rebuilt that revision and compared it with the previous JIT and the ordinary interpreter using the same released compiler bytecode. The latest JIT delivered **1.465× (1.458–1.475)** the interpreter’s throughput across the 13 applications and 1.337× (1.331–1.346) across all 17 workloads. Relative to the previous JIT, it delivered 1.009× (1.005–1.015) and 1.011× (1.007–1.016), respectively. All 612 timed processes checked every iteration. CPU 4 and its SMT sibling were both at least 90% idle before 10 of the 12 rounds. [JIT change](https://github.com/expo/ibex/commit/01999208c4efe24955628a4e1e10e0abae4db7f2)
+
+On the same fixed-work RayTrace run, the new JIT delivered 0.983× (0.962–1.002) the previous JIT’s throughput and 0.975× (0.946–1.005) the archived merge’s throughput by process CPU time. All 108 launches validated the scene checksum. [Per-process timings and binary hashes](results-js-engines-linux-450b-followup.json)
+
 ### Compiler and post-link training on the same 13 applications
 
 Each cell compares two builds timed in the same 12 rounds. Every comparison kept all 13 applications out of training. The first two rows add the 26 canonical training workloads (32 runs) to the four library inputs for BOLT. Both sides use the same relocatable executable and fresh BOLT instrumentation. The last two rows change the C compiler and its profile tool from Clang 18.1.3 to 20.1.2, keeping the Rust compiler and LLVM 18 BOLT fixed.
