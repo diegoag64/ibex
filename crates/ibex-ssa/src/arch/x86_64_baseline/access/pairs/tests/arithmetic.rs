@@ -77,6 +77,7 @@ fn returning_record_region_preserves_nested_identity_and_replays_getters() {
     check(&grown, 8, &controls, |_| assert!(EMITTED_WHOLE_RECORDS.get()));
 }
 
+// @ref LLP 0032.002#2.4 — replay nonfinite arguments with each field's original default.
 #[test]
 fn arithmetic_call_rechecks_operands_constructor_and_method() {
     let src = r#"
@@ -98,6 +99,15 @@ fn arithmetic_call_rechecks_operands_constructor_and_method() {
         var box={arg:b};
         for (let i=0;i<80;i++) {
             if (sum(a,box)!==2.9*2 + 2.2*3 + 0.3*4) throw 1;
+        }
+        for (let key of ['x','y','z']) {
+            let old=b[key];
+            for (let n of [0,-0,NaN,Infinity,-Infinity,-1e-310,1e308]) {
+                b[key]=n;
+                let x=(a.x-b.x)||0, y=(a.y+b.y)||0, z=(a.z*b.z)||0;
+                if (!Object.is(sum(a,box), x*2+y*3+z*4)) throw 12;
+            }
+            b[key]=old;
         }
         var hits=0;
         ops.combine=function(x,y){++hits;return y};
@@ -532,6 +542,7 @@ fn composite_prefix_keeps_receiver_on_miss_and_respects_argument_effects() {
     check(src, 6, &controls, |_| assert!(EMITTED_FACTORY_PATH.get()));
 }
 
+// @ref LLP 0032.002#2.4 — recheck the initializer without repeating the callback.
 #[test]
 fn shared_checks_replay_the_correct_constructor_site() {
     use super::super::chains::EMITTED_LOCAL_CHECK;
@@ -561,6 +572,16 @@ fn shared_checks_replay_the_correct_constructor_site() {
         if(calls!==1 || last.x!==4.5 || v.x!==6.25) throw 2;
         v=pair(4.5,5.25,7,save);
         if(calls!==3 || last.x!==5.5 || v.x!==6.25) throw 3;
+        let reads=0, caught;
+        function makeGetter(v){
+            last=v;
+            Object.defineProperty(V.prototype,"init",{configurable:true,get(){
+                reads++;
+                throw 99;
+            }});
+        }
+        try { pair(6.5,2,9,makeGetter); } catch (e) { caught=e; }
+        if(caught!==99 || reads!==1 || calls!==4 || last.x!==7.5) throw 4;
     "#;
     EMITTED_LOCAL_CHECK.set(false);
     let controls = [
