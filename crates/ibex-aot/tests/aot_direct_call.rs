@@ -11,6 +11,8 @@ mod closure_guard;
 mod proxy_calls;
 #[path = "aot_direct_call/records.rs"]
 mod records;
+#[path = "aot_direct_call/fields.rs"]
+mod fields;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,
