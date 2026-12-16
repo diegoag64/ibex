@@ -627,17 +627,16 @@ pub(super) mod tests {
                 let mut outcome = vm.run_module_stepped(bc.clone()).unwrap();
                 let mut fuel = Vec::new();
                 while matches!(outcome, RunOutcome::OutOfFuel) {
+                    assert_eq!(vm.state.jit_depth, 0);
                     assert!(fuel.len() < 500);
                     fuel.push(vm.fuel_spent());
                     outcome = vm.resume_with_fuel(step.max(min_refill)).unwrap();
                 }
                 assert!(matches!(outcome, RunOutcome::Completed(_)));
+                assert_eq!(vm.state.jit_depth, 0);
                 fuel.push(vm.fuel_spent());
                 if jit && step == u64::MAX && let Some(retired) = retired {
-                    let table = vm.modules[0]
-                        .jit_loops
-                        .as_ref()
-                        .expect("expected compiled scan");
+                    let table = vm.modules[0].jit_loops.as_ref().expect("compiled scan");
                     let entry = table.iter().find(|region| region.header != 0).unwrap();
                     assert_eq!(entry.entry.is_none(), retired);
                     if retired {

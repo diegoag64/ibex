@@ -520,6 +520,46 @@ fn prepared_captures_decode_mixed_values_and_replay_overlapping_tail() {
 
 #[cfg(test)]
 #[test]
+fn prepared_captures_replay_only_the_last_of_three_groups() {
+    // @ref LLP 0032.002#2.1 — scan captures 19 slots. The group at 11
+    // overlaps the group at 8 and can reject its final slot.
+    super::super::tests::compare_refill(
+        r#"
+        function bind(items, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, tail) {
+            var scan; scan = function(x, y) {
+                var next, key, value;
+                key = x;
+                value = items[x];
+                next = function() {
+                    return [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, scan, key, value, tail];
+                };
+                return next;
+            };
+            return scan;
+        }
+        function call(scan, i) {
+            var fn;
+            for (var k = 0; k < 3; k++) fn = scan(k & 1, i);
+            return fn;
+        }
+        var items = [1, 0, {}], tails = [17, -0, Symbol("end"), 1.25];
+        for (var j = 0; j < 20; j++) {
+            var tail = tails[j & 3];
+            var scan = bind(items, "a", -2, 3n, 4, "e", -6, 7n, 8,
+                            -9, "j", 11, 12n, -13, "n", 15, 16n, tail);
+            var row = call(scan, j)();
+            print(row.slice(0, 16).join("|"), row[15] === 16n, row[16] === scan,
+                  row[17], row[18], Object.is(row[19], tail));
+        }
+        "#,
+        None,
+        2,
+        0,
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn paired_calls_keep_each_result_throw_and_changed_target() {
     EMITTED.set(false);
     super::super::tests::compare_refill(
