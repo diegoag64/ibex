@@ -826,7 +826,12 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let iterable = self.expr(&statement.right)?;
         self.reset_completion();
-        let (fast_arr, iterator, next, done) = if !self.is_resumable() {
+        // These zero-argument methods usually return iterators. An override still
+        // goes through the ordinary iterator protocol, including for array results.
+        let iterator_method = matches!(&statement.right, Expression::CallExpression(call)
+            if call.arguments.is_empty() && matches!(&call.callee, Expression::StaticMemberExpression(member)
+                if matches!(member.property.name.as_str(), "values" | "entries")));
+        let (fast_arr, iterator, next, done) = if !self.is_resumable() && !iterator_method {
             let is_fast = self.alloc()?;
             self.call_builtin(is_fast, crate::class::BUILTIN_IS_FAST_ARRAY, &[iterable])?;
             let idx = self.alloc()?;
@@ -901,7 +906,9 @@ impl<'a> Lower<'_, '_, 'a> {
             unlabeled_break: true,
         });
 
-        self.ir.bind(try_start);
+        if fast_arr.is_some() || spilled_iter.is_some() {
+            self.ir.bind(try_start);
+        }
         let step_mark = self.mark();
         let value = self.alloc()?;
         if let Some((_, idx, fast_step, slow_step)) = fast_arr {
@@ -926,8 +933,6 @@ impl<'a> Lower<'_, '_, 'a> {
                 let t_flag = self.alloc()?;
                 self.emit(Opcode::LoadTrue, &[t_flag]);
                 self.store_spill(done_s, t_flag)?;
-            } else {
-                self.emit(Opcode::LoadTrue, &[done]);
             }
             let (cur_iter, cur_next) = if let Some((iter_s, next_s, _)) = spilled_iter {
                 let i = self.alloc()?;
@@ -946,7 +951,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::LoadFalse, &[f_flag]);
                 self.store_spill(done_s, f_flag)?;
             } else {
-                self.emit(Opcode::LoadFalse, &[done]);
+                // An unspilled protocol loop only protects binding and the body.
+                self.ir.bind(try_start);
             }
         }
         match &statement.left {
