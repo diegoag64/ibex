@@ -1,0 +1,135 @@
+# JavaScript engines on the 450b
+
+December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
+
+The integrated JIT delivered **1.007× (0.991–1.025)** the throughput of main at the start of the run across the 17 workloads. It achieved **0.958× (0.915–0.999)** main’s score on standalone V8-v7 RayTrace.
+
+The eight-round follow-up included the Linux heap change that landed during the shootout. At main `ea7f7dde`, the JIT delivered **1.33×** interpreter throughput across all 17 workloads and 1.47× on the original 13 applications. Merging the RayTrace branch with that revision (`f21025df`) gave **0.999× (0.997–1.002)** that main revision’s JIT throughput on the 17 workloads and **1.012× (0.976–1.040)** its RayTrace score across eight additional rotations pinned to CPU 1, the original branch’s RayTrace setting. [Linux heap change](https://github.com/expo/ibex/commit/ea7f7dde74d46ac4cd4b86bc2de24141abddfb29)
+
+## Seven-engine comparison
+
+Relative throughput uses the 15 workloads that passed in every engine, with JIT-less V8 at 1.00×. The JIT gain column uses every workload that passed in both modes of that engine. Higher is faster. [Raw measurements and build hashes](results-js-engines-linux-450b.json)
+
+| Engine | Interpreter vs. JIT-less V8 | JIT vs. JIT-less V8 | JIT gain on paired passes (95% interval) | Coverage |
+| --- | ---: | ---: | --- | ---: |
+| Ibex | 1.42× | 1.90× | 1.34× (1.33–1.36×) | 17/17 |
+| V8 (Node) | 1.00× | 4.42× | 4.20× (4.06–4.33×) | 17/17 |
+| JavaScriptCore | 0.63× | 3.47× | 5.32× (5.05–5.54×) | 17/17 |
+| Hermes | 1.03× | 1.47× | 1.45× (1.42–1.48×) | 17/17 |
+| Brimstone | 0.54× | — | — | 17/17 |
+| QuickJS | 0.50× | — | — | 17/17 |
+| Chamois | 0.38× | — | — | 15/17 |
+
+Both Chamois invocations exited without a result on Prettier and the async SSE pipeline. The v0.4.0 x86-64 binary accepts `--jit` and executes its interpreter. The native emitter targets ARM64. [Chamois JIT implementation](https://github.com/tsapeta/chamois/blob/v0.4.0/Sources/CChamoisABI/JIT.c#L27-L60)
+
+## Ibex by workload
+
+Median milliseconds per iteration across ten fresh processes. The gain is the geometric mean of paired throughput ratios. Compilation counts come from a separate run with the same input and default JIT threshold.
+
+On the 13 original application workloads the JIT gain was 1.478× (1.459–1.496). On the four added libraries it was 0.988× (0.982–0.994).
+
+| Workload | Interpreter, ms | Integrated JIT, ms | Main JIT, ms | JIT gain | Compiled functions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| exact3-shop-page | 0.53 | 0.53 | 0.53 | 0.99× | 0 |
+| server-access-log | 1.22 | 1.21 | 1.23 | 1.02× | 0 |
+| server-position-feed | 2.89 | 2.79 | 2.82 | 1.01× | 1 |
+| react-tsx-native | 19.50 | 11.79 | 11.79 | 1.67× | 11 |
+| edge-api-hono | 12.75 | 12.95 | 12.73 | 0.96× | 2 |
+| graphql-engine | 70.50 | 49.58 | 50.25 | 1.36× | 99 |
+| react-dom-ssr | 62.88 | 36.44 | 36.31 | 1.72× | 24 |
+| search-etl-minisearch | 118.25 | 42.88 | 43.12 | 2.81× | 14 |
+| css-linter-postcss | 53.06 | 42.19 | 42.31 | 1.26× | 11 |
+| prettier-format-js | 179.38 | 120.50 | 121.12 | 1.48× | 69 |
+| async-sse-pipeline | 9.09 | 7.31 | 7.34 | 1.33× | 0 |
+| protocols-msgpack-xml-csv | 105.75 | 50.88 | 51.75 | 2.13× | 30 |
+| spatial-delaunay-rbush | 60.81 | 21.75 | 21.38 | 2.82× | 27 |
+| marked-readme | 2.75 | 2.81 | 2.80 | 0.98× | 3 |
+| mustache-catalog | 0.70 | 0.71 | 0.72 | 0.98× | 1 |
+| js-yaml-config | 2.31 | 2.15 | 2.18 | 1.08× | 0 |
+| pako-roundtrip | 6.00 | 6.48 | 6.58 | 0.92× | 36 |
+
+<details><summary>Interpreter timings by workload, median milliseconds per iteration</summary>
+
+| Workload | Ibex | V8 | JSC | Hermes | Brimstone | QuickJS | Chamois |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| exact3-shop-page | 0.53 | 1.04 | 1.55 | 1.17 | 2.61 | 2.04 | 3.82 |
+| server-access-log | 1.22 | 2.92 | 3.03 | 3.56 | 6.41 | 4.57 | 2.89 |
+| server-position-feed | 2.89 | 3.70 | 4.96 | 4.93 | 12.49 | 19.58 | 3.48 |
+| react-tsx-native | 19.50 | 27.46 | 43.92 | 26.42 | 65.58 | 62.42 | 46.17 |
+| edge-api-hono | 12.75 | 11.68 | 25.02 | 18.93 | 27.17 | 21.47 | 80.53 |
+| graphql-engine | 70.50 | 117.08 | 186.58 | 96.25 | 196.58 | 189.58 | 202.67 |
+| react-dom-ssr | 62.88 | 75.69 | 111.62 | 55.31 | 169.25 | 164.44 | 165.88 |
+| search-etl-minisearch | 118.25 | 224.75 | 347.12 | 198.25 | 504.88 | 370.38 | 910.38 |
+| css-linter-postcss | 53.06 | 71.69 | 110.56 | 59.50 | 115.06 | 117.69 | 124.75 |
+| prettier-format-js | 179.38 | 231.00 | 398.38 | 199.88 | 431.38 | 394.62 | — |
+| async-sse-pipeline | 9.09 | 9.31 | 17.31 | 36.47 | 27.22 | 32.53 | — |
+| protocols-msgpack-xml-csv | 105.75 | 152.12 | 223.75 | 133.88 | 253.12 | 240.62 | 239.12 |
+| spatial-delaunay-rbush | 60.81 | 106.75 | 110.62 | 62.44 | 127.69 | 120.81 | 109.75 |
+| marked-readme | 2.75 | 1.99 | 15.56 | 2.98 | 2.90 | 17.33 | 54.34 |
+| mustache-catalog | 0.70 | 0.98 | 1.31 | 1.08 | 1.64 | 1.77 | 1.80 |
+| js-yaml-config | 2.31 | 3.33 | 4.14 | 2.98 | 4.85 | 5.17 | 4.63 |
+| pako-roundtrip | 6.00 | 8.09 | 8.88 | 5.12 | 7.64 | 7.62 | 112.78 |
+
+</details>
+
+<details><summary>JIT timings by workload, median milliseconds per iteration</summary>
+
+| Workload | Ibex | V8 | JSC | Hermes |
+| --- | ---: | ---: | ---: | ---: |
+| exact3-shop-page | 0.53 | 0.63 | 0.78 | 0.91 |
+| server-access-log | 1.21 | 1.81 | 1.44 | 3.35 |
+| server-position-feed | 2.79 | 1.52 | 2.46 | 4.22 |
+| react-tsx-native | 11.79 | 8.12 | 8.79 | 18.96 |
+| edge-api-hono | 12.95 | 2.88 | 4.58 | 11.25 |
+| graphql-engine | 49.58 | 24.92 | 28.67 | 57.08 |
+| react-dom-ssr | 36.44 | 11.38 | 23.25 | 31.94 |
+| search-etl-minisearch | 42.88 | 40.38 | 37.50 | 151.38 |
+| css-linter-postcss | 42.19 | 16.31 | 16.25 | 38.06 |
+| prettier-format-js | 120.50 | 45.62 | 60.00 | 125.88 |
+| async-sse-pipeline | 7.31 | 5.56 | 6.66 | 21.50 |
+| protocols-msgpack-xml-csv | 50.88 | 21.88 | 28.62 | 84.12 |
+| spatial-delaunay-rbush | 21.75 | 9.44 | 7.56 | 36.81 |
+| marked-readme | 2.81 | 0.52 | 3.31 | 2.86 |
+| mustache-catalog | 0.71 | 0.18 | 0.16 | 0.91 |
+| js-yaml-config | 2.15 | 0.41 | 0.45 | 1.58 |
+| pako-roundtrip | 6.48 | 1.08 | 0.91 | 3.56 |
+
+</details>
+
+## RayTrace
+
+The 450b’s archived V8-v7 RayTrace source checks a scene checksum of 2,321 on every render. Each Ibex compiler produced fresh classic-script bytecode. The runs used default JIT tiering, lockdown disabled and a 1,024 MiB heap, as in the original RayTrace experiments. Node and Bun ran the same source as a classic script. Each executable occupied every launch position twice in 12 rounds. A separate pixel-grid test produced byte-identical output in both Ibex interpreters and JITs. [V8-v7 harness](https://github.com/v8/v8/blob/3.15.11/benchmarks/base.js) and [RayTrace source](https://github.com/v8/v8/blob/3.15.11/benchmarks/raytrace.js)
+
+| Engine | Median V8-v7 RayTrace score |
+| --- | ---: |
+| Bun 1.4.5 | 120,211 |
+| Node 26.15.0 | 102,858 |
+| Ibex main JIT | 79,549 |
+| Ibex JIT at the M6 revision | 79,549 |
+| Ibex integrated JIT | 78,328 |
+| Ibex integrated interpreter | 3,730 |
+
+On RayTrace the integrated JIT scored 0.732× (0.697–0.765) relative to Node and 0.637× (0.608–0.661) relative to Bun.
+
+The fixed-work driver performed 64 warmup renders and eight more renders in each process. Across 36 paired rounds, the integrated JIT’s throughput relative to main was 1.014× (1.003–1.025) by whole-process CPU time and 1.014× (1.004–1.025) by wall time. Every run returned the validated checksum.
+
+## Revision audit
+
+- The M6-matched build used `d5a63eec`. The current-main comparison used `59675940`, including Linux nursery paging commit `1c5caeed`. [Paging change](https://github.com/expo/ibex/commit/1c5caeedf6503e133a36ecb3cc4cbe9ebca2d89c)
+- The integrated build merged current main with the 450b’s `jit-astra63-ray` tip `92b529cc`. Its source tree includes the published `jit` branch, the SSA JIT merge from PR #72 and the JIT slab-budget fixes. The alternate `jit-astra63` checkout on the 1000 has the same Git tree as the published PR #72 head (`34517d3b03e4`). [SSA JIT integration](https://github.com/expo/ibex/pull/72)
+- The older x86 register-call experiment `0b053b55` had 13 source conflicts with the integrated build. Its parent completed Pako. The experiment terminated with SIGSEGV on Pako on both the 450b and the auxiliary Linux builder. The experiment’s throughput relative to its parent on 15 shared workloads was 0.991× (0.989–0.993). On standalone RayTrace the ratio was 0.921× (0.916–0.927). Both old revisions also lacked the legacy string method used by Marked.
+- The open AOT specialization branches were outside the JIT configuration used for this run. The measured binary used Cargo release with `ibex-cli/jit` and the default runtime threshold.
+
+The two integrated revisions each passed 958 x86-64 release JIT and CLI tests, 83 conformance cases and 107 Test262-core cases. The later integration passed 676 debug bytecode, heap, compiler and VM tests, with seven ignored. The earlier release suite passed 675 with one failure. Both clean main and that integration exhausted the RegExp execution budget before the 30 ms wall deadline expected by the same test.
+
+## Measurement details
+
+Ubuntu 24.04 on an AMD Ryzen 5 3600 with six physical cores and SMT. The seven-engine shootout used CPU affinity 1, 3 and 5, one hardware thread on each of three physical cores. Before each application round the runner sampled all logical CPUs for 1.5 seconds. Application order was shuffled, and eligible engine order rotated within each workload. The raw record includes affinity and idle samples.
+
+The 13 application workloads and four additional library workloads used the same JavaScript inputs, warmups, batch lengths and per-iteration output sequences as the M6 run. The main comparison contains 2,680 timed launches with verified output. App timing comes from inside the common workload driver. Process wall and CPU time are also recorded. Each workload and round has equal weight in the geometric mean. The 95% intervals resample whole rounds 4,000 times with replacement, seed 20261216, holding workloads fixed. [Raw measurements and build hashes](results-js-engines-linux-450b.json)
+
+In 3 of the ten pre-round samples, all three assigned threads and all three SMT siblings were at least 90% idle. In those rounds the integrated Ibex JIT delivered 1.35× its interpreter’s throughput and 1.00× the contemporaneous main JIT’s throughput. Other builds and tests used the host during part of the shootout. The short samples describe load before each round.
+
+The separate JIT-less M6 check used 18 rounds of the original 13 workloads. The RayTrace merge achieved 0.993× (0.985–1.002) relative to the M6 control and 1.330× (1.320–1.339) relative to the original `e4126815` baseline.
+
+V8 used Node 26.15.0 with and without `--jitless`. Linux JavaScriptCore used WebKitGTK 2.52.6 with `--useJIT=false` or `--useJIT=true`. Hermes used static_h `ff61baab`, HBC version 100 and one x86-64 JIT-capable release with `-Xjit=off` or `-Xjit=on`. QuickJS used `1cbb32a0`, Brimstone `3688945d` and Chamois v0.4.0. Ibex interpreter-only executables rejected `--jit`. The Ibex, Hermes and Chamois workloads were precompiled.
