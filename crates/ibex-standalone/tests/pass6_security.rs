@@ -279,15 +279,12 @@ fn open_test_pty(mut size: Option<libc::winsize>) -> (fs::File, fs::File) {
     use std::os::fd::FromRawFd;
     let _guard = PTY_SETUP.lock().unwrap();
     let (mut master, mut slave) = (-1, -1);
+    // Infer the mutable pointer before the call. Linux takes a const
+    // winsize pointer and macOS takes a mutable one.
+    let window = size.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
     // SAFETY: Both descriptor slots and the optional size outlive openpty.
     let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            size.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
-        )
+        libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), window)
     };
     assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: Each new descriptor has one owner, including on failure below.

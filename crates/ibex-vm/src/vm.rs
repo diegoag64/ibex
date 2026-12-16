@@ -199,6 +199,10 @@ pub struct Vm {
     /// A separate, opt-in compiler for global-scope Function bodies.
     pub function_compiler: Option<FunctionCompilerFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
+    /// Trusted source hosts may check the calling thread's native stack
+    /// before continuing a deeply nested spread call.
+    #[cfg(feature = "host-source-text")]
+    pub spread_stack_available: Option<fn() -> bool>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
     pub locked_down: bool,
@@ -478,6 +482,8 @@ impl Vm {
             runtime_profile: crate::modules_rt::RuntimeProfile::default(),
             capability_resolver: None,
             function_compiler: None,
+            #[cfg(feature = "host-source-text")]
+            spread_stack_available: None,
             eval_compiler: None,
             profiler: None,
             locked_down: false,

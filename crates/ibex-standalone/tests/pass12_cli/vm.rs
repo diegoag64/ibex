@@ -1458,3 +1458,23 @@ if (isMainThread) {
 }
 "#, true);
 }
+
+// @ref LLP 0019.003#35-large-argument-lists — cross-module calls like
+// Webpack's generated hooks consume native frames on the spread fallback.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn generated_hooks_can_spread_across_modules_and_recover_from_overflow() {
+    check("hooks.cjs", r#"
+const assert = require("node:assert/strict");
+const hook = new Function("call,n", "return n ? call(...[n-1]) : 42");
+function run(n) { return hook(...[run,n]); }
+const factory = new Function("call,n", "if (n) return call(n-1); this.value = 42");
+function create(n) { return new factory(...[create,n]); }
+assert.equal(run(40), 42);
+assert.equal(create(40).value, 42);
+assert.throws(() => run(-1), RangeError);
+assert.throws(() => create(-1), RangeError);
+assert.equal(run(40), 42);
+console.log("ok");
+"#, false);
+}

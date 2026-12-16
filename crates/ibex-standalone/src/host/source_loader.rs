@@ -216,6 +216,10 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     #[cfg(feature = "wasm")]
     super::wasm::install(vm)?;
     enable_eval(vm);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        vm.spread_stack_available = Some(spread_stack_available);
+    }
     vm.function_compiler = Some(|vm, src| {
         let mut stack = Vec::new();
         vm.capture_raw_stack(&mut stack);
@@ -232,6 +236,52 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         .map_err(|e| e.to_string())
     });
     Ok(startup)
+}
+
+// @ref LLP 0019.003#35-large-argument-lists — keep room for error
+// construction and unwinding, even on the smaller main thread stack.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[inline(never)]
+fn spread_stack_available() -> bool {
+    thread_local! {
+        static STACK: Option<(usize, usize)> = native_stack_bounds();
+    }
+    let marker = 0u8;
+    let here = std::ptr::addr_of!(marker).addr();
+    STACK.with(|bounds| {
+        bounds.is_some_and(|(low, high)| here < high && here.saturating_sub(low) >= 2 << 20)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn native_stack_bounds() -> Option<(usize, usize)> {
+    // SAFETY: both calls query the current, live pthread. The returned
+    // address is the upper end of its downward-growing stack.
+    unsafe {
+        let thread = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(thread).addr();
+        Some((high.checked_sub(libc::pthread_get_stacksize_np(thread))?, high))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn native_stack_bounds() -> Option<(usize, usize)> {
+    let mut attr = std::mem::MaybeUninit::uninit();
+    let mut base = std::ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: initialize the attributes for this thread before querying
+    // their bounds. Destroy them on both success and failure.
+    unsafe {
+        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let status = libc::pthread_attr_getstack(attr.as_ptr(), &mut base, &mut size);
+        libc::pthread_attr_destroy(attr.as_mut_ptr());
+        if status != 0 || base.is_null() {
+            return None;
+        }
+    }
+    Some((base.addr(), base.addr().checked_add(size)?))
 }
 
 pub(super) fn enable_eval(vm: &mut Vm) {

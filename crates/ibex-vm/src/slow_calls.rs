@@ -650,13 +650,8 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         set_throw(scope.vm(), err);
         return Value::UNDEFINED.raw();
     }
-    // @ref LLP 0019.003#35-large-argument-lists — the fallback (including
-    // AOT) crosses Rust frames on every recursive call. Stop before the
-    // ordinary VM frame limit exhausts the native stack. Direct C frame
-    // forwarding never increments this counter.
-    const MAX_SPREAD_REENTRY: u32 = if cfg!(debug_assertions) { 32 } else { 64 };
     let res = if matches!(bid, BuiltinId::ReflectApply | BuiltinId::ReflectConstruct)
-        && scope.vm_ref().nested_rust_depth >= MAX_SPREAD_REENTRY
+        && spread_stack_exhausted(scope.vm_ref())
     {
         Err(scope.vm().make_range_error("Maximum call stack size exceeded"))
     } else {
@@ -668,6 +663,21 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         s.release(&mut scope.vm().heap);
     }
     settle_slow_call(scope.vm(), res)
+}
+
+// @ref LLP 0019.003#35-large-argument-lists — generated hooks cross module
+// boundaries. The depth includes unrelated Rust callbacks too. Only hosts
+// that can verify native headroom may go beyond the conservative fallback.
+fn spread_stack_exhausted(vm: &Vm) -> bool {
+    const CHECK_DEPTH: u32 = if cfg!(debug_assertions) { 32 } else { 64 };
+    if vm.nested_rust_depth < CHECK_DEPTH {
+        return false;
+    }
+    #[cfg(feature = "host-source-text")]
+    if let Some(available) = vm.spread_stack_available {
+        return !available();
+    }
+    true
 }
 
 /// Unwind call frames looking for a matching `ExceptionHandler` in `[entry_fp ..= fp]`.
