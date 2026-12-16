@@ -165,6 +165,21 @@ The ordinary JIT-less executable rebuilt from this commit is byte-identical to t
 
 The Zen 2 C and Rust build delivered 0.993× (0.989–0.996) versus the ordinary release and 0.999× (0.998–1.000) versus standard PGO + BOLT when both used profile-guided builds. The core and its sibling were at least 90% idle before 5 of 12 ordinary-release rounds and 12 of 12 profile-guided rounds. All 13 timed applications were held out of training.
 
+In a follow-up with fixed work (64 warmup renders and eight measured renders), every one of 108 processes printed the expected markers and scene checksum of 2,321. Whole-process CPU throughput was 0.993× (0.975–1.012) versus the previous JIT and 0.987× (0.969–1.005) versus the archived RayTrace merge across 36 balanced rotations on CPU 5. [Raw fixed-work results](results-js-engines-linux-450b-followup.json)
+
+### Compiler and post-link training on the same 13 applications
+
+Each cell compares two builds timed in the same 12 rounds. Every comparison kept all 13 applications out of training. The first two rows add the 26 canonical training workloads (32 runs) to the four library inputs for BOLT. Both sides use the same relocatable executable and fresh BOLT instrumentation. The last two rows change the C compiler and its profile tool from Clang 18.1.3 to 20.1.2, keeping the Rust compiler and LLVM 18 BOLT fixed.
+
+| JIT-less comparison | 450b Ryzen 5 3600 | EPYC 9454 |
+| --- | ---: | ---: |
+| Expanded BOLT training / four libraries, portable x86-64 | 1.007× (1.001–1.014) | 1.003× (1.001–1.006) |
+| Expanded BOLT training / four libraries, Zen 2 target | 0.998× (0.995–1.002) | 0.996× (0.993–0.999) |
+| Clang 20 / Clang 18, ordinary release | 1.001× (0.993–1.007) | 1.007× (1.003–1.011) |
+| Clang 20 / Clang 18, PGO + BOLT | 0.990× (0.989–0.992) | 0.976× (0.974–0.978) |
+
+All 3,744 timed processes matched their expected output sequences. The archive includes the original interpreter control in all four comparisons, individual timings, CPU placement, executable hashes and round-level host observations. [Complete measurements](results-js-engines-linux-450b-followup.json)
+
 ### Paired 450b results after JIT record-batch renewal
 
 At `a5e6af11`, the JIT delivered **1.443× (1.434–1.452)** the throughput of its ordinary JIT-less release on the 13 real applications and 1.318× (1.311–1.324) across all 17 workloads. Against the JIT at `5e25929f`, the ratios were 0.997× (0.991–1.001) and 1.000× (0.996–1.006), respectively. This change renews an allocation budget in compiled code after sustained heap growth. The rebuilt JIT-less executable matched the previous revision byte for byte. Rebuilding both Linux modes at `df3c2e8c`, which includes the Apple Silicon change, produced the exact executables timed here. [Runtime change](https://github.com/expo/ibex/commit/a5e6af11915742de194a8176a8d8ddbd3441ffa2)
