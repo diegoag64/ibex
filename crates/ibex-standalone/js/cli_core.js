@@ -590,16 +590,25 @@ export function init(host) {
   stdinStream.unref = function () { if (stdinRefed) { stdinRefed = false; host.stdinSetRef(false); } return this; };
   stdinStream.isRaw = false;
   stdinStream.setRawMode = function (mode) {
-    this.isRaw = !!host.stdinSetRawMode(!!mode);
+    this.isRaw = osInfo.platform === "win32" && globalThis.__ibex_snapshotting
+      ? !!mode : !!host.stdinSetRawMode(!!mode);
     return this;
   };
 
+  function windowSize(stream) {
+    if (osInfo.platform === "win32") {
+      const sz = host.ttySize();
+      stream.columns = sz.columns;
+      stream.rows = sz.rows;
+    }
+    return [stream.columns, stream.rows];
+  }
   const ttySz = host.ttySize();
   const stdoutStream = new Writable();
   stdoutStream.isTTY = host.isTty(1);
   stdoutStream.columns = ttySz.columns;
   stdoutStream.rows = ttySz.rows;
-  stdoutStream.getWindowSize = () => [stdoutStream.columns, stdoutStream.rows];
+  stdoutStream.getWindowSize = () => windowSize(stdoutStream);
   stdoutStream.write = function (chunk, enc, cb) {
     const bytes = typeof chunk === "string" ? toUtf8Bytes(chunk) : Buffer.from(chunk);
     host.stdoutWrite(bytes);
@@ -612,7 +621,7 @@ export function init(host) {
   stderrStream.isTTY = host.isTty(2);
   stderrStream.columns = ttySz.columns;
   stderrStream.rows = ttySz.rows;
-  stderrStream.getWindowSize = () => [stderrStream.columns, stderrStream.rows];
+  stderrStream.getWindowSize = () => windowSize(stderrStream);
   stderrStream.write = function (chunk, enc, cb) {
     const bytes = typeof chunk === "string" ? toUtf8Bytes(chunk) : Buffer.from(chunk);
     host.stderrWrite(bytes);
@@ -791,6 +800,10 @@ export function init(host) {
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
     stderrStream.isTTY = host.isTty(2); stderrStream.columns = sz.columns; stderrStream.rows = sz.rows;
+    if (osInfo.platform === "win32") {
+      if (stdinStream.isRaw) stdinStream.setRawMode(true);
+      if (stdoutStream.isTTY || stderrStream.isTTY) syncSigwinchWatch();
+    }
     stdinStarted = false;
     stdinRefed = false;
     stdinStream._ended = false;

@@ -48,6 +48,8 @@ static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
 
 /// Restore stdin TTY attributes on exit if raw mode was enabled.
 pub fn restore_tty_on_exit() {
+    #[cfg(windows)]
+    EVENT_LOOP.with(|el| el.borrow_mut().console.restore_on_exit());
     #[cfg(unix)]
     {
         if let Some(orig) = SAVED_TERMIOS.lock().unwrap().take() {
@@ -206,7 +208,10 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let mut out = io::stdout().lock();
             match out.write_all(&bytes).and_then(|()| out.flush()) {
                 Ok(()) => Ok(Value::TRUE),
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                    restore_tty_on_exit();
+                    std::process::exit(0);
+                }
                 Err(e) => Err(throw_errno(vm, &e, "write", None)),
             }
         }
@@ -236,6 +241,9 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             Ok(Value::from_bool(tty))
         }
         OP_TTY_SIZE => {
+            #[cfg(windows)]
+            let (cols, rows) = super::windows_console::size().unwrap_or((80, 24));
+            #[cfg(not(windows))]
             #[allow(unused_mut)]
             let (mut cols, mut rows) = (80u16, 24u16);
             #[cfg(unix)]
@@ -804,8 +812,13 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     }
                 }
             }
-            #[cfg(not(unix))]
-            let _ = raw;
+            #[cfg(windows)]
+            let raw = {
+                let signals = EMBEDDED_CONFIG.with(|c| {
+                    c.borrow().as_ref().is_none_or(|cfg| cfg.install_signal_bridge)
+                });
+                EVENT_LOOP.with(|el| el.borrow_mut().console.set_raw_mode(raw, signals))
+            };
             Ok(Value::from_bool(raw))
         }
         OP_TUI_INVALIDATE => {

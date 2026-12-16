@@ -91,6 +91,8 @@ pub struct EventLoop {
     timers: HashMap<u64, TimerMeta>,
     cancelled: HashSet<u64>,
     ref_timers: usize,
+    #[cfg(windows)]
+    pub(super) console: super::windows_console::Console,
     stdin_started: bool,
     stdin_refed: bool,
     stdin_eof: bool,
@@ -115,6 +117,8 @@ impl EventLoop {
             timers: HashMap::new(),
             cancelled: HashSet::new(),
             ref_timers: 0,
+            #[cfg(windows)]
+            console: Default::default(),
             stdin_started: false,
             stdin_refed: false,
             stdin_eof: false,
@@ -253,6 +257,10 @@ impl EventLoop {
         self.stdin_started = true;
         self.stdin_refed = true;
         let tx = self.tx.clone();
+        #[cfg(windows)]
+        if self.console.start_reader(&tx) {
+            return;
+        }
         thread::spawn(move || {
             let mut stdin = io::stdin();
             let mut buf = [0u8; 8192];
@@ -303,6 +311,11 @@ impl EventLoop {
     }
 
     pub fn set_signal_watch(&mut self, sig: &str, active: bool) {
+        #[cfg(windows)]
+        if sig == "SIGWINCH" {
+            self.console.watch_resize(active);
+            return;
+        }
         let bit = match sig {
             "SIGINT" => 1usize,
             "SIGTERM" => 2usize,
@@ -352,13 +365,17 @@ impl EventLoop {
 
     /// Non-blocking pop of one queued `HostEvent`.
     pub fn try_recv_event(&self) -> Option<HostEvent> {
+        #[cfg(windows)]
+        if self.console.resized() {
+            return Some(HostEvent::Signal("SIGWINCH"));
+        }
         self.rx.try_recv().ok()
     }
 
     /// Non-blocking drain of all currently queued `HostEvent`s.
     pub fn try_drain_events(&self) -> Vec<HostEvent> {
         let mut out = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
+        while let Some(ev) = self.try_recv_event() {
             out.push(ev);
         }
         out
@@ -376,6 +393,8 @@ impl EventLoop {
             Some(t) => t.min(max_wait),
             None => max_wait,
         };
+        #[cfg(windows)]
+        let timeout = self.console.limit_wait(timeout);
         match self.rx.recv_timeout(timeout) {
             Ok(ev) => Some(ev),
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,

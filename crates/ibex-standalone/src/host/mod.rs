@@ -15,6 +15,8 @@ pub mod http_server_ops;
 #[cfg(feature = "net")]
 pub mod net_ops;
 pub mod proc_ops;
+#[cfg(windows)]
+mod windows_console;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_ops;
 #[cfg(feature = "net")]
@@ -59,7 +61,7 @@ pub struct EmbeddedHostConfig {
     /// Allow spawning the fd-0 stdin reader thread (`false` when parent owns TTY;
     /// `true` when fd 0 is piped and parent opened `/dev/tty` for interactive input).
     pub allow_stdin: bool,
-    /// Allow `process.stdin.setRawMode` to mutate `termios` (`false` when parent owns TTY).
+    /// Allow `process.stdin.setRawMode` to change terminal input mode (`false` when parent owns TTY).
     pub allow_raw_mode: bool,
     /// Install raw `SIGINT`/`SIGTERM` signal bridge (`false` when parent owns signals/RawGuard).
     pub install_signal_bridge: bool,
@@ -239,7 +241,10 @@ impl CliHostHandle {
         match ev {
             HostEvent::StdinChunk(bytes) => {
                 let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
-                self.call_hook(vm, "onStdinChunk", &[v])
+                let result = self.call_hook(vm, "onStdinChunk", &[v]);
+                #[cfg(windows)]
+                EVENT_LOOP.with(|el| el.borrow().console.resume_reader());
+                result
             }
             HostEvent::StdinEof => {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
