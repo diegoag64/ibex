@@ -378,7 +378,7 @@
 #endif
         int32_t rel = (int8_t)ip[1];
         if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
-        NEXT_AT(ip + rel);
+        if (rel <= 0) ISLAND_AT(ip + rel); NEXT_AT(ip + rel);
     }
     OP_LABEL(OP_JMP32, jmp32) { sh_rel = rd_i32(ip + 1); goto L_jmp_body; }
     OP_LABEL(OP_JTRUE, jtrue) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JTRUE; goto L_jtrue_body; }
@@ -390,7 +390,7 @@
             if (rel <= 0 && vm->jit_loops) { sh_rel = rel; goto L_jmp_body; }
 #endif
             if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
-            NEXT_AT(ip + rel);
+            if (rel <= 0) ISLAND_AT(ip + rel); NEXT_AT(ip + rel);
         }
         NEXT_AT(ip + OP_LEN_JTRUE8);
     }
@@ -399,7 +399,7 @@
         if (!inline_truthy(vm, cage, regs[ip[1]])) {
             int32_t rel = (int8_t)ip[2];
             if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
-            NEXT_AT(ip + rel);
+            if (rel <= 0) ISLAND_AT(ip + rel); NEXT_AT(ip + rel);
         }
         NEXT_AT(ip + OP_LEN_JFALSE8);
     }
@@ -430,7 +430,7 @@
             if (u64_to_f64(a) < u64_to_f64(b)) {
                 int32_t rel = (int8_t)ip[3];
                 if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
-                NEXT_AT(ip + rel);
+                if (rel <= 0) ISLAND_AT(ip + rel); NEXT_AT(ip + rel);
             }
             NEXT_AT(ip + OP_LEN_JLESS8);
         }
@@ -467,7 +467,7 @@
                 int32_t rel = (int8_t)ip[3];
                 if (__builtin_expect(_jr.status == 2u, 0)) { REFILL_BUDGET_AT(ip + rel); }
                 budget -= 1u;
-                NEXT_AT(ip + rel);
+                if (rel <= 0) ISLAND_AT(ip + rel); NEXT_AT(ip + rel);
             }
             NEXT_AT(ip + OP_LEN_INC_AND_JLESS_N8);
         }
@@ -478,7 +478,7 @@
             if (__builtin_expect(da < u64_to_f64(b), 1)) {
                 int32_t rel = (int8_t)ip[3];
                 if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
-                NEXT_AT(ip + rel);
+                if (rel <= 0) ISLAND_AT(ip + rel); NEXT_AT(ip + rel);
             }
             NEXT_AT(ip + OP_LEN_INC_AND_JLESS_N8);
         }
