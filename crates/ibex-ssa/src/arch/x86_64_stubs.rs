@@ -21,34 +21,75 @@ thread_local! {
     pub(super) static COLD_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// @ref LLP 0032.001#2.3 — a single terminal read needs the same frame
+// space as a reusable cache, but only its own probe needs empty keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaCache {
+    Absent,
+    OnRead,
+    Reusable,
+}
+
+impl TaCache {
+    pub(super) fn reserved(self) -> bool {
+        self != Self::Absent
+    }
+
+    pub(super) fn invalidate(self, a: &mut X64Asm<'_>) {
+        if self == Self::Reusable {
+            Self::clear_keys(a);
+        }
+    }
+
+    pub(super) fn before_read(self, a: &mut X64Asm<'_>) {
+        if self == Self::OnRead {
+            Self::clear_keys(a);
+        }
+    }
+
+    fn clear_keys(a: &mut X64Asm<'_>) {
+        a.xor32_rr(SCR1, SCR1);
+        for k in 0..4 {
+            a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
+        }
+    }
+}
+
 // @ref LLP 0032.002#2.4 — a recursive visitor can project the first cursor
 // without touching the TypedArray cache. Keep that cache for every other user.
-pub(super) fn needs_ta_cache(hir: &crate::hir::HirFunction, _lir: &crate::lir::LirFunction) -> bool {
+pub(super) fn ta_cache_plan(hir: &crate::hir::HirFunction, lir: &crate::lir::LirFunction) -> TaCache {
     use HirOp::*;
-    let mut read = false;
+    let mut read = None;
     for ins in hir.insts.iter().filter(|ins| !ins.dead) {
         match ins.op {
-            GetByVal { can_speculate: true, .. } if !read => read = true,
+            GetByVal { can_speculate: true, .. } if read.is_none() => read = Some(ins.id),
             GuardTypedArray { .. } | LoadTypedArrayElem { .. } | StoreTypedArrayElem { .. }
             | StoreTaElemSilentOob { .. } | DataViewGetU8 { .. } | DataViewGetU16Be { .. }
             | DataViewGetF64Be { .. } | DataViewSetU8 { .. } | DataViewSetU16Be { .. }
-            | LoadTaDataPtr { .. } | GetByVal { .. } | PutByVal { .. } => return true,
+            | LoadTaDataPtr { .. } | GetByVal { .. } | PutByVal { .. } => return TaCache::Reusable,
             _ => {}
         }
     }
+    let Some(read) = read else { return TaCache::Absent };
     // A caller can inherit another function's leaf plan. Only the visitor
     // itself has proved the constant index after the completed construction.
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    if read && _lir.predicate.is_some()
-        && _lir.leaf_copy.as_ref().is_some_and(|p| p.id == hir.fn_id)
+    if lir.predicate.is_some()
+        && lir.leaf_copy.as_ref().is_some_and(|p| p.id == hir.fn_id)
         && std::env::var_os("IBEX_JIT_NO_SCAN_LOOKUP").is_none()
         && std::env::var_os("IBEX_JIT_NO_COLD_INDEX").is_none()
     {
         #[cfg(test)]
         COLD_INDEX.set(true);
-        return false;
+        return TaCache::Absent;
     }
-    read
+    // A return block cannot revisit this read in the current activation.
+    if lir.defer_ta_cache
+        && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(_)) && b.insts.contains(&read))
+    {
+        return TaCache::OnRead;
+    }
+    TaCache::Reusable
 }
 
 // @ref LLP 0032.002#2.2 — reserve the same 96 slots on both paths.
@@ -264,7 +305,7 @@ impl<'a> X64Emitter<'a> {
     }
 
     /// Emit remaining per-function subroutines (`direct_call_stub`, which uses function-specific
-    /// `call_live_{gp,fp}_mask` and `uses_ta_cache`).
+    /// `call_live_{gp,fp}_mask` and `ta_cache`).
     pub(super) fn emit_shared_farcode_stubs(&mut self) {
         #[cfg(feature = "jit")]
         if let Some(lbl_dc) = self.direct_call_stub {

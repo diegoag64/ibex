@@ -11,7 +11,7 @@ const RESERVED: i32 = 9 + 10 + 3;
 pub(super) fn emit(e: &mut X64Emitter<'_>, p: &Early<'_>, after: Label) -> Option<()> {
     if !p.test.prechecked
         || e.hir.has_exc_handlers
-        || e.uses_ta_cache
+        || e.ta_cache.reserved()
         || std::env::var_os("IBEX_JIT_NO_LIST_WALK").is_some()
     {
         return None;

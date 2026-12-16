@@ -602,13 +602,7 @@ impl<'a> X64Emitter<'a> {
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_rm64(R_CAGE, R_VM, VM_OFF_CAGE_BASE as i32);
-            // Invalidate per-frame TypedArray cache ONLY if this function actually uses it!
-            if self.uses_ta_cache {
-                a.xor32_rr(Gpr::R11, Gpr::R11);
-                for k in 0..4 {
-                    a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, Gpr::R11);
-                }
-            }
+            self.ta_cache.invalidate(&mut a);
         }
         self.emit_restore_caller_regs(mask.0, mask.1);
         {
@@ -680,13 +674,7 @@ impl<'a> X64Emitter<'a> {
                 a.mov_ri32(Gpr::Rdi, packed_pc as i32);
             }
             self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::CallSlow, SCR1);
-            if self.uses_ta_cache {
-                let mut a = X64Asm::new(&mut self.buf);
-                a.xor32_rr(SCR1, SCR1);
-                for k in 0..4 {
-                    a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, SCR1);
-                }
-            }
+            self.ta_cache.invalidate(&mut X64Asm::new(&mut self.buf));
             #[cfg(feature = "jit")]
             {
                 X64Asm::new(&mut self.buf).jmp(lbl_after_call);

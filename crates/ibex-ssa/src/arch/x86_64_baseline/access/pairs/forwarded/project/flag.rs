@@ -484,7 +484,7 @@ pub(in super::super) fn scan_factory(
     let entry = h.blocks.first()?;
     if h.entry_bc_pc != 0
         || !entry.preds.is_empty()
-        || e.uses_ta_cache
+        || e.ta_cache.reserved()
         || std::env::var_os("IBEX_JIT_NO_SCAN_FACTORY").is_some()
     {
         return None;

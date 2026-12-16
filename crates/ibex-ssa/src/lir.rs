@@ -113,6 +113,7 @@ pub struct LirFunction {
     pub clobber_dead: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) memory_tags: bool,
+    pub(crate) defer_ta_cache: bool,
     pub(crate) fractional_remainder: bool,
     pub(crate) box_numeric_fields: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -796,6 +797,7 @@ pub fn allocate_registers_for_target(
         clobber_dead,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         memory_tags: false,
+        defer_ta_cache: false,
         fractional_remainder: false,
         box_numeric_fields: false,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]

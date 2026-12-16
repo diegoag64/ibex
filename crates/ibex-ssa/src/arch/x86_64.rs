@@ -61,7 +61,7 @@ pub(super) struct X64Emitter<'a> {
     pub(super) val_inst_deopt_uses: Vec<u32>,
     pub(super) val_term_uses: Vec<u32>,
     #[cfg(feature = "jit")] pub(super) field_uses: Vec<u32>,
-    pub(super) uses_ta_cache: bool,
+    pub(super) ta_cache: super::x86_64_stubs::TaCache,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] pub(super) local_visit: Option<super::x86_64_dv::paired::leaf::Entries>,
     #[cfg(feature = "jit")] pub(super) direct_call_stub: Option<Label>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] pub(super) walk_entry: Option<super::x86_64_update::predicate::Entry>,
@@ -89,9 +89,9 @@ pub(super) fn for_body<'a>(hir: &'a HirFunction, lir: &'a LirFunction, capture: 
     let mut buf = CodeBuf::for_x86_64(lir, capture);
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as i32) + (lir.num_fp_stack as i32);
-    let uses_ta_cache = super::x86_64_stubs::needs_ta_cache(hir, lir);
+    let ta_cache = super::x86_64_stubs::ta_cache_plan(hir, lir);
     // Exits record the exact spill base when the 96-byte typed array cache is omitted.
-    let (spill_base_off, fixed_locals) = if uses_ta_cache { (OFF_SPILL_BASE, 216) } else { (-160, 120) };
+    let (spill_base_off, fixed_locals) = if ta_cache.reserved() { (OFF_SPILL_BASE, 216) } else { (-160, 120) };
     let frame_bytes = ((fixed_locals + total_spills * 8 + 15) & !15) + 8;
     let (mut val_inst_deopt_uses, val_term_uses) = hir.value_use_counts();
     for &(_, v) in hir.deopts.iter().flat_map(|d| &d.reg_map) {
@@ -116,7 +116,7 @@ pub(super) fn for_body<'a>(hir: &'a HirFunction, lir: &'a LirFunction, capture: 
         val_term_uses,
         #[cfg(feature = "jit")] field_uses: Vec::new(),
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] argument_layout: None,
-        uses_ta_cache,
+        ta_cache,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] local_visit: None,
         #[cfg(feature = "jit")] direct_call_stub: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] walk_entry: None,
@@ -237,12 +237,7 @@ impl<'a> X64Emitter<'a> {
         a.add_ri32(SCR0, (fn_id as i32) * (SIZE_FUNC_EXEC_META as i32));
         a.mov_mr64(Gpr::Rbp, OFF_FM_PTR, SCR0);
 
-        if self.uses_ta_cache {
-            a.xor32_rr(SCR1, SCR1);
-            for k in 0..4 {
-                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
-            }
-        }
+        self.ta_cache.invalidate(&mut a);
 
         if nroots > 0 {
             a.mov_rm64(R_ROOTS, R_VM, VM_OFF_JIT_ROOT_SP as i32);
@@ -555,11 +550,8 @@ impl<'a> X64Emitter<'a> {
         a.mov_rm64(Gpr::R11, Gpr::R11, ((id as usize) * 8) as i32);
         a.call_leaf(Gpr::R11, id == JitHelperId::TryAddStrFast);
         a.mov_rm64(R_CAGE, R_VM, VM_OFF_CAGE_BASE as i32);
-        if self.uses_ta_cache && !matches!(id, JitHelperId::SlowBudget) {
-            a.xor32_rr(Gpr::R11, Gpr::R11);
-            for k in 0..4 {
-                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, Gpr::R11);
-            }
+        if !matches!(id, JitHelperId::SlowBudget) {
+            self.ta_cache.invalidate(&mut a);
         }
     }
 
