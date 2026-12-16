@@ -145,6 +145,19 @@ The release keeps the existing typed-array bounds checks, property-read handlers
 
 Across all nine studies, the three minis completed 24,648 validated timed processes. The archive includes per-application timings and a separate opcode-transition profile. [Complete measurement archive](results-jitless-m6-dispatch.json)
 
+### Interpreter and compiler jump experiments
+
+A transfer counter recorded 3.17 million short less-than branches falling through to a forward jump in MiniSearch and 2.20 million numeric increments falling through to a backward jump in GraphQL. We tested direct dispatch to the existing jump handlers on macOS arm64. A separate compiler trial redirected forward branches that landed on a jump, preserving the number and destination of charged backedges. Each entry gives candidate throughput divided by control throughput across the same 13 applications, with a paired 95% interval.
+
+| Change | Mini D | Mini E | Mini F |
+| --- | ---: | ---: | ---: |
+| After a numeric increment | 0.996× (0.994–0.997) | 0.995× (0.993–0.997) | 0.991× (0.987–0.994) |
+| After a false short less-than branch | 1.002× (1.000–1.004) | 1.000× (0.999–1.002) | 0.998× (0.994–1.002) |
+| Both dispatcher changes | 0.999× (0.997–1.000) | 0.998× (0.996–1.000) | 0.993× (0.988–0.997) |
+| Compiler jump threading | 1.003× (1.001–1.005) | 1.002× (1.000–1.004) | 1.000× (0.998–1.002) |
+
+The dispatcher trials used 24 rounds per machine. The compiler trial used 20 rounds per machine and changed 15 of the 17 compiled fixtures. On an EPYC 9454 Linux JIT, its throughput was 0.991× (0.989–0.993) relative to current bytecode. All 5,824 timed processes matched the expected iteration sequences. The three dispatcher trials and the compiler trial remain experimental. [Timings, bytecode hashes and experimental patches](results-jitless-m6-dispatch.json)
+
 ## Earlier interpreter and AOT measurements
 
 The original interpreter matrix used Ibex b6e30538 and shorter batches. Fourteen workloads passed all seven interpreters. A separate paired run compared current and original Ibex over the 13 project applications. AOT was measured on the three JSON-heavy project applications.

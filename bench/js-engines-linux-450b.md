@@ -1,6 +1,6 @@
 # JavaScript engines on the 450b
 
-At `c6404dc4`, the portable profile-guided JIT-less release gained **51.2%** over the original interpreter across 13 applications. At `16f45863`, the JIT delivered **45.4%** more throughput than the ordinary interpreter on those applications. [Latest 450b JIT comparison](#prepared-capture-chains-on-the-450b)
+At `0bba72a4`, the JIT delivered **45.8%** more throughput than the same-revision ordinary interpreter across 13 applications. The portable profile-guided JIT-less release at `c6404dc4` gained **51.2%** over the original interpreter on those applications. [Current-main 450b comparison](#current-main-jit-on-the-450b)
 
 December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
 
@@ -293,6 +293,19 @@ The x86-64 JIT at `16f45863` reuses one native activation across prepared calls 
 | Previous JIT | 1.003× (0.996–1.008) | 1.004× (0.998–1.008) |
 
 Each cell gives the geometric mean and its paired 95% bootstrap interval across 12 rounds. All 612 timed processes ran on CPU 0. That CPU and its SMT sibling were both at least 90% idle before 5 of the 12 rounds. [Round timings, binary hashes and CPU observations](results-js-engines-linux-450b-followup.json)
+
+#### Current main JIT on the 450b
+
+The 450b rebuilt the JIT, ordinary interpreter and compiler from GitHub main at `0bba72a4`, including the sparse-start JIT change. Using the same source filenames embedded by the original compiler, the fresh compiler reproduced all 17 timed bytecode inputs byte for byte. The run paired the two fresh executables with the archived `16f45863` JIT binary, so that comparison includes build-to-build variation. Each engine ran twice in each launch position per six-round block on each workload.
+
+| Comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| Current JIT / current ordinary interpreter | 1.458× (1.451–1.464) | 1.331× (1.325–1.335) |
+| Current JIT / previous JIT | 0.992× (0.989–0.996) | 0.995× (0.992–0.998) |
+
+All 612 timed application and library processes matched their expected checks, iteration counts and output sequences. The runner pinned execution to CPU 5. Both that thread and its sibling CPU 11 sampled at least 90% idle before 11 of 12 rounds. The intervals resample whole paired rounds and give every workload equal weight.
+
+On standalone V8-v7 RayTrace, current JIT throughput relative to the previous JIT was **0.998× (0.975–1.019)** by whole-process CPU time and 0.998× (0.975–1.019) by wall time. All 48 launches returned checksum 2,321. [Individual timings, build hashes and CPU observations](results-js-engines-linux-450b-followup.json)
 
 ### Compiler and post-link training on the same 13 applications
 
