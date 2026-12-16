@@ -10847,5 +10847,913 @@
         }
       ]
     }
+  },
+  "protectedLoopEntry": {
+    "meta": {
+      "date": "2026-12-17",
+      "host": "450b",
+      "cpu": "AMD Ryzen 5 3600",
+      "platform": "Linux x86-64",
+      "ibex": "852828767c01d82efca77059f3d6d0564aef2d1d",
+      "build": "IBEX3C_BIN=$PWD/target/release/ibex3c ./scripts/build-pgo.sh --jit-bolt",
+      "node": "v26.15.0",
+      "v8": "14.6.202.34-node.58",
+      "bun": "1.4.5",
+      "sha256": {
+        "node": "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6",
+        "bun": "f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083",
+        "queue.ibc": "bbe08dea99d23e335ee244f98abe21474ab01e57a3233ac13f0b15752dc20468",
+        "suite.js": "752dcf15dbdf94a018d32162215c1d827a34769ca3522d4cde56048be9a004f1",
+        "real-apps.mjs": "6421af539ca433cb8e4cd24865ab510aa06a7d95b9878c0a7760e1b6a8395a05",
+        "run.mjs": "6766b08b85a92ce48460b0739ee53ad2f3f60d2b9a0485421f643cfa9cebd91e",
+        "mini-react-runtime.tsx": "a545a4aac6bb33e6e915dffdd7a37925116c094decd2ee46117aaf382ef44bdc",
+        "sloppy-react-dashboard.tsx": "49a3cfd5d15f1af75b96633bc50e046116d4ba83afae1a1882d6580632e761f3",
+        "exact3-shop-page.js": "fb7845b102001b4a52259ccc82ac5230fd335d988a0e8d97516b97008cfb9bce",
+        "server-access-log.js": "034639dab5f0d145ece7627bbf34aae33d9c46faa322eb7baa58bc4816c7072b",
+        "server-position-feed.js": "e22093a07e30a93b7e530315fb70a4158882833de0bc29f993345b5f2a826307",
+        "ibex3": "ae24ed4f65267f7d8e9f49db25511076b14b10d7ccd88f0657047a935ddde7f7",
+        "ibex3c": "d8369c4839dd841c402d3c82d97fe051c71fdf06411d26848787950f9ef974b9"
+      },
+      "compilerBuild": "cargo build --locked --offline --release -j3 -p ibex-compiler-cli --bin ibex3c",
+      "compilerTools": "Clang 18, Rust 1.99.1, LLVM BOLT 18"
+    },
+    "v8v7": {
+      "revision": "cd697a038d173b960e8a1b3c8867fb2b19cd80bf",
+      "sourcesSha256": {
+        "run.js": "11ef403ccc064bccf8230542510fdf2fce0bf09379e05badf5e01663b3d2a576",
+        "base.js": "ac383759c3cbf5f3a499ade526a4e296f7925733d8c3889b6d5840ce6867ff51",
+        "richards.js": "d86eac4108343a54ba6e10621a77b46f82f554c3b0a46e8fb4032d5cf65a2a11",
+        "deltablue.js": "ca04067f896887da902efd7117cfb49ecc36fcad937922edca65a5de9d9fc96e",
+        "crypto.js": "d8b885eadc8be11c28f79543876beaa85bd70c71cfd5265c020005f43b59f48a",
+        "raytrace.js": "d52183ca324cdb88d9ee3e78326433fe2ca28d6436f0a6c3ec013ab67cb798eb",
+        "earley-boyer.js": "7bfa888839dee0939798d0f5da251f0ecb30fc5ea2ee52747b4adc5b0386e6ad",
+        "regexp.js": "f04a1b4817e5d687363e99d941cc78de9b29b722b46cc034d877f59a269bdfdf",
+        "splay.js": "1f875cec579d03af40d256ceaeb6823f3ef16c883652650ca51d183472a8185d",
+        "navier-stokes.js": "ce241465ffeee77b5c4f7119f522aa971fe1fe92c3aed76f7514ea43e07fec84",
+        "suite.js": "752dcf15dbdf94a018d32162215c1d827a34769ca3522d4cde56048be9a004f1"
+      },
+      "ibexArgs": [
+        "--jit",
+        "--no-lockdown",
+        "--max-heap-mb",
+        "512",
+        "queue.ibc"
+      ],
+      "peerArgs": [
+        "-e",
+        "globalThis.print=console.log; require(\"node:vm\").runInThisContext(require(\"node:fs\").readFileSync(\"suite.js\",\"utf8\"),{filename:\"suite.js\"})"
+      ],
+      "concurrent": {
+        "cpuGroups": [
+          [0, 3, 6, 9],
+          [1, 4, 7, 10],
+          [2, 5, 8, 11]
+        ],
+        "rounds": [
+          {
+            "start": "2026-12-17T00:15:55.070480+01:00",
+            "enginesByGroup": [
+              "ibex",
+              "bun",
+              "node"
+            ],
+            "wallSeconds": {
+              "ibex": 20.08926647901535,
+              "bun": 20.251039244234562,
+              "node": 20.261505346745253
+            },
+            "startLoad": 2.291015625,
+            "endLoad": 2.9736328125
+          },
+          {
+            "start": "2026-12-17T00:16:15.342894+01:00",
+            "enginesByGroup": [
+              "bun",
+              "node",
+              "ibex"
+            ],
+            "wallSeconds": {
+              "ibex": 20.10580540075898,
+              "bun": 20.206746198236942,
+              "node": 20.257408924400806
+            },
+            "startLoad": 2.9736328125,
+            "endLoad": 3.265625
+          },
+          {
+            "start": "2026-12-17T00:16:35.611053+01:00",
+            "enginesByGroup": [
+              "node",
+              "ibex",
+              "bun"
+            ],
+            "wallSeconds": {
+              "ibex": 20.090724404901266,
+              "bun": 20.20182967558503,
+              "node": 20.24259490892291
+            },
+            "startLoad": 3.265625,
+            "endLoad": 3.5546875
+          },
+          {
+            "start": "2026-12-17T00:16:55.864629+01:00",
+            "enginesByGroup": [
+              "node",
+              "bun",
+              "ibex"
+            ],
+            "wallSeconds": {
+              "ibex": 20.088200837373734,
+              "bun": 20.179113920778036,
+              "node": 20.22972720116377
+            },
+            "startLoad": 3.5546875,
+            "endLoad": 4.08251953125
+          },
+          {
+            "start": "2026-12-17T00:17:16.105217+01:00",
+            "enginesByGroup": [
+              "ibex",
+              "node",
+              "bun"
+            ],
+            "wallSeconds": {
+              "ibex": 20.10534707084298,
+              "bun": 20.176136564463377,
+              "node": 20.206778425723314
+            },
+            "startLoad": 4.08251953125,
+            "endLoad": 4.544921875
+          },
+          {
+            "start": "2026-12-17T00:17:36.323049+01:00",
+            "enginesByGroup": [
+              "bun",
+              "ibex",
+              "node"
+            ],
+            "wallSeconds": {
+              "ibex": 20.133347406983376,
+              "bun": 20.16387963294983,
+              "node": 20.224568840116262
+            },
+            "startLoad": 4.544921875,
+            "endLoad": 4.83544921875
+          }
+        ],
+        "scores": {
+          "Richards": {
+            "ibex": [51086, 51273, 47467, 50552, 50355, 51400],
+            "bun": [43369, 45550, 46577, 41123, 45794, 46323],
+            "node": [43831, 34599, 35567, 37169, 44195, 34652]
+          },
+          "DeltaBlue": {
+            "ibex": [94291, 93054, 93650, 95098, 93253, 92585],
+            "bun": [55255, 56597, 53099, 58382, 57536, 59824],
+            "node": [90099, 56848, 85649, 84889, 85881, 89081]
+          },
+          "Crypto": {
+            "ibex": [58484, 56999, 57331, 54725, 57414, 56631],
+            "bun": [50775, 51631, 51208, 51374, 49976, 51213],
+            "node": [46808, 26066, 45768, 46141, 46317, 46361]
+          },
+          "RayTrace": {
+            "ibex": [74073, 73629, 73555, 73925, 73407, 72445],
+            "bun": [93683, 101600, 90723, 89539, 100934, 107668],
+            "node": [94793, 61419, 96791, 92869, 100195, 97975]
+          },
+          "EarleyBoyer": {
+            "ibex": [52181, 51492, 52132, 52089, 51605, 51489],
+            "bun": [56589, 60111, 57687, 57785, 59484, 58678],
+            "node": [70606, 45135, 66246, 70094, 69289, 70742]
+          },
+          "RegExp": {
+            "ibex": [16563, 16621, 16440, 16489, 16242, 16547],
+            "bun": [14971, 15123, 14413, 14881, 14001, 15879],
+            "node": [9951, 5845, 9770, 9680, 9829, 10253]
+          },
+          "Splay": {
+            "ibex": [36508, 40468, 36972, 37290, 38007, 35970],
+            "bun": [19948, 20984, 20504, 19468, 20440, 20675],
+            "node": [12550, 34731, 37698, 12063, 37087, 38105]
+          },
+          "NavierStokes": {
+            "ibex": [67387, 67010, 66483, 66499, 66565, 66713],
+            "bun": [41913, 41700, 41469, 41552, 41469, 41807],
+            "node": [47144, 46949, 46754, 46746, 46598, 47097]
+          }
+        }
+      },
+      "sequential": {
+        "runs": [
+          {
+            "start": "2026-12-17T00:18:00.513608+01:00",
+            "cpus": [0, 3, 6, 9],
+            "engine": "node",
+            "wallSeconds": 20.22,
+            "startLoad": 4.68798828125
+          },
+          {
+            "start": "2026-12-17T00:18:20.736761+01:00",
+            "cpus": [0, 3, 6, 9],
+            "engine": "ibex",
+            "wallSeconds": 20.08,
+            "startLoad": 4.0654296875
+          },
+          {
+            "start": "2026-12-17T00:18:40.821904+01:00",
+            "cpus": [0, 3, 6, 9],
+            "engine": "bun",
+            "wallSeconds": 20.2,
+            "startLoad": 3.55859375
+          },
+          {
+            "start": "2026-12-17T00:19:01.024771+01:00",
+            "cpus": [1, 4, 7, 10],
+            "engine": "ibex",
+            "wallSeconds": 20.09,
+            "startLoad": 3.04150390625
+          },
+          {
+            "start": "2026-12-17T00:19:21.113327+01:00",
+            "cpus": [1, 4, 7, 10],
+            "engine": "bun",
+            "wallSeconds": 20.18,
+            "startLoad": 2.8076171875
+          },
+          {
+            "start": "2026-12-17T00:19:41.297081+01:00",
+            "cpus": [1, 4, 7, 10],
+            "engine": "node",
+            "wallSeconds": 20.24,
+            "startLoad": 2.423828125
+          },
+          {
+            "start": "2026-12-17T00:20:01.536320+01:00",
+            "cpus": [2, 5, 8, 11],
+            "engine": "bun",
+            "wallSeconds": 20.13,
+            "startLoad": 2.33349609375
+          },
+          {
+            "start": "2026-12-17T00:20:21.664218+01:00",
+            "cpus": [2, 5, 8, 11],
+            "engine": "node",
+            "wallSeconds": 20.2,
+            "startLoad": 2.01611328125
+          },
+          {
+            "start": "2026-12-17T00:20:41.863118+01:00",
+            "cpus": [2, 5, 8, 11],
+            "engine": "ibex",
+            "wallSeconds": 20.11,
+            "startLoad": 2.23876953125
+          }
+        ],
+        "scores": {
+          "Richards": {
+            "ibex": [51837, 51664, 52162],
+            "bun": [44325, 44964, 41674],
+            "node": [36269, 38772, 34239]
+          },
+          "DeltaBlue": {
+            "ibex": [95104, 95276, 94344],
+            "bun": [60888, 63004, 64068],
+            "node": [92083, 93742, 85537]
+          },
+          "Crypto": {
+            "ibex": [58711, 58540, 57504],
+            "bun": [51817, 52260, 52715],
+            "node": [46868, 47605, 46766]
+          },
+          "RayTrace": {
+            "ibex": [74887, 65637, 74517],
+            "bun": [110554, 112034, 108926],
+            "node": [102192, 104412, 95903]
+          },
+          "EarleyBoyer": {
+            "ibex": [54177, 54638, 51766],
+            "bun": [68693, 69496, 71876],
+            "node": [70732, 71755, 69674]
+          },
+          "RegExp": {
+            "ibex": [16769, 16679, 16638],
+            "bun": [15760, 16530, 15879],
+            "node": [10152, 10092, 10212]
+          },
+          "Splay": {
+            "ibex": [38586, 39173, 43899],
+            "bun": [25523, 25955, 21611],
+            "node": [12717, 12923, 39360]
+          },
+          "NavierStokes": {
+            "ibex": [67306, 67306, 66713],
+            "bun": [41955, 42950, 41913],
+            "node": [47245, 48182, 47245]
+          }
+        }
+      }
+    },
+    "realApps": {
+      "commands": [
+        "node bench/real-apps.mjs --bun --jit --samples 48 --no-detail"
+      ],
+      "completed": [
+        "2026-12-16T23:15:08.360Z"
+      ],
+      "samples": 48,
+      "bytecodeSha256": {
+        "async-sse-pipeline.ibc": "968cba97cd0a1dd9472d1d2f9ba26a1d9e9b7a836c212f02501cde87acfd5a60",
+        "css-linter-postcss.ibc": "b1fe5bb2f9fa44441b511aa08876c431f487c1c0f377a2cbe90e7d221ede5210",
+        "edge-api-hono.ibc": "a88fdaa30861ebc24c8324aa972d3a62e28a1372f490b4c2fa56bd3dacb22c62",
+        "graphql-engine.ibc": "d25de45fade59ee956d66ec9b09b4d03103d000dead99d33636e16520c44075d",
+        "prettier-format-js.ibc": "b3bef8d36cff3294317b1a579b83916967bc19fe3359c55a3f68ce383d656747",
+        "protocols-msgpack-xml-csv.ibc": "ccff66b8f10c4f5f655f689b0c5c7ab32aa724b51c44603390f3b56820373ecd",
+        "react-dom-ssr.ibc": "52055ab037699430b0dd6aed3921ef3884f14ee9652dbe4280a689ec5b3d488c",
+        "react-tsx-native.ibc": "46d8e23124691ce6b50c50a23743ea64232f14100b8471c4a2c2ad3425ac8cfb",
+        "search-etl-minisearch.ibc": "067c98ad5dd70c4f41948c9d255ebdc1b1e1541c69687898aa08d1a9975a7354",
+        "spatial-delaunay-rbush.ibc": "b16f68b643e450cfa938b69c56d5afa2f9ce285fb4218d199433cb1b4a29b431"
+      },
+      "results": [
+        {
+          "name": "react-tsx-native",
+          "ok": true,
+          "nodeMs": 28,
+          "nodeWallMs": 60.80624799999998,
+          "ibexMs": 22,
+          "ibexWallMs": 27.131714499999816,
+          "jitMs": 14,
+          "jitWallMs": 19.84091250000006,
+          "bunMs": 13,
+          "bunWallMs": 25.066478499999903,
+          "check": "patches=3258 html=79050 snap=205 tick=25"
+        },
+        {
+          "name": "react-dom-ssr",
+          "ok": true,
+          "nodeMs": 40,
+          "nodeWallMs": 82.15504750000036,
+          "ibexMs": 64,
+          "ibexWallMs": 73.87255550000009,
+          "jitMs": 40,
+          "jitWallMs": 50.35715899999923,
+          "bunMs": 32,
+          "bunWallMs": 55.78135349999957,
+          "check": "ssr=127286 static=273841 tick=25"
+        },
+        {
+          "name": "edge-api-hono",
+          "ok": true,
+          "nodeMs": 13,
+          "nodeWallMs": 44.31449600000087,
+          "ibexMs": 10,
+          "ibexWallMs": 15.060033499999918,
+          "jitMs": 9,
+          "jitWallMs": 14.24463950000063,
+          "bunMs": 9,
+          "bunWallMs": 19.683576500001436,
+          "check": "ok=300 err=60 bytes=136355 db=140"
+        },
+        {
+          "name": "graphql-engine",
+          "ok": true,
+          "nodeMs": 49,
+          "nodeWallMs": 101.13632299999699,
+          "ibexMs": 69,
+          "ibexWallMs": 81.58120299999973,
+          "jitMs": 48,
+          "jitWallMs": 61.24821900000097,
+          "bunMs": 49,
+          "bunWallMs": 78.10025849999874,
+          "check": "nodes=684 err=0 bytes=216600"
+        },
+        {
+          "name": "search-etl-minisearch",
+          "ok": true,
+          "nodeMs": 59,
+          "nodeWallMs": 97.2431030000007,
+          "ibexMs": 117,
+          "ibexWallMs": 124.17890899999838,
+          "jitMs": 48,
+          "jitWallMs": 56.72289550000278,
+          "bunMs": 47,
+          "bunWallMs": 63.97292049999669,
+          "check": "hits=19800 bytes=66756 facets=data=60,infra=30,lang=60,security=120,web=90"
+        },
+        {
+          "name": "css-linter-postcss",
+          "ok": true,
+          "nodeMs": 31,
+          "nodeWallMs": 68.45854450000115,
+          "ibexMs": 51,
+          "ibexWallMs": 58.35152950000338,
+          "jitMs": 33,
+          "jitWallMs": 41.00223949999781,
+          "bunMs": 23,
+          "bunWallMs": 39.037798499997734,
+          "check": "len=104428 imp=108 vend=150 hex=628 dup=0 unused=3"
+        },
+        {
+          "name": "prettier-format-js",
+          "ok": true,
+          "nodeMs": 100,
+          "nodeWallMs": 159.00788750000356,
+          "ibexMs": 182,
+          "ibexWallMs": 198.58995099999447,
+          "jitMs": 122,
+          "jitWallMs": 139.0505714999963,
+          "bunMs": 99,
+          "bunWallMs": 134.98890449999453,
+          "check": "len=17270 lines=705 head=export async function handle_0(r"
+        },
+        {
+          "name": "async-sse-pipeline",
+          "ok": true,
+          "nodeMs": 9,
+          "nodeWallMs": 43.8140790000034,
+          "ibexMs": 11,
+          "ibexWallMs": 17.639152500007185,
+          "jitMs": 9,
+          "jitWallMs": 15.118969499999366,
+          "bunMs": 6,
+          "bunWallMs": 17.39417100000719,
+          "check": "streams=16 text=20040 tc=256 ok=256 chk=899424"
+        },
+        {
+          "name": "protocols-msgpack-xml-csv",
+          "ok": true,
+          "nodeMs": 59,
+          "nodeWallMs": 97.66012149999733,
+          "ibexMs": 107,
+          "ibexWallMs": 116.05056699999113,
+          "jitMs": 55,
+          "jitWallMs": 64.07691299998987,
+          "bunMs": 38,
+          "bunWallMs": 56.882316999995965,
+          "check": "mp=262356/18000 xml=350/51373/90655 csv=350/90655"
+        },
+        {
+          "name": "spatial-delaunay-rbush",
+          "ok": true,
+          "nodeMs": 33,
+          "nodeWallMs": 66.34994000000006,
+          "ibexMs": 62,
+          "ibexWallMs": 67.5317389999982,
+          "jitMs": 28,
+          "jitWallMs": 32.79076749999513,
+          "bunMs": 22,
+          "bunWallMs": 34.43473100000119,
+          "check": "tri=8976 hull=22 near=1346504 verts=6896 hits=11025"
+        }
+      ]
+    },
+    "additionalApps": {
+      "command": "node bench/run.mjs --apps --engines ibex3-jit,bun,node --samples 36",
+      "samples": 36,
+      "results": {
+        "exact3-shop-page": {
+          "kind": "exec",
+          "expected": "1834000098",
+          "warmup": 2,
+          "innerRuns": 8,
+          "engines": {
+            "ibex3-jit": {
+              "ms": 0.63,
+              "wall_ms": 10.807,
+              "rss_kib": 11136,
+              "artifact_bytes": 2480
+            },
+            "bun": {
+              "ms": 0.447,
+              "wall_ms": 15.484,
+              "rss_kib": 37632,
+              "artifact_bytes": 2669
+            },
+            "node": {
+              "ms": 0.72,
+              "wall_ms": 40.01,
+              "rss_kib": 54752,
+              "artifact_bytes": 2669
+            }
+          }
+        },
+        "server-access-log": {
+          "kind": "exec",
+          "expected": "306537848",
+          "warmup": 2,
+          "innerRuns": 8,
+          "engines": {
+            "ibex3-jit": {
+              "ms": 1.165,
+              "wall_ms": 20.099,
+              "rss_kib": 12544,
+              "artifact_bytes": 1734
+            },
+            "bun": {
+              "ms": 1.215,
+              "wall_ms": 25.297,
+              "rss_kib": 41728,
+              "artifact_bytes": 1790
+            },
+            "node": {
+              "ms": 1.981,
+              "wall_ms": 56.371,
+              "rss_kib": 62306,
+              "artifact_bytes": 1790
+            }
+          }
+        },
+        "server-position-feed": {
+          "kind": "exec",
+          "expected": "-994722320",
+          "warmup": 2,
+          "innerRuns": 8,
+          "engines": {
+            "ibex3-jit": {
+              "ms": 1.796,
+              "wall_ms": 25.247,
+              "rss_kib": 15360,
+              "artifact_bytes": 1561
+            },
+            "bun": {
+              "ms": 1.998,
+              "wall_ms": 33.029,
+              "rss_kib": 45184,
+              "artifact_bytes": 1632
+            },
+            "node": {
+              "ms": 1.66,
+              "wall_ms": 52.428,
+              "rss_kib": 62308,
+              "artifact_bytes": 1632
+            }
+          }
+        }
+      }
+    },
+    "closeAppsRepeat": {
+      "samples": 32,
+      "command": "node bench/real-apps.mjs --bun --jit --samples 32 --no-detail --only graphql-engine,edge-api-hono",
+      "runs": [
+        {
+          "at": "2026-12-16T23:21:19.710Z",
+          "medians": {
+            "edge-api-hono": {
+              "jitMs": 9,
+              "bunMs": 9,
+              "nodeMs": 13,
+              "jitWallMs": 15.41801749999999,
+              "bunWallMs": 21.537221999999957,
+              "nodeWallMs": 45.93358899999993
+            },
+            "graphql-engine": {
+              "jitMs": 48,
+              "bunMs": 49.5,
+              "nodeMs": 50.5,
+              "jitWallMs": 61.14402049999944,
+              "bunWallMs": 78.72348499999953,
+              "nodeWallMs": 101.48414999999977
+            }
+          }
+        },
+        {
+          "at": "2026-12-16T23:21:33.502Z",
+          "medians": {
+            "edge-api-hono": {
+              "jitMs": 9,
+              "bunMs": 9,
+              "nodeMs": 13,
+              "jitWallMs": 13.972006499999956,
+              "bunWallMs": 19.942997499999933,
+              "nodeWallMs": 43.526885000000135
+            },
+            "graphql-engine": {
+              "jitMs": 48,
+              "bunMs": 46,
+              "nodeMs": 50,
+              "jitWallMs": 63.00280799999928,
+              "bunWallMs": 75.2842484999992,
+              "nodeWallMs": 100.84772049999992
+            }
+          }
+        },
+        {
+          "at": "2026-12-16T23:21:47.303Z",
+          "medians": {
+            "edge-api-hono": {
+              "jitMs": 9,
+              "bunMs": 9,
+              "nodeMs": 12.5,
+              "jitWallMs": 14.137482500000004,
+              "bunWallMs": 19.77550700000006,
+              "nodeWallMs": 43.77689000000001
+            },
+            "graphql-engine": {
+              "jitMs": 48,
+              "bunMs": 49.5,
+              "nodeMs": 50,
+              "jitWallMs": 61.64354999999978,
+              "bunWallMs": 78.7947935000002,
+              "nodeWallMs": 100.94310949999999
+            }
+          }
+        },
+        {
+          "at": "2026-12-16T23:22:01.160Z",
+          "medians": {
+            "edge-api-hono": {
+              "jitMs": 9,
+              "bunMs": 9,
+              "nodeMs": 13,
+              "jitWallMs": 14.163396499999976,
+              "bunWallMs": 20.127809500000012,
+              "nodeWallMs": 44.26326499999999
+            },
+            "graphql-engine": {
+              "jitMs": 48,
+              "bunMs": 49.5,
+              "nodeMs": 50,
+              "jitWallMs": 62.06753749999962,
+              "bunWallMs": 78.91500900000028,
+              "nodeWallMs": 101.10057099999949
+            }
+          }
+        },
+        {
+          "at": "2026-12-16T23:22:14.921Z",
+          "medians": {
+            "edge-api-hono": {
+              "jitMs": 9,
+              "bunMs": 9,
+              "nodeMs": 13,
+              "jitWallMs": 14.273693999999807,
+              "bunWallMs": 19.869748500000014,
+              "nodeWallMs": 43.968640499999964
+            },
+            "graphql-engine": {
+              "jitMs": 48,
+              "bunMs": 49,
+              "nodeMs": 50,
+              "jitWallMs": 61.040254000000004,
+              "bunWallMs": 77.9039615000006,
+              "nodeWallMs": 101.08261600000014
+            }
+          }
+        }
+      ]
+    },
+    "method": "Paired measurements use the ordinary release JIT and two copies of its parent. The source field identifies the parent. The separate repeat adds a fourth process using the candidate with IBEX_JIT_NO_OSR_BACKOFF_RESET=1. Use 36 copies per binary, shuffle order on a common core and check fuel and answers. CPU measures user plus system time. Execution uses each application's own timer. Sum the ten application or eight fixed V8-v7 times per group before comparing totals. Use --jit throughout, also --no-lockdown --max-heap-mb 512 for fixed V8-v7. Peer runs use the opt-in BOLT release.",
+    "pairedColumns": [
+      "median percent change vs mean of both controls",
+      "lower 95% bound",
+      "upper 95% bound",
+      "groups with lower time"
+    ],
+    "bootstrap": "2500 resamples of complete groups with replacement, seed 13798. Each interval covers one comparison. For the three extra applications use the median log ratio vs the first control, transformed back to a percent change, and 3000 resamples with seed 31416. Use 2 warmups and 8 timed iterations. Also measure 96 timed iterations for the position feed. In the repeat compare with both the parent and the candidate with resets disabled.",
+    "paired": {
+      "early": {
+        "source": "0ac146a8651706081c3d1f044f2f4fdc5246c792",
+        "controlSha256": "0f2fac4aa5e2b56e7daf05dea95105c055ce78f8c10d418eb302fd114b77ed95",
+        "optimizedSha256": "8e9ae5d07a5982779e556d4c1a7471fc04779a505ab96c13e9568196e965d82a",
+        "orderSeedBase": 985031,
+        "appsCpu": {
+          "cpus": [0, 3],
+          "groups": 72,
+          "sum": [-0.16, -0.25, 0.04, 43],
+          "async-sse-pipeline": [-0.02, -0.59, 0.5, 37],
+          "css-linter-postcss": [-0.06, -0.34, 0.21, 38],
+          "edge-api-hono": [-0.56, -0.72, -0.19, 51],
+          "graphql-engine": [-0.15, -0.46, 0.06, 41],
+          "prettier-format-js": [-0.02, -0.42, 0.2, 38],
+          "protocols-msgpack-xml-csv": [-0.42, -0.85, 0.15, 41],
+          "react-dom-ssr": [-0.02, -0.21, 0.2, 37],
+          "react-tsx-native": [-0.24, -0.66, 0.13, 40],
+          "search-etl-minisearch": [-0.3, -0.55, 0.18, 39],
+          "spatial-delaunay-rbush": [-0.23, -0.4, 0.03, 44]
+        },
+        "appsExecution": {
+          "cpus": [0, 3],
+          "groups": 72,
+          "sum": [-0.12, -0.36, 0.24, 37],
+          "async-sse-pipeline": [0.0, 0.0, 0.0, 13],
+          "css-linter-postcss": [0.0, -0.7, 0.0, 28],
+          "edge-api-hono": [0.0, 0.0, 0.0, 12],
+          "graphql-engine": [0.0, 0.0, 0.0, 20],
+          "prettier-format-js": [-0.38, -0.4, 0.0, 37],
+          "protocols-msgpack-xml-csv": [0.0, -0.87, 0.0, 34],
+          "react-dom-ssr": [0.0, 0.0, 1.2, 23],
+          "react-tsx-native": [0.0, -3.23, 0.0, 32],
+          "search-etl-minisearch": [0.0, -1.03, 0.0, 34],
+          "spatial-delaunay-rbush": [0.0, 0.0, 0.0, 25]
+        },
+        "fixedCpu": {
+          "cpus": [4, 5],
+          "groups": 24,
+          "sum": [-0.13, -0.42, 0.18, 14],
+          "fixed-crypto": [-0.02, -0.71, 0.39, 13],
+          "fixed-deltablue": [-0.19, -0.4, 0.35, 14],
+          "fixed-eb": [-0.26, -0.51, 0.04, 13],
+          "fixed-navier-stokes": [-0.13, -0.31, 0.04, 16],
+          "fixed-ray": [-0.19, -0.87, 0.96, 14],
+          "fixed-regexp": [-0.82, -0.96, -0.21, 17],
+          "fixed-richards": [-0.16, -0.46, 0.11, 15],
+          "fixed-splay": [-0.47, -1.08, -0.11, 17]
+        },
+        "extraApps": {
+          "samples": {
+            "server-position-feed8": {
+              "groups": 108,
+              "execution": {
+                "controlMedianMs": 2.0912838125,
+                "duplicateMedianMs": 2.0929882499999994,
+                "candidateMedianMs": 1.9080546875,
+                "pairedChangePct": [-8.79, -8.98, -8.63]
+              },
+              "cpu": {
+                "controlMedianMs": 25.240499999999997,
+                "duplicateMedianMs": 25.232999999999997,
+                "candidateMedianMs": 24.347499999999997,
+                "pairedChangePct": [-3.11, -3.29, -2.91]
+              }
+            },
+            "server-position-feed96": {
+              "groups": 36,
+              "execution": {
+                "controlMedianMs": 1.8761173750000002,
+                "duplicateMedianMs": 1.8745949895833331,
+                "candidateMedianMs": 1.799716822916667,
+                "pairedChangePct": [-4.07, -4.36, -3.73]
+              },
+              "cpu": {
+                "controlMedianMs": 188.596,
+                "duplicateMedianMs": 188.511,
+                "candidateMedianMs": 182.0955,
+                "pairedChangePct": [-3.46, -3.94, -3.15]
+              }
+            },
+            "server-access-log8": {
+              "groups": 108,
+              "execution": {
+                "controlMedianMs": 1.1856575,
+                "duplicateMedianMs": 1.1889449374999999,
+                "candidateMedianMs": 1.190914875,
+                "pairedChangePct": [0.43, 0.22, 0.65]
+              },
+              "cpu": {
+                "controlMedianMs": 16.898,
+                "duplicateMedianMs": 16.9455,
+                "candidateMedianMs": 16.939500000000002,
+                "pairedChangePct": [0.08, -0.32, 0.32]
+              }
+            },
+            "exact3-shop-page8": {
+              "groups": 108,
+              "execution": {
+                "controlMedianMs": 0.6338148750000001,
+                "duplicateMedianMs": 0.633736625,
+                "candidateMedianMs": 0.6338080625,
+                "pairedChangePct": [0.12, -0.28, 0.45]
+              },
+              "cpu": {
+                "controlMedianMs": 9.3855,
+                "duplicateMedianMs": 9.4075,
+                "candidateMedianMs": 9.375499999999999,
+                "pairedChangePct": [-0.31, -0.57, 0.27]
+              }
+            }
+          },
+          "fuel": {
+            "server-position-feed8": 175790,
+            "server-position-feed96": 1713766,
+            "server-access-log8": 701656,
+            "exact3-shop-page8": 17558
+          }
+        },
+        "repeat": {
+          "server-access-log8": {
+            "groups": 192,
+            "execution": {
+              "parentMedianMs": 1.1987671875,
+              "duplicateMedianMs": 1.197259375,
+              "optimizedMedianMs": 1.2037665625,
+              "resetDisabledMedianMs": 1.19632825,
+              "vsParentPct": [0.32, 0.06, 0.54],
+              "vsResetDisabledPct": [0.51, 0.36, 0.66]
+            },
+            "cpu": {
+              "parentMedianMs": 16.978499999999997,
+              "duplicateMedianMs": 17.024,
+              "optimizedMedianMs": 17.010999999999996,
+              "resetDisabledMedianMs": 16.9025,
+              "vsParentPct": [-0.14, -0.36, 0.08],
+              "vsResetDisabledPct": [0.45, 0.24, 0.63]
+            }
+          },
+          "server-position-feed8": {
+            "groups": 192,
+            "execution": {
+              "parentMedianMs": 2.1102545,
+              "duplicateMedianMs": 2.110907,
+              "optimizedMedianMs": 1.9220316250000002,
+              "resetDisabledMedianMs": 2.1523142500000003,
+              "vsParentPct": [-8.65, -8.79, -8.43],
+              "vsResetDisabledPct": [-10.58, -10.74, -10.46]
+            },
+            "cpu": {
+              "parentMedianMs": 25.2795,
+              "duplicateMedianMs": 25.3435,
+              "optimizedMedianMs": 24.4525,
+              "resetDisabledMedianMs": 25.662,
+              "vsParentPct": [-3.14, -3.28, -3.02],
+              "vsResetDisabledPct": [-4.61, -4.72, -4.47]
+            }
+          }
+        }
+      }
+    },
+    "positionFeedRepeat": {
+      "samplesPerEnginePerRun": 36,
+      "command": "node bench/run.mjs --apps --filter server-position-feed --samples 36 --engines <order>",
+      "runs": [
+        {
+          "start": "2026-12-16T23:15:26.096Z",
+          "order": [
+            "ibex3-jit",
+            "bun",
+            "node"
+          ],
+          "medians": {
+            "ibex3-jit": 1.792,
+            "bun": 1.968,
+            "node": 1.685
+          }
+        },
+        {
+          "start": "2026-12-16T23:15:30.221Z",
+          "order": [
+            "ibex3-jit",
+            "node",
+            "bun"
+          ],
+          "medians": {
+            "ibex3-jit": 1.775,
+            "bun": 1.957,
+            "node": 1.725
+          }
+        },
+        {
+          "start": "2026-12-16T23:15:34.395Z",
+          "order": [
+            "bun",
+            "ibex3-jit",
+            "node"
+          ],
+          "medians": {
+            "ibex3-jit": 1.772,
+            "bun": 1.968,
+            "node": 1.757
+          }
+        },
+        {
+          "start": "2026-12-16T23:15:38.566Z",
+          "order": [
+            "bun",
+            "node",
+            "ibex3-jit"
+          ],
+          "medians": {
+            "ibex3-jit": 1.777,
+            "bun": 1.962,
+            "node": 1.725
+          }
+        },
+        {
+          "start": "2026-12-16T23:15:42.760Z",
+          "order": [
+            "node",
+            "ibex3-jit",
+            "bun"
+          ],
+          "medians": {
+            "ibex3-jit": 1.774,
+            "bun": 1.974,
+            "node": 1.717
+          }
+        },
+        {
+          "start": "2026-12-16T23:15:46.970Z",
+          "order": [
+            "node",
+            "bun",
+            "ibex3-jit"
+          ],
+          "medians": {
+            "ibex3-jit": 1.782,
+            "bun": 1.967,
+            "node": 1.731
+          }
+        }
+      ]
+    }
   }
 }

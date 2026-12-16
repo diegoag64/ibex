@@ -721,6 +721,68 @@ We repeated the vehicle position feed with 36 processes per engine per run. Each
 | Bun | 1.959 | 1.958 | 1.962 | 1.955 | 1.956 | 1.962 |
 | Node | 1.713 | 1.690 | 1.701 | 1.695 | 1.717 | 1.718 |
 
+### Earlier JIT entry for loops with exception handlers on the 450b
+
+The ordinary JIT compiled the vehicle position feed on its second call. Execution time per iteration fell **8.79%** in 108 paired groups and **8.65%** in a 192-group repeat. The access log took **0.32% longer** in the repeat. Neither suite showed a clear change in summed CPU time. [Paired measurements and tradeoffs](../llp/0032.009-jit-measurements-from-stage53.research.md#47-earlier-entry-after-a-loop-sample-in-a-function-with-exception-handlers-2026-12-17)
+
+On [85282876](https://github.com/expo/ibex/commit/852828767c01d82efca77059f3d6d0564aef2d1d), the BOLT build of Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **6 of 8** V8-v7 medians with simultaneous runs and **6 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 17, 2026 (CET). [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
+
+BOLT training used 26 canonical workloads and excluded the measured applications and V8-v7. We kept the [V8-v7 driver](v8-v7.mjs), bytecode and runtime flags from the preceding comparison. Each of six simultaneous rounds assigned each engine a separate pair of physical cores. We then ran three more rounds with one engine at a time.
+
+Higher scores are better. The two score columns give medians in **Ibex / Bun / Node** order. The win columns count rounds where Ibex beat both peers.
+
+| V8-v7 | Simultaneous | Wins | Sequential | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 50,819 / 45,672 / 36,368 | 6/6 | 51,837 / 44,325 / 36,269 | 3/3 |
+| DeltaBlue | 93,451.5 / 57,066.5 / 85,765 | 6/6 | 95,104 / 63,004 / 92,083 | 3/3 |
+| Crypto | 57,165 / 51,210.5 / 46,229 | 6/6 | 58,540 / 52,260 / 46,868 | 3/3 |
+| RayTrace | 73,592 / 97,308.5 / 95,792 | 0/6 | 74,517 / 110,554 / 102,192 | 0/3 |
+| EarleyBoyer | 51,847 / 58,231.5 / 69,691.5 | 0/6 | 54,177 / 69,496 / 70,732 | 0/3 |
+| RegExp | 16,518 / 14,926 / 9,799.5 | 6/6 | 16,679 / 15,879 / 10,152 | 3/3 |
+| Splay | 37,131 / 20,472 / 35,909 | 4/6 | 39,173 / 25,523 / 12,923 | 3/3 |
+| NavierStokes | 66,639 / 41,626 / 46,851.5 | 6/6 | 67,306 / 41,955 / 47,245 | 3/3 |
+
+Ibex led in all nine rounds on Richards, DeltaBlue, Crypto, RegExp and NavierStokes. It led in seven rounds on Splay. On RayTrace and EarleyBoyer, Ibex trailed Bun in all nine rounds and Node in eight. In the second simultaneous round Node recorded its lowest scores on both of those workloads and on DeltaBlue, Crypto and RegExp. We kept every round.
+
+The [application runner](real-apps.mjs) rotated 48 fresh processes per engine and application with normal CPU scheduling. All answers matched. Ibex beat both peers on **1 of 10** execution medians and **7 of 10** wall medians. Ibex beat Node on six execution medians and tied it on two. GraphQL was the only application where Ibex beat both peers on execution time, at 48 ms against 49 ms for each peer.
+
+Wall time includes startup. Ibex loads precompiled bytecode. Node and Bun load JavaScript. These timings exclude bundling and bytecode compilation.
+
+The final three rows use the [additional application runner](run.mjs) with 36 processes per engine per application. Execution is per iteration. Wall time covers two warmups and eight timed iterations in a single process. Every answer matched. Ibex led on the access log, Bun led on the shop page and Node led on the position feed. All times are medians in milliseconds, again in **Ibex / Bun / Node** order. Lower is better.
+
+| Application | Execution (ms) | Process wall (ms) |
+| --- | ---: | ---: |
+| react-tsx-native | 14.0 / 13.0 / 28.0 | 19.8 / 25.1 / 60.8 |
+| react-dom-ssr | 40.0 / 32.0 / 40.0 | 50.4 / 55.8 / 82.2 |
+| edge-api-hono | 9.0 / 9.0 / 13.0 | 14.2 / 19.7 / 44.3 |
+| graphql-engine | 48.0 / 49.0 / 49.0 | 61.2 / 78.1 / 101.1 |
+| search-etl-minisearch | 48.0 / 47.0 / 59.0 | 56.7 / 64.0 / 97.2 |
+| css-linter-postcss | 33.0 / 23.0 / 31.0 | 41.0 / 39.0 / 68.5 |
+| prettier-format-js | 122.0 / 99.0 / 100.0 | 139.1 / 135.0 / 159.0 |
+| async-sse-pipeline | 9.0 / 6.0 / 9.0 | 15.1 / 17.4 / 43.8 |
+| protocols-msgpack-xml-csv | 55.0 / 38.0 / 59.0 | 64.1 / 56.9 / 97.7 |
+| spatial-delaunay-rbush | 28.0 / 22.0 / 33.0 | 32.8 / 34.4 / 66.3 |
+| exact3-shop-page | 0.630 / 0.447 / 0.720 | 10.81 / 15.48 / 40.01 |
+| server-access-log | 1.165 / 1.215 / 1.981 | 20.10 / 25.30 / 56.37 |
+| server-position-feed | 1.796 / 1.998 / 1.660 | 25.25 / 33.03 / 52.43 |
+
+We repeated the vehicle position feed with 36 processes per engine per run. Each run started with a different permutation of the three engines and rotated that order between samples. Ibex beat Bun in **all six repeats**, up from zero in the [preceding comparison](#reading-packed-json-fields-on-the-450b). It took 8.9–10.1% less time per iteration than Bun and 0.9–6.4% more than Node. Values below are milliseconds per iteration.
+
+| Engine | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Run 6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ibex JIT | 1.792 | 1.775 | 1.772 | 1.777 | 1.774 | 1.782 |
+| Bun | 1.968 | 1.957 | 1.968 | 1.962 | 1.974 | 1.967 |
+| Node | 1.685 | 1.725 | 1.757 | 1.725 | 1.717 | 1.731 |
+
+We repeated GraphQL and Hono because the first execution medians were within a millisecond of Bun. Each column gives one run of 32 fresh processes per engine with the same application runner and bytecode. The cells show median execution time in milliseconds in **Ibex / Bun / Node** order.
+
+| Application | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| edge-api-hono | 9 / 9 / 13 | 9 / 9 / 13 | 9 / 9 / 12.5 | 9 / 9 / 13 | 9 / 9 / 13 |
+| graphql-engine | 48 / 49.5 / 50.5 | 48 / 46 / 50 | 48 / 49.5 / 50 | 48 / 49.5 / 50 | 48 / 49 / 50 |
+
+Ibex held at 48 ms on GraphQL and led both peers in four of five repeats. Bun won the second repeat at 46 ms. The previous Ibex build also measured 48 ms in the full suite. The paired measurements did not establish a GraphQL speedup from earlier entry. On Hono, Ibex and Bun tied in every repeat.
+
 ### Earlier startup measurements on the 450b
 
 The [startup change at 925b31fd](../llp/0032.009-jit-measurements-from-stage53.research.md#41-when-the-jit-rarely-produces-native-code-at-startup-2026-12-16) delays further compilation on Unix x86-64 if the JIT has produced fewer than two native entries or regions after 16 attempts. Hono used **2.82% less process CPU time** in 165 paired groups against two copies of the previous release (95% interval −3.03% to −2.58%). Hono’s median execution time rounded to 10 ms for all three binaries. Neither the ten applications nor the eight fixed V8-v7 cases showed a clear change in total CPU time.
