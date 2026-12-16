@@ -158,22 +158,23 @@ enum Kind {
 
 enum Target {
     Object(HostRoot),
-    // Views retain their backing store even after the original Buffer dies.
-    Buffer(std::sync::Weak<usize>),
+    // Views and string slices retain the allocation independently of the
+    // original native value.
+    Storage(std::sync::Weak<usize>),
 }
 
 impl Target {
     fn object(&self, vm: &Vm) -> Option<Value> {
         match self {
             Self::Object(root) => weak_target(vm, root),
-            Self::Buffer(_) => None,
+            Self::Storage(_) => None,
         }
     }
 
     fn dead(&self, vm: &Vm) -> bool {
         match self {
             Self::Object(root) => weak_target(vm, root).is_none(),
-            Self::Buffer(token) => token.strong_count() == 0,
+            Self::Storage(token) => token.strong_count() == 0,
         }
     }
 
@@ -192,7 +193,7 @@ struct Binding {
     hint: Raw,
 }
 
-pub(super) fn track_buffer(
+pub(super) fn track_storage(
     f: &Frame<'_>,
     token: std::sync::Weak<usize>,
     data: Raw,
@@ -201,7 +202,7 @@ pub(super) fn track_buffer(
 ) {
     if finalize.is_some() {
         f.env.lifetime.bindings.borrow_mut().push(Binding {
-            target: Target::Buffer(token),
+            target: Target::Storage(token),
             kind: Kind::Finalizer,
             data,
             finalize,

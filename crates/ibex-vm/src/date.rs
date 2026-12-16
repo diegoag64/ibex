@@ -153,7 +153,7 @@ fn local_to_utc(env: &HostEnv, wall: f64) -> f64 {
 
 /// Read a receiver's OWN `[[DateValue]]` internal slot (`\0@date_ms`) without consulting its
 /// prototype chain (ES2024 §21.4.4 `thisTimeValue`).
-pub(crate) fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
+pub fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
     if !val.is_object() {
         return None;
     }
@@ -598,7 +598,8 @@ fn eval_date_args(vm: &mut Vm, args: &[Value], utc: bool) -> Result<f64, Value> 
     Ok(time_clip(adjusted))
 }
 
-pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+/// Construct a genuine Date using the realm's intrinsic prototype.
+pub fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let ms = if args.is_empty() {
         vm.host_env.clock.now_ms() as f64
     } else if args.len() == 1 {

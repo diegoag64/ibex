@@ -134,7 +134,7 @@ pub unsafe fn alloc_native_array_buffer(
     let v = scope.vm();
     v.sync_heap_from_state();
     let (minor, major) = (v.heap.minor_gcs, v.heap.major_gcs);
-    let res = unsafe { v.heap.alloc_native_buffer_gc(ptr, len, &mut v.roots) };
+    let res = unsafe { v.heap.alloc_native_external_gc(ptr, len, EPT_KIND_BUFFER, &mut v.roots) };
     v.after_gc_caches(minor, major);
     v.sync_state_from_heap();
     let (id, handle, token) = res?;

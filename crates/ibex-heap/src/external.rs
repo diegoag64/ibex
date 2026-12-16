@@ -294,25 +294,29 @@ impl Heap {
     /// length token. The caller runs any finalizer outside the collector.
     ///
     /// # Safety
-    /// On success the caller must keep the initialized bytes writable and
-    /// valid for exclusive VM use until the weak token expires or VM shutdown.
+    /// The caller must keep the initialized range valid until the token
+    /// expires or the VM shuts down. Buffers require exclusive write access
+    /// for the VM. String storage must remain immutable.
     ///
-    /// @ref LLP 0019.003#61-native-addons — native buffer ownership
+    /// @ref LLP 0019.003#61-native-addons — native byte ownership
     #[cfg(feature = "native-buffers")]
-    pub unsafe fn alloc_native_buffer_gc(
+    pub unsafe fn alloc_native_external_gc(
         &mut self,
         ptr: *mut u8,
         len: usize,
+        kind: u32,
         roots: &mut dyn RootVisitor,
     ) -> Result<(u32, u32, std::sync::Weak<usize>), OutOfMemory> {
-        if ptr.is_null() || len > u32::MAX as usize || len > self.max_heap_bytes {
+        if !matches!(kind, EPT_KIND_BUFFER | crate::EPT_KIND_STRING)
+            || ptr.is_null() || len > u32::MAX as usize || len > self.max_heap_bytes
+        {
             return Err(OutOfMemory);
         }
         self.prepare_external(len, roots)?;
         let bytes = Arc::new(len);
         let token = Arc::downgrade(&bytes);
         let (id, handle) = self.install_external(
-            ExternalBacking::Native(bytes), ptr, EPT_KIND_BUFFER,
+            ExternalBacking::Native(bytes), ptr, kind,
         )?;
         Ok((id, handle, token))
     }

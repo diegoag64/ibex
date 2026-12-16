@@ -113,6 +113,35 @@ pub fn builtin_string_from_char_code(vm: &mut Vm, args: &[Value]) -> Result<Valu
     Ok(Value::from_string(sp))
 }
 
+/// Register a Latin-1 or little-endian UTF-16 string supplied by a native addon.
+///
+/// # Safety
+/// The caller must keep the entire initialized range alive and immutable
+/// until the returned weak token expires or the VM shuts down.
+///
+/// @ref LLP 0019.003#61-native-addons — retain native strings across slices and GC
+#[cfg(feature = "native-buffers")]
+pub unsafe fn alloc_native_string(
+    vm: &mut Vm,
+    ptr: *mut u8,
+    units: usize,
+    two_byte: bool,
+) -> Result<(ibex_value::HeapPtr32, std::sync::Weak<usize>), ibex_heap::OutOfMemory> {
+    let (flags, width) = if two_byte { (ibex_heap::FLAG_TWO_BYTE, 2) } else { (0, 1) };
+    let bytes = units.checked_mul(width).ok_or(ibex_heap::OutOfMemory)?;
+    vm.sync_heap_from_state();
+    let (minor, major) = (vm.heap.minor_gcs, vm.heap.major_gcs);
+    let result = crate::string::with_string_storage(
+        &mut vm.heap, flags, units, bytes, 0, &mut vm.roots,
+        |heap, roots| unsafe {
+            heap.alloc_native_external_gc(ptr, bytes, ibex_heap::EPT_KIND_STRING, roots)
+        },
+    );
+    vm.after_gc_caches(minor, major);
+    vm.sync_state_from_heap();
+    result
+}
+
 /// Allocate a JS string from arbitrary UTF-16 code units (preserving lone surrogates!).
 pub fn alloc_utf16_units(vm: &mut Vm, units: &[u16]) -> Result<ibex_value::HeapPtr32, Value> {
     if units.is_empty() {

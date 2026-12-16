@@ -99,9 +99,12 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   Module.prototype.load = moduleLoad;
 
   // @ref LLP 0019.003#61-native-addons — cache and roll back .node files just like other CJS modules.
+  // @ref LLP 0019.003#61-native-addons — keep the public prototype even
+  // when a preload replaces the Date constructor with a test clock.
+  const datePrototype = loadAddon && Date.prototype;
   if (loadAddon) proc.dlopen = function dlopen(mod, filename, flags) {
     if (flags !== undefined) throw Object.assign(new Error("Custom dlopen flags are unavailable"), {code:"ERR_NOT_IMPLEMENTED"});
-    mod.exports = loadAddon(filename, mod.exports);
+    mod.exports = loadAddon(filename, mod.exports, datePrototype);
   };
 
   const initialPaths = Module._nodeModulePaths;

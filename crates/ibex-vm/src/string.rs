@@ -420,6 +420,22 @@ fn alloc_external_string_cell(
     hash: u32,
     roots: &mut dyn RootVisitor,
 ) -> Result<HeapPtr32, OutOfMemory> {
+    with_string_storage(heap, extra_flags, unit_len, byte_len, hash, roots, |heap, roots| {
+        let (id, handle) = heap.alloc_external_gc(payload, EPT_KIND_STRING, roots)?;
+        Ok((id, handle, ()))
+    }).map(|(ptr, ())| ptr)
+}
+
+/// Root the new cell across a possible collection when registering its bytes.
+pub(crate) fn with_string_storage<T>(
+    heap: &mut Heap,
+    extra_flags: u32,
+    unit_len: usize,
+    byte_len: usize,
+    hash: u32,
+    roots: &mut dyn RootVisitor,
+    register: impl FnOnce(&mut Heap, &mut dyn RootVisitor) -> Result<(u32, u32, T), OutOfMemory>,
+) -> Result<(HeapPtr32, T), OutOfMemory> {
     let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
     unsafe {
         *(heap.ptr_to_raw(ptr) as *mut StringExternalCell) = StringExternalCell {
@@ -433,7 +449,7 @@ fn alloc_external_string_cell(
         };
     }
     let mut rooted = WithOnePtrRoot { inner: roots, ptr };
-    let (ext_id, ept_handle) = heap.alloc_external_gc(payload, EPT_KIND_STRING, &mut rooted)?;
+    let (ext_id, ept_handle, token) = register(heap, &mut rooted)?;
     let ptr = rooted.ptr;
     unsafe {
         let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
@@ -453,7 +469,7 @@ fn alloc_external_string_cell(
     if heap.is_nursery(ptr) {
         heap.register_young_external(ext_id);
     }
-    Ok(ptr)
+    Ok((ptr, token))
 }
 
 /// Allocate a 1-byte ASCII/Latin-1 string taking ownership of `bytes` (zero-copy for external strings >16 KiB!).

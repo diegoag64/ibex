@@ -68,7 +68,8 @@ mod tests {
             // SAFETY: the stack storage outlives each registration and is
             // accessed exclusively via the registered pointer until swept.
             let (id, handle, token) =
-                unsafe { heap.alloc_native_buffer_gc(ptr, len, &mut roots) }.unwrap();
+                unsafe { heap.alloc_native_external_gc(ptr, len, EPT_KIND_BUFFER, &mut roots) }
+                    .unwrap();
             assert_eq!(heap.external_bytes, len);
             assert!(heap.take_external(id).is_none());
             let data = &mut heap.externals[id as usize].data;

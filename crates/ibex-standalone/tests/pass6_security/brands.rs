@@ -471,3 +471,182 @@ setImmediate(() => {
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(out.stdout, b"ok\n");
 }
+
+// @ref LLP 0019.003#61-native-addons — primitive values and native string lifetime.
+#[test]
+fn addon_strings_bigints_and_public_dates() {
+    let dir = std::env::temp_dir().join(format!("ibex-addon-primitives-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("primitives.c"),
+        r#"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef void* H;
+typedef void (*Final)(H,H,H);
+extern int napi_create_function(H,const char*,size_t,H(*)(H,H),H,H*);
+extern int napi_get_cb_info(H,H,size_t*,H*,H*,H*);
+extern int napi_get_value_int32(H,H,int*);
+extern int napi_set_instance_data(H,H,Final,H);
+extern int napi_get_value_string_latin1(H,H,char*,size_t,size_t*);
+extern int napi_get_value_string_utf16(H,H,uint16_t*,size_t,size_t*);
+extern int napi_get_value_string_utf8(H,H,char*,size_t,size_t*);
+extern int napi_create_string_utf8(H,const char*,size_t,H*);
+extern int node_api_create_property_key_latin1(H,const char*,size_t,H*);
+extern int node_api_create_property_key_utf8(H,const char*,size_t,H*);
+extern int node_api_create_property_key_utf16(H,const uint16_t*,size_t,H*);
+extern int node_api_create_external_string_latin1(H,char*,size_t,Final,H,H*,bool*);
+extern int node_api_create_external_string_utf16(H,uint16_t*,size_t,Final,H,H*,bool*);
+extern int napi_create_bigint_int64(H,int64_t,H*);
+extern int napi_create_bigint_uint64(H,uint64_t,H*);
+extern int napi_create_bigint_words(H,int,size_t,const uint64_t*,H*);
+extern int napi_get_value_bigint_int64(H,H,int64_t*,bool*);
+extern int napi_get_value_bigint_uint64(H,H,uint64_t*,bool*);
+extern int napi_get_value_bigint_words(H,H,int*,size_t*,uint64_t*);
+extern int napi_create_date(H,double,H*);
+extern int napi_get_date_value(H,H,double*);
+extern int napi_is_date(H,H,bool*);
+static H live[2];
+static int released;
+static void release(H env,H data,H hint) {
+  H *slot=hint;
+  assert(data && *slot==data);
+  *slot=NULL;
+  ++released;
+  free(data);
+}
+static void done(H env,H data,H hint) {
+  assert(released==2 && !live[0] && !live[1]);
+}
+static H probe(H env,H info) {
+  H args[2],out=NULL;
+  size_t n=2,len;
+  int op,sign;
+  bool flag=true;
+  assert(!napi_get_cb_info(env,info,&n,args,NULL,NULL));
+  assert(n==2 && !napi_get_value_int32(env,args[0],&op));
+  H v=args[1];
+  if(op==0) {
+    uint16_t wide[8]={1,2,3,4,5,6,7,8};
+    unsigned char bytes[5]={1,2,3,4,5};
+    assert(!napi_get_value_string_utf16(env,v,NULL,0,&len) && len==5);
+    assert(!napi_get_value_string_utf16(env,v,wide,4,&len) && len==3);
+    assert(wide[0]==0x3bb && wide[1]==0 && wide[2]==0xd83e && wide[3]==0 && wide[4]==5);
+    assert(!napi_get_value_string_latin1(env,v,(char*)bytes,0,&len) && !len && bytes[0]==1);
+    assert(!napi_get_value_string_latin1(env,v,(char*)bytes,4,&len) && len==3);
+    assert(bytes[0]==0xbb && bytes[1]==0 && bytes[2]==0x3e && !bytes[3] && bytes[4]==5);
+    assert(napi_get_value_string_utf8(env,v,NULL,0,NULL)==1);
+    assert(napi_get_value_string_utf8(env,out,NULL,0,NULL)==1);
+    assert(!node_api_create_property_key_utf16(env,wide,3,&out));
+  } else if(op==1) {
+    assert(!node_api_create_property_key_latin1(env,"\xff\0A",3,&out));
+  } else if(op==2) {
+    assert(!node_api_create_property_key_utf8(env,"\xce\xbb",SIZE_MAX,&out));
+  } else if(op==3) {
+    assert(napi_create_string_utf8(env,"",(size_t)INT32_MAX+1,&out)==1);
+    assert(!napi_create_string_utf8(env,NULL,0,&out));
+  } else if(op==4) {
+    live[0]=malloc(40001);
+    memset(live[0],0xe9,40000);
+    ((char*)live[0])[40000]=0;
+    assert(!node_api_create_external_string_latin1(env,live[0],SIZE_MAX,release,&live[0],&out,&flag));
+    assert(!flag);
+  } else if(op==5) {
+    uint16_t units[]={0x3bb,0,0xd800,0x61};
+    live[1]=malloc(sizeof units);
+    memcpy(live[1],units,sizeof units);
+    assert(!node_api_create_external_string_utf16(env,live[1],4,release,&live[1],&out,&flag));
+  } else if(op==6) {
+    uint64_t u,words[4]={0,0,0,0};
+    int64_t i;
+    assert(!napi_get_value_bigint_words(env,v,NULL,&len,NULL) && len==3);
+    len=1;
+    assert(!napi_get_value_bigint_words(env,v,&sign,&len,words));
+    assert(sign && len==3 && words[0]==42 && !words[1] && !words[2]);
+    assert(!napi_get_value_bigint_int64(env,v,&i,&flag) && i==-42 && !flag);
+    assert(!napi_get_value_bigint_uint64(env,v,&u,&flag) && u==UINT64_MAX-41 && !flag);
+    assert(!napi_get_value_bigint_words(env,v,&sign,&len,words));
+    assert(len==3 && words[2]==16);
+    assert(napi_create_bigint_words(env,0,SIZE_MAX,words,&out)==1);
+    assert(!napi_create_bigint_words(env,sign,4,words,&out));
+  } else if(op==7) {
+    int64_t i;
+    assert(!napi_get_value_bigint_int64(env,v,&i,&flag) && flag && i==INT64_MIN);
+    assert(!napi_create_bigint_int64(env,i,&out));
+  } else if(op==8) {
+    uint64_t u;
+    assert(!napi_get_value_bigint_uint64(env,v,&u,&flag) && flag && u==UINT64_MAX);
+    assert(!napi_create_bigint_uint64(env,u,&out));
+  } else if(op==9) {
+    double ms;
+    assert(!napi_is_date(env,v,&flag) && flag);
+    assert(!napi_get_date_value(env,v,&ms));
+    assert(!napi_create_date(env,ms,&out));
+  } else {
+    double ms;
+    assert(!napi_is_date(env,v,&flag) && !flag);
+    assert(napi_get_date_value(env,v,&ms)==18);
+    assert(napi_get_value_bigint_words(env,v,NULL,&len,NULL)==17);
+    assert(napi_get_value_string_utf8(env,v,NULL,0,NULL)==3);
+    assert(!napi_create_date(env,-17.9,&out));
+  }
+  return out;
+}
+H napi_register_module_v1(H env,H exports) {
+  H fn;
+  assert(!napi_set_instance_data(env,&released,done,NULL));
+  assert(!napi_create_function(env,"probe",5,probe,NULL,&fn));
+  return fn;
+}"#,
+    )
+    .unwrap();
+    build_addon(&dir, "primitives.c", "primitives.node");
+    fs::write(
+        dir.join("main.cjs"),
+        r#"
+const assert = require('node:assert/strict');
+const RealDate = Date;
+globalThis.Date = function Replacement() {throw Error('replacement called')};
+const probe = require('./primitives.node');
+const date = new RealDate(123);
+date.getTime = () => {throw Error('overridden')};
+const copy = probe(9,date);
+assert(copy instanceof RealDate);
+assert.equal(Object.getPrototypeOf(copy),RealDate.prototype);
+assert.equal(copy.getTime(),123);
+assert(Number.isNaN(probe(9,new RealDate(NaN)).getTime()));
+for(const fake of [Object.create(date),new Proxy(date,{}),{[Symbol.toStringTag]:'Date'}]) {
+  assert.equal(probe(10,fake).getTime(),-17);
+}
+globalThis.Date = RealDate;
+assert.equal(probe(0,'λ\0🦊Z'),'λ\0\ud83e');
+assert.equal(probe(1,0),'ÿ\0A');
+assert.equal(probe(2,0),'λ');
+assert.equal(probe(3,0),'');
+const slice=probe(4,0).slice(1,-1);
+const wide=probe(5,0);
+assert.equal(wide+'!', 'λ\0\ud800a!');
+for (const [op,n] of [[6,-(2n**132n+42n)], [7,-(2n**63n)], [8,2n**64n-1n]]) {
+  assert.equal(probe(op,n),n);
+}
+setImmediate(()=>{
+  assert.equal(slice,'é'.repeat(39998));
+  assert.equal(wide,'λ\0\ud800a');
+  console.log('ok');
+});
+"#,
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        .current_dir(&dir)
+        .env("IBEX_GC_STRESS", "1")
+        .arg("main.cjs")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"ok\n");
+}

@@ -589,7 +589,7 @@ fn external(
         f.finish(Ok(Value::from_object(ab)), out)
     };
     if status == OK {
-        lifetime::track_buffer(f, token, data, finalize, hint);
+        lifetime::track_storage(f, token, data, finalize, hint);
     }
     status
 }
