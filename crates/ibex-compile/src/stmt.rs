@@ -910,7 +910,20 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.bind(try_start);
         }
         let step_mark = self.mark();
-        let value = self.alloc()?;
+        // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — publish a yielded value in the unboxed binding.
+        let value = if fast_arr.is_none()
+            && spilled_iter.is_none()
+            && let ForStatementLeft::VariableDeclaration(declaration) = &statement.left
+            && matches!(declaration.kind, VariableDeclarationKind::Let | VariableDeclarationKind::Const)
+            && let BindingPattern::BindingIdentifier(id) = &declaration.declarations[0].id
+            && let Some(symbol) = id.symbol_id.get()
+            && let Some(&local) = self.locals.get(&symbol)
+            && !self.analysis.is_cell(symbol)
+        {
+            local
+        } else {
+            self.alloc()?
+        };
         if let Some((_, idx, fast_step, slow_step)) = fast_arr {
             let bind_body = self.ir.label();
             self.ir.bind(slow_step);

@@ -485,6 +485,21 @@ fn generic_for_comparisons_keep_a_header_for_jit_scans() {
 }
 
 #[test]
+fn iterator_step_writes_an_uncaptured_loop_binding() {
+    let bytes = compile(
+        "function total(items) { let n=0; for (const x of items.values()) n+=x; return n; }",
+    );
+    let body = code(&bytes, "total");
+    let (pc, step) = instructions(&body)
+        .into_iter()
+        .find(|(_, op)| canonical_op(*op) == Opcode::IterNext)
+        .expect("iterator step");
+    let add = pc + step.byte_len();
+    assert_eq!(Opcode::from_u8(body[add]), Some(Opcode::Add));
+    assert_eq!(body[add + 3], body[pc + 1]);
+}
+
+#[test]
 fn dead_initialization_and_moves_fold_into_the_destination() {
     let bytes = compile("function f(){let x=0;return x;}");
     let f = code(&bytes, "f");
