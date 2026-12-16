@@ -264,6 +264,7 @@ fn main() {
         // in the computed-goto dispatch unit only. Preserve helper layout.
         println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_ALIGN");
         println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_DUP");
+        println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_WEIGHT");
         const ALIGN: &str = "-mllvm=-align-all-nofallthru-blocks=6";
         if compiler.is_like_clang()
             && target_arch == "x86_64"
@@ -278,6 +279,11 @@ fn main() {
             // indirect jump so the predictor can distinguish their successors.
             if env::var_os("IBEX_JIT_NO_DISPATCH_DUP").is_none() {
                 build.flag_if_supported("-mllvm=-tail-dup-indirect-size=32");
+            }
+            // @ref LLP 0001#3.4 — a failed fast path can still be common
+            // in a mixed workload. Give Clang a milder bias for these hints.
+            if env::var_os("IBEX_JIT_NO_DISPATCH_WEIGHT").is_none() {
+                build.flag_if_supported("-mllvm=-likely-branch-weight=9");
             }
             let mut helpers = base.clone();
             add_helpers(&mut helpers);
