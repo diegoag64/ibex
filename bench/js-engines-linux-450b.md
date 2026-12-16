@@ -233,6 +233,22 @@ An experimental compiler wrote directly to local bindings in both arms of genera
 
 On M6 mini E, the portable Clang 23 PGO build at the parent revision measured 1.421× (1.419–1.423) relative to the original. Setting both C and Rust to `apple-m5`, the target reported by Clang 23 for the M6, measured 1.000× (0.998–1.001) relative to portable using the same profiles. On the EPYC, enabling BOLT indirect-call promotion gave 1.001× (0.998–1.003) against its control. Putting hot code on huge pages gave 1.001× (0.998–1.003). [Raw timings, input hashes and CPU samples](results-js-engines-linux-450b-followup.json)
 
+#### Ordinary and profile-guided releases on the same inputs
+
+The 12-round repeat measured **1.505×** the original JIT-less throughput on the 450b and **1.513×** on the EPYC with the same profile-guided binary. The ordinary release measured **1.458×** and **1.475×**, respectively. All 13 applications were held out of training. Each cell gives the geometric mean across applications and its paired 95% interval.
+
+| Throughput across 13 applications | 450b, 12 rounds | EPYC, 12 rounds | M6 F, 24 rounds |
+| --- | ---: | ---: | ---: |
+| Ordinary release / original | 1.458× (1.454–1.462) | 1.475× (1.471–1.479) | 1.380× (1.378–1.382) |
+| Profile-guided release / original | 1.505× (1.497–1.511) | 1.513× (1.510–1.515) | 1.418× (1.411–1.423) |
+| Profile-guided release / ordinary | 1.032× (1.026–1.037) | 1.026× (1.023–1.029) | 1.028× (1.023–1.031) |
+
+Both current builds used the published compiler’s bytecode. Linux used the same binaries as the 16-round comparison. In this repeat, the pinned CPU and its sibling were both at least 90% idle before 2 of 12 rounds on the 450b and all 12 on the EPYC. The 450b repeat’s interval spans the 1.50× target.
+
+On M6 mini F the ordinary build used Apple Clang. The profile-guided build used Homebrew Clang 23 with dispatch tail duplication and the 26 canonical training inputs. LLVM discarded profile counts for six Rust functions whose control-flow hashes changed between training and the final Mac build. The resulting binary passed all 83 conformance cases, 107 active Test262 cases and five real-library suites. The 83 conformance cases also passed under GC stress.
+
+On M6 mini E, the freshly trained release measured 1.419× (1.416–1.423) against the original and 0.999× (0.997–1.000) against the previous portable Clang 23 PGO build. Raising the general tail-duplication limit to 12 in the profiled dispatcher produced 1.000× (0.995–1.004) relative to the same profiles with the ordinary limit on mini F. [Raw timings, binary hashes and round conditions](results-js-engines-linux-450b-followup.json)
+
 ### Compiler and post-link training on the same 13 applications
 
 Each cell compares two builds timed in the same 12 rounds. Every comparison kept all 13 applications out of training. The first two rows add the 26 canonical training workloads (32 runs) to the four library inputs for BOLT. Both sides use the same relocatable executable and fresh BOLT instrumentation. The last two rows change the C compiler and its profile tool from Clang 18.1.3 to 20.1.2, keeping the Rust compiler and LLVM 18 BOLT fixed.
