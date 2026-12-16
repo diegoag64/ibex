@@ -108,6 +108,14 @@ At `1233701e` the JIT delivered **1.477× (1.459–1.497)** its JIT-less interpr
 
 On V8-v7 RayTrace, the current JIT scored 1.027× (0.956–1.161) relative to the parent and 1.000× (0.937–1.101) relative to the complete historical RayTrace merge. Each of the nine rotations ran on CPU 5 and checked the benchmark’s scene checksum. [Measurements and executable hashes](results-js-engines-linux-450b-followup.json)
 
+### Paired 450b results after x86-64 branch sharing
+
+On the 13 real applications, the JIT at `5e25929f` delivered **1.447× (1.444–1.450)** the throughput of the ordinary JIT-less release. The direct comparison with the previous JIT at `9538062b` was 1.001× (0.999–1.004). Across all 17 workloads the JIT delivered 1.321× (1.318–1.324) relative to its interpreter. All 612 timed processes matched the expected checksum, iteration sequence and count. Each application and each of the 12 rounds received equal weight. Parentheses give 95% intervals from resampling complete rounds. [Runtime change](https://github.com/expo/ibex/commit/5e25929f2df20251659b818fb46f7d1a6af3e4ae)
+
+The latest ordinary JIT-less executable was byte-identical to its parent. A separate 12-round run measured **1.453× (1.450–1.455)** for that executable and **1.499× (1.495–1.502)** for the existing PGO + BOLT release, both directly against the original interpreter at `e4126815` on the same 13 applications. The JIT comparison used CPU 0 and the interpreter comparison used CPU 1. The selected thread and its SMT sibling were at least 90% idle before 11 of 12 rounds in each comparison.
+
+On standalone V8-v7 RayTrace, the latest JIT scored 1.008× (0.978–1.038) relative to the parent JIT and 1.020× (0.974–1.081) relative to the archived RayTrace merge `76051de2`. All nine rotations on CPU 4 passed the scene checksum. [Raw measurements, hashes and CPU observations](results-js-engines-linux-450b-followup.json)
+
 ### V8-v7 and application results against Bun and Node
 
 On [5e25929f](https://github.com/expo/ibex/commit/5e25929f2df20251659b818fb46f7d1a6af3e4ae), Ibex JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **5 of 8** V8-v7 medians with simultaneous runs and **6 of 8** with one engine at a time. We verified the latest stable versions and executable hashes against both publishers on December 16, 2026. [Individual scores, application medians, CPU assignments and SHA-256 digests](results-js-engines-linux-450b-jit.json)
