@@ -836,7 +836,31 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 #if defined(IBEX_USE_CGOTO) && (defined(__clang__) || defined(__GNUC__))
 #  define OP_LABEL(code, name) L_##name:
-#  define NEXT_AT(next_ip) do { ip = (next_ip); goto *jt[*ip]; } while (0)
+
+#include <stdio.h>
+#include <inttypes.h>
+static unsigned span_len[3];
+static uint64_t runs[3][7], steps[3][7], total;
+static const uint8_t eligible[256]={[OP_MOV]=7,[OP_LOAD_UNDEF]=7,[OP_LOAD_NULL]=7,[OP_LOAD_TRUE]=7,[OP_LOAD_FALSE]=7,[OP_LOAD_ZERO]=7,[OP_LOAD_ONE]=7,[OP_LOAD_I8]=7,[OP_LOAD_I16]=7,[OP_LOAD_I32]=7,[OP_LOAD_CONST_F64]=7,[OP_LOAD_STR8]=7,[OP_LOAD_STR16]=7,[OP_LOAD_THIS]=7,[OP_LOAD_GLOBAL]=7,[OP_ADD]=7,[OP_ADD_N]=7,[OP_SUB]=7,[OP_SUB_N]=7,[OP_MUL]=7,[OP_MUL_N]=7,[OP_DIV]=7,[OP_DIV_N]=7,[OP_NEG]=7,[OP_ADD_I8_N]=7,[OP_BIT_AND_I8_N]=7,[OP_SHL_I8]=7,[OP_SHR_I8]=7,[OP_USHR_I8]=7,[OP_JTRUE8]=7,[OP_JFALSE8]=7,[OP_JNULLISH8]=7,[OP_JNOT_NULLISH8]=7,[OP_JLESS8]=7,[OP_JLESS_N8]=7,[OP_JLE_N8]=7,[OP_JSTRICT_EQ8]=7,[OP_JSTRICT_NEQ8]=7,[OP_JSTRICT_EQ_I8_8]=7,[OP_JSTRICT_NEQ_I8_8]=7,[OP_JMP8]=7,[OP_JMP]=7,[OP_JTRUE]=7,[OP_JFALSE]=7,[OP_JLESS]=7,[OP_JLESS_N]=7,[OP_JLE_N]=7,[OP_INC_AND_JLESS_N8]=7,[OP_INC_AND_JLESS_N]=7,[OP_GET_BY_ID8]=6,[OP_GET_BY_ID]=6,[OP_GET_BY_VAL]=6,[OP_GET_LENGTH]=6,[OP_LOAD_CELL]=6,[OP_GET_UPVAL]=4,[OP_GET_UPVALS]=4,[OP_GET_BY_IDX]=4,[OP_GET_BY_IDX16]=4,[OP_GET_GLOBAL_BY_ID8]=4,[OP_PUT_BY_ID8]=4,[OP_STORE_CELL]=4,[OP_PUT_BY_VAL]=4,[OP_RET]=4,[OP_RET_UNDEF]=4};
+static void end_span(unsigned mode) {
+    unsigned len=span_len[mode]; if (!len) return;
+    unsigned bin=len==1?0:len<4?1:len<8?2:len<16?3:len<32?4:len<64?5:6;
+    ++runs[mode][bin]; steps[mode][bin]+=len; span_len[mode]=0;
+}
+static __attribute__((noinline)) void observe_span(unsigned opcode) {
+    unsigned mask=eligible[opcode]; ++total;
+    for (unsigned m=0;m<3;m++) {
+        if ((mask>>m)&1u) ++span_len[m]; else end_span(m);
+    }
+}
+__attribute__((destructor)) static void print_spans(void) {
+    for (unsigned m=0;m<3;++m) {
+        end_span(m);
+        for (unsigned b=0;b<7;++b) fprintf(stderr,"%u %u %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",m,b,runs[m][b],steps[m][b],total);
+    }
+}
+
+#  define NEXT_AT(next_ip) do { ip = (next_ip); observe_span(*ip); goto *jt[*ip]; } while (0)
 #else
 #  define IBEX_PORTABLE_SWITCH 1
 #  define OP_LABEL(code, name) case code:
