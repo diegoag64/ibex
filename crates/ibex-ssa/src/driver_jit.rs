@@ -323,6 +323,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         let mut scanner = false;
         let mut length = None;
         let mut static_leaves = None;
+        let mut recompile_body = Vec::new();
         #[cfg(all(unix, target_arch = "x86_64"))]
         let mut method_loop = false;
         #[cfg(all(unix, target_arch = "x86_64"))]
@@ -339,7 +340,8 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             }
             let code = view.function_code(&meta)?;
             let insts = ibex_bc::decode::decode_all(code).ok()?;
-            if length_feedback && m.jit_despec_pcs.get(fn_id as usize)?.is_empty() {
+            let recompiling = !m.jit_despec_pcs.get(fn_id as usize)?.is_empty();
+            if length_feedback && !recompiling {
                 length = crate::snapshot::length_hint(vm, &insts, m.ics_storage.get(fn_id as usize)?);
             }
             force_ssa = length.is_some();
@@ -535,11 +537,17 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             if !try_ssa {
                 return None;
             }
+            if recompiling {
+                recompile_body = insts;
+            }
         }
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
-        let snap = crate::snapshot::FeedbackSnapshot::capture_with_sites(
+        let mut snap = crate::snapshot::FeedbackSnapshot::capture_with_sites(
             vm, mod_id, fn_id, length, &[], static_leaves.unwrap_or_default(),
         );
+        if !recompile_body.is_empty() {
+            snap.discard_stale_global_reads(vm, &recompile_body);
+        }
         // @ref LLP 0032.001#2.1 — sample more cases before pruning unexplored arms.
         #[cfg(all(unix, target_arch = "x86_64"))]
         if scanner && crate::build_cfg::cold_scanner_feedback(&snap)
