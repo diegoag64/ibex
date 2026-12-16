@@ -70,6 +70,7 @@ pub struct ModuleCallHints<'a> {
 pub(crate) use emit_call::infer_upval_fn_hints;
 
 pub(crate) struct EmitCtx<'a> {
+    chunks: &'a [loop_fast::Chunk],
     pub(crate) view: &'a ModuleView<'a>,
     pub(crate) fa: &'a FuncAnalysis,
     pub(crate) prefix: &'a str,
@@ -385,7 +386,13 @@ pub(super) fn emit_function_inner(
     let affine_exits = crate::loop_opt::affine::exit_resets(&affine_plan);
     crate::loop_opt::affine::emit_decls(out, &affine_plan);
 
+    let chunks = if frame_backed || use_ool_helpers {
+        Vec::new()
+    } else {
+        module.map_or_else(Vec::new, |module| loop_fast::plan(module, fa, prefix))
+    };
     let ctx = EmitCtx {
+        chunks: &chunks,
         view,
         fa,
         prefix,
@@ -421,15 +428,15 @@ pub(super) fn emit_function_inner(
     } else {
         0
     };
-    let chunks = if frame_backed || use_ool_helpers {
-        Vec::new()
-    } else {
-        module.map_or_else(Vec::new, |module| loop_fast::plan(module, fa, prefix))
-    };
-    // A cold IC needs one scalar iteration. After two consecutive misses,
-    // stop probing this loop for the rest of the activation.
+    // Collection views wait for the first ordinary action (0), then get
+    // one attempt (1) or stay disabled (2). Other loops get two tries
+    // to warm their caches before giving up for this activation.
     for chunk in &chunks {
-        let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
+        if chunk.action.is_some() {
+            let _ = writeln!(out, "    unsigned _view_{} = 0u;", chunk.pc);
+        } else {
+            let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
+        }
     }
     let misses: BTreeSet<_> = chunks.iter().flat_map(|c| c.misses.iter().copied()).collect();
     let mut next_chunk = chunks.iter().peekable();
@@ -474,26 +481,32 @@ pub(super) fn emit_function_inner(
             emit_loop(out, cl);
         }
         if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {
-            let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
-            if !chunk.misses.is_empty() {
-                // An interior exit can skip a header producer in ordinary code.
-                for slot in 0..ctx.cse.num_slots {
-                    let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
+            if chunk.action.is_some() {
+                let _ = writeln!(out, "    if (__builtin_expect(_view_{pc} == 1u, 0)) {{ _view_{pc} = 2u;");
+                out.push_str(&chunk.code);
+                out.push_str("    }\n");
+            } else {
+                let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
+                if !chunk.misses.is_empty() {
+                    // An interior exit can skip a header producer in ordinary code.
+                    for slot in 0..ctx.cse.num_slots {
+                        let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
+                    }
+                    // Direct exits also bypass the jump-site resets for adjacent loops.
+                    for id in 0..ctx.glicm_plan.loops.len() {
+                        let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
+                    }
+                    for id in 0..ctx.ta_plan.loops.len() {
+                        let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
+                    }
+                    for id in 0..ctx.dv_plan.loops.len() {
+                        let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
+                    }
                 }
-                // Direct exits also bypass the jump-site resets for adjacent loops.
-                for id in 0..ctx.glicm_plan.loops.len() {
-                    let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
-                }
-                for id in 0..ctx.ta_plan.loops.len() {
-                    let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
-                }
-                for id in 0..ctx.dv_plan.loops.len() {
-                    let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
-                }
+                let _ = writeln!(out, "        --_tries_{pc};");
+                out.push_str(&chunk.code);
+                let _ = writeln!(out, "        if (budget != _before) _tries_{pc} = 2u; }}");
             }
-            let _ = writeln!(out, "        --_tries_{pc};");
-            out.push_str(&chunk.code);
-            let _ = writeln!(out, "        if (budget != _before) _tries_{pc} = 2u; }}");
         }
         if misses.contains(&pc) {
             let _ = writeln!(out, "ordinary_{pc}: ;");

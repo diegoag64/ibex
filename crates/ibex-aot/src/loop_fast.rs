@@ -28,6 +28,12 @@ pub(crate) struct Chunk {
     pub kind: &'static str,
     pub code: String,
     pub misses: Vec<usize>,
+    pub action: Option<Action>,
+}
+
+pub(crate) struct Action {
+    pub pc: usize,
+    pub targets: Vec<u32>,
 }
 
 // Keep reporting and emission on exactly the same eligibility rules and expansion cap.
@@ -53,7 +59,7 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
                 LoadCell { .. } | JLess { .. } | JLessN { .. } | Le { .. } | Lt { .. }
                 | Ge { .. } | Gt { .. } => ("indexed_array", indexed::emit(&ctx, top)?),
                 _ if !cached => return None,
-                CallProp0 { .. } => ("collection_methods", method_loop::emit(&ctx, top)?),
+                CallProp0 { .. } => return method_loop::emit(&ctx, top),
                 GetById { .. } => return fields::plan(fa, top),
                 GetGlobalById { .. } => ("numeric_call_chain", emit_chain(&ctx, top)?),
                 GetLength { .. } | GetByVal { .. } => {
@@ -61,7 +67,7 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
                 }
                 _ => return None,
             };
-            Some(Chunk { pc, kind, code, misses: Vec::new() })
+            Some(Chunk { pc, kind, code, misses: Vec::new(), action: None })
         })
         .take(2)
         .collect()
