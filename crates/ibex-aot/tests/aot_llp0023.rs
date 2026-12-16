@@ -900,6 +900,13 @@ var x=new Link(key,new Link(left,null)), y=new Link(key,new Link(right,null));
 var n=0, events="";
 for(var i=0;i<96;i++) if(match(x,y)) n++;
 console.log(n,match(x,x),match(y,x));
+// A miss on b still evaluates a === b. Only a miss on a alone is false.
+x.next.head = 7;
+y.next.head = 7;
+console.log(match(x,y));
+y.next.head = right;
+console.log(match(x,y));
+x.next.head = left;
 var saved=match;
 match=function(){events+="R";return true;};
 console.log(saved(x,y),events);
@@ -930,7 +937,7 @@ console.log(match(x,y),events);
     let (expected, fuel) = run_interpreted_cfg(&ibc, true, false);
     assert_eq!(
         expected,
-        "0 true false\ntrue R\ntrue false\nfalse\ntrue RAB\ntrue RABHHHHAB"
+        "0 true false\ntrue\nfalse\ntrue R\ntrue false\nfalse\ntrue RAB\ntrue RABHHHHAB"
     );
 
     let td = TempDir::new("recursive_predicate");
