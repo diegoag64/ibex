@@ -146,6 +146,25 @@ At `1233701e` the JIT delivered **1.477× (1.459–1.497)** its JIT-less interpr
 
 On V8-v7 RayTrace, the current JIT scored 1.027× (0.956–1.161) relative to the parent and 1.000× (0.937–1.101) relative to the complete historical RayTrace merge. Each of the nine rotations ran on CPU 5 and checked the benchmark’s scene checksum. [Measurements and executable hashes](results-js-engines-linux-450b-followup.json)
 
+### 450b results after the JIT map-key comparison change
+
+At `a930da87`, JIT-enabled Ibex delivered **1.447× (1.445–1.449)** its ordinary JIT-less throughput across the 13 applications. Against the previous JIT, the ratio was **1.003× (0.999–1.006)**. Across all 17 workloads the JIT delivered 1.319× (1.316–1.322) versus its interpreter and 1.001× (0.997–1.004) versus the previous JIT. All 612 timed processes passed. CPU 1 and its sibling were at least 90% idle before 6 of 12 rounds. [Runtime change](https://github.com/expo/ibex/commit/a930da87e3d6d7083ebd6d931234d0a91f0df47a)
+
+On standalone V8-v7 RayTrace the new JIT scored 0.997× (0.968–1.022) relative to the previous JIT and 0.974× (0.948–0.993) relative to the archived RayTrace merge. All nine rounds on CPU 5 matched the scene checksum. [Raw JIT and interpreter timings, executable hashes and CPU observations](results-js-engines-linux-450b-followup.json)
+
+The ordinary JIT-less executable rebuilt from this commit is byte-identical to the previous one. We timed the release and two Ryzen-specific configurations against the original `e4126815` on the same 13 applications. Throughput ratios in the table include paired 95% intervals. All 780 timed processes in the first comparison and all 624 in the second matched their complete expected output sequences.
+
+| JIT-less build | Ordinary-release comparison | Profile-guided comparison |
+| --- | ---: | ---: |
+| Ordinary release | 1.456× (1.447–1.464) | — |
+| Ordinary release, C tuned for Zen 2 | 1.447× (1.439–1.455) | — |
+| Ordinary release, C and Rust target Zen 2 | 1.445× (1.439–1.451) | — |
+| Standard PGO + BOLT | 1.501× (1.495–1.508) | 1.504× (1.497–1.512) |
+| Zen 2 PGO | — | 1.480× (1.475–1.487) |
+| Zen 2 PGO + BOLT | — | 1.503× (1.496–1.511) |
+
+The Zen 2 C and Rust build delivered 0.993× (0.989–0.996) versus the ordinary release and 0.999× (0.998–1.000) versus standard PGO + BOLT when both used profile-guided builds. The core and its sibling were at least 90% idle before 5 of 12 ordinary-release rounds and 12 of 12 profile-guided rounds. All 13 timed applications were held out of training.
+
 ### Paired 450b results after JIT record-batch renewal
 
 At `a5e6af11`, the JIT delivered **1.443× (1.434–1.452)** the throughput of its ordinary JIT-less release on the 13 real applications and 1.318× (1.311–1.324) across all 17 workloads. Against the JIT at `5e25929f`, the ratios were 0.997× (0.991–1.001) and 1.000× (0.996–1.006), respectively. This change renews an allocation budget in compiled code after sustained heap growth. The rebuilt JIT-less executable matched the previous revision byte for byte. Rebuilding both Linux modes at `df3c2e8c`, which includes the Apple Silicon change, produced the exact executables timed here. [Runtime change](https://github.com/expo/ibex/commit/a5e6af11915742de194a8176a8d8ddbd3441ffa2)
