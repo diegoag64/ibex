@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, the ARM64 JIT used **7.69% less CPU on Richards** and 1.15% less across eight fixed inputs on two M6 minis than [761fcc96](https://github.com/expo/ibex/commit/761fcc96a66856dca5c9cf259285adbfe2d80c59). [M6 scores, application times and checks](#refilling-fuel-at-inlined-calls-on-three-m6-minis)
+
 On December 17, 2026, filtering JIT retries cut CPU time by **2.27% on the spatial app** and 0.14% across 13 apps compared with [92b89c23](https://github.com/expo/ibex/commit/92b89c2392d27108897e579054a257adc5198fe4). [M6 scores, application times and checks](#adaptive-jit-retries-on-three-m6-minis)
 
 On December 17, 2026, the ARM64 JIT used **24.23% less CPU time on DeltaBlue** and 7.39% less across eight fixed workloads than [4b7cc3e0](https://github.com/expo/ibex/commit/4b7cc3e0e686c3dbef1bc3d98e2acfc40a66f44f). [M6 scores, application times and checks](#inline-collection-reads-on-three-m6-minis)
@@ -2453,3 +2455,117 @@ The interpreter, both Ibex JIT builds, Bun and Node agreed on all 5,400 generate
 Each mini passed 246 VM tests and 157 SSA tests with JIT, both normally and under GC stress, plus 197 VM tests without JIT, 49 SSA tests without default features and ten end-to-end tests. F also passed 83 conformance tests, five real-library tests and 107 core Test262 cases with and without JIT. Conformance and real-library tests also passed under GC stress. Linux x86-64 passed 247 VM tests with JIT, 197 without, 875 SSA tests and eleven end-to-end tests. Clippy and the dispatch opcode length and label check passed on all four machines.
 
 [Paired samples, engine comparisons, retry traces and hashes in arm64AdaptiveRetries](results-js-engines-m6-jit.json)
+
+## Refilling fuel at inlined calls on three M6 minis
+
+[Ibex f85e648d](https://github.com/expo/ibex/commit/f85e648db703ad2775f6613dfc47aeeca25e5ac3) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/) on **2 of 8** V8-v7 scores, **4 of 13** application execution times and **6 of 13** whole-process timings.
+
+In Richards the scheduler checks whether each task should run. When one fuel tick remained, the check could send the rest of the scheduling loop to the interpreter. We traced 1,008 such exits at bytecode offset 19 in function 31. The new build eliminated those exits. It also avoided 8,339 fuel exits in DeltaBlue, with a much smaller effect on CPU time. The median CPU time on our fixed Richards input fell from 1,027 to 947 ms. Bun still scored 13.9 times as high as Ibex on the full suite's Richards test.
+
+### V8-v7 scores with inline refills
+
+We tested on three M6 minis. E's one-minute load average reached 67.0 while running the fixed inputs after the C11 change. We excluded all of E's timings for that build. The two tables below use D and F, where the peak during the matched and peer comparisons was 2.09. The earlier measurements of the patch alone used all three minis.
+
+Each score is the median of six trials per engine, three per mini with rotating engine order. Higher scores are faster. Bold Ibex values beat both peers. The last column in both tables compares Ibex process CPU time with [761fcc96](https://github.com/expo/ibex/commit/761fcc96a66856dca5c9cf259285adbfe2d80c59) on matched inputs, measured separately from the scoring and application runs. Negative changes mean less CPU time.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 7,477 | 104,125 | 90,553 | −7.69% |
+| DeltaBlue | 12,572.5 | 156,845 | 226,851 | +0.24% |
+| Crypto | 31,381 | 168,997.5 | 121,293.5 | −0.19% |
+| RayTrace | 31,656 | 356,971 | 248,858 | +0.21% |
+| EarleyBoyer | 24,601.5 | 177,414 | 212,134 | +0.20% |
+| RegExp | **49,624** | 44,297.5 | 28,895 | −0.043% |
+| Splay | 26,733 | 72,141 | 48,666.5 | +0.47% |
+| NavierStokes | **105,904.5** | 76,350 | 89,262.5 | +0.61% |
+| Score | 27,375.5 | 119,722.5 | 106,582.5 | — |
+
+### Application timings with inline refills
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4.5 | 9 | **8.2629** | 9.7907 | 27.9784 | −0.45% |
+| react-dom-ssr | 16 | 9.5 | 12.25 | 20.2014 | 18.3022 | 35.3328 | −0.61% |
+| edge-api-hono | **2** | 3 | 3 | **4.211** | 8.2408 | 22.0074 | −1.65% |
+| graphql-engine | 21 | 14.5 | 14 | 25.5547 | 25.0952 | 38.9044 | −0.16% |
+| search-etl-minisearch | 22 | 15 | 19.5 | 24.4304 | 20.6709 | 39.8098 | −0.41% |
+| css-linter-postcss | 15 | 7 | 7 | 17.229 | 13.3634 | 28.1251 | −0.54% |
+| prettier-format-js | 52 | 29.5 | 28 | 58.2836 | 41.9082 | 54.7787 | −0.20% |
+| async-sse-pipeline | 3 | 2 | 2.25 | **4.6167** | 7.0603 | 21.5721 | −0.36% |
+| protocols-msgpack-xml-csv | 28.5 | 13 | 15 | 31.8011 | 20.1392 | 36.3071 | −0.031% |
+| spatial-delaunay-rbush | 19 | 9 | 10.5 | 21.1661 | 14.6156 | 29.94 | −0.35% |
+| exact3-shop-page | **0.153** | 0.157 | 0.231 | **4.1185** | 7.849 | 22.3815 | −0.61% |
+| server-access-log | **0.328** | 0.3375 | 0.5405 | **6.33** | 9.947 | 26.1645 | −0.91% |
+| server-position-feed | **0.525** | 0.542 | 0.637 | **8.044** | 11.782 | 27.216 | −0.75% |
+
+Application results are the midpoint of the two machines' medians. Each mini took 48 samples per standalone application. For the other three applications we took 36 samples and repeated with 72 in a different engine order. Each such sample used a new process with two warmups and eight timed iterations.
+
+| Execution time in ms, Ibex / Bun / Node | 36 samples | 72 samples |
+| --- | ---: | ---: |
+| exact3-shop-page | 0.153 / 0.157 / 0.231 | 0.152 / 0.157 / 0.2305 |
+| server-access-log | 0.328 / 0.3375 / 0.5405 | 0.329 / 0.3355 / 0.5375 |
+| server-position-feed | 0.525 / 0.542 / 0.637 | 0.525 / 0.54 / 0.633 |
+
+### When an inlined call reaches the fuel limit
+
+The VM accounts for work in slices, even when total fuel is unlimited. At each inlined call the Unix ARM64 JIT subtracts its charge in a scratch register. If that would exhaust the slice, the VM can refill once and charge only the part that did not fit. This path requires unlimited fuel, a positive balance, no nested overdraw and no active timeout, deadline, preemption callback, interrupt handle or profiler. Otherwise the interpreter sees the entire unpaid call and can pause at the normal instruction.
+
+We ran the same executable with this path enabled and with `IBEX_JIT_NO_ARM_INLINE_REFILL=1`. The table counts exits from compiled code in separate diagnostic runs. Counts include unrelated exits at other instructions.
+
+| Workload | Previous build | New build | New build with refill disabled |
+| --- | ---: | ---: | ---: |
+| Richards | 1,027 | 19 | 1,027 |
+| DeltaBlue | 8,368 | 29 | 8,368 |
+| Crypto | 115 | 115 | 115 |
+| RayTrace | 39 | 39 | 39 |
+| EarleyBoyer | 57 | 57 | 57 |
+
+### CPU cost of refills
+
+The release build includes a [C11 constructor fix](https://github.com/expo/ibex/commit/cdbb6a92f80ca405c4feceeeaec1fa17145e6ea4) merged during testing. We compare this build with [761fcc96](https://github.com/expo/ibex/commit/761fcc96a66856dca5c9cf259285adbfe2d80c59) and then isolate the refill by switching it off in the same executable. Both settings use one instruction to subtract fuel and check the result. The columns give median changes with 95% bootstrap intervals.
+
+| Measurement | Release build vs control | Refill on vs off in the same build |
+| --- | ---: | ---: |
+| Richards | −7.69% (−8.06% to −7.59%) | −8.33% (−8.68% to −8.14%) |
+| DeltaBlue | +0.24% (−0.33% to +0.76%) | −0.47% (−0.73% to −0.25%) |
+| Crypto | −0.19% (−0.48% to +0.25%) | +0.062% (−0.49% to +0.48%) |
+| RayTrace | +0.21% (−0.60% to +0.94%) | +0.30% (−0.11% to +0.71%) |
+| EarleyBoyer | +0.20% (+0.026% to +0.25%) | +0.16% (−0.065% to +0.59%) |
+| Eight fixed inputs | −1.15% (−1.42% to −0.96%) | −1.35% (−1.64% to −1.24%) |
+| All 13 applications | −0.40% (−0.43% to −0.34%) | −0.033% (−0.098% to +0.052%) |
+
+CPU time for Richards changed by −7.86% on D and −7.63% on F. The peak one-minute load during the paired runs was 1.84.
+
+D and F each ran 30 rounds per application and six per fixed input. We shuffled workloads and rotated the three variants through each position, using identical bytecode. The totals compare the sum of process CPU times in each round. The intervals use 4,000 resamples of complete rounds. All 2,628 timed launches matched expected output and fuel.
+
+EarleyBoyer used 0.20% more CPU than the control. Its interval included zero when we switched the refill off in the same executable. The other fixed inputs with higher median CPU time were DeltaBlue, RayTrace, Splay and NavierStokes. The intervals for all four included zero.
+
+The applications used 0.40% less CPU overall in the build on main. The refill switch alone showed no clear change across the applications. Only two application inputs had fewer exits, with three exits avoided between them.
+
+Before the C11 change, the refill patch alone changed CPU time by −7.32% (−7.83% to −6.96%) on Richards and +0.022% (−0.012% to +0.075%) across the applications. EarleyBoyer used 0.29% more CPU. Those measurements used 48 matched pairs per application and eight per fixed input. We also ran 32 and six pairs respectively with the refill switch. All 6,912 timed launches agreed on output and fuel. The JSON retains these results under `preRebase`.
+
+### Comparing the extra call and loop changes
+
+We compared three trial builds against the control. All three minis ran 20 rounds per application and four per fixed input, rotating all four binaries through every position. The fixed inputs were Richards, DeltaBlue, EarleyBoyer and RayTrace. We excluded one earlier trial on E where the one-minute load average reached 64.6.
+
+| Trial | Richards | DeltaBlue | EarleyBoyer | Four fixed inputs | All applications |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Refill and shorten inline fuel checks | −7.84% | +0.16% | −0.015% | −1.53% | +0.030% |
+| Also shorten loop backedge checks | −7.94% | +0.75% | +0.029% | −1.59% | −0.006% |
+| Also pack call sites and shorten closure checks | −8.28% | −0.23% | −0.72% | −2.16% | −0.006% |
+
+The third trial had the lowest total CPU time across the four inputs. It also changed the calling convention for calls with zero to two arguments. We kept the first change for this release to isolate its impact and test its fuel accounting independently. The final executable uses the existing VM refill routine and includes a switch for the comparison above.
+
+### Verifying the refill
+
+The three minis independently built identical executables for each version. The C11 change altered the executable hash, so we rebuilt, repeated the comparisons against Bun and Node, and repeated the diagnostic checks. The release executable was 16 bytes larger than the control. The control matched the previous run's selected executable by SHA-256. We used Node 26.15.1 for staging and comparison. All ten standalone JavaScript bundles matched the prior run.
+
+The interpreter, both Ibex JIT builds, the new build with refills disabled, Bun and Node agreed on 5,400 generated cases. The tests varied task states, traversal counts and method replacements, then installed a throwing getter. Ibex fuel counts matched across modes. In these tests the number of exits from compiled code fell from 280 to 54 and returned to 280 with the refill disabled.
+
+We also ran the generated inputs at 19 finite budgets and with a 60-second deadline on each machine. The old and new JIT builds, the interpreter and the JIT with the refill disabled matched on exit status, output and fuel. This included cases that paused partway through and cases that ran to completion.
+
+Before the C11 change, each mini passed 248 VM tests and 157 SSA tests with JIT, both normally and under GC stress, plus 197 VM tests without JIT, 49 SSA tests without default features and ten end-to-end tests. F also passed 83 conformance tests, five real-library tests and 107 core Test262 cases with and without JIT. Conformance and real-library tests also passed under GC stress. Linux x86-64 passed 249 VM tests with JIT, 197 without, 875 SSA tests and eleven end-to-end tests. Clippy and the dispatch opcode length and label check passed on all four machines for the VM and SSA packages. The build on main passed all 248 JIT VM tests again on each mini.
+
+[Paired samples, engine comparisons, exit counts and hashes in arm64InlineRefill](results-js-engines-m6-jit.json)
