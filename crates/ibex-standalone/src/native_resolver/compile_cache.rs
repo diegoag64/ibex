@@ -302,7 +302,7 @@ impl CompileCache {
         // Match a move only if entry and cache keep their relative layout.
         // Hooks own their module identifiers and may use arbitrary URLs.
         let root = if self.portable && matches!(resolver.mode, super::GraphMode::Runtime { .. }) {
-            let dir = self.directory.parent()?.canonicalize().ok()?;
+            let dir = dunce::canonicalize(self.directory.parent()?).ok()?;
             let base = dir
                 .ancestors()
                 .find(|p| resolver.entry_canon.starts_with(p))?;

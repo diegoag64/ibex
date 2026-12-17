@@ -683,6 +683,7 @@ fn require_module_flags_apply_before_package_resolution() {
         r#"const assert=require('node:assert/strict');
 const {registerHooks}=require('node:module');
 const enabled=process.features.require_module;
+const resolved=require('node:path').resolve('node_modules/conditional',enabled?'sync.mjs':'r.cjs');
 const expected=enabled ? 'sync' : 'require';
 const spec=process.argv[2];
 const first=require('conditional');
@@ -693,7 +694,7 @@ const reg=registerHooks({resolve(name,ctx,next) {
   keys.push(ctx.conditions.includes('module-sync'));
   return next(name,ctx);
 }});
-assert(require.resolve(spec).endsWith(enabled?'/sync.mjs':'/r.cjs'));
+assert.equal(require.resolve(spec),resolved);
 if (enabled) assert.equal(require('./file.mjs').value,23);
 else {
   assert.throws(()=>require('./file.mjs'),{code:'ERR_REQUIRE_ESM'});
@@ -950,7 +951,7 @@ fn module_sync_exports_agree_across_resolution_modes() {
 const spec = process.argv[2];
 const a = require('conditional');
 console.log(process.features.require_module, a.default, a === require(spec));
-console.log(require.resolve(spec).endsWith('/sync.mjs'));
+console.log(require.resolve(spec) === require('node:path').resolve('node_modules/conditional/sync.mjs'));
 Promise.all([import(spec), import('conditional')]).then(([b,c]) => console.log(b.default, b === c));
 "#,
     )
@@ -1132,6 +1133,7 @@ fn synchronous_hooks_redirect_literals_and_share_the_require_cache() {
         dir.path().join("main.cjs"),
         r#"
 const { registerHooks, createRequire } = require('node:module');
+const target = require('node:path').resolve('target.cjs');
 let calls = 0;
 const first = registerHooks({
   resolve(name, context, next) {
@@ -1149,7 +1151,7 @@ const last = registerHooks({load(url, context, next) { return next(url, {factor:
 const value = require('./original.js');
 const other = createRequire(__filename)('./target.cjs');
 const filename = require.resolve('./original.js');
-console.log(value.value, value === other, calls, filename.endsWith('/target.cjs'));
+console.log(value.value, value === other, calls, filename === target);
 first.deregister();
 first.deregister();
 last.deregister();

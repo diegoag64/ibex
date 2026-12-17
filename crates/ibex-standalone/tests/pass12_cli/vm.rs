@@ -738,14 +738,16 @@ fn commonjs_wrappers_receive_hook_text_and_retry_after_failure() {
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const M = require('node:module');
-const file = __dirname+'/source.js';
+const file = require('node:path').join(__dirname,'source.js');
 fs.writeFileSync(file,"module.exports = 2;");
 const saved = M.wrap, prefix = M.wrapper[0];
 assert.equal(M.wrap('body'),prefix+'body'+M.wrapper[1]);
 assert.equal(Object.keys(M).includes('wrap'),false);
 M.wrapper[0] += 'module.exports=99; throw Error("retry");';
 assert.throws(()=>require('./source.js'),/retry/);
-assert.equal(require.cache[file],undefined);
+const key = require.resolve(file);
+assert.equal(key,file);
+assert.equal(require.cache[key],undefined);
 M.wrapper[0] = prefix;
 const loaded = [];
 M.wrap = function(body) {
@@ -763,7 +765,8 @@ assert.equal(require(file),42);
 assert.deepEqual(loaded,['module.exports=left*7;']);
 hook.deregister();
 M.wrap = saved;
-delete require.cache[file];
+assert.equal(require.cache[key].exports,42);
+delete require.cache[key];
 assert.equal(require(file),2);
 console.log('ok');
 "#, true);

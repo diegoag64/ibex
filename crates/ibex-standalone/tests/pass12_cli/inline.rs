@@ -35,7 +35,7 @@ fn launch_directory_and_file_candidates_keep_the_requested_argument() {
     write("app/package.json", r#"{"main":"lib","exports":"./missing.js"}"#);
     write("app/lib/index.js", r#"
 const assert = require('node:assert/strict');
-assert.equal(process.argv[1], process.cwd() + "/app");
+assert.equal(process.argv[1], require("node:path").resolve("app"));
 assert.equal(require.main, module);
 assert.equal(require.cache[__filename], module);
 console.log(module.id, process.argv[2]);
@@ -56,7 +56,7 @@ console.log(module.id, process.argv[2]);
         let message = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(1), "{message}");
         assert!(message.contains("MODULE_NOT_FOUND") && message.contains("Cannot find module")
-            && message.contains(request), "{message}");
+            && message.contains(&request.replace('/', std::path::MAIN_SEPARATOR_STR)), "{message}");
     }
 }
 
@@ -891,9 +891,13 @@ delete require.cache[file];
 module.paths.shift();
 assert.equal(require("pkg").name,"local");
 
-process.env.NODE_PATH = root + "::";
+const {delimiter, sep} = require("node:path");
+process.env.NODE_PATH = [root, "", resolve("other"), ""].join(delimiter);
 Module._initPaths();
 assert.equal(Module.globalPaths.shift(),root);
+assert.equal(Module.globalPaths.shift(),resolve("other"));
+assert.deepEqual(require.resolve.paths("." + sep + "value"), [__dirname]);
+assert.equal(require.resolve("." + sep + "value"), resolve("value.js"));
 assert.equal(require.resolve.paths("fs"),null);
 assert.deepEqual(require.resolve.paths("./file"),[__dirname]);
 assert.equal(require.resolve.paths("extra")[module.paths.length],root);
@@ -1001,9 +1005,9 @@ assert.throws(() => m.enableCompileCache({directory:42}), {code:"ERR_INVALID_ARG
 assert.equal(m.enableCompileCache(__filename).status,status.FAILED);
 const result = m.enableCompileCache({directory:"cache"});
 assert.equal(result.status,status.ENABLED);
-assert.equal(result.directory,process.cwd()+"/cache");
+assert.equal(result.directory,require("node:path").resolve("cache"));
 const path = m.getCompileCacheDir();
-assert(path.startsWith(result.directory + "/"));
+assert(path.startsWith(result.directory + require("node:path").sep));
 assert.deepEqual(m.enableCompileCache("other"),{status:status.ALREADY_ENABLED,directory:path});
 const f = require("./lib.cjs");
 assert.equal(f.toString(),"function f() { return 42 }");
@@ -1051,13 +1055,14 @@ fn compile_cache_moves_and_revalidates_package_resolution() {
     fs::write(start.join("app.mjs"), format!(r#"
 import {{getCompileCacheDir}} from 'node:module';
 import {{pathToFileURL}} from 'node:url';
+import {{resolve,sep}} from 'node:path';
 import assert from 'node:assert/strict';
 import lib from 'pkg';
-assert.equal(import.meta.url, pathToFileURL(process.cwd()+'/app.mjs').href);
-assert.equal(import.meta.filename,process.cwd()+'/app.mjs');
-assert.equal(lib.dir, process.cwd() + '/node_modules/pkg');
+assert.equal(import.meta.url, pathToFileURL(resolve('app.mjs')).href);
+assert.equal(import.meta.filename,resolve('app.mjs'));
+assert.equal(lib.dir, resolve('node_modules/pkg'));
 assert.equal({:?},process.argv[2]);
-console.log(lib.value, getCompileCacheDir().startsWith(process.cwd()+'/cache/'));
+console.log(lib.value, getCompileCacheDir().startsWith(resolve('cache')+sep));
 "#, initial.to_str().unwrap())).unwrap();
     let set_main = |base: &std::path::Path, file: &str| {
         fs::write(base.join("node_modules/pkg/package.json"),

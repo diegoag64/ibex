@@ -1414,10 +1414,11 @@ export function init(host, handle, listenerAccess, comparisons) {
   };
   // @ref LLP 0019.003#6-source-loader — npm's promzard seeds a template
   // module's lookup paths. Computing the list needs no loader or file access.
+  const modulesSuffix = modules["node:path"].sep + "node_modules";
   function nodeModulePaths(dir) {
     const paths = [];
     for (;;) {
-      if (!dir.endsWith("/node_modules")) paths.push(pathResolve(dir, "node_modules"));
+      if (!dir.endsWith(modulesSuffix)) paths.push(pathResolve(dir, "node_modules"));
       const up = pathDirname(dir);
       if (up === dir) return paths;
       dir = up;

@@ -72,7 +72,7 @@ export function init(inspectModule, stripTypes) {
       : /^(?:\.{0,2}\/|file:)/.test(spec) ? new URL(spec,parent) : undefined;
     if (file && file.protocol !== "file:") return {url:file.href};
     const filename = fileURLToPath(file || parent);
-    const dir = filename.endsWith("/") ? filename : pathDirname(filename);
+    const dir = filename.endsWith(modules["node:path"].sep) ? filename : pathDirname(filename);
     const resolved = ctx.resolveHookPath(dir, file ? fileURLToPath(file) : spec, !require, conditions, !parentURL);
     if (!resolved) {
       const error = failure("ERR_MODULE_NOT_FOUND", "Cannot find module '" + spec + "' imported from " + parent);

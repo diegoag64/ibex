@@ -364,7 +364,7 @@ const dir = resolve("templates/node_modules/tool");
 const mod = new Module(resolve(dir,"init.js"));
 mod.paths = Module._nodeModulePaths(dir);
 assert.deepEqual(mod.paths.slice(0,2),[resolve(dir,"node_modules"),resolve("templates/node_modules")]);
-assert.equal(mod.paths.at(-1),"/node_modules");
+assert.equal(mod.paths.at(-1),resolve("/node_modules"));
 console.log("ok");
 "#,
         &[],

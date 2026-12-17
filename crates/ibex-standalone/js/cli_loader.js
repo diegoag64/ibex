@@ -6,7 +6,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   ctx.assertionSites = assertionSites;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
   const Module = modules["node:module"];
-  const {isAbsolute, sep} = modules["node:path"];
+  const {isAbsolute, sep, delimiter} = modules["node:path"];
   // @ref LLP 0019.003#45-worker-threads — a worker program may arrive as
   // source text or a data URL. Neither is an on-disk main module.
   let workerEntry = ctx.workerEntry;
@@ -137,16 +137,20 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // Expose a copy so editing globalPaths does not change resolution.
   let globals;
   function initPaths() {
-    const {NODE_PATH, HOME} = restricted ? {} : proc.env;
-    globals = NODE_PATH ? NODE_PATH.split(":").filter(Boolean) : [];
-    if (HOME) globals.push(pathResolve(HOME,".node_modules"),pathResolve(HOME,".node_libraries"));
-    globals.push(pathResolve(pathDirname(proc.execPath),"../lib/node"));
+    const env = restricted ? {} : proc.env;
+    const windows = proc.platform === "win32";
+    const home = windows ? env.USERPROFILE : env.HOME;
+    const roots = env.NODE_PATH;
+    globals = roots ? roots.split(delimiter).filter(Boolean) : [];
+    if (home) globals.push(pathResolve(home,".node_modules"),pathResolve(home,".node_libraries"));
+    globals.push(pathResolve(pathDirname(proc.execPath),windows ? "lib/node" : "../lib/node"));
     Module.globalPaths = globals.slice();
   }
   Module._initPaths = initPaths;
   initPaths();
   const relative = spec => spec === "." || spec === ".." ||
-    spec.startsWith("./") || spec.startsWith("../");
+    spec.startsWith("./") || spec.startsWith("../") ||
+    (sep === "\\" && (spec.startsWith(".\\") || spec.startsWith("..\\")));
   function lookupPaths(spec,parent) {
     if (Module.isBuiltin(spec)) return null;
     if (relative(spec)) return [parent?.id && parent.filename ? pathDirname(parent.filename) : "."];
@@ -157,7 +161,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // A suffix can contain several dots. Skip the leading dot in a hidden
   // filename, and choose the longest registered suffix before falling back.
   function loaderExtension(file) {
-    let dot = file.indexOf(".",file.lastIndexOf("/") + 2);
+    let dot = file.indexOf(".",Math.max(file.lastIndexOf("/"),file.lastIndexOf(sep)) + 2);
     while (dot !== -1) {
       const ext = file.slice(dot);
       if (extensions[ext]) return ext;
@@ -1258,7 +1262,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       if (!parent.startsWith("file:"))
         throw Object.assign(new TypeError("Invalid URL"), {code:"ERR_INVALID_URL",input:parent});
       const filename = fileURLToPath(parent);
-      const dir = filename.endsWith("/") ? filename : pathDirname(filename);
+      const dir = filename.endsWith(sep) ? filename : pathDirname(filename);
       // Preserve an asset's exact URL, including a trailing slash, search
       // and fragment. The package entry itself still uses main/index lookup.
       const asset = /^((?:@[^/]+\/)?[^/@.#][^/]*)(\/.*)$/.exec(spec);
@@ -1316,7 +1320,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const builtin = lookup(spec);
     const attrs = options?.with;
     const filename = fileURLToPath(base);
-    const dir = filename.endsWith("/") ? filename : pathDirname(filename);
+    const dir = filename.endsWith(sep) ? filename : pathDirname(filename);
     let path;
     if (builtin !== undefined) path = spec.startsWith("node:") ? spec : "node:" + spec;
     else {
