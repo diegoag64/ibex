@@ -248,6 +248,23 @@ All four combinations matched each application’s answers and fuel in 1,872 sco
 
 The compiler-selected pair reduced full-suite throughput by 1.9% on Pixel 10a, 2.1% on Pixel 5 and 1.4% on M6 F with the release profiles. Main retains the ordinary named reads.
 
+### Squaring in the resolved native-call handler
+
+The ordinary native-call handler already checks the live function identity. A third implementation tested the numeric base and exponent there. Callers with missing arguments, other exponents or observable coercions continued through ordinary Math.pow. Each build used the same bytecode from the current compiler.
+
+| Relative throughput | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 D |
+| --- | ---: | ---: | ---: |
+| Suite, release profiles | 0.993× (0.990–0.995) | 0.980× (0.964–0.993) | 1.000× (0.997–1.003) |
+| Suite, matched profiles | 1.002× (1.000–1.005) | 0.988× (0.967–1.007) | 1.006× (1.003–1.009) |
+| Suite, retrained candidate vs. shipping | 1.000× (0.997–1.002) | 0.988× (0.970–1.003) | 1.000× (0.997–1.004) |
+| Spatial, retrained candidate vs. shipping | 1.022× (1.019–1.025) | 1.034× (0.974–1.095) | 1.016× (1.013–1.018) |
+
+All 1,872 scored processes matched the expected results and fuel counts. The focused tests included extra arguments and their side effects, object coercion, BigInt, Symbol, bound functions, proxies, method replacement and constructor rejection.
+
+The shipping native helper already multiplies the base by itself for a numeric exponent of two. Moving this operation into the call handler improved spatial by 2.2% on the Pixel 10a after retraining. Across all 13 apps it measured 1.000× shipping throughput (0.997–1.002). Main retains the existing native helper. The current Pixel 10a release needs another 16.4% throughput across the suite and 50.2% on spatial to reach 1.67× the original.
+
+Rebuilding the release at `47ad986d` reproduced the Android binary and all 13 bytecode files byte for byte. Every file-backed Mach-O section matched in the macOS and iOS Simulator executables. Each file differed in 16 build UUID bytes and 32 signature bytes.
+
 ## Confirmation after the RegExp and classic-script changes
 
 We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
