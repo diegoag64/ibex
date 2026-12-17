@@ -19,7 +19,11 @@ fn roots(source: &str) -> usize {
 /// many activations entered the graph there.
 fn check_graph(name: &str, source: &str, hits: usize, exits: usize) -> usize {
     let ibc = compile_script(source);
-    let emitted = ibex_aot::emit_c_module(&ibc).unwrap();
+    check_graph_c(name, &ibc, ibex_aot::emit_c_module(&ibc).unwrap(), hits, exits)
+}
+
+/// `check_graph` for C that a test has edited.
+fn check_graph_c(name: &str, ibc: &[u8], emitted: String, hits: usize, exits: usize) -> usize {
     let hot = "#define TY_HOT(fm) ((fm).init_data == 1u)";
     assert_eq!(emitted.matches(hot).count(), 1, "{name}");
     let count_tries = |c: &str| format!("#include <stdio.h>\n{c}")
@@ -31,7 +35,7 @@ fn check_graph(name: &str, source: &str, hits: usize, exits: usize) -> usize {
     let bins = [("graph", count_tries(&c)), ("ordinary", ordinary), ("emitted", count_tries(&emitted))].map(|(kind, c)| {
         let bin = dir.path().join(kind).with_extension(EXE_EXTENSION);
         let opts = CompileAotOptions { ubsan: true, ..Default::default() };
-        ibex_aot::link_c_with_runtime(&c, ibex_aot::fnv1a64(&ibc), &bin, &ensure_aot_rt_lib(), &opts).unwrap();
+        ibex_aot::link_c_with_runtime(&c, ibex_aot::fnv1a64(ibc), &bin, &ensure_aot_rt_lib(), &opts).unwrap();
         bin
     });
     let run = |bin: &std::path::Path, flag: &str, fuel: u64, stress: &str| {
@@ -852,6 +856,34 @@ fn method_graph_checks_the_globals_it_folded() {
 }
 
 // @ref LLP 0024#11-typed-tier-2026-12-12 — a store must not bypass what ordinary code would run
+/// Packages freeze the arrays they export through a path that sets only the frozen flag, while
+/// `Object.freeze` in a script sets two. `export` stands for such a package here.
+#[test]
+fn method_graph_leaves_arrays_frozen_by_another_module() {
+    let ibc = compile_script(r#"
+        function Put(a) { this.a = a; this.i = 0; }
+        Put.prototype.put = function(k, v) { this.a[k] = v; };
+        Put.prototype.run = function(n) {
+            while (this.i < n) { this.i = this.i + 1; if (this.i > 300) this.put(2, this.i); }
+            return this.i;
+        };
+        function exported(a) { try { return a; } catch (e) { return null; } }
+        var a = exported(Object.freeze([1, 2, 3, 4])), s = new Put(a);
+        try { console.log(s.run(400)); } catch (e) { console.log(e.name, s.i); }
+        console.log(String(a), Object.isFrozen(a));
+    "#);
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let id = (0..view.header.num_functions).find(|&id| {
+        view.string_entry(view.function_meta(id).unwrap().name_str).is_some_and(|s| s.raw == b"exported")
+    }).unwrap();
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let start = c.find(&format!("int32_t ibex_aot_fn_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{")).unwrap();
+    let body = start + c[start..].find('{').unwrap() + 1;
+    let mut edited = c.clone();
+    edited.insert_str(body, "{ uint8_t *p_ = vm->cage_base + (uint32_t)fp->regs[0]; uint32_t m_ = rd_u32(p_) & ~FLAG_ARRAY_HAS_INDEX_PROPS; memcpy(p_, &m_, 4); }");
+    check_graph_c("graph_array_exported", &ibc, edited, 0, 1);
+}
+
 #[test]
 fn method_graph_leaves_arrays_whose_stores_are_special() {
     let source = |setup: &str| format!(r#"
