@@ -132,7 +132,8 @@ pub(super) fn for_body<'a>(hir: &'a HirFunction, lir: &'a LirFunction, capture: 
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] projected: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] wrap_pair: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] published_scan: None,
-        boxes_first: X64Emitter::prefer_boxes(hir),
+        boxes_first: cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+            && super::prefer_boxed_fields(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] early_update: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] forwarded_result: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] unit_resume: None,

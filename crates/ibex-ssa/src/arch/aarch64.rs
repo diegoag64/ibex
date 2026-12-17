@@ -79,6 +79,8 @@ struct Arm64Emitter<'a> {
     direct_stores: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     iterators: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    boxes_first: bool,
 }
 
 /// Emit AArch64 machine code (`use_jscvt = true` emits ARMv8.3 `FJCVTZS` for Apple Silicon).
@@ -104,6 +106,8 @@ pub fn emit_aarch64(
         frame_bytes,
         saved: exit::SavedPairs::new(&lir.val_loc, lir.used_fp_mask),
         use_jscvt,
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        boxes_first: super::prefer_boxed_fields(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         direct_stores: slot::enabled() && !hir.insts.iter().any(|i| {
             !i.dead && matches!(i.op, HirOp::ChargeCallFuel { .. })
@@ -946,6 +950,10 @@ impl<'a> Arm64Emitter<'a> {
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::LoadObjSlotPoly { obj, slots, deopt } if fields::enabled() => {
                 self.inline_field(dst, *obj, slots, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadObjSlotF64 { obj, slot, deopt } => {
+                self.numeric_field(dst, *obj, *slot, *deopt);
             }
             HirOp::LoadObjSlot { obj, slot } => {
                 self.load_gp(X_SCR0, *obj);

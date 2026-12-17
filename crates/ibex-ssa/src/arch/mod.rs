@@ -1,6 +1,18 @@
 //! Target-independent assembly buffers (`hot` + `farcode` split, `LLP 0029` §2/§4) and
 //! architecture-specific direct machine-code backends (`x86_64` and `aarch64`).
 
+// @ref LLP 0032.001#2.1 — keep the boxed path adjacent to field
+// arithmetic. Both tags and the original replay point remain live.
+fn prefer_boxed_fields(hir: &crate::hir::HirFunction) -> bool {
+    use crate::hir::HirOp;
+    let live = || hir.insts.iter().filter(|i| !i.dead);
+    live().filter(|i| matches!(i.op, HirOp::LoadObjSlotF64 { .. }))
+        .nth(2)
+        .is_some()
+        && (hir.blocks.len() == 1 || live().any(|i| matches!(i.op, HirOp::Construct { .. })))
+        && std::env::var_os("IBEX_JIT_NO_FAST_BOXES").is_none()
+}
+
 pub mod aarch64;
 pub mod aarch64_enc;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]

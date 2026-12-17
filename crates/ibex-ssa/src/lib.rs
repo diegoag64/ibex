@@ -302,6 +302,16 @@ pub(crate) fn optimize_and_lower_lir(
                 check_hir(hir).map_err(CompileError::Verify)?;
             }
         }
+        // @ref LLP 0032.001#2.1 — reuse the same replay proof after all other field rewrites.
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        if cfg.target == TargetArch::Aarch64
+            && std::env::var_os("IBEX_JIT_NO_NUMERIC_FIELDS").is_none()
+        {
+            rules::fuse_numeric_slot_loads(hir);
+            if cfg.verify_always {
+                check_hir(hir).map_err(CompileError::Verify)?;
+            }
+        }
         if cfg.target == TargetArch::X86_64 {
             if has_loop && cfg.build.specialize_typed_loops {
                 // Keep all added checks at the access site, after LICM.

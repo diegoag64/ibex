@@ -105,6 +105,16 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xD100_0000 | (imm12 << 10) | (rn << 5) | rd);
     }
 
+    // ADD Xd, Xn, Wm, UXTW. Discard the high tag of a checked pointer.
+    pub fn add_x_uxtw(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x8B20_4000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    // AND Wd, Wn, #7.
+    pub fn and_w_low_three(&mut self, rd: u32, rn: u32) {
+        self.ins(0x1200_0800 | (rn << 5) | rd);
+    }
+
     pub fn add_x(&mut self, rd: u32, rn: u32, rm: u32) {
         self.ins(0x8B00_0000 | (rm << 16) | (rn << 5) | rd);
     }
