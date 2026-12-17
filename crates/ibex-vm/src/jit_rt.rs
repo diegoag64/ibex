@@ -91,6 +91,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
     + 15 * cfg!(feature = "jit") as usize
+    + cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
 
 /// Number of position-independent shared x86-64 VM stub entries exposed in `VmState::jit_stubs`
@@ -227,58 +228,18 @@ pub enum JitHelperId {
     ParentEntry = 77,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     PaidContinue = 78,
+    // @ref LLP 0032.001#2.3 — the target-specific suffix starts after TryOldBatch.
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    TryStoreSlot = 75,
 }
 
 #[cfg(feature = "jit")]
 pub(crate) mod regexp_scan;
 
-/// @ref LLP 0032.003#2.3 — sample only while this module is allocating
-/// in the nursery. Otherwise our own old allocations would bias the sample.
 #[cfg(feature = "jit")]
-#[derive(Default)]
-pub(crate) struct BatchSample {
-    minor: u64,
-    baseline: usize,
-    remaining: usize,
-}
-
+mod batch;
 #[cfg(feature = "jit")]
-impl BatchSample {
-    fn allow(&mut self, heap: &ibex_heap::Heap, total: usize) -> bool {
-        let capacity = (heap.nursery_end - heap.nursery_start) as usize;
-        let used = heap.charged_bytes();
-        // Keep the entire inline nursery allowance valid across the old
-        // reservation, with another nursery's worth of room before a major.
-        if heap.max_heap_bytes.saturating_sub(used) < 2 * capacity + total {
-            *self = Self::default();
-            return false;
-        }
-        if self.remaining < total {
-            // Changes to external and auxiliary storage can also contribute
-            // to this estimate. Bound each run and take a new sample after it.
-            self.remaining = 0;
-            let count = heap.stats().minor_gc_count;
-            if self.baseline != 0 && count == self.minor {
-                return false;
-            }
-            let retained = used - (heap.nursery_ptr - heap.nursery_start) as usize;
-            if self.baseline == 0 || count != self.minor.saturating_add(1)
-                || retained.saturating_sub(self.baseline) < capacity * 3 / 4
-            {
-                self.minor = count;
-                self.baseline = retained.max(1);
-                return false;
-            }
-            self.baseline = 0;
-            self.remaining = (32 * capacity).min(heap.max_heap_bytes / 8);
-            if self.remaining < total {
-                return false;
-            }
-        }
-        self.remaining -= total;
-        true
-    }
-}
+pub(crate) use batch::BatchSample;
 
 /// @ref LLP 0032.003#2.3 — the batch owns all its references except
 /// intrinsic prototypes. Never collect while guest scratch is unpublished.
@@ -742,6 +703,8 @@ extern "C" fn ibex_jit_format_decimal(n: f64, buf: &mut [u8; 24], state: &mut Vm
 }
 
 unsafe extern "C" {
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    fn ibex_aot_store_slot(vm: *mut VmState, cage: *mut u8, off: u32, slot: u32, v: u64) -> i32;
     fn ibex_aot_compact_get_by_id(
         vm: *const VmState,
         cage: *const u8,
@@ -931,7 +894,6 @@ unsafe extern "C" {
         key: u64,
         val: u64,
     ) -> i32;
-    #[cfg(feature = "jit")]
     pub(crate) fn ibex_try_bound_promise_resolve_fast(
         vm: *mut VmState,
         cage: *mut u8,
@@ -1087,6 +1049,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_parent_entry as *const core::ffi::c_void),
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         SyncPtr(ibex_aot_paid_continue as *const core::ffi::c_void),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        SyncPtr(ibex_aot_store_slot as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

@@ -826,7 +826,12 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let iterable = self.expr(&statement.right)?;
         self.reset_completion();
-        let (fast_arr, iterator, next, done) = if !self.is_resumable() {
+        // These zero-argument methods usually return iterators. An override still
+        // goes through the ordinary iterator protocol, including for array results.
+        let iterator_method = matches!(&statement.right, Expression::CallExpression(call)
+            if call.arguments.is_empty() && matches!(&call.callee, Expression::StaticMemberExpression(member)
+                if matches!(member.property.name.as_str(), "values" | "entries")));
+        let (fast_arr, iterator, next, done) = if !self.is_resumable() && !iterator_method {
             let is_fast = self.alloc()?;
             self.call_builtin(is_fast, crate::class::BUILTIN_IS_FAST_ARRAY, &[iterable])?;
             let idx = self.alloc()?;
@@ -901,9 +906,24 @@ impl<'a> Lower<'_, '_, 'a> {
             unlabeled_break: true,
         });
 
-        self.ir.bind(try_start);
+        if fast_arr.is_some() || spilled_iter.is_some() {
+            self.ir.bind(try_start);
+        }
         let step_mark = self.mark();
-        let value = self.alloc()?;
+        // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — publish a yielded value in the unboxed binding.
+        let value = if fast_arr.is_none()
+            && spilled_iter.is_none()
+            && let ForStatementLeft::VariableDeclaration(declaration) = &statement.left
+            && matches!(declaration.kind, VariableDeclarationKind::Let | VariableDeclarationKind::Const)
+            && let BindingPattern::BindingIdentifier(id) = &declaration.declarations[0].id
+            && let Some(symbol) = id.symbol_id.get()
+            && let Some(&local) = self.locals.get(&symbol)
+            && !self.analysis.is_cell(symbol)
+        {
+            local
+        } else {
+            self.alloc()?
+        };
         if let Some((_, idx, fast_step, slow_step)) = fast_arr {
             let bind_body = self.ir.label();
             self.ir.bind(slow_step);
@@ -926,8 +946,6 @@ impl<'a> Lower<'_, '_, 'a> {
                 let t_flag = self.alloc()?;
                 self.emit(Opcode::LoadTrue, &[t_flag]);
                 self.store_spill(done_s, t_flag)?;
-            } else {
-                self.emit(Opcode::LoadTrue, &[done]);
             }
             let (cur_iter, cur_next) = if let Some((iter_s, next_s, _)) = spilled_iter {
                 let i = self.alloc()?;
@@ -946,7 +964,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::LoadFalse, &[f_flag]);
                 self.store_spill(done_s, f_flag)?;
             } else {
-                self.emit(Opcode::LoadFalse, &[done]);
+                // An unspilled protocol loop only protects binding and the body.
+                self.ir.bind(try_start);
             }
         }
         match &statement.left {

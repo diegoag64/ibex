@@ -503,6 +503,9 @@ mod tests {
     #[test]
     fn bounded_rows_match_the_scalar_loop_at_every_fuel_pause() {
         for tail in [
+            "if (row(a, 'xxx', 'y', 8, 1, 0, 3) !== 1 || a[9] !== 0 || a[10] !== 1 || a[11] !== 2) throw 4",
+            "a.fill(255); row(a, 'xxxé', 'y', 8, 1, 1, 4)",
+            "a.fill(255); row(a, 'tttt', 'e', 0, 1, 0, 4)",
             "row(a, 'texétxt', 'x', 8, 1, 1, 7)",
             "row(a, 'testing', 'ee', 8, 1, 1, 5)",
             "row(a, 'testing', 'e', 8, 1, 1, 5.5)",

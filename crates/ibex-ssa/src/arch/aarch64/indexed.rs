@@ -79,7 +79,7 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         a.cmp_w_imm(X_SCR0, SV_EMPTY_BITS);
         a.b_cond(ArmCond::Eq, miss);
-        // The field unpacker has no separate BigInt or symbol cases.
+        // Indexed reads still defer BigInts, symbols and host capabilities.
         a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
         a.and_w(X_SCR1, X_SCR0, X_SCR1);
         a.cmp_w_imm(X_SCR1, ibex_value::value_core::STAG_BIGINT);

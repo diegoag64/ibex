@@ -485,6 +485,21 @@ fn generic_for_comparisons_keep_a_header_for_jit_scans() {
 }
 
 #[test]
+fn iterator_step_writes_an_uncaptured_loop_binding() {
+    let bytes = compile(
+        "function total(items) { let n=0; for (const x of items.values()) n+=x; return n; }",
+    );
+    let body = code(&bytes, "total");
+    let (pc, step) = instructions(&body)
+        .into_iter()
+        .find(|(_, op)| canonical_op(*op) == Opcode::IterNext)
+        .expect("iterator step");
+    let add = pc + step.byte_len();
+    assert_eq!(Opcode::from_u8(body[add]), Some(Opcode::Add));
+    assert_eq!(body[add + 3], body[pc + 1]);
+}
+
+#[test]
 fn dead_initialization_and_moves_fold_into_the_destination() {
     let bytes = compile("function f(){let x=0;return x;}");
     let f = code(&bytes, "f");
@@ -1086,4 +1101,33 @@ fn branches_and_capture_ranges_invalidate_register_values() {
     ir.bind(done);
     crate::opt::dedupe_register_writes(&mut ir);
     assert!(!ir.instructions.iter().any(|inst| matches!(inst, Instruction::Bytes(b) if b.is_empty())));
+}
+
+#[test]
+fn inline_alias_after_initialization_preserves_early_reads_and_arguments() {
+    let bytes = compile(
+        "function outer() {
+            function same(o, k) { return o?.kind === k; }
+            var alias = same;
+            function later(o) { return alias(o, 3); }
+            return later({kind: 3});
+        } function benchMain() { return outer(); }",
+    );
+    assert_eq!(count(&code(&bytes, "later"), Opcode::Call2), 0);
+    assert!(count(&code(&bytes, "later"), Opcode::GetById) > 0);
+    let bytes = compile(
+        "function benchMain(){ function f(o,k){return o?.kind === k;}
+         function early(){return alias(null,undefined);}
+         let n=0;
+         try { early(); } catch(e) { if(e instanceof TypeError) n++; }
+         var alias=f;
+         if(early()) n+=2;
+         var stable=f;
+         let o={get kind(){n*=2;return 1;}};
+         if(stable(o,1,n+=3)) n+=1;
+         var change=f;
+         change=()=>false;
+         return n+(change(null,undefined)?100:0); }",
+    );
+    crate::es2024_tests::check_bytes(&bytes, "13");
 }

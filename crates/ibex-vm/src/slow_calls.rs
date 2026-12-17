@@ -227,29 +227,40 @@ unsafe fn call_native(
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_call_cnt += 1;
-    // @ref LLP 0003#2 — primitive input and an ordinary lastIndex can run
-    // without user code or a collection. The hook must decline before commit.
+    // @ref LLP 0003#2 — these one-argument trials permit neither guest
+    // callbacks nor collection. A miss must leave the rooted call intact.
     if argc == 1
         && !args_ptr.is_null()
         && Value(callee_raw).is_object()
-        && Value(this_raw).is_object()
-        && let Some((hooks, trial)) = vm.regexp_trial
-        && vm.subsystems.regexp.is_some_and(|active| core::ptr::eq(active, hooks))
         && let Some(ptr) = Value(callee_raw).as_ptr()
         && let Some(header) = unsafe { (vm.heap.ptr_to_raw(ptr) as *const CellHeader).as_ref() }.copied()
         && header.kind() == Some(CellKind::NativeFn)
-        && header.extra == BuiltinId::RegExpExec as u32
         && vm.profiler.is_none()
-        && let Some(v) = {
-            let discard = unsafe { unused_result(vm, dispatch, BuiltinId::RegExpExec) };
-            trial(vm, Value(this_raw), Value(unsafe { *args_ptr }), discard)
-        }
     {
-        vm.slow_stats.record_native_call(header.extra);
-        if vm.sync_atom_aux_bytes().is_err() {
-            return Value::UNDEFINED.raw();
+        let input = Value(unsafe { *args_ptr });
+        let result = if header.extra == BuiltinId::RegExpExec as u32
+            && Value(this_raw).is_object()
+            && let Some((hooks, trial)) = vm.regexp_trial
+            && vm.subsystems.regexp.is_some_and(|active| core::ptr::eq(active, hooks))
+        {
+            let discard = unsafe { unused_result(vm, dispatch, BuiltinId::RegExpExec) };
+            trial(vm, Value(this_raw), input, discard)
+        } else if header.extra == BuiltinId::JsonParse as u32
+            && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).bound_cap } == 0
+            && let Some((hooks, trial)) = vm.json_trial
+            && vm.subsystems.json.is_some_and(|active| core::ptr::eq(active, hooks))
+        {
+            trial(vm, input)
+        } else {
+            None
+        };
+        if let Some(value) = result {
+            vm.slow_stats.record_native_call(header.extra);
+            if vm.sync_atom_aux_bytes().is_err() {
+                return Value::UNDEFINED.raw();
+            }
+            return value.raw();
         }
-        return v.raw();
     }
     // @ref LLP 0003#2 — only the interpreter publishes a proven-unused
     // destination. A declined trial must run the complete rooted call.

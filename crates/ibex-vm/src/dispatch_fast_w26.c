@@ -340,6 +340,15 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
     return 1;
 }
 
+/* @ref LLP 0032.004#2.2 — SameValueZero for a numeric search key.
+ * Small integers cannot be NaN. Only a boxed double needs the NaN test. */
+IBEX_ALWAYS_INLINE int coll_number_eq(const uint8_t *cage, uint32_t sv, double key) {
+    if ((sv & STAG_MASK) == STAG_SMI) return (double)((int32_t)sv >> 3) == key;
+    if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE) return 0;
+    double d = u64_to_f64(unpack_sv(cage, sv));
+    return key == d || (key != key && d != d);
+}
+
 /* Lean 6-arg fast-path lookup for `Map.get(211)` / `Map.has(213)` / `Set.has(222)`.
  * Passing `(bid << 16) | slow_argc` packs 7 logical args into 6 register args so
  * `ibex_try_call_native_fast` emits a zero-frame tail-call `jmp` (zero stack arg)! */
@@ -379,6 +388,8 @@ int ibex_try_coll_lookup_fast(
     const uint32_t *eslots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
     uint32_t stride = (bid == BID_SET_HAS) ? 1u : 2u;
     if (__builtin_expect((kv & PTAG_MASK) == PTAG_STRING, 1)) {
+        /* Keep the packed identity check in the probe loop even when
+         * the compiler outlines the string contents comparison. */
         uint32_t koff = (uint32_t)kv;
         uint8_t *ks = cage + koff;
         uint32_t kmeta; memcpy(&kmeta, ks, 4);
@@ -410,7 +421,9 @@ int ibex_try_coll_lookup_fast(
                         uint32_t eidx = (uint32_t)((int32_t)b >> 3);
                         uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
                         if (e_ok) {
-                            int eq = str_key_eq_1b(vm, cage, eslots[eidx], koff, kd, klen, &fallback);
+                            uint32_t sv = eslots[eidx];
+                            int eq = sv == (koff | STAG_STRING) ||
+                                str_key_eq_1b(vm, cage, sv, koff, kd, klen, &fallback);
                             if (fallback) break;
                             if (eq) {
                                 *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
@@ -428,7 +441,9 @@ int ibex_try_coll_lookup_fast(
         } else if (elen <= 16u) {
             int fallback = 0;
             for (uint32_t _i = 0u; _i + stride <= elen; _i += stride) {
-                int eq = str_key_eq_1b(vm, cage, eslots[_i], koff, kd, klen, &fallback);
+                uint32_t sv = eslots[_i];
+                int eq = sv == (koff | STAG_STRING) ||
+                    str_key_eq_1b(vm, cage, sv, koff, kd, klen, &fallback);
                 if (fallback) break;
                 if (eq) {
                     *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
@@ -475,16 +490,9 @@ int ibex_try_coll_lookup_fast(
                         uint32_t eidx = (uint32_t)((int32_t)b >> 3);
                         uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
                         if (e_ok) {
-                            uint32_t sv_k = eslots[eidx];
-                            if (sv_k != SV_EMPTY) {
-                                uint64_t ev = unpack_sv(cage, sv_k);
-                                if (ev < FIRST_TAG_BITS) {
-                                    double ed = u64_to_f64(ev);
-                                    if (k_nan ? (ed != ed) : (ed == kd)) {
-                                        *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
-                                        return 1;
-                                    }
-                                }
+                            if (coll_number_eq(cage, eslots[eidx], kd)) {
+                                *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
+                                return 1;
                             }
                         }
                     }
@@ -495,16 +503,9 @@ int ibex_try_coll_lookup_fast(
             }
         } else if (elen <= 16u) {
             for (uint32_t _i = 0u; _i + stride <= elen; _i += stride) {
-                uint32_t sv_k = eslots[_i];
-                if (sv_k != SV_EMPTY) {
-                    uint64_t ev = unpack_sv(cage, sv_k);
-                    if (ev < FIRST_TAG_BITS) {
-                        double ed = u64_to_f64(ev);
-                        if (k_nan ? (ed != ed) : (ed == kd)) {
-                            *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
-                            return 1;
-                        }
-                    }
+                if (coll_number_eq(cage, eslots[_i], kd)) {
+                    *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
+                    return 1;
                 }
             }
             *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
@@ -679,16 +680,18 @@ int ibex_try_str_starts_ends_with_fast(
 #ifdef IBEX_JIT
 /* @ref LLP 0032.003#2.3 — batch the string rejects of a Map.keys() filter.
  * Entry and fallback are at IterNext with the done flag set. A hit advances
- * to the matching arm, all other exits stop before advancing the next key. */
-IBEX_ALWAYS_INLINE int jit_cached_byte(const VmState *vm, const uint8_t *cage,
-                                       uint32_t off, uint32_t index, uint64_t *out) {
+ * to the matching arm, all other exits stop before advancing the next key.
+ * Cached characters are all strings. Compare their cage offsets during the
+ * scan and add the common tag only when publishing the final registers. */
+IBEX_ALWAYS_INLINE int jit_cached_offset(const VmState *vm, const uint8_t *cage,
+                                         uint32_t off, uint32_t index, uint32_t *out) {
     const uint8_t *s = cage + off;
     uint64_t header;
     memcpy(&header, s, 8);
     if ((header & (0xff | FLAG_TWO_BYTE)) != CELL_STRING_INLINE || index >= (header >> 32)) return 0;
     uint32_t code = s[OFF_STR_INLINE_DATA + index];
     if (code >= 128u || !vm->ascii_chars[code]) return 0;
-    *out = PTAG_STRING | vm->ascii_chars[code];
+    *out = vm->ascii_chars[code];
     return 1;
 }
 
@@ -714,9 +717,9 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
         if (len) return 0;
     }
     double d = u64_to_f64(key);
-    uint64_t wanted;
+    uint32_t wanted;
     if (!(d >= 0.0 && d <= 2147483647.0) || (double)(uint32_t)d != d ||
-        !jit_cached_byte(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
+        !jit_cached_offset(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
     uint64_t nhdr, ihdr;
     uint8_t *it = cage + (uint32_t)iv;
     memcpy(&nhdr, cage + (uint32_t)nv, 8);
@@ -740,39 +743,40 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
     memcpy(&len, ent + OFF_SVA_LEN, 4);
     if (len > cap) return 0;
     const uint32_t *slots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
-    uint32_t cursor = sl[1] >> 3;
+    const uint32_t start = sl[1] >> 3, end = len >> 1;
+    if (start >= end || end > 0x0fffffffu) return 0;
+    const uint32_t *limit = slots + end * 2u;
+    const uint32_t *cursor = slots + start * 2u;
     uint32_t budget = vm->fuel_budget_left;
-    uint32_t last = 0;
-    uint64_t value = 0;
-    /* The body has no calls or safepoints and cannot read its own outputs.
-     * Publish the last completed step once. Leave the next key, including
-     * any preceding tombstones, to the raw iterator if it needs dispatch. */
-    while (cursor < (len >> 1) && budget > 1u) {
-        uint32_t i = cursor;
-        while (slots[i * 2u] == SV_EMPTY) {
-            if (++i - cursor > 64u || i >= (len >> 1)) goto finish;
+    uint32_t value = 0;
+    /* Probe successive key slots. Only a completed character read commits
+     * the cursor, including any preceding run of at most 64 tombstones. */
+    for (const uint32_t *p = cursor; p < limit && budget > 1u; p += 2) {
+        uint32_t sv = *p;
+        if (__builtin_expect((sv & STAG_MASK) != STAG_STRING, 0)) {
+            if (sv != SV_EMPTY || p - cursor >= 2 * 64) break;
+            continue;
         }
-        uint32_t sv = slots[i * 2u];
-        uint64_t candidate;
-        if (i >= 0x0fffffffu || (sv & STAG_MASK) != STAG_STRING ||
-            !jit_cached_byte(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
-        cursor = i + 1u;
-        last = sv;
+        uint32_t candidate;
+        if (!jit_cached_offset(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
+        cursor = p + 2;
         value = candidate;
         if (candidate == wanted) break;
         --budget;
     }
-finish:
-    if (!last) return 0;
-    sl[1] = (cursor << 3) | STAG_SMI;
+    /* Every cached offset is nonzero. No call, write or safepoint separates
+     * the final successful probe and this read of the same key. */
+    if (!value) return 0;
+    uint32_t slot = (uint32_t)(cursor - slots) - 2u;
+    sl[1] = (((slot >> 1) + 1u) << 3) | STAG_SMI;
     vm->fuel_budget_left = budget;
-    regs[dst] = PTAG_STRING | (last & ~STAG_MASK);
+    regs[dst] = PTAG_STRING | (slots[slot] & ~STAG_MASK);
     regs[copy] = regs[dst];
-    regs[left] = wanted;
-    regs[right] = value;
+    regs[left] = PTAG_STRING | wanted;
+    regs[right] = PTAG_STRING | value;
     if (value != wanted) return 0;
     regs[done] = ETAG_FALSE;
-    vm->map_key_slot = (cursor - 1u) * 2u;
+    vm->map_key_slot = slot;
     return 1;
 }
 

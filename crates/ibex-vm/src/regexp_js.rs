@@ -8,7 +8,7 @@ use crate::object::{
     alloc_array, alloc_object_with_proto, array_push, put_own_prop_unchecked, value_to_number,
 };
 use crate::regexp::{
-    CaptureSlots, CompiledRegExp, FLAG_D, FLAG_G, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS,
+    CompiledRegExp, FLAG_D, FLAG_G, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS,
     RegExpError, RegExpInput, RegExpMatch, flags_to_string, parse_flags,
 };
 use crate::regexp_exec::FlatMatches;
@@ -841,101 +841,6 @@ pub fn string_search_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Valu
     finish_regexp_builtin(vm, res)
 }
 
-fn expand_replacement(
-    template: &str,
-    full_str: &str,
-    compiled: &CompiledRegExp,
-    m: &RegExpMatch,
-    unit_to_byte: &[usize],
-) -> String {
-    let mut out = String::with_capacity(template.len() + 16);
-    let bytes = template.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'$' || i + 1 >= bytes.len() {
-            let ch = template[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        match bytes[i + 1] {
-            b'$' => {
-                out.push('$');
-                i += 2;
-            }
-            b'&' => {
-                out.push_str(&full_str[unit_to_byte[m.start]..unit_to_byte[m.end]]);
-                i += 2;
-            }
-            b'`' => {
-                out.push_str(&full_str[..unit_to_byte[m.start]]);
-                i += 2;
-            }
-            b'\'' => {
-                out.push_str(&full_str[unit_to_byte[m.end]..]);
-                i += 2;
-            }
-            b'<' => {
-                if !compiled.named_groups.is_empty()
-                    && let Some(rel) = template[i + 2..].find('>')
-                {
-                    let gname = &template[i + 2..i + 2 + rel];
-                    if let Some(&(_, gidx)) = compiled.named_groups.iter().find(|(n, _)| n == gname)
-                        && let Some((s, e)) = m.captures.get(gidx).copied().flatten()
-                    {
-                        out.push_str(&full_str[unit_to_byte[s]..unit_to_byte[e]]);
-                    }
-                    i += 2 + rel + 1;
-                } else {
-                    out.push('$');
-                    i += 1;
-                }
-            }
-            b'0'..=b'9' => {
-                let d1 = (bytes[i + 1] - b'0') as usize;
-                let (idx, adv) = if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
-                    let d2 = d1 * 10 + (bytes[i + 2] - b'0') as usize;
-                    if d2 >= 1 && d2 < m.captures.len() {
-                        (d2, 3)
-                    } else if d1 >= 1 && d1 < m.captures.len() {
-                        (d1, 2)
-                    } else {
-                        (0, 2)
-                    }
-                } else if d1 >= 1 && d1 < m.captures.len() {
-                    (d1, 2)
-                } else {
-                    (0, 2)
-                };
-                if idx > 0 {
-                    if let Some((s, e)) = m.captures[idx] {
-                        out.push_str(&full_str[unit_to_byte[s]..unit_to_byte[e]]);
-                    }
-                } else {
-                    out.push_str(&template[i..i + adv]);
-                }
-                i += adv;
-            }
-            _ => {
-                out.push('$');
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-fn build_unit_to_byte(s: &str) -> Vec<usize> {
-    let mut map = Vec::with_capacity(s.len() + 1);
-    for (byte_idx, ch) in s.char_indices() {
-        for _ in 0..ch.len_utf16() {
-            map.push(byte_idx);
-        }
-    }
-    map.push(s.len());
-    map
-}
-
 use crate::proxy::is_callable;
 
 /// `String.prototype.replace(regexp, replacer)` (also used by `replaceAll`).
@@ -946,40 +851,49 @@ pub fn string_replace_regexp(
     replacer: Value,
     require_global: bool,
 ) -> Result<Value, Value> {
-    let saved = vm.roots.handles.len();
-    vm.push_root(Value::UNDEFINED); // placeholder for str_ptr
-    vm.push_root(re_val);
-    vm.push_root(replacer);
-    let str_ptr = ensure_str_ptr(vm, this)?;
-    vm.set_root(saved, Value::from_string(str_ptr));
-
-    let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
-    let compiled = get_compiled(vm, re_ptr);
+    let mut scope = vm.root_scope();
+    let regex = scope.root(re_val);
+    let replacement = scope.root(replacer);
+    let str_ptr = ensure_str_ptr(scope.vm(), this)?;
+    let subject = scope.root(Value::from_string(str_ptr));
+    let re_ptr = scope.get_ptr(regex);
+    let compiled = get_compiled(scope.vm_ref(), re_ptr);
     let global = (compiled.flags & FLAG_G) != 0;
     if require_global && !global {
-        vm.pop_roots(saved);
-        return Err(vm.make_type_error("String.prototype.replaceAll called with a non-global RegExp"));
+        return Err(scope.vm().make_type_error("String.prototype.replaceAll called with a non-global RegExp"));
+    }
+    let repl = scope.get(replacement);
+    let callable = is_callable(scope.vm_ref(), repl);
+    let use_generic = if repl.is_string() {
+        let (_, wide, _, _) = unsafe { string_parts(&scope.vm_ref().heap, repl.as_ptr().unwrap()) };
+        wide || !compiled.named_groups.is_empty()
+    } else {
+        !callable || !compiled.named_groups.is_empty()
+    };
+    if use_generic {
+        let rx = scope.get(regex);
+        let text = scope.get(subject);
+        return crate::regexp_es2024::builtin_regexp_symbol_replace(scope.vm(), rx, text, repl);
     }
     let sticky = (compiled.flags & FLAG_Y) != 0;
     let flat = if !global && sticky {
-        let start_sv = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).last_index };
-        let start_pos = to_length(vm, vm.unpack_small_value(start_sv));
-        let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let m_opt = match exec_compiled_on_str(vm, &compiled, s_live, start_pos) {
+        let start_sv = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(re_ptr) as *const RegExpCell)).last_index };
+        let start = scope.vm_ref().unpack_small_value(start_sv);
+        let start_pos = to_length(scope.vm(), start);
+        let s_live = scope.get_ptr(subject);
+        let m_opt = match exec_compiled_on_str(scope.vm(), &compiled, s_live, start_pos) {
             Ok(v) => v,
             Err(e) => {
-                vm.pop_roots(saved);
-                return finish_regexp_builtin(vm, Err(e));
+                return finish_regexp_builtin(scope.vm_ref(), Err(e));
             }
         };
-        let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
-        if unsafe { (*(vm.heap.ptr_to_raw(re_live) as *const RegExpCell)).header.is_frozen_cell() } {
-            vm.pop_roots(saved);
-            return Err(vm.make_type_error("Cannot assign to read only property 'lastIndex'"));
+        let re_live = scope.get_ptr(regex);
+        if unsafe { (*(scope.vm_ref().heap.ptr_to_raw(re_live) as *const RegExpCell)).header.is_frozen_cell() } {
+            return Err(scope.vm().make_type_error("Cannot assign to read only property 'lastIndex'"));
         }
         let new_li = m_opt.as_ref().map_or(0, |m| m.end);
-        set_regexp_last_index(vm, re_live, Value::from_f64(new_li as f64))
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        set_regexp_last_index(scope.vm(), re_live, Value::from_f64(new_li as f64))
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         let mut caps = Vec::new();
         if let Some(m) = m_opt {
             for &cap in m.captures.iter() {
@@ -1000,39 +914,34 @@ pub fn string_replace_regexp(
             caps,
         }
     } else {
-        let s_live = vm.root_at(saved).as_ptr().unwrap();
-        match exec_all_flat_on_str(vm, &compiled, s_live, global) {
+        let s_live = scope.get_ptr(subject);
+        match exec_all_flat_on_str(scope.vm(), &compiled, s_live, global) {
             Ok(f) => f,
             Err(e) => {
-                vm.pop_roots(saved);
-                return finish_regexp_builtin(vm, Err(e));
+                return finish_regexp_builtin(scope.vm_ref(), Err(e));
             }
         }
     };
     if global {
-        let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
-        if unsafe { (*(vm.heap.ptr_to_raw(re_live) as *const RegExpCell)).header.is_frozen_cell() } {
-            vm.pop_roots(saved);
-            return Err(vm.make_type_error("Cannot assign to read only property 'lastIndex'"));
+        let re_live = scope.get_ptr(regex);
+        if unsafe { (*(scope.vm_ref().heap.ptr_to_raw(re_live) as *const RegExpCell)).header.is_frozen_cell() } {
+            return Err(scope.vm().make_type_error("Cannot assign to read only property 'lastIndex'"));
         }
-        set_regexp_last_index(vm, re_live, Value::from_f64(0.0))
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        set_regexp_last_index(scope.vm(), re_live, Value::from_f64(0.0))
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     }
     if flat.is_empty() {
-        let orig = vm.root_at(saved);
-        vm.pop_roots(saved);
-        return Ok(orig);
+        return Ok(scope.get(subject));
     }
 
     // @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — bounded single-match replacement
-    let replacement = vm.root_at(saved + 2);
-    if flat.len() == 1 && replacement.is_string() {
-        let original = vm.root_at(saved);
-        let (src, src_wide, _, _) = unsafe { string_parts(&vm.heap, original.as_ptr().unwrap()) };
-        let (rep, rep_wide, _, _) = unsafe { string_parts(&vm.heap, replacement.as_ptr().unwrap()) };
+    let repl = scope.get(replacement);
+    if flat.len() == 1 && !callable {
+        let original = scope.get(subject);
+        let (src, src_wide, _, _) = unsafe { string_parts(&scope.vm_ref().heap, original.as_ptr().unwrap()) };
+        let (rep, rep_wide, _, _) = unsafe { string_parts(&scope.vm_ref().heap, repl.as_ptr().unwrap()) };
         let (start, end) = flat.match_span(0);
         if start == end && rep.is_empty() {
-            vm.pop_roots(saved);
             return Ok(original);
         }
         let mut short = [0u8; 128];
@@ -1046,31 +955,20 @@ pub fn string_replace_regexp(
             short[..start].copy_from_slice(&src[..start]);
             short[start..suffix].copy_from_slice(rep);
             short[suffix..len].copy_from_slice(&src[end..]);
-            vm.pop_roots(saved);
-            return vm.alloc_ascii_fast(&short[..len])
+            return scope.vm().alloc_ascii_fast(&short[..len])
                 .map(Value::from_string)
-                .map_err(|_| vm.make_range_error("Out of memory"));
+                .map_err(|_| scope.vm().make_range_error("Out of memory"));
         }
     }
 
-    let repl_is_fn = is_callable(vm, vm.root_at(saved + 2));
-    let repl_str = if repl_is_fn {
-        String::new()
-    } else {
-        vm.format_value(vm.root_at(saved + 2))
-    };
-
-    // Zero-copy Latin-1 and UTF-16 fast paths (no UTF-8 conversion, no unit_to_byte, no per-match String!)
-    if !repl_is_fn && repl_str.is_ascii() {
-        if repl_str.is_empty() && (0..flat.len()).all(|mi| { let (ms, me) = flat.match_span(mi); ms == me }) {
-            let orig = vm.root_at(saved);
-            vm.pop_roots(saved);
-            return Ok(orig);
+    if !callable {
+        let s_live = scope.get_ptr(subject);
+        let (rbytes, _, _, _) = unsafe { string_parts(&scope.vm_ref().heap, repl.as_ptr().unwrap()) };
+        if rbytes.is_empty() && (0..flat.len()).all(|mi| { let (ms, me) = flat.match_span(mi); ms == me }) {
+            return Ok(scope.get(subject));
         }
-        let s_live = vm.root_at(saved).as_ptr().unwrap();
         let (is_two_byte, out_buf) = {
-            let (raw, tb, _, _) = unsafe { string_parts(&vm.heap, s_live) };
-            let rbytes = repl_str.as_bytes();
+            let (raw, tb, _, _) = unsafe { string_parts(&scope.vm_ref().heap, s_live) };
             let n_matches = flat.len();
             if !tb {
                 let mut out = Vec::with_capacity(raw.len() + n_matches * rbytes.len());
@@ -1097,87 +995,64 @@ pub fn string_replace_regexp(
             }
         };
         let p = if !is_two_byte {
-            vm.alloc_ascii_fast(&out_buf)
+            scope.vm().alloc_ascii_owned(out_buf)
         } else {
-            vm.alloc_utf16_raw(out_buf)
+            scope.vm().alloc_utf16_raw(out_buf)
         }
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-        vm.pop_roots(saved);
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         return Ok(Value::from_string(p));
     }
 
-    let full_str = unsafe { heap_string_to_rust(&vm.heap, vm.root_at(saved).as_ptr().unwrap()) };
-    let u2b = build_unit_to_byte(&full_str);
-
-    let mut out = String::with_capacity(full_str.len() + 32);
-    let mut last_end = 0usize;
+    // @ref LLP 0003#7 — replacer offsets and untouched spans address UTF-16 code units.
+    let text = scope.get(subject);
+    let units = crate::string_es2024::value_to_utf16_units(scope.vm(), text)?;
+    let mut out = Vec::with_capacity(units.len());
+    let mut last_end = 0;
     for mi in 0..flat.len() {
-        let (ms, me) = flat.match_span(mi);
-        out.push_str(&full_str[u2b[last_end]..u2b[ms]]);
-        let captures = CaptureSlots::from_iter_exact((0..flat.num_captures).map(|g| flat.capture(mi, g)));
-        let m = RegExpMatch {
-            start: ms,
-            end: me,
-            captures,
-        };
-        if repl_is_fn {
-            let arg_base = vm.roots.handles.len();
-            for cap in m.captures.iter() {
-                let s_live = vm.root_at(saved).as_ptr().unwrap();
-                let v = match cap {
-                    Some((s, e)) => slice_heap_string(vm, s_live, *s, *e)?,
-                    None => Value::UNDEFINED,
-                };
-                vm.push_root(v);
-            }
-            let n_args = m.captures.len() + 2;
-            let cb = vm.root_at(saved + 2);
-            let res = if n_args <= 16 {
-                let mut stack_args = [Value::UNDEFINED; 16];
-                for (ci, slot) in stack_args.iter_mut().enumerate().take(m.captures.len()) {
-                    *slot = vm.root_at(arg_base + ci);
-                }
-                stack_args[m.captures.len()] = Value::from_f64(m.start as f64);
-                stack_args[m.captures.len() + 1] = vm.root_at(saved);
-                vm.call_value(cb, Value::UNDEFINED, &stack_args[..n_args])
-            } else {
-                let mut call_args = Vec::with_capacity(n_args);
-                for ci in 0..m.captures.len() {
-                    call_args.push(vm.root_at(arg_base + ci));
-                }
-                call_args.push(Value::from_f64(m.start as f64));
-                call_args.push(vm.root_at(saved));
-                vm.call_value(cb, Value::UNDEFINED, &call_args)
-            };
-            vm.pop_roots(arg_base);
-            let res = match res {
-                Ok(v) => v,
-                Err(e) => {
-                    vm.pop_roots(saved);
-                    return finish_regexp_builtin(vm, Err(e));
-                }
-            };
-            let res_str = if res.is_string() {
-                unsafe { heap_string_to_rust(&vm.heap, res.as_ptr().unwrap()) }
-            } else {
-                match crate::coerce::to_string_val(vm, res) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
-                }
-            };
-            out.push_str(&res_str);
-        } else {
-            out.push_str(&expand_replacement(&repl_str, &full_str, &compiled, &m, &u2b));
-        }
-        last_end = me;
+        let (start, end) = flat.match_span(mi);
+        out.extend_from_slice(&units[last_end..start]);
+        let text = scope.get(subject);
+        let callback = scope.get(replacement);
+        let result = call_flat_replacer(scope.vm(), callback, text, &flat, mi)
+            .or_else(|e| finish_regexp_builtin(scope.vm_ref(), Err(e)))?;
+        crate::string_es2024::append_utf16_units(scope.vm(), result, &mut out)?;
+        last_end = end;
     }
-    out.push_str(&full_str[u2b[last_end]..]);
-    let p = vm.alloc_str(&out).map_err(|_| vm.make_range_error("Out of memory"))?;
-    vm.pop_roots(saved);
-    Ok(Value::from_string(p))
+    out.extend_from_slice(&units[last_end..]);
+    crate::string_es2024::alloc_utf16_units(scope.vm(), &out).map(Value::from_string)
+}
+
+fn call_flat_replacer(
+    vm: &mut Vm, callback: Value, text: Value, flat: &FlatMatches, mi: usize,
+) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let callback = scope.root(callback);
+    let subject = scope.root(text);
+    let first = scope.vm_ref().roots.handles.len();
+    for group in 0..flat.num_captures {
+        let value = match flat.capture(mi, group) {
+            Some((start, end)) => {
+                let src = scope.get_ptr(subject);
+                slice_heap_string(scope.vm(), src, start, end)?
+            }
+            None => Value::UNDEFINED,
+        };
+        scope.root(value);
+    }
+    scope.root(Value::from_f64(flat.match_span(mi).0 as f64));
+    let text = scope.get(subject);
+    scope.root(text);
+    let callback = scope.get(callback);
+    let args = &scope.vm_ref().roots.handles[first..];
+    if args.len() <= 16 {
+        let mut stack = [Value::UNDEFINED; 16];
+        let len = args.len();
+        stack[..len].copy_from_slice(args);
+        scope.vm().call_value(callback, Value::UNDEFINED, &stack[..len])
+    } else {
+        let args = args.to_vec();
+        scope.vm().call_value(callback, Value::UNDEFINED, &args)
+    }
 }
 
 fn expand_replacement_latin1_flat(

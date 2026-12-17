@@ -3,6 +3,16 @@
 use super::super::super::project::{Projection, projection};
 use super::*;
 
+// @ref LLP 0032.003#2.3 — the interpreter loads every capture. Only a
+// grouped load offers dispatch at the following instruction.
+fn entry(code: &[DecodedInst]) -> Option<usize> {
+    let mut i = 1; // LoadThis
+    while matches!(code.get(i)?.op, Op::GetUpval { .. } | Op::GetUpvals { .. }) {
+        i += 1;
+    }
+    matches!(code[i - 1].op, Op::GetUpvals { .. }).then_some(i)
+}
+
 pub(super) fn compile(
     vm: &Vm,
     module: u32,
@@ -24,6 +34,7 @@ pub(super) fn compile(
     {
         return None;
     }
+    let start = entry(code)?;
     let m = vm.modules.get(module as usize)?;
     let view = m.view();
     let bytes = view.function_code(meta)?;
@@ -38,7 +49,7 @@ pub(super) fn compile(
     let mut a = X64Asm::new(&mut b.buf);
     // After any call the loop slot and caller metadata may have moved.
     // The tagged return tells dispatch to reload them before resuming.
-    let mut i = 2;
+    let mut i = start;
     let mut calls = 0;
     let read = |a: &mut X64Asm<'_>, obj, ic, atom, miss| -> Option<()> {
         if let Some(slot) = forward::ObjectSlot::own(vm, module, id, ic) {
@@ -194,7 +205,7 @@ pub(super) fn compile(
     let body = b.finish(id)?;
     #[cfg(test)]
     EMITTED.set(true);
-    Some((code[2].pc as u32, body))
+    Some((code[start].pc as u32, body))
 }
 
 // A helper can return a fresh null-prototype object without entering its
@@ -485,7 +496,15 @@ fn projected_calls_publish_once_and_preserve_the_handler() {
         )
         .replace("(0,builders[0])", "build")
         .replace("(0,makers[0])", "newObject");
-    for src in [source, copied.as_str()] {
+    // Inlining identity removes the middle binding. The method now
+    // starts with LoadThis, GetUpval, GetUpvals and enters at PC 9.
+    let split = source
+        .replace(
+            "let flag=",
+            "function same(x){return x;} const identity=same; let flag=",
+        )
+        .replace("r,map(rows),", "r,identity(map(rows)),");
+    for src in [source, copied.as_str(), split.as_str()] {
         EMITTED.set(false);
         super::super::tests::compare_refill(src, enabled.then_some(false), 4, 1);
         assert_eq!(EMITTED.get(), enabled);

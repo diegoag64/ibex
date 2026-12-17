@@ -443,7 +443,19 @@ int main(void) {{
         SmallValue::from_host_cap(HostCap(0)),
         SmallValue::from_host_cap(HostCap(MAX_SMALL_ID)),
     ];
-    for &sv in &unpack_values {
+    // @ref LLP 0001#3.1 — Test each pointer tag with bit 31 clear and set,
+    // including the largest aligned offset. The probe never dereferences these.
+    let offsets = [8, 0x7fff_fff8, 0x8000_0000, !STAG_MASK];
+    let pointers = offsets.into_iter().flat_map(|offset| {
+        let ptr = HeapPtr32::new(offset);
+        [
+            SmallValue::from_object(ptr),
+            SmallValue::from_string(ptr),
+            SmallValue::from_bigint(ptr),
+            SmallValue::from_cell(ptr),
+        ]
+    });
+    for sv in unpack_values.into_iter().chain(pointers) {
         script.push_str(&format!("U {:08x}\n", sv.0));
         let v = sv.unpack_inline().expect("non-BoxedDouble SmallValue");
         expected_lines.push(format!("U {:016x}", v.raw()));

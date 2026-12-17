@@ -77,3 +77,39 @@ IBEX_ALWAYS_INLINE const uint8_t *global_result(
     regs[dst] = unpack_sv(cage, sv);
     return next;
 }
+
+#ifdef IBEX_INLINE_LEAF_GETTERS
+/* @ref LLP 0001#8 — charge the same entry tick as a getter frame.
+ * Read only the verified straight-line prefix. Each matched opcode falls through
+ * to the next instruction. A hole or an indexed property needs ordinary access. */
+IBEX_ALWAYS_INLINE int try_leaf_getter(uint8_t *cage, uint64_t callee, uint64_t receiver,
+                                      const uint8_t *code, uint64_t *value) {
+    if (code[0] == OP_LOAD_THIS && code[2] == OP_RET && code[3] == code[1]) {
+        *value = receiver;
+        return 1;
+    }
+    if (code[0] != OP_GET_UPVAL || code[3] != OP_GET_BY_IDX || code[1] != code[5]
+        || code[7] != OP_RET || code[4] != code[8]) return 0;
+    uint32_t capture;
+    memcpy(&capture, cage + (uint32_t)callee + OFF_CL_UPVALS + (size_t)code[2] * 4u, 4);
+    if ((capture & STAG_MASK) != STAG_OBJECT) return 0;
+    const uint8_t *arr = cage + (capture & ~7u);
+    uint64_t hdr;
+    memcpy(&hdr, arr, sizeof(hdr));
+    uint32_t meta = (uint32_t)hdr, index = code[6];
+    if ((meta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY
+        || (meta >> 16) != 1u || index >= (uint32_t)(hdr >> 32)) return 0;
+    uint32_t storage;
+    memcpy(&storage, arr + OFF_ARR_STORAGE, sizeof(storage));
+    if (storage == 0u) return 0;
+    const uint8_t *data = cage + storage;
+    uint32_t used;
+    memcpy(&used, data + OFF_SVA_LEN, sizeof(used));
+    if (index >= used) return 0;
+    uint32_t sv;
+    memcpy(&sv, data + OFF_SVA_SLOTS + (size_t)index * 4u, sizeof(sv));
+    if (sv == SV_EMPTY) return 0;
+    *value = unpack_sv(cage, sv);
+    return 1;
+}
+#endif

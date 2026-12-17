@@ -60,16 +60,11 @@ fn ordered_predicate_preserves_defaulted_nan_and_signed_zero() {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[test]
-fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
-    use crate::arch::x86_64_baseline::access::pairs::chains::{
-        EMITTED_PREPARED_STORE, EMITTED_SCAN_FACTORY, EMITTED_SCAN_PAIR, EMITTED_SCAN_RESUME,
-        EMITTED_SCAN_STORE,
-    };
+fn scan_setup() -> String {
     let types = FLAG_TYPES
         .replace("new Triple(", "new ops.Triple(")
         .replace("new Packet(", "new ops.Packet(");
-    let source = [types.as_str(), r#"
+    [types.as_str(), r#"
         function evaluate(p,group,skip){
             let n=0, best=new ops.Packet();
             best.value=19;
@@ -92,6 +87,40 @@ fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
         for(let i=0;i<6;++i) difference(p.start,a.center).inner(p.axis);
         for(let i=0;i<7;++i) a.check(p);
         for(let i=0;i<5;++i) if(evaluate(p,group,i%2?c:null).value!==19)throw 1;
+    "#].concat()
+}
+
+// @ref LLP 0032.002#2.4 — a primitive exclusion needs ordinary equality.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn scan_exclusion_coercion_replaces_the_backing_once() {
+    let source = [scan_setup().as_str(), r#"
+        let skipped={check(){throw 11}}, winner=new Query();
+        winner.width=10;
+        // A numeric exclusion makes != call valueOf. It can replace
+        // the array before the next iteration reads the second item.
+        let conversions=0;
+        let numeric={
+            valueOf(){++conversions;group.items=[this,winner];return 0},
+            check(){throw 15}
+        };
+        group.items=[numeric,skipped];
+        let found=evaluate(p,group,0);
+        if(conversions!==1 || found.owner!==winner || found.n!==1)throw 16;
+        globalThis.count=conversions;
+        globalThis.result=found.value;
+    "#].concat();
+    check_stepped(&source, true, 1.0, 10.0, Some("evaluate"), |_| {});
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn scan_factory_rechecks_constructor_after_callback_and_initial_setter() {
+    use crate::arch::x86_64_baseline::access::pairs::chains::{
+        EMITTED_PREPARED_STORE, EMITTED_SCAN_FACTORY, EMITTED_SCAN_PAIR, EMITTED_SCAN_RESUME,
+        EMITTED_SCAN_STORE,
+    };
+    let source = [scan_setup().as_str(), r#"
         var calls=0, saved=group.items, seen=0;
         let skipped={check(){throw 11}}, winner=new Query();
         winner.width=10;

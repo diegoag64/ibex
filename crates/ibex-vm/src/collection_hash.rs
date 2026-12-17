@@ -552,6 +552,44 @@ mod wave14_tests {
     }
 
     #[test]
+    fn packed_collection_keys_use_same_value_zero() {
+        let src = r#"
+            const m = new Map(), s = new Set();
+            const keys = ["0", -0, NaN, -17, 1.25, 268435456, -268435457, "key-17"];
+            function check() {
+                for (let i = 0; i < keys.length; ++i) {
+                    const k = keys[i];
+                    if (m.get(k) !== i || !m.has(k) || !s.has(k)) return false;
+                }
+                return m.get(0) === 1 && s.has(+0) && m.get(0 / 0) === 2 &&
+                    m.get("key-" + -keys[3]) === 7 && s.has("key-" + -keys[3]) &&
+                    !m.has(17) && !s.has(17) && !m.has("NaN") && !s.has(1);
+            }
+            for (let i = 0; i < keys.length; ++i) {
+                m.set(keys[i], i);
+                s.add(keys[i]);
+            }
+            let ok = check();
+            for (let i = 0; i < 80; ++i) {
+                m.set(i + 100, i);
+                s.add(i + 100);
+            }
+            ok = ok && check();
+            for (const k of [0, NaN, -17, 1.25, "key-17"]) {
+                m.delete(k);
+                s.delete(k);
+                if (m.has(k) || m.get(k) !== undefined || s.has(k)) ok = false;
+            }
+            m.set(+0, 9);
+            s.add(0 / 0);
+            globalThis.__out = ok && m.get(-0) === 9 && m.get("0") === 0 && s.has(NaN);
+        "#;
+        for stress in [false, true] {
+            assert_eq!(eval(src, stress), Value::TRUE, "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn wave14_object_key_collections_survive_minor_and_major_gc() {
         let src = r#"
             const m = new Map();

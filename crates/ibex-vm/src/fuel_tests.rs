@@ -2,6 +2,44 @@ use super::*;
 use crate::vm::VmConfig;
 use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 
+#[test]
+fn adjacent_moves_read_prior_writes_and_allow_an_interior_jump_target() {
+    // @ref LLP 0001#3.4 — entering a run in the middle must preserve earlier registers.
+    for skip in 0_u8..=9 {
+        let mut m = ModuleBuilder::new();
+        let name_str = m.intern_string("main");
+        let mut code = Emitter::new();
+        for r in 0..=9 {
+            code.emit_u8_i32(Opcode::LoadI32, r, 30 + i32::from(r));
+        }
+        let offset = Opcode::Jmp8.byte_len() + usize::from(skip) * Opcode::Mov.byte_len();
+        code.emit_u8(Opcode::Jmp8, u8::try_from(offset).unwrap());
+        for dst in 1..=9 {
+            code.emit_u8_u8(Opcode::Mov, dst, dst - 1);
+        }
+        code.emit_u8(Opcode::Ret, 9);
+        let entry = m.add_function(FuncBuild {
+            name_str,
+            num_regs: 10,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: code.finish(),
+            handlers: vec![],
+        });
+        m.set_entry(u32::from(entry));
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 1,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let value = vm.run_module(m.finish()).unwrap();
+        assert_eq!(value.as_f64(), Some(30.0 + f64::from(skip)));
+        assert_eq!(vm.fuel_spent(), 0);
+    }
+}
+
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
 #[test]
 fn shared_closure_entry_keeps_arguments_receivers_and_pauses() {
@@ -851,4 +889,49 @@ fn microtask_fuel_pause_and_resume_never_drops_jobs() {
     assert!(matches!(out, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
     assert_eq!(vm0.get_global("done").as_f64(), Some(2.0));
     assert!(vm0.roots.microtasks.is_empty());
+}
+
+#[test]
+fn captured_array_and_receiver_getters_preserve_fuel_and_ordinary_lookup() {
+    let code = ibex_compile::compile_source(
+        r#"
+        function view(array) {
+            return {get cell() { return array[0]; }, get self() { return this; }};
+        }
+        const data = ["first"], parent = view(data), child = Object.create(parent);
+        let sum = 0;
+        for (let i = 0; i < 8; ++i) {
+            data[0] = i % 2 ? "ab" : "z";
+            if (child.self !== child) throw "receiver";
+            sum += child.cell.length;
+        }
+        delete data[0];
+        Object.setPrototypeOf(data, {get 0() { return "fallback"; }});
+        sum += child.cell.length;
+        Object.defineProperty(data, "0", {get() { throw 3; }});
+        try { sum += child.cell; } catch (e) { sum += e; }
+        globalThis.answer = sum;
+        "#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 2, 7, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert_eq!(vm.get_global("answer").as_f64(), Some(23.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
+    }
 }

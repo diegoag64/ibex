@@ -14,6 +14,9 @@
 #if defined(IBEX_JIT) && defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include <arm_neon.h>
+#endif
 #include "dispatch_abi.h"
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
@@ -24,6 +27,18 @@
 #endif
 
 #include "dispatch_mega.h"
+
+#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0024.001#2.4 — use the same iterator step as the callable helper. */
+#define IBEX_INLINE_ITER_NEXT
+#include "dispatch_iter_next.inc.c"
+#undef IBEX_INLINE_ITER_NEXT
+#define IBEX_INLINE_LEAF_GETTERS
+
+#else
+#define ibex_dispatch_iter_next ibex_try_iter_next_raw
+#endif
+
 #include "dispatch_cached_fields.h"
 
 static __attribute__((noinline)) int ibex_try_getter_entry(
@@ -1124,7 +1139,19 @@ L_verify_and_retry: {
 }
 L_call_getter_slow: {
     /* The unwinder needs the actual opcode width, including GetById8 and GetLength. */
+#ifndef IBEX_INLINE_LEAF_GETTERS
     TRY_CALL_CLOSURE(slow_callee, slow_this, slow_ret_ip, slow_dst, slow_ret_ip - ip, 0u, 0, {});
+#else
+    TRY_CALL_CLOSURE(slow_callee, slow_this, slow_ret_ip, slow_dst, slow_ret_ip - ip, 0u, 0, {
+        uint64_t value;
+        if (budget > 1u && _fm->aot_fn == NULL && !vm->gc_stress
+            && try_leaf_getter(cage, slow_callee, slow_this, _code, &value)) {
+            --budget;
+            regs[slow_dst] = value;
+            NEXT_AT(slow_ret_ip);
+        }
+    });
+#endif
     /* @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — dispatch NativeFn getters directly on PIC hit */
     if (__builtin_expect((slow_callee & PTAG_MASK) == PTAG_OBJECT, 1)) {
         uint32_t gmeta; memcpy(&gmeta, cage + (uint32_t)slow_callee, 4);

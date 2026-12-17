@@ -83,6 +83,9 @@ impl Drop for SlowEntryGuard<'_> {
 pub(crate) unsafe fn vm_from_state<'a>(state: *mut VmState) -> SlowEntryGuard<'a> {
     let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
     vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    // @ref LLP 0029#3.5 — sample allocation progress outside the bump path.
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    vm.heap.prefault_nursery();
     if vm.heap.gc_stress {
         vm.assert_heap_wf();
     }

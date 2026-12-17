@@ -58,6 +58,7 @@ fn parse_inline_ascii_json(vm: &mut Vm, ptr: HeapPtr32) -> Result<Value, Value> 
 }
 
 fn init_json_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    vm.json_trial = Some((&JSON_HOOKS, crate::json::try_inline_record));
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.json_obj = alloc_object_with_proto(vm, op, 4)?;
     def_method(vm, vm.roots.intrinsics.json_obj, "parse", BuiltinId::JsonParse)?;

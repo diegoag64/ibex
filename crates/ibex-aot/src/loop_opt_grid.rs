@@ -80,6 +80,7 @@ struct Grid {
     output: u8,
     arrays: RegSet,
     scalars: RegSet,
+    factor: Option<u8>,
     body: String,
 }
 
@@ -183,6 +184,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Grid> {
         output,
         arrays: RegSet::EMPTY,
         scalars: RegSet::EMPTY,
+        factor: None,
         body: String::new(),
     };
     grid.arrays.insert(output);
@@ -240,6 +242,9 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Grid> {
             | MulN { dst, a, b }
             | Div { dst, a, b }
             | DivN { dst, a, b } => {
+                if matches!(inst.op, Mul { .. } | MulN { .. }) && invariant(a) {
+                    grid.factor.get_or_insert(a);
+                }
                 let mut operand = |r| match v(r) {
                     Number(id) => Some(format!("_t{id}")),
                     Left => Some("_left[_k]".to_string()),
@@ -328,13 +333,12 @@ pub(crate) fn emit(out: &mut String, fa: &FuncAnalysis, top: usize) {
     out.push_str("        if (_pitch < _width + 2u || _row > _height || budget <= 1u) break;\n");
     // Reserve the last unit for ordinary code. A full row charges one
     // backedge per column plus the outer backedge, including the final row.
-    const ROWS: usize = 8;
-    let _ = writeln!(
-        out,
+    out.push_str(
         "        uint32_t _rows = _height - _row + 1u;
         uint32_t _available = (budget - 1u) / (_width + 1u);
         if (_rows > _available) _rows = _available;
-        if (_rows < {ROWS}u) break;"
+        _rows -= _rows % 4u;
+        if (!_rows) break;\n",
     );
     for r in grid.scalars.iter() {
         let _ = writeln!(
@@ -367,21 +371,41 @@ pub(crate) fn emit(out: &mut String, fa: &FuncAnalysis, top: usize) {
         };
         let _ = writeln!(out, "        {qualifier} _base{r} = _data{r};");
     }
+    // Keep a unit multiplier off the recurrence path. Share the short tail.
+    if let Some(r) = grid.factor {
+        let _ = writeln!(
+            out,
+            "        if (_s{r} == 1.0) {{ const double _s{r} = 1.0;"
+        );
+        emit_tiles(out, &grid, 8);
+        out.push_str("        } else {\n");
+        emit_tiles(out, &grid, 8);
+        out.push_str("        }\n");
+    } else {
+        emit_tiles(out, &grid, 8);
+    }
+    emit_tiles(out, &grid, 4);
+    let _ = writeln!(
+        out,
+        "        r{row} = f64_to_u64((double)_row);\n    }} while (0);"
+    );
+}
+
+fn emit_tiles(out: &mut String, grid: &Grid, rows: usize) {
+    let x = grid.output;
     let _ = writeln!(out, "
-        while (_rows >= {ROWS}u) {{
-            budget -= {ROWS}u * (_width + 1u);
-            double _left[{ROWS}];
-            for (size_t _k = 0; _k < {ROWS}; ++_k) __builtin_memcpy(&_left[_k], _base{x} + 8u * ((_row + _k) * _pitch), 8);
+        while (_rows >= {rows}u) {{
+            budget -= {rows}u * (_width + 1u);
+            double _left[{rows}];
+            for (size_t _k = 0; _k < {rows}; ++_k) __builtin_memcpy(&_left[_k], _base{x} + 8u * ((_row + _k) * _pitch), 8);
             for (uint32_t _col = 1; _col <= _width; ++_col) {{
                 double _up; __builtin_memcpy(&_up, _base{x} + 8u * ((size_t)(_row - 1u) * _pitch + _col), 8);
                 #pragma clang loop unroll(full)
-                for (size_t _k = 0; _k < {ROWS}; ++_k) {{
+                for (size_t _k = 0; _k < {rows}; ++_k) {{
                 size_t _at = (_row + _k) * _pitch + _col;
 {}                uint64_t _bits = f64_to_u64(_up); __builtin_memcpy(_base{x} + 8u * _at, &_bits, 8);
                 }}
             }}
-            _rows -= {ROWS}u; _row += {ROWS}u;
-        }}
-        r{row} = f64_to_u64((double)_row);
-    }} while (0);", grid.body);
+            _rows -= {rows}u; _row += {rows}u;
+        }}", grid.body);
 }

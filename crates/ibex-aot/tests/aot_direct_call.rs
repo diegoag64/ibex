@@ -5,10 +5,14 @@
 //! @ref LLP 0021.000#3-acceptance-criteria--verification-gates — numeric twins & call-leaf loop tests
 //! @ref LLP 0021.003#3-acceptance-criteria--verification-gates — optimize_size binary test
 
+#[path = "aot_direct_call/collection.rs"]
+mod collection;
 #[path = "aot_direct_call/closure_guard.rs"]
 mod closure_guard;
 #[path = "aot_direct_call/proxy_calls.rs"]
 mod proxy_calls;
+#[path = "aot_direct_call/recursive_literals.rs"]
+mod recursive_literals;
 #[path = "aot_direct_call/records.rs"]
 mod records;
 #[path = "aot_direct_call/fields.rs"]
@@ -659,6 +663,10 @@ fn check_chunks(ibc: &[u8], kind: &str, count: usize, lockdown: bool) {
         .filter(|lp| lp.kind == kind)
         .count();
     assert_eq!(matches, count);
+    check_stepped_parity(ibc, kind, lockdown);
+}
+
+fn check_stepped_parity(ibc: &[u8], kind: &str, lockdown: bool) {
     let (expected, fuel) = interpret_with_lockdown(ibc, lockdown);
     let dir = TempDir::new(kind);
     let bin = dir.path().join(kind).with_extension(EXE_EXTENSION);

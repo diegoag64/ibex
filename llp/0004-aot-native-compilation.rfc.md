@@ -117,15 +117,32 @@ For a numeric store at the current length of an extensible packed double array, 
 
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.
 
+### Recursive object literals
+
+A recursive literal builder can reserve one nursery range when every child receives
+the same string and a depth decreased by one. Follow register definitions in both
+arms. Require each cached global read to find the running closure in an own data
+slot. Check the module, stack space and fuel before skipping any calls. Leave the
+last fuel unit to ordinary execution so it can pause at the original call site.
+
+Build at most 256 leaves, then write parents in level order using the child stride.
+Every record and small-integer array gets distinct storage. Only immutable strings
+can be shared. Exclude external left operands that can append in place. If a probe
+allocated strings before a miss, invalidate the weak concatenation cache before
+restoring the nursery cursor. The reserved range needs no collection or calls
+during initialization. Return the root only when complete.
+
 ### Tiled numeric stencils
 
 [The grid emitter](../crates/ibex-aot/src/loop_opt_grid.rs) recognizes a pair of ascending inclusive loops over ordinary packed doubles. The row, height, width and pitch must be positive exact integers through 2³¹−1. The pitch must accommodate the interior width and both border columns. Prove the bottom neighbour of the last column in 64 bits against each logical and storage length. Check every scalar, require a writable destination and exclude shared destination storage and typed views. Inputs may alias each other.
 
 Symbolic execution tracks row and column offsets, the left value and the numeric expression in bytecode order. At a backedge each cursor read before definition must advance one column, and the next left value must be exactly the single stored result. The inner counter advances once. The only modified register live at the outer header can be the row. Reject effects, handlers, extra stores, diagonal neighbours and reads after the store. A failed proof executes ordinary code before any writes.
 
-Within eight rows, visit columns in ascending order and rows within each column from top to bottom. West and north have already been updated, east and south are untouched, and the fixed border is never written. These are the same dependencies as in row order. Carry west separately for each row and forward the new north value to the row below. Other arrays are read only at the current position. Keep the arithmetic order and canonicalize NaN stores.
+Within each tile, visit columns in ascending order and rows within each column from top to bottom. West and north have already been updated, east and south are untouched, and the fixed border is never written. These are the same dependencies as in row order. Carry west separately for each row and forward the new north value to the row below. Other arrays are read only at the current position. Keep the arithmetic order and canonicalize NaN stores.
 
-Limit complete tiles to `(budget - 1) / (width + 1)` rows. Each row charges the inner backedges and one outer backedge. No tile can encounter a refill, allocation, interruption point or bailout after its first store. Commit the next row and fall through to the original header for the final test, remainder or pause. A resumed invocation rechecks the guards. No pointer survives dispatch.
+Use eight-row tiles followed by at most one four-row tile. For the first multiplication with an invariant left operand, a numeric equality guard lets the eight-row loop use the constant 1 when that operand equals 1. Keep the general arithmetic for other values and the four-row tail.
+
+Limit complete tiles to `(budget - 1) / (width + 1)` rows. Round down to a multiple of four before checking the bottom neighbour. Each row charges the inner backedges and one outer backedge. No tile can encounter a refill, allocation, interruption point or bailout after its first store. Commit the next row and fall through to the original header for the final test, remainder or pause. A resumed invocation rechecks the guards. No pointer survives dispatch.
 
 ### Inline Direct `instanceof` Probe (2026-12-14)
 

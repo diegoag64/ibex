@@ -1020,9 +1020,7 @@ pub fn string_to_lower(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
             }
         }
     }
-    let s = crate::coerce::to_string_val(vm, this_val)?.to_lowercase();
-    let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
-    Ok(Value::from_string(sp))
+    crate::string_es2024::map_string_case(vm, this_val, str::to_lowercase)
 }
 
 /// Fast `String.prototype.toUpperCase()` with zero-alloc unchanged return and direct nursery write.
@@ -1076,9 +1074,7 @@ pub fn string_to_upper(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
             }
         }
     }
-    let s = crate::coerce::to_string_val(vm, this_val)?.to_uppercase();
-    let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
-    Ok(Value::from_string(sp))
+    crate::string_es2024::map_string_case(vm, this_val, str::to_uppercase)
 }
 
 #[inline(always)]
@@ -1334,11 +1330,17 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         return Ok(Value::from_string(dst_ptr));
     }
 
-    // @ref LLP 0007.015#2.3 — reserve one more prefix for streaming appends.
-    // Avoid zeroing a second copy of a large right operand in nested joins.
+    // @ref LLP 0007.015#2.3 — widening already doubles the prefix. Reserve
+    // a short suffix on that transition for medium strings. Keep geometric
+    // growth for larger buffers where changing sizes can cost page reuse.
     let prefix_bytes = (len_a as usize) << (out_two_byte as usize);
+    let spare = if out_two_byte && !tb_a && total_bytes <= 128 * 1024 {
+        prefix_bytes / 8
+    } else {
+        prefix_bytes
+    };
     let target_cap = total_bytes
-        .saturating_add(prefix_bytes.max(64))
+        .saturating_add(spare.max(64))
         .checked_next_multiple_of(64)
         .unwrap_or(total_bytes);
     let cap = if vm.heap.charged_bytes().saturating_add(target_cap) <= vm.heap.max_heap_bytes / 2 {
@@ -1357,16 +1359,23 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         vm.heap.latch_oom();
         return Err(OutOfMemory);
     }
-    owned.resize(cap, 0u8);
     {
         let a_ptr = vm.root_at(saved).as_ptr().unwrap();
         let b_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
         let (ra, tb_a, _, _) = unsafe { string_parts(&vm.heap, a_ptr) };
         let (rb, tb_b, _, _) = unsafe { string_parts(&vm.heap, b_ptr) };
+        let a_bytes = ra.len() << ((out_two_byte && !tb_a) as usize);
+        let b_bytes = rb.len() << ((out_two_byte && !tb_b) as usize);
+        assert_eq!(a_bytes + b_bytes, total_bytes);
+        // SAFETY: the fresh allocation holds at least total_bytes. The two
+        // copies (including widening) initialize exactly that many bytes.
         unsafe {
             write_concat_bytes(owned.as_mut_ptr(), ra, tb_a, rb, tb_b, out_two_byte);
+            owned.set_len(total_bytes);
         }
     }
+    // Initialize the spare bytes before publishing the external payload.
+    owned.resize(cap, 0u8);
     vm.pop_roots(saved);
     // Allocate and root `StringExternalCell` BEFORE `alloc_external_gc` so a major GC inside
     // `alloc_gc` can never sweep an unrooted `ext_id`.

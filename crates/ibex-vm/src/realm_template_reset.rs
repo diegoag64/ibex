@@ -548,6 +548,7 @@ impl Vm {
                 regexp_lit_cache,
                 regexp_lit_cache_gc,
                 last_template_id,
+                json_trial: _json_trial_preserved,
                 regexp_trial: _regexp_trial_preserved,
                 regexp_scratch,
                 external_natives: _ext_natives_restored,
@@ -877,6 +878,9 @@ impl crate::abi::VmCaches {
         }
         if dirty & 4096 != 0 {
             self.json_pred.fill(crate::abi::JsonKeyPredEntry::default());
+        }
+        if dirty & crate::abi::JsonPair::DIRTY != 0 {
+            self.json_pairs.fill(core::cell::Cell::new(crate::abi::JsonPair::EMPTY));
         }
     }
 

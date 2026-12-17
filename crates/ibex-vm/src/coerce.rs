@@ -176,7 +176,7 @@ pub fn to_string_val(vm: &mut Vm, val: Value) -> Result<String, Value> {
 
 /// ECMA-262 `StringToBigInt(str)` (rejects numeric separators `_` and signed radix prefixes).
 pub fn parse_js_string_to_bigint(raw: &str) -> Option<BigIntVal> {
-    let s = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let s = raw.trim_matches(crate::string_es2024::is_js_ws);
     if s.is_empty() {
         return Some(BigIntVal::zero());
     }

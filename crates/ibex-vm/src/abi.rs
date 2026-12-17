@@ -1167,7 +1167,7 @@ impl Drop for StateBox {
     }
 }
 
-/// Contiguous all-zero-initializable VM lookup cache slab (`~263.5 KiB >= 256 KiB`),
+/// Contiguous all-zero-initializable VM lookup cache slab (at least 256 KiB),
 /// allocated via a single `Box::new_zeroed()` so OS allocators (including macOS libmalloc's
 /// 128 KiB large-allocation threshold) return demand-zeroed VM pages with zero cold-boot RSS.
 ///
@@ -1189,6 +1189,22 @@ pub struct VmCaches {
     /// @ref LLP 0007.017#2.3 — each shape bucket records possible blocks
     /// (bits 0..64), pairs within them (64..96) and dirty tables (96..112).
     pub(crate) lookup_blocks: [u128; 128],
+    // @ref LLP 0007.011#2.1 — only the numeric bits and compact JSON,
+    // never the array or its backing storage. A zero length is empty.
+    pub(crate) json_pairs: [core::cell::Cell<JsonPair>; 1024],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct JsonPair {
+    pub bits: [u64; 2],
+    pub len: u8,
+    pub text: [u8; 47],
+}
+
+impl JsonPair {
+    pub const DIRTY: u16 = 8192;
+    pub const EMPTY: Self = Self { bits: [0; 2], len: 0, text: [0; 47] };
 }
 
 /// Cross-call JSON.parse shape-guided `"key":` predictor (`LLP 0026`).
@@ -1206,8 +1222,8 @@ pub struct JsonKeyPredEntry {
 impl VmCaches {
     #[inline]
     pub fn new_zeroed() -> Box<Self> {
-        // SAFETY: Every field of `VmCaches` is a `#[repr(C)]` POD array of integer structs
-        // whose valid empty/unused sentinel (`shape_id == 0` / `pat_str == 0`) is all-zeroes.
+        // SAFETY: All tables consist of integers with all-zero empty entries.
+        // Cell has the layout of its contents, including the zero-length JsonPair.
         unsafe { Box::<Self>::new_zeroed().assume_init() }
     }
 }
