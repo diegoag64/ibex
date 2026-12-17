@@ -13,17 +13,21 @@ import {KeyObject, Sign, Verify, createSign, createVerify, sign, verify, generat
 import {isKeyObject} from "node:util/types";
 import {Writable} from "node:stream";
 const data = Buffer.from("!sample@1.0.0:fixture?").subarray(1,-1);
-// Public SPKI and signatures generated independently by Node v26.7.0.
+// Public SPKI and signatures generated independently by Node v26.7.0 and v26.14.0.
 for (const [der,b64] of [
  ["MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEEkhfrBd3SVygAO0L4Xba/LW/Q/IUg0RJONbFhUbkWpn+S0Z/vqi4yktZoLgpAQjLFG1VSBQN9xYvaS2L+yOcaA==",
   "MEUCIEdGUGQUePPH1bL4pDJTG4ZWr92UKmG7+hbfjh73h6G0AiEAr5vTjKIfEe1FWV3+GtoH3vuhnYeoOpd2I5Fijmuy7Iw="],
+ ["MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAESYXi00wBCaw2o7rbVEOAw/rlvlJvlaJ+lAYVjF6UrAYopnB/Ho4PdAilfuPKI7Sf/c9vGyWu+/jnMybL9Iy6NHKK69I1nonDALyiqbTcdfqiqzJRXOEa5xRCFS/GVYTg",
+  "MGYCMQDuTnX4o3blEV+NxZyYXrFJAkqzFa0WW2x1r0F61lzg0Yr1IaQVoYUpLrWyXhBkF8QCMQDUvMorBLxTvjYzk/b0Y0FljoS0SlkCYcnZIcqM2/GQa0ws2BFYBEtXaYg4mxMWoOk="],
  ["MCowBQYDK2VwAyEAXWz2w6BxqP8TetcBnnPxvx3QN4i02YXzHQBHeeT0rTs=",
   "geEFZrAX92VoJ9FbKYGuKIw7zy16hTJV+ef+uJYY/hMLe+P1fYnYi7p3k/0J2VeXBm6dfOE+c6Kq+fU5q6XgCg=="]
 ]) {
   const raw = Buffer.from(der,"base64"), sig = Buffer.from(b64,"base64");
   const pk = createPublicKey({key:raw,format:"der",type:"spki"});
   raw.fill(0);
-  pk.export({type:"spki",format:"der"}).fill(0);
+  const exported = pk.export({type:"spki",format:"der"});
+  assert.equal(exported.toString("base64"),der);
+  exported.fill(0);
   assert.ok(verify(undefined,data,{key:pk},sig));
   assert.equal(verify(null,data.subarray(1),pk,sig),false);
   assert.equal(verify(null,data,pk,sig.subarray(1)),false);
@@ -53,7 +57,13 @@ for (const [type,namedCurve] of [["ec","prime256v1"],["ec","secp384r1"],["ed2551
   assert.ok(createPublicKey({format:"jwk",key:jwk}).equals(pk));
   assert.ok(createPrivateKey({format:"jwk",key:sk.export({format:"jwk"})}).equals(sk));
   const opts = {format:"der",type:"pkcs8"};
-  assert.ok(createPrivateKey({...opts,key:sk.export(opts)}).equals(sk));
+  const privateDer = sk.export(opts);
+  // Node encodes Ed25519 as PKCS#8 v1 without a public key field.
+  if (type === "ed25519") {
+    assert.equal(privateDer.length,48);
+    assert.equal(privateDer.subarray(0,16).toString("hex"),"302e020100300506032b657004220420");
+  }
+  assert.ok(createPrivateKey({...opts,key:privateDer}).equals(sk));
   assert.throws(()=>sk.export({...opts,cipher:"unsupported",passphrase:"fixture"}));
   assert.ok(verify(null,data,pk,sign(null,data,sk)));
   if (namedCurve) {
