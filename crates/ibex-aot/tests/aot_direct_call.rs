@@ -555,7 +555,7 @@ fn direct_args_arity_boundaries_frame_backed_gc_exceptions_and_fuel_resume() {
 }
 
 #[test]
-fn numeric_runs_guard_both_sides_of_calls_and_preserve_effects() {
+fn numeric_runs_guard_calls_and_scalar_entries_and_preserve_effects() {
     let ibc = compile_ts(
         r#"
         function normalize(root, x, y, z, u, v, w) {
@@ -571,6 +571,14 @@ fn numeric_runs_guard_both_sides_of_calls_and_preserve_effects() {
         function both(op,a,b,c,d,e,f) {
           let x=a*b + b*c, y=d*e + e*f;
           return op(y)+x;
+        }
+        function squared(a,b,c,d) {
+          let x=a-b, y=c-d, p=x*x, q=y*y;
+          return (p+q+x*y)/(x+y);
+        }
+        function exceeds(a,b,c,d) {
+          let x=a-b, y=c-d, p=x*x, q=y*y;
+          return (p+q+x*y)/(x+y)>3;
         }
         function negative(x){ return -1; }
         function echo(x){ print("input "+x); return x; }
@@ -592,15 +600,19 @@ fn numeric_runs_guard_both_sides_of_calls_and_preserve_effects() {
         print(normalize(boxed,2,3,4,5,6,7));
         try {combined(1,2,3,4,5,{valueOf(){trace+="t";throw 7;}});}catch(e){trace+=e;}
         try {combined(1,2,3,4,5,6n);}catch(e){trace+=e.name;}
+        print(squared(3,1,7,2));
+        print(exceeds(3,1,7,2));
+        print(squared(10n,4n,1n,1n));
+        print(squared(first,late,3,1));
         print(trace);
     "#,
     );
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
-    // Two independent guards around root, one each in combined, diff and both.
-    assert_eq!(code.matches("/* numeric run */").count(), 5);
+    // Five call-adjacent guards and one entry guard in each scalar leaf.
+    assert_eq!(code.matches("/* numeric run */").count(), 7);
     let (expected, fuel) = run_interpreted(&ibc);
     assert!(expected.contains("input 50\n58\n-Infinity"));
-    assert!(expected.ends_with("flbvvvt7TypeError"));
+    assert!(expected.ends_with("flbvvvt7TypeErrorfl"));
     let dir = TempDir::new("numeric_runs");
     let bin = dir.path().join("runs").with_extension(EXE_EXTENSION);
     for ubsan in [false, true] {

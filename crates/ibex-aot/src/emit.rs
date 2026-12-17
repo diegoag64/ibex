@@ -422,7 +422,7 @@ pub(super) fn emit_function_inner(
     // A straight-line scalar function has no labels, handlers or loop preheaders
     // that could enter or depend on the middle of the fallback block.
     let mut runs_left = if !frame_backed && !compact_calls && !use_ool_helpers
-        && call_count > 0 && fa.label_pcs.is_empty() && !fa.has_loops
+        && !has_handlers && fa.label_pcs.is_empty() && !fa.has_loops
         && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
     {
         2
@@ -517,6 +517,7 @@ pub(super) fn emit_function_inner(
             continue;
         }
         if runs_left > 0 && inst_idx >= run_end
+            && (call_count > 0 || inst_idx == 0)
             && let Some(end) = crate::num_opt::emit_numeric_run(out, &ctx, inst_idx)
         {
             run_end = end;
