@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-The latest four-platform comparison includes the JSON serialization changes on main and counts how many apps cleared 1.67×. [Current main and call experiments](#property-reads-and-function-calls-on-arm64)
+The latest four-platform comparison includes Map and Set compaction and counts how many applications reach 1.67×. [Current main and array append measurements](#array-append-and-the-map-and-set-compaction-release)
 
 We compared the original interpreter at `e4126815`, the December 17 control at `776e0640`, and the symbol and capability capture decoder at `6ae5a332`. Each platform ran the same 13 applications for 16 paired rounds. The original used bytecode from its own compiler. The two control modes and the capture build used identical bytecode from the current compiler. A ratio of 1.67× means 67% more throughput, or about 40% less elapsed time.
 
@@ -125,6 +125,31 @@ An independent M6 E run measured main at 1.546× the original (1.535–1.558) an
 The shared native-call handler received 2,711,019 calls to `Array.prototype.push` across all 13 apps. Of those, 1,985,630 came through the one-argument call instruction with an explicit receiver. The existing array helper completed 2,709,155 calls, and 217,069 calls needed more capacity. The time spent entering the helper and growing arrays remains unmeasured.
 
 After the guarded string-loop JIT changes landed at `2c96a31c`, fresh JIT-less builds for macOS, Android and iOS Simulator matched the timed main binaries byte for byte.
+
+### Array append and the Map and Set compaction release
+
+We timed three changes to native array append on the 13 applications at `253cd410`. Each app ran 12 paired rounds. The Android phones used CPU 7. Values are throughput relative to the shipping append path, with paired 95% bootstrap intervals.
+
+| Change | Pixel 10a | Pixel 5 | M6 D |
+| --- | ---: | ---: | ---: |
+| Write one item directly inside the helper | 1.000× (0.998–1.002) | 0.995× (0.989–1.001) | 1.002× (0.998–1.006) |
+| Append inside the resolved one-argument call instruction | 0.994× (0.992–0.997) | 0.975× (0.957–0.993) | 1.001× (0.996–1.006) |
+| Reserve more slots when growing a small array | 1.000× (0.998–1.002) | 0.981× (0.962–0.997) | 1.001× (0.998–1.006) |
+
+The larger reserve reduced successful nursery backing-store replacements from 215,236 to 151,539 and bytes copied from 8,710,480 to 5,590,868. It increased bytes written to initialize unused packed slots from 3,595,456 to 5,771,144. The spatial app collected the nursery four times instead of five. React DOM collected it 31 times instead of 30. All three experiments passed 195 compatibility cases and 88 GC-stress repeats. A separate 27-case fixture matched Node, including prototype setters and non-writable array length. Six finite fuel grants gave the same outputs and exit statuses in normal and GC-stress modes.
+
+Main incorporated Map and Set compaction at `338f7a3f`. Each platform ran 18 paired rounds comparing the original interpreter, the preceding release and the integrated interpreter. Android used normal scheduling. The final column counts individual applications reaching 1.67×.
+
+| Platform | Integrated vs. original | Integrated vs. preceding release | Apps ≥1.67× |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1.444× (1.433–1.455) | 1.010× (1.003–1.016) | 2/13 |
+| Pixel 5 | 1.629× (1.551–1.710) | 1.022× (0.953–1.097) | 3/13 |
+| M6 D, macOS | 1.544× (1.541–1.548) | 1.002× (0.999–1.004) | 3/13 |
+| M6 E, iOS 27.3 Simulator | 1.533× (1.516–1.549) | 0.998× (0.983–1.013) | 4/13 |
+
+The Pixel 10a also recorded 151,658 user-space CPU samples in 208 fresh processes running the exact integrated binary, including startup, warmup and the timed iterations. We gave each app equal weight. The shared append helper accounted for 0.41% of sampled cycles. Named property and method instructions accounted for 16.6%, and other call, return and captured-value instructions accounted for 12.6%. These exclusive shares attribute inline work to the enclosing instruction. The profile lists per-app results and the checks that matched the release machine code to symbols.
+
+Across both timing studies, 4,680 scored processes checked their complete result sequences and deterministic fuel. The JIT-less binaries rebuilt at `f60f874b` matched the timed integrated binaries byte for byte on all three targets. [Timings, experiment patches, allocation counts and CPU samples](results-jitless-arm-67-percent.json)
 
 ## Confirmation after the RegExp and classic-script changes
 
