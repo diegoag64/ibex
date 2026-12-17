@@ -1023,6 +1023,11 @@ fn aot_tiled_stencil_preserves_neighbours_and_fuel() {
         }
         // Sweep across slice boundaries and a partial tail.
         check(128, 37, 130, false, 0, 0.125);
+        // Unit factor, full tile plus short tile, then fewer than four rows.
+        check(9, 12, 11, false, 0, 0.125);
+        check(9, 4, 11, false, 1, 0.125);
+        check(9, 4, 11, false, 2, 0.125);
+        check(9, 3, 11, false, 0, 0.125);
         check(9, 19, 12, false, 0, 0.25);
         check(7, 14, 9, false, 0, 0.125);
         check(7, 16, 9, true, 0, 0.125);
@@ -1051,6 +1056,8 @@ fn aot_tiled_stencil_preserves_neighbours_and_fuel() {
     let ibc = compile_js(src);
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(code.contains("tiled numeric stencil"));
+    assert_eq!(code.matches("while (_rows >= 8u)").count(), 2);
+    assert_eq!(code.matches("while (_rows >= 4u)").count(), 1);
     for (from, to) in [
         ("(y-1)*stride", "(y-1)*stride + 1"), // diagonal dependency
         ("left = x[pos] =", "x[pos] ="),     // stale left neighbour
@@ -1068,7 +1075,7 @@ fn aot_tiled_stencil_preserves_neighbours_and_fuel() {
         ubsan: true,
         ..Default::default()
     }).unwrap();
-    for step in [None, Some("83"), Some("3"), Some("1"), Some("1033")] {
+    for step in [None, Some("83"), Some("3"), Some("1"), Some("516"), Some("517"), Some("1033")] {
         let mut cmd = Command::new(&bin);
         if let Some(step) = step {
             cmd.args(["--step-fuel", step]).env("IBEX_GC_STRESS", "1");

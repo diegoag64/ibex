@@ -138,9 +138,11 @@ during initialization. Return the root only when complete.
 
 Symbolic execution tracks row and column offsets, the left value and the numeric expression in bytecode order. At a backedge each cursor read before definition must advance one column, and the next left value must be exactly the single stored result. The inner counter advances once. The only modified register live at the outer header can be the row. Reject effects, handlers, extra stores, diagonal neighbours and reads after the store. A failed proof executes ordinary code before any writes.
 
-Within eight rows, visit columns in ascending order and rows within each column from top to bottom. West and north have already been updated, east and south are untouched, and the fixed border is never written. These are the same dependencies as in row order. Carry west separately for each row and forward the new north value to the row below. Other arrays are read only at the current position. Keep the arithmetic order and canonicalize NaN stores.
+Within each tile, visit columns in ascending order and rows within each column from top to bottom. West and north have already been updated, east and south are untouched, and the fixed border is never written. These are the same dependencies as in row order. Carry west separately for each row and forward the new north value to the row below. Other arrays are read only at the current position. Keep the arithmetic order and canonicalize NaN stores.
 
-Limit complete tiles to `(budget - 1) / (width + 1)` rows. Each row charges the inner backedges and one outer backedge. No tile can encounter a refill, allocation, interruption point or bailout after its first store. Commit the next row and fall through to the original header for the final test, remainder or pause. A resumed invocation rechecks the guards. No pointer survives dispatch.
+Use eight-row tiles followed by at most one four-row tile. For the first multiplication with an invariant left operand, a numeric equality guard lets the eight-row loop use the constant 1 when that operand equals 1. Keep the general arithmetic for other values and the four-row tail.
+
+Limit complete tiles to `(budget - 1) / (width + 1)` rows. Round down to a multiple of four before checking the bottom neighbour. Each row charges the inner backedges and one outer backedge. No tile can encounter a refill, allocation, interruption point or bailout after its first store. Commit the next row and fall through to the original header for the final test, remainder or pause. A resumed invocation rechecks the guards. No pointer survives dispatch.
 
 ### Inline Direct `instanceof` Probe (2026-12-14)
 
