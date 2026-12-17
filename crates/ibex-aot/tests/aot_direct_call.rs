@@ -17,6 +17,8 @@ mod recursive_literals;
 mod records;
 #[path = "aot_direct_call/fields.rs"]
 mod fields;
+#[path = "aot_direct_call/typed_functions.rs"]
+mod typed_functions;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,
