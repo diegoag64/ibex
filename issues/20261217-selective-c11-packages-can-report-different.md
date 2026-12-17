@@ -13,4 +13,6 @@ The broader screen also rejected selections in GraphQL, Hono, PostCSS and Pretti
 
 Four PostCSS constructors now match ordinary execution when compiled. At direct, spread and forwarded `super()` calls, generated code resumes the interpreter at the call with the original frame and fuel. Selecting 53 functions including those four produced 4,202,194 units with unlimited fuel. With 32,768-unit steps the same selection matched the empty package at 5,449,398 units and 166 pauses. Adding PostCSS function 86 (`Node`) still costs one extra unit with unlimited fuel.
 
+Hono function 248 exposed a separate discrepancy at cached JavaScript setters. The training input consumed 94,229 fewer units when this function was native. Resuming the interpreter at the named store restores the expected output and fuel with function 248 alone and with all eight dispatch-selected functions. Both selections now use 140,235,249 units on the training input and 3,802,139 on the scored input. Own and inherited setter cases also match across finite fuel grants, throws and GC stress.
+
 Success means matching ordinary execution for the same input, grant policy, result sequence and selected function table. Recheck the original MiniSearch cases under both finite and unlimited fuel, and repeat the other failing app selections.

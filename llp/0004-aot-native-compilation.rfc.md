@@ -182,6 +182,10 @@ and leave the final fuel unit to ordinary code for pause and refill.
 
 For direct, spread or forwarded `super()` with an object receiver, C11 code spills live registers and finishes the current constructor in the interpreter, starting at the call instruction. The current frame is the return and exception boundary for this dispatch. The interpreter charges entry to the base constructor and owns any fuel pause there. Forwarded arguments remain in the incoming frame slots. Code before the call executes once. Superclass and prototype lookups use the existing builtin paths.
 
+### Cached setter calls
+
+When a C11 named property store misses its fast paths and the receiver shape matches a cached own or prototype setter, publish the live input registers, instruction pointer and remaining fuel. Finish the current frame in the interpreter at that store. The interpreter checks the live accessor and controls the setter entry charge, pause point, exception handling and return to the caller. A cold cache continues through ordinary property assignment.
+
 ## Android standalone arguments
 
 The generated C main and SSA object entry can reach the static AOT runtime without Rust initializing its process arguments on Android. The standalone entry uses the Rust host arguments when available. Otherwise it reads the kernel’s NUL-delimited process argument vector from `/proc/self/cmdline` before starting the VM. It skips the program name, preserves empty arguments and whitespace, and rejects unreadable or malformed arguments. The full and trimmed packages share the existing CLI parser and fuel checks.

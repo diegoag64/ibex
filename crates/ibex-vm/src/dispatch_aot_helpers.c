@@ -645,6 +645,23 @@ int ibex_aot_try_put_arr_len(
     return 1;
 }
 
+/* @ref LLP 0004#cached-setter-calls — resume at the store when its cache names a setter. */
+int ibex_aot_has_cached_setter(const uint8_t *cage, uint64_t obj, const Pic4 *pic) {
+    if ((obj & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint64_t header;
+    memcpy(&header, cage + (uint32_t)obj, sizeof(header));
+    if ((uint8_t)header != CELL_OBJECT) return 0;
+    uint32_t shape = (uint32_t)(header >> 32);
+    for (unsigned i = 0; i < 4; ++i) {
+        const PicEntry *entry = &pic->entries[i];
+        if (entry->shape_id == shape) {
+            unsigned kind = entry->kind_epoch & 0xffu;
+            return kind == PIC_OWN_SETTER || kind == PIC_PROTO_SETTER;
+        }
+    }
+    return 0;
+}
+
 int ibex_aot_compact_put_by_id(
     VmState *vm,
     uint8_t *cage,

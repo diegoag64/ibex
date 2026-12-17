@@ -167,6 +167,86 @@ fn aot_tight_loops_and_fuel_parity() {
 }
 
 #[test]
+fn aot_named_store_resumes_cached_setters_with_the_same_fuel() {
+    let ibc = compile_js(
+        r#"
+        let effects = 0;
+        class Parent {
+            set item(value) { ++effects; if (value === 5) throw value; this.result = 2 * value; }
+        }
+        const own = { set item(value) { effects += 3; this.result = value; } };
+        const inherited = new Parent();
+        function write(obj, n) {
+            const live = n + 10;
+            try { obj.item = n; } catch (e) { return live + e; }
+            return live;
+        }
+        let sum = 0;
+        for (let i = 0; i < 20; ++i) sum += write(i % 2 ? inherited : own, i);
+        console.log([sum, effects, own.result, inherited.result].join('|'));
+    "#,
+    );
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let dir = TempDir::new("cached-setter");
+    let build = |native: bool| {
+        let bin = dir
+            .path()
+            .join(if native { "selected" } else { "interpreted" })
+            .with_extension(EXE_EXTENSION);
+        let mask: Vec<_> = (0..view.header.num_functions)
+            .map(|id| {
+                native
+                    && view
+                        .string_entry(view.function_meta(id).unwrap().name_str)
+                        .is_some_and(|name| name.raw == b"write")
+            })
+            .collect();
+        assert_eq!(mask.iter().filter(|&&x| x).count(), usize::from(native));
+        compile_aot_binary_with_emit(
+            &ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(ensure_aot_rt_lib()),
+                ubsan: true,
+                ..Default::default()
+            },
+            &EmitOptions {
+                compile_mask: Some(mask),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        bin
+    };
+    let interpreter = build(false);
+    let selected = build(true);
+    for stress in ["0", "1"] {
+        for step in [None, Some("1"), Some("3"), Some("31")] {
+            let observe = |bin: &Path| {
+                let mut cmd = Command::new(bin);
+                if let Some(n) = step {
+                    cmd.args(["--step-fuel", n]);
+                }
+                let out = cmd
+                    .arg("--print-fuel")
+                    .env("IBEX_GC_STRESS", stress)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{stderr}");
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "395|40|18|38");
+                parse_fuel_from_stderr(&stderr)
+            };
+            assert_eq!(
+                observe(&selected),
+                observe(&interpreter),
+                "step {step:?}, GC stress {stress}"
+            );
+        }
+    }
+}
+
+#[test]
 fn aot_custom_length_getter_matches_bytecode_fuel_and_exceptions() {
     let ibc = compile_js(
         r#"

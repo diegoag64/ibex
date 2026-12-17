@@ -378,7 +378,6 @@ _Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id o
 #  define IBEX_ALWAYS_INLINE static inline
 #  define IBEX_COLD
 #endif
-
 extern void ibex_slow_write_barrier(VmState *vm, uint32_t container_off) IBEX_COLD;
 extern uint32_t ibex_slow_budget(VmState *vm) IBEX_COLD;
 extern uint64_t ibex_slow_load_str(VmState *vm, uint32_t str_id) IBEX_COLD;
@@ -418,6 +417,7 @@ extern int ibex_aot_cold_pic_put_poly(VmState *vm, uint8_t *cage, uint32_t off, 
 extern int ibex_aot_pic_get_synth_cell(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint64_t ohdr, const Pic4 *pic, uint64_t *out_val);
 extern int ibex_aot_compact_get_by_id(const VmState *vm, const uint8_t *cage, uint64_t ov, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);
 extern int ibex_aot_try_put_arr_len(uint8_t *cage, uint8_t *o, uint64_t hdr, const Pic4 *pic, uint64_t val);
+extern int ibex_aot_has_cached_setter(const uint8_t *cage, uint64_t obj, const Pic4 *pic);
 extern int ibex_aot_compact_put_by_id(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t val, uint32_t atom_id, const Pic4 *pic);
 extern int ibex_aot_compact_get_by_val(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val);
 extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
