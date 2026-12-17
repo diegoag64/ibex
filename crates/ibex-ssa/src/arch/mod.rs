@@ -3,6 +3,10 @@
 
 pub mod aarch64;
 pub mod aarch64_enc;
+#[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) mod regexp_scan;
+#[cfg(all(test, unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod region_tests;
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
 mod x86_64_alternates;
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -132,6 +136,7 @@ pub struct CodeBuf {
     fixups: Vec<Fixup>,
     bound_count: usize,
     short_guards: bool,
+    walk_guards: bool,
     nearby_jumps: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     layout_stops: Option<Vec<usize>>,
@@ -202,6 +207,7 @@ impl CodeBuf {
             fixups: Vec::with_capacity(32),
             bound_count: 0,
             short_guards: false,
+            walk_guards: false,
             nearby_jumps: false,
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             layout_stops: None,

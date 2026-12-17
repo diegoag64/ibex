@@ -82,6 +82,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_obj.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_call.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_shared.inc.c");
+    println!("cargo:rerun-if-changed=src/dispatch_iter_next.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
     println!("cargo:rerun-if-changed=src/dispatch_jit_cache.h");
     println!("cargo:rerun-if-changed=src/dispatch_direct.h");
@@ -265,6 +266,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_ALIGN");
         println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_DUP");
         println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_WEIGHT");
+        println!("cargo:rerun-if-env-changed=IBEX_JIT_NO_DISPATCH_TAIL");
         const ALIGN: &str = "-mllvm=-align-all-nofallthru-blocks=6";
         if compiler.is_like_clang()
             && target_arch == "x86_64"
@@ -285,11 +287,29 @@ fn main() {
             if env::var_os("IBEX_JIT_NO_DISPATCH_WEIGHT").is_none() {
                 build.flag_if_supported("-mllvm=-likely-branch-weight=9");
             }
+            // @ref LLP 0001#3.4 — let short shared tails stay with their
+            // handlers. Clang has a separate limit for indirect jumps.
+            if env::var_os("IBEX_JIT_NO_DISPATCH_TAIL").is_none() {
+                build.flag_if_supported("-mllvm=-tail-dup-size=12");
+            }
             let mut helpers = base.clone();
             add_helpers(&mut helpers);
             configure_common(&mut helpers, "-O3");
             build.objects(helpers.compile_intermediates());
         } else {
+            // @ref LLP 0001#3.4 — keep indirect dispatch sites distinct on Apple Silicon.
+            const KEEP_TAILS: &str = "-mllvm=-enable-tail-merge=false";
+            const DUP_INDIRECT: &str = "-mllvm=-tail-dup-indirect-size=32";
+            if compiler.is_like_clang()
+                && target_triple == "aarch64-apple-darwin"
+                && opt_level == "3"
+                && pgo_gen.is_none()
+                && pgo_use.is_none()
+                && build.is_flag_supported(KEEP_TAILS).unwrap_or(false)
+                && build.is_flag_supported(DUP_INDIRECT).unwrap_or(false)
+            {
+                build.flag(KEEP_TAILS).flag(DUP_INDIRECT);
+            }
             add_helpers(&mut build);
         }
         build.compile("ibex_dispatch");

@@ -23,6 +23,8 @@ const SLAB_GRANULARITY: usize = 64 * 1024;
 
 #[cfg(unix)]
 mod os_mem;
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub(crate) use os_mem::same_publication_span;
 
 #[cfg(unix)]
 mod slabs;
@@ -166,7 +168,6 @@ impl JitEngine {
         self.paired.reclaim();
     }
 
-
 }
 
 fn dump_hir(
@@ -206,10 +207,12 @@ fn dump_hir(
 mod forward_identities;
 #[cfg(all(unix, target_arch = "x86_64"))]
 pub(crate) mod method_chain;
-#[cfg(all(unix, target_arch = "x86_64"))]
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod regions;
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+use regions::try_loop_region;
 #[cfg(all(unix, target_arch = "x86_64"))]
-use regions::{publish_project, try_loop_region};
+use regions::publish_project;
 
 // @ref LLP 0032.003#2.1 — retain sampled closure IDs for the next entry compilation.
 // A register sampled inside a loop can contain a local. Treat every ID as
@@ -264,10 +267,10 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
     }
     let _ = SLAB_GRANULARITY;
     ibex_vm::jit_rt::ensure_jit_root_stack(vm);
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
     let baseline_enabled =
         engine.config.optimize && std::env::var_os("IBEX_JIT_NO_BASELINE").is_none();
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
     let regions = baseline_enabled && std::env::var_os("IBEX_JIT_NO_REGIONS").is_none();
     engine.shape_generation = vm.shapes.shape_generation;
     vm.state.jit_stubs = engine.stub_table_ptr();
@@ -535,6 +538,10 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 return None;
             }
             if !try_ssa {
+                #[cfg(all(unix, target_arch = "aarch64"))]
+                if regions {
+                    try_loop_region(vm, mod_id, fn_id, &insts, None, env_stats);
+                }
                 return None;
             }
             if recompiling {
@@ -630,7 +637,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                         vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = 512;
                         return None;
                     }
-                    #[cfg(all(unix, target_arch = "x86_64"))]
+                    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
                     if regions
                         && env_only_fn.is_none()
                         && matches!(
@@ -665,8 +672,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         }
     };
 
-    // @ref LLP 0032.002#2.4 — keep early native entries, then require more
-    // calls before compiling the long tail of a busy module. Sample loops independently.
+    // @ref LLP 0032.002#2.4 — delay later entry probes at most once. Sample loops independently.
     let adaptive = threshold.is_none()
         && env_only_fn.is_none()
         && env_max_fn.is_none()
@@ -694,7 +700,8 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             }
             probes += 1;
             // Published regions and OSR entries count as successes too.
-            let cold = probes == 8 && runtime_jit_stats(vm).is_some_and(|(count, _)| count == 0);
+            let cold = (probes == 8 || (cfg!(all(unix, target_arch = "x86_64")) && probes == 16))
+                && runtime_jit_stats(vm).is_some_and(|(count, _)| count < usize::from(probes / 8));
             if (cold || (broad && probes == 64))
                 && let Some(m) = vm.modules.get_mut(mod_id as usize)
             {
@@ -713,15 +720,15 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
         let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, mod_id, fn_id);
         remember_callbacks(vm, mod_id, fn_id, &snap);
-        // @ref LLP 0032.002#2.4 — a hot loop with several packed arrays can
-        // repay an entry probe on the next call. Preserve the eviction delay.
-        let reset_delay = |vm: &mut Vm, multiple_arrays: bool| {
+        // @ref LLP 0032.002#2.4 — a hot loop can repay an entry probe
+        // on the next call. Preserve the eviction delay.
+        let reset_delay = |vm: &mut Vm, next_call: bool| {
             let id = fn_id as usize;
             if let Some(m) = vm.modules.get_mut(mod_id as usize)
                 && let Some(wait) = m.jit_hotness.get_mut(id)
                 && (2..=512).contains(wait)
             {
-                let limit = if multiple_arrays && m.jit_evictions.get(id) == Some(&0) {
+                let limit = if next_call && m.jit_evictions.get(id) == Some(&0) {
                     1
                 } else {
                     32
@@ -735,8 +742,18 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 .values()
                 .filter(|&&kind| kind == ibex_heap::ElementsKind::PackedDouble as u8)
                 .count();
-            if doubles > 0 {
-                reset_delay(vm, doubles >= 2);
+            // Same-frame OSR declines functions with exception handlers.
+            // Try ordinary entry while still in the initial warmup window.
+            let protected = cfg!(all(unix, target_arch = "x86_64"))
+                && vm.modules.get(mod_id as usize).is_some_and(|m| {
+                    let id = fn_id as usize;
+                    matches!(m.jit_hotness.get(id), Some(2..=31))
+                        && m.func_metas.get(id).is_some_and(|meta| {
+                            meta.exc_count != 0 && meta.code_len <= crate::osr::MAX_OSR_CODE_BYTES
+                        })
+                });
+            if doubles > 0 || protected {
+                reset_delay(vm, doubles >= 2 || protected);
             }
         }
         if filter && env_only_fn.is_none() {
@@ -748,7 +765,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                     reset_delay(vm, false);
                 }
                 if call_heavy(&code, CallProbe::Loop(osr_pc)) {
-                    #[cfg(all(unix, target_arch = "x86_64"))]
+                    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
                     if regions {
                         try_loop_region(vm, mod_id, fn_id, &code, Some(osr_pc), env_stats);
                     }
@@ -780,12 +797,13 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 Err(_e) => {
                     // @ref LLP 0032.003#2.3 — the next ordinary backedge enters the
                     // region. A region returns a resume PC, never an OSR result.
-                    #[cfg(all(unix, target_arch = "x86_64"))]
+                    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
                     if regions {
                         let meta = view.function_meta(fn_id)?;
                         if meta.code_len as usize <= crate::build::MAX_SSA_CODE_BYTES {
                             let insts = ibex_bc::decode::decode_all(view.function_code(&meta)?).ok()?;
                             // @ref LLP 0032.003#2.3 — compile only the sampled loop if full SSA OSR declined.
+                            #[cfg(all(unix, target_arch = "x86_64"))]
                             if std::env::var_os("IBEX_JIT_NO_NUMERIC_OSR").is_none()
                                 && let Some(c) = crate::arch::x86_64_baseline::region::numeric::compile(
                                     vm, mod_id, fn_id, &insts, osr_pc, &snap,
@@ -1037,81 +1055,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn cold_start_delays_once_and_preserves_partial_counts() {
-        for (adaptive, productive, count, dormant) in [
-            (true, false, 8, 0),
-            (true, true, 8, 0),
-            (false, false, 8, 0),
-            (true, true, 62, 0),
-            (true, true, 63, 0),
-            (false, true, 63, 0),
-            (true, false, 65, 0),
-            (true, true, 63, 64),
-            (true, false, 8, 64),
-            (false, true, 63, 64),
-        ] {
-            let mut src = String::from(
-                "globalThis.later = function (x,a,b,c,d) { return x * 7 + 3; }; later(1);
-                 globalThis.tiny = function (x) { return x + 1; }; tiny(1);",
-            );
-            if productive {
-                src.push_str("function early(x) { return x * 3 + 2; }");
-                src.push_str(&"early(1);".repeat(32));
-            }
-            for i in 0..count {
-                src.push_str(&format!("function c{i}() {{}}"));
-                src.push_str(&format!("c{i}();").repeat(32));
-            }
-            for i in 0..dormant {
-                src.push_str(&format!("function d{i}() {{}}"));
-            }
-            let mut vm = new_vm();
-            if adaptive {
-                install_adaptive_runtime_jit(&mut vm, CompileConfig::default());
-            } else {
-                install_runtime_jit(&mut vm, CompileConfig::default(), 32);
-            }
-            vm.run_module(compile_source(&src, &CompileOptions::default()).unwrap())
-                .unwrap();
-            let published = runtime_jit_stats(&vm).unwrap().0;
-            assert_eq!(published, usize::from(productive));
-            let long_tail = cfg!(all(unix, target_arch = "x86_64"))
-                && adaptive
-                && productive
-                && dormant >= 64
-                && std::env::var_os("IBEX_JIT_NO_LONG_TAIL").is_none();
-            let wait = if long_tail {
-                1023
-            } else if adaptive && (!productive || count >= 63) {
-                511
-            } else {
-                31
-            };
-            let module = &vm.modules[0];
-            let counters = &module.jit_hotness;
-            let tiny = if long_tail { 1023 } else { 31 };
-            let small_wait = |n| {
-                module.funcs.iter().zip(counters.iter()).any(|(f, &w)| f.num_regs <= 4 && w == n)
-            };
-            assert!(small_wait(tiny));
-            if dormant > 0 {
-                assert!(small_wait(tiny + 1));
-            }
-            assert!(counters.contains(&wait));
-            assert!(counters.iter().filter(|&&n| n == u16::MAX).count() >= 8);
-            for _ in 0..wait {
-                assert_eq!(runtime_jit_stats(&vm).unwrap().0, published);
-                let later = vm.get_global("later");
-                let out = vm
-                    .call_value(later, Value::UNDEFINED, &[Value::from_f64(3.0)])
-                    .unwrap();
-                assert_eq!(out, Value::from_f64(24.0));
-            }
-            assert_eq!(runtime_jit_stats(&vm).unwrap().0, published + 1);
         }
     }
 

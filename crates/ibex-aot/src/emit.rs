@@ -418,6 +418,7 @@ pub(super) fn emit_function_inner(
         crate::direct_call::emit_numeric_twin_entry(out, twin, prefix);
     }
 
+    crate::recursive_literal::emit(out, view, fa);
     // A straight-line scalar function has no labels, handlers or loop preheaders
     // that could enter or depend on the middle of the fallback block.
     let mut runs_left = if !frame_backed && !compact_calls && !use_ool_helpers

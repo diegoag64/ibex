@@ -194,31 +194,69 @@ pub fn alloc_utf16_units(vm: &mut Vm, units: &[u16]) -> Result<ibex_value::HeapP
 
 /// Extract UTF-16 code units from a JS string value (preserving lone surrogates!).
 pub fn value_to_utf16_units(vm: &mut Vm, v: Value) -> Result<Vec<u16>, Value> {
-    if v.is_string() {
-        let ptr = v.as_ptr().unwrap();
-        let (raw, is_two_byte, utf16_len, _) =
-            unsafe { crate::string::string_parts(&vm.heap, ptr) };
-        let len = utf16_len as usize;
-        let mut out = Vec::with_capacity(len);
-        if is_two_byte {
-            #[cfg(target_endian = "little")]
-            unsafe {
-                core::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr() as *mut u8, len * 2);
-                out.set_len(len);
-            }
-            #[cfg(not(target_endian = "little"))]
-            for i in 0..len {
-                out.push(u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]));
-            }
+    let mut units = Vec::new();
+    append_utf16_units(vm, v, &mut units)?;
+    Ok(units)
+}
+
+pub(crate) fn append_utf16_units(vm: &mut Vm, v: Value, out: &mut Vec<u16>) -> Result<(), Value> {
+    let prim = crate::coerce::to_primitive(vm, v, crate::coerce::PrimHint::String)?;
+    if prim.is_string() {
+        let ptr = prim.as_ptr().unwrap();
+        let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+        if wide {
+            out.extend(raw.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes));
         } else {
-            for &b in raw {
-                out.push(b as u16);
-            }
+            out.extend(raw.iter().map(|&byte| u16::from(byte)));
         }
-        return Ok(out);
+    } else {
+        out.extend(to_string_val(vm, prim)?.encode_utf16());
     }
-    let s = to_string_val(vm, v)?;
-    Ok(s.encode_utf16().collect())
+    Ok(())
+}
+
+/// @ref LLP 0003#7 — preserve isolated surrogates between runs of Unicode case mapping.
+pub(crate) fn map_string_case(
+    vm: &mut Vm,
+    receiver: Value,
+    map: fn(&str) -> String,
+) -> Result<Value, Value> {
+    let prim = crate::coerce::to_primitive(vm, receiver, crate::coerce::PrimHint::String)?;
+    if prim.is_string() {
+        // Only Rust-owned buffers are mutated while the heap payload is borrowed.
+        let (raw, wide, _, _) =
+            unsafe { crate::string::string_parts(&vm.heap, prim.as_ptr().unwrap()) };
+        if wide {
+            let units = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes);
+            let mut run = String::new();
+            let mut output = Vec::new();
+            for decoded in char::decode_utf16(units) {
+                match decoded {
+                    Ok(ch) => run.push(ch),
+                    Err(surrogate) => {
+                        output.extend(map(&run).encode_utf16());
+                        output.push(surrogate.unpaired_surrogate());
+                        run.clear();
+                    }
+                }
+            }
+            let tail = map(&run);
+            if output.is_empty() {
+                let ptr = vm.alloc_str(&tail).map_err(|_| vm.make_range_error("oom"))?;
+                return Ok(Value::from_string(ptr));
+            }
+            output.extend(tail.encode_utf16());
+            return alloc_utf16_units(vm, &output).map(Value::from_string);
+        }
+    }
+    let text = map(&to_string_val(vm, prim)?);
+    let ptr = vm.alloc_str(&text).map_err(|_| vm.make_range_error("oom"))?;
+    Ok(Value::from_string(ptr))
 }
 
 /// ES2024 §22.1.2.2 `String.fromCodePoint(...codePoints)` with fallible `ToNumber`.

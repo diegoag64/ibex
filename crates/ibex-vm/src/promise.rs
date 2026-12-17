@@ -433,9 +433,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-#[cfg(feature = "jit")]
 mod batch;
-#[cfg(feature = "jit")]
 mod forward;
 
 /// Resumable microtask queue drainer used by `run_module_stepped` / `resume_with_fuel`.
@@ -445,10 +443,8 @@ pub(crate) fn drain_microtasks_stepped(
     vm: &mut Vm,
     allow_pause: bool,
 ) -> Result<DrainStepOutcome, VmError> {
-    #[cfg(feature = "jit")]
     let batch = batch::select(vm, allow_pause);
     loop {
-        #[cfg(feature = "jit")]
         if let Some(options) = batch
             && let Some(stop) = batch::drain_verified_jobs(vm, options)?
         {

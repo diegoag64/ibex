@@ -23,27 +23,45 @@ pub(super) fn try_loop_region(
         return None;
     }
     let started = stats.then(std::time::Instant::now);
-    use crate::arch::x86_64_baseline::region;
-    let regions = region::compile(vm, module, id, code, sampled_pc)?;
-    if regions.iter().all(Option::is_none) {
-        // The extra entries have to repay compilation of the whole call group.
-        if sampled_pc.is_none() {
-            super::method_chain::schedule(vm, module, id, code);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let view = m.view();
+        let meta = view.function_meta(id)?;
+        let special =
+            ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR;
+        if meta.exc_count != 0 || meta.flags & special != 0 || m.funcs[index].code.is_null() {
+            return None;
         }
-        return None;
+        let regions = crate::arch::regexp_scan::select(code, sampled_pc, view, |scan| {
+            crate::arch::aarch64::regexp::emit(id, scan)
+        })?;
+        publish_regions(vm, module, id, regions, started)
     }
-    publish_regions(vm, module, id, regions, started)?;
-    // @ref LLP 0032.003#2.3 — only consider one caller per successful region.
-    // Leave its call counter and any earlier publication intact.
-    if let Some((caller, body)) = region::pair_caller(vm, module, code) {
-        let started = stats.then(std::time::Instant::now);
-        if let Some(regions) = region::compile(vm, module, caller, &body, None) {
-            let _ = publish_regions(vm, module, caller, regions, started);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::arch::x86_64_baseline::region;
+        let regions = region::compile(vm, module, id, code, sampled_pc)?;
+        if regions.iter().all(Option::is_none) {
+            // The extra entries have to repay compilation of the whole call group.
+            if sampled_pc.is_none() {
+                super::method_chain::schedule(vm, module, id, code);
+            }
+            return None;
         }
+        publish_regions(vm, module, id, regions, started)?;
+        // @ref LLP 0032.003#2.3 — only consider one caller per successful region.
+        // Leave its call counter and any earlier publication intact.
+        if let Some((caller, body)) = region::pair_caller(vm, module, code) {
+            let started = stats.then(std::time::Instant::now);
+            if let Some(regions) = region::compile(vm, module, caller, &body, None) {
+                let _ = publish_regions(vm, module, caller, regions, started);
+            }
+        }
+        Some(())
     }
-    Some(())
 }
 
+#[cfg(target_arch = "x86_64")]
 // @ref LLP 0032.003#2.3 — publish both entry points at once. The existing
 // slot lifecycle and miss counts remain independent for the two headers.
 pub(super) fn publish_project(

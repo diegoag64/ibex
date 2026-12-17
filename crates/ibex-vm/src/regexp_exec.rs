@@ -136,6 +136,9 @@ impl Trial {
 impl TrialCosts {
     const BUCKETS: usize = 8192;
     const KEY_MASK: u64 = (1 << 48) - 1;
+    // @ref LLP 0003#2 — aligned subjects leave bit two free after the
+    // mode. Mark occupied slots so an empty word never matches a probe.
+    const OCCUPIED: u64 = 1 << 2;
     const GROW_AFTER: u8 = 128;
 
     // The aligned offset identifies immutable old text until major GC.
@@ -163,8 +166,9 @@ impl TrialCosts {
     }
 
     fn lookup(&self, index: usize, key: u64) -> Option<usize> {
+        let wanted = key | Self::OCCUPIED;
         for &hit in self.entries.get(index)? {
-            if hit != 0 && hit & Self::KEY_MASK == key {
+            if hit & Self::KEY_MASK == wanted {
                 return Some((hit >> 48) as usize);
             }
         }
@@ -194,7 +198,7 @@ impl TrialCosts {
         slots.resize(Self::BUCKETS * 2, [0, 0]);
         let old = std::mem::replace(&mut self.entries, slots.into_boxed_slice());
         for &entry in old.iter().flatten().filter(|&&e| e != 0) {
-            let (a, b) = self.buckets(entry & Self::KEY_MASK);
+            let (a, b) = self.buckets(entry & Self::KEY_MASK & !Self::OCCUPIED);
             let index = if self.entries[b][1] < self.entries[a][1] { b } else { a };
             Self::insert(&mut self.entries[index], entry);
         }
@@ -227,6 +231,7 @@ impl TrialCosts {
     fn insert(bucket: &mut [u64; 2], entry: u64) {
         // Keep one high-priority and one recent entry. Positive ends
         // rank first, then larger charges within each class.
+        let entry = entry | Self::OCCUPIED;
         bucket[1] = entry;
         if entry > bucket[0] {
             bucket.swap(0, 1);
@@ -1410,6 +1415,26 @@ fn unread_trial_growth_keeps_exact_keys_until_major_gc() {
 
 #[cfg(all(test, feature = "jit"))]
 #[test]
+fn trial_growth_hashes_the_subject_without_the_occupancy_bit() {
+    if std::env::var_os("IBEX_JIT_NO_TRIAL_GROW").is_some() {
+        return;
+    }
+    let mut table = TrialCosts {
+        entries: vec![[0, 0]; TrialCosts::BUCKETS].into_boxed_slice(),
+        scattered: true,
+        ..Default::default()
+    };
+    let subject = ibex_value::HeapPtr32::new(0x10000);
+    let key = TrialCosts::key(0, subject, Trial::Exec);
+    let before = table.buckets(key).0;
+    TrialCosts::insert(&mut table.entries[before], key);
+    table.grow();
+    assert_eq!(table.entries.len(), 2 * TrialCosts::BUCKETS);
+    assert_eq!(table.lookup(table.buckets(key).0, key), Some(0));
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
 fn trial_buckets_match_only_full_keys_across_local_ranges() {
     use ibex_value::HeapPtr32;
 
@@ -1419,6 +1444,13 @@ fn trial_buckets_match_only_full_keys_across_local_ranges() {
             ..Default::default()
         };
         let subject = HeapPtr32::new(0x10000);
+        let zero_cost = TrialCosts::key(0, subject, Trial::Exec);
+        let bucket = table.buckets(zero_cost).0;
+        assert_eq!(table.lookup(bucket, 0), None);
+        assert_eq!(table.lookup(bucket, zero_cost), None);
+        TrialCosts::insert(&mut table.entries[bucket], zero_cost);
+        assert_eq!(table.lookup(bucket, zero_cost), Some(0));
+        assert_eq!(table.lookup(bucket, 0), None);
         let key = TrialCosts::key(11, subject, Trial::Exec);
         let neighbor = TrialCosts::key(11, HeapPtr32::new(subject.raw() + 8), Trial::Exec);
         let wrapped = TrialCosts::key(

@@ -28,6 +28,74 @@ fn eval_str(src: &str) -> String {
 }
 
 #[test]
+fn string_trim_aliases_share_the_canonical_functions() {
+    let result = eval_str(
+        r#"
+        const p = String.prototype;
+        return p.trimLeft === p.trimStart && p.trimRight === p.trimEnd
+            && p.trimLeft.name === "trimStart" && p.trimRight.name === "trimEnd"
+            && !Object.getOwnPropertyDescriptor(p, "trimLeft").enumerable
+            && !Object.getOwnPropertyDescriptor(p, "trimRight").enumerable
+            && "  item\n".trimLeft() === "item\n"
+            && "  item\n".trimRight() === "  item";
+        "#,
+    );
+    assert_eq!(result, "true");
+}
+
+#[test]
+fn array_join_preserves_code_units_in_elements_and_separators() {
+    let result = eval_str(r#"
+        const hi = "\ud800", lo = "\udfff";
+        const sep = {toString() { return lo; }};
+        const array = [hi, null, {toString() { return lo; }}];
+        const locale = [{toLocaleString() { return hi; }}, lo].toLocaleString();
+        return [array.join(sep) === hi + lo + lo + lo, locale === hi + "," + lo,
+                Array.prototype.join.call({0: hi, 2: lo, length: 3}, lo) === hi + lo + lo + lo].join("|");
+    "#);
+    assert_eq!(result, "true|true|true");
+}
+
+#[test]
+fn regexp_replace_uses_code_unit_offsets_and_preserves_replacer_strings() {
+    let result = eval_str(r#"
+        const src = "\ud800😀\udfff";
+        const seen = [];
+        const out = src.replace(/(.)/g, (whole, capture, i, original) => {
+            if (whole !== capture || original !== src) throw Error("callback arguments");
+            seen.push(i);
+            return { toString() { return capture; } };
+        });
+        const named = src.replace(/(?<c>.)/g, (_, c, i, original, groups) => groups.c);
+        const template = src.replace(/(.)/g, "\udfff$1é");
+        let expected = "";
+        for (let i = 0; i < src.length; i++) expected += "\udfff" + src[i] + "é";
+        return [out === src, named === src, template === expected, seen.join(",")].join("|");
+    "#);
+    assert_eq!(result, "true|true|true|0,1,2,3");
+}
+
+#[test]
+fn string_case_mapping_preserves_isolated_surrogates_and_context() {
+    let result = eval_str(
+        r#"
+        const hi = String.fromCharCode(0xd800), lo = String.fromCharCode(0xdc00);
+        const src = lo + "𐐀ΟΣ" + hi + "ß" + hi;
+        let calls = 0;
+        const boxed = { [Symbol.toPrimitive](hint) {
+            if (hint !== "string") throw Error(hint);
+            calls++;
+            return src;
+        } };
+        return String.prototype.toLowerCase.call(boxed) === lo + "𐐨ος" + hi + "ß" + hi
+            && src.toUpperCase() === lo + "𐐀ΟΣ" + hi + "SS" + hi
+            && calls === 1;
+        "#,
+    );
+    assert_eq!(result, "true");
+}
+
+#[test]
 fn truthiness_of_immediates_and_neighboring_tags() {
     let result = eval_str(
         r#"
@@ -405,4 +473,22 @@ fn string_split_rechecks_primitive_separator_method_after_prototype_changes() {
     vm.run_module(bc).expect("run");
     let out = vm.get_global("__out");
     assert_eq!(unsafe { heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) }, "2,513,3,1536,2,513");
+}
+
+#[test]
+fn numeric_strings_trim_ecmascript_whitespace() {
+    let src = r#"
+        const invalid = String.fromCharCode(0x85);
+        const bom = String.fromCharCode(0xFEFF);
+        let rejected = 0;
+        for (const text of [invalid, invalid + "12", "12" + invalid]) {
+            if (!Number.isNaN(Number(text)) || !Number.isNaN(+text)) throw "number";
+            try { BigInt(text); } catch (e) { if (e instanceof SyntaxError) rejected++; }
+            if (0n == text || 12n == text) throw "equality";
+        }
+        if (rejected !== 3 || Number(bom + "12" + bom) !== 12 ||
+            BigInt(bom + "12" + bom) !== 12n || !(12n == bom + "12" + bom)) throw "trim";
+        return "ok";
+    "#;
+    assert_eq!(eval_str(src), "ok");
 }

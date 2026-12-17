@@ -927,8 +927,20 @@ fn copy_pairs(a: &mut X64Asm<'_>, keep: bool) {
     {
         return copy_wide(a);
     }
-    // Restore the private proof registers
-    // from the same spill used for a failed walk before publication.
+    if keep && std::is_x86_feature_detected!("avx2")
+        && !std::is_x86_feature_detected!("avx512f")
+        && std::env::var_os("IBEX_JIT_NO_WALK_AVX2").is_none()
+    {
+        copy_record(a);
+    } else {
+        copy_halves(a, keep);
+    }
+    for (i, x) in MASK.iter().enumerate() {
+        a.movdqu_rm(*x, R_ROOTS, 80 + 16 * i as i32);
+    }
+}
+
+fn copy_halves(a: &mut X64Asm<'_>, keep: bool) {
     let [base, bound, tags, delta, payload, offsets] = MASK;
     const {
         assert!(LIMIT < 65536 && SV_TAG_OBJECT == 0 && SV_EMPTY_BITS & SV_TAG_MASK != 0);
@@ -965,9 +977,44 @@ fn copy_pairs(a: &mut X64Asm<'_>, keep: bool) {
     a.lea(R10, R10, 32);
     a.cmp32_rr(R9, SCR2);
     a.jcc(Cc::B, next);
-    for (i, x) in MASK.iter().enumerate() {
-        a.movdqu_rm(*x, R_ROOTS, 80 + 16 * i as i32);
+}
+
+// @ref LLP 0032.002#2.4 — one unaligned record per iteration.
+// Only the two payload words (lanes 4 and 5) can receive a delta.
+// The history path has already saved the updated counter from XMM15.
+fn copy_record(a: &mut X64Asm<'_>) {
+    const {
+        assert!(LIMIT < 65536 && SV_TAG_OBJECT == 0 && SV_TAG_MASK == 7);
     }
+    a.mov_ri32(SCR0, SV_TAG_MASK as i32);
+    a.lea(SCR1, SCR2, -1);
+    for (x, reg) in MASK.into_iter().zip([Rcx, SCR1, SCR0, SCR3]) {
+        a.movq_xmm_gpr(x, reg);
+    }
+    a.lea_sib(R9, R_CAGE, Rcx, 1, 0);
+    a.lea_sib(Rcx, R9, SCR2, 1, 0);
+    a.add32_rr(R10, SCR2);
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x05, 0xef, 0xff]); // vpxor ymm15,ymm15,ymm15
+    a.buf.emit_bytes(&[0xc4, 0x42, 0x7d, 0x58, 0xc0]); // vpbroadcastd ymm8,xmm8
+    a.buf.emit_bytes(&[0xc4, 0x42, 0x7d, 0x58, 0xc9]); // vpbroadcastd ymm9,xmm9
+    a.buf.emit_bytes(&[0xc4, 0x42, 0x7d, 0x58, 0xd2]); // vpbroadcastd ymm10,xmm10
+    a.buf.emit_bytes(&[0xc4, 0x42, 0x7d, 0x58, 0xdb]); // vpbroadcastd ymm11,xmm11
+    a.buf.emit_bytes(&[0xc4, 0x43, 0x05, 0x02, 0xdb, 0x30]); // vpblendd ymm11,ymm15,ymm11,0x30
+    let next = a.buf.new_label();
+    a.buf.bind(next);
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x7e, 0x6f, 0x21]); // vmovdqu ymm12,YMMWORD PTR [r9]
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x1d, 0xfa, 0xe8]); // vpsubd ymm13,ymm12,ymm8
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x1d, 0xdb, 0xf2]); // vpand ymm14,ymm12,ymm10
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x15, 0xd9, 0xe9]); // vpsubusw ymm13,ymm13,ymm9
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x15, 0xeb, 0xee]); // vpor ymm13,ymm13,ymm14
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x15, 0x76, 0xef]); // vpcmpeqd ymm13,ymm13,ymm15
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x15, 0xdb, 0xeb]); // vpand ymm13,ymm13,ymm11
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x1d, 0xfe, 0xe5]); // vpaddd ymm12,ymm12,ymm13
+    a.buf.emit_bytes(&[0xc4, 0x41, 0x7e, 0x7f, 0x24, 0x31]); // vmovdqu YMMWORD PTR [r9+rsi*1],ymm12
+    a.lea(R9, R9, 32);
+    a.cmp_rr(R9, Rcx);
+    a.jcc(Cc::B, next);
+    a.buf.emit_bytes(&[0xc5, 0xf8, 0x77]); // vzeroupper
 }
 
 // @ref LLP 0032.002#2.4 — two complete four-slot records at a time.
@@ -1061,16 +1108,29 @@ fn destination_hints_use_the_active_cage_and_stay_in_the_smallest_span() {
 #[cfg(test)]
 #[test]
 fn wide_relocation_observes_tags_and_exact_span_bounds() {
+    if std::is_x86_feature_detected!("avx512f") {
+        check_relocation(copy_wide);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn avx2_relocation_observes_tags_and_exact_span_bounds() {
+    if std::is_x86_feature_detected!("avx2") {
+        check_relocation(copy_record);
+    }
+}
+
+#[cfg(test)]
+fn check_relocation(copy_span: fn(&mut X64Asm<'_>)) {
     use crate::arch::CodeBuf;
     use crate::driver_jit::JitEngine;
 
-    if !std::is_x86_feature_detected!("avx512f") {
-        return;
-    }
     let mut jit = JitEngine::new(Default::default());
-    for local in [false, true] {
+    for (local, rbx) in [(false, false), (true, false), (true, true)] {
         let mut buf = CodeBuf::new();
         buf.local_vm_base = local;
+        buf.local_cage_rbx = rbx;
         let mut a = X64Asm::new(&mut buf);
         a.push(R_CAGE);
         a.mov_rr(R_CAGE, Rdi);
@@ -1078,7 +1138,7 @@ fn wide_relocation_observes_tags_and_exact_span_bounds() {
         a.mov32_rr(SCR2, SCR2);
         a.mov32_rr(Rcx, Rcx);
         a.lea_sib(R10, Rcx, SCR3, 1, 0);
-        copy_wide(&mut a);
+        copy_span(&mut a);
         a.mov32_rr(SCR0, R10);
         a.pop(R_CAGE);
         a.ret();

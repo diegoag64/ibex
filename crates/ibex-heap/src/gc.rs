@@ -98,6 +98,8 @@ pub struct Heap {
     pub(crate) old_reserved: u32,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     moderate_survival: bool,
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    next_nursery_batch: core::cell::Cell<u32>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) prefault_old: core::cell::Cell<bool>,
     /// Remembered old-gen cell offsets that may point into the nursery.
@@ -232,6 +234,8 @@ impl Heap {
             old_reserved: 0,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             moderate_survival: false,
+            #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+            next_nursery_batch: core::cell::Cell::new(u32::MAX),
             old_limit: layout.old_a_start + layout.old_space_size,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             prefault_old: core::cell::Cell::new(false),
@@ -426,15 +430,6 @@ impl Heap {
             && self.nursery_end == TEMPLATE_END + DEFAULT_NURSERY_BYTES
             && self.old_space_size >= 2 * 1024 * 1024
             && TEMPLATE_END as usize + length <= self.cage.len()).then_some(length)
-    }
-
-    /// @ref LLP 0029#3.5 — batch ordinary faults even on a fragmented host.
-    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-    pub fn prefault_base_pages(&self) {
-        if self.prefault_range().is_some() {
-            self.cage.suppress_hints();
-            self.prefault_old.set(true);
-        }
     }
 
     /// Prefer large pages for the reserved nursery and the first 2 MiB of promotions.
@@ -1156,6 +1151,9 @@ impl Heap {
             (self.old_b_start, self.old_a_start)
         };
         let prev_old_ptr = self.old_ptr;
+        let release_end = prev_old_ptr;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        let release_end = self.cage.finish_promotion(from_start, release_end);
         self.old_in_b = !self.old_in_b;
         self.old_ptr = to_start;
         self.old_limit = to_start + self.old_space_size;
@@ -1446,8 +1444,8 @@ impl Heap {
             self.poison_range(self.nursery_start, old_nursery_ptr);
             self.nursery_hwm = self.nursery_start;
         } else {
-            if prev_old_ptr > from_start {
-                self.cage.release_old(from_start, prev_old_ptr);
+            if release_end > from_start {
+                self.cage.advise_dontneed(from_start as usize, (release_end - from_start) as usize);
             }
             let nursery_len = self
                 .nursery_hwm

@@ -453,7 +453,6 @@ impl Vm {
 
     // @ref LLP 0032.002#2.4 — a verified job can renew its unlimited grant in place.
     // No poll or guest operation intervenes between revalidation and the new slice.
-    #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn renew_job_slice(&mut self) -> u32 {
         debug_assert_eq!(self.state.fuel_remaining_u64, u64::MAX);

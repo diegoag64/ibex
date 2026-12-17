@@ -1,14 +1,34 @@
-//! @ref LLP 0032.003#2.3 — counted loops with a discarded exec or replace result.
-use super::*;
+//! @ref LLP 0032.003#2.3 — proof and helper arguments for discarded RegExp calls.
+use super::CompiledCode;
+use ibex_aot::analyze::RegSet;
+use ibex_bc::decode::{DecodedInst, DecodedOp as Op};
+use ibex_bc::format::ModuleView;
+use ibex_vm::builtin_ids::BuiltinId;
 
-pub(super) fn compile(
-    vm: &Vm,
-    module: u32,
-    id: u32,
+pub(crate) struct Scan {
+    pub header: u32,
+    pub test: u32,
+    pub call: u32,
+    pub layout: u64,
+    pub names: u32,
+    pub outputs: u32,
+}
+
+type Region = (u32, CompiledCode);
+
+pub(crate) fn select(
     code: &[DecodedInst],
     sampled_pc: Option<u32>,
     view: ModuleView<'_>,
+    emit: impl Fn(Scan) -> Option<CompiledCode>,
 ) -> Option<Vec<Option<Region>>> {
+    if std::env::var_os("IBEX_JIT_NO_REGEXP_SCAN").is_some() {
+        return None;
+    }
+    let candidate = |body: &[DecodedInst]| {
+        let scan = one(view, body)?;
+        Some((scan.header, emit(scan)?))
+    };
     let candidates = || {
         code.iter().enumerate().filter_map(|(end, back)| {
             let Op::Jmp { target } = back.op else {
@@ -33,11 +53,8 @@ pub(super) fn compile(
         if sampled_pc.is_some_and(|pc| pc as usize != body[0].pc) {
             return None;
         }
-        one(Baseline::new(vm, module, view), id, body)
+        candidate(body)
     })?;
-    if std::env::var_os("IBEX_JIT_NO_REGEXP_SCAN").is_some() {
-        return None;
-    }
     // @ref LLP 0032.003#2.3 — the sampled loop remains the first probe.
     // Budget up to fifteen more small fragments for sibling scans.
     let primary = first.0 as usize;
@@ -53,7 +70,7 @@ pub(super) fn compile(
         scans.extend(
             candidates()
                 .filter(|body| body[0].pc != primary)
-                .filter_map(|body| one(Baseline::new(vm, module, view), id, body))
+                .filter_map(candidate)
                 .take(cap)
                 .map(Some),
         );
@@ -258,7 +275,7 @@ fn replace_inputs(reads: &[DecodedInst], call: Op, index: u8, limit: u8) -> Opti
     }
 }
 
-fn one(mut baseline: Baseline<'_>, id: u32, body: &[DecodedInst]) -> Option<Region> {
+fn one(view: ModuleView<'_>, body: &[DecodedInst]) -> Option<Scan> {
     let [header, test, exit, tail @ .., back] = body else {
         return None;
     };
@@ -322,7 +339,7 @@ fn one(mut baseline: Baseline<'_>, id: u32, body: &[DecodedInst]) -> Option<Regi
         replace_inputs(reads, call.op, index, limit)?
     };
     let method = if literal == 0 { "exec" } else { "replace" };
-    if baseline.view.string_to_rust(u32::from(atom))? != method {
+    if view.string_to_rust(u32::from(atom))? != method {
         return None;
     }
     let mut used = RegSet::EMPTY;
@@ -341,29 +358,21 @@ fn one(mut baseline: Baseline<'_>, id: u32, body: &[DecodedInst]) -> Option<Regi
     let outputs = u32::from_le_bytes([dst, captured.unwrap_or(0), flags, slot]);
     let [lo, hi] = count.to_le_bytes();
     let layout = u64::from_le_bytes([index, array, recv, limit, callee, arg, lo, hi]);
-    baseline.prologue(false, false);
-    let mut a = X64Asm::new(&mut baseline.buf);
-    let miss = resume_at(&mut a, baseline.done, header.pc);
-    a.mov_rr(Gpr::Rdi, R_VM);
-    a.mov_rr(Gpr::Rsi, R_FP);
-    a.mov_ri64(Gpr::Rdx, layout);
-    a.mov_ri32(Gpr::Rcx, call.pc as i32);
     // A nonzero upper half encodes a one-based replacement string ID.
     let names = u32::from(atom) | (u32::from(literal) << 16);
-    a.mov_ri32(Gpr::R8, names as i32);
-    a.mov_ri32(Gpr::R9, outputs as i32);
-    a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HELPERS as i32);
-    a.mov_rm64(SCR0, SCR0, JitHelperId::RegExpScan as i32 * 8);
-    a.call_r(SCR0);
-    a.test32_rr(SCR0, SCR0);
-    a.jcc(Cc::E, miss);
-    a.mov_ri32(SCR0, test.pc as i32);
-    Some((header.pc as u32, baseline.finish(id)?))
+    Some(Scan {
+        header: header.pc as u32,
+        test: test.pc as u32,
+        call: call.pc as u32,
+        layout,
+        names,
+        outputs,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::compare;
+    use crate::arch::region_tests::{compare, compare_refill};
     use crate::{CompileConfig, driver_jit::install_runtime_jit};
     use ibex_compile::{CompileOptions, compile_source};
     use ibex_vm::{Vm, VmConfig};
@@ -685,7 +694,7 @@ mod tests {
         ] {
             // The flat replacement matcher restarts after fuel exhaustion.
             // Keep tiny initial grants but let the retried call finish.
-            super::super::tests::compare_refill(
+            compare_refill(
                 &format!(
                     "{start}{change}try{{print(walk(a,r))}}catch(e){{print(e)}}print(log,r.lastIndex);"
                 ),

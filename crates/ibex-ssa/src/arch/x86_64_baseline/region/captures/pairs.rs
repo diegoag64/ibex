@@ -165,7 +165,7 @@ impl<'a> Pair<'a> {
                     if handoff && self.fresh.contains(cell) {
                         reload_cell(a, cell);
                     } else {
-                        read_cell(a, REGS, cell, fail);
+                        cell_read::emit(a, cell, fail);
                     }
                     a.mov_mr64(REGS, offset(dst), SCR0);
                 }
@@ -510,6 +510,46 @@ fn prepared_captures_decode_mixed_values_and_replay_overlapping_tail() {
             var r = fn();
             print(r[0], r[1], r[2], r[3], r[4], r[6] === fn, r[7] === scan, r[8],
                   r[9] === 1234567890123456789n, r[10], r[11], r[12] === a, r[13], Object.is(r[14], last));
+        }
+        "#,
+        None,
+        2,
+        0,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_captures_replay_only_the_last_of_three_groups() {
+    // @ref LLP 0032.002#2.1 — scan captures 19 slots. The group at 11
+    // overlaps the group at 8 and can reject its final slot.
+    super::super::tests::compare_refill(
+        r#"
+        function bind(items, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, tail) {
+            var scan; scan = function(x, y) {
+                var next, key, value;
+                key = x;
+                value = items[x];
+                next = function() {
+                    return [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, scan, key, value, tail];
+                };
+                return next;
+            };
+            return scan;
+        }
+        function call(scan, i) {
+            var fn;
+            for (var k = 0; k < 3; k++) fn = scan(k & 1, i);
+            return fn;
+        }
+        var items = [1, 0, {}], tails = [17, -0, Symbol("end"), 1.25];
+        for (var j = 0; j < 20; j++) {
+            var tail = tails[j & 3];
+            var scan = bind(items, "a", -2, 3n, 4, "e", -6, 7n, 8,
+                            -9, "j", 11, 12n, -13, "n", 15, 16n, tail);
+            var row = call(scan, j)();
+            print(row.slice(0, 16).join("|"), row[15] === 16n, row[16] === scan,
+                  row[17], row[18], Object.is(row[19], tail));
         }
         "#,
         None,

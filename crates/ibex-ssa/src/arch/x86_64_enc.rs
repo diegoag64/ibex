@@ -89,8 +89,8 @@ fn record_fp_scratch(used: u16) -> [Xmm; 2] {
 impl CodeBuf {
     pub(super) fn for_x86_64(_lir: &crate::lir::LirFunction, _capture_layout: bool) -> Self {
         let buf = Self::new();
-        // @ref LLP 0032.002#2.4 — a reserved walk emits many local
-        // branches and small tag masks. Keep its failure edges independent.
+        // @ref LLP 0032.002#2.4 — a reserved walk emits clusters of
+        // equality guards alongside local branches and small tag masks.
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         let walk = _lir.forward.as_ref().and_then(|f| f.dispatch).is_some_and(|d| d.reserved())
             && std::env::var_os("IBEX_JIT_NO_WALK_ENCODING").is_none();
@@ -99,6 +99,9 @@ impl CodeBuf {
         // masks, header words and branches to the same uncommitted exit.
         let dense = _lir.loop_methods.iter().any(|s| s.has_decisions())
             && std::env::var_os("IBEX_JIT_NO_DECISION_FACTS").is_none();
+        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        let guards = (walk || dense || !_lir.pairs.is_empty())
+            && std::env::var_os("IBEX_JIT_NO_SHORT_GUARDS").is_none();
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         let nearby_jumps = (walk || _lir.pairs.iter().any(|site| site.constructs_record()))
             && std::env::var_os("IBEX_JIT_NO_NEARBY_JUMPS").is_none();
@@ -139,8 +142,8 @@ impl CodeBuf {
             layout_stops: (_capture_layout && nearby_jumps
                 && _lir.pairs.iter().any(|site| site.forwards_constructor()))
                 .then(Vec::new),
-            short_guards: (dense || !_lir.pairs.is_empty())
-                && std::env::var_os("IBEX_JIT_NO_SHORT_GUARDS").is_none(),
+            short_guards: guards && (dense || !_lir.pairs.is_empty()),
+            walk_guards: guards && walk,
             ..buf
         };
         buf
@@ -878,9 +881,19 @@ impl<'a> X64Asm<'a> {
     // @ref LLP 0032.002#2.4 — a taken short guard preserves the flags tested
     // by the earlier near branch. Both instructions stay in the hot section.
     fn preceding_guard(&self, cc: Cc, target: Label) -> Option<i8> {
-        if !self.buf.short_guards || self.buf.active != super::Section::Hot {
+        if self.buf.active != super::Section::Hot {
             return None;
         }
+        // @ref LLP 0032.002#2.4 — keep walk exits local to a group of
+        // tag or shape tests. Existing factory and decision sites retain
+        // the full rel8 range even when the function also has a walk.
+        let reach = if self.buf.short_guards {
+            128
+        } else if self.buf.walk_guards && matches!(cc, Cc::E | Cc::Ne) {
+            32
+        } else {
+            return None;
+        };
         // Bound compilation work even if many cold fixups separate two guards.
         let near = self.buf.fixups.iter().rev().filter(|fixup| fixup.kind != FixupKind::X86Shared8);
         for fixup in near.take(18) {
@@ -890,7 +903,7 @@ impl<'a> X64Asm<'a> {
             // The near instruction starts two bytes before its rel32, and the
             // short displacement is measured from the end of the new instruction.
             let distance = self.buf.hot.len() - fixup.patch_off + 4;
-            if distance > 128 {
+            if distance > reach {
                 break;
             }
             if fixup.target == target && fixup.kind == FixupKind::X86Jcc(cc) {

@@ -1024,11 +1024,7 @@ pub(crate) fn compile(
             return None;
         }
         let (regs, body) = verified_leaf(vm, module, prev)?;
-        leaf.other = Some(Target {
-            id: prev,
-            regs,
-            body,
-        });
+        leaf.other = Some(Target { id: prev, regs, body });
     }
     if let Some(tail) = &leaf
         && matches!(code.first()?.op, Op::GetUpvals { .. })
@@ -1040,20 +1036,21 @@ pub(crate) fn compile(
     if code.len() == 2 && leaf.is_none() {
         return None;
     }
-    let indexed = code
-        .iter()
+    let indexed = code.iter()
         .chain(leaf.iter().flat_map(|l| &l.primary.body))
-        .chain(
-            leaf.iter()
-                .filter_map(|l| l.other.as_ref())
-                .flat_map(|t| &t.body),
-        )
+        .chain(leaf.iter().filter_map(|l| l.other.as_ref()).flat_map(|t| &t.body))
         .any(|i| matches!(i.op, Op::GetByVal { .. } | Op::GetByIdx { .. }));
     let mut baseline = Baseline::new(vm, module, vm.modules.get(module as usize)?.view());
     let hint = if access::field(&mut baseline, id, code) { ibex_vm::jit_rt::READ_PROBE } else { 0 };
     baseline.prologue(indexed, leaf.is_some());
     baseline.body(id, code, leaf.as_ref(), None)?;
-    Some((baseline.finish(id)?, leaf.map(|l| l.primary.id), hint))
+    let ordinary = baseline.finish(id)?;
+    let guarded = if leaf.is_none() && hint == 0 {
+        classifier::wrapper::specialize(vm, module, id, meta, code, indexed, &ordinary)
+    } else {
+        None
+    };
+    Some((guarded.unwrap_or(ordinary), leaf.map(|l| l.primary.id), hint))
 }
 
 #[cfg(test)]

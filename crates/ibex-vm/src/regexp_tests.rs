@@ -19,6 +19,13 @@ fn short_suffix_replacement_charges_hits_misses_and_empty_inputs() {
             n += "prefix1a".replace(rx, "?").length;
             n += "111".replace(rx, "r").length;
         }
+        if ("café".replace(rx, "!") !== "café" ||
+            "café1112".replace(rx, "!") !== "café!" ||
+            "x1é1123".replace(rx, "!") !== "x1é!" ||
+            "a?b?c".replace(/\?.*$/, "!") !== "a!" ||
+            "a?b\nc?d".replace(/\?.*$/, "!") !== "a?b\nc!") {
+            throw new Error("incorrect delimited suffix replacement");
+        }
         globalThis.answer = n;
         "#,
         &Default::default(),

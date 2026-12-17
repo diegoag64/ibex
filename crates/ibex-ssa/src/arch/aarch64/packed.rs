@@ -185,6 +185,39 @@ mod tests {
     }
 
     #[test]
+    fn strict_equality_across_refills() {
+        let src = r#"
+          function compare(x,y) {
+            var n=0;
+            for(var i=0;i<2;++i) {
+              if (x===null) n+=1;
+              if (x!==undefined) n+=2;
+              if (false===x) n+=4;
+              if (x===0) n+=8;
+              if (x!==1) n+=16;
+              if (x===y) n+=32;
+              if (x!==y) n+=64;
+            }
+            return n;
+          }
+          for(var j=0;j<68;++j) compare(j,j+1);
+          var o={}, s=Symbol(), z=0/0;
+          print(compare(0,-0),compare(-0,0),compare(z,z),compare(1/0,1/0));
+          print(compare(null,null),compare(undefined,null),compare(null,0));
+          print(compare(false,false),compare(true,1),compare(0,false));
+          print(compare(o,o),compare(o,{}),compare(s,s),compare(s,Symbol()));
+          var str="hello";
+          print(compare(str+"!", "hello!"),compare(str, "hello!"),compare("0",0));
+          print(compare(0n,0),compare(1n,BigInt("1")),compare(1n,2n));
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            EQ_EMITTED.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        assert_eq!(EQ_EMITTED.get(), 3);
+    }
+
+    #[test]
     fn packed_values_and_exits_across_refills() {
         let src = r#"
           function copy(a,b,n) {
@@ -211,6 +244,95 @@ mod tests {
         if packed_doubles() && std::env::var_os("IBEX_JIT_NO_DOUBLE_STORES").is_none() {
             assert_eq!(EMITTED.get(), 3);
         }
+    }
+
+    #[test]
+    fn direct_slot_writes_preserve_tags_barriers_and_exits() {
+        let src = r#"
+          function transfer(dst,src,k) {
+            for(var i=0;i<3;i++) {
+              dst.x=src.x;
+              k=(k*3+1)|0;
+            }
+            return k;
+          }
+          function make() {
+            var saved=0;
+            return function(src,k) {
+              for(var i=0;i<3;i++) {
+                saved=src.x;
+                k=(k*3+1)|0;
+              }
+              return saved;
+            };
+          }
+          var f=make(), a={x:0}, b={x:42}, k=0;
+          for(var j=0;j<68;++j) { k=transfer(a,b,k); f(b,k); }
+          print(k,a.x);
+          var values=[{},-0,1.25,268435456,null,"ok",true,123n,Symbol("id")];
+          for(j=0;j<values.length;++j) {
+            b.x=values[j];
+            transfer(a,b,j);
+            var v=f(b,j);
+            print(a.x===b.x,v===b.x,typeof a.x,typeof v);
+            if(j===1) print(1/a.x,1/v);
+          }
+          var hits=0;
+          Object.defineProperty(a,"x",{set:function(v){++hits;}});
+          transfer(a,b,0);
+          print(hits);
+          var c=Object.freeze({x:1});
+          try { transfer(c,b,0); } catch(e) { print(e.name); }
+          print(c.x);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            slot::EMITTED.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if slot::enabled() {
+            assert_eq!(slot::EMITTED.get(), 3);
+        }
+    }
+
+    #[test]
+    fn typed_views_keep_offsets_values_and_precise_exits() {
+        let src = r#"
+          // A short loop gets past the entry threshold. Aliasing prevents
+          // replacing the three reads with a single initial value.
+          function copy(a,b,i,j) {
+            var n=0;
+            for(var t=0;t<3;++t) {
+              n=a[i];
+              b[j]=n;
+            }
+            return n;
+          }
+          function exchange(a,b,i,j) {
+            var n=0;
+            for(var t=0;t<3;++t) {
+              n=a[i];
+              b[j]=n;
+            }
+            return b[j];
+          }
+          var raw=new ArrayBuffer(48);
+          var a=new Uint32Array(raw,4,5), b=new Int32Array(raw,8,4);
+          a[0]=4294967295; a[1]=7;
+          for(var k=0;k<80;k++) copy(a,b,k&1,(k+1)&1);
+          print(a[0],a[1],b[0],b[1],copy(a,b,-0,3));
+          print(copy(a,b,1.5,0),b[0],copy(a,b,-1,1),b[1]);
+          print(copy(a,b,5,4),b[4],copy(a,b,0,4294967296),b[0]);
+          var d=new Float64Array(4), u=new Uint8Array(4);
+          d[0]=-0; d[1]=1/0; d[2]=-257.25; d[3]=4294967297;
+          for(k=0;k<80;k++) exchange(d,u,k&3,k&3);
+          print(u[0],u[1],u[2],u[3],1/d[0]);
+          print(exchange(d,u,0/0,1),exchange(d,u,0,-0));
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            typed::EMITTED.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        assert_eq!(typed::EMITTED.get(), 3);
     }
 
     #[test]

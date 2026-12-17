@@ -159,16 +159,6 @@ impl Cage {
         self.len == 0
     }
 
-    pub(super) fn release_old(&self, start: u32, end: u32) {
-        // Include any pages requested beyond the retired allocation cursor.
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-        let end = match self.worker.borrow_mut().finish() {
-            Some((origin, until)) if origin == start => end.max(until),
-            _ => end,
-        };
-        self.advise_dontneed(start as usize, (end - start) as usize);
-    }
-
     /// Advise the OS that whole retired pages can be discarded after compaction.
     /// On Darwin (iOS/macOS), `MADV_DONTNEED` does not reduce `ri_phys_footprint`;
     /// `MADV_FREE_REUSABLE` returns pages cleanly to Jetsam/ledger accounting.
@@ -221,9 +211,7 @@ impl Cage {
             return;
         }
         #[cfg(feature = "jit")]
-        if self.skip_hints.get() == u8::MAX
-            && start.saturating_sub(old_start) >= 32 * 1024 * 1024
-            && self.request_pages(old_start, start, limit, left)
+        if self.skip_hints.get() == u8::MAX && self.request_pages(old_start, start, limit, left)
         {
             return;
         }

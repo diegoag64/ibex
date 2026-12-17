@@ -318,6 +318,52 @@ fn medium_string_appends_keep_prefixes_and_promote_a_growing_chain() {
 }
 
 #[test]
+fn widening_reserves_a_short_tail_only_for_medium_external_strings() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(compile(
+        r#"
+        const prefix = "é".repeat(16384);
+        const wide = prefix + "界😀";
+        const grown = wide + "z".repeat(4096);
+        globalThis.prefix = prefix;
+        globalThis.wide = wide;
+        globalThis.grown = grown;
+        globalThis.atLimit = "a".repeat(65535) + "界";
+        globalThis.aboveLimit = "a".repeat(65536) + "界";
+        "#,
+    ))
+    .unwrap();
+    vm.collect_major().unwrap();
+    let prefix = "é".repeat(16384);
+    let wide = format!("{prefix}界😀");
+    let grown = format!("{wide}{}", "z".repeat(4096));
+    let original = vm.get_global("prefix");
+    assert_eq!(vm.format_value(original), prefix);
+    let at_limit = format!("{}界", "a".repeat(65535));
+    let above_limit = format!("a{at_limit}");
+    for (name, text, spare) in [
+        ("wide", &wide, 4096),
+        ("grown", &grown, 32774),
+        ("atLimit", &at_limit, 131070 / 8),
+        ("aboveLimit", &above_limit, 131072),
+    ] {
+        let value = vm.get_global(name);
+        assert_eq!(vm.format_value(value), *text);
+        let raw = vm.heap.ptr_to_raw(value.as_ptr().unwrap());
+        // SAFETY: the global roots this string and no allocation can move it here.
+        let header = unsafe { &*raw.cast::<ibex_heap::CellHeader>() };
+        assert_eq!(header.kind(), Some(ibex_heap::CellKind::StringExternal));
+        // SAFETY: the checked kind identifies a live external string.
+        let cell = unsafe { &*raw.cast::<ibex_heap::StringExternalCell>() };
+        let bytes = vm.heap.external_slice(cell.ext_id).unwrap();
+        let used = text.encode_utf16().count() * 2;
+        assert_eq!(cell.byte_len as usize, used);
+        assert_eq!(bytes.len(), (used + spare).next_multiple_of(64));
+        assert!(bytes[used..].iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
 fn string_tail_append_self_concat_and_slice_integrity() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     let ibc = compile(

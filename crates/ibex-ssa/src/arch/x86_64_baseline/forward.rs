@@ -381,7 +381,7 @@ pub(super) fn load_upvals(
 
 // All callers load SCR0 with a zero-extending 32-bit read. On a tag
 // mismatch the shared stub still sees the complete original SmallValue.
-fn unpack(a: &mut X64Asm<'_>, hint: u32) {
+pub(super) fn unpack(a: &mut X64Asm<'_>, hint: u32) {
     let full = match hint {
         SV_TAG_CELL => VAL_PTAG_CELL,
         SV_TAG_OBJECT => VAL_PTAG_OBJECT,
