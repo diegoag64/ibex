@@ -82,9 +82,17 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, flags: u32, packaged: bool) ->
         report_error(&vm, &e);
         return 1;
     }
-    #[cfg(not(feature = "wasm"))]
-    let _ = packaged;
-    let entry = vm.run_module(ibc_bytes);
+    let entry = if packaged {
+        match ibex_standalone::function_text::unpack(ibc_bytes) {
+            Ok((bytes, files)) => vm.run_source_module(bytes, files),
+            Err(e) => {
+                eprintln!("ibex-stub: {e}");
+                return 1;
+            }
+        }
+    } else {
+        vm.run_module(ibc_bytes)
+    };
     match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {

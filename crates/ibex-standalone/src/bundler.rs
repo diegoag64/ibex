@@ -112,14 +112,38 @@ pub fn compile_entry_detailed_with_opts(
     ibx_mode: IbxLinkMode,
     no_cache: bool,
 ) -> Result<CompiledEntry, BundleError> {
+    compile_for_build(
+        entry, minify, mode, return_module_namespace, ibx_mode, no_cache, false,
+    )
+}
+
+/// @ref LLP 0019.003#6-source-loader — only the native graph records original function spans.
+pub fn compile_for_build(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+    snapshot: bool,
+    ibx_mode: IbxLinkMode,
+    no_cache: bool,
+    keep_source: bool,
+) -> Result<CompiledEntry, BundleError> {
+    if keep_source && (snapshot || mode == BundlerMode::Bun) {
+        return Err(BundleError::from(
+            "--keep-function-source requires the native bundler and cannot be used with --snapshot".to_owned(),
+        ));
+    }
     compile_with_mode(
         entry,
         minify,
-        mode,
-        return_module_namespace,
+        if keep_source {
+            BundlerMode::Native
+        } else {
+            mode
+        },
+        snapshot,
         ibx_mode,
         no_cache,
-        GraphMode::Closed,
+        GraphMode::Closed { keep_source },
     )
 }
 

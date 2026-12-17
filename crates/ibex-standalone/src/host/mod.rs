@@ -917,8 +917,12 @@ fn install_cli_host_inner(
         {
             let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
                 .map_err(|_| VmError::OutOfMemory)?;
-            run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")),
-                &[Value::from_object(collate), Value::from_bool(lockdown)])?;
+            let mut scope = vm.root_scope();
+            let collate = scope.root(Value::from_object(collate));
+            let segment = alloc_external_native_fn(scope.vm(), "segment", mod_id, strings::SEGMENT)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let args = [scope.get(collate), Value::from_bool(lockdown), Value::from_object(segment)];
+            run_shim_init(scope.vm(), include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")), &args)?;
         }
     }
     #[cfg(feature = "web-fetch")]

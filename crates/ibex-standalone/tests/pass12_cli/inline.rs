@@ -1385,3 +1385,21 @@ new Worker(code,{eval:true,execArgv:[]}).on("message",type => {
 "#).unwrap();
     assert_eq!(run(&dir, &["--expose-gc", "workers.cjs"], None), "inherited\n");
 }
+
+// @ref LLP 0019.003#6-source-loader — Pi imports one untyped dependency
+// along multiple paths. Both paths must share its single evaluation.
+#[test]
+fn repeated_imports_share_syntax_detected_modules() {
+    let dir = TempDir::new("shared_untyped");
+    for (file, body) in [
+        ("c.js", "module.exports = {}"),
+        ("e.js", "export default {}"),
+        ("left.mjs", "import c from './c.js'; import e from './e.js'; export {c,e}"),
+        ("right.mjs", "import c from './c.js'; import e from './e.js'; export {c,e}"),
+        ("main.mjs", "import * as a from './left.mjs'; import * as b from './right.mjs';
+            console.log(a.c === b.c, a.e === b.e, a.c !== a.e)"),
+    ] {
+        fs::write(dir.path().join(file), body).unwrap();
+    }
+    assert_eq!(super::run_node_fixture(&dir, "main.mjs", &[]), "true true true\n");
+}

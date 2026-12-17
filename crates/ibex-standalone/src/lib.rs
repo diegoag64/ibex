@@ -8,6 +8,7 @@
 #[cfg(feature = "builder")]
 pub mod bundler;
 pub mod capabilities;
+pub mod function_text;
 pub mod host;
 #[cfg(feature = "builder")]
 pub mod native_resolver;

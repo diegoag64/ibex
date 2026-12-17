@@ -15,6 +15,8 @@ pub(super) fn dispatch_cli_host(
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         #[cfg(feature = "intl")]
         strings::COLLATE => strings::collate(vm, args),
+        #[cfg(feature = "intl")]
+        strings::SEGMENT => strings::segment(vm, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
         ports::OP => ports::dispatch(vm, args),
         #[cfg(any(target_os = "macos", target_os = "linux"))]

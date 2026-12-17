@@ -97,10 +97,27 @@ with `--grants=FILE`. To see caught denials, use
 Treat reported requests as untrusted input. Review them against the job.
 These controls do not isolate native code or limit CPU or memory.
 
+For example, compile a single `square.ts` with an installed TypeScript 5.9.2.
+The compiler can probe for optional caches and ancestor directories.
+Check the emitted JavaScript before widening access for those probes.
+
+```sh
+ts="$PWD/node_modules/typescript"
+ibex --allow-import="$ts/" --allow-read="$ts/lib/" \
+  --allow-read=square.ts --allow-write=square.js \
+  "$ts/bin/tsc" --skipLibCheck --target es2020 --module commonjs square.ts
+```
+
 Builds and native launchers require trust. New packages run with baseline
 authority unless built with `ibex build --allow-all`. Use
 `ibex run --allow-read=sales.csv --package ./report` for a bytecode package
 that needs data selected at launch.
+
+Some servers embed JavaScript in HTML with `fn.toString()`. For those apps,
+use `ibex build --keep-function-source app.cjs` with the native bundler.
+This also works with `--aot-all`. The executable includes function bodies
+and comments, so review what you ship. The default omits that text.
+This option grants no access to source files at runtime.
 
 In compatibility mode, the native source runner can launch [child processes](./llp/0019.003-node-compatibility.rfc.md#44-child-processes)
 and run [file-based workers](./llp/0019.003-node-compatibility.rfc.md#45-worker-threads).

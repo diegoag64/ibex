@@ -169,6 +169,33 @@ impl Vm {
         fns: &[Option<IbexAotFn>],
     ) -> Result<Value, VmError> {
         self.load_module(ibc_bytes)?;
+        self.run_loaded_aot(expected_hash, abi_version, fns)
+    }
+
+    /// @ref LLP 0019.003#6-source-loader — make packaged function text available
+    /// before the first call without installing the live module loader.
+    #[cfg(feature = "host-source-text")]
+    pub fn run_aot_source_module(
+        &mut self,
+        ibc_bytes: Vec<u8>,
+        files: Vec<crate::modules_rt::FunctionSourceFile>,
+        expected_hash: u64,
+        abi_version: u32,
+        fns: &[Option<IbexAotFn>],
+    ) -> Result<Value, VmError> {
+        self.load_module(ibc_bytes)?;
+        self.current_module_mut()
+            .ok_or_else(|| VmError::Internal("no loaded AOT module".into()))?
+            .source_files = files;
+        self.run_loaded_aot(expected_hash, abi_version, fns)
+    }
+
+    fn run_loaded_aot(
+        &mut self,
+        expected_hash: u64,
+        abi_version: u32,
+        fns: &[Option<IbexAotFn>],
+    ) -> Result<Value, VmError> {
         self.register_aot_functions(expected_hash, abi_version, fns)
             .map_err(VmError::Verify)?;
         self.run_module_once(Self::run_loaded_module_stepped)

@@ -560,3 +560,99 @@ fn denied_module_requests_are_distinct_from_authorized_misses() {
         "MODULE_NOT_FOUND\n"
     );
 }
+
+// @ref LLP 0019.003#6-source-loader — SSR builds serialize closures into
+// inline scripts. A successful HTTP response can still contain broken JS.
+#[test]
+fn packaged_function_text_preserves_closures_without_source_files_or_authority() {
+    let d = tempdir().unwrap();
+    let recover = "function recover(x) { /* café 🧭 */ return () => x + 1 }";
+    write(
+        &d,
+        "helper.mjs",
+        &format!("// unrelated-file-comment\nexport {recover}\n"),
+    );
+    write(
+        &d,
+        "entry.mjs",
+        r#"
+        import {recover} from './helper.mjs'
+        const tag = {format(x) { return x }}
+        console.log(recover.toString())
+        console.log(Function.prototype.toString.call(recover(1)))
+        console.log(tag.format.toString())
+        console.log(process.env.IBEX_HIDDEN || 'absent')
+    "#,
+    );
+    for invalid in [&["--snapshot"][..], &["--bundler", "bun"][..]] {
+        let out = launch(&d)
+            .args(["build", "--keep-function-source"])
+            .args(invalid)
+            .args(["entry.mjs", "-o", "invalid"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--keep-function-source"),
+            "{out:?}"
+        );
+        assert!(!d.path().join("invalid").exists());
+    }
+    for (name, extra) in [
+        ("kept", &["--keep-function-source"][..]),
+        ("stripped", &[][..]),
+    ] {
+        ok(launch(&d)
+            .args(["build", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
+            .args(extra)
+            .args(["entry.mjs", "-o", name])
+            .output()
+            .unwrap());
+        let embedded = ibex_standalone::trailer::read_embedded_payload(&d.path().join(name))
+            .unwrap()
+            .unwrap();
+        let raw = String::from_utf8_lossy(&embedded.ibc_bytes);
+        assert!(!raw.contains("unrelated-file-comment"));
+        assert_eq!(
+            raw.matches("/* café 🧭 */").count(),
+            usize::from(name == "kept")
+        );
+        if name == "kept" {
+            let bytes = embedded.ibc_bytes;
+            let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let text = 12 + 8 * count;
+            for len in [4, 11, text - 1, text] {
+                assert!(ibex_standalone::function_text::unpack(bytes[..len].to_vec()).is_err());
+            }
+            for offset in [7, 11, 19, text] {
+                let mut invalid = bytes.clone();
+                invalid[offset] = 0xff;
+                assert!(ibex_standalone::function_text::unpack(invalid).is_err());
+            }
+        }
+    }
+    for file in ["helper.mjs", "entry.mjs"] {
+        fs::remove_file(d.path().join(file)).unwrap();
+    }
+    let expected = format!("{recover}\n() => x + 1\nformat(x) {{ return x }}\nabsent\n");
+    assert_eq!(
+        ok(Command::new(d.path().join("kept"))
+            .env("IBEX_HIDDEN", "private-value")
+            .arg("--allow-all")
+            .output()
+            .unwrap()),
+        expected
+    );
+    assert_eq!(
+        ok(launch(&d)
+            .args(["run", "--package", "kept"])
+            .output()
+            .unwrap()),
+        expected
+    );
+    let output = ok(launch(&d)
+        .args(["run", "--package", "stripped"])
+        .output()
+        .unwrap());
+    assert!(output.contains("[native code]"), "{output}");
+}

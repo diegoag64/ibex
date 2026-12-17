@@ -120,6 +120,13 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
         return 1;
     }
     let ibc_bytes = unsafe { core::slice::from_raw_parts(ibc_ptr, ibc_len) }.to_vec();
+    let (ibc_bytes, files) = match ibex_standalone::function_text::unpack(ibc_bytes) {
+        Ok(parts) => parts,
+        Err(e) => {
+            eprintln!("ibex-aot-cli: {e}");
+            return 1;
+        }
+    };
     let fns: &[Option<IbexAotFn>] = if fns_ptr.is_null() || num_fns == 0 {
         &[]
     } else {
@@ -221,9 +228,9 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
             restore_tty_on_exit();
             return 1;
         }
-        vm.run_module(ibc_bytes)
+        vm.run_source_module(ibc_bytes, files)
     } else {
-        vm.run_aot_module(ibc_bytes, expected_hash, abi_version, fns)
+        vm.run_aot_source_module(ibc_bytes, files, expected_hash, abi_version, fns)
     };
     match run_res {
         Ok(v) => {
