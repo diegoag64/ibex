@@ -1,5 +1,7 @@
 # JavaScript engines on the 450b
 
+On December 17, the Ibex BOLT JIT beat both Bun and Node on **6 of 8 V8-v7 tests** in all three rounds. RayTrace and EarleyBoyer remain behind. Ibex won **2 of 13 applications** on execution time and **10 of 13** on process wall time with precompiled bytecode. [Scores and timings at 66191d90](#named-property-reads-on-the-450b)
+
 The shipped JIT-less interpreter at `0f955a59` delivered **54.3% more throughput** than the original interpreter across 13 applications on the 450b. On the same applications, the default JIT delivered **46.6% more throughput** and the BOLT JIT **48.8% more** than the shipped interpreter. [Release measurements](#shipped-interpreter-and-jits-on-the-450b)
 
 December 16, 2026. On the Ryzen 5 3600 Linux builder, the integrated Ibex JIT delivered **1.34×** its interpreter’s throughput across all 17 workloads (95% interval 1.33–1.36×). At the exact M6-tested Ibex revision, the JIT gain was 1.33× on the 450b and 1.01× on the M6. Ibex generated native code for 13 workloads on this host with the integrated engine. The M6 build generated native code on eight. [M6 comparison](js-engines-m6.md)
@@ -849,6 +851,45 @@ We repeated GraphQL and Hono because the first execution medians were within a m
 | graphql-engine | 48 / 49.5 / 50.5 | 48 / 46 / 50 | 48 / 49.5 / 50 | 48 / 49.5 / 50 | 48 / 49 / 50 |
 
 Ibex held at 48 ms on GraphQL and led both peers in four of five repeats. Bun won the second repeat at 46 ms. The previous Ibex build also measured 48 ms in the full suite. The paired measurements did not establish a GraphQL speedup from earlier entry. On Hono, Ibex and Bun tied in every repeat.
+
+### Named property reads on the 450b
+
+At [66191d90](https://github.com/expo/ibex/commit/66191d90ac87ecd0af44829201d3b2d22ed90946), a shorter receiver check reduced the sum of ten application timers by 0.36% and 0.24% in two ordinary release comparisons. The BOLT comparison gave −0.12% (95% interval −0.30% to 0.00%). Fixed-work RegExp used 1.67% more CPU in the ordinary repeat and 0.44% less with BOLT. [Paired comparisons and build hashes](../llp/0032.009-jit-measurements-from-stage53.research.md#53-comparing-the-receiver-tag-at-a-named-property-read-2026-12-17)
+
+The tables give medians in **Ibex / Bun / Node** order. Ibex ran the opt-in BOLT release with `--jit`. We verified [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) against their release archives. The benchmark scripts, bytecode and peer binaries matched the preceding run. [All scores, launch orders and application checks](results-js-engines-linux-450b-jit.json)
+
+Each of three sequential [V8-v7](v8-v7.mjs) rounds gave all engines the same two physical cores and their SMT siblings. We rotated the launch order and cores between rounds. Higher scores are better. The last column compares the faster peer’s median with Ibex’s median.
+
+| V8-v7 | Median scores | Wins over both | Score increase to tie the leader |
+| --- | ---: | ---: | ---: |
+| Richards | 52,706 / 47,509 / 38,642 | 3/3 | — |
+| DeltaBlue | 96,929 / 60,584 / 91,732 | 3/3 | — |
+| Crypto | 58,612 / 52,219 / 47,817 | 3/3 | — |
+| RayTrace | 76,219 / 113,736 / 103,968 | 0/3 | +49.2% |
+| EarleyBoyer | 55,663 / 68,983 / 71,450 | 0/3 | +28.4% |
+| RegExp | 17,711 / 16,621 / 10,404 | 3/3 | — |
+| Splay | 45,668 / 25,735 / 13,234 | 3/3 | — |
+| NavierStokes | 68,561 / 42,845 / 48,230 | 3/3 | — |
+
+The [ten standard applications](real-apps.mjs) used 48 fresh processes per engine per application. The [three additional applications](run.mjs) used 36, each with two warmups and eight timed iterations. Execution time for the last three rows is per iteration. Wall time includes startup and the full process. Ibex loaded precompiled bytecode. Bun and Node loaded JavaScript. All engines returned the expected answers. Lower times are better.
+
+| Application | Execution (ms) | Process wall (ms) |
+| --- | ---: | ---: |
+| react-tsx-native | 14.0 / 13.0 / 29.5 | 21.7 / 26.7 / 62.4 |
+| react-dom-ssr | 39.0 / 31.0 / 40.0 | 51.2 / 56.2 / 82.5 |
+| edge-api-hono | 9.0 / 9.0 / 13.0 | 15.7 / 20.2 / 44.8 |
+| graphql-engine | 48.0 / 46.0 / 51.0 | 63.0 / 75.4 / 103.0 |
+| search-etl-minisearch | 46.0 / 42.0 / 56.0 | 53.9 / 58.3 / 94.0 |
+| css-linter-postcss | 32.0 / 22.0 / 31.0 | 40.5 / 38.3 / 68.4 |
+| prettier-format-js | 121.0 / 96.0 / 98.0 | 139.8 / 134.8 / 157.2 |
+| async-sse-pipeline | 9.0 / 6.0 / 9.0 | 17.4 / 19.2 / 45.6 |
+| protocols-msgpack-xml-csv | 55.0 / 38.0 / 58.0 | 65.5 / 57.4 / 96.8 |
+| spatial-delaunay-rbush | 28.0 / 22.0 / 34.0 | 34.5 / 34.8 / 68.3 |
+| exact3-shop-page | 0.620 / 0.458 / 0.761 | 12.09 / 17.09 / 41.22 |
+| server-access-log | 1.094 / 1.211 / 1.972 | 19.73 / 26.11 / 57.94 |
+| server-position-feed | 1.619 / 1.951 / 1.765 | 25.38 / 33.32 / 55.08 |
+
+Ibex won both execution and wall time on the access log and position feed. Among the ten standard applications, Ibex tied Bun on Hono and trailed Bun on nine execution medians. Ibex beat both engines on seven of those ten wall medians and on all three additional wall medians.
 
 ### Compact JSON number pairs on the 450b
 
