@@ -6,20 +6,6 @@ const SETUP: &str = r#"
 function Pair(x,y){this.x=x;this.y=y}
 Pair.prototype.first=function(){return this.x};
 function cons(x,y){return new Pair(x,y)}
-function factory(seed) {
-    var count=seed,left,right;
-    left=function leftImpl(n) {
-        count=count+1;
-        while(n>0){count=right(n-1,1,2,3)+1;n=0}
-        return count;
-    };
-    right=function rightImpl(n) {
-        count=count+2;
-        while(n>0){count=left(n-1,1,2,3,4)+2;n=0}
-        return count;
-    };
-    return left;
-}
 function makeList(n) {
     var p=null;
     while(n>0){p=cons(n,p);n=n-1;}
@@ -59,6 +45,10 @@ fn compare(tag: &str, body: &str, calls: &[&str]) {
                     .is_some_and(|s| s.raw == name.as_bytes())
             })
             .unwrap();
+        assert!(
+            c.contains(&format!("TyRet ty_{id}(")),
+            "{tag} excluded {name}"
+        );
         for prefix in ["ty", "tg"] {
             let signature = format!("TyRet {prefix}_{id}(VmState * __restrict vm,");
             if let Some(start) = c.find(&signature) {
@@ -134,6 +124,20 @@ fn reciprocal_closures_and_bound_calls() {
     compare(
         "closure_abi",
         r#"
+function factory(seed) {
+    var count=seed,left,right;
+    left=function leftImpl(n) {
+        count=count+1;
+        while(n>0){count=right(n-1,1,2,3)+1;n=0}
+        return count;
+    };
+    right=function rightImpl(n) {
+        count=count+2;
+        while(n>0){count=left(n-1,1,2,3,4)+2;n=0}
+        return count;
+    };
+    return left;
+}
         var run=factory(1);
         print(run(8),run(3),run(4.5),run(2.5));
         function visit(fn,n){var t=0;while(n>0){t+=fn(n);n--}return t}
@@ -179,7 +183,7 @@ fn argument_getter_order_rest_and_resume() {
             while(n>0){t+=total(n,x)+rest(n,x);n--}
             return t;
         }
-        print(walk(5,1),effects);
+        print(walk(5,1),effects,walk(2,1),effects);
         var original=Array.prototype.values;
         Object.defineProperty(Array.prototype,'values',{configurable:true,get:function(){
             effects=effects*2+3;return original;
@@ -264,6 +268,9 @@ fn loop_entry_and_join_facts_survive_aliases() {
         var warm=cons(1,null);
         print(read(warm,warm,7,0),walk(warm,0),walk(cons(0,null),7));
         print(walk({y:1,x:4},4),walk({x:1.5},3));
+        var a=cons(7,null),b=cons(12,null);
+        print(read(a,b,8,1),read(a,a,9,2),read(b,b,10,3));
+        print(read(a,b,11,4),read(a,a,12,5),a.e,b.e);
     "#,
         &["walk", "read"],
     );
