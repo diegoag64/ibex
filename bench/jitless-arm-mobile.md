@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 apps, the retained JIT-less packages measured 1.554× on Pixel 10a, 1.628× on Pixel 5, 1.694× on macOS M6, 1.685× on iOS 27.3 Simulator on M6. The M6 Mac cleared 1.67× across its 95% interval. Server access logs and async SSE reached 1.67× on every platform. [Package choices, confidence intervals and training inputs](#call-site-feedback-and-cpu-tuning-on-arm64)
+Across the 13 JIT-less apps, the retained packages measured 1.540× on Pixel 10a, 1.700× on Pixel 5, 1.717× on macOS on M6, 1.674× on iOS Simulator on M6 relative to original Ibex. The number of individual apps reaching 1.67× ranged from 2 to 4 per target. [Per-app results, confidence intervals and package selections](#selecting-native-functions-by-measured-cost)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,95 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## Selecting native functions by measured cost
+
+We tested whether moving frequently executed functions out of the interpreter helps the whole app. The original comparison point is `e4126815`. The preceding package choices are recorded at `77110eed`. The performance gains use app-specific, build-time AOT selections and Clang profiles. The setter fix applies to C11 builds generally. We scored the frozen choices on the original workloads with normal scheduling and the same JIT-less VM archives. The phones ran Android 16 and Android 14 respectively. The Apple targets were separate M6 Mac minis. iOS ran in the simulator.
+
+| Target | Suite vs. original (95% interval) | Suite vs. preceding packages (95% interval) | Apps at or above 1.67× |
+|---|---:|---:|---:|
+| Pixel 10a | 1.540× (1.525–1.552) | 1.004× (0.993–1.014) | 2/13 |
+| Pixel 5 | 1.700× (1.598–1.816) | 1.055× (0.985–1.128) | 4/13 |
+| macOS on M6 | 1.717× (1.709–1.725) | 1.014× (1.011–1.016) | 3/13 |
+| iOS Simulator on M6 | 1.674× (1.656–1.693) | 1.008× (0.995–1.020) | 4/13 |
+
+Only the macOS suite cleared 1.67× across its full 95% interval. The Pixel 5 and simulator suite estimates crossed the target, with intervals extending below it. Each cell below is whole-app throughput relative to original Ibex. The suite gives the 13 apps equal weight. Intervals use 4,000 resamples of complete, paired rounds.
+
+| Workload | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| exact3-shop-page | 1.274× | 2.006× | 1.464× | 1.481× |
+| server-access-log | 1.838× | 3.294× | 2.526× | 2.400× |
+| server-position-feed | 1.420× | 1.588× | 2.108× | 1.974× |
+| react-tsx-native | 1.468× | 1.323× | 1.617× | 1.539× |
+| edge-api-hono | 1.583× | 1.835× | 1.645× | 1.683× |
+| graphql-engine | 1.499× | 1.427× | 1.416× | 1.429× |
+| react-dom-ssr | 1.430× | 1.484× | 1.546× | 1.529× |
+| search-etl-minisearch | 1.559× | 1.477× | 1.528× | 1.488× |
+| css-linter-postcss | 1.411× | 1.461× | 1.632× | 1.627× |
+| prettier-format-js | 1.567× | 1.599× | 1.481× | 1.442× |
+| async-sse-pipeline | 2.567× | 2.928× | 3.189× | 2.832× |
+| protocols-msgpack-xml-csv | 1.252× | 1.260× | 1.361× | 1.357× |
+| spatial-delaunay-rbush | 1.489× | 1.441× | 1.555× | 1.519× |
+
+### Package changes
+
+On separate training data, the interpreter counted bytecode dispatches and function entries. We screened three selections per app where they differed from existing choices. Each package compiled the chosen functions to C11 and trained its own LLVM 23 branch profile. Four screening cycles per app and device nominated the fastest selection improving at least 2%. An independent twelve-round comparison required at least 2% improvement and a 95% interval above parity. We also tested the GraphQL selection and corrected Hono package against these winners. Every scored launch checked the entire result sequence and fuel.
+
+All proposed replacements were then rebuilt with the setter repair at `5e52e8f0` and tested for fifteen paired rounds against the preceding packages. We kept replacements meeting the same threshold and repeated the full suite if a target kept only part of its proposed set. The following measurements are from the independent fifteen-round acceptance test. Both the acceptance and final suite samples are in the raw record.
+
+| Target | Workload | Selected functions | Gain vs. preceding package (95% interval) |
+|---|---|---:|---:|
+| Pixel 10a | graphql-engine | 8 | 1.043× (1.037–1.049) |
+| Pixel 10a | search-etl-minisearch | 24 | 1.047× (1.044–1.051) |
+| Pixel 10a | prettier-format-js | 24 | 1.021× (1.019–1.024) |
+| Pixel 5 | search-etl-minisearch | 8 | 1.087× (1.051–1.133) |
+| macOS on M6 | graphql-engine | 24 | 1.033× (1.030–1.036) |
+| macOS on M6 | react-dom-ssr | 23 | 1.076× (1.066–1.083) |
+| macOS on M6 | search-etl-minisearch | 24 | 1.044× (1.039–1.050) |
+| iOS Simulator on M6 | graphql-engine | 24 | 1.023× (1.007–1.035) |
+| iOS Simulator on M6 | react-dom-ssr | 23 | 1.065× (1.057–1.074) |
+| iOS Simulator on M6 | search-etl-minisearch | 24 | 1.045× (1.036–1.051) |
+
+### GraphQL and Hono
+
+On the Pixel 10a, we tested 15 GraphQL functions in 64 complementary pairs of native function tables. Each pair enabled opposite subsets in the same binary. A further 48 training launches compared four selections. The eight-function choice ran 1.072× as fast as bytecode on the alternate input, compared with 0.963× for all 15. When each selection had its own normally compiled package and the phone used normal scheduling, the eight-function choice ran 1.083× (1.078–1.088) as fast as all 15 on the scored input. Two callback pairs share the names `enter` and `leave`. Functions 294 and 295 had positive marginal effects in every training block (+2.2% and +3.0% overall). Functions 990 and 993 had negative effects in every block (−3.2% and −3.0%). The package-change table identifies which choices also beat the preceding release after rebuilding.
+
+Hono exposed a cached JavaScript setter in function 248. The original native call path undercounted 94,229 fuel units on the alternate input. Resuming the interpreter at the property write preserved the receiver, value, exception handling and fuel. The corrected one-function and eight-function packages both matched ordinary execution at 140,235,249 units on the training input and 3,802,139 on the scored input. Six focused cases also matched on output, fuel and pauses across five grant policies with GC stress on and off. The committed regression fixture used 41 units before the fix and 57 in both the interpreter and repaired native code. On macOS the corrected Hono package improved by 1.4% in the final acceptance run, below the 2% replacement threshold. All four targets retained their preceding Hono package.
+
+A separate experiment combined allocation and adjacent property writes for fresh object literals in generated C. It passed the output, fuel and pause checks, but no target reached the required 2% mean gain across the affected applications. The matched-package means ranged from 0.997× on the Pixel 10a to 1.009× on the Pixel 5. We kept the existing emitter for these writes. The raw record contains the individual results and the cross-target decision.
+
+The screening compiler carried an experimental DataView call path. We compared the generated C for all 32 ranked or factorial packages against the ordinary emitter at `77110eed` on both inputs. Only the three MessagePack/XML/CSV choices differed. We rebuilt all three with the landed compiler and repeated their comparison on all four targets. None reached the 2% screening threshold.
+
+In a separate CPU profile on Pixel 10a core 7, the interpreter dispatch function accounted for 79.8% of sampled cycles in the preceding GraphQL package and 63.8% in the eight-function GraphQL package. The workload with the lowest final throughput ratio on this phone was `protocols-msgpack-xml-csv`. Its retained package spent 33.7% of sampled cycles in interpreter dispatch. Each profile covers sixteen original-workload launches, with fuel and the complete result sequence checked. Four already-native protocol functions, `encodeString`, `readHeadByte`, `writeU8` and `utf8Encode`, accounted for another 16.1% of samples weighted by cycles.
+
+### Reproducing a retained package
+
+The archive contains each newly retained native-function list and LLVM profile, the corresponding training and scored sources, the diagnostic dispatch-count patch and the helpers used with the previously profiled VM archives. Use the compiler revision given above, LLVM 23 and the matching runtime archive identified by SHA-256 in the raw record. The example rebuilds the macOS image for the Pixel 10a GraphQL selection. Set `runtime` to the profiled macOS VM archive. The compiler records source identity in bytecode, so invoke it on the file at its recorded path.
+
+```bash
+study=$(mktemp -d)
+app=graphql-engine
+choice=ship-trained15
+llvm=/opt/homebrew/opt/llvm@23
+tar -xzf bench/profiles-jitless-arm64-dispatch-selection.tar.gz -C "$study"
+pkg="$study/$app/$choice"
+src="/tmp/ibex-off-m6-dec16/expanded/apps/$app.js"
+mkdir -p "$(dirname "$src")"
+if ! test -e "$src"; then cp "$study/inputs/$app/scored.js" "$src"; fi
+cmp "$study/inputs/$app/scored.js" "$src" || exit 1
+ibex3c "$src" --aot-select "$pkg/native.json" --emit-c "$pkg/guest.c" -o "$pkg/scored.ibc"
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+flags=(-std=gnu11 -ffp-contract=off -fno-fast-math -fno-unwind-tables
+       -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections
+       -Icrates/ibex-vm/src -isysroot "$sdk" -target arm64-apple-macos14)
+"$llvm/bin/clang" "${flags[@]}" -O3 -fprofile-instr-use="$pkg/guest.profdata" \
+  -c "$pkg/guest.c" -o "$pkg/mac.o"
+/usr/bin/clang "${flags[@]}" -O2 "$pkg/mac.o" "$study/training/provider.c" \
+  "$runtime" -Wl,-dead_strip -o "$pkg/mac"
+"$pkg/mac" --print-fuel
+```
+
+The scoring study recorded 14,150 checked launches across four targets. The 176 GraphQL selection runs used the separate training input. [Profiles and inputs](profiles-jitless-arm64-dispatch-selection.tar.gz) · [Raw samples, fuel, image hashes and selection decisions](results-jitless-arm-67-percent.json)
 
 ## Confirmation after the RegExp and classic-script changes
 
