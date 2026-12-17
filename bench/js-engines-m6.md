@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, direct field comparisons on macOS ARM64 reduced CPU time by **1.555% on DeltaBlue** and by **0.35% across the eight fixed inputs**. RayTrace used 0.57% more CPU. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#field-comparisons-on-two-m6-minis)
+
 On December 17, 2026, shorter compiled calls on macOS ARM64 reduced CPU time by **0.77% across the eight fixed inputs** and by **3.08% on Richards**. Application CPU rose 0.072%. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#compiled-closure-calls-on-two-m6-minis)
 
 On December 17, 2026, the ARM64 JIT used **5.24% less CPU across eight fixed workloads** than [76086ef7](https://github.com/expo/ibex/commit/76086ef760edd725deb7e65db0a68c00b61c672c). Crypto used 33.66% less. Application execution time was essentially unchanged. [Scores, regressions and checks](#arm64-indexed-writes-and-short-methods-on-two-m6-minis)
@@ -2913,3 +2915,77 @@ We also ran 20 more pairs per host on three short fixed workloads. Splay slowed 
 Two seeded scripts exercised missing arguments, exceptions, method replacement, inherited setters, array holes and length changes. All 3,600 output lines matched across Bun, Node, the two Ibex JIT builds, the new interpreter and the JIT with compact ARM calls disabled. Both JITs and the interpreter also agreed on status, output and reported fuel at 19 fuel limits and with a deadline on each script.
 
 All three minis passed the ARM64 SSA tests with and without GC stress. The regression test compares interpreter and JIT results at five fuel settings and checks that both caller and callee compiled. Both timing hosts rebuilt byte-identical runtimes after the test was strengthened. The peak one-minute load sampled every six seconds during the primary measurements was 3.35. The [measurement record](results-js-engines-m6-jit.json) stores hashes, paired samples, diagnostics and the repeats under `arm64CompiledCalls`.
+
+## Field comparisons on two M6 minis
+
+[0562ef8b](https://github.com/expo/ibex/commit/0562ef8b76028e1fae8015e6b4d2596b28e59eb2) lets the macOS ARM64 JIT runtime return a boolean directly when a verified method compares a receiver field with a global object's field. It checks the current data properties and requires two small integers. The usual call handles getters, coercions and other misses. DeltaBlue function 60 uses this pattern.
+
+On Apple M6 minis D and F, Ibex beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/) on 2/8 V8-v7 tests, 4/13 application execution times and 6/13 whole-process times. E ran three other prototypes. Concurrent simulator work there affected the early trials, so only D and F contributed to the results below.
+
+V8-v7 scores are medians of six runs per engine. Higher is better. Each engine ran first, second and third once per host. On D, the one-minute load reached 5.45 in the third round, exceeding our limit of 4. We repeated all three engines in the same order and kept the interrupted round separately in the data. Application times are medians of the two machine medians, with 48 samples per standalone application and 36 per additional application. The last column compares Ibex CPU time against [56762a7a](https://github.com/expo/ibex/commit/56762a7ad0756a52a98b4ab5b9fa34b2ddbb8d77) in a separate experiment using identical bytecode and fixed work. Negative values mean less CPU time.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 8,628 | 103,924 | 90,502 | −0.34% |
+| DeltaBlue | 13,362.5 | 154,921 | 222,225.5 | −1.555% |
+| Crypto | 43,605 | 168,544.5 | 121,538.5 | +0.045% |
+| RayTrace | 33,226 | 352,272 | 242,568 | +0.57% |
+| EarleyBoyer | 24,885 | 176,462 | 207,423.5 | +0.13% |
+| RegExp | **49,441.5** | 44,410.5 | 28,744 | −0.315% |
+| Splay | 27,026.5 | 71,448 | 48,911 | −0.12% |
+| NavierStokes | **107,907.5** | 76,350 | 88,995.5 | −0.70% |
+| Score | 29,594 | 118,828.5 | 105,799.5 | — |
+
+### Application timings with field comparisons
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4.5 | 9 | **8.2308** | 9.8696 | 28.0052 | −0.28% |
+| react-dom-ssr | 16 | 9 | 12 | 19.9537 | 17.9692 | 35.0355 | −0.40% |
+| edge-api-hono | **2** | 3 | 3 | **4.1892** | 8.2517 | 21.7449 | +0.27% |
+| graphql-engine | 21 | 14 | 14 | 25.3274 | 24.7794 | 38.9057 | −0.455% |
+| search-etl-minisearch | 22 | 15 | 19 | 24.1955 | 20.3742 | 39.4625 | −0.21% |
+| css-linter-postcss | 15 | 7 | 7 | 17.1394 | 13.0762 | 27.7914 | +0.35% |
+| prettier-format-js | 52 | 29.5 | 28 | 57.9137 | 41.7697 | 54.7978 | −0.26% |
+| async-sse-pipeline | 2.5 | 2 | 2.5 | **4.578** | 7.097 | 21.5193 | +0.18% |
+| protocols-msgpack-xml-csv | 28 | 12.5 | 15 | 31.184 | 19.6797 | 35.7101 | +0.040% |
+| spatial-delaunay-rbush | 19 | 9 | 10 | 20.6206 | 14.6259 | 29.9356 | −0.047% |
+| exact3-shop-page | **0.1525** | 0.1565 | 0.231 | **4.0965** | 7.8695 | 22.273 | −0.105% |
+| server-access-log | **0.329** | 0.337 | 0.538 | **6.3715** | 9.97 | 26.283 | +0.15% |
+| server-position-feed | **0.524** | 0.536 | 0.6 | **8.0655** | 11.7115 | 26.7365 | +0.26% |
+
+We changed the engine order and doubled the sample count on three short applications. Ibex won 3/3 on the repeat. The headline counts use the original comparison.
+
+| Repeat with 72 samples | Ibex JIT (ms) | Bun (ms) | Node (ms) |
+| --- | ---: | ---: | ---: |
+| exact3-shop-page | 0.1525 | 0.1580 | 0.2305 |
+| server-access-log | 0.3290 | 0.3380 | 0.5370 |
+| server-position-feed | 0.5265 | 0.5390 | 0.6060 |
+
+### Paired runs and the effect of enabling field comparisons
+
+Each mini ran eight paired rounds per fixed input and 48 per application. The two builds alternated first position for each input within pairs of rounds. All 2,752 timed launches matched the expected output and fuel. Peak one-minute load during the paired and peer runs was 3.98.
+
+The repeat used fresh seeds and rotated three configurations through each position. We ran 12 rounds per mini on DeltaBlue and RayTrace and 24 on each application. Each estimate is the median change across complete rounds, with a 95% bootstrap interval from 4,000 resamples. Intervals describe individual comparisons across these two hosts and do not adjust for multiple comparisons.
+
+| Change in CPU time | Original pairs (95% interval) | New pairs (95% interval) |
+| --- | ---: | ---: |
+| All eight fixed inputs | −0.35% (−0.47% to −0.25%) | — |
+| DeltaBlue | −1.555% (−1.77% to −1.29%) | −1.69% (−1.925% to −1.44%) |
+| RayTrace | +0.57% (+0.18% to +0.73%) | +0.70% (+0.30% to +0.85%) |
+| All 13 applications | −0.098% (−0.13% to −0.049%) | −0.50% (−0.61% to −0.39%) |
+| css-linter-postcss | +0.35% (+0.078% to +0.79%) | +0.19% (−0.11% to +0.525%) |
+| server-position-feed | +0.26% (+0.045% to +0.45%) | −0.295% (−0.81% to +0.10%) |
+| graphql-engine | −0.455% (−0.60% to −0.34%) | −0.66% (−0.85% to −0.52%) |
+| prettier-format-js | −0.26% (−0.34% to −0.16%) | −0.32% (−0.42% to −0.25%) |
+| react-dom-ssr | −0.40% (−0.55% to −0.29%) | −0.66% (−0.88% to −0.32%) |
+
+Enabling the shortcut in the same executable changed DeltaBlue CPU time by **−1.26% (−1.54% to −1.09%)**. RayTrace has no qualifying method. We are [tracking its regression](../issues/20261217-raytrace-uses-more-cpu-after-arm64.md). Comparing the same executable with the shortcut on and off gave −0.21% (−0.44% to +0.091%). With the shortcut disabled, the new executable differed from the control on RayTrace by +0.89% (+0.74% to +1.155%).
+
+Across all 13 applications, the in-app timer changed by −0.27% (−0.55% to +0.005%) in the original comparison and −0.54% (−1.07% to 0.00%) on the repeat. The CPU column includes process startup.
+
+Two generated scripts produced 3,600 identical output lines in the control JIT, the selected JIT with the shortcut enabled and disabled, the selected interpreter, Bun and Node. Ibex also matched fuel and partial output across 19 fuel budgets and a deadline run on each mini.
+
+[Measurement data](results-js-engines-m6-jit.json) under `arm64FieldComparisons` include the per-run measurements, binary hashes, prototype results, compilation counts and correctness checks.
