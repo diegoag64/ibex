@@ -86,6 +86,8 @@ struct Arm64Emitter<'a> {
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    indexed_calls: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     direct_stores: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     iterators: bool,
@@ -127,6 +129,8 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         iterators: hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::IterNext { .. }))
             && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none(),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        indexed_calls: indexed::adds_call_result(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
             && (crate::build_cfg::compares_records(hir)
@@ -941,6 +945,15 @@ impl<'a> Arm64Emitter<'a> {
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::TaggedAdd { a, b, deopt, .. } if self.iterators && iteration::calls() => {
                 self.iterator_add(dst, *a, *b, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::TaggedAdd { a, b, deopt, can_speculate: true } if self.indexed_calls => {
+                self.indexed_add(dst, *a, *b, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::CallBuiltinOp { bid, args, deopt, .. } if self.indexed_calls && args.len() == 1
+                && *bid == ibex_vm::builtin_ids::BuiltinId::ToPropertyKey as u16 => {
+                self.numeric_key(dst, args[0], *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::IterOpen { src, deopt } if self.iterators => {

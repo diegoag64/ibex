@@ -432,6 +432,67 @@ mod tests {
     }
 
     #[test]
+    fn indexed_calls_preserve_results_and_effects_across_refills() {
+        let src = r#"
+          var hits=0, conversions=0;
+          function part(i,b,c,d,e,n) {
+            hits++;
+            if(n===51 && i===2) throw hits;
+            if(n===59) return "x";
+            return (i+b+c+d+e+n)&15;
+          }
+          function fill(out,op,n,key) {
+            for(var i=0;i<4;i++) {
+              out[i]=out[i]+op(i,i*2,3,4,5,n);
+              out[key]+=i;
+            }
+          }
+          var a=[2,3,4,5,null], key={toString:function(){ conversions++;return "1"; }};
+          for(var j=0;j<68;j++) {
+            if(j===53) delete a[1];
+            if(j===54) a.length=2;
+            try { fill(a,part,j,j===57 ? key : 0); } catch(e) { print(e,hits); }
+            if(j>=51) print(a.join(),hits,conversions);
+          }
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::CALL_ARITIES.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if indexed::enabled() && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+        {
+            assert_ne!(call::CALL_ARITIES.get() & (1 << 6), 0);
+        }
+    }
+
+    #[test]
+    fn short_methods_reload_fields_after_calls_and_setters() {
+        let src = r#"
+          var hits=0, row={x:2,y:3};
+          row.child={step:function(){row.x=++hits;}};
+          row.next=function(){this.child.step();return this.x;};
+          row.limit=function(){
+            this.x=this.x<2 ? 2 : this.x>7 ? 7 : this.x;
+            this.y=this.y<0 ? 0 : this.y>8 ? 8 : this.y;
+          };
+          for(var i=0;i<72;i++) {
+            if(i===51) row.child.step=function(){row.x=42;hits+=3;};
+            if(i===60) Object.defineProperty(row,"x",{
+              get:function(){return hits;},set:function(x){hits+=x;}
+            });
+            row.y=i-32;
+            var x=row.next();
+            row.limit();
+            print(x,row.x,row.y,hits);
+          }
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+    }
+
+    #[test]
     fn mixed_field_layouts_keep_getters_at_the_original_read() {
         let src = r#"
           function add(o,out,n) {

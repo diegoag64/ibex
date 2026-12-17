@@ -1,4 +1,4 @@
-//! @ref LLP 0032.001#2.3 — checked indexed access without a helper call.
+//! @ref LLP 0032.001#2.3 — checked indexed access and compact array writes.
 use super::*;
 
 pub(super) fn enabled() -> bool {
@@ -6,10 +6,54 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_INDEXED").is_none())
 }
 
+// @ref LLP 0032.002#2.1 — keep the guest frame protocol for a call
+// whose result is added into an indexed output.
+pub(super) fn adds_call_result(hir: &HirFunction) -> bool {
+    enabled() && !hir.has_exc_handlers && hir.insts.iter().any(|i| {
+        let HirOp::PutByVal { val, .. } = i.op else { return false };
+        let HirOp::TaggedAdd { a, b, can_speculate: true, .. } = hir.inst(val).op else { return false };
+        !i.dead && [a, b].iter().any(|&v| matches!(&hir.inst(v).op, HirOp::Call { args, .. } if args.len() <= 6))
+    }) && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+}
+
 impl Arm64Emitter<'_> {
+    // @ref LLP 0032.003#2.2 — ToPropertyKey preserves a numeric input
+    // in the VM. Leave object coercion at the original bytecode PC.
+    pub(super) fn numeric_key(&mut self, dst: ValId, key: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_gp(X_SCR0, key);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
+        a.cmp_x(X_SCR0, X_SCR1);
+        a.b_cond(ArmCond::Cs, miss);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    pub(super) fn indexed_add(&mut self, dst: ValId, lhs: ValId, rhs: ValId, deopt: u32) {
+        // The call has returned. On a type miss resume at the addition
+        // with both evaluated operands, so the callee runs exactly once.
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_gp(X_SCR0, lhs);
+        self.load_gp(X_SCR1, rhs);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR2, VAL_FIRST_TAG_BITS);
+        for reg in [X_SCR0, X_SCR1] {
+            a.cmp_x(reg, X_SCR2);
+            a.b_cond(ArmCond::Cs, miss);
+        }
+        a.fmov_d_x(D_SCR0, X_SCR0);
+        a.fmov_d_x(D_SCR1, X_SCR1);
+        a.fadd_d(D_SCR0, D_SCR0, D_SCR1);
+        a.fmov_x_d(X_SCR0, D_SCR0);
+        // Never publish NaN bits that alias a tag.
+        a.cmp_x(X_SCR0, X_SCR2);
+        a.b_cond(ArmCond::Cs, miss);
+        self.store_gp(dst, X_SCR0);
+    }
+
     // Leave the backing in SCR2, the exact index in SCR1 and the kind in
     // SCR3. Recheck them at each access, including after a getter or call.
-    fn indexed_storage(&mut self, obj: ValId, key: ValId, write: bool, miss: Label) {
+    fn indexed_storage(&mut self, obj: ValId, key: ValId, miss: Label, write: Option<(Label, Label)>) {
         self.load_gp(X_SCR0, obj);
         self.load_gp(X_SCR1, key);
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -33,7 +77,7 @@ impl Arm64Emitter<'_> {
         a.mov_w(X_SCR0, X_SCR0);
         a.add_x(X_SCR0, X_CAGE, X_SCR0);
         a.ldr_w(X_SCR3, X_SCR0, 0);
-        let flags = C_FLAG_ARRAY_HAS_INDEX_PROPS | if write { C_FLAG_FROZEN } else { 0 };
+        let flags = C_FLAG_ARRAY_HAS_INDEX_PROPS | if write.is_some() { C_FLAG_FROZEN } else { 0 };
         a.mov_imm64(X_SCR2, u64::from(flags | 0xff));
         a.and_w(X_SCR2, X_SCR3, X_SCR2);
         a.cmp_w_imm(X_SCR2, u32::from(CELL_ARRAY));
@@ -44,19 +88,20 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Hi, miss);
         a.ldr_w(X_SCR2, X_SCR0, 4);
         a.cmp_w(X_SCR1, X_SCR2);
-        a.b_cond(ArmCond::Cs, miss);
+        let (grow, short) = write.unwrap_or((miss, miss));
+        a.b_cond(ArmCond::Cs, grow);
         a.ldr_w(X_SCR2, X_SCR0, ARR_OFF_STORAGE as u32);
         a.cbz_w(X_SCR2, miss);
         a.add_x(X_SCR2, X_CAGE, X_SCR2);
         const { assert!(DA_OFF_LEN == SVA_OFF_LEN) }
         a.ldr_w(X_SCR0, X_SCR2, SVA_OFF_LEN as u32);
         a.cmp_w(X_SCR1, X_SCR0);
-        a.b_cond(ArmCond::Cs, miss);
+        a.b_cond(ArmCond::Cs, short);
     }
 
     pub(super) fn indexed_load(&mut self, dst: ValId, obj: ValId, key: ValId, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
-        self.indexed_storage(obj, key, false, miss);
+        self.indexed_storage(obj, key, miss, None);
         let values = self.buf.new_label();
         let done = self.buf.new_label();
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -91,7 +136,16 @@ impl Arm64Emitter<'_> {
 
     pub(super) fn indexed_store(&mut self, obj: ValId, key: ValId, val: ValId, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
-        self.indexed_storage(obj, key, true, miss);
+        // Growing the output before reusing it on later calls is expected.
+        // Only a logical length miss gets this exit. A bad guard still
+        // counts toward retiring the compiled function.
+        let grow = if self.indexed_calls {
+            self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP)
+        } else {
+            miss
+        };
+        let compact = self.buf.new_label();
+        self.indexed_storage(obj, key, miss, Some((grow, compact)));
         self.load_gp(X_SCR0, val);
         let values = self.buf.new_label();
         let done = self.buf.new_label();
@@ -112,7 +166,23 @@ impl Arm64Emitter<'_> {
 
         a.buf.bind(values);
         a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 2);
-        self.overwrite_integer(SVA_OFF_DATA as u32, miss);
+        self.overwrite_integer(SVA_OFF_DATA as u32, compact);
+        // No write has happened yet. Reload the original values and let
+        // the non-collecting helper check the backing, prototype epoch,
+        // holes, packing and write barrier. It can replace the backing.
+        self.buf.set_section(Section::Far);
+        self.buf.bind(compact);
+        self.load_gp(2, obj);
+        self.load_gp(3, key);
+        self.load_gp(4, val);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_CAGE);
+        self.emit_call_helper(JitHelperId::CompactPutByVal);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cbz_w(0, miss);
+        a.b(done);
+        self.buf.set_section(Section::Hot);
         self.buf.bind(done);
         #[cfg(test)]
         EMITTED.set(EMITTED.get() | 2);
