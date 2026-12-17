@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, changing when the ARM64 JIT compiles functions in large modules cut total CPU time by **0.64%** across 13 apps and by **4.57%** on the spatial app. [Adaptive scheduling on three M6 minis](#adaptive-scheduling-on-three-m6-minis)
+
 On December 17, 2026, two interpreter changes reduced CPU time by **0.21%** across 13 apps and **0.59%** across eight fixed V8-v7 workloads on three M6 minis with JIT enabled. Individual results varied, including a **1.20% slowdown on Richards**. [Scores and tradeoffs](#adjacent-interpreter-instructions-on-three-m6-minis)
 
 On December 17, 2026, Ibex beat both peers on **RegExp** across three M6 minis. Median V8-v7 scores were **49,417** for Ibex, **44,594** for Bun and **28,849** for Node. Ibex led on **1 of 8** V8-v7 scores, **2 of 13** in-app timings and **6 of 13** whole-process timings. [Scores and CPU costs](#regexp-scans-on-three-m6-minis)
@@ -757,3 +759,68 @@ With the same binaries and JIT disabled, we repeated 36 application rounds and s
 All 212 ARM64 VM tests passed normally and under GC stress. With JIT enabled and disabled, the executable passed 83 conformance cases, five library suites and 107 active Test262 core cases. The conformance and library checks also passed under GC stress. On Linux x86-64, Clippy, 217 VM tests with JIT support and 16 fuel tests without JIT support passed.
 
 [Paired samples, peer runs, build hashes and trial results in arm64DispatchPairs](results-js-engines-m6-jit.json)
+
+## Adaptive scheduling on three M6 minis
+
+[Ibex 142daabf](https://github.com/expo/ibex/commit/142daabf33f53f4553df77d94505c80cef6404c5) led both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **1 of 8** V8-v7 benchmarks, **2 of 13** in-app measurements and **6 of 13** whole-process timings.
+
+On macOS ARM64, the adaptive JIT now checks progress after 16 compilation attempts. When native entries are scarce and at least 64 functions have untouched counters, the JIT can wait up to 1,024 calls before compiling the remaining functions. Short runs can finish without paying that cost. A hot loop over packed numeric arrays can shorten the delay again. [LLP 0032.002 §2.4](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md) describes the thresholds.
+
+On each mini, the spatial app needed 23 compilations instead of 30. The JIT declined nine attempts, down from 14, and reserved 448 KiB for native code, down from 576 KiB. CPU time rose slightly on the protocols app (+0.17%) and the fixed RegExp workload (+0.10%). The 95% interval for total CPU time across the eight fixed V8-v7 workloads includes zero, so we could not establish an overall gain there.
+
+Higher V8-v7 scores are faster. We used the [same harnesses and sampling](#adjacent-interpreter-instructions-on-three-m6-minis) as the previous run. Scores are medians of nine runs per engine, with engine order rotating. Application values use the median of the three host results. The last column compares the new Ibex JIT with [01b52b3b](https://github.com/expo/ibex/commit/01b52b3bad653437084b9cca59b8bbfb98c448e5) on fixed inputs. Negative changes mean less CPU.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,175 | 103,541 | 89,928 | +0.30% |
+| DeltaBlue | 6,010 | 155,688 | 225,919 | −0.02% |
+| Crypto | 11,350 | 168,684 | 121,316 | +0.06% |
+| RayTrace | 28,728 | 354,677 | 243,604 | −0.27% |
+| EarleyBoyer | 22,829 | 176,019 | 212,847 | −0.41% |
+| RegExp | **49,781** | 45,549 | 28,758 | +0.10% |
+| Splay | 26,786 | 71,875 | 48,691 | +0.02% |
+| NavierStokes | 39,692 | 76,350 | 88,892 | −0.33% |
+| Score | 18,186 | 119,773 | 106,566 | — |
+
+### Application timings with adaptive scheduling
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.167** | 9.914 | 27.864 | +0.07% |
+| react-dom-ssr | 17 | 9 | 12 | 20.474 | 18.001 | 34.712 | +0.05% |
+| edge-api-hono | **2** | 3 | 3 | **4.178** | 8.347 | 21.776 | −0.35% |
+| graphql-engine | 21 | 14 | 14 | 25.61 | 24.823 | 38.471 | −0.64% |
+| search-etl-minisearch | 37 | 15 | 19 | 38.828 | 20.524 | 39.348 | −0.20% |
+| css-linter-postcss | 15 | 7 | 7 | 17.47 | 13.194 | 27.702 | −0.65% |
+| prettier-format-js | 52 | 30 | 28 | 58.323 | 42.259 | 54.711 | −0.26% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.58** | 7.2 | 21.624 | −0.07% |
+| protocols-msgpack-xml-csv | 29 | 13 | 15 | 31.588 | 19.734 | 35.845 | +0.17% |
+| spatial-delaunay-rbush | 20 | 9 | 10 | 22.086 | 14.736 | 29.682 | −4.57% |
+| exact3-shop-page | 0.18 | 0.158 | 0.232 | **4.435** | 8.077 | 22.395 | −0.47% |
+| server-access-log | **0.318** | 0.338 | 0.535 | **6.342** | 10.072 | 25.945 | −0.03% |
+| server-position-feed | 0.684 | 0.537 | 0.6 | **9.642** | 11.929 | 26.576 | −0.10% |
+
+### Checking the compilation delay
+
+We first compared three settings with the default adaptive policy. D disabled the call filter, E used a fixed threshold of 128 and F used 1,024. Across 24 paired rounds of the 13 apps, they changed CPU time by +0.20%, +0.39% and −0.58% respectively. The 1,024 setting saved 6.01% on the spatial app. A blanket delay can harm [numeric loops](#follow-up-on-compilation-thresholds-and-value-decoding), so the release checks how many entries have already compiled.
+
+All three hosts used the same two binary hashes in the final pairs. We excluded an earlier trial on E that retained a different interpreter object and repeated the measurements with matching executables. We randomized workload order and alternated which executable ran first. Each host ran 48 paired application rounds and six paired rounds of fixed V8-v7 work. All 4,032 timed launches matched the expected output and fuel. Intervals are 95% bootstrap estimates from 4,000 resamples of complete rounds.
+
+| Mini | CPU across 13 apps | Spatial app CPU | CPU across eight fixed workloads |
+| --- | ---: | ---: | ---: |
+| D | −0.60% (−0.68% to −0.53%) | −4.60% (−5.02% to −4.42%) | −0.23% (−0.60% to +0.94%) |
+| E | −0.66% (−0.73% to −0.62%) | −4.69% (−4.87% to −4.52%) | −0.23% (−0.53% to −0.04%) |
+| F | −0.65% (−0.72% to −0.47%) | −4.46% (−4.61% to −4.27%) | −0.05% (−0.36% to +0.34%) |
+| Pooled | −0.64% (−0.68% to −0.58%) | −4.57% (−4.69% to −4.50%) | −0.15% (−0.36% to +0.01%) |
+
+### Why loop feedback matters
+
+In an earlier trial, we extended the delay without changing how a hot numeric loop could request compilation. Fixed-work NavierStokes appeared stable when run alone. In the complete V8-v7 suite, it ran last in a large module and fell to **22,386**. The JIT could only shorten delays of up to 512 calls. Two follow-ups restored the score. Capping the delay at 512 calls on F cut total app CPU by 0.24%. Letting hot numeric loops shorten the full delay on D cut app CPU by 0.61%. Each comparison used 36 paired rounds. We chose the latter strategy. The release scored **39,692** in the complete suite.
+
+On that earlier build, we measured the same executable with and without `IBEX_JIT_NO_LONG_TAIL=1`. Enabling the longer delay changed spatial CPU by −4.40% (−5.03% to −3.47%) on D and −4.49% (−5.01% to −4.11%) on F. The corresponding changes across 13 apps were −0.47% (−0.56% to −0.40%) on D and −0.45% (−0.56% to −0.39%) on F. Both settings kept the ordinary 16-attempt check.
+
+On macOS ARM64, 123 SSA tests passed both normally and under GC stress. With and without JIT, Ibex passed 83 conformance tests, five library suites and 107 active Test262 core cases. The conformance and library checks also passed under GC stress. Linux x86-64 passed 869 SSA tests, 11 end-to-end tests and Clippy.
+
+[Paired samples, compiler counts, peer runs and binary hashes in arm64AdaptiveSampling](results-js-engines-m6-jit.json)
