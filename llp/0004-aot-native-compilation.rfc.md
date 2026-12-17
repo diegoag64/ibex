@@ -117,6 +117,21 @@ For a numeric store at the current length of an extensible packed double array, 
 
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.
 
+### Recursive object literals
+
+A recursive literal builder can reserve one nursery range when every child receives
+the same string and a depth decreased by one. Follow register definitions in both
+arms. Require each cached global read to find the running closure in an own data
+slot. Check the module, stack space and fuel before skipping any calls. Leave the
+last fuel unit to ordinary execution so it can pause at the original call site.
+
+Build at most 256 leaves, then write parents in level order using the child stride.
+Every record and small-integer array gets distinct storage. Only immutable strings
+can be shared. Exclude external left operands that can append in place. If a probe
+allocated strings before a miss, invalidate the weak concatenation cache before
+restoring the nursery cursor. The reserved range needs no collection or calls
+during initialization. Return the root only when complete.
+
 ### Tiled numeric stencils
 
 [The grid emitter](../crates/ibex-aot/src/loop_opt_grid.rs) recognizes a pair of ascending inclusive loops over ordinary packed doubles. The row, height, width and pitch must be positive exact integers through 2³¹−1. The pitch must accommodate the interior width and both border columns. Prove the bottom neighbour of the last column in 64 bits against each logical and storage length. Check every scalar, require a writable destination and exclude shared destination storage and typed views. Inputs may alias each other.
