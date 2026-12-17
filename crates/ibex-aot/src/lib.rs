@@ -15,6 +15,7 @@ pub mod fast_leaf;
 pub mod leaf_cache;
 mod leaf_link;
 mod literal;
+mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
 mod loop_opt_grid;
@@ -110,6 +111,7 @@ struct PreparedModule<'a> {
     nf: u32,
     compiled: Vec<bool>,
     analyses: Vec<Option<analyze::FuncAnalysis>>,
+    method_targets: method_targets::MethodTargets,
     inline_leaves: Vec<u32>,
     dispatch_leaves: Vec<u32>,
     dispatch_leaf_set: std::collections::BTreeSet<u32>,
@@ -268,12 +270,14 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
         }
     }
     let upval_fn_hints = emit::infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
+    let method_targets = method_targets::MethodTargets::infer(&view, &analyses);
     Ok(PreparedModule {
         view,
         hash,
         nf,
         compiled,
         analyses,
+        method_targets,
         inline_leaves,
         dispatch_leaves,
         dispatch_leaf_set,

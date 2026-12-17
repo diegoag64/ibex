@@ -9,6 +9,8 @@ mod record_loop;
 mod fields;
 #[path = "loop_opt_indexed.rs"]
 mod indexed;
+#[path = "method_loop.rs"]
+mod method_loop;
 use record_loop::emit_rows;
 use std::fmt::Write;
 
@@ -24,6 +26,12 @@ pub(crate) struct Chunk {
     pub kind: &'static str,
     pub code: String,
     pub misses: Vec<usize>,
+    pub action: Option<Action>,
+}
+
+pub(crate) struct Action {
+    pub pc: usize,
+    pub targets: Vec<u32>,
 }
 
 // Keep reporting and emission on exactly the same eligibility rules and expansion cap.
@@ -49,6 +57,7 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
                 LoadCell { .. } | JLess { .. } | JLessN { .. } | Le { .. } | Lt { .. }
                 | Ge { .. } | Gt { .. } => ("indexed_array", indexed::emit(&ctx, top)?),
                 _ if !cached => return None,
+                CallProp0 { .. } => return method_loop::emit(&ctx, top),
                 GetById { .. } => return fields::plan(fa, top),
                 GetGlobalById { .. } => ("numeric_call_chain", emit_chain(&ctx, top)?),
                 GetLength { .. } | GetByVal { .. } => {
@@ -56,7 +65,7 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
                 }
                 _ => return None,
             };
-            Some(Chunk { pc, kind, code, misses: Vec::new() })
+            Some(Chunk { pc, kind, code, misses: Vec::new(), action: None })
         })
         .take(2)
         .collect()

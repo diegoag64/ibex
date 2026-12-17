@@ -5,6 +5,8 @@
 //! @ref LLP 0021.000#3-acceptance-criteria--verification-gates — numeric twins & call-leaf loop tests
 //! @ref LLP 0021.003#3-acceptance-criteria--verification-gates — optimize_size binary test
 
+#[path = "aot_direct_call/collection.rs"]
+mod collection;
 #[path = "aot_direct_call/closure_guard.rs"]
 mod closure_guard;
 #[path = "aot_direct_call/proxy_calls.rs"]
