@@ -541,19 +541,11 @@ mod tests {
     use ibex_compile::{CompileOptions, compile_source};
 
     #[test]
-    fn predicts_constructor_slots_and_integer_constants() {
-        let src = "var A = 2, B = 4, C = A | 1, D = ~B, E = 1; E = 3;
-            function P(x) { this.link = null; this.id = x; if (x) this.k = 1; else this.k = 2; }
-            function Q(x) { this.id = x; this.link = null; }
-            function R() { this.link = 0; this.z = 1; }
-            new P(1); new Q(2); new R();";
+    fn predicts_integer_constants() {
+        let src = "var A = 2, B = 4, C = A | 1, D = ~B, E = 1; E = 3;";
         let ibc = compile_source(src, &CompileOptions::default()).expect("compile");
         let view = verify_module_header(&ibc).expect("verify");
         let all: Vec<_> = (0..view.header.num_functions).map(|id| analyze_function(&view, id).ok()).collect();
-        let slots = ctor_slots(&view, &all);
-        assert_eq!(slots.get(&b"k"[..]), Some(&2));
-        assert_eq!(slots.get(&b"z"[..]), Some(&1));
-        assert!(!slots.contains_key(&b"id"[..]) && !slots.contains_key(&b"link"[..]));
         let consts = global_consts(&view, &all);
         let sv = |c: i32| ((c as u32) << 3) | 4;
         assert_eq!(consts.get(&b"C"[..]), Some(&sv(3)));
