@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, the ARM64 JIT used **24.23% less CPU time on DeltaBlue** and 7.39% less across eight fixed workloads than [4b7cc3e0](https://github.com/expo/ibex/commit/4b7cc3e0e686c3dbef1bc3d98e2acfc40a66f44f). [M6 scores, application times and checks](#inline-collection-reads-on-three-m6-minis)
+
 On December 17, 2026, the ARM64 JIT used **12.61% less CPU time on EarleyBoyer** and **7.29% less on Richards** than [98ef882a](https://github.com/expo/ibex/commit/98ef882ad7d47b41afb5df3e0a4c59b28dcb9420) for the same work. [M6 scores, application times and tradeoffs](#compiled-record-methods-on-three-m6-minis)
 
 On December 17, 2026, Ibex with JIT on ARM64 macOS used **5.61% less CPU time on React DOM** and 0.90% less across all 13 applications than [0184e922](https://github.com/expo/ibex/commit/0184e922d8a850bde4717ec907c3f1bd385f625a). [Full results against Bun 1.4.5 and Node 26.15.1](#shared-arm64-interpreter-paths-on-three-m6-minis)
@@ -2251,3 +2253,100 @@ Across 5,400 generated cases, the interpreter, both Ibex JIT builds, Bun and Nod
 Each mini passed 245 VM tests and 153 SSA tests with JIT, both normally and under GC stress, plus 196 VM tests without JIT, 49 SSA tests without default features and ten end-to-end tests. F also passed 83 conformance tests, five real-library tests and 107 core Test262 cases with and without JIT. Conformance and real-library tests passed under GC stress too. Linux x86-64 passed 246 VM tests with JIT, 196 without, 874 SSA tests and eleven end-to-end tests. Clippy and the dispatch opcode length and label check passed on all four machines.
 
 [Paired samples, engine comparisons, profiles and hashes in arm64RecordMethods](results-js-engines-m6-jit.json)
+
+## Inline collection reads on three M6 minis
+
+[Ibex ff961025](https://github.com/expo/ibex/commit/ff961025d0575a86cd4cd3dcc388c44784afb335) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/) on **2 of 8** V8-v7 scores, **4 of 13** application execution times and **6 of 13** whole-process timings.
+
+In DeltaBlue, one hot loop repeatedly asks a collection for its size and an element. Both requests go through a second object. The ARM64 JIT now reads the underlying array directly when the methods, object layouts and array storage match its assumptions. It checks the live length and storage on each access. A callback can shorten the array or replace it entirely. Another loop can now compare the returned object by identity. If the comparison needs JavaScript coercion, the interpreter resumes at the comparison without repeating the read.
+
+### V8-v7 scores with inline collection reads
+
+Higher scores are faster. Bold Ibex values beat both peers. The last column compares Ibex process CPU time with [4b7cc3e0](https://github.com/expo/ibex/commit/4b7cc3e0e686c3dbef1bc3d98e2acfc40a66f44f) on fixed iteration counts, measured separately from the scoring runs. Negative values mean less CPU time. Each score is the median of nine trials per engine, three per mini with rotating engine order.
+
+The DeltaBlue score rose from 9,323 in the previous run to 12,490. Node still scored 18.0 times as high.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 6,898 | 103,400 | 90,331 | −2.025% |
+| DeltaBlue | 12,490 | 155,100 | 225,376 | −24.23% |
+| Crypto | 31,389 | 168,923 | 121,121 | −0.099% |
+| RayTrace | 31,968 | 355,417 | 246,786 | −0.82% |
+| EarleyBoyer | 24,536 | 176,704 | 213,074 | −2.84% |
+| RegExp | **49,375** | 44,776 | 28,849 | −0.056% |
+| Splay | 26,762 | 72,092 | 48,577 | −0.245% |
+| NavierStokes | **105,852** | 76,350 | 89,248 | −0.023% |
+| Score | 27,139 | 119,413 | 105,670 | — |
+
+### Application timings with inline collection reads
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.292** | 9.894 | 28.423 | −0.27% |
+| react-dom-ssr | 16 | 10 | 12 | 20.386 | 19.113 | 35.811 | −0.42% |
+| edge-api-hono | **2** | 3 | 3 | **4.335** | 9.003 | 22.621 | −0.084% |
+| graphql-engine | 21 | 15 | 14 | 25.561 | 25.334 | 39.562 | −0.17% |
+| search-etl-minisearch | 23 | 15 | 19.5 | 24.678 | 20.965 | 40.728 | −0.52% |
+| css-linter-postcss | 15 | 7 | 7 | 17.482 | 13.811 | 28.678 | −0.28% |
+| prettier-format-js | 52 | 30 | 28 | 58.693 | 42.128 | 54.924 | −0.30% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.615** | 7.217 | 21.735 | −0.36% |
+| protocols-msgpack-xml-csv | 28 | 13 | 15 | 31.697 | 20.017 | 36.421 | −0.14% |
+| spatial-delaunay-rbush | 20 | 9 | 11 | 21.856 | 14.928 | 30.538 | −0.12% |
+| exact3-shop-page | **0.154** | 0.157 | 0.233 | **4.063** | 8.08 | 22.978 | −0.74% |
+| server-access-log | **0.327** | 0.337 | 0.541 | **6.325** | 10.121 | 26.85 | −0.23% |
+| server-position-feed | **0.523** | 0.541 | 0.605 | **8.097** | 11.972 | 27.212 | −0.20% |
+
+For applications, we report the median of the three machines' medians. Each mini took 48 samples per standalone application. For the other three applications we ran 36 samples and repeated with 72 in a different engine order. Each such sample ran two warmups and eight timed iterations in a fresh process.
+
+| Execution time in ms, Ibex / Bun / Node | 36 samples | 72 samples |
+| --- | ---: | ---: |
+| exact3-shop-page | 0.154 / 0.157 / 0.233 | 0.155 / 0.157 / 0.233 |
+| server-access-log | 0.327 / 0.337 / 0.541 | 0.331 / 0.338 / 0.534 |
+| server-position-feed | 0.523 / 0.541 / 0.605 | 0.524 / 0.540 / 0.603 |
+
+Ibex led on these three applications on each mini at both sample counts. The shop page was closest. Its median lead over Bun narrowed from 0.003 to 0.002 ms in the repeat. Hono was the only standalone application faster than both engines in execution time.
+
+### CPU cost of collection reads and layout checks
+
+We ran 48 matched pairs per application and eight per fixed workload on each mini. Both executables ran the same bytecode. We shuffled workloads and balanced which binary ran first. All 4,128 launches matched the expected output and fuel. Intervals use 4,000 bootstrap resamples of complete rounds. Each total compares the sum of process CPU times within a round.
+
+| Measurement | Median CPU change from control (95% interval) |
+| --- | ---: |
+| DeltaBlue | −24.23% (−24.46% to −24.06%) |
+| EarleyBoyer | −2.84% (−2.97% to −2.71%) |
+| Richards | −2.025% (−2.09% to −1.82%) |
+| RayTrace | −0.82% (−1.10% to −0.44%) |
+| Eight fixed workloads | −7.39% (−7.42% to −7.31%) |
+| Shop page | −0.74% (−1.02% to −0.25%) |
+| React DOM | −0.42% (−0.61% to −0.30%) |
+| All 13 applications | −0.28% (−0.31% to −0.23%) |
+
+Median CPU time on the fixed DeltaBlue workload fell from 1,708 to 1,295 ms. The median CPU reductions on DeltaBlue were 24.23% on D, 24.21% on E and 24.23% on F. The application CPU reduction was small. All 13 median changes favored the new build, but the intervals for Hono, protocols and the access log include zero. The shop page used 1.02% less time inside the application.
+
+### Which changes helped
+
+In the [previous experiment](#compiled-record-methods-on-three-m6-minis), forcing DeltaBlue function 92 to compile left three method calls in its loop and cost CPU time. In the first round here, adding support for arrays of tagged values alone changed DeltaBlue CPU time by −0.046% on F. Inlining the two levels of calls saved 20.72% on D. Adding direct collection reads and identity tests in the next round saved 23.79% on D, both relative to control.
+
+We then compared four builds on all three minis. Each mini ran four rounds per fixed input and 20 per application, rotating all four binaries through every position. Each percentage compares with the control in the same round. The four fixed inputs were DeltaBlue, EarleyBoyer, RayTrace and Richards.
+
+| Variant | DeltaBlue | EarleyBoyer | Richards | Four fixed inputs | All applications |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inline collection reads | −24.105% | −0.045% | −1.03% | −7.745% | −0.175% |
+| Collection reads plus shorter field reads | −24.81% | −1.605% | −1.23% | −8.88% | −0.20% |
+| Collection reads plus shorter shape checks | −24.26% | −2.79% | −2.12% | −9.03% | −0.24% |
+
+Among these variants, shorter field reads gave the lowest DeltaBlue CPU time. Shorter shape checks gave the lowest total across the four inputs and saved more on Richards and EarleyBoyer. We kept the shape checks. Combining both changes in an earlier trial on F cost 13.51% on React DOM and 2.49% across applications. We rebuilt the chosen variant after adding tests, naming a scratch register explicitly and documenting the guards. The paired measurements and engine comparisons above use that final build.
+
+In separate runs with compilation logging, DeltaBlue gained two compiled functions. Function 92 now has one method call left in the loop. Its two inlined queries each charge fuel for two method entries. Function 87 uses a guarded identity comparison. Disabling direct collection reads removed function 87 from the compiled set. Disabling all collection inlining removed both additions. The other 20 workloads showed no change in which functions compiled in these diagnostic runs.
+
+### Verification on ARM64 and x86-64
+
+We applied the six changed compiler sources from ff961025 to 4b7cc3e0 for the comparison. The three minis independently produced identical binaries. The selected executable grew by 16,512 bytes. The control matched the previous run's selected executable by SHA-256. We used Node 26.15.1 for staging and comparison. All ten standalone JavaScript bundles matched the prior run.
+
+Across 5,400 generated cases, the interpreter, both Ibex JIT builds, Bun and Node produced identical output. All Ibex modes agreed on fuel. Cases included sparse arrays, callbacks that replace or truncate storage, throwing getters, prototype changes, coercion and frozen objects. ARM64 tests also check pause points under several fuel budgets.
+
+Each mini passed 245 VM tests and 156 SSA tests with JIT, both normally and under GC stress, plus 196 VM tests without JIT, 49 SSA tests without default features and ten end-to-end tests. F also passed 83 conformance tests, five real-library tests and 107 core Test262 cases with and without JIT. Conformance and real-library tests passed under GC stress too. Linux x86-64 passed 246 VM tests with JIT, 196 without, 874 SSA tests and eleven end-to-end tests. After pulling b7d61f2f for packaged AOT promise jobs, we repeated the Linux checks on the merged sources. Both VM suites gained one passing test. Clippy and the dispatch opcode length and label check passed on all four machines.
+
+[Paired samples, engine comparisons, compilation summaries and hashes in arm64CollectionReads](results-js-engines-m6-jit.json)
