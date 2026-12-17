@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-The latest four-platform comparison includes Map and Set compaction and counts how many applications reach 1.67×. [Current main and array append measurements](#array-append-and-the-map-and-set-compaction-release)
+The latest four-platform comparison covers the Unicode and source-loader changes and counts how many applications reach 1.67×. [Current release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
 We compared the original interpreter at `e4126815`, the December 17 control at `776e0640`, and the symbol and capability capture decoder at `6ae5a332`. Each platform ran the same 13 applications for 16 paired rounds. The original used bytecode from its own compiler. The two control modes and the capture build used identical bytecode from the current compiler. A ratio of 1.67× means 67% more throughput, or about 40% less elapsed time.
 
@@ -182,6 +182,19 @@ On the Pixel 10a, the retrained early-load and combined-check builds measured 0.
 Across 13 apps, the JIT-less interpreter entered 866,718,091 instructions in one complete run per app, including startup and warmup. Two consecutive narrow named property reads accounted for 2.59% of dispatches when each app received equal weight. The share was 9.75% in the shop workload and 6.27% in the access log workload. Each pair counts once at its second instruction. Sequences can overlap.
 
 A second build inspected the receivers and inline caches at all 14,485,705 such pairs. Both reads were ordinary own data in the first cached shape in 7,968,370 pairs. Of those, 3,943,420 read from the same receiver, 1,331,968 used the first result as the second receiver, and 2,692,982 read an independent receiver with a different value. Both builds agreed on the pair counts for each app and matched every expected output and fuel total. Timing these paths separately tests whether avoiding the second dispatch saves time on the applications that use it.
+
+### Release comparison after the Unicode and source-loader changes
+
+The JIT-less interpreter and compiler were rebuilt at `09376194`. The original and current releases each ran bytecode from their own compiler on the same 13 JavaScript programs. Separate paired runs used normal Android scheduling, macOS on M6 D and the iOS 27.3 Simulator on M6 E. Each application received equal weight. Intervals resample the 12 complete paired rounds.
+
+| Platform | Current vs. original | Current vs. previous release | Apps at or above 1.67× |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1.434× (1.423–1.448) | 0.997× (0.989–1.005) | 2/13 |
+| Pixel 5 | 1.645× (1.536–1.739) | 1.011× (0.933–1.097) | 4/13 |
+| macOS M6 D | 1.546× (1.542–1.549) | 1.001× (0.998–1.003) | 3/13 |
+| iOS 27.3 Simulator M6 E | 1.547× (1.517–1.586) | 1.011× (0.990–1.031) | 4/13 |
+
+All 13 current bytecode files matched the previous release byte for byte. The 1,872 scored processes checked warmup, iteration count, each measured answer and repeatable fuel.
 
 ## Confirmation after the RegExp and classic-script changes
 
