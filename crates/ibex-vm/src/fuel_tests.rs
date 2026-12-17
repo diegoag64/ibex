@@ -285,6 +285,11 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
         read(s, cap, obj, s, cap, obj, s)();
         if (a !== s || b !== cap || c !== obj || d !== s ||
             e !== cap || f !== obj || g !== s) throw 1;
+        // @ref LLP 0001#3.1 — sign-extend both ends of the compact integer
+        // range in the same group as a pointer, then decode a boxed tail.
+        read(-268435456, obj, 268435455, -1, -0, 268435456, obj)();
+        if (a !== -268435456 || b !== obj || c !== 268435455 || d !== -1 ||
+            !Object.is(e, -0) || f !== 268435456 || g !== obj) throw 2;
         // A small integer and boxed number exercise the mixed capture fallback.
         read(cap, s, s, cap, s, -7, 0.125)();
         "#,
