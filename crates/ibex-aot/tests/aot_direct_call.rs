@@ -718,7 +718,6 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
     let view = ibex_bc::verify_module_header(&ibc).unwrap();
     let fa = ibex_aot::analyze::analyze_function(&view, 1).unwrap();
     let hints = ibex_aot::emit::ModuleCallHints {
-        graph_roots: Default::default(),
         compiled_fns: &Default::default(),
         dispatch_leaf_set: &Default::default(),
         dispatch_ctor_set: &Default::default(),
