@@ -716,6 +716,14 @@ fn string_key_filters_resume_at_tombstones_and_accessors() {
         print(find(map,'ab','abc',3), find(map,'none','',8));
         print(1 / find(map,'a','',-0), find(map,'a','',NaN));
     "#;
+    let exhaust = r#"
+        const keys = new Map([['aa',1],['bb',2],['ccc',3],['dddd',4]]);
+        print(find(keys,'zz','',9), find(keys,'zd','',9));
+        keys.delete('bb');
+        print(find(keys,'zc','',9), find(keys,'z','',9));
+        keys.delete('dddd');
+        print(find(keys,'d','',9), find(new Map(),'a','',9));
+    "#;
     let ascii_edges = r#"
         const edges = new Map([['A',1],['\x00zero',2],['\x7flast',3],['é',4]]);
         print(find(edges,'\x00','',8), find(edges,'z\x7f','',7));
@@ -745,36 +753,49 @@ fn string_key_filters_resume_at_tombstones_and_accessors() {
         Map.prototype.keys = function() { ++reads; return ["ab"]; };
         print(find(map,"a","",5),reads);
     "#;
-    let deleted = r#"
+    let deleted = |count| {
+        format!(
+            r#"
         map.clear();
         for (let i=0; i<75; ++i) map.set(String(i),1);
         map.set('hello',null);
-        for (let i=0; i<70; ++i) map.delete(String(i));
+        for (let i=0; i<{count}; ++i) map.delete(String(i));
         print(find(map,'hello','',9));
-    "#;
+    "#
+        )
+    };
+    let run = |case: &str, step, jit, stress| {
+        let program = format!("{source}{case}");
+        super::tests::run_mode(&program, step, jit, stress, |op| {
+            matches!(op, Op::IterNext { .. })
+        })
+    };
     // Keep each case short enough that stress-mode allocation exits cannot
     // retire the entry before run_mode checks its installation.
     let compare = |case: &str, step| {
-        let program = format!("{source}{case}");
-        let run = |jit, stress| {
-            super::tests::run_mode(&program, step, jit, stress, |op| {
-                matches!(op, Op::IterNext { .. })
-            })
-        };
-        let expected = run(false, false);
+        let expected = run(case, step, false, false);
         for stress in [true, false] {
-            assert_eq!(expected, run(true, stress));
+            assert_eq!(expected, run(case, step, true, stress));
         }
     };
     for step in [1, 7, 17, u64::MAX] {
         compare(values, step);
+        compare(exhaust, step);
         compare(ascii_edges, step);
         compare(objects, step);
         compare(methods, step);
     }
     // A long run of deleted entries uses the VM's metered slow path.
     // Give that operation enough fuel to complete in a single slice.
-    compare(deleted, u64::MAX);
+    compare(&deleted(70), u64::MAX);
+    compare(&deleted(65), u64::MAX);
+    // At exactly 64, GC stress forces both tiers through the Rust iterator,
+    // which charges four ticks for a complete block of skipped entries.
+    let boundary = deleted(64);
+    for stress in [false, true] {
+        let expected = run(&boundary, u64::MAX, false, stress);
+        assert_eq!(expected, run(&boundary, u64::MAX, true, stress));
+    }
 }
 
 #[test]

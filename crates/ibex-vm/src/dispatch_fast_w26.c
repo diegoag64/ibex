@@ -743,39 +743,40 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
     memcpy(&len, ent + OFF_SVA_LEN, 4);
     if (len > cap) return 0;
     const uint32_t *slots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
-    uint32_t cursor = sl[1] >> 3;
+    const uint32_t start = sl[1] >> 3, end = len >> 1;
+    if (start >= end || end > 0x0fffffffu) return 0;
+    const uint32_t *limit = slots + end * 2u;
+    const uint32_t *cursor = slots + start * 2u;
     uint32_t budget = vm->fuel_budget_left;
-    uint32_t last = 0;
     uint32_t value = 0;
-    /* The body has no calls or safepoints and cannot read its own outputs.
-     * Publish the last completed step once. Leave the next key, including
-     * any preceding tombstones, to the raw iterator if it needs dispatch. */
-    while (cursor < (len >> 1) && budget > 1u) {
-        uint32_t i = cursor;
-        while (__builtin_expect(slots[i * 2u] == SV_EMPTY, 0)) {
-            if (++i - cursor > 64u || i >= (len >> 1)) goto finish;
+    /* Probe successive key slots. Only a completed character read commits
+     * the cursor, including any preceding run of at most 64 tombstones. */
+    for (const uint32_t *p = cursor; p < limit && budget > 1u; p += 2) {
+        uint32_t sv = *p;
+        if (__builtin_expect((sv & STAG_MASK) != STAG_STRING, 0)) {
+            if (sv != SV_EMPTY || p - cursor >= 2 * 64) break;
+            continue;
         }
-        uint32_t sv = slots[i * 2u];
         uint32_t candidate;
-        if (i >= 0x0fffffffu || (sv & STAG_MASK) != STAG_STRING ||
-            !jit_cached_offset(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
-        cursor = i + 1u;
-        last = sv;
+        if (!jit_cached_offset(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
+        cursor = p + 2;
         value = candidate;
         if (candidate == wanted) break;
         --budget;
     }
-finish:
-    if (!last) return 0;
-    sl[1] = (cursor << 3) | STAG_SMI;
+    /* Every cached offset is nonzero. No call, write or safepoint separates
+     * the final successful probe and this read of the same key. */
+    if (!value) return 0;
+    uint32_t slot = (uint32_t)(cursor - slots) - 2u;
+    sl[1] = (((slot >> 1) + 1u) << 3) | STAG_SMI;
     vm->fuel_budget_left = budget;
-    regs[dst] = PTAG_STRING | (last & ~STAG_MASK);
+    regs[dst] = PTAG_STRING | (slots[slot] & ~STAG_MASK);
     regs[copy] = regs[dst];
     regs[left] = PTAG_STRING | wanted;
     regs[right] = PTAG_STRING | value;
     if (value != wanted) return 0;
     regs[done] = ETAG_FALSE;
-    vm->map_key_slot = (cursor - 1u) * 2u;
+    vm->map_key_slot = slot;
     return 1;
 }
 
