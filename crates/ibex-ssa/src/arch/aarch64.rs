@@ -37,6 +37,7 @@ mod exit;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod slot;
 mod typed;
+mod math;
 
 pub(crate) fn packed_doubles() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -996,28 +997,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.buf.bind(lbl_done);
                 self.store_gp(dst, X_SCR0);
             }
-            HirOp::F64Bin { op, a: va, b: vb } => {
-                self.load_fp(D_SCR0, *va);
-                self.load_fp(D_SCR1, *vb);
-                match op {
-                    NumBinOp::Add => Arm64Asm::new(&mut self.buf).fadd_d(D_SCR0, D_SCR0, D_SCR1),
-                    NumBinOp::Sub => Arm64Asm::new(&mut self.buf).fsub_d(D_SCR0, D_SCR0, D_SCR1),
-                    NumBinOp::Mul => Arm64Asm::new(&mut self.buf).fmul_d(D_SCR0, D_SCR0, D_SCR1),
-                    NumBinOp::Div => Arm64Asm::new(&mut self.buf).fdiv_d(D_SCR0, D_SCR0, D_SCR1),
-                    NumBinOp::Mod => {
-                        {
-                            let mut a = Arm64Asm::new(&mut self.buf);
-                            a.mov_x(0, X_VM);
-                            a.mov_imm64(1, 4);
-                            a.fmov_x_d(2, D_SCR0);
-                            a.fmov_x_d(3, D_SCR1);
-                        }
-                        self.emit_call_helper(JitHelperId::SlowNumBinop);
-                        Arm64Asm::new(&mut self.buf).fmov_d_x(D_SCR0, 0);
-                    }
-                }
-                self.store_fp(dst, D_SCR0);
-            }
+            HirOp::F64Bin { op, a, b } => self.float_binary(dst, *op, *a, *b),
             HirOp::F64Neg(v) => {
                 self.load_fp(D_SCR0, *v);
                 Arm64Asm::new(&mut self.buf).fneg_d(D_SCR0, D_SCR0);
