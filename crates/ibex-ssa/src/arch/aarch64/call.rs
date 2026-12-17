@@ -74,6 +74,137 @@ impl Arm64Emitter<'_> {
         self.buf.set_section(Section::Hot);
     }
 
+    // @ref LLP 0032.002#2.2 — no safepoint between reading the live entry and
+    // publishing the initialized child. X9 still holds the module, X10 the
+    // checked depth and X11 the closure address after staging at most two args.
+    fn enter_installed(&mut self, pc: u32, next: u32, dst: u8, argc: u32, slow: Label) {
+        const FID: u32 = 3;
+        const REGS: u32 = 4;
+        const BASE: u32 = 7;
+        const META: u32 = 8;
+        const ENTRY: u32 = X_SCR2;
+        const FUNCS: u32 = 12;
+        const END: u32 = 13;
+        const CHILD: u32 = 14;
+        const FUEL: u32 = 15;
+        const {
+            assert!(FP_OFF_NUM_REGS == FP_OFF_FN_ID + 4);
+            assert!(FP_OFF_DST_REG == FP_OFF_FN_ID + 6);
+            assert!(FP_OFF_CALL_LEN == FP_OFF_FN_ID + 7);
+        }
+        let mut a = Arm64Asm::new(&mut self.buf);
+        // Keep X0 and X1 (arguments), X5 and X6 (callee and receiver)
+        // untouched until no check can return to the compact helper.
+        a.ldr_w(FID, X_SCR2, 4);
+        a.ldr_w(REGS, X_VM, VM_OFF_NUM_FUNCS as u32);
+        a.cmp_w(FID, REGS);
+        a.b_cond(ArmCond::Cs, slow);
+        a.ldr_x(ENTRY, X_VM, VM_OFF_JIT_FNS as u32);
+        a.cmp_x(ENTRY, X_ZR);
+        a.b_cond(ArmCond::Eq, slow);
+        a.add_x_lsl(ENTRY, ENTRY, FID, 3);
+        a.ldr_x(ENTRY, ENTRY, 0);
+        a.cmp_x(ENTRY, X_ZR);
+        a.b_cond(ArmCond::Eq, slow);
+        a.ldr_x(FUNCS, X_VM, VM_OFF_FUNCS as u32);
+        a.mov_imm64(REGS, SIZE_FUNC_EXEC_META as u64);
+        a.madd_x(META, FID, REGS, FUNCS);
+        a.ldr_x(REGS, META, FM_OFF_CODE as u32);
+        a.cmp_x(REGS, X_ZR);
+        a.b_cond(ArmCond::Eq, slow);
+        a.ldr_x(REGS, META, FM_OFF_AOT_FN as u32);
+        a.cmp_x(REGS, X_ZR);
+        a.b_cond(ArmCond::Ne, slow);
+        a.ldrh_w(REGS, META, FM_OFF_FLAGS as u32);
+        a.mov_imm64(2, u64::from(C_FUNC_FLAG_CLASS_CTOR));
+        a.and_w(REGS, REGS, 2);
+        a.cbnz_w(REGS, slow);
+        a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+        a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
+        a.b_cond(ArmCond::Cs, slow);
+        a.ldr_w(FUEL, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.cmp_w_imm(FUEL, 1);
+        a.b_cond(ArmCond::Ls, slow);
+        a.add_x_imm(CHILD, X_FP, SIZE_CALL_FRAME as u32);
+        a.ldr_x(2, X_VM, VM_OFF_FRAMES_END as u32);
+        a.cmp_x(CHILD, 2);
+        a.b_cond(ArmCond::Cs, slow);
+        const COUNT: u32 = META;
+        a.ldrh_w(COUNT, META, FM_OFF_NUM_REGS as u32);
+        if argc != 0 {
+            a.cmp_w_imm(COUNT, argc);
+            a.b_cond(ArmCond::Cc, slow);
+        }
+        a.ldr_x(REGS, X_FP, FP_OFF_REGS as u32);
+        a.ldrh_w(2, X_FP, FP_OFF_NUM_REGS as u32);
+        a.add_x_lsl(BASE, REGS, 2, 3);
+        a.add_x_lsl(END, BASE, COUNT, 3);
+        a.ldr_x(2, X_VM, VM_OFF_REG_STACK_END as u32);
+        a.cmp_x(END, 2);
+        a.b_cond(ArmCond::Hi, slow);
+
+        // Excess actual arguments use the compact helper. Initialize every
+        // remaining slot, including missing parameters scanned by the GC.
+        for i in 0..argc {
+            a.str_x(i, BASE, i * 8);
+        }
+        let fill = a.buf.new_label();
+        let filled = a.buf.new_label();
+        a.add_x_imm(2, BASE, argc * 8);
+        a.cmp_x(2, END);
+        a.b_cond(ArmCond::Eq, filled);
+        a.mov_imm64(0, VAL_ETAG_UNDEFINED);
+        a.buf.bind(fill);
+        a.str_x(0, 2, 0);
+        a.add_x_imm(2, 2, 8);
+        a.cmp_x(2, END);
+        a.b_cond(ArmCond::Cc, fill);
+        a.buf.bind(filled);
+
+        // Match compact_call_frame, including a zero call_len and the
+        // post-call continuation. cur_ip still identifies the call itself.
+        a.mov_imm64(2, u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64);
+        a.add_x(FUNCS, FUNCS, 2);
+        a.ldr_x(0, FUNCS, FM_OFF_CODE as u32);
+        a.ldr_x(1, FUNCS, FM_OFF_ICS as u32);
+        a.mov_imm64(2, u64::from(next));
+        a.add_x(2, 0, 2);
+        a.str_x(2, CHILD, FP_OFF_SAVED_IP as u32);
+        a.str_x(REGS, CHILD, FP_OFF_SAVED_REGS as u32);
+        a.str_x(1, CHILD, FP_OFF_SAVED_ICS as u32);
+        a.str_x(BASE, CHILD, FP_OFF_REGS as u32);
+        a.str_x(5, CHILD, FP_OFF_CLOSURE as u32);
+        a.str_x(6, CHILD, FP_OFF_THIS_VAL as u32);
+        a.add_x_lsl(FID, FID, COUNT, 32);
+        a.movk_x(FID, u16::from(dst), 48);
+        a.str_x(FID, CHILD, FP_OFF_FN_ID as u32);
+        a.mov_imm64(2, u64::from(argc));
+        a.str_w(2, CHILD, FP_OFF_ARGC as u32);
+        a.str_w(X_SCR0, CHILD, FP_OFF_MOD_ID as u32);
+        a.mov_imm64(2, u64::from(pc));
+        a.add_x(0, 0, 2);
+        a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
+        a.str_x(CHILD, X_VM, VM_OFF_FP as u32);
+        a.sub_w_imm(FUEL, FUEL, 1);
+        a.str_w(FUEL, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.add_x_imm(X_SCR1, X_SCR1, 1);
+        a.str_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, CHILD);
+        a.add_x_imm(2, X_SP, 24);
+        a.blr(ENTRY);
+        a.ldr_x(X_CAGE, X_VM, VM_OFF_CAGE_BASE as u32);
+        a.ldr_w(1, X_VM, VM_OFF_JIT_DEPTH as u32);
+        a.sub_w_imm(1, 1, 1);
+        a.str_w(1, X_VM, VM_OFF_JIT_DEPTH as u32);
+        let paused = a.buf.new_label();
+        // A paused child retains its continuation and the current frame.
+        a.cmp_w_imm(0, STATUS_BUDGET as u32);
+        a.b_cond(ArmCond::Eq, paused);
+        a.str_x(X_FP, X_VM, VM_OFF_FP as u32);
+        a.buf.bind(paused);
+    }
+
     fn compact_call(&mut self, inst: &crate::hir::HirInst, miss: Label) -> bool {
         let iterator_call = self.iterators && iteration::calls() && matches!(inst.op, HirOp::Call { .. });
         if (self.hir.has_exc_handlers && !iterator_call) || std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_some() {
@@ -167,6 +298,19 @@ impl Arm64Emitter<'_> {
         // and tagged arguments. Round up to preserve 16-byte alignment.
         let space = 32 + 16 * (args.len() as u32).div_ceil(2);
         a.sub_x_imm(X_SP, X_SP, space);
+        let direct = site.is_some()
+            && args.len() <= 2
+            && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none();
+        let done = a.buf.new_label();
+        if direct {
+            #[cfg(test)]
+            ENTRY_ARITIES.set(ENTRY_ARITIES.get() | (1 << args.len()));
+            let slow = a.buf.new_label();
+            self.enter_installed(bc_pc, post_pc, dst_bc_reg, args.len() as u32, slow);
+            self.buf.set_section(Section::Far);
+            self.buf.bind(slow);
+        }
+        let mut a = Arm64Asm::new(&mut self.buf);
         let argv = if this_val.is_some() { 7 } else { 6 };
         a.add_x_imm(argv, X_SP, 32);
         for (i, &reg) in ARGS[..args.len()].iter().enumerate() {
@@ -210,6 +354,11 @@ impl Arm64Emitter<'_> {
             }
         }
         let mut a = Arm64Asm::new(&mut self.buf);
+        if direct {
+            a.b(done);
+            a.buf.set_section(Section::Hot);
+        }
+        a.buf.bind(done);
         let failed = a.buf.new_label();
         a.cbnz_w(0, failed);
         a.ldr_x(X_SCR2, X_SP, 24);
@@ -259,6 +408,7 @@ thread_local! {
     pub(super) static TYPE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static CONSTRUCT_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static METHOD_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    pub(super) static ENTRY_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static CALL_ARITIES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
 }
 

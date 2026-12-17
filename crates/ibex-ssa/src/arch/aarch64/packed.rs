@@ -1023,6 +1023,7 @@ mod tests {
 
     #[test]
     fn compact_calls_reset_missing_arguments_on_return_throw_and_resume() {
+        call::ENTRY_ARITIES.set(0);
         let src = r#"
           function take(a,b,c) {
             var sum=b;
@@ -1066,8 +1067,33 @@ mod tests {
             assert_eq!(run(src, step, false), actual, "step {step}");
         }
         if expect_compiled {
+            if cfg!(target_os = "macos") && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none() {
+                assert_ne!(call::ENTRY_ARITIES.get() & (1 << 2), 0);
+            }
             let expected = (1 << 2) | (1 << 3);
             assert_eq!(call::CALL_ARITIES.get() & expected, expected);
+        }
+    }
+
+    #[test]
+    fn installed_calls_reload_the_target_and_keep_its_receiver_across_refills() {
+        let src = r#"
+          function A(n) { this.n=n; }
+          function B(n) { this.n=n; }
+          A.prototype.read=function(x) { return this.n+x; };
+          B.prototype.read=function(x) { return this.n-x; };
+          function twice(a,b,i) { return a.read(i)+b.read(i); }
+          var a=new A(3), b=new B(9), s=0;
+          for(var i=0;i<96;i++) {
+            if(i===41) a.read=b.read;
+            if(i===67) B.prototype.read=function(x) { if (x===85) throw this.n; return x*2; };
+            try { s+=twice(a,b,i); } catch(e) { s-=e; }
+          }
+          print(s,a.n,b.n);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            let actual = run_checked(src, step, true, |vm| assert_eq!(vm.state.jit_depth, 0));
+            assert_eq!(run(src, step, false), actual, "step {step}");
         }
     }
 
