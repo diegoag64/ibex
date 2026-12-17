@@ -6,6 +6,8 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 The latest four-platform comparison covers the Unicode and source-loader changes and counts how many applications reach 1.67×. [Current release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
+The suite-wide native-package comparison includes the bytecode fallback and per-app results on every target. [All 13 apps with held-out confirmation](#profile-guided-packages-across-all-13-apps)
+
 For the spatial workload, profiling a different point set and compiling the hot functions ahead of time increased throughput on both Android phones, macOS and iOS Simulator. [Integrated spatial package measurements and budgets](#integrated-native-spatial-packages-on-arm64)
 
 We compared the original interpreter at `e4126815`, the December 17 control at `776e0640`, and the symbol and capability capture decoder at `6ae5a332`. Each platform ran the same 13 applications for 16 paired rounds. The original used bytecode from its own compiler. The two control modes and the capture build used identical bytecode from the current compiler. A ratio of 1.67× means 67% more throughput, or about 40% less elapsed time.
@@ -368,6 +370,60 @@ A fresh compiler build reproduced the release bytecode for all 13 applications. 
 | iOS Simulator on M6 E | 1 MiB | 1.422× (1.371–1.485) | 1.469× (1.421–1.521) |
 
 Each package ran the original JavaScript and passed the output, iteration and fuel checks. Each ratio compares whole-application throughput on one device. No physical iPhone was timed.
+
+### Profile-guided packages across all 13 apps
+
+The selected mode reached the 1.67× suite target on Pixel 5. The 13 apps carry equal weight. Original Ibex is `e4126815`. Ordinary release bytecode and selected packages used identical current bytecode for each app.
+
+| Platform | Ordinary bytecode vs. original | Selected mode vs. original | Selected mode vs. ordinary bytecode | Apps ≥1.67× (ordinary → selected) |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 1.443× (1.428–1.459) | 1.516× (1.501–1.532) | 1.050× (1.039–1.061) | 2 → 2 of 13 |
+| Pixel 5 | 1.728× (1.670–1.791) | 1.768× (1.730–1.808) | 1.023× (0.982–1.066) | 6 → 5 of 13 |
+| macOS M6 D | 1.547× (1.542–1.552) | 1.644× (1.608–1.668) | 1.063× (1.039–1.078) | 3 → 3 of 13 |
+| iOS 27.3 Simulator on M6 E | 1.532× (1.516–1.549) | 1.631× (1.611–1.652) | 1.065× (1.055–1.072) | 4 → 4 of 13 |
+
+Each platform ran 12 paired full-suite confirmation rounds with a fresh random seed after its final selection changed. Parentheses give 95% paired round-bootstrap intervals. Each process warmed the app before timing. Every timed run matched the reference result sequence and the fuel count for its bytecode. The Android runs used physical phones with normal scheduling. The Apple runs used an M6 mini for macOS and a separate M6 mini for iOS Simulator.
+
+| Application vs. original | Pixel 10a | Pixel 5 | macOS M6 D | iOS 27.3 Simulator on M6 E |
+| --- | ---: | ---: | ---: | ---: |
+| exact3-shop-page | 1.259× | 1.723× | 1.429× | 1.423× |
+| server-access-log | 1.737× | 3.007× | 2.453× | 2.438× |
+| server-position-feed | 1.533× | 2.110× | 2.079× | 2.017× |
+| react-tsx-native | 1.434× | 1.549× | 1.517× | 1.538× |
+| edge-api-hono | 1.610× | 1.913× | 1.639× | 1.706× |
+| graphql-engine | 1.437× | 1.448× | 1.337× | 1.362× |
+| react-dom-ssr | 1.436× | 1.586× | 1.430× | 1.439× |
+| search-etl-minisearch | 1.492× | 1.512× | 1.457× | 1.434× |
+| css-linter-postcss | 1.360× | 1.266× | 1.409× | 1.407× |
+| prettier-format-js | 1.536× | 1.657× | 1.466× | 1.444× |
+| async-sse-pipeline | 2.552× | 3.888× | 3.146× | 2.877× |
+| protocols-msgpack-xml-csv | 1.218× | 1.351× | 1.310× | 1.312× |
+| spatial-delaunay-rbush | 1.448× | 1.329× | 1.496× | 1.464× |
+
+Apps reaching 1.67× on all four targets were async-sse-pipeline, server-access-log.
+
+#### Choosing the packages
+
+Each app trained on different input data and eight times as many iterations as the scored fixture. Node and Ibex matched on the complete training result sequence. We compared ordinary bytecode with two native candidates. The compact candidate took the eight source frames with the most exclusive profiling time and a 128 KiB text budget. The larger candidate used all profiled frames and a 1 MiB budget. The compiler measured generated function text on the build host. A source frame can map to more than one compiled function. The initial linked packages, including the VM and embedded bytecode, occupied 3.4–6.8 MiB each.
+
+Eight balanced screening rounds per app and platform selected a native package when its geometric mean gain over bytecode reached 2%. Six larger candidates returned the expected results with different fuel and fell back to their validated compact selections. The first three apps were screened before the async checkpoint fix. Every native build in the independent confirmations used the corrected runtime.
+
+For MiniSearch, PostCSS, GraphQL and the protocol app, we isolated native functions associated with the fuel differences. We re-emitted the remaining functions and checked them on the training and scored inputs. 4 revised selections passed both checks. Nine additional paired screening rounds per app compared those packages with the earlier selection. Each target kept a revised package when it gained at least 2%.
+
+#### Correctness changes
+
+A Hono package with zero functions compiled reported 906,498 fuel units before the async checkpoint fix. After the fix, a native Hono package matched all 3,802,139 fuel units and every expected result on all four targets.
+
+The original 50-function selection for MessagePack, XML and CSV reported 9,902,293 fuel units. With the same 50 functions and the C11 emitter fix for custom `.length` getters, the package matched the ordinary bytecode count of 10,316,433. Reselecting under the original 1 MiB cap admitted 47 functions. That package matched both the scored input and the alternate training input (72,875,542 fuel units). A 12-round protocol screen compared it with the previous choice on each target.
+
+| MessagePack, XML and CSV | Corrected full selection vs. previous choice | Kept for this target |
+| --- | ---: | --- |
+| Pixel 10a | 0.963× (0.959–0.967) | No |
+| Pixel 5 | 0.882× (0.858–0.908) | No |
+| macOS M6 D | 0.975× (0.961–0.998) | No |
+| iOS 27.3 Simulator on M6 E | 0.977× (0.938–1.027) | No |
+
+The three stages ran 5,984 timed processes. The archive includes input substitutions, exclusive profile weights, selected function IDs, package hashes, per-round timings and per-app intervals. [Raw benchmark records](results-jitless-arm-67-percent.json) · [Remaining fuel discrepancies](../issues/20261217-selective-c11-packages-can-report-different.md)
 
 ## Confirmation after the RegExp and classic-script changes
 
