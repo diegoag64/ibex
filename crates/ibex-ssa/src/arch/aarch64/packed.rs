@@ -185,6 +185,39 @@ mod tests {
     }
 
     #[test]
+    fn strict_equality_across_refills() {
+        let src = r#"
+          function compare(x,y) {
+            var n=0;
+            for(var i=0;i<2;++i) {
+              if (x===null) n+=1;
+              if (x!==undefined) n+=2;
+              if (false===x) n+=4;
+              if (x===0) n+=8;
+              if (x!==1) n+=16;
+              if (x===y) n+=32;
+              if (x!==y) n+=64;
+            }
+            return n;
+          }
+          for(var j=0;j<68;++j) compare(j,j+1);
+          var o={}, s=Symbol(), z=0/0;
+          print(compare(0,-0),compare(-0,0),compare(z,z),compare(1/0,1/0));
+          print(compare(null,null),compare(undefined,null),compare(null,0));
+          print(compare(false,false),compare(true,1),compare(0,false));
+          print(compare(o,o),compare(o,{}),compare(s,s),compare(s,Symbol()));
+          var str="hello";
+          print(compare(str+"!", "hello!"),compare(str, "hello!"),compare("0",0));
+          print(compare(0n,0),compare(1n,BigInt("1")),compare(1n,2n));
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            EQ_EMITTED.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        assert_eq!(EQ_EMITTED.get(), 3);
+    }
+
+    #[test]
     fn packed_values_and_exits_across_refills() {
         let src = r#"
           function copy(a,b,n) {

@@ -44,6 +44,11 @@ pub(crate) fn packed_doubles() -> bool {
         && *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_DOUBLES").is_none())
 }
 
+#[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+thread_local! {
+    static EQ_EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 struct Arm64Emitter<'a> {
     hir: &'a HirFunction,
     lir: &'a LirFunction,
@@ -285,6 +290,35 @@ impl<'a> Arm64Emitter<'a> {
             Loc::IntStack(s) => a.str_d(src, X_SP, 16 + (s as u32) * 8),
             Loc::RematUpval(_) | Loc::None => {}
         }
+    }
+
+    // @ref LLP 0032.003#2.2 — both tagged operands are live in x1 and x2.
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    fn direct_eq(&mut self, lhs: ValId, rhs: ValId, negate: bool) -> bool {
+        let ops = [&self.hir.inst(lhs).op, &self.hir.inst(rhs).op];
+        let mut a = Arm64Asm::new(&mut self.buf);
+        if ops.iter().any(|op| matches!(op,
+            HirOp::BoxBool(_) | HirOp::ConstTagged(
+                VAL_ETAG_NULL | VAL_ETAG_UNDEFINED | VAL_ETAG_EMPTY | VAL_ETAG_FALSE | VAL_ETAG_TRUE
+            )
+        )) {
+            // Each of these values has a unique bit pattern.
+            a.cmp_x(1, 2);
+            #[cfg(test)]
+            EQ_EMITTED.set(EQ_EMITTED.get() | 1);
+        } else if ops.iter().any(|op| matches!(op, HirOp::BoxF64(_))) {
+            // All non-number tags are NaNs. With one known number, FCMP
+            // also rejects mixed types and equates the two signed zeros.
+            a.fmov_d_x(D_SCR0, 1);
+            a.fmov_d_x(D_SCR1, 2);
+            a.fcmp_d(D_SCR0, D_SCR1);
+            #[cfg(test)]
+            EQ_EMITTED.set(EQ_EMITTED.get() | 2);
+        } else {
+            return false;
+        }
+        a.cset_w(0, if negate { ArmCond::Ne } else { ArmCond::Eq });
+        true
     }
 
     fn emit_call_helper(&mut self, id: JitHelperId) {
@@ -1271,6 +1305,11 @@ impl<'a> Arm64Emitter<'a> {
                 let is_neq = matches!(inst.op, HirOp::TaggedStrictNeq { .. });
                 self.load_gp(1, *va);
                 self.load_gp(2, *vb);
+                #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                if self.direct_eq(*va, *vb, is_neq) {
+                    self.store_gp(dst, 0);
+                    return Ok(());
+                }
                 Arm64Asm::new(&mut self.buf).mov_x(0, X_VM);
                 self.emit_call_helper(JitHelperId::SlowStrictEq);
                 if is_neq {
