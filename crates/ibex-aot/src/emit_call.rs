@@ -751,8 +751,7 @@ fn emit_compact_call_site(
     let site = call_site(pc, len, dst, argc);
     let skip_leaf_wrap = hint.is_some() && hint_leaf.is_none();
     if !ctx.compact_calls {
-        // Inline calls charge a bound function differently. This is what they do with native ones,
-        // which can pause, or read the position for a stack trace.
+        // Inline calls charge bound functions differently. Native ones can pause or read the position.
         let _ = write!(out, " vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
         let args = if argc == 0 { "NULL".to_owned() } else { format!("(const uint64_t[]){{ {} }}", arg_exprs.join(", ")) };
         let _ = write!(out, " int32_t _cst = ((_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN ? ibex_aot_call_fallback : ibex_aot_compact_call_noleaf)(vm, fp, _cv, _tv, {args}, {site}, &_cret); ");
