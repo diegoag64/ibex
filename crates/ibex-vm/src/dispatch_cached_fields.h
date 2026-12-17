@@ -125,12 +125,30 @@ IBEX_ALWAYS_INLINE uint32_t field_object(uint8_t *cage, uint32_t receiver, const
     return (sv & STAG_MASK) == STAG_OBJECT ? sv : 0;
 }
 
+/* @ref LLP 0007.019#2.2 — the comparison and the chosen arm have
+ * independent cache orders, but share the same live receiver header. */
+IBEX_ALWAYS_INLINE uint8_t *choice_slot(uint8_t *obj, uint64_t header, const Pic4 *pic) {
+    uint32_t shape = (uint32_t)(header >> 32);
+    const PicEntry *e = pic->entries;
+    if (e->shape_id != shape) {
+        if (e[1].shape_id == shape) e += 1;
+        else if (e[2].shape_id == shape) e += 2;
+        else if (e[3].shape_id == shape) e += 3;
+        else return NULL;
+    }
+    if ((e->kind_epoch & 0xffu) != PIC_OWN_INLINE || e->slot >= ((uint32_t)header >> 16)) return NULL;
+    return obj + OFF_OBJ_SLOTS + e->slot * 4u;
+}
+
 /* @ref LLP 0007.019#2.2 — the only equality here is between two
  * small integers. Any other input could require a coercion or a call. */
 IBEX_ALWAYS_INLINE int try_field_choice(
     const VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t receiver, uint64_t *out
 ) {
-    uint8_t *left = own_inline_slot(cage + receiver, ics);
+    uint64_t header;
+    memcpy(&header, cage + receiver, 8);
+    if ((uint8_t)header != CELL_OBJECT) return 0;
+    uint8_t *left = choice_slot(cage + receiver, header, ics);
     if (!left) return 0;
     uint32_t lhs, rhs, sv;
     memcpy(&lhs, left, 4);
@@ -142,11 +160,11 @@ IBEX_ALWAYS_INLINE int try_field_choice(
     if (!right) return 0;
     memcpy(&rhs, right, 4);
     if ((rhs & STAG_MASK) != STAG_SMI) return 0;
-    uint8_t *result = own_inline_slot(cage + receiver, ics + (lhs == rhs ? 3 : 4));
+    uint8_t *result = choice_slot(cage + receiver, header, ics + (lhs == rhs ? 3 : 4));
     if (!result) return 0;
     memcpy(&sv, result, 4);
     if (sv == SV_EMPTY) return 0;
-    *out = unpack_sv(cage, sv);
+    *out = (sv & STAG_MASK) == STAG_OBJECT ? PTAG_OBJECT | sv : unpack_sv(cage, sv);
     return 1;
 }
 
