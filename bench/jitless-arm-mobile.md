@@ -44,6 +44,23 @@ Both phones reported thermal status zero throughout these final repeats. Battery
 | Pixel 5 | 1.562× (1.455–1.680) | 1.107× (1.011–1.233) | 1.020× (0.925–1.139) |
 | Pixel 10a | 1.395× (1.380–1.412) | 1.118× (1.107–1.128) | 1.013× (1.002–1.022) |
 
+## Android follow-up on integrated main
+
+The Android package from `268ac0cb` includes the ES2025 built-ins that landed during the benchmark. Both phones ran the same generic ARMv8-A executable. The final comparison used normal Android scheduling, 12 paired rounds and 13 held-out applications. “Previous settings” means the earlier Android package’s build settings rebuilt at `268ac0cb`. The original and start columns use `e4126815` and `b57da40a`.
+
+| Platform | Selected / original | Selected / start | Selected / ordinary at 268ac0cb | Selected / previous settings at 268ac0cb |
+|---|---:|---:|---:|---:|
+| Pixel 5 | 1.530× (1.447–1.603) | 1.112× (1.030–1.201) | 1.088× (1.031–1.143) | 1.033× (0.960–1.107) |
+| Pixel 10a | 1.402× (1.393–1.416) | 1.138× (1.129–1.145) | 1.121× (1.110–1.133) | 1.012× (1.002–1.023) |
+
+The fixed-core screen on the integrated revision favored matching LLVM 23 C instrumentation and release code generation, together with `-mtune=cortex-x4` for the C translation units. That combination produced 1.035× (1.032–1.036) on the Pixel 5 and 1.014× (1.010–1.017) on the Pixel 10a. The flag changes instruction scheduling and preserves the generic Android ARM64 instruction set.
+
+The earlier Rust profile had 19 control-flow mismatches on the integrated runtime. We collected new C and Rust profiles in separate passes on the Pixel 10a. Each pass checked all 32 processes on the same 26 training workloads. The selected package pairs the LLVM 23 C profile collected at `add59529` with the Rust profile from the earlier Android package. Refreshing both profiles produced 0.953× (0.908–0.996) relative to that selection on Pixel 5 and 1.000× (0.990–1.010) on Pixel 10a under normal scheduling. The 13 scored applications stayed out of training. A clean build from `54891999` with the package’s documented recipe reproduced the measured executable byte for byte. The later JIT integration at `f5198588` preserved that binary hash. The compiler at `268ac0cb` reproduced all 13 timed bytecode files. Both phones passed 83 conformance, 107 Test262 and five library cases. The conformance and library cases also passed with GC stress. A separate device check exercised the newly integrated iterator, Set, Uint8Array and Error built-ins in both GC modes.
+
+An independent fixed-core repeat used the final binaries. Relative to the original, the selected build delivered 1.665× (1.659–1.668) on Pixel 5 and 1.450× (1.446–1.453) on Pixel 10a. The normal-scheduling Pixel 5 interval spans the 1.500× target.
+
+C-only link-time optimization reduced fixed-core throughput on the earlier revision. A common IR-level C and Rust profile produced a working interpreter at `268ac0cb`, with 0.997× (0.996–0.999) on the Pixel 5 and 0.986× (0.982–0.990) on the Pixel 10a. Whole-program cross-language LTO failed verification in LLVM 23’s linker because the call-graph module flag appeared twice. It has no device timings. The raw file includes all 4,784 verified timings from this follow-up, profile and binary hashes, thermal readings, randomized orders and package verification. [Android follow-up measurements](results-jitless-android-backend.json)
+
 ## iOS
 
 | Build measured on M6 mini E with iOS Simulator | Compared with | Throughput |
@@ -53,9 +70,21 @@ Both phones reported thermal status zero throughout these final repeats. Battery
 | LLVM 23 C, simulator training | Original interpreter | 1.516× (1.501–1.535) |
 | LLVM 23 C, simulator training | New ordinary build | 1.050× (1.035–1.064) |
 
-Using the common ordinary build to link the initial and target-trained studies gives 1.077× throughput relative to the ordinary release at the start (95% interval 1.061–1.093). This estimate resamples the paired rounds independently in each study. A supplemental direct comparison collected two of eight planned rounds before concurrent JIT benchmarks occupied the M6 minis. Its two completed blocks are archived separately and excluded from the scores.
+Using the common ordinary build to link the initial and target-trained studies gives 1.077× throughput relative to the ordinary release at the start (95% interval 1.061–1.093). This estimate resamples the paired rounds independently in each study. A supplemental comparison at that earlier revision collected two of eight planned rounds before concurrent JIT benchmarks occupied the M6 minis. Its two completed blocks are archived separately and excluded from the scores.
 
 The simulator executes the ARM64 iOS Simulator binary on the Mac's CPU. We also cross-compiled the ARM64 device executable with a minimum iOS version of 16. An iOS 26.5 Simulator installed the ordinary benchmark app and an iOS 27.3 Simulator installed the combined LLVM 23 app. Each launched and checked all 13 bundled workloads through the normal app launch path. Physical iPhone timing requires a provisioned development device and is still open.
+
+### Integrated iOS repeat
+
+M6 mini E ran the original, the ordinary release at the start, the ordinary release at `268ac0cb` and the integrated LLVM 23 build in the same eight paired rounds on iOS 27.3 Simulator. All four ran the same 13 applications. The integrated build reused the earlier M6 simulator profiles. Rust skipped 19 functions whose control flow had changed.
+
+| Integrated build compared with | M6 mini E, iOS 27.3 Simulator |
+|---|---:|
+| Original interpreter, `e4126815` | 1.484× (1.459–1.507) |
+| Ordinary release at the start, `b57da40a` | 1.076× (1.057–1.095) |
+| Ordinary integrated release, `268ac0cb` | 1.045× (1.026–1.060) |
+
+On the M1 Max, iOS 26.5 Simulator installed the app and verified all 13 workload launches. It passed 83 conformance, 107 Test262 and five library cases, plus the 88 conformance and library cases with GC stress. Newly integrated ES2025 built-ins passed in both GC modes. Background activity on the M1 Max exceeded the quiet-host threshold in preflight. The matching iPhone device build targets iOS 16. Physical-device timing requires signing and provisioning. [Integrated iOS measurements and package hashes](results-jitless-ios-integrated.json)
 
 ## Dispatch experiments
 
@@ -147,6 +176,55 @@ export CC_aarch64_linux_android="$profiles/clang-android"
 export CARGO_TARGET_DIR="$profiles/release-llvm"
 cargo build --locked --release --no-default-features -p ibex-cli --bin ibex3 --target "$target"
 ```
+
+### Using the measured profiles
+
+The four indexed LLVM profiles used for the selected Android and iOS packages are available directly in the repository. The Android pair comes from the physical Pixel 10a. The iOS pair comes from the M6 simulator study. Each raw results file records SHA-256 hashes for the archive and its individual members. [Measured Android and iOS profiles](profiles-jitless-arm-268ac0cb.tar.gz)
+
+For Android, set `NDK_BIN` to the r29 NDK toolchain bin directory and `CLANG23` to the absolute path of upstream Clang 23.1.6. Run the following commands from the repository root with Rust 1.99.1 and its Android ARM64 target installed.
+
+```sh
+measured=$(mktemp -d)
+tar -xzf bench/profiles-jitless-arm-268ac0cb.tar.gz -C "$measured"
+export NDK_BIN CLANG23
+unset IBEX_PGO_GEN
+cat > "$measured/clang-android" <<'SH'
+#!/bin/sh
+set -eu
+for input do
+  case "$input" in
+    */dispatch.c|dispatch.c)
+      exec "$CLANG23" --target=aarch64-linux-android26 --sysroot="$NDK_BIN/../sysroot" "$@" -mtune=cortex-x4 -mllvm=-enable-tail-merge=false -mllvm=-tail-dup-indirect-size=32
+      ;;
+  esac
+done
+exec "$CLANG23" --target=aarch64-linux-android26 --sysroot="$NDK_BIN/../sysroot" "$@" -mtune=cortex-x4
+SH
+chmod +x "$measured/clang-android"
+export CC_aarch64_linux_android="$measured/clang-android"
+export AR_aarch64_linux_android="$(dirname "$CLANG23")/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+export IBEX_PGO_USE="$measured/android/clang.profdata"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -Cprofile-use=$measured/android/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0"
+export CARGO_TARGET_DIR="$measured/build"
+cargo build --release --locked --no-default-features --target aarch64-linux-android -p ibex-cli --bin ibex3
+```
+
+The selected Android executable has SHA-256 `4d8d7345458311ce90770871cad1d613ca793a68e7f1c563e307960c20870647`. For either Apple target, use `ios-simulator/clang.profdata` and `ios-simulator/rust.profdata` with the iOS build instructions below.
+
+### Matched LLVM 23 C training for Android
+
+For the follow-up, use the upstream Clang wrapper above for both training passes as well as the final build. Set `AR_aarch64_linux_android` to LLVM 23's `llvm-ar`. Keep the NDK API 26 linker. In the training loop use LLVM 23's profile merger for both passes. The C pass links the matching ARM64 profiling runtime bundled with Rust 1.99.1. Replace the C pass's Rust flags and merger with the following lines.
+
+```sh
+rust_lib=$(rustc --print target-libdir --target "$target")
+set -- "$rust_lib"/libprofiler_builtins-*.rlib
+test "$#" -eq 1 && test -f "$1" || exit 1
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$align -C link-arg=-Wl,-u,__llvm_profile_runtime -C link-arg=$1"
+merger="$(dirname "$CLANG23")/llvm-profdata"
+```
+
+Use that same `merger` in the Rust pass and keep its existing `-Cprofile-generate` flag. The training binaries use generic C instruction scheduling. The selected build uses the C profile collected at `add59529` and the Rust profile from the original Android package. An independent variant refreshed both profiles at `268ac0cb`; the comparison above measures the difference. To reproduce the selected executable, use its packaged profiles and add `-mtune=cortex-x4` to both invocations of Clang in the wrapper. Keep the two indirect dispatch layout options on `dispatch.c` alone. The Android package includes both profiles, the final wrapper, the ordinary release and a byte-for-byte checked rebuild command.
 
 ### Rebuilding the iOS variants
 
