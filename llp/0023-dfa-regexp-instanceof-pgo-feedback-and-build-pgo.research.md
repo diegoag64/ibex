@@ -84,6 +84,8 @@ The build preserves the caller’s Rust target flags in the C-instrumented, Rust
 
 The script runs the 26 canonical training workloads with `--jit` on both the instrumented and rewritten binaries. It disables cached application training even when `IBEX_PGO_REAL_APPS_DIR` is set. Both runs must return the expected answers. The result is installed separately at `target/pgo-release/ibex3-jit-bolt`. Retain its ELF sections and pass `--jit` to enable the JIT as usual.
 
+For `--jit-bolt`, pass `-skip-funcs=ibex_dispatch_enter` during both instrumentation and rewriting. LLVM BOLT 18 moved the entry point but left the computed-goto table pointing at the original handlers. Keeping the dispatcher at its original address lets BOLT update the handlers’ calls to the instrumented helpers during training and to the optimized helpers in the release. The interpreter-only `--bolt` mode keeps its previous options. [450b measurements and binary checks](0032.009-jit-measurements-from-stage53.research.md#59-keeping-the-dispatcher-in-place-on-the-450b-2026-12-17)
+
 ### 5.2 Empirically Rejected on `origin/main` (Not Shipped)
 - **C Unity Build (`OUT_DIR/dispatch_unity.c` across 7 C dispatch files):** On `origin/main` (which now splits C fast paths across 7 files totaling ~8,500 lines), unifying all 7 files into one TU regressed 10-app totals both with PGO (`371 ms` unity vs `367 ms` split, `+1.1%`) and without PGO (`391 ms` unity vs `386 ms` split, `+1.3%`) due to over-inlining into `ibex_dispatch_c`. Reverted `crates/ibex-vm/build.rs` to separate C TUs.
 - **Outlining `NonObjOrOther` ICs in non-compact hot functions:** Previously measured to regress synthetic-cell hot loops (`search-etl-minisearch`); only strictly `Cold` sites are outlined.

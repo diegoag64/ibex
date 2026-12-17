@@ -76,13 +76,18 @@ run_bolt_inputs() {
 optimize_with_bolt() (
   bolt_dir="$(mktemp -d "$PGO_DATA/bolt.XXXXXX")"
   trap 'rm -rf "$bolt_dir"' EXIT
-  "$BOLT_BIN" "$TARGET_BIN" -instrument -instrumentation-file="$bolt_dir/profile" \
+  # @ref LLP 0023#51-kept-build-time-pgo-upgrades-benchpgo-trainmjs-scriptsbuild-pgosh — the computed-goto table still targets the original handlers.
+  local -a layout=()
+  if [[ $MODE == --jit-bolt ]]; then
+    layout=(-skip-funcs=ibex_dispatch_enter)
+  fi
+  "$BOLT_BIN" "$TARGET_BIN" "${layout[@]}" -instrument -instrumentation-file="$bolt_dir/profile" \
     -instrumentation-file-append-pid -runtime-instrumentation-lib=libbolt_rt_instr.a \
     -o "$bolt_dir/instrumented"
   run_bolt_inputs "$bolt_dir/instrumented"
   "$MERGE_BIN" "$bolt_dir"/profile.* >"$bolt_dir/merged.fdata"
   [[ -s "$bolt_dir/merged.fdata" ]]
-  "$BOLT_BIN" "$TARGET_BIN" -data="$bolt_dir/merged.fdata" -reorder-blocks=ext-tsp \
+  "$BOLT_BIN" "$TARGET_BIN" "${layout[@]}" -data="$bolt_dir/merged.fdata" -reorder-blocks=ext-tsp \
     -reorder-functions=hfsort+ -split-functions -split-all-cold -split-eh -o "$bolt_dir/ibex3"
   run_bolt_inputs "$bolt_dir/ibex3"
   mv "$bolt_dir/ibex3" "$1"
