@@ -59,3 +59,15 @@ fn a_branch_can_return_the_callee_even_when_dead_after_call() {
     ]);
     assert!(!callee_only(&fa, 0, 1));
 }
+
+#[test]
+fn private_cell_created_in_loop_does_not_change_the_external_entry() {
+    use DecodedOp::*;
+    let fa = flow(&[
+        NewCell { dst: 2, src: 0 },
+        StoreCell { cell: 2, val: 1 },
+        JTrue { cond: 1, target: 0 },
+        Ret(0),
+    ]);
+    assert!(!crate::typed_cells::PrivateCells::new(&fa).is_cand(2));
+}

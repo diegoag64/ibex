@@ -47,9 +47,10 @@ impl PrivateCells {
             }
         }
         let mut at: Vec<Option<u64>> = vec![None; len];
-        let (mut todo, mut bad) = (vec![0usize], 0u64);
+        let (mut todo, mut bad) = (Vec::new(), 0u64);
         if len > 0 {
             at[0] = Some(0);
+            todo.push(0);
         }
         while let Some(i) = todo.pop() {
             let op = fa.insts[i].op;
@@ -69,8 +70,12 @@ impl PrivateCells {
                     Some(x) if x == out => {}
                     Some(x) => {
                         bad |= x ^ out;
-                        at[s] = Some(x & out);
-                        todo.push(s);
+                        // A backedge can add a private cell to an already
+                        // empty entry. Revisit only when the meet changed.
+                        if x & out != x {
+                            at[s] = Some(x & out);
+                            todo.push(s);
+                        }
                     }
                     None => {
                         at[s] = Some(out);
