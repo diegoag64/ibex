@@ -6,8 +6,6 @@ use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 fn adjacent_moves_read_prior_writes_and_allow_an_interior_jump_target() {
     // @ref LLP 0001#3.4 — entering a run in the middle must preserve earlier registers.
     for skip in 0_u8..=9 {
-        let mut m = ModuleBuilder::new();
-        let name_str = m.intern_string("main");
         let mut code = Emitter::new();
         for r in 0..=9 {
             code.emit_u8_i32(Opcode::LoadI32, r, 30 + i32::from(r));
@@ -18,25 +16,107 @@ fn adjacent_moves_read_prior_writes_and_allow_an_interior_jump_target() {
             code.emit_u8_u8(Opcode::Mov, dst, dst - 1);
         }
         code.emit_u8(Opcode::Ret, 9);
-        let entry = m.add_function(FuncBuild {
-            name_str,
-            num_regs: 10,
-            num_params: 0,
-            num_ics: 0,
-            num_upvalues: 0,
-            flags: 0,
-            code: code.finish(),
-            handlers: vec![],
-        });
-        m.set_entry(u32::from(entry));
+        check_straight_line(code, 10, 30.0 + f64::from(skip));
+    }
+}
+
+#[test]
+fn adjacent_additions_commit_in_order_and_allow_interior_entry() {
+    // @ref LLP 0001#3.4 — a jump can land on any addition. A boolean
+    // needs ordinary coercion even if the previous addition was numeric.
+    for (skip, rhs, expected) in [
+        (0_usize, Opcode::LoadZero, 42.0),
+        (0, Opcode::LoadTrue, 44.0),
+        (1, Opcode::LoadZero, 50.0),
+        (2, Opcode::LoadTrue, 12.0),
+        (3, Opcode::LoadTrue, 10.0),
+    ] {
+        let mut code = Emitter::new();
+        code.emit_u8_i32(Opcode::LoadI32, 0, 5);
+        code.emit_u8_i32(Opcode::LoadI32, 1, 20);
+        code.emit_u8(rhs, 2);
+        let offset = Opcode::Jmp8.byte_len()
+            + match skip {
+                0 => 0,
+                1 => Opcode::LoadOne.byte_len(),
+                _ => Opcode::LoadOne.byte_len() + (skip - 1) * Opcode::Add.byte_len(),
+            };
+        code.emit_u8(Opcode::Jmp8, u8::try_from(offset).unwrap());
+        code.emit_u8(Opcode::LoadOne, 0);
+        code.emit_u8_u8_u8(Opcode::Add, 0, 0, 1);
+        code.emit_u8_u8_u8(Opcode::Add, 0, 0, 2);
+        code.emit_u8_u8_u8(Opcode::Add, 0, 0, 0);
+        code.emit_u8(Opcode::Ret, 0);
+        check_straight_line(code, 3, expected);
+    }
+}
+
+fn check_straight_line(code: Emitter, num_regs: u16, expected: f64) {
+    let mut m = ModuleBuilder::new();
+    let name_str = m.intern_string("main");
+    let id = m.add_function(FuncBuild {
+        name_str,
+        num_regs,
+        num_params: 0,
+        num_ics: 0,
+        num_upvalues: 0,
+        flags: 0,
+        code: code.finish(),
+        handlers: vec![],
+    });
+    m.set_entry(u32::from(id));
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let value = vm.run_module(m.finish()).unwrap();
+    assert_eq!(value.as_f64(), Some(expected));
+    assert_eq!(vm.fuel_spent(), 0);
+}
+
+#[test]
+fn receiver_read_keeps_getter_return_and_throw_sites() {
+    // @ref LLP 0001#3.4 — a getter reached after LoadThis must resume or
+    // unwind at the field read, including when its entry exhausts fuel.
+    let code = ibex_compile::compile_source(
+        r#"
+        let calls = 0;
+        const obj = {
+            read() {
+                try { return this.value + 1; }
+                catch (e) { return e + 2; }
+            },
+            get value() {
+                if (++calls === 2) throw 20;
+                return 10;
+            }
+        };
+        globalThis.answer = obj.read() + obj.read() + obj.read();
+        if (calls !== 3) throw "getter count";
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    const TICKS: u64 = 7; // Three method calls, three getter calls and a catch entry.
+    for step in [1, 2, u64::MAX] {
         let mut vm = Vm::new(VmConfig {
-            fuel_budget: 1,
+            fuel_budget: step,
             ..VmConfig::default()
         })
         .unwrap();
-        let value = vm.run_module(m.finish()).unwrap();
-        assert_eq!(value.as_f64(), Some(30.0 + f64::from(skip)));
-        assert_eq!(vm.fuel_spent(), 0);
+        let mut result = vm.run_module_stepped(code.clone()).unwrap();
+        let mut pauses = 0;
+        while matches!(result, RunOutcome::OutOfFuel) {
+            pauses += 1;
+            assert!(pauses <= TICKS / step);
+            assert_eq!(vm.fuel_spent(), pauses * step);
+            result = vm.resume_with_fuel(step).unwrap();
+        }
+        assert!(matches!(result, RunOutcome::Completed(_)));
+        assert_eq!(vm.get_global("answer").as_f64(), Some(44.0));
+        assert_eq!(vm.fuel_spent(), TICKS);
+        assert_eq!(pauses, TICKS / step);
     }
 }
 

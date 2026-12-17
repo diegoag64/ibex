@@ -28,7 +28,23 @@
     OP_LABEL(OP_LOAD_TRUE, load_true) { regs[ip[1]] = ETAG_TRUE; NEXT_AT(ip + OP_LEN_LOAD_TRUE); }
     OP_LABEL(OP_LOAD_FALSE, load_false) { regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }
     OP_LABEL(OP_LOAD_ZERO, load_zero) { regs[ip[1]] = 0; NEXT_AT(ip + OP_LEN_LOAD_ZERO); }
-    OP_LABEL(OP_LOAD_ONE, load_one) { regs[ip[1]] = UINT64_C(0x3ff0000000000000); NEXT_AT(ip + OP_LEN_LOAD_ONE); }
+    OP_LABEL(OP_LOAD_ONE, load_one) {
+        regs[ip[1]] = UINT64_C(0x3ff0000000000000);
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0001#3.4 — read the live operands after committing one.
+         * Stop before any coercion or other observable operation. */
+        const uint8_t *next = ip + OP_LEN_LOAD_ONE;
+        for (unsigned count = 0; count < 2 && *next == OP_ADD; ++count) {
+            uint64_t a = regs[next[2]], b = regs[next[3]];
+            if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
+            regs[next[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+            next += OP_LEN_ADD;
+        }
+        NEXT_AT(next);
+#else
+        NEXT_AT(ip + OP_LEN_LOAD_ONE);
+#endif
+    }
     OP_LABEL(OP_LOAD_I8, load_i8) {
         double d = (double)(int8_t)ip[2];
         uint64_t u; memcpy(&u, &d, 8);
@@ -80,6 +96,16 @@
                 budget -= hits * 2u;
                 NEXT_AT(append_resume(ip, caller->init_data, hits));
             }
+        }
+#endif
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0001#3.4 — publish this before a following field read.
+         * Keep ip at the read for getters, misses and exceptions. */
+        if (ip[OP_LEN_LOAD_THIS] == OP_GET_BY_ID8) {
+            ip += OP_LEN_LOAD_THIS;
+            sh_u8 = ip[4];
+            sh_next = ip + OP_LEN_GET_BY_ID8;
+            goto L_get_by_id_body;
         }
 #endif
         NEXT_AT(ip + OP_LEN_LOAD_THIS);
