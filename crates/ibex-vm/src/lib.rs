@@ -71,6 +71,7 @@ pub mod promise_es2024;
 pub mod proxy;
 pub mod realm_template;
 pub mod regexp;
+pub(crate) mod regexp_canon;
 pub(crate) mod regexp_dfa;
 pub mod regexp_es2024;
 pub mod regexp_exec;

@@ -420,6 +420,11 @@ impl FastMatcher {
             } => {
                 let m0 = first_mask[0];
                 let m1 = first_mask[1];
+                let ssb = if !sticky {
+                    crate::regexp::SmallStartBytes::from_mask(*first_mask)
+                } else {
+                    crate::regexp::SmallStartBytes::default()
+                };
                 let max_pos = if sticky {
                     start_index.min(len)
                 } else {
@@ -428,8 +433,14 @@ impl FastMatcher {
                 let max_scan = (*steps_left).saturating_mul(32);
                 let mut pos = start_index;
                 while pos < len && pos <= max_pos {
+                    if ssb.count > 0 {
+                        let Some(next) = ssb.find_in(bytes, pos, steps_left)? else {
+                            return Ok(Some(None));
+                        };
+                        pos = next;
+                    }
                     let scanned = pos - start_index;
-                    if scanned > max_scan {
+                    if ssb.count == 0 && scanned > max_scan {
                         *steps_left = 0;
                         return Err(RegExpError::BudgetExceeded);
                     }
@@ -462,7 +473,9 @@ impl FastMatcher {
                                 bytes[pos + 1..end] == br.bytes[1..]
                             };
                             if tail_ok {
-                                charge_fast_steps(steps_left, (scanned / 32).max(1))?;
+                                if ssb.count == 0 {
+                                    charge_fast_steps(steps_left, (scanned / 32).max(1))?;
+                                }
                                 return Ok(Some(Some((pos, end))));
                             }
                         }
@@ -472,7 +485,9 @@ impl FastMatcher {
                     }
                     pos += 1;
                 }
-                charge_fast_steps(steps_left, ((len - start_index) / 32).max(1))?;
+                if ssb.count == 0 {
+                    charge_fast_steps(steps_left, ((len - start_index) / 32).max(1))?;
+                }
                 Ok(Some(None))
             }
             Self::Literal {
@@ -575,6 +590,15 @@ impl FastMatcher {
                 if start_index >= len {
                     charge_fast_steps(steps_left, 1)?;
                     return Ok(Some(None));
+                }
+                if !sticky && !*non_ascii_bail {
+                    let ssb = crate::regexp::SmallStartBytes::from_mask(*ascii_mask);
+                    if ssb.count > 0 {
+                        return Ok(Some(
+                            ssb.find_in(bytes, start_index, steps_left)?
+                                .map(|p| (p, p + 1)),
+                        ));
+                    }
                 }
                 let end_scan = if sticky { start_index + 1 } else { len };
                 let max_scan = (*steps_left).saturating_mul(32);
@@ -721,6 +745,16 @@ impl FastMatcher {
                     }
                     return Ok(None);
                 }
+                if !*non_ascii_bail {
+                    let ssb = crate::regexp::SmallStartBytes::from_mask(*ascii_mask);
+                    if ssb.count > 0 {
+                        return if ssb.find_in(bytes, start_index, steps_left)?.is_some() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(None))
+                        };
+                    }
+                }
                 let rem = &bytes[start_index..];
                 let max_scan = (*steps_left).saturating_mul(32);
                 let lim = rem.len().min(max_scan);
@@ -748,4 +782,7 @@ impl FastMatcher {
 
 #[path = "regexp_fast_analyze.rs"]
 mod analyze;
-pub(crate) use analyze::{analyze_fast_matcher, build_regexp_fast_entry};
+pub(crate) use analyze::{
+    analyze_fast_matcher, build_regexp_fast_entry, extract_required_literal,
+    extract_small_start_bytes,
+};

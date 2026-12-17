@@ -138,8 +138,11 @@ impl AsciiDfa {
     /// Fast `test` / `exec` span finder on Latin-1 input.
     /// When `need_exact_span` is true (used by `exec`, `/g`/`/y` `test`, `replace`), requires
     /// `self.exact_end` whenever a match could occur.
+    ///
+    /// @ref LLP 0035#21-shared-budget-admitted-latin-1-start-filter--bounded-requiredliteral-regexp_fast_analyzers-regexp_dfars-regexp_exec_fastrs — shared RequiredLiteral & SmallStartBytes in AsciiDfa
     pub(crate) fn find_latin1(
         &self,
+        compiled: &CompiledRegExp,
         hay: &[u8],
         start_pos: usize,
         sticky: bool,
@@ -157,6 +160,11 @@ impl AsciiDfa {
             if self.anchored_start && start_pos != 0 {
                 return Some(Ok(None));
             }
+            match compiled.check_required_literal_at_latin1(hay, start_pos, steps_left) {
+                Ok(true) => {}
+                Ok(false) => return Some(Ok(None)),
+                Err(e) => return Some(Err(e)),
+            }
             return match self.run_at(hay, start_pos, !need_exact_span, steps_left)? {
                 Ok(Some(end)) => Some(Ok(Some((start_pos, end)))),
                 Ok(None) => Some(Ok(None)),
@@ -164,9 +172,45 @@ impl AsciiDfa {
             };
         }
         let nullable = self.is_accept(0);
+        // Upfront presence check for unbounded-offset required literals (fast reject when absent).
+        if let Some(ref lit) = compiled.required_literal
+            && lit.max_off == u32::MAX
+        {
+            match crate::regexp::find_bytes_budgeted(
+                hay,
+                start_pos.saturating_add(lit.min_off as usize),
+                len,
+                &lit.bytes,
+                steps_left,
+            ) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Some(Ok(None)),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let allow_small = !nullable && !self.bail_non_ascii && compiled.small_start_bytes.count > 0;
+        let use_advance = allow_small
+            || compiled
+                .required_literal
+                .as_ref()
+                .is_some_and(|l| l.max_off < u32::MAX);
+        let mut cached_lit: Option<usize> = None;
         let mut pos = start_pos;
         let mut failed_probe_budget = 64usize;
         while pos <= len {
+            if use_advance {
+                match compiled.advance_latin1_start(
+                    hay,
+                    pos,
+                    &mut cached_lit,
+                    allow_small,
+                    steps_left,
+                ) {
+                    Ok(Some(next_p)) => pos = next_p,
+                    Ok(None) => return Some(Ok(None)),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
             if !nullable && pos < len {
                 let b = hay[pos];
                 if b >= 128 {
@@ -184,13 +228,15 @@ impl AsciiDfa {
             let before_steps = *steps_left;
             match self.run_at(hay, pos, !need_exact_span, steps_left)? {
                 Ok(Some(end)) => {
-                    let scan_cost = (pos - start_pos) >> 4;
-                    if scan_cost > 0 {
-                        if *steps_left < scan_cost {
-                            *steps_left = 0;
-                            return Some(Err(RegExpError::BudgetExceeded));
+                    if !use_advance {
+                        let scan_cost = (pos - start_pos) >> 4;
+                        if scan_cost > 0 {
+                            if *steps_left < scan_cost {
+                                *steps_left = 0;
+                                return Some(Err(RegExpError::BudgetExceeded));
+                            }
+                            *steps_left -= scan_cost;
                         }
-                        *steps_left -= scan_cost;
                     }
                     return Some(Ok(Some((pos, end))));
                 }
@@ -207,12 +253,14 @@ impl AsciiDfa {
             }
             pos += 1;
         }
-        let tail_cost = ((len - start_pos) >> 4).max(1);
-        if *steps_left < tail_cost {
-            *steps_left = 0;
-            return Some(Err(RegExpError::BudgetExceeded));
+        if !use_advance {
+            let tail_cost = ((len - start_pos) >> 4).max(1);
+            if *steps_left < tail_cost {
+                *steps_left = 0;
+                return Some(Err(RegExpError::BudgetExceeded));
+            }
+            *steps_left -= tail_cost;
         }
-        *steps_left -= tail_cost;
         Some(Ok(None))
     }
 }
@@ -781,7 +829,7 @@ pub(crate) fn try_dfa_exec_latin1(
     };
     let sticky = (c.flags & crate::regexp::FLAG_Y) != 0;
     let mut steps_left = step_budget;
-    let res = dfa.find_latin1(hay, start_index, sticky, true, &mut steps_left)?;
+    let res = dfa.find_latin1(c, hay, start_index, sticky, true, &mut steps_left)?;
     let used = step_budget.saturating_sub(steps_left);
     let out = res.map(|opt| {
         opt.map(|(start, end)| {
@@ -817,7 +865,7 @@ pub(crate) fn try_dfa_test_latin1(
     let sticky = (c.flags & crate::regexp::FLAG_Y) != 0;
     let need_exact = exact || global || sticky;
     let mut steps_left = step_budget;
-    let res = dfa.find_latin1(hay, start_index, sticky, need_exact, &mut steps_left)?;
+    let res = dfa.find_latin1(c, hay, start_index, sticky, need_exact, &mut steps_left)?;
     let used = step_budget.saturating_sub(steps_left);
     Some((res.map(|opt| opt.map(|(_, end)| end)), used))
 }
@@ -845,7 +893,7 @@ pub(crate) fn try_dfa_exec_all_latin1(
     let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
     let mut pos = 0usize;
     while pos <= hay.len() {
-        let hit = match dfa.find_latin1(hay, pos, false, true, &mut steps_left)? {
+        let hit = match dfa.find_latin1(c, hay, pos, false, true, &mut steps_left)? {
             Ok(Some(span)) => span,
             Ok(None) => break,
             Err(e) => return Some((Err(e), step_budget.saturating_sub(steps_left))),
@@ -934,7 +982,7 @@ pub(crate) fn try_fast_split_latin1(
                 let Some(dfa) = compiled.dfa.as_ref() else {
                     return Ok(false);
                 };
-                let Some(Ok(hit)) = dfa.find_latin1(raw, pos, false, true, &mut steps_left) else {
+                let Some(Ok(hit)) = dfa.find_latin1(compiled, raw, pos, false, true, &mut steps_left) else {
                     return Ok(false);
                 };
                 hit
@@ -1028,11 +1076,11 @@ mod tests {
                 let hay = s.as_bytes();
                 let mut steps = 100_000usize;
                 if expect_exact {
-                    let got = dfa.find_latin1(hay, 0, sticky, true, &mut steps).unwrap().unwrap();
+                    let got = dfa.find_latin1(&re, hay, 0, sticky, true, &mut steps).unwrap().unwrap();
                     let nfa = re.exec_at(RegExpInput::Latin1(hay), 0).unwrap().map(|m| (m.start, m.end));
                     assert_eq!(got, nfa, "span mismatch for /{pat}/{fl} on {:?}", s);
                 } else if (flags & (FLAG_G | FLAG_Y)) == 0 {
-                    let got = dfa.find_latin1(hay, 0, false, false, &mut steps).unwrap().unwrap().is_some();
+                    let got = dfa.find_latin1(&re, hay, 0, false, false, &mut steps).unwrap().unwrap().is_some();
                     let nfa = re.exec_at(RegExpInput::Latin1(hay), 0).unwrap().is_some();
                     assert_eq!(got, nfa, "test mismatch for /{pat}/{fl} on {:?}", s);
                 }

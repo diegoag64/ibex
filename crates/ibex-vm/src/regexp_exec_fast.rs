@@ -114,12 +114,16 @@ impl CompiledRegExp {
             None
         }
         let found = match &self.ops[1] {
-            Op::Word(neg) => scan_single_atom(input, start_index, scan_limit, |u| is_word(u) != *neg),
+            Op::Word(neg) => scan_single_atom(input, start_index, scan_limit, |u| {
+                crate::regexp_canon::is_word_cp_mode(u as u32, icase, unicode) != *neg
+            }),
             Op::Space(neg) => scan_single_atom(input, start_index, scan_limit, |u| is_space(u) != *neg),
             Op::Digit(neg) => scan_single_atom(input, start_index, scan_limit, |u| is_digit(u) != *neg),
             Op::Class(cid) => {
                 let cls = &self.classes[*cid as usize];
-                scan_single_atom(input, start_index, scan_limit, |u| cls.matches(u, icase))
+                scan_single_atom(input, start_index, scan_limit, |u| {
+                    cls.matches_mode(u, icase, unicode)
+                })
             }
             Op::Lit(lit) => {
                 scan_single_atom(input, start_index, scan_limit, |u| units_eq(u, *lit, icase, unicode))
@@ -569,6 +573,103 @@ impl CompiledRegExp {
             }
         }
 
+        // Sticky / anchored bounded required-literal reject (Latin-1 only; never shifts `pos`).
+        if (sticky || self.anchored_start)
+            && let RegExpInput::Latin1(bytes) = input
+            && !self.check_required_literal_at_latin1(bytes, pos, steps_left)?
+        {
+            return Ok(false);
+        }
+
+        // Unanchored Latin-1 required-literal + 1/2/3-byte SIMD start advancement (`LLP 0035` §2.1).
+        // UTF-16 arm stays unit-indexed in the loop below; sticky/anchored never jump `pos`.
+        // @ref LLP 0003#2 — a delimiter-shaped program keeps the general scan and its exact charge.
+        let delimiter_shaped = self.flags & (FLAG_I | FLAG_U | crate::regexp::FLAG_M) == 0
+            && self.fast_matcher.latin1_first_byte_mask().is_none()
+            && self.delimiter_shape().is_some();
+        if !sticky
+            && !self.anchored_start
+            && !delimiter_shaped
+            && let RegExpInput::Latin1(bytes) = input
+        {
+            if let Some(ref lit) = self.required_literal
+                && lit.max_off == u32::MAX
+                && crate::regexp::find_bytes_budgeted(
+                    bytes,
+                    pos.saturating_add(lit.min_off as usize),
+                    len,
+                    &lit.bytes,
+                    steps_left,
+                )?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            let allow_small = self.small_start_bytes.count > 0;
+            let use_advance = allow_small
+                || self
+                    .required_literal
+                    .as_ref()
+                    .is_some_and(|l| l.max_off < u32::MAX);
+            if use_advance {
+                let fbm = self.fast_matcher.latin1_first_byte_mask();
+                let mut cached_lit: Option<usize> = None;
+                while pos <= max_start {
+                    let Some(next_p) = self.advance_latin1_start(
+                        bytes,
+                        pos,
+                        &mut cached_lit,
+                        allow_small,
+                        steps_left,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    pos = next_p;
+                    if pos > max_start {
+                        break;
+                    }
+                    if let Some((mask, bail)) = fbm {
+                        if pos >= len {
+                            break;
+                        }
+                        let b = bytes[pos];
+                        if !if b < 128 {
+                            ((mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+                        } else {
+                            bail
+                        } {
+                            if pos == max_start {
+                                break;
+                            }
+                            pos += 1;
+                            continue;
+                        }
+                    } else if self.has_first_ascii_mask {
+                        if pos >= len {
+                            break;
+                        }
+                        let b = bytes[pos];
+                        if b < 128 && !self.first_ascii_allows(b) {
+                            if pos == max_start {
+                                break;
+                            }
+                            pos += 1;
+                            continue;
+                        }
+                    }
+                    if self.try_at(input, pos, scratch, steps_left)? {
+                        return Ok(true);
+                    }
+                    if pos == max_start {
+                        break;
+                    }
+                    pos += 1;
+                }
+                return Ok(false);
+            }
+        }
+
         let fbm = if matches!(input, RegExpInput::Latin1(_)) { self.fast_matcher.latin1_first_byte_mask() } else { None };
         if !sticky
             && !self.anchored_start
@@ -623,13 +724,9 @@ impl CompiledRegExp {
 
     // @ref LLP 0003#2 — after position zero, the start assertion fails.
     // Charge the failed delimiter or literal directly without writing captures.
-    fn delimited_literal(
-        &self,
-        input: RegExpInput<'_>,
-        mut pos: usize,
-        scratch: &mut ExecScratch,
-        steps: &mut usize,
-    ) -> Option<Result<bool, RegExpError>> {
+    /// The class, first literal unit and the two failure costs of a program that begins with
+    /// `^` or one class followed by a literal: the shape [`Self::delimited_literal`] scans.
+    fn delimiter_shape(&self) -> Option<(u16, u16, usize, usize)> {
         use Op::*;
         // Save, split, failed assertion, class, literal. An explicit group
         // saves one more position on each side of the class.
@@ -645,6 +742,17 @@ impl CompiledRegExp {
             LitBytes(bytes) => u16::from(*bytes.first()?),
             _ => return None,
         };
+        Some((cid, first, class_cost, literal_cost))
+    }
+
+    fn delimited_literal(
+        &self,
+        input: RegExpInput<'_>,
+        mut pos: usize,
+        scratch: &mut ExecScratch,
+        steps: &mut usize,
+    ) -> Option<Result<bool, RegExpError>> {
+        let (cid, first, class_cost, literal_cost) = self.delimiter_shape()?;
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_DELIMITER_SCAN").is_some()) {
             return None;
@@ -796,7 +904,7 @@ impl CompiledRegExp {
                     }
                 }
                 Op::GreedyClass(cid, min) | Op::PossessiveClass(cid, min) => {
-                    let end = self.scan_class_run(cid, input, sp, false);
+                    let end = self.scan_class_run(cid, input, sp, false, false);
                     if end - sp < min {
                         return None;
                     }
@@ -825,7 +933,14 @@ impl CompiledRegExp {
     }
 
     #[inline]
-    pub(crate) fn scan_class_run(&self, cid: u16, input: RegExpInput<'_>, start: usize, icase: bool) -> usize {
+    pub(crate) fn scan_class_run(
+        &self,
+        cid: u16,
+        input: RegExpInput<'_>,
+        start: usize,
+        icase: bool,
+        unicode: bool,
+    ) -> usize {
         let cc = &self.classes[cid as usize];
         let len = input.len();
         let mut sp = start;
@@ -876,7 +991,7 @@ impl CompiledRegExp {
                 }
             }
             _ => {
-                while sp < len && cc.matches(input.unit(sp), icase) {
+                while sp < len && cc.matches_mode(input.unit(sp), icase, unicode) {
                     sp += 1;
                 }
             }

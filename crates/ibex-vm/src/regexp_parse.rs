@@ -168,6 +168,7 @@ impl Parser {
                     let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
                     let mut cc = CharClass::new(false);
                     cc.add_cp(cp, self.icase());
+                    cc.finalize_icase(self.icase(), self.unicode());
                     Ast::Class(cc)
                 } else {
                     Ast::Lit(u)
@@ -320,6 +321,7 @@ impl Parser {
                 if let Some(p) = pending {
                     cc.add_cp(p, icase);
                 }
+                cc.finalize_icase(icase, unicode);
                 return Ok(Ast::Class(cc));
             }
             if u == b'-' as u16
@@ -459,6 +461,7 @@ impl Parser {
                 } else {
                     let mut cc = CharClass::new(false);
                     cc.add_cp(cp, self.icase());
+                    cc.finalize_icase(self.icase(), self.unicode());
                     Ok(Ast::Class(cc))
                 }
             }

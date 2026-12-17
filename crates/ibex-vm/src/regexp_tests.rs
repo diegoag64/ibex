@@ -1065,3 +1065,135 @@ fn regexp_cache_pressure_fitting_program_reduces_inline_space() {
     assert!(remaining < 8192);
     assert!((vm.state.nursery_end - vm.state.nursery_ptr) as usize <= remaining);
 }
+
+#[test]
+fn llp0035_required_literal_start_scan_and_budget_admission() {
+    // 1. Bounded interior literal in BOTH AsciiDfa (capture-free) and NFA (with captures).
+    let dfa_re = compile_regexp(r"[a-z][a-z]?[a-z]?[a-z]?://[a-z0-9./-]+", 0).unwrap();
+    assert!(dfa_re.dfa.is_some(), "expected AsciiDfa tier");
+    let lit = dfa_re.required_literal.as_ref().expect("expected RequiredLiteral");
+    assert_eq!(&*lit.bytes, b"://");
+    assert_eq!((lit.min_off, lit.max_off), (1, 4));
+
+    // Also test a pure NFA bounded interior literal (with captures + `{1,8}` + `\S+`).
+    let nfa_re = compile_regexp(r"([a-z]{1,8})://(\S+)", 0).unwrap();
+    assert!(nfa_re.dfa.is_none(), "captures force NFA tier");
+    let lit_nfa = nfa_re.required_literal.as_ref().expect("expected RequiredLiteral");
+    assert_eq!(&*lit_nfa.bytes, b"://");
+    assert_eq!((lit_nfa.min_off, lit_nfa.max_off), (1, 8));
+
+    // Unanchored AsciiDfa with small_start_bytes (`[a-c][0-9]+` -> 'a','b','c').
+    let dfa_ssb = compile_regexp(r"[a-c][0-9]+", 0).unwrap();
+    assert!(dfa_ssb.dfa.is_some(), "expected AsciiDfa tier");
+    assert_eq!(dfa_ssb.small_start_bytes.count, 3);
+    let m_ssb = dfa_ssb.exec_at(RegExpInput::Latin1(b"zzzzzz b42 tail"), 0).unwrap().unwrap();
+    assert_eq!((m_ssb.start, m_ssb.end), (7, 10));
+
+    // Multiple false-start `://` (preceded by non-[a-z]) before a real URL.
+    let hay = format!("{}123://nope {} http://ibex.dev/ok tail", "x".repeat(500), "y".repeat(500));
+    let m_dfa = dfa_re.exec_at(RegExpInput::Latin1(hay.as_bytes()), 0).unwrap().unwrap();
+    assert_eq!(&hay[m_dfa.start..m_dfa.end], "http://ibex.dev/ok");
+    let m_nfa = nfa_re.exec_at(RegExpInput::Latin1(hay.as_bytes()), 0).unwrap().unwrap();
+    assert_eq!((m_nfa.start, m_nfa.end), (m_dfa.start, m_dfa.end));
+    assert_eq!(&hay[m_nfa.captures[1].unwrap().0..m_nfa.captures[1].unwrap().1], "http");
+
+    // UTF-16 haystack on NFA interior-literal regex must still match cleanly.
+    let u16_str = "日本語 https://ibex.dev/u16 end";
+    let u16_raw: Vec<u8> = u16_str.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let m_u16 = nfa_re.exec_at(RegExpInput::Utf16(&u16_raw), 0).unwrap().unwrap();
+    assert_eq!((m_u16.start, m_u16.end), (4, 24));
+
+    // Sticky /y and anchored ^ must NOT jump pos past start_index.
+    let sticky_re = compile_regexp(r"[a-z]{1,8}://\S+", FLAG_Y).unwrap();
+    assert!(sticky_re.exec_at(RegExpInput::Latin1(b"  https://a.b"), 0).unwrap().is_none());
+    let ms = sticky_re.exec_at(RegExpInput::Latin1(b"  https://a.b"), 2).unwrap().unwrap();
+    assert_eq!((ms.start, ms.end), (2, 13));
+
+    // /i non-alphabetic interior literal (`://`) still extracted and matches uppercase scheme.
+    let icase_re = compile_regexp(r"[a-z]{1,8}://\S+", FLAG_I).unwrap();
+    assert_eq!(&*icase_re.required_literal.as_ref().unwrap().bytes, b"://");
+    let mi = icase_re.exec_at(RegExpInput::Latin1(b"xxx HTTPS://EXAMPLE.COM"), 0).unwrap().unwrap();
+    assert_eq!((mi.start, mi.end), (4, 23));
+
+    // Pre-search fuel admission: tiny step_budget on a 1 MiB haystack MUST return BudgetExceeded!
+    let big = vec![b'z'; 1024 * 1024];
+    let (res_dfa, _) = dfa_re.exec_at_budgeted(RegExpInput::Latin1(&big), 0, 2);
+    assert!(matches!(res_dfa, Err(RegExpError::BudgetExceeded)), "DFA must enforce pre-search fuel");
+    let (res_nfa, _) = nfa_re.exec_at_budgeted(RegExpInput::Latin1(&big), 0, 2);
+    assert!(matches!(res_nfa, Err(RegExpError::BudgetExceeded)), "NFA must enforce pre-search fuel");
+
+    // 1/2/3-byte SIMD start scan including non-ASCII Latin-1 bytes never falsely skipped.
+    let html_re = compile_regexp(r"[<>&]", 0).unwrap();
+    let m_h = html_re.exec_at(RegExpInput::Latin1(b"hello world & more"), 0).unwrap().unwrap();
+    assert_eq!((m_h.start, m_h.end), (12, 13));
+    let neg_re = compile_regexp(r"[^a-z0-9 ]", 0).unwrap();
+    assert_eq!(neg_re.small_start_bytes.count, 0, "negated class bails on non-ASCII");
+    let latin1_non_ascii = [b'a', b'b', 0xE9, b'c'];
+    let m_na = neg_re.exec_at(RegExpInput::Latin1(&latin1_non_ascii), 0).unwrap().unwrap();
+    assert_eq!((m_na.start, m_na.end), (2, 3));
+}
+
+#[test]
+fn llp0035_exact_ecma262_canonicalize_i_and_iu() {
+    fn test_re(pat: &str, flags: u32, input: &str) -> bool {
+        let re = compile_regexp(pat, flags).unwrap_or_else(|e| panic!("compile /{pat}/: {e}"));
+        if input.chars().all(|c| (c as u32) < 256) {
+            let l1: Vec<u8> = input.chars().map(|c| c as u8).collect();
+            let r_l1 = re.exec_at(RegExpInput::Latin1(&l1), 0).unwrap().is_some();
+            let u16: Vec<u8> = input.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            let r_u16 = re.exec_at(RegExpInput::Utf16(&u16), 0).unwrap().is_some();
+            assert_eq!(r_l1, r_u16, "Latin-1 vs UTF-16 mismatch for /{pat}/ flags={flags} on {input:?}");
+            r_l1
+        } else {
+            let u16: Vec<u8> = input.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            re.exec_at(RegExpInput::Utf16(&u16), 0).unwrap().is_some()
+        }
+    }
+
+    // Verified directly against Node/V8 ground truth:
+    let pairs: &[(&str, &str, bool, bool)] = &[
+        ("\u{1F80}", "\u{1F88}", false, true), // full toUppercase is 2 chars -> /i false, /iu true
+        ("\u{017F}", "s", false, true),        // long s -> /i false (>=0x80 -> <0x80 blocked), /iu true
+        ("\u{0131}", "i", false, false),       // dotless i -> neither /i nor /iu
+        ("\u{00B5}", "\u{039C}", true, true),  // micro sign <-> Greek Mu
+        ("\u{03C2}", "\u{03C3}", true, true),  // final sigma <-> sigma
+        ("\u{212A}", "k", false, true),        // Kelvin sign
+        ("\u{01C5}", "\u{01C4}", true, true),  // Dz titlecase <-> DZ
+        ("\u{01C5}", "\u{01C6}", true, true),  // Dz titlecase <-> dz
+        ("\u{1FBE}", "\u{0399}", true, true),  // prosgegrammeni <-> Iota
+        ("\u{1FD3}", "\u{0390}", false, true),
+        ("\u{FB05}", "\u{FB06}", false, true),
+    ];
+    for &(a, b, exp_i, exp_iu) in pairs {
+        assert_eq!(test_re(a, FLAG_I, b), exp_i, "lit /i {a:?} vs {b:?}");
+        assert_eq!(test_re(a, FLAG_I | FLAG_U, b), exp_iu, "lit /iu {a:?} vs {b:?}");
+        let cls = format!("[{a}]");
+        assert_eq!(test_re(&cls, FLAG_I, b), exp_i, "cls /i {cls:?} vs {b:?}");
+        assert_eq!(test_re(&cls, FLAG_I | FLAG_U, b), exp_iu, "cls /iu {cls:?} vs {b:?}");
+    }
+
+    // Wide plain-/i ranges MUST preserve all identity code points (CJK, BMP wide range, non-monotonic range).
+    assert!(test_re(r"[\u4E00-\u9FFF]", FLAG_I, "\u{4E2D}"));
+    assert!(test_re(r"[\u0100-\uFFFF]", FLAG_I, "\u{2603}"));
+    assert!(!test_re(r"[\u0100-\uFFFF]", FLAG_I, "a"));
+    assert!(test_re(r"[\u00C0-\u017F]", FLAG_I, "\u{00E9}"));
+    assert!(!test_re(r"[\u00C0-\u017F]", FLAG_I, "s"));
+    assert!(test_re(r"[\u00C0-\u017F]", FLAG_I | FLAG_U, "s")); // U+017F folds to 's' under /iu!
+
+    // /iu \w, \W, \b, \p{Lu} (Astra Pass 2 findings verified against Node):
+    assert!(test_re(r"[\w]", FLAG_I | FLAG_U, "\u{017F}"));
+    assert!(test_re(r"\w", FLAG_I | FLAG_U, "\u{212A}"));
+    assert!(!test_re(r"\W", FLAG_I | FLAG_U, "\u{017F}"));
+    assert!(!test_re(r"[\w]", FLAG_I, "\u{017F}"));
+    assert!(test_re(r"\bk\b", FLAG_I | FLAG_U, "\u{212A}"));
+    assert!(!test_re(r"\p{Lu}", FLAG_I | FLAG_U, "\u{0131}"));
+    assert!(test_re(r"\p{Lu}", FLAG_I | FLAG_U, "a"));
+    assert!(test_re(r"\P{Lu}", FLAG_I | FLAG_U, "a")); // complement before fold: 'a' is not Lu!
+
+    // Astral Deseret (U+10400 <-> U+10428) and Adlam (U+1E900 <-> U+1E922) in class + backref under /iu!
+    assert!(test_re("[\u{10400}]", FLAG_I | FLAG_U, "\u{10428}"));
+    assert!(test_re("[\u{10400}-\u{10410}]", FLAG_I | FLAG_U, "\u{10430}"));
+    assert!(test_re("[\u{1E900}]", FLAG_I | FLAG_U, "\u{1E922}"));
+    assert!(test_re(r"(\u{10400})\1", FLAG_I | FLAG_U, "\u{10400}\u{10428}"));
+    assert!(!test_re(r"(\u{10400})\1", FLAG_U, "\u{10400}\u{10428}"));
+}

@@ -813,6 +813,223 @@ fn pick_best_required_byte(bits: [u64; 2]) -> Option<u8> {
     Some(64 + bits[1].trailing_zeros() as u8)
 }
 
+/// Extract up to 3 exact ASCII start bytes when non-ASCII bytes can never start a match.
+///
+/// @ref LLP 0035#21-shared-budget-admitted-latin-1-start-filter--bounded-requiredliteral-regexp_fast_analyzers-regexp_dfars-regexp_exec_fastrs — 1/2/3-byte SIMD start set
+pub(crate) fn extract_small_start_bytes(ast: &Ast, flags: u32) -> crate::regexp::SmallStartBytes {
+    let icase = (flags & FLAG_I) != 0;
+    let unicode = (flags & FLAG_U) != 0;
+    let multiline = (flags & FLAG_M) != 0;
+    if (unicode && icase) || multiline {
+        return crate::regexp::SmallStartBytes::default();
+    }
+    if let Some((mask, false)) = extract_latin1_first_byte_mask(ast, icase) {
+        return crate::regexp::SmallStartBytes::from_mask(mask);
+    }
+    crate::regexp::SmallStartBytes::default()
+}
+
+/// Extract the best required verbatim ASCII literal (length `2..=16`) along with exact UTF-16
+/// code-unit offset bounds `(min_off, max_off)` from match start (`max_off == u32::MAX` if unbounded).
+///
+/// @ref LLP 0035#21-shared-budget-admitted-latin-1-start-filter--bounded-requiredliteral-regexp_fast_analyzers-regexp_dfars-regexp_exec_fastrs — bounded interior RequiredLiteral extraction
+pub(crate) fn extract_required_literal(ast: &Ast, flags: u32) -> Option<crate::regexp::RequiredLiteral> {
+    let icase = (flags & FLAG_I) != 0;
+    let unicode = (flags & FLAG_U) != 0;
+
+    #[derive(Copy, Clone)]
+    struct Width {
+        min: u32,
+        max: u32, // u32::MAX = unbounded
+    }
+
+    impl Width {
+        const ZERO: Self = Self { min: 0, max: 0 };
+        const ONE: Self = Self { min: 1, max: 1 };
+        const UNBOUNDED: Self = Self { min: 0, max: u32::MAX };
+
+        fn add(self, o: Self) -> Self {
+            Self {
+                min: self.min.saturating_add(o.min),
+                max: if self.max == u32::MAX || o.max == u32::MAX {
+                    u32::MAX
+                } else {
+                    self.max.saturating_add(o.max)
+                },
+            }
+        }
+
+        fn union(self, o: Self) -> Self {
+            Self {
+                min: self.min.min(o.min),
+                max: self.max.max(o.max),
+            }
+        }
+
+        fn repeat(self, min_r: usize, max_r: Option<usize>) -> Self {
+            let min = self.min.saturating_mul(min_r.min(u32::MAX as usize) as u32);
+            let max = match max_r {
+                None => {
+                    if self.max == 0 {
+                        0
+                    } else {
+                        u32::MAX
+                    }
+                }
+                Some(0) => 0,
+                Some(mx) => {
+                    if self.max == u32::MAX {
+                        u32::MAX
+                    } else {
+                        self.max.saturating_mul(mx.min(u32::MAX as usize) as u32)
+                    }
+                }
+            };
+            Self { min, max }
+        }
+    }
+
+    fn verbatim_byte(node: &Ast, icase: bool) -> Option<u8> {
+        match node {
+            Ast::Lit(u) if *u < 128 => {
+                let b = *u as u8;
+                if icase && b.is_ascii_alphabetic() {
+                    None
+                } else {
+                    Some(b)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn ast_width(node: &Ast, unicode: bool) -> Width {
+        match node {
+            Ast::Empty
+            | Ast::AnchorStart
+            | Ast::AnchorEnd
+            | Ast::WordBoundary(_)
+            | Ast::Lookaround { .. } => Width::ZERO,
+            Ast::Lit(_) => Width::ONE,
+            Ast::Digit(false) | Ast::Word(false) => Width::ONE,
+            Ast::Digit(true) | Ast::Word(true) | Ast::Space(_) | Ast::Dot => {
+                if unicode {
+                    Width { min: 1, max: 2 }
+                } else {
+                    Width::ONE
+                }
+            }
+            Ast::Class(cc) => {
+                if unicode
+                    && (cc.negated
+                        || !cc.astral_ranges.is_empty()
+                        || !cc.unicode_props.is_empty()
+                        || (cc.specials & (2 | 8 | 32)) != 0)
+                {
+                    Width { min: 1, max: 2 }
+                } else {
+                    Width::ONE
+                }
+            }
+            Ast::Group { inner, .. } => ast_width(inner, unicode),
+            Ast::Seq(items) => items
+                .iter()
+                .fold(Width::ZERO, |acc, it| acc.add(ast_width(it, unicode))),
+            Ast::Alt(branches) => {
+                let mut it = branches.iter();
+                let Some(first) = it.next() else {
+                    return Width::ZERO;
+                };
+                it.fold(ast_width(first, unicode), |acc, b| {
+                    acc.union(ast_width(b, unicode))
+                })
+            }
+            Ast::Repeat { inner, min, max, .. } => ast_width(inner, unicode).repeat(*min, *max),
+            Ast::Backref(_) | Ast::NamedBackref(_) => Width::UNBOUNDED,
+        }
+    }
+
+    fn score_lit(bytes: &[u8], max_off: u32) -> (u8, usize, u8) {
+        let bounded = if max_off < u32::MAX { 1u8 } else { 0u8 };
+        let rare = bytes
+            .iter()
+            .any(|b| matches!(b, b':' | b'/' | b'@' | b'<' | b'>' | b'&' | b'=' | b'#' | b';' | b'$' | b'%' | b'\\' | b'|' | b'\n'))
+            as u8;
+        (bounded, bytes.len(), rare)
+    }
+
+    fn consider(
+        best: &mut Option<crate::regexp::RequiredLiteral>,
+        buf: &[u8],
+        min_off: u32,
+        max_off: u32,
+    ) {
+        if buf.len() < 2 {
+            return;
+        }
+        let slice = &buf[..buf.len().min(16)];
+        let new_score = score_lit(slice, max_off);
+        let replace = match best {
+            None => true,
+            Some(cur) => new_score > score_lit(&cur.bytes, cur.max_off),
+        };
+        if replace {
+            *best = Some(crate::regexp::RequiredLiteral {
+                bytes: slice.to_vec().into_boxed_slice(),
+                min_off,
+                max_off,
+            });
+        }
+    }
+
+    fn walk(
+        node: &Ast,
+        prefix: Width,
+        icase: bool,
+        unicode: bool,
+        best: &mut Option<crate::regexp::RequiredLiteral>,
+    ) {
+        match node {
+            Ast::Group { inner, .. } => walk(inner, prefix, icase, unicode, best),
+            Ast::Repeat { inner, min, .. } if *min >= 1 => {
+                // First required repetition begins right at `prefix`!
+                walk(inner, prefix, icase, unicode, best);
+            }
+            Ast::Seq(items) => {
+                let mut cur = prefix;
+                let mut run: Vec<u8> = Vec::new();
+                let mut run_start = prefix;
+                for item in items {
+                    if let Some(b) = verbatim_byte(item, icase) {
+                        if run.is_empty() {
+                            run_start = cur;
+                        }
+                        if run.len() < 16 {
+                            run.push(b);
+                        }
+                        cur = cur.add(Width::ONE);
+                    } else {
+                        if run.len() >= 2 {
+                            consider(best, &run, run_start.min, run_start.max);
+                        }
+                        run.clear();
+                        walk(item, cur, icase, unicode, best);
+                        cur = cur.add(ast_width(item, unicode));
+                    }
+                }
+                if run.len() >= 2 {
+                    consider(best, &run, run_start.min, run_start.max);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut best = None;
+    walk(ast, Width::ZERO, icase, unicode, &mut best);
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
