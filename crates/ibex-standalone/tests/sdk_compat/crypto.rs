@@ -1,4 +1,4 @@
-use super::{TempDir, check_node_entry, ibex_bin};
+use super::{TempDir, check_node_entry};
 
 // @ref LLP 0019.003#32-binary-data — check external signatures as well as round trips.
 #[test]
@@ -503,7 +503,7 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
             format!("import c from 'node:crypto'; {start}\nexport function main() {{}}"),
         )
         .unwrap();
-        let out = crate::compat::trusted(std::process::Command::new(ibex_bin()))
+        let out = crate::compat::snapshot()
             .args([
                 "build",
                 "--snapshot",

@@ -641,7 +641,7 @@ if (import.meta.main) main();"#,
         ("module", "main.mjs", false),
         ("snapshot", "main.mjs", true),
     ] {
-        let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
+        let mut cmd = crate::compat::snapshot();
         cmd.args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")]);
         if snapshot {
             cmd.arg("--snapshot");
