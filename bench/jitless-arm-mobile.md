@@ -147,9 +147,35 @@ Main incorporated Map and Set compaction at `338f7a3f`. Each platform ran 18 pai
 | M6 D, macOS | 1.544× (1.541–1.548) | 1.002× (0.999–1.004) | 3/13 |
 | M6 E, iOS 27.3 Simulator | 1.533× (1.516–1.549) | 0.998× (0.983–1.013) | 4/13 |
 
-The Pixel 10a also recorded 151,658 user-space CPU samples in 208 fresh processes running the exact integrated binary, including startup, warmup and the timed iterations. We gave each app equal weight. The shared append helper accounted for 0.41% of sampled cycles. Named property and method instructions accounted for 16.6%, and other call, return and captured-value instructions accounted for 12.6%. These exclusive shares attribute inline work to the enclosing instruction. The profile lists per-app results and the checks that matched the release machine code to symbols.
+The Pixel 10a also recorded 151,658 user-space CPU samples in 208 fresh processes running the exact integrated binary, including startup, warmup and the timed iterations. We gave each app equal weight. The shared append helper accounted for 0.41% of sampled cycles. Named property and method instructions accounted for 16.0%, and other call, return and captured-value instructions accounted for 12.6%. These exclusive shares attribute inline work to the enclosing instruction. The profile lists per-app results and the checks that matched the release machine code to symbols.
+
+The three Pixel 10a applications furthest from 1.67× have different costs. The final column uses exclusive cycle samples from the complete process.
+
+| Application | Integrated vs. original | Further throughput needed for 1.67× | Largest identified cost |
+| --- | ---: | ---: | --- |
+| spatial-delaunay-rbush | 1.109× | 50.6% | Indexed reads, 23.7% |
+| protocols-msgpack-xml-csv | 1.152× | 45.0% | Narrow named reads, 9.9% |
+| exact3-shop-page | 1.243× | 34.3% | JSON object parsing, 14.9% |
 
 Across both timing studies, 4,680 scored processes checked their complete result sequences and deterministic fuel. The JIT-less binaries rebuilt at `f60f874b` matched the timed integrated binaries byte for byte on all three targets. [Timings, experiment patches, allocation counts and CPU samples](results-jitless-arm-67-percent.json)
+
+### Overlapping the receiver and cache loads for a named property
+
+On the Pixel 10a, the narrow named-read instruction accounted for 6.63% of user CPU cycles across all 13 apps, weighted equally. The codec and shop workloads spent 9.9% and 11.8% of their cycles there. In the release assembly, the interpreter first reads the receiver header to check its object kind, then loads the first cached shape. We tested moving the cache load before the receiver check, and testing object kind and cached shape together. Both experiments kept the receiver, slot, prototype and cache checks.
+
+| Throughput comparison | Pixel 10a, CPU 7 | Pixel 5, CPU 7 |
+| --- | ---: | ---: |
+| Early load, shipping profile vs. shipping main | 1.000× (0.997–1.002) | 1.011× (1.000–1.024) |
+| Combined check, shipping profile vs. shipping main | 0.989× (0.987–0.990) | 0.978× (0.969–0.986) |
+| Retrained main vs. shipping main | 0.997× (0.995–0.998) | 1.005× (0.988–1.020) |
+| Early load vs. main, each retrained | 1.002× (1.000–1.003) | 0.985× (0.964–1.007) |
+| Combined check vs. main, each retrained | 1.002× (1.000–1.005) | 0.975× (0.949–0.997) |
+
+The shipping dispatcher profile matched the main and early-load control-flow hashes. The combined check changed the hash. The independently collected main and early-load C profiles were byte-identical. Recollecting the combined-check profile supplied the counts for its changed control flow.
+
+The shipping-profile comparison used 15 paired rounds. The source-matched comparison used 12. The Pixel 10a trained each C profile on the same 26 held-out programs, and all modes used the release Rust profile. Across 2,418 scored processes we verified iteration counts, full result sequences, checksums and fuel. Both phones ran 195 compatibility cases, 88 GC-stress repeats and 12 focused fuel checks for each retrained executable. [Per-app measurements, profile identities and machine instructions](results-jitless-arm-67-percent.json)
+
+On the Pixel 10a, the retrained early-load and combined-check builds measured 0.998× and 0.999× the shipping interpreter respectively. The corresponding Pixel 5 ratios were 0.990× and 0.980×. The release uses the existing named-read handler. After the ARM64 JIT field-selection change at `a150a26e`, fresh JIT-less builds for Android, macOS and the iOS Simulator matched the timed release binaries byte for byte.
 
 ## Confirmation after the RegExp and classic-script changes
 
