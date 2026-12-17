@@ -55,7 +55,7 @@ enum RecordField<'a> {
 // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — bounded native entry
 pub(crate) fn try_inline_record(vm: &mut Vm, input: Value) -> Option<Value> {
     // At most eight text fields share the input's payload budget. Charge a
-    // header plus a full alignment unit per field, and one existing root slot.
+    // header plus a full alignment unit per field.
     const LIMIT: usize = 256;
     const MAX_BYTES: usize = ibex_heap::object_size(RECORD_SLOTS)
         + RECORD_SLOTS as usize * ibex_heap::string_inline_size(1) + LIMIT;
@@ -63,7 +63,6 @@ pub(crate) fn try_inline_record(vm: &mut Vm, input: Value) -> Option<Value> {
         || vm.preempt_check.is_some() || vm.deadline.is_some() || vm.timed_out
         || vm.interrupt_handle.is_some() || vm.interrupted_abort
         || vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) < MAX_BYTES as u32
-        || vm.roots.handles.len() == vm.roots.handles.capacity()
     {
         return None;
     }
@@ -76,23 +75,74 @@ pub(crate) fn try_inline_record(vm: &mut Vm, input: Value) -> Option<Value> {
     if raw.len() > LIMIT || raw.first() != Some(&b'{') || !crate::simd::is_ascii_simd(raw) {
         return None;
     }
-    // End the heap borrow before entering the shared scalar allocator.
-    let mut buffer = [0u8; LIMIT];
-    let bytes = &mut buffer[..raw.len()];
-    bytes.copy_from_slice(raw);
-    // An allocation failure is terminal. Never replay a committed parse.
-    Some(try_scalar_record(vm, bytes)?.unwrap_or_else(|_| {
-        vm.state.status = crate::abi::DISPATCH_OOM;
-        Value::UNDEFINED
-    }))
+    let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
+    let (shape, count) = scan_record(vm, raw, &mut fields)?;
+    let object = vm.state.nursery_ptr;
+    let mut next = object + ibex_heap::object_size(RECORD_SLOTS) as u32;
+    // The capacity check covers the object, every inline string, and alignment.
+    // No collection or guest code can run before both nursery cursors are published.
+    unsafe {
+        let obj = vm.state.cage_base.add(object as usize).cast::<ObjectCell>();
+        obj.write(ObjectCell {
+            header: CellHeader::new(CellKind::Object, 0, RECORD_SLOTS, shape),
+            proto: vm.roots.intrinsics.object_proto,
+            overflow: HeapPtr32::NULL,
+        });
+        let slots = obj.add(1).cast::<SmallValue>();
+        for (i, field) in fields[..count].iter().enumerate() {
+            let value = match field {
+                RecordField::Immediate(value) => *value,
+                RecordField::Text(text) => {
+                    let cached = match *text {
+                        [] => vm.roots.empty_str,
+                        [byte] if !vm.state.ascii_chars.is_null() => {
+                            *vm.state.ascii_chars.add(usize::from(*byte))
+                        }
+                        _ => HeapPtr32::NULL,
+                    };
+                    let ptr = if cached.is_null() {
+                        let offset = next;
+                        let cell = vm.state.cage_base.add(offset as usize).cast::<ibex_heap::StringInlineCell>();
+                        cell.write(ibex_heap::StringInlineCell {
+                            header: CellHeader::new(CellKind::StringInline, 0, 0, text.len() as u32),
+                            hash: 0,
+                            byte_len: text.len() as u32,
+                        });
+                        core::ptr::copy_nonoverlapping(text.as_ptr(), cell.add(1).cast::<u8>(), text.len());
+                        next += ibex_heap::string_inline_size(text.len()) as u32;
+                        HeapPtr32::new(offset)
+                    } else {
+                        cached
+                    };
+                    SmallValue::from_string(ptr)
+                }
+            };
+            slots.add(i).write(value);
+        }
+        for i in count..usize::from(RECORD_SLOTS) {
+            slots.add(i).write(SmallValue::EMPTY);
+        }
+    }
+    vm.heap.nursery_ptr = next;
+    vm.state.nursery_ptr = next;
+    Some(Value::from_object(HeapPtr32::new(object)))
 }
 
 // The predictor contains only successful, unique own-data transitions from the general
 // parser. Stage scalars before allocating so a miss can restart at the opening brace.
 // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — predict short scalar records
 pub(super) fn try_scalar_record(vm: &mut Vm, bytes: &[u8]) -> Option<Result<Value, Value>> {
-    let mut rest = bytes.strip_prefix(b"{")?;
     let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
+    let (shape, count) = scan_record(vm, bytes, &mut fields)?;
+    Some(alloc_scalar_record(vm, shape, &fields[..count]).map_err(|_| vm.make_range_error("out of memory")))
+}
+
+fn scan_record<'a>(
+    vm: &Vm,
+    bytes: &'a [u8],
+    fields: &mut [RecordField<'a>; RECORD_SLOTS as usize],
+) -> Option<(u32, usize)> {
+    let mut rest = bytes.strip_prefix(b"{")?;
     let mut shape = vm.shapes.root_shape_id();
     for (slot, field) in fields.iter_mut().enumerate() {
         let key = &vm.caches.json_pred[shape as usize & 63];
@@ -137,8 +187,7 @@ pub(super) fn try_scalar_record(vm: &mut Vm, bytes: &[u8]) -> Option<Result<Valu
             _ => return None,
         }
         if rest == b"}" {
-            return Some(alloc_scalar_record(vm, shape, &fields[..=slot])
-                .map_err(|_| vm.make_range_error("out of memory")));
+            return Some((shape, slot + 1));
         }
         rest = rest.strip_prefix(b",")?;
     }
@@ -488,6 +537,9 @@ mod tests {
         assert_eq!(vm.state.nursery_ptr, start);
         let result = try_inline_record(&mut vm, input).unwrap();
         assert_eq!(vm.heap.nursery_ptr, vm.state.nursery_ptr);
+        let allocated = ibex_heap::object_size(RECORD_SLOTS) + ibex_heap::string_inline_size(3);
+        assert_eq!(vm.state.nursery_ptr - start, allocated as u32);
+        assert_eq!(vm.format_value(input), text);
         let out = json_stringify(&mut vm, result).unwrap();
         assert_eq!(vm.format_value(out), text);
         for miss in [r#"{"k":"é"}"#, r#"{"k":"\t"}"#, r#"{"k":"abc","n":01}"#, r#"{"k":"abc"}!"#] {

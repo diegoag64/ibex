@@ -67,6 +67,16 @@ fn write_plain_container(
                 if sv == SmallValue::UNDEFINED || sv.tag() == STAG_SYM_OR_CAP {
                     continue;
                 }
+                if sv.tag() == STAG_STRING {
+                    let string = sv.as_ptr().unwrap();
+                    let (raw, wide, _, _) = unsafe { string_parts(&vm.heap, string) };
+                    if wide || !prop.write_short_text(&ctx.key_bytes, out, first, raw) {
+                        prop.write_prefix(&ctx.key_bytes, out, first);
+                        write_string_fast(vm, string, out, &mut ctx.all_ascii);
+                    }
+                    first = false;
+                    continue;
+                }
                 prop.write_prefix(&ctx.key_bytes, out, first);
                 match sv.tag() {
                     STAG_OBJECT => {
@@ -74,7 +84,6 @@ fn write_plain_container(
                             return false;
                         }
                     }
-                    STAG_STRING => write_string_fast(vm, sv.as_ptr().unwrap(), out, &mut ctx.all_ascii),
                     STAG_SMI => write_i64(out, i64::from(sv.as_smi().unwrap())),
                     STAG_BOXED_DOUBLE => write_number_fast(out, vm.unpack_small_value(sv).as_f64_unchecked()),
                     _ if sv == SmallValue::NULL => out.extend_from_slice(b"null"),

@@ -54,6 +54,38 @@ struct CachedProp {
 }
 
 impl CachedProp {
+    fn write_short_text(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool, raw: &[u8]) -> bool {
+        if self.prefix_len > 16 || !short_plain_ascii(raw) {
+            return false;
+        }
+        let skip = usize::from(first);
+        let count = self.prefix_len - skip;
+        let start = out.len();
+        out.reserve(16.max(count + 2 + raw.len()));
+        let prefix = &key_bytes[self.prefix_off + skip..][..16];
+        // A short key has 17 initialized prefix bytes. Only the key and quoted text are published.
+        unsafe {
+            let dst = out.as_mut_ptr().add(start);
+            core::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, 16);
+            dst.add(count).write(b'"');
+            let text = dst.add(count + 1);
+            if raw.len() >= 8 {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), text, 8);
+                let tail = raw.len() - 8;
+                core::ptr::copy_nonoverlapping(raw.as_ptr().add(tail), text.add(tail), 8);
+            } else if raw.len() >= 4 {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), text, 4);
+                let tail = raw.len() - 4;
+                core::ptr::copy_nonoverlapping(raw.as_ptr().add(tail), text.add(tail), 4);
+            } else {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), text, raw.len());
+            }
+            text.add(raw.len()).write(b'"');
+            out.set_len(start + count + raw.len() + 2);
+        }
+        true
+    }
+
     // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — comma-prefixed, padded JSON field names
     #[inline(always)]
     fn write_prefix(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool) {

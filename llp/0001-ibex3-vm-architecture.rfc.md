@@ -89,6 +89,7 @@ and sample counts.
 
 **Register value (`Value`, 64-bit NaN-boxed):**
 - Numbers have one representation in registers: IEEE-754 `f64` (all NaNs canonicalized to quiet NaN `0x7ff8_0000_0000_0000`, `-0.0` preserved).
+- On the macOS arm64 interpreter, shift the binary64 bits left once and compare the unsigned result with the shifted infinity encoding. Values above it map to the canonical NaN. A packed object slot has tag zero, so an object read can combine its offset directly with the register object tag.
 - `raw < 0xfff9_0000_0000_0000` → `f64` number (one unsigned compare guards arithmetic).
 - Immediate tags (`0xfff9`..`0xfffb`): `Empty` (hole/TDZ), `Undefined`, `Null`, `Bool`, `Symbol(u32)`, `BuiltinId(u32)`, `HostCap(u32)` (unforgeable capability handle).
 - Heap pointer tags (`0xfffc`..`0xffff`): `String`, `BigInt`, `Object`, `Cell` — lower 32 bits hold `HeapPtr32` (byte offset from `cage_base`, 8-byte aligned).
