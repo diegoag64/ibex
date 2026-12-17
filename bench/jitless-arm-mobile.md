@@ -2,6 +2,27 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Integrated root-key predictor
+
+The upstream interpreter at `7374d705` includes the reserved root-key predictor from `ecce5160` and the subsequent built-in and string fixes. We rebuilt all 13 applications with the integrated compiler. All bytecode files matched those from `3caaac37`. The Android and simulator results use the selected mobile package on each platform.
+
+| Selected release | Compared with original `e4126815` | Compared with ordinary `7374d705` | Compared with optimized `3caaac37` using inherited profiles |
+|---|---:|---:|---:|
+| M6 mini D, macOS | 1.503× (1.499–1.508) | 1.028× (1.024–1.033) | 1.027× (1.024–1.030) |
+| Pixel 5, Android 14 | 1.594× (1.536–1.654) | 1.173× (1.118–1.239) | 1.076× (1.035–1.116) |
+| Pixel 10a, Android 16 | 1.408× (1.396–1.419) | 1.117× (1.109–1.125) | 1.015× (1.010–1.021) |
+| M6 mini E, iOS 27.3 Simulator | 1.506× (1.494–1.518) | 1.038× (1.030–1.046) | 1.039× (1.031–1.046) |
+
+Each mobile device ran 12 paired rounds under normal scheduling. macOS ran ten. All scored applications stayed out of profile training. The Android recipe uses the two profiles collected on the Pixel 10a at `3caaac37`. The iOS recipe uses the two profiles collected on M6 iOS Simulator at `3caaac37`.
+
+The independent eight-round normal-scheduling repeat compared fresh profiles with the inherited profiles at the same revision. It measured 1.095× (0.983–1.234) on the Pixel 5 and 1.010× (1.002–1.015) on the Pixel 10a. With CPU 7 fixed, the six-round repeats gave 1.011× (1.008–1.014) and 1.008× (1.004–1.013), respectively. The archive contains the selected Android and iOS weights for the build recipes below. [Release profiles](profiles-jitless-arm-7374d705.tar.gz)
+
+On identical bytecode, the integrated build recovered 1.647× (1.628–1.667) throughput in the access-log parsing phase on Pixel 10a CPU 7 and 2.139× (2.091–2.190) on M6 macOS relative to the merged runtime before the fix. The full access-log workload reached 1.202× (1.184–1.225) and 1.372× (1.364–1.388), respectively.
+
+A separate candidate reserved four entries for first keys and 60 for subsequent fields. It scored 1.004× (0.986–1.021) relative to the upstream single reserved entry across the four platforms. On a synthetic four-schema input it scored 1.637× (1.609–1.669) on Pixel 10a CPU 7 and 2.161× (2.120–2.202) on M6. The release keeps the upstream predictor.
+
+Both physical phones and the installed iOS simulator app passed 195 compatibility cases, plus 88 repeats under GC stress. A separate fixture checked mixed and malformed JSON, duplicate names, escaped strings, nested `Reflect.apply` and integrated ES2025 built-ins in both GC modes. The Android package rebuilt byte for byte. After the x86-64 JIT integration, release packages were rebuilt at `8bf3d81e`. The new compiler reproduced all 13 bytecode files. The timed and rebuilt Android interpreter executable sections matched byte for byte, as did every simulator `__TEXT` section. Both new packages repeated the correctness checks. The iPhone device executable is cross-compiled and awaits a development signature, provisioning and an on-device run. [Measurements, build hashes, candidate diff and validation](results-jitless-arm-root-predictor.json)
+
 ## Standalone merge and embedded interpreter
 
 At `3caaac37`, the Node standalone merge also changed the embedded runtime and bytecode compiler. We rebuilt the interpreter with JIT disabled for all four targets and recompiled all 13 held-out JavaScript applications. Eight bytecode files changed. Each release ran its own compiler output and produced the same checksums, iteration counts and complete result sequences.
