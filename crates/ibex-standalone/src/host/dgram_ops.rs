@@ -273,7 +273,9 @@ fn address_info(vm: &mut Vm, id: u64, addr: SocketAddr) -> Result<Value, Value> 
     if index == 0 {
         return Ok(info);
     }
-    let mut zone = index.to_string();
+    let zone = index.to_string();
+    #[cfg(unix)]
+    let mut zone = zone;
     #[cfg(unix)]
     {
         let mut name = [0; libc::IF_NAMESIZE];
@@ -308,6 +310,8 @@ fn option(
     interface: &str,
     source: &str,
 ) -> io::Result<usize> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = source;
     let v6 = socket.local_addr()?.is_ipv6();
     match op {
         "getSendBufferSize" => return socket.send_buffer_size(),

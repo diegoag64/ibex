@@ -429,7 +429,7 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
             }
             pipes
         };
-        let mut child = match command.spawn() {
+        let child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let error =
@@ -439,6 +439,8 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         };
         // The pre-exec closure owns the other socket until Command is dropped.
         drop(command);
+        #[cfg(unix)]
+        let mut child = child;
         #[cfg(unix)]
         {
             child.stdin = stdin.map(Into::into);

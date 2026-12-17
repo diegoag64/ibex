@@ -291,6 +291,8 @@ impl Request {
 }
 
 fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut opts = OpenOptions::new();
     let access = flags & (libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR);
     opts.read(access == libc::O_RDONLY || access == libc::O_RDWR)
@@ -546,6 +548,8 @@ impl Operation {
                 return Ok(Output::Entries(entries, types));
             }
             Self::Mkdir(recursive, mode) => {
+                #[cfg(not(unix))]
+                let _ = mode;
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
@@ -666,6 +670,8 @@ impl Operation {
             }
             Self::Link => fs::hard_link(path, dest)?,
             Self::Access(mode) => {
+                #[cfg(not(unix))]
+                let _ = mode;
                 if vfs.exists(path) {
                     return Ok(Output::Done);
                 }
@@ -681,6 +687,8 @@ impl Operation {
                 fs::metadata(path)?;
             }
             Self::Chmod(mode) => {
+                #[cfg(not(unix))]
+                let _ = mode;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -817,12 +825,14 @@ fn mkdtemp(prefix: &str) -> io::Result<String> {
             rnd_val = ts ^ ((pid as u64).wrapping_mul(2654435761)) ^ seq;
         }
         let cand = format!("{prefix}{:06x}", (rnd_val ^ seq) & 0xffffff);
-        let mut db = fs::DirBuilder::new();
+        let db = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let db = {
+            let mut db = db;
             use std::os::unix::fs::DirBuilderExt;
             db.mode(0o700);
-        }
+            db
+        };
         match db.create(&cand) {
             Ok(()) => return Ok(cand),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
