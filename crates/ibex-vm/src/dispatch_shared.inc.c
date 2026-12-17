@@ -479,7 +479,18 @@ L_new_object_buf_body: {
 L_get_by_id_body: {
     uint8_t dst = ip[1], obj_r = ip[2];
     uint64_t ov = regs[obj_r];
-    if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
+#if defined(IBEX_JIT) && defined(__x86_64__) && defined(__linux__) && defined(__clang__) && defined(__GCC_ASM_FLAG_OUTPUTS__)
+    /* @ref LLP 0030.002#4 — compare the high word directly in the
+     * register slot. Getters and misses still take the full receiver. */
+    typedef uint16_t TagWord __attribute__((__may_alias__));
+    const TagWord *tag = (const TagWord *)((const uint8_t *)&regs[obj_r] + 6);
+    int object;
+    __asm__("cmp{w %2, %1| WORD PTR %1, %2}" : "=@cce"(object)
+            : "m"(*tag), "i"((int16_t)(PTAG_OBJECT >> 48)));
+#else
+    int object = (ov & PTAG_MASK) == PTAG_OBJECT;
+#endif
+    if (__builtin_expect(object, 1)) {
         uint8_t *obj = cage + (uint32_t)ov;
         uint64_t ohdr; memcpy(&ohdr, obj, 8);
         uint32_t meta = (uint32_t)ohdr;
