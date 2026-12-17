@@ -1009,11 +1009,14 @@ fn string_key_steps_keep_mutation_and_fallback_order() {
     }
 }
 
-// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — a replaced entries cell sends the inline step to the interpreter
+// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — every tier follows a replaced entries cell
+// The baseline JIT does not compile this walker, so unlike its neighbours this test asserts no
+// compiled wrapper: only that a VM with the JIT installed agrees with the interpreter, fuel
+// included, when a callee compacts and grows the Map under a live iterator. The inline step's
+// own miss on a replaced entries cell is covered by the `clear()` in
+// `string_key_steps_keep_mutation_and_fallback_order`.
 #[test]
-fn string_key_steps_follow_compaction_and_growth() {
-    // `select` declines a function with a one-argument method call, so the deletes
-    // live in a helper and the walker keeps the nested-loop shape it accepts.
+fn jit_and_interpreter_agree_when_a_map_is_compacted_under_a_live_iterator() {
     let source = r#"
         function churn(node) {
             node.delete('a');
@@ -1036,12 +1039,9 @@ fn string_key_steps_follow_compaction_and_growth() {
         for (let n=0; n<4; n++) { const c = mk(); print(walk(c,true), walk(c,false), c.size); }
     "#;
     for step in [5, 23, u64::MAX] {
-        let run = |jit, stress| {
-            super::tests::run_mode(source, step, jit, stress, |op| {
-                matches!(op, Op::IterNext { .. })
-            })
-        };
+        let run = |jit, stress| super::tests::run_probing(source, step, jit, stress, None);
         let expected = run(false, false);
+        assert!(expected.0.contains("920816619459 7291664193 3"), "{}", expected.0);
         for stress in [true, false] {
             assert_eq!(expected, run(true, stress));
         }

@@ -156,7 +156,7 @@ The short Set churn is about 13% slower: an uniterated collection now compacts a
 
 The release `ibex3` binary grows by 48 bytes (3,401,936 → 3,401,984).
 
-Verified on macOS arm64: the full workspace suite (163 test binaries), upstream test262 (35,064 of 35,064), and `tests/conformance.mjs` and `tests/real-libs.mjs` in interpreter, GC-stress and AOT modes. The x86-64 baseline JIT change was type-checked and linted for an x86-64 target but not executed locally; `string_key_steps_follow_compaction_and_growth` in `map_scan.rs` covers it on x86-64 CI.
+Verified on macOS arm64: the full workspace suite (163 test binaries), upstream test262 (35,064 of 35,064), and `tests/conformance.mjs` and `tests/real-libs.mjs` in interpreter, GC-stress and AOT modes. The x86-64 baseline JIT change was type-checked and linted for an x86-64 target but not executed locally. On x86-64 CI, `string_key_steps_keep_mutation_and_fallback_order` in `map_scan.rs` covers it: its `clear()` under a JIT-created iterator fails unless creation sets the flag and the inline step misses on the replaced entries cell. `jit_and_interpreter_agree_when_a_map_is_compacted_under_a_live_iterator` adds a JIT-installed run of compaction and growth, though the baseline JIT does not compile its walker.
 
 ---
 
