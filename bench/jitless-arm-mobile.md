@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-The latest independent confirmation measured 1.525× on Pixel 10a, 1.642× on Pixel 5, 1.679× on macOS M6, 1.681× on iOS Simulator relative to original Ibex, using the selected JIT-less package for each app. [Per-app results, confidence intervals and package choices](#native-guest-profiles-on-arm64)
+Across 13 apps, the retained JIT-less packages measured 1.554× on Pixel 10a, 1.628× on Pixel 5, 1.694× on macOS M6, 1.685× on iOS 27.3 Simulator on M6. The M6 Mac cleared 1.67× across its 95% interval. Server access logs and async SSE reached 1.67× on every platform. [Package choices, confidence intervals and training inputs](#call-site-feedback-and-cpu-tuning-on-arm64)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -477,6 +477,67 @@ clang -O3 -std=gnu11 -ffp-contract=off -fno-fast-math \
 ```
 
 The archive includes each app's Clang profile and selected IDs. [Guest profiles](profiles-jitless-arm64-native-guests.tar.gz) · [Per-app package selections, profile coverage, executable hashes and paired measurements](results-jitless-arm-67-percent.json)
+
+## Call-site feedback and CPU tuning on ARM64
+
+The M6 Mac retained one new package. Compiling six functions of the Exact3 shop page with Clang 23 at `-O3 -mtune=apple-m5` improved whole-app throughput by **3.8%** (95% interval **1.9–5.9%**) over its previous bytecode package. The same native selection at generic `-O3` was already faster in screening. The 3.8% measures the combined package change. The other twelve Mac apps and all three other targets kept their preceding choices.
+
+| Platform | Suite throughput vs. original Ibex, 95% interval | Apps ≥1.67× | MessagePack, XML and CSV vs. original |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1.554× (1.533–1.574) | 2/13 | 1.230× |
+| Pixel 5 | 1.628× (1.542–1.726) | 3/13 | 1.252× |
+| macOS M6 | 1.694× (1.682–1.703) | 3/13 | 1.359× |
+| iOS 27.3 Simulator on M6 | 1.685× (1.650–1.727) | 4/13 | 1.352× |
+
+All 13 apps ran in twelve fresh paired rounds on each target. The table uses each retained package against original Ibex at `e4126815`, with equal weight per app. When every proposed change on a platform failed confirmation, we used the previous package's measurements from those same rounds. The suite totals can therefore move between measurements even on platforms with identical binaries. The independent runs in this study checked 4,705 timed processes for the expected iteration count, full result sequence, checksum and fuel. Android used normal scheduling. iOS used a simulator.
+
+### Shop-page confirmation on physical phones
+
+The first Pixel 10a screen favored the shop package compiled at `-Os` by 6.1%. The twelve-round comparison against its previous package did not confirm the gain. We then trained new packages on a different set of product responses. On each phone, the initial independent comparison again favored a candidate, with wide intervals. A longer test ran 90 balanced rounds per phone, with two entries that executed the same previous binary.
+
+| Canonical shop candidate | vs. first copy of previous package | vs. second copy |
+| --- | ---: | ---: |
+| Pixel 10a, size-optimized | 1.048× (0.994–1.110) | 1.060× (0.996–1.129) |
+| Pixel 5, generic optimization | 1.087× (0.915–1.288) | 1.008× (0.856–1.186) |
+
+Both candidates used Clang guest profiles. On both phones the paired intervals still included 1.0.
+
+### Independent training inputs and codec profiles
+
+We compared Ibex inline-cache and call-target feedback with ordinary native compilation for the protocol, shop, PostCSS and geometry apps. Both arms used identical selected functions, separately trained Clang branch profiles and the same deployable runtime. A setup-only input selector let us train and score each arm with different data while preserving its module hash. We verified training against Node and ordinary bytecode. The controlled protocol fixture used one additional unit of setup fuel. PostCSS feedback collection changed the training fuel by four units. The ordinary interpreter supplied the reference fuel for every native training check. The scored packages agreed with their own bytecode across all four apps.
+
+For the shop page, a second test used the **original bytecode** for both training and scoring. A training-only module changed the number of products per response, their titles and their optional images, then restored the original JSON serializer before the work loop. A separate Node fixture produced the same held-out result in every iteration. All scored executions used the original product data and normal runtime settings. None of the four targets confirmed a new shop package from call-site feedback over its retained choice.
+
+On the Pixel 10a, we sampled 16 launches of each of four retained packages on CPU 7. The interpreter accounted for **80.0%** of sampled cycles in GraphQL, **54.6%** on the shop page, **33.2%** in the protocol parsers, and **8.6%** in PostCSS. The narrow named-property read accounted for 8.4% of whole-process cycles in GraphQL and 10.8% on the shop page. For the protocol workload, the shared zero-argument method-call handler accounted for 3.8%, the narrow named read for 3.6%, and the one-argument method-call handler for 2.8%. These shares include startup and warmup. We matched all 22,104 unrelocated dispatch instructions and the reference object's full relocation list before using its debug line information to name handlers.
+
+The MessagePack package had four direct calls whose DataView method could be predicted from the property name. An experimental emitter checked the live native callee before passing its constant ID to the existing DataView helper. The test exercised overridden methods, bound methods, receiver checks, out-of-bounds access, coercion, return values and endianness. The specialized, ordinary native and bytecode versions matched Node's results and one another's fuel and pauses under seven grant policies. No target cleared the 2% screening threshold against both the matched ordinary build and the retained protocol package. The production emitter keeps its existing dispatch.
+
+### Rebuilding the retained M6 shop package
+
+The archive includes the scored JavaScript, selection of six functions, Clang guest profile and separate training fixtures. The source filename is part of the scored bytecode. Use its recorded path when reproducing this build. Set `runtime` to the optimized macOS VM archive used in the preceding guest profile study. The raw record contains its SHA-256. The following commands use `llvm` for the LLVM 23 installation prefix and a fresh output directory. We reproduced the measured object and executable byte for byte.
+
+```sh
+study=$(mktemp -d)
+tar -xzf bench/profiles-jitless-arm64-callsite-feedback.tar.gz -C "$study"
+src=/tmp/ibex-off-m6-dec16/expanded/apps/exact3-shop-page.js
+mkdir -p "$(dirname "$src")"
+if ! test -e "$src"; then cp "$study/shop/scored.js" "$src"; fi
+cmp "$study/shop/scored.js" "$src" || exit 1
+ibex3c "$src" --aot-select "$study/shop/native.json" \
+  --emit-c "$study/shop/guest.c" -o "$study/shop/scored.ibc"
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+"$llvm/bin/clang" -target arm64-apple-macos14 -isysroot "$sdk" \
+  -std=gnu11 -ffp-contract=off -fno-fast-math -fno-unwind-tables \
+  -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections \
+  -Icrates/ibex-vm/src -O3 -mtune=apple-m5 \
+  -fprofile-instr-use="$study/shop/guest.profdata" \
+  -c "$study/shop/guest.c" -o "$study/shop/m6-tune.o"
+/usr/bin/clang -target arm64-apple-macos14 -isysroot "$sdk" \
+  "$study/shop/m6-tune.o" "$runtime" -Wl,-dead_strip -o "$study/shop/m6-tune"
+"$study/shop/m6-tune" --print-fuel
+```
+
+The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
 
 ## Confirmation after the RegExp and classic-script changes
 
