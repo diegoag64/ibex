@@ -116,6 +116,33 @@ fn method_graph_guards_an_argument_that_shares_a_register_with_this() {
 
 // @ref LLP 0024#11-typed-tier-2026-12-12 — `put` writes to the prototype that supplies `step`
 #[test]
+fn method_graph_without_checks_reads_the_method_before_its_argument() {
+    let source = r#"
+        function A() { this.x = 1; this.y = null; }
+        A.prototype.f = function(v) { return v; };
+        function B() { this.y = null; this.x = 2; }
+        B.prototype.f = function(v) { return 2 * v; };
+        function R(a, b) { this.i = 0; this.a = a; this.b = b; this.s = 0; }
+        R.prototype.go = function(o) { return o.f(o.x); };
+        R.prototype.run = function() {
+            this.i = 0; this.s = 0;
+            while (this.i < 300) {
+                this.i = this.i + 1;
+                if (this.i > 250) this.s = this.s + this.go(this.b); else this.s = this.s + this.go(this.a);
+            }
+            return this.s;
+        };
+        var r = new R(new A(), new B());
+        for (var k = 0; k < 4; k++) {
+            if (k == 3) Object.defineProperty(B.prototype, 'f', { get: function() { console.log("lookup"); throw 9; } });
+            try { console.log(r.run()); } catch (e) { console.log(e, r.i); }
+        }
+    "#;
+    assert!(ibex_aot::emit_c_module(&compile_script(source)).unwrap().contains(" TyRet tycr_"));
+    check_graph("graph_certified", source, 3, 0);
+}
+
+#[test]
 fn method_graph_never_stores_to_a_prototype() {
     check_graph("graph_prototype", r#"
         function B() { this.step = null; }
