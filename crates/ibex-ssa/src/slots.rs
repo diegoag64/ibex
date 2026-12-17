@@ -1236,7 +1236,7 @@ fn check_guarded_storage(entry: &str, in_bounds: bool) {
     });
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn integer_updates_replay_aliases_overflow_holes_and_frozen_arrays() {
     let src = r#"
@@ -1272,7 +1272,7 @@ fn integer_updates_replay_aliases_overflow_holes_and_frozen_arrays() {
     });
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn integer_induction_replays_from_entry_or_the_failing_access() {
     let src = r#"

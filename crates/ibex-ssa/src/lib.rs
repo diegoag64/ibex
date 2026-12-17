@@ -295,6 +295,8 @@ pub(crate) fn optimize_and_lower_lir(
         if cfg.target == TargetArch::Aarch64 && arch::aarch64::packed_doubles()
             && has_loop && cfg.build.specialize_typed_loops
         {
+            #[cfg(all(feature = "jit", unix, target_arch = "aarch64"))]
+            slots::specialize_integer_updates(hir, &cfg.build.despec_pcs);
             slots::narrow_double_indices(hir);
             if cfg.verify_always {
                 check_hir(hir).map_err(CompileError::Verify)?;

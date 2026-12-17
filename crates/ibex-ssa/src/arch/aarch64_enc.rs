@@ -181,6 +181,12 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x1AC0_2400 | (rm << 16) | (rn << 5) | rd);
     }
 
+    pub fn lsr_x_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!(shift < 64);
+        // UBFM Xd, Xn, #shift, #63
+        self.ins(0xD340_FC00 | (shift << 16) | (rn << 5) | rd);
+    }
+
     pub fn lsr_w_imm(&mut self, rd: u32, rn: u32, shift: u32) {
         debug_assert!(shift < 32);
         // UBFM Wd, Wn, #shift, #31

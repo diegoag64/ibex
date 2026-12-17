@@ -35,6 +35,8 @@ pub mod x86_64_mem;
 #[cfg(feature = "jit")]
 mod x86_64_osr;
 #[cfg(feature = "jit")]
+mod products;
+#[cfg(feature = "jit")]
 mod x86_64_products;
 #[cfg(feature = "jit")]
 pub(crate) mod x86_64_fill;
