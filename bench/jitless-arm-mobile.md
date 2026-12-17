@@ -265,6 +265,27 @@ The shipping native helper already multiplies the base by itself for a numeric e
 
 Rebuilding the release at `47ad986d` reproduced the Android binary and all 13 bytecode files byte for byte. Every file-backed Mach-O section matched in the macOS and iOS Simulator executables. Each file differed in 16 build UUID bytes and 32 signature bytes.
 
+### Interpreting sequences in the spatial loops
+
+Two compiler experiments kept the JavaScript source intact. The first grouped arithmetic and fixed typed-array reads, including guarded calls to a live native square. The second grouped computed writes and could reuse the writable array descriptor across reciprocal writes. Both used ordinary forward jumps to mark eligible bytecode. Older interpreters could execute every marked module.
+
+| Relative throughput | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 |
+| --- | ---: | ---: | ---: |
+| Numeric sequences vs. release, 13 apps | 0.989× (0.987–0.991) | 0.976× (0.974–0.978) | 0.992× (0.985–1.002) |
+| Store sequences vs. release, 13 apps | 0.990× (0.987–0.993) | 0.980× (0.979–0.981) | 0.996× (0.992–0.999) |
+| Numeric sequences, matched training, 13 apps | 0.995× (0.993–0.997) | 0.993× (0.992–0.994) | 0.994× (0.990–1.000) |
+| Store sequences, matched training, 13 apps | 0.999× (0.997–1.000) | 1.000× (0.998–1.001) | 0.998× (0.992–1.002) |
+| Numeric sequences vs. release after retraining, spatial | 0.979× (0.977–0.982) | 0.972× (0.970–0.974) | 0.947× (0.941–0.952) |
+| Store sequences vs. release after retraining, spatial | 0.989× (0.986–0.992) | 0.992× (0.989–0.994) | 0.991× (0.989–0.993) |
+| Only nearest-point numeric sequences enabled, fixed layout, spatial | 1.006× (1.003–1.009) | 1.008× (1.007–1.010) | 1.002× (0.993–1.016) |
+| Store sequences enabled, fixed layout, spatial | 0.998× (0.995–1.000) | 0.997× (0.995–0.999) | 0.995× (0.992–0.997) |
+
+The M6 numeric comparisons used mini D. Store and fixed-layout comparisons used mini F. Both phones ran the same binaries. Profile training used 26 held-out programs. In one spatial process the numeric handler completed 37,929,374 guest operations and reused a typed-array descriptor for 4,245,993 reads. The store handler completed 1,990,537 typed writes and reused a descriptor for 834,299 of them.
+
+On Pixel 10a, enabling numeric sequences in the same executable gave 0.963× (0.959–0.967) in triangulation and 1.008× (1.001–1.015) in nearest-point lookup. Enabling store sequences gave 0.991× (0.987–0.996) in triangulation.
+
+All 8,712 timing processes reproduced the expected answers and deterministic fuel. Each prototype passed 195 compatibility cases and 88 GC-stress repetitions with both ordinary fixtures and fixtures recompiled with markers. A separate 168-output program matched Node and reproduced the release interpreter’s behavior at six finite fuel grants. The release keeps ordinary dispatch for both sequences.
+
 ## Confirmation after the RegExp and classic-script changes
 
 We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
