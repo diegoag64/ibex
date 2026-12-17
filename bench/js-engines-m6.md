@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, changes to ARM64 fuel handling, writes and method calls cut Ibex CPU time by **13.12% on Richards** and **7.85% on DeltaBlue**. [V8-v7 scores and application timings](#fuel-refills-and-guarded-writes-on-three-m6-minis)
+
 On December 17, 2026, Ibex cut execution time by **11.72% on the shop page** and **6.53% on the position feed** across three M6 minis. [V8-v7 scores and application timings](#short-decimal-conversions-on-three-m6-minis)
 
 On December 17, 2026, shorter calls to read-only methods cut Ibex CPU time by **26.45% on DeltaBlue** and **9.28% across eight fixed workloads** on three M6 minis. [V8-v7 scores and application timings](#read-only-methods-on-three-m6-minis)
@@ -1199,3 +1201,75 @@ Correctness checks covered signed zero, malformed input, coercion side effects, 
 Each mini passed 239 VM tests with JIT both normally and under GC stress, 190 without JIT, 137 SSA tests, ten end-to-end tests and Clippy. F also passed the conformance, library and Test262 core suites with JIT enabled and disabled, including conformance and library checks under GC stress. Linux x86-64 passed 241 VM tests with JIT, 190 without JIT, 870 SSA tests, 11 end-to-end tests and Clippy.
 
 [Raw paired samples, peer measurements, trial summaries and hashes in arm64ShortDecimals](results-js-engines-m6-jit.json)
+
+## Fuel refills and guarded writes on three M6 minis
+
+[Ibex 14877c89](https://github.com/expo/ibex/commit/14877c89d6930f9de54d14b8377bc56e23dcece2) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **2 of 8** V8-v7 scores, **3 of 13** in-app timings and **6 of 13** whole-process timings.
+
+Richards repeatedly calls a method on the current task. DeltaBlue copies a field between two objects chosen by methods. When an inlined call needed more fuel, the JIT recorded a failed guard if the interpreter refilled and completed the call. In a diagnostic run, each workload reached nine such exits at a single site and lost its compiled code. With the exit reason corrected, Richards passed through 1,026 refills at that site without losing its compiled entry.
+
+The JIT can now execute a guarded write after an inlined call if a failed check lets the interpreter retry just the write. It can also call a zero-argument method after checking the live property and closure. A getter still runs at the original call site. The fuel correction alone showed little change on DeltaBlue. Combining it with guarded writes reduced CPU time by 7.21% in a separate trial.
+
+Higher V8-v7 scores are faster. The last column compares Ibex process CPU time with [the control build](https://github.com/expo/ibex/commit/5eb574b200f1a3dc8ad7e34cb01dfa799cfe0480) on fixed inputs. Negative changes mean less CPU time.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,871 | 103,682 | 90,062 | −13.12% |
+| DeltaBlue | 8,979 | 155,906 | 223,565 | −7.85% |
+| Crypto | 31,551 | 169,099 | 121,594 | +0.41% |
+| RayTrace | 28,934 | 355,861 | 253,520 | −0.43% |
+| EarleyBoyer | 23,081 | 176,401 | 209,128 | +0.18% |
+| RegExp | **49,375** | 44,638 | 28,912 | −0.14% |
+| Splay | 26,949 | 72,283 | 48,659 | −1.08% |
+| NavierStokes | **100,764** | 76,350 | 89,396 | −0.05% |
+| Score | 24,884 | 119,596 | 106,340 | — |
+
+### Application timings with guarded writes
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.123** | 9.777 | 27.78 | −0.25% |
+| react-dom-ssr | 17 | 9 | 12 | 20.852 | 17.769 | 34.913 | −0.37% |
+| edge-api-hono | **2** | 3 | 3 | **4.207** | 8.219 | 21.879 | −0.48% |
+| graphql-engine | 21 | 14 | 14 | 25.631 | 24.66 | 38.688 | −0.26% |
+| search-etl-minisearch | 25 | 15 | 19 | 27.233 | 20.365 | 39.35 | −0.58% |
+| css-linter-postcss | 15 | 7 | 7 | 17.401 | 13.09 | 27.849 | −0.51% |
+| prettier-format-js | 52 | 29 | 28 | 58.03 | 41.766 | 54.856 | −0.25% |
+| async-sse-pipeline | 2 | 2 | 3 | **4.64** | 7.045 | 21.541 | −0.12% |
+| protocols-msgpack-xml-csv | 28.5 | 13 | 15 | 31.599 | 19.625 | 36.005 | −0.16% |
+| spatial-delaunay-rbush | 20 | 9 | 10 | 21.957 | 14.632 | 29.551 | −1.50% |
+| exact3-shop-page | **0.152** | 0.157 | 0.232 | **4.154** | 7.824 | 21.841 | −0.19% |
+| server-access-log | **0.326** | 0.338 | 0.539 | **6.382** | 9.935 | 26.086 | +0.17% |
+| server-position-feed | 0.626 | 0.539 | 0.598 | **9.03** | 11.68 | 26.726 | −0.74% |
+
+We ran three rounds per engine per mini with rotating order. The scores are medians of nine runs. Application times are medians of three machine results. Each mini used 48 samples per standalone application and 36 per application in the table below. The repeat used 72 samples on each mini.
+
+| Execution time in ms | Main run, Ibex / Bun / Node | Repeat, Ibex / Bun / Node |
+| --- | ---: | ---: |
+| exact3-shop-page | 0.152 / 0.157 / 0.232 | 0.153 / 0.157 / 0.231 |
+| server-access-log | 0.326 / 0.338 / 0.539 | 0.326 / 0.337 / 0.533 |
+| server-position-feed | 0.626 / 0.539 / 0.598 | 0.626 / 0.537 / 0.598 |
+
+### Comparing Ibex builds across fuel refills
+
+Each mini ran 48 paired rounds per application and eight per fixed workload. We randomized workload order and balanced which binary ran first. All 4,128 launches matched the expected output and exact fuel count. Each percentage is the median change across paired rounds. Totals compare sums within a round. The intervals use 4,000 bootstrap resamples of complete rounds.
+
+| Process CPU time | Change and 95% interval |
+| --- | ---: |
+| Richards | −13.12% (−13.48% to −12.60%) |
+| DeltaBlue | −7.85% (−9.04% to −7.71%) |
+| Eight fixed workloads | −4.56% (−4.62% to −4.25%) |
+| Ten standalone applications | −0.42% (−0.46% to −0.36%) |
+| All thirteen applications | −0.40% (−0.44% to −0.36%) |
+
+Crypto CPU time rose 0.41% and access-log execution time rose 0.41% in the main comparison. A separate run used 24 additional Crypto pairs and 200 additional access-log pairs on each mini. The same builds and inputs yielded +0.43% (+0.30% to +0.59%) for Crypto CPU time and +0.21% (+0.10% to +0.29%) for access-log execution time. All 1,344 additional launches matched the original outputs and fuel counts.
+
+We ran a separate diagnostic with compact calls disabled. Crypto then recorded 32 compilations, matching the control. With compact calls enabled the new build recorded 31. Disabling compact calls did not consistently recover the lost time on the two quieter machines. The access log compiled no functions in either build. The cause of the small slowdowns remains open. We kept these diagnostic timings separate because mini E reached a one-minute load average of 26.21. During the earlier V8-v7 runs all three stayed below 2 at the recorded samples.
+
+A regression test checked that fuel refills leave the compiled entry and guard history intact. Reinstating the old exit reason made the test fail. The two JIT builds, interpreter, Bun and Node produced identical output on 5,400 generated cases covering method replacement, getters, setters, exceptions and frozen objects. All three Ibex modes spent identical fuel.
+
+Each mini passed 239 VM tests and 139 SSA tests with JIT, both normally and under GC stress, plus 190 VM tests without JIT and ten end-to-end tests. Mini F also passed the conformance, real-library and core Test262 suites in both execution modes. Linux x86-64 passed 241 VM tests with JIT, 190 without, 870 SSA tests and eleven end-to-end tests. Clippy passed on all four machines.
+
+[Raw paired samples, peer measurements, trial summaries and hashes in arm64CallFuel](results-js-engines-m6-jit.json)
