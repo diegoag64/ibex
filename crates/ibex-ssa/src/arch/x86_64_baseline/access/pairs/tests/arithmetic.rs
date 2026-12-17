@@ -393,6 +393,7 @@ fn nested_constructor_reloads_both_slots_from_the_same_live_owner() {
     check(src, 5, &switches, |_| assert!(EMITTED_NESTED_PATH.get()));
 }
 
+// @ref LLP 0032.002#2.4 — a getter can replace the next constructor even on the discard edge.
 #[test]
 fn skipped_constructor_can_still_take_the_materializing_edge() {
     use super::super::chains::EMITTED_DISCARD;
@@ -414,6 +415,18 @@ fn skipped_constructor_can_still_take_the_materializing_edge() {
         let hits=0, holder={flags:{skip:true}}, other={value:{leaf:{x:5}}};
         for(let i=0;i<20;i++){new Leaf(1,2,3);new Outer()}
         for(let i=0;i<40;i++) if(pick(holder,other)!==12)throw 1;
+        function walk(){return new M.Outer()}
+        for(let i=0;i<20;i++) walk();
+        let events='';
+        function Changed(){events+='C';this.leaf={x:91}}
+        let switching={get value(){
+            events+='G';
+            M.Outer=M.Outer===Outer ? Changed : Outer;
+            return walk();
+        }};
+        // The first getter changes walk's constructor. The next iteration must
+        // call Changed again before the second getter restores Outer.
+        if(pick(holder,switching)!==93 || events!=='GCCG')throw 5;
         holder.flags.skip=false;
         if(pick(holder,other)!==2)throw 2;
         holder.flags.skip=true;
