@@ -213,9 +213,13 @@ for(const fn of [
  ()=>fs.symlinkSync('../sibling','output/other'),
  ()=>fs.watch('output'),
  ()=>process.chdir('output'),
- ()=>process.dlopen({},'addon.node'),
  ()=>require('node:child_process').spawnSync('touch',['launched'])
 ]) assert.throws(fn,{code:'ERR_ACCESS_DENIED'});
+if(process.argv[2]==='node-api') {
+  assert.throws(()=>process.dlopen({},'addon.node'),{code:'ERR_ACCESS_DENIED'});
+} else {
+  assert.equal(process.dlopen,undefined);
+}
 const fd=fs.openSync('output/file','w');
 fs.writeSync(fd,'ok');fs.closeSync(fd);
 const next=fs.openSync('output/file','a');
@@ -226,6 +230,16 @@ console.log("closed")
     );
     let output = launch(&d)
         .args(["--allow-write=output/", "closed.cjs"])
+        .arg(
+            if cfg!(all(
+                feature = "node-api",
+                any(target_os = "macos", target_os = "linux")
+            )) {
+                "node-api"
+            } else {
+                "default"
+            },
+        )
         .output()
         .unwrap();
     assert_eq!(ok(output), "closed\n");
