@@ -112,12 +112,34 @@ impl Arm64Emitter<'_> {
     pub(super) fn charge_call_fuel(&mut self, count: u8, deopt: u32) {
         let c = u32::from(count.max(1));
         // @ref LLP 0032.000#2.3 — the unpaid call can retry without retiring the guard.
-        let dlbl = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_FUEL);
+        let retry = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_FUEL);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-        a.cmp_w_imm(X_SCR0, c);
-        a.b_cond(ArmCond::Ls, dlbl);
-        a.sub_w_imm(X_SCR0, X_SCR0, c);
+        a.subs_w_imm(X_SCR0, X_SCR0, c);
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_INLINE_REFILL").is_none()) {
+                let slow = a.buf.new_label();
+                let store = a.buf.new_label();
+                a.b_cond(ArmCond::Ls, slow);
+                a.buf.bind(store);
+                a.str_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+                // Only scratch registers changed. The VM still holds the unpaid balance.
+                a.buf.set_section(Section::Far);
+                a.buf.bind(slow);
+                a.mov_x(0, X_VM);
+                a.mov_imm64(1, u64::from(c));
+                self.emit_call_helper(JitHelperId::TryInlineCharge);
+                let mut a = Arm64Asm::new(&mut self.buf);
+                a.cbz_w(0, retry);
+                a.mov_w(X_SCR0, 0);
+                a.b(store);
+                a.buf.set_section(Section::Hot);
+                return;
+            }
+        }
+        a.b_cond(ArmCond::Ls, retry);
         a.str_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
     }
 

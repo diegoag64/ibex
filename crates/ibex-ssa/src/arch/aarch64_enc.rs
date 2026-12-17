@@ -235,9 +235,13 @@ impl<'a> Arm64Asm<'a> {
         }
     }
 
-    pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
+    pub fn subs_w_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
         debug_assert!(imm12 < 4096);
-        self.ins(0x7100_001F | (imm12 << 10) | (rn << 5));
+        self.ins(0x7100_0000 | (imm12 << 10) | (rn << 5) | rd);
+    }
+
+    pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
+        self.subs_w_imm(X_ZR, rn, imm12);
     }
 
     pub fn csel_w(&mut self, rd: u32, rn: u32, rm: u32, cond: ArmCond) {

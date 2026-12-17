@@ -2,6 +2,58 @@ use super::*;
 use crate::vm::VmConfig;
 use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 
+#[cfg(feature = "jit")]
+#[test]
+fn inline_charge_straddles_one_slice_without_losing_ticks() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.set_fuel_budget(u64::MAX);
+    for (count, left) in [(1, 1), (2, 1), (2, 2), (255, 7)] {
+        for spent in [0, u64::MAX - 1] {
+            vm.state.fuel_spent = spent;
+            vm.state.fuel_slice_granted = 7;
+            vm.state.fuel_budget_left = left;
+            let balance = crate::slow::inline_charge(&mut vm, count);
+            assert_eq!(balance, DEFAULT_FUEL_SLICE - (count - left));
+            vm.state.fuel_budget_left = balance;
+            vm.settle_fuel_slice();
+            assert_eq!(vm.fuel_spent(), spent.saturating_add(u64::from(7 - left + count)));
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn observed_or_finite_inline_calls_stay_unpaid() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
+    vm.state.fuel_budget_left = 1;
+    let refused = |vm: &mut Vm| {
+        let before = (vm.fuel_spent(), vm.fuel_remaining(), vm.slow_budget_cnt);
+        assert_eq!(crate::slow::inline_charge(vm, 2), 0);
+        assert_eq!(before, (vm.fuel_spent(), vm.fuel_remaining(), vm.slow_budget_cnt));
+        assert_eq!(vm.state.fuel_budget_left, 1);
+        assert_eq!(vm.state.fuel_slice_granted, DEFAULT_FUEL_SLICE);
+    };
+    for reserve in [0, 1, u64::MAX - 1] {
+        vm.set_fuel_budget(reserve);
+        refused(&mut vm);
+    }
+    vm.set_fuel_budget(u64::MAX);
+    vm.set_preempt_check(Some(Box::new(|| panic!("unexpected poll"))));
+    refused(&mut vm);
+    vm.set_preempt_check(None);
+    vm.timed_out = true;
+    refused(&mut vm);
+    vm.timed_out = false;
+    let interrupt = crate::InterruptHandle::new();
+    vm.set_interrupt_handle(Some(interrupt.clone()));
+    refused(&mut vm);
+    interrupt.request_pause();
+    refused(&mut vm);
+    interrupt.request_abort();
+    refused(&mut vm);
+}
+
 #[test]
 fn adjacent_moves_read_prior_writes_and_allow_an_interior_jump_target() {
     // @ref LLP 0001#3.4 — entering a run in the middle must preserve earlier registers.
