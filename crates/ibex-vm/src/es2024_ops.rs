@@ -208,7 +208,7 @@ pub(crate) fn inherited_put(
                     if hdr.has_immutable_proto() || vm.shapes.is_immutable_proto(hdr.extra) {
                         return Ok(false);
                     }
-                    return if strict { Err(vm.make_type_error("cannot assign to read-only property")) } else { Ok(true) };
+                    return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
                 }
                 return Ok(false);
             }
@@ -243,7 +243,7 @@ pub(crate) fn inherited_put(
                         if hdr.has_immutable_proto() || vm.shapes.is_immutable_proto(ps) {
                             return Ok(false);
                         }
-                        return if strict { Err(vm.make_type_error("cannot assign to read-only property")) } else { Ok(true) };
+                        return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
                     }
                     return Ok(false);
                 }

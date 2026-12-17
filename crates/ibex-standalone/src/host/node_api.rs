@@ -550,24 +550,25 @@ unsafe extern "C" fn napi_create_function(
     data: Raw,
     out: *mut Raw,
 ) -> Status {
-    let Some(callback) = callback else {
-        return INVALID;
-    };
-    if out.is_null() {
-        return INVALID;
-    }
-    let name = if name.is_null() {
-        String::new()
-    } else if let Some(s) = utf8(name, len) {
-        s
-    } else {
-        return INVALID;
-    };
     with_frame(env, |frame| {
-        let Some(value) = function(frame, &name, callback, data) else {
+        let Some(callback) = callback else {
+            return INVALID;
+        };
+        if out.is_null() {
+            return INVALID;
+        }
+        let name = if name.is_null() {
+            String::new()
+        } else if let Some(s) = utf8(name, len) {
+            s
+        } else {
+            return INVALID;
+        };
+        let Some((ctor, _)) = values::create_constructor(frame, &name, callback, data) else {
             return FAILED;
         };
-        frame.finish(Ok(value), out)
+        unsafe { out.write(ctor) };
+        OK
     })
 }
 
@@ -715,6 +716,13 @@ unsafe extern "C" fn napi_is_exception_pending(env: *const Env, out: *mut bool) 
         unsafe { out.write(frame.exception.is_some()) };
         OK
     })
+}
+
+// @ref LLP 0019.003#61-native-addons — a callback outside JS dispatch has no
+// interpreter frame to publish its throw. The CLI inspects this exact root.
+fn callback_error(vm: &mut Vm, error: Value) -> ibex_vm::VmError {
+    vm.roots.pending_exception = error;
+    ibex_vm::VmError::Thrown(vm.format_value(error))
 }
 
 fn clear_caught_exception(vm: &mut Vm) {

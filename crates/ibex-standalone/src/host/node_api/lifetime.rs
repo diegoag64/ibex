@@ -544,7 +544,7 @@ pub(in crate::host) fn sweep(vm: &mut Vm) -> Result<(), VmError> {
                         ptr::null_mut()
                     },
                 )
-                .map_err(|e| VmError::Thrown(vm.format_value(e)))?;
+                .map_err(|e| callback_error(vm, e))?;
             }
         }
     }
