@@ -184,6 +184,13 @@ fn argument_getter_order_rest_and_resume() {
             return t;
         }
         print(walk(5,1),effects,walk(2,1),effects);
+        function local(n){
+            function arity(){return arguments.length}
+            var result=0;
+            while(n-->0) result+=arity(1,2,3,4,5,6,7,8,9,10);
+            return result;
+        }
+        print(local(3),local(7),local(2));
         var original=Array.prototype.values;
         Object.defineProperty(Array.prototype,'values',{configurable:true,get:function(){
             effects=effects*2+3;return original;

@@ -536,6 +536,9 @@ impl<'a> Plan<'_, 'a> {
                     if args.len() > 16 {
                         return None;
                     }
+                    if self.varargs.contains_key(&cf) && args.len() > usize::from(self.num_regs[&cf]) {
+                        return Some(format!("goto D{pc};"));
+                    }
                     b.callees.insert(cf);
                     fields.clear();
                     let argc = args.len();
