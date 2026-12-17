@@ -6,15 +6,15 @@ use crate::abi::*;
 use crate::hir::{CmpOp, HirBlock, HirFunction, HirInst, HirOp::*, NumBinOp, Terminator, ValId};
 
 pub(super) struct Row {
-    best: ValId,
-    index: ValId,
-    limit: ValId,
-    prev: ValId,
-    curr: ValId,
-    len: ValId,
-    data: ValId,
-    text: ValId,
-    key: ValId,
+    pub(super) best: ValId,
+    pub(super) index: ValId,
+    pub(super) limit: ValId,
+    pub(super) prev: ValId,
+    pub(super) curr: ValId,
+    pub(super) len: ValId,
+    pub(super) data: ValId,
+    pub(super) text: ValId,
+    pub(super) key: ValId,
 }
 
 fn live<'a>(h: &'a HirFunction, b: &'a HirBlock) -> impl Iterator<Item = &'a HirInst> {
@@ -274,24 +274,34 @@ pub(super) fn select(h: &HirFunction, bi: usize) -> Option<Row> {
     })
 }
 
-impl X64Emitter<'_> {
-    pub(super) fn emit_distance_row(&mut self, r: Row) {
+impl Row {
+    pub(super) fn allocated(&self, lir: &crate::lir::LirFunction) -> bool {
         use crate::lir::Loc;
         // Loading these particular inputs must never rematerialize a value
         // through a stub or read one of the borrowed integer registers.
-        if [r.data, r.len, r.text, r.key].iter().any(|v| {
-            !matches!(
-                self.lir.val_loc[v.0 as usize],
+        [self.data, self.len, self.text, self.key].iter().all(|v| {
+            matches!(
+                lir.val_loc[v.0 as usize],
                 Loc::GpReg(_) | Loc::RootSlot(_) | Loc::IntStack(_)
             )
-        }) || [r.index, r.limit, r.prev, r.curr, r.best].iter().any(|v| {
-            !matches!(
-                self.lir.val_loc[v.0 as usize],
-                Loc::FpReg(_) | Loc::FpStack(_)
-            )
-        }) {
+        }) && [self.index, self.limit, self.prev, self.curr, self.best]
+            .iter()
+            .all(|v| matches!(lir.val_loc[v.0 as usize], Loc::FpReg(_) | Loc::FpStack(_)))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl X64Emitter<'_> {
+    pub(super) fn emit_distance_row(&mut self, r: Row) {
+        if !r.allocated(self.lir) {
             return;
         }
+        #[cfg(test)]
+        EMITTED.set(true);
         let pop = self.buf.new_label();
         let finish = self.buf.new_label();
         let loop_top = self.buf.new_label();
@@ -404,16 +414,11 @@ impl X64Emitter<'_> {
     }
 }
 
-#[cfg(all(test, unix, target_arch = "x86_64"))]
+#[cfg(all(test, unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod tests {
-    use crate::snapshot::FeedbackSnapshot;
-    use crate::{CompileConfig, compile_function_host_detailed, driver_jit::install_runtime_jit};
+    use crate::{CompileConfig, driver_jit::install_runtime_jit};
     use ibex_vm::{RunOutcome, Vm, VmConfig};
-    use std::{
-        cell::Cell,
-        rc::Rc,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
 
     const SOURCE: &str = r#"
         function row(a, s, key, width, row, start, end) {
@@ -454,7 +459,7 @@ mod tests {
         let lines = Arc::new(Mutex::new(String::new()));
         let log = lines.clone();
         vm.print_sink = Some(Box::new(move |s| log.lock().unwrap().push_str(s)));
-        let matched = Rc::new(Cell::new(false));
+        super::EMITTED.set(false);
         if jit {
             vm.heap.gc_stress = true;
             vm.state.gc_stress = 1;
@@ -467,21 +472,6 @@ mod tests {
                 },
                 4,
             );
-            // Inspect the same live feedback as the installed compiler.
-            let mut hook = vm.jit_compile_hook.take().unwrap();
-            let found = matched.clone();
-            vm.jit_compile_hook = Some(Box::new(move |vm, module, id| {
-                let entry = hook(vm, module, id)?;
-                let feedback = FeedbackSnapshot::capture_live(vm, module, id);
-                let view = vm.modules[module as usize].view();
-                if let Ok((h, _, _)) =
-                    compile_function_host_detailed(&view, id, &feedback, CompileConfig::default())
-                    && (0..h.blocks.len()).any(|bi| super::select(&h, bi).is_some())
-                {
-                    found.set(true);
-                }
-                Some(entry)
-            }));
         }
         let mut outcome = vm.run_module_stepped(code).unwrap();
         let mut pauses = vec![];
@@ -493,8 +483,8 @@ mod tests {
         let RunOutcome::Completed(_) = outcome else {
             panic!("incomplete row")
         };
-        if jit && step == u64::MAX {
-            assert!(matched.get(), "expected an eligible row");
+        if jit && step == u64::MAX && std::env::var_os("IBEX_JIT_NO_DISTANCE").is_none() {
+            assert!(super::EMITTED.get(), "expected a compiled row");
         }
         pauses.push(vm.fuel_spent());
         (lines.lock().unwrap().clone(), pauses)

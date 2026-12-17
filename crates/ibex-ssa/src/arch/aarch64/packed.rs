@@ -411,6 +411,54 @@ mod tests {
     }
 
     #[test]
+    fn native_iterator_steps_survive_pauses_and_replacements() {
+        let src = r#"
+          function walk(m, stop) {
+            var n=0;
+            for (var k of m.keys()) {
+              if (k === stop) break;
+              var v=k === undefined ? 100 : k;
+              for (var i=0;i<3;i++) n = (n + v * (i+1)) | 0;
+            }
+            return n;
+          }
+          function sum(o) {
+            var n=0;
+            for (var v of o.values()) {
+              for (var i=0;i<3;i++) n = (n + v * (i+1)) | 0;
+            }
+            return n;
+          }
+          var m=new Map(), a=[1,3,7], s=new Set(a);
+          m.set(1,1); m.set(2,3); m.set(undefined,7); m.set(4,4);
+          var total=0, calls=0;
+          for(var j=0;j<36;j++) {
+            total+=walk(m,-1)+sum(j%2?s:a)+sum(m);
+          }
+          m.delete(2);
+          print(total, walk(m,4), walk(m,-1));
+          m.keys=function() { calls++; return a.values(); };
+          print(walk(m,7),calls);
+          Object.defineProperty(m,'keys',{get:function(){throw ++calls;}});
+          try { walk(m,-1); } catch(e) { print(e,calls); }
+          print(walk({keys:function() {
+            return { [Symbol.iterator]:function(){return this;},
+              next:function(){return {done:false,value:7};},
+              return:function(){++calls;return {};} };
+          }},7),calls);
+        "#;
+        for step in [1, 7, 19, 127, u64::MAX] {
+            iteration::EMITTED.set(0);
+            let expected = run(src, step, false);
+            assert!(!expected.0.is_empty());
+            assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+        if std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none() {
+            assert_eq!(iteration::EMITTED.get(), 7);
+        }
+    }
+
+    #[test]
     fn unconditional_backedges_resume_at_the_next_iteration() {
         let src = r#"
           function sum(n) {
