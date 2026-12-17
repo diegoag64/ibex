@@ -90,7 +90,8 @@ fn frame_buffer_double_buffered_cross_thread_consumer() {
     let pool = FrameBufferPool::new(11, 4);
     let g = Value::from_object(vm.roots.intrinsics.global_obj);
 
-    // Frame A held alive on a background consumer thread while JS writes Frame B!
+    // @ref LLP 0007#2.3 — the pool can reuse A as soon as its last reader drops.
+    // Keep that reader alive through publication of B on every thread schedule.
     let w1 = pool
         .acquire_writer(&mut vm, TypedArrayKind::Uint32, 64, true)
         .unwrap();
@@ -99,7 +100,9 @@ fn frame_buffer_double_buffered_cross_thread_consumer() {
     eval_js(&mut vm, "for (let i = 0; i < 64; i++) __u[i] = i + 100;");
     let f1 = pool.publish(&mut vm, w1, 64).unwrap();
 
+    let (published, wait_for_b) = std::sync::mpsc::channel();
     let consumer = std::thread::spawn(move || {
+        wait_for_b.recv().unwrap();
         let s = f1.as_u32_slice().unwrap();
         assert_eq!(s[0], 100);
         assert_eq!(s[63], 163);
@@ -114,6 +117,7 @@ fn frame_buffer_double_buffered_cross_thread_consumer() {
     set_plain_prop(&mut vm, g, "__u", ta2).unwrap();
     eval_js(&mut vm, "for (let i = 0; i < 64; i++) __u[i] = i + 200;");
     let f2 = pool.publish(&mut vm, w2, 64).unwrap();
+    published.send(()).unwrap();
     assert_eq!(f2.read_u32(0), Some(200));
     assert_eq!(f2.read_u32(63), Some(263));
 
