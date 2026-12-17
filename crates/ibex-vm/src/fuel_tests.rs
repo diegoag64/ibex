@@ -1112,9 +1112,12 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
         Wrapper.prototype.size = function() { return this.list.size(); };
         Wrapper.prototype.at = function(i) { return this.list.at(i); };
         Wrapper.prototype.pick = function() { return this.k == mode.value ? this.a : this.b; };
+        Wrapper.prototype.equal = function() { return this.k === mode.value; };
+        Wrapper.prototype.different = function() { return this.k != mode.value; };
         var list = new List([1.5, 2, 3]), w = new Wrapper(list);
         for (var t = 0; t < 12; ++t) {
             w.k = t & 1;
+            if (w.equal() !== (w.k === 1) || w.different() !== (w.k === 0)) throw 15;
             if (w.pick() !== (w.k ? 3 : 4) || w.size() !== 3 || w.at(0) !== 1.5) throw 1;
         }
         // Fill each branch's cache in a different order with the same four receivers.
@@ -1142,7 +1145,16 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
         if (w.pick() !== 3 || hits !== 2) throw 5;
         w.k = 1;
         mode = {value: 2};
-        if (w.pick() !== 4) throw 6;
+        if (w.pick() !== 4 || w.equal() || !w.different()) throw 6;
+        mode.value = 1;
+        if (!w.equal() || w.different()) throw 16;
+        var taps = 0;
+        w.k = {valueOf() { ++taps; return 1; }};
+        if (w.equal() || taps !== 0 || w.different() || taps !== 1) throw 18;
+        w.k = 1;
+        Object.defineProperty(mode, "value", {get() { ++taps; throw 19; }});
+        try { w.different(); throw 20; } catch (e) { if (e !== 19 || taps !== 2) throw 21; }
+        mode = {value: 2};
         Object.defineProperty(w, "b", {get() { ++hits; return 9; }});
         if (w.pick() !== 9 || hits !== 3) throw 7;
         List.prototype.at = function(i) { return i + 10; };
@@ -1189,6 +1201,10 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
                 }
                 if std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none() {
                     assert_eq!(plans(19), 1);
+                }
+                if std::env::var_os("IBEX_JIT_NO_FIELD_COMPARE").is_none() {
+                    assert_eq!(plans(20), 1);
+                    assert_eq!(plans(21), 1);
                 }
             }
             (stops, vm.fuel_spent())
