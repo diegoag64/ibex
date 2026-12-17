@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, Ibex with JIT cut position-feed execution time by **2.69%** on three M6 minis. [V8-v7 scores and application timings](#array-construction-and-iteration-on-three-m6-minis)
+
 On December 17, 2026, Ibex with JIT used **4.515% less CPU time** on a fixed amount of DeltaBlue work. [V8-v7 scores and application timings](#cached-field-selection-on-three-m6-minis)
 
 On December 17, 2026, the ARM64 JIT used **4.36% less CPU time** on a fixed amount of RayTrace work. [V8-v7 scores and application timings](#numeric-field-reads-on-three-m6-minis)
@@ -1773,3 +1775,91 @@ All 5,400 generated cases agreed across Bun, Node, the Ibex interpreter and both
 Each mini passed 242 VM tests and 147 SSA tests with JIT, both normally and under GC stress, plus 193 VM tests without JIT and ten end-to-end tests. With and without JIT, F passed 83 conformance cases, five real-library tests and 107 core Test262 cases. The conformance and real-library tests also passed under GC stress. Linux x86-64 passed 243 VM tests with JIT, 193 without, 874 SSA tests and eleven end-to-end tests. Clippy passed on all four machines.
 
 [Paired samples, engine comparisons, prototype measurements and hashes in fieldChoiceCaches](results-js-engines-m6-jit.json)
+
+## Array construction and iteration on three M6 minis
+
+[Ibex 50499f33](https://github.com/expo/ibex/commit/50499f33bad083080547ad5fd3c6598aa075688c) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **2 of 8** V8-v7 workloads, **4 of 13** applications by execution time and **6 of 13** whole-process timings.
+
+### What changed in the position feed
+
+The feed walks an array of vehicles and builds a response containing a coordinate array for each visible vehicle. On macOS ARM64, the interpreter in a JIT build can now read consecutive numeric fields directly into a new array. When walking an array, it can read a present object element together with the length check and index increment. Both paths preserve register writes and resume ordinary dispatch at the first unhandled instruction. No bytecode or benchmark inputs changed.
+
+In a separate build with counters, one position-feed process on D read **122,880** object elements this way and put **94,338** numbers into **47,169** fresh arrays, including warmup. The counters on E and F gave the same totals. Of the 47,170 fresh arrays immediately followed by a short named read on each machine, 47,169 received numbers through the new path. The shop page also used the combined iteration path for 4,320 object reads per process.
+
+### V8-v7 scores with combined array dispatch
+
+Higher scores are faster. Bold Ibex values beat both peers. The last column in both tables compares Ibex CPU time against [the control at 58439737](https://github.com/expo/ibex/commit/58439737d7485abfa41f80e005db172cc9bbc837). Negative changes mean less CPU time. The V8-v7 CPU comparison uses fixed iteration counts, separate from the timed scoring runs.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,998 | 103,625 | 89,875 | −0.76% |
+| DeltaBlue | 9,415 | 155,503 | 226,659 | −0.38% |
+| Crypto | 31,554 | 169,216 | 121,265 | +0.35% |
+| RayTrace | 30,870 | 352,679 | 246,490 | +0.225% |
+| EarleyBoyer | 23,014 | 177,548 | 210,650 | −0.68% |
+| RegExp | **49,466** | 45,003 | 28,696 | −0.33% |
+| Splay | 26,843 | 71,585 | 48,683 | −0.195% |
+| NavierStokes | **106,254** | 76,350 | 89,396 | +0.028% |
+| Score | 25,407 | 119,721 | 106,082 | — |
+
+### Application timings with combined array dispatch
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.137** | 9.697 | 27.555 | +0.65% |
+| react-dom-ssr | 18 | 9 | 12 | 21.627 | 18.353 | 35.292 | +0.52% |
+| edge-api-hono | **2** | 3 | 3 | **4.206** | 8.254 | 21.745 | −0.12% |
+| graphql-engine | 21 | 14 | 14 | 26.123 | 25.317 | 38.97 | −0.36% |
+| search-etl-minisearch | 25 | 15 | 19 | 27.423 | 20.406 | 39.709 | +0.185% |
+| css-linter-postcss | 15 | 7 | 7 | 17.478 | 13.141 | 27.779 | +0.40% |
+| prettier-format-js | 52 | 30 | 28 | 58.519 | 42.059 | 54.811 | +0.47% |
+| async-sse-pipeline | 3 | 2 | 2.5 | **4.607** | 7.005 | 21.572 | −0.22% |
+| protocols-msgpack-xml-csv | 29 | 13 | 15 | 31.908 | 20.393 | 36.065 | −0.77% |
+| spatial-delaunay-rbush | 20 | 9 | 11 | 21.842 | 14.65 | 30.03 | −0.25% |
+| exact3-shop-page | **0.156** | 0.159 | 0.233 | **4.102** | 7.833 | 22.573 | −0.26% |
+| server-access-log | **0.331** | 0.339 | 0.536 | **6.353** | 9.943 | 26.306 | +0.42% |
+| server-position-feed | **0.528** | 0.545 | 0.619 | **7.991** | 11.739 | 27.274 | −2.055% |
+
+Each V8-v7 score is the median of nine runs per engine, three per mini with rotating engine order. Application times are medians of the three machines' results. Each mini used 48 samples per standalone application and 36 for the three applications below. We repeated those three with 72 and 144 samples per mini. Each sample ran in a fresh process, with two warmup iterations followed by eight timed iterations. Engine order rotated between samples.
+
+| Execution time in ms, Ibex / Bun / Node | 36 samples | 72 samples | 144 samples |
+| --- | ---: | ---: | ---: |
+| exact3-shop-page | 0.156 / 0.159 / 0.233 | 0.156 / 0.157 / 0.233 | 0.156 / 0.164 / 0.233 |
+| server-access-log | 0.331 / 0.339 / 0.536 | 0.331 / 0.337 / 0.533 | 0.332 / 0.335 / 0.531 |
+| server-position-feed | 0.528 / 0.545 / 0.619 | 0.526 / 0.541 / 0.607 | 0.529 / 0.544 / 0.620 |
+
+Position feed and access log beat both peers on every mini at 36, 72 and 144 samples. The shop page was less consistent. It tied Bun on E at 36 samples and lost on F at 72 (0.156 vs 0.152 ms). It won on all three minis at 144 samples.
+
+The first peer comparison on E overlapped iOS Simulator activity. The one-minute load average reached 96.8. The paired comparison had already finished. We excluded all three engines' V8-v7 and application results from that comparison, including the 72-sample repeat, and reran them after load subsided. The V8-v7 rerun finished before a second load spike. We excluded all application results from that rerun and repeated the application comparison again after the machine was quiet. The 144-sample test and the three-way test both ran between spikes. The data file includes the excluded results.
+
+### Paired runs against main
+
+Each mini ran eight paired rounds for the eight fixed workloads and 48 paired rounds for the 13 applications. We varied workload order and balanced which binary ran first. All 4,128 timed processes matched the expected result and fuel count. Each group change compares the sum of CPU times within a round. The table shows median changes with 95% bootstrap intervals from 4,000 resamples of complete rounds.
+
+| Measurement | Change from main (95% interval) |
+| --- | ---: |
+| Position feed, execution | −2.69% (−2.80% to −2.53%) |
+| Position feed, CPU | −2.055% (−2.31% to −1.84%) |
+| Eight fixed workloads, CPU | −0.335% (−0.59% to −0.17%) |
+| Ten standalone applications, CPU | +0.044% (+0.018% to +0.078%) |
+| All 13 applications, CPU | +0.004% (−0.038% to +0.041%) |
+
+Position-feed execution time fell by 2.77% on D, 2.62% on E and 2.65% on F. In a separate three-way test, the numeric-field change alone moved execution time by −1.38% (−1.49% to −1.17%) and both changes together by −2.65% (−2.78% to −2.535%). Each mini ran 36 rounds with each binary in each position 12 times.
+
+Total application CPU time was effectively unchanged. Protocol conversion and GraphQL used 0.77% and 0.36% less CPU. React TSX used 0.65% more, React DOM 0.52% more, Prettier 0.47% more, the access log 0.42% more, PostCSS 0.40% more and MiniSearch 0.19% more. On the fixed workloads, Richards and EarleyBoyer used 0.76% and 0.68% less CPU. Crypto used 0.35% more. None of the eight fixed workloads used the new helpers in the instrumented build. The timing differences there may reflect the layout of other dispatch handlers.
+
+### Follow-up on the integrated build
+
+We repeated the comparison after pulling [the subsequent VM, compiler and standalone changes at dcaf811a](https://github.com/expo/ibex/commit/dcaf811a50d4bfa96ff3408854e09a831a9e63fb). D and F built identical executables, regenerated the same V8-v7 bytecode and passed all 244 VM tests with JIT. Each ran three V8-v7 trials per engine, 48 samples per standalone application and 72 per additional application. The two-machine medians put Ibex ahead on 2 of 8 V8-v7 scores, 4 of 13 execution times and 6 of 13 whole-process timings. The position feed took 0.524 ms on each mini, against Bun at 0.544 and 0.543 ms and Node at 0.623 and 0.622 ms. The shop page tied Bun on F.
+
+### Selection and correctness
+
+Three initial experiments cost more time on their targets. Writing nested numeric arrays directly in the JSON object writer added 1.92% to position-feed execution time. Combining a null load with a branch added 4.04% to EarleyBoyer CPU time. Combining a zero comparison with a branch added 1.24% on Splay. We discarded those changes. The next round tested array iteration, numeric array construction and inlining the short ASCII field writer. We combined the two array changes and compared two ways to compile the iteration helper. Keeping the helper separate reduced fixed-workload CPU time by 0.41% in the short test on F. All three machines then used the same executable for the full comparison.
+
+All 5,400 generated cases agreed across Bun, Node, the Ibex interpreter and both JIT builds. Cases included negative zero, nonfinite values, mixed arrays, holes, inherited indices, frozen objects, throwing getters and length changes during iteration. Counters showed that these cases exercised the combined iteration path and missed the numeric-field path. We added another 5,400 cases with a stable object layout, changes of field type and late getter replacements. Each mini recorded 11,135 numeric field reads in 3,575 arrays, and outputs matched on all engines. Fuel matched across Ibex modes. The regression test also checks partially populated arrays and resumption at multiple fuel budgets, both normally and under GC stress.
+
+Each mini passed 243 VM tests and 147 SSA tests with JIT, both normally and under GC stress, plus 194 VM tests without JIT and ten end-to-end tests. With and without JIT, F passed 83 conformance cases, five real-library tests and 107 core Test262 cases. The conformance and real-library tests also passed under GC stress. Linux x86-64 passed 244 VM tests with JIT, 194 without, 874 SSA tests and eleven end-to-end tests. Clippy and the dispatch opcode length and label check passed on all four machines.
+
+[Paired samples, engine comparisons, prototype measurements and hashes in arrayFieldDispatch](results-js-engines-m6-jit.json)
