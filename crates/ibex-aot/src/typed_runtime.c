@@ -78,7 +78,10 @@ IBEX_ALWAYS_INLINE uint32_t ty_truthy(VmState *vm, const uint8_t *cage, uint32_t
    while shape families still test the inline-capacity range via ty_qe / ty_hs. */
 IBEX_ALWAYS_INLINE uint64_t ty_shape(const uint8_t *cage, uint32_t v) {
     uint64_t h; memcpy(&h, cage + v, 8);
-    return h & ~(uint64_t)FLAG_REMEMBERED;
+    /* Range comparisons on the capacity must not absorb a different
+       kind or flags in the low word. UINT64_MAX matches no valid shape. */
+    h &= ~(uint64_t)FLAG_REMEMBERED;
+    return (uint16_t)h == CELL_OBJECT ? h : UINT64_MAX;
 }
 static TY_COLD int ty_get_index_double(const uint8_t *data, uint32_t idx, uint32_t *out) {
     double d; memcpy(&d, data + (size_t)idx * 8u, 8);
@@ -433,12 +436,15 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
         for (unsigned k = 0; k < TY_NG; k++) ty_gslot[k] = ibex_aot_own_slot(vm, vm->global_obj, ty_gsid[k]);
         ty_gkey = h >> 16;
     }
-    if (ty_epoch != vm->proto_epoch) {
+    /* Equal headers do not imply identical prototypes. Clear all learned
+       layouts together when any witness requires a full refresh. */
+    {
         for (unsigned c = 0; c < TY_NC; c++) { ty_s[c] = TY_NONE; ty_cp[c] = 0; ty_xpv[c] = 0; ty_iok[c] = 0; }
         for (unsigned e = 1; e < ty_ne; e++) ty_map[ty_sh[e]] = 0;
         ty_ne = 1;
         memset(ty_hs, 0, sizeof ty_hs); memset(ty_hk, 0, sizeof ty_hk);
         ty_epoch = vm->proto_epoch;
+        ty_gc_epoch = vm->obj_hash_epoch;
     }
     /* Locate every global typed code touches; constants must hold their value and functions
        their closure. Missing globals leave their witness cleared so only roots depending on
@@ -479,7 +485,7 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
         }
         const uint8_t *p = cage + pv; uint64_t ph; memcpy(&ph, p, 8);
         int fresh = ph >> 16 != ty_pkey[c];
-        unsigned w = TY_NG + 4u * c;
+        unsigned w = TY_NG + 5u * c;
         uint32_t cl = ty_ctor(vm, c), props = rd_u32(cage + cl + OFF_CL_PROPS);
         uint64_t prh; memcpy(&prh, cage + props, 8);
         if (ty_nsid[c]) TY_W(w, ty_where(cage, rd_u32(cage + rd_u32(cage + ty_wa[c]) + OFF_CL_PROPS), ty_nslot[c]));
@@ -488,18 +494,19 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
         TY_W(w + 2u, ty_where(cage, props, ty_prslot[c]));
         if (ty_wv[w + 2u] != pv) { ty_wa[w + 2u] = 0u; }
         TY_W(w + 3u, cl + OFF_CL_INSTANCE_SHAPE);
+        TY_W(w + 4u, cl + OFF_CL_PROTO);
         for (; k < TY_NM && ty_m[k].cls == c; k++) {
             uint32_t sv;
             if (fresh) ty_mslot[k] = ibex_aot_own_slot(vm, pv, ty_m[k].sid);
             if (!inline_read_own_sv(cage, p, (uint16_t)(ph>>16), ty_mslot[k], &sv) || (sv & STAG_MASK) != STAG_OBJECT || !sv) continue;
             const uint8_t *m = cage + sv;
             if (*m != CELL_CLOSURE || rd_u32(m+4) != ty_m[k].fid || rd_u32(m+20) != vm->cur_module_id) continue;
-            TY_W(TY_NG + 4u * TY_NC + k, ty_where(cage, pv, ty_mslot[k]));
+            TY_W(TY_NG + 5u * TY_NC + k, ty_where(cage, pv, ty_mslot[k]));
         }
         for (; d < TY_ND && ty_dk[d].cls == c; d++) {
             if (fresh) ty_dslot[d] = ibex_aot_own_slot(vm, pv, ty_dk[d].sid);
             if (!inline_read_own_sv(cage, p, (uint16_t)(ph>>16), ty_dslot[d], &ty_pd[c][ty_dk[d].k])) continue;
-            TY_W(TY_NG + 4u * TY_NC + TY_NM + d, ty_where(cage, pv, ty_dslot[d]));
+            TY_W(TY_NG + 5u * TY_NC + TY_NM + d, ty_where(cage, pv, ty_dslot[d]));
         }
         if (fresh) { ty_pkey[c] = ph >> 16; ty_s[c] = TY_NONE; }
         if (pv != ty_xpv[c]) {
@@ -554,7 +561,7 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
     const uint8_t *cage = vm->cage_base, *g = cage + vm->global_obj;
     uint64_t h; memcpy(&h, g, 8);
     int fresh = 0;
-    if (!ty_ok || vm->proto_epoch != ty_epoch || vm->global_obj != ty_gobj || h >> 16 != ty_gkey || rd_u32(g + OFF_OBJ_OVERFLOW) != ty_gov) {
+    if (!ty_ok || vm->obj_hash_epoch != ty_gc_epoch || vm->proto_epoch != ty_epoch || vm->global_obj != ty_gobj || h >> 16 != ty_gkey || rd_u32(g + OFF_OBJ_OVERFLOW) != ty_gov) {
         if (!ty_enter(vm, fp)) return 0;
         fresh = 1;
     }
@@ -604,7 +611,7 @@ static TY_COLD int ty_learn(VmState *vm, uint32_t v, uint64_t q, uint32_t mask) 
         if (ty_s[c] != TY_NONE) {
             /* The learned shape with another inline capacity (the constructor's allocation
                size settles after its first instances): follow it. */
-            if (ty_s[c] >> 32 != q >> 32 || (uint16_t)(q >> 16) < n) continue;
+            if (ty_s[c] >> 32 != q >> 32 || (uint16_t)(q >> 16) < n || rd_u32(cage + v + OFF_OBJ_PROTO) != ty_pv[c]) continue;
             ty_s[c] = q;
             return 1;
         }
@@ -679,7 +686,10 @@ static TY_COLD int ty_check_inst(VmState *vm, unsigned c) {
     if (!props) return 0;
     uint32_t shape = rd_u32(cage + props + OFF_HDR_EXTRA);
     const InstanceOfEntry *e = instanceof_entry(vm, shape);
-    if (rd_u32(cl + OFF_CL_PROTO) != vm->function_proto || e->rhs_props_shape != shape || e->proto_epoch != vm->proto_epoch) return 0;
+    if (rd_u32(cl + OFF_CL_PROTO) != vm->function_proto || cage[props] != CELL_OBJECT ||
+        !shape || e->rhs_props_shape != shape || e->proto_epoch != vm->proto_epoch ||
+        e->rhs_proto != vm->function_proto || e->proto_slot >= (rd_u32(cage + props) >> 16) ||
+        rd_u32(cage + props + OFF_OBJ_SLOTS + 4u * e->proto_slot) != ty_pv[c]) return 0;
     ty_iok[c] = 1u;
     return 1;
 }
@@ -698,25 +708,9 @@ IBEX_ALWAYS_INLINE uint32_t ty_inst(VmState *vm, const uint8_t *cage, uint32_t v
 /* `v instanceof f` for any function f the shared cache certifies (ordinary @@hasInstance and a
    data `prototype`), as the ordinary AOT fast path does; 2 when it cannot tell. */
 static TY_COLD uint32_t ty_inst_dyn(VmState *vm, const uint8_t *cage, uint32_t v, uint32_t f) {
-    if ((f & STAG_MASK) != STAG_OBJECT || !f) return 2u;
-    const uint8_t *cl = cage + f;
-    if ((*cl != CELL_CLOSURE && *cl != 10u /* native function: same proto/props offsets */) || rd_u32(cl + OFF_CL_PROTO) != vm->function_proto) return 2u;
-    uint32_t props = rd_u32(cl + OFF_CL_PROPS);
-    if (!props) return 2u;
-    const uint8_t *p = cage + props;
-    uint32_t shape = rd_u32(p + OFF_HDR_EXTRA);
-    const InstanceOfEntry *e = instanceof_entry(vm, shape);
-    if (*p != CELL_OBJECT || !shape || e->rhs_props_shape != shape || e->proto_epoch != vm->proto_epoch || e->proto_slot >= (rd_u32(p) >> 16)) return 2u;
-    if ((v & STAG_MASK) != STAG_OBJECT || !v) return 0u;
-    uint32_t proto = rd_u32(p + OFF_OBJ_SLOTS + 4u * e->proto_slot);
-    if ((proto & STAG_MASK) != STAG_OBJECT) return 2u;
-    for (unsigned hops = 0; hops < 16u; hops++) {
-        if (cage[v] != CELL_OBJECT) return 2u;
-        v = rd_u32(cage + v + OFF_OBJ_PROTO);
-        if (v == proto) return 1u;
-        if (!v) return 0u;
-    }
-    return 2u;
+    uint32_t answer;
+    return ibex_rt_instanceof_fast(vm, cage, unpack_sv(cage, v), unpack_sv(cage, f), &answer)
+        ? answer : 2u;
 }
 /* Typed code keeps placeholders for values entry already checked: 255|kind<<8|id<<10 is a
    method closure (kind 0, function id), a constructor (1, class) or a class's global (2). */

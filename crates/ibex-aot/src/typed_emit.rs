@@ -194,7 +194,7 @@ static const uint16_t ty_fo[TY_NC+1]={{{fo}}};
    the first instance met; other instances differ from it only by a larger capacity. */
 #define TY_NONE UINT64_C(0xffffffff00000000)
 static uint64_t ty_s[TY_NC+1], ty_gkey, ty_pkey[TY_NC+1];
-static uint32_t ty_gslot[TY_NG+1], ty_mslot[TY_NM+1], ty_epoch;
+static uint32_t ty_gslot[TY_NG+1], ty_mslot[TY_NM+1], ty_epoch, ty_gc_epoch;
 /* Entries and deopts per root: a root that keeps deopting stops entering. */
 typedef struct {{ uint32_t enters, misses, general; }} TyStat;
 static TyStat ty_stat[{nroots}], *ty_cur = ty_stat;
@@ -203,7 +203,7 @@ IBEX_ALWAYS_INLINE int ty_on(const TyStat *st) {{ return st->misses <= 16u || st
 static uint32_t ty_gc[TY_NG+1], ty_go[TY_NG+1];
 /* Witnesses: every heap word the last full check relied on and the value it had. A root's
    entry rereads only the ones its call tree depends on (`ty_dep_<fn>`). */
-enum {{ TY_NW=TY_NG+4*TY_NC+TY_NM+TY_ND+1 }};
+enum {{ TY_NW=TY_NG+5*TY_NC+TY_NM+TY_ND+1 }};
 static uint32_t ty_wa[TY_NW], ty_wv[TY_NW], ty_gobj, ty_gov, ty_prslot[TY_NC+1];
 static uint64_t ty_prkey[TY_NC+1];
 static int ty_ok;
@@ -273,14 +273,14 @@ static CallFrame *ty_top;
             let n = class.fields.iter().skip(class.base).filter(|f| class.defaults.contains(f.0)).count();
             if tree.iter().any(|f| (bodies[f].classes | bodies[f].news | bodies[f].insts) >> c & 1 == 1) {
                 deps.insert(c);
-                deps.extend((usize::from(class.path.len() == 1)..4).map(|j| ng + 4 * c + j));
-                deps.extend((0..n).map(|j| ng + 4 * nc + nm + d + j));
+                deps.extend((usize::from(class.path.len() == 1)..5).map(|j| ng + 5 * c + j));
+                deps.extend((0..n).map(|j| ng + 5 * nc + nm + d + j));
             }
             if used >> c & 1 == 1 {
                 d += n;
             }
         }
-        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2)).map(|(k, _)| ng + 4 * nc + k));
+        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2)).map(|(k, _)| ng + 5 * nc + k));
         deps
     };
     if any_dyn {

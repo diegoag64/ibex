@@ -959,7 +959,7 @@ impl<'a> Plan<'_, 'a> {
                         b.classes |= 1 << c;
                         let reload = if self.use_ctx { format!("ctx->s[{c}]=ty_s[{c}];") } else { format!("S{c}=ty_s[{c}];") };
                         format!(
-                            "{{uint32_t c_=0u;if(!((r{lhs}&7u)||!r{lhs})){{q{lhs}=ty_shape(cage,r{lhs});if({})c_=1u;else{{c_=ty_inst(vm,cage,r{lhs},{c});if(__builtin_expect(c_!=0u,0)){{if(c_>1u||!ty_learn(vm,r{lhs},q{lhs},{}u))goto D{pc};{reload}}}}}}}r{dst}=c_?SV_TRUE:SV_FALSE;}}",
+                            "{{if(__builtin_expect(!ty_iok[{c}]&&!ty_check_inst(vm,{c}),0))goto D{pc};uint32_t c_=0u;if(!((r{lhs}&7u)||!r{lhs})){{q{lhs}=ty_shape(cage,r{lhs});if({}&&rd_u32(cage+r{lhs}+OFF_OBJ_PROTO)==ty_pv[{c}])c_=1u;else{{c_=ty_inst(vm,cage,r{lhs},{c});if(__builtin_expect(c_!=0u,0)){{if(c_>1u||!ty_learn(vm,r{lhs},q{lhs},{}u))goto D{pc};{reload}}}}}}}r{dst}=c_?SV_TRUE:SV_FALSE;}}",
                             self.is(lhs, c),
                             1u32 << c
                         )
@@ -1149,7 +1149,7 @@ impl<'a> Plan<'_, 'a> {
                 _ => None,
             };
             let new_icmp = match i.op {
-                InstanceOf { dst, lhs, rhs } if typed => ctors
+                InstanceOf { dst, lhs, rhs } if typed && dst != lhs => ctors
                     .get(&rhs)
                     .copied()
                     .or_else(|| self.class_at(fa, &preds, pos, rhs))

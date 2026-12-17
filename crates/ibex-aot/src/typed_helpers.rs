@@ -40,7 +40,7 @@ impl<'a> Plan<'_, 'a> {
         if self.fixed(c) {
             if self.use_ctx { format!("q{reg}==ctx->s[{c}]") } else { format!("q{reg}==S{c}") }
         } else {
-            format!("(q{reg}-H{c}_0<=K{c}_0||q{reg}-H{c}_1<=K{c}_1||q{reg}-H{c}_2<=K{c}_2||q{reg}-H{c}_3<=K{c}_3||ty_ec[ty_qe(q{reg})]=={}u)", c + 1)
+            format!("(rd_u32(cage+r{reg}+OFF_OBJ_PROTO)==ty_pv[{c}]&&(q{reg}-H{c}_0<=K{c}_0||q{reg}-H{c}_1<=K{c}_1||q{reg}-H{c}_2<=K{c}_2||q{reg}-H{c}_3<=K{c}_3||ty_ec[ty_qe(q{reg})]=={}u))", c + 1)
         }
     }
 
@@ -100,7 +100,7 @@ impl<'a> Plan<'_, 'a> {
                     None => format!("q{reg}=ty_shape(cage,r{reg});"),
                 },
                 match family {
-                    Some(c) => format!("y{reg}<4u||ty_ec[ty_qe(q{reg})]=={}u", c + 1),
+                    Some(c) => format!("rd_u32(cage+r{reg}+OFF_OBJ_PROTO)==ty_pv[{c}]&&(y{reg}<4u||ty_ec[ty_qe(q{reg})]=={}u)", c + 1),
                     None => self.among(reg, cands),
                 },
                 bits(cands)
