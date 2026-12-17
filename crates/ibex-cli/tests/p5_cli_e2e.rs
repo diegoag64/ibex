@@ -111,3 +111,129 @@ console.log(c + "|" + n + "|" + d);
         "en-US,de-DE|$1,234.50|1/15/25"
     );
 }
+
+/// @ref LLP 0029#3.3 — the last buffer that fits must account for whole
+/// executable mappings, even when shorter bodies share one fewer slab.
+#[cfg(all(unix, target_arch = "x86_64", feature = "jit"))]
+#[test]
+fn scalar_transfers_and_terminal_reads_charge_live_jit_pages() {
+    use std::fmt::Write;
+
+    let tmp = TempDir::new("jit-heap-admission");
+    let options = CompileOptions {
+        is_script: true,
+        ..Default::default()
+    };
+    // @ref LLP 0032.003#2.2 — exercise direct binary64 transfers.
+    let arithmetic = (1..=52)
+        .map(|k| format!("x=-x+{k}.125;"))
+        .collect::<String>();
+    // @ref LLP 0032.001#2.3 — vary the number of calls before a sole terminal read.
+    for (count, calls, checksum) in [(9, 0, "33921"), (9, 3, "4284 1836"), (6, 19, "2856 7752")] {
+        let mut source = String::new();
+        if calls == 0 {
+            source.push_str("var x0=1;");
+            for j in 0..count {
+                writeln!(
+                    source,
+                    "function f{j}(x){{for(let i=0;i<2;++i){{{arithmetic}}}return x+{j};}}"
+                )
+                .unwrap();
+            }
+            source.push_str("let sum=0;");
+            for j in 0..count {
+                writeln!(source, "for(let i=0;i<65;++i)sum+=f{j}(x0+i%3);").unwrap();
+            }
+            source.push_str("print(sum);");
+        } else {
+            let callbacks = "action();".repeat(calls);
+            source.push_str(
+                "let seen=0;function pass(){seen++;} let action=pass; const a={0:3,1:4};",
+            );
+            for j in 0..count {
+                writeln!(source, "function f{j}(a,k){{if(k<0){{let v=2;for(let i=0;i<3;i++)v+=i*i;return v;}}{callbacks}return a[k];}}").unwrap();
+            }
+            source.push_str("let sum=0;");
+            for j in 0..count {
+                writeln!(
+                    source,
+                    "for(let i=0;i<34;i++)sum+=f{j}(a,0)+f{j}(a,1)+f{j}(a,-1);"
+                )
+                .unwrap();
+            }
+            source.push_str("print(sum,seen);");
+        }
+        source.push_str("let hold=new ArrayBuffer(Date.now());print(hold.byteLength);");
+        let bytes = ibex_compile::compile_source(&source, &options).unwrap();
+        let ibc = tmp.write("admission.ibc", &bytes);
+
+        // Pass the size through the deterministic clock to keep bytecode, constants
+        // and VM overhead identical on both sides of the allocation boundary.
+        let run = |size: usize, disabled: bool| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibex3"));
+            cmd.args([
+                "--jit",
+                "--jit-stats",
+                "--max-heap-mb",
+                "4",
+                "--no-lockdown",
+                "--print-fuel",
+            ]);
+            let control = if calls == 0 {
+                cmd.env("IBEX_JIT_NO_DEFER_TA", "1");
+                "IBEX_JIT_NO_DIRECT_FLOAT"
+            } else {
+                cmd.args(["--jit-threshold", "5"])
+                    .env("IBEX_JIT_NO_DIRECT_FLOAT", "1");
+                "IBEX_JIT_NO_DEFER_TA"
+            };
+            cmd.env_remove(control);
+            if disabled {
+                cmd.env(control, "1");
+            }
+            let out = cmd
+                .arg("--now-ms")
+                .arg(size.to_string())
+                .arg(&ibc)
+                .output()
+                .unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            let code = out.status.code().unwrap();
+            assert!(matches!(code, 0 | 5), "{err}");
+            let prefix = format!("jit: compiled_fns={count} code_bytes=");
+            let stat = |key: &str| {
+                err.lines()
+                    .find_map(|s| s.strip_prefix(key)?.parse::<usize>().ok())
+                    .unwrap_or_else(|| panic!("missing {key} in {err}"))
+            };
+            let expected = if code == 0 {
+                format!("{checksum}\n{size}\n")
+            } else {
+                format!("{checksum}\n")
+            };
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{err}");
+            (code, stat(&prefix), stat("fuel_spent="))
+        };
+
+        // Calibrate on this executable. Check both adjacent sizes with the
+        // optimized code, allowing exactly the difference in charged bytes.
+        let (mut lo, mut hi) = (1, 4 << 20);
+        let (status, before, fuel) = run(lo, true);
+        assert_eq!(status, 0);
+        assert_eq!(run(hi, true), (5, before, fuel));
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if run(mid, true).0 == 0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let (status, after, spent) = run(1, false);
+        assert_eq!((status, spent), (0, fuel));
+        for (size, status) in [(lo, 0), (hi, 5)] {
+            assert_eq!(run(size, true), (status, before, fuel));
+            assert_eq!(run(size + before - after, false), (status, after, fuel));
+        }
+    }
+}
