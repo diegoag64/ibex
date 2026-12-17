@@ -1272,6 +1272,26 @@ pub(crate) fn helpers(
     }
 
     let any_dyn = bodies.values().any(|b| b.has_dyn);
+    // A named call may itself dispatch through an argument or captured
+    // closure. Propagate its possible writes through the actual call edges,
+    // including directly resolved local closures absent from the name map.
+    let all_writes: BTreeSet<_> = plan.writes.values().flatten().copied().collect();
+    for (&id, b) in &bodies {
+        if b.has_dyn {
+            plan.writes.get_mut(&id).unwrap().extend(&all_writes);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (&id, b) in &bodies {
+            for callee in &b.callees {
+                let more: Vec<_> = plan.writes[callee].difference(&plan.writes[&id]).copied().collect();
+                changed |= !more.is_empty();
+                plan.writes.get_mut(&id).unwrap().extend(more);
+            }
+        }
+        if !changed { break; }
+    }
     let reaches = |from: u32, to: u32| {
         let (mut seen, mut todo) = (BTreeSet::new(), vec![from]);
         while let Some(f) = todo.pop() {
@@ -1317,6 +1337,7 @@ pub(crate) fn helpers(
             plan.root_cls = top_cls.into_iter().next();
         }
     }
+    let mut converged = false;
     for _ in 0..4 {
         let mut next_ret = BTreeMap::new();
         for (&id, b) in &bodies {
@@ -1355,6 +1376,7 @@ pub(crate) fn helpers(
             }
         }
         if next_ret == plan.ret_facts && next_param == plan.param_facts {
+            converged = true;
             break;
         }
         plan.ret_facts = next_ret;
@@ -1363,6 +1385,10 @@ pub(crate) fn helpers(
             .into_iter()
             .map(|id| (id, plan.body(all[id as usize].as_ref().unwrap(), None).expect("typed in the last pass")))
             .collect();
+    }
+    if !converged {
+        plan.ret_facts.clear();
+        plan.param_facts.clear();
     }
     bodies = all_ids(&plan.owner, &plan.plain, &plan.closures)
         .into_iter()

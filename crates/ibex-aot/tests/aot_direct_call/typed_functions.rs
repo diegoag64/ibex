@@ -319,3 +319,32 @@ fn recursive_effects_and_late_exit() {
         &["descend"],
     );
 }
+
+#[test]
+fn indirect_writes_reach_static_callers() {
+    compare(
+        "indirect_write",
+        r#"
+        function change(p) { p.x = p.x + 1; }
+        function applyChange(fn,p) { fn(p); }
+        function countChanges(fn,p,n) {
+            var total=0;
+            while(n>0) {
+                var old=p.x;
+                applyChange(fn,p);
+                if(p.x===old) return -1;
+                total++;
+                n--;
+            }
+            change(p);
+            return total;
+        }
+        var a=cons(1,null), b=cons(7,null);
+        print(countChanges(change,a,5),a.x,countChanges(change,b,8),b.x);
+        print(countChanges(change,a,3),a.x,countChanges(change,b,4),b.x);
+        print(countChanges(change,a,8),countChanges(change,b,0),a.x,b.x);
+        print(countChanges(change,b,1),countChanges(change,a,2),a.x,b.x);
+    "#,
+        &["countChanges", "applyChange", "change"],
+    );
+}
