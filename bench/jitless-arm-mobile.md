@@ -94,6 +94,19 @@ On the M6, bitwise strict equality and fusing an array length read with the foll
 
 Profiling also suggested testing integer index conversion and fractional-key detection independently. With the stock NDK and phone training, that trial improved fixed-core throughput by 0.98% on Pixel 5 and 0.55% on Pixel 10a. Repeating with the LLVM 23 release reduced the difference to +0.20% (95% interval +0.01% to +0.41%) and +0.11% (−0.11% to +0.33%), respectively. For ordinary releases the estimates were +0.22% and −0.12%. The release retains the existing index decoder.
 
+### Compact-value decoding and LLVM block placement
+
+At `f8e609e0`, the physical training profile recorded 17.1 million compact-value decodes in the interpreter dispatch loop. Objects, strings or bigints, and small integers accounted for 98.6%. We tried keeping only the common cases inline and sending the others to the existing full decoder. The smaller of the two variants reduced the Android dispatcher from 93,736 to 88,636 bytes. Across four held-out applications on the Pixel 10a, it produced 15.5% fewer L1 instruction-cache misses, 2.3% more instructions, 4.5% more branch misses and 0.9% more cycles. The full 13-application suite favored the existing decoder.
+
+| Candidate / selected build | Pixel 5, CPU 7 | Pixel 10a, CPU 7 | M6, iOS 27.3 Simulator |
+|---|---:|---:|---:|
+| Inline object, string/bigint, small integer | 0.989× | 0.991× | 0.977× |
+| Inline object, string, small integer | 0.993× | 0.995× | 0.990× |
+| Embed the method-call instruction length | 0.999× | 1.000× | 0.986× |
+| LLVM extended TSP block placement | 1.000× | 0.994× | 1.006× |
+
+Each row uses eight randomized paired rounds. Raising LLVM's indirect tail duplication limit from 32 to 64 emitted identical Android executables. The simulator images also matched after removing the per-build UUID and signature. The block-placement ratios pool the equivalent builds within each application and round. A ten-round M6 simulator test also compared the packaged profiles with fresh LLVM 23 C and Rust profiles trained on 26 separate fixtures. The fresh pair scored 1.003× (0.983–1.020). We kept the existing decoder, call handling, layout and profiles at this revision. The record includes the candidate source diffs, thermal conditions, 3,146 application timings and all 64 hardware-counter runs. [Dispatch, layout and iOS profile measurements](results-jitless-arm-dispatch-layout.json)
+
 ## Measurement and validation
 
 Each sample came from a fresh process. The harness shuffled the applications per round and rotated variant order per application. The score gives every application equal weight and takes the geometric mean of paired throughput ratios. The intervals are 95% paired percentile intervals over 3,000 whole-round resamples. Headline time comes from the measured iterations inside the application. The raw file includes process wall time, which includes ADB or Simulator launch overhead. On the phones we recorded battery temperature and thermal status and waited before starting a round at severe thermal status. Known competing benchmark jobs caused Mac rounds to be discarded and repeated.
