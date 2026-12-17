@@ -406,7 +406,39 @@ mod tests {
             assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
         }
         if indexed::enabled() && fields::enabled() {
-            assert_eq!(fields::EMITTED.get(), 3);
+            assert_eq!(fields::EMITTED.get() & 3, 3);
+        }
+    }
+
+    #[test]
+    fn recompiled_reads_keep_the_original_getter_and_live_values() {
+        let src = r#"
+          function sum(a, b) {
+            var x=a.data, y=b.data, total=0;
+            for (var i=0; i<4; ++i) total+=x[i]*y[i];
+            return total;
+          }
+          var a={data:[1,2,3,4]}, b={data:[5,6,7,8],extra:1};
+          for (var k=0;k<40;++k) if (sum(a,a)!==30) throw 1;
+          for (var k=0;k<40;++k) if (sum(a,b)!==70) throw 2;
+          b.data=[4,3,2,1];
+          print(sum(a,b),sum(b,a));
+          b.data="1234";
+          print(sum(a,b));
+          var calls=0;
+          var x={get data(){ ++calls; b.data=[1,1,1,1]; return a.data; }};
+          print(sum(x,b),calls);
+          Object.defineProperty(b,'data',{get:function(){throw ++calls;}});
+          try { sum(a,b); } catch(e) { print(e,calls); }
+        "#;
+        for step in [7, 19, 53, u64::MAX] {
+            fields::EMITTED.set(0);
+            let expected = run(src, step, false);
+            assert!(!expected.0.is_empty());
+            assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+        if fields::enabled() && std::env::var_os("IBEX_JIT_NO_SOFT_READ").is_none() {
+            assert_ne!(fields::EMITTED.get() & 4, 0);
         }
     }
 

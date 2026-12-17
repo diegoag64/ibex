@@ -9,8 +9,22 @@ pub(super) fn enabled() -> bool {
 impl Arm64Emitter<'_> {
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
+        // The helper remains authoritative on any miss. In particular,
+        // a new layout or a replaced value can now require a getter.
+        let done = self.buf.new_label();
+        if let Some(&(_, slots)) = self.hir.soft_reads.iter().find(|&&(v, _)| v == dst)
+            && std::env::var_os("IBEX_JIT_NO_SOFT_READ").is_none()
+        {
+            let slow = self.buf.new_label();
+            self.read_slots(obj, &slots, slow);
+            Arm64Asm::new(&mut self.buf).b(done);
+            self.buf.bind(slow);
+            #[cfg(test)]
+            EMITTED.set(EMITTED.get() | 4);
+        }
         self.probe_field(obj, atom, ic, miss);
         Arm64Asm::new(&mut self.buf).ldr_x(X_SCR0, X_SP, 0);
+        self.buf.bind(done);
         self.store_gp(dst, X_SCR0);
         #[cfg(test)]
         EMITTED.set(EMITTED.get() | 1);
@@ -49,6 +63,13 @@ impl Arm64Emitter<'_> {
         deopt: u32,
     ) {
         let miss = self.alloc_deopt_stub(deopt);
+        self.read_slots(obj, slots, miss);
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 2);
+    }
+
+    fn read_slots(&mut self, obj: ValId, slots: &crate::hir::InlineSlots, miss: Label) {
         self.load_gp(X_SCR0, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
@@ -79,9 +100,6 @@ impl Arm64Emitter<'_> {
         a.add_x_lsl(X_SCR0, X_SCR0, X_SCR3, 2);
         a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_SLOTS as u32);
         self.unpack_present(miss);
-        self.store_gp(dst, X_SCR0);
-        #[cfg(test)]
-        EMITTED.set(EMITTED.get() | 2);
     }
 }
 
