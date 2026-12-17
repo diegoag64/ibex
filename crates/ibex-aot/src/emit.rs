@@ -271,6 +271,11 @@ pub(super) fn emit_function_inner(
         out,
         "IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
     );
+    // @ref LLP 0024#11-typed-tier-2026-12-12 — one entry check, else the ordinary body below
+    let _ = writeln!(
+        out,
+        "#ifdef TY_ROOT_{fn_id}\n    {{ int32_t _ty = ty_root_{fn_id}(vm, fp, out_ret); if (_ty != INT32_MIN) return _ty; }}\n#endif"
+    );
 
     let frame_backed = frame_backed(view, fa);
     let pgo_hot = feedback.is_some_and(|fb| {

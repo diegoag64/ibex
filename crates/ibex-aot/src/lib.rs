@@ -7,6 +7,11 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — ibex-aot C11 backend & build pipeline
 
 pub mod analyze;
+mod closed_world;
+mod typed;
+mod typed_cells;
+mod typed_cert;
+mod typed_emit;
 pub mod dataview_opt;
 pub mod direct_call;
 pub mod emit;
@@ -499,6 +504,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     }
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
+    typed::helpers(&mut out, &prep.view);
     let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.analyses, prefix);
     let call_hints = emit::ModuleCallHints {
         word_calls: &word_calls,
@@ -887,6 +893,7 @@ fn compile_aot_sharded(
             fast_leaf::emit_fast_leaf_helper(&mut hdr, &prep.view, fa, prefix);
         }
     }
+    typed::helpers(&mut hdr, &prep.view);
     let word_calls = loop_opt::affine::word_call::helpers(&mut hdr, &prep.analyses, prefix);
     std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
         .map_err(|e| format!("failed to write shared shard header: {e}"))?;
