@@ -177,6 +177,12 @@ The shipping-profile comparison used 15 paired rounds. The source-matched compar
 
 On the Pixel 10a, the retrained early-load and combined-check builds measured 0.998× and 0.999× the shipping interpreter respectively. The corresponding Pixel 5 ratios were 0.990× and 0.980×. The release uses the existing named-read handler. After the ARM64 JIT field-selection change at `a150a26e`, fresh JIT-less builds for Android, macOS and the iOS Simulator matched the timed release binaries byte for byte.
 
+### Consecutive named property reads
+
+Across 13 apps, the JIT-less interpreter entered 866,718,091 instructions in one complete run per app, including startup and warmup. Two consecutive narrow named property reads accounted for 2.59% of dispatches when each app received equal weight. The share was 9.75% in the shop workload and 6.27% in the access log workload. Each pair counts once at its second instruction. Sequences can overlap.
+
+A second build inspected the receivers and inline caches at all 14,485,705 such pairs. Both reads were ordinary own data in the first cached shape in 7,968,370 pairs. Of those, 3,943,420 read from the same receiver, 1,331,968 used the first result as the second receiver, and 2,692,982 read an independent receiver with a different value. Both builds agreed on the pair counts for each app and matched every expected output and fuel total. Timing these paths separately tests whether avoiding the second dispatch saves time on the applications that use it.
+
 ## Confirmation after the RegExp and classic-script changes
 
 We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
