@@ -700,13 +700,14 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             }
             probes += 1;
             // Published regions and OSR entries count as successes too.
-            let cold = (probes == 8 || (cfg!(all(unix, target_arch = "x86_64")) && probes == 16))
+            let mac_sample = cfg!(all(target_os = "macos", target_arch = "aarch64")) && probes == 16;
+            let cold = (probes == 8 || mac_sample || (cfg!(all(unix, target_arch = "x86_64")) && probes == 16))
                 && runtime_jit_stats(vm).is_some_and(|(count, _)| count < usize::from(probes / 8));
-            if (cold || (broad && probes == 64))
+            if (cold || (broad && (mac_sample || probes == 64)))
                 && let Some(m) = vm.modules.get_mut(mod_id as usize)
+                && crate::build_cfg::rebuild::backoff(m, cold, probes)
             {
                 probes = 64;
-                crate::build_cfg::rebuild::backoff(m, cold);
             }
         }
         entry
@@ -722,11 +723,12 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         remember_callbacks(vm, mod_id, fn_id, &snap);
         // @ref LLP 0032.002#2.4 — a hot loop can repay an entry probe
         // on the next call. Preserve the eviction delay.
+        let max_wait = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { 1024 } else { 512 };
         let reset_delay = |vm: &mut Vm, next_call: bool| {
             let id = fn_id as usize;
             if let Some(m) = vm.modules.get_mut(mod_id as usize)
                 && let Some(wait) = m.jit_hotness.get_mut(id)
-                && (2..=512).contains(wait)
+                && (2..=max_wait).contains(wait)
             {
                 let limit = if next_call && m.jit_evictions.get(id) == Some(&0) {
                     1

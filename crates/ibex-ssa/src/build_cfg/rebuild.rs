@@ -353,15 +353,20 @@ fn wait_only_for_an_unseen_comparison_on_two_fields() {
 // of constructions per call. Probe it on re-entry once the module is hot.
 // For broad modules with few installed entries, delay the remaining probes.
 #[cfg(feature = "jit")]
-pub(crate) fn backoff(m: &mut ibex_vm::modules_rt::LoadedModule, cold: bool) {
+pub(crate) fn backoff(m: &mut ibex_vm::modules_rt::LoadedModule, cold: bool, probes: u8) -> bool {
     let broad = cfg!(all(unix, target_arch = "x86_64")) && !cold;
     let linked = broad && std::env::var_os("IBEX_JIT_NO_BUILD_WARM").is_none();
-    // At 64 probes, look for another 64 untouched counters and at most
-    // one installed function entry per three probes. Loops sample separately.
-    let long_tail = broad
+    // At 16 probes on macOS ARM64, defer a large tail only if at most
+    // half the probes installed entries. Otherwise keep sampling to 64.
+    let early = !cold && probes == 16;
+    let limit = if early { 8 } else { 64 / 3 };
+    let long_tail = (broad || (cfg!(all(target_os = "macos", target_arch = "aarch64")) && !cold))
         && m.jit_hotness.iter().filter(|&&w| w == 32).nth(63).is_some()
-        && m.jit_fns.iter().flatten().nth(64 / 3).is_none()
+        && m.jit_fns.iter().flatten().nth(limit).is_none()
         && std::env::var_os("IBEX_JIT_NO_LONG_TAIL").is_none();
+    if early && !long_tail {
+        return false;
+    }
     let threshold = if long_tail { 1024 } else { 512 };
     for i in 0..m.funcs.len() {
         let wait = m.jit_hotness[i];
@@ -384,6 +389,79 @@ pub(crate) fn backoff(m: &mut ibex_vm::modules_rt::LoadedModule, cold: bool) {
         } else {
             wait + (threshold - 32)
         };
+    }
+    true
+}
+
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
+#[test]
+fn large_module_sampling_preserves_explicit_and_partial_counts() {
+    use crate::{CompileConfig, driver_jit};
+    use ibex_compile::compile_source;
+    use ibex_vm::{Vm, VmConfig};
+
+    let enabled = cfg!(target_arch = "aarch64")
+        && ["STARTUP_BACKOFF", "BROAD_BACKOFF", "LONG_TAIL"]
+            .iter()
+            .all(|flag| std::env::var_os(format!("IBEX_JIT_NO_{flag}")).is_none());
+    // The current entry is published after the probe. Compile the numeric
+    // functions first, so that all are already installed at probe 16.
+    for (adaptive, installed, probes, untouched, delayed) in [
+        (true, 8, 15, 64, false),
+        (true, 8, 16, 63, false),
+        (true, 8, 16, 64, enabled),
+        (true, 9, 16, 64, false),
+        (false, 8, 16, 64, false),
+    ] {
+        // Call through globals so the frontend cannot inline the probes.
+        let mut src = String::from(
+            r#"
+            globalThis.later = function later(a, b, n) {
+                let sum = 0;
+                for (let i = 0; i < n; ++i) sum += a[i & 3] * b[(i + 1) & 3];
+                return sum;
+            };
+            globalThis.input = [0.5, 1.5, 2.5, 3.5];
+            later(input, input, 0);
+            "#,
+        );
+        for i in 0..probes + untouched {
+            let body = if i < installed { "return x * 3 + 2;" } else { "" };
+            src.push_str(&format!("globalThis.f{i} = function f{i}(x) {{ {body} }};"));
+            if i < probes {
+                src.push_str(&format!("f{i}(1);").repeat(32));
+            }
+        }
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        if adaptive {
+            driver_jit::install_adaptive_runtime_jit(&mut vm, CompileConfig::default());
+        } else {
+            driver_jit::install_runtime_jit(&mut vm, CompileConfig::default(), 32);
+        }
+        vm.run_module(compile_source(&src, &Default::default()).unwrap()).unwrap();
+        let m = &vm.modules[0];
+        assert_eq!(m.jit_fns.iter().flatten().count(), installed);
+        let limit = if delayed { 1024 } else { 32 };
+        assert_eq!(m.jit_hotness.iter().filter(|&&w| w == limit).count(), untouched);
+        let id = m.func_metas.iter().position(|f| {
+            m.view().string_to_rust(f.name_str).as_deref() == Some("later")
+        }).unwrap();
+        assert_eq!(m.jit_hotness[id], limit - 1);
+        // Two packed arguments at a hot backedge can shorten even the
+        // longest startup delay. A fixed threshold must stay independent.
+        use ibex_value::Value;
+        let later = vm.get_global("later");
+        let input = vm.get_global("input");
+        let args = [input, input, Value::from_f64(40_000.0)];
+        let answer = vm.call_value(later, Value::UNDEFINED, &args).unwrap();
+        assert_eq!(answer, Value::from_f64(150_000.0));
+        let reset = adaptive && std::env::var_os("IBEX_JIT_NO_STARTUP_BACKOFF").is_none()
+            && std::env::var_os("IBEX_JIT_NO_OSR_BACKOFF_RESET").is_none();
+        assert_eq!(vm.modules[0].jit_hotness[id] == 1, reset);
     }
 }
 
@@ -620,12 +698,12 @@ fn backoff_probes_only_warm_builders_in_a_productive_module() {
         (false, u16::MAX, u16::MAX),
     ] {
         m.jit_hotness[id] = before;
-        backoff(m, cold);
+        assert!(backoff(m, cold, 64));
         assert_eq!(m.jit_hotness[id], after);
     }
     m.jit_despec_pcs[id].push(0);
     m.jit_hotness[id] = 17;
-    backoff(m, false);
+    assert!(backoff(m, false, 64));
     assert_eq!(m.jit_hotness[id], 497);
 }
 
