@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, the ARM64 JIT used **9.47% less CPU time on MiniSearch** and 1.19% less across all 13 applications than [70847632](https://github.com/expo/ibex/commit/70847632f844ba8e5e66a477bbc9be9c14056f3b). [M6 measurements and tradeoffs](#iterator-calls-comparisons-and-shared-exits-on-three-m6-minis)
+
 On December 17, 2026, Ibex with JIT used **3.24% less CPU time** than [7bc3de7e](https://github.com/expo/ibex/commit/7bc3de7ecbae7630a37d0e047fc5bc5af56aac70) for the same Richards workload. [M6 measurements and tradeoffs](#integer-fields-and-method-calls-on-three-m6-minis)
 
 On December 17, 2026, Ibex with JIT cut position-feed execution time by **2.69%** on three M6 minis. [V8-v7 scores and application timings](#array-construction-and-iteration-on-three-m6-minis)
@@ -1956,3 +1958,101 @@ Across 5,400 generated strict-mode cases, the interpreter, both Ibex JIT builds,
 Each mini passed 149 SSA tests and 244 VM tests with JIT, both normally and under GC stress, plus 195 VM tests without JIT and ten end-to-end tests. F also passed 83 conformance cases, five real-library tests and 107 core Test262 cases with and without JIT. The conformance and real-library cases passed under GC stress too. Linux x86-64 passed 245 VM tests with JIT, 195 without, 874 SSA tests and eleven end-to-end tests. Clippy and the dispatch opcode length and label check passed on all four machines.
 
 [Paired times, component tests, comparisons and hashes in arm64IntegerUpdates](results-js-engines-m6-jit.json)
+
+## Iterator calls, comparisons and shared exits on three M6 minis
+
+[Ibex eb557964](https://github.com/expo/ibex/commit/eb557964060c9e3c2f53f1907334ac9ff5f04429) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **2 of 8** V8-v7 scores, **4 of 13** application execution times and **6 of 13** whole-process timings.
+
+In MiniSearch, the recursive search walks the keys of a Map, looks up the child, appends the key to a string and passes eight arguments to the next call. The control left compiled code 1,791 times at the same lookup. The new JIT checks the live method, uses the VM’s lookup and string helpers and stays compiled across the recursive call. In a separate trace on mini F, total exits across MiniSearch fell from 1,911 to 120. MiniSearch still took 23 ms in Ibex, 15 ms in Bun and 19 ms in Node.
+
+### Scores with iterator calls
+
+Higher V8-v7 scores are faster. Bold Ibex values beat both peers. The last column compares Ibex CPU time against [the control at 70847632](https://github.com/expo/ibex/commit/70847632f844ba8e5e66a477bbc9be9c14056f3b). Negative changes mean less CPU time. The V8-v7 CPU comparison uses fixed iteration counts, separate from the timed scoring runs.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 6,139 | 103,601 | 89,844 | +0.019% |
+| DeltaBlue | 9,409 | 156,204 | 226,282 | +0.44% |
+| Crypto | 31,542 | 169,316 | 121,422 | −0.165% |
+| RayTrace | 31,376 | 354,529 | 247,156 | −1.66% |
+| EarleyBoyer | 23,030 | 176,283 | 212,967 | −1.84% |
+| RegExp | **49,053** | 45,049 | 28,878 | +0.34% |
+| Splay | 26,892 | 72,845 | 48,528 | −1.975% |
+| NavierStokes | **105,809** | 76,350 | 89,188 | +1.05% |
+| Score | 25,562 | 119,680 | 106,403 | — |
+
+### Application timings with iterator calls
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.123** | 9.826 | 27.443 | −0.093% |
+| react-dom-ssr | 18 | 9 | 12 | 21.513 | 18.518 | 35.609 | −0.095% |
+| edge-api-hono | **2** | 3 | 3 | **4.348** | 9.104 | 22.8 | +0.18% |
+| graphql-engine | 21 | 14 | 14 | 25.983 | 25.035 | 38.795 | −0.16% |
+| search-etl-minisearch | 23 | 15 | 19 | 24.785 | 20.552 | 39.179 | −9.47% |
+| css-linter-postcss | 15 | 7 | 7 | 17.667 | 13.841 | 28.568 | −0.45% |
+| prettier-format-js | 52 | 30 | 28 | 58.355 | 41.888 | 54.749 | −0.075% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.698** | 7.38 | 22.11 | +0.19% |
+| protocols-msgpack-xml-csv | 29 | 13 | 15 | 31.984 | 20.604 | 36.431 | −0.058% |
+| spatial-delaunay-rbush | 20 | 9 | 11 | 21.911 | 14.902 | 30.445 | −0.12% |
+| exact3-shop-page | **0.155** | 0.156 | 0.232 | **4.109** | 8.016 | 22.632 | −0.052% |
+| server-access-log | **0.331** | 0.337 | 0.527 | **6.363** | 10.079 | 26.337 | +0.19% |
+| server-position-feed | **0.528** | 0.544 | 0.624 | **7.995** | 11.969 | 27.397 | +0.56% |
+
+Each V8-v7 score is the median of nine trials per engine, three per mini with rotating engine order. Application times are medians across the three minis. Each mini ran 48 samples per standalone application, 36 for the remaining three and a second run with 72 for those three. Each sample on the latter three used a fresh process, two warmup iterations and eight timed iterations.
+
+| Execution time in ms, Ibex / Bun / Node | 36 samples | 72 samples |
+| --- | ---: | ---: |
+| exact3-shop-page | 0.155 / 0.156 / 0.232 | 0.155 / 0.157 / 0.231 |
+| server-access-log | 0.331 / 0.337 / 0.527 | 0.331 / 0.337 / 0.525 |
+| server-position-feed | 0.528 / 0.544 / 0.624 | 0.527 / 0.543 / 0.617 |
+
+Ibex led on all three medians in both runs. The shop page was close. Bun led on F at 36 samples, then Ibex led on all three minis at 72. On E, the one-minute load average reached 81.66 after V8-v7 finished. We excluded that application comparison and its repeat for every engine on E. The replacement runs peaked at 4.01. The JSON retains the excluded results separately.
+
+### Matched runs
+
+All 4,128 timed processes matched the expected output and fuel. Each mini ran 48 pairs for each application and eight for each fixed workload. We shuffled workloads and balanced which binary ran first. We summed process CPU times within each round and took the median of the relative changes. The 95% intervals use 4,000 bootstrap resamples of complete rounds.
+
+| Measurement | Change from control (95% interval) |
+| --- | ---: |
+| MiniSearch CPU | −9.47% (−9.57% to −9.35%) |
+| MiniSearch whole-process wall time | −9.13% (−9.30% to −8.99%) |
+| All 13 applications, CPU | −1.19% (−1.22% to −1.15%) |
+| RayTrace CPU | −1.66% (−2.14% to −1.37%) |
+| EarleyBoyer CPU | −1.84% (−2.015% to −1.67%) |
+| Splay CPU | −1.975% (−2.30% to −1.50%) |
+| NavierStokes CPU | +1.05% (+0.58% to +1.68%) |
+| Eight fixed workloads, CPU | −0.63% (−0.78% to −0.48%) |
+
+MiniSearch used 9.54% less CPU on D, 9.43% less on E and 9.62% less on F. DeltaBlue used 0.44% more CPU, with an interval spanning zero. RegExp used 0.34% more. Position feed used 0.56% more (+0.41% to +0.88%). The position-feed difference fell to +0.022% (−0.25% to +0.37%) in a separate run. Neither build compiled any functions in its trace.
+
+We repeated the comparison for another 16 rounds per mini, mixing in two configurations with individual optimizations disabled. The changes from control with both optimizations enabled were +0.90% (+0.61% to +1.49%) for NavierStokes, +0.17% (+0.088% to +0.39%) for RegExp and −1.88% (−2.28% to −1.66%) for Splay. The NavierStokes trace showed 22 exits and 79,680 bytes of hot code in each build.
+
+With the JIT switched off on D and F, all 13 applications together changed by −0.008% (−0.068% to +0.069%) over 36 pairs per mini. In ten more pairs per mini without JIT, RegExp changed by +0.565% (+0.385% to +0.70%). Small differences between binaries can persist outside compiled JavaScript.
+
+### Which changes mattered
+
+A prototype that handled the lookup and string addition still exited at the recursive call. Counting those exits as guard failures retired the loop and increased MiniSearch CPU time by 46.57% on E. Keeping the loop installed removed that regression. The first prototype to handle the call itself used 9.31% less CPU on F. Compiling more iterator loops reduced the benefit, so we kept the existing selection rules.
+
+To check the final build we ran four configurations in rotating order on each mini, 24 rounds per application and four rounds each for RayTrace and EarleyBoyer. The two rows below show the cost of disabling each optimization in the same binary. A positive number means the optimization saved CPU time.
+
+| Disabled feature | MiniSearch | RayTrace | EarleyBoyer | All 13 applications |
+| --- | ---: | ---: | ---: | ---: |
+| Iterator calls, lookup and addition | +10.35% (+10.19% to +10.42%) | +0.18% (−0.48% to +0.35%) | −0.097% (−0.365% to +0.14%) | +1.07% (+1.02% to +1.20%) |
+| General tagged equality and truth tests | −0.255% (−0.43% to −0.081%) | +2.25% (+1.97% to +3.05%) | +1.50% (+1.43% to +1.81%) | −0.030% (−0.077% to −0.007%) |
+
+Disabling iterator calls cost 10.35% on MiniSearch. Disabling tagged comparisons cost 2.25% on RayTrace and 1.50% on EarleyBoyer, while saving 0.255% on MiniSearch.
+
+The new comparison code checks for numbers before comparing raw bits. This preserves signed zero and NaN behavior. Different strings and BigInts still need content comparisons. A direct truth test uses the tag ordering for booleans, null, undefined and objects.
+
+The ARM64 compiler now shares the return to the interpreter across exits. Each exit first restores its own live registers and supplies its bytecode position and reason. In 18 more pairs per mini with compiler statistics enabled, the median total size of cold code emitted for the applications went from 198,412 to 137,792 bytes. Hot code went from 123,536 to 125,472 bytes. Compiler-reported time changed by −0.20% (−0.49% to −0.013%).
+
+### Correctness
+
+Across 5,400 generated cases, the interpreter, both Ibex JIT builds, Bun and Node produced identical output. Each Ibex mode used 60,859 fuel units per mini. Cases included Map and Set lookups, replaced methods, getters, exceptions inside callbacks, object conversions, numeric boundaries, symbols, strings and BigInts. The new ARM64 regression tests require the compiler to emit the eight-argument call and compare output and fuel pauses against the interpreter. They include one-tick grants and an exhausted JIT root stack.
+
+Each mini passed 151 SSA tests and 244 VM tests with JIT, both normally and under GC stress, plus 49 SSA tests with default features disabled, 195 VM tests without JIT and ten end-to-end tests. F also passed 83 conformance cases, five real-library tests and 107 core Test262 cases with and without JIT. The conformance and real-library cases passed under GC stress too. Linux x86-64 passed 245 VM tests with JIT, 195 without, 874 SSA tests and eleven end-to-end tests. Clippy and the dispatch opcode length and label check passed on all four machines.
+
+[Paired times, component tests, comparisons and hashes in arm64IteratorCalls](results-js-engines-m6-jit.json)
