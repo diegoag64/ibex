@@ -2,6 +2,13 @@
 
 use super::*;
 
+// @ref LLP 0007.011#2.1 — every record starts from the root. A later
+// transition must never evict its first key, even across a table wrap.
+#[inline]
+pub(super) fn record_prediction_slot(parent: u32, root: u32) -> usize {
+    if parent == root { 0 } else { 1 + (parent % 63) as usize }
+}
+
 #[inline(always)]
 pub(super) fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
@@ -145,7 +152,7 @@ fn scan_record<'a>(
     let mut rest = bytes.strip_prefix(b"{")?;
     let mut shape = vm.shapes.root_shape_id();
     for (slot, field) in fields.iter_mut().enumerate() {
-        let key = &vm.caches.json_pred[shape as usize & 63];
+        let key = &vm.caches.json_pred[record_prediction_slot(shape, vm.shapes.root_shape_id())];
         if key.parent_shape != shape || usize::from(key.slot) != slot || key.raw_len == 0 {
             return None;
         }
@@ -517,6 +524,16 @@ pub(crate) fn write_i64(out: &mut Vec<u8>, n: i64) {
 mod tests {
     use super::*;
     use crate::vm::VmConfig;
+
+    #[test]
+    fn first_record_key_survives_later_shape_collisions() {
+        let root = 1;
+        for parent in [2, 63, 64, 65, 1089, u32::MAX] {
+            let slot = record_prediction_slot(parent, root);
+            assert_ne!(slot, record_prediction_slot(root, root));
+            assert!(slot < 64);
+        }
+    }
 
     #[test]
     fn inline_record_declines_before_allocating() {

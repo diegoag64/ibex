@@ -438,7 +438,7 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                 {
                     matched_pred = Some((plen, pred.next_shape, pred.slot));
                 } else {
-                    let vp = &vm.caches.json_pred[(cur_shape as usize) & 63];
+                    let vp = &vm.caches.json_pred[record_prediction_slot(cur_shape, vm.shapes.root_shape_id())];
                     let vlen = vp.raw_len as usize;
                     if vlen > 0
                         && vp.parent_shape == cur_shape
@@ -537,7 +537,8 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                             let mut raw_bytes = [0u8; 28];
                             raw_bytes[..key_raw_len]
                                 .copy_from_slice(&self.bytes[key_raw_start..key_raw_start + key_raw_len]);
-                            vm.caches.json_pred[(cur_shape as usize) & 63] = crate::abi::JsonKeyPredEntry {
+                            let prediction = record_prediction_slot(cur_shape, vm.shapes.root_shape_id());
+                            vm.caches.json_pred[prediction] = crate::abi::JsonKeyPredEntry {
                                 parent_shape: cur_shape,
                                 next_shape,
                                 slot,
