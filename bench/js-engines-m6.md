@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, Ibex took the lead on **NavierStokes** and retained its **RegExp** lead on three M6 minis. Total CPU time fell **1.59%** across eight fixed workloads and rose **0.24%** across 13 apps. [Packed array loops and measurements](#packed-array-loops-on-three-m6-minis)
+
 On December 17, 2026, changing when the ARM64 JIT compiles functions in large modules cut total CPU time by **0.64%** across 13 apps and by **4.57%** on the spatial app. [Adaptive scheduling on three M6 minis](#adaptive-scheduling-on-three-m6-minis)
 
 On December 17, 2026, two interpreter changes reduced CPU time by **0.21%** across 13 apps and **0.59%** across eight fixed V8-v7 workloads on three M6 minis with JIT enabled. Individual results varied, including a **1.20% slowdown on Richards**. [Scores and tradeoffs](#adjacent-interpreter-instructions-on-three-m6-minis)
@@ -826,3 +828,70 @@ On that earlier build, we measured the same executable with and without `IBEX_JI
 On macOS ARM64, 123 SSA tests passed both normally and under GC stress. With and without JIT, Ibex passed 83 conformance tests, five library suites and 107 active Test262 core cases. The conformance and library checks also passed under GC stress. Linux x86-64 passed 869 SSA tests, 11 end-to-end tests and Clippy.
 
 [Paired samples, compiler counts, peer runs and binary hashes in arm64AdaptiveSampling](results-js-engines-m6-jit.json)
+
+## Packed array loops on three M6 minis
+
+[Ibex 5320a301](https://github.com/expo/ibex/commit/5320a301501bd629fe8a20b3e0201f36c38469b3) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **2 of 8** V8-v7 benchmarks, **2 of 13** in-app timings and **6 of 13** whole-process timings. NavierStokes scored **99,725**, 30.6% above Bun and 11.6% above Node. Ibex led in all nine NavierStokes rounds and eight of nine RegExp rounds.
+
+The ARM64 JIT can now update eight adjacent rows of a packed double array together. When eight rows would cross the grid or exhaust the fuel budget, it tries four. It also recognizes bilinear interpolation and checks the entire sample range before the first write. Both paths use the same loop and liveness checks as x86-64. [LLP 0032.003 §2.2](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md) describes the guards and fallback.
+
+Higher V8-v7 scores are faster. Each score is the median of nine complete runs per engine, with engine order rotating across three hosts and three rounds. The last column compares Ibex CPU time on fixed inputs with [the control at 9db9a57c](https://github.com/expo/ibex/commit/9db9a57c0f89b881693aa9bb89a4d39896f247b8). Negative values mean less CPU time.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,182 | 103,890 | 90,024 | −0.06% |
+| DeltaBlue | 6,096 | 155,549 | 227,869 | +0.07% |
+| Crypto | 11,352 | 169,166 | 121,525 | −0.17% |
+| RayTrace | 28,535 | 358,155 | 246,490 | −0.24% |
+| EarleyBoyer | 22,784 | 176,044 | 212,471 | +0.17% |
+| RegExp | **49,326** | 44,594 | 29,002 | −0.01% |
+| Splay | 26,802 | 71,942 | 48,683 | +0.33% |
+| NavierStokes | **99,725** | 76,350 | 89,337 | −58.72% |
+| Score | 20,426 | 119,855 | 106,304 | — |
+
+### Application timings with packed array loops
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.183** | 9.782 | 27.633 | +0.20% |
+| react-dom-ssr | 17 | 9 | 12 | 20.605 | 17.918 | 34.933 | +0.34% |
+| edge-api-hono | **2** | 3 | 3 | **4.167** | 8.223 | 21.654 | +0.10% |
+| graphql-engine | 21 | 14 | 14 | 25.581 | 24.727 | 38.511 | +0.12% |
+| search-etl-minisearch | 37 | 15 | 19 | 38.894 | 20.473 | 39.01 | +0.19% |
+| css-linter-postcss | 15 | 7 | 7 | 17.456 | 13.087 | 27.533 | +0.47% |
+| prettier-format-js | 52 | 29.5 | 28 | 58.54 | 41.725 | 54.419 | +0.48% |
+| async-sse-pipeline | 2 | 2 | 3 | **4.602** | 7.1 | 21.491 | +0.00% |
+| protocols-msgpack-xml-csv | 29 | 13 | 14 | 31.636 | 19.728 | 35.701 | −0.04% |
+| spatial-delaunay-rbush | 20 | 9 | 10 | 22.157 | 14.618 | 29.641 | +0.16% |
+| exact3-shop-page | 0.178 | 0.157 | 0.231 | **4.407** | 7.957 | 22.239 | +0.34% |
+| server-access-log | **0.32** | 0.338 | 0.533 | **6.285** | 10.044 | 25.704 | +0.56% |
+| server-position-feed | 0.684 | 0.536 | 0.596 | **9.567** | 11.859 | 26.377 | +0.01% |
+
+The application values are medians of the three host results. Each host ran the ten apps in `bench/real-apps.mjs` with 48 samples, then the three apps in `bench/run.mjs --apps` with 36 samples each. We used the [same harnesses](#adjacent-interpreter-instructions-on-three-m6-minis) and verified the peer archives and executables. The Ibex release executable grew by 66,096 bytes.
+
+### CPU time and tradeoffs
+
+Fixed-work NavierStokes used **58.72% less CPU**. Total application CPU time rose on all three minis. The largest application increases were in the access log (+0.56%), PostCSS (+0.47%) and Prettier (+0.48%). EarleyBoyer also used 0.17% more CPU.
+
+| Mini | Fixed NavierStokes | Eight fixed workloads | 13 applications |
+| --- | ---: | ---: | ---: |
+| D | −58.72% (−59.16% to −57.84%) | −1.71% (−1.93% to −1.20%) | +0.23% (+0.15% to +0.28%) |
+| E | −58.80% (−58.94% to −58.70%) | −1.47% (−1.67% to −1.30%) | +0.26% (+0.15% to +0.32%) |
+| F | −58.57% (−58.92% to −58.50%) | −1.64% (−1.98% to −1.16%) | +0.25% (+0.14% to +0.36%) |
+| Pooled | −58.72% (−58.83% to −58.64%) | −1.59% (−1.74% to −1.32%) | +0.24% (+0.20% to +0.28%) |
+
+We randomized workload order and alternated which executable ran first. Each mini completed eight paired rounds of fixed V8-v7 work and 48 paired rounds of the applications. All **4,128** timed launches matched the expected output and fuel. The intervals above are 95% bootstrap estimates from 4,000 resamples of complete rounds. Each pair used identical bytecode. The control executable matched the one from the preceding adaptive scheduling measurements. The compiler binary and application bytecode hashes here differ from the earlier study, so the CPU comparisons use only this run’s pairs.
+
+A spike in system load on E coincided with the first V8-v7 round. We kept that round in the table and repeated all three cycles on E after the load fell. Substituting the repeat gives median Ibex scores of 99,725 on NavierStokes and 49,466 on RegExp, with the same two wins.
+
+### Checking the row order
+
+In the first trials, two rows on D, four on E and eight on F reduced fixed NavierStokes CPU time by 31.75%, 45.28% and 47.83% respectively. Adding bilinear sampling to eight rows saved about 55% against the original control. Separating NaN handling for stores from the running arithmetic and adding the four-row fallback together saved 58.86% on F. Some exploratory trials overlapped other activity, including a GC stress check. The final paired and peer measurements started after that check finished on each host.
+
+We compared density and both velocity components in every cell, including the boundary cells, as pairs of 32-bit words. We sampled frames 11 and 40, then frame 64 on a 128 × 128 grid, 55 on a 139 × 133 grid and 80 on a 128 × 141 grid. The control, updated JIT, interpreter, Bun and Node agreed bit for bit. All three Ibex configurations spent identical fuel on each grid.
+
+All three Macs passed 125 SSA tests normally and under GC stress. Both row tests passed with each optimization disabled separately. On F, Ibex passed 83 conformance tests, five library suites and 107 active Test262 core cases with and without JIT. Conformance and the libraries also passed under GC stress. Linux x86-64 passed 869 SSA tests, 11 end-to-end tests and Clippy.
+
+[Paired samples, original and repeated peer runs, field checks and binary hashes in arm64PackedRows](results-js-engines-m6-jit.json)
