@@ -72,6 +72,13 @@
 #  define IBEX_ASSERT(cond) ((void)0)
 #endif
 
+/* @ref LLP 0001#3.4 — measured ARM64 interpreter targets. */
+#if !defined(IBEX_JIT) && defined(__aarch64__) && \
+    (defined(__ANDROID__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) || \
+     defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+#define IBEX_ARM64_INTERP_FAST_PATHS 1
+#endif
+
 #if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 7)
 #  define IBEX_FALLTHROUGH __attribute__((fallthrough))
 #else

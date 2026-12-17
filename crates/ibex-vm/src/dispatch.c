@@ -14,10 +14,10 @@
 #if defined(IBEX_JIT) && defined(__SSE2__)
 #include <emmintrin.h>
 #endif
-#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include "dispatch_abi.h"
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
 #include <arm_neon.h>
 #endif
-#include "dispatch_abi.h"
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
 #include "dispatch_ctor_inline.h"
@@ -28,7 +28,7 @@
 
 #include "dispatch_mega.h"
 
-#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
 /* @ref LLP 0024.001#2.4 — use the same iterator step as the callable helper. */
 #define IBEX_INLINE_ITER_NEXT
 #include "dispatch_iter_next.inc.c"

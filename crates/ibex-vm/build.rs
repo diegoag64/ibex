@@ -297,11 +297,17 @@ fn main() {
             configure_common(&mut helpers, "-O3");
             build.objects(helpers.compile_intermediates());
         } else {
-            // @ref LLP 0001#3.4 — keep indirect dispatch sites distinct on Apple Silicon.
+            // @ref LLP 0001#3.4 — keep indirect dispatch sites distinct on the measured ARM64 targets.
             const KEEP_TAILS: &str = "-mllvm=-enable-tail-merge=false";
             const DUP_INDIRECT: &str = "-mllvm=-tail-dup-indirect-size=32";
+            let mobile_interpreter = target_arch == "aarch64"
+                && env::var_os("CARGO_FEATURE_JIT").is_none()
+                && matches!(
+                    env::var("CARGO_CFG_TARGET_OS").as_deref(),
+                    Ok("android" | "ios")
+                );
             if compiler.is_like_clang()
-                && target_triple == "aarch64-apple-darwin"
+                && (target_triple == "aarch64-apple-darwin" || mobile_interpreter)
                 && opt_level == "3"
                 && pgo_gen.is_none()
                 && pgo_use.is_none()

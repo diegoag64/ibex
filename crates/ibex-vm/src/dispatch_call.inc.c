@@ -193,7 +193,7 @@
         uint64_t *dst = regs + ip[1];
         uint32_t count = ip[3];
         uint32_t i = 0;
-#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
         /* @ref LLP 0001#3.1 — expand four compact captures before publishing registers. */
         _Static_assert(STAG_OBJECT == 0u && STAG_CELL == 5u && STAG_SMI == 4u &&
                        (PTAG_OBJECT | ((uint64_t)STAG_CELL << 48)) == PTAG_CELL,

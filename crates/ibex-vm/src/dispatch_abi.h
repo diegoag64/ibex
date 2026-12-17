@@ -533,7 +533,7 @@ IBEX_ALWAYS_INLINE void copy_slots_fast(uint8_t *dst, const uint32_t *src, uint1
 IBEX_ALWAYS_INLINE uint64_t f64_to_u64(double d) {
     uint64_t u;
     memcpy(&u, &d, 8);
-#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     if (__builtin_expect((u << 1) > UINT64_C(0xffe0000000000000), 0)) return CANONICAL_NAN_BITS;
 #else
     if (__builtin_expect(d != d, 0)) return CANONICAL_NAN_BITS;
@@ -616,7 +616,7 @@ IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
         [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
         [STAG_BIGINT] = PTAG_BIGINT,
     };
-#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     if (tag == STAG_OBJECT) return PTAG_OBJECT | (uint64_t)sv;
 #endif
     if (__builtin_expect(tag <= STAG_BIGINT, 1)) {
